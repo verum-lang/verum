@@ -95,7 +95,7 @@ fn test_contains_old_with_call() {
 fn test_assert_precondition() {
     let ctx = Context::new();
     let translator = Translator::new(&ctx);
-    let solver = ctx.solver();
+    let solver = ctx.solver().unwrap();
 
     let expr = make_simple_expr();
     let clause = RslClause {

@@ -9,12 +9,11 @@ use std::ffi::CStr;
 use std::fmt::{self, Display};
 use std::mem::forget;
 
-use crate::AddressSpace;
 use crate::context::ContextRef;
 use crate::support::LLVMString;
 use crate::types::enums::BasicMetadataTypeEnum;
 use crate::types::traits::AsTypeRef;
-use crate::types::{ArrayType, BasicTypeEnum, FunctionType, PointerType, Type};
+use crate::types::{ArrayType, BasicTypeEnum, FunctionType, Type};
 use crate::values::{ArrayValue, AsValueRef, BasicValueEnum, IntValue, StructValue};
 
 /// A `StructType` is the type of a heterogeneous container of types.
@@ -169,28 +168,6 @@ impl<'ctx> StructType<'ctx> {
         let c_str = unsafe { CStr::from_ptr(name) };
 
         Some(c_str)
-    }
-
-    /// Creates a `PointerType` with this `StructType` for its element type.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// // This example is ignored because LLVM 21 uses opaque pointers
-    /// // and get_element_type() no longer exists
-    /// use verum_llvm::AddressSpace;
-    /// use verum_llvm::context::Context;
-    ///
-    /// let context = Context::create();
-    /// let f32_type = context.f32_type();
-    /// let struct_type = context.struct_type(&[f32_type.into(), f32_type.into()], false);
-    /// let struct_ptr_type = struct_type.ptr_type(AddressSpace::default());
-    ///
-    /// assert_eq!(struct_ptr_type.get_element_type().into_struct_type(), struct_type);
-    /// ```
-    #[deprecated(note = "LLVM 21 uses opaque pointers. Use Context::ptr_type instead.")]
-    pub fn ptr_type(self, address_space: AddressSpace) -> PointerType<'ctx> {
-        self.struct_type.ptr_type(address_space)
     }
 
     /// Creates a `FunctionType` with this `StructType` for its return type.

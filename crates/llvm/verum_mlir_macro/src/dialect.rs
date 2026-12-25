@@ -2,13 +2,12 @@ mod error;
 mod generation;
 mod input;
 mod operation;
-mod r#trait;
 mod r#type;
 mod utility;
 
 use self::{
     error::Error,
-    generation::generate_operation,
+    generation::{generate_operation, generate_operation_enum},
     utility::{sanitize_documentation, sanitize_snake_case_identifier},
 };
 pub use input::DialectInput;
@@ -18,47 +17,31 @@ use proc_macro2::Span;
 use quote::quote;
 use std::{
     env,
-    fmt::Display,
     path::{Component, Path},
-    str,
 };
 use verum_tblgen::{TableGenParser, record::Record, record_keeper::RecordKeeper};
 
 const LLVM_INCLUDE_DIRECTORY: &str = env!("LLVM_INCLUDE_DIRECTORY");
 
-pub fn generate_dialect(input: DialectInput) -> Result<TokenStream, Box<dyn std::error::Error>> {
+pub fn generate_dialect(input: DialectInput) -> Result<TokenStream, Error> {
     let mut parser = TableGenParser::new();
 
-    if let Some(source) = input.table_gen() {
-        parser = parser.add_source(source).map_err(create_syn_error)?;
-    }
-
-    if let Some(file) = input.td_file() {
-        parser = parser.add_source_file(file);
-    }
-
-    for path in input.include_directories().chain([LLVM_INCLUDE_DIRECTORY]) {
-        parser = parser.add_include_directory(path);
-    }
+    parser = parser.add_include_directory(LLVM_INCLUDE_DIRECTORY);
 
     for path in input.directories() {
-        let path = if matches!(
-            Path::new(path).components().next(),
-            Some(Component::CurDir | Component::ParentDir)
-        ) {
-            path.into()
-        } else {
-            Path::new(LLVM_INCLUDE_DIRECTORY).join(path)
-        };
-
-        parser = parser.add_include_directory(&path.display().to_string());
+        parser = parser.add_include_directory(&resolve_include_directory(path));
     }
 
-    if input.files().count() > 0 {
-        parser = parser.add_source(&input.files().fold(String::new(), |source, path| {
-            source + "include \"" + path + "\""
-        }))?;
+    for (env_var, span) in input.directory_env_vars() {
+        parser = parser.add_include_directory(&resolve_include_directory(
+            &env::var(env_var).map_err(|error| syn::Error::new(span, error.to_string()))?,
+        ));
     }
+
+    // Keep a single main buffer. Each requested file is one TableGen include.
+    parser = parser.add_source(&input.files().fold(String::new(), |source, path| {
+        source + "include \"" + path + "\"\n"
+    }))?;
 
     let keeper = parser.parse().map_err(Error::Parse)?;
 
@@ -67,7 +50,7 @@ pub fn generate_dialect(input: DialectInput) -> Result<TokenStream, Box<dyn std:
         keeper
             .all_derived_definitions("Dialect")
             .find(|definition| definition.str_value("name") == Ok(input.name()))
-            .ok_or_else(|| create_syn_error("dialect not found"))?,
+            .ok_or_else(|| syn::Error::new(Span::call_site(), "dialect not found"))?,
         &keeper,
     )
     .map_err(|error| error.add_source_info(keeper.source_info()))?;
@@ -81,12 +64,20 @@ fn generate_dialect_module(
     record_keeper: &RecordKeeper,
 ) -> Result<proc_macro2::TokenStream, Error> {
     let dialect_name = dialect.name()?;
-    let operations = record_keeper
+
+    let all_operations = record_keeper
         .all_derived_definitions("Op")
+        .filter(|definition| {
+            definition
+                .def_value("opDialect")
+                .and_then(Record::name)
+                .is_ok_and(|name| name == dialect_name)
+        })
         .map(Operation::new)
-        .collect::<Result<Vec<_>, _>>()?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let operations = all_operations
         .iter()
-        .filter(|operation| operation.dialect_name() == dialect_name)
         .map(generate_operation)
         .collect::<Vec<_>>();
 
@@ -95,18 +86,83 @@ fn generate_dialect_module(
         sanitize_documentation(dialect.str_value("description").unwrap_or(""),)?
     );
     let name = sanitize_snake_case_identifier(name)?;
+    let enum_definition = generate_operation_enum(dialect_name, &all_operations);
 
     Ok(quote! {
         #[doc = #doc]
         pub mod #name {
-            use verum_mlir::ir::operation::OperationLike;
-            use verum_mlir::ir::operation::OperationMutLike;
+            use ::verum_mlir::ir::operation::OperationLike;
+            use ::verum_mlir::ir::operation::OperationMutLike;
 
             #(#operations)*
+
+            #enum_definition
         }
     })
 }
 
-fn create_syn_error(error: impl Display) -> syn::Error {
-    syn::Error::new(Span::call_site(), format!("{error}"))
+fn resolve_include_directory(path: &str) -> String {
+    if matches!(
+        Path::new(path).components().next(),
+        Some(Component::CurDir | Component::ParentDir)
+    ) {
+        path.into()
+    } else {
+        Path::new(LLVM_INCLUDE_DIRECTORY).join(path)
+    }
+    .display()
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_record_keeper() -> RecordKeeper<'static> {
+        TableGenParser::new()
+            .add_include_directory(LLVM_INCLUDE_DIRECTORY)
+            .add_source(&unindent::unindent(
+                r#"
+                include "mlir/IR/OpBase.td"
+
+                def Foo_Dialect : Dialect {
+                    let name = "foo";
+                }
+
+                def Bar_Dialect : Dialect {
+                    let name = "bar";
+                }
+
+                def Foo_BazOp : Op<Foo_Dialect, "baz">;
+
+                def Bar_QuxOp : Op<Bar_Dialect, "qux"> {
+                    let arguments = (ins Variadic<I32>:$lhs, Variadic<I32>:$rhs);
+                }
+                "#,
+            ))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn ignore_invalid_operation_in_other_dialect() {
+        let keeper = create_record_keeper();
+        let module = generate_dialect_module("foo", keeper.def("Foo_Dialect").unwrap(), &keeper)
+            .unwrap()
+            .to_string();
+
+        assert!(module.contains("BazOperation"));
+        assert!(!module.contains("QuxOperation"));
+    }
+
+    #[test]
+    fn fail_to_generate_dialect_with_invalid_operation() {
+        let keeper = create_record_keeper();
+
+        assert!(matches!(
+            generate_dialect_module("bar", keeper.def("Bar_Dialect").unwrap(), &keeper),
+            Err(Error::Ods(_))
+        ));
+    }
 }

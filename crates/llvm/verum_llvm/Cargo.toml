@@ -71,6 +71,7 @@ once_cell = { workspace = true }
 
 # Data structures
 indexmap = { workspace = true }
+object = { workspace = true }
 
 # Bitflags for FastMathFlags
 bitflags = { workspace = true }

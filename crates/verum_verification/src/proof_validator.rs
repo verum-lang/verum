@@ -5647,7 +5647,12 @@ impl ProofValidator {
 
         // Create translator and fresh solver
         let mut translator = verum_smt::Translator::new(&smt_context);
-        let solver = smt_context.solver();
+        let solver =
+            smt_context
+                .solver()
+                .map_err(|error| ValidationError::SmtValidationFailed {
+                    reason: format!("Z3 parameters: {error}").into(),
+                })?;
 
         // Bind hypotheses as assumptions. Each hypothesis carries an
         // actual proposition (`prop`); we translate that proposition to

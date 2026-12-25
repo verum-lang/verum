@@ -175,6 +175,7 @@ fn t5587_verum_alloc_o2_reuses_freelist_refills_arenas_and_handles_edge_sizes() 
     let engine = executable
         .create_jit_execution_engine(OptimizationLevel::Default)
         .expect("O2 JIT");
+    let executable = engine.module();
     engine.add_global_mapping(
         &executable.get_function("verum_os_alloc").unwrap(),
         mock_os_alloc as *const () as usize,

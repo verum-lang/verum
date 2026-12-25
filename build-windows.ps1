@@ -2,13 +2,10 @@
 # Automated Windows build entrypoint for Verum.
 #
 # Steps performed:
-#   1. Locate Visual Studio and load the MSVC toolchain (cmake / cl / link).
-#   2. Ensure ninja is available (auto-installed via winget if missing).
-#   3. Build the local LLVM tree (llvm/install/) if absent — this MUST happen
-#      before cargo, because .cargo/config.toml selects `lld-link` (shipped in
-#      llvm/install/bin) as the linker for *every* crate. build.rs's own LLVM
-#      auto-build runs too late: the linker is needed from the first crate on.
-#   4. Run `cargo build` with llvm/install/bin on PATH.
+#   1. Load the MSVC environment for the Rust host.
+#   2. Select VERUM_LLVM_DIR, VERUM_LLVM_BUILD_ROOT/install, or llvm/install.
+#   3. Build a missing managed SDK, then expose lld-link and libclang before Cargo.
+#   4. Run cargo from the workspace root.
 #
 # A fresh checkout takes 1-2 h and ~50 GB of disk (LLVM + Z3 are built from
 # source). Subsequent builds reuse llvm/install/ and are far faster.
@@ -32,13 +29,35 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+$repo = $PSScriptRoot
+. (Join-Path $repo 'scripts\windows-llvm.ps1')
+$llvmInstall = Resolve-VerumLlvmInstall -Repository $repo
+
+Push-Location -LiteralPath $repo
+try {
+    $hostLine = & rustc -vV | Select-String '^host: '
+    if ($LASTEXITCODE -ne 0) { throw "Could not identify the Rust host." }
+    switch ("$hostLine") {
+        'host: x86_64-pc-windows-msvc' { $arch = 'amd64' }
+        'host: aarch64-pc-windows-msvc' { $arch = 'arm64' }
+        default { throw "Unsupported Windows Rust host: $hostLine" }
+    }
+} finally {
+    Pop-Location
+}
+
 function Find-VsInstall {
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     if (-not (Test-Path $vswhere)) {
         throw "vswhere.exe not found. Install Visual Studio 2019+ with the 'Desktop development with C++' workload."
     }
+    $component = if ($arch -eq 'arm64') {
+        'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
+    } else {
+        'Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
+    }
     $path = & $vswhere -latest -products * `
-        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+        -requires $component `
         -property installationPath
     if (-not $path) {
         throw "No Visual Studio with the MSVC C++ toolset found. Install the 'Desktop development with C++' workload."
@@ -50,7 +69,7 @@ Write-Host "==> Locating Visual Studio..." -ForegroundColor Cyan
 $vs = Find-VsInstall
 Write-Host "    $vs"
 
-Write-Host "==> Loading MSVC environment (x64)..." -ForegroundColor Cyan
+Write-Host "==> Loading MSVC environment ($arch)..." -ForegroundColor Cyan
 # vsdevcmd.bat (invoked by Enter-VsDevShell) probes for vswhere on PATH
 # during init; without that, it prints "'vswhere.exe' is not recognized"
 # even though the env still loads correctly. Add the VS Installer dir to
@@ -61,7 +80,7 @@ if (Test-Path "$vsInstallerDir\vswhere.exe") {
 }
 Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation `
-    -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+    -DevCmdArguments "-arch=$arch -host_arch=amd64" | Out-Null
 
 # ninja is mandatory: llvm/build.sh uses it as the CMake generator on Windows
 # (the "Unix Makefiles" fallback needs `make`, which MSVC does not ship).
@@ -73,50 +92,30 @@ if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
 }
 
 # bash is required: build.rs invokes llvm/build.sh through it on Windows.
-if (-not (Get-Command bash -ErrorAction SilentlyContinue)) {
+if (-not $env:VERUM_LLVM_DIR -and -not (Get-Command bash -ErrorAction SilentlyContinue)) {
     throw "bash not found. Install Git for Windows so the local LLVM build (llvm/build.sh) can run."
 }
 
-# --- Local LLVM ----------------------------------------------------------
-# .cargo/config.toml sets `linker = "lld-link"` for the msvc target. lld-link
-# is produced by the local LLVM build and lives in llvm/install/bin. It must
-# be on PATH before cargo runs, so the LLVM build cannot be deferred to
-# build.rs (which only runs once verum_llvm_sys is reached).
-$repo        = $PSScriptRoot
-$llvmInstall = Join-Path $repo 'llvm\install'
-$llvmConfig  = Join-Path $llvmInstall 'bin\llvm-config.exe'
-
-if (-not (Test-Path $llvmConfig)) {
-    Write-Host "==> Local LLVM not found - building from source (llvm/build.sh)." -ForegroundColor Yellow
-    Write-Host "    Clones llvm-project and builds LLVM 21 + LLD + MLIR." -ForegroundColor Yellow
-    Write-Host "    Expect 1-2 h and ~50 GB of disk on a fresh checkout." -ForegroundColor Yellow
-    Push-Location (Join-Path $repo 'llvm')
+# An explicit SDK is authoritative. Never bootstrap a different prefix.
+if (-not $env:VERUM_LLVM_DIR) {
+    Push-Location -LiteralPath (Join-Path $repo 'llvm')
     try {
-        & bash ./build.sh
-        if ($LASTEXITCODE -ne 0) {
-            throw "llvm/build.sh failed with exit code $LASTEXITCODE."
+        if (Test-Path -LiteralPath $llvmInstall) {
+            & bash ./build.sh --check
+        } else {
+            & bash ./build.sh
         }
-    }
-    finally {
+        if ($LASTEXITCODE -ne 0) {
+            throw "LLVM preparation failed at $llvmInstall (exit code $LASTEXITCODE)."
+        }
+    } finally {
         Pop-Location
     }
-    if (-not (Test-Path $llvmConfig)) {
-        throw "llvm/build.sh finished but $llvmConfig is missing."
-    }
 }
-else {
-    Write-Host "==> Local LLVM present: $llvmInstall" -ForegroundColor Cyan
+Set-VerumLlvmEnvironment -Repository $repo -Install $llvmInstall
+if (-not (Test-Path -LiteralPath (Join-Path $repo 'vendor/z3/CMakeLists.txt'))) {
+    throw "Run git submodule update --init --depth 1 -- vendor/z3 before building."
 }
-
-# Put lld-link (and the rest of the LLVM tools) on PATH for cargo/rustc.
-$env:Path = "$llvmInstall\bin;$env:Path"
-
-# bindgen (used by verum_tblgen + verum_mlir_sys build.rs) loads
-# libclang.dll via clang-sys, which checks LIBCLANG_PATH before falling
-# back to the PATH DLL search. Set it explicitly so the bindgen step is
-# robust against PATH ordering / DLL hijacking edge cases.
-$env:LIBCLANG_PATH = "$llvmInstall\bin"
-
 Write-Host "==> Toolchain:" -ForegroundColor Cyan
 foreach ($t in 'cmake', 'cl', 'ninja', 'bash', 'git', 'cargo', 'lld-link') {
     $c = Get-Command $t -ErrorAction SilentlyContinue
@@ -136,14 +135,16 @@ Write-Host "==> cargo $($cargoArgv -join ' ')" -ForegroundColor Cyan
 # pipeline, PowerShell wraps each stderr line as a NativeCommandError
 # and aborts the script on the first one. Relax the preference for
 # the cargo call only — we still gate success on `$LASTEXITCODE`.
+Push-Location -LiteralPath $repo
 $prevErrorPref = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 try {
     & cargo $cargoArgv.ToArray()
+    $code = $LASTEXITCODE
 }
 finally {
     $ErrorActionPreference = $prevErrorPref
+    Pop-Location
 }
-$code = $LASTEXITCODE
 Write-Host "==> cargo build exit code: $code" -ForegroundColor $(if ($code -eq 0) { 'Green' } else { 'Red' })
 exit $code

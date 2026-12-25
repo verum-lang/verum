@@ -4,20 +4,22 @@ mod argument;
 mod block_like;
 
 pub use self::{argument::BlockArgument, block_like::BlockLike};
-use super::{Location, Type, TypeLike, Value};
+use super::{Location, Type, TypeLike, Value, operation::OperationRefMut};
 use crate::{context::Context, utility::print_callback};
 use std::{
     ffi::c_void,
     fmt::{self, Debug, Display, Formatter},
     marker::PhantomData,
-    mem::{forget, transmute},
+    mem::forget,
     ops::Deref,
 };
 use verum_mlir_sys::{
-    MlirBlock, mlirBlockCreate, mlirBlockDestroy, mlirBlockDetach, mlirBlockEqual, mlirBlockPrint,
+    MlirBlock, mlirBlockCreate, mlirBlockDestroy, mlirBlockDetach, mlirBlockEqual,
+    mlirBlockGetFirstOperation, mlirBlockGetTerminator, mlirBlockPrint,
 };
 
 /// A block.
+#[repr(transparent)]
 pub struct Block<'c> {
     raw: MlirBlock,
     _context: PhantomData<&'c Context>,
@@ -42,6 +44,27 @@ impl<'c> Block<'c> {
                     .as_ptr() as *const _,
             ))
         }
+    }
+
+    /// Mutably borrows the first operation for the duration of the block borrow.
+    ///
+    /// ```compile_fail,E0499
+    /// use verum_mlir::ir::Block;
+    /// fn alias(block: &mut Block<'_>) {
+    ///     let first = block.first_operation_mut().unwrap();
+    ///     let other = block.first_operation_mut().unwrap();
+    ///     assert_eq!(first, other);
+    /// }
+    /// ```
+    pub fn first_operation_mut(&mut self) -> Option<OperationRefMut<'c, '_>> {
+        // SAFETY: the exclusive borrow of the block covers its first operation.
+        unsafe { OperationRefMut::from_option_raw(mlirBlockGetFirstOperation(self.raw)) }
+    }
+
+    /// Mutably borrows the terminator for the duration of the block borrow.
+    pub fn terminator_mut(&mut self) -> Option<OperationRefMut<'c, '_>> {
+        // SAFETY: the exclusive borrow of the block covers its terminator.
+        unsafe { OperationRefMut::from_option_raw(mlirBlockGetTerminator(self.raw)) }
     }
 
     /// Detaches a block from a region and assumes its ownership.
@@ -88,8 +111,8 @@ impl<'c> Block<'c> {
     }
 }
 
-impl<'c: 'a, 'a> BlockLike<'c, 'a> for Block<'c> {
-    fn to_raw(&self) -> MlirBlock {
+impl<'c: 'a, 'a> BlockLike<'c, 'a> for &'a Block<'c> {
+    fn to_raw(self) -> MlirBlock {
         self.raw
     }
 }
@@ -134,12 +157,18 @@ impl Debug for Block<'_> {
 
 /// A reference of a block.
 #[derive(Clone, Copy)]
+#[repr(transparent)]
 pub struct BlockRef<'c, 'a> {
     raw: MlirBlock,
     _reference: PhantomData<&'a Block<'c>>,
 }
 
 impl BlockRef<'_, '_> {
+    /// Returns the borrowed native handle.
+    pub const fn to_raw(self) -> MlirBlock {
+        self.raw
+    }
+
     /// Creates a block reference from a raw object.
     ///
     /// # Safety
@@ -167,7 +196,7 @@ impl BlockRef<'_, '_> {
 }
 
 impl<'c, 'a> BlockLike<'c, 'a> for BlockRef<'c, 'a> {
-    fn to_raw(&self) -> MlirBlock {
+    fn to_raw(self) -> MlirBlock {
         self.raw
     }
 }
@@ -176,7 +205,9 @@ impl<'c> Deref for BlockRef<'c, '_> {
     type Target = Block<'c>;
 
     fn deref(&self) -> &Self::Target {
-        unsafe { transmute(self) }
+        // SAFETY: Self::Target is transparent over the raw handle. Borrow only
+        // the field for this receiver's lifetime without transferring ownership.
+        unsafe { &*std::ptr::from_ref(&self.raw).cast::<Self::Target>() }
     }
 }
 
@@ -344,12 +375,14 @@ mod tests {
         context.set_allow_unregistered_dialects(true);
         let block = Block::new(&[]);
 
-        block.insert_operation(
-            0,
-            OperationBuilder::new("foo", Location::unknown(&context))
-                .build()
-                .unwrap(),
-        );
+        block
+            .insert_operation(
+                0,
+                OperationBuilder::new("foo", Location::unknown(&context))
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
     }
 
     #[test]
@@ -363,12 +396,14 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        let second_operation = block.insert_operation_after(
-            first_operation,
-            OperationBuilder::new("foo", Location::unknown(&context))
-                .build()
-                .unwrap(),
-        );
+        let second_operation = block
+            .insert_operation_after(
+                first_operation,
+                OperationBuilder::new("foo", Location::unknown(&context))
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
 
         assert_eq!(block.first_operation(), Some(first_operation));
         assert_eq!(
@@ -388,12 +423,14 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        let first_operation = block.insert_operation_before(
-            second_operation,
-            OperationBuilder::new("foo", Location::unknown(&context))
-                .build()
-                .unwrap(),
-        );
+        let first_operation = block
+            .insert_operation_before(
+                second_operation,
+                OperationBuilder::new("foo", Location::unknown(&context))
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
 
         assert_eq!(block.first_operation(), Some(first_operation));
         assert_eq!(

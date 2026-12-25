@@ -21,12 +21,14 @@ jobs:
     name: Studio UI and embedded asset consistency
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: crates/verum_workbench/ui/package-lock.json
+          cache-dependency-path: |
+            crates/verum_workbench/ui/package-lock.json
+            crates/verum_cli/editors/vscode/package-lock.json
       # The hosted job also runs for forks. Studio uses public packages only.
       # Fetch their locked tarballs from npm with the original integrity hashes.
       # Keep the developer registry and the checked-in lockfile unchanged.
@@ -39,6 +41,11 @@ jobs:
       - run: npm run check && npm test && npm run build
         working-directory: crates/verum_workbench/ui
       - run: git diff --exit-code -- crates/verum_workbench/ui/dist
+      - name: Test the CLI editor client lifecycle
+        working-directory: crates/verum_cli/editors/vscode
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/
+          npm test
 
   # ---------------------------------------------------------------------------
   # Keep the source checks independent. Make reports every failed target
@@ -48,12 +55,12 @@ jobs:
     name: Source gates (syntax, rings, ratchets — no build needed)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: sources
 
       # A clean runner needs both public references for the source gates.
       - name: Fetch the public status table and keyword reference
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: verum-lang/website
           path: .website
@@ -99,9 +106,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Initialize pinned Z3 sources
+        run: git submodule update --init --depth 1 -- vendor/z3
 
       - name: Select Xcode 16 (macOS only)
         if: runner.os == 'macOS'
@@ -118,7 +125,7 @@ jobs:
         uses: ./.github/actions/fetch-llvm
 
       - name: Cache cargo registry + target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: unit-${{ matrix.os }}
           cache-on-failure: true
@@ -147,7 +154,7 @@ jobs:
 
       - name: Upload unit test log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unit-tests-log-${{ matrix.os }}
           path: unit-tests.log
@@ -173,9 +180,9 @@ jobs:
     name: verum_vbc feature-gated guardrails (codegen)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Initialize pinned Z3 sources
+        run: git submodule update --init --depth 1 -- vendor/z3
 
       - name: Install Rust toolchain (pinned via rust-toolchain.toml)
         run: rustup toolchain install
@@ -184,7 +191,7 @@ jobs:
         uses: ./.github/actions/fetch-llvm
 
       - name: Cache Cargo registry
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: vbc-guardrails-registry
           cache-targets: false
@@ -228,9 +235,9 @@ jobs:
       # only useful under a debugger, which never attaches on CI.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Initialize pinned Z3 sources
+        run: git submodule update --init --depth 1 -- vendor/z3
 
       - name: Free runner disk space
         # The hosted image ships ~30GB of unrelated toolchains; reclaim
@@ -247,7 +254,7 @@ jobs:
         uses: ./.github/actions/fetch-llvm
 
       - name: Cache cargo registry + target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: integration-tests
           cache-on-failure: true
@@ -316,6 +323,18 @@ jobs:
       - name: Build codegen and integration test executables
         timeout-minutes: 45
         run: cargo test --locked --tests -p verum_codegen -p verum_integration_tests --no-run
+
+      - name: Check pinned LLVM, LLD and MLIR against their Rust bindings
+        timeout-minutes: 15
+        run: |
+          python3 -B scripts/ci/tests/test_llvm_bindings.py
+          python3 -B scripts/ci/check_llvm_bindings.py --prefix llvm/install
+          cargo test --locked -p verum_llvm_sys --tests
+          cargo test --locked -p verum_llvm --test llvm23_abi --test jit_lookup --test link_diagnostics --test subtarget_info --test lld_targets --test data_layout -- --test-threads=1
+          cargo test --locked -p verum_tblgen --test main_source
+          cargo test --locked -p verum_mlir_macro --doc
+          cargo test --locked -p verum_mlir --features ods-dialects --test operation_neighbors --test execution_engine --test typed_attributes --test ir_ownership --test mutable_navigation --test builder_ownership
+          cargo test --locked -p verum_mlir --doc
 
       - name: Run tests/ for verum_codegen + integration
         timeout-minutes: 20
@@ -451,9 +470,9 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Initialize pinned Z3 sources
+        run: git submodule update --init --depth 1 -- vendor/z3
 
       - name: Free runner disk space
         run: |
@@ -468,7 +487,7 @@ jobs:
         uses: ./.github/actions/fetch-llvm
 
       - name: Cache cargo registry + target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: integration-vbc
           cache-on-failure: true
@@ -486,6 +505,10 @@ jobs:
         # for this job have vanished on every failure (Azure-side), so
         # the artifact is the only surviving diagnostic channel.
         run: cargo test --locked --tests -p verum_vbc 2>&1 | tee vbc-tests.log; exit "${PIPESTATUS[0]}"
+
+      - name: Test native tokenizer models and their VBC adapter
+        timeout-minutes: 15
+        run: cargo test --locked -p verum_vbc --features tokenizers --test tokenizer_models
 
       # These source-to-bytecode tests require the optional codegen feature.
       - name: Declaration and target query execution
@@ -512,7 +535,7 @@ jobs:
 
       - name: Upload vbc test log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vbc-tests-log
           path: vbc-tests.log
@@ -525,9 +548,9 @@ jobs:
     name: VCS L0 + L1 (100% gate)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Initialize pinned Z3 sources
+        run: git submodule update --init --depth 1 -- vendor/z3
 
       - name: Install Rust toolchain
         run: rustup toolchain install
@@ -536,7 +559,7 @@ jobs:
         uses: ./.github/actions/fetch-llvm
 
       - name: Cache cargo registry + target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: vcs-runner
 
@@ -588,7 +611,7 @@ jobs:
 
       - name: Upload VCS run logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vcs-run-logs
           path: |
@@ -598,7 +621,7 @@ jobs:
 
       - name: Upload VCS reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vcs-reports-l0-l1
           path: vcs/reports/
@@ -610,9 +633,9 @@ jobs:
     name: Differential (Tier 0 vs Tier 3)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Initialize pinned Z3 sources
+        run: git submodule update --init --depth 1 -- vendor/z3
 
       - name: Install Rust toolchain
         run: rustup toolchain install
@@ -621,7 +644,7 @@ jobs:
         uses: ./.github/actions/fetch-llvm
 
       - name: Cache cargo registry + target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: vcs-runner
 
@@ -634,7 +657,7 @@ jobs:
 
       - name: Upload differential reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vcs-reports-differential
           path: vcs/reports/
@@ -652,9 +675,9 @@ jobs:
     name: STRICT gates (mono + signatures — BLOCKING except the AOT smoke)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Initialize pinned Z3 sources
+        run: git submodule update --init --depth 1 -- vendor/z3
 
       # The documentation gates below read the website, which is a separate
       # public repository. Without this step they walk a path that does not
@@ -663,7 +686,7 @@ jobs:
       # one. See A81. `continue-on-error` so a website outage cannot block a
       # compiler PR; the gates skip loudly if the tree is missing.
       - name: Check out the website (documentation under test)
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         continue-on-error: true
         with:
           repository: verum-lang/website
@@ -676,7 +699,7 @@ jobs:
         uses: ./.github/actions/fetch-llvm
 
       - name: Cache cargo registry + target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: vcs-runner
 
@@ -699,7 +722,7 @@ jobs:
 
       - name: Save failed stdlib diagnostics
         if: failure() && steps.compile_cli.outcome == 'failure'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stdlib-failure
           path: ${{ runner.temp }}/stdlib-failure.json
@@ -730,7 +753,7 @@ jobs:
 
       - name: Upload per-file diagnostics and source identities
         if: always() && steps.stdlib_sources.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stdlib-sources
           path: ${{ runner.temp }}/stdlib-sources.json
@@ -916,6 +939,7 @@ jobs:
           --test stdlib_cache_identity
           --test stdlib_cache_alias_archive
           --test theorem_statement_authority
+          --test llvm_tool_version
           --test mounted_type_shape_reaches_the_verifier
           --test checked_result_projection
           --test theorem_proof_gate_tests
@@ -930,7 +954,7 @@ jobs:
       - name: Source workers, stdlib budgets, VBC archive inspection and proof diagnostics
         timeout-minutes: 10
         run: |
-          cargo test --locked --release -p verum_cli --test ordinary_source_workers --test stdlib_precompile_paths --test vbc_version_archive --test audit_proof_honesty --test verify_source_values --test verify_file_profile
+          cargo test --locked --release -p verum_cli --test ordinary_source_workers --test stdlib_precompile_paths --test vbc_version_archive --test audit_proof_honesty --test llvm_config_tests --test verify_source_values --test verify_file_profile
           cargo test --locked --release -p verum_stdlib_precompiler --test worker_budget
 
       # Reuses the release CLI; includes an actual interpreter positive control.
@@ -950,6 +974,10 @@ jobs:
       - name: Cancel and resume terminal input on a real pipe
         timeout-minutes: 5
         run: cargo test --locked --release -p verum_cli --test terminal_pipe_events
+
+      - name: Reject failed LLVM optimization before native emission
+        timeout-minutes: 5
+        run: cargo test --locked --release -p verum_cli --test native_optimization
 
       - name: Source library import identity and visibility
         timeout-minutes: 5
@@ -1460,9 +1488,9 @@ jobs:
     name: Lint & format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Initialize pinned Z3 sources
+        run: git submodule update --init --depth 1 -- vendor/z3
 
       - name: Install Rust toolchain
         run: rustup toolchain install
@@ -1471,7 +1499,7 @@ jobs:
         uses: ./.github/actions/fetch-llvm
 
       - name: Cache cargo registry + target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: lint
 
@@ -1496,9 +1524,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15]
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Initialize pinned Z3 sources
+        run: git submodule update --init --depth 1 -- vendor/z3
 
       - name: Select Xcode 16 (macOS only)
         if: runner.os == 'macOS'
@@ -1515,7 +1543,7 @@ jobs:
         uses: ./.github/actions/fetch-llvm
 
       - name: Cache cargo registry + target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: arch-guards-${{ matrix.os }}
 
@@ -1578,7 +1606,7 @@ jobs:
 
       - name: Upload no-libc smoke log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: no-libc-smoke-log-${{ matrix.os }}
           path: no-libc-smoke.log

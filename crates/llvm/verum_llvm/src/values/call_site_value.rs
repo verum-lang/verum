@@ -14,7 +14,9 @@ use crate::attributes::{Attribute, AttributeLoc};
 use crate::types::FunctionType;
 
 use crate::values::operand_bundle::OperandBundleIter;
-use crate::values::{AsValueRef, BasicValueEnum, FunctionValue, InstructionValue, Value};
+use crate::values::{
+    AsValueRef, BasicValueEnum, FunctionValue, InstructionValue, PointerValue, Value,
+};
 
 use super::{AnyValue, InstructionOpcode};
 
@@ -314,23 +316,15 @@ impl<'ctx> CallSiteValue<'ctx> {
     /// assert_eq!(call_site_value.get_called_fn_value(), Some(fn_value));
     /// ```
     pub fn get_called_fn_value(self) -> Option<FunctionValue<'ctx>> {
-        // SAFETY: the passed LLVMValueRef is of type CallSite
-        let called_value = unsafe { LLVMGetCalledValue(self.as_value_ref()) };
-
-        let fn_value = unsafe { FunctionValue::new(called_value) };
-
-        // Check that the retrieved function value has the same type as the callee.
-        // This matches the behavior of the C++ API `CallBase::getCalledFunction`.
-        // This is only possible on LLVM >=8, where the `LLVMGetCalledFunctionType` API exists.
-        self.get_called_fn_value_check_type_consistency(fn_value)
+        // SAFETY: FunctionValue::new checks the dynamic kind before wrapping it.
+        let function = unsafe { FunctionValue::new(self.get_called_value().as_value_ref()) }?;
+        (function.get_type() == self.get_called_fn_type()).then_some(function)
     }
 
-    #[inline]
-    fn get_called_fn_value_check_type_consistency(
-        &self,
-        fn_value: Option<FunctionValue<'ctx>>,
-    ) -> Option<FunctionValue<'ctx>> {
-        fn_value.filter(|fn_value| fn_value.get_type() == self.get_called_fn_type())
+    /// Returns the actual callee operand for both direct and indirect calls.
+    pub fn get_called_value(self) -> PointerValue<'ctx> {
+        // SAFETY: LLVM call sites have a non-null, pointer-typed callee operand.
+        unsafe { PointerValue::new(LLVMGetCalledValue(self.as_value_ref())) }
     }
 
     /// Gets the type of the function called by the instruction this `CallSiteValue` is based on.

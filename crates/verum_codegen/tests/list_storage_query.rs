@@ -139,6 +139,7 @@ fn with_methods(
     let engine = executable
         .create_jit_execution_engine(OptimizationLevel::None)
         .expect("JIT");
+    let executable = engine.module();
     for (name, addr) in [
         ("verum_alloc", allocate as *const () as usize),
         ("verum_dealloc", release as *const () as usize),
@@ -153,7 +154,7 @@ fn with_methods(
     if std::env::var_os("VERUM_TEST_TRACE_LIST_IR").is_some() {
         eprintln!("{ir}");
     }
-    check(&executable, &engine);
+    check(executable, &engine);
     STORAGE.with(|s| s.borrow_mut().clear());
 }
 #[test]

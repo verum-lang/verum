@@ -24,7 +24,8 @@ pub type ContractResult<T> = Result<T, ContractError>;
 
 /// Errors that can occur during contract handling.
 #[derive(Debug, thiserror::Error)]
-pub enum ContractError {
+pub enum ContractError {    #[error("solver error: {0}")]
+    Solver(Text),
     /// RSL parsing error
     #[error("RSL parse error: {0}")]
     Parse(#[from] RslParseError),
@@ -116,7 +117,9 @@ pub fn verify_contract(
     }
 
     // Create solver
-    let solver = context.solver();
+    let solver = context
+        .solver()
+        .map_err(|error| ContractError::Solver(format!("Z3 parameters: {error}").into()))?;
 
     // Step 1: Assert preconditions (assumed to hold)
     for precond in &spec.preconditions {
@@ -202,7 +205,7 @@ pub fn verify_contract(
             }
         }
 
-        solver.pop(1);
+        solver.pop(1).map_err(|error| ContractError::Solver(format!("Z3 scope restoration: {error}").into()))?;
     }
 
     if !all_verified {

@@ -23104,7 +23104,7 @@ fn lower_arith_extended<'ctx>(
 /// custom float-compare logic).
 /// Allowlist of the `@llvm.*.f64` intrinsics the generic `lower_math_extended`
 /// tail is permitted to emit — every one verified present in LLVM's intrinsic
-/// table (`llvm/IR/IntrinsicEnums.inc`, LLVM 21). This is the exhaustive set of
+/// table (`llvm/IR/IntrinsicEnums.inc`). This is the exhaustive set of
 /// names produced by `op.f64_sibling().llvm_intrinsic()` for the MathSubOpcodes
 /// that are NOT special-cased above.
 ///
@@ -32171,6 +32171,10 @@ pub(super) fn as_f64<'ctx>(
 ) -> Result<verum_llvm::values::FloatValue<'ctx>> {
     let f64_ty = ctx.types().f64_type();
     match val {
+        BasicValueEnum::ByteValue(value) => Err(LlvmLoweringError::TypeLowering(format!(
+            "cannot use raw LLVM byte of width {} as f64 for {name}",
+            value.get_type().get_bit_width()
+        ).into())),
         BasicValueEnum::FloatValue(f) => Ok(f),
         BasicValueEnum::IntValue(i) => {
             // In alloca mode, floats are bitcast to i64 for uniform storage.
@@ -32232,16 +32236,7 @@ pub(super) fn as_f64<'ctx>(
 
 /// Convert BasicMetadataTypeEnum to BasicTypeEnum (drops MetadataType).
 fn meta_type_to_basic(meta: BasicMetadataTypeEnum) -> Option<BasicTypeEnum> {
-    match meta {
-        BasicMetadataTypeEnum::ArrayType(t) => Some(t.into()),
-        BasicMetadataTypeEnum::FloatType(t) => Some(t.into()),
-        BasicMetadataTypeEnum::IntType(t) => Some(t.into()),
-        BasicMetadataTypeEnum::PointerType(t) => Some(t.into()),
-        BasicMetadataTypeEnum::StructType(t) => Some(t.into()),
-        BasicMetadataTypeEnum::VectorType(t) => Some(t.into()),
-        BasicMetadataTypeEnum::ScalableVectorType(t) => Some(t.into()),
-        BasicMetadataTypeEnum::MetadataType(_) => None,
-    }
+    meta.try_into().ok()
 }
 
 /// Coerce a BasicValueEnum to match an expected LLVM BasicTypeEnum.
@@ -45762,6 +45757,12 @@ mod phantom_math_intrinsic_guard {
     /// runtime guard) before any AOT binary can ship a dyld-fatal phantom extern.
     #[test]
     fn every_generic_dispatch_math_intrinsic_is_real() {
+        for &name in GENERIC_MATH_F64_INTRINSICS {
+            assert!(
+                verum_llvm::intrinsics::Intrinsic::find(name).is_some(),
+                "{name} is missing from the linked LLVM"
+            );
+        }
         for op in all_math_sub_opcodes() {
             if is_special_cased(op) {
                 continue;

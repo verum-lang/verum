@@ -2427,7 +2427,7 @@ fn build_unop_kernel_text(op: TensorUnaryOp, dtype: DType) -> Option<String> {
 // content-addressed name. On subsequent runs:
 // 1. Build the kernel source text exactly as before.
 // 2. Compute the cache key from the source text + target arch + OS
-// + cache-format version.
+// + MLIR release and cache-format version.
 // 3. If the cache file exists, parse it directly and hand it to
 // `ExecutionEngine::new` — skipping all the conversion passes.
 // Cache hits cut compile cost roughly in half (the LLVM-side
@@ -2435,11 +2435,10 @@ fn build_unop_kernel_text(op: TensorUnaryOp, dtype: DType) -> Option<String> {
 // 4. Misses fall through to the legacy compile path, then write
 // the lowered module text out before returning the engine.
 //
-// Invalidation is automatic: the cache key includes target arch + OS
-// + an explicit "v1" version tag, so a toolchain bump (or a kernel-
-// text change in `build_*_kernel_text`) produces a different hash and
-// the old entry is ignored (and orphaned on disk — reaping is left to
-// users / package managers since cache size is tiny).
+// Include the MLIR release in addition to the format. Bump the format if
+// the lowering pipeline changes independently of the source or release.
+// CPU tuning and the LLVM optimization level are applied by ExecutionEngine
+// on every hit. No machine code or optimization result is stored here.
 //
 // Cache location precedence:
 // 1. `$VERUM_JIT_CACHE` env var (explicit override; useful for CI
@@ -2484,15 +2483,18 @@ fn jit_cache_dir() -> Option<PathBuf> {
 
 /// Content-addressed cache filename for a given kernel source.
 ///
-/// Hash inputs: format-version tag + target arch + target OS + the
-/// raw kernel-source MLIR text. Any bit of those changing yields a
-/// different hash and a fresh compile — protecting against silent
-/// drift when the toolchain or kernel template moves.
+/// The on-disk representation is lowered using the installed MLIR.
 fn jit_cache_key(kernel_text: &str) -> String {
+    lowered_module_key(kernel_text, verum_mlir::MLIR_VERSION)
+}
+
+fn lowered_module_key(kernel_text: &str, mlir_release: &str) -> String {
  let mut h = blake3::Hasher::new();
  h.update(b"verum-jit-cache-");
  h.update(JIT_CACHE_VERSION.as_bytes());
  h.update(b"\n");
+    h.update(mlir_release.as_bytes());
+    h.update(b"\n");
  h.update(std::env::consts::ARCH.as_bytes());
  h.update(b"\n");
  h.update(std::env::consts::OS.as_bytes());
@@ -2507,18 +2509,62 @@ fn jit_cache_key(kernel_text: &str) -> String {
 /// rejection, ExecutionEngine construction fault). Failures are not
 /// fatal — the caller falls through to the full-compile path.
 fn try_load_cached_kernel(
- context: &Context,
- cache_path: &std::path::Path,
+    context: &Context,
+    kind: KernelKind,
+    cache_path: &std::path::Path,
 ) -> Option<ExecutionEngine> {
  let text = std::fs::read_to_string(cache_path).ok()?;
  let module = Module::parse(context, &text)?;
  if !module.as_operation().verify() {
  return None;
  }
- let engine = ExecutionEngine::new(&module, /* opt_level */ 2, &[], /* dump */ false);
- // Empty text is valid MLIR, but it is not a compiled kernel. A cache
- // hit must provide the entry point used by every invocation below.
- if engine.lookup("kernel").is_null() {
+    kernel_engine(&module, kind)
+}
+
+// InvokePacked calls the C interface wrapper, so a plain native symbol
+// alone does not establish that the kernel can be invoked.
+fn kernel_engine(module: &Module<'_>, kind: KernelKind) -> Option<ExecutionEngine> {
+    use verum_mlir::PackedType;
+    const P: PackedType = PackedType::Pointer;
+    const I: PackedType = PackedType::Integer(64);
+
+    // Validate the lowered C wrapper, including memref descriptor pointers.
+    // Valid MLIR and a matching symbol name alone do not validate the ABI.
+    let expected: &[PackedType] = match kind {
+        KernelKind::Binop(_)
+        | KernelKind::BinopScalarBroadcast(_)
+        | KernelKind::BinopScalarBroadcastFlipped(_) => &[P, P, P, I],
+        KernelKind::BinopSuffixBroadcast(_)
+        | KernelKind::BinopSuffixBroadcastFlipped(_)
+        | KernelKind::BinopPrefixBroadcast(_)
+        | KernelKind::BinopPrefixBroadcastFlipped(_) => &[P, P, P, I, I],
+        KernelKind::BinopMidAxisBroadcast(_) | KernelKind::BinopMidAxisBroadcastFlipped(_) => {
+            &[P, P, P, I, I, P, P]
+        }
+        KernelKind::BinopBilateralBroadcast(_) => &[P, P, P, I, I, P, P, P],
+        KernelKind::Matmul | KernelKind::BatchMatmul => &[P, P, P],
+        KernelKind::Unop(_)
+        | KernelKind::Reduce(_)
+        | KernelKind::SumOfSquares
+        | KernelKind::SumOfExp
+        | KernelKind::CountNonzero => &[P, P, I],
+    };
+    if !verum_mlir::packed_signatures(module).is_ok_and(|wrappers| {
+        wrappers.iter().any(|(name, signature)| {
+            name == "kernel"
+                && signature.parameters.as_slice() == expected
+                && signature.result.is_none()
+        })
+    }) {
+        tracing::warn!("MLIR-JIT: missing or incompatible packed C interface for kernel");
+        return None;
+    }
+
+    let engine = ExecutionEngine::new(module, 2, &[], false, false)
+        .map_err(|error| tracing::warn!("MLIR-JIT: engine creation failed: {error}"))
+        .ok()?;
+    if engine.lookup("kernel").is_null() || engine.lookup_packed("_mlir_ciface_kernel").is_null() {
+        tracing::warn!("MLIR-JIT: missing kernel or packed C interface");
  return None;
  }
  Some(engine)
@@ -2561,10 +2607,10 @@ fn publish_cached_kernel(
 /// that the umbrella conversion does not know how to lower.
 /// * `ExecutionEngine` construction failure → missing LLVM backend.
 fn compile_kernel(
- context: &Context,
- kind: KernelKind,
- dtype: DType,
- cache_dir: Option<&Path>,
+    context: &Context,
+    kind: KernelKind,
+    dtype: DType,
+    cache_dir: Option<&Path>,
 ) -> Option<ExecutionEngine> {
  let text = match kind {
  KernelKind::Binop(op) => build_binop_kernel_text(op, dtype)?,
@@ -2609,8 +2655,8 @@ fn compile_kernel(
  // to an `ExecutionEngine`. Misses fall through and write back
  // the lowered text after compile.
  let cache_path = cache_dir.map(|d| d.join(format!("{}.mlir", jit_cache_key(&text))));
- if let Some(p) = &cache_path {
- if let Some(engine) = try_load_cached_kernel(context, p) {
+    if let Some(p) = &cache_path {
+ if let Some(engine) = try_load_cached_kernel(context, kind, p) {
  return Some(engine);
  }
  }
@@ -2669,16 +2715,13 @@ fn compile_kernel(
  return None;
  }
 
- // Persist the lowered module BEFORE handing it to ExecutionEngine
- // — `ExecutionEngine::new` consumes the LLVM-dialect IR but
- // doesn't mutate it. Reading back the text via `Display` is
- // cheap; the write is best-effort and never fails the compile.
+    // Persist only a module with a compiled, callable C wrapper.
+    let engine = kernel_engine(&module, kind)?;
  if let Some(p) = &cache_path {
  let lowered_text = format!("{}", module.as_operation());
  write_cached_kernel(p, &lowered_text);
  }
 
- let engine = ExecutionEngine::new(&module, /* opt_level */ 2, &[], /* dump */ false);
  Some(engine)
 }
 
@@ -3505,6 +3548,22 @@ mod tests {
  assert_eq!(k1, k3);
  }
 
+    #[test]
+    fn cache_key_is_bound_to_the_mlir_release_before_jit_codegen() {
+        let text = build_matmul_kernel_text(DType::F32).unwrap();
+        let key = jit_cache_key(&text);
+        assert_eq!(key, lowered_module_key(&text, verum_mlir::MLIR_VERSION));
+        assert_ne!(key, lowered_module_key(&text, "different-mlir-release"));
+        let previous = format!(
+            "verum-jit-cache-{}\n{}\n{}\n{}",
+            JIT_CACHE_VERSION,
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+            text
+        );
+        assert_ne!(key, blake3::hash(previous.as_bytes()).to_hex().to_string());
+    }
+
  #[test]
  fn cache_key_is_deterministic_per_arch() {
  // Same kernel text produces hashes that include the host
@@ -3637,12 +3696,20 @@ mod tests {
  fill_f32(&a, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
  fill_f32(&b, &[2.0, 3.0, 5.0, 7.0, 11.0, 13.0]);
  std::fs::create_dir_all(&cache_dir).unwrap();
- for unusable in ["", "module {}"] {
+        for unusable in [
+            "",
+            "module {}",
+            "module { llvm.func @kernel() { llvm.return } }",
+            "module { llvm.func @kernel() { llvm.return } llvm.func @_mlir_ciface_kernel(%x: i64) { llvm.return } }",
+            "module { llvm.func @kernel() { llvm.return } llvm.func @_mlir_ciface_kernel(%a: !llvm.ptr, %b: !llvm.ptr, %c: !llvm.ptr) -> !llvm.ptr { llvm.return %c : !llvm.ptr } }",
+        ] {
  std::fs::write(&target, unusable).unwrap();
  let backend = MlirJitBackend::with_cache_dir(Some(cache_dir.clone()));
  {
  let context = backend.context.lock();
- assert!(try_load_cached_kernel(&context.context, &target).is_none());
+                assert!(
+                    try_load_cached_kernel(&context.context, KernelKind::Matmul, &target).is_none()
+                );
  }
  let output = backend.matmul(&a, &b).expect("unusable cache must trigger real JIT compilation");
  assert_eq!(read_f32(&output, 6), vec![2.0, 3.0, 5.0, 7.0, 11.0, 13.0]);

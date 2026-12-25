@@ -1719,7 +1719,7 @@ pub fn discover_tests(
         line: 0,
         message: format!("Invalid glob pattern: {}", e).into(),
     })? {
-        let path = entry.map_err(|e| DirectiveError::IoError(e.into_error()))?;
+        let path = entry.map_err(|e| DirectiveError::IoError(e.into()))?;
 
         // Check exclusions
         let path_str = path.to_string_lossy();

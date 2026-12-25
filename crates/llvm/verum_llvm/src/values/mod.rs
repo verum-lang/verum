@@ -5,6 +5,8 @@ mod array_value;
 #[deny(missing_docs)]
 mod basic_value_use;
 #[deny(missing_docs)]
+mod byte_value;
+#[deny(missing_docs)]
 mod call_site_value;
 mod enums;
 mod float_value;
@@ -21,7 +23,6 @@ mod struct_value;
 mod traits;
 mod vec_value;
 
-// Operand bundles are always available in LLVM 21+
 pub(crate) mod operand_bundle;
 
 pub use crate::values::instruction_value::FastMathFlags;
@@ -31,6 +32,7 @@ pub use crate::values::operand_bundle::OperandBundle;
 use crate::support::{LLVMString, to_c_str};
 pub use crate::values::array_value::ArrayValue;
 pub use crate::values::basic_value_use::{BasicValueUse, Operand};
+pub use crate::values::byte_value::ByteValue;
 pub use crate::values::call_site_value::{CallSiteValue, ValueKind};
 pub use crate::values::enums::{
     AggregateValueEnum, AnyValueEnum, BasicMetadataValueEnum, BasicValueEnum,
@@ -123,12 +125,14 @@ impl<'ctx> Value<'ctx> {
     /// Returns the IR name of this value. The returned `&CStr` borrows from the LLVM context
     /// and is valid as long as the value exists. Takes `&self` to allow reuse.
     fn get_name(&self) -> &CStr {
-        let ptr = unsafe {
-            let mut len = 0;
-
-            LLVMGetValueName2(self.value, &mut len)
-        };
-
+        let mut len = 0;
+        // SAFETY: The handle is live and len is a valid output pointer.
+        let ptr = unsafe { LLVMGetValueName2(self.value, &mut len) };
+        // Unnamed constants can return an empty StringRef with a null data pointer.
+        if len == 0 {
+            return c"";
+        }
+        // SAFETY: Nonempty LLVM value names reside in NUL-terminated name entries.
         unsafe { CStr::from_ptr(ptr) }
     }
 

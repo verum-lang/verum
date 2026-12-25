@@ -225,6 +225,7 @@ fn with_native(
     let engine = module
         .create_jit_execution_engine(OptimizationLevel::None)
         .expect("JIT");
+    let module = engine.module();
     engine.add_global_mapping(
         &module.get_function("verum_checked_malloc").unwrap(),
         allocate as *const () as usize,

@@ -1,0 +1,12 @@
+[package]
+name = "z3-src"
+# z3-sys 0.14 requires the 504 driver API. Build metadata identifies this
+# local implementation and the native solver revision it accepts.
+version = "504.1.0+verum.z3.5.5.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Build the pinned Verum Z3 submodule for z3-sys"
+
+[dependencies]
+cmake = "0.1.58"

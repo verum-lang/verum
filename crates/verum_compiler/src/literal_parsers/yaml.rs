@@ -38,8 +38,8 @@ pub fn parse_yaml(
             .build());
     }
 
-    // Validate YAML syntax using serde_yaml
-    match serde_yaml::from_str::<serde_yaml::Value>(s) {
+    // Validate YAML syntax using yaml_serde
+    match yaml_serde::from_str::<yaml_serde::Value>(s) {
         Ok(_) => Ok(ParsedLiteral::Yaml(content.clone())),
         Err(e) => Err(DiagnosticBuilder::error()
             .message(format!("Invalid YAML: {}", e))

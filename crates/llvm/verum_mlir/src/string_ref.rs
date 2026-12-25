@@ -36,15 +36,13 @@ impl<'a> StringRef<'a> {
 
     /// Converts a string reference into a `str`.
     pub fn as_str(&self) -> Result<&'a str, Utf8Error> {
-        unsafe {
-            let bytes = slice::from_raw_parts(self.raw.data as *mut u8, self.raw.length);
-
-            str::from_utf8(if bytes[bytes.len() - 1] == 0 {
-                &bytes[..bytes.len() - 1]
-            } else {
-                bytes
-            })
+        if self.raw.length == 0 {
+            return Ok("");
         }
+        // SAFETY: a non-empty MlirStringRef points to this many bytes for
+        // the borrowed lifetime. Its length already excludes any C terminator.
+        let bytes = unsafe { slice::from_raw_parts(self.raw.data.cast(), self.raw.length) };
+        str::from_utf8(bytes)
     }
 
     /// Converts a string reference into a raw object.

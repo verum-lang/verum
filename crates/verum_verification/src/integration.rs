@@ -281,12 +281,17 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
     ///
     /// The formula is valid if its negation is unsatisfiable.
     pub fn verify_formula(&self, formula: &Formula) -> Result<HoareVerificationResult, WPError> {
-        let solver = self.context.solver();
+        let solver = self
+            .context
+            .solver()
+            .map_err(|error| WPError::SmtError(format!("Z3 parameters: {error}").into()))?;
 
         // Apply timeout configuration
         let mut params = z3::Params::new();
         params.set_u32("timeout", self.timeout_ms);
-        solver.set_params(&params);
+        solver
+            .set_params(&params)
+            .map_err(|error| WPError::SmtError(format!("Z3 parameters: {error}").into()))?;
 
         // Collect free variables and declare them
         let var_decls = self.declare_free_variables(formula);
@@ -361,11 +366,16 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
         formula: &Formula,
         on_check: Option<&dyn Fn(std::time::Duration)>,
     ) -> Result<LabeledVerificationResult, WPError> {
-        let solver = self.context.solver();
+        let solver = self
+            .context
+            .solver()
+            .map_err(|error| WPError::SmtError(format!("Z3 parameters: {error}").into()))?;
 
         let mut params = z3::Params::new();
         params.set_u32("timeout", self.timeout_ms);
-        solver.set_params(&params);
+        solver
+            .set_params(&params)
+            .map_err(|error| WPError::SmtError(format!("Z3 parameters: {error}").into()))?;
 
         let var_decls = self.declare_free_variables(formula);
 
@@ -1107,10 +1117,15 @@ impl<'ctx> SeparationLogicZ3Verifier<'ctx> {
     ) -> Result<SepLogicVerificationResult, WPError> {
         use verum_smt::partial_heap::PartialHeap;
         use z3::ast::{Array, Bool, Dynamic, Int};
-        let solver = self.context.solver();
+        let solver = self
+            .context
+            .solver()
+            .map_err(|error| WPError::SmtError(format!("Z3 parameters: {error}").into()))?;
         let mut params = z3::Params::new();
         params.set_u32("timeout", self.timeout_ms);
-        solver.set_params(&params);
+        solver
+            .set_params(&params)
+            .map_err(|error| WPError::SmtError(format!("Z3 parameters: {error}").into()))?;
         let before = PartialHeap::new(
             Array::fresh_const("heap_pre", &z3::Sort::int(), &z3::Sort::int()),
             Array::fresh_const("domain_pre", &z3::Sort::int(), &z3::Sort::bool()),

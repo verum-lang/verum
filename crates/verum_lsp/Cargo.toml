@@ -20,14 +20,13 @@ path = "src/lib.rs"
 
 [dependencies]
 # LSP framework
-tower-lsp = "0.20"
+tower-lsp = "0.20.0"
 tokio = { workspace = true, features = ["process", "io-util", "time"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2.workspace = true
 toml.workspace = true
-hex = "0.4"
-bincode.workspace = true
+hex = "0.4.3"
 
 # Verum compiler crates
 verum_common = { workspace = true, features = ["lsp"] }
@@ -56,9 +55,10 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+bincode.workspace = true
 proptest = { workspace = true }
 criterion = { workspace = true }
-tempfile = "3.14"
+tempfile = "3.27.0"
 # Testing tokio: use workspace definition plus test utilities
 tokio = { workspace = true, features = ["test-util"] }
 

@@ -14,7 +14,7 @@ fn engine() -> FixedPointEngine {
     let mut params = Params::new();
     params.set_symbol("engine", "spacer");
     params.set_u32("timeout", 5000);
-    engine.set_params(&params);
+    engine.set_params(&params).unwrap();
     engine
 }
 

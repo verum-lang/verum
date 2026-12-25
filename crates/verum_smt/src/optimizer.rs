@@ -18,7 +18,7 @@ use z3::{
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::ToPrimitive;
+use num_traits::{FromBytes, Signed, ToPrimitive};
 
 use verum_common::Maybe;
 use verum_common::{List, Map, Text};
@@ -76,12 +76,15 @@ impl Default for Weight {
 }
 
 impl Weight {
-    /// Convert weight to u64 if possible
+    /// Return an exact, non-negative integer weight when representable.
     pub fn to_u64(&self) -> Option<u64> {
         match self {
             Weight::Numeric(n) => Some(*n),
             Weight::BigInt(big) => big.to_u64(),
-            Weight::BigRational(rat) => rat.to_integer().to_u64(),
+            Weight::BigRational(rat) if rat.denom().is_positive() && rat.is_integer() => {
+                rat.numer().to_u64()
+            }
+            Weight::BigRational(_) => None,
             Weight::Symbolic(_) | Weight::Infinite => None,
         }
     }
@@ -182,6 +185,7 @@ pub struct OptimizationStats {
 pub struct Z3Optimizer {
     /// Z3 optimize instance
     opt: Optimize,
+    configuration_error: Maybe<Text>,
     /// Configuration
     config: OptimizerConfig,
     /// Objectives tracking
@@ -218,7 +222,7 @@ impl Z3Optimizer {
         // exploration silently got the lex default.
         let mut params = z3::Params::new();
         if let Maybe::Some(timeout) = config.timeout_ms {
-            params.set_u32("timeout", timeout as u32);
+            params.set_u32("timeout", timeout.min(u32::MAX as u64) as u32);
         }
         let priority_str = match config.method {
             OptimizationMethod::Lexicographic => "lex",
@@ -235,10 +239,14 @@ impl Z3Optimizer {
             OptimizationMethod::Independent => "box",
         };
         params.set_symbol("priority", Symbol::String(priority_str.to_string()));
-        opt.set_params(&params);
+        let configuration_error = opt
+            .set_params(&params)
+            .err()
+            .map(|error| Text::from(format!("Z3 optimization parameters: {error}")));
 
         Self {
             opt,
+            configuration_error,
             config,
             objectives: Map::new(),
             soft_constraints: List::new(),
@@ -252,43 +260,46 @@ impl Z3Optimizer {
         self.stats.num_hard += 1;
     }
 
-    /// Add soft constraint
-    pub fn assert_soft(&mut self, soft: SoftConstraint) {
-        match &soft.weight {
-            Weight::Numeric(w) => {
-                // Convert Maybe to Option
-                let sym = soft.id.as_ref().map(|s| Symbol::String(s.to_string()));
-                self.opt.assert_soft(&soft.constraint, *w, sym);
+    /// Send the exact, non-negative penalty to Z3. The optional id selects
+    /// an optimization group. Different groups form distinct objectives.
+    pub fn assert_soft(&mut self, soft: SoftConstraint) -> Result<(), Text> {
+        let group = |id: &Text| -> Result<Symbol, Text> {
+            if id.as_str().contains('\0') {
+                return Err("optimization group contains a NUL byte".into());
             }
+            Ok(Symbol::String(id.to_string()))
+        };
+        let id = soft.id.as_ref().map(group).transpose()?;
+        match &soft.weight {
+            Weight::Numeric(w) => self.opt.assert_soft(&soft.constraint, *w, id),
             Weight::BigInt(big) => {
-                // Try to convert to u64, or use max value if too large
-                let w = big.to_u64().unwrap_or(u64::MAX);
-                let sym = soft.id.as_ref().map(|s| Symbol::String(s.to_string()));
-                self.opt.assert_soft(&soft.constraint, w, sym);
+                if big.is_negative() {
+                    return Err("negative soft constraint weight".into());
+                }
+                // z3::Weight is sealed. Its BigRational uses num's own BigInt,
+                // which may differ from the one selected by the workspace.
+                // Transfer signed big-endian bytes exactly without a u64 detour.
+                let exact = BigRational::from_integer(FromBytes::from_be_bytes(
+                    big.to_signed_bytes_be().as_slice(),
+                ));
+                self.opt.assert_soft(&soft.constraint, exact, id);
             }
             Weight::BigRational(rat) => {
-                // Convert rational to u64, rounding to nearest integer
-                let w = rat.to_integer().to_u64().unwrap_or(u64::MAX);
-                let sym = soft.id.as_ref().map(|s| Symbol::String(s.to_string()));
-                self.opt.assert_soft(&soft.constraint, w, sym);
+                // A caller can construct non-normalized values with new_raw.
+                if !rat.denom().is_positive() || rat.numer().is_negative() {
+                    return Err("invalid rational soft constraint weight".into());
+                }
+                self.opt.assert_soft(&soft.constraint, rat.clone(), id);
             }
-            Weight::Symbolic(sym) => {
-                let z3_sym = Symbol::String(sym.to_string());
-                self.opt.assert_soft(
-                    &soft.constraint,
-                    1, // Default weight
-                    Some(z3_sym),
-                );
-            }
+            Weight::Symbolic(sym) => self.opt.assert_soft(&soft.constraint, 1, Some(group(sym)?)),
             Weight::Infinite => {
-                // Infinite weight = hard constraint
-                self.opt.assert(&soft.constraint);
-                self.stats.num_hard += 1;
-                return;
+                self.assert(&soft.constraint);
+                return Ok(());
             }
         }
         self.soft_constraints.push(soft);
         self.stats.num_soft += 1;
+        Ok(())
     }
 
     /// Add objective
@@ -324,24 +335,31 @@ impl Z3Optimizer {
         self.stats.num_objectives += 1;
     }
 
+    /// A rejected configuration prevents optimization, including after reset.
+    pub fn configuration_error(&self) -> Option<&Text> {
+        self.configuration_error.as_ref()
+    }
+
     /// Solve the optimization problem
     pub fn solve(&mut self) -> OptimizationResult {
         let start = Instant::now();
 
-        let status = self.opt.check(&[]);
+        let status = if self.configuration_error.is_some() {
+            SatResult::Unknown
+        } else {
+            self.opt.check(&[])
+        };
         let time_ms = start.elapsed().as_millis() as u64;
 
         self.stats.time_ms = time_ms;
 
-        // SAFETY: Z3 guarantees model availability when status is Sat
-        // This is documented in Z3 API - get_model() only fails if called when status != Sat
         let model = if status == SatResult::Sat {
-            Maybe::Some(self.opt.get_model().unwrap())
+            self.opt.get_model()
         } else {
             Maybe::None
         };
 
-        let mut objectives = Map::new();
+        let objectives = Map::new();
         let violated = self.get_violated_soft_constraints(&model);
         let core = if status == SatResult::Unsat && self.config.enable_cores {
             self.get_unsat_core()
@@ -428,7 +446,7 @@ impl Z3Optimizer {
 pub struct MaxSATSolver {
     optimizer: Z3Optimizer,
     /// Clauses with weights
-    clauses: List<(Bool, Weight)>,
+    clauses: List<(Bool, u64)>,
 }
 
 impl MaxSATSolver {
@@ -450,68 +468,52 @@ impl MaxSATSolver {
     }
 
     /// Add soft clause with weight
-    pub fn add_soft(&mut self, clause: Bool, weight: u64) {
+    pub fn add_soft(&mut self, clause: Bool, weight: u64) -> Result<(), Text> {
         let soft = SoftConstraint {
             constraint: clause.clone(),
             weight: Weight::Numeric(weight),
-            id: Maybe::Some(Text::from(format!("clause_{}", self.clauses.len()))),
+            // All clauses must contribute to one weighted sum. A distinct
+            // group per clause would optimize lexicographically by position.
+            id: Maybe::None,
         };
-        self.optimizer.assert_soft(soft);
-        self.clauses.push((clause, Weight::Numeric(weight)));
+        self.optimizer.assert_soft(soft)?;
+        self.clauses.push((clause, weight));
+        Ok(())
     }
 
     /// Solve MaxSAT problem
     pub fn solve(&mut self) -> MaxSATResult {
         let result = self.optimizer.solve();
 
-        let cost = self.calculate_cost(&result.model);
-        let satisfied_clauses = self.get_satisfied_clauses(&result.model);
-
+        // A model must assign every clause a Boolean before reporting an
+        // optimum. A u128 fits the sum of at most usize::MAX u64 penalties.
+        let score = result.model.as_ref().and_then(|model| {
+            let mut cost = 0_u128;
+            let mut satisfied = List::new();
+            for (index, (clause, weight)) in self.clauses.iter().enumerate() {
+                if model.eval(clause, true)?.as_bool()? {
+                    satisfied.push(index);
+                } else {
+                    cost += u128::from(*weight);
+                }
+            }
+            Some((cost, satisfied))
+        });
+        let status = match (result.status, &score) {
+            (SatResult::Sat, None) => SatResult::Unknown,
+            (status, _) => status,
+        };
+        let (cost, satisfied_clauses) = match score {
+            Some((cost, clauses)) => (Some(cost), clauses),
+            None => (None, List::new()),
+        };
         MaxSATResult {
-            sat: result.status == SatResult::Sat,
+            status,
             model: result.model,
             cost,
             satisfied_clauses,
             stats: result.stats,
         }
-    }
-
-    /// Calculate total cost of violated soft clauses
-    fn calculate_cost(&self, model: &Maybe<Model>) -> u64 {
-        let mut cost = 0;
-        if let Maybe::Some(m) = model {
-            for (clause, weight) in &self.clauses {
-                let eval = m.eval(clause, true);
-                if let Some(val) = eval
-                    && !val.as_bool().unwrap_or(false)
-                {
-                    // Add weight to cost, converting to u64 if possible
-                    if let Some(w) = weight.to_u64() {
-                        cost += w;
-                    } else {
-                        // Infinite or symbolic weights - treat as max
-                        cost += u64::MAX / 1000; // Avoid overflow
-                    }
-                }
-            }
-        }
-        cost
-    }
-
-    /// Get satisfied clauses
-    fn get_satisfied_clauses(&self, model: &Maybe<Model>) -> List<usize> {
-        let mut satisfied = List::new();
-        if let Maybe::Some(m) = model {
-            for (i, (clause, _)) in self.clauses.iter().enumerate() {
-                let eval = m.eval(clause, true);
-                if let Some(val) = eval
-                    && val.as_bool().unwrap_or(false)
-                {
-                    satisfied.push(i);
-                }
-            }
-        }
-        satisfied
     }
 }
 
@@ -519,11 +521,11 @@ impl MaxSATSolver {
 #[derive(Debug)]
 pub struct MaxSATResult {
     /// Whether problem is satisfiable
-    pub sat: bool,
+    pub status: SatResult,
     /// Optimal model
     pub model: Maybe<Model>,
     /// Total cost (sum of weights of violated soft clauses)
-    pub cost: u64,
+    pub cost: Maybe<u128>,
     /// Indices of satisfied clauses
     pub satisfied_clauses: List<usize>,
     /// Statistics
@@ -603,7 +605,7 @@ impl ParetoOptimizer {
 
     /// Extract solution from model
     fn extract_solution(&self, _model: &Model) -> ParetoSolution {
-        let mut objectives = Map::new();
+        let objectives = Map::new();
         // Extract objective values from model
         ParetoSolution {
             objectives,

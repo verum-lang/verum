@@ -4359,65 +4359,28 @@ impl TacticEvaluator {
             )))
         })?;
 
-        // Build reverse var map
-        let reverse_var_map: HashMap<String, Text> = var_map
-            .iter()
-            .map(|(name, _)| (name.to_string(), name.clone()))
-            .collect();
+        use verum_smt::goal_analysis::{SatResult, classify_subgoals};
 
-        // Process subgoals
+        let goals: List<z3::Goal> = apply_result.list_subgoals().collect();
         let mut subgoals = List::new();
-        for subgoal in apply_result.list_subgoals() {
-            // Check if subgoal is trivially satisfied (inconsistent = proved)
-            if subgoal.is_inconsistent() {
-                // This subgoal is proven (goal was refuted)
-                continue;
+        let is_proven = match classify_subgoals(goals.as_slice()) {
+            Some(SatResult::Unsat) => true,
+            Some(SatResult::Sat) => {
+                return Err(TacticError::Failed(Text::from(
+                    "Z3 could satisfy the negated goal",
+                )));
             }
-
-            // Check if subgoal is decidedly unsat
-            if subgoal.is_decided_unsat() {
-                // Goal is proven
-                continue;
+            _ => {
+                // A tactic returns alternative conjunctions for H && !P.
+                // The individual formulas cannot be reinterpreted as goals
+                // to prove. Keep P outstanding, even for an empty result.
+                subgoals.push(Z3Subgoal {
+                    formula: goal_expr.clone(),
+                    depth: z3_goal.get_depth() as usize,
+                });
+                false
             }
-
-            // Check if subgoal is decidedly sat
-            if subgoal.is_decided_sat() {
-                // No remaining formulas - goal proven
-                continue;
-            }
-
-            // Extract remaining formulas from subgoal
-            let formulas = subgoal.get_formulas();
-            if formulas.is_empty() {
-                // Empty subgoal = proved
-                continue;
-            }
-
-            // Translate remaining formulas back to Verum expressions
-            for formula in formulas {
-                let dynamic = Dynamic::from_ast(&formula);
-                // The formula is the negated goal - negate back to get the remaining goal
-                match Self::translate_z3_to_expr(&dynamic, &reverse_var_map) {
-                    Ok(remaining) => {
-                        // Since we asserted NOT(goal), remaining formulas are conditions
-                        // that still need to be proven false
-                        subgoals.push(Z3Subgoal {
-                            formula: remaining,
-                            depth: subgoal.get_depth() as usize,
-                        });
-                    }
-                    Err(_) => {
-                        // If we can't translate, keep the original goal
-                        subgoals.push(Z3Subgoal {
-                            formula: goal_expr.clone(),
-                            depth: subgoal.get_depth() as usize,
-                        });
-                    }
-                }
-            }
-        }
-
-        let is_proven = subgoals.is_empty();
+        };
         Ok(Z3TacticResult {
             subgoals,
             is_proven,
@@ -4491,41 +4454,27 @@ impl TacticEvaluator {
         let timeout_tactic = z3_tactic.try_for(self.config.smt_timeout);
 
         let apply_result = timeout_tactic.apply(&z3_goal, None).map_err(|e| {
-            if e.contains("timeout") {
+            if matches!(&e, z3::Error::Z3 { message, .. } if message.contains("timeout")) {
                 TacticError::Timeout(self.config.smt_timeout)
             } else {
                 TacticError::SmtError(Text::from(format!("{} tactic failed: {}", tactic_name, e)))
             }
         })?;
 
-        // Check if all subgoals are solved
-        let subgoals: Vec<_> = apply_result.list_subgoals().collect();
+        use verum_smt::goal_analysis::{SatResult, classify_subgoals};
 
-        // If no subgoals or all subgoals are inconsistent/decided, goal is proven
-        let all_proven = subgoals
-            .iter()
-            .all(|sg| sg.is_inconsistent() || sg.is_decided_unsat() || sg.get_size() == 0);
-
-        if all_proven {
-            self.state.prove_current_goal()?;
-            return Ok(());
-        }
-
-        // If there are remaining subgoals, check if we made progress
-        // For now, we report the tactic failed if subgoals remain
-        let remaining_count: usize = subgoals
-            .iter()
-            .filter(|sg| !sg.is_inconsistent() && !sg.is_decided_unsat() && sg.get_size() > 0)
-            .count();
-
-        if remaining_count > 0 {
-            Err(TacticError::Failed(Text::from(format!(
-                "{} tactic left {} subgoal(s) unproven",
-                tactic_name, remaining_count
-            ))))
-        } else {
-            self.state.prove_current_goal()?;
-            Ok(())
+        let goals: List<z3::Goal> = apply_result.list_subgoals().collect();
+        match classify_subgoals(goals.as_slice()) {
+            Some(SatResult::Unsat) => {
+                self.state.prove_current_goal()?;
+                Ok(())
+            }
+            Some(SatResult::Sat) => Err(TacticError::Failed(Text::from(format!(
+                "{tactic_name} could satisfy the negated goal"
+            )))),
+            _ => Err(TacticError::Failed(Text::from(format!(
+                "{tactic_name} did not refute the negated goal"
+            )))),
         }
     }
 
@@ -4717,7 +4666,9 @@ impl TacticEvaluator {
         // Apply timeout configuration
         let mut params = z3::Params::new();
         params.set_u32("timeout", timeout_ms);
-        solver.set_params(&params);
+        solver
+            .set_params(&params)
+            .map_err(|error| TacticError::SmtError(format!("Z3 parameters: {error}").into()))?;
 
         // Translate the goal proposition (Expr) to Z3
         // We need to prove: hypotheses => goal

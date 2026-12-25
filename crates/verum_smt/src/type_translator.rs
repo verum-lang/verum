@@ -292,7 +292,9 @@ impl TypeTranslator {
                     }
                 }
 
-                let dt = dt_builder.finish();
+                let dt = dt_builder
+                    .finish()
+                    .map_err(|error| TypeTranslationError::SortError(error.to_string().into()))?;
                 let sort = dt.sort;
                 self.inductive_sorts
                     .insert(Text::from(dt_name), sort.clone());
@@ -526,7 +528,8 @@ impl TypeTranslator {
                     ("snd", z3::DatatypeAccessor::sort(snd_sort)),
                 ],
             )
-            .finish();
+            .finish()
+            .map_err(|error| TypeTranslationError::SortError(error.to_string().into()))?;
 
         Ok(dt.sort)
     }
@@ -600,7 +603,9 @@ impl TypeTranslator {
             dt_builder = dt_builder.variant(ctor.name.as_str(), fields);
         }
 
-        let dt = dt_builder.finish();
+        let dt = dt_builder
+            .finish()
+            .map_err(|error| TypeTranslationError::SortError(error.to_string().into()))?;
         let sort = dt.sort;
 
         // Cache the sort
@@ -655,7 +660,9 @@ impl TypeTranslator {
             dt_builder = dt_builder.variant(ctor.name.as_str(), fields);
         }
 
-        let dt = dt_builder.finish();
+        let dt = dt_builder
+            .finish()
+            .map_err(|error| TypeTranslationError::SortError(error.to_string().into()))?;
         let sort = dt.sort;
 
         // Cache the sort

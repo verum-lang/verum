@@ -18,8 +18,8 @@ use std::fmt::{self, Display};
 /// Value returned by [`Context::get_kind_id()`](crate::context::Context::get_kind_id)
 /// for the first input string that isn't known.
 ///
-/// LLVM 21 has 42 pre-defined metadata kinds.
-pub const FIRST_CUSTOM_METADATA_KIND_ID: u32 = 42;
+/// LLVM's FixedMetadataKinds.def reserves IDs 0 through 54.
+pub const FIRST_CUSTOM_METADATA_KIND_ID: u32 = 55;
 
 #[derive(PartialEq, Eq, Clone, Copy, Hash)]
 pub struct MetadataValue<'ctx> {
@@ -60,15 +60,22 @@ impl<'ctx> MetadataValue<'ctx> {
         unsafe { LLVMIsAMDString(self.as_value_ref()) == self.as_value_ref() }
     }
 
-    pub fn get_string_value(&self) -> Option<&CStr> {
-        if self.is_node() {
+    /// Returns the exact contents of an MDString, which need not be NUL terminated.
+    pub fn get_string_value(&self) -> Option<&[u8]> {
+        if !self.is_string() {
             return None;
         }
-
         let mut len = 0;
-        let c_str = unsafe { CStr::from_ptr(LLVMGetMDString(self.as_value_ref(), &mut len)) };
-
-        Some(c_str)
+        // SAFETY: Only an MDString reaches this call and the length is writable.
+        let bytes = unsafe { LLVMGetMDString(self.as_value_ref(), &mut len) };
+        if len == 0 {
+            return Some(&[]);
+        }
+        if bytes.is_null() {
+            return None;
+        }
+        // SAFETY: The immutable bytes are interned for the lifetime of the context.
+        Some(unsafe { std::slice::from_raw_parts(bytes.cast(), len as usize) })
     }
 
     // SubTypes: Node only one day

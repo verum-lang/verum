@@ -25,9 +25,14 @@ impl<'c> BlockArgument<'c, '_> {
         unsafe { BlockRef::from_raw(mlirBlockArgumentGetOwner(self.value.to_raw())) }
     }
 
-    /// Sets a type.
-    pub fn set_type(&self, r#type: Type) {
+    /// Change the type without transferring a handle from another context.
+    pub fn set_type(&self, r#type: Type<'_>) -> Result<(), Error> {
+        if self.r#type().context() != r#type.context() {
+            return Err(Error::ContextMismatch("block argument type"));
+        }
+        // SAFETY: the defining block is live and its context owns the new type.
         unsafe { mlirBlockArgumentSetType(self.value.to_raw(), r#type.to_raw()) }
+        Ok(())
     }
 
     /// Creates a block argument from a raw object.
@@ -100,7 +105,7 @@ mod tests {
         let block = Block::new(&[(r#type, Location::unknown(&context))]);
         let argument = block.argument(0).unwrap();
 
-        argument.set_type(other_type);
+        argument.set_type(other_type).unwrap();
 
         assert_eq!(argument.r#type(), other_type);
     }

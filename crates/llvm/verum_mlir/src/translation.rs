@@ -8,8 +8,7 @@ use verum_mlir_sys::mlirTranslateModuleToLLVMIR;
 
 /// Opaque LLVM context handle (from llvm-c).
 ///
-/// This wraps `LLVMContextRef` without depending on the inkwell crate,
-/// allowing callers to pass their own LLVM context.
+/// Owns a single LLVM context. Modules translated into that context borrow it.
 #[repr(transparent)]
 pub struct LlvmContextRef {
     raw: verum_mlir_sys::LLVMContextRef,
@@ -33,7 +32,8 @@ impl LlvmContextRef {
     ///
     /// # Safety
     ///
-    /// The caller must ensure the context is valid and will outlive this wrapper.
+    /// Transfer sole ownership of a non-null context from `LLVMContextCreate`.
+    /// Do not dispose it again or pass a borrowed or global context.
     pub unsafe fn from_raw(raw: verum_mlir_sys::LLVMContextRef) -> Self {
         Self { raw }
     }
@@ -46,6 +46,7 @@ impl LlvmContextRef {
 
 impl Drop for LlvmContextRef {
     fn drop(&mut self) {
+        // SAFETY: this wrapper owns the context. All translated modules borrow it.
         unsafe { verum_mlir_sys::LLVMContextDispose(self.raw) }
     }
 }
@@ -55,11 +56,20 @@ impl Drop for LlvmContextRef {
 /// Represents a compiled LLVM IR module that can be serialized to bitcode,
 /// printed as textual IR, or passed to an LLVM target machine for object
 /// code emission.
-pub struct LlvmModule {
+///
+/// ```compile_fail
+/// use verum_mlir::{ir::Module, translation::{LlvmContextRef, LlvmModule}};
+/// fn dangling(module: &Module<'_>) -> LlvmModule<'static> {
+///     let context = LlvmContextRef::new();
+///     LlvmModule::from_mlir(module, &context).unwrap()
+/// }
+/// ```
+pub struct LlvmModule<'ctx> {
+    _context: std::marker::PhantomData<&'ctx LlvmContextRef>,
     raw: verum_mlir_sys::LLVMModuleRef,
 }
 
-impl LlvmModule {
+impl<'ctx> LlvmModule<'ctx> {
     /// Translate an MLIR module (in LLVM dialect) to an LLVM IR module.
     ///
     /// The MLIR module must have been fully lowered to the LLVM dialect
@@ -68,14 +78,17 @@ impl LlvmModule {
     ///
     /// Returns `None` if translation fails (e.g., module contains
     /// non-LLVM-dialect operations).
-    pub fn from_mlir(module: &Module, llvm_ctx: &LlvmContextRef) -> Option<Self> {
+    pub fn from_mlir(module: &Module, llvm_ctx: &'ctx LlvmContextRef) -> Option<Self> {
         let raw = unsafe {
             mlirTranslateModuleToLLVMIR(module.as_operation().to_raw(), llvm_ctx.as_raw())
         };
         if raw.is_null() {
             None
         } else {
-            Some(Self { raw })
+            Some(Self {
+                raw,
+                _context: std::marker::PhantomData,
+            })
         }
     }
 
@@ -100,12 +113,16 @@ impl LlvmModule {
     ///
     /// Returns `Ok(())` on success, `Err(message)` on failure.
     pub fn print_to_file(&self, path: &str) -> Result<(), String> {
-        let c_path = std::ffi::CString::new(path).unwrap();
+        let c_path = std::ffi::CString::new(path).map_err(|error| error.to_string())?;
         let mut error_msg: *mut std::ffi::c_char = std::ptr::null_mut();
         let result = unsafe {
             verum_mlir_sys::LLVMPrintModuleToFile(self.raw, c_path.as_ptr(), &mut error_msg)
         };
-        if result != 0 && !error_msg.is_null() {
+        if result != 0 {
+            if error_msg.is_null() {
+                return Err(format!("LLVM could not write {path:?} (status {result})"));
+            }
+            // SAFETY: LLVM returns an owned, null-terminated error message.
             let msg = unsafe {
                 let s = std::ffi::CStr::from_ptr(error_msg)
                     .to_string_lossy()
@@ -136,13 +153,14 @@ impl LlvmModule {
     }
 }
 
-impl Drop for LlvmModule {
+impl Drop for LlvmModule<'_> {
     fn drop(&mut self) {
+        // SAFETY: translation transferred a unique non-null module and the context is live.
         unsafe { verum_mlir_sys::LLVMDisposeModule(self.raw) }
     }
 }
 
-impl std::fmt::Display for LlvmModule {
+impl std::fmt::Display for LlvmModule<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.print_to_string())
     }

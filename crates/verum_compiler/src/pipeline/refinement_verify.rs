@@ -493,7 +493,14 @@ impl<'s> CompilationPipeline<'s> {
             }
         };
 
-        let solver = smt_context.solver();
+        let solver = match smt_context.solver() {
+            Ok(solver) => solver,
+            Err(error) => {
+                return SmtCheckResult::Unknown {
+                    reason: format!("Z3 parameters: {error}"),
+                };
+            }
+        };
 
         // Assert the parameters' refinement predicates as HYPOTHESES
         // on THIS solver (T0680). A refined parameter is an

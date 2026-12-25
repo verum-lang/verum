@@ -39,7 +39,7 @@ jobs:
       matrix: ${{ steps.hosts.outputs.matrix }}
       channel: ${{ steps.hosts.outputs.channel }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test release asset validation
         run: |
           python3 -B scripts/ci/tests/test_release_assets.py
@@ -71,9 +71,9 @@ jobs:
       matrix: ${{ fromJSON(needs.hosts.outputs.matrix) }}
 
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Initialize pinned Z3 sources
+        run: git submodule update --init --depth 1 -- vendor/z3
 
       # rust-toolchain.toml pins the nightly channel (edition 2024 +
       # #![feature(pattern)]); let rustup pick it up, just make sure the
@@ -87,25 +87,22 @@ jobs:
       # (z3-sys bundled) and by lld-link for the CRT import libs.
       - name: Load MSVC environment (Windows)
         if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: ${{ matrix.triple == 'aarch64-pc-windows-msvc' && 'arm64' || 'x64' }}
 
       - name: Fetch prebuilt LLVM
         uses: ./.github/actions/fetch-llvm
 
-      # .cargo/config.toml selects `lld-link` (shipped in llvm/install/bin)
-      # as the linker for every MSVC crate — it must be on PATH before the
-      # first cargo invocation (same constraint build-windows.ps1 documents).
-      - name: Put llvm/install/bin on PATH (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: echo "${GITHUB_WORKSPACE}/llvm/install/bin" >> "$GITHUB_PATH"
-
       - name: Cache cargo registry + target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-${{ matrix.triple }}
+
+      - name: Check Windows SDK selection and paths with spaces
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/ci/tests/test_windows_llvm.ps1
 
       # A host proc macro is a DLL. A metadata-only check misses unresolved
       # symbols in its dependencies. Exercise the allocator before the CLI bake.
@@ -142,7 +139,7 @@ jobs:
 
       - name: Save failed stdlib diagnostics
         if: failure() && steps.compile_cli.outcome == 'failure'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stdlib-failure-${{ matrix.triple }}
           path: ${{ runner.temp }}/stdlib-failure.json
@@ -226,7 +223,7 @@ jobs:
 
       - name: Preserve stable source and proof evidence on failure or success
         if: always() && (steps.stable_stdlib.outcome == 'success' || steps.stable_stdlib.outcome == 'failure')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stable-stdlib-evidence
           path: ${{ runner.temp }}/stable-stdlib/
@@ -234,14 +231,14 @@ jobs:
 
       - name: Preserve original and mutated math checks independently
         if: always() && (steps.stable_stdlib.outcome == 'success' || steps.stable_stdlib.outcome == 'failure')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stable-math-evidence
           path: ${{ runner.temp }}/stable-math/
           if-no-files-found: error
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verum-${{ matrix.triple }}
           path: dist/*

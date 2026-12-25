@@ -3,45 +3,18 @@
 //! This crate provides linker functionality for the Verum compiler.
 //! It supports three modes:
 //!
-//! 1. **embedded-lld** (default when LLD headers/archives are available at build time):
+//! 1. **lld** (default):
 //!    Calls LLVM's in-process LLD linker directly via `lld::lldMain` (no subprocess fork).
 //! 2. **lld-subprocess**: Invokes external `ld.lld` / `ld64.lld` / `lld-link` / `wasm-ld`.
 //! 3. **system-linker**: Uses the system's compiler driver (`cc`/`clang`).
 //!
-//! # Installation of LLD Development Headers
-//!
-//! ## macOS (with LLD from source)
-//! ```bash
-//! # Clone LLVM with LLD
-//! git clone --depth 1 https://github.com/llvm/llvm-project.git
-//! cd llvm-project
-//! mkdir build && cd build
-//! cmake -G Ninja ../llvm \
-//!  -DLLVM_ENABLE_PROJECTS="lld" \
-//!  -DCMAKE_BUILD_TYPE=Release \
-//!  -DCMAKE_INSTALL_PREFIX=/usr/local/llvm-lld
-//! ninja && ninja install
-//!
-//! # Set environment variable
-//! export LLVM_PREFIX=/usr/local/llvm-lld
-//! ```
-//!
-//! ## Ubuntu/Debian
-//! ```bash
-//! apt-get install lld-21 liblld-21-dev
-//! # or
-//! apt-get install lld liblld-dev
-//! ```
-//!
-//! ## Arch Linux
-//! ```bash
-//! pacman -S lld
-//! ```
+//! Embedded LLD is part of the pinned static SDK. See the repository
+//! build instructions or set `VERUM_LLVM_DIR` to a complete external SDK.
 //!
 //! # Example
 //!
 //! ```rust,ignore
-//! use verum_lld::{Linker, LinkerFlavor};
+//! use verum_llvm_sys::lld::{Linker, LinkerFlavor};
 //!
 //! let linker = Linker::new(LinkerFlavor::native());
 //! let result = linker
@@ -51,7 +24,10 @@
 //!  .link();
 //! ```
 
+#[cfg(verum_lld_embedded)]
 use std::ffi::{CStr, CString, c_char};
+#[cfg(any(verum_lld_embedded, feature = "lld-subprocess"))]
+mod release;
 use std::path::Path;
 use std::process::Command;
 use thiserror::Error;
@@ -470,6 +446,13 @@ impl Linker {
         }
         #[cfg(verum_lld_embedded)]
         {
+            let actual = version();
+            if actual != crate::LLVM_VERSION {
+                return Err(LinkerError::Internal(format!(
+                    "embedded LLD must be {}, got {actual:?}",
+                    crate::LLVM_VERSION
+                )));
+            }
             let normalized = normalize_lld_args(self.flavor, &self.args);
             debug!(
                 "Using embedded in-process LLD ({}): {:?}",
@@ -478,9 +461,10 @@ impl Linker {
             );
 
             let mut c_args: Vec<CString> = Vec::with_capacity(normalized.len() + 1);
-            c_args.push(CString::new(self.flavor.program_name()).map_err(|e| {
-                LinkerError::Internal(format!("invalid LLD program name: {e}"))
-            })?);
+            c_args
+                .push(CString::new(self.flavor.program_name()).map_err(|e| {
+                    LinkerError::Internal(format!("invalid LLD program name: {e}"))
+                })?);
             for arg in &normalized {
                 c_args.push(CString::new(arg.as_str()).map_err(|_| {
                     LinkerError::InvalidPath(format!(
@@ -574,7 +558,7 @@ impl Linker {
         // Find LLD binary
         let lld_binary = self.find_lld_binary()?;
 
-        debug!("Using LLD: {}", lld_binary);
+        debug!("Using LLD: {}", lld_binary.display());
         debug!("Linker args: {:?}", self.args);
 
         let mut cmd = Command::new(&lld_binary);
@@ -598,53 +582,38 @@ impl Linker {
         })
     }
 
-    /// Find LLD binary for current platform
+    /// Resolve only the selected driver. Generic lld has a different argv[0]
+    /// contract and an unversioned tool from another SDK is unsafe to use.
     #[cfg(feature = "lld-subprocess")]
-    fn find_lld_binary(&self) -> LinkerResult<String> {
-        let candidates = match self.flavor {
-            LinkerFlavor::Elf => vec!["ld.lld", "lld"],
-            LinkerFlavor::MachO => vec!["ld64.lld", "lld"],
-            LinkerFlavor::Coff => vec!["lld-link", "lld"],
-            LinkerFlavor::Wasm => vec!["wasm-ld", "lld"],
+    fn find_lld_binary(&self) -> LinkerResult<std::path::PathBuf> {
+        let name = format!(
+            "{}{}",
+            self.flavor.program_name(),
+            std::env::consts::EXE_SUFFIX
+        );
+        let paths = match std::env::var_os("VERUM_LLVM_DIR") {
+            Some(dir) => vec![std::path::PathBuf::from(dir).join("bin")],
+            None => std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect(),
         };
-
-        // Check common paths
-        let search_paths = [
-            "/opt/homebrew/bin",
-            "/opt/homebrew/opt/llvm/bin",
-            "/usr/local/bin",
-            "/usr/local/opt/llvm/bin",
-            "/usr/bin",
-            "/usr/lib/llvm-21/bin",
-            "/usr/lib/llvm-20/bin",
-            "/usr/lib/llvm-19/bin",
-        ];
-
-        for candidate in &candidates {
-            // Check in PATH first
-            if let Ok(path) = std::process::Command::new("which").arg(candidate).output() {
-                if path.status.success() {
-                    let path_str = String::from_utf8_lossy(&path.stdout).trim().to_string();
-                    if !path_str.is_empty() {
-                        return Ok(path_str);
-                    }
-                }
+        for root in paths {
+            let path = root.join(&name);
+            if !path.is_file() || !path.is_absolute() {
+                continue;
             }
-
-            // Check in known paths
-            for search_path in &search_paths {
-                let full_path = format!("{}/{}", search_path, candidate);
-                if std::path::Path::new(&full_path).exists() {
-                    return Ok(full_path);
-                }
+            let version = Command::new(&path).arg("--version").output()?;
+            let text = String::from_utf8_lossy(&version.stdout);
+            if version.status.success() && release::parse(&text) == Some(crate::LLVM_VERSION) {
+                return Ok(path);
             }
+            return Err(LinkerError::Internal(format!(
+                "{} must be LLD {}, got {text:?}",
+                path.display(),
+                crate::LLVM_VERSION
+            )));
         }
-
-        // Fallback to system linker
         Err(LinkerError::Internal(format!(
-            "LLD not found. Install LLVM with LLD or use system-linker feature. \
-             Searched for: {:?}",
-            candidates
+            "missing {name} from LLD {}",
+            crate::LLVM_VERSION
         )))
     }
 
@@ -727,14 +696,18 @@ pub fn init() {
 pub fn version() -> &'static str {
     #[cfg(verum_lld_embedded)]
     {
-        // SAFETY: `verum_lld_version` returns a pointer to the static
-        // `LLVM_VERSION_STRING` literal with `'static` lifetime.
+        // SAFETY: the C++ function returns a pointer into a static,
+        // immutable std::string which survives every linker invocation.
         unsafe {
             let ptr = ffi::verum_lld_version();
             if ptr.is_null() {
-                "embedded-lld"
+                "unknown"
             } else {
-                CStr::from_ptr(ptr).to_str().unwrap_or("embedded-lld")
+                CStr::from_ptr(ptr)
+                    .to_str()
+                    .ok()
+                    .and_then(release::parse)
+                    .unwrap_or("unknown")
             }
         }
     }

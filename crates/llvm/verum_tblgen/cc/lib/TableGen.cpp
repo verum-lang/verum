@@ -13,11 +13,12 @@
 #include "Types.h"
 #include <cstring>
 
+using namespace llvm;
 using ctablegen::RecordMap;
 using ctablegen::tableGenFromRecType;
 
 RecordKeeper *ctablegen::TableGenParser::parse() {
-  auto recordKeeper = new RecordKeeper;
+  auto recordKeeper = std::unique_ptr<RecordKeeper>(new RecordKeeper);
   sourceMgr.setIncludeDirs(includeDirs);
 
   for (const auto &file : files) {
@@ -29,9 +30,8 @@ RecordKeeper *ctablegen::TableGenParser::parse() {
 
   bool result = TableGenParseFile(sourceMgr, *recordKeeper);
   if (!result) {
-    return recordKeeper;
+    return recordKeeper.release();
   }
-  delete recordKeeper;
   return nullptr;
 }
 
@@ -113,6 +113,18 @@ TableGenTypedInitRef tableGenListRecordGet(TableGenTypedInitRef rv_ref,
   return wrap(elem);
 }
 
+TableGenRecTyKind tableGenListInitGetElementType(TableGenTypedInitRef ti) {
+  if (!ti)
+    return TableGenInvalidRecTyKind;
+  auto list = dyn_cast<ListInit>(unwrap(ti));
+  if (!list)
+    return TableGenInvalidRecTyKind;
+  auto *listTy = dyn_cast<ListRecTy>(list->getType());
+  if (!listTy)
+    return TableGenInvalidRecTyKind;
+  return tableGenFromRecType(listTy->getElementType());
+}
+
 // LLVM DagType
 TableGenTypedInitRef tableGenDagRecordGet(TableGenTypedInitRef rv_ref,
                                           size_t index) {
@@ -153,8 +165,17 @@ TableGenStringRef tableGenDagRecordArgName(TableGenTypedInitRef rv_ref,
 }
 
 // Memory
-void tableGenBitArrayFree(int8_t bit_array[]) { delete[] bit_array; }
-
 void tableGenStringFree(const char *str) { delete str; }
 
 void tableGenStringArrayFree(const char **str_array) { delete str_array; }
+
+size_t tableGenDagRecordGetArgNo(TableGenTypedInitRef dag_ref,
+                                 TableGenStringRef name) {
+  auto dag = dyn_cast<DagInit>(unwrap(dag_ref));
+  if (!dag)
+    return (size_t)-1;
+  auto result = dag->getArgNo(StringRef(name.data, name.len));
+  if (!result)
+    return (size_t)-1;
+  return *result;
+}

@@ -209,6 +209,7 @@ fn t5723_tensor_alloc_and_free_match_exact_byte_extent_across_all_dtypes() {
     let engine = executable
         .create_jit_execution_engine(OptimizationLevel::Default)
         .expect("O2 JIT");
+    let executable = engine.module();
     engine.add_global_mapping(
         &executable.get_function("verum_alloc").unwrap(),
         mock_verum_alloc as *const () as usize,

@@ -112,8 +112,8 @@ pub fn prepare<'ctx>(
     }
     let machine = TargetSettings::resolve(None, None, None)?.machine()?;
     let layout = machine.get_target_data().get_data_layout();
-    if !image.get_data_layout().as_str().to_bytes().is_empty() && *image.get_data_layout() != layout
-    {
+    let existing = image.get_data_layout();
+    if !existing.as_str().to_bytes().is_empty() && existing != layout {
         return Err(Error::unsupported(
             "JIT data layout does not match the host",
         ));

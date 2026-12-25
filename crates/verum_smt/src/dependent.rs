@@ -544,12 +544,12 @@ impl DependentTypeBackend {
             if let Maybe::Some(pred_bool) = option_to_maybe(pred_expr.as_bool()) {
                 // Verify predicate doesn't create contradictions
                 let ctx = translator.context();
-                let solver = ctx.solver();
+                let solver = ctx.solver()?;
 
                 solver.push();
                 solver.assert(pred_bool.not());
                 let result = solver.check();
-                solver.pop(1);
+                solver.pop(1)?;
 
                 // If unsatisfiable, predicate is always true (trivial)
                 // If satisfiable, it's a proper constraint (OK)
@@ -617,12 +617,12 @@ impl DependentTypeBackend {
             // Check there exists at least one valid pair
             if let Maybe::Some(pred_bool) = option_to_maybe(pred_expr.as_bool()) {
                 let ctx = translator.context();
-                let solver = ctx.solver();
+                let solver = ctx.solver()?;
 
                 solver.push();
                 solver.assert(&pred_bool);
                 let result = solver.check();
-                solver.pop(1);
+                solver.pop(1)?;
 
                 // Must be satisfiable for at least one value
                 if result == z3::SatResult::Unsat {
@@ -688,12 +688,12 @@ impl DependentTypeBackend {
 
         // 5. Check if equality is decidable (can we prove or disprove it?)
         let ctx = translator.context();
-        let solver = ctx.solver();
+        let solver = ctx.solver()?;
 
         solver.push();
         solver.assert(&eq_constraint);
         let sat_result = solver.check();
-        solver.pop(1);
+        solver.pop(1)?;
 
         // Equality is well-formed if it's either provable or refutable
         // Unknown means the constraint is too complex
@@ -827,12 +827,12 @@ impl DependentTypeBackend {
                     let constraint = value_int.lt(&bound_int);
 
                     let ctx = translator.context();
-                    let solver = ctx.solver();
+                    let solver = ctx.solver()?;
 
                     solver.push();
                     solver.assert(constraint.not());
                     let result = solver.check();
-                    solver.pop(1);
+                    solver.pop(1)?;
 
                     if result == z3::SatResult::Unsat {
                         // Constraint always holds

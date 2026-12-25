@@ -1,20 +1,21 @@
+// spell-checker: disable
 //! Linalg passes.
 
 verum_mlir_macro::passes!(
     "Linalg",
     [
-        // spell-checker: disable-next-line
         mlirCreateLinalgConvertElementwiseToLinalgPass,
         mlirCreateLinalgConvertLinalgToAffineLoopsPass,
         mlirCreateLinalgConvertLinalgToLoopsPass,
         mlirCreateLinalgConvertLinalgToParallelLoopsPass,
         mlirCreateLinalgLinalgBlockPackMatmul,
-        mlirCreateLinalgLinalgDetensorizePass,
         mlirCreateLinalgLinalgElementwiseOpFusionPass,
+        mlirCreateLinalgLinalgFoldIntoElementwisePass,
         mlirCreateLinalgLinalgFoldUnitExtentDimsPass,
         mlirCreateLinalgLinalgGeneralizeNamedOpsPass,
         mlirCreateLinalgLinalgInlineScalarOperandsPass,
-        mlirCreateLinalgLinalgNamedOpConversionPass,
+        mlirCreateLinalgLinalgMorphOpsPass,
         mlirCreateLinalgLinalgSpecializeGenericOpsPass,
+        mlirCreateLinalgSimplifyDepthwiseConvPass,
     ]
 );

@@ -1,19 +1,14 @@
 mod input_field;
 
 use self::input_field::InputField;
-use std::ops::Deref;
+use proc_macro2::Span;
 use syn::{Token, parse::Parse, punctuated::Punctuated};
 
 pub struct DialectInput {
     name: String,
-    /// Legacy field: superseded by `files`/`directories`. Kept for backward compatibility.
-    table_gen: Option<String>,
-    /// Legacy field: superseded by `files`/`directories`. Kept for backward compatibility.
-    td_file: Option<String>,
-    /// Legacy field: superseded by `directories`. Kept for backward compatibility.
-    include_directories: Vec<String>,
     files: Vec<String>,
     directories: Vec<String>,
+    directory_env_vars: Vec<(String, Span)>,
 }
 
 impl DialectInput {
@@ -21,60 +16,56 @@ impl DialectInput {
         &self.name
     }
 
-    pub fn table_gen(&self) -> Option<&str> {
-        self.table_gen.as_deref()
-    }
-
-    pub fn td_file(&self) -> Option<&str> {
-        self.td_file.as_deref()
-    }
-
-    pub fn include_directories(&self) -> impl Iterator<Item = &str> {
-        self.include_directories.iter().map(Deref::deref)
-    }
-
     pub fn files(&self) -> impl Iterator<Item = &str> {
-        self.files.iter().map(Deref::deref)
+        self.files.iter().map(String::as_str)
     }
 
     pub fn directories(&self) -> impl Iterator<Item = &str> {
-        self.directories.iter().map(Deref::deref)
+        self.directories.iter().map(String::as_str)
+    }
+
+    pub fn directory_env_vars(&self) -> impl Iterator<Item = (&str, Span)> {
+        self.directory_env_vars
+            .iter()
+            .map(|(value, span)| (value.as_str(), *span))
     }
 }
 
 impl Parse for DialectInput {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
         let mut name = None;
-        let mut table_gen = None;
-        let mut td_file = None;
-        let mut includes = vec![];
         let mut files = vec![];
         let mut directories = vec![];
+        let mut directory_env_vars = vec![];
 
         for item in Punctuated::<InputField, Token![,]>::parse_terminated(input)? {
             match item {
                 InputField::Name(field) => name = Some(field.value()),
-                InputField::TableGen(td) => table_gen = Some(td.value()),
-                InputField::TdFile(file) => td_file = Some(file.value()),
-                InputField::IncludeDirectories(field) => {
-                    includes = field.into_iter().map(|literal| literal.value()).collect()
-                }
                 InputField::Files(field) => {
                     files = field.into_iter().map(|literal| literal.value()).collect()
                 }
                 InputField::Directories(field) => {
                     directories = field.into_iter().map(|literal| literal.value()).collect()
                 }
+                InputField::DirectoryEnvVars(field) => {
+                    directory_env_vars = field
+                        .into_iter()
+                        .map(|literal| (literal.value(), literal.span()))
+                        .collect()
+                }
             }
         }
 
+        let name = name.ok_or_else(|| input.error("dialect name required"))?;
+        if files.is_empty() {
+            return Err(input.error("expected at least one TableGen file in `files`"));
+        }
+
         Ok(Self {
-            name: name.ok_or_else(|| input.error("dialect name required"))?,
-            table_gen,
-            td_file,
-            include_directories: includes,
+            name,
             files,
             directories,
+            directory_env_vars,
         })
     }
 }

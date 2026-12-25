@@ -29,6 +29,14 @@
 
 use verum_llvm::module::Module;
 
+/// Linking an existing object can be the first use of the LLVM registry.
+/// Share initialization with code generation, including cross targets.
+pub fn initialize_targets() {
+    use verum_llvm::targets::{InitializationConfig, Target};
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| Target::initialize_all(&InitializationConfig::default()));
+}
+
 /// Returns `true` when the LLVM module's target triple denotes Linux.
 ///
 /// Used to select the direct-syscall (libc-free) IR path versus the

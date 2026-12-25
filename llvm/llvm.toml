@@ -1,14 +1,7 @@
-# LLVM Build Configuration for Verum Compiler
-#
-# This file specifies which LLVM version and components to build/download.
-# The build system will:
-# 1. Check for llvm/install/ directory
-# 2. Try to download prebuilt release from GitHub
-# 3. Fall back to building from source if needed
-
+# Canonical LLVM, LLD and MLIR release for the host compiler.
 [llvm]
-# Git tag to use (e.g., "llvmorg-21.0.0", "llvmorg-21.1.8", or "main")
-tag = "llvmorg-21.1.8"
+tag = "llvmorg-23.1.8"
+commit = "8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3"
 
 # Repository URL
 repo = "https://github.com/llvm/llvm-project.git"
@@ -51,33 +44,3 @@ build_type = "MinSizeRel"
 
 # Use shallow clone to save disk space and time
 shallow = true
-
-# Additional CMake options (optional)
-[cmake]
-# Disable building shared libraries (we want static)
-LLVM_BUILD_LLVM_DYLIB = "OFF"
-LLVM_LINK_LLVM_DYLIB = "OFF"
-
-# Static link C++ stdlib for portability
-LLVM_STATIC_LINK_CXX_STDLIB = "ON"
-
-# Disable assertions for release builds
-LLVM_ENABLE_ASSERTIONS = "OFF"
-
-# Disable Python bindings (not needed)
-MLIR_ENABLE_BINDINGS_PYTHON = "OFF"
-
-# Enable LLD as the linker for faster builds
-LLVM_ENABLE_LLD = "ON"
-
-# Prebuilt release configuration
-[prebuilt]
-# GitHub repository for prebuilt releases
-repo = "verum-lang/verum"
-
-# Release tag pattern (will be formatted with llvm.tag)
-tag_pattern = "llvm-{tag}"
-
-# Archive naming pattern
-# Supported variables: {tag}, {os}, {arch}
-archive_pattern = "llvm-{tag}-{os}-{arch}.tar.xz"

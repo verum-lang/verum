@@ -218,6 +218,7 @@ fn native_case_with_ir(
         let engine = executable
             .create_jit_execution_engine(OptimizationLevel::None)
             .expect("JIT");
+        let executable = engine.module();
         for name in ["verum_cbgr_allocate", "verum_checked_malloc"] {
             engine.add_global_mapping(
                 &executable.get_function(name).unwrap(),

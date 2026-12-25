@@ -896,7 +896,14 @@ impl ContractVerificationPhase {
 
         // For preconditions, we just check that they are satisfiable
         // (there exists at least one valid input)
-        let solver = self.context.solver();
+        let solver = match self.context.solver() {
+            Ok(solver) => solver,
+            Err(error) => {
+                return ContractVerificationResult::Error {
+                    message: format!("Z3 parameters: {error}").into(),
+                };
+            }
+        };
         solver.assert(&z3_bool);
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -966,7 +973,14 @@ impl ContractVerificationPhase {
             }
         }
 
-        let solver = self.context.solver();
+        let solver = match self.context.solver() {
+            Ok(solver) => solver,
+            Err(error) => {
+                return ContractVerificationResult::Error {
+                    message: format!("Z3 parameters: {error}").into(),
+                };
+            }
+        };
 
         // Assert all preconditions as assumptions
         for precond in preconditions {

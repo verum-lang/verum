@@ -101,12 +101,10 @@ impl RegistryClient {
 
     /// Search for packages
     pub fn search(&self, query: &str, limit: usize) -> Result<List<SearchResult>> {
-        let url = format!("{}/search", super::registry_api_url(self.base_url.as_str()));
-
+        let url = super::index::search_url(self.base_url(), query, limit)?;
         let response = self
             .client
-            .get(&url)
-            .query(&[("q", query), ("limit", &limit.to_string())])
+            .get(url)
             .send()
             .map_err(|e| CliError::Network(e.to_string()))?;
 

@@ -197,7 +197,7 @@ pub struct GpuPipelineResult {
 /// Orchestrates the full GPU compilation pass sequence:
 /// VBC MLIR → linalg → scf.parallel → gpu.launch → target binary.
 ///
-/// This pipeline uses MLIR's built-in GPU passes from LLVM 21.x
+/// This pipeline uses MLIR's built-in GPU passes from the pinned LLVM release
 /// to perform kernel outlining, target attachment, and binary generation.
 pub struct GpuPassPipeline<'c> {
     /// MLIR context.
@@ -241,8 +241,8 @@ impl<'c> GpuPassPipeline<'c> {
             |pm| {
                 use verum_mlir::pass::transform;
 
-                pm.add_pass(transform::create_canonicalizer());
-                pm.add_pass(transform::create_cse());
+                pm.add_pass(transform::create_canonicalizer_pass());
+                pm.add_pass(transform::create_cse_pass());
             },
             |s, elapsed| s.early_opts_time_us = elapsed,
         )?;

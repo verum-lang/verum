@@ -209,7 +209,7 @@ fn compute_checksum(data: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data.as_bytes());
     let result = hasher.finalize();
-    format!("{:x}", result)[..16].to_string() // First 16 chars
+    hex::encode(&result[..8]) // First 16 hex characters
 }
 
 /// Proof certificate structure

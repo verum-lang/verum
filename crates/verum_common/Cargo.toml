@@ -13,9 +13,9 @@ workspace = true
 [dependencies]
 # Minimal external dependencies - only serde for serialization
 serde = { workspace = true, optional = true }
-backtrace = { version = "0.3", optional = true }
-tower-lsp = { version = "0.20", optional = true }
-anyhow = { version = "1.0", optional = true }
+backtrace = { version = "0.3.77", optional = true }
+tower-lsp = { version = "0.20.0", optional = true }
+anyhow = { version = "1.0.105", optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

@@ -7,14 +7,14 @@ license = "MIT OR Apache-2.0"
 description = "Portable Verum native proof-term replay, without compiler or solver dependencies"
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["unbounded_depth"] }
-blake3 = "1"
-tempfile = { version = "3", optional = true }
-sysinfo = { version = "0.37.2", default-features = false, features = ["system"], optional = true }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["unbounded_depth"] }
+blake3 = "1.8.9"
+tempfile = { version = "3.27.0", optional = true }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31.3", features = ["resource"], optional = true }
+nix = { version = "0.32.0", features = ["resource"], optional = true }
 
 [features]
 process = ["dep:tempfile", "dep:nix", "dep:sysinfo"]
@@ -25,4 +25,4 @@ path = "src/main.rs"
 required-features = ["process"]
 
 [dev-dependencies]
-proptest = "1"
+proptest = "1.12.0"

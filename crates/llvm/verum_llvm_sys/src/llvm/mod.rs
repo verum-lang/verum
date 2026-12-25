@@ -130,7 +130,9 @@ pub mod transforms {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LLVMOpcode {
     LLVMRet = 1,
-    LLVMBr = 2,
+    // LLVMBr = 2 was removed in LLVM 23
+    LLVMUncondBr = 70,
+    LLVMCondBr = 71,
     LLVMSwitch = 3,
     LLVMIndirectBr = 4,
     LLVMInvoke = 5,
@@ -169,6 +171,7 @@ pub enum LLVMOpcode {
     LLVMFPTrunc = 37,
     LLVMFPExt = 38,
     LLVMPtrToInt = 39,
+    LLVMPtrToAddr = 69,
     LLVMIntToPtr = 40,
     LLVMBitCast = 41,
     LLVMAddrSpaceCast = 60,
@@ -222,6 +225,8 @@ pub enum LLVMTypeKind {
     LLVMBFloatTypeKind = 18,
     LLVMX86_AMXTypeKind = 19,
     LLVMTargetExtTypeKind = 20,
+    /// Arbitrary bit width bytes
+    LLVMByteTypeKind = 21,
 }
 
 #[repr(C)]
@@ -342,6 +347,7 @@ pub enum LLVMValueKind {
     LLVMConstantDataArrayValueKind,
     LLVMConstantDataVectorValueKind,
     LLVMConstantIntValueKind,
+    LLVMConstantByteValueKind,
     LLVMConstantFPValueKind,
     LLVMConstantPointerNullValueKind,
     LLVMConstantTokenNoneValueKind,
@@ -443,6 +449,12 @@ pub enum LLVMAtomicRMWBinOp {
     /// Sets the value if it's smaller than the original using an floating
     /// point comparison and return the old one.
     LLVMAtomicRMWBinOpFMinimum,
+    /// Sets the value if it's greater than the original using a floating
+    /// point comparison and return the old one.
+    LLVMAtomicRMWBinOpFMaximumNum,
+    /// Sets the value if it's smaller than the original using a floating
+    /// point comparison and return the old one.
+    LLVMAtomicRMWBinOpFMinimumNum,
 }
 
 #[repr(C)]
@@ -520,6 +532,24 @@ pub type LLVMFastMathFlags = ::libc::c_uint;
 /// Flags that constrain the allowed wrap semantics of a gelementptr instruction.
 pub type LLVMGEPNoWrapFlags = ::libc::c_uint;
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LLVMDbgRecordKind {
+    LLVMDbgRecordLabel,
+    LLVMDbgRecordDeclare,
+    LLVMDbgRecordValue,
+    LLVMDbgRecordAssign,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LLVMDenormalModeKind {
+    LLVMDenormalModeKindIEEE = 0,
+    LLVMDenormalModeKindPreserveSign = 1,
+    LLVMDenormalModeKindPositiveZero = 2,
+    LLVMDenormalModeKindDynamic = 3,
+}
+
 pub const LLVMGEPFlagInBounds: LLVMGEPNoWrapFlags = 1;
 pub const LLVMGEPFlagNUSW: LLVMGEPNoWrapFlags = 1 << 1;
 pub const LLVMGEPFlagNUW: LLVMGEPNoWrapFlags = 1 << 2;
@@ -527,17 +557,3 @@ pub const LLVMGEPFlagNUW: LLVMGEPNoWrapFlags = 1 << 2;
 pub type LLVMDiagnosticHandler =
     Option<extern "C" fn(arg1: LLVMDiagnosticInfoRef, arg2: *mut ::libc::c_void)>;
 pub type LLVMYieldCallback = Option<extern "C" fn(arg1: LLVMContextRef, arg2: *mut ::libc::c_void)>;
-
-#[cfg(all(not(doc), not(feature = "no-llvm-linking"), LLVM_SYS_NOT_FOUND))]
-std::compile_error!(concat!(
-    "No suitable version of LLVM was found system-wide or pointed
-       to by LLVM_SYS_",
-    env!("CARGO_PKG_VERSION_MAJOR"),
-    "_PREFIX.
-
-       Consider using `llvmenv` to compile an appropriate copy of LLVM, and
-       refer to the llvm-sys documentation for more information.
-
-       llvm-sys: https://crates.io/crates/llvm-sys
-       llvmenv: https://crates.io/crates/llvmenv"
-));

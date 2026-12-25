@@ -34,7 +34,7 @@ fn test_context_with_config() {
 #[test]
 fn test_solver_creation() {
     let ctx = Context::new();
-    let _solver = ctx.solver();
+    let _solver = ctx.solver().unwrap();
 }
 
 #[test]

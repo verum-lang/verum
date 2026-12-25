@@ -1,23 +1,20 @@
-use crate::dialect::operation::{OperationElement, VariadicKind};
-use proc_macro2::{Span, TokenStream};
-use quote::quote;
-use syn::Ident;
+use crate::dialect::operation::{OperationElement, OperationField, VariadicKind};
+use convert_case::{Case, Casing};
+use proc_macro2::TokenStream;
+use quote::{format_ident, quote};
 
-pub fn generate_element_getter(
-    field: &impl OperationElement,
-    singular_kind: &str,
-    plural_kind: &str,
-    error_variant: &Ident,
-    index: usize,
-    length: usize,
-) -> TokenStream {
-    let singular_kind_identifier = Ident::new(singular_kind, Span::call_site());
-    let plural_kind_identifier = Ident::new(plural_kind, Span::call_site());
-    let count = Ident::new(&format!("{singular_kind}_count"), Span::call_site());
+pub fn generate_element_accessor(field: &OperationElement, length: usize) -> TokenStream {
+    let kind = field.kind();
+    let singular_kind_identifier = format_ident!("{}", kind.singular_name());
+    let plural_kind_identifier = format_ident!("{}", kind.plural_name());
+    let count = format_ident!("{}_count", kind.singular_name());
+    let error_variant = format_ident!("{}NotFound", kind.singular_name().to_case(Case::Pascal));
     let name = field.name();
+    let position = field.position();
+    let index = position.index();
 
-    let body = match field.variadic_kind() {
-        VariadicKind::Simple { unfixed_seen } => {
+    let body = match position.variadic_kind() {
+        None => {
             if field.is_optional() {
                 // Optional element, and some singular elements.
                 // Only present if the amount of groups is at least the number of
@@ -34,14 +31,14 @@ pub fn generate_element_getter(
                 // Length computed by subtracting the amount of other
                 // singular elements from the number of elements.
                 quote! {
-                    let group_length = self.operation.#count() - #length + 1;
+                    let group_length = self.operation.#count() + 1 - #length;
                     self.operation.#plural_kind_identifier().skip(#index).take(group_length)
                 }
-            } else if *unfixed_seen {
+            } else if position.preceding_unfixed_count() > 0 {
                 // Single element after unfixed group
                 // Compute the length of that variable group and take the next element
                 quote! {
-                    let group_length = self.operation.#count() - #length + 1;
+                    let group_length = self.operation.#count() + 1 - #length;
                     self.operation.#singular_kind_identifier(#index + group_length - 1)
                 }
             } else {
@@ -51,11 +48,11 @@ pub fn generate_element_getter(
                 }
             }
         }
-        VariadicKind::SameSize {
-            unfixed_count,
-            preceding_simple_count,
-            preceding_variadic_count,
-        } => {
+        Some(VariadicKind::SameSize) => {
+            let unfixed_count = position.unfixed_count();
+            let fixed_count = length - unfixed_count;
+            let preceding_unfixed_count = position.preceding_unfixed_count();
+            let preceding_fixed_count = index - preceding_unfixed_count;
             let get_elements = if field.is_unfixed() {
                 quote! {
                     self.operation.#plural_kind_identifier().skip(start).take(group_len)
@@ -67,15 +64,15 @@ pub fn generate_element_getter(
             };
 
             quote! {
-                let total_var_len = self.operation.#count() - #unfixed_count + 1;
+                let total_var_len = self.operation.#count() - #fixed_count;
                 let group_len = total_var_len / #unfixed_count;
-                let start = #preceding_simple_count + #preceding_variadic_count * group_len;
+                let start = #preceding_fixed_count + #preceding_unfixed_count * group_len;
 
                 #get_elements
             }
         }
-        VariadicKind::AttributeSized => {
-            let segment_size_attribute = format!("{singular_kind}_segment_sizes");
+        Some(VariadicKind::AttributeSized) => {
+            let segment_size_attribute = kind.segment_size_attribute_name();
             let get_elements = if !field.is_unfixed() {
                 quote! {
                     self.operation.#singular_kind_identifier(start)
@@ -102,9 +99,7 @@ pub fn generate_element_getter(
                     )?;
                 let start = (0..#index)
                     .map(|index| attribute.element(index))
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_iter()
-                    .sum::<i32>() as usize;
+                    .sum::<Result<i32, _>>()? as usize;
                 let group_len = attribute.element(#index)? as usize;
 
                 #get_elements
@@ -114,8 +109,17 @@ pub fn generate_element_getter(
 
     let identifier = field.singular_identifier();
     let return_type = field.return_type();
+    let doc = format!(
+        "Returns the `{name}` {}.",
+        if field.is_variadic() {
+            kind.plural_name()
+        } else {
+            kind.singular_name()
+        }
+    );
 
     quote! {
+        #[doc = #doc]
         pub fn #identifier(&self) -> #return_type {
             #body
         }

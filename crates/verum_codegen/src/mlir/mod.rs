@@ -208,6 +208,5 @@ pub fn check_mlir_availability() -> Result<()> {
 
 /// Get MLIR version information.
 pub fn mlir_version() -> &'static str {
-    // mlir-sys version corresponds to LLVM version
-    "LLVM 21.0.x (via mlir-sys 210.0.1)"
+    verum_mlir::MLIR_VERSION
 }

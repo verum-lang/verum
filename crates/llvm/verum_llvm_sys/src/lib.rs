@@ -1,7 +1,7 @@
 //! verum_llvm_sys - Low-level FFI bindings for LLVM and LLD
 //!
 //! This crate provides raw FFI bindings to LLVM's C API and LLD linker.
-//! It uses a locally built or downloaded LLVM installation from `llvm/install/`.
+//! Its build script validates the selected static SDK before linking.
 //!
 //! ## Features
 //!
@@ -14,11 +14,11 @@
 //!
 //! ```rust,no_run
 //! use verum_llvm_sys::core::{LLVMContextCreate, LLVMContextDispose};
-//! use verum_llvm_sys::verum_llvm_initialize_all_targets;
+//! use verum_llvm_sys::target::LLVM_InitializeNativeTarget;
 //!
 //! unsafe {
-//!  // Initialize LLVM
-//!  verum_llvm_initialize_all_targets();
+//!  // Initialize before starting any LLVM workers. Zero means success.
+//!  assert_eq!(LLVM_InitializeNativeTarget(), 0);
 //!
 //!  // Create context
 //!  let ctx = LLVMContextCreate();
@@ -29,12 +29,9 @@
 //!
 //! ## Building
 //!
-//! This crate requires LLVM to be installed. The build script searches for LLVM in:
-//!
-//! 1. `VERUM_LLVM_DIR` environment variable
-//! 2. `LLVM_SYS_211_PREFIX` environment variable
-//! 3. `llvm/install/` directory in workspace root
-//! 4. Downloads prebuilt from GitHub Releases
+//! The build validates the installation against the pinned LLVM source.
+//! Set `VERUM_LLVM_DIR` to an absolute prefix for an external installation.
+//! Otherwise Cargo uses the workspace installation in `llvm/install/`.
 //!
 //! To build LLVM locally:
 //! ```bash
@@ -47,74 +44,11 @@
 #![allow(improper_ctypes)]
 #![allow(clippy::all)]
 
+/// Exact LLVM ABI verified by the build against llvm-config and LLVM headers.
+pub const LLVM_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod lld;
 pub mod llvm;
 
 // Re-export commonly used types at crate root
 pub use llvm::*;
-
-// Target initialization wrappers (compiled from wrappers/target.c)
-unsafe extern "C" {
-    pub fn verum_llvm_initialize_all_targets();
-    pub fn verum_llvm_initialize_all_target_infos();
-    pub fn verum_llvm_initialize_all_target_mcs();
-    pub fn verum_llvm_initialize_all_asm_printers();
-    pub fn verum_llvm_initialize_all_asm_parsers();
-    pub fn verum_llvm_initialize_native_target();
-    pub fn verum_llvm_initialize_native_asm_printer();
-    pub fn verum_llvm_initialize_native_asm_parser();
-}
-
-/// Initialize all LLVM targets (convenience function)
-///
-/// # Safety
-///
-/// This function is safe to call multiple times, but should typically
-/// be called once at program startup.
-pub fn initialize_targets() {
-    unsafe {
-        verum_llvm_initialize_all_targets();
-        verum_llvm_initialize_all_target_infos();
-        verum_llvm_initialize_all_target_mcs();
-        verum_llvm_initialize_all_asm_printers();
-        verum_llvm_initialize_all_asm_parsers();
-    }
-}
-
-/// Initialize only the native target (convenience function)
-///
-/// # Safety
-///
-/// This function is safe to call multiple times.
-pub fn initialize_native_target() {
-    unsafe {
-        verum_llvm_initialize_native_target();
-        verum_llvm_initialize_native_asm_printer();
-        verum_llvm_initialize_native_asm_parser();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_initialize_targets() {
-        initialize_targets();
-    }
-
-    #[test]
-    fn test_initialize_native_target() {
-        initialize_native_target();
-    }
-
-    #[test]
-    fn test_context_create() {
-        initialize_native_target();
-        unsafe {
-            let ctx = llvm::core::LLVMContextCreate();
-            assert!(!ctx.is_null());
-            llvm::core::LLVMContextDispose(ctx);
-        }
-    }
-}

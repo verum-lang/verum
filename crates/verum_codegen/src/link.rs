@@ -195,32 +195,16 @@ impl Platform {
         }
     }
 
-    /// Get platform from target triple string. Substring matching —
-    /// preserved verbatim from the legacy `from_triple`. The fallback
-    /// chain order matters: WASM is checked first because targets
-    /// like `"wasm32-wasi"` can otherwise be misclassified by other
-    /// substring matches.
+    /// Known no-libc ABI, if this compiler can resolve the target.
     pub fn from_triple(triple: &str) -> Option<Self> {
-        if triple.contains("wasm") {
-            // WASM targets: distinguish WASI from embedded
-            if triple.contains("wasi") {
-                Some(Platform::WasmWasi)
-            } else {
-                Some(Platform::WasmEmbedded)
-            }
-        } else if triple.contains("linux") {
-            Some(Platform::Linux)
-        } else if triple.contains("darwin") || triple.contains("macos") {
-            Some(Platform::MacOS)
-        } else if triple.contains("windows") {
-            Some(Platform::Windows)
-        } else if triple.contains("freebsd") {
-            Some(Platform::FreeBSD)
-        } else if triple.contains("none") || triple.contains("unknown-unknown") {
-            Some(Platform::Embedded)
-        } else {
-            None
-        }
+        Self::for_target(triple).ok()
+    }
+
+    /// Explicit targets must never inherit the host's libraries or entry point.
+    pub fn for_target(triple: &str) -> LinkResult<Self> {
+        target_linkage(triple)?.1.ok_or_else(|| {
+            LinkError::InvalidConfig(format!("no supported no-libc ABI for target {triple:?}"))
+        })
     }
 
     /// Parse a platform name (kebab-case form returned by `name()`)
@@ -295,6 +279,85 @@ impl Platform {
     }
 }
 
+/// Resolve the driver and ABI together. Some object formats can be linked
+/// without providing a Verum runtime for that operating system.
+fn target_linkage(triple: &str) -> LinkResult<(LinkerFlavor, Option<Platform>)> {
+    use verum_llvm::targets::{Target, TargetMachine, TargetTriple};
+
+    let invalid = || LinkError::InvalidConfig(format!("unsupported linker target {triple:?}"));
+    if triple.is_empty()
+        || triple
+            .bytes()
+            .any(|c| !c.is_ascii_alphanumeric() && !b"-_.".contains(&c))
+    {
+        return Err(invalid());
+    }
+    crate::llvm::target_triple::initialize_targets();
+    let normalized = TargetMachine::normalize_triple(&TargetTriple::create(triple));
+    Target::from_triple(&normalized).map_err(|e| {
+        LinkError::InvalidConfig(format!("unsupported linker target {triple:?}: {e}"))
+    })?;
+    let canonical = normalized.as_str().to_str().map_err(|_| invalid())?;
+    let mut parts = canonical.splitn(4, '-');
+    let arch = parts.next().unwrap_or_default();
+    let vendor = parts.next().unwrap_or_default();
+    let os = parts.next().unwrap_or_default();
+    let env = parts.next().unwrap_or_default();
+    // Darwin and BSD frequently include the deployment version in the OS field.
+    let base = os.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let version = &os[base.len()..];
+    if !version.is_empty() && version.split('.').any(str::is_empty) {
+        return Err(invalid());
+    }
+    use LinkerFlavor::{Coff, Elf, MachO, Wasm};
+    let (driver, platform) = match (arch, base) {
+        ("wasm32" | "wasm64", "wasi" | "wasip") => (Wasm, Some(Platform::WasmWasi)),
+        ("wasm32" | "wasm64", "" | "unknown" | "none") => (Wasm, Some(Platform::WasmEmbedded)),
+        ("wasm32" | "wasm64", _) => return Err(invalid()),
+        (_, "windows") => (Coff, Some(Platform::Windows)),
+        (_, "macos" | "macosx" | "darwin") => (MachO, Some(Platform::MacOS)),
+        (_, "ios" | "tvos" | "watchos" | "xros") => (MachO, None),
+        (_, "linux") => (Elf, Some(Platform::Linux)),
+        (_, "freebsd") => (Elf, Some(Platform::FreeBSD)),
+        (_, "openbsd" | "netbsd" | "dragonfly") => (Elf, None),
+        (_, "none") if version.is_empty() => (Elf, Some(Platform::Embedded)),
+        (_, "unknown") if matches!(env, "elf" | "eabi" | "eabihf") => {
+            (Elf, Some(Platform::Embedded))
+        }
+        (_, "") if vendor == "none" || matches!(arch, "bpf" | "bpfel" | "bpfeb") => {
+            (Elf, Some(Platform::Embedded))
+        }
+        _ => return Err(invalid()),
+    };
+    // Explicit object format suffixes take precedence in LLVM. Never send
+    // objects of a different format to the platform's default driver.
+    match env.rsplit('-').next().unwrap_or_default() {
+        "coff" | "msvc" if driver != Coff => Err(invalid()),
+        "macho" if driver != MachO => Err(invalid()),
+        "elf" if driver != Elf => Err(invalid()),
+        "wasm" if driver != Wasm => Err(invalid()),
+        "xcoff" | "goff" | "spirv" | "dxcontainer" => Err(invalid()),
+        _ => Ok((driver, platform)),
+    }
+}
+
+/// Resolve an explicit target before opening inputs or invoking the linker.
+pub fn linker_flavor_for_target(
+    triple: &str,
+    runtime: Option<Platform>,
+) -> LinkResult<LinkerFlavor> {
+    let (driver, platform) = target_linkage(triple)?;
+    if let Some(runtime) = runtime
+        && platform != Some(runtime)
+    {
+        return Err(LinkError::InvalidConfig(format!(
+            "target {triple:?} is incompatible with the {} runtime",
+            runtime.name()
+        )));
+    }
+    Ok(driver)
+}
+
 // =============================================================================
 // No-Libc Linking Configuration (V-LLSI Architecture)
 // =============================================================================
@@ -347,7 +410,6 @@ pub struct NoLibcConfig {
 }
 
 impl NoLibcConfig {
-
     /// Flags understood by a linker acting directly on object files. Compiler
     /// drivers alone inject startup objects and implicit libraries.
     pub fn linker_flags(&self) -> impl Iterator<Item = &str> {
@@ -594,131 +656,70 @@ impl NoLibcConfig {
             .unwrap_or(false)
     }
 
-    /// Locate the compiler-rt **builtins** archive for `triple`.
-    ///
-    /// Target-aware (reads the target triple, never host `#[cfg]`):
-    /// the archive name and toolchain sub-path differ per platform —
-    /// `lib/darwin/libclang_rt.osx.a` on Darwin,
-    /// `lib/<os>/libclang_rt.builtins-<arch>.a` on Linux/FreeBSD.
-    ///
-    /// This is *compiler support*, not libc: the archive provides only
-    /// the soft-int / soft-float helpers (`__divti3`, `__floattidf`,
-    /// …) that some LLVM lowerings call.  As a static archive its
-    /// members are pulled on demand, so attaching it is inert unless a
-    /// builtin call is actually emitted.
-    ///
-    /// Fail-soft: returns `None` when no archive is found (the link
-    /// proceeds without it — correct today, since no Verum program
-    /// references a builtin on Darwin).  Search order: an explicit
-    /// `VERUM_LLVM_DIR`, then the host `clang`'s resource dir, then the
-    /// platform's well-known system-toolchain locations.
-    ///
-    /// NOTE(needs native Linux verify): the Linux/FreeBSD arm below is
-    /// grep/logically derived only — there is no Linux host in this
-    /// environment.  Verify the resolved path on a native Linux box.
+    /// Locate target compiler support for operations such as 128-bit division.
+    /// An explicit SDK is authoritative. Never combine a stale resource
+    /// directory with a different LLVM, or a Linux archive with FreeBSD.
     pub fn compiler_rt_builtins_archive(triple: &str) -> Option<PathBuf> {
+        // Target names also become path components in the per-target layout.
+        if !triple
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return None;
+        }
         let platform = Platform::from_triple(triple)?;
-        let arch = triple.split('-').next().unwrap_or("");
-
-        // Candidate toolchain resource roots (each expected to contain
-        // a `lib/<os>/…` subtree), highest priority first.
-        let mut roots: Vec<PathBuf> = Vec::new();
-        if let Ok(dir) = std::env::var("VERUM_LLVM_DIR") {
-            // The in-tree LLVM keeps clang builtins under
-            // `lib/clang/<ver>/`; probe every version dir present.
-            let clang_root = PathBuf::from(&dir).join("lib/clang");
-            if let Ok(entries) = std::fs::read_dir(&clang_root) {
-                for e in entries.flatten() {
-                    roots.push(e.path());
-                }
-            }
+        if !matches!(
+            platform,
+            Platform::MacOS | Platform::Linux | Platform::FreeBSD
+        ) {
+            return None;
         }
-        if let Some(res) = Self::host_clang_resource_dir() {
-            roots.push(res);
-        }
-
-        match platform {
-            Platform::MacOS => {
-                for r in &roots {
-                    let p = r.join("lib/darwin/libclang_rt.osx.a");
-                    if p.exists() {
-                        return Some(p);
-                    }
+        let arch = triple.split('-').next().filter(|arch| !arch.is_empty())?;
+        let resource = match std::env::var_os("VERUM_LLVM_DIR") {
+            Some(prefix) => {
+                let prefix = PathBuf::from(prefix);
+                if !prefix.is_absolute() {
+                    return None;
                 }
-                // Well-known Apple system-toolchain locations.
-                for base in [
-                    "/Library/Developer/CommandLineTools/usr/lib/clang",
-                    "/Applications/Xcode.app/Contents/Developer/Toolchains/\
-                     XcodeDefault.xctoolchain/usr/lib/clang",
-                ] {
-                    if let Some(p) = Self::first_glob_builtins(base, "darwin", "libclang_rt.osx.a") {
-                        return Some(p);
-                    }
-                }
-                None
+                let (major, _) = verum_llvm::LLVM_VERSION.split_once('.')?;
+                prefix.join("lib/clang").join(major)
             }
+            None => {
+                // Ask the active compiler for its own resource directory. Apple
+                // ships compiler-rt with the selected system developer tools.
+                let clang = std::process::Command::new("clang")
+                    .arg("-print-resource-dir")
+                    .output()
+                    .ok()?;
+                if !clang.status.success() {
+                    return None;
+                }
+                let root = PathBuf::from(std::str::from_utf8(&clang.stdout).ok()?.trim());
+                if !root.is_absolute() {
+                    return None;
+                }
+                root
+            }
+        };
+        let lib = resource.join("lib");
+        let archive = match platform {
+            Platform::MacOS => lib.join("darwin/libclang_rt.osx.a"),
             Platform::Linux | Platform::FreeBSD => {
+                // LLVM can be installed with per-target runtime directories.
+                let exact = lib.join(triple).join("libclang_rt.builtins.a");
+                if exact.is_file() {
+                    return Some(exact);
+                }
                 let os = if platform == Platform::FreeBSD {
                     "freebsd"
                 } else {
                     "linux"
                 };
-                let fname = format!("libclang_rt.builtins-{}.a", arch);
-                for r in &roots {
-                    for os_dir in [os, "linux"] {
-                        let p = r.join(format!("lib/{}/{}", os_dir, fname));
-                        if p.exists() {
-                            return Some(p);
-                        }
-                    }
-                }
-                None
+                lib.join(os).join(format!("libclang_rt.builtins-{arch}.a"))
             }
-            // Windows uses its own compiler-rt import; WASM / embedded
-            // resolve builtins in-target (no host archive to attach).
-            _ => None,
-        }
-    }
-
-    /// `<toolchain>/lib/clang/<ver>` for the host `clang`, via
-    /// `clang -print-resource-dir`.  Used only as a builtins-archive
-    /// search root; `None` if `clang` is absent or errors.
-    fn host_clang_resource_dir() -> Option<PathBuf> {
-        let out = std::process::Command::new("clang")
-            .arg("-print-resource-dir")
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let path = String::from_utf8(out.stdout).ok()?;
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(trimmed))
-        }
-    }
-
-    /// Find `<base>/<ver>/lib/<os>/<fname>` for the first version dir
-    /// under `base` that has it.  `base` typically has per-version
-    /// subdirs (`21`, `15.0.0`, …); higher lexicographic name wins so
-    /// the newest toolchain is preferred.
-    fn first_glob_builtins(base: &str, os: &str, fname: &str) -> Option<PathBuf> {
-        let mut versions: Vec<PathBuf> = std::fs::read_dir(base)
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .collect();
-        versions.sort();
-        versions.reverse();
-        for v in versions {
-            let p = v.join("lib").join(os).join(fname);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-        None
+            _ => return None,
+        };
+        archive.is_file().then_some(archive)
     }
 }
 
@@ -1062,6 +1063,7 @@ impl Default for LinkConfig {
 #[derive(Default)]
 pub struct LinkSession {
     config: LinkConfig,
+    runtime: Option<Platform>,
 }
 
 impl LinkSession {
@@ -1327,6 +1329,7 @@ impl LinkSession {
 
     /// Apply a custom no-libc configuration.
     pub fn apply_no_libc_config(mut self, config: NoLibcConfig) -> Self {
+        self.runtime = Some(config.platform);
         // Set entry point
         self.config.entry_point = Some(config.entry_point);
 
@@ -1366,7 +1369,19 @@ impl LinkSession {
             return Err(LinkError::NoOutput);
         }
 
+        let flavor = match self.config.target_triple.as_deref() {
+            Some(triple) => linker_flavor_for_target(triple, self.runtime)?,
+            None if self.config.output_format == OutputFormat::Wasm => LinkerFlavor::Wasm,
+            None => LinkerFlavor::native(),
+        };
+        if self.config.output_format == OutputFormat::Wasm && flavor != LinkerFlavor::Wasm {
+            return Err(LinkError::InvalidConfig(
+                "Wasm output requires a WebAssembly target".into(),
+            ));
+        }
+
         Ok(PreparedLink {
+            flavor,
             config: self.config,
         })
     }
@@ -1374,10 +1389,16 @@ impl LinkSession {
 
 /// Prepared link session ready for execution
 pub struct PreparedLink {
+    flavor: LinkerFlavor,
     config: LinkConfig,
 }
 
 impl PreparedLink {
+    /// The driver selected during validation, shared by direct and LTO links.
+    pub fn linker_flavor(&self) -> LinkerFlavor {
+        self.flavor
+    }
+
     /// Get the configuration
     pub fn config(&self) -> &LinkConfig {
         &self.config
@@ -1402,7 +1423,7 @@ impl PreparedLink {
     fn link_with_lld(self) -> LinkResult<LinkOutput> {
         use verum_llvm_sys::lld::Linker;
 
-        let flavor = self.determine_linker_flavor();
+        let flavor = self.flavor;
         let mut linker = Linker::new(flavor);
 
         // Set output
@@ -1499,29 +1520,6 @@ impl PreparedLink {
         })
     }
 
-    /// Determine linker flavor based on config
-    fn determine_linker_flavor(&self) -> LinkerFlavor {
-        if let Some(ref triple) = self.config.target_triple {
-            if triple.contains("linux") || triple.contains("freebsd") {
-                return LinkerFlavor::Elf;
-            }
-            if triple.contains("darwin") || triple.contains("macos") {
-                return LinkerFlavor::MachO;
-            }
-            if triple.contains("windows") {
-                return LinkerFlavor::Coff;
-            }
-            if triple.contains("wasm") {
-                return LinkerFlavor::Wasm;
-            }
-        }
-
-        match self.config.output_format {
-            OutputFormat::Wasm => LinkerFlavor::Wasm,
-            _ => LinkerFlavor::native(),
-        }
-    }
-
     /// Link with LTO
     fn link_with_lto(self) -> LinkResult<LinkOutput> {
         use verum_llvm::lto::lto_compile;
@@ -1585,7 +1583,7 @@ impl PreparedLink {
         }
 
         // Link with LLD
-        let flavor = self.determine_linker_flavor();
+        let flavor = self.flavor;
         let mut linker = verum_llvm_sys::lld::Linker::new(flavor);
 
         linker = linker.output(&self.config.output);

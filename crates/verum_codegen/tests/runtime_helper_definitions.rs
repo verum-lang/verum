@@ -134,6 +134,7 @@ fn source_pipeline_completes_runtime_bodies_before_static_initializers_run() {
         let engine = executable
             .create_jit_execution_engine(OptimizationLevel::None)
             .unwrap();
+        let executable = engine.module();
         engine.add_global_mapping(
             &executable.get_function("verum_os_alloc").unwrap(),
             os_allocate as *const () as usize,
@@ -282,6 +283,7 @@ fn completed_exit_helper_terminates_instead_of_returning() {
         let engine = module
             .create_jit_execution_engine(OptimizationLevel::None)
             .unwrap();
+        let module = engine.module();
         engine.add_global_mapping(
             &module.get_function("verum_alloc").unwrap(),
             os_allocate as *const () as usize,

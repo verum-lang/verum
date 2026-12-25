@@ -526,7 +526,14 @@ pub(super) fn discharge(
         Ok(ctx) => ctx,
         Err(stop) => return Some(Err(Refutation::Stopped(stop))),
     };
-    let solver = context.solver();
+    let solver = match context.solver() {
+        Ok(solver) => solver,
+        Err(error) => {
+            return Some(Err(Refutation::Stopped(SolverStop::Unknown(
+                format!("Z3 parameters: {error}").into(),
+            ))));
+        }
+    };
     solver.assert(formula.not());
     if solver_diagnostics::dump_smt_dir().is_some() || solver_diagnostics::protocol_enabled() {
         let query = solver.to_smt2();

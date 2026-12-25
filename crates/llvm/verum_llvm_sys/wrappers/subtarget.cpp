@@ -6,6 +6,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Target/TargetMachine.h"
+#include "llvm/TargetParser/Triple.h"
 
 // Validate against LLVM's own catalog before constructing a machine: some
 // backends abort for an unknown CPU, others merely warn and ignore a feature.
@@ -14,10 +15,12 @@ extern "C" bool verum_llvm_validate_subtarget(
   if (!Target || !Triple || !CPU || !Features)
     return false;
   const auto *T = reinterpret_cast<const llvm::Target *>(Target);
-  std::unique_ptr<llvm::MCSubtargetInfo> Catalog(T->createMCSubtargetInfo(Triple, "", ""));
+  std::unique_ptr<llvm::MCSubtargetInfo> Catalog(T->createMCSubtargetInfo(llvm::Triple(Triple), "", ""));
   if (!Catalog || (*CPU && !Catalog->isCPUStringValid(CPU)))
     return false;
   llvm::StringRef Rest(Features);
+  if (Rest.ends_with(","))
+    return false;
   while (!Rest.empty()) {
     auto [Feature, Tail] = Rest.split(',');
     Rest = Tail;
@@ -25,7 +28,7 @@ extern "C" bool verum_llvm_validate_subtarget(
       return false;
     auto Name = Feature.drop_front();
     if (!llvm::any_of(Catalog->getAllProcessorFeatures(),
-                     [&](const auto &KV) { return Name == KV.Key; }))
+                     [&](const auto &KV) { return Name == KV.key(); }))
       return false;
   }
   return true;
@@ -45,7 +48,7 @@ extern "C" bool verum_llvm_subtarget_info(
     return false;
   *MaxAtomicBits = ST->getTargetLowering()->getMaxAtomicSizeInBitsSupported();
   for (const auto &KV : ST->getAllProcessorFeatures()) {
-    llvm::StringRef Name(KV.Key);
+    llvm::StringRef Name(KV.key());
     Feature(Name.data(), Name.size(), ST->getFeatureBits()[KV.Value], Context);
   }
   return true;

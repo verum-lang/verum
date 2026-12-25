@@ -224,6 +224,14 @@ impl Z3ContextManager {
     }
 }
 
+/// A label is diagnostic metadata, never a user-visible logical symbol.
+/// All live entries with the same label form a single diagnostic group.
+struct TrackedAssertion {
+    depth: usize,
+    label: Text,
+    formula: Bool,
+}
+
 /// Advanced Z3 Solver with full feature set
 pub struct Z3Solver<'ctx> {
     /// Base Z3 solver
@@ -233,9 +241,11 @@ pub struct Z3Solver<'ctx> {
     /// Current tactic (proof search strategy)
     tactic: Maybe<Tactic>,
     /// Assertion stack for incremental solving
-    assertion_stack: List<AssertionFrame>,
+    scope_depth: usize,
     /// Named assertions for unsat core extraction
-    named_assertions: Map<Text, Bool>,
+    named_assertions: List<TrackedAssertion>,
+    /// An omitted assumption forbids any verdict until the scope is left.
+    tracking_overflow: Maybe<usize>,
     /// Goal analyzer for fast path detection
     goal_analyzer: GoalAnalyzer,
     /// Local statistics
@@ -262,8 +272,9 @@ impl<'ctx> Z3Solver<'ctx> {
             solver,
             optimizer: Maybe::None,
             tactic: Maybe::None,
-            assertion_stack: List::new(),
-            named_assertions: Map::new(),
+            scope_depth: 0,
+            named_assertions: List::new(),
+            tracking_overflow: None,
             goal_analyzer: GoalAnalyzer::new(),
             local_stats: SolverStats::default(),
             stored_proofs: List::new(),
@@ -282,38 +293,36 @@ impl<'ctx> Z3Solver<'ctx> {
         self.solver.assert(formula);
     }
 
-    /// Assert with tracking for unsat core
-    ///
-    /// MEMORY FIX: Caps named_assertions at 10_000 entries. When the limit is
-    /// reached, the oldest half of entries are removed to prevent unbounded growth.
+    /// Track the original formula as an assumption. Turning a display label
+    /// into a Boolean constant can capture a variable in the input formula.
     pub fn assert_tracked(&mut self, formula: &Bool, name: &str) {
         const MAX_NAMED_ASSERTIONS: usize = 10_000;
         if self.named_assertions.len() >= MAX_NAMED_ASSERTIONS {
-            // Evict oldest half by removing first N keys
-            let to_remove: List<Text> = self
-                .named_assertions
-                .keys()
-                .take(MAX_NAMED_ASSERTIONS / 2)
-                .cloned()
-                .collect();
-            for key in to_remove {
-                self.named_assertions.remove(&key);
-            }
+            self.tracking_overflow.get_or_insert(self.scope_depth);
+            return;
         }
-
-        let track_var = Bool::new_const(name);
-        self.solver.assert_and_track(formula, &track_var);
-        self.named_assertions.insert(name.to_text(), track_var);
+        self.named_assertions.push(TrackedAssertion {
+            depth: self.scope_depth,
+            label: Text::from(name),
+            formula: formula.clone(),
+        });
     }
 
-    /// Clear all named assertions to free memory
+    /// Clear named assumptions only. The hard background remains asserted.
     pub fn clear_assertions(&mut self) {
         self.named_assertions.clear();
+        self.tracking_overflow = None;
     }
 
-    /// Enable optimization mode for MaxSAT
+    /// Enable optimization inside the current stack of scopes.
     pub fn enable_optimization(&mut self) {
-        self.optimizer = Maybe::Some(Optimize::new());
+        if self.optimizer.is_none() {
+            let optimizer = Optimize::new();
+            for _ in 0..self.scope_depth {
+                optimizer.push();
+            }
+            self.optimizer = Some(optimizer);
+        }
     }
 
     /// Add soft constraint with weight
@@ -451,33 +460,40 @@ impl<'ctx> Z3Solver<'ctx> {
     /// Push assertion scope for incremental solving
     pub fn push(&mut self) {
         self.solver.push();
-        self.assertion_stack.push(AssertionFrame {
-            num_assertions: self.named_assertions.len(),
-        });
+        if let Some(optimizer) = &self.optimizer {
+            optimizer.push();
+        }
+        self.scope_depth += 1;
     }
 
-    /// Pop assertion scope
-    pub fn pop(&mut self) {
-        self.solver.pop(1);
-        if let Maybe::Some(frame) = option_to_maybe(self.assertion_stack.pop()) {
-            // Clean up tracked assertions
-            let to_remove: List<Text> = self
-                .named_assertions
-                .keys()
-                .skip(frame.num_assertions)
-                .cloned()
-                .collect();
-
-            for key in to_remove {
-                self.named_assertions.remove(&key);
-            }
+    /// Restore only the metadata belonging to the popped solver scope.
+    pub fn pop(&mut self) -> Result<(), Text> {
+        let Some(depth) = self.scope_depth.checked_sub(1) else {
+            return Err("no Z3 scope to pop".into());
+        };
+        self.solver
+            .pop(1)
+            .map_err(|error| Text::from(format!("Z3 scope restoration: {error}")))?;
+        self.scope_depth = depth;
+        if let Some(optimizer) = &self.optimizer {
+            optimizer.pop();
         }
+        self.named_assertions.retain(|entry| entry.depth <= depth);
+        if self.tracking_overflow.is_some_and(|owner| owner > depth) {
+            self.tracking_overflow = None;
+        }
+        Ok(())
     }
 
     /// Check satisfiability with advanced result
     pub fn check_sat(&mut self) -> AdvancedResult {
         let start = Instant::now();
         self.local_stats.total_checks += 1;
+        if self.tracking_overflow.is_some() {
+            return AdvancedResult::Unknown {
+                reason: Some("Z3 named-assertion limit exceeded".into()),
+            };
+        }
 
         // --solver-protocol: log the check-sat boundary +
         // --dump-smt: if configured, dump the full assertion
@@ -489,8 +505,24 @@ impl<'ctx> Z3Solver<'ctx> {
             for assertion in self.solver.get_assertions() {
                 content.push_str(&format!("(assert {})\n", assertion));
             }
+            for entry in &self.named_assertions {
+                content.push_str(&format!("(assert {})\n", entry.formula));
+            }
             content.push_str("(check-sat)\n");
             crate::solver_diagnostics::dump_smt_query("z3-query", &content);
+        }
+
+        // A hard-only goal omits assumptions and soft objectives. It cannot
+        // decide either request, even if its conjunction is already true.
+        if self.optimizer.is_some() || !self.named_assertions.is_empty() {
+            let result = if self.optimizer.is_some() {
+                self.check_with_optimizer()
+            } else {
+                self.check_standard()
+            };
+            self.local_stats.total_time_ms += start.elapsed().as_millis() as u64;
+            log_advanced_result(&result);
+            return result;
         }
 
         // FAST PATH: Try goal-based early detection (10-20% speedup)
@@ -530,9 +562,7 @@ impl<'ctx> Z3Solver<'ctx> {
 
     /// Determine solving strategy (internal helper)
     fn check_with_solver_strategy(&mut self) -> AdvancedResult {
-        if self.optimizer.is_some() {
-            self.check_with_optimizer()
-        } else if self.tactic.is_some() {
+        if self.tactic.is_some() {
             self.check_with_tactic()
         } else {
             self.check_standard()
@@ -540,7 +570,12 @@ impl<'ctx> Z3Solver<'ctx> {
     }
 
     fn check_standard(&mut self) -> AdvancedResult {
-        match self.solver.check() {
+        let status = if self.named_assertions.is_empty() {
+            self.solver.check()
+        } else {
+            self.check_named(&self.solver, None)
+        };
+        match status {
             SatResult::Sat => {
                 let model = self.solver.get_model();
 
@@ -569,41 +604,40 @@ impl<'ctx> Z3Solver<'ctx> {
     }
 
     fn check_with_optimizer(&mut self) -> AdvancedResult {
-        if let Maybe::Some(ref opt) = self.optimizer {
-            // Copy assertions to optimizer
-            for assertion in self.solver.get_assertions() {
-                opt.assert(&assertion);
-            }
+        let Some(opt) = &self.optimizer else {
+            return self.check_standard();
+        };
 
-            match opt.check(&[]) {
-                SatResult::Sat => {
-                    let model = opt.get_model();
-                    let objectives = opt.get_objectives();
-                    AdvancedResult::SatOptimal {
-                        model,
-                        objectives: objectives.into(),
-                    }
-                }
-                SatResult::Unsat => {
-                    let core = opt.get_unsat_core();
-                    AdvancedResult::Unsat {
-                        core: Maybe::Some(UnsatCore {
-                            assertions: core.iter().map(|b| b.to_string().to_text()).collect(),
-                            is_minimal: false,
-                        }),
-                        proof: Maybe::None,
-                    }
-                }
-                SatResult::Unknown => {
-                    let reason = opt.get_reason_unknown();
-                    AdvancedResult::Unknown {
-                        reason: reason.map(Text::from),
-                    }
-                }
-            }
-        } else {
-            self.check_standard()
+        // Soft constraints already live at their original scope depths.
+        // Copy the current hard background for this query only. An earlier
+        // check must never keep a popped formula alive in Optimize.
+        opt.push();
+        for assertion in self.solver.get_assertions() {
+            opt.assert(&assertion);
         }
+        for entry in &self.named_assertions {
+            opt.assert(&entry.formula);
+        }
+        let result = match opt.check(&[]) {
+            SatResult::Sat => AdvancedResult::SatOptimal {
+                model: opt.get_model(),
+                objectives: opt.get_objectives().into(),
+            },
+            SatResult::Unsat => AdvancedResult::Unsat {
+                core: None,
+                proof: None,
+            },
+            SatResult::Unknown => AdvancedResult::Unknown {
+                reason: opt.get_reason_unknown().map(Text::from),
+            },
+        };
+        opt.pop();
+        if matches!(result, AdvancedResult::Unsat { .. }) && !self.named_assertions.is_empty() {
+            // The hard problem determines feasibility. Replay it with the
+            // original assumptions so diagnostic labels remain available.
+            return self.check_standard();
+        }
+        result
     }
 
     fn check_with_tactic(&mut self) -> AdvancedResult {
@@ -617,33 +651,16 @@ impl<'ctx> Z3Solver<'ctx> {
             // Apply tactic
             match tactic.apply(&goal, None) {
                 Ok(apply_result) => {
-                    // Check if all subgoals are satisfied
-                    let subgoals: List<Goal> = apply_result.list_subgoals().collect();
-
-                    if subgoals.is_empty() {
-                        // No subgoals means the formula is unsat
-                        AdvancedResult::Unsat {
-                            core: Maybe::None,
-                            proof: Maybe::None,
-                        }
-                    } else {
-                        // Check each subgoal
-                        let mut all_sat = true;
-                        for subgoal in &subgoals {
-                            if subgoal.is_decided_unsat() {
-                                all_sat = false;
-                                break;
-                            }
-                        }
-
-                        if all_sat {
-                            AdvancedResult::Sat { model: Maybe::None }
-                        } else {
-                            AdvancedResult::Unsat {
-                                core: Maybe::None,
-                                proof: Maybe::None,
-                            }
-                        }
+                    let goals: List<Goal> = apply_result.list_subgoals().collect();
+                    match crate::goal_analysis::classify_subgoals(goals.as_slice()) {
+                        Some(GoalSatResult::Sat) => AdvancedResult::Sat { model: None },
+                        Some(GoalSatResult::Unsat) => AdvancedResult::Unsat {
+                            core: None,
+                            proof: None,
+                        },
+                        // A tactic like "simplify" or "skip" may leave the
+                        // problem open. Solve the original assertions.
+                        _ => self.check_standard(),
                     }
                 }
                 Err(e) => AdvancedResult::Unknown {
@@ -655,23 +672,36 @@ impl<'ctx> Z3Solver<'ctx> {
         }
     }
 
-    fn extract_unsat_core(&self) -> Maybe<UnsatCore> {
-        let core_asts = self.solver.get_unsat_core();
-        if core_asts.is_empty() {
-            return Maybe::None;
-        }
+    fn check_named(&self, solver: &Solver, labels: Maybe<&Set<Text>>) -> SatResult {
+        let assumptions: List<Bool> = self
+            .named_assertions
+            .iter()
+            .filter(|entry| labels.is_none_or(|active| active.contains(&entry.label)))
+            .map(|entry| entry.formula.clone())
+            .collect();
+        solver.check_assumptions(assumptions.as_slice())
+    }
 
-        let mut core_names = Set::new();
-        for (name, track_var) in &self.named_assertions {
-            for core_ast in &core_asts {
-                if track_var == core_ast {
-                    core_names.insert(name.clone());
-                }
+    fn core_labels(&self, solver: &Solver) -> Maybe<Set<Text>> {
+        let mut formulas: Set<Bool> = solver.get_unsat_core().into_iter().collect();
+        let mut labels = Set::new();
+        for entry in &self.named_assertions {
+            // If equivalent assumptions have several names, the first one
+            // is sufficient. One name may itself refer to several formulas.
+            if formulas.remove(&entry.formula) {
+                labels.insert(entry.label.clone());
             }
         }
+        formulas.is_empty().then_some(labels)
+    }
 
-        Maybe::Some(UnsatCore {
-            assertions: core_names,
+    fn extract_unsat_core(&self) -> Maybe<UnsatCore> {
+        let assertions = self.core_labels(&self.solver)?;
+        if assertions.is_empty() {
+            return None;
+        }
+        Some(UnsatCore {
+            assertions,
             is_minimal: false,
         })
     }
@@ -1041,108 +1071,48 @@ impl<'ctx> Z3Solver<'ctx> {
             .map(|extractor| extractor.summary())
     }
 
-    /// Get minimal unsat core using binary search minimization
-    ///
-    /// This method improves diagnostic quality by reducing unsat cores
-    /// to their minimal set. Uses binary search for O(n log n) complexity.
-    ///
-    /// Performance: 30-40% smaller cores than raw Z3 output
+    /// Return a subset-minimal core of labels relative to the hard background.
+    /// Every discarded group is absent from subsequent checks. A SAT witness
+    /// for a necessary group remains valid as the other groups shrink.
     pub fn get_minimal_unsat_core(&mut self) -> Result<UnsatCore, Text> {
-        // Get initial unsat core from Z3
-        let initial_core = match self.extract_unsat_core() {
-            Maybe::Some(core) => core,
-            Maybe::None => {
-                return Err("No unsat core available - formula is SAT or unknown".to_text());
-            }
+        if self.tracking_overflow.is_some() {
+            return Err("Z3 named-assertion limit exceeded".into());
+        }
+
+        // One independent replay solver preserves the caller's last model
+        // and proof and never activates the original tracking assumptions.
+        let replay = Solver::new();
+        for formula in self.solver.get_assertions() {
+            replay.assert(&formula);
+        }
+        match self.check_named(&replay, None) {
+            SatResult::Unsat => {}
+            SatResult::Sat => return Err("Cannot minimize a satisfiable problem".into()),
+            SatResult::Unknown => return Err("Unknown result during core extraction".into()),
+        }
+        let Some(mut labels) = self.core_labels(&replay) else {
+            return Err("Z3 returned an unrecognized assumption".into());
         };
-
-        if initial_core.assertions.is_empty() {
-            return Ok(initial_core);
+        if self.check_named(&replay, Some(&labels)) != SatResult::Unsat {
+            return Err("The Z3 core did not replay as UNSAT".into());
         }
 
-        // Convert to vec for indexing
-        let mut core_list: List<Text> = initial_core.assertions.iter().cloned().collect();
-
-        // Binary search minimization
-        // MEMORY FIX: Reduced iteration limit (was 1000) and added early termination
-        // when core stops shrinking, to prevent O(n^2) Z3 state accumulation via push/pop.
-        const MAX_MINIMIZATION_ITERATIONS: usize = 30;
-        let mut outer_iterations = 0;
-        let mut no_progress_count = 0;
-        let mut minimized = true;
-        let mut no_progress_count = 0;
-
-        while minimized && outer_iterations < MAX_MINIMIZATION_ITERATIONS {
-            outer_iterations += 1;
-            minimized = false;
-            let prev_len = core_list.len();
-            let mut i = 0;
-
-            while i < core_list.len() {
-                // Try removing element at index i
-                let test_elem = core_list.remove(i);
-
-                // Check if reduced core is still UNSAT
-                if self.is_unsat_with_subset(&core_list)? {
-                    // Successfully removed - stay at same index
-                    minimized = true;
-                } else {
-                    // Need this element - restore it
-                    core_list.insert(i, test_elem);
-                    i += 1;
+        let mut order: List<Text> = labels.iter().cloned().collect();
+        order.sort();
+        for label in order {
+            labels.remove(&label);
+            match self.check_named(&replay, Some(&labels)) {
+                SatResult::Unsat => {}
+                SatResult::Sat => {
+                    labels.insert(label);
                 }
-            }
-
-            // Early termination: if core didn't shrink for 3 consecutive iterations, stop
-            if core_list.len() == prev_len {
-                no_progress_count += 1;
-                if no_progress_count >= 3 {
-                    break;
-                }
-            } else {
-                no_progress_count = 0;
+                SatResult::Unknown => return Err("Unknown result during core minimization".into()),
             }
         }
-
-        if outer_iterations >= MAX_MINIMIZATION_ITERATIONS {
-            eprintln!(
-                "WARNING: UNSAT core minimization hit iteration limit ({})",
-                MAX_MINIMIZATION_ITERATIONS
-            );
-        }
-
         Ok(UnsatCore {
-            assertions: core_list.into_iter().collect(),
+            assertions: labels,
             is_minimal: true,
         })
-    }
-
-    /// Check if subset of named assertions is UNSAT
-    ///
-    /// PERF: Uses push/pop on existing solver instead of creating new Solver.
-    /// This prevents memory leak of ~500KB per call (50K calls = 25GB!).
-    fn is_unsat_with_subset(&mut self, subset: &[Text]) -> Result<bool, Text> {
-        // Use push/pop to reuse existing solver - no memory leak!
-        self.solver.push();
-
-        // Add only the assertions in the subset
-        for name in subset {
-            if let Maybe::Some(tracked_var) = self.named_assertions.get(name) {
-                self.solver.assert(tracked_var);
-            }
-        }
-
-        // Check satisfiability
-        let result = match self.solver.check() {
-            SatResult::Unsat => Ok(true),
-            SatResult::Sat => Ok(false),
-            SatResult::Unknown => Err("Solver returned unknown during minimization".to_text()),
-        };
-
-        // Restore solver state - removes all assertions added after push
-        self.solver.pop(1);
-
-        result
     }
 }
 
@@ -1165,7 +1135,7 @@ pub enum AdvancedResult {
     },
     /// Formula is unsatisfiable; proof artifacts may be available.
     Unsat {
-        /// Minimal subset of assertions causing unsatisfiability.
+        /// Named groups in the contradiction, if a core is available.
         core: Maybe<UnsatCore>,
         /// SMT-LIB format proof if proof generation was enabled.
         proof: Maybe<Text>,
@@ -1177,7 +1147,7 @@ pub enum AdvancedResult {
     },
 }
 
-/// Unsat core - minimal set of assertions causing UNSAT
+/// Names that suffice for UNSAT in the current hard background.
 ///
 /// When an SMT solver determines that a formula is unsatisfiable, it can
 /// often provide an "unsat core" - a subset of the input assertions that
@@ -1188,7 +1158,7 @@ pub enum AdvancedResult {
 ///
 /// # Example
 /// ```ignore
-/// let core = solver.get_unsat_core();
+/// let core = solver.get_minimal_unsat_core()?;
 /// for assertion in &core.assertions {
 ///  println!("Contributing assertion: {}", assertion);
 /// }
@@ -1198,7 +1168,7 @@ pub struct UnsatCore {
     /// Set of assertion names/labels that form the unsat core
     ///
     /// Each assertion is identified by the label given when it was added
-    /// to the solver via `assert_and_track`.
+    /// to the solver via [`Z3Solver::assert_tracked`].
     pub assertions: Set<Text>,
 
     /// Whether this unsat core is minimal (no proper subset is UNSAT)
@@ -1811,11 +1781,6 @@ impl SolverStats {
         }
         self.fast_path_hits as f64 / self.total_checks as f64
     }
-}
-
-#[derive(Debug)]
-struct AssertionFrame {
-    pub num_assertions: usize,
 }
 
 // ==================== Model Extraction ====================

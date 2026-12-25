@@ -30,9 +30,7 @@ use verum_llvm::context::Context;
 use verum_llvm::memory_buffer::MemoryBuffer;
 use verum_llvm::module::{Linkage, Module};
 use verum_llvm::passes::PassBuilderOptions;
-use verum_llvm::targets::{
-    CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine, TargetTriple,
-};
+use verum_llvm::targets::{CodeModel, FileType, RelocMode, Target, TargetMachine, TargetTriple};
 use verum_llvm::types::BasicType;
 use verum_llvm::{AddressSpace, OptimizationLevel};
 
@@ -138,8 +136,7 @@ pub fn ensure_prebuilt_runtime(spec: &RuntimeArtifactSpec<'_>) -> Result<Prebuil
         ))
     })?;
 
-    static LLVM_INIT: std::sync::Once = std::sync::Once::new();
-    LLVM_INIT.call_once(|| Target::initialize_all(&InitializationConfig::default()));
+    super::target_triple::initialize_targets();
 
     let pid = std::process::id();
     let tmp_core = dir.join(format!("rt_core.o.tmp.{pid}"));
@@ -502,12 +499,12 @@ fn optimize_and_emit_member<'ctx>(
         _ => "default<O3>",
     };
     let pass_opts = PassBuilderOptions::create();
-    if let Err(e) = fresh.run_passes(passes, tm, pass_opts) {
-        tracing::warn!(
-            "runtime member pass pipeline '{}' failed ({e}); continuing unoptimized",
-            passes
-        );
-    }
+    fresh.run_passes(passes, tm, pass_opts).map_err(|error| {
+        LlvmLoweringError::internal(format!(
+            "LLVM optimization failed for runtime member {} with pipeline {passes:?}: {error}",
+            out_obj.display()
+        ))
+    })?;
 
     super::native_verify::verify(&fresh)?;
     tm.write_to_file(&fresh, FileType::Object, out_obj)

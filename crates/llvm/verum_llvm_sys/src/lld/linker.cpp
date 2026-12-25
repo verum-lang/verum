@@ -6,6 +6,7 @@
 // LLD stores active linker context in process-global state.
 
 #include "lld/Common/Driver.h"
+#include "lld/Common/Version.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Config/llvm-config.h"
@@ -15,6 +16,10 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
+
+static_assert(std::string_view(LLD_VERSION_STRING) == LLVM_VERSION_STRING,
+              "the installed LLD headers do not match the installed LLVM");
 
 #ifdef LLD_HAS_ELF
 LLD_HAS_DRIVER(elf)
@@ -79,6 +84,16 @@ static bool run_lld_locked(
 
     std::lock_guard<std::mutex> lock(g_lld_mutex);
 
+    // LLD's driver contract forbids re-entry after a failed recovery.
+    // Keep this flag under the same process-wide mutex as lldMain.
+    static bool reusable = true;
+    if (!reusable) {
+        result->stderr_data = copy_c_buffer(
+            "LLD requires a fresh compiler process after a failed recovery\n",
+            &result->stderr_size);
+        return false;
+    }
+
     llvm::SmallVector<const char*, 64> args(argv, argv + argc);
     std::string out_str;
     std::string err_str;
@@ -91,6 +106,7 @@ static bool run_lld_locked(
     err_os.flush();
 
     if (!res.canRunAgain) {
+        reusable = false;
         if (!err_str.empty() && err_str.back() != '\n') {
             err_str.push_back('\n');
         }
@@ -147,7 +163,10 @@ bool verum_lld_link_wasm(const char** argv, size_t argc, LinkResult* result) {
 #endif
 
 const char* verum_lld_version() {
-    return LLVM_VERSION_STRING;
+    // Query liblldCommon itself. The headers alone cannot identify the
+    // library the final host executable actually linked.
+    static const std::string version = lld::getLLDVersion();
+    return version.c_str();
 }
 
 } // extern "C"

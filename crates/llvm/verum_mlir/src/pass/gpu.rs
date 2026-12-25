@@ -14,5 +14,6 @@ verum_mlir_macro::passes!(
         mlirCreateGPUGpuNVVMAttachTarget,
         mlirCreateGPUGpuROCDLAttachTarget,
         mlirCreateGPUGpuSPIRVAttachTarget,
+        mlirCreateGPUGpuXeVMAttachTarget,
     ]
 );

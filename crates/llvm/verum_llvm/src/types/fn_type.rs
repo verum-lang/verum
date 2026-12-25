@@ -8,11 +8,10 @@ use verum_llvm_sys::prelude::LLVMTypeRef;
 use std::fmt::{self, Display};
 use std::mem::forget;
 
-use crate::AddressSpace;
 use crate::context::ContextRef;
 use crate::support::LLVMString;
 use crate::types::traits::AsTypeRef;
-use crate::types::{AnyType, BasicMetadataTypeEnum, BasicTypeEnum, PointerType, Type};
+use crate::types::{AnyType, BasicMetadataTypeEnum, BasicTypeEnum, Type};
 
 /// A `FunctionType` is the type of a function variable.
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -31,28 +30,6 @@ impl<'ctx> FunctionType<'ctx> {
         FunctionType {
             fn_type: Type::new(fn_type),
         }
-    }
-
-    /// Creates a `PointerType` with this `FunctionType` for its element type.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// // This example is ignored because LLVM 21 uses opaque pointers
-    /// // and get_element_type() no longer exists
-    /// use verum_llvm::context::Context;
-    /// use verum_llvm::AddressSpace;
-    ///
-    /// let context = Context::create();
-    /// let f32_type = context.f32_type();
-    /// let fn_type = f32_type.fn_type(&[], false);
-    /// let fn_ptr_type = fn_type.ptr_type(AddressSpace::default());
-    ///
-    /// assert_eq!(fn_ptr_type.get_element_type().into_function_type(), fn_type);
-    /// ```
-    #[deprecated(note = "LLVM 21 uses opaque pointers. Use Context::ptr_type instead.")]
-    pub fn ptr_type(self, address_space: AddressSpace) -> PointerType<'ctx> {
-        self.fn_type.ptr_type(address_space)
     }
 
     /// Determines whether or not a `FunctionType` is a variadic function.

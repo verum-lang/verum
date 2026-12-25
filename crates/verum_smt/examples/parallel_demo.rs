@@ -61,7 +61,7 @@ fn demo_portfolio_solving() {
                     }
                     _ => {}
                 }
-                solver.set_params(&params);
+                solver.set_params(&params).unwrap();
 
                 // Add constraints
                 for (x, y, expected) in &constraints {

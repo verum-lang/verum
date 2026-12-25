@@ -1688,16 +1688,16 @@ impl ProofSearchEngine {
         }
     }
 
-    fn solver_with_variants(&self, context: &Context) -> z3::Solver {
+    fn solver_with_variants(&self, context: &Context) -> Result<z3::Solver, z3::Error> {
         use z3::ast::{Ast, Dynamic};
-        let solver = context.solver();
+        let solver = context.solver()?;
         for owner in &self.local_distinct {
             // Registration and replacement maintain this subset of variant_map.
             let names = &self.variant_map[owner];
             let constants = Translator::variant_constants(owner.as_str(), names.iter().map(|n| n.as_str()));
             solver.assert(Dynamic::distinct(constants.as_slice()));
         }
-        solver
+        Ok(solver)
     }
 
     /// Register recursion metadata for a previously-registered variant
@@ -2068,7 +2068,7 @@ impl ProofSearchEngine {
         //  Unsat → no counterexample → goal is valid (proven).
         //  Sat → counterexample exists → goal is not valid.
         //  Unknown→ solver could not decide in its resource budget.
-        let solver = self.solver_with_variants(context);
+        let solver = self.solver_with_variants(context)?;
         solver.assert(z3_bool.not());
 
         // The AST path's query, on the SAME side channel the SMT-LIB
@@ -3991,7 +3991,9 @@ impl ProofSearchEngine {
         };
 
         // Create solver and check
-        let solver = self.solver_with_variants(context);
+        let solver = self
+            .solver_with_variants(context)
+            .map_err(|error| ProofError::TacticFailed(format!("Z3 parameters: {error}").into()))?;
 
         // Inject reflected user-function axioms (refinement
         // reflection). The registry is rendered as a single
@@ -4001,12 +4003,9 @@ impl ProofSearchEngine {
         // search instead of treating them as uninterpreted symbols.
         if !self.reflection_registry.is_empty() {
             let block = self.reflection_registry.to_smtlib_block();
-            // `from_string` parses SMT-LIB2 and adds every declare /
-            // assert it contains. Unknown sorts or operators in an
-            // axiom body leave the corresponding assertion inert —
-            // conservative: an axiom we can't translate doesn't fire
-            // rather than causing a spurious proof.
-            solver.from_string(block.as_str().to_string());
+            solver.load_smtlib2(block.as_str()).map_err(|error| {
+                ProofError::TacticFailed(format!("invalid reflected SMT-LIB: {error}").into())
+            })?;
         }
 
         // Inject stdlib-builtin axioms the translator accumulated
@@ -6749,7 +6748,9 @@ impl ProofSearchEngine {
         };
 
         // Create solver and check
-        let solver = self.solver_with_variants(context);
+        let solver = self
+            .solver_with_variants(context)
+            .map_err(|error| ProofError::TacticFailed(format!("Z3 parameters: {error}").into()))?;
         solver.assert(&z3_bool);
 
         match solver.check() {

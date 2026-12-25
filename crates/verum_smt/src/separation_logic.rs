@@ -1284,11 +1284,6 @@ impl SepLogicEncoder {
         let model = Z3HeapModel::new();
         let solver = Solver::new();
 
-        // Set timeout
-        let mut params = Params::new();
-        params.set_u32("timeout", config.entailment_timeout_ms as u32);
-        solver.set_params(&params);
-
         // Phase-not-realised tracing: two SepLogicConfig fields
         // are forward-looking — `enable_symbolic_execution`
         // (default true) would gate a symbolic-execution path
@@ -1942,6 +1937,15 @@ impl SepLogicEncoder {
 
         self.reset();
 
+        let mut params = Params::new();
+        params.set_u32(
+            "timeout",
+            self.config.entailment_timeout_ms.min(u32::MAX as u64) as u32,
+        );
+        self.solver.set_params(&params).map_err(|error| {
+            SepLogicError::SolverError(format!("Z3 parameters: {error}").into())
+        })?;
+
         let heap = self.model.fresh_heap("ent_heap");
         let alloc = self.model.fresh_allocated("ent_alloc");
 
@@ -2207,7 +2211,9 @@ impl SepLogicEncoder {
             "timeout",
             (self.config.entailment_timeout_ms / 4).max(500) as u32,
         );
-        disjoint_solver.set_params(&params);
+        disjoint_solver.set_params(&params).map_err(|error| {
+            SepLogicError::SolverError(format!("Z3 parameters: {error}").into())
+        })?;
 
         // For each pair of addresses, check if they could be equal
         for e1 in fp1 {
@@ -2232,7 +2238,7 @@ impl SepLogicEncoder {
                     }
                     SatResult::Unsat => {
                         // This pair is provably different, check next pair
-                        disjoint_solver.pop(1);
+                        disjoint_solver.pop(1).map_err(|error| SepLogicError::SolverError(format!("Z3 scope restoration: {error}").into()))?;
                     }
                     SatResult::Unknown => {
                         // Conservative: if we can't prove disjointness, assume not disjoint

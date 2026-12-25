@@ -456,7 +456,11 @@ impl SubsumptionChecker {
             "timeout",
             u32::try_from(self.smt_timeout_ms).unwrap_or(u32::MAX),
         );
-        solver.set_params(&params);
+        if let Err(error) = solver.set_params(&params) {
+            return SubsumptionResult::Unknown {
+                reason: format!("Z3 parameters: {error}"),
+            };
+        }
 
         // Translate expressions to Z3 (using global context).
         //

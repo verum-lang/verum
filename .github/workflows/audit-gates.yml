@@ -40,7 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install pinned Kani distribution and Rust runtime
         run: |
           curl --fail --location --silent --show-error \
@@ -89,7 +89,7 @@ jobs:
             --output "$RUNNER_TEMP/native-birth-ticket-replay"
       - name: Retain exact sources and verification results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-symbolic-replay
           path: |
@@ -110,10 +110,12 @@ jobs:
     # since it landed — reading as a cascade-cancel, never as itself.
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Initialize pinned Z3 sources
+        run: git submodule update --init --depth 1 -- vendor/z3
 
       - name: Cache cargo registry + target
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -167,7 +169,7 @@ jobs:
 
       - name: Upload audit reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: in-process-audit-reports
           path: core/target/audit-reports/
@@ -184,7 +186,9 @@ jobs:
     # exceeds 30 minutes on this runner.
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Initialize pinned Z3 sources
+        run: git submodule update --init --depth 1 -- vendor/z3
 
       - name: Install Lean 4 (elan)
         run: |
@@ -193,7 +197,7 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -210,7 +214,7 @@ jobs:
       # (measured on 0cfff93ee — local green, CI "build failed"). No
       # restore-keys: a source change means a cold, honest lake build.
       - name: Cache Lake build
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: verification/external/lean/.lake
           key: lake-${{ runner.os }}-${{ hashFiles('verification/external/lean/lean-toolchain', 'verification/external/lean/lakefile.toml', 'verification/external/lean/**/*.lean') }}
@@ -672,7 +676,7 @@ jobs:
 
       - name: Upload audit reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: differential-lean-audit-reports
           path: |
@@ -747,7 +751,9 @@ jobs:
     timeout-minutes: 90
     if: github.event_name == 'push'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Initialize pinned Z3 sources
+        run: git submodule update --init --depth 1 -- vendor/z3
 
       - name: Install Lean 4
         run: |
@@ -765,7 +771,7 @@ jobs:
 
       - name: Cache Isabelle distribution + HOL heap
         id: cache-isabelle
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             /opt/Isabelle2025-2
@@ -798,7 +804,7 @@ jobs:
         run: echo "/opt/Isabelle2025-2/bin" >> "$GITHUB_PATH"
 
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -815,7 +821,7 @@ jobs:
       # (measured on 0cfff93ee — local green, CI "build failed"). No
       # restore-keys: a source change means a cold, honest lake build.
       - name: Cache Lake build
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: verification/external/lean/.lake
           key: lake-${{ runner.os }}-${{ hashFiles('verification/external/lean/lean-toolchain', 'verification/external/lean/lakefile.toml', 'verification/external/lean/**/*.lean') }}
@@ -851,7 +857,7 @@ jobs:
 
       - name: Upload audit reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: external-prover-audit-reports
           path: core/target/audit-reports/

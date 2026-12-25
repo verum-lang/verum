@@ -95,18 +95,18 @@ impl Context {
     /// each fresh solver respects the most-recently-seen
     /// `ContextConfig`. Without these forwards every field
     /// except `timeout` was inert at this construction site.
-    pub fn solver(&self) -> z3::Solver {
+    pub fn solver(&self) -> Result<z3::Solver, z3::Error> {
         let solver = z3::Solver::new();
         let cfg = &self.inner.config;
         let mut params = z3::Params::new();
 
         if let Some(timeout) = cfg.timeout {
-            params.set_u32("timeout", timeout.as_millis() as u32);
+            params.set_u32("timeout", timeout.as_millis().clamp(1, u32::MAX as u128) as u32);
         }
         params.set_bool("unsat_core", cfg.unsat_core);
         params.set_bool("model", cfg.model_generation);
         params.set_bool("proof", cfg.proof_generation);
-        solver.set_params(&params);
+        solver.set_params(&params)?;
 
         if let Some(mb) = cfg.memory_limit_mb {
             z3::set_global_param("memory_max_size", &mb.to_string());
@@ -115,7 +115,7 @@ impl Context {
             z3::set_global_param("smt.random_seed", &seed.to_string());
         }
 
-        solver
+        Ok(solver)
     }
 
     /// Create a new optimizer instance.
@@ -129,8 +129,8 @@ impl Context {
     }
 
     /// Pop a scope from the solver stack.
-    pub fn pop(&self, solver: &z3::Solver) {
-        solver.pop(1);
+    pub fn pop(&self, solver: &z3::Solver) -> Result<(), z3::Error> {
+        solver.pop(1)
     }
 
     /// Reset the solver state.
@@ -469,7 +469,7 @@ mod tests {
         let mut cfg = ContextConfig::default();
         cfg.simplify = false;
         let ctx = Context::with_config(cfg);
-        let solver = ctx.solver();
+        let solver = ctx.solver().unwrap();
 
         let t = Bool::from_bool(true);
         ctx.assert(&solver, &t);
@@ -484,7 +484,7 @@ mod tests {
         // Result must remain equisatisfiable: a trivially-true
         // formula simplifies to true and the solver checks Sat.
         let ctx = Context::new();
-        let solver = ctx.solver();
+        let solver = ctx.solver().unwrap();
 
         // Construct a non-trivial formula that the simplifier can
         // reduce: `true && x = x`. Both sides are tautologies; the
@@ -513,7 +513,7 @@ mod tests {
         // still rejects.
         let ctx = Context::new();
         assert!(ctx.simplify_enabled());
-        let solver = ctx.solver();
+        let solver = ctx.solver().unwrap();
 
         let f = Bool::from_bool(false);
         ctx.assert(&solver, &f);

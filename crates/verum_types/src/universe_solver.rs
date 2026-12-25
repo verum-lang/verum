@@ -56,7 +56,9 @@ pub fn solve_with_limits(
     let mut parameters = Params::new();
     parameters.set_u32("timeout", limits.timeout_ms);
     parameters.set_u32("rlimit", limits.solver_steps);
-    solver.set_params(&parameters);
+    solver
+        .set_params(&parameters)
+        .map_err(|error| Text::from(format!("Z3 parameters: {error}")))?;
     let mut translation = Translation {
         variables: Map::new(),
         remaining_nodes: limits.max_expression_nodes,

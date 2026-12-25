@@ -1,7 +1,7 @@
 //! Low-level FFI bindings for MLIR C API.
 //!
-//! This crate provides raw bindings to the MLIR C API, built against the local
-//! LLVM installation in `llvm/install/`.
+//! These bindings use the same pinned SDK as LLVM and TableGen. Set
+//! `VERUM_LLVM_DIR` to an absolute prefix to override `llvm/install/`.
 //!
 //! For a safe, ergonomic API, use the `verum_mlir` crate instead.
 
@@ -53,3 +53,6 @@ mod tests {
         }
     }
 }
+
+/// Exact MLIR ABI verified by the build against the LLVM installation.
+pub const MLIR_VERSION: &str = env!("CARGO_PKG_VERSION");

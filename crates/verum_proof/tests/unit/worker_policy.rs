@@ -110,3 +110,21 @@ fn missing_installed_receipt_is_only_valid_for_an_actual_sandbox_refusal() {
         .is_err()
     );
 }
+
+#[test]
+fn monitor_initialization_failure_is_an_inconclusive_sandbox_refusal() {
+    let limits = ReplayLimits::default();
+    let report = report_failure(
+        Foundation::Intensional,
+        limits,
+        monitor_unavailable(sysinfo::Error::Unsupported),
+    );
+    assert!(!report.accepted);
+    assert!(report.is_consistent());
+    assert_eq!(report.outcome, ReplayOutcome::Inconclusive);
+    assert_eq!(report.worker.unwrap().installed, None);
+    let diagnostic = report.diagnostic.unwrap();
+    assert_eq!(diagnostic.stage, "process");
+    assert_eq!(diagnostic.code, "sandbox_unavailable");
+    assert!(diagnostic.message.contains("resident-memory monitor"));
+}

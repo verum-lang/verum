@@ -184,14 +184,14 @@ impl ProofGenerationConfig {
     ///
     /// Call this on every Solver involved in proof extraction so
     /// the per-call resource budget actually reaches the solver.
-    pub fn apply_to_z3_solver(&self, solver: &Solver) {
+    pub fn apply_to_z3_solver(&self, solver: &Solver) -> Result<(), z3::Error> {
         let mut params = z3::Params::new();
         params.set_bool("smt.core.minimize", self.minimize_unsat_cores);
         if self.extraction_timeout_ms > 0 {
             let clamped = self.extraction_timeout_ms.min(u32::MAX as u64) as u32;
             params.set_u32("timeout", clamped);
         }
-        solver.set_params(&params);
+        solver.set_params(&params)
     }
 
     /// Execute code with this proof generation configuration
@@ -2228,32 +2228,23 @@ impl ProofExtractor {
         goal: &Goal,
         strategy: &TacticCombinator,
     ) -> Maybe<ProofTerm> {
-        // Convert strategy to Z3 tactic
-        let tactic = self.combinator_to_tactic(strategy);
-
-        // Apply tactic to goal
-        let apply_result = match tactic.apply(goal, None) {
-            Ok(result) => result,
-            Err(_) => return Maybe::None,
-        };
-
-        // Extract proof from subgoals
-        // In Z3, when tactics succeed in proving, they produce empty goal lists
-        let subgoals = apply_result.list_subgoals();
-        let subgoal_list: List<Goal> = subgoals.collect();
-
-        if subgoal_list.is_empty() {
-            // Goal was proven - extract proof
-            // Note: Z3 doesn't directly expose proof from tactic application
-            // We construct a synthetic proof term representing the tactic application
-            Maybe::Some(ProofTerm::TheoryLemma {
-                theory: "tactic".to_text(),
-                lemma: format!("Proved via {:?}", strategy).into(),
-            })
-        } else {
-            // Goals remain - no proof found
-            Maybe::None
+        // An empty or closed tactic result is not a proof object. Ask the
+        // solver backed by this tactic for its actual proof of the original
+        // conjunction. Reasserting an approximated goal would lose precision.
+        if goal.get_precision() != z3::GoalPrec::Precise {
+            return None;
         }
+        let solver = self.combinator_to_tactic(strategy).solver();
+        for formula in goal.get_formulas() {
+            solver.assert(&formula);
+        }
+        if solver.check() != z3::SatResult::Unsat {
+            return None;
+        }
+        let native = solver.get_proof()?;
+        let (proof, validation) =
+            self.extract_proof_with_validation(&Dynamic::from_ast(&native))?;
+        validation.is_valid.then_some(proof)
     }
 
     /// Convert TacticCombinator to Z3 Tactic
@@ -3894,20 +3885,20 @@ mod tests {
         // Default: minimize=false, timeout_ms=0 (unbounded). The
         // method must succeed without setting any timeout param.
         let default_cfg = ProofGenerationConfig::default();
-        default_cfg.apply_to_z3_solver(&solver);
+        default_cfg.apply_to_z3_solver(&solver).unwrap();
 
         // minimize=true, timeout=10s — both must reach the solver.
         let mut cfg2 = ProofGenerationConfig::default();
         cfg2.minimize_unsat_cores = true;
         cfg2.extraction_timeout_ms = 10_000;
-        cfg2.apply_to_z3_solver(&solver);
+        cfg2.apply_to_z3_solver(&solver).unwrap();
 
         // Saturating clamp: u64::MAX must not panic during the
         // u32 conversion — gets clamped to u32::MAX milliseconds
         // (which is ~49 days, well past anything Z3 would honour).
         let mut cfg3 = ProofGenerationConfig::default();
         cfg3.extraction_timeout_ms = u64::MAX;
-        cfg3.apply_to_z3_solver(&solver);
+        cfg3.apply_to_z3_solver(&solver).unwrap();
     }
 
     #[test]
@@ -3931,7 +3922,7 @@ mod tests {
             validate_on_extract: false,
             extraction_timeout_ms: 0, // 0 = no timeout
         };
-        cfg.apply_to_z3_solver(&solver);
+        cfg.apply_to_z3_solver(&solver).unwrap();
 
         // Solver should still respond to a trivial check — no
         // hidden zero-timeout poisoning from the gate path.

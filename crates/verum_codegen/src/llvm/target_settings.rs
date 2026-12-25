@@ -4,7 +4,7 @@ use verum_common::Text;
 use verum_llvm::{
     OptimizationLevel,
     context::Context,
-    targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine, TargetTriple},
+    targets::{CodeModel, RelocMode, Target, TargetMachine, TargetTriple},
 };
 
 /// Owned target settings; no leaked host strings or architecture-name heuristics.
@@ -64,8 +64,27 @@ impl TargetSettings {
 
     /// Construct a validated machine using the same selection as code emission.
     pub fn machine(&self) -> Result<TargetMachine> {
-        static INIT: std::sync::Once = std::sync::Once::new();
-        INIT.call_once(|| Target::initialize_all(&InitializationConfig::default()));
+        self.machine_with_options(OptimizationLevel::None, RelocMode::Default)
+    }
+
+    /// Construct the same validated target with explicit native emission options.
+    pub fn machine_with_options(
+        &self,
+        level: OptimizationLevel,
+        relocation: RelocMode,
+    ) -> Result<TargetMachine> {
+        for (field, value) in [
+            ("target triple", &self.triple),
+            ("CPU", &self.cpu),
+            ("features", &self.features),
+        ] {
+            if value.as_str().contains('\0') {
+                return Err(LlvmLoweringError::unsupported(format!(
+                    "interior NUL in {field}"
+                )));
+            }
+        }
+        super::target_triple::initialize_targets();
         let triple = TargetTriple::create(&self.triple);
         let target = Target::from_triple(&triple)
             .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?;
@@ -80,8 +99,8 @@ impl TargetSettings {
                 &triple,
                 &self.cpu,
                 &self.features,
-                OptimizationLevel::None,
-                RelocMode::Default,
+                level,
+                relocation,
                 CodeModel::Default,
             )
             .ok_or_else(|| LlvmLoweringError::unsupported("target has no machine backend"))

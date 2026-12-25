@@ -96,7 +96,7 @@ pub struct SourceReport {
 }
 
 pub fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 pub fn elaborator_identity() -> &'static str {
     env!("VERUM_SOURCE_ELABORATOR")

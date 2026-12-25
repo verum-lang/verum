@@ -176,6 +176,7 @@ fn native_probe(
     let engine = executable
         .create_jit_execution_engine(OptimizationLevel::None)
         .map_err(|error| Text::from(format!("JIT: {error}")))?;
+    let executable = engine.module();
     for name in ["verum_cbgr_allocate", "verum_checked_malloc"] {
         engine.add_global_mapping(
             &executable

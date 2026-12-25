@@ -75,9 +75,12 @@ TableGenRecordRef tableGenRecordKeeperGetDef(TableGenRecordKeeperRef rk_ref,
 TableGenRecordVectorRef
 tableGenRecordKeeperGetAllDerivedDefinitions(TableGenRecordKeeperRef rk_ref,
                                              TableGenStringRef className);
+TableGenRecordVectorRef tableGenRecordKeeperGetAllDerivedDefinitionsIfDefined(
+    TableGenRecordKeeperRef rk_ref, TableGenStringRef className);
 
 TableGenRecordRef tableGenRecordVectorGet(TableGenRecordVectorRef vec_ref,
                                           size_t index);
+size_t tableGenRecordVectorSize(TableGenRecordVectorRef vec_ref);
 void tableGenRecordVectorFree(TableGenRecordVectorRef vec_ref);
 
 TableGenRecordKeeperIteratorRef
@@ -111,6 +114,12 @@ void tableGenRecordPrint(TableGenRecordRef record_ref,
                          TableGenStringCallback callback, void *userData);
 void tableGenRecordDump(TableGenRecordRef record_ref);
 TableGenSourceLocationRef tableGenRecordGetLoc(TableGenRecordRef record_ref);
+size_t tableGenRecordGetNumTemplateArgs(TableGenRecordRef record_ref);
+TableGenStringRef tableGenRecordGetTemplateArgName(TableGenRecordRef record_ref,
+                                                   size_t index);
+size_t tableGenRecordGetNumSuperClasses(TableGenRecordRef record_ref);
+TableGenRecordRef tableGenRecordGetSuperClass(TableGenRecordRef record_ref,
+                                              size_t index);
 
 // LLVM RecordVal
 TableGenStringRef tableGenRecordValGetName(TableGenRecordValRef rv_ref);
@@ -129,10 +138,8 @@ TableGenSourceLocationRef tableGenRecordValGetLoc(TableGenRecordValRef rv_ref);
 char *tableGenRecordValGetValAsNewString(TableGenRecordValRef rv_ref);
 TableGenBool tableGenRecordValGetValAsBit(TableGenRecordValRef rv_ref,
                                           int8_t *bit);
-int8_t *tableGenRecordValGetValAsBits(TableGenRecordValRef rv_ref, size_t *len);
 TableGenBool tableGenRecordValGetValAsInt(TableGenRecordValRef rv_ref,
                                           int64_t *integer);
-TableGenRecordRef tableGenRecordValGetValAsRecord(TableGenRecordValRef rv_ref);
 TableGenRecordRef
 tableGenRecordValGetValAsDefRecord(TableGenRecordValRef rv_ref);
 
@@ -141,6 +148,7 @@ TableGenRecTyKind tableGenListRecordGetType(TableGenRecordValRef rv_ref);
 TableGenTypedInitRef tableGenListRecordGet(TableGenTypedInitRef rv_ref,
                                            size_t index);
 size_t tableGenListRecordNumElements(TableGenTypedInitRef rv_ref);
+TableGenRecTyKind tableGenListInitGetElementType(TableGenTypedInitRef ti);
 
 // LLVM DagType
 TableGenRecordRef tableGenDagRecordOperator(TableGenTypedInitRef rv_ref);
@@ -153,10 +161,10 @@ size_t tableGenDagRecordNumArgs(TableGenTypedInitRef rv_ref);
 // Utility
 TableGenRecTyKind tableGenInitRecType(TableGenTypedInitRef ti);
 TableGenBool tableGenBitInitGetValue(TableGenTypedInitRef ti, int8_t *bit);
-int8_t *tableGenBitsInitGetValue(TableGenTypedInitRef ti, size_t *len);
 TableGenBool tableGenBitsInitGetNumBits(TableGenTypedInitRef ti, size_t *len);
 TableGenTypedInitRef tableGenBitsInitGetBitInit(TableGenTypedInitRef ti,
                                                 size_t index);
+uint64_t tableGenBitsInitConvertKnownBitsToInt(TableGenTypedInitRef ti);
 TableGenBool tableGenIntInitGetValue(TableGenTypedInitRef ti, int64_t *integer);
 TableGenStringRef tableGenStringInitGetValue(TableGenTypedInitRef ti);
 char *tableGenStringInitGetValueNewString(TableGenTypedInitRef ti);
@@ -173,11 +181,87 @@ TableGenSourceLocationRef tableGenSourceLocationNull();
 TableGenSourceLocationRef
 tableGenSourceLocationClone(TableGenSourceLocationRef loc_ref);
 
+// VarBitInit support (variable bit references in BitsInit fields)
+TableGenBool tableGenBitInitIsVarBit(TableGenTypedInitRef ti);
+TableGenStringRef tableGenVarBitInitGetVarName(TableGenTypedInitRef ti);
+size_t tableGenVarBitInitGetBitNum(TableGenTypedInitRef ti);
+
 // Memory
 void tableGenSourceLocationFree(TableGenSourceLocationRef loc_ref);
-void tableGenBitArrayFree(int8_t bit_array[]);
 void tableGenStringFree(const char *str);
 void tableGenStringArrayFree(const char **str_array);
+
+// Record typed value accessors
+TableGenBool tableGenRecordGetValueAsInt(TableGenRecordRef record_ref,
+                                         TableGenStringRef name, int64_t *out);
+TableGenStringRef tableGenRecordGetValueAsString(TableGenRecordRef record_ref,
+                                                 TableGenStringRef name);
+TableGenBool tableGenRecordGetValueAsBit(TableGenRecordRef record_ref,
+                                         TableGenStringRef name, int8_t *out);
+TableGenRecordRef tableGenRecordGetValueAsDef(TableGenRecordRef record_ref,
+                                              TableGenStringRef name);
+TableGenTypedInitRef tableGenRecordGetValueAsDag(TableGenRecordRef record_ref,
+                                                 TableGenStringRef name);
+TableGenTypedInitRef
+tableGenRecordGetValueAsBitsInit(TableGenRecordRef record_ref,
+                                 TableGenStringRef name);
+TableGenTypedInitRef
+tableGenRecordGetValueAsListInit(TableGenRecordRef record_ref,
+                                 TableGenStringRef name);
+TableGenRecordVectorRef
+tableGenRecordGetValueAsListOfDefs(TableGenRecordRef record_ref,
+                                   TableGenStringRef name);
+TableGenBool tableGenRecordGetValueAsListOfInts(TableGenRecordRef record_ref,
+                                                TableGenStringRef name,
+                                                int64_t **out, size_t *out_len);
+TableGenBool tableGenRecordGetValueAsListOfStrings(TableGenRecordRef record_ref,
+                                                   TableGenStringRef name,
+                                                   TableGenStringRef **out,
+                                                   size_t *out_len);
+TableGenBool
+tableGenRecordGetValueAsOptionalString(TableGenRecordRef record_ref,
+                                       TableGenStringRef name,
+                                       TableGenStringRef *out);
+TableGenRecordRef
+tableGenRecordGetValueAsOptionalDef(TableGenRecordRef record_ref,
+                                    TableGenStringRef name);
+TableGenBool tableGenRecordIsValueUnset(TableGenRecordRef record_ref,
+                                        TableGenStringRef name);
+void tableGenIntArrayFree(int64_t *arr);
+void tableGenStringRefArrayFree(TableGenStringRef *arr);
+
+// Record identity/metadata
+TableGenBool tableGenRecordIsClass(TableGenRecordRef record_ref);
+TableGenTypedInitRef tableGenRecordGetDefInit(TableGenRecordRef record_ref);
+unsigned tableGenRecordGetID(TableGenRecordRef record_ref);
+TableGenTypedInitRef tableGenRecordGetNameInit(TableGenRecordRef record_ref);
+TableGenBool tableGenRecordHasDirectSuperClass(TableGenRecordRef record_ref,
+                                               TableGenRecordRef super_ref);
+
+// RecTy detail accessors
+size_t tableGenRecordValGetBitsWidth(TableGenRecordValRef rv_ref);
+TableGenRecTyKind
+tableGenRecordValGetListElementType(TableGenRecordValRef rv_ref);
+size_t tableGenRecordRecTyGetNumClasses(TableGenRecordRef record_ref);
+TableGenRecordRef tableGenRecordRecTyGetClass(TableGenRecordRef record_ref,
+                                              size_t index);
+TableGenBool tableGenRecordRecTyIsSubClassOf(TableGenRecordRef record_ref,
+                                             TableGenRecordRef class_ref);
+
+// RecordVal accessors
+TableGenBool tableGenRecordValIsTemplateArg(TableGenRecordValRef rv_ref);
+TableGenBool tableGenRecordValIsNonconcreteOK(TableGenRecordValRef rv_ref);
+
+// DagInit accessors
+size_t tableGenDagRecordGetArgNo(TableGenTypedInitRef dag_ref,
+                                 TableGenStringRef name);
+
+// RecordKeeper accessors
+TableGenStringRef
+tableGenRecordKeeperGetInputFilename(TableGenRecordKeeperRef rk_ref);
+TableGenTypedInitRef
+tableGenRecordKeeperGetGlobal(TableGenRecordKeeperRef rk_ref,
+                              TableGenStringRef name);
 
 #ifdef __cplusplus
 }

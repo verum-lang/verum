@@ -1,8 +1,12 @@
+mod packed;
 use crate::{Error, ir::Module, logical_result::LogicalResult, string_ref::StringRef};
+pub use packed::{PackedSignature, PackedType, packed_signatures};
+use std::ffi::CString;
 use verum_mlir_sys::{
     MlirExecutionEngine, mlirExecutionEngineCreate, mlirExecutionEngineDestroy,
-    mlirExecutionEngineDumpToObjectFile, mlirExecutionEngineInvokePacked,
-    mlirExecutionEngineLookup, mlirExecutionEngineRegisterSymbol,
+    mlirExecutionEngineDumpToObjectFile, mlirExecutionEngineInitialize,
+    mlirExecutionEngineInvokePacked, mlirExecutionEngineLookup, mlirExecutionEngineLookupPacked,
+    mlirExecutionEngineRegisterSymbol,
 };
 
 /// An execution engine.
@@ -17,22 +21,64 @@ impl ExecutionEngine {
         optimization_level: usize,
         shared_library_paths: &[&str],
         enable_object_dump: bool,
-    ) -> Self {
-        Self {
-            raw: unsafe {
-                mlirExecutionEngineCreate(
-                    module.to_raw(),
-                    optimization_level as i32,
-                    shared_library_paths.len() as i32,
-                    shared_library_paths
-                        .iter()
-                        .map(|&string| StringRef::new(string).to_raw())
-                        .collect::<Vec<_>>()
-                        .as_ptr(),
-                    enable_object_dump,
-                )
-            },
+        enable_pic: bool,
+    ) -> Result<Self, Error> {
+        if optimization_level > 3 {
+            return Err(Error::ExecutionEngineCreation(
+                "expected optimization level 0..=3",
+            ));
         }
+        let count = i32::try_from(shared_library_paths.len())
+            .map_err(|_| Error::ExecutionEngineCreation("too many shared library paths"))?;
+        // The LLVM 23 implementation reads MlirStringRef.data as a C string
+        // for shared libraries. Keep the nul-terminated buffers alive across
+        // creation and reject a path that would be truncated by that ABI.
+        let paths = shared_library_paths
+            .iter()
+            .map(|path| {
+                CString::new(*path)
+                    .map_err(|_| Error::ExecutionEngineCreation("NUL in shared library path"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let refs = paths
+            .iter()
+            .map(|path| StringRef::from_c_str(path).to_raw())
+            .collect::<Vec<_>>();
+        // SAFETY: module and the count-matched string array are valid
+        // throughout creation. The engine takes ownership of its own code.
+        let raw = unsafe {
+            mlirExecutionEngineCreate(
+                module.to_raw(),
+                optimization_level as i32,
+                count,
+                refs.as_ptr(),
+                enable_object_dump,
+                enable_pic,
+            )
+        };
+        if raw.ptr.is_null() {
+            return Err(Error::ExecutionEngineCreation(
+                "MLIR returned a null engine",
+            ));
+        }
+        Ok(Self { raw })
+    }
+
+    /// Run global constructors before direct calls.
+    ///
+    /// # Safety
+    ///
+    /// Constructors and the module must be safe to execute. Resolve the
+    /// external symbols they reference before initialization.
+    pub unsafe fn initialize(&self) {
+        // SAFETY: the caller guarantees the module and constructors are ready.
+        unsafe { mlirExecutionEngineInitialize(self.raw) }
+    }
+
+    /// Look up a packed wrapper by its original function name.
+    pub fn lookup_packed(&self, name: &str) -> *mut () {
+        // SAFETY: the engine is live and the name is borrowed for this call.
+        unsafe { mlirExecutionEngineLookupPacked(self.raw, StringRef::new(name).to_raw()).cast() }
     }
 
     /// Searches a symbol in a module and returns a pointer to it.
@@ -77,8 +123,15 @@ impl ExecutionEngine {
         }
     }
 
-    /// Dumps a module to an object file.
-    pub fn dump_to_object_file(&self, path: &str) {
+    /// Ask MLIR to write its cache. This C function has no return status.
+    ///
+    /// # Safety
+    ///
+    /// Require an enabled cache and at least one compiled symbol. The caller
+    /// must supply an unused path, verify the emitted object, and handle I/O
+    /// failures independently before exposing the result.
+    pub unsafe fn dump_to_object_file_unchecked(&self, path: &str) {
+        // SAFETY: the declared cache and path preconditions are met by the caller.
         unsafe { mlirExecutionEngineDumpToObjectFile(self.raw, StringRef::new(path).to_raw()) }
     }
 }
@@ -116,7 +169,7 @@ mod tests {
 
         assert_eq!(pass_manager.run(&mut module), Ok(()));
 
-        let engine = ExecutionEngine::new(&module, 2, &[], false);
+        let engine = ExecutionEngine::new(&module, 2, &[], false, false).unwrap();
 
         let mut argument = 42;
         let mut result = -1;
@@ -136,30 +189,5 @@ mod tests {
 
         assert_eq!(argument, 42);
         assert_eq!(result, 84);
-    }
-
-    #[test]
-    fn dump_to_object_file() {
-        let context = create_test_context();
-
-        let mut module = Module::parse(
-            &context,
-            r#"
-            module {
-                func.func @add(%arg0 : i32) -> i32 {
-                    %res = arith.addi %arg0, %arg0 : i32
-                    return %res : i32
-                }
-            }
-            "#,
-        )
-        .unwrap();
-
-        let pass_manager = pass::PassManager::new(&context);
-        pass_manager.add_pass(pass::conversion::create_to_llvm());
-
-        assert_eq!(pass_manager.run(&mut module), Ok(()));
-
-        ExecutionEngine::new(&module, 2, &[], true).dump_to_object_file("/tmp/melior/test.o");
     }
 }

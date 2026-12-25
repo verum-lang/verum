@@ -1,21 +1,18 @@
 use verum_llvm_sys::target::{
     LLVMABIAlignmentOfType, LLVMABISizeOfType, LLVMByteOrder, LLVMByteOrdering,
-    LLVMCallFrameAlignmentOfType, LLVMCopyStringRepOfTargetData, LLVMCreateTargetData,
-    LLVMDisposeTargetData, LLVMElementAtOffset, LLVMIntPtrTypeForASInContext,
-    LLVMIntPtrTypeInContext, LLVMOffsetOfElement, LLVMPointerSize, LLVMPointerSizeForAS,
-    LLVMPreferredAlignmentOfGlobal, LLVMPreferredAlignmentOfType, LLVMSizeOfTypeInBits,
-    LLVMStoreSizeOfType, LLVMTargetDataRef,
+    LLVMCallFrameAlignmentOfType, LLVMCreateTargetData, LLVMDisposeTargetData, LLVMElementAtOffset,
+    LLVMOffsetOfElement, LLVMPointerSize, LLVMPointerSizeForAS, LLVMPreferredAlignmentOfGlobal,
+    LLVMPreferredAlignmentOfType, LLVMSizeOfTypeInBits, LLVMStoreSizeOfType, LLVMTargetDataRef,
 };
 use verum_llvm_sys::target_machine::LLVMCreateTargetDataLayout;
 use verum_llvm_sys::target_machine::{
-    LLVMAddAnalysisPasses, LLVMCodeGenFileType, LLVMCodeModel, LLVMCreateTargetMachine,
-    LLVMDisposeTargetMachine, LLVMGetDefaultTargetTriple, LLVMGetFirstTarget, LLVMGetNextTarget,
-    LLVMGetTargetDescription, LLVMGetTargetFromName, LLVMGetTargetFromTriple,
-    LLVMGetTargetMachineCPU, LLVMGetTargetMachineFeatureString, LLVMGetTargetMachineTarget,
-    LLVMGetTargetMachineTriple, LLVMGetTargetName, LLVMRelocMode, LLVMSetTargetMachineAsmVerbosity,
-    LLVMTargetHasAsmBackend, LLVMTargetHasJIT, LLVMTargetHasTargetMachine,
-    LLVMTargetMachineEmitToFile, LLVMTargetMachineEmitToMemoryBuffer, LLVMTargetMachineRef,
-    LLVMTargetRef,
+    LLVMCodeGenFileType, LLVMCodeModel, LLVMCreateTargetMachine, LLVMDisposeTargetMachine,
+    LLVMGetDefaultTargetTriple, LLVMGetFirstTarget, LLVMGetNextTarget, LLVMGetTargetDescription,
+    LLVMGetTargetFromName, LLVMGetTargetFromTriple, LLVMGetTargetMachineCPU,
+    LLVMGetTargetMachineFeatureString, LLVMGetTargetMachineTarget, LLVMGetTargetMachineTriple,
+    LLVMGetTargetName, LLVMRelocMode, LLVMSetTargetMachineAsmVerbosity, LLVMTargetHasAsmBackend,
+    LLVMTargetHasJIT, LLVMTargetHasTargetMachine, LLVMTargetMachineEmitToFile,
+    LLVMTargetMachineEmitToMemoryBuffer, LLVMTargetMachineRef, LLVMTargetRef,
 };
 
 use once_cell::sync::Lazy;
@@ -28,20 +25,17 @@ use verum_llvm_sys::target_machine::{
     LLVMTargetMachineOptionsSetRelocMode,
 };
 
-use crate::context::AsContextRef;
 use crate::data_layout::DataLayout;
 use crate::memory_buffer::MemoryBuffer;
 use crate::module::Module;
-use crate::passes::PassManager;
 use crate::support::{LLVMString, to_c_str};
-use crate::types::{AnyType, AsTypeRef, IntType, StructType};
+use crate::types::{AnyType, AsTypeRef, StructType};
 use crate::values::{AsValueRef, GlobalValue};
 use crate::{AddressSpace, OptimizationLevel};
 
 use std::default::Default;
 use std::ffi::CStr;
 use std::fmt;
-use std::mem::MaybeUninit;
 use std::path::Path;
 use std::ptr;
 
@@ -185,7 +179,6 @@ impl fmt::Display for TargetTriple {
 
 static TARGET_LOCK: Lazy<RwLock<()>> = Lazy::new(|| RwLock::new(()));
 
-// NOTE: Versions verified as target-complete: 3.6, 3.7, 3.8, 3.9, 4.0
 #[derive(Debug, Eq, PartialEq)]
 pub struct Target {
     target: LLVMTargetRef,
@@ -540,7 +533,7 @@ impl Target {
             let _guard = TARGET_LOCK.write().unwrap_or_else(|e| e.into_inner());
             let code = unsafe { LLVM_InitializeNativeTarget() };
 
-            if code == 1 {
+            if code != 0 {
                 return Err("Unknown error in initializing native target".into());
             }
         }
@@ -549,7 +542,7 @@ impl Target {
             let _guard = TARGET_LOCK.write().unwrap_or_else(|e| e.into_inner());
             let code = unsafe { LLVM_InitializeNativeAsmPrinter() };
 
-            if code == 1 {
+            if code != 0 {
                 return Err("Unknown error in initializing native asm printer".into());
             }
         }
@@ -558,7 +551,7 @@ impl Target {
             let _guard = TARGET_LOCK.write().unwrap_or_else(|e| e.into_inner());
             let code = unsafe { LLVM_InitializeNativeAsmParser() };
 
-            if code == 1 {
+            if code != 0 {
                 // REVIEW: Does parser need to go before printer?
                 return Err("Unknown error in initializing native asm parser".into());
             }
@@ -568,7 +561,7 @@ impl Target {
             let _guard = TARGET_LOCK.write().unwrap_or_else(|e| e.into_inner());
             let code = unsafe { LLVM_InitializeNativeDisassembler() };
 
-            if code == 1 {
+            if code != 0 {
                 return Err("Unknown error in initializing native disassembler".into());
             }
         }
@@ -723,21 +716,18 @@ impl Target {
 
     pub fn from_triple(triple: &TargetTriple) -> Result<Self, LLVMString> {
         let mut target = ptr::null_mut();
-        let mut err_string = MaybeUninit::uninit();
-
-        let code = {
-            let _guard = TARGET_LOCK.read().unwrap_or_else(|e| e.into_inner());
-            unsafe {
-                LLVMGetTargetFromTriple(triple.as_ptr(), &mut target, err_string.as_mut_ptr())
-            }
-        };
-
-        if code == 1 {
-            unsafe {
-                return Err(LLVMString::new(err_string.assume_init()));
-            }
+        let mut message = ptr::null_mut();
+        let _guard = TARGET_LOCK.read().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the triple stays live, the registry is read-locked and LLVM
+        // transfers the optional diagnostic to the caller.
+        unsafe {
+            let status = LLVMGetTargetFromTriple(triple.as_ptr(), &mut target, &mut message);
+            LLVMString::check_status(status, message, c"LLVM target lookup failed")?;
         }
-
+        if target.is_null() {
+            return Err(LLVMString::create_from_c_str(c"LLVM returned no target"));
+        }
+        // SAFETY: the target is a non-null entry in LLVM's global registry.
         unsafe { Ok(Target::new(target)) }
     }
 
@@ -874,12 +864,6 @@ impl TargetMachine {
         unsafe { LLVMSetTargetMachineAsmVerbosity(self.target_machine, verbosity as i32) }
     }
 
-    /// Adds target-specific analysis passes to the pass manager. Kept on TargetMachine
-    /// because it requires target-specific knowledge.
-    pub fn add_analysis_passes<T>(&self, pass_manager: &PassManager<T>) {
-        unsafe { LLVMAddAnalysisPasses(self.target_machine, pass_manager.pass_manager) }
-    }
-
     /// Writes a `TargetMachine` to a `MemoryBuffer`.
     ///
     /// # Example
@@ -920,28 +904,20 @@ impl TargetMachine {
         module: &Module,
         file_type: FileType,
     ) -> Result<MemoryBuffer, LLVMString> {
-        let mut memory_buffer = ptr::null_mut();
-        let mut err_string = MaybeUninit::uninit();
-        let return_code = unsafe {
-            let module_ptr = module.module.get();
-            let file_type_ptr = file_type.as_llvm_file_type();
-
-            LLVMTargetMachineEmitToMemoryBuffer(
+        let mut buffer = ptr::null_mut();
+        let mut message = ptr::null_mut();
+        // SAFETY: both handles stay live and the initialized slots receive
+        // uniquely owned LLVM allocations even on the error path.
+        unsafe {
+            let status = LLVMTargetMachineEmitToMemoryBuffer(
                 self.target_machine,
-                module_ptr,
-                file_type_ptr,
-                err_string.as_mut_ptr(),
-                &mut memory_buffer,
-            )
-        };
-
-        if return_code == 1 {
-            unsafe {
-                return Err(LLVMString::new(err_string.assume_init()));
-            }
+                module.module.get(),
+                file_type.as_llvm_file_type(),
+                &mut message,
+                &mut buffer,
+            );
+            MemoryBuffer::from_output(status, message, buffer, c"LLVM memory emission failed")
         }
-
-        unsafe { Ok(MemoryBuffer::new(memory_buffer)) }
     }
 
     /// Saves a `TargetMachine` to a file.
@@ -988,33 +964,20 @@ impl TargetMachine {
         file_type: FileType,
         path: &Path,
     ) -> Result<(), LLVMString> {
-        let path = path
-            .to_str()
-            .expect("Did not find a valid Unicode path string");
-        let path_c_string = to_c_str(path);
-        let mut err_string = MaybeUninit::uninit();
-        let return_code = unsafe {
-            // REVIEW: Why does LLVM need a mutable ptr to path...?
-            let module_ptr = module.module.get();
-            let path_ptr = path_c_string.as_ptr() as *mut _;
-            let file_type_ptr = file_type.as_llvm_file_type();
-
-            LLVMTargetMachineEmitToFile(
+        let path = crate::support::llvm_path(path)?;
+        let mut message = ptr::null_mut();
+        // SAFETY: LLVM reads the path synchronously and transfers ownership
+        // of any diagnostic. Both module and target machine outlive the call.
+        unsafe {
+            let status = LLVMTargetMachineEmitToFile(
                 self.target_machine,
-                module_ptr,
-                path_ptr,
-                file_type_ptr,
-                err_string.as_mut_ptr(),
-            )
-        };
-
-        if return_code == 1 {
-            unsafe {
-                return Err(LLVMString::new(err_string.assume_init()));
-            }
+                module.module.get(),
+                path.as_ptr(),
+                file_type.as_llvm_file_type(),
+                &mut message,
+            );
+            LLVMString::check_status(status, message, c"LLVM file emission failed")
         }
-
-        Ok(())
     }
 }
 
@@ -1047,47 +1010,9 @@ impl TargetData {
         self.target_data
     }
 
-    /// Gets the `IntType` representing a bit width of a pointer. It will be assigned the referenced context.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// use verum_llvm::OptimizationLevel;
-    /// use verum_llvm::context::Context;
-    /// use verum_llvm::targets::{InitializationConfig, Target};
-    ///
-    /// Target::initialize_native(&InitializationConfig::default()).expect("Failed to initialize native target");
-    ///
-    /// let context = Context::create();
-    /// let module = context.create_module("sum");
-    /// let execution_engine = module.create_jit_execution_engine(OptimizationLevel::None).unwrap();
-    /// let target_data = execution_engine.get_target_data();
-    /// let int_type = target_data.ptr_sized_int_type_in_context(&context, None);
-    /// ```
-    #[deprecated(
-        note = "This method will be removed in the future. Please use Context::ptr_sized_int_type instead."
-    )]
-    pub fn ptr_sized_int_type_in_context<'ctx>(
-        &self,
-        context: impl AsContextRef<'ctx>,
-        address_space: Option<AddressSpace>,
-    ) -> IntType<'ctx> {
-        let int_type_ptr = match address_space {
-            Some(address_space) => unsafe {
-                LLVMIntPtrTypeForASInContext(
-                    context.as_ctx_ref(),
-                    self.target_data,
-                    address_space.0,
-                )
-            },
-            None => unsafe { LLVMIntPtrTypeInContext(context.as_ctx_ref(), self.target_data) },
-        };
-
-        unsafe { IntType::new(int_type_ptr) }
-    }
-
     pub fn get_data_layout(&self) -> DataLayout {
-        unsafe { DataLayout::new_owned(LLVMCopyStringRepOfTargetData(self.target_data)) }
+        // SAFETY: self owns the target data for the duration of the copy.
+        unsafe { DataLayout::copy_from(self.target_data) }
     }
 
     // REVIEW: Does this only work if Sized?

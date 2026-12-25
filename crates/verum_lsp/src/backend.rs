@@ -366,6 +366,17 @@ impl Backend {
         self.checks.refresh_project();
     }
 
+    /// Recover an embedded client after its file watcher loses changes.
+    /// Keep open editor overlays authoritative while forgetting disk state.
+    pub async fn rescan_workspace(&self) {
+        let guard = self.project_gate.clone().lock_owned().await;
+        self.project.lock().invalidate_disk_cache();
+        self.refresh_project();
+        self.running_checks()
+            .publish_project_diagnostics(guard)
+            .await;
+    }
+
     /// Start lazily, as embedders can construct the backend outside a runtime.
     /// The session owns both tasks, which hold no reference back to the backend.
     fn running_checks(&self) -> &Checks {

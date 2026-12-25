@@ -1,11 +1,10 @@
 use verum_llvm_sys::core::{LLVMConstVector, LLVMGetVectorSize};
 use verum_llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
 
-use crate::AddressSpace;
 use crate::context::ContextRef;
 use crate::support::LLVMString;
 use crate::types::enums::BasicMetadataTypeEnum;
-use crate::types::{ArrayType, BasicTypeEnum, FunctionType, PointerType, Type, traits::AsTypeRef};
+use crate::types::{ArrayType, BasicTypeEnum, FunctionType, Type, traits::AsTypeRef};
 use crate::values::{ArrayValue, BasicValue, IntValue, VectorValue};
 
 use std::fmt::{self, Display};
@@ -166,28 +165,6 @@ impl<'ctx> VectorType<'ctx> {
     /// ```
     pub fn get_element_type(self) -> BasicTypeEnum<'ctx> {
         self.vec_type.get_element_type().as_basic_type_enum()
-    }
-
-    /// Creates a `PointerType` with this `VectorType` for its element type.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// // This example is ignored because LLVM 21 uses opaque pointers
-    /// // and get_element_type() no longer exists
-    /// use verum_llvm::context::Context;
-    /// use verum_llvm::AddressSpace;
-    ///
-    /// let context = Context::create();
-    /// let f32_type = context.f32_type();
-    /// let f32_vec_type = f32_type.vec_type(3);
-    /// let f32_vec_ptr_type = f32_vec_type.ptr_type(AddressSpace::default());
-    ///
-    /// assert_eq!(f32_vec_ptr_type.get_element_type().into_vector_type(), f32_vec_type);
-    /// ```
-    #[deprecated(note = "LLVM 21 uses opaque pointers. Use Context::ptr_type instead.")]
-    pub fn ptr_type(self, address_space: AddressSpace) -> PointerType<'ctx> {
-        self.vec_type.ptr_type(address_space)
     }
 
     /// Creates a `FunctionType` with this `VectorType` for its return type.

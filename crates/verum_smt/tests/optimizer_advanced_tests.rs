@@ -68,44 +68,44 @@ fn test_bigint_weight_negative() {
     // Negative weights should be handled correctly by Weight::to_u64()
     let result = negative_weight.to_u64();
     // Result can be None for negative values
-    assert!(result.is_none() || result == Some(0));
+    assert!(result.is_none());
 }
 
 // ==================== BigRational Weight Tests ====================
 
 #[test]
 fn test_fractional_weight_half() {
-    let half = BigRational::new(BigInt::from(1), BigInt::from(2));
+    let half = BigRational::new(1.into(), 2.into());
     let weight = Weight::BigRational(half);
     assert!(weight.is_finite());
 }
 
 #[test]
 fn test_fractional_weight_third() {
-    let third = BigRational::new(BigInt::from(1), BigInt::from(3));
+    let third = BigRational::new(1.into(), 3.into());
     let weight = Weight::BigRational(third);
-    assert_eq!(weight.to_u64(), Some(0));
+    assert_eq!(weight.to_u64(), None);
 }
 
 #[test]
 fn test_fractional_weight_pi_approximation() {
-    let pi_approx = BigRational::new(BigInt::from(355), BigInt::from(113));
+    let pi_approx = BigRational::new(355.into(), 113.into());
     let weight = Weight::BigRational(pi_approx);
     assert!(weight.is_finite());
 }
 
 #[test]
 fn test_fractional_weight_greater_than_one() {
-    let five_thirds = BigRational::new(BigInt::from(5), BigInt::from(3));
+    let five_thirds = BigRational::new(5.into(), 3.into());
     let weight = Weight::BigRational(five_thirds);
-    assert_eq!(weight.to_u64(), Some(1));
+    assert_eq!(weight.to_u64(), None);
 }
 
 #[test]
 fn test_multiple_rational_weights() {
-    let w1 = Weight::BigRational(BigRational::new(BigInt::from(1), BigInt::from(2)));
-    let w2 = Weight::BigRational(BigRational::new(BigInt::from(1), BigInt::from(3)));
-    let w3 = Weight::BigRational(BigRational::new(BigInt::from(1), BigInt::from(4)));
+    let w1 = Weight::BigRational(BigRational::new(1.into(), 2.into()));
+    let w2 = Weight::BigRational(BigRational::new(1.into(), 3.into()));
+    let w3 = Weight::BigRational(BigRational::new(1.into(), 4.into()));
 
     assert!(w1.is_finite());
     assert!(w2.is_finite());
@@ -114,7 +114,7 @@ fn test_multiple_rational_weights() {
 
 #[test]
 fn test_rational_weight_zero() {
-    let zero = BigRational::new(BigInt::from(0), BigInt::from(1));
+    let zero = BigRational::new(0.into(), 1.into());
     let weight = Weight::BigRational(zero);
     assert_eq!(weight.to_u64(), Some(0));
 }
@@ -125,7 +125,7 @@ fn test_rational_weight_zero() {
 fn test_mixed_weight_types() {
     let w1 = Weight::Numeric(10);
     let w2 = Weight::BigInt(BigInt::from(100i32));
-    let w3 = Weight::BigRational(BigRational::new(BigInt::from(5), BigInt::from(2)));
+    let w3 = Weight::BigRational(BigRational::new(5.into(), 2.into()));
     let w4 = Weight::Infinite;
 
     assert!(w1.is_finite());
@@ -309,7 +309,7 @@ fn test_weight_is_finite_bigint() {
 
 #[test]
 fn test_weight_is_finite_rational() {
-    let weight = Weight::BigRational(BigRational::new(BigInt::from(1), BigInt::from(2)));
+    let weight = Weight::BigRational(BigRational::new(1.into(), 2.into()));
     assert!(weight.is_finite());
 }
 
@@ -388,11 +388,10 @@ fn test_bigint_weight_performance() {
 
 #[test]
 fn test_rational_weight_performance() {
-
     // Median-of-9 with warmup: judge the construction, not one cold
     // sample.
     let (elapsed, _weight) = verum_test_support::median_elapsed(9, || {
-        Weight::BigRational(BigRational::new(BigInt::from(355), BigInt::from(113)))
+        Weight::BigRational(BigRational::new(355.into(), 113.into()))
     });
     assert!(elapsed.as_micros() < 1000);
 }
@@ -418,7 +417,7 @@ fn test_optimizer_config_creation_performance() {
 fn test_all_weight_types() {
     let w1 = Weight::Numeric(10);
     let w2 = Weight::BigInt(BigInt::from(100i32));
-    let w3 = Weight::BigRational(BigRational::new(BigInt::from(7), BigInt::from(10)));
+    let w3 = Weight::BigRational(BigRational::new(7.into(), 10.into()));
     let w4 = Weight::Symbolic(Text::from("sym"));
     let w5 = Weight::Infinite;
 
@@ -444,4 +443,76 @@ fn test_large_number_of_objectives() {
     }
 
     assert!(true);
+}
+
+fn preferred(first: Weight, second: Weight) -> bool {
+    use verum_smt::optimizer::SoftConstraint;
+    let flag = ast::Bool::new_const("flag");
+    let mut optimizer = Z3Optimizer::new(OptimizerConfig::default());
+    for (constraint, weight) in [(flag.clone(), first), (flag.not(), second)] {
+        optimizer
+            .assert_soft(SoftConstraint {
+                constraint,
+                weight,
+                id: None,
+            })
+            .unwrap();
+    }
+    let result = optimizer.solve();
+    assert_eq!(result.status, z3::SatResult::Sat);
+    result
+        .model
+        .unwrap()
+        .eval(&flag, true)
+        .unwrap()
+        .as_bool()
+        .unwrap()
+}
+
+#[test]
+fn exact_weights_change_the_optimum_in_both_directions() {
+    let smaller = Weight::BigRational(BigRational::new(1.into(), 3.into()));
+    let larger = Weight::BigRational(BigRational::new(1.into(), 2.into()));
+    assert!(preferred(larger.clone(), smaller.clone()));
+    assert!(!preferred(smaller, larger));
+    let huge = BigInt::from(1) << 255usize;
+    let smaller = Weight::BigInt(huge.clone());
+    let larger = Weight::BigInt(huge + 1_u32);
+    assert!(preferred(larger.clone(), smaller.clone()));
+    assert!(!preferred(smaller, larger));
+}
+
+#[test]
+fn invalid_penalties_and_identifiers_are_rejected_before_assertion() {
+    use verum_smt::optimizer::SoftConstraint;
+    let mut optimizer = Z3Optimizer::new(OptimizerConfig::default());
+    for (weight, id) in [
+        (Weight::BigInt(BigInt::from(-3)), None),
+        (
+            Weight::BigRational(BigRational::new((-1).into(), 2.into())),
+            None,
+        ),
+        (
+            Weight::BigRational(BigRational::new_raw(1.into(), 0.into())),
+            None,
+        ),
+        (
+            Weight::BigRational(BigRational::new_raw(1.into(), (-1).into())),
+            None,
+        ),
+        (Weight::Numeric(1), Some(Text::from("bad\0name"))),
+    ] {
+        assert!(
+            optimizer
+                .assert_soft(SoftConstraint {
+                    constraint: ast::Bool::from_bool(false),
+                    weight,
+                    id,
+                })
+                .is_err()
+        );
+    }
+    let result = optimizer.solve();
+    assert_eq!(result.status, z3::SatResult::Sat);
+    assert_eq!(result.stats.num_soft, 0);
 }

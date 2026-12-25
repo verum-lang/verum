@@ -11,7 +11,7 @@ fn engine() -> FixedPointEngine {
     let mut parameters = Params::new();
     parameters.set_symbol("engine", "spacer");
     parameters.set_u32("timeout", 5000);
-    engine.set_params(&parameters);
+    engine.set_params(&parameters).unwrap();
     engine
 }
 
@@ -279,7 +279,7 @@ fn resource_exhaustion_is_inconclusive_and_keeps_its_reason() {
     let mut params = Params::new();
     params.set_symbol("engine", "spacer");
     params.set_u32("rlimit", 1);
-    engine.set_params(&params);
+    engine.set_params(&params).unwrap();
     let result = engine
         .query_predicate(FixedPointQuery {
             predicate: "limited".into(),
@@ -355,4 +355,13 @@ fn distinct_named_sorts_cannot_be_interchanged() {
             .is_err()
     );
     assert_eq!(engine.get_statistics().num_rules, 0);
+}
+
+#[test]
+fn invalid_fixedpoint_parameters_fail_before_a_query() {
+    let mut engine = FixedPointEngine::new(z3::Context::thread_local()).unwrap();
+    let mut params = z3::Params::new();
+    params.set_bool("unknown_verum_parameter", true);
+    let message = engine.set_params(&params).unwrap_err();
+    assert!(message.as_str().contains("unknown_verum_parameter"));
 }

@@ -121,9 +121,9 @@ pub type LLVMOrcCDependenceMapPairs = *mut LLVMOrcCDependenceMapPair;
 /// A set of symbols that share dependencies.
 #[repr(C)]
 pub struct LLVMOrcCSymbolDependenceGroup {
-    Symbols: LLVMOrcCSymbolsList,
-    Dependencies: LLVMOrcCDependenceMapPairs,
-    NumDependencies: usize,
+    pub Symbols: LLVMOrcCSymbolsList,
+    pub Dependencies: LLVMOrcCDependenceMapPairs,
+    pub NumDependencies: usize,
 }
 
 /// Lookup kind. This can be used by definition generators when deciding whether
@@ -451,11 +451,11 @@ unsafe extern "C" {
         Result: *mut LLVMOrcDefinitionGeneratorRef,
         ObjLayer: LLVMOrcObjectLayerRef,
         FileName: *const ::libc::c_char,
-        TargetTriple: *const ::libc::c_char,
     ) -> LLVMErrorRef;
     pub fn LLVMOrcCreateNewThreadSafeContext() -> LLVMOrcThreadSafeContextRef;
-    pub fn LLVMOrcThreadSafeContextGetContext(TSCtx: LLVMOrcThreadSafeContextRef)
-    -> LLVMContextRef;
+    pub fn LLVMOrcCreateNewThreadSafeContextFromLLVMContext(
+        Ctx: LLVMContextRef,
+    ) -> LLVMOrcThreadSafeContextRef;
     pub fn LLVMOrcDisposeThreadSafeContext(TSCtx: LLVMOrcThreadSafeContextRef);
     pub fn LLVMOrcCreateNewThreadSafeModule(
         M: LLVMModuleRef,

@@ -2,7 +2,6 @@
 // Modified work Copyright 2023 Daan Vanoverloop
 // See the COPYRIGHT file at the top-level directory of this distribution.
 //
-
 // Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
 // http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
@@ -20,15 +19,10 @@
 //!
 //! This crate aims to be completely safe.
 //!
-//! # Supported LLVM Versions
+//! # Host SDK
 //!
-//! An installation of LLVM is required to use this crate.
-//! The versions of LLVM currently supported are 16.x.x, 17.x.x, 18.x.x,
-//! 19.x.x, 20.x.x, and 21.x.x. Different LLVM version can be selected using
-//! features flags (e.g., `llvm16-0` or `llvm17-0`).
-//!
-//! The `TABLEGEN_<version>_PREFIX` environment variable can be used to specify
-//! a custom directory of the LLVM installation.
+//! This fork uses the repository's pinned LLVM 23.1.8 installation.
+//! To supply an external SDK, set `VERUM_LLVM_DIR` to its absolute prefix.
 //!
 //! # Examples
 //!
@@ -40,18 +34,18 @@
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let keeper: RecordKeeper = TableGenParser::new()
-//!  .add_source(
-//!  r#"
-//!  class A;
-//!  def D: A;
-//!  "#,
-//!  )?
-//!  .parse()?;
+//!     .add_source(
+//!         r#"
+//!         class A;
+//!         def D: A;
+//!         "#,
+//!     )?
+//!     .parse()?;
 //! assert_eq!(keeper.classes().next().unwrap().0, Ok("A"));
 //! assert_eq!(keeper.defs().next().unwrap().0, Ok("D"));
 //! assert_eq!(
-//!  keeper.all_derived_definitions("A").next().unwrap().name(),
-//!  Ok("D")
+//!     keeper.all_derived_definitions("A").next().unwrap().name(),
+//!     Ok("D")
 //! );
 //! # Ok(())
 //! # }
@@ -59,17 +53,18 @@
 //!
 //! By adding include paths, external TableGen files can be included.
 //!
-//! ```rust,ignore
+//! ```rust,no_run
+//! use std::path::Path;
 //! use verum_tblgen::{RecordKeeper, TableGenParser};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let keeper: RecordKeeper = TableGenParser::new()
-//!  .add_source(r#"include "mlir/IR/OpBase.td""#)?
-//!  .add_include_directory(&format!(
-//!  "{}/include",
-//!  std::env::var("VERUM_LLVM_DIR")?
-//!  ))
-//!  .parse()?;
+//!     .add_source(r#"include "mlir/IR/OpBase.td""#)?
+//!     .add_include_directory(&format!(
+//!         "{}/include",
+//!         std::env::var("VERUM_LLVM_DIR")?
+//!     ))
+//!     .parse()?;
 //! let i32_def = keeper.def("I32").expect("has I32 def");
 //! assert!(i32_def.subclass_of("I"));
 //! assert_eq!(i32_def.int_value("bitwidth"), Ok(32));
@@ -79,17 +74,18 @@
 //!
 //! You can also pass an included filename directly.
 //!
-//! ```rust,ignore
+//! ```rust,no_run
+//! use std::path::Path;
 //! use verum_tblgen::{RecordKeeper, TableGenParser};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let keeper: RecordKeeper = TableGenParser::new()
-//!  .add_source_file("mlir/IR/OpBase.td")
-//!  .add_include_directory(&format!(
-//!  "{}/include",
-//!  std::env::var("VERUM_LLVM_DIR")?
-//!  ))
-//!  .parse()?;
+//!     .add_source_file("mlir/IR/OpBase.td")
+//!     .add_include_directory(&format!(
+//!         "{}/include",
+//!         std::env::var("VERUM_LLVM_DIR")?
+//!     ))
+//!     .parse()?;
 //! let i32_def = keeper.def("I32").expect("has I32 def");
 //! assert!(i32_def.subclass_of("I"));
 //! assert_eq!(i32_def.int_value("bitwidth"), Ok(32));
@@ -150,6 +146,7 @@ static TABLEGEN_PARSE_LOCK: Mutex<()> = Mutex::new(());
 pub struct TableGenParser<'s> {
     raw: TableGenParserRef,
     source_strings: Vec<CString>,
+    main_sources: usize,
     _source_ref: PhantomData<&'s str>,
 }
 
@@ -165,6 +162,7 @@ impl<'s> TableGenParser<'s> {
         Self {
             raw: unsafe { tableGenGet() },
             source_strings: Vec::new(),
+            main_sources: 0,
             _source_ref: PhantomData,
         }
     }
@@ -176,8 +174,10 @@ impl<'s> TableGenParser<'s> {
     }
 
     /// Reads TableGen source code from the file at the given path.
-    pub fn add_source_file(self, source: &str) -> Self {
+    pub fn add_source_file(mut self, source: &str) -> Self {
+        // SAFETY: the parser copies the file name during this call.
         unsafe { tableGenAddSourceFile(self.raw, StringRef::from(source).to_raw()) }
+        self.main_sources += 1;
         self
     }
 
@@ -185,8 +185,10 @@ impl<'s> TableGenParser<'s> {
     ///
     /// The string must be null-terminated and is not copied, hence it is
     /// required to live until the source code is parsed.
-    pub fn add_source_raw(self, source: &'s CStr) -> Result<Self, Error> {
+    pub fn add_source_raw(mut self, source: &'s CStr) -> Result<Self, Error> {
+        // SAFETY: the parser carries the source lifetime through RecordKeeper.
         if unsafe { tableGenAddSource(self.raw, source.as_ptr()) > 0 } {
+            self.main_sources += 1;
             Ok(self)
         } else {
             Err(TableGenError::InvalidSource.into())
@@ -199,12 +201,14 @@ impl<'s> TableGenParser<'s> {
     pub fn add_source(mut self, source: &str) -> Result<Self, Error> {
         let string = CString::new(source).map_err(TableGenError::from)?;
         self.source_strings.push(string);
+        // SAFETY: the parser retains the owned buffer through RecordKeeper.
         if unsafe {
             tableGenAddSource(
                 self.raw,
                 self.source_strings.last().expect("not empty").as_ptr(),
             ) > 0
         } {
+            self.main_sources += 1;
             Ok(self)
         } else {
             Err(TableGenError::InvalidSource.into())
@@ -215,12 +219,20 @@ impl<'s> TableGenParser<'s> {
         SourceInfo(self)
     }
 
-    /// Parses the TableGen source files and returns a [`RecordKeeper`].
+    /// Parses exactly one main TableGen source and returns a [`RecordKeeper`].
+    /// For multiple files, supply one source containing their `include` directives.
     ///
     /// Due to limitations of TableGen, parsing TableGen is not thread-safe.
     /// In order to provide thread-safety, this method ensures that any
     /// concurrent parse operations are executed sequentially.
     pub fn parse(self) -> Result<RecordKeeper<'s>, Error> {
+        // LLVM's TableGenParseFile reads only SourceMgr's main buffer.
+        // An empty SourceMgr violates getMainFileID's precondition.
+        if self.main_sources != 1 {
+            return Err(TableGenError::MainSourceCount(self.main_sources).into());
+        }
+        // SAFETY: the parser owns a single main input and retains its buffers.
+        // The lock serializes access to LLVM's process-global parser state.
         unsafe {
             let guard = TABLEGEN_PARSE_LOCK.lock().unwrap();
             let keeper = tableGenParse(self.raw);

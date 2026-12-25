@@ -80,7 +80,7 @@ impl RecursiveProgramVerifier {
         if program.verification_conditions.is_empty() {
             return Err("Recursive verification requires explicit safety conditions".into());
         }
-        engine.set_params(params);
+        engine.set_params(params)?;
         let defined: Set<_> = program
             .rules
             .iter()

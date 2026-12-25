@@ -2,6 +2,8 @@
 
 #[deny(missing_docs)]
 mod array_type;
+#[deny(missing_docs)]
+mod byte_type;
 mod enums;
 #[deny(missing_docs)]
 mod float_type;
@@ -25,6 +27,7 @@ mod vec_type;
 mod void_type;
 
 pub use crate::types::array_type::ArrayType;
+pub use crate::types::byte_type::ByteType;
 pub use crate::types::enums::{AnyTypeEnum, BasicMetadataTypeEnum, BasicTypeEnum};
 pub use crate::types::float_type::FloatType;
 pub use crate::types::fn_type::FunctionType;
@@ -45,19 +48,17 @@ use verum_llvm_sys::core::LLVMScalableVectorType;
 use verum_llvm_sys::core::LLVMGetPoison;
 
 use verum_llvm_sys::LLVMTypeKind;
-#[allow(deprecated)]
-use verum_llvm_sys::core::LLVMArrayType;
+use verum_llvm_sys::core::LLVMArrayType2;
 use verum_llvm_sys::core::{
     LLVMAlignOf, LLVMConstNull, LLVMConstPointerNull, LLVMFunctionType, LLVMGetElementType,
-    LLVMGetTypeContext, LLVMGetTypeKind, LLVMGetUndef, LLVMPointerType, LLVMPrintTypeToString,
-    LLVMSizeOf, LLVMTypeIsSized, LLVMVectorType,
+    LLVMGetTypeContext, LLVMGetTypeKind, LLVMGetUndef, LLVMPrintTypeToString, LLVMSizeOf,
+    LLVMTypeIsSized, LLVMVectorType,
 };
 use verum_llvm_sys::prelude::{LLVMTypeRef, LLVMValueRef};
 
 use std::fmt;
 use std::marker::PhantomData;
 
-use crate::AddressSpace;
 use crate::context::ContextRef;
 use crate::support::LLVMString;
 use crate::values::IntValue;
@@ -87,10 +88,6 @@ impl<'ctx> Type<'ctx> {
                 _ => LLVMConstNull(self.ty),
             }
         }
-    }
-
-    fn ptr_type(self, address_space: AddressSpace) -> PointerType<'ctx> {
-        unsafe { PointerType::new(LLVMPointerType(self.ty, address_space.0)) }
     }
 
     fn vec_type(self, size: u32) -> VectorType<'ctx> {
@@ -125,9 +122,9 @@ impl<'ctx> Type<'ctx> {
         }
     }
 
-    #[allow(deprecated)]
     fn array_type(self, size: u32) -> ArrayType<'ctx> {
-        unsafe { ArrayType::new(LLVMArrayType(self.ty, size)) }
+        // SAFETY: The element type is live and the element count widens without truncation.
+        unsafe { ArrayType::new(LLVMArrayType2(self.ty, u64::from(size))) }
     }
 
     fn get_undef(self) -> LLVMValueRef {

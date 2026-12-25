@@ -15,7 +15,7 @@ use verum_llvm_sys::core::{
     LLVMAppendBasicBlockInContext, LLVMConstStructInContext, LLVMContextCreate, LLVMContextDispose,
     LLVMContextSetDiagnosticHandler, LLVMCreateBuilderInContext, LLVMCreateEnumAttribute,
     LLVMCreateStringAttribute, LLVMDoubleTypeInContext, LLVMFP128TypeInContext,
-    LLVMFloatTypeInContext, LLVMGetGlobalContext, LLVMGetMDKindIDInContext, LLVMHalfTypeInContext,
+    LLVMFloatTypeInContext, LLVMGetMDKindIDInContext, LLVMHalfTypeInContext,
     LLVMInsertBasicBlockInContext, LLVMInt1TypeInContext, LLVMInt8TypeInContext,
     LLVMInt16TypeInContext, LLVMInt32TypeInContext, LLVMInt64TypeInContext, LLVMIntTypeInContext,
     LLVMModuleCreateWithNameInContext, LLVMPPCFP128TypeInContext, LLVMStructCreateNamed,
@@ -24,12 +24,10 @@ use verum_llvm_sys::core::{
 
 use verum_llvm_sys::core::LLVMConstStringInContext2;
 
-use once_cell::sync::Lazy;
-use std::sync::{Mutex, MutexGuard};
 use verum_llvm_sys::core::{
     LLVMMDNodeInContext2, LLVMMDStringInContext2, LLVMMetadataAsValue, LLVMValueAsMetadata,
 };
-use verum_llvm_sys::ir_reader::LLVMParseIRInContext;
+use verum_llvm_sys::ir_reader::LLVMParseIRInContext2;
 use verum_llvm_sys::prelude::{LLVMContextRef, LLVMDiagnosticInfoRef, LLVMTypeRef, LLVMValueRef};
 use verum_llvm_sys::target::{LLVMIntPtrTypeForASInContext, LLVMIntPtrTypeInContext};
 
@@ -42,9 +40,9 @@ use crate::support::{LLVMString, to_c_str};
 use crate::targets::TargetData;
 
 use crate::AddressSpace;
-use crate::types::AnyTypeEnum;
 use crate::types::MetadataType;
 use crate::types::PointerType;
+use crate::types::{AnyTypeEnum, ByteType};
 use crate::types::{
     AsTypeRef, BasicTypeEnum, FloatType, FunctionType, IntType, StructType, VoidType,
 };
@@ -54,25 +52,7 @@ use crate::values::{
 };
 
 use std::marker::PhantomData;
-use std::mem::forget;
 use std::ptr;
-use std::thread_local;
-
-// The idea of using a Mutex<Context> here and a thread local'd MutexGuard<Context> in
-// GLOBAL_CTX_LOCK is to ensure two things:
-// 1) Only one thread has access to the global context at a time.
-// 2) The thread has shared access across different points in the thread.
-// This is still technically unsafe because another program in the same process
-// could also be accessing the global context via the C API. `get_global` has been
-// marked unsafe for this reason. Iff this isn't the case then this should be fully safe.
-static GLOBAL_CTX: Lazy<Mutex<Context>> =
-    Lazy::new(|| unsafe { Mutex::new(Context::new(LLVMGetGlobalContext())) });
-
-thread_local! {
-    pub(crate) static GLOBAL_CTX_LOCK: Lazy<MutexGuard<'static, Context>> = Lazy::new(|| {
-        GLOBAL_CTX.lock().unwrap_or_else(|e| e.into_inner())
-    });
-}
 
 /// This struct allows us to share method impls across Context and ContextRef types
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -101,16 +81,16 @@ impl ContextImpl {
         let mut module = ptr::null_mut();
         let mut err_str = ptr::null_mut();
 
+        // SAFETY: The parser borrows the buffer. Its owner remains live until
+        // the call returns and disposes it on both the success and error paths.
         let code = unsafe {
-            LLVMParseIRInContext(
+            LLVMParseIRInContext2(
                 self.0,
                 memory_buffer.memory_buffer,
                 &mut module,
                 &mut err_str,
             )
         };
-
-        forget(memory_buffer);
 
         if code == 0 {
             unsafe {
@@ -176,6 +156,14 @@ impl ContextImpl {
     /// equivalent to `LLVMInt128TypeInContext` available since LLVM 11.
     fn i128_type<'ctx>(&self) -> IntType<'ctx> {
         self.custom_width_int_type(128)
+    }
+
+    fn byte_type<'ctx>(&self, bits: u32) -> Option<ByteType<'ctx>> {
+        if !(1..=ByteType::MAX_BITS).contains(&bits) {
+            return None;
+        }
+        // SAFETY: The context is live and the requested width meets ByteType's bounds.
+        Some(unsafe { ByteType::new(verum_llvm_sys::core::LLVMByteTypeInContext(self.0, bits)) })
     }
 
     fn custom_width_int_type<'ctx>(&self, bits: u32) -> IntType<'ctx> {
@@ -337,10 +325,9 @@ impl ContextImpl {
     }
 
     fn metadata_string<'ctx>(&self, string: &str) -> MetadataValue<'ctx> {
-        let c_string = to_c_str(string);
-
+        // SAFETY: LLVM interns exactly the supplied bytes, including embedded NULs.
         unsafe {
-            let md = LLVMMDStringInContext2(self.0, c_string.as_ptr(), c_string.to_bytes().len());
+            let md = LLVMMDStringInContext2(self.0, string.as_ptr().cast(), string.len());
             MetadataValue::new(LLVMMetadataAsValue(self.0, md))
         }
     }
@@ -437,9 +424,8 @@ impl Context {
     ///
     /// # Safety
     ///
-    /// This function is exposed only for interoperability with other LLVM IR libraries.
-    /// It's not intended to be used by most users, hence marked as unsafe.
-    /// Use [`Context::create`] instead.
+    /// The context must be non-null and exclusively owned by this wrapper.
+    /// Drop calls LLVMContextDispose. Prefer [`Context::create`].
     pub unsafe fn new(context: LLVMContextRef) -> Self {
         Context {
             context: ContextImpl::new(context),
@@ -457,30 +443,6 @@ impl Context {
     /// ```
     pub fn create() -> Self {
         unsafe { Context::new(LLVMContextCreate()) }
-    }
-
-    /// Gets a `Mutex<Context>` which points to the global context singleton.
-    /// This function is marked unsafe because another program within the same
-    /// process could easily gain access to the same LLVM context pointer and bypass
-    /// our `Mutex`. Therefore, using `Context::create()` is the preferred context
-    /// creation function when you do not specifically need the global context.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// use verum_llvm::context::Context;
-    ///
-    /// let context = unsafe {
-    ///  Context::get_global(|_global_context| {
-    ///  // do stuff
-    ///  })
-    /// };
-    /// ```
-    pub unsafe fn get_global<F, R>(func: F) -> R
-    where
-        F: FnOnce(&Context) -> R,
-    {
-        GLOBAL_CTX_LOCK.with(|lazy| func(lazy))
     }
 
     /// Creates a new `Builder` for a `Context`.
@@ -740,6 +702,11 @@ impl Context {
     #[inline]
     pub fn custom_width_int_type(&self, bits: u32) -> IntType<'_> {
         self.context.custom_width_int_type(bits)
+    }
+
+    /// Obtain a raw LLVM byte type for a valid width, measured in bits.
+    pub fn byte_type(&self, bits: u32) -> Option<ByteType<'_>> {
+        self.context.byte_type(bits)
     }
 
     /// Gets the `MetadataType` representing 128 bit width. It will be assigned the current context.
@@ -1613,6 +1580,11 @@ impl<'ctx> ContextRef<'ctx> {
     #[inline]
     pub fn custom_width_int_type(&self, bits: u32) -> IntType<'ctx> {
         self.context.custom_width_int_type(bits)
+    }
+
+    /// Obtain a raw LLVM byte type for a valid width, measured in bits.
+    pub fn byte_type(&self, bits: u32) -> Option<ByteType<'ctx>> {
+        self.context.byte_type(bits)
     }
 
     /// Gets the `MetadataType` representing 128 bit width. It will be assigned the current context.

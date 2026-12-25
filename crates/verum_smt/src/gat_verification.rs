@@ -531,7 +531,8 @@ pub struct GATVerificationResult {
 
 /// Error in GAT verification
 #[derive(Debug, Clone)]
-pub enum GATError {
+pub enum GATError {    /// The solver could not complete the check or restore its scope.
+    Solver(Text),
     /// Type parameter constraint not satisfied
     ConstraintViolation {
         param: Text,
@@ -1398,7 +1399,7 @@ impl GATVerifier {
                     solver.assert(&bound_constraint);
 
                     if solver.check() == SatResult::Unsat {
-                        solver.pop(1);
+                        solver.pop(1).map_err(|error| GATError::Solver(error.to_string().into()))?;
                         return Err(GATError::UnsatisfiableWhereClause {
                             param: clause.param.clone(),
                             clause: format!(
@@ -1409,7 +1410,7 @@ impl GATVerifier {
                         });
                     }
 
-                    solver.pop(1);
+                    solver.pop(1).map_err(|error| GATError::Solver(error.to_string().into()))?;
                     // Add the constraint for subsequent checks
                     solver.assert(&bound_constraint);
                 }
@@ -1685,7 +1686,10 @@ impl GATVerifier {
                         }
                     }
 
-                    solver.pop(1);
+                    if let Err(error) = solver.pop(1) {
+                        errors.push(GATError::Solver(error.to_string().into()));
+                        return Err(errors);
+                    }
                 }
             }
         }
@@ -2207,6 +2211,9 @@ pub fn suggest_fixes(error: &GATError) -> List<Text> {
     let mut suggestions = List::new();
 
     match error {
+        GATError::Solver(reason) => {
+            suggestions.push(format!("Z3 could not verify this constraint: {reason}").into());
+        }
         GATError::CircularDependency { cycle } => {
             suggestions.push("Break the circular dependency by:".to_text());
             suggestions.push("  1. Using a type alias".to_text());

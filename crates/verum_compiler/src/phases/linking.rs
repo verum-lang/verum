@@ -49,6 +49,8 @@
 //! Phase 7.5: Final linking. Links object files with libverum_std.a,
 //! applies LTO optimization, produces final executable binary.
 
+mod llvm_tool;
+
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -731,6 +733,15 @@ impl FinalLinker {
             self.target_tier, self.config.output_kind
         );
 
+        // Public callers can construct LinkingConfig without the manifest parser.
+        // Reject a target/runtime mismatch before any LTO or system linker work.
+        if let Some(triple) = &self.config.target_triple {
+            verum_codegen::link::linker_flavor_for_target(
+                triple.as_str(),
+                self.config.no_libc_config.as_ref().map(|cfg| cfg.platform),
+            )?;
+        }
+
         // Step 1: Collect and resolve symbols from all object files
         self.collect_symbols(&object_files)?;
 
@@ -1234,107 +1245,30 @@ impl FinalLinker {
         }
     }
 
-    /// Locate an LLVM toolchain binary (`llvm-link`, `opt`, …) and
-    /// return a ready `Command`.
-    ///
-    /// Resolution order:
-    ///  1. `VERUM_LLVM_BIN_DIR` — explicit toolchain pin (CI's
-    ///     prebuilt `llvm/install/bin`, a user's custom build).
-    ///  2. Bare `name` on PATH.
-    ///  3. Distro-suffixed spelling on PATH (`llvm-link-19`): Debian/
-    ///     Ubuntu packages install ONLY suffixed names, so a bare
-    ///     `Command::new("llvm-link")` fails there even with a full
-    ///     LLVM installed. The suffix is discovered by scanning PATH
-    ///     entries for `name-<N>` and taking the highest N — no
-    ///     version list is hardcoded.
-    ///
-    /// The resolved spelling is cached per tool name for the process
-    /// lifetime.
-    fn llvm_tool(name: &str) -> Command {
-        use std::collections::HashMap;
-        use std::sync::{Mutex, OnceLock};
-        static RESOLVED: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
-        let cache = RESOLVED.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(hit) = cache.lock().unwrap().get(name) {
-            return Command::new(hit);
+    /// Every external pass must accept the exact bitcode produced by the
+    /// linked LLVM. An explicit SDK is authoritative even on a lookup miss.
+    fn llvm_tool(name: &str) -> Result<Command> {
+        use std::sync::Mutex;
+        let pin = std::env::var_os("VERUM_LLVM_BIN_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("VERUM_LLVM_DIR").map(|root| PathBuf::from(root).join("bin"))
+            });
+        let search = std::env::var_os("PATH").unwrap_or_default();
+        type Key = (Text, Option<PathBuf>, std::ffi::OsString);
+        static TOOLS: OnceLock<Mutex<Map<Key, PathBuf>>> = OnceLock::new();
+        let tools = TOOLS.get_or_init(|| Mutex::new(Map::new()));
+        let key = (Text::from(name), pin, search);
+        if let Some(tool) = tools.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Ok(Command::new(tool));
         }
-
-        let runnable = |p: &std::path::Path| {
-            Command::new(p)
-                .arg("--version")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        };
-
-        // When the workspace pins an LLVM, a MISS there must not fall
-        // through to whatever the host happens to ship: the PATH rule
-        // below picks the highest `name-<major>` it can find, which on a
-        // CI runner is Ubuntu's LLVM 18 beside this workspace's LLVM 21.
-        // A silent cross-version mix produces exactly the kind of
-        // failure that reads as a flag problem (`opt-18: Did you mean
-        // '--arm-ldst-opt'?`) and hides the real one. Announce the miss
-        // — the tool is still resolved as before, so nothing breaks that
-        // used to work, but the mix stops being invisible.
-        let pinned_dir = std::env::var("VERUM_LLVM_BIN_DIR").ok();
-        let mut found: Option<PathBuf> = None;
-        if let Some(dir) = pinned_dir.as_deref() {
-            let cand = std::path::Path::new(dir).join(name);
-            if cand.is_file() {
-                found = Some(cand);
-            }
-        }
-        if found.is_none() && runnable(std::path::Path::new(name)) {
-            found = Some(PathBuf::from(name));
-        }
-        if found.is_none() {
-            let prefix = format!("{name}-");
-            let mut best: Option<(u32, PathBuf)> = None;
-            for dir in std::env::var_os("PATH")
-                .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-                .unwrap_or_default()
-            {
-                let Ok(entries) = std::fs::read_dir(&dir) else {
-                    continue;
-                };
-                for entry in entries.flatten() {
-                    let fname = entry.file_name();
-                    let Some(fname) = fname.to_str() else { continue };
-                    let Some(suffix) = fname.strip_prefix(&prefix) else {
-                        continue;
-                    };
-                    let Ok(major) = suffix.parse::<u32>() else {
-                        continue;
-                    };
-                    if best.as_ref().is_none_or(|(b, _)| major > *b) {
-                        best = Some((major, entry.path()));
-                    }
-                }
-            }
-            found = best.map(|(_, p)| p);
-        }
-
-        if let Some(dir) = pinned_dir.as_deref()
-            && found
-                .as_deref()
-                .is_none_or(|p| !p.starts_with(std::path::Path::new(dir)))
-        {
-            warn!(
-                "LLVM tool `{name}` not found in the pinned VERUM_LLVM_BIN_DIR ({dir}); \
-                 using {} instead — mixing LLVM versions across tools is how a valid \
-                 invocation starts looking like a bad flag",
-                found
-                    .as_deref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| name.to_string())
-            );
-        }
-        let resolved = found.unwrap_or_else(|| PathBuf::from(name));
-        cache
+        let version = verum_codegen::llvm::LLVM_VERSION;
+        let tool = llvm_tool::resolve(name, version, key.1.as_deref(), &key.2)?;
+        tools
             .lock()
-            .unwrap()
-            .insert(name.to_string(), resolved.clone());
-        Command::new(resolved)
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, tool.clone());
+        Ok(Command::new(tool))
     }
 
     /// Merge bitcode from all object files
@@ -1370,7 +1304,7 @@ impl FinalLinker {
             return Bitcode::from_file(output_path);
         }
 
-        let mut cmd = Self::llvm_tool("llvm-link");
+        let mut cmd = Self::llvm_tool("llvm-link")?;
         for path in inputs {
             cmd.arg(path);
         }
@@ -1406,7 +1340,7 @@ impl FinalLinker {
 
         let output_path = self.get_temp_path("combined.bc");
 
-        let mut cmd = Self::llvm_tool("llvm-link");
+        let mut cmd = Self::llvm_tool("llvm-link")?;
         cmd.arg(&user_bc.path)
             .arg(stdlib_bc)
             .arg("-o")
@@ -1430,7 +1364,7 @@ impl FinalLinker {
 
         let output_path = self.get_temp_path("optimized.bc");
 
-        let mut cmd = Self::llvm_tool("opt");
+        let mut cmd = Self::llvm_tool("opt")?;
         cmd.arg(&bitcode.path);
 
         // NEW PASS MANAGER syntax. Everything this block used to pass
@@ -1500,7 +1434,7 @@ impl FinalLinker {
 
         let output_path = self.get_temp_path("optimized.o");
 
-        let mut cmd = Command::new("llc");
+        let mut cmd = Self::llvm_tool("llc")?;
         cmd.arg(&bitcode.path)
             .arg("-filetype=obj")
             .arg("-O3")
@@ -1538,7 +1472,10 @@ impl FinalLinker {
             self.config.use_llvm_linker && std::env::var_os("VERUM_USE_SYSTEM_LINKER").is_none();
         if allow_lld {
             let triple = self.resolved_target_triple();
-            let flavor = Self::flavor_for_target(&triple, self.config.no_libc_config.as_ref());
+            let flavor = verum_codegen::link::linker_flavor_for_target(
+                &triple,
+                self.config.no_libc_config.as_ref().map(|cfg| cfg.platform),
+            )?;
             if verum_llvm_sys::lld::has_embedded_lld(flavor) {
                 return self.link_in_process_lld(object_files, flavor, &triple, start);
             }
@@ -1728,32 +1665,6 @@ impl FinalLinker {
             .as_str()
             .to_string_lossy()
             .into_owned()
-    }
-
-    /// Select the embedded LLD flavor from the target triple (never host `#[cfg]`).
-    fn flavor_for_target(
-        triple: &str,
-        no_libc: Option<&NoLibcConfig>,
-    ) -> verum_llvm_sys::lld::LinkerFlavor {
-        use verum_codegen::llvm::target_triple::{triple_str_is_darwin, triple_str_is_windows};
-        use verum_llvm_sys::lld::LinkerFlavor;
-
-        if triple.contains("wasm") {
-            LinkerFlavor::Wasm
-        } else if triple_str_is_darwin(triple) {
-            LinkerFlavor::MachO
-        } else if triple_str_is_windows(triple) {
-            LinkerFlavor::Coff
-        } else if let Some(cfg) = no_libc {
-            match cfg.platform {
-                Platform::MacOS => LinkerFlavor::MachO,
-                Platform::Windows => LinkerFlavor::Coff,
-                Platform::WasmWasi | Platform::WasmEmbedded => LinkerFlavor::Wasm,
-                Platform::Linux | Platform::FreeBSD | Platform::Embedded => LinkerFlavor::Elf,
-            }
-        } else {
-            LinkerFlavor::Elf
-        }
     }
 
     /// Cached macOS SDK root discovery (checks `SDKROOT`, CommandLineTools,

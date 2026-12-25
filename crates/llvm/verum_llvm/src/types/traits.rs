@@ -2,8 +2,8 @@ use verum_llvm_sys::prelude::LLVMTypeRef;
 
 use std::fmt::Debug;
 
-use crate::AddressSpace;
 use crate::support::LLVMString;
+use crate::types::ByteType;
 use crate::types::enums::{AnyTypeEnum, BasicMetadataTypeEnum, BasicTypeEnum};
 use crate::types::{
     ArrayType, FloatType, FunctionType, IntType, PointerType, ScalableVectorType, StructType, Type,
@@ -139,25 +139,6 @@ pub unsafe trait BasicType<'ctx>: AnyType<'ctx> {
     fn array_type(&self, size: u32) -> ArrayType<'ctx> {
         unsafe { Type::new(self.as_type_ref()).array_type(size) }
     }
-
-    /// Create a `PointerType` that points to this `BasicType`.
-    ///
-    /// Example:
-    /// ```no_run
-    /// use verum_llvm::context::Context;
-    /// use verum_llvm::types::BasicType;
-    /// use verum_llvm::AddressSpace;
-    ///
-    /// let context = Context::create();
-    /// let int = context.i32_type();
-    /// let int_basic_type = int.as_basic_type_enum();
-    /// let addr_space = AddressSpace::default();
-    /// assert_eq!(int_basic_type.ptr_type(addr_space), int.ptr_type(addr_space));
-    /// ```
-    #[deprecated(note = "LLVM 21 uses opaque pointers. Use Context::ptr_type instead.")]
-    fn ptr_type(&self, address_space: AddressSpace) -> PointerType<'ctx> {
-        unsafe { Type::new(self.as_type_ref()).ptr_type(address_space) }
-    }
 }
 
 /// Represents an LLVM type that can have integer math operations applied to it.
@@ -186,8 +167,8 @@ pub unsafe trait PointerMathType<'ctx>: BasicType<'ctx> {
     type PtrConvType: IntMathType<'ctx>;
 }
 
-trait_type_set! {AnyType: AnyTypeEnum, BasicTypeEnum, IntType, FunctionType, FloatType, PointerType, StructType, ArrayType, VoidType, VectorType, ScalableVectorType}
-trait_type_set! {BasicType: BasicTypeEnum, IntType, FloatType, PointerType, StructType, ArrayType, VectorType, ScalableVectorType}
+trait_type_set! {AnyType: AnyTypeEnum, BasicTypeEnum, ByteType, IntType, FunctionType, FloatType, PointerType, StructType, ArrayType, VoidType, VectorType, ScalableVectorType}
+trait_type_set! {BasicType: BasicTypeEnum, ByteType, IntType, FloatType, PointerType, StructType, ArrayType, VectorType, ScalableVectorType}
 
 unsafe impl<'ctx> IntMathType<'ctx> for IntType<'ctx> {
     type ValueType = IntValue<'ctx>;

@@ -13,7 +13,7 @@
 use crate::{RunnerConfig, RunnerError, VTestRunner};
 use colored::Colorize;
 use notify::RecursiveMode;
-use notify_debouncer_mini::{DebounceEventResult, new_debouncer};
+use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, new_debouncer};
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
@@ -99,22 +99,10 @@ impl FileWatcher {
     pub async fn run(&mut self) -> Result<(), RunnerError> {
         self.print_header();
 
-        // Initial run
-        self.run_tests().await?;
-
-        // Set up file watcher
-        let (tx, rx) = channel();
+        // Keep batches intact, including lost-event and backend notifications.
+        let (tx, rx) = channel::<DebounceEventResult>();
         let debounce_duration = Duration::from_millis(self.config.debounce_ms);
-
-        // Create debounced watcher
-        let mut debouncer = new_debouncer(debounce_duration, move |res: DebounceEventResult| {
-            if let Ok(events) = res {
-                for event in events {
-                    let _ = tx.send(event);
-                }
-            }
-        })
-        .map_err(|e| {
+        let mut debouncer = new_debouncer(debounce_duration, tx).map_err(|e| {
             RunnerError::ConfigError(format!("Failed to create file watcher: {}", e).into())
         })?;
 
@@ -132,15 +120,16 @@ impl FileWatcher {
             }
         }
 
+        // Register first so that edits during the initial run are queued.
+        self.run_tests().await?;
         self.print_watching_status();
 
         // Main event loop
         loop {
             // Check for file events (non-blocking with timeout)
             match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(event) => {
-                    if self.should_trigger(&event.path) {
-                        self.print_change_detected(&event.path);
+                Ok(batch) => {
+                    if self.needs_rerun(batch)? {
                         self.run_tests().await?;
                         self.print_watching_status();
                     }
@@ -246,6 +235,24 @@ impl FileWatcher {
         }
 
         Ok(())
+    }
+
+    /// A run discovers the entire selection again, once per relevant batch.
+    fn needs_rerun(&self, batch: DebounceEventResult) -> Result<bool, RunnerError> {
+        let batch = batch.map_err(|error| {
+            RunnerError::ConfigError(format!("File watcher failed: {error}").into())
+        })?;
+        // Rescan (and any future non-path notification) invalidates the whole
+        // selection, even when no matching file path was reported.
+        let DebouncedEventBatch::Events(events) = batch else {
+            println!("  Watcher requested a full rescan");
+            return Ok(true);
+        };
+        let Some(event) = events.iter().find(|event| self.should_trigger(&event.path)) else {
+            return Ok(false);
+        };
+        self.print_change_detected(&event.path);
+        Ok(true)
     }
 
     /// Check if a file should trigger a re-run.
@@ -440,6 +447,10 @@ impl Default for WatchUI {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/watch/batches.rs"]
+mod watch_batches;
 
 #[cfg(test)]
 mod tests {

@@ -1,4 +1,4 @@
-use verum_llvm_sys::core::{LLVMGetNumOperands, LLVMGetOperand, LLVMSetOperand};
+use verum_llvm_sys::core::LLVMGetAggregateElement;
 
 use verum_llvm_sys::prelude::LLVMValueRef;
 
@@ -7,7 +7,7 @@ use std::fmt::{self, Display};
 
 use crate::types::StructType;
 use crate::values::traits::AsValueRef;
-use crate::values::{BasicValue, InstructionValue, Value};
+use crate::values::{InstructionValue, Value};
 
 use super::{AnyValue, BasicValueEnum};
 
@@ -30,7 +30,7 @@ impl<'ctx> StructValue<'ctx> {
         }
     }
 
-    /// Gets the value of a field belonging to this `StructValue`.
+    /// Read a field of a constant struct. For runtime values, use the extractvalue builder.
     ///
     /// ```no_run
     /// use verum_llvm::context::Context;
@@ -49,46 +49,26 @@ impl<'ctx> StructValue<'ctx> {
     /// assert!(struct_val.get_field_at_index(0).unwrap().is_int_value());
     /// ```
     pub fn get_field_at_index(self, index: u32) -> Option<BasicValueEnum<'ctx>> {
-        // OoB indexing seems to be unchecked and therefore is UB
-        if index >= self.count_fields() {
+        if !self.is_const() || index >= self.count_fields() {
             return None;
         }
-
-        Some(unsafe { self.get_field_at_index_unchecked(index) })
+        // SAFETY: The operand is a constant aggregate and the index is in bounds.
+        // A zeroinitializer has fields even though it has no explicit operands.
+        let field = unsafe { LLVMGetAggregateElement(self.as_value_ref(), index) };
+        if field.is_null() {
+            return None;
+        }
+        // SAFETY: LLVM returned a non-null constant of this field's type.
+        Some(unsafe { BasicValueEnum::new(field) })
     }
 
-    /// Gets the value of a field belonging to this `StructValue`.
-    ///
-    /// # Safety
-    ///
-    /// The index must be smaller than [StructValue::count_fields].
-    pub unsafe fn get_field_at_index_unchecked(self, index: u32) -> BasicValueEnum<'ctx> {
-        unsafe { BasicValueEnum::new(LLVMGetOperand(self.as_value_ref(), index)) }
-    }
-
-    /// Get a field value iterator.
+    /// Iterate over the fields of a constant. Use extractvalue for an SSA value.
     pub fn get_fields(self) -> FieldValueIter<'ctx> {
         FieldValueIter {
             sv: self,
             i: 0,
             count: self.count_fields(),
         }
-    }
-
-    /// Sets the value of a field belonging to this `StructValue`.
-    pub fn set_field_at_index<BV: BasicValue<'ctx>>(self, index: u32, val: BV) -> bool {
-        if self
-            .get_type()
-            .get_field_type_at_index(index)
-            .map(|t| t == val.as_basic_value_enum().get_type())
-            != Some(true)
-        {
-            return false;
-        }
-
-        unsafe { LLVMSetOperand(self.as_value_ref(), index, val.as_value_ref()) }
-
-        true
     }
 
     /// Counts the number of fields.
@@ -108,7 +88,7 @@ impl<'ctx> StructValue<'ctx> {
     /// assert_eq!(struct_val.count_fields(), struct_type.count_fields());
     /// ```
     pub fn count_fields(self) -> u32 {
-        unsafe { LLVMGetNumOperands(self.as_value_ref()) as u32 }
+        self.get_type().count_fields()
     }
 
     /// Gets the name of a `StructValue`. If the value is a constant, this will
@@ -191,9 +171,9 @@ impl<'ctx> Iterator for FieldValueIter<'ctx> {
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.i < self.count {
-            let result = unsafe { self.sv.get_field_at_index_unchecked(self.i) };
+            let result = self.sv.get_field_at_index(self.i);
             self.i += 1;
-            Some(result)
+            result
         } else {
             None
         }

@@ -42,10 +42,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use verum_common::Text;
 use verum_mlir::ir::operation::OperationLike;
-use verum_mlir::ir::{
-    BlockLike, Module, OperationRef,
-    RegionLike,
-};
+use verum_mlir::ir::{BlockLike, Module, OperationRef, RegionLike};
 
 // ============================================================================
 // Context Analysis Data Structures
@@ -437,7 +434,7 @@ impl ContextAnalysisEngine {
         // Walk function body to find context_get operations
         for i in 0..op.region_count() {
             if let Ok(region) = op.region(i) {
-                self.walk_region_for_contexts(&region, func_id)?;
+                self.walk_region_for_contexts(region, func_id)?;
             }
         }
 
@@ -447,12 +444,12 @@ impl ContextAnalysisEngine {
     /// Walk a region looking for context operations.
     fn walk_region_for_contexts<'a: 'b, 'b>(
         &mut self,
-        region: &impl RegionLike<'a, 'b>,
+        region: impl RegionLike<'a, 'b>,
         func_id: FunctionId,
     ) -> Result<()> {
         let mut block_opt = region.first_block();
         while let Some(block) = block_opt {
-            self.walk_block_for_contexts(&block, func_id)?;
+            self.walk_block_for_contexts(block, func_id)?;
             block_opt = block.next_in_region();
         }
         Ok(())
@@ -461,7 +458,7 @@ impl ContextAnalysisEngine {
     /// Walk a block looking for context operations.
     fn walk_block_for_contexts<'a: 'b, 'b>(
         &mut self,
-        block: &impl BlockLike<'a, 'b>,
+        block: impl BlockLike<'a, 'b>,
         func_id: FunctionId,
     ) -> Result<()> {
         let mut op_opt = block.first_operation();
@@ -489,7 +486,7 @@ impl ContextAnalysisEngine {
             // Recursively process nested regions
             for i in 0..op.region_count() {
                 if let Ok(region) = op.region(i) {
-                    self.walk_region_for_contexts(&region, func_id)?;
+                    self.walk_region_for_contexts(region, func_id)?;
                 }
             }
 
@@ -579,7 +576,7 @@ impl ContextAnalysisEngine {
                     // Walk function body for call sites
                     for i in 0..op.region_count() {
                         if let Ok(region) = op.region(i) {
-                            self.walk_region_for_calls(&region, func_id)?;
+                            self.walk_region_for_calls(region, func_id)?;
                         }
                     }
                 }
@@ -594,12 +591,12 @@ impl ContextAnalysisEngine {
     /// Walk a region looking for call sites.
     fn walk_region_for_calls<'a: 'b, 'b>(
         &mut self,
-        region: &impl RegionLike<'a, 'b>,
+        region: impl RegionLike<'a, 'b>,
         caller_id: FunctionId,
     ) -> Result<()> {
         let mut block_opt = region.first_block();
         while let Some(block) = block_opt {
-            self.walk_block_for_calls(&block, caller_id)?;
+            self.walk_block_for_calls(block, caller_id)?;
             block_opt = block.next_in_region();
         }
         Ok(())
@@ -608,7 +605,7 @@ impl ContextAnalysisEngine {
     /// Walk a block looking for call sites.
     fn walk_block_for_calls<'a: 'b, 'b>(
         &mut self,
-        block: &impl BlockLike<'a, 'b>,
+        block: impl BlockLike<'a, 'b>,
         caller_id: FunctionId,
     ) -> Result<()> {
         let mut op_opt = block.first_operation();
@@ -628,7 +625,7 @@ impl ContextAnalysisEngine {
             // Recursively process nested regions
             for i in 0..op.region_count() {
                 if let Ok(region) = op.region(i) {
-                    self.walk_region_for_calls(&region, caller_id)?;
+                    self.walk_region_for_calls(region, caller_id)?;
                 }
             }
 

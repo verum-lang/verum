@@ -650,6 +650,19 @@ impl SmtBackendSwitcher {
             }
         };
 
+        // A switcher call is a complete, independent query. A prior UNSAT or
+        // a partially rejected list must not leak into the next decision.
+        #[cfg(feature = "cvc5-ffi")]
+        let mut cvc5_backend = match cvc5_backend.fresh_query() {
+            Ok(backend) => backend,
+            Err(e) => {
+                return SolveResult::Error {
+                    backend: "CVC5".to_string(),
+                    error: e.to_string(),
+                };
+            }
+        };
+
         // Assert all formulas
         for assertion in assertions {
             if let Err(e) = cvc5_backend.assert_formula_from_expr(assertion) {

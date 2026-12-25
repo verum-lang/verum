@@ -166,6 +166,7 @@ fn windows_writer_is_common_and_reports_only_actual_progress() {
         let engine = module
             .create_jit_execution_engine(OptimizationLevel::None)
             .unwrap();
+        let module = engine.module();
         engine.add_global_mapping(
             &module.get_function("GetStdHandle").unwrap(),
             get_std_handle as *const () as usize,

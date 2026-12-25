@@ -248,12 +248,27 @@ impl StorageBackend for LocalFsBackend {
 
     fn read(&self, hash: &HashValue) -> io::Result<Vec<u8>> {
         let path = self.hash_to_path(hash);
-        let compressed = fs::read(&path)?;
-
-        // Update access time if tracking
+        // Touch the same object that supplied the bytes even when eviction
+        // replaces its path between the read and the timestamp update.
+        #[cfg(not(windows))]
+        let mut file = File::open(&path)?;
+        #[cfg(windows)]
+        let mut file = if self.track_access {
+            use std::os::windows::fs::OpenOptionsExt;
+            const GENERIC_READ: u32 = 0x8000_0000;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+            File::options()
+                .access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES)
+                .open(&path)
+                .or_else(|_| File::open(&path))?
+        } else {
+            File::open(&path)?
+        };
+        let mut compressed = Default::default();
+        file.read_to_end(&mut compressed)?;
         if self.track_access {
-            // Touch the file (platform-specific, best effort)
-            let _ = filetime::set_file_atime(&path, filetime::FileTime::now());
+            // Read-only caches still serve hits when atime updates are denied.
+            let _ = file.set_times(fs::FileTimes::new().set_accessed(SystemTime::now()));
         }
 
         self.decompress(&compressed)

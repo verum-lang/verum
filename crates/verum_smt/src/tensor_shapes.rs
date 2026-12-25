@@ -692,7 +692,7 @@ impl TensorShapeVerifier {
                         }
                         AdvancedResult::Sat { model } => {
                             // Found a counterexample where bounds are violated
-                            solver.pop();
+                            solver.pop().map_err(ShapeError::Solver)?;
 
                             // Convert model to text representation
                             let counterexample_text = model.map(|m| format!("{}", m).into());
@@ -704,7 +704,7 @@ impl TensorShapeVerifier {
                             });
                         }
                         AdvancedResult::Unknown { reason } => {
-                            solver.pop();
+                            solver.pop().map_err(ShapeError::Solver)?;
                             return Err(ShapeError::VerificationTimeout {
                                 reason: reason.unwrap_or_else(|| "unknown".to_text()),
                             });
@@ -712,7 +712,7 @@ impl TensorShapeVerifier {
                         _ => unreachable!(),
                     }
 
-                    solver.pop();
+                    solver.pop().map_err(ShapeError::Solver)?;
                 }
             }
         }
@@ -802,7 +802,7 @@ impl TensorShapeVerifier {
                         // Slice bounds are valid for all possible dimension values
                     }
                     AdvancedResult::Sat { model } => {
-                        solver.pop();
+                        solver.pop().map_err(ShapeError::Solver)?;
                         let counterexample = model.map(|m| format!("{}", m).into());
                         return Err(ShapeError::SliceOutOfBounds {
                             dimension: dim_idx,
@@ -813,14 +813,14 @@ impl TensorShapeVerifier {
                         });
                     }
                     AdvancedResult::Unknown { reason } => {
-                        solver.pop();
+                        solver.pop().map_err(ShapeError::Solver)?;
                         return Err(ShapeError::VerificationTimeout {
                             reason: reason.unwrap_or_else(|| "unknown".to_text()),
                         });
                     }
                     _ => unreachable!(),
                 }
-                solver.pop();
+                solver.pop().map_err(ShapeError::Solver)?;
 
                 // Compute result dimension: (end - start + step - 1) / step
                 // For step=1: end - start
@@ -1082,7 +1082,7 @@ impl TensorShapeVerifier {
                             // Dimensions are provably equal
                         }
                         AdvancedResult::Sat { model } => {
-                            solver.pop();
+                            solver.pop().map_err(ShapeError::Solver)?;
                             let counterexample: Maybe<Text> =
                                 model.map(|m| Text::from(format!("{}", m)));
                             let reason_suffix = match counterexample {
@@ -1097,14 +1097,14 @@ impl TensorShapeVerifier {
                             });
                         }
                         AdvancedResult::Unknown { reason } => {
-                            solver.pop();
+                            solver.pop().map_err(ShapeError::Solver)?;
                             return Err(ShapeError::VerificationTimeout {
                                 reason: reason.unwrap_or_else(|| "unknown".to_text()),
                             });
                         }
                         _ => unreachable!(),
                     }
-                    solver.pop();
+                    solver.pop().map_err(ShapeError::Solver)?;
                 }
             }
         }
@@ -1368,7 +1368,9 @@ pub enum ConstraintOp {
 
 /// Tensor shape verification errors
 #[derive(Debug, Clone, thiserror::Error)]
-pub enum ShapeError {
+pub enum ShapeError {    /// The requested solver state could not be restored.
+    #[error("tensor solver failure: {0}")]
+    Solver(Text),
     /// Dimension mismatch between tensors
     #[error("dimension mismatch: {dim1} != {dim2} in {operation}")]
     DimensionMismatch {

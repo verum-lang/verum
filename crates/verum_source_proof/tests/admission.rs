@@ -14,6 +14,21 @@ fn check(source: &str, declaration: &str) -> SourceReport {
 }
 const ID: &str = "// UTF-8: доказательство\npublic theorem identity(a:Type, x:a): a proof = x;\n";
 #[test]
+fn source_and_elaborator_identifiers_use_lowercase_hex() {
+    assert_eq!(
+        sha256(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let identity = verum_source_proof::elaborator_identity();
+    assert_eq!(identity.len(), 64);
+    assert!(
+        identity
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+}
+
+#[test]
 fn exact_source_span_and_complete_assumptions_reconstruct_the_statement() {
     let report = check(ID, "identity");
     assert_eq!(report.status, "verified", "{report:?}");

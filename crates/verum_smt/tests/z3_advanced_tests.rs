@@ -107,11 +107,11 @@ fn test_incremental_solving() {
     assert!(matches!(solver.check_sat(), AdvancedResult::Unsat { .. }));
 
     // Pop scope 2
-    solver.pop();
+    solver.pop().unwrap();
     assert!(matches!(solver.check_sat(), AdvancedResult::Sat { .. }));
 
     // Pop scope 1
-    solver.pop();
+    solver.pop().unwrap();
 }
 
 #[test]
@@ -184,8 +184,8 @@ fn test_solver_statistics() {
     solver.assert(&x.lt(10));
     solver.check_sat();
 
-    solver.pop();
-    solver.pop();
+    solver.pop().unwrap();
+    solver.pop().unwrap();
 
     let stats = solver.get_stats();
     assert_eq!(stats.total_checks, 2);

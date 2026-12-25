@@ -18,6 +18,29 @@ const CASE_ENV: &str = "VERUM_INDEX_CONTRACT_CASE";
 const LIMIT: usize = 1024 * 1024;
 
 #[test]
+fn search_preserves_the_prefix_and_encodes_each_parameter_once() {
+    use crate::registry::index::search_url;
+
+    let query = "β + x&limit=8#%20";
+    let url = search_url("https://registry.example/team/", query, 17).unwrap();
+    assert_eq!(url.path(), "/team/api/v1/search");
+    assert!(url.fragment().is_none());
+    let mut pairs = url.query_pairs();
+    assert_eq!(pairs.next(), Some(("q".into(), query.into())));
+    assert_eq!(pairs.next(), Some(("limit".into(), "17".into())));
+    assert!(pairs.next().is_none());
+
+    let empty = search_url("https://registry.example", "", 0).unwrap();
+    assert_eq!(empty.query(), Some("q=&limit=0"));
+    for base in [
+        "https://registry.example?x=1",
+        "https://registry.example/#x",
+    ] {
+        assert!(search_url(base, query, 1).is_err());
+    }
+}
+
+#[test]
 fn validates_the_whole_index_before_resolution() {
     for case in [
         "valid",

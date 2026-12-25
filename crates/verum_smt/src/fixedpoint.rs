@@ -447,10 +447,12 @@ impl FixedPointEngine {
     /// let mut params = Params::new();
     /// params.set_symbol("engine", "spacer"); // Use SPACER engine (PDR)
     /// params.set_u32("timeout", 30000); // 30 second timeout
-    /// engine.set_params(&params);
+    /// engine.set_params(&params).unwrap();
     /// ```
-    pub fn set_params(&mut self, params: &z3::Params) {
-        self.fp.set_params(params);
+    pub fn set_params(&mut self, params: &z3::Params) -> Result<(), Text> {
+        self.fp
+            .set_params(params)
+            .map_err(|error| format!("Z3 fixedpoint parameters: {error}").into())
     }
 
     /// Get help string for available parameters
@@ -1163,8 +1165,8 @@ pub fn create_fixedpoint_context(use_spacer: bool) -> Result<FixedPointEngine, T
     if use_spacer {
         // Use SPACER (PDR) engine for CHC solving
         params.set_symbol("engine", "spacer");
-        params.set_u32("xform.slice", 0); // Disable slicing
-        params.set_u32("xform.inline_linear", 0); // Disable inlining
+        params.set_bool("xform.slice", false); // Disable slicing
+        params.set_bool("xform.inline_linear", false); // Disable inlining
     } else {
         // Use standard Datalog engine
         params.set_symbol("engine", "datalog");
@@ -1173,7 +1175,7 @@ pub fn create_fixedpoint_context(use_spacer: bool) -> Result<FixedPointEngine, T
     // Set timeout (30 seconds)
     params.set_u32("timeout", 30000);
 
-    engine.set_params(&params);
+    engine.set_params(&params)?;
 
     Ok(engine)
 }

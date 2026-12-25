@@ -6,9 +6,9 @@ use verum_llvm_sys::core::{
     LLVMGetMetadata, LLVMGetNextInstruction, LLVMGetNumIndices, LLVMGetNumOperands, LLVMGetOperand,
     LLVMGetOperandUse, LLVMGetOrdering, LLVMGetPreviousInstruction, LLVMGetVolatile,
     LLVMHasMetadata, LLVMInstructionClone, LLVMInstructionEraseFromParent,
-    LLVMInstructionRemoveFromParent, LLVMIsATerminatorInst, LLVMIsConditional, LLVMIsTailCall,
-    LLVMSetAlignment, LLVMSetMetadata, LLVMSetOperand, LLVMSetOrdering, LLVMSetVolatile,
-    LLVMValueAsBasicBlock, LLVMValueIsBasicBlock,
+    LLVMInstructionRemoveFromParent, LLVMIsATerminatorInst, LLVMIsTailCall, LLVMSetAlignment,
+    LLVMSetMetadata, LLVMSetOperand, LLVMSetOrdering, LLVMSetVolatile, LLVMValueAsBasicBlock,
+    LLVMValueIsBasicBlock,
 };
 use verum_llvm_sys::prelude::LLVMValueRef;
 
@@ -75,8 +75,7 @@ pub enum InstructionValueError {
 // see LLVMGetConstOpcode
 #[llvm_enum(LLVMOpcode)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum InstructionOpcode {
-    // Actual Instructions:
+pub enum InstructionOpcode {    // Actual Instructions:
     Add,
     AddrSpaceCast,
     Alloca,
@@ -85,7 +84,8 @@ pub enum InstructionOpcode {
     AtomicCmpXchg,
     AtomicRMW,
     BitCast,
-    Br,
+    UncondBr,
+    CondBr,
     Call,
     CallBr,
     CatchPad,
@@ -122,6 +122,7 @@ pub enum InstructionOpcode {
     Or,
     #[llvm_variant(LLVMPHI)]
     Phi,
+    PtrToAddr,
     PtrToInt,
     Resume,
     #[llvm_variant(LLVMRet)]
@@ -263,14 +264,9 @@ impl<'ctx> InstructionValue<'ctx> {
         unsafe { !LLVMIsATerminatorInst(self.as_value_ref()).is_null() }
     }
 
-    // SubTypes: Only apply to terminators
-    /// Returns if a terminator is conditional or not
+    /// Whether this is a conditional branch instruction.
     pub fn is_conditional(self) -> bool {
-        if self.get_opcode() == InstructionOpcode::Br {
-            unsafe { LLVMIsConditional(self.as_value_ref()) == 1 }
-        } else {
-            false
-        }
+        self.get_opcode() == InstructionOpcode::CondBr
     }
 
     pub fn is_tail_call(self) -> bool {
@@ -559,7 +555,11 @@ impl<'ctx> InstructionValue<'ctx> {
     /// Returns alignment on a memory access instruction or alloca.
     pub fn get_alignment(self) -> Result<u32, InstructionValueError> {
         match self.get_opcode() {
-            InstructionOpcode::Alloca | InstructionOpcode::Load | InstructionOpcode::Store => {
+            InstructionOpcode::Alloca
+            | InstructionOpcode::Load
+            | InstructionOpcode::Store
+            | InstructionOpcode::AtomicRMW
+            | InstructionOpcode::AtomicCmpXchg => {
                 Ok(unsafe { LLVMGetAlignment(self.as_value_ref()) })
             }
             _ => Err(InstructionValueError::AlignmentError(
@@ -579,7 +579,11 @@ impl<'ctx> InstructionValue<'ctx> {
         }
 
         match self.get_opcode() {
-            InstructionOpcode::Alloca | InstructionOpcode::Load | InstructionOpcode::Store => {
+            InstructionOpcode::Alloca
+            | InstructionOpcode::Load
+            | InstructionOpcode::Store
+            | InstructionOpcode::AtomicRMW
+            | InstructionOpcode::AtomicCmpXchg => {
                 unsafe { LLVMSetAlignment(self.as_value_ref(), alignment) };
                 Ok(())
             }
@@ -668,7 +672,6 @@ impl<'ctx> InstructionValue<'ctx> {
     /// let builder = context.create_builder();
     /// let void_type = context.void_type();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     /// let fn_type = void_type.fn_type(&[f32_ptr_type.into()], false);
     ///
@@ -729,7 +732,6 @@ impl<'ctx> InstructionValue<'ctx> {
     /// let builder = context.create_builder();
     /// let void_type = context.void_type();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     /// let fn_type = void_type.fn_type(&[f32_ptr_type.into()], false);
     ///
@@ -833,7 +835,6 @@ impl<'ctx> InstructionValue<'ctx> {
     /// let builder = context.create_builder();
     /// let void_type = context.void_type();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     /// let fn_type = void_type.fn_type(&[f32_ptr_type.into()], false);
     ///
@@ -877,7 +878,6 @@ impl<'ctx> InstructionValue<'ctx> {
     /// let builder = context.create_builder();
     /// let void_type = context.void_type();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     /// let fn_type = void_type.fn_type(&[f32_ptr_type.into()], false);
     ///
@@ -1024,7 +1024,6 @@ impl<'ctx> InstructionValue<'ctx> {
     /// let builder = context.create_builder();
     /// let void_type = context.void_type();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     /// let fn_type = void_type.fn_type(&[f32_ptr_type.into()], false);
     ///

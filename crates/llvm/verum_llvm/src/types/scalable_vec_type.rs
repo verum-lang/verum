@@ -1,11 +1,10 @@
 use verum_llvm_sys::core::LLVMGetVectorSize;
 use verum_llvm_sys::prelude::LLVMTypeRef;
 
-use crate::AddressSpace;
 use crate::context::ContextRef;
 use crate::support::LLVMString;
 use crate::types::enums::BasicMetadataTypeEnum;
-use crate::types::{ArrayType, BasicTypeEnum, FunctionType, PointerType, Type, traits::AsTypeRef};
+use crate::types::{ArrayType, BasicTypeEnum, FunctionType, Type, traits::AsTypeRef};
 use crate::values::{ArrayValue, IntValue, ScalableVectorValue};
 
 use std::fmt::{self, Display};
@@ -140,26 +139,6 @@ impl<'ctx> ScalableVectorType<'ctx> {
         self.scalable_vec_type
             .get_element_type()
             .as_basic_type_enum()
-    }
-
-    /// Creates a `PointerType` with this `ScalableVectorType` for its element type.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// use verum_llvm::context::Context;
-    /// use verum_llvm::AddressSpace;
-    ///
-    /// let context = Context::create();
-    /// let f32_type = context.f32_type();
-    /// let f32_scalable_vec_type = f32_type.scalable_vec_type(3);
-    /// let f32_scalable_vec_ptr_type = f32_scalable_vec_type.ptr_type(AddressSpace::default());
-    ///
-    /// assert_eq!(f32_scalable_vec_ptr_type.get_element_type().into_scalable_vector_type(), f32_scalable_vec_type);
-    /// ```
-    #[deprecated(note = "LLVM 21 uses opaque pointers. Use Context::ptr_type instead.")]
-    pub fn ptr_type(self, address_space: AddressSpace) -> PointerType<'ctx> {
-        self.scalable_vec_type.ptr_type(address_space)
     }
 
     /// Creates a `FunctionType` with this `ScalableVectorType` for its return type.

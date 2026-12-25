@@ -3,6 +3,7 @@ use verum_llvm_sys::core::LLVMGetTypeKind;
 use verum_llvm_sys::prelude::LLVMTypeRef;
 
 use crate::support::LLVMString;
+use crate::types::ByteType;
 use crate::types::MetadataType;
 use crate::types::traits::AsTypeRef;
 use crate::types::{
@@ -65,6 +66,8 @@ enum_type_set! {
         FloatType,
         /// A function return and parameter definition.
         FunctionType,
+        /// A raw byte with an explicit bit width.
+        ByteType,
         /// An integer type.
         IntType,
         /// A pointer type.
@@ -86,6 +89,8 @@ enum_type_set! {
         ArrayType,
         /// A floating point type.
         FloatType,
+        /// A raw byte with an explicit bit width.
+        ByteType,
         /// An integer type.
         IntType,
         /// A pointer type.
@@ -102,6 +107,7 @@ enum_type_set! {
     BasicMetadataTypeEnum: {
         ArrayType,
         FloatType,
+        ByteType,
         IntType,
         PointerType,
         StructType,
@@ -135,6 +141,14 @@ impl<'ctx> BasicMetadataTypeEnum<'ctx> {
 
     pub fn into_float_type(self) -> FloatType<'ctx> {
         if let BasicMetadataTypeEnum::FloatType(t) = self {
+            t
+        } else {
+            panic!("Found {self:?} but expected another variant");
+        }
+    }
+
+    pub fn into_byte_type(self) -> ByteType<'ctx> {
+        if let BasicMetadataTypeEnum::ByteType(t) = self {
             t
         } else {
             panic!("Found {self:?} but expected another variant");
@@ -197,6 +211,10 @@ impl<'ctx> BasicMetadataTypeEnum<'ctx> {
         matches!(self, BasicMetadataTypeEnum::FloatType(_))
     }
 
+    pub fn is_byte_type(self) -> bool {
+        matches!(self, BasicMetadataTypeEnum::ByteType(_))
+    }
+
     pub fn is_int_type(self) -> bool {
         matches!(self, BasicMetadataTypeEnum::IntType(_))
     }
@@ -225,6 +243,7 @@ impl<'ctx> BasicMetadataTypeEnum<'ctx> {
     pub fn print_to_string(self) -> LLVMString {
         match self {
             BasicMetadataTypeEnum::ArrayType(t) => t.print_to_string(),
+            BasicMetadataTypeEnum::ByteType(t) => t.print_to_string(),
             BasicMetadataTypeEnum::IntType(t) => t.print_to_string(),
             BasicMetadataTypeEnum::FloatType(t) => t.print_to_string(),
             BasicMetadataTypeEnum::PointerType(t) => t.print_to_string(),
@@ -254,6 +273,7 @@ impl<'ctx> AnyTypeEnum<'ctx> {
             LLVMTypeKind::LLVMLabelTypeKind => {
                 panic!("Unsupported LLVM type kind: Label (no AnyTypeEnum variant)")
             }
+            LLVMTypeKind::LLVMByteTypeKind => AnyTypeEnum::ByteType(ByteType::new(type_)),
             LLVMTypeKind::LLVMIntegerTypeKind => AnyTypeEnum::IntType(IntType::new(type_)),
             LLVMTypeKind::LLVMFunctionTypeKind => {
                 AnyTypeEnum::FunctionType(FunctionType::new(type_))
@@ -270,7 +290,6 @@ impl<'ctx> AnyTypeEnum<'ctx> {
                 panic!("Metadata type is not supported as AnyType.")
             }
 
-            // LLVMX86_MMXTypeKind was removed in LLVM 20
             LLVMTypeKind::LLVMX86_AMXTypeKind => {
                 panic!("Unsupported LLVM type kind: AMX (no AnyTypeEnum variant)")
             }
@@ -309,6 +328,14 @@ impl<'ctx> AnyTypeEnum<'ctx> {
             t
         } else {
             panic!("Found {self:?} but expected the FunctionType variant");
+        }
+    }
+
+    pub fn into_byte_type(self) -> ByteType<'ctx> {
+        if let AnyTypeEnum::ByteType(t) = self {
+            t
+        } else {
+            panic!("Found {self:?} but expected the ByteType variant");
         }
     }
 
@@ -372,6 +399,10 @@ impl<'ctx> AnyTypeEnum<'ctx> {
         matches!(self, AnyTypeEnum::FunctionType(_))
     }
 
+    pub fn is_byte_type(self) -> bool {
+        matches!(self, AnyTypeEnum::ByteType(_))
+    }
+
     pub fn is_int_type(self) -> bool {
         matches!(self, AnyTypeEnum::IntType(_))
     }
@@ -396,6 +427,7 @@ impl<'ctx> AnyTypeEnum<'ctx> {
         match self {
             AnyTypeEnum::ArrayType(t) => t.size_of(),
             AnyTypeEnum::FloatType(t) => Some(t.size_of()),
+            AnyTypeEnum::ByteType(t) => Some(t.size_of()),
             AnyTypeEnum::IntType(t) => Some(t.size_of()),
             AnyTypeEnum::PointerType(t) => Some(t.size_of()),
             AnyTypeEnum::StructType(t) => t.size_of(),
@@ -411,6 +443,7 @@ impl<'ctx> AnyTypeEnum<'ctx> {
         match self {
             AnyTypeEnum::ArrayType(t) => t.print_to_string(),
             AnyTypeEnum::FloatType(t) => t.print_to_string(),
+            AnyTypeEnum::ByteType(t) => t.print_to_string(),
             AnyTypeEnum::IntType(t) => t.print_to_string(),
             AnyTypeEnum::PointerType(t) => t.print_to_string(),
             AnyTypeEnum::StructType(t) => t.print_to_string(),
@@ -436,6 +469,7 @@ impl<'ctx> BasicTypeEnum<'ctx> {
             | LLVMTypeKind::LLVMFP128TypeKind
             | LLVMTypeKind::LLVMPPC_FP128TypeKind
             | LLVMTypeKind::LLVMBFloatTypeKind => BasicTypeEnum::FloatType(FloatType::new(type_)),
+            LLVMTypeKind::LLVMByteTypeKind => BasicTypeEnum::ByteType(ByteType::new(type_)),
             LLVMTypeKind::LLVMIntegerTypeKind => BasicTypeEnum::IntType(IntType::new(type_)),
             LLVMTypeKind::LLVMStructTypeKind => BasicTypeEnum::StructType(StructType::new(type_)),
             LLVMTypeKind::LLVMPointerTypeKind => {
@@ -447,7 +481,6 @@ impl<'ctx> BasicTypeEnum<'ctx> {
                 BasicTypeEnum::ScalableVectorType(ScalableVectorType::new(type_))
             }
             LLVMTypeKind::LLVMMetadataTypeKind => panic!("Unsupported basic type: Metadata"),
-            // LLVMX86_MMXTypeKind was removed in LLVM 20
             // see https://llvm.org/docs/LangRef.html#x86-amx-type
             LLVMTypeKind::LLVMX86_AMXTypeKind => unreachable!("Unsupported basic type: AMX"),
             LLVMTypeKind::LLVMLabelTypeKind => unreachable!("Unsupported basic type: Label"),
@@ -475,6 +508,14 @@ impl<'ctx> BasicTypeEnum<'ctx> {
             t
         } else {
             panic!("Found {self:?} but expected the FloatType variant");
+        }
+    }
+
+    pub fn into_byte_type(self) -> ByteType<'ctx> {
+        if let BasicTypeEnum::ByteType(t) = self {
+            t
+        } else {
+            panic!("Found {self:?} but expected the ByteType variant");
         }
     }
 
@@ -526,6 +567,10 @@ impl<'ctx> BasicTypeEnum<'ctx> {
         matches!(self, BasicTypeEnum::FloatType(_))
     }
 
+    pub fn is_byte_type(self) -> bool {
+        matches!(self, BasicTypeEnum::ByteType(_))
+    }
+
     pub fn is_int_type(self) -> bool {
         matches!(self, BasicTypeEnum::IntType(_))
     }
@@ -561,6 +606,7 @@ impl<'ctx> BasicTypeEnum<'ctx> {
         match self {
             BasicTypeEnum::ArrayType(ty) => ty.const_zero().as_basic_value_enum(),
             BasicTypeEnum::FloatType(ty) => ty.const_zero().as_basic_value_enum(),
+            BasicTypeEnum::ByteType(ty) => ty.const_zero().as_basic_value_enum(),
             BasicTypeEnum::IntType(ty) => ty.const_zero().as_basic_value_enum(),
             BasicTypeEnum::PointerType(ty) => ty.const_zero().as_basic_value_enum(),
             BasicTypeEnum::StructType(ty) => ty.const_zero().as_basic_value_enum(),
@@ -574,6 +620,7 @@ impl<'ctx> BasicTypeEnum<'ctx> {
         match self {
             BasicTypeEnum::ArrayType(t) => t.print_to_string(),
             BasicTypeEnum::FloatType(t) => t.print_to_string(),
+            BasicTypeEnum::ByteType(t) => t.print_to_string(),
             BasicTypeEnum::IntType(t) => t.print_to_string(),
             BasicTypeEnum::PointerType(t) => t.print_to_string(),
             BasicTypeEnum::StructType(t) => t.print_to_string(),
@@ -591,6 +638,7 @@ impl<'ctx> TryFrom<AnyTypeEnum<'ctx>> for BasicTypeEnum<'ctx> {
         Ok(match value {
             ArrayType(at) => at.into(),
             FloatType(ft) => ft.into(),
+            ByteType(it) => it.into(),
             IntType(it) => it.into(),
             PointerType(pt) => pt.into(),
             StructType(st) => st.into(),
@@ -609,6 +657,7 @@ impl<'ctx> TryFrom<AnyTypeEnum<'ctx>> for BasicMetadataTypeEnum<'ctx> {
         Ok(match value {
             ArrayType(at) => at.into(),
             FloatType(ft) => ft.into(),
+            ByteType(it) => it.into(),
             IntType(it) => it.into(),
             PointerType(pt) => pt.into(),
             StructType(st) => st.into(),
@@ -627,6 +676,7 @@ impl<'ctx> TryFrom<BasicMetadataTypeEnum<'ctx>> for BasicTypeEnum<'ctx> {
         Ok(match value {
             ArrayType(at) => at.into(),
             FloatType(ft) => ft.into(),
+            ByteType(it) => it.into(),
             IntType(it) => it.into(),
             PointerType(pt) => pt.into(),
             StructType(st) => st.into(),
@@ -643,6 +693,7 @@ impl<'ctx> From<BasicTypeEnum<'ctx>> for BasicMetadataTypeEnum<'ctx> {
         match value {
             ArrayType(at) => at.into(),
             FloatType(ft) => ft.into(),
+            ByteType(it) => it.into(),
             IntType(it) => it.into(),
             PointerType(pt) => pt.into(),
             StructType(st) => st.into(),

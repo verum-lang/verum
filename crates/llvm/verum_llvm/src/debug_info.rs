@@ -1,104 +1,13 @@
-//! Debug symbols - `DebugInfoBuilder` interface
+//! Debug metadata and variable location records.
 //!
-//! # Example usage
+//! Create a [`DebugInfoBuilder`] through [`Module::create_debug_info_builder`],
+//! attach the subprogram to the function and emit records with a local variable
+//! descriptor and location from the same context. LLVM stores these records
+//! alongside instructions. A [`DbgRecord`] cannot be used as an operand.
 //!
-//! ## Setting up the module for holding debug info:
-//! ```ignore
-//! let context = Context::create();
-//! let module = context.create_module("bin");
-//!
-//! let debug_metadata_version = context.i32_type().const_int(3, false);
-//! module.add_basic_value_flag(
-//!  "Debug Info Version",
-//!  inkwell::module::FlagBehavior::Warning,
-//!  debug_metadata_version,
-//! );
-//! let builder = context.create_builder();
-//! let (dibuilder, compile_unit) = module.create_debug_info_builder(
-//!  true,
-//!  /* language */ inkwell::debug_info::DWARFSourceLanguage::C,
-//!  /* filename */ "source_file",
-//!  /* directory */ ".",
-//!  /* producer */ "my llvm compiler frontend",
-//!  /* is_optimized */ false,
-//!  /* compiler command line flags */ "",
-//!  /* runtime_ver */ 0,
-//!  /* split_name */ "",
-//!  /* kind */ inkwell::debug_info::DWARFEmissionKind::Full,
-//!  /* dwo_id */ 0,
-//!  /* split_debug_inling */ false,
-//!  /* debug_info_for_profiling */ false,
-//! );
-//! ```
-//! ## Creating function debug info
-//! ```ignore
-//!  let ditype = dibuilder.create_basic_type(
-//!  "type_name",
-//!  0_u64,
-//!  0x00,
-//!  inkwell::debug_info::DIFlags::Public,
-//!  ).unwrap();
-//!  let subroutine_type = dibuilder.create_subroutine_type(
-//!  compile_unit.get_file(),
-//!  /* return type */ Some(ditype.as_type()),
-//!  /* parameter types */ &[],
-//!  inkwell::debug_info::DIFlags::Public,
-//!  );
-//!  let func_scope: DISubprogram<'_> = dibuilder.create_function(
-//!  /* scope */ compile_unit.as_debug_info_scope(),
-//!  /* func name */ "main",
-//!  /* linkage_name */ None,
-//!  /* file */ compile_unit.get_file(),
-//!  /* line_no */ 0,
-//!  /* DIType */ subroutine_type,
-//!  /* is_local_to_unit */ true,
-//!  /* is_definition */ true,
-//!  /* scope_line */ 0,
-//!  /* flags */ inkwell::debug_info::DIFlags::Public,
-//!  /* is_optimized */ false,
-//!  );
-//! ```
-//! The `DISubprogram` value must be attached to the generated `FunctionValue`:
-//! ```ignore
-//! /* after creating function: */
-//!  let fn_val = module.add_function(fn_name_str, fn_type, None);
-//!  fn_val.set_subprogram(func_scope);
-//! ```
-//!
-//! ## Setting debug locations
-//! ```ignore
-//! let lexical_block = dibuilder.create_lexical_block(
-//!  /* scope */ func_scope.as_debug_info_scope(),
-//!  /* file */ compile_unit.get_file(),
-//!  /* line_no */ 0,
-//!  /* column_no */ 0);
-//!
-//! let loc = dibuilder
-//!  .create_debug_location(&context, /* line */ 0, /* column */ 0,
-//!  /* current_scope */ lexical_block.as_debug_info_scope(),
-//!  /* inlined_at */ None);
-//! builder.set_current_debug_location(&context, loc);
-//!
-//! // Create global variable
-//! let gv = module.add_global(context.i64_type(), Some(inkwell::AddressSpace::Global), "gv");
-//!
-//!
-//! let const_v = di.create_constant_expression(10);
-//!
-//! let gv_debug = di.create_global_variable_expression(cu.get_file().as_debug_info_scope(), "gv", "", cu.get_file(), 1, ditype.as_type(), true, Some(const_v), None, 8);
-//!
-//! let meta_value: inkwell::values::BasicMetadataValueEnum = gv_debug.as_metadata_value(&context).into();
-//! let metadata = context.metadata_node(&[meta_value]);
-//! gv.set_metadata(metadata, 0);//dbg
-//!
-//! ```
-//!
-//! ## Finalize debug info
-//! Before any kind of code generation (including verification passes; they generate code and
-//! validate debug info), do:
-//! ```ignore
-//! dibuilder.finalize();
-//! ```
+//! Drop or finalize the builder before verifying the module or emitting code.
+//! The integration test `debug_records_do_not_change_the_instruction_sequence`
+//! builds and verifies a complete example.
 
 use crate::AddressSpace;
 use crate::basic_block::BasicBlock;
@@ -133,14 +42,12 @@ use verum_llvm_sys::debuginfo::{
     LLVMDIBuilderCreateEnumerationType, LLVMDIBuilderCreateEnumerator,
 };
 
-// LLVM 17+ renamed debug info insert functions to Record versions
 use verum_llvm_sys::debuginfo::{
-    LLVMDIBuilderInsertDbgValueRecordBefore as LLVMDIBuilderInsertDbgValueBefore,
-    LLVMDIBuilderInsertDeclareRecordAtEnd as LLVMDIBuilderInsertDeclareAtEnd,
-    LLVMDIBuilderInsertDeclareRecordBefore as LLVMDIBuilderInsertDeclareBefore,
+    LLVMDIBuilderInsertDbgValueRecordBefore, LLVMDIBuilderInsertDeclareRecordAtEnd,
+    LLVMDIBuilderInsertDeclareRecordBefore,
 };
 
-use verum_llvm_sys::prelude::LLVMValueRef;
+use verum_llvm_sys::prelude::LLVMDbgRecordRef;
 
 use std::convert::TryInto;
 use std::marker::PhantomData;
@@ -185,6 +92,31 @@ impl DIScope<'_> {
 pub trait AsDIScope<'ctx> {
     #[allow(clippy::wrong_self_convention)]
     fn as_debug_info_scope(self) -> DIScope<'ctx>;
+}
+
+/// A non-owning reference to a record attached to LLVM IR.
+///
+/// A record is neither an instruction nor an LLVM value. The handle is invalid
+/// once its parent is deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbgRecord<'ctx> {
+    record: LLVMDbgRecordRef,
+    _marker: PhantomData<&'ctx Context>,
+}
+
+impl DbgRecord<'_> {
+    fn new(record: LLVMDbgRecordRef) -> Self {
+        assert!(!record.is_null(), "LLVM did not insert a debug record");
+        Self {
+            record,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Returns the opaque debug record handle.
+    pub fn as_mut_ptr(self) -> LLVMDbgRecordRef {
+        self.record
+    }
 }
 
 impl<'ctx> DebugInfoBuilder<'ctx> {
@@ -905,18 +837,18 @@ impl<'ctx> DebugInfoBuilder<'ctx> {
     pub fn insert_declare_before_instruction(
         &self,
         storage: PointerValue<'ctx>,
-        var_info: Option<DILocalVariable<'ctx>>,
+        var_info: DILocalVariable<'ctx>,
         expr: Option<DIExpression<'ctx>>,
         debug_loc: DILocation<'ctx>,
         instruction: InstructionValue<'ctx>,
-    ) -> InstructionValue<'ctx> {
-        let value_ref = unsafe {
-            LLVMDIBuilderInsertDeclareBefore(
+    ) -> DbgRecord<'ctx> {
+        // SAFETY: These handles belong to this builder's context. LLVM returns
+        // a debug record attached to an instruction, never an instruction value.
+        let record = unsafe {
+            LLVMDIBuilderInsertDeclareRecordBefore(
                 self.builder,
                 storage.as_value_ref(),
-                var_info
-                    .map(|v| v.metadata_ref)
-                    .unwrap_or(std::ptr::null_mut()),
+                var_info.metadata_ref,
                 expr.unwrap_or_else(|| self.create_expression(vec![]))
                     .metadata_ref,
                 debug_loc.metadata_ref,
@@ -924,28 +856,25 @@ impl<'ctx> DebugInfoBuilder<'ctx> {
             )
         };
 
-        // In LLVM 19+, the insert... functions return a DbgRecord, not a Value.
-        // We need to cast it to a ValueRef to create an InstructionValue.
-        // This is unsafe, but it's the only way to do it.
-        unsafe { InstructionValue::new(value_ref as LLVMValueRef) }
+        DbgRecord::new(record)
     }
 
-    /// Insert a variable declaration (`llvm.dbg.declare` intrinsic) at the end of `block`
+    /// Insert a variable declaration record at the end of `block`
     pub fn insert_declare_at_end(
         &self,
         storage: PointerValue<'ctx>,
-        var_info: Option<DILocalVariable<'ctx>>,
+        var_info: DILocalVariable<'ctx>,
         expr: Option<DIExpression<'ctx>>,
         debug_loc: DILocation<'ctx>,
         block: BasicBlock<'ctx>,
-    ) -> InstructionValue<'ctx> {
-        let value_ref = unsafe {
-            LLVMDIBuilderInsertDeclareAtEnd(
+    ) -> DbgRecord<'ctx> {
+        // SAFETY: These handles belong to this builder's context. LLVM returns
+        // a debug record attached to an instruction, never an instruction value.
+        let record = unsafe {
+            LLVMDIBuilderInsertDeclareRecordAtEnd(
                 self.builder,
                 storage.as_value_ref(),
-                var_info
-                    .map(|v| v.metadata_ref)
-                    .unwrap_or(std::ptr::null_mut()),
+                var_info.metadata_ref,
                 expr.unwrap_or_else(|| self.create_expression(vec![]))
                     .metadata_ref,
                 debug_loc.metadata_ref,
@@ -953,10 +882,7 @@ impl<'ctx> DebugInfoBuilder<'ctx> {
             )
         };
 
-        // In LLVM 19+, the insert... functions return a DbgRecord, not a Value.
-        // We need to cast it to a ValueRef to create an InstructionValue.
-        // This is unsafe, but it's the only way to do it.
-        unsafe { InstructionValue::new(value_ref as LLVMValueRef) }
+        DbgRecord::new(record)
     }
 
     /// Create an expression
@@ -974,7 +900,7 @@ impl<'ctx> DebugInfoBuilder<'ctx> {
         }
     }
 
-    /// Insert a new llvm.dbg.value intrinsic call before an instruction.
+    /// Insert a variable value record before an instruction.
     pub fn insert_dbg_value_before(
         &self,
         value: BasicValueEnum<'ctx>,
@@ -982,9 +908,11 @@ impl<'ctx> DebugInfoBuilder<'ctx> {
         expr: Option<DIExpression<'ctx>>,
         debug_loc: DILocation<'ctx>,
         instruction: InstructionValue<'ctx>,
-    ) -> InstructionValue<'ctx> {
-        let value_ref = unsafe {
-            LLVMDIBuilderInsertDbgValueBefore(
+    ) -> DbgRecord<'ctx> {
+        // SAFETY: These handles belong to this builder's context. LLVM returns
+        // a debug record attached to an instruction, never an instruction value.
+        let record = unsafe {
+            LLVMDIBuilderInsertDbgValueRecordBefore(
                 self.builder,
                 value.as_value_ref(),
                 var_info.metadata_ref,
@@ -995,10 +923,7 @@ impl<'ctx> DebugInfoBuilder<'ctx> {
             )
         };
 
-        // In LLVM 19+, the insert... functions return a DbgRecord, not a Value.
-        // We need to cast it to a ValueRef to create an InstructionValue.
-        // This is unsafe, but it's the only way to do it.
-        unsafe { InstructionValue::new(value_ref as LLVMValueRef) }
+        DbgRecord::new(record)
     }
 
     /// Construct a placeholders derived type to be used when building debug info with circular references.

@@ -18,11 +18,9 @@ use std::cell::OnceCell;
 use std::error::Error;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::marker::PhantomData;
-use std::mem::{MaybeUninit, forget, size_of, transmute_copy};
-use std::ops::Deref;
+use std::mem::{ManuallyDrop, size_of, transmute_copy};
+use std::ptr;
 use std::rc::Rc;
-
-static EE_INNER_PANIC: &str = "ExecutionEngineInner should exist until Drop";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FunctionLookupError {
@@ -53,9 +51,9 @@ impl Display for FunctionLookupError {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum RemoveModuleError {
-    ModuleNotOwned,
+pub enum RemoveModuleError {    ModuleNotOwned,
     IncorrectModuleOwner,
+    InitialModule,
     LLVMError(LLVMString),
 }
 
@@ -74,6 +72,7 @@ impl Error for RemoveModuleError {
 impl RemoveModuleError {
     fn as_str(&self) -> &str {
         match self {
+            RemoveModuleError::InitialModule => "The initial module belongs to the engine",
             RemoveModuleError::ModuleNotOwned => "Module is not owned by an Execution Engine",
             RemoveModuleError::IncorrectModuleOwner => {
                 "Module is not owned by this Execution Engine"
@@ -91,51 +90,77 @@ impl Display for RemoveModuleError {
     }
 }
 
-/// A reference-counted wrapper around LLVM's execution engine.
-///
-/// # Note
-///
-/// Cloning this object is essentially just a case of copying a couple pointers
-/// and incrementing one or two atomics, so this should be quite cheap to create
-/// copies. The underlying LLVM object will be automatically deallocated when
-/// there are no more references to it.
+/// The module, attached modules and callable handles all keep the native
+/// owner alive. The owner holds no Rust module handles, so there is no cycle.
 #[derive(PartialEq, Eq, Debug)]
+pub(crate) struct EngineOwner<'ctx> {
+    raw: LLVMExecutionEngineRef,
+    // LLVMGetExecutionEngineTargetData returns an engine-owned borrow.
+    target_data: ManuallyDrop<TargetData>,
+    // Reading an LLVM diagnostic clears it. Preserve failed materialization
+    // across all handles to the same image.
+    materialization_error: OnceCell<Text>,
+    _context: PhantomData<&'ctx Context>,
+}
+
+impl Drop for EngineOwner<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the last Rc is the unique owner of the engine, which also
+        // disposes its target data and every module still attached to it.
+        unsafe { LLVMDisposeExecutionEngine(self.raw) };
+    }
+}
+
+/// A shared execution engine and its original input module.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ExecutionEngine<'ctx> {
-    execution_engine: Option<ExecEngineInner<'ctx>>,
-    target_data: Option<TargetData>,
+    owner: Rc<EngineOwner<'ctx>>,
+    initial: Rc<Module<'ctx>>,
     jit_mode: bool,
-    // LLVM clears its diagnostic when read. A failed image must never become
-    // callable through a second lookup, including on another engine handle.
-    materialization_error: Rc<OnceCell<Text>>,
 }
 
 impl<'ctx> ExecutionEngine<'ctx> {
-    pub unsafe fn new(execution_engine: Rc<LLVMExecutionEngineRef>, jit_mode: bool) -> Self {
-        assert!(!execution_engine.is_null());
-
-        // REVIEW: Will we have to do this for LLVMGetExecutionEngineTargetMachine too?
-        let target_data = LLVMGetExecutionEngineTargetData(*execution_engine);
-
-        ExecutionEngine {
-            execution_engine: Some(ExecEngineInner(execution_engine, PhantomData)),
-            target_data: Some(TargetData::new(target_data)),
+    /// # Safety
+    /// A successful creation call transferred this module to the non-null
+    /// engine. The caller transfers its sole engine handle to this method.
+    pub(crate) unsafe fn from_transferred_module(
+        raw: LLVMExecutionEngineRef,
+        module: verum_llvm_sys::prelude::LLVMModuleRef,
+        jit_mode: bool,
+    ) -> Self {
+        // SAFETY: the live engine owns the data layout for its entire lifetime.
+        let target_data = unsafe { TargetData::new(LLVMGetExecutionEngineTargetData(raw)) };
+        let owner = Rc::new(EngineOwner {
+            raw,
+            target_data: ManuallyDrop::new(target_data),
+            materialization_error: OnceCell::new(),
+            _context: PhantomData,
+        });
+        // SAFETY: the original module is now live under the engine. Refresh
+        // the cached layout because engine initialization may have set it.
+        let initial = unsafe { Module::new(module) };
+        *initial.owned_by_ee.borrow_mut() = Some(owner.clone());
+        Self {
+            owner,
+            initial: Rc::new(initial),
             jit_mode,
-            materialization_error: Rc::new(OnceCell::new()),
         }
     }
 
-    /// Acquires the underlying raw pointer belonging to this `ExecutionEngine` type.
-    pub fn as_mut_ptr(&self) -> LLVMExecutionEngineRef {
-        self.execution_engine_inner()
+    /// Borrow the exact IR passed to the engine. Values captured before
+    /// transfer retain their identity, including unmaterialized imports.
+    pub fn module(&self) -> &Module<'ctx> {
+        &self.initial
     }
 
-    pub(crate) fn execution_engine_rc(&self) -> &Rc<LLVMExecutionEngineRef> {
-        &self.execution_engine.as_ref().expect(EE_INNER_PANIC).0
+    /// Acquires the underlying raw pointer belonging to this execution engine.
+    pub fn as_mut_ptr(&self) -> LLVMExecutionEngineRef {
+        self.owner.raw
     }
 
     #[inline]
     pub(crate) fn execution_engine_inner(&self) -> LLVMExecutionEngineRef {
-        **self.execution_engine_rc()
+        self.owner.raw
     }
 
     /// This function probably doesn't need to be called, but is here due to
@@ -205,7 +230,7 @@ impl<'ctx> ExecutionEngine<'ctx> {
 
     /// Adds a module to an `ExecutionEngine`.
     ///
-    /// The method will be `Ok(())` if the module does not belong to an `ExecutionEngine` already and `Err(())` otherwise.
+    /// Only verified modules without another owner can be attached.
     ///
     /// ```rust,no_run
     /// use verum_llvm::targets::{InitializationConfig, Target};
@@ -218,54 +243,54 @@ impl<'ctx> ExecutionEngine<'ctx> {
     /// let module = context.create_module("test");
     /// let mut ee = module.create_jit_execution_engine(OptimizationLevel::None).unwrap();
     ///
-    /// assert!(ee.add_module(&module).is_err());
+    /// assert!(ee.add_module(ee.module()).is_err());
     /// ```
-    pub fn add_module(&self, module: &Module<'ctx>) -> Result<(), ()> {
-        unsafe { LLVMAddModule(self.execution_engine_inner(), module.module.get()) }
-
-        if module.owned_by_ee.borrow().is_some() {
-            return Err(());
+    pub fn add_module(&self, module: &Module<'ctx>) -> Result<(), LLVMString> {
+        let mut owner = module.owned_by_ee.borrow_mut();
+        if owner.is_some() {
+            return Err(LLVMString::create_from_c_str(
+                c"Module already belongs to an engine",
+            ));
         }
-
-        *module.owned_by_ee.borrow_mut() = Some(self.clone());
-
+        module.verify()?;
+        // SAFETY: reject an existing owner before LLVM takes the module.
+        unsafe { LLVMAddModule(self.owner.raw, module.module.get()) };
+        *owner = Some(self.owner.clone());
         Ok(())
     }
 
+    /// Return an additional module to its caller. The initial module is
+    /// borrowed through `module()` for the lifetime of this engine.
     pub fn remove_module(&self, module: &Module<'ctx>) -> Result<(), RemoveModuleError> {
-        match *module.owned_by_ee.borrow() {
-            Some(ref ee) if ee.execution_engine_inner() != self.execution_engine_inner() => {
-                return Err(RemoveModuleError::IncorrectModuleOwner);
-            }
-            None => return Err(RemoveModuleError::ModuleNotOwned),
-            _ => (),
+        let mut owner = module.owned_by_ee.borrow_mut();
+        let current = owner.as_ref().ok_or(RemoveModuleError::ModuleNotOwned)?;
+        if !Rc::ptr_eq(current, &self.owner) {
+            return Err(RemoveModuleError::IncorrectModuleOwner);
+        }
+        if ptr::eq(self.module(), module) {
+            return Err(RemoveModuleError::InitialModule);
         }
 
-        let mut new_module = MaybeUninit::uninit();
-        let mut err_string = MaybeUninit::uninit();
-
-        let code = unsafe {
-            LLVMRemoveModule(
-                self.execution_engine_inner(),
+        let mut removed = ptr::null_mut();
+        let mut message = ptr::null_mut();
+        // SAFETY: membership was checked above, and both output slots stay
+        // live until LLVM transfers the module and optional diagnostic.
+        unsafe {
+            let status = LLVMRemoveModule(
+                self.owner.raw,
                 module.module.get(),
-                new_module.as_mut_ptr(),
-                err_string.as_mut_ptr(),
-            )
-        };
-
-        if code == 1 {
-            unsafe {
-                return Err(RemoveModuleError::LLVMError(LLVMString::new(
-                    err_string.assume_init(),
-                )));
-            }
+                &mut removed,
+                &mut message,
+            );
+            LLVMString::check_status(status, message, c"LLVM could not remove module")
+                .map_err(RemoveModuleError::LLVMError)?;
         }
-
-        let new_module = unsafe { new_module.assume_init() };
-
-        module.module.set(new_module);
-        *module.owned_by_ee.borrow_mut() = None;
-
+        if removed != module.module.get() {
+            return Err(RemoveModuleError::LLVMError(LLVMString::create_from_c_str(
+                c"LLVM returned a different module",
+            )));
+        }
+        *owner = None;
         Ok(())
     }
 
@@ -345,10 +370,8 @@ impl<'ctx> ExecutionEngine<'ctx> {
             "The type `F` must have the same size as a function pointer"
         );
 
-        let execution_engine = self.execution_engine.as_ref().expect(EE_INNER_PANIC);
-
         Ok(JitFunction {
-            _execution_engine: execution_engine.clone(),
+            _execution_engine: self.owner.clone(),
             inner: transmute_copy(&address),
         })
     }
@@ -359,7 +382,7 @@ impl<'ctx> ExecutionEngine<'ctx> {
     /// It is recommended to use `get_function` instead of this method when intending to call the function
     /// pointer so that you don't have to do error-prone transmutes yourself.
     pub fn get_function_address(&self, fn_name: &str) -> Result<usize, FunctionLookupError> {
-        if let Some(message) = self.materialization_error.get() {
+        if let Some(message) = self.owner.materialization_error.get() {
             return Err(FunctionLookupError::MaterializationFailed(message.clone()));
         }
         let c_string = to_c_str(fn_name);
@@ -371,7 +394,7 @@ impl<'ctx> ExecutionEngine<'ctx> {
         // SAFETY: on error LLVM writes an owned, LLVMDisposeMessage-compatible
         // diagnostic to the out-pointer and clears its internal error string.
         if unsafe { LLVMExecutionEngineGetErrMsg(engine, &mut error) } != 0 {
-            let message = self.materialization_error.get_or_init(|| {
+            let message = self.owner.materialization_error.get_or_init(|| {
                 if error.is_null() {
                     return "LLVM failed to finalize the JIT image".into();
                 }
@@ -393,18 +416,10 @@ impl<'ctx> ExecutionEngine<'ctx> {
         Ok(address as usize)
     }
 
-    // REVIEW: Not sure if an EE's target data can change.. if so we might want to update the value
-    // when making this call
     pub fn get_target_data(&self) -> &TargetData {
-        self.target_data
-            .as_ref()
-            .expect("TargetData should always exist until Drop")
+        &self.owner.target_data
     }
 
-    // REVIEW: Can also find nothing if no targeting is initialized. Maybe best to
-    // do have a global flag for anything initialized. Catch is that it must be initialized
-    // before EE is created
-    // REVIEW: Should FunctionValue lifetime be tied to self not 'ctx?
     pub fn get_function_value(
         &self,
         fn_name: &str,
@@ -414,24 +429,14 @@ impl<'ctx> ExecutionEngine<'ctx> {
         }
 
         let c_string = to_c_str(fn_name);
-        let mut function = MaybeUninit::uninit();
-
-        let code = unsafe {
-            LLVMFindFunction(
-                self.execution_engine_inner(),
-                c_string.as_ptr(),
-                function.as_mut_ptr(),
-            )
-        };
-
-        if code == 0 {
-            return unsafe {
-                FunctionValue::new(function.assume_init())
-                    .ok_or(FunctionLookupError::FunctionNotFound)
-            };
-        };
-
-        Err(FunctionLookupError::FunctionNotFound)
+        let mut function = ptr::null_mut();
+        // SAFETY: the name and initialized output slot live through the call.
+        let status = unsafe { LLVMFindFunction(self.owner.raw, c_string.as_ptr(), &mut function) };
+        if status != 0 || function.is_null() {
+            return Err(FunctionLookupError::FunctionNotFound);
+        }
+        // SAFETY: a successful lookup returned an engine-owned function.
+        unsafe { FunctionValue::new(function) }.ok_or(FunctionLookupError::FunctionNotFound)
     }
 
     /// Runs an LLVM function with the given arguments. Unsafe because the function
@@ -491,61 +496,11 @@ impl<'ctx> ExecutionEngine<'ctx> {
     }
 }
 
-// Modules owned by the EE will be discarded by the EE so we don't
-// want owned modules to drop.
-impl Drop for ExecutionEngine<'_> {
-    fn drop(&mut self) {
-        forget(
-            self.target_data
-                .take()
-                .expect("TargetData should always exist until Drop"),
-        );
-
-        // We must ensure the EE gets dropped before its context does,
-        // which is important in the case where the EE has the last
-        // remaining reference to it context
-        drop(self.execution_engine.take().expect(EE_INNER_PANIC));
-    }
-}
-
-impl Clone for ExecutionEngine<'_> {
-    fn clone(&self) -> Self {
-        let execution_engine_rc = self.execution_engine_rc().clone();
-
-        // SAFETY: the reference-counted engine remains live in both handles.
-        let mut cloned = unsafe { ExecutionEngine::new(execution_engine_rc, self.jit_mode) };
-        cloned.materialization_error = self.materialization_error.clone();
-        cloned
-    }
-}
-
-/// A smart pointer which wraps the `Drop` logic for `LLVMExecutionEngineRef`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ExecEngineInner<'ctx>(Rc<LLVMExecutionEngineRef>, PhantomData<&'ctx Context>);
-
-impl Drop for ExecEngineInner<'_> {
-    fn drop(&mut self) {
-        if Rc::strong_count(&self.0) == 1 {
-            unsafe {
-                LLVMDisposeExecutionEngine(*self.0);
-            }
-        }
-    }
-}
-
-impl Deref for ExecEngineInner<'_> {
-    type Target = LLVMExecutionEngineRef;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
 /// A wrapper around a function pointer which ensures the function being pointed
 /// to doesn't accidentally outlive its execution engine.
 #[derive(Clone)]
 pub struct JitFunction<'ctx, F> {
-    _execution_engine: ExecEngineInner<'ctx>,
+    _execution_engine: Rc<EngineOwner<'ctx>>,
     inner: F,
 }
 

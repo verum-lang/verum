@@ -1,6 +1,5 @@
 use verum_llvm_sys::core::LLVMGetPointerAddressSpace;
 
-use verum_llvm_sys::core::LLVMPointerTypeIsOpaque;
 use verum_llvm_sys::prelude::LLVMTypeRef;
 
 use crate::context::ContextRef;
@@ -44,34 +43,11 @@ impl<'ctx> PointerType<'ctx> {
     ///
     /// let context = Context::create();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     /// let f32_ptr_type_size = f32_ptr_type.size_of();
     /// ```
     pub fn size_of(self) -> IntValue<'ctx> {
         self.ptr_type.size_of().unwrap()
-    }
-
-    /// Creates a `PointerType` with this `PointerType` for its element type.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// use verum_llvm::context::Context;
-    /// use verum_llvm::AddressSpace;
-    ///
-    /// let context = Context::create();
-    /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
-    /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
-    /// let f32_ptr_ptr_type = f32_ptr_type.ptr_type(AddressSpace::default());
-    ///
-    /// ```
-    #[deprecated(
-        note = "Starting from LLVM 15.0, LLVM doesn't differentiate between pointer types. Use Context::ptr_type instead."
-    )]
-    pub fn ptr_type(self, address_space: AddressSpace) -> PointerType<'ctx> {
-        self.ptr_type.ptr_type(address_space)
     }
 
     /// Gets a reference to the `Context` this `PointerType` was created in.
@@ -84,7 +60,6 @@ impl<'ctx> PointerType<'ctx> {
     ///
     /// let context = Context::create();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     ///
     /// assert_eq!(f32_ptr_type.get_context(), context);
@@ -105,7 +80,6 @@ impl<'ctx> PointerType<'ctx> {
     ///
     /// let context = Context::create();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     /// let fn_type = f32_ptr_type.fn_type(&[], false);
     /// ```
@@ -127,7 +101,6 @@ impl<'ctx> PointerType<'ctx> {
     ///
     /// let context = Context::create();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     /// let f32_ptr_array_type = f32_ptr_type.array_type(3);
     ///
@@ -148,7 +121,6 @@ impl<'ctx> PointerType<'ctx> {
     ///
     /// let context = Context::create();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     ///
     /// assert_eq!(f32_ptr_type.get_address_space(), AddressSpace::default());
@@ -175,7 +147,6 @@ impl<'ctx> PointerType<'ctx> {
     /// // Local Context
     /// let context = Context::create();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     /// let f32_ptr_null = f32_ptr_type.const_null();
     ///
@@ -198,7 +169,6 @@ impl<'ctx> PointerType<'ctx> {
     ///
     /// let context = Context::create();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     /// let f32_ptr_zero = f32_ptr_type.const_zero();
     /// ```
@@ -215,7 +185,6 @@ impl<'ctx> PointerType<'ctx> {
     ///
     /// let context = Context::create();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     /// let f32_ptr_undef = f32_ptr_type.get_undef();
     ///
@@ -235,7 +204,6 @@ impl<'ctx> PointerType<'ctx> {
     ///
     /// let context = Context::create();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     /// let f32_ptr_undef = f32_ptr_type.get_poison();
     ///
@@ -255,7 +223,6 @@ impl<'ctx> PointerType<'ctx> {
     ///
     /// let context = Context::create();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     /// let f32_ptr_vec_type = f32_ptr_type.vec_type(3);
     ///
@@ -276,7 +243,6 @@ impl<'ctx> PointerType<'ctx> {
     ///
     /// let context = Context::create();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     /// let f32_ptr_scalable_vec_type = f32_ptr_type.scalable_vec_type(3);
     ///
@@ -296,7 +262,6 @@ impl<'ctx> PointerType<'ctx> {
     ///
     /// let context = Context::create();
     /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
     /// let f32_ptr_type = context.ptr_type(AddressSpace::default());
     /// let f32_ptr_val = f32_ptr_type.const_null();
     /// let f32_ptr_array = f32_ptr_type.const_array(&[f32_ptr_val, f32_ptr_val]);
@@ -305,11 +270,6 @@ impl<'ctx> PointerType<'ctx> {
     /// ```
     pub fn const_array(self, values: &[PointerValue<'ctx>]) -> ArrayValue<'ctx> {
         unsafe { ArrayValue::new_const_array(&self, values) }
-    }
-
-    /// Determine whether this pointer is opaque.
-    pub fn is_opaque(self) -> bool {
-        unsafe { LLVMPointerTypeIsOpaque(self.ptr_type.ty) != 0 }
     }
 }
 

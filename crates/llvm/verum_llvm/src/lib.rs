@@ -1,7 +1,7 @@
 //! verum_llvm - Safe LLVM bindings for Verum compiler
 //!
 //! This crate provides safe Rust wrappers around LLVM C API for code generation.
-//! Simplified from inkwell for LLVM 21 only (no version conditionals).
+//! Derived from Inkwell and pinned to the LLVM ABI verified by verum_llvm_sys.
 
 #![deny(missing_debug_implementations)]
 #![allow(
@@ -261,6 +261,10 @@ pub enum AtomicRMWBinOp {
     FMaximum,
     #[llvm_variant(LLVMAtomicRMWBinOpFMinimum)]
     FMinimum,
+    #[llvm_variant(LLVMAtomicRMWBinOpFMaximumNum)]
+    FMaximumNum,
+    #[llvm_variant(LLVMAtomicRMWBinOpFMinimumNum)]
+    FMinimumNum,
 }
 
 /// Defines the optimization level used to compile a [`Module`](crate::module::Module).
@@ -367,5 +371,5 @@ pub enum InlineAsmDialect {
     Intel,
 }
 
-/// LLVM version
-pub const LLVM_VERSION: &str = "21.1";
+/// Exact llvm-config version validated by the bindings at build time.
+pub use verum_llvm_sys::LLVM_VERSION;

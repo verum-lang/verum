@@ -1,65 +1,14 @@
 //! Incremental Compilation Support for JIT.
 //!
-//! Provides intelligent caching and incremental recompilation to minimize
-//! compilation time for unchanged code.
+//! Content keys include compiler and target identity. The disk record binds
+//! compiled data to the key, dependencies and settings. Only use a trusted
+//! cache directory because compiled code may be executed after loading.
 //!
-//! # Architecture
-//!
-//! ```text
-//! ┌─────────────────────────────────────────────────────────────────────────────┐
-//! │ Incremental Compilation Pipeline │
-//! └─────────────────────────────────────────────────────────────────────────────┘
-//!
-//!  Source Code (AST)
-//!  │
-//!  ▼
-//! ┌─────────────────┐ ┌─────────────────┐
-//! │ Content Hash │───▶│ Cache Check │
-//! │ (blake3) │ │ │
-//! └─────────────────┘ └────────┬────────┘
-//!  │
-//!  ┌────────────┼────────────┐
-//!  │ │ │
-//!  Cache Hit Cache Miss Partial Hit
-//!  │ │ │
-//!  ▼ ▼ ▼
-//!  ┌───────────┐ ┌───────────┐ ┌───────────┐
-//!  │ Reuse │ │ Compile │ │ Delta │
-//!  │ Cached │ │ Full │ │ Compile │
-//!  └───────────┘ └───────────┘ └───────────┘
-//!  │ │ │
-//!  └────────────┼────────────┘
-//!  ▼
-//!  ┌───────────────┐
-//!  │ Update Cache │
-//!  │ & Deps │
-//!  └───────────────┘
-//! ```
-//!
-//! # Features
-//!
-//! - Content-based hashing for accurate change detection
-//! - Dependency tracking between modules
-//! - Intelligent invalidation
-//! - Persistent cache across sessions
-//! - Compression for cache storage
-//!
-//! # Example
-//!
-//! ```rust,ignore
-//! use crate::mlir::jit::{IncrementalCache, CacheConfig};
-//!
-//! let cache = IncrementalCache::new(CacheConfig::default());
-//!
-//! // Check if compilation is needed
-//! if let Some(cached) = cache.get(&module_hash)? {
-//!  // Use cached compilation
-//!  engine.load_cached(cached)?;
-//! } else {
-//!  // Compile and cache
-//!  let compiled = engine.compile(&module)?;
-//!  cache.put(&module_hash, &compiled)?;
-//! }
+//! ```rust
+//! use verum_codegen::mlir::jit::{CacheConfig, CacheOptions, IncrementalCache};
+//! let cache = IncrementalCache::new(CacheConfig::memory_only()).unwrap();
+//! let key = IncrementalCache::hash_with_options(b"source", &CacheOptions::default());
+//! assert!(cache.get(&key).is_none());
 //! ```
 
 use crate::mlir::error::{MlirError, Result};
@@ -68,10 +17,10 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 use verum_common::Text;
 
@@ -94,9 +43,6 @@ pub struct CacheConfig {
     /// Enable persistent cache (write to disk).
     pub persistent: bool,
 
-    /// Enable compression for stored entries.
-    pub compress: bool,
-
     /// Cache entry TTL in seconds (0 = no expiry).
     pub ttl_seconds: u64,
 
@@ -112,7 +58,6 @@ impl CacheConfig {
             max_size_bytes: 1024 * 1024 * 1024, // 1 GB
             max_entries: 10000,
             persistent: true,
-            compress: true,
             ttl_seconds: 86400 * 7, // 7 days
             verbose: false,
         }
@@ -136,12 +81,6 @@ impl CacheConfig {
         self
     }
 
-    /// Builder: enable/disable compression.
-    pub fn compress(mut self, enabled: bool) -> Self {
-        self.compress = enabled;
-        self
-    }
-
     /// Builder: set TTL.
     pub fn ttl(mut self, seconds: u64) -> Self {
         self.ttl_seconds = seconds;
@@ -161,7 +100,6 @@ impl CacheConfig {
             max_size_bytes: 256 * 1024 * 1024, // 256 MB
             max_entries: 1000,
             persistent: false,
-            compress: false,
             ttl_seconds: 0,
             verbose: false,
         }
@@ -236,6 +174,12 @@ pub struct CacheOptions {
     /// Target triple.
     pub target_triple: Option<Text>,
 
+    /// CPU override, if different from native JIT defaults.
+    pub target_cpu: Option<Text>,
+
+    /// Ordered target feature overrides.
+    pub target_features: Option<Text>,
+
     /// Debug info enabled.
     pub debug_info: bool,
 
@@ -251,6 +195,8 @@ impl Default for CacheOptions {
         Self {
             optimization_level: 2,
             target_triple: None,
+            target_cpu: None,
+            target_features: None,
             debug_info: false,
             cbgr_optimization: true,
             context_mono: true,
@@ -260,7 +206,7 @@ impl Default for CacheOptions {
 
 impl CacheEntry {
     /// Current cache format version.
-    pub const VERSION: u32 = 1;
+    pub const VERSION: u32 = 2;
 
     /// Create a new cache entry.
     pub fn new(
@@ -272,16 +218,16 @@ impl CacheEntry {
     ) -> Self {
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
 
         Self {
             hash,
             module_name: module_name.into(),
-            data,
             created_at: now,
             last_accessed: now,
-            size: 0, // Will be set when stored
+            size: data.len() as u64,
+            data,
             dependencies,
             options,
             version: Self::VERSION,
@@ -296,17 +242,18 @@ impl CacheEntry {
 
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
 
-        now - self.last_accessed > ttl_seconds
+        now.checked_sub(self.last_accessed)
+            .is_none_or(|age| age > ttl_seconds)
     }
 
     /// Update last access time.
     pub fn touch(&mut self) {
         self.last_accessed = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
     }
 }
@@ -409,6 +356,7 @@ impl DependencyTracker {
 
     /// Register dependencies for a module.
     pub fn register(&self, module: ContentHash, dependencies: Vec<ContentHash>) {
+        self.detach(&module);
         // Store forward dependencies
         self.depends_on
             .insert(module, dependencies.iter().cloned().collect());
@@ -460,18 +408,19 @@ impl DependencyTracker {
         invalidated
     }
 
-    /// Remove a module and its dependencies.
-    pub fn remove(&self, module: &ContentHash) {
-        // Remove forward dependencies
+    // Replacing or evicting an entry does not remove references to it.
+    fn detach(&self, module: &ContentHash) {
         if let Some((_, deps)) = self.depends_on.remove(module) {
             for dep in deps {
                 if let Some(mut dependents) = self.depended_by.get_mut(&dep) {
                     dependents.remove(module);
                 }
+                self.depended_by.remove_if(&dep, |_, deps| deps.is_empty());
             }
         }
-
-        // Remove reverse dependencies
+    }
+    pub fn remove(&self, module: &ContentHash) {
+        self.detach(module);
         self.depended_by.remove(module);
     }
 
@@ -516,6 +465,11 @@ pub struct IncrementalCache {
 impl IncrementalCache {
     /// Create a new incremental cache.
     pub fn new(config: CacheConfig) -> Result<Self> {
+        if config.max_entries == 0 {
+            return Err(MlirError::CacheError {
+                message: "JIT cache requires a positive entry limit".into(),
+            });
+        }
         // Create cache directory if persistent
         if config.persistent {
             fs::create_dir_all(&config.cache_dir).map_err(|e| MlirError::CacheError {
@@ -540,136 +494,214 @@ impl IncrementalCache {
         Ok(cache)
     }
 
-    /// Compute content hash for source code.
+    /// Hash source with the default target and optimization options.
     pub fn hash_content(content: &[u8]) -> ContentHash {
-        *blake3::hash(content).as_bytes()
+        Self::hash_with_options(content, &CacheOptions::default())
     }
 
-    /// Compute hash for source code with options.
+    /// Include the actual JIT host, even when targeting the native defaults.
+    /// Preserve feature order since a later +/- flag overrides an earlier one.
     pub fn hash_with_options(content: &[u8], options: &CacheOptions) -> ContentHash {
-        let mut hasher = blake3::Hasher::new();
+        let mut hasher = Self::hasher(b"source");
+        hasher.update(&(content.len() as u64).to_le_bytes());
         hasher.update(content);
-
-        // Include options in hash
-        let options_bytes = serde_json::to_vec(options).unwrap_or_default();
-        hasher.update(&options_bytes);
-
+        // CacheOptions contains only numbers, booleans and optional text.
+        serde_json::to_writer(&mut hasher, options).expect("serializing JIT options to a hash");
         *hasher.finalize().as_bytes()
     }
 
-    /// Get a cached entry.
-    pub fn get(&self, hash: &ContentHash) -> Option<CacheEntry> {
-        // Check memory cache first
-        if let Some(mut entry) = self.memory_cache.get_mut(hash) {
-            // Check expiry
-            if entry.is_expired(self.config.ttl_seconds) {
-                drop(entry);
-                self.invalidate(hash);
-                self.stats.misses.fetch_add(1, Ordering::Relaxed);
-                return None;
+    fn hasher(domain: &[u8]) -> blake3::Hasher {
+        use verum_llvm::targets::TargetMachine;
+
+        static HOST: OnceLock<ContentHash> = OnceLock::new();
+        let identity = HOST.get_or_init(|| {
+            let mut h = blake3::Hasher::new();
+            let triple = TargetMachine::get_default_triple();
+            let cpu = TargetMachine::get_host_cpu_name();
+            let features = TargetMachine::get_host_cpu_features();
+            for bytes in [
+                verum_mlir::MLIR_VERSION.as_bytes(),
+                triple.as_str().to_bytes(),
+                cpu.to_bytes(),
+                features.to_bytes(),
+            ] {
+                h.update(&(bytes.len() as u64).to_le_bytes());
+                h.update(bytes);
             }
+            *h.finalize().as_bytes()
+        });
+        let mut h = blake3::Hasher::new();
+        h.update(b"verum-jit-cache");
+        h.update(&CacheEntry::VERSION.to_le_bytes());
+        h.update(identity);
+        h.update(domain);
+        h
+    }
 
-            entry.touch();
-            self.stats.hits.fetch_add(1, Ordering::Relaxed);
-            self.stats
-                .bytes_saved
-                .fetch_add(entry.size, Ordering::Relaxed);
-            return Some(entry.clone());
+    /// Catch accidental changes to payload, options, dependency metadata
+    /// and release identity. The cache directory must still be trusted.
+    fn checksum(entry: &CacheEntry) -> Result<ContentHash> {
+        let mut hasher = Self::hasher(b"entry");
+        serde_json::to_writer(&mut hasher, entry).map_err(|error| MlirError::CacheError {
+            message: error.to_string().into(),
+        })?;
+        Ok(*hasher.finalize().as_bytes())
+    }
+
+    fn hit(&self, hash: &ContentHash) -> Option<CacheEntry> {
+        let mut entry = self.memory_cache.get_mut(hash)?;
+        if entry.is_expired(self.config.ttl_seconds) {
+            return None;
         }
+        entry.touch();
+        self.stats.hits.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .bytes_saved
+            .fetch_add(entry.size, Ordering::Relaxed);
+        Some(entry.clone())
+    }
 
-        // Try persistent cache
-        if self.config.persistent {
-            if let Some(entry) = self.load_from_disk(hash) {
-                // Cache in memory
-                self.memory_cache.insert(*hash, entry.clone());
-                self.stats.hits.fetch_add(1, Ordering::Relaxed);
+    pub fn get(&self, hash: &ContentHash) -> Option<CacheEntry> {
+        {
+            let _lock = self.cache_lock.read();
+            if let Some(entry) = self.hit(hash) {
                 return Some(entry);
             }
         }
 
+        let _lock = self.cache_lock.write();
+        if let Some(entry) = self.hit(hash) {
+            return Some(entry);
+        }
+        if self.memory_cache.contains_key(hash) {
+            self.invalidate_locked(hash);
+        } else if let Some(entry) = self.load_from_disk(hash) {
+            self.insert_locked(entry);
+            return self.hit(hash);
+        }
         self.stats.misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
-    /// Put an entry in the cache.
-    pub fn put(&self, entry: CacheEntry) -> Result<()> {
-        let hash = entry.hash;
+    pub fn put(&self, mut entry: CacheEntry) -> Result<()> {
         let size = entry.data.len() as u64;
-
-        // Check size limits
-        self.evict_if_needed(size)?;
-
-        // Register dependencies
-        self.dependencies.register(hash, entry.dependencies.clone());
-
-        // Store in memory
-        self.memory_cache.insert(hash, entry.clone());
-        self.current_size.fetch_add(size, Ordering::Relaxed);
-        self.stats.entries_added.fetch_add(1, Ordering::Relaxed);
-        self.stats.bytes_stored.fetch_add(size, Ordering::Relaxed);
-
-        // Store persistently
+        entry.size = size;
+        if !self.accept(&entry) {
+            return Err(MlirError::CacheError {
+                message: "incompatible, expired or oversized JIT cache entry".into(),
+            });
+        }
+        let _lock = self.cache_lock.write();
         if self.config.persistent {
             self.save_to_disk(&entry)?;
         }
-
-        if self.config.verbose {
-            tracing::debug!("Cached module: {} ({} bytes)", entry.module_name, size);
-        }
-
+        self.insert_locked(entry);
+        self.stats.entries_added.fetch_add(1, Ordering::Relaxed);
+        self.stats.bytes_stored.fetch_add(size, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Check if an entry exists.
-    pub fn contains(&self, hash: &ContentHash) -> bool {
-        self.memory_cache.contains_key(hash) || self.has_on_disk(hash)
+    fn accept(&self, entry: &CacheEntry) -> bool {
+        entry.version == CacheEntry::VERSION
+            && entry.options.optimization_level <= 3
+            && entry.size == entry.data.len() as u64
+            && (self.config.max_size_bytes == 0 || entry.size <= self.config.max_size_bytes)
+            && !entry.is_expired(self.config.ttl_seconds)
     }
 
-    /// Invalidate a single entry.
-    pub fn invalidate(&self, hash: &ContentHash) {
-        // Get all entries that need to be invalidated
-        let to_invalidate = self.dependencies.get_invalidation_set(hash);
+    /// Call under the writer lock or during exclusive cache initialization.
+    fn insert_locked(&self, entry: CacheEntry) {
+        let hash = entry.hash;
+        if let Some((_, previous)) = self.memory_cache.remove(&hash) {
+            self.current_size
+                .fetch_sub(previous.size, Ordering::Relaxed);
+        }
+        while self.len() >= self.config.max_entries
+            || (self.config.max_size_bytes > 0
+                && self.size() > self.config.max_size_bytes - entry.size)
+        {
+            // The entry alone fits by construction, so each iteration removes
+            // exactly one old entry. A zero count limit was rejected in new().
+            let Some(oldest) = self
+                .memory_cache
+                .iter()
+                .min_by_key(|e| e.last_accessed)
+                .map(|e| *e.key())
+            else {
+                break;
+            };
+            self.remove_locked(&oldest);
+            self.stats.entries_evicted.fetch_add(1, Ordering::Relaxed);
+        }
+        self.dependencies.register(hash, entry.dependencies.clone());
+        self.current_size.fetch_add(entry.size, Ordering::Relaxed);
+        self.memory_cache.insert(hash, entry);
+    }
 
-        for h in to_invalidate {
-            if let Some((_, entry)) = self.memory_cache.remove(&h) {
-                self.current_size.fetch_sub(entry.size, Ordering::Relaxed);
+    pub fn contains(&self, hash: &ContentHash) -> bool {
+        let _lock = self.cache_lock.read();
+        if let Some(entry) = self.memory_cache.get(hash) {
+            !entry.is_expired(self.config.ttl_seconds)
+        } else {
+            self.load_from_disk(hash).is_some()
+        }
+    }
+
+    fn remove_locked(&self, hash: &ContentHash) {
+        if let Some((_, entry)) = self.memory_cache.remove(hash) {
+            self.current_size.fetch_sub(entry.size, Ordering::Relaxed);
+        }
+        self.dependencies.detach(hash);
+        if self.config.persistent {
+            let path = self.cache_path(hash);
+            if let Err(error) = fs::remove_file(&path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!("cannot invalidate {}: {error}", path.display());
+                }
+            }
+        }
+    }
+
+    fn invalidate_locked(&self, hash: &ContentHash) {
+        for h in self.dependencies.get_invalidation_set(hash) {
+            if self.memory_cache.contains_key(&h) {
                 self.stats
                     .entries_invalidated
                     .fetch_add(1, Ordering::Relaxed);
+            }
+            self.remove_locked(&h);
+        }
+    }
 
-                if self.config.persistent {
-                    let _ = self.remove_from_disk(&h);
+    pub fn invalidate(&self, hash: &ContentHash) {
+        let _lock = self.cache_lock.write();
+        self.invalidate_locked(hash);
+    }
+
+    pub fn invalidate_dependents(&self, hash: &ContentHash) {
+        let _lock = self.cache_lock.write();
+        for dep in self.dependencies.get_dependents(hash) {
+            self.invalidate_locked(&dep);
+        }
+    }
+
+    /// Remove only files owned by this cache format. A user-selected
+    /// directory may also contain unrelated files and nested projects.
+    pub fn clear(&self) -> Result<()> {
+        let _lock = self.cache_lock.write();
+        if self.config.persistent {
+            for entry in fs::read_dir(&self.config.cache_dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() && Self::entry_hash(&entry.path()).is_some() {
+                    fs::remove_file(entry.path())?;
                 }
             }
-
-            self.dependencies.remove(&h);
         }
-    }
-
-    /// Invalidate all entries that depend on a given module.
-    pub fn invalidate_dependents(&self, hash: &ContentHash) {
-        let dependents = self.dependencies.get_dependents(hash);
-        for dep in dependents {
-            self.invalidate(&dep);
-        }
-    }
-
-    /// Clear the entire cache.
-    pub fn clear(&self) -> Result<()> {
         self.memory_cache.clear();
         self.dependencies.clear();
         self.current_size.store(0, Ordering::Relaxed);
-
-        if self.config.persistent {
-            fs::remove_dir_all(&self.config.cache_dir).ok();
-            fs::create_dir_all(&self.config.cache_dir).map_err(|e| MlirError::CacheError {
-                message: Text::from(format!("Failed to recreate cache dir: {}", e)),
-            })?;
-        }
-
         Ok(())
     }
-
     /// Get cache statistics.
     pub fn stats(&self) -> &CacheStats {
         &self.stats
@@ -695,145 +727,72 @@ impl IncrementalCache {
         self.memory_cache.is_empty()
     }
 
-    /// Evict entries to make room for new data.
-    fn evict_if_needed(&self, needed_bytes: u64) -> Result<()> {
-        // Check entry count
-        while self.memory_cache.len() >= self.config.max_entries {
-            self.evict_oldest()?;
-        }
-
-        // Check size
-        let max_size = self.config.max_size_bytes;
-        if max_size > 0 {
-            while self.current_size.load(Ordering::Relaxed) + needed_bytes > max_size {
-                self.evict_oldest()?;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Evict the oldest entry (LRU).
-    fn evict_oldest(&self) -> Result<()> {
-        // Find oldest entry
-        let oldest = self
-            .memory_cache
-            .iter()
-            .min_by_key(|e| e.last_accessed)
-            .map(|e| *e.key());
-
-        if let Some(hash) = oldest {
-            if let Some((_, entry)) = self.memory_cache.remove(&hash) {
-                self.current_size.fetch_sub(entry.size, Ordering::Relaxed);
-                self.stats.entries_evicted.fetch_add(1, Ordering::Relaxed);
-                self.dependencies.remove(&hash);
-
-                if self.config.persistent {
-                    let _ = self.remove_from_disk(&hash);
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    // Persistent cache operations
-
     fn cache_path(&self, hash: &ContentHash) -> PathBuf {
-        let hex = hex::encode(hash);
-        self.config.cache_dir.join(format!("{}.cache", hex))
+        self.config
+            .cache_dir
+            .join(format!("verum-mlir-{}.cache", hex::encode(hash)))
     }
 
-    fn has_on_disk(&self, hash: &ContentHash) -> bool {
-        self.config.persistent && self.cache_path(hash).exists()
+    fn entry_hash(path: &Path) -> Option<ContentHash> {
+        let name = path.file_name()?.to_str()?;
+        let hex = name.strip_prefix("verum-mlir-")?.strip_suffix(".cache")?;
+        if hex.len() != 64 || hex.bytes().any(|c| c.is_ascii_uppercase()) {
+            return None;
+        }
+        let mut hash = [0; 32];
+        hex::decode_to_slice(hex, &mut hash).ok()?;
+        Some(hash)
     }
 
     fn load_from_disk(&self, hash: &ContentHash) -> Option<CacheEntry> {
+        if !self.config.persistent {
+            return None;
+        }
         let path = self.cache_path(hash);
-        let mut file = File::open(&path).ok()?;
-        let mut data = Vec::new();
-        file.read_to_end(&mut data).ok()?;
-
-        // Decompress if enabled
-        let data = if self.config.compress {
-            // Simple decompression (in production, use proper compression like zstd)
-            data
-        } else {
-            data
-        };
-
-        serde_json::from_slice(&data).ok()
+        let meta = path.symlink_metadata().ok()?;
+        // JSON stores each byte using up to four characters, plus metadata.
+        let bound = self
+            .config
+            .max_size_bytes
+            .saturating_mul(4)
+            .saturating_add(1 << 20);
+        if !meta.is_file() || (self.config.max_size_bytes != 0 && meta.len() > bound) {
+            return None;
+        }
+        let input = BufReader::new(File::open(path).ok()?);
+        let (expected, entry): (ContentHash, CacheEntry) = serde_json::from_reader(input).ok()?;
+        if entry.hash != *hash || !self.accept(&entry) || Self::checksum(&entry).ok()? != expected {
+            return None;
+        }
+        Some(entry)
     }
 
     fn save_to_disk(&self, entry: &CacheEntry) -> Result<()> {
-        let _lock = self.cache_lock.write();
-        let path = self.cache_path(&entry.hash);
-
-        let data = serde_json::to_vec(entry).map_err(|e| MlirError::CacheError {
-            message: Text::from(format!("Serialization failed: {}", e)),
-        })?;
-
-        // Compress if enabled
-        let data = if self.config.compress {
-            // Simple compression (in production, use proper compression like zstd)
-            data
-        } else {
-            data
-        };
-
-        let mut file = File::create(&path).map_err(|e| MlirError::CacheError {
-            message: Text::from(format!("Failed to create cache file: {}", e)),
-        })?;
-
-        file.write_all(&data).map_err(|e| MlirError::CacheError {
-            message: Text::from(format!("Failed to write cache file: {}", e)),
-        })?;
-
-        Ok(())
-    }
-
-    fn remove_from_disk(&self, hash: &ContentHash) -> Result<()> {
-        let path = self.cache_path(hash);
-        fs::remove_file(&path).ok();
+        let mut staged = tempfile::NamedTempFile::new_in(&self.config.cache_dir)?;
+        {
+            let mut writer = BufWriter::new(staged.as_file_mut());
+            serde_json::to_writer(&mut writer, &(Self::checksum(entry)?, entry)).map_err(
+                |error| MlirError::CacheError {
+                    message: error.to_string().into(),
+                },
+            )?;
+            writer.flush()?;
+        }
+        staged
+            .persist(self.cache_path(&entry.hash))
+            .map_err(|e| e.error)?;
         Ok(())
     }
 
     fn load_persistent_cache(&self) -> Result<()> {
-        if !self.config.cache_dir.exists() {
-            return Ok(());
-        }
-
-        let entries = fs::read_dir(&self.config.cache_dir).map_err(|e| MlirError::CacheError {
-            message: Text::from(format!("Failed to read cache dir: {}", e)),
-        })?;
-
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().map(|e| e == "cache").unwrap_or(false) {
-                if let Ok(mut file) = File::open(&path) {
-                    let mut data = Vec::new();
-                    if file.read_to_end(&mut data).is_ok() {
-                        if let Ok(cache_entry) = serde_json::from_slice::<CacheEntry>(&data) {
-                            // Check if expired
-                            if !cache_entry.is_expired(self.config.ttl_seconds) {
-                                self.memory_cache
-                                    .insert(cache_entry.hash, cache_entry.clone());
-                                self.current_size
-                                    .fetch_add(cache_entry.size, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
+        for file in fs::read_dir(&self.config.cache_dir)? {
+            let Some(hash) = Self::entry_hash(&file?.path()) else {
+                continue;
+            };
+            if let Some(entry) = self.load_from_disk(&hash) {
+                self.insert_locked(entry);
             }
         }
-
-        if self.config.verbose {
-            tracing::info!(
-                "Loaded {} entries from persistent cache",
-                self.memory_cache.len()
-            );
-        }
-
         Ok(())
     }
 }
@@ -897,7 +856,7 @@ mod tests {
     fn test_cache_config_default() {
         let config = CacheConfig::default();
         assert!(config.persistent);
-        assert!(config.compress);
+        assert!(config.max_size_bytes > 0);
         assert!(config.max_entries > 0);
     }
 
@@ -905,7 +864,7 @@ mod tests {
     fn test_cache_config_memory_only() {
         let config = CacheConfig::memory_only();
         assert!(!config.persistent);
-        assert!(!config.compress);
+        assert_eq!(config.ttl_seconds, 0);
     }
 
     #[test]

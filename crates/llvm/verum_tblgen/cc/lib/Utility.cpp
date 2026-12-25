@@ -13,6 +13,8 @@
 #include "Types.h"
 #include "llvm/Support/SourceMgr.h"
 
+using namespace llvm;
+
 namespace ctablegen {
 
 TableGenRecTyKind tableGenFromRecType(const RecTy *rt) {
@@ -57,24 +59,6 @@ TableGenBool tableGenBitInitGetValue(TableGenTypedInitRef ti, int8_t *bit) {
   return true;
 }
 
-int8_t *tableGenBitsInitGetValue(TableGenTypedInitRef ti, size_t *len) {
-  if (!ti)
-    return nullptr;
-  auto bits_init = dyn_cast<BitsInit>(unwrap(ti));
-  if (!bits_init)
-    return nullptr;
-
-  *len = bits_init->getNumBits();
-  auto bits = new int8_t[*len];
-
-  for (size_t i = 0; i < *len; i++) {
-    bits[i] =
-        reinterpret_cast<const BitInit *>(bits_init->getBit(i))->getValue();
-  }
-
-  return bits;
-}
-
 TableGenBool tableGenBitsInitGetNumBits(TableGenTypedInitRef ti, size_t *len) {
   if (!ti)
     return false;
@@ -94,7 +78,15 @@ TableGenTypedInitRef tableGenBitsInitGetBitInit(TableGenTypedInitRef ti,
   if (!bits_init)
     return nullptr;
 
-  return wrap(static_cast<const BitInit *>(bits_init->getBit(index)));
+  // Return the raw Init* -- may be BitInit or VarBitInit.
+  // Caller must use tableGenBitInitIsVarBit() to distinguish.
+  return wrap(
+      const_cast<TypedInit *>(dyn_cast<TypedInit>(bits_init->getBit(index))));
+}
+
+uint64_t tableGenBitsInitConvertKnownBitsToInt(TableGenTypedInitRef ti) {
+  auto bits_init = dyn_cast<BitsInit>(unwrap(ti));
+  return bits_init->convertKnownBitsToInt();
 }
 
 TableGenBool tableGenIntInitGetValue(TableGenTypedInitRef ti,
@@ -149,11 +141,42 @@ void tableGenInitPrint(TableGenTypedInitRef ti, TableGenStringCallback callback,
   stream << *unwrap(ti);
 }
 
-#if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
-void tableGenInitDump(TableGenTypedInitRef ti) { unwrap(ti)->dump(); }
-#else
-void tableGenInitDump(TableGenTypedInitRef ti) { (void)ti; }
-#endif
+void tableGenInitDump(TableGenTypedInitRef ti) {
+  // LLVM installation might not enable the `LLVM_ENABLE_DUMP` flag for the
+  // `dump` method.
+  errs() << *unwrap(ti);
+}
+
+// VarBitInit support: exposes LLVM's VarBitInit for variable bit references
+// (e.g., lda{17}) that BitsInit::getBit() may return instead of BitInit.
+
+TableGenBool tableGenBitInitIsVarBit(TableGenTypedInitRef ti) {
+  if (!ti)
+    return false;
+  return isa<VarBitInit>(unwrap(ti));
+}
+
+TableGenStringRef tableGenVarBitInitGetVarName(TableGenTypedInitRef ti) {
+  if (!ti)
+    return TableGenStringRef{.data = nullptr, .len = 0};
+  auto var_bit = dyn_cast<VarBitInit>(unwrap(ti));
+  if (!var_bit)
+    return TableGenStringRef{.data = nullptr, .len = 0};
+  auto var_init = dyn_cast<VarInit>(var_bit->getBitVar());
+  if (!var_init)
+    return TableGenStringRef{.data = nullptr, .len = 0};
+  auto name = var_init->getName();
+  return TableGenStringRef{.data = name.data(), .len = name.size()};
+}
+
+size_t tableGenVarBitInitGetBitNum(TableGenTypedInitRef ti) {
+  if (!ti)
+    return 0;
+  auto var_bit = dyn_cast<VarBitInit>(unwrap(ti));
+  if (!var_bit)
+    return 0;
+  return var_bit->getBitNum();
+}
 
 TableGenBool tableGenPrintError(TableGenParserRef ref,
                                 TableGenSourceLocationRef loc_ref,
@@ -161,7 +184,8 @@ TableGenBool tableGenPrintError(TableGenParserRef ref,
                                 TableGenStringCallback callback,
                                 void *userData) {
   ctablegen::CallbackOstream stream(callback, userData);
-  ArrayRef<SMLoc> Loc = *unwrap(loc_ref);
+  auto &LocVec = *unwrap(loc_ref);
+  ArrayRef<SMLoc> Loc(LocVec);
 
   SMLoc NullLoc;
   if (Loc.empty())
@@ -185,13 +209,12 @@ TableGenBool tableGenPrintError(TableGenParserRef ref,
 }
 
 TableGenSourceLocationRef tableGenSourceLocationNull() {
-  auto source_loc = SMLoc();
-  return wrap(new ArrayRef(source_loc));
+  return wrap(new std::vector<SMLoc>());
 }
 
 TableGenSourceLocationRef
 tableGenSourceLocationClone(TableGenSourceLocationRef loc_ref) {
-  return wrap(new ArrayRef(*unwrap(loc_ref)));
+  return wrap(new std::vector<SMLoc>(*unwrap(loc_ref)));
 }
 
 void tableGenSourceLocationFree(TableGenSourceLocationRef loc_ref) {

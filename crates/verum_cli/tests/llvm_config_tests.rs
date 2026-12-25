@@ -13,103 +13,15 @@
 use std::path::PathBuf;
 
 // ============================================================================
-// LLVM Version Parsing Tests
+// Linked LLVM and the SDK selected by the host build must agree.
 // ============================================================================
 
 #[test]
-fn test_llvm_version_parse_full() {
-    // Parse full version string like "18.1.0"
-    let version_str = "18.1.0";
-    let parts: Vec<&str> = version_str.split('.').collect();
-
-    assert_eq!(parts.len(), 3);
-    assert_eq!(parts[0].parse::<u32>().unwrap(), 18);
-    assert_eq!(parts[1].parse::<u32>().unwrap(), 1);
-    assert_eq!(parts[2].parse::<u32>().unwrap(), 0);
-}
-
-#[test]
-fn test_llvm_version_parse_partial() {
-    let version_str = "17.0";
-    let parts: Vec<&str> = version_str.split('.').collect();
-
-    assert_eq!(parts.len(), 2);
-    assert_eq!(parts[0].parse::<u32>().unwrap(), 17);
-    assert_eq!(parts[1].parse::<u32>().unwrap(), 0);
-}
-
-#[test]
-fn test_llvm_version_parse_whitespace() {
-    let version_str = "18.1.0\n";
-    let trimmed = version_str.trim();
-
-    let parts: Vec<&str> = trimmed.split('.').collect();
-    assert_eq!(parts.len(), 3);
-    assert_eq!(parts[0], "18");
-}
-
-#[test]
-fn test_llvm_version_with_suffix() {
-    // Some LLVM installations include suffixes like "18.1.0-rc1"
-    let version_str = "18.1.0-rc1";
-    let base_version = version_str.split('-').next().unwrap();
-    let parts: Vec<&str> = base_version.split('.').collect();
-
-    assert_eq!(parts.len(), 3);
-    assert_eq!(parts[0].parse::<u32>().unwrap(), 18);
-    assert_eq!(parts[1].parse::<u32>().unwrap(), 1);
-    assert_eq!(parts[2].parse::<u32>().unwrap(), 0);
-}
-
-// ============================================================================
-// LLVM Version Compatibility Tests
-// ============================================================================
-
-#[test]
-fn test_llvm_version_compatibility() {
-    // Minimum required: 14.0
-    let min_major: u32 = 14;
-    let min_minor: u32 = 0;
-
-    // Test compatible versions
-    let test_cases = [
-        (18, 1, true),  // Higher major
-        (14, 0, true),  // Exactly minimum
-        (14, 1, true),  // Same major, higher minor
-        (15, 0, true),  // Higher major
-        (13, 0, false), // Lower major
-        (13, 9, false), // Lower major, high minor
-        (12, 0, false), // Much lower major
-    ];
-
-    for (major, minor, expected_compatible) in test_cases {
-        let is_compatible = major > min_major || (major == min_major && minor >= min_minor);
-        assert_eq!(
-            is_compatible, expected_compatible,
-            "Version {}.{} compatibility check failed",
-            major, minor
-        );
-    }
-}
-
-#[test]
-fn test_llvm_version_ordering() {
-    // Version comparison
-    fn version_cmp(a: (u32, u32, u32), b: (u32, u32, u32)) -> std::cmp::Ordering {
-        match a.0.cmp(&b.0) {
-            std::cmp::Ordering::Equal => match a.1.cmp(&b.1) {
-                std::cmp::Ordering::Equal => a.2.cmp(&b.2),
-                ord => ord,
-            },
-            ord => ord,
-        }
-    }
-
-    assert!(version_cmp((18, 1, 0), (17, 0, 0)) == std::cmp::Ordering::Greater);
-    assert!(version_cmp((17, 0, 0), (17, 0, 0)) == std::cmp::Ordering::Equal);
-    assert!(version_cmp((16, 0, 0), (17, 0, 0)) == std::cmp::Ordering::Less);
-    assert!(version_cmp((17, 1, 0), (17, 0, 0)) == std::cmp::Ordering::Greater);
-    assert!(version_cmp((17, 0, 1), (17, 0, 0)) == std::cmp::Ordering::Greater);
+fn compiler_bindings_match_native_llvm() {
+    let (major, minor, patch) = verum_llvm::support::get_llvm_version();
+    let actual = format!("{major}.{minor}.{patch}");
+    assert_eq!(actual, verum_llvm_sys::LLVM_VERSION);
+    assert_eq!(actual, verum_codegen::llvm::LLVM_VERSION);
 }
 
 // ============================================================================
@@ -721,53 +633,6 @@ fn test_vectorization_strategies() {
 }
 
 // ============================================================================
-// LLVM Path Detection Tests
-// ============================================================================
-
-#[test]
-fn test_llvm_path_detection() {
-    let common_paths = [
-        // macOS Homebrew
-        "/opt/homebrew/opt/llvm",
-        "/usr/local/opt/llvm",
-        "/opt/homebrew/opt/llvm@18",
-        "/usr/local/opt/llvm@17",
-        // Linux system
-        "/usr",
-        "/usr/local",
-        // Linux versioned
-        "/usr/lib/llvm-18",
-        "/usr/lib/llvm-17",
-        "/usr/lib/llvm-16",
-        // Windows
-        "C:\\Program Files\\LLVM",
-    ];
-
-    // All paths should be valid path strings
-    for path_str in common_paths {
-        let path = PathBuf::from(path_str);
-        assert!(!path.as_os_str().is_empty());
-    }
-}
-
-#[test]
-fn test_llvm_config_binary_names() {
-    // Possible llvm-config binary names
-    let binary_names = [
-        "llvm-config",
-        "llvm-config-18",
-        "llvm-config-17",
-        "llvm-config-16",
-        "llvm-config-15",
-        "llvm-config-14",
-    ];
-
-    for name in binary_names {
-        assert!(name.starts_with("llvm-config"));
-    }
-}
-
-// ============================================================================
 // Host Feature Detection Tests
 // ============================================================================
 
@@ -987,25 +852,4 @@ fn test_universal_binary_targets() {
     // Universal binary cannot be combined with cross-compilation to non-Darwin targets
     let cross_target = "aarch64-unknown-linux-gnu";
     assert!(!cross_target.contains("apple-darwin"));
-}
-
-// ============================================================================
-// Environment Variable Tests
-// ============================================================================
-
-#[test]
-fn test_llvm_env_variables() {
-    // Environment variables that affect LLVM detection
-    let env_vars = [
-        "LLVM_CONFIG",
-        "LLVM_SYS_140_PREFIX",
-        "LLVM_SYS_150_PREFIX",
-        "LLVM_SYS_160_PREFIX",
-        "LLVM_SYS_170_PREFIX",
-        "LLVM_SYS_180_PREFIX",
-    ];
-
-    for var in env_vars {
-        assert!(var.contains("LLVM"));
-    }
 }

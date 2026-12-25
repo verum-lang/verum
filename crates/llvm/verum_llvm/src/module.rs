@@ -5,20 +5,18 @@ use verum_llvm_sys::bit_reader::LLVMParseBitcodeInContext2;
 use verum_llvm_sys::bit_writer::{LLVMWriteBitcodeToFile, LLVMWriteBitcodeToMemoryBuffer};
 use verum_llvm_sys::core::{
     LLVMAddFunction, LLVMAddGlobal, LLVMAddGlobalInAddressSpace, LLVMAddNamedMetadataOperand,
-    LLVMCloneModule, LLVMDisposeMessage, LLVMDisposeModule, LLVMDumpModule, LLVMGetFirstFunction,
-    LLVMGetFirstGlobal, LLVMGetLastFunction, LLVMGetLastGlobal, LLVMGetModuleContext,
-    LLVMGetModuleIdentifier, LLVMGetNamedFunction, LLVMGetNamedGlobal,
-    LLVMGetNamedMetadataNumOperands, LLVMGetNamedMetadataOperands, LLVMGetTarget,
-    LLVMPrintModuleToFile, LLVMPrintModuleToString, LLVMSetDataLayout, LLVMSetModuleIdentifier,
-    LLVMSetModuleInlineAsm2, LLVMSetTarget,
+    LLVMCloneModule, LLVMDisposeModule, LLVMDumpModule, LLVMGetFirstFunction, LLVMGetFirstGlobal,
+    LLVMGetLastFunction, LLVMGetLastGlobal, LLVMGetModuleContext, LLVMGetModuleIdentifier,
+    LLVMGetNamedFunction, LLVMGetNamedGlobal, LLVMGetNamedMetadataNumOperands,
+    LLVMGetNamedMetadataOperands, LLVMGetTarget, LLVMPrintModuleToFile, LLVMPrintModuleToString,
+    LLVMSetDataLayout, LLVMSetModuleIdentifier, LLVMSetModuleInlineAsm2, LLVMSetTarget,
 };
 use verum_llvm_sys::core::{LLVMAddModuleFlag, LLVMGetModuleFlag};
 use verum_llvm_sys::debuginfo::{LLVMGetModuleDebugMetadataVersion, LLVMStripModuleDebugInfo};
 
-use verum_llvm_sys::error::LLVMGetErrorMessage;
 use verum_llvm_sys::execution_engine::{
     LLVMCreateExecutionEngineForModule, LLVMCreateInterpreterForModule,
-    LLVMCreateJITCompilerForModule, LLVMCreateSimpleMCJITMemoryManager,
+    LLVMCreateJITCompilerForModule, LLVMCreateSimpleMCJITMemoryManager, LLVMExecutionEngineRef,
 };
 use verum_llvm_sys::prelude::{LLVMModuleRef, LLVMValueRef};
 
@@ -27,8 +25,8 @@ use verum_llvm_sys::transforms::pass_builder::LLVMRunPasses;
 
 use verum_llvm_sys::LLVMModuleFlagBehavior;
 
-use std::cell::{Cell, Ref, RefCell};
-use std::ffi::{CStr, c_void};
+use std::cell::{Cell, RefCell};
+use std::ffi::{CStr, CString, c_void};
 use std::fs::File;
 use std::marker::PhantomData;
 use std::mem::{MaybeUninit, forget};
@@ -41,7 +39,7 @@ use crate::context::{AsContextRef, Context, ContextRef};
 use crate::data_layout::DataLayout;
 
 use crate::debug_info::{DICompileUnit, DWARFEmissionKind, DWARFSourceLanguage, DebugInfoBuilder};
-use crate::execution_engine::ExecutionEngine;
+use crate::execution_engine::{EngineOwner, ExecutionEngine};
 use crate::memory_buffer::MemoryBuffer;
 use crate::memory_manager::{
     McjitMemoryManager, MemoryManagerAdapter, allocate_code_section_adapter,
@@ -168,9 +166,8 @@ pub enum Linkage {
 /// The underlying module will be disposed when dropping this object.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Module<'ctx> {
-    data_layout: RefCell<Option<DataLayout>>,
     pub(crate) module: Cell<LLVMModuleRef>,
-    pub(crate) owned_by_ee: RefCell<Option<ExecutionEngine<'ctx>>>,
+    pub(crate) owned_by_ee: RefCell<Option<Rc<EngineOwner<'ctx>>>>,
     _marker: PhantomData<&'ctx Context>,
 }
 
@@ -186,7 +183,6 @@ impl<'ctx> Module<'ctx> {
         Module {
             module: Cell::new(module),
             owned_by_ee: RefCell::new(None),
-            data_layout: RefCell::new(Some(Module::get_borrowed_data_layout(module))),
             _marker: PhantomData,
         }
     }
@@ -451,44 +447,16 @@ impl<'ctx> Module<'ctx> {
     /// let module = context.create_module("my_module");
     /// let execution_engine = module.create_execution_engine().unwrap();
     ///
-    /// assert_eq!(module.get_context(), context);
+    /// assert_eq!(execution_engine.module().get_context(), context);
     /// ```
-    // SubType: ExecutionEngine<Basic?>
-    pub fn create_execution_engine(&self) -> Result<ExecutionEngine<'ctx>, LLVMString> {
-        Target::initialize_native(&InitializationConfig::default()).map_err(|mut err_string| {
-            err_string.push('\0');
-
-            LLVMString::create_from_str(&err_string)
-        })?;
-
-        if self.owned_by_ee.borrow().is_some() {
-            let string = "This module is already owned by an ExecutionEngine.\0";
-            return Err(LLVMString::create_from_str(string));
-        }
-
-        let mut execution_engine = MaybeUninit::uninit();
-        let mut err_string = MaybeUninit::uninit();
-        let code = unsafe {
-            // Takes ownership of module
-            LLVMCreateExecutionEngineForModule(
-                execution_engine.as_mut_ptr(),
-                self.module.get(),
-                err_string.as_mut_ptr(),
-            )
-        };
-
-        if code == 1 {
-            unsafe {
-                return Err(LLVMString::new(err_string.assume_init()));
-            }
-        }
-
-        let execution_engine = unsafe { execution_engine.assume_init() };
-        let execution_engine = unsafe { ExecutionEngine::new(Rc::new(execution_engine), false) };
-
-        *self.owned_by_ee.borrow_mut() = Some(execution_engine.clone());
-
-        Ok(execution_engine)
+    ///
+    /// This call consumes the module on both success and failure.
+    pub fn create_execution_engine(self) -> Result<ExecutionEngine<'ctx>, LLVMString> {
+        self.prepare_engine()?;
+        self.transfer_to_engine(false, |output, module, message| {
+            // SAFETY: LLVM takes the module and writes the initialized slots.
+            unsafe { LLVMCreateExecutionEngineForModule(output, module, message) }
+        })
     }
 
     /// Creates an interpreter `ExecutionEngine` from this `Module`.
@@ -505,45 +473,16 @@ impl<'ctx> Module<'ctx> {
     /// let module = context.create_module("my_module");
     /// let execution_engine = module.create_interpreter_execution_engine().unwrap();
     ///
-    /// assert_eq!(module.get_context(), context);
+    /// assert_eq!(execution_engine.module().get_context(), context);
     /// ```
-    // SubType: ExecutionEngine<Interpreter>
-    pub fn create_interpreter_execution_engine(&self) -> Result<ExecutionEngine<'ctx>, LLVMString> {
-        Target::initialize_native(&InitializationConfig::default()).map_err(|mut err_string| {
-            err_string.push('\0');
-
-            LLVMString::create_from_str(&err_string)
-        })?;
-
-        if self.owned_by_ee.borrow().is_some() {
-            let string = "This module is already owned by an ExecutionEngine.\0";
-            return Err(LLVMString::create_from_str(string));
-        }
-
-        let mut execution_engine = MaybeUninit::uninit();
-        let mut err_string = MaybeUninit::uninit();
-
-        let code = unsafe {
-            // Takes ownership of module
-            LLVMCreateInterpreterForModule(
-                execution_engine.as_mut_ptr(),
-                self.module.get(),
-                err_string.as_mut_ptr(),
-            )
-        };
-
-        if code == 1 {
-            unsafe {
-                return Err(LLVMString::new(err_string.assume_init()));
-            }
-        }
-
-        let execution_engine = unsafe { execution_engine.assume_init() };
-        let execution_engine = unsafe { ExecutionEngine::new(Rc::new(execution_engine), false) };
-
-        *self.owned_by_ee.borrow_mut() = Some(execution_engine.clone());
-
-        Ok(execution_engine)
+    ///
+    /// This call consumes the module on both success and failure.
+    pub fn create_interpreter_execution_engine(self) -> Result<ExecutionEngine<'ctx>, LLVMString> {
+        self.prepare_engine()?;
+        self.transfer_to_engine(false, |output, module, message| {
+            // SAFETY: LLVM takes the module and writes the initialized slots.
+            unsafe { LLVMCreateInterpreterForModule(output, module, message) }
+        })
     }
 
     /// Creates a JIT `ExecutionEngine` from this `Module`.
@@ -561,49 +500,57 @@ impl<'ctx> Module<'ctx> {
     /// let module = context.create_module("my_module");
     /// let execution_engine = module.create_jit_execution_engine(OptimizationLevel::None).unwrap();
     ///
-    /// assert_eq!(module.get_context(), context);
+    /// assert_eq!(execution_engine.module().get_context(), context);
     /// ```
-    // SubType: ExecutionEngine<Jit>
+    ///
+    /// This call consumes the module on both success and failure.
     pub fn create_jit_execution_engine(
-        &self,
+        self,
         opt_level: OptimizationLevel,
     ) -> Result<ExecutionEngine<'ctx>, LLVMString> {
-        Target::initialize_native(&InitializationConfig::default()).map_err(|mut err_string| {
-            err_string.push('\0');
+        self.prepare_engine()?;
+        self.transfer_to_engine(true, |output, module, message| {
+            // SAFETY: LLVM takes the module and writes the initialized slots.
+            unsafe { LLVMCreateJITCompilerForModule(output, module, opt_level as u32, message) }
+        })
+    }
 
-            LLVMString::create_from_str(&err_string)
-        })?;
-
+    fn prepare_engine(&self) -> Result<(), LLVMString> {
         if self.owned_by_ee.borrow().is_some() {
-            let string = "This module is already owned by an ExecutionEngine.\0";
-            return Err(LLVMString::create_from_str(string));
+            return Err(LLVMString::create_from_c_str(c"Module already belongs to an engine"));
         }
+        self.verify()?;
+        Target::initialize_native(&InitializationConfig::default()).map_err(|mut error| {
+            error.push('\0');
+            LLVMString::create_from_str(&error)
+        })
+    }
 
-        let mut execution_engine = MaybeUninit::uninit();
-        let mut err_string = MaybeUninit::uninit();
-
-        let code = unsafe {
-            // Takes ownership of module
-            LLVMCreateJITCompilerForModule(
-                execution_engine.as_mut_ptr(),
-                self.module.get(),
-                opt_level as u32,
-                err_string.as_mut_ptr(),
-            )
-        };
-
-        if code == 1 {
-            unsafe {
-                return Err(LLVMString::new(err_string.assume_init()));
-            }
+    // EngineBuilder takes a unique_ptr before attempting creation. The
+    // consumed Rust handle must not dispose the module on either outcome.
+    fn transfer_to_engine(
+        self,
+        jit: bool,
+        create: impl FnOnce(
+            *mut LLVMExecutionEngineRef,
+            LLVMModuleRef,
+            *mut *mut libc::c_char,
+        ) -> libc::c_int,
+    ) -> Result<ExecutionEngine<'ctx>, LLVMString> {
+        let mut output = ptr::null_mut();
+        let mut message = ptr::null_mut();
+        let raw = self.module.replace(ptr::null_mut());
+        let status = create(&mut output, raw, &mut message);
+        // SAFETY: each constructor transfers any diagnostic to its caller.
+        unsafe { LLVMString::check_status(status, message, c"LLVM engine creation failed") }?;
+        if output.is_null() {
+            return Err(LLVMString::create_from_c_str(
+                c"LLVM returned no execution engine",
+            ));
         }
-
-        let execution_engine = unsafe { execution_engine.assume_init() };
-        let execution_engine = unsafe { ExecutionEngine::new(Rc::new(execution_engine), true) };
-
-        *self.owned_by_ee.borrow_mut() = Some(execution_engine.clone());
-
-        Ok(execution_engine)
+        // SAFETY: the successful engine owns this same module. No other Rust
+        // handle can dispose it now that the source handle is disarmed.
+        Ok(unsafe { ExecutionEngine::from_transferred_module(output, raw, jit) })
     }
 
     /// Creates an MCJIT `ExecutionEngine` for this `Module` using a custom memory manager.
@@ -636,34 +583,19 @@ impl<'ctx> Module<'ctx> {
     ///
     /// # Safety
     ///
-    /// The returned [`ExecutionEngine`] takes ownership of the memory manager. Do not move
-    /// or free the `memory_manager` after calling this method. When the `ExecutionEngine`
-    /// is dropped, LLVM will destroy the memory manager by calling
-    /// [`McjitMemoryManager::destroy()`] and freeing its adapter.
+    /// This consumes the module and memory manager. After registration LLVM
+    /// calls [`McjitMemoryManager::destroy()`] on creation failure or when
+    /// the last handle to the successful engine is released.
     pub fn create_mcjit_execution_engine_with_memory_manager(
-        &self,
+        self,
         memory_manager: impl McjitMemoryManager + 'static,
         opt_level: OptimizationLevel,
         code_model: CodeModel,
         no_frame_pointer_elim: bool,
         enable_fast_isel: bool,
     ) -> Result<ExecutionEngine<'ctx>, LLVMString> {
-        use std::mem::MaybeUninit;
-        // ...
+        self.prepare_engine()?;
 
-        // 1) Initialize the native target
-        Target::initialize_native(&InitializationConfig::default()).map_err(|mut err_string| {
-            err_string.push('\0');
-            LLVMString::create_from_str(&err_string)
-        })?;
-
-        // Check if the module is already owned by an ExecutionEngine
-        if self.owned_by_ee.borrow().is_some() {
-            let string = "This module is already owned by an ExecutionEngine.\0";
-            return Err(LLVMString::create_from_str(string));
-        }
-
-        // 2) Box the memory_manager into a MemoryManagerAdapter
         let adapter = MemoryManagerAdapter {
             memory_manager: Box::new(memory_manager),
         };
@@ -672,7 +604,7 @@ impl<'ctx> Module<'ctx> {
         // In `destroy_adapter`, we use `Box::from_raw` to safely reclaim ownership.
         let opaque = Box::into_raw(adapter_box) as *mut c_void;
 
-        // 3) Create the LLVMMCJITMemoryManager using the custom callbacks
+        // SAFETY: the callbacks share the live boxed adapter until destroy_adapter.
         let mmgr = unsafe {
             LLVMCreateSimpleMCJITMemoryManager(
                 opaque,
@@ -683,20 +615,22 @@ impl<'ctx> Module<'ctx> {
             )
         };
         if mmgr.is_null() {
+            // LLVM did not take the opaque adapter on construction failure.
+            destroy_adapter(opaque);
             let msg = "Failed to create SimpleMCJITMemoryManager.\0";
             return Err(LLVMString::create_from_str(msg));
         }
 
-        // 4) Build LLVMMCJITCompilerOptions
         let mut options_uninit =
             MaybeUninit::<verum_llvm_sys::execution_engine::LLVMMCJITCompilerOptions>::zeroed();
+        // SAFETY: the initialized size matches the pinned LLVM 23 options struct.
         unsafe {
-            // Ensure defaults are initialized
             verum_llvm_sys::execution_engine::LLVMInitializeMCJITCompilerOptions(
                 options_uninit.as_mut_ptr(),
                 std::mem::size_of::<verum_llvm_sys::execution_engine::LLVMMCJITCompilerOptions>(),
             );
         }
+        // SAFETY: LLVM initialized the complete options struct.
         let mut options = unsafe { options_uninit.assume_init() };
 
         // Override fields
@@ -706,33 +640,22 @@ impl<'ctx> Module<'ctx> {
         options.EnableFastISel = enable_fast_isel as i32;
         options.MCJMM = mmgr;
 
-        // 5) Create MCJIT
-        let mut execution_engine = MaybeUninit::uninit();
-        let mut err_string = MaybeUninit::uninit();
-        let code = unsafe {
-            verum_llvm_sys::execution_engine::LLVMCreateMCJITCompilerForModule(
-                execution_engine.as_mut_ptr(),
-                self.module.get(),
-                &mut options,
-                std::mem::size_of::<verum_llvm_sys::execution_engine::LLVMMCJITCompilerOptions>(),
-                err_string.as_mut_ptr(),
-            )
-        };
-
-        // If creation fails, extract the error string
-        if code == 1 {
+        // LLVM 23 consumes the module and manager after checking that the
+        // options fit its ABI. Use the pinned C layout and the exact size.
+        let options_size = std::mem::size_of_val(&options);
+        self.transfer_to_engine(true, |output, module, message| {
+            // SAFETY: options and output slots are live for the call, and
+            // ownership of the module and manager passes to EngineBuilder.
             unsafe {
-                return Err(LLVMString::new(err_string.assume_init()));
+                verum_llvm_sys::execution_engine::LLVMCreateMCJITCompilerForModule(
+                    output,
+                    module,
+                    &mut options,
+                    options_size,
+                    message,
+                )
             }
-        }
-
-        // Otherwise, it succeeded, so wrap the raw pointer
-        let execution_engine = unsafe { execution_engine.assume_init() };
-        let execution_engine = unsafe { ExecutionEngine::new(Rc::new(execution_engine), true) };
-
-        *self.owned_by_ee.borrow_mut() = Some(execution_engine.clone());
-
-        Ok(execution_engine)
+        })
     }
 
     /// Creates a `GlobalValue` based on a type in an address space.
@@ -794,13 +717,11 @@ impl<'ctx> Module<'ctx> {
     /// module.write_bitcode_to_path("module.bc");
     /// ```
     pub fn write_bitcode_to_path(&self, path: impl AsRef<Path>) -> bool {
-        let path_str = path
-            .as_ref()
-            .to_str()
-            .expect("Did not find a valid Unicode path string");
-        let c_string = to_c_str(path_str);
-
-        unsafe { LLVMWriteBitcodeToFile(self.module.get(), c_string.as_ptr()) == 0 }
+        let Ok(path) = crate::support::llvm_path(path.as_ref()) else {
+            return false;
+        };
+        // SAFETY: the path and module stay live throughout this call.
+        unsafe { LLVMWriteBitcodeToFile(self.module.get(), path.as_ptr()) == 0 }
     }
 
     // See GH issue #6
@@ -859,33 +780,21 @@ impl<'ctx> Module<'ctx> {
     /// # Remarks
     /// See also: [`LLVMVerifyModule`](https://llvm.org/doxygen/group__LLVMCAnalysis.html#ga5645aec2d95116c0432a676db77b2cb0).
     pub fn verify(&self) -> Result<(), LLVMString> {
-        let mut err_str = MaybeUninit::uninit();
-
+        let mut message = ptr::null_mut();
         let action = LLVMVerifierFailureAction::LLVMReturnStatusAction;
-
-        let code = unsafe { LLVMVerifyModule(self.module.get(), action, err_str.as_mut_ptr()) };
-
-        let err_str = unsafe { err_str.assume_init() };
-        if code == 1 && !err_str.is_null() {
-            return unsafe { Err(LLVMString::new(err_str)) };
+        // SAFETY: the module is live and the initialized output slot is writable.
+        // LLVM may allocate a message on success as well as on failure.
+        unsafe {
+            let status = LLVMVerifyModule(self.module.get(), action, &mut message);
+            LLVMString::check_status(status, message, c"LLVM module verification failed")
         }
-
-        unsafe { LLVMDisposeMessage(err_str) };
-
-        Ok(())
     }
 
-    fn get_borrowed_data_layout(module: LLVMModuleRef) -> DataLayout {
-        let data_layout = unsafe {
-            use verum_llvm_sys::core::LLVMGetDataLayoutStr;
-
-            LLVMGetDataLayoutStr(module)
-        };
-
-        unsafe { DataLayout::new_borrowed(data_layout) }
-    }
-
-    /// Gets a smart pointer to the `DataLayout` belonging to a particular `Module`.
+    /// Returns an owned copy of the module's current data layout.
+    ///
+    /// The module can acquire a new layout during linking or code generation,
+    /// independently of calls to [`set_data_layout`](Self::set_data_layout).
+    /// An earlier copy remains valid and unchanged.
     ///
     /// # Example
     ///
@@ -899,22 +808,22 @@ impl<'ctx> Module<'ctx> {
     /// let context = Context::create();
     /// let module = context.create_module("sum");
     /// let execution_engine = module.create_jit_execution_engine(OptimizationLevel::None).unwrap();
+    /// let module = execution_engine.module();
     /// let target_data = execution_engine.get_target_data();
     /// let data_layout = target_data.get_data_layout();
     ///
     /// module.set_data_layout(&data_layout);
     ///
-    /// assert_eq!(*module.get_data_layout(), data_layout);
+    /// assert_eq!(module.get_data_layout(), data_layout);
     /// ```
-    pub fn get_data_layout(&self) -> Ref<'_, DataLayout> {
-        Ref::map(self.data_layout.borrow(), |l| {
-            l.as_ref()
-                .expect("DataLayout should always exist until Drop")
-        })
+    pub fn get_data_layout(&self) -> DataLayout {
+        use verum_llvm_sys::target::LLVMGetModuleDataLayout;
+
+        // SAFETY: LLVM returns the module's own target data. Copy the string
+        // while self keeps the module alive. Never dispose the borrowed data.
+        unsafe { DataLayout::copy_from(LLVMGetModuleDataLayout(self.module.get())) }
     }
 
-    // REVIEW: Ensure the replaced string ptr still gets cleaned up by the module (I think it does)
-    // valgrind might come in handy once non jemalloc allocators stabilize
     /// Sets the `DataLayout` for a particular `Module`.
     ///
     /// # Example
@@ -929,19 +838,18 @@ impl<'ctx> Module<'ctx> {
     /// let context = Context::create();
     /// let module = context.create_module("sum");
     /// let execution_engine = module.create_jit_execution_engine(OptimizationLevel::None).unwrap();
+    /// let module = execution_engine.module();
     /// let target_data = execution_engine.get_target_data();
     /// let data_layout = target_data.get_data_layout();
     ///
     /// module.set_data_layout(&data_layout);
     ///
-    /// assert_eq!(*module.get_data_layout(), data_layout);
+    /// assert_eq!(module.get_data_layout(), data_layout);
     /// ```
     pub fn set_data_layout(&self, data_layout: &DataLayout) {
-        unsafe {
-            LLVMSetDataLayout(self.module.get(), data_layout.as_ptr());
-        }
-
-        *self.data_layout.borrow_mut() = Some(Module::get_borrowed_data_layout(self.module.get()));
+        // SAFETY: the independent, NUL-terminated layout snapshot remains
+        // valid until LLVM has finished copying it into the live module.
+        unsafe { LLVMSetDataLayout(self.module.get(), data_layout.as_ptr()) }
     }
 
     /// Prints the content of the `Module` to stderr.
@@ -958,27 +866,13 @@ impl<'ctx> Module<'ctx> {
 
     /// Prints the content of the `Module` to a file.
     pub fn print_to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), LLVMString> {
-        let path_str = path
-            .as_ref()
-            .to_str()
-            .expect("Did not find a valid Unicode path string");
-        let path = to_c_str(path_str);
-        let mut err_string = MaybeUninit::uninit();
-        let return_code = unsafe {
-            LLVMPrintModuleToFile(
-                self.module.get(),
-                path.as_ptr() as *const ::libc::c_char,
-                err_string.as_mut_ptr(),
-            )
-        };
-
-        if return_code == 1 {
-            unsafe {
-                return Err(LLVMString::new(err_string.assume_init()));
-            }
+        let path = crate::support::llvm_path(path.as_ref())?;
+        let mut message = ptr::null_mut();
+        // SAFETY: the module and path stay live and LLVM transfers the diagnostic.
+        unsafe {
+            let status = LLVMPrintModuleToFile(self.module.get(), path.as_ptr(), &mut message);
+            LLVMString::check_status(status, message, c"LLVM could not print the module")
         }
-
-        Ok(())
     }
 
     /// Prints the content of the `Module` to a `String`.
@@ -1597,32 +1491,38 @@ impl<'ctx> Module<'ctx> {
     /// Full pipelines may also be invoked using `"default<O3>"` and friends.
     /// See [`opt`](https://llvm.org/docs/CommandGuide/opt.html)
     /// for full reference of the `passes` format.
+    ///
+    /// Returns an error before running any pass if the string contains a
+    /// NUL byte. LLVM pipeline errors preserve the diagnostic from LLVM.
     pub fn run_passes(
         &self,
         passes: &str,
         machine: &TargetMachine,
         options: PassBuilderOptions,
     ) -> Result<(), LLVMString> {
-        unsafe {
-            let error = LLVMRunPasses(
+        let pipeline = CString::new(passes).map_err(|error| {
+            LLVMString::create_from_str(&format!(
+                "LLVM pass pipeline contains NUL at byte {}\0",
+                error.nul_position()
+            ))
+        })?;
+        // SAFETY: pipeline, machine, module and options are all live until
+        // the synchronous pass manager returns its owned error or null.
+        let error = unsafe {
+            LLVMRunPasses(
                 self.module.get(),
-                to_c_str(passes).as_ptr(),
+                pipeline.as_ptr(),
                 machine.target_machine,
                 options.options_ref,
-            );
-            if error.is_null() {
-                Ok(())
-            } else {
-                let message = LLVMGetErrorMessage(error);
-                Err(LLVMString::new(message as *const libc::c_char))
-            }
-        }
+            )
+        };
+        // SAFETY: this is the sole consumer of the result from LLVMRunPasses.
+        unsafe { LLVMString::check_error(error, c"LLVM pass pipeline failed without a diagnostic") }
     }
 }
 
 impl Clone for Module<'_> {
     fn clone(&self) -> Self {
-        // REVIEW: Is this just a LLVM 6 bug? We could conditionally compile this assertion for affected versions
         let verify = self.verify();
 
         assert!(
@@ -1639,10 +1539,9 @@ impl Clone for Module<'_> {
 // which is why DataLayout must be called with `new_borrowed`
 impl Drop for Module<'_> {
     fn drop(&mut self) {
-        if self.owned_by_ee.borrow_mut().take().is_none() {
-            unsafe {
-                LLVMDisposeModule(self.module.get());
-            }
+        if self.owned_by_ee.get_mut().is_none() && !self.module.get().is_null() {
+            // SAFETY: only an untransferred, unattached module owns its pointer.
+            unsafe { LLVMDisposeModule(self.module.get()) };
         }
 
         // Context & EE will drop naturally if they are unique references at this point

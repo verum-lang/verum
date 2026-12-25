@@ -688,3 +688,19 @@ fn test_pattern_caching_would_help() {
     // (accessing private field not possible, but we verify structure exists)
     let _stats = generator.stats();
 }
+
+#[test]
+fn mbqi_options_validate_before_asserting_the_first_formula() {
+    use verum_smt::pattern_quantifiers::{PatternConfig, configure_mbqi};
+    use z3::{SatResult, Solver, ast::Bool};
+    for enable_patterns in [false, true] {
+        let solver = Solver::new();
+        let config = PatternConfig {
+            enable_patterns,
+            ..PatternConfig::default()
+        };
+        configure_mbqi(&solver, &config).unwrap();
+        solver.assert(&Bool::from_bool(false));
+        assert_eq!(solver.check(), SatResult::Unsat);
+    }
+}

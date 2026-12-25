@@ -67,7 +67,7 @@ fn test_incremental_solving() {
     solver.assert(&x.lt(0));
     assert!(matches!(solver.check_sat(), AdvancedResult::Unsat { .. }));
 
-    solver.pop();
+    solver.pop().unwrap();
     assert!(matches!(solver.check_sat(), AdvancedResult::Sat { .. }));
 }
 

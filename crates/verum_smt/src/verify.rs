@@ -240,6 +240,12 @@ pub enum VerificationError {
     Unknown(Text),
 }
 
+impl From<z3::Error> for VerificationError {
+    fn from(error: z3::Error) -> Self {
+        Self::SolverError(format!("Z3: {error}").into())
+    }
+}
+
 impl VerificationError {
     /// Get the cost if available.
     pub fn cost(&self) -> Option<&VerificationCost> {
@@ -335,7 +341,7 @@ fn verify_refinement_uncached(
     // Start cost measurement
     let measurement = CostMeasurement::start(judgment.label());
 
-    let solver = context.solver();
+    let solver = context.solver()?;
     let outcome =
         discharge_refinement_judgment(context, &solver, base_type, predicate, judgment)?;
 
@@ -525,35 +531,31 @@ pub fn auto_mode(ty: &Type) -> VerifyMode {
     }
 }
 
-/// Incremental verification context for efficient multi-query solving
+/// Refinement verification with explicit grouping of independent claims.
 pub struct IncrementalVerifier<'ctx> {
     context: &'ctx Context,
-    assertion_stack: List<Text>,
+    scope_depth: usize,
 }
 
 impl<'ctx> IncrementalVerifier<'ctx> {
-    /// Create a new incremental verifier
+    /// Scope markers group independent claims. Each discharge owns a fresh
+    /// solver, so there are no solver frames that can survive between calls.
     pub fn new(context: &'ctx Context) -> Self {
         Self {
             context,
-            assertion_stack: List::new(),
+            scope_depth: 0,
         }
     }
 
-    /// Push a verification scope
     pub fn push(&mut self) {
-        let solver = self.context.solver();
-        solver.push();
-        self.assertion_stack.push("scope".to_text());
+        self.scope_depth += 1;
     }
 
-    /// Pop a verification scope
-    pub fn pop(&mut self) {
-        let solver = self.context.solver();
-        solver.pop(1);
-        if !self.assertion_stack.is_empty() {
-            self.assertion_stack.pop();
-        }
+    pub fn pop(&mut self) -> Result<(), VerificationError> {
+        self.scope_depth = self.scope_depth.checked_sub(1).ok_or_else(|| {
+            VerificationError::SolverError("no incremental verification scope to pop".into())
+        })?;
+        Ok(())
     }
 
     /// Verify a refinement type incrementally
@@ -568,7 +570,7 @@ impl<'ctx> IncrementalVerifier<'ctx> {
 
     /// Get current scope depth
     pub fn scope_depth(&self) -> usize {
-        self.assertion_stack.len()
+        self.scope_depth
     }
 }
 
@@ -594,8 +596,7 @@ pub fn verify_parallel(
 
 /// Batch verification with shared context
 ///
-/// Optimized for verifying multiple related constraints that share
-/// common subexpressions or variables. Uses incremental solving.
+/// The context, caches and statistics are shared. Assertions stay local.
 pub fn verify_batch_incremental(
     context: &Context,
     constraints: &[(Type, Option<Expr>)],
@@ -607,8 +608,7 @@ pub fn verify_batch_incremental(
     for (ty, expr) in constraints {
         verifier.push();
         let result = verifier.verify_incremental(ty, expr.as_ref(), mode);
-        results.push(result);
-        verifier.pop();
+        results.push(verifier.pop().and(result));
     }
 
     results

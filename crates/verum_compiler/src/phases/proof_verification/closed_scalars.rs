@@ -126,7 +126,14 @@ pub(super) fn check(
     if inputs.is_empty() || comparisons.is_empty() {
         return None;
     }
-    let solver = context.solver();
+    let solver = match context.solver() {
+        Ok(solver) => solver,
+        Err(error) => {
+            return Some(Err(Refutation::Stopped(SolverStop::Unknown(
+                format!("Z3 parameters: {error}").into(),
+            ))));
+        }
+    };
     solver.assert(Bool::and(comparisons.as_slice()).not());
     Some(
         match stats.check_theory(&solver, verum_smt::routing_stats::TheoryClass::LinearReal) {

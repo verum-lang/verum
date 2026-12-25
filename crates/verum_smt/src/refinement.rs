@@ -199,7 +199,7 @@ impl RefinementVerifier {
 
         // The solver is created here rather than inside the judgment
         // routine so `get_proof()` below can interrogate it.
-        let solver = self.context.solver();
+        let solver = self.context.solver()?;
         let outcome = discharge_refinement_judgment(
             &self.context,
             &solver,
@@ -619,7 +619,7 @@ impl RefinementVerifier {
                 }
             };
 
-            let solver = self.context.solver();
+            let solver = self.context.solver()?;
 
             if let Some(z3_bool) = z3_value.as_bool() {
                 let var = Bool::new_const(name.as_str());
@@ -696,7 +696,7 @@ impl RefinementVerifier {
 
         // Check if the predicate holds given the dependencies. Route
         // through Context::check so routing stats are recorded.
-        let solver = self.context.solver();
+        let solver = self.context.solver()?;
         solver.assert(final_predicate.not());
 
         match self.context.check(&solver) {

@@ -5,6 +5,7 @@ use libc::c_char;
 
 use verum_llvm_sys::core::LLVMGetVersion;
 use verum_llvm_sys::core::{LLVMCreateMessage, LLVMDisposeMessage};
+use verum_llvm_sys::error::{LLVMDisposeErrorMessage, LLVMErrorRef, LLVMGetErrorMessage};
 use verum_llvm_sys::error_handling::LLVMEnablePrettyStackTrace;
 use verum_llvm_sys::support::{LLVMLoadLibraryPermanently, LLVMSearchForAddressOfSymbol};
 
@@ -22,6 +23,55 @@ pub struct LLVMString {
 }
 
 impl LLVMString {
+    /// Interpret a Boolean error status independently of its optional message.
+    ///
+    /// # Safety
+    /// A non-null message must be a unique, owned string from LLVM that
+    /// LLVMDisposeMessage can release, even when the call succeeded.
+    pub(crate) unsafe fn check_status(
+        code: libc::c_int,
+        message: *mut c_char,
+        fallback: &CStr,
+    ) -> Result<(), Self> {
+        // SAFETY: the caller gives us ownership of every non-null message.
+        let diagnostic = (!message.is_null()).then(|| unsafe { Self::new(message) });
+        if code == 0 {
+            return Ok(());
+        }
+        Err(diagnostic
+            .filter(|text| !text.to_bytes().is_empty())
+            .unwrap_or_else(|| Self::create_from_c_str(fallback)))
+    }
+
+    /// Consume a C Error.h result. Messages from the error API and ordinary
+    /// LLVM messages have different deallocators.
+    ///
+    /// # Safety
+    /// A non-null error must be uniquely owned and not previously consumed.
+    pub(crate) unsafe fn check_error(error: LLVMErrorRef, fallback: &CStr) -> Result<(), Self> {
+        if error.is_null() {
+            return Ok(());
+        }
+        // SAFETY: LLVMGetErrorMessage consumes our error, even if the
+        // diagnostic is unavailable. Never call LLVMConsumeError as well.
+        let message = unsafe { LLVMGetErrorMessage(error) };
+        if message.is_null() {
+            return Err(Self::create_from_c_str(fallback));
+        }
+        // SAFETY: message is now the caller's NUL-terminated error text.
+        // Make an independent LLVMCreateMessage copy before releasing it.
+        let text = unsafe { CStr::from_ptr(message) };
+        let owned = Self::create_from_c_str(if text.to_bytes().is_empty() {
+            fallback
+        } else {
+            text
+        });
+        // SAFETY: the copy no longer borrows message. Error.h requires this
+        // exact deallocator, including when the original string was empty.
+        unsafe { LLVMDisposeErrorMessage(message) };
+        Err(owned)
+    }
+
     pub(crate) unsafe fn new(ptr: *const c_char) -> Self {
         LLVMString { ptr }
     }
@@ -91,31 +141,6 @@ impl Drop for LLVMString {
         unsafe {
             LLVMDisposeMessage(self.ptr as *mut _);
         }
-    }
-}
-
-// Similar to Cow; however does not provide ability to clone
-// since memory is allocated by LLVM. Could use a better name
-// too. This is meant to be an internal wrapper only. Maybe
-// belongs in a private utils module.
-#[derive(Eq)]
-pub(crate) enum LLVMStringOrRaw {
-    Owned(LLVMString),
-    Borrowed(*const c_char),
-}
-
-impl LLVMStringOrRaw {
-    pub fn as_str(&self) -> &CStr {
-        match self {
-            LLVMStringOrRaw::Owned(llvm_string) => llvm_string.deref(),
-            LLVMStringOrRaw::Borrowed(ptr) => unsafe { CStr::from_ptr(*ptr) },
-        }
-    }
-}
-
-impl PartialEq for LLVMStringOrRaw {
-    fn eq(&self, other: &LLVMStringOrRaw) -> bool {
-        self.as_str() == other.as_str()
     }
 }
 
@@ -191,6 +216,27 @@ pub fn search_for_address_of_symbol(symbol: &str) -> Option<usize> {
 
 #[test]
 fn test_load_visible_symbols() {
+    // EngineBuilder permanently exposes process symbols during JIT creation.
+    // Check first use in a clean process regardless of test order or threads.
+    const CHILD: &str = "VERUM_LLVM_VISIBLE_SYMBOLS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "support::test_load_visible_symbols",
+                "--test-threads=1",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&result.stderr),
+        );
+        return;
+    }
     assert!(search_for_address_of_symbol("malloc").is_none());
     load_visible_symbols();
     assert!(search_for_address_of_symbol("malloc").is_some());
@@ -232,6 +278,19 @@ pub fn is_multithreaded() -> bool {
 pub fn enable_llvm_pretty_stack_trace() {
     unsafe { LLVMEnablePrettyStackTrace() }
 }
+
+/// File names must reach LLVM intact. The general string adapter permits
+/// embedded NULs, which would silently redirect a file operation to a prefix.
+pub(crate) fn llvm_path(path: &Path) -> Result<CString, LLVMString> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| LLVMString::create_from_c_str(c"LLVM path is not valid UTF-8"))?;
+    CString::new(text).map_err(|_| LLVMString::create_from_c_str(c"LLVM path contains NUL"))
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/llvm_status.rs"]
+mod llvm_status;
 
 /// This function takes in a Rust string and either:
 ///

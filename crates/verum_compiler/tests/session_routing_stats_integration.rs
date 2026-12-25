@@ -158,7 +158,7 @@ fn context_check_records_routing_stats() {
     let ctx = Context::new().with_routing_stats(session.routing_stats().clone());
 
     // Build a trivial Z3 check: assert `true`, check → Sat.
-    let solver = ctx.solver();
+    let solver = ctx.solver().unwrap();
     let true_expr = verum_smt::z3::ast::Bool::from_bool(true);
     solver.assert(&true_expr);
     let verdict = ctx.check(&solver);
@@ -187,7 +187,7 @@ fn context_check_records_routing_stats() {
     );
 
     // A second check advances the counters — same Arc, not a copy.
-    let solver2 = ctx.solver();
+    let solver2 = ctx.solver().unwrap();
     let false_expr = verum_smt::z3::ast::Bool::from_bool(false);
     solver2.assert(&false_expr);
     let verdict2 = ctx.check(&solver2);
@@ -210,7 +210,7 @@ fn context_without_stats_records_nothing() {
 
     // Plain Context — no stats installed.
     let ctx = Context::new();
-    let solver = ctx.solver();
+    let solver = ctx.solver().unwrap();
     solver.assert(verum_smt::z3::ast::Bool::from_bool(true));
     let _ = ctx.check(&solver);
 

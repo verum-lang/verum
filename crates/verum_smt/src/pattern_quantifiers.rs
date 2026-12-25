@@ -3726,9 +3726,9 @@ fn try_create_multi_pattern(apps: &List<FunctionApp>) -> Maybe<Pattern> {
 /// ```rust,ignore
 /// let mut solver = Solver::new();
 /// let config = PatternConfig::default();
-/// configure_mbqi(&solver, &config);
+/// configure_mbqi(&solver, &config).unwrap();
 /// ```
-pub fn configure_mbqi(solver: &Solver, config: &PatternConfig) {
+pub fn configure_mbqi(solver: &Solver, config: &PatternConfig) -> Result<(), z3::Error> {
     let mut params = Params::new();
 
     // Enable/disable MBQI
@@ -3743,12 +3743,13 @@ pub fn configure_mbqi(solver: &Solver, config: &PatternConfig) {
     // If patterns are enabled, configure pattern-based instantiation
     if config.enable_patterns {
         // Enable pattern-based matching
-        params.set_bool("smt.auto_config", false);
-        // Prioritize user-provided patterns
-        params.set_u32("smt.qi.cost", 1);
+        params.set_bool("auto_config", false);
+        // E-matching is a Boolean switch. qi.cost is a cost expression
+        // (STRING in Z3), which cannot be supplied as a Z3 symbol.
+        params.set_bool("smt.ematching", true);
     }
 
-    solver.set_params(&params);
+    solver.set_params(&params)
 }
 
 // ==================== Advanced Quantifier Creation ====================

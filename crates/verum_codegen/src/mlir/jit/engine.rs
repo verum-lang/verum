@@ -50,23 +50,28 @@
 //! let result: i64 = engine.call("add", (1i64, 2i64))?;
 //! assert_eq!(result, 3);
 //!
-//! // Or use packed calling convention
-//! let mut args = [1i64 as *mut (), 2i64 as *mut ()];
-//! let mut result = 0i64;
-//! unsafe { engine.invoke_packed("add", &mut args, &mut result)?; }
+//! // The C wrapper consumes addressable input slots, then the result.
+//! let (mut a, mut b, mut result) = (1i64, 2i64, 0i64);
+//! let mut slots = [
+//!     std::ptr::from_mut(&mut a).cast(),
+//!     std::ptr::from_mut(&mut b).cast(),
+//!     std::ptr::from_mut(&mut result).cast(),
+//! ];
+//! unsafe { engine.invoke_packed("add", &mut slots)?; }
 //! ```
 
 use crate::mlir::error::{MlirError, Result};
 use crate::mlir::jit::symbol_resolver::SymbolResolver;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use std::any::TypeId;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use verum_common::Text;
-use verum_mlir::ExecutionEngine;
+use verum_common::{List, Map, Text};
 use verum_mlir::ir::Module;
+use verum_mlir::{
+    ExecutionEngine, PackedSignature, PackedType, ir::operation::OperationLike, packed_signatures,
+};
 
 /// Process-wide reference instant for `object_dump_dir` filename
 /// timestamps. We use a relative-to-process-start nanosecond
@@ -127,7 +132,7 @@ impl JitConfig {
 
     /// Builder: set optimization level.
     pub fn optimization_level(mut self, level: usize) -> Self {
-        self.optimization_level = level.min(3);
+        self.optimization_level = level;
         self
     }
 
@@ -319,107 +324,141 @@ pub struct JitStatsSummary {
 // Type-Safe Calling Traits
 // ============================================================================
 
-/// Trait for types that can be passed to JIT functions.
+/// A single input slot in an LLVM packed wrapper.
 ///
 /// # Safety
 ///
-/// Implementors must ensure the type is FFI-safe and can be safely
-/// passed across the JIT boundary.
-pub unsafe trait JitArg {
-    /// Get pointer to the value for passing to JIT.
-    fn as_ptr(&self) -> *const ();
+/// The pointer must refer to a live value of the declared type, aligned for
+/// native access until the end of the call.
+pub unsafe trait JitArg: Sized {
+    const ABI: PackedType;
 
-    /// Get mutable pointer for receiving results.
-    fn as_mut_ptr(&mut self) -> *mut ();
+    fn as_ptr(&self) -> *const () {
+        std::ptr::from_ref(self).cast()
+    }
 }
 
-// Implement JitArg for primitive types
-macro_rules! impl_jit_arg {
-    ($($ty:ty),*) => {
-        $(
-            unsafe impl JitArg for $ty {
-                fn as_ptr(&self) -> *const () {
-                    self as *const $ty as *const ()
-                }
+/// Storage into which a packed wrapper writes its single result.
+///
+/// # Safety
+///
+/// Storage must have the declared ABI and all output bit patterns must be
+/// valid. Void has no output slot.
+pub unsafe trait JitReturn: Sized {
+    type Storage: Default;
+    const ABI: Option<PackedType>;
+    fn finish(value: Self::Storage) -> Self;
+}
 
-                fn as_mut_ptr(&mut self) -> *mut () {
-                    self as *mut $ty as *mut ()
-                }
+// SAFETY: a void function neither receives nor writes an output pointer.
+unsafe impl JitReturn for () {
+    type Storage = ();
+    const ABI: Option<PackedType> = None;
+    fn finish(_: ()) {}
+}
+
+macro_rules! scalar_slots {
+    ($($ty:ty => $shape:expr),+ $(,)?) => {$(
+        // SAFETY: these Rust scalar types have the exact listed native widths.
+        unsafe impl JitArg for $ty {
+            const ABI: PackedType = $shape;
+        }
+
+        // SAFETY: every bit pattern of each listed scalar type is valid.
+        unsafe impl JitReturn for $ty {
+            type Storage = Self;
+            const ABI: Option<PackedType> = Some($shape);
+            fn finish(value: Self) -> Self { value }
+        }
+    )+};
+}
+
+scalar_slots!(
+    i8 => PackedType::Integer(8), u8 => PackedType::Integer(8),
+    i16 => PackedType::Integer(16), u16 => PackedType::Integer(16),
+    i32 => PackedType::Integer(32), u32 => PackedType::Integer(32),
+    i64 => PackedType::Integer(64), u64 => PackedType::Integer(64),
+    isize => PackedType::Integer(isize::BITS), usize => PackedType::Integer(usize::BITS),
+    f32 => PackedType::F32, f64 => PackedType::F64,
+);
+
+// SAFETY: bool inputs are canonical zero or one. For the output, read the
+// low bit of a byte so we never expose an invalid Rust bool.
+unsafe impl JitArg for bool {
+    const ABI: PackedType = PackedType::Integer(1);
+}
+
+// SAFETY: LLVM stores an i1 in a byte. Every bit pattern of u8 is valid.
+unsafe impl JitReturn for bool {
+    type Storage = u8;
+    const ABI: Option<PackedType> = Some(PackedType::Integer(1));
+    fn finish(value: u8) -> Self {
+        value & 1 != 0
+    }
+}
+
+macro_rules! pointer_slots {
+    ($ptr:ty) => {
+        // SAFETY: the input slot points to the pointer value itself.
+        unsafe impl<T> JitArg for $ptr {
+            const ABI: PackedType = PackedType::Pointer;
+        }
+        // SAFETY: storage is a single thin host pointer.
+        unsafe impl<T> JitReturn for $ptr {
+            type Storage = Self;
+            const ABI: Option<PackedType> = Some(PackedType::Pointer);
+            fn finish(value: Self) -> Self {
+                value
             }
-        )*
+        }
     };
 }
 
-impl_jit_arg!(
-    i8, i16, i32, i64, u8, u16, u32, u64, f32, f64, bool, usize, isize
-);
+pointer_slots!(*const T);
+pointer_slots!(*mut T);
 
-// Implement for pointers
-unsafe impl<T> JitArg for *const T {
-    fn as_ptr(&self) -> *const () {
-        self as *const *const T as *const ()
-    }
-
-    fn as_mut_ptr(&mut self) -> *mut () {
-        self as *mut *const T as *mut ()
-    }
-}
-
-unsafe impl<T> JitArg for *mut T {
-    fn as_ptr(&self) -> *const () {
-        self as *const *mut T as *const ()
-    }
-
-    fn as_mut_ptr(&mut self) -> *mut () {
-        self as *mut *mut T as *mut ()
-    }
-}
-
-/// Trait for tuple argument packing.
-pub trait JitArgs {
-    /// Pack arguments into a slice of pointers.
-    fn pack(&self) -> Vec<*mut ()>;
-
-    /// Number of arguments.
-    fn len(&self) -> usize;
-
-    /// Check if empty.
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-// Implement JitArgs for tuples
-impl JitArgs for () {
-    fn pack(&self) -> Vec<*mut ()> {
-        vec![]
-    }
-
+/// Tuple of fixed, native input slots.
+///
+/// # Safety
+///
+/// The order and types of `pack` must agree with `TYPES`. Each input slot
+/// must remain readable for the full lifetime of the borrowed tuple.
+pub unsafe trait JitArgs {
+    const TYPES: &'static [PackedType];
+    fn pack(&self) -> List<*mut ()>;
     fn len(&self) -> usize {
-        0
+        Self::TYPES.len()
+    }
+    fn is_empty(&self) -> bool {
+        Self::TYPES.is_empty()
+    }
+}
+
+// SAFETY: the empty tuple contributes no input slots.
+unsafe impl JitArgs for () {
+    const TYPES: &'static [PackedType] = &[];
+    fn pack(&self) -> List<*mut ()> {
+        List::new()
     }
 }
 
 macro_rules! impl_jit_args_tuple {
     ($(($($T:ident),+)),*) => {
         $(
-            impl<$($T: JitArg + Copy),+> JitArgs for ($($T,)+) {
+            // SAFETY: the same tuple expansion supplies the ABI and the
+            // borrowed pointers in source order.
+            unsafe impl<$($T: JitArg),+> JitArgs for ($($T,)+) {
+                const TYPES: &'static [PackedType] = &[$($T::ABI),+];
                 #[allow(non_snake_case)]
-                fn pack(&self) -> Vec<*mut ()> {
+                fn pack(&self) -> List<*mut ()> {
                     let ($($T,)+) = self;
-                    vec![$(JitArg::as_ptr($T) as *mut ()),+]
-                }
-
-                fn len(&self) -> usize {
-                    impl_jit_args_tuple!(@count $($T),+)
+                    let mut packed = List::with_capacity(Self::TYPES.len() + 1);
+                    $(packed.push(JitArg::as_ptr($T).cast_mut());)+
+                    packed
                 }
             }
         )*
     };
-    (@count $($T:ident),+) => {
-        <[()]>::len(&[$(impl_jit_args_tuple!(@void $T)),+])
-    };
-    (@void $T:ident) => { () };
 }
 
 impl_jit_args_tuple!(
@@ -432,40 +471,6 @@ impl_jit_args_tuple!(
     (A, B, C, D, E, F, G),
     (A, B, C, D, E, F, G, H)
 );
-
-/// Trait for JIT return types.
-pub trait JitReturn: Sized + Default {
-    /// Initialize storage for the return value.
-    fn init() -> Self {
-        Self::default()
-    }
-}
-
-impl JitReturn for () {}
-
-macro_rules! impl_jit_return {
-    ($($ty:ty),*) => {
-        $(
-            impl JitReturn for $ty {}
-        )*
-    };
-}
-
-impl_jit_return!(
-    i8, i16, i32, i64, u8, u16, u32, u64, f32, f64, bool, usize, isize
-);
-
-impl<T> JitReturn for *const T {
-    fn init() -> Self {
-        std::ptr::null()
-    }
-}
-
-impl<T> JitReturn for *mut T {
-    fn init() -> Self {
-        std::ptr::null_mut()
-    }
-}
 
 // ============================================================================
 // Callback System
@@ -534,11 +539,8 @@ pub struct CompiledFunction {
     /// Function address.
     pub address: *mut (),
 
-    /// Parameter type IDs (for validation).
-    pub param_types: Vec<TypeId>,
-
-    /// Return type ID.
-    pub return_type: TypeId,
+    /// ABI of the C interface when the module exports one.
+    pub signature: Option<PackedSignature>,
 
     /// Compilation timestamp.
     pub compiled_at: instant::Instant,
@@ -547,19 +549,11 @@ pub struct CompiledFunction {
     pub invocations: AtomicU64,
 }
 
-// SAFETY: CompiledFunction can be sent/shared across threads because:
-// - `address` is a raw pointer to JIT-compiled machine code that is immutable once compiled
-// - `invocations` is an AtomicU64, inherently thread-safe
-// - All other fields are immutable after construction (name, signature, compiled_at)
-// - The pointed-to code lives in JIT memory that outlives all CompiledFunction references
-unsafe impl Send for CompiledFunction {}
-unsafe impl Sync for CompiledFunction {}
-
 // ============================================================================
 // JIT Engine
 // ============================================================================
 
-/// Industrial-grade JIT engine.
+/// JIT engine for a trusted, lowered MLIR module.
 ///
 /// Provides:
 /// - Type-safe function calling
@@ -570,6 +564,9 @@ unsafe impl Sync for CompiledFunction {}
 pub struct JitEngine {
     /// MLIR execution engine.
     engine: ExecutionEngine,
+
+    /// Lowered C signatures, captured once before the MLIR module is released.
+    signatures: Map<Text, PackedSignature>,
 
     /// Configuration.
     config: JitConfig,
@@ -590,16 +587,8 @@ pub struct JitEngine {
     registered_symbols: DashMap<Text, *mut ()>,
 }
 
-// SAFETY: JitEngine can be sent/shared across threads because:
-// - `engine` (ExecutionEngine) manages its own thread safety for JIT code
-// - `registered_symbols` (DashMap) is a concurrent map; the *mut () values point to
-//  static library symbols or JIT code that outlives the engine
-// - `function_cache` and `callbacks` use thread-safe containers (DashMap, Arc)
-// - `stats` is wrapped in Arc with atomic counters
-// - All raw pointers are to immutable, long-lived code/symbol addresses
-unsafe impl Send for JitEngine {}
-unsafe impl Sync for JitEngine {}
-
+// The MLIR object cache mutates during materialization. Do not promise
+// cross-thread safety for native handles through unsafe Send/Sync impls.
 impl JitEngine {
     /// Create a new JIT engine from an MLIR module (legacy constructor).
     pub fn new(module: &Module<'_>, config: JitConfig) -> Result<Self> {
@@ -653,44 +642,37 @@ impl JitEngine {
             .map(|s| s.as_str())
             .collect();
 
-        // Surface inert JitConfig fields. `enable_debug_info`
-        // (DWARF in JITted modules) and `enable_multithreading`
-        // (LLVM-internal parallel compilation) flow from the
-        // manifest + builder but the underlying
-        // `ExecutionEngine::new` accepts only
-        // (module, opt_level, lib_paths, enable_object_cache),
-        // so the two flags reach the JitEngine constructor but
-        // not the LLVM engine itself. Closes the inert-defense
-        // pattern by routing the values through tracing so
-        // embedders writing
-        // `JitConfig::new().enable_debug_info(true)` see the
-        // setting was observed at construction, even when the
-        // underlying ExecutionEngine API doesn't yet thread
-        // through to LLVM's DWARF / parallel-compilation knobs.
         if config.enable_debug_info || !config.enable_multithreading {
-            tracing::debug!(
-                "JitEngine: enable_debug_info={}, enable_multithreading={} \
-                 — these fields land on JitConfig but ExecutionEngine::new \
-                 takes only (module, opt_level, lib_paths, object_cache); \
-                 LLVM-side wiring is forward-looking",
-                config.enable_debug_info,
-                config.enable_multithreading,
+            tracing::warn!(
+                "MLIR ExecutionEngine does not expose debug-info generation or thread-count controls. Existing debug metadata is passed through."
             );
         }
 
-        // Create execution engine
+        if !module.as_operation().verify() {
+            return Err(MlirError::verification(
+                "MLIR verification failed before JIT compilation",
+            ));
+        }
+        let signatures = packed_signatures(module)
+            .map_err(|e| Self::invocation_error("JIT interface discovery", e.to_string()))?
+            .into_iter()
+            .map(|(name, signature)| (Text::from(name), signature))
+            .collect();
         let engine = ExecutionEngine::new(
             module,
             config.optimization_level,
             &lib_paths,
             config.enable_object_cache,
-        );
+            false,
+        )
+        .map_err(|e| Self::invocation_error("JIT compilation", e.to_string()))?;
 
         let stats = Arc::new(JitStats::new());
         let symbol_resolver = Arc::new(SymbolResolver::new().with_verbose(config.verbose));
 
         let jit_engine = Self {
             engine,
+            signatures,
             config,
             symbol_resolver,
             callbacks: CallbackRegistry::new(stats.clone()),
@@ -728,58 +710,46 @@ impl JitEngine {
         &self.stats
     }
 
-    /// Register an external symbol.
+    /// Register one external symbol. Repeating the same registration is idempotent.
     ///
     /// # Safety
     ///
-    /// The pointer must be valid for the lifetime of the engine.
-    pub unsafe fn register_symbol_unsafe(&self, name: impl Into<Text>, ptr: *mut ()) {
-        let name = name.into();
-        self.registered_symbols.insert(name.clone(), ptr);
-        // SAFETY: Caller guarantees pointer validity
-        unsafe { self.engine.register_symbol(name.as_str(), ptr) };
-    }
-
-    /// Register a symbol (legacy method).
-    pub fn register_symbol(&self, name: &str, ptr: *mut ()) -> Result<()> {
-        // SAFETY: Caller guarantees pointer validity
-        unsafe {
-            self.engine.register_symbol(name, ptr);
+    /// The pointer must have the declared native ABI and remain callable
+    /// throughout the lifetime of the compiled code.
+    pub unsafe fn register_symbol(&self, name: &str, ptr: *mut ()) -> Result<()> {
+        if name.is_empty() || name.contains('\0') || ptr.is_null() {
+            return Err(self.call_error(name, "invalid JIT symbol name or address"));
         }
+        if let Some(old) = self.registered_symbols.get(name) {
+            return if *old == ptr {
+                Ok(())
+            } else {
+                Err(self.call_error(name, "different address already registered"))
+            };
+        }
+        // SAFETY: the caller guarantees address validity and ABI.
+        unsafe { self.engine.register_symbol(name, ptr) };
         self.registered_symbols.insert(Text::from(name), ptr);
-
-        if self.config.verbose {
-            tracing::debug!("Registered JIT symbol: {}", name);
-        }
-
+        self.stats
+            .symbol_resolutions
+            .fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Register stdlib symbols for resolution (legacy method).
+    /// Register all symbols from the active resolver.
     pub fn register_stdlib(&self) -> Result<()> {
-        let symbols = self.symbol_resolver.stdlib_symbols();
-        for (name, ptr) in symbols {
-            self.register_symbol(name.as_str(), ptr)?;
-        }
-        Ok(())
+        self.register_symbols_from_resolver().map(|_| ())
     }
 
-    /// Register all symbols from a symbol resolver.
     pub fn register_symbols_from_resolver(&self) -> Result<usize> {
         let symbols = self.symbol_resolver.stdlib_symbols();
         let count = symbols.len();
-
         for (name, ptr) in symbols {
-            // SAFETY: Symbols come from loaded libraries
+            // SAFETY: the resolver owns the loaded libraries for this engine.
             unsafe {
-                self.engine.register_symbol(name.as_str(), ptr);
+                self.register_symbol(name.as_str(), ptr)?;
             }
-            self.registered_symbols.insert(name, ptr);
         }
-
-        self.stats
-            .symbol_resolutions
-            .fetch_add(count as u64, Ordering::Relaxed);
         Ok(count)
     }
 
@@ -801,255 +771,209 @@ impl JitEngine {
         }
     }
 
-    /// Type-safe function call.
+    /// Call an exported C interface with a checked scalar tuple.
     ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// let result: i64 = engine.call("add", (1i64, 2i64))?;
-    /// ```
-    pub fn call<Args, Ret>(&self, name: &str, args: Args) -> Result<Ret>
-    where
-        Args: JitArgs,
-        Ret: JitReturn + JitArg,
-    {
-        let start = instant::Instant::now();
-
-        // Pack arguments
-        let mut packed_args = args.pack();
-
-        // Initialize return value
-        let mut result = Ret::init();
-
-        // Insert result pointer at the front (MLIR packed convention)
-        packed_args.insert(0, result.as_mut_ptr());
-
-        // Call via packed convention
-        unsafe {
-            self.engine
-                .invoke_packed(name, &mut packed_args)
-                .map_err(|e| MlirError::JitInvocationError {
-                    function: Text::from(name),
-                    message: Text::from(format!("{:?}", e)),
-                })?;
-        }
-
-        // Record statistics
-        let elapsed = start.elapsed();
-        self.stats.invocations.fetch_add(1, Ordering::Relaxed);
-        self.stats.function_calls.fetch_add(1, Ordering::Relaxed);
-        self.stats
-            .total_invocation_time_us
-            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-
-        Ok(result)
+    /// As with any native code, callers must use a trusted module.
+    pub fn call<Args: JitArgs, Ret: JitReturn>(&self, name: &str, args: Args) -> Result<Ret> {
+        self.invoke_checked(name, args.pack(), Args::TYPES.iter().copied())
     }
 
-    /// Call a void function.
-    pub fn call_void_safe<Args>(&self, name: &str, args: Args) -> Result<()>
-    where
-        Args: JitArgs,
-    {
-        let start = instant::Instant::now();
+    pub fn call_void_safe<Args: JitArgs>(&self, name: &str, args: Args) -> Result<()> {
+        self.call(name, args)
+    }
 
-        let mut packed_args = args.pack();
-
-        unsafe {
-            self.engine
-                .invoke_packed(name, &mut packed_args)
-                .map_err(|e| MlirError::JitInvocationError {
-                    function: Text::from(name),
-                    message: Text::from(format!("{:?}", e)),
-                })?;
+    fn invoke_checked<Ret: JitReturn>(
+        &self,
+        name: &str,
+        mut slots: List<*mut ()>,
+        kinds: impl Iterator<Item = PackedType> + Clone,
+    ) -> Result<Ret> {
+        let expected = self.signature(name)?;
+        if expected.result != Ret::ABI
+            || expected.parameters.len() != slots.len()
+            || !expected.parameters.iter().copied().eq(kinds.clone())
+        {
+            return Err(self.call_error(
+                name,
+                format!(
+                    "packed signature mismatch. Expected {:?} -> {:?}, received {:?} -> {:?}",
+                    expected.parameters,
+                    expected.result,
+                    kinds.collect::<List<_>>(),
+                    Ret::ABI,
+                ),
+            ));
         }
+        let mut result = Ret::Storage::default();
+        // MLIR's packed wrapper loads arguments at [0, n). A non-void
+        // result is stored at n. Void wrappers never inspect slot n.
+        if Ret::ABI.is_some() {
+            slots.push(std::ptr::from_mut(&mut result).cast());
+        }
+        // SAFETY: the declarations match the lowered fixed C interface.
+        // The input borrow and separate result storage span this call.
+        unsafe { self.invoke_packed(name, slots.as_mut_slice())? };
+        Ok(Ret::finish(result))
+    }
 
-        let elapsed = start.elapsed();
+    fn signature(&self, name: &str) -> Result<&PackedSignature> {
+        self.signatures.get_borrowed(name).ok_or_else(|| self.call_error(
+            name, "missing fixed LLVM C interface. Lower with llvm.emit_c_interface before JIT compilation",
+        ))
+    }
+
+    fn call_error(&self, name: &str, message: impl Into<Text>) -> MlirError {
+        self.stats.errors.fetch_add(1, Ordering::Relaxed);
+        Self::invocation_error(name, message)
+    }
+
+    fn invocation_error(name: &str, message: impl Into<Text>) -> MlirError {
+        MlirError::JitInvocationError {
+            function: name.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Invoke a lowered non-variadic C interface directly.
+    ///
+    /// # Safety
+    ///
+    /// Each pointer must have the exact layout expected by the function.
+    /// A non-void result occupies the final writable slot.
+    pub unsafe fn invoke_packed(&self, name: &str, args: &mut [*mut ()]) -> Result<()> {
+        let signature = self.signature(name)?;
+        let count = signature.parameters.len() + usize::from(signature.result.is_some());
+        if args.len() != count || args.iter().any(|slot| slot.is_null()) {
+            return Err(self.call_error(
+                name,
+                format!("expected {count} non-null packed slots, got {}", args.len(),),
+            ));
+        }
+        let start = instant::Instant::now();
+        // SAFETY: the caller guarantees each slot's layout and lifetime.
+        unsafe { self.engine.invoke_packed(name, args) }
+            .map_err(|error| self.call_error(name, error.to_string()))?;
         self.stats.invocations.fetch_add(1, Ordering::Relaxed);
         self.stats.function_calls.fetch_add(1, Ordering::Relaxed);
         self.stats
             .total_invocation_time_us
-            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-
+            .fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Call a function with the given arguments (legacy).
-    ///
-    /// # Safety
-    ///
-    /// The argument types must match the function signature.
-    pub unsafe fn call_raw(&self, name: &str, args: &mut [*mut ()]) -> Result<()> {
-        self.stats.function_calls.fetch_add(1, Ordering::Relaxed);
-        self.stats.invocations.fetch_add(1, Ordering::Relaxed);
-
-        // SAFETY: Caller guarantees argument types match function signature
-        unsafe {
-            self.engine
-                .invoke_packed(name, args)
-                .map_err(|e| MlirError::JitInvocationError {
-                    function: Text::from(name),
-                    message: Text::from(format!("{:?}", e)),
-                })
+    fn call_slice<T: JitArg + JitReturn>(&self, name: &str, args: &[T]) -> Result<T> {
+        let mut slots = List::with_capacity(args.len() + 1);
+        for value in args {
+            slots.push(JitArg::as_ptr(value).cast_mut());
         }
+        self.invoke_checked(
+            name,
+            slots,
+            std::iter::repeat_n(<T as JitArg>::ABI, args.len()),
+        )
     }
 
-    /// Low-level invoke with packed arguments.
-    ///
-    /// # Safety
-    ///
-    /// Arguments must match the function signature exactly.
-    pub unsafe fn invoke_packed(&self, name: &str, args: &mut [*mut ()]) -> Result<()> {
-        // SAFETY: Caller guarantees arguments match function signature exactly
-        unsafe {
-            self.engine
-                .invoke_packed(name, args)
-                .map_err(|e| MlirError::JitInvocationError {
-                    function: Text::from(name),
-                    message: Text::from(format!("{:?}", e)),
-                })
-        }
-    }
-
-    /// Call function returning i64.
     pub fn call_i64(&self, name: &str, args: &[i64]) -> Result<i64> {
-        let start = instant::Instant::now();
-        let mut result: i64 = 0;
-
-        let mut packed: Vec<*mut ()> = Vec::with_capacity(args.len() + 1);
-        packed.push(&mut result as *mut i64 as *mut ());
-        for arg in args {
-            packed.push(arg as *const i64 as *mut ());
-        }
-
-        unsafe {
-            self.engine.invoke_packed(name, &mut packed).map_err(|e| {
-                MlirError::JitInvocationError {
-                    function: Text::from(name),
-                    message: Text::from(format!("{:?}", e)),
-                }
-            })?;
-        }
-
-        let elapsed = start.elapsed();
-        self.stats.invocations.fetch_add(1, Ordering::Relaxed);
-        self.stats.function_calls.fetch_add(1, Ordering::Relaxed);
-        self.stats
-            .total_invocation_time_us
-            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-
-        Ok(result)
+        self.call_slice(name, args)
     }
 
-    /// Call function returning i32.
     pub fn call_i32(&self, name: &str, args: &[i32]) -> Result<i32> {
-        let start = instant::Instant::now();
-        let mut result: i32 = 0;
-
-        let mut packed: Vec<*mut ()> = Vec::with_capacity(args.len() + 1);
-        packed.push(&mut result as *mut i32 as *mut ());
-        for arg in args {
-            packed.push(arg as *const i32 as *mut ());
-        }
-
-        unsafe {
-            self.engine.invoke_packed(name, &mut packed).map_err(|e| {
-                MlirError::JitInvocationError {
-                    function: Text::from(name),
-                    message: Text::from(format!("{:?}", e)),
-                }
-            })?;
-        }
-
-        let elapsed = start.elapsed();
-        self.stats.invocations.fetch_add(1, Ordering::Relaxed);
-        self.stats.function_calls.fetch_add(1, Ordering::Relaxed);
-        self.stats
-            .total_invocation_time_us
-            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-
-        Ok(result)
+        self.call_slice(name, args)
     }
 
-    /// Call function returning f64.
     pub fn call_f64(&self, name: &str, args: &[f64]) -> Result<f64> {
-        let start = instant::Instant::now();
-        let mut result: f64 = 0.0;
-
-        let mut packed: Vec<*mut ()> = Vec::with_capacity(args.len() + 1);
-        packed.push(&mut result as *mut f64 as *mut ());
-        for arg in args {
-            packed.push(arg as *const f64 as *mut ());
-        }
-
-        unsafe {
-            self.engine.invoke_packed(name, &mut packed).map_err(|e| {
-                MlirError::JitInvocationError {
-                    function: Text::from(name),
-                    message: Text::from(format!("{:?}", e)),
-                }
-            })?;
-        }
-
-        let elapsed = start.elapsed();
-        self.stats.invocations.fetch_add(1, Ordering::Relaxed);
-        self.stats.function_calls.fetch_add(1, Ordering::Relaxed);
-        self.stats
-            .total_invocation_time_us
-            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-
-        Ok(result)
+        self.call_slice(name, args)
     }
 
-    /// Call function with no arguments and void return (legacy).
+    /// Call a function with no arguments and no result.
     ///
     /// # Safety
     ///
-    /// The function must have the signature `() -> ()`.
+    /// The native function must be safe to execute.
     pub unsafe fn call_void(&self, name: &str) -> Result<()> {
-        // SAFETY: Caller guarantees function has () -> () signature
-        unsafe { self.call_raw(name, &mut []) }
+        self.call_void_safe(name, ())
     }
 
-    /// Call function returning pointer.
-    pub fn call_ptr(&self, name: &str, args: &[*mut ()]) -> Result<*mut ()> {
-        let start = instant::Instant::now();
-        let mut result: *mut () = std::ptr::null_mut();
+    /// Supply pointer values. The packed ABI receives their slot addresses.
+    ///
+    /// # Safety
+    ///
+    /// All pointers must satisfy the native function's access requirements.
+    pub unsafe fn call_ptr(&self, name: &str, args: &[*mut ()]) -> Result<*mut ()> {
+        self.call_slice(name, args)
+    }
 
-        let mut packed: Vec<*mut ()> = Vec::with_capacity(args.len() + 1);
-        packed.push(&mut result as *mut *mut () as *mut ());
-        packed.extend_from_slice(args);
-
-        unsafe {
-            self.engine.invoke_packed(name, &mut packed).map_err(|e| {
-                MlirError::JitInvocationError {
-                    function: Text::from(name),
-                    message: Text::from(format!("{:?}", e)),
-                }
-            })?;
+    /// Materialize the cache into a private path, parse it, then publish it.
+    pub fn dump_to_object_file(&self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        let error = |reason: &str| {
+            Self::invocation_error(
+                "object dump",
+                format!("cannot dump MLIR object to {}: {reason}", path.display()),
+            )
+        };
+        if !self.config.enable_object_cache {
+            return Err(error("object cache is disabled"));
         }
-
-        let elapsed = start.elapsed();
-        self.stats.invocations.fetch_add(1, Ordering::Relaxed);
-        self.stats.function_calls.fetch_add(1, Ordering::Relaxed);
-        self.stats
-            .total_invocation_time_us
-            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-
-        Ok(result)
+        if !self.signatures.iter().any(|(name, _)| {
+            !self
+                .engine
+                .lookup_packed(&format!("_mlir_ciface_{name}"))
+                .is_null()
+        }) {
+            return Err(error("no compiled C interface"));
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let directory = tempfile::tempdir_in(parent)?;
+        let object = directory.path().join("module.o");
+        let output = object
+            .to_str()
+            .ok_or_else(|| error("directory is not valid UTF-8"))?;
+        // SAFETY: an enabled cache has been populated by lookup_packed and
+        // the private file does not yet exist. The C API cannot report errors.
+        unsafe { self.engine.dump_to_object_file_unchecked(output) };
+        {
+            // Release the file mapping before rename, including on Windows.
+            let buffer = verum_llvm::memory_buffer::MemoryBuffer::create_from_file(&object)
+                .map_err(|reason| error(&format!("cannot read object: {reason}")))?;
+            if buffer.get_size() == 0 {
+                return Err(error("empty object"));
+            }
+            let parsed = buffer
+                .create_object_file()
+                .map_err(|reason| error(&format!("invalid LLVM object: {reason}")))?;
+            let has_code = parsed
+                .has_native_text()
+                .map_err(|reason| error(&format!("invalid native object: {reason}")))?;
+            if !has_code {
+                return Err(error("expected a relocatable object with nonempty code"));
+            }
+        }
+        if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+            return Err(error("output is not a regular file"));
+        }
+        std::fs::rename(object, path)?;
+        Ok(())
     }
 
-    /// Dump the compiled module to an object file.
-    pub fn dump_to_object_file(&self, path: impl AsRef<Path>) {
-        self.engine
-            .dump_to_object_file(path.as_ref().to_str().unwrap_or("output.o"));
-    }
-
-    /// Get function list (from registered symbols).
+    /// Return the known C interfaces and explicitly registered symbols.
     pub fn functions(&self) -> Vec<Text> {
-        self.registered_symbols
+        let mut names: Vec<_> = self
+            .signatures
             .iter()
-            .map(|e| e.key().clone())
-            .collect()
+            .map(|(name, _)| name.clone())
+            .chain(
+                self.registered_symbols
+                    .iter()
+                    .map(|entry| entry.key().clone()),
+            )
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
     }
 
     /// Check if a function is available.
@@ -1072,8 +996,7 @@ impl JitEngine {
             let func = Arc::new(CompiledFunction {
                 name: Text::from(name),
                 address: addr,
-                param_types: vec![],
-                return_type: TypeId::of::<()>(),
+                signature: self.signatures.get_borrowed(name).cloned(),
                 compiled_at: instant::Instant::now(),
                 invocations: AtomicU64::new(0),
             });
@@ -1147,7 +1070,7 @@ impl JitCompiler {
 
     /// Set optimization level.
     pub fn optimization_level(mut self, level: usize) -> Self {
-        self.config.optimization_level = level.min(3);
+        self.config.optimization_level = level;
         self
     }
 

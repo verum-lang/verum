@@ -148,6 +148,7 @@ fn captured_source_callback_runs_once_and_keeps_its_environment() {
         let engine = module
             .create_jit_execution_engine(OptimizationLevel::None)
             .expect("JIT");
+        let module = engine.module();
         engine.add_global_mapping(
             &module.get_function("verum_checked_malloc").unwrap(),
             allocate as *const () as usize,
@@ -217,6 +218,7 @@ fn ordinary_closures_keep_captureless_and_user_argument_abi() {
         let engine = module
             .create_jit_execution_engine(OptimizationLevel::None)
             .expect("JIT");
+        let module = engine.module();
         engine.add_global_mapping(
             &module.get_function("verum_checked_malloc").unwrap(),
             allocate as *const () as usize,

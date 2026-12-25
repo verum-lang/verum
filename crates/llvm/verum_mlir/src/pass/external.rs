@@ -6,12 +6,13 @@ use crate::{
     dialect::DialectHandle,
     ir::{OperationRef, r#type::TypeId},
 };
-use std::{ffi::c_void, marker::PhantomData, mem::transmute, ptr::drop_in_place};
+use core::{ffi::c_void, marker::PhantomData, mem::transmute};
 use verum_mlir_sys::{
     MlirContext, MlirExternalPass, MlirExternalPassCallbacks, MlirLogicalResult, MlirOperation,
     mlirCreateExternalPass, mlirExternalPassSignalFailure,
 };
 
+/// An external pass.
 #[derive(Clone, Copy, Debug)]
 pub struct ExternalPass<'a> {
     raw: MlirExternalPass,
@@ -52,7 +53,8 @@ unsafe extern "C" fn callback_destruct<'a, T: RunExternalPass<'a>>(pass: *mut T)
     unsafe { pass.as_mut() }
         .expect("pass should be valid when called")
         .destruct();
-    unsafe { drop_in_place(pass) };
+    // SAFETY: create_external and callback_clone transfer a unique Box to MLIR.
+    drop(unsafe { Box::from_raw(pass) });
 }
 
 unsafe extern "C" fn callback_initialize<'a, T: RunExternalPass<'a>>(
@@ -97,32 +99,39 @@ unsafe extern "C" fn callback_clone<'a, T: RunExternalPass<'a>>(pass: *mut T) ->
 ///
 /// ```
 /// use verum_mlir::{
-///  ContextRef,
-///  ir::{OperationRef, operation::OperationLike},
-///  pass::{ExternalPass, RunExternalPass},
+///     ContextRef,
+///     ir::{OperationRef, operation::OperationLike},
+///     pass::{ExternalPass, RunExternalPass},
 /// };
 ///
 /// #[derive(Clone, Debug)]
 /// struct ExamplePass;
 ///
 /// impl<'c> RunExternalPass<'c> for ExamplePass {
-///  fn construct(&mut self) {
-///  println!("Constructed pass!");
-///  }
+///     fn construct(&mut self) {
+///         println!("Constructed pass!");
+///     }
 ///
-///  fn initialize(&mut self, context: ContextRef<'c>) {
-///  println!("Initialize called!");
-///  }
+///     fn initialize(&mut self, context: ContextRef<'c>) {
+///         println!("Initialize called!");
+///     }
 ///
-///  fn run(&mut self, operation: OperationRef<'c, '_>, _pass: ExternalPass<'_>) {
-///  operation.dump();
-///  }
+///     fn run(&mut self, operation: OperationRef<'c, '_>, _pass: ExternalPass<'_>) {
+///         operation.dump();
+///     }
 /// }
 /// ```
 pub trait RunExternalPass<'c>: Sized + Clone {
+    /// Constructs a pass when it is created.
     fn construct(&mut self) {}
+
+    /// Destructs a pass when it is destroyed.
     fn destruct(&mut self) {}
+
+    /// Initializes a pass before it runs.
     fn initialize(&mut self, context: ContextRef<'c>);
+
+    /// Runs a pass on an operation.
     fn run(&mut self, operation: OperationRef<'c, '_>, pass: ExternalPass<'_>);
 }
 
@@ -140,9 +149,9 @@ impl<'c, F: FnMut(OperationRef<'c, '_>, ExternalPass<'_>) + Clone> RunExternalPa
 ///
 /// ```
 /// use verum_mlir::{
-///  Context,
-///  ir::{OperationRef, operation::OperationLike, r#type::TypeId},
-///  pass::{ExternalPass, create_external},
+///     Context,
+///     ir::{OperationRef, operation::OperationLike, r#type::TypeId},
+///     pass::{ExternalPass, PassManager, create_external},
 /// };
 ///
 /// #[repr(align(8))]
@@ -151,27 +160,28 @@ impl<'c, F: FnMut(OperationRef<'c, '_>, ExternalPass<'_>) + Clone> RunExternalPa
 /// static EXAMPLE_PASS: PassId = PassId;
 ///
 /// let context = Context::new();
+/// let pass_manager = PassManager::new(&context);
 ///
-/// create_external(
-///  |operation: OperationRef, _pass: ExternalPass| {
-///  operation.dump();
-///  },
-///  TypeId::create(&EXAMPLE_PASS),
-///  "name",
-///  "argument",
-///  "description",
-///  "",
-///  &[],
-/// );
+/// pass_manager.add_pass(create_external(
+///     |operation: OperationRef, _pass: ExternalPass| {
+///         operation.dump();
+///     },
+///     TypeId::create(&EXAMPLE_PASS),
+///     "name",
+///     "argument",
+///     "description",
+///     "",
+///     &[],
+/// ));
 /// ```
 #[allow(clippy::too_many_arguments)]
-pub fn create_external<'c, T: RunExternalPass<'c>>(
+pub fn create_external<T: for<'c> RunExternalPass<'c> + Send + 'static>(
     pass: T,
     pass_id: TypeId,
     name: &str,
     argument: &str,
     description: &str,
-    op_name: &str,
+    op_name: &'static str,
     dependent_dialects: &[DialectHandle],
 ) -> Pass {
     unsafe {
@@ -215,7 +225,7 @@ mod tests {
         Context,
         dialect::func,
         ir::{
-            Block, Identifier, Location, Module, Region, RegionLike,
+            Block, Location, Module, Region, RegionLike,
             attribute::{StringAttribute, TypeAttribute},
             block::BlockLike,
             operation::OperationLike,
@@ -255,12 +265,11 @@ mod tests {
         static TEST_PASS: PassId = PassId;
 
         #[derive(Clone, Debug)]
-        struct TestPass<'c> {
-            context: &'c Context,
+        struct TestPass {
             value: i32,
         }
 
-        impl<'c> RunExternalPass<'c> for TestPass<'c> {
+        impl<'c> RunExternalPass<'c> for TestPass {
             fn construct(&mut self) {
                 assert_eq!(self.value, 10);
             }
@@ -278,7 +287,7 @@ mod tests {
                 assert_eq!(self.value, 20);
                 self.value = 30;
                 assert!(operation.verify());
-                assert!(
+                assert_eq!(
                     operation
                         .region(0)
                         .expect("module has a body")
@@ -287,12 +296,14 @@ mod tests {
                         .first_operation()
                         .expect("body has a function")
                         .name()
-                        == Identifier::new(self.context, "func.func")
+                        .as_string_ref()
+                        .as_str(),
+                    Ok("func.func")
                 );
             }
         }
 
-        impl TestPass<'_> {
+        impl TestPass {
             fn into_pass(self) -> Pass {
                 create_external(
                     self,
@@ -311,11 +322,7 @@ mod tests {
         let mut module = create_module(&context);
         let pass_manager = PassManager::new(&context);
 
-        let test_pass = TestPass {
-            context: &context,
-            value: 10,
-        };
-        pass_manager.add_pass(test_pass.into_pass());
+        pass_manager.add_pass(TestPass { value: 10 }.into_pass());
         pass_manager.run(&mut module).unwrap();
     }
 
@@ -331,7 +338,7 @@ mod tests {
         pass_manager.add_pass(create_external(
             |operation: OperationRef, pass: ExternalPass| {
                 assert!(operation.verify());
-                assert!(
+                assert_eq!(
                     operation
                         .region(0)
                         .expect("module has a body")
@@ -340,7 +347,9 @@ mod tests {
                         .first_operation()
                         .expect("body has a function")
                         .name()
-                        == Identifier::new(&context, "func.func")
+                        .as_string_ref()
+                        .as_str(),
+                    Ok("func.func")
                 );
                 pass.signal_failure();
             },

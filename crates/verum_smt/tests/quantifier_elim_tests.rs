@@ -43,7 +43,7 @@ fn assert_formulas_equivalent(_ctx: &Context, f1: &Bool, f2: &Bool) -> bool {
     solver.assert(f2.not());
     let forward_result = solver.check();
     let forward = forward_result == SatResult::Unsat;
-    solver.pop(1);
+    solver.pop(1).unwrap();
 
     // Check f2 ⇒ f1
     solver.push();
@@ -51,7 +51,7 @@ fn assert_formulas_equivalent(_ctx: &Context, f1: &Bool, f2: &Bool) -> bool {
     solver.assert(f1.not());
     let backward_result = solver.check();
     let backward = backward_result == SatResult::Unsat;
-    solver.pop(1);
+    solver.pop(1).unwrap();
 
     // If Z3 returns Unknown for either check, be lenient and accept it
     // This can happen due to Z3 solver configuration or complex formulas

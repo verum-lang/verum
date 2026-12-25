@@ -1,5 +1,4 @@
-// LLVMConstArray was removed in LLVM 17+, use LLVMConstArray2
-use verum_llvm_sys::core::LLVMConstArray2 as LLVMConstArray;
+use verum_llvm_sys::core::LLVMConstArray2;
 use verum_llvm_sys::core::{
     LLVMGetAsString, LLVMIsAConstantArray, LLVMIsAConstantDataArray, LLVMIsConstantString,
 };
@@ -50,7 +49,7 @@ impl<'ctx> ArrayValue<'ctx> {
     /// `values` must be of the same type as `ty`.
     pub unsafe fn new_raw_const_array(ty: LLVMTypeRef, values: &[LLVMValueRef]) -> Self {
         unsafe {
-            Self::new(LLVMConstArray(
+            Self::new(LLVMConstArray2(
                 ty,
                 values.as_ptr().cast_mut(),
                 values.len() as _,
@@ -132,7 +131,12 @@ impl<'ctx> ArrayValue<'ctx> {
     /// ```
     // SubTypes: Impl only for ArrayValue<IntValue<i8>>
     pub fn is_const_string(self) -> bool {
-        unsafe { LLVMIsConstantString(self.as_value_ref()) == 1 }
+        // SAFETY: LLVMIsConstantString downcasts to ConstantDataSequential.
+        // ConstantAggregateZero and SSA arrays do not satisfy that precondition.
+        unsafe {
+            !LLVMIsAConstantDataArray(self.as_value_ref()).is_null()
+                && LLVMIsConstantString(self.as_value_ref()) != 0
+        }
     }
 
     /// Obtain the string from the ArrayValue
@@ -152,42 +156,17 @@ impl<'ctx> ArrayValue<'ctx> {
     /// ```
     // SubTypes: Impl only for ArrayValue<IntValue<i8>>
     pub fn as_const_string(&self) -> Option<&[u8]> {
-        let mut len = 0;
-        let ptr = unsafe { LLVMGetAsString(self.as_value_ref(), &mut len) };
-
-        if ptr.is_null() {
-            None
-        } else {
-            unsafe { Some(std::slice::from_raw_parts(ptr.cast(), len)) }
+        if !self.is_const_string() {
+            return None;
         }
-    }
-
-    /// Obtain the string from the ArrayValue
-    /// if the value points to a constant string.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// use verum_llvm::context::Context;
-    /// use std::ffi::CStr;
-    ///
-    /// let context = Context::create();
-    /// let string = context.const_string(b"hello!", true);
-    ///
-    /// let result = CStr::from_bytes_with_nul(b"hello!\0").unwrap();
-    /// assert_eq!(string.get_string_constant(), Some(result));
-    /// ```
-    // SubTypes: Impl only for ArrayValue<IntValue<i8>>
-    #[deprecated = "llvm strings can contain internal NULs, and this function truncates such values, use as_const_string instead"]
-    pub fn get_string_constant(&self) -> Option<&CStr> {
         let mut len = 0;
+        // SAFETY: Only a constant data array of bytes reaches this call.
         let ptr = unsafe { LLVMGetAsString(self.as_value_ref(), &mut len) };
-
         if ptr.is_null() {
-            None
-        } else {
-            unsafe { Some(CStr::from_ptr(ptr)) }
+            return None;
         }
+        // SAFETY: LLVM owns these immutable bytes and supplied their exact length.
+        Some(unsafe { std::slice::from_raw_parts(ptr.cast(), len) })
     }
 }
 

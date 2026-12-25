@@ -7,9 +7,8 @@ use crate::support::LLVMString;
 use crate::types::enums::BasicMetadataTypeEnum;
 use crate::types::traits::AsTypeRef;
 
-use crate::AddressSpace;
 use crate::types::ScalableVectorType;
-use crate::types::{ArrayType, FunctionType, PointerType, Type, VectorType};
+use crate::types::{ArrayType, FunctionType, Type, VectorType};
 use crate::values::{ArrayValue, FloatValue, GenericValue, IntValue};
 
 use std::fmt::{self, Display};
@@ -210,29 +209,6 @@ impl<'ctx> FloatType<'ctx> {
     /// ```
     pub fn get_context(self) -> ContextRef<'ctx> {
         self.float_type.get_context()
-    }
-
-    /// Creates a `PointerType` with this `FloatType` for its element type.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// // This example is ignored because LLVM 21 uses opaque pointers
-    /// // and get_element_type() no longer exists
-    /// use verum_llvm::context::Context;
-    /// use verum_llvm::AddressSpace;
-    ///
-    /// let context = Context::create();
-    /// let f32_type = context.f32_type();
-    /// let f32_ptr_type = f32_type.ptr_type(AddressSpace::default());
-    ///
-    /// assert_eq!(f32_ptr_type.get_element_type().into_float_type(), f32_type);
-    /// ```
-    #[deprecated(
-        note = "Starting from version 15.0, LLVM doesn't differentiate between pointer types. Use Context::ptr_type instead."
-    )]
-    pub fn ptr_type(self, address_space: AddressSpace) -> PointerType<'ctx> {
-        self.float_type.ptr_type(address_space)
     }
 
     /// Gets the bit width of a `FloatType`.

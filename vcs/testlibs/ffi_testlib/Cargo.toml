@@ -11,4 +11,4 @@ description = "Test dynamic library for FFI conformance testing"
 crate-type = ["cdylib"]
 
 [dependencies]
-libc = "0.2"
+libc = "0.2.192"

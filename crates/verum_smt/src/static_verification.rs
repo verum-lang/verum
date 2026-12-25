@@ -695,7 +695,12 @@ impl StaticVerifier {
         // the solver produced in passing. Mirrors z3_backend.rs's
         // global_param wiring at the per-solver-params layer.
         params.set_bool("smt.core.minimize", self.config.minimize_cores);
-        solver.set_params(&params);
+        if let Err(error) = solver.set_params(&params) {
+            return VerificationResult::Error {
+                message: format!("Z3 parameters: {error}").into(),
+                recoverable: false,
+            };
+        }
 
         // Track assertions for unsat core
         let mut tracked_assertions: List<(Text, Bool)> = List::new();

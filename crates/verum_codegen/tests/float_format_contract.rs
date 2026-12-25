@@ -1,4 +1,7 @@
 //! Source/interpreter/native default Float formatting contract (T1582).
+#[path = "support/native_symbols.rs"]
+mod native_symbols;
+
 use std::{ffi::CStr, sync::Arc};
 use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
 use verum_common::{List, Set, Text};
@@ -313,16 +316,8 @@ fn numeric_objects_do_not_import_formatting_memory_or_wide_integer_helpers() {
             .unwrap();
         }
         let object = bytes.create_object_file().unwrap();
-        let names: List<Text> = object
-            .get_symbols()
-            .filter_map(|symbol| {
-                symbol
-                    .get_name()
-                    .map(|name| Text::from(name.to_string_lossy().as_ref()))
-            })
-            .collect();
+        let names = native_symbols::checked_imports(&object, &["verum_internal_f64_to_decimal"]);
         for name in &names {
-            let name = name.trim_start_matches('_');
             assert!(
                 ![
                     "printf", "fprintf", "sprintf", "snprintf", "malloc", "free", "memcpy",

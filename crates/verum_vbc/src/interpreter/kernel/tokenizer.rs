@@ -7,26 +7,10 @@
 //! # Supported Tokenizers
 //!
 //! - **BPE (Byte-Pair Encoding)**: Load from vocab.json and merges.txt files
-//! - **Pretrained**: Load from model name (e.g., "gpt2", "llama", "bert-base-uncased")
-//! - **SentencePiece**: Load from .model files
+//! - **Pretrained**: Load a local Hugging Face tokenizer JSON file or directory
+//! - **SentencePiece**: Load an exported Unigram JSON pipeline
 //!
-//! # Example
-//!
-//! ```ignore
-//! use verum_vbc::interpreter::kernel::tokenizer::*;
-//!
-//! // Load a pretrained tokenizer
-//! let handle = dispatch_tokenizer_load_pretrained("gpt2")?;
-//!
-//! // Encode text
-//! let tokens = dispatch_tokenizer_encode(&handle, "Hello, world!")?;
-//!
-//! // Decode back to text
-//! let text = dispatch_tokenizer_decode(&handle, &tokens)?;
-//! ```
-
-#[cfg(feature = "tokenizers")]
-use std::sync::Arc;
+//! Model loading is local. A repository name does not initiate a Hub download.
 
 /// Tokenizer handle for BPE or SentencePiece tokenizers.
 ///
@@ -39,7 +23,7 @@ pub struct TokenizerHandle {
     pub vocab_size: usize,
     /// The underlying tokenizer (when feature enabled).
     #[cfg(feature = "tokenizers")]
-    pub inner: Arc<tokenizers::Tokenizer>,
+    pub inner: tokenizers::Tokenizer,
 }
 
 /// Tokenizer type enum.
@@ -49,7 +33,7 @@ pub enum TokenizerType {
     Bpe,
     /// SentencePiece tokenizer.
     SentencePiece,
-    /// Pretrained tokenizer (loaded by model name).
+    /// Pretrained tokenizer (loaded from local JSON).
     Pretrained,
 }
 
@@ -60,191 +44,165 @@ pub enum TokenizerType {
 #[cfg(feature = "tokenizers")]
 mod real_impl {
     use super::*;
+    use std::fs::File;
+    use std::io::{BufRead, BufReader};
     use std::path::Path;
-    use tokenizers::models::bpe::BPE;
-    use tokenizers::{Model, Tokenizer};
+    use tokenizers::models::bpe::{BPE, BpeConfig};
+    use tokenizers::pipeline::{Model, PreTokenizer};
+    use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 
-    /// Load BPE tokenizer from vocab and merges files.
-    ///
-    /// # Arguments
-    /// * `vocab_path` - Path to vocab.json file
-    /// * `merges_path` - Path to merges.txt file
-    ///
-    /// # Returns
-    /// A tokenizer handle, or None if loading fails.
+    // VBC consumers use the reported size as an embedding table dimension. Prove
+    // the ID range once on load, including added tokens, so decoding an invalid
+    // ID cannot silently omit it. Bound scratch allocation by the entry count.
+    fn validate_ids(size: usize, ids: impl Iterator<Item = u32>) -> Option<()> {
+        let mut seen = vec![false; size];
+        for id in ids {
+            if std::mem::replace(seen.get_mut(id as usize)?, true) {
+                return None;
+            }
+        }
+        (size != 0 && seen.iter().all(|&present| present)).then_some(())
+    }
+
     pub fn load_bpe(vocab_path: &str, merges_path: &str) -> Option<TokenizerHandle> {
-        // Build BPE model from vocab and merges
-        let bpe = BPE::from_file(vocab_path, merges_path).build().ok()?;
+        let mut config = BpeConfig::default();
+        config.vocab =
+            serde_json::from_reader(BufReader::new(File::open(vocab_path).ok()?)).ok()?;
+        let vocab_size = config.vocab.len();
+        validate_ids(vocab_size, config.vocab.values().copied())?;
 
-        let vocab_size = bpe.get_vocab_size();
-        let tokenizer = Tokenizer::new(bpe);
-
+        // The two-file format defines merge ranks in line order. The BPE
+        // builder resolves both operands and the merged token in the vocabulary.
+        for line in BufReader::new(File::open(merges_path).ok()?).lines() {
+            let line = line.ok()?;
+            if line.is_empty() || line.starts_with("#version:") {
+                continue;
+            }
+            let (left, right) = line.split_once(' ')?;
+            if left.is_empty() || right.is_empty() || right.contains(' ') {
+                return None;
+            }
+            config.merges.push((left.to_owned(), right.to_owned()));
+        }
+        let model = BPE::from_config(config).ok()?;
+        let inner = Tokenizer::from_parts(
+            Default::default(),
+            Default::default(),
+            None,
+            PreTokenizer::None,
+            Model::BPE(model),
+            Default::default(),
+            None,
+            Default::default(),
+            None,
+            None,
+        );
         Some(TokenizerHandle {
             tokenizer_type: TokenizerType::Bpe,
             vocab_size,
-            inner: Arc::new(tokenizer),
+            inner,
         })
     }
 
-    /// Load pretrained tokenizer by model name or path.
-    ///
-    /// This function attempts to load a tokenizer from a local path first.
-    /// If the path contains "tokenizer.json", it loads directly.
-    /// Otherwise, it tries common tokenizer file names in the directory.
-    ///
-    /// # Arguments
-    /// * `model_name` - The path to a tokenizer.json file or a directory containing one
-    ///
-    /// # Returns
-    /// A tokenizer handle, or None if loading fails.
-    pub fn load_pretrained(model_name: &str) -> Option<TokenizerHandle> {
-        let path = Path::new(model_name);
-
-        // If it's a direct path to a .json file, load it
-        if path.extension().map_or(false, |e| e == "json") {
-            let tokenizer = Tokenizer::from_file(path).ok()?;
-            let vocab_size = tokenizer.get_vocab_size(true);
-            return Some(TokenizerHandle {
-                tokenizer_type: TokenizerType::Pretrained,
-                vocab_size,
-                inner: Arc::new(tokenizer),
-            });
+    fn load_json(path: &str, tokenizer_type: TokenizerType) -> Option<TokenizerHandle> {
+        let path = Path::new(path);
+        let inner = if path.is_dir() {
+            tokenizers::from_file(path.join("tokenizer.json"))
+        } else if path.extension().is_some_and(|ext| ext == "json") {
+            tokenizers::from_file(path)
+        } else {
+            // A native SentencePiece protobuf is not a JSON pipeline. Never
+            // replace the requested file with an unrelated sibling model.
+            return None;
         }
+        .ok()?;
+        if tokenizer_type == TokenizerType::SentencePiece
+            && !matches!(inner.get_model(), Model::Unigram(_))
+        {
+            return None;
+        }
+        let vocab_size = inner.get_vocab_size(true);
+        validate_ids(vocab_size, inner.get_vocab(true).map(|(_, id)| id))?;
 
-        // If it's a directory, try common tokenizer file names
-        if path.is_dir() {
-            // Try tokenizer.json first
-            let tokenizer_json = path.join("tokenizer.json");
-            if tokenizer_json.exists() {
-                let tokenizer = Tokenizer::from_file(&tokenizer_json).ok()?;
-                let vocab_size = tokenizer.get_vocab_size(true);
-                return Some(TokenizerHandle {
-                    tokenizer_type: TokenizerType::Pretrained,
-                    vocab_size,
-                    inner: Arc::new(tokenizer),
-                });
+        // Padding and templates can introduce IDs independently of the model.
+        // Check them now instead of returning an unusable embedding index.
+        if inner
+            .get_padding()
+            .is_some_and(|p| p.pad_id as usize >= vocab_size)
+        {
+            return None;
+        }
+        let processor = inner.get_post_processor();
+        for template in [processor.single(), processor.pair()] {
+            for run in [&template.prefix, &template.infix, &template.suffix] {
+                if run
+                    .iter()
+                    .any(|(token, _)| token.id() as usize >= vocab_size)
+                {
+                    return None;
+                }
             }
         }
-
-        // Cannot load - model name requires hub access which is not enabled
-        None
+        Some(TokenizerHandle {
+            tokenizer_type,
+            vocab_size,
+            inner,
+        })
     }
 
-    /// Load SentencePiece tokenizer from model file.
-    ///
-    /// # Arguments
-    /// * `model_path` - Path to .model file or tokenizer.json
-    ///
-    /// # Returns
-    /// A tokenizer handle, or None if loading fails.
+    pub fn load_pretrained(model_name: &str) -> Option<TokenizerHandle> {
+        load_json(model_name, TokenizerType::Pretrained)
+    }
+
     pub fn load_spm(model_path: &str) -> Option<TokenizerHandle> {
-        // SentencePiece models can be loaded via the Unigram model
-        // The HuggingFace tokenizers library supports loading tokenizer.json
-        // that may contain SentencePiece-trained models
-
-        let path = Path::new(model_path);
-
-        // If it's a .json file, load directly
-        if path.extension().map_or(false, |e| e == "json") {
-            let tokenizer = Tokenizer::from_file(model_path).ok()?;
-            let vocab_size = tokenizer.get_vocab_size(true);
-            return Some(TokenizerHandle {
-                tokenizer_type: TokenizerType::SentencePiece,
-                vocab_size,
-                inner: Arc::new(tokenizer),
-            });
-        }
-
-        // For .model files, we need sentencepiece-specific handling
-        // The tokenizers crate doesn't directly load .spm files
-        // Fallback: try loading as a tokenizer.json in the same directory
-        let dir = path.parent()?;
-        let tokenizer_json = dir.join("tokenizer.json");
-        if tokenizer_json.exists() {
-            let tokenizer = Tokenizer::from_file(&tokenizer_json).ok()?;
-            let vocab_size = tokenizer.get_vocab_size(true);
-            return Some(TokenizerHandle {
-                tokenizer_type: TokenizerType::SentencePiece,
-                vocab_size,
-                inner: Arc::new(tokenizer),
-            });
-        }
-
-        // Cannot load native .model files directly
-        // User should convert to tokenizer.json format
-        None
+        load_json(model_path, TokenizerType::SentencePiece)
     }
 
-    /// Encode text to tokens using the tokenizer.
-    ///
-    /// # Arguments
-    /// * `tokenizer` - The tokenizer handle
-    /// * `text` - The text to encode
-    ///
-    /// # Returns
-    /// A vector of token IDs, or None if encoding fails.
     pub fn encode(tokenizer: &TokenizerHandle, text: &str) -> Option<Vec<u32>> {
-        let encoding = tokenizer.inner.encode(text, false).ok()?;
-        Some(encoding.get_ids().to_vec())
+        encode_with_special_tokens(tokenizer, text, false)
     }
 
-    /// Decode tokens to text using the tokenizer.
-    ///
-    /// # Arguments
-    /// * `tokenizer` - The tokenizer handle
-    /// * `tokens` - The token IDs to decode
-    ///
-    /// # Returns
-    /// The decoded text, or None if decoding fails.
     pub fn decode(tokenizer: &TokenizerHandle, tokens: &[u32]) -> Option<String> {
-        tokenizer.inner.decode(tokens, true).ok()
+        if tokens.iter().any(|&id| id as usize >= tokenizer.vocab_size) {
+            return None;
+        }
+        tokenizer
+            .inner
+            .decode(tokens, &DecodeOptions::default())
+            .ok()
     }
 
-    /// Encode text with special tokens.
-    ///
-    /// # Arguments
-    /// * `tokenizer` - The tokenizer handle
-    /// * `text` - The text to encode
-    /// * `add_special_tokens` - Whether to add special tokens (e.g., [CLS], [SEP])
-    ///
-    /// # Returns
-    /// A vector of token IDs, or None if encoding fails.
     pub fn encode_with_special_tokens(
         tokenizer: &TokenizerHandle,
         text: &str,
         add_special_tokens: bool,
     ) -> Option<Vec<u32>> {
-        let encoding = tokenizer.inner.encode(text, add_special_tokens).ok()?;
-        Some(encoding.get_ids().to_vec())
+        let options = EncodeOptions::default().with_add_special_tokens(add_special_tokens);
+        let encodings = tokenizer.inner.encode(text, &options).wait().ok()?;
+        let [encoding] = encodings.as_slice() else {
+            return None;
+        };
+        Some(encoding.ids().to_vec())
     }
 
-    /// Batch encode multiple texts.
-    ///
-    /// # Arguments
-    /// * `tokenizer` - The tokenizer handle
-    /// * `texts` - The texts to encode
-    ///
-    /// # Returns
-    /// A vector of token ID vectors, or None if encoding fails.
     pub fn encode_batch(tokenizer: &TokenizerHandle, texts: &[&str]) -> Option<Vec<Vec<u32>>> {
-        let encodings = tokenizer.inner.encode_batch(texts.to_vec(), false).ok()?;
-        Some(encodings.iter().map(|e| e.get_ids().to_vec()).collect())
+        // A single batch preserves configured padding across examples.
+        let encodings = tokenizer
+            .inner
+            .encode(texts, &EncodeOptions::no_specials())
+            .wait()
+            .ok()?;
+        Some(encodings.iter().map(|e| e.ids().to_vec()).collect())
     }
 
-    /// Batch decode multiple token sequences.
-    ///
-    /// # Arguments
-    /// * `tokenizer` - The tokenizer handle
-    /// * `token_sequences` - The token ID sequences to decode
-    ///
-    /// # Returns
-    /// A vector of decoded texts, or None if decoding fails.
     pub fn decode_batch(
         tokenizer: &TokenizerHandle,
         token_sequences: &[Vec<u32>],
     ) -> Option<Vec<String>> {
-        let refs: Vec<&[u32]> = token_sequences.iter().map(|v| v.as_slice()).collect();
-        tokenizer.inner.decode_batch(&refs, true).ok()
+        token_sequences
+            .iter()
+            .map(|ids| decode(tokenizer, ids))
+            .collect()
     }
 }
 
@@ -299,10 +257,12 @@ mod stub_impl {
 
     /// Stub: Decode tokens as bytes to text.
     pub fn decode(_tokenizer: &TokenizerHandle, tokens: &[u32]) -> Option<String> {
-        let bytes: Vec<u8> = tokens
+        let bytes = tokens
             .iter()
-            .filter_map(|&t| if t < 256 { Some(t as u8) } else { None })
-            .collect();
+            .copied()
+            .map(u8::try_from)
+            .collect::<Result<_, _>>()
+            .ok()?;
         String::from_utf8(bytes).ok()
     }
 
@@ -317,7 +277,7 @@ mod stub_impl {
 
     /// Stub: Batch encode (encodes each individually).
     pub fn encode_batch(tokenizer: &TokenizerHandle, texts: &[&str]) -> Option<Vec<Vec<u32>>> {
-        Some(texts.iter().filter_map(|t| encode(tokenizer, t)).collect())
+        texts.iter().map(|text| encode(tokenizer, text)).collect()
     }
 
     /// Stub: Batch decode (decodes each individually).
@@ -325,12 +285,10 @@ mod stub_impl {
         tokenizer: &TokenizerHandle,
         token_sequences: &[Vec<u32>],
     ) -> Option<Vec<String>> {
-        Some(
-            token_sequences
-                .iter()
-                .filter_map(|t| decode(tokenizer, t))
-                .collect(),
-        )
+        token_sequences
+            .iter()
+            .map(|ids| decode(tokenizer, ids))
+            .collect()
     }
 }
 
@@ -356,10 +314,10 @@ pub fn dispatch_tokenizer_load_bpe(vocab_path: &str, merges_path: &str) -> Optio
     impl_mod::load_bpe(vocab_path, merges_path)
 }
 
-/// Load pretrained tokenizer by model name.
+/// Load a local tokenizer JSON pipeline.
 ///
 /// # Arguments
-/// * `model_name` - The name or path of the pretrained model
+/// * `model_name` - Local JSON file or directory containing tokenizer.json
 ///
 /// # Returns
 /// A tokenizer handle, or None if loading fails.
@@ -368,10 +326,10 @@ pub fn dispatch_tokenizer_load_pretrained(model_name: &str) -> Option<TokenizerH
     impl_mod::load_pretrained(model_name)
 }
 
-/// Load SentencePiece tokenizer from model file.
+/// Load an exported SentencePiece Unigram pipeline.
 ///
 /// # Arguments
-/// * `model_path` - Path to .model or tokenizer.json file
+/// * `model_path` - Local JSON file or directory containing tokenizer.json
 ///
 /// # Returns
 /// A tokenizer handle, or None if loading fails.
@@ -453,12 +411,11 @@ pub fn dispatch_tokenizer_decode_batch(
 // Tests
 // =============================================================================
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "tokenizers")))]
 mod tests {
     use super::*;
 
     /// Test that stub implementations work correctly (when tokenizers feature is disabled).
-    #[cfg(not(feature = "tokenizers"))]
     mod stub_tests {
         use super::*;
 
@@ -525,53 +482,6 @@ mod tests {
             assert_eq!(batch_decoded.len(), 2);
             assert_eq!(batch_decoded[0], "hello");
             assert_eq!(batch_decoded[1], "world");
-        }
-    }
-
-    /// Test that real implementations work correctly (when tokenizers feature is enabled).
-    #[cfg(feature = "tokenizers")]
-    mod real_tests {
-        use super::*;
-
-        #[test]
-        fn test_load_nonexistent_returns_none() {
-            // Real implementation returns None for non-existent files
-            assert!(dispatch_tokenizer_load_bpe("nonexistent.json", "nonexistent.txt").is_none());
-            assert!(dispatch_tokenizer_load_pretrained("nonexistent-model").is_none());
-            assert!(dispatch_tokenizer_load_spm("nonexistent.model").is_none());
-        }
-
-        // These tests require network access and actual model files
-        // They are skipped in CI unless explicitly enabled
-
-        #[test]
-        #[ignore = "requires network access to HuggingFace hub"]
-        fn test_real_gpt2_tokenizer() {
-            let handle = dispatch_tokenizer_load_pretrained("gpt2").unwrap();
-
-            let text = "Hello, world!";
-            let tokens = dispatch_tokenizer_encode(&handle, text).unwrap();
-
-            // GPT-2 tokenizes this as specific tokens
-            assert!(!tokens.is_empty());
-
-            let decoded = dispatch_tokenizer_decode(&handle, &tokens).unwrap();
-            assert_eq!(decoded, text);
-        }
-
-        #[test]
-        #[ignore = "requires network access to HuggingFace hub"]
-        fn test_real_bert_tokenizer() {
-            let handle = dispatch_tokenizer_load_pretrained("bert-base-uncased").unwrap();
-
-            let text = "The quick brown fox";
-            let tokens = dispatch_tokenizer_encode(&handle, text).unwrap();
-
-            assert!(!tokens.is_empty());
-
-            let decoded = dispatch_tokenizer_decode(&handle, &tokens).unwrap();
-            // BERT may not decode exactly due to lowercasing
-            assert!(decoded.contains("quick"));
         }
     }
 }

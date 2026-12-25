@@ -543,7 +543,7 @@ fn test_cvc5_proof_generation() {
 
 #[test]
 fn test_cvc5_bool_sort() {
-    if let Ok(mut backend) = create_cvc5_backend() {
+    if let Ok(backend) = create_cvc5_backend() {
         let _bool_sort = backend.bool_sort();
         // Sort should be created successfully
     }
@@ -551,21 +551,21 @@ fn test_cvc5_bool_sort() {
 
 #[test]
 fn test_cvc5_int_sort() {
-    if let Ok(mut backend) = create_cvc5_backend() {
+    if let Ok(backend) = create_cvc5_backend() {
         let _int_sort = backend.int_sort();
     }
 }
 
 #[test]
 fn test_cvc5_real_sort() {
-    if let Ok(mut backend) = create_cvc5_backend() {
+    if let Ok(backend) = create_cvc5_backend() {
         let _real_sort = backend.real_sort();
     }
 }
 
 #[test]
 fn test_cvc5_bv_sort() {
-    if let Ok(mut backend) = create_cvc5_backend() {
+    if let Ok(backend) = create_cvc5_backend() {
         let _bv8_sort = backend.bv_sort(8);
         let _bv32_sort = backend.bv_sort(32);
     }
@@ -573,7 +573,7 @@ fn test_cvc5_bv_sort() {
 
 #[test]
 fn test_cvc5_array_sort_creation() {
-    if let Ok(mut backend) = create_cvc5_backend() {
+    if let Ok(backend) = create_cvc5_backend() {
         let int_sort = backend.int_sort();
         let _array_sort = backend.array_sort(int_sort.clone(), int_sort);
     }

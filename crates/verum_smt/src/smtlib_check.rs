@@ -33,6 +33,10 @@ pub enum CheckError {
     #[error("SMT-LIB input contains no `(check-sat)` directive")]
     NoCheckSat,
 
+    /// The native parser rejected at least one command in the query.
+    #[error("invalid SMT-LIB input: {0}")]
+    InvalidInput(String),
+
     /// Requested solver is not supported by this binary.
     #[error("unsupported solver `{0}` for --check-smt-formula")]
     UnsupportedSolver(String),
@@ -60,7 +64,7 @@ pub fn check_smtlib_string(
     }
 
     match solver {
-        "z3" | "auto" | "portfolio" | "capability" => Ok(check_via_z3(content, timeout_s)),
+        "z3" | "auto" | "portfolio" | "capability" => check_via_z3(content, timeout_s),
         "cvc5" => Err(CheckError::UnsupportedSolver(
             "cvc5 (parser library not linked; use --solver=z3)".to_string(),
         )),
@@ -68,7 +72,7 @@ pub fn check_smtlib_string(
     }
 }
 
-fn check_via_z3(content: &str, timeout_s: u64) -> CheckVerdict {
+fn check_via_z3(content: &str, timeout_s: u64) -> Result<CheckVerdict, CheckError> {
     use crate::solver_diagnostics;
     use z3::{Config, Solver, with_z3_config};
 
@@ -83,19 +87,18 @@ fn check_via_z3(content: &str, timeout_s: u64) -> CheckVerdict {
 
     let verdict = with_z3_config(&cfg, || {
         let solver = Solver::new();
-        // `from_string` consumes raw SMT-LIB 2 and applies
-        // declarations + assertions to the current solver state.
-        solver.from_string(content.to_string());
-
-        match solver.check() {
+        solver
+            .load_smtlib2(content)
+            .map_err(|error| CheckError::InvalidInput(error.to_string()))?;
+        Ok::<_, CheckError>(match solver.check() {
             z3::SatResult::Sat => CheckVerdict::Sat,
             z3::SatResult::Unsat => CheckVerdict::Unsat,
             z3::SatResult::Unknown => CheckVerdict::Unknown,
-        }
-    });
+        })
+    })?;
 
     solver_diagnostics::log_recv(verdict.as_str());
-    verdict
+    Ok(verdict)
 }
 
 #[cfg(test)]

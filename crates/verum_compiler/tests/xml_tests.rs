@@ -1,23 +1,26 @@
-#![allow(
-    dead_code,
-    unused_imports,
-    unused_variables,
-    unused_mut,
-    unused_must_use,
-    unused_unsafe,
-    deprecated,
-    unexpected_cfgs,
-    unused_comparisons,
-    forgetting_copy_types,
-    useless_ptr_null_checks,
-    unused_assignments
-)]
 //! XML literal parser tests
 //! Per AGENTS.md standards - tests in tests/ directory
 
 use verum_ast::Span;
 use verum_common::Text;
 use verum_compiler::literal_parsers::parse_xml;
+
+#[test]
+fn utf8_tag_names_must_close_in_order() {
+    let valid = "  <данные><項目 id='x'/><内容>é</内容></данные>  ";
+    assert!(parse_xml(&Text::from(valid), Span::default(), None).is_ok());
+    for malformed in [
+        "<данные><項目></данные>",
+        "<内容></内>",
+        "<данные><項目/>",
+        "</項目>",
+    ] {
+        assert!(
+            parse_xml(&Text::from(malformed), Span::default(), None).is_err(),
+            "{malformed}"
+        );
+    }
+}
 
 #[test]
 fn test_parse_simple_xml() {

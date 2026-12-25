@@ -86,12 +86,14 @@ use verum_common::{Map, Maybe, Text};
 
 #[cfg(feature = "distributed-cache")]
 use {
-    hmac::{Hmac, Mac},
+    hmac::{Hmac, KeyInit, Mac},
     reqwest::Client,
 };
 
 #[cfg(feature = "redis-cache")]
-use redis::{AsyncCommands, Client as RedisClient};
+use redis::AsyncCommands;
+#[cfg(feature = "redis-cache")]
+use redis::Client as RedisClient;
 
 // ==================== Configuration ====================
 
@@ -1136,11 +1138,11 @@ impl DistributedCache {
 
         let redis_key = self.get_redis_key(&entry.key);
         let data = serde_json::to_vec(entry)?;
-        let ttl_secs = self.config.max_age.as_secs() as i64;
+        let ttl_secs = self.config.max_age.as_secs();
 
         // Set with expiration
         let _: () = conn
-            .set_ex(&redis_key, data, ttl_secs as u64)
+            .set_ex(&redis_key, data, ttl_secs)
             .await
             .map_err(|e| {
                 DistributedCacheError::RedisError(format!("Redis SETEX failed: {}", e).into())
@@ -1182,12 +1184,13 @@ impl DistributedCache {
                 DistributedCacheError::RedisError(format!("Redis KEYS failed: {}", e).into())
             })?;
 
-        let count = keys.len();
-        if !keys.is_empty() {
-            let _: () = conn.del(keys).await.map_err(|e| {
+        let count: usize = if keys.is_empty() {
+            0
+        } else {
+            conn.del(keys).await.map_err(|e| {
                 DistributedCacheError::RedisError(format!("Redis DEL failed: {}", e).into())
-            })?;
-        }
+            })?
+        };
 
         tracing::info!("Cleared {} entries from Redis cache", count);
         Ok(count)

@@ -17,6 +17,10 @@ unsafe extern "C" {
 // Core->Contexts
 unsafe extern "C" {
     pub fn LLVMContextCreate() -> LLVMContextRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, create one using LLVMContextCreate instead"
+    )]
     pub fn LLVMGetGlobalContext() -> LLVMContextRef;
     pub fn LLVMContextSetDiagnosticHandler(
         C: LLVMContextRef,
@@ -42,10 +46,18 @@ unsafe extern "C" {
         Name: *const ::libc::c_char,
         SLen: ::libc::c_uint,
     ) -> ::libc::c_uint;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMGetMDKindIDInContext instead"
+    )]
     pub fn LLVMGetMDKindID(Name: *const ::libc::c_char, SLen: ::libc::c_uint) -> ::libc::c_uint;
 
     /// Maps a synchronization scope name to a ID unique within this context.
-    pub fn LLVMGetSyncScopeID(C: LLVMContextRef, Name: *const ::libc::c_char, SLen: ::libc::size_t);
+    pub fn LLVMGetSyncScopeID(
+        C: LLVMContextRef,
+        Name: *const ::libc::c_char,
+        SLen: ::libc::size_t,
+    ) -> ::libc::c_uint;
 
     /// Return a unique id given the name of an enum attribute, or 0 if no attribute
     /// by that name exists.
@@ -96,6 +108,28 @@ unsafe extern "C" {
         UpperWords: *const u64,
     ) -> LLVMAttributeRef;
 
+    /// Create a DenormalFPEnv attribute.
+    ///
+    /// # Arguments
+    ///
+    /// - `DefaultModeOutput`: The assumed denormal handling for the outputs of most
+    ///   floating-point types.
+    /// - `DefaultModeInput`: The assumed denormal handling for the inputs of most
+    ///   floating-point types.
+    /// - `FloatModeOutput`: The assumed denormal handling for the outputs of
+    ///   float. This should always be the same as DefaultModeOutput for most
+    ///   targets.
+    /// - `FloatModeInput`: The assumed denormal handling for the inputs of
+    ///   float. This should always be the same as DefaultModeInput for most
+    ///   targets.
+    pub fn LLVMCreateDenormalFPEnvAttribute(
+        C: LLVMContextRef,
+        DefaultModeOutput: LLVMDenormalModeKind,
+        DefaultModeInput: LLVMDenormalModeKind,
+        FloatModeOutput: LLVMDenormalModeKind,
+        FloatModeInput: LLVMDenormalModeKind,
+    ) -> LLVMAttributeRef;
+
     /// Create a string attribute.
     pub fn LLVMCreateStringAttribute(
         C: LLVMContextRef,
@@ -104,6 +138,7 @@ unsafe extern "C" {
         V: *const ::libc::c_char,
         VLength: ::libc::c_uint,
     ) -> LLVMAttributeRef;
+
     /// Get a string attribute's kind.
     pub fn LLVMGetStringAttributeKind(
         A: LLVMAttributeRef,
@@ -124,6 +159,10 @@ unsafe extern "C" {
 
 // Core->Modules
 unsafe extern "C" {
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMModuleCreateWithNameInContext instead."
+    )]
     pub fn LLVMModuleCreateWithName(ModuleID: *const ::libc::c_char) -> LLVMModuleRef;
     pub fn LLVMModuleCreateWithNameInContext(
         ModuleID: *const ::libc::c_char,
@@ -185,7 +224,7 @@ unsafe extern "C" {
     pub fn LLVMGetTarget(M: LLVMModuleRef) -> *const ::libc::c_char;
     pub fn LLVMSetTarget(M: LLVMModuleRef, Triple: *const ::libc::c_char);
 
-    /// Returns the module flags as an array of flag-key-value triples. The caller is responsible for freeing this array by calling LLVMDisposeModuleFlagsMetadata.
+    /// Returns the module flags as an array of flag-key-value triples.  The caller is responsible for freeing this array by calling LLVMDisposeModuleFlagsMetadata.
     pub fn LLVMCopyModuleFlagsMetadata(
         M: LLVMModuleRef,
         Len: *mut ::libc::size_t,
@@ -338,6 +377,21 @@ unsafe extern "C" {
         Name: *const ::libc::c_char,
         FunctionTy: LLVMTypeRef,
     ) -> LLVMValueRef;
+    /// Obtain or insert a function into a module.
+    ///
+    /// If a function with the specified name already exists in the module, it
+    /// is returned. Otherwise, a new function is created in the module with the
+    /// specified name and type and is returned.
+    ///
+    /// The returned value corresponds to a llvm::Function instance.
+    ///
+    /// See `llvm::Module::getOrInsertFunction()`.
+    pub fn LLVMGetOrInsertFunction(
+        M: LLVMModuleRef,
+        Name: *const ::libc::c_char,
+        NameLen: ::libc::size_t,
+        FunctionTy: LLVMTypeRef,
+    ) -> LLVMValueRef;
     pub fn LLVMGetNamedFunction(M: LLVMModuleRef, Name: *const ::libc::c_char) -> LLVMValueRef;
     /// Obtain a Function value from a Module by its name.
     ///
@@ -361,6 +415,10 @@ unsafe extern "C" {
     pub fn LLVMDumpType(Val: LLVMTypeRef);
     pub fn LLVMPrintTypeToString(Val: LLVMTypeRef) -> *mut ::libc::c_char;
 
+    // Core->Types->Byte
+    pub fn LLVMByteTypeInContext(C: LLVMContextRef, NumBits: ::libc::c_uint) -> LLVMTypeRef;
+    pub fn LLVMGetByteTypeWidth(ByteTy: LLVMTypeRef) -> ::libc::c_uint;
+
     // Core->Types->Integer
     pub fn LLVMInt1TypeInContext(C: LLVMContextRef) -> LLVMTypeRef;
     pub fn LLVMInt8TypeInContext(C: LLVMContextRef) -> LLVMTypeRef;
@@ -369,12 +427,40 @@ unsafe extern "C" {
     pub fn LLVMInt64TypeInContext(C: LLVMContextRef) -> LLVMTypeRef;
     pub fn LLVMInt128TypeInContext(C: LLVMContextRef) -> LLVMTypeRef;
     pub fn LLVMIntTypeInContext(C: LLVMContextRef, NumBits: ::libc::c_uint) -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMInt1TypeInContext instead"
+    )]
     pub fn LLVMInt1Type() -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMInt8TypeInContext instead"
+    )]
     pub fn LLVMInt8Type() -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMInt16TypeInContext instead"
+    )]
     pub fn LLVMInt16Type() -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMInt32TypeInContext instead"
+    )]
     pub fn LLVMInt32Type() -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMInt64TypeInContext instead"
+    )]
     pub fn LLVMInt64Type() -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMInt128TypeInContext instead"
+    )]
     pub fn LLVMInt128Type() -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMIntTypeInContext instead"
+    )]
     pub fn LLVMIntType(NumBits: ::libc::c_uint) -> LLVMTypeRef;
     pub fn LLVMGetIntTypeWidth(IntegerTy: LLVMTypeRef) -> ::libc::c_uint;
 
@@ -386,12 +472,40 @@ unsafe extern "C" {
     pub fn LLVMX86FP80TypeInContext(C: LLVMContextRef) -> LLVMTypeRef;
     pub fn LLVMFP128TypeInContext(C: LLVMContextRef) -> LLVMTypeRef;
     pub fn LLVMPPCFP128TypeInContext(C: LLVMContextRef) -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMHalfTypeInContext instead"
+    )]
     pub fn LLVMHalfType() -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMBFloatTypeInContext instead"
+    )]
     pub fn LLVMBFloatType() -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMFloatTypeInContext instead"
+    )]
     pub fn LLVMFloatType() -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMDoubleTypeInContext instead"
+    )]
     pub fn LLVMDoubleType() -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMX86FP80TypeInContext instead"
+    )]
     pub fn LLVMX86FP80Type() -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMFP128TypeInContext instead"
+    )]
     pub fn LLVMFP128Type() -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMPPCFP128TypeInContext instead"
+    )]
     pub fn LLVMPPCFP128Type() -> LLVMTypeRef;
 
     // Core->Types->Function
@@ -413,6 +527,10 @@ unsafe extern "C" {
         ElementCount: ::libc::c_uint,
         Packed: LLVMBool,
     ) -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMStructTypeInContext instead"
+    )]
     pub fn LLVMStructType(
         ElementTypes: *mut LLVMTypeRef,
         ElementCount: ::libc::c_uint,
@@ -503,8 +621,21 @@ unsafe extern "C" {
     pub fn LLVMX86AMXTypeInContext(C: LLVMContextRef) -> LLVMTypeRef;
     pub fn LLVMTokenTypeInContext(C: LLVMContextRef) -> LLVMTypeRef;
     pub fn LLVMMetadataTypeInContext(C: LLVMContextRef) -> LLVMTypeRef;
+
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMVoidTypeInContext instead"
+    )]
     pub fn LLVMVoidType() -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMLabelTypeInContext instead"
+    )]
     pub fn LLVMLabelType() -> LLVMTypeRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMX86AMXTypeInContext instead"
+    )]
     pub fn LLVMX86AMXType() -> LLVMTypeRef;
     pub fn LLVMTargetExtTypeInContext(
         C: LLVMContextRef,
@@ -621,6 +752,24 @@ unsafe extern "C" {
         SLen: ::libc::c_uint,
         Radix: u8,
     ) -> LLVMValueRef;
+
+    // Core->Values->Constants->Byte
+    /// Obtain a constant value for a byte type.
+    pub fn LLVMConstByte(ByteTy: LLVMTypeRef, N: ::libc::c_ulonglong) -> LLVMValueRef;
+    /// Obtain a constant value for a byte of arbitrary precision.
+    pub fn LLVMConstByteOfArbitraryPrecision(
+        ByteTy: LLVMTypeRef,
+        NumWords: ::libc::c_uint,
+        Words: *const u64,
+    ) -> LLVMValueRef;
+    /// Obtain a constant value for a byte parsed from a string with specified length.
+    pub fn LLVMConstByteOfStringAndSize(
+        ByteTy: LLVMTypeRef,
+        Text: *const ::libc::c_char,
+        SLen: usize,
+        Radix: u8,
+    ) -> LLVMValueRef;
+
     pub fn LLVMConstReal(RealTy: LLVMTypeRef, N: ::libc::c_double) -> LLVMValueRef;
     pub fn LLVMConstRealOfString(RealTy: LLVMTypeRef, Text: *const ::libc::c_char) -> LLVMValueRef;
     pub fn LLVMConstRealOfStringAndSize(
@@ -628,12 +777,22 @@ unsafe extern "C" {
         Text: *const ::libc::c_char,
         SLen: ::libc::c_uint,
     ) -> LLVMValueRef;
+    /// Obtain a constant for a floating point value from array of 64 bit values.
+    /// The length of the array N must be ceildiv(bits, 64), where bits is the
+    /// scalar size in bits of the floating-point type.
+    pub fn LLVMConstFPFromBits(Ty: LLVMTypeRef, N: *const u64) -> LLVMValueRef;
+
     pub fn LLVMConstIntGetZExtValue(ConstantVal: LLVMValueRef) -> ::libc::c_ulonglong;
     pub fn LLVMConstIntGetSExtValue(ConstantVal: LLVMValueRef) -> ::libc::c_longlong;
     pub fn LLVMConstRealGetDouble(
         ConstantVal: LLVMValueRef,
         losesInfo: *mut LLVMBool,
     ) -> ::libc::c_double;
+
+    /// Obtain the zero extended value for a byte constant value.
+    pub fn LLVMConstByteGetZExtValue(ConstantVal: LLVMValueRef) -> ::libc::c_ulonglong;
+    /// Obtain the sign extended value for a byte constant value.
+    pub fn LLVMConstByteGetSExtValue(ConstantVal: LLVMValueRef) -> ::libc::c_longlong;
 
     // Core->Values->Constants->Composite
     #[deprecated(since = "191.0.0", note = "Use LLVMConstStringInContext2 instead.")]
@@ -649,6 +808,10 @@ unsafe extern "C" {
         Length: usize,
         DontNullTerminate: LLVMBool,
     ) -> LLVMValueRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMConstStructInContext instead"
+    )]
     pub fn LLVMConstString(
         Str: *const ::libc::c_char,
         Length: ::libc::c_uint,
@@ -660,7 +823,7 @@ unsafe extern "C" {
     ///
     /// This is the same as LLVMGetAsString except it works for all constant data
     /// sequentials, not just i8 arrays.
-    pub fn LLVMGetRawDataValues(c: LLVMValueRef, SizeInBytes: usize) -> *const ::libc::c_char;
+    pub fn LLVMGetRawDataValues(c: LLVMValueRef, SizeInBytes: *mut usize) -> *const ::libc::c_char;
     pub fn LLVMConstStructInContext(
         C: LLVMContextRef,
         ConstantVals: *mut LLVMValueRef,
@@ -732,9 +895,6 @@ unsafe extern "C" {
     pub fn LLVMConstSub(LHSConstant: LLVMValueRef, RHSConstant: LLVMValueRef) -> LLVMValueRef;
     pub fn LLVMConstNSWSub(LHSConstant: LLVMValueRef, RHSConstant: LLVMValueRef) -> LLVMValueRef;
     pub fn LLVMConstNUWSub(LHSConstant: LLVMValueRef, RHSConstant: LLVMValueRef) -> LLVMValueRef;
-    pub fn LLVMConstMul(LHSConstant: LLVMValueRef, RHSConstant: LLVMValueRef) -> LLVMValueRef;
-    pub fn LLVMConstNSWMul(LHSConstant: LLVMValueRef, RHSConstant: LLVMValueRef) -> LLVMValueRef;
-    pub fn LLVMConstNUWMul(LHSConstant: LLVMValueRef, RHSConstant: LLVMValueRef) -> LLVMValueRef;
     pub fn LLVMConstXor(LHSConstant: LLVMValueRef, RHSConstant: LLVMValueRef) -> LLVMValueRef;
     pub fn LLVMConstGEP2(
         Ty: LLVMTypeRef,
@@ -817,8 +977,16 @@ unsafe extern "C" {
     pub fn LLVMSetAlignment(V: LLVMValueRef, Bytes: ::libc::c_uint);
 
     pub fn LLVMGlobalSetMetadata(Global: LLVMValueRef, Kind: ::libc::c_uint, MD: LLVMMetadataRef);
+    /// Adds a metadata attachment.
+    ///
+    /// See `llvm::GlobalObject::addMetadata()`.
+    pub fn LLVMGlobalAddMetadata(Global: LLVMValueRef, Kind: ::libc::c_uint, MD: LLVMMetadataRef);
     pub fn LLVMGlobalEraseMetadata(Global: LLVMValueRef, Kind: ::libc::c_uint);
     pub fn LLVMGlobalClearMetadata(Global: LLVMValueRef);
+    /// Add debuginfo metadata to this global.
+    ///
+    /// See `llvm::GlobalVariable::addDebugInfo()`.
+    pub fn LLVMGlobalAddDebugInfo(Global: LLVMValueRef, GVE: LLVMMetadataRef);
     pub fn LLVMGlobalCopyAllMetadata(
         Value: LLVMValueRef,
         NumEntries: *mut ::libc::size_t,
@@ -923,14 +1091,14 @@ unsafe extern "C" {
     pub fn LLVMGetIntrinsicDeclaration(
         Mod: LLVMModuleRef,
         ID: ::libc::c_uint,
-        ParamTypes: *mut LLVMTypeRef,
-        ParamCount: ::libc::size_t,
+        OverloadTypes: *mut LLVMTypeRef,
+        OverloadCount: ::libc::size_t,
     ) -> LLVMValueRef;
     pub fn LLVMIntrinsicGetType(
         Ctx: LLVMContextRef,
         ID: ::libc::c_uint,
-        ParamTypes: *mut LLVMTypeRef,
-        ParamCount: ::libc::size_t,
+        OverloadTypes: *mut LLVMTypeRef,
+        OverloadCount: ::libc::size_t,
     ) -> LLVMTypeRef;
     pub fn LLVMIntrinsicGetName(
         ID: ::libc::c_uint,
@@ -939,15 +1107,15 @@ unsafe extern "C" {
     #[deprecated = "Use LLVMIntrinsicCopyOverloadedName2 instead."]
     pub fn LLVMIntrinsicCopyOverloadedName(
         ID: ::libc::c_uint,
-        ParamTypes: *mut LLVMTypeRef,
-        ParamCount: ::libc::size_t,
+        OverloadTypes: *mut LLVMTypeRef,
+        OverloadCount: ::libc::size_t,
         NameLength: *mut ::libc::size_t,
-    ) -> *const ::libc::c_char;
+    ) -> *mut ::libc::c_char;
     pub fn LLVMIntrinsicCopyOverloadedName2(
         Mod: LLVMModuleRef,
         ID: ::libc::c_uint,
-        ParamTypes: *mut LLVMTypeRef,
-        ParamCount: ::libc::size_t,
+        OverloadTypes: *mut LLVMTypeRef,
+        OverloadCount: ::libc::size_t,
         NameLength: *mut ::libc::size_t,
     ) -> *mut ::libc::c_char;
     pub fn LLVMIntrinsicIsOverloaded(ID: ::libc::c_uint) -> LLVMBool;
@@ -1034,7 +1202,10 @@ unsafe extern "C" {
         Str: *const ::libc::c_char,
         SLen: ::libc::c_uint,
     ) -> LLVMValueRef;
-    #[deprecated(since = "90.0.0", note = "Use LLVMMDStringInContext2 instead.")]
+    #[deprecated(
+        since = "90.0.0",
+        note = "Use of the global context is deprecated, use LLVMMDStringInContext2 instead."
+    )]
     pub fn LLVMMDString(Str: *const ::libc::c_char, SLen: ::libc::c_uint) -> LLVMValueRef;
     #[deprecated(since = "90.0.0", note = "Use LLVMMDNodeInContext2 instead.")]
     pub fn LLVMMDNodeInContext(
@@ -1042,7 +1213,10 @@ unsafe extern "C" {
         Vals: *mut LLVMValueRef,
         Count: ::libc::c_uint,
     ) -> LLVMValueRef;
-    #[deprecated(since = "90.0.0", note = "Use LLVMMDNodeInContext2 instead.")]
+    #[deprecated(
+        since = "90.0.0",
+        note = "Use of the global context is deprecated, use LLVMMDNodeInContext2 instead."
+    )]
     pub fn LLVMMDNode(Vals: *mut LLVMValueRef, Count: ::libc::c_uint) -> LLVMValueRef;
 
     /// Create a new operand bundle.
@@ -1188,6 +1362,10 @@ unsafe extern "C" {
         Fn: LLVMValueRef,
         Name: *const ::libc::c_char,
     ) -> LLVMBasicBlockRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMAppendBasicBlockInContext instead."
+    )]
     pub fn LLVMAppendBasicBlock(Fn: LLVMValueRef, Name: *const ::libc::c_char)
     -> LLVMBasicBlockRef;
     pub fn LLVMInsertBasicBlockInContext(
@@ -1195,6 +1373,10 @@ unsafe extern "C" {
         BB: LLVMBasicBlockRef,
         Name: *const ::libc::c_char,
     ) -> LLVMBasicBlockRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMInsertBasicBlockInContext instead."
+    )]
     pub fn LLVMInsertBasicBlock(
         InsertBeforeBB: LLVMBasicBlockRef,
         Name: *const ::libc::c_char,
@@ -1258,10 +1440,30 @@ unsafe extern "C" {
     /// Obtain the previous DbgRecord in the sequence or NULL if there are no more.
     pub fn LLVMGetPreviousDbgRecord(DbgRecord: LLVMDbgRecordRef) -> LLVMDbgRecordRef;
 
+    // Get the debug location attached to the debug record.
+    //
+    // See `llvm::DbgRecord::getDebugLoc()`.
+    pub fn LLVMDbgRecordGetDebugLoc(Rec: LLVMDbgRecordRef) -> LLVMMetadataRef;
+    pub fn LLVMDbgRecordGetKind(Rec: LLVMDbgRecordRef) -> LLVMDbgRecordKind;
+    /// Get the value of the DbgVariableRecord.
+    ///
+    /// See `llvm::DbgVariableRecord::getValue()`.
+    pub fn LLVMDbgVariableRecordGetValue(
+        Rec: LLVMDbgRecordRef,
+        OpIdx: ::libc::c_uint,
+    ) -> LLVMValueRef;
+    /// Get the debug info variable of the DbgVariableRecord.
+    ///
+    /// See `llvm::DbgVariableRecord::getVariable()`.
+    pub fn LLVMDbgVariableRecordGetVariable(Rec: LLVMDbgRecordRef) -> LLVMMetadataRef;
+    /// Get the debug info expression of the DbgVariableRecord.
+    ///
+    /// See `llvm::DbgVariableRecord::getExpression()`.
+    pub fn LLVMDbgVariableRecordGetExpression(Rec: LLVMDbgRecordRef) -> LLVMMetadataRef;
+
     // Instructions->Call Sites and Invocations
     // Obtain the argument count for a call instruction.
     //
-
     // The provided value should be either a CallInst, InvokeInst or FuncletPadInst.
     pub fn LLVMGetNumArgOperands(Instr: LLVMValueRef) -> ::libc::c_uint;
     pub fn LLVMSetInstructionCallConv(Instr: LLVMValueRef, CC: ::libc::c_uint);
@@ -1348,10 +1550,34 @@ unsafe extern "C" {
     pub fn LLVMGetNumSuccessors(Term: LLVMValueRef) -> ::libc::c_uint;
     pub fn LLVMGetSuccessor(Term: LLVMValueRef, i: ::libc::c_uint) -> LLVMBasicBlockRef;
     pub fn LLVMSetSuccessor(Term: LLVMValueRef, i: ::libc::c_uint, block: LLVMBasicBlockRef);
+
+    #[deprecated(since = "231.0.0", note = "Use LLVMIsACondBrInst instead.")]
     pub fn LLVMIsConditional(Branch: LLVMValueRef) -> LLVMBool;
+    /// This only works on llvm::CondBrInst instructions.
     pub fn LLVMGetCondition(Branch: LLVMValueRef) -> LLVMValueRef;
+    /// This only works on llvm::CondBrInst instructions.
     pub fn LLVMSetCondition(Branch: LLVMValueRef, Cond: LLVMValueRef);
     pub fn LLVMGetSwitchDefaultDest(SwitchInstr: LLVMValueRef) -> LLVMBasicBlockRef;
+    /// Obtain the case value for a successor of a switch instruction. i corresponds
+    /// to the successor index. The first successor is the default destination, so i
+    /// must be greater than zero.
+    ///
+    /// This only works on llvm::SwitchInst instructions.
+    ///
+    /// See `llvm::SwitchInst::CaseHandle::getCaseValue()`.
+    pub fn LLVMGetSwitchCaseValue(SwitchInstr: LLVMValueRef, i: ::libc::c_uint) -> LLVMValueRef;
+    /// Set the case value for a successor of a switch instruction. i corresponds to
+    /// the successor index. The first successor is the default destination, so i
+    /// must be greater than zero.
+    ///
+    /// This only works on llvm::SwitchInst instructions.
+    ///
+    /// See `llvm::SwitchInst::CaseHandle::setValue()`.
+    pub fn LLVMSetSwitchCaseValue(
+        SwitchInstr: LLVMValueRef,
+        i: ::libc::c_uint,
+        CaseValue: LLVMValueRef,
+    );
 
     // Instructions->Allocas
     // Obtain the type being allocated by an alloca instruction.
@@ -1397,6 +1623,7 @@ unsafe extern "C" {
     pub fn LLVMIsAConstantDataVector(Val: LLVMValueRef) -> LLVMValueRef;
     pub fn LLVMIsAConstantExpr(Val: LLVMValueRef) -> LLVMValueRef;
     pub fn LLVMIsAConstantFP(Val: LLVMValueRef) -> LLVMValueRef;
+    pub fn LLVMIsAConstantByte(Val: LLVMValueRef) -> LLVMValueRef;
     pub fn LLVMIsAConstantInt(Val: LLVMValueRef) -> LLVMValueRef;
     pub fn LLVMIsAConstantPointerNull(Val: LLVMValueRef) -> LLVMValueRef;
     pub fn LLVMIsAConstantStruct(Val: LLVMValueRef) -> LLVMValueRef;
@@ -1436,7 +1663,13 @@ unsafe extern "C" {
     pub fn LLVMIsASelectInst(Val: LLVMValueRef) -> LLVMValueRef;
     pub fn LLVMIsAShuffleVectorInst(Val: LLVMValueRef) -> LLVMValueRef;
     pub fn LLVMIsAStoreInst(Val: LLVMValueRef) -> LLVMValueRef;
+    #[deprecated(
+        since = "231.0.0",
+        note = "Use LLVMIsAUncondBrInst/LLVMIsACondBrInst instead"
+    )]
     pub fn LLVMIsABranchInst(Val: LLVMValueRef) -> LLVMValueRef;
+    pub fn LLVMIsAUncondBrInst(Val: LLVMValueRef) -> LLVMValueRef;
+    pub fn LLVMIsACondBrInst(Val: LLVMValueRef) -> LLVMValueRef;
     pub fn LLVMIsAIndirectBrInst(Val: LLVMValueRef) -> LLVMValueRef;
     pub fn LLVMIsAInvokeInst(Val: LLVMValueRef) -> LLVMValueRef;
     pub fn LLVMIsAReturnInst(Val: LLVMValueRef) -> LLVMValueRef;
@@ -1485,6 +1718,10 @@ unsafe extern "C" {
 // Core->Instruction Builders
 unsafe extern "C" {
     pub fn LLVMCreateBuilderInContext(C: LLVMContextRef) -> LLVMBuilderRef;
+    #[deprecated(
+        since = "221.0.0",
+        note = "Use of the global context is deprecated, use LLVMCreateBuilderInContext instead."
+    )]
     pub fn LLVMCreateBuilder() -> LLVMBuilderRef;
     /// Set the builder position before Instr but after any attached debug records,
     /// or if Instr is null set the position to the end of Block.
@@ -1524,14 +1761,14 @@ unsafe extern "C" {
     /// Set location information used by debugging information.
     pub fn LLVMSetCurrentDebugLocation2(Builder: LLVMBuilderRef, Loc: LLVMMetadataRef);
     /// Attempts to set the debug location for the given instruction using the
-    /// current debug location for the given builder. If the builder has no current
+    /// current debug location for the given builder.  If the builder has no current
     /// debug location, this function is a no-op.
-    #[deprecated(
-        since = "140.0.0",
-        note = "Deprecated in favor of the more general LLVMAddMetadataToInst."
-    )]
     pub fn LLVMSetInstDebugLocation(Builder: LLVMBuilderRef, Inst: LLVMValueRef);
-    /// Adds the metadata registered with the given builder to the given instruction.
+    /// Same as LLVMSetInstDebugLocation.
+    #[deprecated(
+        since = "231.0.0",
+        note = "Use the identical LLVMSetInstDebugLocation."
+    )]
     pub fn LLVMAddMetadataToInst(Builder: LLVMBuilderRef, Inst: LLVMValueRef);
     /// Get the dafult floating-point math metadata for a given builder.
     pub fn LLVMBuilderGetDefaultFPMathTag(Builder: LLVMBuilderRef) -> LLVMMetadataRef;
@@ -2038,7 +2275,7 @@ unsafe extern "C" {
         Str: *const ::libc::c_char,
         Name: *const ::libc::c_char,
     ) -> LLVMValueRef;
-    pub fn LLVMGetVolatile(MemoryAccessInst: LLVMValueRef) -> LLVMBool;
+    pub fn LLVMGetVolatile(Inst: LLVMValueRef) -> LLVMBool;
     pub fn LLVMSetVolatile(MemoryAccessInst: LLVMValueRef, IsVolatile: LLVMBool);
     pub fn LLVMGetWeak(CmpXchgInst: LLVMValueRef) -> LLVMBool;
     pub fn LLVMSetWeak(CmpXchgInst: LLVMValueRef, IsWeak: LLVMBool);

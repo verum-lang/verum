@@ -90,7 +90,7 @@ pub fn verify_postcondition(
     match check_result {
         z3::SatResult::Unsat => {
             // No counterexample exists - postcondition always holds!
-            solver.pop(1);
+            solver.pop(1).map_err(|error| PostconditionError::SolverError(format!("Z3 scope restoration: {error}").into()))?;
             Ok(())
         }
 
@@ -104,7 +104,7 @@ pub fn verify_postcondition(
             let extractor = CounterExampleExtractor::new(&model);
             let counterexample = extractor.extract(input_vars, &format!("{:?}", clause.expr));
 
-            solver.pop(1);
+            solver.pop(1).map_err(|error| PostconditionError::SolverError(format!("Z3 scope restoration: {error}").into()))?;
 
             Err(PostconditionError::Violated {
                 message: format!("postcondition violated: {:?}", clause.expr),
@@ -114,7 +114,7 @@ pub fn verify_postcondition(
 
         z3::SatResult::Unknown => {
             // Solver couldn't determine result (timeout or too complex)
-            solver.pop(1);
+            solver.pop(1).map_err(|error| PostconditionError::SolverError(format!("Z3 scope restoration: {error}").into()))?;
 
             Err(PostconditionError::SolverError(
                 "solver returned unknown (timeout or undecidable)".to_text(),

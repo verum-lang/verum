@@ -39,10 +39,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use verum_common::Text;
 use verum_mlir::ir::operation::OperationLike;
-use verum_mlir::ir::{
-    BlockLike, Module, OperationRef,
-    RegionLike, Value, ValueLike,
-};
+use verum_mlir::ir::{BlockLike, Module, OperationRef, RegionLike, Value, ValueLike};
 
 // ============================================================================
 // Refinement Predicate Types
@@ -442,7 +439,6 @@ impl ValuePredicates {
             self.sources.push(source);
         }
     }
-
 }
 
 /// Information about a refinement check operation.
@@ -581,12 +577,12 @@ impl RefinementAnalysisEngine {
     /// Phase 1: Collect all refinement checks.
     fn collect_checks(&mut self, module: &Module<'_>) -> Result<()> {
         let body = module.body();
-        self.walk_block(&body)?;
+        self.walk_block(body)?;
         Ok(())
     }
 
     /// Walk a block collecting refinement checks.
-    fn walk_block<'a: 'b, 'b>(&mut self, block: &impl BlockLike<'a, 'b>) -> Result<()> {
+    fn walk_block<'a: 'b, 'b>(&mut self, block: impl BlockLike<'a, 'b>) -> Result<()> {
         let mut op_opt = block.first_operation();
         while let Some(op) = op_opt {
             self.process_operation(&op)?;
@@ -615,7 +611,7 @@ impl RefinementAnalysisEngine {
         // Recursively process nested regions
         for i in 0..op.region_count() {
             if let Ok(region) = op.region(i) {
-                self.walk_region(&region)?;
+                self.walk_region(region)?;
             }
         }
 
@@ -623,10 +619,10 @@ impl RefinementAnalysisEngine {
     }
 
     /// Walk a region collecting refinement checks.
-    fn walk_region<'a: 'b, 'b>(&mut self, region: &impl RegionLike<'a, 'b>) -> Result<()> {
+    fn walk_region<'a: 'b, 'b>(&mut self, region: impl RegionLike<'a, 'b>) -> Result<()> {
         let mut block_opt = region.first_block();
         while let Some(block) = block_opt {
-            self.walk_block(&block)?;
+            self.walk_block(block)?;
             block_opt = block.next_in_region();
         }
         Ok(())

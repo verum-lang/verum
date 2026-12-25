@@ -1,16 +1,15 @@
-# LLVM fork patches
+# Historical LLVM crash reports
 
-Verum-local patches to the in-tree LLVM checkout (`llvm/llvm-project`,
-NOT tracked by this repo — see `.gitignore`). The checkout carries these
-commits on top of upstream; this directory is the DURABLE record so a
-fresh checkout can be reconstructed:
+The files here preserve reduced explanations of crashes found in earlier
+toolchains. They are excluded from the SDK build. The build requires the
+unmodified release commit pinned in [llvm.toml](../llvm/llvm.toml).
+Applying an old patch or copying individual libraries into an installation
+invalidates that identity.
 
-```
-cd llvm/llvm-project
-git am ../../llvm-fork-patches/*.patch
-cd ../build && ninja <affected libs>   # e.g. libLLVMTransformUtils.a
-cp lib/<affected>.a ../install/lib/
-```
+Use [the SDK build](../CONTRIBUTING.md) and the Verum native regression
+tests to reproduce suspected regressions against the current upstream
+sources. Verify both instruction selection and optimized object emission
+before changing a target-specific optimization restriction.
 
 | Patch | Affected lib | Why |
 |---|---|---|

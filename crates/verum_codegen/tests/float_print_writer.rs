@@ -1,4 +1,7 @@
 //! Ordinary source Float print uses the common formatter and writer (T1581).
+#[path = "support/native_symbols.rs"]
+mod native_symbols;
+
 use std::process::Command;
 use verum_codegen::llvm::{
     LoweringConfig, VbcToLlvmLowering, context::FunctionContext, instruction::lower_instruction,
@@ -287,10 +290,8 @@ fn source_print_objects_have_no_libc_formatting_dependency_on_six_targets() {
         "aarch64-pc-windows-msvc",
     ] {
         with_ir(Some(triple), |context, module| {
-            let ir = reachable_ir(
-                module,
-                &["output", "source_f32", "ssa_print", "ssa_f32_print"],
-            );
+            let roots = ["output", "source_f32", "ssa_print", "ssa_f32_print"];
+            let ir = reachable_ir(module, &roots);
             let module = context
                 .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
                     ir.as_bytes(),
@@ -313,7 +314,7 @@ fn source_print_objects_have_no_libc_formatting_dependency_on_six_targets() {
             module.set_data_layout(&machine.get_target_data().get_data_layout());
             // Keep actual source entry points alive under GlobalDCE; merely
             // retaining manual SSA roots would not certify the source path.
-            for root in ["output", "source_f32", "ssa_print", "ssa_f32_print"] {
+            for root in roots {
                 module
                     .get_function(root)
                     .unwrap()
@@ -338,30 +339,34 @@ fn source_print_objects_have_no_libc_formatting_dependency_on_six_targets() {
                 .unwrap();
             }
             let object = bytes.create_object_file().unwrap();
-            let names: List<Text> = object
-                .get_symbols()
-                .filter_map(|s| {
-                    s.get_name()
-                        .map(|n| Text::from(n.to_string_lossy().as_ref()))
-                })
-                .collect();
+            let names = native_symbols::checked_imports(&object, &roots);
             for name in &names {
-                let plain = name.trim_start_matches('_');
                 assert_ne!(
-                    plain.as_str(),
+                    name.as_str(),
                     "strlen",
                     "optimized scan must remain internal on {triple}"
                 );
                 if !triple.contains("apple-darwin") {
-                    assert_ne!(plain.as_str(), "write", "no POSIX libc write on {triple}");
+                    assert_ne!(name.as_str(), "write", "no POSIX libc write on {triple}");
                 }
                 assert!(
                     !["printf", "fprintf", "sprintf", "snprintf", "fflush"]
-                        .contains(&name.trim_start_matches('_').as_str()),
+                        .contains(&name.as_str()),
                     "{triple}: {name}"
                 );
             }
             eprintln!("source print object {triple}: {names:?}");
         });
     }
+}
+
+#[test]
+fn native_imports_include_coff_import_address_symbols() {
+    use native_symbols::import_name;
+    use verum_llvm::object_file::BinaryFormat::{Coff, Elf, MachO};
+
+    assert_eq!(import_name(Coff, "__imp_printf"), "printf");
+    assert_eq!(import_name(Coff, "__imp__write"), "write");
+    assert_eq!(import_name(MachO, "_strlen"), "strlen");
+    assert_eq!(import_name(Elf, "__udivti3"), "udivti3");
 }

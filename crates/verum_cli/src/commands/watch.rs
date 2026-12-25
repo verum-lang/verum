@@ -36,6 +36,9 @@ fn is_script_watch_target(target: &str, path: &Path) -> bool {
 }
 
 fn event_is_relevant_change(event: &Event, watch_file: Option<&Path>) -> bool {
+    if event.need_rescan() {
+        return true;
+    }
     match event.kind {
         EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_) => {}
         _ => return false,

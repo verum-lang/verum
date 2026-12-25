@@ -103,7 +103,7 @@ impl ProgressConfig {
     /// Detect if terminal supports ANSI escape codes.
     fn detect_ansi_support() -> bool {
         // Check if we're in a TTY
-        if !atty::is(atty::Stream::Stdout) {
+        if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
             return false;
         }
 

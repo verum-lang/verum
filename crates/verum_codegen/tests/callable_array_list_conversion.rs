@@ -128,6 +128,7 @@ fn native(module: &VbcModule, check: impl Fn(&verum_llvm::execution_engine::Exec
         let engine = executable
             .create_jit_execution_engine(OptimizationLevel::None)
             .expect("JIT");
+        let executable = engine.module();
         for name in ["verum_cbgr_allocate", "verum_checked_malloc"] {
             engine.add_global_mapping(
                 &executable.get_function(name).unwrap(),

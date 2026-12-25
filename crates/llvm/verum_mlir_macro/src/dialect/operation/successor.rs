@@ -1,9 +1,9 @@
-use super::OperationField;
+use super::{FieldKind, OperationField};
 use crate::dialect::{
     error::Error,
     utility::{generate_iterator_type, generate_result_type, sanitize_snake_case_identifier},
 };
-use proc_macro2::{Span, TokenStream};
+use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{Ident, Type, parse_quote};
 
@@ -12,14 +12,16 @@ pub struct Successor<'a> {
     name: &'a str,
     singular_identifier: Ident,
     variadic: bool,
+    index: usize,
 }
 
 impl<'a> Successor<'a> {
-    pub fn new(name: &'a str, variadic: bool) -> Result<Self, Error> {
+    pub fn new(name: &'a str, variadic: bool, index: usize) -> Result<Self, Error> {
         Ok(Self {
             name,
             singular_identifier: sanitize_snake_case_identifier(name)?,
             variadic,
+            index,
         })
     }
 
@@ -33,12 +35,16 @@ impl OperationField for Successor<'_> {
         self.name
     }
 
-    fn singular_identifier(&self) -> &Ident {
-        &self.singular_identifier
+    fn kind(&self) -> FieldKind {
+        FieldKind::Successor
     }
 
-    fn plural_kind_identifier(&self) -> Ident {
-        Ident::new("successors", Span::call_site())
+    fn index(&self) -> usize {
+        self.index
+    }
+
+    fn singular_identifier(&self) -> &Ident {
+        &self.singular_identifier
     }
 
     fn parameter_type(&self) -> Type {
@@ -65,11 +71,18 @@ impl OperationField for Successor<'_> {
         false
     }
 
-    fn add_arguments(&self, name: &Ident) -> TokenStream {
+    fn add_arguments(&self) -> TokenStream {
+        let name = &self.singular_identifier;
+
         if self.is_variadic() {
             quote! { #name }
         } else {
             quote! { &[#name] }
         }
+    }
+
+    // MLIR has no segment size attribute for successors.
+    fn segment(&self) -> Option<usize> {
+        None
     }
 }

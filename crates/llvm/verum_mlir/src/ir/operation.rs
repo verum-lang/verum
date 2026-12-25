@@ -12,25 +12,23 @@ pub use self::{
     result::OperationResult,
 };
 use crate::{
-    Error,
     context::Context,
     utility::{print_callback, print_string_callback},
 };
-use core::{
-    fmt,
-    mem::{forget, transmute},
-};
+use core::{fmt, mem::forget};
 use std::{
     ffi::c_void,
     fmt::{Debug, Display, Formatter},
     marker::PhantomData,
-    ops::{Deref, DerefMut},
+    ops::Deref,
 };
 use verum_mlir_sys::{
-    MlirOperation, mlirOperationClone, mlirOperationDestroy, mlirOperationEqual, mlirOperationPrint,
+    MlirOperation, mlirOperationClone, mlirOperationDestroy, mlirOperationEqual,
+    mlirOperationGetBlock, mlirOperationPrint, mlirOperationRemoveFromParent,
 };
 
 /// An operation.
+#[repr(transparent)]
 pub struct Operation<'c> {
     raw: MlirOperation,
     _context: PhantomData<&'c Context>,
@@ -62,6 +60,11 @@ impl Operation<'_> {
         }
     }
 
+    /// Returns the handle without transferring ownership.
+    pub const fn to_raw(&self) -> MlirOperation {
+        self.raw
+    }
+
     /// Converts an operation into a raw object.
     pub const fn into_raw(self) -> MlirOperation {
         let operation = self.raw;
@@ -72,12 +75,17 @@ impl Operation<'_> {
     }
 }
 
-impl<'c: 'a, 'a> OperationLike<'c, 'a> for Operation<'c> {
+impl<'c: 'a, 'a> OperationLike<'c, 'a> for &'a Operation<'c> {
+    fn to_raw(self) -> MlirOperation {
+        self.raw
+    }
+}
+
+impl<'c: 'a, 'a> OperationMutLike<'c, 'a> for Operation<'c> {
     fn to_raw(&self) -> MlirOperation {
         self.raw
     }
 }
-impl<'c: 'a, 'a> OperationMutLike<'c, 'a> for Operation<'c> {}
 
 impl Clone for Operation<'_> {
     fn clone(&self) -> Self {
@@ -125,31 +133,17 @@ impl Debug for Operation<'_> {
 
 /// A reference to an operation.
 #[derive(Clone, Copy)]
+#[repr(transparent)]
 pub struct OperationRef<'c, 'a> {
     raw: MlirOperation,
     _reference: PhantomData<&'a Operation<'c>>,
 }
 
 impl<'c, 'a> OperationRef<'c, 'a> {
-    /// Returns a result at a position.
-    pub fn result(self, index: usize) -> Result<OperationResult<'c, 'a>, Error> {
-        unsafe { self.to_ref() }.result(index)
-    }
-
-    /// Returns an operation.
-    ///
-    /// This function is different from `deref` because the correct lifetime is
-    /// kept for the return type.
-    ///
-    /// # Safety
-    ///
-    /// The returned reference is safe to use only in the lifetime scope of the
-    /// operation reference.
-    pub unsafe fn to_ref(&self) -> &'a Operation<'c> {
-        // As we can't deref OperationRef<'a> into `&'a Operation`, we forcibly cast its
-        // lifetime here to extend it from the lifetime of `ObjectRef<'a>` itself into
-        // `'a`.
-        unsafe { transmute(self) }
+    /// Obtains the result directly from the linked operation, independent of
+    /// how long the small, copyable handle itself remains on the stack.
+    pub fn result(self, index: usize) -> Result<OperationResult<'c, 'a>, crate::Error> {
+        OperationLike::result(self, index)
     }
 
     /// Converts an operation reference into a raw object.
@@ -184,7 +178,7 @@ impl<'c, 'a> OperationRef<'c, 'a> {
 }
 
 impl<'c, 'a> OperationLike<'c, 'a> for OperationRef<'c, 'a> {
-    fn to_raw(&self) -> MlirOperation {
+    fn to_raw(self) -> MlirOperation {
         self.raw
     }
 }
@@ -193,7 +187,9 @@ impl<'c> Deref for OperationRef<'c, '_> {
     type Target = Operation<'c>;
 
     fn deref(&self) -> &Self::Target {
-        unsafe { self.to_ref() }
+        // SAFETY: Self::Target is transparent over the raw handle. Borrow only
+        // the field for this receiver's lifetime without transferring ownership.
+        unsafe { &*std::ptr::from_ref(&self.raw).cast::<Self::Target>() }
     }
 }
 
@@ -217,16 +213,57 @@ impl Debug for OperationRef<'_, '_> {
     }
 }
 
-/// A mutable reference to an operation.
-#[derive(Clone, Copy)]
+/// A mutable cursor, never ownership of the operation in its parent block.
+///
+/// ```compile_fail,E0382
+/// use verum_mlir::ir::operation::OperationRefMut;
+/// fn duplicate(operation: OperationRefMut<'_, '_>) {
+///     let _other = operation;
+///     let _ = operation.to_raw();
+/// }
+/// ```
+///
+/// ```compile_fail,E0594
+/// use verum_mlir::ir::{Operation, operation::OperationRefMut};
+/// fn replace<'c>(mut cursor: OperationRefMut<'c, '_>, other: Operation<'c>) {
+///     *cursor = other;
+/// }
+/// ```
+///
+/// ```compile_fail,E0596
+/// use verum_mlir::ir::{OperationRef, operation::OperationMutLike};
+/// fn mutate_through_shared(mut shared: OperationRef<'_, '_>) {
+///     let _ = shared.next_in_block_mut();
+/// }
+/// ```
+#[repr(transparent)]
 pub struct OperationRefMut<'c, 'a> {
     raw: MlirOperation,
     _reference: PhantomData<&'a Operation<'c>>,
 }
 
-impl OperationRefMut<'_, '_> {
+impl<'c> OperationRefMut<'c, '_> {
+    /// Detaches the operation and takes ownership from its parent block.
+    ///
+    /// # Safety
+    ///
+    /// No active traversal may rely on this operation remaining in its block.
+    /// Keep it alive until all users and outstanding references are gone. If
+    /// moved, preserve the lifetimes of its operands and successor blocks.
+    pub unsafe fn remove_from_parent(self) -> Option<Operation<'c>> {
+        // SAFETY: the cursor refers to a live operation. A detached operation
+        // still has an owner, so it must never yield a second one.
+        if unsafe { mlirOperationGetBlock(self.raw) }.ptr.is_null() {
+            return None;
+        }
+        // SAFETY: removal transfers ownership from the block exactly once.
+        // Consuming this cursor prevents it from being used after detachment.
+        unsafe { mlirOperationRemoveFromParent(self.raw) };
+        Some(unsafe { Operation::from_raw(self.raw) })
+    }
+
     /// Converts an operation reference into a raw object.
-    pub const fn to_raw(self) -> MlirOperation {
+    pub const fn to_raw(&self) -> MlirOperation {
         self.raw
     }
 
@@ -234,7 +271,7 @@ impl OperationRefMut<'_, '_> {
     ///
     /// # Safety
     ///
-    /// A raw object must be valid.
+    /// A non-null handle must be live and exclusively available for mutation.
     pub unsafe fn from_raw(raw: MlirOperation) -> Self {
         Self {
             raw,
@@ -246,7 +283,7 @@ impl OperationRefMut<'_, '_> {
     ///
     /// # Safety
     ///
-    /// A raw object must be valid.
+    /// A non-null handle must be live and exclusively available for mutation.
     pub unsafe fn from_option_raw(raw: MlirOperation) -> Option<Self> {
         if raw.ptr.is_null() {
             None
@@ -256,24 +293,19 @@ impl OperationRefMut<'_, '_> {
     }
 }
 
-impl<'c, 'a> OperationLike<'c, 'a> for OperationRefMut<'c, 'a> {
+impl<'c, 'a> OperationMutLike<'c, 'a> for OperationRefMut<'c, 'a> {
     fn to_raw(&self) -> MlirOperation {
         self.raw
     }
 }
-impl<'c, 'a> OperationMutLike<'c, 'a> for OperationRefMut<'c, 'a> {}
 
 impl<'c> Deref for OperationRefMut<'c, '_> {
     type Target = Operation<'c>;
 
     fn deref(&self) -> &Self::Target {
-        unsafe { transmute(self) }
-    }
-}
-
-impl DerefMut for OperationRefMut<'_, '_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { transmute(self) }
+        // SAFETY: Self::Target is transparent over the raw handle. Borrow only
+        // the field for this receiver's lifetime without transferring ownership.
+        unsafe { &*std::ptr::from_ref(&self.raw).cast::<Self::Target>() }
     }
 }
 
@@ -301,6 +333,7 @@ impl Debug for OperationRefMut<'_, '_> {
 mod tests {
     use super::*;
     use crate::{
+        Error,
         context::Context,
         ir::{
             Block, BlockLike, Identifier, Location, Region, RegionLike, Type, Value,
@@ -466,7 +499,9 @@ mod tests {
         );
         assert!(operation.remove_attribute("foo").is_ok());
         assert!(operation.remove_attribute("foo").is_err());
-        operation.set_attribute("foo", StringAttribute::new(&context, "foo").into());
+        operation
+            .set_attribute("foo", StringAttribute::new(&context, "foo").into())
+            .unwrap();
         assert_eq!(
             operation.attribute("foo").map(|a| a.to_string()),
             Ok("\"foo\"".into())
@@ -547,27 +582,18 @@ mod tests {
         context.set_allow_unregistered_dialects(true);
 
         let location = Location::unknown(&context);
-        let block = Block::new(&[]);
-
-        let first_operation = block.append_operation(
-            OperationBuilder::new("foo", location)
-                .add_results(&[Type::index(&context)])
-                .build()
-                .unwrap(),
-        );
-        block.append_operation(
-            OperationBuilder::new("bar", location)
-                .add_operands(&[first_operation.result(0).unwrap().into()])
-                .build()
-                .unwrap(),
-        );
-        block.first_operation_mut().unwrap().remove_from_parent();
-
-        assert_eq!(block.first_operation().unwrap().next_in_block(), None);
-        assert_eq!(
-            block.first_operation().unwrap().to_string(),
-            "\"bar\"(<<UNKNOWN SSA VALUE>>) : (index) -> ()"
-        );
+        let mut block = Block::new(&[]);
+        let op = OperationBuilder::new("foo", location).build().unwrap();
+        let identity = op.to_raw().ptr;
+        block.append_operation(op);
+        let cursor = block.first_operation_mut().unwrap();
+        // SAFETY: this operation has no operands, users or successors.
+        let detached = unsafe { cursor.remove_from_parent() }.unwrap();
+        assert!(block.first_operation().is_none());
+        assert!(detached.block().is_none());
+        assert_eq!(detached.to_raw().ptr, identity);
+        block.append_operation(detached);
+        assert_eq!(block.first_operation().unwrap().to_raw().ptr, identity);
     }
 
     #[test]
@@ -802,36 +828,24 @@ mod tests {
         context.set_allow_unregistered_dialects(true);
 
         let location = Location::unknown(&context);
-        let block = Block::new(&[]);
-
-        let mut operation = block.append_operation(
-            OperationBuilder::new("foo", location)
-                .add_results(&[Type::index(&context)])
-                .add_regions([{
-                    let region = Region::new();
-                    let block = Block::new(&[]);
-                    block.append_operation(OperationBuilder::new("bar", location).build().unwrap());
-                    region.append_block(block);
-                    region
-                }])
-                .build()
-                .unwrap(),
-        );
-
-        assert_eq!(operation.parent_operation_mut(), None);
-        let mut inner_op = operation
-            .region(0)
-            .unwrap()
-            .first_block()
-            .unwrap()
-            .first_operation_mut()
+        let region = Region::new();
+        let child = OperationBuilder::new("bar", location).build().unwrap();
+        region.append_block(Block::new(&[])).append_operation(child);
+        let mut parent = OperationBuilder::new("foo", location)
+            .add_regions([region])
+            .build()
             .unwrap();
-        let inner_op_parent = inner_op.parent_operation_mut().unwrap();
-        assert_eq!(inner_op_parent.deref(), operation.deref());
-
-        // Try a mutation to verify we have a mutable reference.
-        inner_op.remove_from_parent();
-        assert_eq!(inner_op.parent_operation_mut(), None);
+        parent
+            .set_attribute("marker", crate::ir::Attribute::unit(&context))
+            .unwrap();
+        assert!(parent.parent_operation_mut().is_none());
+        parent.walk_mut(WalkOrder::PreOrder, |mut cursor| {
+            if let Some(mut enclosing) = cursor.parent_operation_mut() {
+                enclosing.remove_attribute("marker").unwrap();
+            }
+            WalkResult::Advance
+        });
+        assert!(!parent.has_attribute("marker"));
     }
 
     #[test]
@@ -841,9 +855,9 @@ mod tests {
         context.set_allow_unregistered_dialects(true);
 
         let location = Location::unknown(&context);
-        let block = Block::new(&[]);
+        let mut block = Block::new(&[]);
 
-        let operation = block.append_operation(
+        block.append_operation(
             OperationBuilder::new("parent", location)
                 .add_results(&[Type::index(&context)])
                 .add_regions([{
@@ -863,7 +877,7 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        let mut operation = unsafe { OperationRefMut::from_raw(operation.to_raw()) };
+        let mut operation = block.first_operation_mut().unwrap();
 
         // test advance
         let mut result: Vec<String> = Vec::new();
@@ -918,9 +932,9 @@ mod tests {
         context.set_allow_unregistered_dialects(true);
 
         let location = Location::unknown(&context);
-        let block = Block::new(&[]);
+        let mut block = Block::new(&[]);
 
-        let operation = block.append_operation(
+        block.append_operation(
             OperationBuilder::new("grandparent", location)
                 .add_regions([{
                     let region = Region::new();
@@ -945,7 +959,7 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        let mut operation = unsafe { OperationRefMut::from_raw(operation.to_raw()) };
+        let mut operation = block.first_operation_mut().unwrap();
 
         // test advance
         let mut result: Vec<String> = Vec::new();

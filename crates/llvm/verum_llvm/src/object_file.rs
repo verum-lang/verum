@@ -1,368 +1,141 @@
-#![allow(deprecated)]
+//! LLVM objects keep a non-owning reference to their input buffer.
+//!
+//! Section headers are copied before advancing the LLVM cursor. Rich native
+//! metadata uses bounded slices into the same bytes. LLVMGetSectionName and
+//! LLVMGetRelocationTypeName do not guarantee a terminating NUL, and
+//! LLVMGetSymbolSize is defined only for common symbols.
 
+use crate::{memory_buffer::MemoryBuffer, support::LLVMString};
+use std::{iter::FusedIterator, ptr};
 use verum_llvm_sys::object::{
-    LLVMDisposeObjectFile, LLVMDisposeRelocationIterator, LLVMDisposeSectionIterator,
-    LLVMDisposeSymbolIterator, LLVMGetRelocationOffset, LLVMGetRelocationSymbol,
-    LLVMGetRelocationType, LLVMGetRelocationTypeName, LLVMGetRelocationValueString,
-    LLVMGetRelocations, LLVMGetSectionAddress, LLVMGetSectionContents, LLVMGetSectionName,
-    LLVMGetSectionSize, LLVMGetSections, LLVMGetSymbolAddress, LLVMGetSymbolName,
-    LLVMGetSymbolSize, LLVMGetSymbols, LLVMIsRelocationIteratorAtEnd, LLVMIsSectionIteratorAtEnd,
-    LLVMIsSymbolIteratorAtEnd, LLVMMoveToNextRelocation, LLVMMoveToNextSection,
-    LLVMMoveToNextSymbol, LLVMObjectFileRef, LLVMRelocationIteratorRef, LLVMSectionIteratorRef,
-    LLVMSymbolIteratorRef,
+    LLVMBinaryGetType, LLVMBinaryRef, LLVMBinaryType::*, LLVMCreateBinary, LLVMDisposeBinary,
+    LLVMDisposeSectionIterator, LLVMGetSectionAddress, LLVMGetSectionSize, LLVMMoveToNextSection,
+    LLVMObjectFileCopySectionIterator, LLVMObjectFileIsSectionIteratorAtEnd, LLVMSectionIteratorRef,
 };
 
-use std::ffi::CStr;
+pub use object::{
+    BinaryFormat, Object, ObjectKind, ObjectSection, ObjectSymbol, RelocationTarget, SectionKind,
+};
 
-/// Wrapper for LLVM object files. Callers must ensure that SectionIterator
-/// references do not outlive the ObjectFile (lifetime not yet enforced by types).
 #[derive(Debug)]
 pub struct ObjectFile {
-    object_file: LLVMObjectFileRef,
+    binary: LLVMBinaryRef,
+    buffer: MemoryBuffer,
 }
 
 impl ObjectFile {
-    pub unsafe fn new(object_file: LLVMObjectFileRef) -> Self {
-        assert!(!object_file.is_null());
-
-        ObjectFile { object_file }
+    pub(crate) fn parse(buffer: MemoryBuffer) -> Result<Self, LLVMString> {
+        let mut message = ptr::null_mut();
+        // SAFETY: LLVM borrows the live buffer. Passing a null context disables
+        // bitcode parsing. The initialized diagnostic slot is consumed below.
+        let binary = unsafe {
+            LLVMCreateBinary(buffer.as_mut_ptr(), ptr::null_mut(), &mut message)
+        };
+        // SAFETY: Object.cpp returns an owned LLVM message on failure.
+        unsafe {
+            LLVMString::check_status(
+                i32::from(binary.is_null()), message, c"LLVM could not read object",
+            )?;
+        }
+        let file = Self { binary, buffer };
+        // SAFETY: binary is live. Reject archives, universal containers and
+        // other non-object files before LLVM casts a Binary to an ObjectFile.
+        match unsafe { LLVMBinaryGetType(file.binary) } {
+            LLVMBinaryTypeCOFF | LLVMBinaryTypeELF32L | LLVMBinaryTypeELF32B
+            | LLVMBinaryTypeELF64L | LLVMBinaryTypeELF64B
+            | LLVMBinaryTypeMachO32L | LLVMBinaryTypeMachO32B
+            | LLVMBinaryTypeMachO64L | LLVMBinaryTypeMachO64B | LLVMBinaryTypeWasm => Ok(file),
+            _ => Err(LLVMString::create_from_c_str(c"expected an LLVM object file")),
+        }
     }
 
-    pub fn as_mut_ptr(&self) -> LLVMObjectFileRef {
-        self.object_file
+    /// Iterate over headers without decoding names, symbols or relocations.
+    pub fn get_sections(&self) -> SectionIterator<'_> {
+        // SAFETY: parse verified that this is an object. LLVM returns null
+        // for an empty table. The iterator cannot outlive this object.
+        let cursor = unsafe { LLVMObjectFileCopySectionIterator(self.binary) };
+        SectionIterator { file: self, cursor }
     }
 
-    pub fn get_sections(&self) -> SectionIterator {
-        let section_iterator = unsafe { LLVMGetSections(self.object_file) };
-
-        unsafe { SectionIterator::new(section_iterator, self.object_file) }
+    /// Length-aware ELF, Mach-O and COFF/PE metadata. Views borrow the file,
+    /// never the iterator.
+    pub fn native_metadata(&self) -> object::read::Result<object::File<'_>> {
+        object::File::parse(self.buffer.as_slice())
     }
 
-    pub fn get_symbols(&self) -> SymbolIterator {
-        let symbol_iterator = unsafe { LLVMGetSymbols(self.object_file) };
-
-        unsafe { SymbolIterator::new(symbol_iterator, self.object_file) }
+    /// Check for file-backed executable text before publishing a native JIT object.
+    /// Nonempty data, symbol tables and zero-fill sections alone are insufficient.
+    pub fn has_native_text(&self) -> object::read::Result<bool> {
+        let file = self.native_metadata()?;
+        if file.kind() != ObjectKind::Relocatable {
+            return Ok(false);
+        }
+        let mut found = false;
+        for section in file.sections().filter(|s| s.kind() == SectionKind::Text) {
+            found |= !section.data()?.is_empty();
+        }
+        Ok(found)
     }
 }
 
 impl Drop for ObjectFile {
     fn drop(&mut self) {
-        unsafe { LLVMDisposeObjectFile(self.object_file) }
+        // SAFETY: the unique binary is disposed before Rust drops its buffer.
+        unsafe { LLVMDisposeBinary(self.binary) };
     }
 }
 
 #[derive(Debug)]
-pub struct SectionIterator {
-    section_iterator: LLVMSectionIteratorRef,
-    object_file: LLVMObjectFileRef,
-    before_first: bool,
+pub struct SectionIterator<'a> {
+    file: &'a ObjectFile,
+    cursor: LLVMSectionIteratorRef,
 }
 
-impl SectionIterator {
-    pub unsafe fn new(
-        section_iterator: LLVMSectionIteratorRef,
-        object_file: LLVMObjectFileRef,
-    ) -> Self {
-        assert!(!section_iterator.is_null());
-        assert!(!object_file.is_null());
-
-        SectionIterator {
-            section_iterator,
-            object_file,
-            before_first: true,
-        }
-    }
-
-    pub fn as_mut_ptr(&self) -> (LLVMSectionIteratorRef, LLVMObjectFileRef) {
-        (self.section_iterator, self.object_file)
-    }
-}
-
-impl Iterator for SectionIterator {
+impl Iterator for SectionIterator<'_> {
     type Item = Section;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.before_first {
-            self.before_first = false;
-        } else {
-            unsafe {
-                LLVMMoveToNextSection(self.section_iterator);
+        // SAFETY: the owner lives at least as long as this cursor. Read only
+        // a non-end cursor and retain no pointers to the iterator's storage.
+        unsafe {
+            if self.cursor.is_null()
+                || LLVMObjectFileIsSectionIteratorAtEnd(self.file.binary, self.cursor) != 0
+            {
+                return None;
             }
+            let section = Section {
+                address: LLVMGetSectionAddress(self.cursor),
+                size: LLVMGetSectionSize(self.cursor),
+            };
+            LLVMMoveToNextSection(self.cursor);
+            Some(section)
         }
-
-        let at_end =
-            unsafe { LLVMIsSectionIteratorAtEnd(self.object_file, self.section_iterator) == 1 };
-
-        if at_end {
-            return None;
-        }
-
-        Some(unsafe { Section::new(self.section_iterator, self.object_file) })
     }
 }
 
-impl Drop for SectionIterator {
+impl FusedIterator for SectionIterator<'_> {}
+
+impl Drop for SectionIterator<'_> {
     fn drop(&mut self) {
-        unsafe { LLVMDisposeSectionIterator(self.section_iterator) }
+        if !self.cursor.is_null() {
+            // SAFETY: the cursor has a single owner and the file is still live.
+            unsafe { LLVMDisposeSectionIterator(self.cursor) }
+        }
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Section {
-    section: LLVMSectionIteratorRef,
-    object_file: LLVMObjectFileRef,
+    address: u64,
+    size: u64,
 }
 
 impl Section {
-    pub unsafe fn new(section: LLVMSectionIteratorRef, object_file: LLVMObjectFileRef) -> Self {
-        assert!(!section.is_null());
-        assert!(!object_file.is_null());
-
-        Section {
-            section,
-            object_file,
-        }
-    }
-
-    pub unsafe fn as_mut_ptr(&self) -> (LLVMSectionIteratorRef, LLVMObjectFileRef) {
-        (self.section, self.object_file)
-    }
-
-    pub fn get_name(&self) -> Option<&CStr> {
-        let name = unsafe { LLVMGetSectionName(self.section) };
-        if !name.is_null() {
-            Some(unsafe { CStr::from_ptr(name) })
-        } else {
-            None
-        }
-    }
-
     pub fn size(&self) -> u64 {
-        unsafe { LLVMGetSectionSize(self.section) }
-    }
-
-    pub fn get_contents(&self) -> &[u8] {
-        unsafe {
-            std::slice::from_raw_parts(
-                LLVMGetSectionContents(self.section) as *const u8,
-                self.size() as usize,
-            )
-        }
+        self.size
     }
 
     pub fn get_address(&self) -> u64 {
-        unsafe { LLVMGetSectionAddress(self.section) }
-    }
-
-    pub fn get_relocations(&self) -> RelocationIterator {
-        let relocation_iterator = unsafe { LLVMGetRelocations(self.section) };
-
-        unsafe { RelocationIterator::new(relocation_iterator, self.section, self.object_file) }
-    }
-}
-
-#[derive(Debug)]
-pub struct RelocationIterator {
-    relocation_iterator: LLVMRelocationIteratorRef,
-    section_iterator: LLVMSectionIteratorRef,
-    object_file: LLVMObjectFileRef,
-    before_first: bool,
-}
-
-impl RelocationIterator {
-    pub unsafe fn new(
-        relocation_iterator: LLVMRelocationIteratorRef,
-        section_iterator: LLVMSectionIteratorRef,
-        object_file: LLVMObjectFileRef,
-    ) -> Self {
-        assert!(!relocation_iterator.is_null());
-        assert!(!section_iterator.is_null());
-        assert!(!object_file.is_null());
-
-        RelocationIterator {
-            relocation_iterator,
-            section_iterator,
-            object_file,
-            before_first: true,
-        }
-    }
-
-    pub fn as_mut_ptr(
-        &self,
-    ) -> (
-        LLVMRelocationIteratorRef,
-        LLVMSectionIteratorRef,
-        LLVMObjectFileRef,
-    ) {
-        (
-            self.relocation_iterator,
-            self.section_iterator,
-            self.object_file,
-        )
-    }
-}
-
-impl Iterator for RelocationIterator {
-    type Item = Relocation;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.before_first {
-            self.before_first = false;
-        } else {
-            unsafe { LLVMMoveToNextRelocation(self.relocation_iterator) }
-        }
-
-        let at_end = unsafe {
-            LLVMIsRelocationIteratorAtEnd(self.section_iterator, self.relocation_iterator) == 1
-        };
-
-        if at_end {
-            return None;
-        }
-
-        Some(unsafe { Relocation::new(self.relocation_iterator, self.object_file) })
-    }
-}
-
-impl Drop for RelocationIterator {
-    fn drop(&mut self) {
-        unsafe { LLVMDisposeRelocationIterator(self.relocation_iterator) }
-    }
-}
-
-#[derive(Debug)]
-pub struct Relocation {
-    relocation: LLVMRelocationIteratorRef,
-    object_file: LLVMObjectFileRef,
-}
-
-impl Relocation {
-    pub unsafe fn new(
-        relocation: LLVMRelocationIteratorRef,
-        object_file: LLVMObjectFileRef,
-    ) -> Self {
-        assert!(!relocation.is_null());
-        assert!(!object_file.is_null());
-
-        Relocation {
-            relocation,
-            object_file,
-        }
-    }
-
-    pub fn as_mut_ptr(&self) -> (LLVMRelocationIteratorRef, LLVMObjectFileRef) {
-        (self.relocation, self.object_file)
-    }
-
-    pub fn get_offset(&self) -> u64 {
-        unsafe { LLVMGetRelocationOffset(self.relocation) }
-    }
-
-    pub fn get_symbols(&self) -> SymbolIterator {
-        let symbol_iterator = unsafe {
-            // REVIEW: Is this just returning a single Symbol (given the name) and not a full iterator?
-            LLVMGetRelocationSymbol(self.relocation)
-        };
-
-        unsafe { SymbolIterator::new(symbol_iterator, self.object_file) }
-    }
-
-    pub fn get_type(&self) -> (u64, &CStr) {
-        let type_int = unsafe { LLVMGetRelocationType(self.relocation) };
-        let type_name = unsafe { CStr::from_ptr(LLVMGetRelocationTypeName(self.relocation)) };
-
-        (type_int, type_name)
-    }
-
-    pub fn get_value(&self) -> &CStr {
-        unsafe { CStr::from_ptr(LLVMGetRelocationValueString(self.relocation)) }
-    }
-}
-
-#[derive(Debug)]
-pub struct SymbolIterator {
-    symbol_iterator: LLVMSymbolIteratorRef,
-    object_file: LLVMObjectFileRef,
-    before_first: bool,
-}
-
-impl SymbolIterator {
-    pub unsafe fn new(
-        symbol_iterator: LLVMSymbolIteratorRef,
-        object_file: LLVMObjectFileRef,
-    ) -> Self {
-        assert!(!symbol_iterator.is_null());
-        assert!(!object_file.is_null());
-
-        SymbolIterator {
-            symbol_iterator,
-            object_file,
-            before_first: true,
-        }
-    }
-
-    pub fn as_mut_ptr(&self) -> (LLVMSymbolIteratorRef, LLVMObjectFileRef) {
-        (self.symbol_iterator, self.object_file)
-    }
-}
-
-impl Iterator for SymbolIterator {
-    type Item = Symbol;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.before_first {
-            self.before_first = false;
-        } else {
-            unsafe { LLVMMoveToNextSymbol(self.symbol_iterator) }
-        }
-
-        let at_end =
-            unsafe { LLVMIsSymbolIteratorAtEnd(self.object_file, self.symbol_iterator) == 1 };
-
-        if at_end {
-            return None;
-        }
-
-        Some(unsafe { Symbol::new(self.symbol_iterator) })
-    }
-}
-
-impl Drop for SymbolIterator {
-    fn drop(&mut self) {
-        unsafe { LLVMDisposeSymbolIterator(self.symbol_iterator) }
-    }
-}
-
-#[derive(Debug)]
-pub struct Symbol {
-    symbol: LLVMSymbolIteratorRef,
-}
-
-impl Symbol {
-    pub unsafe fn new(symbol: LLVMSymbolIteratorRef) -> Self {
-        assert!(!symbol.is_null());
-
-        Symbol { symbol }
-    }
-
-    pub fn as_mut_ptr(&self) -> LLVMSymbolIteratorRef {
-        self.symbol
-    }
-
-    pub fn get_name(&self) -> Option<&CStr> {
-        let name = unsafe { LLVMGetSymbolName(self.symbol) };
-        if !name.is_null() {
-            Some(unsafe { CStr::from_ptr(name) })
-        } else {
-            None
-        }
-    }
-
-    pub fn size(&self) -> u64 {
-        unsafe { LLVMGetSymbolSize(self.symbol) }
-    }
-
-    pub fn get_address(&self) -> u64 {
-        unsafe { LLVMGetSymbolAddress(self.symbol) }
+        self.address
     }
 }

@@ -1,124 +1,16 @@
-//! LLVM Pass Infrastructure
-//!
-//! LLVM 17+ removed the legacy pass manager. This module provides the new pass builder API.
+//! Options for LLVM pass pipelines.
 
-use verum_llvm_sys::core::{
-    LLVMCreateFunctionPassManagerForModule, LLVMCreatePassManager, LLVMDisposePassManager,
-    LLVMFinalizeFunctionPassManager, LLVMInitializeFunctionPassManager, LLVMRunFunctionPassManager,
-    LLVMRunPassManager,
-};
-use verum_llvm_sys::prelude::LLVMPassManagerRef;
 use verum_llvm_sys::transforms::pass_builder::{
     LLVMCreatePassBuilderOptions, LLVMDisposePassBuilderOptions, LLVMPassBuilderOptionsRef,
     LLVMPassBuilderOptionsSetCallGraphProfile, LLVMPassBuilderOptionsSetDebugLogging,
-    LLVMPassBuilderOptionsSetForgetAllSCEVInLoopUnroll,
+    LLVMPassBuilderOptionsSetForgetAllSCEVInLoopUnroll, LLVMPassBuilderOptionsSetInlinerThreshold,
     LLVMPassBuilderOptionsSetLicmMssaNoAccForPromotionCap, LLVMPassBuilderOptionsSetLicmMssaOptCap,
     LLVMPassBuilderOptionsSetLoopInterleaving, LLVMPassBuilderOptionsSetLoopUnrolling,
     LLVMPassBuilderOptionsSetLoopVectorization, LLVMPassBuilderOptionsSetMergeFunctions,
     LLVMPassBuilderOptionsSetSLPVectorization, LLVMPassBuilderOptionsSetVerifyEach,
 };
 
-use crate::module::Module;
-use crate::values::{AsValueRef, FunctionValue};
-
-use std::borrow::Borrow;
-use std::marker::PhantomData;
-
-// This is an ugly privacy hack so that PassManagerSubType can stay private
-// to this module and so that super traits using this trait will be not be
-// implementable outside this library
-pub trait PassManagerSubType {
-    type Input;
-
-    unsafe fn create<I: Borrow<Self::Input>>(input: I) -> LLVMPassManagerRef;
-    unsafe fn run_in_pass_manager(&self, pass_manager: &PassManager<Self>) -> bool
-    where
-        Self: Sized;
-}
-
-impl PassManagerSubType for Module<'_> {
-    type Input = ();
-
-    unsafe fn create<I: Borrow<Self::Input>>(_: I) -> LLVMPassManagerRef {
-        LLVMCreatePassManager()
-    }
-
-    unsafe fn run_in_pass_manager(&self, pass_manager: &PassManager<Self>) -> bool {
-        LLVMRunPassManager(pass_manager.pass_manager, self.module.get()) == 1
-    }
-}
-
-impl<'ctx> PassManagerSubType for FunctionValue<'ctx> {
-    type Input = Module<'ctx>;
-
-    unsafe fn create<I: Borrow<Self::Input>>(input: I) -> LLVMPassManagerRef {
-        LLVMCreateFunctionPassManagerForModule(input.borrow().module.get())
-    }
-
-    unsafe fn run_in_pass_manager(&self, pass_manager: &PassManager<Self>) -> bool {
-        LLVMRunFunctionPassManager(pass_manager.pass_manager, self.as_value_ref()) == 1
-    }
-}
-
-/// A manager for running optimization and simplification passes.
-///
-/// Note: In LLVM 17+, the legacy pass manager was removed. Use `PassBuilderOptions`
-/// with `Module::run_passes` for the new pass pipeline.
-#[derive(Debug)]
-pub struct PassManager<T> {
-    pub(crate) pass_manager: LLVMPassManagerRef,
-    sub_type: PhantomData<T>,
-}
-
-impl PassManager<FunctionValue<'_>> {
-    /// Acquires the underlying raw pointer belonging to this `PassManager<T>` type.
-    pub fn as_mut_ptr(&self) -> LLVMPassManagerRef {
-        self.pass_manager
-    }
-
-    // return true means some pass modified the module, not an error occurred
-    pub fn initialize(&self) -> bool {
-        unsafe { LLVMInitializeFunctionPassManager(self.pass_manager) == 1 }
-    }
-
-    pub fn finalize(&self) -> bool {
-        unsafe { LLVMFinalizeFunctionPassManager(self.pass_manager) == 1 }
-    }
-}
-
-impl<T: PassManagerSubType> PassManager<T> {
-    pub unsafe fn new(pass_manager: LLVMPassManagerRef) -> Self {
-        assert!(!pass_manager.is_null());
-
-        PassManager {
-            pass_manager,
-            sub_type: PhantomData,
-        }
-    }
-
-    pub fn create<I: Borrow<T::Input>>(input: I) -> PassManager<T> {
-        let pass_manager = unsafe { T::create(input) };
-
-        unsafe { PassManager::new(pass_manager) }
-    }
-
-    /// This method returns true if any of the passes modified the function or module
-    /// and false otherwise.
-    pub fn run_on(&self, input: &T) -> bool {
-        unsafe { input.run_in_pass_manager(self) }
-    }
-}
-
-impl<T> Drop for PassManager<T> {
-    fn drop(&mut self) {
-        unsafe { LLVMDisposePassManager(self.pass_manager) }
-    }
-}
-
-/// Options for the new pass builder (LLVM 13+).
-///
-/// This is the recommended way to run optimization passes in LLVM 17+.
-/// Use with `Module::run_passes()`.
+/// Configure the pass pipeline for [`Module::run_passes`](crate::module::Module::run_passes).
 ///
 /// # Example
 ///
@@ -189,6 +81,12 @@ impl PassBuilderOptions {
         unsafe {
             LLVMPassBuilderOptionsSetLoopInterleaving(self.options_ref, value as i32);
         }
+    }
+
+    /// Override the inliner cost threshold for this pass pipeline.
+    pub fn set_inliner_threshold(&self, threshold: i32) {
+        // SAFETY: the options handle is owned by self for this call.
+        unsafe { LLVMPassBuilderOptionsSetInlinerThreshold(self.options_ref, threshold) }
     }
 
     pub fn set_loop_vectorization(&self, value: bool) {

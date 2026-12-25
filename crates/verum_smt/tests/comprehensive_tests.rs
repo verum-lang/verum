@@ -527,7 +527,7 @@ fn test_solver_timeout() {
     let solver = Solver::new();
     let mut params = Params::new();
     params.set_u32("timeout", 100); // 100ms
-    solver.set_params(&params);
+    solver.set_params(&params).unwrap();
 
     // Create a hard problem (lots of quantifiers)
     for i in 0..100 {
@@ -579,7 +579,7 @@ fn test_resource_limits() {
     let solver = Solver::new();
     let mut params = Params::new();
     params.set_u32("max_memory", 100); // 100MB limit
-    solver.set_params(&params);
+    solver.set_params(&params).unwrap();
 
     // Try to create a problem that exceeds memory
     // (This is heuristic - may not trigger on all systems)
@@ -684,7 +684,7 @@ fn test_refinement_type_array_bounds() {
     solver.push();
     solver.assert(&arr_len.lt(&arr_len)); // False
     assert_eq!(solver.check(), SatResult::Unsat);
-    solver.pop(1);
+    solver.pop(1).unwrap();
 }
 
 #[test]
@@ -704,7 +704,7 @@ fn test_refinement_type_division_by_zero() {
     solver.push();
     solver.assert(&y._eq(&Int::from_i64(0)));
     assert_eq!(solver.check(), SatResult::Unsat);
-    solver.pop(1);
+    solver.pop(1).unwrap();
 }
 
 // ============================================================================
@@ -783,11 +783,11 @@ fn test_push_pop_scopes() {
     assert_eq!(solver.check(), SatResult::Unsat);
 
     // Pop back to level 1
-    solver.pop(1);
+    solver.pop(1).unwrap();
     assert_eq!(solver.check(), SatResult::Sat);
 
     // Pop back to level 0
-    solver.pop(1);
+    solver.pop(1).unwrap();
     assert_eq!(solver.check(), SatResult::Sat);
 }
 

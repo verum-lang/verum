@@ -43,7 +43,9 @@ impl FixedPointEngine {
             return Err("Candidate property belongs to another Z3 context".into());
         }
         let context = Context::with_config(config);
-        let solver = context.solver();
+        let solver = context
+            .solver()
+            .map_err(|error| Text::from(format!("Z3 parameters: {error}")))?;
         for definition in definitions {
             context.assert(&solver, &definition);
         }
@@ -64,7 +66,7 @@ impl FixedPointEngine {
                 )
                 .into()),
             };
-            solver.pop(1);
+            solver.pop(1).map_err(|error| Text::from(format!("Z3 scope restoration: {error}")))?;
             if !result? {
                 return Ok(false);
             }

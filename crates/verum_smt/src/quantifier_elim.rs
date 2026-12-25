@@ -1069,12 +1069,14 @@ impl QuantifierEliminator {
     /// actually constrains the underlying Z3 solver instances.
     /// Without this wiring solver checks ran to Z3's native cap,
     /// regardless of what callers asked for.
-    fn fresh_solver(&self) -> Solver {
+    fn fresh_solver(&self) -> Result<Solver, Text> {
         let solver = Solver::new();
         let mut params = z3::Params::new();
         params.set_u32("timeout", self.config.timeout_ms as u32);
-        solver.set_params(&params);
         solver
+            .set_params(&params)
+            .map_err(|error| Text::from(format!("Z3 parameters: {error}")))?;
+        Ok(solver)
     }
 
     /// Get statistics
@@ -1267,7 +1269,7 @@ impl QuantifierEliminator {
         // This gives us an over-approximation that is preserved by the loop
 
         // Create solver for verification
-        let solver = self.fresh_solver();
+        let solver = self.fresh_solver()?;
 
         // Attempt 1: Eliminate modified variables from postcondition
         let mut inv_candidate = self.eliminate_existential(postcondition, modified_vars)?;
@@ -1277,7 +1279,9 @@ impl QuantifierEliminator {
         solver.assert(precondition);
         solver.assert(inv_candidate.formula.not());
         let p_implies_i = solver.check() == SatResult::Unsat;
-        solver.pop(1);
+        solver
+            .pop(1)
+            .map_err(|error| Text::from(format!("Z3 scope restoration: {error}")))?;
 
         if !p_implies_i {
             // Weaken the candidate
@@ -1513,7 +1517,7 @@ impl QuantifierEliminator {
         let start = Instant::now();
 
         // Check satisfiability and get model
-        let solver = self.fresh_solver();
+        let solver = self.fresh_solver()?;
         solver.assert(formula);
 
         if solver.check() != SatResult::Sat {
@@ -2001,14 +2005,16 @@ impl QuantifierEliminator {
         eliminated: &Bool,
         vars: &[&str],
     ) -> Result<bool, Text> {
-        let solver = self.fresh_solver();
+        let solver = self.fresh_solver()?;
 
         // Check: ∃vars. original ⇒ eliminated
         solver.push();
         solver.assert(original);
         solver.assert(eliminated.not());
         let forward = solver.check() == SatResult::Unsat;
-        solver.pop(1);
+        solver
+            .pop(1)
+            .map_err(|error| Text::from(format!("Z3 scope restoration: {error}")))?;
 
         // Check: eliminated ⇒ ∃vars. original
         // This is harder to check directly, so we use satisfiability
@@ -2016,7 +2022,9 @@ impl QuantifierEliminator {
         solver.assert(eliminated);
         solver.assert(original.not());
         let backward = solver.check() == SatResult::Unsat;
-        solver.pop(1);
+        solver
+            .pop(1)
+            .map_err(|error| Text::from(format!("Z3 scope restoration: {error}")))?;
 
         Ok(forward && backward)
     }

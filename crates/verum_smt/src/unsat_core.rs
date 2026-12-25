@@ -241,7 +241,9 @@ impl UnsatCoreExtractor {
         if let Maybe::Some(timeout) = self.config.timeout_ms {
             params.set_u32("timeout", u32::try_from(timeout).unwrap_or(u32::MAX));
         }
-        solver.set_params(&params);
+        solver
+            .set_params(&params)
+            .map_err(|error| Text::from(format!("Z3 parameters: {error}")))?;
 
         // Add tracked assertions
         for assertion in &self.assertions {

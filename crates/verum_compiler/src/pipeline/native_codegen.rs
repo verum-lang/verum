@@ -79,6 +79,17 @@ impl<'s> CompilationPipeline<'s> {
             "debug"
         };
 
+        // Diagnose a conflicting linker target before lowering or writing objects.
+        // Terminal emit modes do not invoke the linker.
+        let emit_mode = self.session.options().emit_mode;
+        let emit_only =
+            emit_mode.meta().is_terminal && emit_mode != crate::options::EmitMode::Binary;
+        let mut linker_config = if emit_only {
+            LinkingConfig::default()
+        } else {
+            self.load_linker_config(&project_root, profile)?
+        };
+
         // Create target directory structure
         let target_dir = project_root.join("target");
         let profile_dir = target_dir.join(profile);
@@ -109,13 +120,10 @@ impl<'s> CompilationPipeline<'s> {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("main");
-            let target_is_windows = self
-                .session
-                .options()
-                .target_triple
-                .as_deref()
-                .map(|t| t.contains("windows"))
-                .unwrap_or(cfg!(windows));
+            let target_is_windows = linker_config
+                .no_libc_config
+                .as_ref()
+                .is_some_and(|cfg| cfg.platform == verum_codegen::link::Platform::Windows);
             profile_dir.join(if target_is_windows {
                 format!("{}.exe", exe_name)
             } else {
@@ -291,114 +299,36 @@ impl<'s> CompilationPipeline<'s> {
         let opt_level = self.session.options().optimization_level;
         let obj_path = build_dir.join(format!("{}.o", module_name));
 
-        // LLVM pass-pipeline selection (hoisted ahead of lowering so
-        // the chosen pipeline participates in the object-cache key;
-        // the selection depends only on env vars + opt level).
-        //
-        // **Tiered pipeline** (#94 / #91 perf roadmap).
-        //
-        // Pre-fix: any skip-body or arity-collided function dropped
-        // the entire module to `globaldce`-only — defeating EVERY
-        // perf pass including `always-inline`.  Hello-world hits
-        // this because the stdlib has 9 `swap` overloads (one of
-        // which hits `InvalidRegister(2)` during VBC→LLVM lowering),
-        // silently degrading every binary's perf to "linked but
-        // unoptimised".
-        //
-        // Post-fix tiering:
-        //
-        //   * **Clean modules** (no skip-body, no arity collisions):
-        //     run the full canonical `default<O2>` / `default<O3>`
-        //     pipeline.  Inliner, SROA, GVN, instcombine, loop opts,
-        //     vectorization — everything LLVM offers.
-        //
-        //   * **Modules with IR issues**: run a curated SAFE subset
-        //     anchored on `always-inline` + `globaldce`.  The
-        //     `always-inline` pass respects `alwaysinline` function
-        //     attributes (#92's `verum_text_get_ptr` etc.) and
-        //     critically does NOT traverse into the bodies of
-        //     non-alwaysinline functions — so the broken IR in
-        //     skip-body stubs can't trip it.  `globaldce` then
-        //     deletes any function that became unreachable after
-        //     inlining, including the stubs themselves.
-        //
-        // Result: even on dirty modules the user's hot Text helpers
-        // get inlined into call sites, cutting hello-world's
-        // `verum_main` from `bl _verum_text_get_ptr; bl _verum_internal_puts`
-        // to inline `_verum_internal_puts(adrp+add)`.
-        // VERUM_FORCE_FULL_O2=1 — diagnostic override; force the
-        // full O2/O3 pipeline regardless of IR-issue status.  Used
-        // to investigate codegen-level type-conflict bugs (arity-
-        // collided functions with multi-typed register slots that
-        // crash SROA / SimplifyCFG / GVN).  See #91 follow-up.
-        let force_full = std::env::var("VERUM_FORCE_FULL_O2").is_ok();
-        // **VERUM_PASSES_OVERRIDE** — diagnostic env-var that
-        // overrides the pass pipeline string entirely.  Used to
-        // bisect which specific pass in `default<O2>` triggers
-        // the bitcode-write / loop-pass SIGBUS on arity-collided
-        // modules (#98).
-        let override_passes = std::env::var("VERUM_PASSES_OVERRIDE").ok();
-        // **Task #24 mitigation** (LLVM PassManager SIGBUS at
-        // `appendLoopsToWorklist` / `IntervalMap::deleteNode`):
-        // `default<O[1-3]>` triggers LLVM's loop-pass pipeline,
-        // which walks Verum-emitted IR's loop-info graph and
-        // SIGBUSes on metadata corruption / dangling Use chains
-        // (see the investigation log in the pass-run block below —
-        // bitcode + text roundtrip both crash, root cause is
-        // metadata-corruption-at-write-time not pass-side bug).
-        //
-        // The crash is deterministic for every non-trivial
-        // module; even `fn main() { let x: Int = 42; }` reproduces
-        // it.  Until the metadata-corruption root cause lands,
-        // **default to `always-inline,globaldce`** — the same
-        // safe pipeline that `has_ir_issues` branch uses.  Users
-        // who need aggressive optimisation can opt in explicitly
-        // via `VERUM_FORCE_FULL_O2=1` (force the broken
-        // `default<O2>`) or `VERUM_PASSES_OVERRIDE=<pipeline>`
-        // (custom pipeline).
-        //
-        // Validated 2026-05-18: `verum build --release` on a
-        // minimal program produces a 17.1 KB binary linking only
-        // libSystem.B.dylib (no-libc invariant per AGENTS.md);
-        // running the binary exits 0.
-        // **The optimizing pipeline is ON by default** (perf campaign,
-        // 2026-08-01). The historical "default<O[1-3]> SIGBUSes on any
-        // non-trivial module" class is root-caused and DEAD: (a) a
-        // duplicate switch case (TypeId::I64 aliasing TypeId::INT —
-        // both 2) emitted INVALID IR that every function-level pass
-        // tripped over (fixed at the reserved-stride switch emitter);
-        // (b) the remaining ilist corruption lives only in DEAD baked
-        // stdlib bodies — running `globaldce` FIRST removes them
-        // before any function pass walks their instructions. Measured:
-        // `globaldce,default<O2>` takes fib38 from 2.0x to **1.0x
-        // native C** (0.11s == clang -O2) and loops to parity; the
-        // map-iteration, clone-family and text probes are
-        // output-identical to Tier-0.
-        //
-        // `has_ir_issues` (arity collisions / skip-body stubs) keeps
-        // the conservative pipeline: those modules contain
-        // forward-declared bodies whose instruction lists the
-        // function passes must not walk.
-        let passes = if let Some(p) = override_passes {
-            p
-        } else {
-            match opt_level {
-                0 => "always-inline,globaldce".to_string(),
-                1 => "globaldce,default<O1>".to_string(),
-                2 => "globaldce,default<O2>".to_string(),
-                _ => "globaldce,default<O3>".to_string(),
+        // The requested pipeline is part of the object cache identity. Reject
+        // a malformed override instead of caching an object with other passes.
+        let passes = match std::env::var("VERUM_PASSES_OVERRIDE") {
+            Ok(value) if value.trim().is_empty() => {
+                anyhow::bail!("VERUM_PASSES_OVERRIDE requires a nonempty LLVM pass pipeline")
             }
+            Ok(value) => value,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                anyhow::bail!("VERUM_PASSES_OVERRIDE must be UTF-8")
+            }
+            Err(std::env::VarError::NotPresent) => match opt_level {
+                0 => "always-inline,globaldce",
+                1 => "globaldce,default<O1>",
+                2 => "globaldce,default<O2>",
+                _ => "globaldce,default<O3>",
+            }
+            .to_owned(),
         };
-        // (`has_ir_issues` is a property of the LOWERED module, so the
-        // conservative degradation for arity-collided / skip-body
-        // modules happens inside `lower_optimize_and_emit_object`; it
-        // is deterministic from the same inputs the cache key hashes.)
-        let _ = force_full;
 
-        // Cache identity, reflection, lowering and emission use one selection.
+        // Validate once. Use the same machine for optimization and emission
+        // that selected the CPU and features recorded in the cache key.
+        use verum_codegen::llvm::verum_llvm::{OptimizationLevel, targets::RelocMode};
         let target_settings = self.session.target_settings()?;
-        // Validate before deriving cache keys or emitting any target-dependent IR.
-        let _machine = target_settings.machine()?;
+        // Use SelectionDAG at O0 as well (GLOBALISEL-NULLMMO-1). Keep the
+        // machine optimization cap independent of the IR optimization level.
+        let machine_level = match opt_level {
+            0 | 1 => OptimizationLevel::Less,
+            _ => OptimizationLevel::Default,
+        };
+        let machine = target_settings.machine_with_options(machine_level, RelocMode::Default)?;
         let (triple_str, cpu_str, features_str) = (
             target_settings.triple.as_str(), target_settings.cpu.as_str(), target_settings.features.as_str(),
         );
@@ -524,8 +454,8 @@ impl<'s> CompilationPipeline<'s> {
                     module_name,
                     &build_dir,
                     &obj_path,
-                    cpu_str,
-                    features_str,
+                    &target_settings,
+                    &machine,
                     &passes,
                     prebuilt_runtime.as_ref().map(|rt| rt.decls_bc.as_path()),
                 )?;
@@ -543,8 +473,7 @@ impl<'s> CompilationPipeline<'s> {
         // through).  The .s was written next to the input inside
         // `lower_optimize_and_emit_object`; the .o is copied from the
         // build dir here.
-        let emit_mode = self.session.options().emit_mode;
-        if emit_mode.meta().is_terminal && emit_mode != crate::options::EmitMode::Binary {
+        if emit_only {
             let artifact = self
                 .session
                 .options()
@@ -571,9 +500,6 @@ impl<'s> CompilationPipeline<'s> {
         // Metal GPU runtime — now in LLVM IR (metal_ir.rs), no Objective-C compilation needed
         let metal_obj: Option<PathBuf> = None;
 
-        // Load linker configuration from Verum.toml (if present)
-        let mut linker_config = self.load_linker_config(&project_root, profile)?;
-
         // Wire CLI LTO option into linker config
         if self.session.options().lto {
             use crate::phases::linking::LTOConfig;
@@ -593,15 +519,6 @@ impl<'s> CompilationPipeline<'s> {
         // CLI strip overrides were silently dropped when no
         // `Verum.toml` was present.
         apply_strip_options_to_linker_config(self.session.options(), &mut linker_config);
-
-        // Wire the CLI/manifest-resolved --target into the linking
-        // config, keeping `no_libc_config` in lock-step with it
-        // (T0123). Must run before the windows-subsystem block below,
-        // which detects the target platform via
-        // `linker_config.no_libc_config`. See
-        // `apply_target_triple_to_linker_config` doc for the defect
-        // this closes.
-        apply_target_triple_to_linker_config(self.session.options(), &mut linker_config);
 
         // Wire Windows subsystem (console / GUI) into linker config.
         // The CLI (`--windows-subsystem`) and manifest
@@ -640,23 +557,12 @@ impl<'s> CompilationPipeline<'s> {
         }
 
         // Add Metal/Foundation frameworks for macOS GPU support (LLD path).
-        // **Target-aware** (#80): driven by configured target triple via
-        // the canonical `triple_str_is_darwin` helper, not host
-        // `#[cfg(target_os)]`.  Pre-fix this gate used host-cfg,
-        // which silently dropped the Metal frameworks when cross-compiling
-        // to macOS from Linux.
-        let triple_for_frameworks: String = match self.session.options().target_triple.clone() {
-            Some(t) => t.as_str().to_string(),
-            None => {
-                use verum_codegen::llvm::verum_llvm::targets::TargetMachine;
-                TargetMachine::get_default_triple()
-                    .as_str()
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        };
-        if verum_codegen::llvm::target_triple::triple_str_is_darwin(&triple_for_frameworks)
-            && needs_metal
+        // Use the resolved linker target even when it came from the manifest.
+        if needs_metal
+            && linker_config
+                .no_libc_config
+                .as_ref()
+                .is_some_and(|cfg| cfg.platform == verum_codegen::link::Platform::MacOS)
         {
             // Only link Metal/Foundation/objc when the program
             // actually uses GPU (post-globaldce probe — see #100).
@@ -709,9 +615,7 @@ impl<'s> CompilationPipeline<'s> {
     /// Returns the post-globaldce `needs_metal` probe result (#100),
     /// the only lowering-derived fact the link step still needs.
     ///
-    /// `cpu_str` / `features_str` / `passes` are hoisted by the
-    /// caller (they participate in the object-cache key) and used
-    /// here unchanged.
+    /// The caller selects the target and passes before looking up an object.
     #[allow(clippy::too_many_arguments)]
     fn lower_optimize_and_emit_object(
         &self,
@@ -720,8 +624,8 @@ impl<'s> CompilationPipeline<'s> {
         module_name: &str,
         build_dir: &Path,
         obj_path: &Path,
-        cpu_str: &str,
-        features_str: &str,
+        target_settings: &verum_codegen::llvm::target_settings::TargetSettings,
+        target_machine: &verum_codegen::llvm::verum_llvm::targets::TargetMachine,
         passes: &str,
         external_runtime_decls_bc: Option<&Path>,
     ) -> Result<(bool, bool)> {
@@ -810,8 +714,8 @@ impl<'s> CompilationPipeline<'s> {
             .with_futures_enabled(rt.futures)
             .with_nurseries_enabled(rt.nurseries)
             .with_shape_manifest(self.session.arch_shape_manifest_json());
-        lowering_config.target_cpu = cpu_str.into();
-        lowering_config.target_features = features_str.into();
+        lowering_config.target_cpu = target_settings.cpu.clone();
+        lowering_config.target_features = target_settings.features.clone();
         if let Some(decls_bc) = external_runtime_decls_bc {
             lowering_config = lowering_config.with_external_runtime_decls_bc(decls_bc);
         }
@@ -824,12 +728,7 @@ impl<'s> CompilationPipeline<'s> {
         // TargetMachine below honours `--target`, so a cross build
         // selected the right target machine, frameworks and
         // compiler-rt and then emitted host-shaped bodies into it.
-        // Absent option → LoweringConfig's own `get_default_triple()`
-        // fallback; the fallback stays in one place.
-        let lowering_config = match self.session.options().target_triple {
-            Some(ref triple) => lowering_config.with_target(triple.clone()),
-            None => lowering_config,
-        };
+        let lowering_config = lowering_config.with_target(target_settings.triple.clone());
 
         let mut lowering = verum_codegen::llvm::VbcToLlvmLowering::new(&llvm_ctx, lowering_config);
 
@@ -871,141 +770,27 @@ impl<'s> CompilationPipeline<'s> {
             info!("  Written LLVM IR to {}", ir_path.display());
         }
 
-        // Compile to object file using LLVM TargetMachine
-        info!("  Writing object file to {}", obj_path.display());
-        use verum_codegen::llvm::verum_llvm::targets::{
-            CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine,
-        };
-
-        // **Initialize ALL LLVM targets** ONCE per process (#82
-        // cross-compile correctness).  Pre-fix only the native target
-        // was initialized, so `--target T` from x86_64 host failed
-        // with "No available targets are compatible with triple T"
-        // for any non-native T (every cross-compile broke).
-        //
-        // Per LLVM docs, `LLVM_InitializeAllTargets` registers all
-        // architectures (x86, ARM, AArch64, RISC-V, WebAssembly,
-        // PowerPC, etc.); per-OS support is automatic via the same
-        // backends.  This adds ~5MB to the verum binary but unlocks
-        // every supported target without per-target init switches.
-        // LLVM's target initialization is not idempotent — calling it
-        // multiple times can corrupt internal state, so we gate via
-        // `Once`.
-        {
-            static INIT: std::sync::Once = std::sync::Once::new();
-            INIT.call_once(|| {
-                // Always initialize all targets — verum supports
-                // cross-compilation by default (#82).  The cost is
-                // upfront one-time and bounded; runtime impact is zero.
-                Target::initialize_all(&InitializationConfig::default());
-            });
-        }
-
-        // Use configured target triple if specified, otherwise default to host
-        let triple = if let Some(ref target) = self.session.options().target_triple {
-            verum_codegen::llvm::verum_llvm::targets::TargetTriple::create(target)
-        } else {
-            TargetMachine::get_default_triple()
-        };
-        let target = Target::from_triple(&triple)
-            .map_err(|e| anyhow::anyhow!("Failed to get target: {}", e))?;
-
-        // Cap TargetMachine at O2 (Default). O3 (Aggressive) enables
-        // machine-level optimizations that interact badly with our
-        // ptrtoint/inttoptr patterns in the code emitter.
-        // Our pass pipeline (SROA+mem2reg+DSE+ADCE) already provides
-        // the critical optimizations; the TargetMachine just needs O2.
-        // The earlier "RegAllocGreedy/SplitEditor::finish null-deref at
-        // >= O1" theory (task #21) was a MISATTRIBUTION: it reproduced only
-        // on a STRUCTURALLY INVALID module — `verum_string_join` emitted a
-        // loop-header PHI whose entry edge named `alloc` while the real
-        // predecessor was the `result_buf_ok` block that `emit_checked_malloc`
-        // interposes (fixed in runtime.rs). LLVM's PHI-elimination then fed
-        // inconsistent CFG state to the allocator and null-derefed inside
-        // region splitting at high opt levels. On VALID IR the fork's
-        // RegAllocGreedy emits cleanly at O1/O2/O3 (verified standalone via
-        // `llc -O2/-O3` on the PHI-corrected dump). So the emitter needs no
-        // opt-level pin — restore the normal cap-at-O2 policy below.
-        let llvm_opt_level = match opt_level {
-            // GLOBALISEL-NULLMMO-1 (see llvm_lowering.rs): never select
-            // machine code through GlobalISel — clamp 0 to Less so
-            // SelectionDAG runs (the RegBankSelect null-MMO crash).
-            0 => verum_codegen::llvm::verum_llvm::OptimizationLevel::Less,
-            1 => verum_codegen::llvm::verum_llvm::OptimizationLevel::Less,
-            _ => verum_codegen::llvm::verum_llvm::OptimizationLevel::Default,
-        };
-
-        // CPU/features dispatch (#82) — computed by the caller ahead
-        // of the object-cache key derivation and passed in unchanged
-        // (`cpu_str` / `features_str` parameters).
-
-        let target_machine = target
-            .create_target_machine(
-                &triple,
-                cpu_str,
-                features_str,
-                llvm_opt_level,
-                RelocMode::Default,
-                CodeModel::Default,
-            )
-            .ok_or_else(|| anyhow::anyhow!("Failed to create target machine"))?;
-
-        // Run LLVM optimization pass pipeline.
-        // This is CRITICAL for performance — without it, all variables use
-        // alloca+store/load (no SSA promotion, no inlining, no vectorization).
+        use verum_codegen::llvm::verum_llvm::targets::FileType;
         {
             use verum_codegen::llvm::verum_llvm::passes::PassBuilderOptions;
             let pass_options = PassBuilderOptions::create();
-
-            // Build the optimization pipeline string based on opt_level.
-            // mem2reg: promotes alloca→SSA (CRITICAL for performance)
-            // instcombine<no-verify-fixpoint>: algebraic simplification
-            // gvn: global value numbering (CSE)
-            // simplifycfg: control flow simplification
-            // loop-unroll: unroll small loops
-            // sroa: scalar replacement of aggregates
-            // licm: loop invariant code motion
-            // LLVM pass pipeline selection.
-            // Float values are stored directly as f64 through opaque pointers.
-            // Pointer values still use ptrtoint→i64→inttoptr which is incompatible
-            // with SROA/GVN (they lose pointer provenance tracking).
-            // mem2reg + simplifycfg gives 0.93x native C — sufficient for v1.0.
-            // Full O3 (SROA/GVN/DSE/inline) requires storing pointers directly
-            // through opaque pointer allocas (same pattern as the float fix).
-            // Typed alloca storage: f64 stored directly, ptr stored directly with
-            // lazy ptrtoint on load. This preserves LLVM type info for all passes.
-            // mem2reg + simplifycfg = 0.93x native C.
-            // SROA breaks on ptr-heavy List operations (ptrtoint provenance loss).
-            // Full O3 requires typed alloca refactor of instruction.rs.
-            // LLVM optimization pass pipeline.
-            // Typed alloca storage: f64 stored directly, ptr stored directly.
-            // get_register returns native types (PointerValue for ptrs).
-            // This enables all LLVM passes to work correctly.
-            // Run GlobalDCE FIRST to remove dead stdlib functions that may have
-            // invalid IR (broken PHI nodes, unreachable blocks). This prevents
-            // SimplifyCFG from crashing on invalid dead code.
-            // LLVM pass pipeline — conservative due to ptrtoint→i64→inttoptr
-            // pattern used by VBC codegen. This breaks SROA/GVN/instcombine/
-            // early-cse which depend on pointer provenance tracking.
-            // Safe passes: mem2reg (alloca→SSA), simplifycfg (branch cleanup).
-            //
-
-            // Function-level optimization hints (@inline, @cold, @hot, @optimize)
-            // are applied as LLVM function attributes in vbc_lowering.rs.
-            // These are respected automatically by the pass manager for:
-            //  - Code layout (.text.cold sections)
-            //  - Inlining decisions (alwaysinline/noinline/inlinehint)
-            //  - Size optimization (optsize/minsize on cold functions)
-            //  - Per-function target features (target-features/target-cpu)
-            // When the module has arity collisions or skip-body
-            // functions, LLVM function-level passes (mem2reg,
-            // simplifycfg, instcombine) crash with SIGSEGV in
-            // canReplaceOperandWithVariable or TypeFinder due to
-            // null Type* references in redirect-stub instructions.
-            // Restrict to globaldce (module-level dead code
-            // elimination) which is safe — it only removes
-            // unreachable functions without traversing instruction
-            // operands.
+            // Opting out must configure the pass manager itself. LLVM does
+            // not promise to interpret arbitrary function string attributes.
+            if !vectorize {
+                pass_options.set_loop_vectorization(false);
+                pass_options.set_loop_slp_vectorization(false);
+            }
+            if inline_depth != 3 {
+                let threshold = inline_depth
+                    .checked_mul(75)
+                    .and_then(|value| i32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "inline_depth {inline_depth} exceeds the LLVM inliner budget"
+                        )
+                    })?;
+                pass_options.set_inliner_threshold(threshold);
+            }
             let has_ir_issues = lowering.has_arity_collisions();
 
             // #45: VERUM_STRICT_SIGNATURES=1 (CI) refuses to ship a
@@ -1030,30 +815,14 @@ impl<'s> CompilationPipeline<'s> {
                 ));
             }
 
-            // Pass-pipeline STRING selection is hoisted into
-            // `phase_generate_native` (it participates in the
-            // object-cache key) and arrives via the `passes`
-            // parameter.  The tiering rationale lives with the
-            // selection.
-
-            // Conservative degradation: a module carrying arity
-            // collisions contains forward-declared bodies whose
-            // instruction lists the function-level passes must not
-            // walk — drop to the always-inline,globaldce pipeline the
-            // pre-flip default used. Deterministic from the module
-            // inputs, so the object cache stays coherent.
-            let passes: String = if has_ir_issues && passes.contains("default<") {
-                tracing::info!(
-                    "  IR issues detected (arity_collisions={}) — \
-                     degrading '{}' to 'always-inline,globaldce' (#94)",
-                    lowering.has_arity_collisions(),
-                    passes,
-                );
-                "always-inline,globaldce".to_string()
+            // Signature collisions are rejected above by default. Only an
+            // explicit diagnostic opt-out may reach this conservative path.
+            let passes = if has_ir_issues && passes.contains("default<") {
+                tracing::warn!("signature drift in {module_name}, restricting LLVM optimization");
+                "always-inline,globaldce"
             } else {
-                passes.to_string()
+                passes
             };
-            let passes = passes.as_str();
 
             info!("  Running LLVM passes: {}", passes);
             if std::env::var("VERUM_TRACE_PASSES").is_ok() {
@@ -1111,27 +880,13 @@ impl<'s> CompilationPipeline<'s> {
             if roundtrip && std::env::var_os("VERUM_TRACE_PASSES").is_some() {
                 eprintln!("[verum-passes] #98 bitcode round-trip installed a fresh-parsed module");
             }
-            if let Err(e) = lowering
+            lowering
                 .module()
-                .run_passes(&passes, &target_machine, pass_options)
-            {
-                if std::env::var("VERUM_TRACE_PASSES").is_ok() {
-                    eprintln!("[verum-passes] FAILED: {} — falling back to globaldce", e);
-                }
-                // Fall back to just globaldce if full pipeline fails
-                tracing::warn!(
-                    "Full LLVM pass pipeline failed: {} — falling back to globaldce",
-                    e
-                );
-                let fallback_options = PassBuilderOptions::create();
-                if let Err(e2) =
-                    lowering
-                        .module()
-                        .run_passes("globaldce", &target_machine, fallback_options)
-                {
-                    tracing::warn!("GlobalDCE pass also failed: {}", e2);
-                }
-            }
+                .run_passes(passes, target_machine, pass_options)
+                .map_err(|error| anyhow::anyhow!(
+                    "LLVM optimization failed for module {module_name} on {} with pipeline {passes:?}: {error}",
+                    target_settings.triple
+                ))?;
         }
 
         // VERUM_DUMP_IR=1 — dump LLVM IR after optimization passes.
@@ -1551,12 +1306,18 @@ impl<'s> CompilationPipeline<'s> {
             let project_config = ProjectConfig::load_from_file(&verum_toml)
                 .with_context(|| format!("Failed to load {}", verum_toml.display()))?;
 
-            // Get linker config for the specified profile
-            let output_path = PathBuf::new(); // Placeholder - will be set by caller
-            project_config.to_linking_config(profile, output_path)
+            project_config.linker_for_codegen(
+                profile,
+                self.session
+                    .options()
+                    .target_triple
+                    .as_ref()
+                    .map(|t| t.as_str()),
+            )
         } else {
-            // Use default configuration
-            Ok(LinkingConfig::default())
+            let mut config = LinkingConfig::default();
+            apply_target_triple_to_linker_config(self.session.options(), &mut config)?;
+            Ok(config)
         }
     }
 
@@ -1679,50 +1440,19 @@ fn apply_strip_options_to_linker_config(
         linker_config.strip_debug_only || options.strip_debug;
 }
 
-/// Wire the resolved target triple (`CompilerOptions.target_triple` —
-/// already CLI `--target` > `[llvm].target_triple` manifest precedence,
-/// see `verum_cli::commands::build`) into the LINKING config, and keep
-/// `no_libc_config` in lock-step with it (T0123).
-///
-/// Pre-fix, `LinkingConfig.target_triple` on the config this function
-/// receives was populated ONLY from a *different*, linker-only
-/// manifest key (`[linker].target`, via
-/// `ProjectConfig::to_linking_config`) or left `None` by
-/// `LinkingConfig::default()` — never from `--target`, even though
-/// `--target` already drives the LLVM module triple (the T0123
-/// module-triple fix, `a03717cf5`) and the Metal-framework gate a few
-/// lines below `phase_generate_native`'s call site. A CLI-only cross
-/// build — no `Verum.toml`, or one that doesn't set `[linker].target`,
-/// which is the common case — therefore reached `system_link_direct`
-/// (phases/linking.rs) with `target_triple: None` (so `--target=`
-/// never reached `cc`) and `no_libc_config:
-/// Some(NoLibcConfig::for_host())` (so the no-libc entry point,
-/// `-nostdlib` flags and allowed libraries were the HOST's, not the
-/// requested target's). That is exactly the host-gate miscompile
-/// AGENTS.md's no-libc invariant forbids, at the linking boundary
-/// rather than codegen.
-///
-/// Mirrors `LinkerTomlConfig::to_linking_config` (linker_config.rs)
-/// exactly — the same `Platform::from_triple(..).unwrap_or_else(
-/// Platform::host)` derivation — so a CLI `--target` and a manifest
-/// `[linker].target` agree on `no_libc_config` for the same triple.
-/// The CLI value wins when both are present, consistent with how
-/// `link_executable` and the Metal-framework gate (both a few lines
-/// below the call site) already treat `options.target_triple` as
-/// authoritative over any manifest linker setting. A no-op when
-/// `--target` is absent: `linker_config` is left exactly as
-/// `load_linker_config` and the LTO/strip wiring above produced it.
+/// Keep the CLI target and its no-libc ABI together for builds without a manifest.
 fn apply_target_triple_to_linker_config(
     options: &crate::options::CompilerOptions,
     linker_config: &mut LinkingConfig,
-) {
+) -> Result<()> {
     use verum_codegen::link::{NoLibcConfig, Platform};
 
     if let Some(ref triple) = options.target_triple {
+        let platform = Platform::for_target(triple.as_str())?;
         linker_config.target_triple = Some(triple.clone());
-        let platform = Platform::from_triple(triple.as_str()).unwrap_or_else(Platform::host);
         linker_config.no_libc_config = Some(NoLibcConfig::for_platform(platform));
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1810,6 +1540,8 @@ mod target_triple_wiring_tests {
             ("x86_64-unknown-linux-gnu", Platform::Linux),
             ("aarch64-apple-darwin", Platform::MacOS),
             ("x86_64-pc-windows-msvc", Platform::Windows),
+            ("riscv64-unknown-elf", Platform::Embedded),
+            ("armv7-none-eabi", Platform::Embedded),
         ];
         for (triple, expected_platform) in cases {
             // Start from the host-derived default — the exact starting
@@ -1819,7 +1551,7 @@ mod target_triple_wiring_tests {
             let mut opts = CompilerOptions::default();
             opts.target_triple = Some(Text::from(*triple));
 
-            apply_target_triple_to_linker_config(&opts, &mut linker);
+            apply_target_triple_to_linker_config(&opts, &mut linker).unwrap();
 
             assert_eq!(
                 linker.target_triple.as_ref().map(|t| t.as_str()),
@@ -1851,7 +1583,7 @@ mod target_triple_wiring_tests {
             "precondition: default CompilerOptions has no --target"
         );
 
-        apply_target_triple_to_linker_config(&opts, &mut linker);
+        apply_target_triple_to_linker_config(&opts, &mut linker).unwrap();
 
         assert_eq!(
             linker.target_triple.as_ref().map(|t| t.as_str()),
@@ -1882,7 +1614,7 @@ mod target_triple_wiring_tests {
         let mut opts = CompilerOptions::default();
         opts.target_triple = Some(Text::from("x86_64-unknown-linux-gnu"));
 
-        apply_target_triple_to_linker_config(&opts, &mut linker);
+        apply_target_triple_to_linker_config(&opts, &mut linker).unwrap();
 
         assert_eq!(
             linker.target_triple.as_ref().map(|t| t.as_str()),
@@ -1896,4 +1628,3 @@ mod target_triple_wiring_tests {
         );
     }
 }
-

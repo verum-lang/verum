@@ -191,6 +191,7 @@ fn native_with_ir(
             let engine = executable
                 .create_jit_execution_engine(OptimizationLevel::None)
                 .expect("JIT");
+            let executable = engine.module();
             // Catch byte requests before verum_alloc rounds to OS pages or
             // refills an arena. The aligned CBGR body still builds its header.
             for name in ALLOCATORS {

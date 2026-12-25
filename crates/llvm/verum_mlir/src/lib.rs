@@ -27,7 +27,7 @@ pub mod utility;
 pub use self::{
     context::{Context, ContextRef},
     error::Error,
-    execution_engine::ExecutionEngine,
+    execution_engine::{ExecutionEngine, PackedSignature, PackedType, packed_signatures},
     string_ref::StringRef,
 };
 
@@ -283,3 +283,5 @@ mod tests {
         insta::assert_snapshot!(module.as_operation());
     }
 }
+
+pub use verum_mlir_sys::MLIR_VERSION;

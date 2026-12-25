@@ -50,7 +50,7 @@ fn test_enumerate_color_datatype() {
         .variant("Red", vec![])
         .variant("Green", vec![])
         .variant("Blue", vec![])
-        .finish();
+        .finish().unwrap();
 
     // Create a Color variable
     let c = Datatype::new_const("c", &color_dt.sort);
@@ -90,7 +90,7 @@ fn test_enumerate_day_of_week() {
         .variant("Friday", vec![])
         .variant("Saturday", vec![])
         .variant("Sunday", vec![])
-        .finish();
+        .finish().unwrap();
 
     let d = Datatype::new_const("today", &day_dt.sort);
     let monday = Datatype::fresh_const("Monday", &day_dt.sort);
@@ -116,7 +116,7 @@ fn test_enumerate_traffic_light() {
         .variant("Red", vec![])
         .variant("Yellow", vec![])
         .variant("Green", vec![])
-        .finish();
+        .finish().unwrap();
 
     let light = Datatype::new_const("light", &light_dt.sort);
     let green = Datatype::fresh_const("Green", &light_dt.sort);
@@ -143,7 +143,7 @@ fn test_enumerate_card_suit() {
         .variant("Diamonds", vec![])
         .variant("Clubs", vec![])
         .variant("Spades", vec![])
-        .finish();
+        .finish().unwrap();
 
     let suit = Datatype::new_const("suit", &suit_dt.sort);
     let hearts = Datatype::fresh_const("Hearts", &suit_dt.sort);
@@ -175,7 +175,7 @@ fn test_enumerate_singleton_sort() {
     // Define Unit: Unit (single constructor)
     let unit_dt = DatatypeBuilder::new("Unit")
         .variant("Unit", vec![])
-        .finish();
+        .finish().unwrap();
 
     let u = Datatype::new_const("u", &unit_dt.sort);
     let unit_val = Datatype::fresh_const("Unit", &unit_dt.sort);
@@ -200,7 +200,7 @@ fn test_enumerate_binary_choice() {
     let choice_dt = DatatypeBuilder::new("BinaryChoice")
         .variant("Yes", vec![])
         .variant("No", vec![])
-        .finish();
+        .finish().unwrap();
 
     let choice = Datatype::new_const("choice", &choice_dt.sort);
     let yes = Datatype::fresh_const("Yes", &choice_dt.sort);
@@ -227,7 +227,7 @@ fn test_enumerate_direction() {
         .variant("South", vec![])
         .variant("East", vec![])
         .variant("West", vec![])
-        .finish();
+        .finish().unwrap();
 
     let dir = Datatype::new_const("dir", &dir_dt.sort);
     let north = Datatype::fresh_const("North", &dir_dt.sort);
@@ -255,7 +255,7 @@ fn test_enumerate_state_machine() {
         .variant("Paused", vec![])
         .variant("Stopped", vec![])
         .variant("Error", vec![])
-        .finish();
+        .finish().unwrap();
 
     let state = Datatype::new_const("state", &state_dt.sort);
     let init = Datatype::fresh_const("Init", &state_dt.sort);

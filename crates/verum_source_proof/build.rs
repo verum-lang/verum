@@ -43,7 +43,7 @@ fn main() {
         hash.update(bytes);
     }
     println!(
-        "cargo:rustc-env=VERUM_SOURCE_ELABORATOR={:x}",
-        hash.finalize()
+        "cargo:rustc-env=VERUM_SOURCE_ELABORATOR={}",
+        hex::encode(hash.finalize())
     );
 }

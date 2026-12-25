@@ -77,14 +77,18 @@ impl Interpolant {
         solver.assert(&self.source.formula_a);
         solver.assert(self.formula.not());
         let a_implies_i = solver.check() == SatResult::Unsat;
-        solver.pop(1);
+        solver
+            .pop(1)
+            .map_err(|error| Text::from(format!("Z3 scope restoration: {error}")))?;
 
         // Check: I ∧ B ⇒ ⊥
         solver.push();
         solver.assert(&self.formula);
         solver.assert(&self.source.formula_b);
         let i_and_b_unsat = solver.check() == SatResult::Unsat;
-        solver.pop(1);
+        solver
+            .pop(1)
+            .map_err(|error| Text::from(format!("Z3 scope restoration: {error}")))?;
 
         if !a_implies_i {
             return Err(Text::from(
@@ -284,10 +288,10 @@ impl InterpolationEngine {
     /// Without this wiring the field would be inert: Z3 would run
     /// to its native limit (effectively unlimited) regardless of
     /// what callers configured.
-    fn fresh_solver(&self) -> Solver {
+    fn fresh_solver(&self) -> Result<Solver, Text> {
         let solver = Solver::new();
-        self.apply_timeout_only(&solver);
-        solver
+        self.apply_timeout_only(&solver)?;
+        Ok(solver)
     }
 
     /// Apply only the configured timeout to `solver` via a fresh
@@ -298,12 +302,13 @@ impl InterpolationEngine {
     /// algorithm-specific options arrive in the same call —
     /// `Solver::set_params` replaces the entire param set, so two
     /// separate calls would lose whichever came first.
-    fn apply_timeout_only(&self, solver: &Solver) {
+    fn apply_timeout_only(&self, solver: &Solver) -> Result<(), Text> {
         if self.config.timeout_ms.is_some() {
             let mut params = z3::Params::new();
             self.apply_timeout_into(&mut params);
-            solver.set_params(&params);
+            solver.set_params(&params).map_err(|error| Text::from(format!("Z3 parameters: {error}")))?;
         }
+        Ok(())
     }
 
     /// Mix the configured timeout into an already-constructed
@@ -327,7 +332,7 @@ impl InterpolationEngine {
         let start = Instant::now();
 
         // Check if A ∧ B is unsatisfiable
-        let solver = self.fresh_solver();
+        let solver = self.fresh_solver()?;
         solver.assert(a);
         solver.assert(b);
 
@@ -417,7 +422,9 @@ impl InterpolationEngine {
         let mut params = z3::Params::new();
         params.set_bool("proof", true);
         self.apply_timeout_into(&mut params);
-        solver.set_params(&params);
+        solver
+            .set_params(&params)
+            .map_err(|error| Text::from(format!("Z3 parameters: {error}")))?;
 
         solver.assert(a);
         solver.assert(b);
@@ -468,7 +475,7 @@ impl InterpolationEngine {
         // Model-based interpolation using quantifier elimination
 
         // Step 1: Get model for A (since A ∧ B is UNSAT, ¬B satisfies A)
-        let solver_a = self.fresh_solver();
+        let solver_a = self.fresh_solver()?;
         solver_a.assert(a);
         solver_a.assert(b.not());
 
@@ -682,8 +689,8 @@ impl InterpolationEngine {
 
         // MEMORY FIX: Reuse solvers instead of creating new ones in loop
         // Each Solver::new() allocates ~500KB that accumulates without cleanup
-        let solver_a = self.fresh_solver();
-        let solver_b = self.fresh_solver();
+        let solver_a = self.fresh_solver()?;
+        let solver_b = self.fresh_solver()?;
 
         for _ in 0..MAX_ITERATIONS {
             // Refine from A side - use push/pop for incremental solving
@@ -727,7 +734,7 @@ impl InterpolationEngine {
         const MAX_ITERATIONS: usize = 20;
 
         // MEMORY FIX: Create solver once, reuse with reset()
-        let solver = self.fresh_solver();
+        let solver = self.fresh_solver()?;
 
         for _ in 0..MAX_ITERATIONS {
             solver.reset(); // Clear previous state

@@ -1,5 +1,4 @@
-#[allow(deprecated)]
-use verum_llvm_sys::core::LLVMGetElementAsConstant;
+use verum_llvm_sys::core::LLVMGetAggregateElement;
 use verum_llvm_sys::core::{
     LLVMConstExtractElement, LLVMConstInsertElement, LLVMConstShuffleVector,
     LLVMIsAConstantDataVector, LLVMIsAConstantVector,
@@ -119,15 +118,20 @@ impl<'ctx> VectorValue<'ctx> {
         self.vec_value.replace_all_uses_with(other.as_value_ref())
     }
 
-    /// Returns the element at `index` as a constant. LLVM returns a zero-initialized
-    /// value if the index is out of bounds (no error is raised).
-    #[allow(deprecated)]
-    pub fn get_element_as_constant(self, index: u32) -> BasicValueEnum<'ctx> {
-        unsafe { BasicValueEnum::new(LLVMGetElementAsConstant(self.as_value_ref(), index)) }
+    /// Read a constant lane within the known vector width. For a scalable
+    /// vector, only the guaranteed minimum number of lanes is addressable here.
+    pub fn get_element_as_constant(self, index: u32) -> Option<BasicValueEnum<'ctx>> {
+        if !self.is_const() || index >= self.get_type().get_size() {
+            return None;
+        }
+        // SAFETY: The value is a constant vector and the index is in bounds.
+        let elem = unsafe { LLVMGetAggregateElement(self.as_value_ref(), index) };
+        if elem.is_null() {
+            return None;
+        }
+        // SAFETY: The non-null result is an element of the vector.
+        Some(unsafe { BasicValueEnum::new(elem) })
     }
-
-    // Note: const_select was removed because LLVMConstSelect was removed in LLVM 17+.
-    // Use Builder::build_select instead.
 
     // SubTypes: <V: VectorValue<T, Const>> self: V, right: V, mask: V -> V
     pub fn const_shuffle_vector(

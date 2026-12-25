@@ -1,7 +1,6 @@
 // Copyright 2023 Daan Vanoverloop
 // See the COPYRIGHT file at the top-level directory of this distribution.
 //
-
 // Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
 // http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
@@ -28,22 +27,22 @@
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let keeper: RecordKeeper = TableGenParser::new()
-//!  .add_source(
-//!  r#"
-//!  def A {
-//!  int i = 5;
-//!  }
-//!  "#,
-//!  )?
-//!  .parse()?;
+//!     .add_source(
+//!         r#"
+//!         def A {
+//!             int i = 5;
+//!         }
+//!         "#,
+//!     )?
+//!     .parse()?;
 //! if let Err(e) = keeper.def("A").unwrap().string_value("i") {
-//!  println!("{}", e);
-//!  // invalid conversion from Int to alloc::string::String
+//!     println!("{}", e);
+//!     // invalid conversion from Int to alloc::string::String
 //!
-//!  println!("{}", e.add_source_info(keeper.source_info()));
-//!  // error: invalid conversion from Int to alloc::string::String
-//!  // int a = test;
-//!  // ^
+//!     println!("{}", e.add_source_info(keeper.source_info()));
+//!     // error: invalid conversion from Int to alloc::string::String
+//!     //   int a = test;
+//!     //       ^
 //! }
 //! # Ok(())
 //! # }
@@ -89,6 +88,8 @@ pub enum TableGenError {
     InvalidUtf8Str(#[from] Utf8Error),
     #[error("invalid UTF-8 string")]
     InvalidUtf8String(#[from] FromUtf8Error),
+    #[error("expected one TableGen source, got {0}. Use include directives for multiple files")]
+    MainSourceCount(usize),
     #[error("failed to parse TableGen source")]
     Parse,
     #[error("expected field {0} in record")]

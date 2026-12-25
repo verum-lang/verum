@@ -124,6 +124,27 @@ fn incompatible_main_and_process_start_addresses_never_reach_lookup() {
 }
 
 #[test]
+fn rejects_a_foreign_layout_inherited_during_linking_before_mcjit() {
+    let context = Context::create();
+    let destination = image(&context, "define i64 @entry() { ret i64 1 }");
+    let source = image(
+        &context,
+        r#"target datalayout = "E-p:32:32-i64:64-n8:16:32:64"
+           define i64 @other() { ret i64 2 }"#,
+    );
+    assert!(destination.get_data_layout().as_str().to_bytes().is_empty());
+    destination.link_in_module(source).unwrap();
+    let signature = context.i64_type().fn_type(&[], false);
+    let error = jit::prepare(destination, &[("entry", signature)]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("JIT data layout does not match the host"),
+        "{error}"
+    );
+}
+
+#[test]
 fn rejects_cross_target_and_live_thread_local_before_mcjit() {
     let context = Context::create();
     let signature = context.i64_type().fn_type(&[], false);

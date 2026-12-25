@@ -574,7 +574,6 @@ impl ValueRange {
     /// Returns true if a >= b holds for all possible values.
     /// Uses Z3 to check if NOT(a >= b) is UNSAT.
     fn smt_check_ge(a: &Expression, b: &Expression) -> bool {
-        
         use z3::{Params, SatResult, Solver};
 
         let solver = Solver::new();
@@ -597,7 +596,10 @@ impl ValueRange {
         // Set short timeout for quick decisions
         let mut params = Params::new();
         params.set_u32("timeout", 100); // 100ms timeout
-        solver.set_params(&params);
+        if solver.set_params(&params).is_err() {
+            // Keep the runtime bounds check unless the solver is configured.
+            return false;
+        }
 
         matches!(solver.check(), SatResult::Unsat)
     }
@@ -606,7 +608,6 @@ impl ValueRange {
     ///
     /// Returns true if a <= b holds for all possible values.
     fn smt_check_le(a: &Expression, b: &Expression) -> bool {
-        
         use z3::{Params, SatResult, Solver};
 
         let solver = Solver::new();
@@ -629,7 +630,10 @@ impl ValueRange {
         // Set short timeout for quick decisions
         let mut params = Params::new();
         params.set_u32("timeout", 100); // 100ms timeout
-        solver.set_params(&params);
+        if solver.set_params(&params).is_err() {
+            // Keep the runtime bounds check unless the solver is configured.
+            return false;
+        }
 
         matches!(solver.check(), SatResult::Unsat)
     }
@@ -1250,7 +1254,11 @@ impl BoundsCheckEliminator {
         // Set timeout for solver
         let mut params = z3::Params::new();
         params.set_u32("timeout", 1000); // 1 second timeout
-        solver.set_params(&params);
+        solver
+            .set_params(&params)
+            .map_err(|error| BoundsError::Internal {
+                message: format!("Z3 parameters: {error}").into(),
+            })?;
 
         match solver.check() {
             SatResult::Unsat => {

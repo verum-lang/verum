@@ -31,20 +31,39 @@ pub fn assert<'c>(
 }
 
 /// Creates a `cf.br` operation.
-pub fn br<'c>(
+///
+/// # Safety
+///
+/// Keep each destination block alive until the branch no longer refers to it.
+/// Attaching all blocks to the same region before creating the branch ensures
+/// joint ownership as long as they remain in that region.
+///
+/// ```compile_fail,E0133
+/// use verum_mlir::{dialect::cf, ir::{Block, Location, Operation}};
+/// fn dangling<'c>(loc: Location<'c>) -> Operation<'c> {
+///     cf::br(&Block::new(&[]), &[], loc)
+/// }
+/// ```
+pub unsafe fn br<'c>(
     successor: &Block<'c>,
     destination_operands: &[Value<'c, '_>],
     location: Location<'c>,
 ) -> Operation<'c> {
-    OperationBuilder::new("cf.br", location)
-        .add_operands(destination_operands)
-        .add_successors(&[successor])
+    let builder = OperationBuilder::new("cf.br", location).add_operands(destination_operands);
+    // SAFETY: the caller keeps the destination blocks alive for this branch.
+    unsafe { builder.add_successors(&[successor]) }
         .build()
         .expect("valid operation")
 }
 
 /// Creates a `cf.cond_br` operation.
-pub fn cond_br<'c>(
+///
+/// # Safety
+///
+/// Keep each destination block alive until the branch no longer refers to it.
+/// Attaching all blocks to the same region before creating the branch ensures
+/// joint ownership as long as they remain in that region.
+pub unsafe fn cond_br<'c>(
     context: &'c Context,
     condition: Value<'c, '_>,
     true_successor: &Block<'c>,
@@ -53,7 +72,7 @@ pub fn cond_br<'c>(
     false_successor_operands: &[Value<'c, '_>],
     location: Location<'c>,
 ) -> Operation<'c> {
-    OperationBuilder::new("cf.cond_br", location)
+    let builder = OperationBuilder::new("cf.cond_br", location)
         .add_attributes(&[(
             Identifier::new(context, "operand_segment_sizes"),
             DenseI32ArrayAttribute::new(
@@ -72,14 +91,21 @@ pub fn cond_br<'c>(
                 .chain(true_successor_operands.iter().copied())
                 .chain(false_successor_operands.iter().copied())
                 .collect::<Vec<_>>(),
-        )
-        .add_successors(&[true_successor, false_successor])
+        );
+    // SAFETY: the caller keeps the destination blocks alive for this branch.
+    unsafe { builder.add_successors(&[true_successor, false_successor]) }
         .build()
         .expect("valid operation")
 }
 
 /// Creates a `cf.switch` operation.
-pub fn switch<'c>(
+///
+/// # Safety
+///
+/// Keep each destination block alive until the branch no longer refers to it.
+/// Attaching all blocks to the same region before creating the branch ensures
+/// joint ownership as long as they remain in that region.
+pub unsafe fn switch<'c>(
     context: &'c Context,
     case_values: &[i64],
     flag: Value<'c, '_>,
@@ -93,7 +119,7 @@ pub fn switch<'c>(
         .chain(case_destinations.iter().copied())
         .unzip();
 
-    Ok(OperationBuilder::new("cf.switch", location)
+    let builder = OperationBuilder::new("cf.switch", location)
         .add_attributes(&[
             (
                 Identifier::new(context, "case_values"),
@@ -138,8 +164,9 @@ pub fn switch<'c>(
                 .into_iter()
                 .chain(operands.into_iter().flatten().copied())
                 .collect::<Vec<_>>(),
-        )
-        .add_successors(&destinations)
+        );
+    // SAFETY: the caller keeps the destination blocks alive for this branch.
+    Ok(unsafe { builder.add_successors(&destinations) }
         .build()
         .expect("valid operation"))
 }
@@ -217,8 +244,10 @@ mod tests {
             StringAttribute::new(&context, "foo"),
             TypeAttribute::new(FunctionType::new(&context, &[], &[]).into()),
             {
-                let block = Block::new(&[]);
-                let dest_block = Block::new(&[(index_type, location)]);
+                let region = Region::new();
+                let block = region.append_block(Block::new(&[]));
+                let dest_block = region.append_block(Block::new(&[(index_type, location)]));
+
                 let operand = block
                     .append_operation(index::constant(
                         &context,
@@ -228,13 +257,11 @@ mod tests {
                     .result(0)
                     .unwrap();
 
-                block.append_operation(br(&dest_block, &[operand.into()], location));
+                // SAFETY: the region already owns the source and destination.
+                block.append_operation(unsafe { br(&dest_block, &[operand.into()], location) });
 
                 dest_block.append_operation(func::r#return(&[], location));
 
-                let region = Region::new();
-                region.append_block(block);
-                region.append_block(dest_block);
                 region
             },
             &[],
@@ -259,9 +286,10 @@ mod tests {
             StringAttribute::new(&context, "foo"),
             TypeAttribute::new(FunctionType::new(&context, &[], &[]).into()),
             {
-                let block = Block::new(&[]);
-                let true_block = Block::new(&[(index_type, location)]);
-                let false_block = Block::new(&[(index_type, location)]);
+                let region = Region::new();
+                let block = region.append_block(Block::new(&[]));
+                let true_block = region.append_block(Block::new(&[(index_type, location)]));
+                let false_block = region.append_block(Block::new(&[(index_type, location)]));
 
                 let operand = block
                     .append_operation(index::constant(
@@ -285,23 +313,22 @@ mod tests {
                     .unwrap()
                     .into();
 
-                block.append_operation(cond_br(
-                    &context,
-                    condition,
-                    &true_block,
-                    &false_block,
-                    &[operand],
-                    &[operand],
-                    location,
-                ));
+                // SAFETY: both destinations remain in the source region.
+                block.append_operation(unsafe {
+                    cond_br(
+                        &context,
+                        condition,
+                        &true_block,
+                        &false_block,
+                        &[operand],
+                        &[operand],
+                        location,
+                    )
+                });
 
                 true_block.append_operation(func::r#return(&[], location));
                 false_block.append_operation(func::r#return(&[], location));
 
-                let region = Region::new();
-                region.append_block(block);
-                region.append_block(true_block);
-                region.append_block(false_block);
                 region
             },
             &[],
@@ -326,10 +353,11 @@ mod tests {
             StringAttribute::new(&context, "foo"),
             TypeAttribute::new(FunctionType::new(&context, &[], &[]).into()),
             {
-                let block = Block::new(&[]);
-                let default_block = Block::new(&[(i32_type, location)]);
-                let first_block = Block::new(&[(i32_type, location)]);
-                let second_block = Block::new(&[(i32_type, location)]);
+                let region = Region::new();
+                let block = region.append_block(Block::new(&[]));
+                let default_block = region.append_block(Block::new(&[(i32_type, location)]));
+                let first_block = region.append_block(Block::new(&[(i32_type, location)]));
+                let second_block = region.append_block(Block::new(&[(i32_type, location)]));
 
                 let operand = block
                     .append_operation(arith::constant(
@@ -342,15 +370,18 @@ mod tests {
                     .into();
 
                 block.append_operation(
-                    switch(
-                        &context,
-                        &[0, 1],
-                        operand,
-                        i32_type,
-                        (&default_block, &[operand]),
-                        &[(&first_block, &[operand]), (&second_block, &[operand])],
-                        location,
-                    )
+                    // SAFETY: every destination remains in the source region.
+                    unsafe {
+                        switch(
+                            &context,
+                            &[0, 1],
+                            operand,
+                            i32_type,
+                            (&default_block, &[operand]),
+                            &[(&first_block, &[operand]), (&second_block, &[operand])],
+                            location,
+                        )
+                    }
                     .unwrap(),
                 );
 
@@ -358,11 +389,6 @@ mod tests {
                 first_block.append_operation(func::r#return(&[], location));
                 second_block.append_operation(func::r#return(&[], location));
 
-                let region = Region::new();
-                region.append_block(block);
-                region.append_block(default_block);
-                region.append_block(first_block);
-                region.append_block(second_block);
                 region
             },
             &[],

@@ -1,14 +1,13 @@
 //! Integer values in LLVM.
 //!
-//! Note: In LLVM 17+, many const_* operations were removed from the C API.
-//! Constant folding is now done automatically by instruction builders.
-//! Use Builder::build_int_* methods instead of const_* methods.
+//! Use the integer instruction builders for operations such as multiplication.
+//! LLVM performs constant folding there, including for values wider than 64 bits.
 
 use verum_llvm_sys::core::{
     LLVMConstAdd, LLVMConstBitCast, LLVMConstIntGetSExtValue, LLVMConstIntGetZExtValue,
-    LLVMConstIntToPtr, LLVMConstMul, LLVMConstNSWAdd, LLVMConstNSWMul, LLVMConstNSWNeg,
-    LLVMConstNSWSub, LLVMConstNUWAdd, LLVMConstNUWMul, LLVMConstNUWSub, LLVMConstNeg, LLVMConstNot,
-    LLVMConstSub, LLVMConstTrunc, LLVMConstTruncOrBitCast, LLVMConstXor, LLVMIsAConstantInt,
+    LLVMConstIntToPtr, LLVMConstNSWAdd, LLVMConstNSWNeg, LLVMConstNSWSub, LLVMConstNUWAdd,
+    LLVMConstNUWSub, LLVMConstNeg, LLVMConstNot, LLVMConstSub, LLVMConstTrunc,
+    LLVMConstTruncOrBitCast, LLVMConstXor, LLVMIsAConstantInt,
 };
 
 use verum_llvm_sys::prelude::LLVMValueRef;
@@ -114,27 +113,6 @@ impl<'ctx> IntValue<'ctx> {
     pub fn const_nuw_sub(self, rhs: IntValue<'ctx>) -> Self {
         unsafe { IntValue::new(LLVMConstNUWSub(self.as_value_ref(), rhs.as_value_ref())) }
     }
-
-    pub fn const_mul(self, rhs: IntValue<'ctx>) -> Self {
-        unsafe { IntValue::new(LLVMConstMul(self.as_value_ref(), rhs.as_value_ref())) }
-    }
-
-    pub fn const_nsw_mul(self, rhs: IntValue<'ctx>) -> Self {
-        unsafe { IntValue::new(LLVMConstNSWMul(self.as_value_ref(), rhs.as_value_ref())) }
-    }
-
-    pub fn const_nuw_mul(self, rhs: IntValue<'ctx>) -> Self {
-        unsafe { IntValue::new(LLVMConstNUWMul(self.as_value_ref(), rhs.as_value_ref())) }
-    }
-
-    // Note: const_and, const_or, const_shl, const_rshr, const_ashr, const_cast,
-    // const_s_extend, const_z_ext, const_s_extend_or_bit_cast, const_z_ext_or_bit_cast,
-    // const_unsigned_to_float, const_signed_to_float, const_int_compare, and const_select
-    // were removed because the underlying LLVM C API functions were removed in LLVM 17+.
-    //
-
-    // Use Builder::build_and, build_or, build_left_shift, build_right_shift, etc. instead.
-    // These will automatically constant-fold when given constant operands.
 
     pub fn const_xor(self, rhs: IntValue<'ctx>) -> Self {
         unsafe { IntValue::new(LLVMConstXor(self.as_value_ref(), rhs.as_value_ref())) }

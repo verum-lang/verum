@@ -9,11 +9,9 @@
 # Verum AOT uses LLD programmatically (via lld C++ API) for user binaries.
 [target.x86_64-pc-windows-msvc]
 linker = "lld-link"
-rustflags = ["-C", "link-arg=/libpath:llvm/install/lib"]
 
 [target.aarch64-pc-windows-msvc]
 linker = "lld-link"
-rustflags = ["-C", "link-arg=/libpath:llvm/install/lib"]
 
 # Static CRT for the verum binary only (proc-macros are DLLs and need dynamic CRT).
 # Set via RUSTFLAGS or profile override; cargo config applies to all crate types.

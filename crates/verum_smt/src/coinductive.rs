@@ -750,7 +750,7 @@ impl CoinductiveChecker {
 
         // Create Z3 context for verification
         let ctx = Context::new();
-        let solver = ctx.solver();
+        let solver = ctx.solver()?;
         let mut translator = Translator::new(&ctx);
 
         // For each destructor, verify observational equivalence
@@ -797,7 +797,7 @@ impl CoinductiveChecker {
                 solver.assert(equality_bool.not());
 
                 let result = ctx.check(&solver);
-                solver.pop(1);
+                solver.pop(1)?;
 
                 match result {
                     z3::SatResult::Unsat => {
@@ -1450,7 +1450,7 @@ impl<'a> BisimulationChecker<'a> {
     fn check_equality(&self, left: &Expr, right: &Expr) -> Result<bool, VerificationError> {
         use crate::translate::Translator;
 
-        let solver = self.ctx.solver();
+        let solver = self.ctx.solver()?;
         let mut translator = Translator::new(&self.ctx);
 
         // Translate both expressions
@@ -1468,7 +1468,7 @@ impl<'a> BisimulationChecker<'a> {
         solver.assert(equality.not());
 
         let result = self.ctx.check(&solver);
-        solver.pop(1);
+        solver.pop(1)?;
 
         match result {
             z3::SatResult::Unsat => Ok(true), // Equality proven
@@ -1708,7 +1708,7 @@ impl ObservationEquivalence {
 
             // Check if observations are equal
             let ctx = crate::context::Context::new();
-            let solver = ctx.solver();
+            let solver = ctx.solver()?;
             let mut translator = crate::translate::Translator::new(&ctx);
 
             let left_z3 = translator.translate_expr(&left_obs)?;
@@ -1723,7 +1723,7 @@ impl ObservationEquivalence {
             solver.assert(equality.not());
 
             let result = ctx.check(&solver);
-            solver.pop(1);
+            solver.pop(1)?;
 
             match result {
                 z3::SatResult::Unsat => continue, // Equal, check next observer

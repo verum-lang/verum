@@ -13,14 +13,11 @@ verum_mlir_macro::dialect! {
     include_directories: ["mlir/Dialect/Affine"],
 }
 
-/* Disabled: tblgen produces "error: invalid conversion from Invalid to alloc::string::String"
-   when generating the AMDGPU dialect bindings. Likely an upstream tblgen codegen bug.
 verum_mlir_macro::dialect! {
     name: "amdgpu",
     files: ["IR/AMDGPU.td", "Transforms/Passes.td"],
     include_directories: ["mlir/Dialect/AMDGPU"],
 }
-*/
 
 verum_mlir_macro::dialect! {
     name: "arith",
@@ -47,11 +44,6 @@ verum_mlir_macro::dialect! {
     name: "async",
     files: ["AsyncDialect.td", "AsyncOps.td", "AsyncTypes.td"],
     include_directories: ["mlir/Dialect/Async/IR"],
-}
-
-verum_mlir_macro::dialect! {
-    name: "amx",
-    files: ["mlir/Dialect/AMX/AMX.td"],
 }
 
 verum_mlir_macro::dialect! {
@@ -154,7 +146,12 @@ verum_mlir_macro::dialect! {
 
 verum_mlir_macro::dialect! {
     name: "linalg",
-    files: ["mlir/Dialect/Linalg/IR/LinalgOps.td"],
+    files: [
+        "IR/LinalgOps.td",
+        "IR/LinalgStructuredOps.td",
+        "IR/LinalgRelayoutOps.td",
+    ],
+    include_directories: ["mlir/Dialect/Linalg"],
 }
 
 verum_mlir_macro::dialect! {
@@ -194,8 +191,8 @@ verum_mlir_macro::dialect! {
 }
 
 verum_mlir_macro::dialect! {
-    name: "x86vector",
-    files: ["mlir/Dialect/X86Vector/X86Vector.td"],
+    name: "x86",
+    files: ["mlir/Dialect/X86/X86.td"],
 }
 
 #[cfg(test)]

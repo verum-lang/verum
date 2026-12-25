@@ -27,48 +27,47 @@ anyhow = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 colored = { workspace = true }
-indicatif = "0.18.3"
+indicatif = "0.18.6"
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
-walkdir = "2.5"
+walkdir = "3.1.1"
 glob = { workspace = true }
-notify = "8.2.0"
-semver = "1.0"
-tempfile = "3.14"
+notify = "9.0.1"
+semver = "1.0.28"
+tempfile = "3.27.0"
 sha2 = { workspace = true }
 blake3 = { workspace = true }
-bincode = "2.0.1"
-crossbeam-channel = "0.5"
+crossbeam-channel = "0.5.17"
 rayon = { workspace = true }
 num_cpus = "1.17.0"
-is-terminal = "0.4"
-ctrlc = "3.4"
+is-terminal = "0.4.17"
+ctrlc = "3.5.4"
 
 # Package management
-reqwest = { version = "0.12", features = ["blocking", "json", "multipart", "stream"] }
-ed25519-dalek = { version = "2.2.0", features = ["serde"] }
-tar = "0.4"
-flate2 = "1.1.5"
-hex = "0.4"
-dirs = "6.0.0"
+reqwest = { version = "0.13.5", features = ["blocking", "json", "multipart", "stream"] }
+ed25519-dalek = { version = "3.0.0", features = ["serde"] }
+tar = "0.4.47"
+flate2 = "1.1.11"
+hex = "0.4.3"
+dirs = "7.0.0"
 petgraph = { workspace = true }  # For dependency graph
 pubgrub = "0.4.0"  # P4.1 — PubGrub algorithm for dependency resolution
 tokio = { workspace = true, features = ["full"] }
-async-trait = "0.1"
-chrono = "0.4.42"
+async-trait = "0.1.92"
+chrono = "0.4.46"
 rand = { workspace = true }
-uuid = { version = "1.18.1", features = ["v4", "serde"] }  # For SBOM generation
+uuid = { version = "1.30.0", features = ["v4", "serde"] }  # For SBOM generation
 # Host package transports retain HTTPS/SSH without linking the builder's
 # libgit2/OpenSSL installation. This does not change generated AOT linkage.
-git2 = { version = "0.20.3", features = ["vendored-libgit2", "vendored-openssl"] }
+git2 = { version = "0.22.0", features = ["vendored-libgit2", "vendored-openssl"] }
 
 # HTTP server for registry mirror
-hyper = { version = "1.8", features = ["server", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["server", "service", "tokio"] }
-http-body-util = "0.1"
-tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+hyper = { version = "1.13.1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["server", "service", "tokio"] }
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["cors", "trace"] }
 
 # For compilation
 verum_compiler = { workspace = true }
@@ -98,19 +97,19 @@ verum_vbc = { workspace = true }
 verum_error = { workspace = true }
 
 # LSP support
-tower-lsp = "0.20"
+tower-lsp = "0.20.0"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [build-dependencies]
 sha2 = { workspace = true }
-serde_json = "1.0"
+serde_json = "1.0.157"
 
 [dev-dependencies]
-assert_cmd = "2.0"
-predicates = "3.1"
-tempfile = "3.14"
-serial_test = "3.2.0"
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
+tempfile = "3.27.0"
+serial_test = "4.0.1"
 criterion = { workspace = true }
 verum_fast_parser = { workspace = true }
 verum_ast = { workspace = true }

@@ -6,9 +6,9 @@
 //! Parses and validates XML literals:
 //! - xml#"<root><item>value</item></root>"
 
-use quick_xml::Reader;
+use quick_xml::{Reader, events::Event};
 use verum_ast::Span;
-use verum_common::Text;
+use verum_common::{List, Text};
 use verum_diagnostics::{Diagnostic, DiagnosticBuilder};
 
 use crate::literal_registry::ParsedLiteral;
@@ -30,9 +30,9 @@ pub fn parse_xml(
     _span: Span,
     _source_file: Option<&verum_ast::SourceFile>,
 ) -> std::result::Result<ParsedLiteral, Diagnostic> {
-    let s = content.as_str().trim();
+    let s = content.as_str();
 
-    if s.is_empty() {
+    if s.trim().is_empty() {
         return Err(DiagnosticBuilder::error()
             .message("XML cannot be empty")
             .build());
@@ -42,56 +42,31 @@ pub fn parse_xml(
     let mut reader = Reader::from_str(s);
     reader.config_mut().check_end_names = true;
 
-    let mut buf: Vec<u8> = Vec::new();
-    let mut tag_stack: Vec<Vec<u8>> = Vec::new();
-
+    // read_event borrows the UTF-8 literal. Keep the start events for the
+    // EOF diagnostic without allocating a copy of every name. The reader
+    // already checks the closing name and rejects unmatched end events.
+    let mut open = List::new();
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(quick_xml::events::Event::Eof) => break,
-            Ok(quick_xml::events::Event::Start(e)) => {
-                // Push opening tag name onto stack
-                tag_stack.push(e.name().as_ref().to_vec());
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(tag)) => open.push(tag),
+            Ok(Event::End(_)) => {
+                open.pop();
             }
-            Ok(quick_xml::events::Event::End(e)) => {
-                // Pop and verify matching tag
-                if let Some(expected) = tag_stack.pop() {
-                    if expected != e.name().as_ref() {
-                        return Err(DiagnosticBuilder::error()
-                            .message(format!(
-                                "Mismatched closing tag: expected </{}>, found </{}>",
-                                String::from_utf8_lossy(&expected),
-                                String::from_utf8_lossy(e.name().as_ref())
-                            ))
-                            .build());
-                    }
-                } else {
-                    return Err(DiagnosticBuilder::error()
-                        .message(format!(
-                            "Unexpected closing tag: </{}>",
-                            String::from_utf8_lossy(e.name().as_ref())
-                        ))
-                        .build());
-                }
-            }
-            Ok(quick_xml::events::Event::Empty(_)) => {
-                // Self-closing tags don't affect the stack
-            }
-            Err(e) => {
+            Err(error) => {
                 return Err(DiagnosticBuilder::error()
-                    .message(format!("Invalid XML: {}", e))
+                    .message(format!(
+                        "Invalid XML at byte {}: {error}",
+                        reader.error_position()
+                    ))
                     .build());
             }
             _ => {}
         }
-        buf.clear();
     }
 
-    // Check for unclosed tags
-    if !tag_stack.is_empty() {
-        let unclosed: Vec<String> = tag_stack
-            .iter()
-            .map(|t| String::from_utf8_lossy(t).to_string())
-            .collect();
+    if !open.is_empty() {
+        let unclosed: List<_> = open.iter().map(|tag| tag.name().into_inner()).collect();
         return Err(DiagnosticBuilder::error()
             .message(format!("Unclosed XML tags: {}", unclosed.join(", ")))
             .build());

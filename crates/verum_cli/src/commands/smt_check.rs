@@ -30,6 +30,9 @@ pub fn run(path: &Path, solver: &str, timeout_s: u64) -> Result<()> {
             )
             .into(),
         )),
+        Err(CheckError::InvalidInput(message)) => Err(CliError::InvalidArgument(
+            format!("SMT-LIB parse error in {}: {message}", path.display()).into(),
+        )),
         Err(CheckError::UnsupportedSolver(msg)) => Err(CliError::InvalidArgument(
             format!("--check-smt-formula: unsupported solver: {}", msg).into(),
         )),

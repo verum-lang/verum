@@ -81,15 +81,15 @@ mod context_tests {
     #[test]
     fn test_solver_creation() {
         let ctx = Context::new();
-        let _solver = ctx.solver();
+        let _solver = ctx.solver().unwrap();
     }
 
     #[test]
     fn test_multiple_contexts() {
         let ctx1 = Context::new();
         let ctx2 = Context::new();
-        let _solver1 = ctx1.solver();
-        let _solver2 = ctx2.solver();
+        let _solver1 = ctx1.solver().unwrap();
+        let _solver2 = ctx2.solver().unwrap();
     }
 }
 
@@ -1211,7 +1211,7 @@ mod real_world_verification_tests {
         let z3_bool = z3_pred.as_bool().unwrap();
 
         // Check if there's a counterexample where x <= y
-        let solver = ctx.solver();
+        let solver = ctx.solver().unwrap();
         solver.assert(z3_bool.not());
 
         let result = solver.check();

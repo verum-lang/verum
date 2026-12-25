@@ -51,7 +51,7 @@ impl<'c> ArrayAttribute<'c> {
     }
 }
 
-attribute_traits!(ArrayAttribute, is_dense_i64_array, "dense i64 array");
+attribute_traits!(ArrayAttribute, is_array, "array");
 
 #[cfg(test)]
 mod tests {

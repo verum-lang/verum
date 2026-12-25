@@ -302,3 +302,52 @@ async fn expanded_studio_lsp_and_verum_native_methods_succeed() {
         .expect("verum/getProfile");
     assert!(profile.get("result").is_some());
 }
+
+#[test]
+fn watcher_recovers_from_lost_changes_without_emitting_partial_paths() {
+    use notify_debouncer_mini::{DebouncedEvent, DebouncedEventBatch, DebouncedEventKind};
+    let root = tempfile::tempdir().unwrap();
+    let hub = EventHub::new();
+    let mut rx = hub.subscribe();
+    let event = |name: &str| DebouncedEvent::new(root.path().join(name), DebouncedEventKind::Any);
+    let batch = |count: usize| {
+        let mut paths: verum_common::List<_> =
+            (0..count).map(|i| event(&format!("src/f{i}.vr"))).collect();
+        paths.push(event("src/f0.vr"));
+        paths.push(event("target/private.vr"));
+        paths.push(event(".hidden.vr"));
+        DebouncedEventBatch::Events(paths.into_iter().collect())
+    };
+    hub.emit_watch_batch(root.path(), Ok(DebouncedEventBatch::Rescan));
+    hub.emit_watch_batch(root.path(), Err(notify::Error::generic("watch lost")));
+    hub.emit_watch_batch(root.path(), Ok(batch(129)));
+    for _ in 0..3 {
+        assert!(matches!(rx.try_recv().unwrap().event, StudioEvent::Resync));
+    }
+    hub.emit_watch_batch(root.path(), Ok(batch(128)));
+    let StudioEvent::FilesChanged { paths } = rx.try_recv().unwrap().event else {
+        panic!("a complete batch must stay incremental")
+    };
+    assert_eq!(paths.len(), 128);
+    assert!(paths.iter().all(|path| path.starts_with("src/")));
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn lagged_workspace_updates_resume_after_a_single_rescan() {
+    let hub = EventHub::new();
+    let mut updates = hub.workspace_updates();
+    for _ in 0..1024 {
+        hub.emit_file_changed("src/lib.vr");
+    }
+    assert!(matches!(updates.recv().await, Some(StudioEvent::Resync)));
+    hub.emit_debug_updated("running");
+    hub.emit_file_changed("src/next.vr");
+    drop(hub);
+    let Some(StudioEvent::FilesChanged { paths }) = updates.recv().await else {
+        panic!("watcher did not recover")
+    };
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0].as_str(), "src/next.vr");
+    assert!(updates.recv().await.is_none());
+}

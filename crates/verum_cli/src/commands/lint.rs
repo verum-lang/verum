@@ -4888,6 +4888,9 @@ fn print_watch_banner(clear: bool, label: &str) {
 }
 
 fn is_relevant_event(ev: &notify::Event) -> bool {
+    if ev.need_rescan() {
+        return true;
+    }
     use notify::EventKind;
     matches!(
         ev.kind,

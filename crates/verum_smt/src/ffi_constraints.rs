@@ -928,7 +928,9 @@ pub fn verify_ffi_call<'ctx>(
     let constraints = encoder.encode_function(function)?;
 
     // Create solver
-    let solver = context.solver();
+    let solver = context
+        .solver()
+        .map_err(|error| Error::Internal(format!("Z3 parameters: {error}")))?;
 
     // Check each precondition
     for constraint in constraints {

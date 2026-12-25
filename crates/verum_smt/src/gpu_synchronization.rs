@@ -168,7 +168,11 @@ impl SyncVerifier {
             solver.assert(barrier_formula.not()); // Try to prove unreachability
 
             let result = solver.check();
-            solver.pop(1);
+            if solver.pop(1).is_err() || result == SatResult::Unknown {
+                self.stats.barriers_failed += 1;
+                self.stats.barrier_check_time_ms += start.elapsed().as_millis() as u64;
+                return false;
+            }
 
             if result == SatResult::Sat {
                 // Found a thread that doesn't reach the barrier

@@ -11,11 +11,14 @@ pub enum Error {
     AttributeExpected(&'static str, String),
     AttributeNotFound(String),
     AttributeParse(String),
+    InvalidDictionary(&'static str),
+    ContextMismatch(&'static str),
     BlockArgumentExpected(String),
     ElementExpected {
         r#type: &'static str,
         value: String,
     },
+    ExecutionEngineCreation(&'static str),
     InvokeFunction,
     OperationBuild,
     OperandNotFound(&'static str),
@@ -36,6 +39,12 @@ pub enum Error {
 impl Display for Error {
     fn fmt(&self, formatter: &mut Formatter) -> fmt::Result {
         match self {
+            Self::InvalidDictionary(reason) => {
+                write!(formatter, "invalid MLIR dictionary: {reason}")
+            }
+            Self::ContextMismatch(item) => {
+                write!(formatter, "{item} belongs to another MLIR context")
+            }
             Self::AttributeExpected(r#type, attribute) => {
                 write!(formatter, "{type} attribute expected: {attribute}")
             }
@@ -50,6 +59,12 @@ impl Display for Error {
             }
             Self::ElementExpected { r#type, value } => {
                 write!(formatter, "element of {type} type expected: {value}")
+            }
+            Self::ExecutionEngineCreation(reason) => {
+                write!(
+                    formatter,
+                    "failed to create MLIR execution engine: {reason}"
+                )
             }
             Self::InvokeFunction => write!(formatter, "failed to invoke JIT-compiled function"),
             Self::OperationBuild => {

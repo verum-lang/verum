@@ -302,7 +302,7 @@ impl LinkerTomlConfig {
 
         // Parse target triple
         let target_triple = section.target.as_ref().and_then(|t| {
-            if t == "native" || t.is_empty() {
+            if t == "native" {
                 None
             } else {
                 Some(Text::from(t.as_str()))
@@ -319,15 +319,12 @@ impl LinkerTomlConfig {
             _ => None,
         };
 
-        // Merge platform-specific settings
+        let platform = match target_triple.as_ref() {
+            Some(triple) => Platform::for_target(triple.as_str())?,
+            None => Platform::host(),
+        };
         let (library_paths, libraries, exports, extra_flags) =
-            self.merge_platform_settings(section);
-
-        // Determine platform from target triple for no-libc configuration
-        let platform = target_triple
-            .as_ref()
-            .and_then(|t| Platform::from_triple(t.as_str()))
-            .unwrap_or_else(Platform::host);
+            self.merge_platform_settings(section, platform);
 
         Ok(LinkingConfig {
             output_kind,
@@ -355,6 +352,7 @@ impl LinkerTomlConfig {
     fn merge_platform_settings(
         &self,
         section: &LinkerSection,
+        platform: Platform,
     ) -> (List<PathBuf>, List<Text>, List<Text>, List<Text>) {
         let mut library_paths: Vec<PathBuf> =
             section.library_paths.iter().map(PathBuf::from).collect();
@@ -374,8 +372,12 @@ impl LinkerTomlConfig {
             .map(|s| Text::from(s.as_str()))
             .collect();
 
-        // Get current platform settings
-        let platform_settings = self.get_current_platform_settings(section);
+        let platform_settings = match platform {
+            Platform::Linux => section.linux.as_ref(),
+            Platform::MacOS => section.macos.as_ref(),
+            Platform::Windows => section.windows.as_ref(),
+            _ => None,
+        };
 
         if let Some(ps) = platform_settings {
             library_paths.extend(ps.library_paths.iter().map(PathBuf::from));
@@ -390,30 +392,6 @@ impl LinkerTomlConfig {
             List::from(exports),
             List::from(extra_flags),
         )
-    }
-
-    /// Get platform-specific settings for current platform
-    #[cfg(feature = "aot")]
-    fn get_current_platform_settings<'a>(
-        &'a self,
-        section: &'a LinkerSection,
-    ) -> Option<&'a PlatformLinkerSection> {
-        #[cfg(target_os = "linux")]
-        {
-            section.linux.as_ref()
-        }
-        #[cfg(target_os = "macos")]
-        {
-            section.macos.as_ref()
-        }
-        #[cfg(target_os = "windows")]
-        {
-            section.windows.as_ref()
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            None
-        }
     }
 }
 
@@ -571,6 +549,36 @@ impl ProjectConfig {
 
         // Fall back to default linker settings
         self.linker.clone()
+    }
+
+    /// Select profile flags using the target already chosen for cfg and codegen.
+    /// A linker-only setting cannot retarget the generated object.
+    #[cfg(feature = "aot")]
+    pub fn linker_for_codegen(&self, profile: &str, target: Option<&str>) -> Result<LinkingConfig> {
+        use verum_codegen::llvm::verum_llvm::targets::{TargetMachine, TargetTriple};
+
+        let mut linker = self.linker_config_for_profile(profile);
+        if let Some(triple) = target {
+            linker.target = Some(triple.to_owned());
+        }
+        let config = LinkerTomlConfig { linker }.to_linking_config(PathBuf::new())?;
+        if target.is_none()
+            && let Some(requested) = &config.target_triple
+        {
+            let host = TargetMachine::normalize_triple(&TargetMachine::get_default_triple());
+            let selected =
+                TargetMachine::normalize_triple(&TargetTriple::create(requested.as_str()));
+            if selected.as_str() != host.as_str() {
+                anyhow::bail!(
+                    "[linker].target requests {}, but LLVM is generating objects for {}. \
+                     Use --target {} or set [llvm].target_triple to select the compilation target.",
+                    requested,
+                    host.as_str().to_string_lossy(),
+                    requested,
+                );
+            }
+        }
+        Ok(config)
     }
 
     /// Convert to LinkingConfig for a specific profile and output path

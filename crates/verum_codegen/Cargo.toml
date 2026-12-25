@@ -53,19 +53,19 @@ serde_json = { workspace = true }
 rayon = { workspace = true }
 
 # Dynamic library loading (for JIT symbol resolution)
-libloading = "0.9"
+libloading = "0.9.1"
 
 # Hashing for incremental compilation cache
-blake3 = "1.8"
+blake3 = "1.8.9"
 
 # Time for statistics and profiling
-instant = "0.1"
+instant = "0.1.13"
 
 # UUID for session management
-uuid = { version = "1.19", features = ["v4", "serde"] }
+uuid = { version = "1.30.0", features = ["v4", "serde"] }
 
 # Hex encoding for cache file names
-hex = "0.4"
+hex = "0.4.3"
 
 # Temporary files for LTO
 tempfile = { workspace = true }

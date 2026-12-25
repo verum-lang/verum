@@ -590,7 +590,9 @@ impl InteractiveProver {
         };
 
         // Create solver
-        let solver = ctx.solver();
+        let solver = ctx
+            .solver()
+            .map_err(|error| ProofError::TacticFailed(format!("Z3 parameters: {error}").into()))?;
 
         // To check validity of P, we check if ¬P is UNSAT
         // If ¬P is UNSAT, then P is valid (a tautology)

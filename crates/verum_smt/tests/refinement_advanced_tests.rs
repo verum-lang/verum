@@ -181,6 +181,7 @@ fn test_verify_mode_runtime() {
 fn test_incremental_verifier() {
     let context = Context::new();
     let mut verifier = IncrementalVerifier::new(&context);
+    assert!(verifier.pop().is_err());
 
     // Test scope management
     assert_eq!(verifier.scope_depth(), 0);
@@ -191,10 +192,10 @@ fn test_incremental_verifier() {
     verifier.push();
     assert_eq!(verifier.scope_depth(), 2);
 
-    verifier.pop();
+    verifier.pop().unwrap();
     assert_eq!(verifier.scope_depth(), 1);
 
-    verifier.pop();
+    verifier.pop().unwrap();
     assert_eq!(verifier.scope_depth(), 0);
 }
 

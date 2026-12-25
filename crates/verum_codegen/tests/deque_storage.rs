@@ -161,6 +161,7 @@ fn declared_slots_transfer_borrow_and_reject_invalid_extents() {
     let engine = exe
         .create_jit_execution_engine(OptimizationLevel::None)
         .unwrap();
+    let exe = engine.module();
     engine.add_global_mapping(
         &exe.get_function(exit_name).unwrap(),
         rejected as *const () as usize,

@@ -11,17 +11,14 @@ workspace = true
 
 
 [features]
-# Default: CVC5 API enabled (stub mode — no actual library linking required).
-# This activates the full complementary Z3+CVC5 architecture including the
-# capability router, portfolio executor, cross-validation, and verify-strategy
-# attribute plumbing. When CVC5 is not statically linked (cvc5-sys stub mode),
-# the router transparently routes all goals to Z3.
+# Z3 is available by default. The cvc5 capability and configuration API
+# reports NotAvailable unless a concrete native backend is selected.
 default = ["cvc5"]
 # CVC5 backend API - enables CVC5 types, SmtBackendSwitcher, and routing.
 cvc5 = []
-# CVC5 FFI bindings - link against real libcvc5 via cvc5-sys feature flags.
-# To enable static linking: cargo build --features cvc5,cvc5-ffi
-# (cvc5-ffi must be paired with cvc5-sys/vendored or cvc5-sys/system)
+# Select exactly one concrete host solver mode when using native cvc5.
+cvc5-system = ["cvc5-ffi", "cvc5-sys/system"]
+cvc5-vendored = ["cvc5-ffi", "cvc5-sys/vendored"]
 cvc5-ffi = ["cvc5", "dep:cvc5-sys"]
 # Enable distributed cache with S3-compatible storage backend
 # Requires: AWS credentials via environment or config
@@ -55,33 +52,33 @@ parking_lot = { workspace = true }
 dashmap = { workspace = true }
 blake3 = { workspace = true }
 num_cpus = "1.17.0"
-num-bigint = "0.4"
-num-rational = "0.4"
-num-traits = "0.2"
+num-bigint = "0.5.1"
+num-rational = "0.4.2"
+num-traits = "0.2.19"
 rayon = { workspace = true }
 crossbeam = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
-chrono = "0.4"
-sha2 = "0.10"
-ed25519-dalek = "2.2.0"
+chrono = "0.4.46"
+sha2 = "0.11.3"
+ed25519-dalek = "3.0.0"
 rand = { workspace = true }
-getrandom = "0.3"
-lazy_static = "1.5"
-hex = "0.4"
+getrandom = "0.4.4"
+lazy_static = "1.5.1"
+hex = "0.4.3"
 tokio = { workspace = true, optional = true }
-reqwest = { version = "0.12", features = ["json"], optional = true }
-hmac = { version = "0.12", optional = true }
-base64 = { version = "0.22", optional = true }
-redis = { version = "0.27", features = ["tokio-comp", "connection-manager"], optional = true }
+reqwest = { version = "0.13.5", features = ["json"], optional = true }
+hmac = { version = "0.13.0", optional = true }
+base64 = { version = "0.23.1", optional = true }
+redis = { version = "1.8.5", features = ["tokio-comp", "connection-manager"], optional = true }
 
 [dev-dependencies]
 verum_test_support = { workspace = true }
 proptest = { workspace = true }
 criterion = { workspace = true }
-lazy_static = "1.5"
-ctor = "0.6.1"
+lazy_static = "1.5.1"
+ctor = "1.0.15"
 tokio = { workspace = true, features = ["macros", "rt"] }
 # tempdir scaffolding for FileSystemCertificateStore round-trip tests.
 tempfile = { workspace = true }

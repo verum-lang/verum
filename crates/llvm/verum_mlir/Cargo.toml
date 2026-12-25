@@ -1,6 +1,6 @@
 [package]
 name = "verum_mlir"
-version = "21.0.0"
+version = "23.1.8"
 edition = "2024"
 description = "Safe Rust bindings for MLIR, built from local LLVM sources"
 license = "MIT OR Apache-2.0"
@@ -8,12 +8,13 @@ repository = "https://github.com/verum-lang/verum"
 categories = ["api-bindings"]
 
 [dependencies]
+smallvec = { workspace = true }
 verum_mlir_macro = { path = "../verum_mlir_macro" }
 verum_mlir_sys = { path = "../verum_mlir_sys" }
 
 [dev-dependencies]
-indoc = "2.0.7"
-insta = "1.46.1"
+indoc = "2.0.9"
+insta = "1.49.0"
 pretty_assertions = { workspace = true }
 
 [features]

@@ -56,7 +56,7 @@ impl CoinductionModel {
     pub fn verify(&self, config: ContextConfig) -> Result<CoinductionResult, VerificationError> {
         self.validate()?;
         let context = Context::with_config(config);
-        let solver = context.solver();
+        let solver = context.solver()?;
         let check = |obligation, proposition: Bool| {
             solver.push();
             context.assert(&solver, &proposition.not());
@@ -71,7 +71,7 @@ impl CoinductionModel {
                     solver.get_reason_unknown().unwrap_or_default()
                 )))),
             };
-            solver.pop(1);
+            solver.pop(1)?;
             outcome
         };
         let initial = self.relation.substitute(&[

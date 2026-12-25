@@ -24,8 +24,8 @@ impl Type {
         self.variadic
     }
 
-    /// Variadic-of-variadic is parsed from ODS but not yet used in code generation.
-    #[allow(unused)]
+    // TODO Support variadic-of-variadic.
+    #[expect(unused)]
     pub const fn is_variadic_of_variadic(&self) -> bool {
         self.variadic_of_variadic
     }

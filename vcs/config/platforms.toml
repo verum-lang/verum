@@ -47,15 +47,11 @@ toolchain = "stable"
 targets = ["x86_64-unknown-linux-gnu"]
 
 [platforms.linux-x64.dependencies]
-llvm_version = "14"
-llvm_package = "llvm-14-dev"
-z3_package = "libz3-dev"
+llvm_version = "23.1.8"
+llvm_source = "llvm/llvm.toml"
+z3_source = "vendor/z3"
 clang_package = "clang-14"
 additional = ["cmake", "pkg-config", "libssl-dev"]
-
-[platforms.linux-x64.environment]
-LLVM_SYS_140_PREFIX = "/usr/lib/llvm-14"
-LD_LIBRARY_PATH = "/usr/lib/llvm-14/lib"
 
 [platforms.linux-x64.benchmark_adjustments]
 # No adjustments needed - this is the reference platform
@@ -83,15 +79,11 @@ toolchain = "stable"
 targets = ["x86_64-unknown-linux-gnu"]
 
 [platforms.linux-x64-ubuntu24.dependencies]
-llvm_version = "16"
-llvm_package = "llvm-16-dev"
-z3_package = "libz3-dev"
+llvm_version = "23.1.8"
+llvm_source = "llvm/llvm.toml"
+z3_source = "vendor/z3"
 clang_package = "clang-16"
 additional = ["cmake", "pkg-config", "libssl-dev"]
-
-[platforms.linux-x64-ubuntu24.environment]
-LLVM_SYS_160_PREFIX = "/usr/lib/llvm-16"
-LD_LIBRARY_PATH = "/usr/lib/llvm-16/lib"
 
 [platforms.linux-x64-ubuntu24.benchmark_adjustments]
 multiplier = 1.0
@@ -118,14 +110,11 @@ toolchain = "stable"
 targets = ["aarch64-unknown-linux-gnu"]
 
 [platforms.linux-arm64.dependencies]
-llvm_version = "14"
-llvm_package = "llvm-14-dev"
-z3_package = "libz3-dev"
+llvm_version = "23.1.8"
+llvm_source = "llvm/llvm.toml"
+z3_source = "vendor/z3"
 clang_package = "clang-14"
 additional = ["cmake", "pkg-config", "libssl-dev"]
-
-[platforms.linux-arm64.environment]
-LLVM_SYS_140_PREFIX = "/usr/lib/llvm-14"
 
 [platforms.linux-arm64.benchmark_adjustments]
 # ARM may have different performance characteristics
@@ -153,15 +142,11 @@ toolchain = "stable"
 targets = ["x86_64-apple-darwin"]
 
 [platforms.macos-x64.dependencies]
-llvm_version = "21"
-llvm_package = "llvm@21"
-z3_package = "z3"
+llvm_version = "23.1.8"
+llvm_source = "llvm/llvm.toml"
+z3_source = "vendor/z3"
 package_manager = "brew"
 additional = ["cmake", "pkg-config", "openssl"]
-
-[platforms.macos-x64.environment]
-LLVM_SYS_210_PREFIX = "$(brew --prefix llvm@21)"
-DYLD_LIBRARY_PATH = "$(brew --prefix llvm@21)/lib"
 
 [platforms.macos-x64.benchmark_adjustments]
 multiplier = 1.05
@@ -188,15 +173,11 @@ toolchain = "stable"
 targets = ["aarch64-apple-darwin"]
 
 [platforms.macos-arm64.dependencies]
-llvm_version = "21"
-llvm_package = "llvm@21"
-z3_package = "z3"
+llvm_version = "23.1.8"
+llvm_source = "llvm/llvm.toml"
+z3_source = "vendor/z3"
 package_manager = "brew"
 additional = ["cmake", "pkg-config", "openssl"]
-
-[platforms.macos-arm64.environment]
-LLVM_SYS_210_PREFIX = "$(brew --prefix llvm@21)"
-DYLD_LIBRARY_PATH = "$(brew --prefix llvm@21)/lib"
 
 [platforms.macos-arm64.benchmark_adjustments]
 # Apple Silicon is often faster than reference
@@ -224,14 +205,11 @@ toolchain = "stable"
 targets = ["x86_64-pc-windows-msvc"]
 
 [platforms.windows-x64.dependencies]
-llvm_version = "21"
-llvm_package = "llvm --version=21.1.0"
-z3_package = "z3"
+llvm_version = "23.1.8"
+llvm_source = "llvm/llvm.toml"
+z3_source = "vendor/z3"
 package_manager = "choco"
 additional = ["cmake"]
-
-[platforms.windows-x64.environment]
-LLVM_SYS_210_PREFIX = "C:\\Program Files\\LLVM"
 
 [platforms.windows-x64.benchmark_adjustments]
 # Windows often has higher overhead

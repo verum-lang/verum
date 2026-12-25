@@ -207,6 +207,7 @@ mod protected {
         let engine = module
             .create_jit_execution_engine(OptimizationLevel::None)
             .unwrap();
+        let module = engine.module();
         engine.add_global_mapping(
             &module.get_function("verum_dealloc").unwrap(),
             release_pack as *const () as usize,

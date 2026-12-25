@@ -1627,3 +1627,15 @@ async fn t5636_body_only_dependency_edit_skips_consumer_recheck_and_guards_prope
     assert_eq!(checks(&main), 5, "signature change MUST invalidate consumer");
     assert!(!errors(&sig_changed).is_empty(), "{sig_changed:#}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn lost_file_notifications_refresh_once_after_the_project_gate_opens() {
+    let project = Project::new();
+    let server = project.service.inner();
+    let guard = server.project_gate.lock().await;
+    let mut rescan = Box::pin(server.rescan_workspace());
+    assert!(poll_once(rescan.as_mut()).is_pending());
+    drop(guard);
+    rescan.await;
+    assert_eq!(server.project_refresh_count(), 1);
+}

@@ -29,9 +29,7 @@
 //! - Net improvement: ~6-10ns average per reference access
 
 use super::{PassResult, PassStats, VerumPass};
-use crate::mlir::dialect::{
-    RefTier, attr_names, op_names,
-};
+use crate::mlir::dialect::{RefTier, attr_names, op_names};
 use crate::mlir::error::Result;
 
 use indexmap::IndexMap;
@@ -42,10 +40,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use verum_common::Text;
 use verum_mlir::ir::operation::OperationLike;
-use verum_mlir::ir::{
-    BlockLike, Module, OperationRef,
-    RegionLike, Value, ValueLike,
-};
+use verum_mlir::ir::{BlockLike, Module, OperationRef, RegionLike, Value, ValueLike};
 
 // ============================================================================
 // Escape Analysis Data Structures
@@ -337,14 +332,14 @@ impl EscapeAnalysisEngine {
     /// Phase 1: Collect all operations and values.
     fn collect_operations(&mut self, module: &Module<'_>) -> Result<()> {
         let body = module.body();
-        self.walk_block(&body, None, 0)?;
+        self.walk_block(body, None, 0)?;
         Ok(())
     }
 
     /// Walk a block and collect operations.
     fn walk_block<'a: 'b, 'b>(
         &mut self,
-        block: &impl BlockLike<'a, 'b>,
+        block: impl BlockLike<'a, 'b>,
         parent_function: Option<&Text>,
         nesting_depth: usize,
     ) -> Result<()> {
@@ -462,7 +457,7 @@ impl EscapeAnalysisEngine {
         // Recursively process nested regions
         for i in 0..op.region_count() {
             if let Ok(region) = op.region(i) {
-                self.walk_region(&region, current_function.as_ref(), nesting_depth + 1)?;
+                self.walk_region(region, current_function.as_ref(), nesting_depth + 1)?;
             }
         }
 
@@ -472,13 +467,13 @@ impl EscapeAnalysisEngine {
     /// Walk a region and collect operations.
     fn walk_region<'a: 'b, 'b>(
         &mut self,
-        region: &impl RegionLike<'a, 'b>,
+        region: impl RegionLike<'a, 'b>,
         parent_function: Option<&Text>,
         nesting_depth: usize,
     ) -> Result<()> {
         let mut block_opt = region.first_block();
         while let Some(block) = block_opt {
-            self.walk_block(&block, parent_function, nesting_depth)?;
+            self.walk_block(block, parent_function, nesting_depth)?;
             block_opt = block.next_in_region();
         }
         Ok(())

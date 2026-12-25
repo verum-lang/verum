@@ -1,13 +1,13 @@
 //! AOT compiler implementation.
 //!
-//! Compiles MLIR modules to object files and executables.
+//! Compiles lowered MLIR modules to verified LLVM artifacts.
 
 use crate::mlir::context::MlirContext;
-use crate::mlir::error::{MlirError, Result};
+use crate::mlir::error::Result;
 
 use std::path::Path;
 use verum_common::Text;
-use verum_mlir::{ExecutionEngine, ir::Module};
+use verum_mlir::ir::Module;
 
 /// AOT compilation configuration.
 #[derive(Debug, Clone)]
@@ -21,16 +21,17 @@ pub struct AotConfig {
     /// CPU features (e.g., "+avx2,+fma").
     pub features: Text,
 
-    /// Optimization level (0-3).
+    /// LLVM IR and machine optimization level. Zero preserves translated IR.
+    /// Levels 1–3 run the corresponding LLVM default pipeline before emission.
     pub optimization_level: usize,
 
-    /// Enable LTO (Link-Time Optimization).
+    /// Request link-time optimization. Rejected during single-module emission.
     pub enable_lto: bool,
 
     /// Enable PIC (Position Independent Code).
     pub enable_pic: bool,
 
-    /// Generate debug information.
+    /// Request debug metadata synthesis. Supply source locations during lowering instead.
     pub debug_info: bool,
 
     /// Output format.
@@ -98,7 +99,7 @@ impl AotConfig {
 
     /// Set optimization level.
     pub fn with_optimization_level(mut self, level: usize) -> Self {
-        self.optimization_level = level.min(3);
+        self.optimization_level = level;
         self
     }
 
@@ -132,21 +133,19 @@ impl AotConfig {
         self
     }
 
-    /// Create release configuration.
+    /// Optimize LLVM IR and machine code at O3 without a link step.
     pub fn release() -> Self {
         Self {
             optimization_level: 3,
-            enable_lto: true,
             debug_info: false,
             ..Default::default()
         }
     }
 
-    /// Create debug configuration.
+    /// Disable IR and machine optimizations while preserving existing debug metadata.
     pub fn debug() -> Self {
         Self {
             optimization_level: 0,
-            debug_info: true,
             ..Default::default()
         }
     }
@@ -157,198 +156,89 @@ pub struct AotCompiler<'c> {
     /// Configuration.
     config: AotConfig,
 
-    /// MLIR context.
-    #[allow(dead_code)] // held for lifetime coupling; T0179
     mlir_ctx: &'c MlirContext,
-
-    /// LLVM backend (when feature enabled).
-    #[cfg(feature = "aot-llvm")]
-    llvm_backend: Option<super::llvm_backend::LlvmBackend>,
 }
 
 impl<'c> AotCompiler<'c> {
-    /// Create a new AOT compiler.
+    /// Compile modules owned by this MLIR context.
     pub fn new(mlir_ctx: &'c MlirContext, config: AotConfig) -> Self {
-        #[cfg(feature = "aot-llvm")]
-        let llvm_backend = super::llvm_backend::LlvmBackend::from_aot_config(&config).ok();
-
-        // Phase-not-realised tracing: when the LLVM backend isn't
-        // active (the `aot-llvm` feature isn't declared in
-        // Cargo.toml at present, so the backend file is gated out
-        // entirely; even when the feature is added, `from_aot_config`
-        // can fail and yield None), the fallback path uses MLIR's
-        // ExecutionEngine which only consumes `optimization_level`,
-        // `verbose`, and `output_format`. Surface a warning when the
-        // user has set fields that the fallback can't honour, so a
-        // `[codegen.aot] target_triple = "..."` setting in
-        // verum.toml doesn't silently produce a host-native object.
-        #[cfg(not(feature = "aot-llvm"))]
-        if config.target_triple.is_some()
-            || config.cpu.as_str() != "generic"
-            || !config.features.is_empty()
-            || config.enable_lto
-            || !config.enable_pic
-            || config.debug_info
-        {
-            tracing::warn!(
-                "AotConfig surface: target_triple={:?}, cpu={:?}, features={:?}, \
-                 enable_lto={}, enable_pic={}, debug_info={} (these fields land \
-                 on the MLIR-AOT config but the LLVM backend (`aot-llvm` feature) \
-                 is not built — the fallback ExecutionEngine path consumes only \
-                 optimization_level, verbose, and output_format)",
-                config.target_triple,
-                config.cpu,
-                config.features,
-                config.enable_lto,
-                config.enable_pic,
-                config.debug_info,
-            );
-        }
-
-        Self {
-            config,
-            mlir_ctx,
-            #[cfg(feature = "aot-llvm")]
-            llvm_backend,
-        }
+        Self { config, mlir_ctx }
     }
 
-    /// Create a new AOT compiler with explicit backend choice.
-    #[cfg(feature = "aot-llvm")]
-    pub fn with_llvm_backend(mlir_ctx: &'c MlirContext, config: AotConfig) -> Result<Self> {
-        let llvm_backend = super::llvm_backend::LlvmBackend::from_aot_config(&config)?;
-
-        Ok(Self {
-            config,
-            mlir_ctx,
-            llvm_backend: Some(llvm_backend),
-        })
-    }
-
-    /// Check if LLVM backend is available and enabled.
-    #[cfg(feature = "aot-llvm")]
-    fn use_llvm_backend(&self) -> bool {
-        self.llvm_backend.is_some()
-    }
-
-    #[cfg(not(feature = "aot-llvm"))]
-    fn use_llvm_backend(&self) -> bool {
-        false
-    }
-
-    /// Compile a module to an object file.
+    /// Compile a lowered module to a native object.
     pub fn compile_to_object(
         &self,
         module: &Module<'c>,
         output_path: &Path,
     ) -> Result<CompilationResult> {
-        #[cfg(feature = "aot-llvm")]
-        if let Some(ref backend) = self.llvm_backend {
-            return backend.compile_to_object(module, output_path);
-        }
-
-        // Fallback: use verum_mlir ExecutionEngine
-        if self.config.verbose {
-            tracing::info!("Compiling to object file: {}", output_path.display());
-        }
-
-        // Create execution engine (used for object dump)
-        let engine = ExecutionEngine::new(
+        super::emit::compile(
+            self.mlir_ctx,
+            &self.config,
             module,
-            self.config.optimization_level,
-            &[],
-            true, // Enable object cache for dump
-        );
-
-        // Dump to object file
-        engine.dump_to_object_file(output_path.to_str().unwrap_or("output.o"));
-
-        Ok(CompilationResult {
-            output_path: output_path.to_path_buf(),
-            format: OutputFormat::Object,
-            success: true,
-        })
+            output_path,
+            OutputFormat::Object,
+        )
     }
 
-    /// Compile a module to LLVM IR.
+    /// Compile a lowered module to textual LLVM IR.
     pub fn compile_to_llvm_ir(
         &self,
         module: &Module<'c>,
         output_path: &Path,
     ) -> Result<CompilationResult> {
-        #[cfg(feature = "aot-llvm")]
-        if let Some(ref backend) = self.llvm_backend {
-            return backend.compile_to_llvm_ir(module, output_path);
-        }
-
-        // Fallback: dump MLIR text
-        if self.config.verbose {
-            tracing::info!("Compiling to LLVM IR: {}", output_path.display());
-        }
-
-        // Get MLIR as string (which is already in LLVM dialect)
-        let ir = format!("{}", module.as_operation());
-
-        // Write to file
-        std::fs::write(output_path, ir).map_err(|e| MlirError::IoError(e))?;
-
-        Ok(CompilationResult {
-            output_path: output_path.to_path_buf(),
-            format: OutputFormat::LlvmIr,
-            success: true,
-        })
+        super::emit::compile(
+            self.mlir_ctx,
+            &self.config,
+            module,
+            output_path,
+            OutputFormat::LlvmIr,
+        )
     }
 
-    /// Compile a module to assembly.
+    /// Compile a lowered module to native assembly.
     pub fn compile_to_assembly(
         &self,
-        _module: &Module<'c>,
-        _output_path: &Path,
+        module: &Module<'c>,
+        output_path: &Path,
     ) -> Result<CompilationResult> {
-        #[cfg(feature = "aot-llvm")]
-        if let Some(ref backend) = self.llvm_backend {
-            return backend.compile_to_assembly(module, output_path);
-        }
-
-        Err(MlirError::not_implemented(
-            "Assembly output requires aot-llvm feature",
-        ))
+        super::emit::compile(
+            self.mlir_ctx,
+            &self.config,
+            module,
+            output_path,
+            OutputFormat::Assembly,
+        )
     }
 
-    /// Compile a module to LLVM bitcode.
+    /// Compile a lowered module to LLVM bitcode.
     pub fn compile_to_bitcode(
         &self,
-        _module: &Module<'c>,
-        _output_path: &Path,
+        module: &Module<'c>,
+        output_path: &Path,
     ) -> Result<CompilationResult> {
-        #[cfg(feature = "aot-llvm")]
-        if let Some(ref backend) = self.llvm_backend {
-            return backend.compile_to_bitcode(module, output_path);
-        }
-
-        Err(MlirError::not_implemented(
-            "Bitcode output requires aot-llvm feature",
-        ))
+        super::emit::compile(
+            self.mlir_ctx,
+            &self.config,
+            module,
+            output_path,
+            OutputFormat::LlvmBitcode,
+        )
     }
 
     /// Compile based on configuration.
     pub fn compile(&self, module: &Module<'c>, output_path: &Path) -> Result<CompilationResult> {
-        match self.config.output_format {
-            OutputFormat::Object => self.compile_to_object(module, output_path),
-            OutputFormat::LlvmIr => self.compile_to_llvm_ir(module, output_path),
-            OutputFormat::LlvmBitcode => self.compile_to_bitcode(module, output_path),
-            OutputFormat::Assembly => self.compile_to_assembly(module, output_path),
-        }
+        super::emit::compile(
+            self.mlir_ctx,
+            &self.config,
+            module,
+            output_path,
+            self.config.output_format,
+        )
     }
 
     /// Get configuration.
     pub fn config(&self) -> &AotConfig {
         &self.config
-    }
-
-    /// Check if advanced features are available (LLVM backend).
-    pub fn has_advanced_features(&self) -> bool {
-        self.use_llvm_backend()
     }
 }
 
@@ -382,7 +272,7 @@ mod tests {
     fn test_aot_config_release() {
         let config = AotConfig::release();
         assert_eq!(config.optimization_level, 3);
-        assert!(config.enable_lto);
+        assert!(!config.enable_lto);
         assert!(!config.debug_info);
     }
 
@@ -390,7 +280,7 @@ mod tests {
     fn test_aot_config_debug() {
         let config = AotConfig::debug();
         assert_eq!(config.optimization_level, 0);
-        assert!(config.debug_info);
+        assert!(!config.debug_info);
     }
 
     #[test]

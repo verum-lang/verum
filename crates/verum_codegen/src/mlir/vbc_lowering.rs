@@ -19,26 +19,21 @@
 //! └─────────────────────────────────────────────────────────────────────┘
 //! ```
 
-use std::collections::HashMap;
+use verum_common::Map;
 
 use verum_mlir::{
     Context, Error as MlirError,
     dialect::{arith, func},
     ir::{
         Block, BlockLike, Location, Module, Region, RegionLike, Type, Value,
-        attribute::{
-            FloatAttribute, IntegerAttribute, StringAttribute,
-            TypeAttribute,
-        },
-        operation::{Operation, OperationBuilder, OperationLike},
+        attribute::{FloatAttribute, IntegerAttribute, StringAttribute, TypeAttribute},
+        operation::{Operation, OperationBuilder},
         r#type::{FunctionType, IntegerType, MemRefType, RankedTensorType},
     },
 };
 
 use verum_vbc::{
-    instruction::{
-        BinaryFloatOp, BinaryIntOp, Instruction, Reg, TensorDType,
-    },
+    instruction::{BinaryFloatOp, BinaryIntOp, Instruction, Reg, TensorDType},
     module::VbcModule,
 };
 
@@ -148,8 +143,7 @@ pub struct GpuTargetMeta {
 }
 
 impl GpuTarget {
-    pub const ALL: &'static [Self] =
-        &[Self::Cuda, Self::Rocm, Self::Vulkan, Self::Metal];
+    pub const ALL: &'static [Self] = &[Self::Cuda, Self::Rocm, Self::Vulkan, Self::Metal];
 
     pub const fn meta(self) -> GpuTargetMeta {
         match self {
@@ -312,7 +306,19 @@ pub struct VbcToMlirGpuLowering<'ctx> {
     context: &'ctx Context,
     config: GpuLoweringConfig,
     stats: GpuLoweringStats,
-    value_map: HashMap<u16, Value<'ctx, 'ctx>>,
+}
+
+/// SSA values are owned by the current function's entry block, not its context.
+/// Drop the register bindings before transferring the block to its region.
+struct FunctionValues<'ctx, 'block> {
+    block: &'block Block<'ctx>,
+    registers: Map<u16, Value<'ctx, 'block>>,
+}
+
+impl<'ctx, 'block> FunctionValues<'ctx, 'block> {
+    fn set(&mut self, dst: Reg, value: Value<'ctx, 'block>) {
+        self.registers.insert(dst.0, value);
+    }
 }
 
 impl<'ctx> VbcToMlirGpuLowering<'ctx> {
@@ -354,7 +360,6 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
             context,
             config,
             stats: GpuLoweringStats::default(),
-            value_map: HashMap::new(),
         }
     }
 
@@ -416,16 +421,16 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
     // Value map helpers
     // =========================================================================
 
-    fn get_value(
+    fn get_value<'block>(
         &self,
-        block: &Block<'ctx>,
+        values: &FunctionValues<'ctx, 'block>,
         reg: Reg,
         location: Location<'ctx>,
-    ) -> Value<'ctx, 'ctx> {
-        if let Some(v) = self.value_map.get(&reg.0) {
+    ) -> Value<'ctx, 'block> {
+        if let Some(v) = values.registers.get(&reg.0) {
             *v
         } else {
-            let op = block.append_operation(arith::constant(
+            let op = values.block.append_operation(arith::constant(
                 self.context,
                 IntegerAttribute::new(self.i64_type(), 0).into(),
                 location,
@@ -434,14 +439,14 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
         }
     }
 
-    fn get_index_value(
+    fn get_index_value<'block>(
         &self,
-        block: &Block<'ctx>,
+        values: &FunctionValues<'ctx, 'block>,
         reg: Reg,
         location: Location<'ctx>,
-    ) -> Value<'ctx, 'ctx> {
-        let val = self.get_value(block, reg, location);
-        let cast_op = block.append_operation(
+    ) -> Value<'ctx, 'block> {
+        let val = self.get_value(values, reg, location);
+        let cast_op = values.block.append_operation(
             OperationBuilder::new("arith.index_cast", location)
                 .add_operands(&[val])
                 .add_results(&[self.index_type()])
@@ -451,20 +456,16 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
         cast_op.result(0).unwrap().into()
     }
 
-    fn set_value(&mut self, dst: Reg, val: Value<'ctx, 'ctx>) {
-        self.value_map.insert(dst.0, val);
-    }
-
     // =========================================================================
     // Operation builder helpers
     // =========================================================================
 
     fn build_and_store(
-        &mut self,
-        block: &Block<'ctx>,
+        &self,
+        values: &mut FunctionValues<'ctx, '_>,
         dst: Reg,
         op_name: &str,
-        operands: &[Value<'ctx, 'ctx>],
+        operands: &[Value<'ctx, '_>],
         result_types: &[Type<'ctx>],
         location: Location<'ctx>,
     ) -> Result<()> {
@@ -476,12 +477,14 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 op: op_name.into(),
                 reason: format!("{:?}", e),
             })?;
-        let result = op.result(0).map_err(|_| VbcMlirError::MlirBuildFailed {
-            op: op_name.into(),
-            reason: "no result".into(),
-        })?;
-        block.append_operation(op);
-        self.set_value(dst, result.into());
+        let attached = values.block.append_operation(op);
+        let result = attached
+            .result(0)
+            .map_err(|_| VbcMlirError::MlirBuildFailed {
+                op: op_name.into(),
+                reason: "no result".into(),
+            })?;
+        values.set(dst, result.into());
         Ok(())
     }
 
@@ -489,7 +492,7 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
         &self,
         block: &Block<'ctx>,
         op_name: &str,
-        operands: &[Value<'ctx, 'ctx>],
+        operands: &[Value<'ctx, '_>],
         location: Location<'ctx>,
     ) -> Result<()> {
         let op = OperationBuilder::new(op_name, location)
@@ -543,12 +546,15 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
             return Err(VbcMlirError::FunctionNotFound { id: func_id });
         }
         let bytecode = &module.bytecode[bytecode_offset..bytecode_offset + bytecode_len];
-        self.value_map.clear();
 
         let i64_type = self.i64_type();
         let func_type = FunctionType::new(self.context, &[], &[i64_type]);
         let entry_block = Block::new(&[]);
 
+        let mut values = FunctionValues {
+            block: &entry_block,
+            registers: Map::new(),
+        };
         let mut offset = 0;
         while offset < bytecode.len() {
             let start_offset = offset;
@@ -559,10 +565,11 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                         name: format!("decode error: {:?}", e),
                     }
                 })?;
-            self.lower_instruction(&entry_block, &instr, location)?;
+            self.lower_instruction(&mut values, &instr, location)?;
             self.stats.instructions_processed += 1;
         }
 
+        drop(values);
         if entry_block.terminator().is_none() {
             let zero = entry_block.append_operation(arith::constant(
                 self.context,
@@ -592,10 +599,11 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
 
     fn lower_instruction(
         &mut self,
-        block: &Block<'ctx>,
+        values: &mut FunctionValues<'ctx, '_>,
         instr: &Instruction,
         location: Location<'ctx>,
     ) -> Result<()> {
+        let block = values.block;
         match instr {
             // Phase 4: legacy `Instruction::TensorNew/Binop/Unop/Matmul/
             // Reduce` MLIR lowering arms deleted along with the variants
@@ -619,13 +627,13 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
             } => {
                 let mut operands = Vec::with_capacity(6 + args.len());
                 for r in grid {
-                    operands.push(self.get_index_value(block, *r, location));
+                    operands.push(self.get_index_value(values, *r, location));
                 }
                 for r in blk {
-                    operands.push(self.get_index_value(block, *r, location));
+                    operands.push(self.get_index_value(values, *r, location));
                 }
                 for r in args {
-                    operands.push(self.get_value(block, *r, location));
+                    operands.push(self.get_value(values, *r, location));
                 }
                 let kernel_name = format!("kernel_{}", kernel_id);
                 let mlir_op = OperationBuilder::new("gpu.launch_func", location)
@@ -644,7 +652,7 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
             }
 
             Instruction::GpuSync { stream } => {
-                let s = self.get_value(block, *stream, location);
+                let s = self.get_value(values, *stream, location);
                 self.build_void(block, "gpu.wait", &[s], location)?;
             }
 
@@ -653,17 +661,21 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 src,
                 direction: _,
             } => {
-                let d = self.get_value(block, *dst, location);
-                let s = self.get_value(block, *src, location);
+                let d = self.get_value(values, *dst, location);
+                let s = self.get_value(values, *src, location);
                 self.build_void(block, "gpu.memcpy", &[d, s], location)?;
                 self.stats.memory_transfers += 1;
             }
 
-            Instruction::GpuAlloc { dst, size, device: _ } => {
-                let size_val = self.get_index_value(block, *size, location);
+            Instruction::GpuAlloc {
+                dst,
+                size,
+                device: _,
+            } => {
+                let size_val = self.get_index_value(values, *size, location);
                 let memref_type = self.gpu_memref_2d(self.f64_type());
                 self.build_and_store(
-                    block,
+                    values,
                     *dst,
                     "gpu.alloc",
                     &[size_val],
@@ -675,7 +687,7 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
             // GPU Streams/Events — no-ops or simple wiring
             Instruction::GpuStreamCreate { dst } => {
                 self.build_and_store(
-                    block,
+                    values,
                     *dst,
                     "gpu.create_stream",
                     &[],
@@ -688,13 +700,13 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
             | Instruction::GpuEventRecord { .. }
             | Instruction::GpuPrefetch { .. } => {}
             Instruction::GpuStreamWaitEvent { stream, event } => {
-                let s = self.get_value(block, *stream, location);
-                let e = self.get_value(block, *event, location);
+                let s = self.get_value(values, *stream, location);
+                let e = self.get_value(values, *event, location);
                 self.build_void(block, "gpu.wait", &[s, e], location)?;
             }
             Instruction::GpuEventCreate { dst } => {
                 self.build_and_store(
-                    block,
+                    values,
                     *dst,
                     "gpu.create_event",
                     &[],
@@ -703,17 +715,17 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 )?;
             }
             Instruction::GpuEventSynchronize { event } => {
-                let e = self.get_value(block, *event, location);
+                let e = self.get_value(values, *event, location);
                 self.build_void(block, "gpu.wait", &[e], location)?;
             }
             Instruction::GpuMemcpyAsync { dst, src, .. } => {
-                let d = self.get_value(block, *dst, location);
-                let s = self.get_value(block, *src, location);
+                let d = self.get_value(values, *dst, location);
+                let s = self.get_value(values, *src, location);
                 self.build_void(block, "gpu.memcpy", &[d, s], location)?;
                 self.stats.memory_transfers += 1;
             }
             Instruction::GpuFree { ptr } => {
-                let p = self.get_value(block, *ptr, location);
+                let p = self.get_value(values, *ptr, location);
                 self.build_void(block, "gpu.dealloc", &[p], location)?;
             }
 
@@ -728,17 +740,17 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 causal: _,
             } => {
                 let mut operands = vec![
-                    self.get_value(block, *q, location),
-                    self.get_value(block, *k, location),
-                    self.get_value(block, *v, location),
-                    self.get_value(block, *scale, location),
+                    self.get_value(values, *q, location),
+                    self.get_value(values, *k, location),
+                    self.get_value(values, *v, location),
+                    self.get_value(values, *scale, location),
                 ];
                 if let Some(m) = mask {
-                    operands.push(self.get_value(block, *m, location));
+                    operands.push(self.get_value(values, *m, location));
                 }
                 let result_type = self.dynamic_2d_tensor(self.f64_type());
                 self.build_and_store(
-                    block,
+                    values,
                     *dst,
                     "verum.tensor.flash_attention",
                     &operands,
@@ -758,7 +770,7 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                     IntegerAttribute::new(self.i64_type(), *value as i64).into(),
                     location,
                 ));
-                self.set_value(*dst, op.result(0).unwrap().into());
+                values.set(*dst, op.result(0).unwrap().into());
             }
             Instruction::LoadI { dst, value } => {
                 let op = block.append_operation(arith::constant(
@@ -766,7 +778,7 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                     IntegerAttribute::new(self.i64_type(), *value).into(),
                     location,
                 ));
-                self.set_value(*dst, op.result(0).unwrap().into());
+                values.set(*dst, op.result(0).unwrap().into());
             }
             Instruction::LoadF { dst, value } => {
                 let op = block.append_operation(arith::constant(
@@ -774,15 +786,15 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                     FloatAttribute::new(self.context, self.f64_type(), *value).into(),
                     location,
                 ));
-                self.set_value(*dst, op.result(0).unwrap().into());
+                values.set(*dst, op.result(0).unwrap().into());
             }
             Instruction::Mov { dst, src } => {
-                let val = self.get_value(block, *src, location);
-                self.set_value(*dst, val);
+                let val = self.get_value(values, *src, location);
+                values.set(*dst, val);
             }
             Instruction::BinaryI { op, dst, a, b } => {
-                let lhs = self.get_value(block, *a, location);
-                let rhs = self.get_value(block, *b, location);
+                let lhs = self.get_value(values, *a, location);
+                let rhs = self.get_value(values, *b, location);
                 let op_name = match op {
                     BinaryIntOp::Add => "arith.addi",
                     BinaryIntOp::Sub => "arith.subi",
@@ -794,7 +806,7 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                     BinaryIntOp::UMod => "arith.remui",
                 };
                 self.build_and_store(
-                    block,
+                    values,
                     *dst,
                     op_name,
                     &[lhs, rhs],
@@ -803,8 +815,8 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 )?;
             }
             Instruction::BinaryF { op, dst, a, b } => {
-                let lhs = self.get_value(block, *a, location);
-                let rhs = self.get_value(block, *b, location);
+                let lhs = self.get_value(values, *a, location);
+                let rhs = self.get_value(values, *b, location);
                 let op_name = match op {
                     BinaryFloatOp::Add => "arith.addf",
                     BinaryFloatOp::Sub => "arith.subf",
@@ -814,7 +826,7 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                     BinaryFloatOp::Mod => "arith.remf",
                 };
                 self.build_and_store(
-                    block,
+                    values,
                     *dst,
                     op_name,
                     &[lhs, rhs],
@@ -823,7 +835,7 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 )?;
             }
             Instruction::Ret { value } => {
-                let val = self.get_value(block, *value, location);
+                let val = self.get_value(values, *value, location);
                 block.append_operation(func::r#return(&[val], location));
             }
             Instruction::RetV => {
@@ -917,10 +929,7 @@ mod tests {
         // strings are load-bearing for MLIR target setup.
         assert_eq!(GpuTarget::Cuda.target_triple(), "nvptx64-nvidia-cuda");
         assert_eq!(GpuTarget::Rocm.target_triple(), "amdgcn-amd-amdhsa");
-        assert_eq!(
-            GpuTarget::Vulkan.target_triple(),
-            "spirv64-unknown-vulkan"
-        );
+        assert_eq!(GpuTarget::Vulkan.target_triple(), "spirv64-unknown-vulkan");
         assert_eq!(GpuTarget::Metal.target_triple(), "air64-apple-macos");
         // Dialect table — also load-bearing (MLIR pass routing).
         assert_eq!(GpuTarget::Cuda.dialect(), "nvvm");
@@ -942,14 +951,12 @@ mod tests {
         assert_eq!(device_count, 2);
         assert_eq!(host_count, 2);
         // Triples and dialects are unique across variants.
-        let triples: Vec<&str> =
-            GpuTarget::ALL.iter().map(|v| v.target_triple()).collect();
+        let triples: Vec<&str> = GpuTarget::ALL.iter().map(|v| v.target_triple()).collect();
         let mut t = triples.clone();
         t.sort();
         t.dedup();
         assert_eq!(t.len(), triples.len());
-        let dialects: Vec<&str> =
-            GpuTarget::ALL.iter().map(|v| v.dialect()).collect();
+        let dialects: Vec<&str> = GpuTarget::ALL.iter().map(|v| v.dialect()).collect();
         let mut d = dialects.clone();
         d.sort();
         d.dedup();

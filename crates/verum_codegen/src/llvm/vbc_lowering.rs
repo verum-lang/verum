@@ -1729,7 +1729,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // Known crash surfaces over this poison, symbolized:
         // InterleavedAccess (+1088, layer 4), SimplifyCFG sinking and
         // AArch64 TTI (layers 2-3 — those two ALSO had genuine
-        // robustness bugs, fixed in the fork: llvm-fork-patches/).
+        // robustness issues. The pinned LLVM tree is unmodified).
 
         if let Some(f) = self.module.get_function("parallel_map") {
             tracing::debug!(
@@ -2798,8 +2798,14 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         self.lower_vbc_function_as(vbc_module, vbc_func, None, &[], &[])
     }
 
-    fn lower_vbc_function_as(&mut self, vbc_module: &VbcModule, vbc_func: &VbcFunction,
-        selected: Option<FunctionValue<'ctx>>, inputs: &[(verum_vbc::Reg, usize)], places: &[verum_vbc::Reg]) -> Result<()> {
+    fn lower_vbc_function_as(
+        &mut self,
+        vbc_module: &VbcModule,
+        vbc_func: &VbcFunction,
+        selected: Option<FunctionValue<'ctx>>,
+        inputs: &[(verum_vbc::Reg, usize)],
+        places: &[verum_vbc::Reg],
+    ) -> Result<()> {
         let func_id = vbc_func.descriptor.id.0;
         let llvm_fn = selected.or_else(|| self.functions.get(&func_id).copied()).ok_or_else(|| {
             let name = vbc_module
@@ -3074,7 +3080,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                                     let _ = ctx.builder().build_store(alloca_val, param_val);
                                     let _ = db.insert_declare_at_end(
                                         alloca_val.into(),
-                                        Some(di_param),
+                                        di_param,
                                         None, // empty expression
                                         loc,
                                         block,

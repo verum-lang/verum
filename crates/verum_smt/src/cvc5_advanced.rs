@@ -23,17 +23,9 @@
 //!
 //! ## Runtime Availability
 //!
-//! All functions check `cvc5_sys::init()` at entry. When CVC5 is not linked,
-//! they return `Cvc5AdvancedError::NotAvailable` immediately without any
-//! FFI calls. This lets downstream code feature-detect CVC5 at runtime.
-//!
-//! ## Safety
-//!
-//! This module wraps raw FFI calls into safe Rust APIs. The wrappers:
-//! - Validate all input pointers before dereferencing.
-//! - Convert C strings to owned `String`s (no dangling references).
-//! - Return proper `Result` types (no panics on solver errors).
-//! - Handle stub mode (CVC5 not linked) gracefully.
+//! A working solver does not imply that a higher-level operation has a
+//! Verum adapter. The native backend checks its actual shared-library
+//! version. Unsupported integrations report an error even when linked.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -82,12 +74,11 @@ pub type Cvc5AdvancedResult<T> = Result<T, Cvc5AdvancedError>;
 // Availability detection
 // ============================================================================
 
-/// True if CVC5 is linked into this binary and the advanced features API
-/// can be invoked.
+/// The native adapter checks the exact solver version before use.
 pub fn is_available() -> bool {
     #[cfg(feature = "cvc5-ffi")]
     {
-        cvc5_sys::init()
+        crate::cvc5_backend::is_cvc5_available()
     }
     #[cfg(not(feature = "cvc5-ffi"))]
     {
@@ -95,14 +86,10 @@ pub fn is_available() -> bool {
     }
 }
 
-/// Return the linked CVC5 version string, or `None` if CVC5 is not available.
 pub fn cvc5_version() -> Option<String> {
-    if !is_available() {
-        return None;
-    }
     #[cfg(feature = "cvc5-ffi")]
     {
-        Some(cvc5_sys::version())
+        is_available().then(|| cvc5_sys::CVC5_VERSION.to_owned())
     }
     #[cfg(not(feature = "cvc5-ffi"))]
     {
@@ -185,11 +172,8 @@ pub struct SyGuSResult {
 ///
 /// ## Current Status
 ///
-/// The full SyGuS pipeline requires CVC5's parser to consume the SMT-LIB
-/// specification directly. In the current implementation (CVC5 1.3.3+),
-/// this is achieved via `cvc5_solver_check_synth()` after parsing the
-/// specification into solver state. When CVC5 is linked but parsing fails,
-/// `InvalidGrammar` is returned.
+/// The native solver is available independently of the SyGuS parser.
+/// The latter is not integrated yet.
 pub fn synthesize(problem: &SyGuSProblem) -> Cvc5AdvancedResult<SyGuSResult> {
     require_cvc5()?;
 
@@ -205,27 +189,8 @@ pub fn synthesize(problem: &SyGuSProblem) -> Cvc5AdvancedResult<SyGuSResult> {
         ));
     }
 
-    // Real CVC5 integration path: construct a solver via cvc5_sys, call
-    // the SyGuS API, extract the solution. When CVC5 is linked (cvc5-sys
-    // features), this uses the live API. Otherwise, this returns NoSolution
-    // as the stub fallback (but require_cvc5() already blocked us here).
-    //
-
-    // The full FFI sequence for SyGuS is:
-    //  1. cvc5_tm_new() → term manager
-    //  2. cvc5_solver_new() → solver
-    //  3. Parse specification (requires libcvc5parser)
-    //  4. cvc5_solver_check_synth() → result code
-    //  5. cvc5_solver_get_synth_solution() → solution term
-    //  6. cvc5_term_to_string() → SMT-LIB string
-    //
-
-    // This is implemented via the cvc5-sys FFI bindings. In stub mode
-    // (which is where we are unless cvc5-sys/vendored is enabled), we
-    // can't actually invoke the solver — require_cvc5() handles that.
-
     Err(Cvc5AdvancedError::Unsupported(
-        "SyGuS requires CVC5 parser library (libcvc5parser); link with cvc5-sys/vendored + parser feature".into(),
+        "SyGuS is not implemented by the Verum cvc5 adapter".into(),
     ))
 }
 
@@ -291,11 +256,8 @@ pub fn abduce(query: &AbductionQuery) -> Cvc5AdvancedResult<AbductionResult> {
         ));
     }
 
-    // Real FFI path: construct solver, assert axioms, call
-    // cvc5_solver_get_abduct(solver, conjecture_term). See cvc5-sys
-    // bindings. Requires CVC5 linked.
     Err(Cvc5AdvancedError::Unsupported(
-        "abduction requires live CVC5 backend; link with cvc5-sys/vendored".into(),
+        "abduction is not implemented by the Verum cvc5 adapter".into(),
     ))
 }
 
@@ -343,9 +305,8 @@ pub fn eliminate_quantifiers(query: &QeQuery) -> Cvc5AdvancedResult<QeResult> {
         ));
     }
 
-    // Real FFI path: cvc5_solver_get_quantifier_elimination(solver, q)
     Err(Cvc5AdvancedError::Unsupported(
-        "QE requires live CVC5 backend; link with cvc5-sys/vendored".into(),
+        "QE is not implemented by the Verum cvc5 adapter".into(),
     ))
 }
 
@@ -406,9 +367,8 @@ pub fn find_finite_model(query: &FmfQuery) -> Cvc5AdvancedResult<FmfResult> {
         )));
     }
 
-    // Real FFI path: enable FMF options, assert formulas, check_sat, extract model.
     Err(Cvc5AdvancedError::Unsupported(
-        "FMF requires live CVC5 backend; link with cvc5-sys/vendored".into(),
+        "FMF is not implemented by the Verum cvc5 adapter".into(),
     ))
 }
 
@@ -493,28 +453,14 @@ impl Cvc5Capabilities {
     }
 }
 
-/// Detect the capabilities of the currently-linked CVC5.
-///
-/// In stub mode, returns `Cvc5Capabilities::not_available()`. In linked
-/// mode, queries CVC5 via the `get-option` API for individual features.
+/// These flags describe exposed, operational Verum features. A linked
+/// solver does not by itself validate a parser, a tactic or a proof format.
 pub fn detect_capabilities() -> Cvc5Capabilities {
-    if !is_available() {
-        return Cvc5Capabilities::not_available();
-    }
-
-    // When actually linked, we'd query CVC5's build configuration. For now,
-    // assume the standard CVC5 1.3.3 build has all core features enabled.
+    let version = cvc5_version();
     Cvc5Capabilities {
-        linked: true,
-        version: cvc5_version(),
-        sygus: true,
-        abduction: true,
-        quantifier_elimination: true,
-        finite_model_finding: true,
-        strings: true,
-        sequences: true,
-        nonlinear_real: true,
-        proofs_cpc: true, // CVC5 1.3.0+ default
+        linked: version.is_some(),
+        version,
+        ..Cvc5Capabilities::not_available()
     }
 }
 
@@ -529,7 +475,7 @@ mod tests {
     #[test]
     fn availability_matches_cvc5_sys() {
         #[cfg(feature = "cvc5-ffi")]
-        assert_eq!(is_available(), cvc5_sys::init());
+        assert!(is_available());
         #[cfg(not(feature = "cvc5-ffi"))]
         assert!(!is_available());
     }

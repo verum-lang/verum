@@ -9,7 +9,15 @@ use verum_mlir_sys::{
     mlirModuleFromOperation, mlirModuleGetBody, mlirModuleGetContext, mlirModuleGetOperation,
 };
 
-/// A module.
+/// A module owned by its Rust wrapper and tied to its context.
+///
+/// ```compile_fail,E0515
+/// use verum_mlir::{Context, ir::Module};
+/// fn dangling() -> Module<'static> {
+///     let context = Context::new();
+///     Module::parse(&context, "module {}").unwrap()
+/// }
+/// ```
 #[derive(Debug)]
 pub struct Module<'c> {
     raw: MlirModule,
@@ -18,17 +26,22 @@ pub struct Module<'c> {
 
 impl<'c> Module<'c> {
     /// Creates a module.
-    pub fn new(location: Location) -> Self {
+    pub fn new(location: Location<'c>) -> Self {
+        // SAFETY: the new module is owned by the caller and tied to the
+        // lifetime of the context owning the location.
         unsafe { Self::from_raw(mlirModuleCreateEmpty(location.to_raw())) }
     }
 
     /// Parses a module.
-    pub fn parse(context: &Context, source: &str) -> Option<Self> {
+    /// Returns `None` for a source containing an embedded NUL.
+    pub fn parse(context: &'c Context, source: &str) -> Option<Self> {
         // MLIR's C API (mlirModuleCreateParse) requires a null-terminated string
         // via StringRef, so CString conversion is necessary.
-        let source = CString::new(source).unwrap();
+        let source = CString::new(source).ok()?;
         let source = StringRef::from_c_str(&source);
 
+        // SAFETY: the NUL-terminated input remains alive during parsing and
+        // the returned module cannot outlive its context.
         unsafe { Self::from_option_raw(mlirModuleCreateParse(context.to_raw(), source.to_raw())) }
     }
 
@@ -50,11 +63,6 @@ impl<'c> Module<'c> {
     /// Returns a block of a module body.
     pub fn body(&self) -> BlockRef<'c, '_> {
         unsafe { BlockRef::from_raw(mlirModuleGetBody(self.raw)) }
-    }
-
-    /// Converts an operation into a module.
-    pub fn from_operation(operation: Operation) -> Option<Self> {
-        unsafe { Self::from_option_raw(mlirModuleFromOperation(operation.into_raw())) }
     }
 
     /// Creates a module from a raw object.
@@ -85,6 +93,25 @@ impl<'c> Module<'c> {
     /// Converts a module into a raw object.
     pub const fn to_raw(&self) -> MlirModule {
         self.raw
+    }
+}
+
+impl<'c> TryFrom<Operation<'c>> for Module<'c> {
+    type Error = Operation<'c>;
+
+    /// Transfer ownership only if the operation is a builtin module.
+    /// A failed conversion returns the original, still-owned operation.
+    fn try_from(operation: Operation<'c>) -> Result<Self, Self::Error> {
+        // SAFETY: this C API performs a borrowing cast. It returns either
+        // null or a view of the same live operation in the same context.
+        let raw = unsafe { mlirModuleFromOperation(operation.to_raw()) };
+        if raw.ptr.is_null() {
+            return Err(operation);
+        }
+
+        std::mem::forget(operation);
+        // SAFETY: the non-null module is now the sole owner of the operation.
+        Ok(unsafe { Self::from_raw(raw) })
     }
 }
 
@@ -133,7 +160,7 @@ mod tests {
         let region = Region::new();
         region.append_block(Block::new(&[]));
 
-        let module = Module::from_operation(
+        let module = Module::try_from(
             OperationBuilder::new("builtin.module", Location::unknown(&context))
                 .add_regions([region])
                 .build()
@@ -150,12 +177,12 @@ mod tests {
         let context = create_test_context();
 
         assert!(
-            Module::from_operation(
+            Module::try_from(
                 OperationBuilder::new("func.func", Location::unknown(&context),)
                     .build()
                     .unwrap()
             )
-            .is_none()
+            .is_err()
         );
     }
 
@@ -167,7 +194,8 @@ mod tests {
 
         module
             .as_operation_mut()
-            .set_attribute("sym_name", StringAttribute::new(&context, "foo").into());
+            .set_attribute("sym_name", StringAttribute::new(&context, "foo").into())
+            .unwrap();
 
         assert!(module.as_operation().verify());
     }

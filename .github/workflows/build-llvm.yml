@@ -12,7 +12,7 @@ name: Build LLVM (prebuilt cache)
 #   `llvm/build.sh`. Hence: one heavy build per LLVM version,
 #   amortised across every downstream CI run.
 #
-# Tag scheme: `llvm-prebuilt-<llvmorg-tag>` — e.g. `llvm-prebuilt-llvmorg-21.1.8`.
+# Tag scheme: `llvm-prebuilt-<llvmorg-tag>` — e.g. `llvm-prebuilt-llvmorg-23.1.8`.
 # The composite action at `.github/actions/fetch-llvm` derives this
 # tag from `llvm/llvm.toml` and downloads the matching archive.
 #
@@ -28,6 +28,8 @@ on:
     paths:
       - 'llvm/llvm.toml'
       - 'llvm/build.sh'
+      - 'scripts/ci/check_llvm_sdk.py'
+      - 'scripts/ci/tests/test_llvm_install.py'
       - '.github/workflows/build-llvm.yml'
       - '.github/actions/fetch-llvm/**'
   workflow_dispatch:
@@ -42,10 +44,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # THE tool requirement list — the resolve staleness check and the
-  # per-triple publish gate both read it; ci.yml's consumer assert
-  # names the same tools.
-  REQUIRED_LLVM_TOOLS: llvm-config llc opt llvm-link
+  # Used for staleness checks, archive trimming and the publish gate.
+  # LLD dispatches on argv[0]. On Windows the four driver names can be
+  # ordinary files, so preserving only lld* would drop three drivers.
+  REQUIRED_LLVM_TOOLS: llvm-config llc opt llvm-link ld.lld ld64.lld lld-link wasm-ld
 
 permissions:
   contents: write
@@ -64,7 +66,10 @@ jobs:
       skip: ${{ steps.v.outputs.skip }}
       matrix: ${{ steps.v.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check pinned SDK selection and rejection paths
+        run: python3 -B scripts/ci/tests/test_llvm_install.py
 
       - id: v
         env:
@@ -76,6 +81,7 @@ jobs:
             echo "::error::Could not read \`tag\` from llvm/llvm.toml"
             exit 1
           fi
+          RECIPE=$(git rev-parse HEAD:llvm/build.sh HEAD:llvm/llvm.toml HEAD:scripts/ci/check_llvm_sdk.py | git hash-object --stdin)
           PREBUILT_TAG="llvm-prebuilt-${LLVM_TAG}"
           echo "tag=${LLVM_TAG}"                     >> "$GITHUB_OUTPUT"
           echo "prebuilt_tag=${PREBUILT_TAG}"        >> "$GITHUB_OUTPUT"
@@ -109,10 +115,12 @@ jobs:
               # is stale and rebuilds. This is what lets a requirement
               # change reach a month-old asset without admin dispatch.
               fresh=true
+              grep -qxF "${archive}.sha256" <<< "${EXISTING}" || fresh=false
               if grep -qxF "${archive}.manifest" <<< "${EXISTING}"; then
                 rm -f /tmp/m.manifest
                 if gh release download "${PREBUILT_TAG}" --repo "${{ github.repository }}" \
                      --pattern "${archive}.manifest" -O /tmp/m.manifest 2>/dev/null; then
+                  grep -qxF "recipe=$RECIPE" /tmp/m.manifest || fresh=false
                   for tool in ${REQUIRED_LLVM_TOOLS}; do
                     grep -qxF "${tool}" /tmp/m.manifest || { fresh=false; break; }
                   done
@@ -155,7 +163,7 @@ jobs:
       matrix: ${{ fromJson(needs.resolve.outputs.matrix) }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install build deps (Linux)
         if: runner.os == 'Linux'
@@ -175,7 +183,7 @@ jobs:
 
       - name: Load MSVC environment (Windows)
         if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: ${{ matrix.triple == 'aarch64-pc-windows-msvc' && 'arm64' || 'x64' }}
 
@@ -230,7 +238,7 @@ jobs:
           find bin -maxdepth 1 -type f \
             "${keep[@]}" \
             ! -name 'lld*' \
-            ! -name 'clang*' \
+            ! -name 'libclang.dll' ! -name 'clang*' \
             ! -name 'mlir-tblgen*' \
             -delete 2>/dev/null || true
           # Fail loudly here rather than in a downstream job: a missing
@@ -240,6 +248,12 @@ jobs:
             [[ -f "bin/${tool}" || -f "bin/${tool}.exe" ]] || {
               echo "::error::trim dropped required tool '${tool}'"; exit 1; }
           done
+
+      - name: Validate the trimmed native toolchain before packaging
+        shell: bash
+        run: |
+          bash llvm/build.sh --check
+          python3 -B scripts/ci/check_llvm_sdk.py llvm/install
 
       - name: Package archive
         working-directory: llvm
@@ -256,7 +270,9 @@ jobs:
           # llc/opt/llvm-link assert, 2026-08-18) never invalidate the
           # month-old asset: the builder skips (asset exists), the
           # consumer asserts and dies, and no path rebuilds.
+          RECIPE=$(git rev-parse HEAD:llvm/build.sh HEAD:llvm/llvm.toml HEAD:scripts/ci/check_llvm_sdk.py | git hash-object --stdin)
           ls install/bin | sed 's/\.exe$//' > "${ARCHIVE}.manifest"
+          echo "recipe=$RECIPE" >> "${ARCHIVE}.manifest"
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
           else
@@ -271,7 +287,7 @@ jobs:
           fi
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: prebuilt-${{ matrix.triple }}
           path: |
@@ -291,10 +307,10 @@ jobs:
     if: needs.resolve.outputs.skip != 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: _artifacts
 

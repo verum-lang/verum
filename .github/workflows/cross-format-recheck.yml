@@ -49,9 +49,9 @@ jobs:
     name: Emit fixtures + lowerer tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Initialize pinned Z3 sources
+        run: git submodule update --init --depth 1 -- vendor/z3
 
       - name: Install Rust toolchain (pinned via rust-toolchain.toml)
         run: rustup toolchain install
@@ -63,7 +63,7 @@ jobs:
       - name: Fetch prebuilt LLVM
         uses: ./.github/actions/fetch-llvm
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: cross-format-recheck
 
@@ -77,7 +77,7 @@ jobs:
         run: ls -la target/cross-format-out/ target/cross-format-out/*/
 
       - name: Upload fixture artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cross-format-fixtures
           path: target/cross-format-out/
@@ -92,7 +92,7 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cross-format-fixtures
           path: ./fixtures/
@@ -116,7 +116,7 @@ jobs:
     container:
       image: coqorg/coq:8.20
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cross-format-fixtures
           path: ./fixtures/
@@ -132,13 +132,13 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cross-format-fixtures
           path: ./fixtures/
 
       - name: Install Agda
-        uses: wenkokke/setup-agda@v2
+        uses: wenkokke/setup-agda@52f1e708494c8717630b3e1378383b01a56a379c # v2.5.0
         with:
           agda-version: '2.7.0.1'
 
@@ -153,7 +153,7 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cross-format-fixtures
           path: ./fixtures/
@@ -182,7 +182,7 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cross-format-fixtures
           path: ./fixtures/

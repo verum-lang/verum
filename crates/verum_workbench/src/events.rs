@@ -7,7 +7,9 @@
 use crate::project_files::exposed;
 use hyper::body::Bytes;
 use notify::RecursiveMode;
-use notify_debouncer_mini::{DebouncedEventKind, Debouncer, new_debouncer};
+use notify_debouncer_mini::{
+    DebounceEventResult, DebouncedEventBatch, DebouncedEventKind, Debouncer, new_debouncer,
+};
 use serde::Serialize;
 use std::{
     path::Path,
@@ -67,6 +69,31 @@ impl SequencedEvent {
     }
 }
 
+/// A bounded subscription for the language service. Missing any part of a
+/// burst invalidates all disk state. Subsequent changes still arrive normally.
+pub struct WorkspaceUpdates(broadcast::Receiver<SequencedEvent>);
+
+impl WorkspaceUpdates {
+    pub async fn recv(&mut self) -> Option<StudioEvent> {
+        loop {
+            match self.0.recv().await {
+                Ok(message) => match message.event {
+                    change @ (StudioEvent::FilesChanged { .. } | StudioEvent::Resync) => {
+                        return Some(change);
+                    }
+                    _ => continue,
+                },
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // Subscribe before rescanning to include edits during the scan.
+                    self.0 = self.0.resubscribe();
+                    return Some(StudioEvent::Resync);
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+}
+
 pub struct EventHub {
     tx: broadcast::Sender<SequencedEvent>,
     seq: AtomicU64,
@@ -92,33 +119,9 @@ impl EventHub {
         let root_buf = root.to_path_buf();
         let debouncer = new_debouncer(
             WATCH_DEBOUNCE,
-            move |res: notify_debouncer_mini::DebounceEventResult| {
-                let Ok(events) = res else {
-                    return;
-                };
-                let Some(hub) = weak.upgrade() else {
-                    return;
-                };
-                let mut unique = Set::<Text>::new();
-                let mut paths = List::<Text>::new();
-                for event in events {
-                    if !matches!(
-                        event.kind,
-                        DebouncedEventKind::Any | DebouncedEventKind::AnyContinuous
-                    ) {
-                        continue;
-                    }
-                    if let Some(rel) = relative_exposed_path(&root_buf, &event.path) {
-                        if unique.insert(rel.clone()) {
-                            paths.push(rel);
-                            if paths.len() >= MAX_EVENT_PATHS {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if !paths.is_empty() {
-                    hub.emit(StudioEvent::FilesChanged { paths });
+            move |res: DebounceEventResult| {
+                if let Some(hub) = weak.upgrade() {
+                    hub.emit_watch_batch(&root_buf, res);
                 }
             },
         )
@@ -134,6 +137,37 @@ impl EventHub {
             *slot = debouncer;
         }
         hub
+    }
+
+    /// Publish one OS notification batch. An incomplete delta invalidates the
+    /// whole workspace, even if none of the reported paths are visible.
+    pub fn emit_watch_batch(&self, root: &Path, batch: DebounceEventResult) {
+        let Ok(DebouncedEventBatch::Events(events)) = batch else {
+            self.emit(StudioEvent::Resync);
+            return;
+        };
+        let mut unique = Set::<Text>::new();
+        let mut paths = List::<Text>::new();
+        for event in events {
+            if !matches!(
+                event.kind,
+                DebouncedEventKind::Any | DebouncedEventKind::AnyContinuous
+            ) {
+                continue;
+            }
+            if let Some(rel) = relative_exposed_path(root, &event.path) {
+                if unique.insert(rel.clone()) {
+                    if paths.len() == MAX_EVENT_PATHS {
+                        self.emit(StudioEvent::Resync);
+                        return;
+                    }
+                    paths.push(rel);
+                }
+            }
+        }
+        if !paths.is_empty() {
+            self.emit(StudioEvent::FilesChanged { paths });
+        }
     }
 
     pub fn emit(&self, event: StudioEvent) -> u64 {
@@ -167,6 +201,10 @@ impl EventHub {
         self.emit(StudioEvent::DebugUpdated {
             status: Text::from(status),
         });
+    }
+
+    pub fn workspace_updates(&self) -> WorkspaceUpdates {
+        WorkspaceUpdates(self.subscribe())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SequencedEvent> {

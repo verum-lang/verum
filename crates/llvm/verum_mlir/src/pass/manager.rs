@@ -22,7 +22,7 @@ pub struct PassManager<'c> {
 
 impl<'c> PassManager<'c> {
     /// Creates a pass manager.
-    pub fn new(context: &Context) -> Self {
+    pub fn new(context: &'c Context) -> Self {
         Self {
             raw: unsafe { mlirPassManagerCreate(context.to_raw()) },
             _context: Default::default(),
@@ -197,7 +197,7 @@ mod tests {
         .unwrap();
 
         let manager = PassManager::new(&context);
-        manager.add_pass(pass::transform::create_print_op_stats());
+        manager.add_pass(pass::transform::create_print_op_stats_pass());
 
         assert_eq!(manager.run(&mut module), Ok(()));
     }
@@ -229,7 +229,7 @@ mod tests {
         let manager = PassManager::new(&context);
         manager
             .nested_under("func.func")
-            .add_pass(pass::transform::create_print_op_stats());
+            .add_pass(pass::transform::create_print_op_stats_pass());
 
         assert_eq!(manager.run(&mut module), Ok(()));
 
@@ -237,7 +237,7 @@ mod tests {
         manager
             .nested_under("builtin.module")
             .nested_under("func.func")
-            .add_pass(pass::transform::create_print_op_stats());
+            .add_pass(pass::transform::create_print_op_stats_pass());
 
         assert_eq!(manager.run(&mut module), Ok(()));
     }
@@ -248,7 +248,7 @@ mod tests {
         let manager = PassManager::new(&context);
         let function_manager = manager.nested_under("func.func");
 
-        function_manager.add_pass(pass::transform::create_print_op_stats());
+        function_manager.add_pass(pass::transform::create_print_op_stats_pass());
 
         assert_eq!(
             manager.as_operation_pass_manager().to_string(),

@@ -21,7 +21,7 @@
 
 use std::fmt;
 
-use z3::ast::{Dynamic, Int};
+use z3::ast::{Ast, Dynamic};
 use z3::{Context, FuncDecl, FuncInterp, Model, Translate};
 
 #[allow(unused_imports)]
@@ -192,18 +192,11 @@ impl AdvancedModelExtractor {
 
     /// Extract constant value from model
     fn extract_constant_value(&self, decl: &FuncDecl) -> Maybe<Text> {
-        // Try to get the interpretation directly from the model
-        // Z3 model stores constants as 0-arity functions
-        if let Some(func_interp) = self.model.get_func_interp(decl) {
-            // For constants (0-arity functions), get the else value
-            let value: Text = format!("{}", func_interp.get_else()).into();
-            Maybe::Some(value)
-        } else {
-            // Try evaluating as a constant
-            let const_ast = Dynamic::from_ast(&Int::new_const(decl.name()));
-            self.model
-                .eval(&const_ast, true)
-                .map(|interp| format!("{}", interp).into())
+        // A fresh Int with this spelling may denote an entirely different
+        // symbol. Keep the original declaration, sort and incomplete model.
+        match self.model.get_interp(decl)? {
+            z3::Interp::Const(value) => Some(value.to_string().into()),
+            z3::Interp::Func(_) => None,
         }
     }
 
@@ -218,33 +211,7 @@ impl AdvancedModelExtractor {
 
     /// Internal: Extract function interpretation
     fn extract_function_interpretation(&self, decl: &FuncDecl) -> Maybe<CompleteFunctionModel> {
-        let name = decl.name().to_string().to_text();
-        let arity = decl.arity();
-
-        // Get function interpretation from Z3
-        let func_interp = self.model.get_func_interp(decl)?;
-
-        let mut model = CompleteFunctionModel::new(name, arity);
-
-        // Extract all entries
-        for entry in func_interp.get_entries() {
-            let args_vec: List<Text> = entry
-                .get_args()
-                .iter()
-                .map(|arg| Text::from(format!("{}", arg)))
-                .collect();
-            let args: List<Text> = args_vec.into_iter().collect();
-
-            let value: Text = format!("{}", entry.get_value()).into();
-
-            model.add_entry(args, value);
-        }
-
-        // Extract else value
-        let else_value: Text = format!("{}", func_interp.get_else()).into();
-        model.set_default(else_value);
-
-        Maybe::Some(model)
+        function_model(&self.model, decl)
     }
 
     /// Extract constant model (wrapper for extract_constant_value)
@@ -499,8 +466,8 @@ impl FunctionInterpretation {
         }
     }
 
-    /// Get the else (default) value
-    pub fn else_value(&self) -> Dynamic {
+    /// Missing for a partial interpretation. Do not request model completion.
+    pub fn else_value(&self) -> Maybe<Dynamic> {
         self.interp.get_else()
     }
 
@@ -529,18 +496,18 @@ impl FunctionInterpretation {
 
     /// Check if this is a constant function (always returns the same value)
     pub fn is_constant_function(&self) -> bool {
-        if self.num_entries() == 0 {
-            return true;
-        }
-
-        let else_val = self.else_value();
-        for entry in self.interp.get_entries() {
-            if entry.get_value().to_string() != else_val.to_string() {
-                return false;
-            }
-        }
-
-        true
+        // No rows can mean a partial interpretation or a definition in terms
+        // of bound arguments. Only claim a constant for a literal default and
+        // structurally identical explicit values.
+        let Some(default) = self.else_value() else {
+            return false;
+        };
+        default.is_const()
+            && self
+                .interp
+                .get_entries()
+                .into_iter()
+                .all(|entry| entry.get_value() == default)
     }
 
     /// Get the underlying Z3 FuncInterp
@@ -577,16 +544,8 @@ pub fn quick_extract_constants(model: &Model) -> Map<Text, Text> {
     for func_decl in model.iter() {
         if func_decl.arity() == 0 {
             let name = func_decl.name().to_string().to_text();
-            // Try to get function interpretation first (works for all types)
-            if let Some(func_interp) = model.get_func_interp(&func_decl) {
-                let value: Text = format!("{}", func_interp.get_else()).into();
-                constants.insert(name.clone(), value);
-            } else {
-                // Fallback: try evaluating as a constant
-                let const_ast = Dynamic::from_ast(&Int::new_const(name.as_str()));
-                if let Some(value) = model.eval(&const_ast, true) {
-                    constants.insert(name, format!("{}", value).into());
-                }
+            if let Some(z3::Interp::Const(value)) = model.get_interp(&func_decl) {
+                constants.insert(name, value.to_string().into());
             }
         }
     }
@@ -594,37 +553,30 @@ pub fn quick_extract_constants(model: &Model) -> Map<Text, Text> {
     constants
 }
 
+/// Both extraction paths preserve the same partial interpretation.
+fn function_model(model: &Model, decl: &FuncDecl) -> Maybe<CompleteFunctionModel> {
+    let z3::Interp::Func(interp) = model.get_interp(decl)? else {
+        return None;
+    };
+    let mut function = CompleteFunctionModel::new(decl.name().to_string().to_text(), decl.arity());
+    for entry in interp.get_entries() {
+        let args = entry
+            .get_args()
+            .iter()
+            .map(|arg| Text::from(arg.to_string()))
+            .collect();
+        function.add_entry(args, entry.get_value().to_string().into());
+    }
+    function.default_value = interp.get_else().map(|value| value.to_string().into());
+    Some(function)
+}
+
 /// Quick extract all function models from a model
 pub fn quick_extract_functions(model: &Model) -> Map<Text, CompleteFunctionModel> {
-    let mut functions = Map::new();
-
-    for func_decl in model.iter() {
-        if func_decl.arity() > 0 {
-            let name = func_decl.name().to_string().to_text();
-            let arity = func_decl.arity();
-
-            if let Some(func_interp) = model.get_func_interp(&func_decl) {
-                let mut func_model = CompleteFunctionModel::new(name.clone(), arity);
-
-                for entry in func_interp.get_entries() {
-                    let args_vec: List<Text> = entry
-                        .get_args()
-                        .iter()
-                        .map(|arg| Text::from(format!("{}", arg)))
-                        .collect();
-                    let args: List<Text> = args_vec.into_iter().collect();
-
-                    let value: Text = format!("{}", entry.get_value()).into();
-                    func_model.add_entry(args, value);
-                }
-
-                let else_value: Text = format!("{}", func_interp.get_else()).into();
-                func_model.set_default(else_value);
-
-                functions.insert(name, func_model);
-            }
-        }
-    }
-
-    functions
+    model
+        .iter()
+        .filter(|decl| decl.arity() > 0)
+        .filter_map(|decl| function_model(model, &decl))
+        .map(|model| (model.name.clone(), model))
+        .collect()
 }

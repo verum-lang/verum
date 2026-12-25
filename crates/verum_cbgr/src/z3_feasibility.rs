@@ -313,7 +313,9 @@ impl Z3FeasibilityChecker {
         let solver = Solver::new();
         let mut params = z3::Params::new();
         params.set_u32("timeout", self.timeout_ms as u32);
-        solver.set_params(&params);
+        if solver.set_params(&params).is_err() {
+            return FeasibilityResult::Unknown;
+        }
         solver.assert(&z3_predicate);
 
         match solver.check() {

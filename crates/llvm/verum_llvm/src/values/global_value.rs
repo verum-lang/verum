@@ -90,7 +90,16 @@ impl<'ctx> GlobalValue<'ctx> {
         unsafe { LLVMSetDLLStorageClass(self.as_value_ref(), dll_storage_class.into()) }
     }
 
+    /// A function also has a GlobalValue handle, but storage belongs to variables only.
+    pub fn is_global_variable(self) -> bool {
+        // SAFETY: LLVM's checked downcast accepts any live LLVM value.
+        unsafe { !verum_llvm_sys::core::LLVMIsAGlobalVariable(self.as_value_ref()).is_null() }
+    }
+
     pub fn get_initializer(self) -> Option<BasicValueEnum<'ctx>> {
+        if !self.is_global_variable() {
+            return None;
+        }
         let value = unsafe { LLVMGetInitializer(self.as_value_ref()) };
 
         if value.is_null() {
@@ -102,27 +111,34 @@ impl<'ctx> GlobalValue<'ctx> {
 
     // SubType: This input type should be tied to the BasicType
     pub fn set_initializer(self, value: &dyn BasicValue<'ctx>) {
+        assert!(self.is_global_variable(), "expected a global variable");
         unsafe { LLVMSetInitializer(self.as_value_ref(), value.as_value_ref()) }
     }
 
     pub fn is_thread_local(self) -> bool {
+        if !self.is_global_variable() {
+            return false;
+        }
         unsafe { LLVMIsThreadLocal(self.as_value_ref()) == 1 }
     }
 
     /// Sets thread-local storage. Passing `true` is equivalent to setting `GeneralDynamicTLSModel`.
     pub fn set_thread_local(self, is_thread_local: bool) {
+        assert!(self.is_global_variable(), "expected a global variable");
         unsafe { LLVMSetThreadLocal(self.as_value_ref(), is_thread_local as i32) }
     }
 
     pub fn get_thread_local_mode(self) -> Option<ThreadLocalMode> {
+        if !self.is_global_variable() {
+            return None;
+        }
         let thread_local_mode = unsafe { LLVMGetThreadLocalMode(self.as_value_ref()) };
 
         ThreadLocalMode::new(thread_local_mode)
     }
 
-    // REVIEW: Does this have any bad behavior if it isn't thread local or just a noop?
-    // or should it call self.set_thread_local(true)?
     pub fn set_thread_local_mode(self, thread_local_mode: Option<ThreadLocalMode>) {
+        assert!(self.is_global_variable(), "expected a global variable");
         let thread_local_mode = match thread_local_mode {
             Some(mode) => mode.as_llvm_mode(),
             None => LLVMThreadLocalMode::LLVMNotThreadLocal,
@@ -173,18 +189,26 @@ impl<'ctx> GlobalValue<'ctx> {
     }
 
     pub fn is_constant(self) -> bool {
+        if !self.is_global_variable() {
+            return false;
+        }
         unsafe { LLVMIsGlobalConstant(self.as_value_ref()) == 1 }
     }
 
     pub fn set_constant(self, is_constant: bool) {
+        assert!(self.is_global_variable(), "expected a global variable");
         unsafe { LLVMSetGlobalConstant(self.as_value_ref(), is_constant as i32) }
     }
 
     pub fn is_externally_initialized(self) -> bool {
+        if !self.is_global_variable() {
+            return false;
+        }
         unsafe { LLVMIsExternallyInitialized(self.as_value_ref()) == 1 }
     }
 
     pub fn set_externally_initialized(self, externally_initialized: bool) {
+        assert!(self.is_global_variable(), "expected a global variable");
         unsafe { LLVMSetExternallyInitialized(self.as_value_ref(), externally_initialized as i32) }
     }
 

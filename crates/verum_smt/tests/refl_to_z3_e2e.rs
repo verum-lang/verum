@@ -6,7 +6,7 @@
 //! and confirms two things:
 //!
 //! 1. The registry's SMT-LIB block parses cleanly through Z3
-//!  via `Solver::from_string` (no syntax errors, no unknown
+//!  via `Solver::load_smtlib2` (no syntax errors, no unknown
 //!  sorts on the surface form).
 //! 2. After installation, the reflected axiom is queryable from
 //!  the engine's public accessor, demonstrating the registry
@@ -46,30 +46,28 @@ fn registry_smtlib_block_parses_through_z3_solver() {
     assert!(s.contains("(declare-fun add (Int Int) Int)"));
     assert!(s.contains("(assert (forall ((a Int) (b Int)) (= (add a b) (+ a b))))"));
 
-    // Hand it to a Z3 solver — no panic, no assertion failure.
-    // The Z3 binding's `from_string` is infallible at the Rust
-    // level (errors surface as failed assertions on check), so
-    // we mainly assert the call returns and the solver remains
-    // usable afterwards.
+    // Prove the reflected equality itself, not an unrelated arithmetic fact.
     let solver = z3::Solver::new();
-    solver.from_string(s.to_string());
+    solver.load_smtlib2(s).unwrap();
+    solver
+        .load_smtlib2("(assert (not (= (add 2 3) 5)))")
+        .unwrap();
+    assert_eq!(solver.check(), z3::SatResult::Unsat);
+}
 
-    // Solver should still respond to a simple query: assert that
-    // 2 + 3 = 5 is satisfiable in QF_LIA.
-    let ctx = z3::Context::thread_local();
-    let two = z3::ast::Int::from_i64(2);
-    let three = z3::ast::Int::from_i64(3);
-    let five = z3::ast::Int::from_i64(5);
-    let sum = z3::ast::Int::add(&[&two, &three]);
-    let eq = sum.eq(&five);
-    solver.assert(&eq);
-    let _ = ctx; // silence unused
-
-    // The solver remains responsive — we get a definitive
-    // sat/unsat back, not Unknown (which would indicate our
-    // injection broke its state).
-    let result = solver.check();
-    assert!(matches!(result, z3::SatResult::Sat));
+#[test]
+fn rejected_smtlib_never_returns_a_solver_verdict() {
+    use verum_smt::smtlib_check::{CheckError, check_smtlib_string};
+    for input in [
+        "(assert false) (assert missing_symbol) (check-sat)",
+        "(assert (= true 1)) (check-sat)",
+        "(assert true)\0(assert false) (check-sat)",
+    ] {
+        assert!(matches!(
+            check_smtlib_string(input, "z3", 5),
+            Err(CheckError::InvalidInput(message)) if !message.is_empty()
+        ));
+    }
 }
 
 #[test]

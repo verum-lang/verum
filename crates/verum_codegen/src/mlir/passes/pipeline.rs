@@ -352,10 +352,10 @@ impl<'c> PassPipeline<'c> {
                 pm.enable_verifier(config.verify_after_each_pass);
 
                 // Add canonicalization pass
-                pm.add_pass(transform::create_canonicalizer());
+                pm.add_pass(transform::create_canonicalizer_pass());
 
                 // Add CSE pass
-                pm.add_pass(transform::create_cse());
+                pm.add_pass(transform::create_cse_pass());
 
                 Some(pm)
             } else {
@@ -369,21 +369,21 @@ impl<'c> PassPipeline<'c> {
                 pm.enable_verifier(config.verify_after_each_pass);
 
                 // Add SCCP (Sparse Conditional Constant Propagation)
-                pm.add_pass(transform::create_sccp());
+                pm.add_pass(transform::create_sccp_pass());
 
                 // Add LICM (Loop Invariant Code Motion)
-                pm.add_pass(transform::create_loop_invariant_code_motion());
+                pm.add_pass(transform::create_loop_invariant_code_motion_pass());
 
                 // Add Mem2Reg (memory to register promotion)
                 pm.add_pass(transform::create_mem_2_reg());
 
                 if config.optimization_level >= 3 {
                     // Add inliner at higher optimization levels
-                    pm.add_pass(transform::create_inliner());
+                    pm.add_pass(transform::create_inliner_pass());
                 }
 
                 // Add DCE (Dead Code Elimination)
-                pm.add_pass(transform::create_symbol_dce());
+                pm.add_pass(transform::create_symbol_dce_pass());
 
                 Some(pm)
             } else {

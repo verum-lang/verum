@@ -75,7 +75,9 @@ impl RankingFunction {
             }
         }
         let context = Context::with_config(config);
-        let solver = context.solver();
+        let solver = context
+            .solver()
+            .map_err(|error| Text::from(format!("Z3 parameters: {error}")))?;
         let proves = |proposition: Bool| {
             solver.push();
             context.assert(&solver, &proposition.not());
@@ -87,7 +89,9 @@ impl RankingFunction {
                     solver.get_reason_unknown().unwrap_or_default()
                 ))),
             };
-            solver.pop(1);
+            solver
+                .pop(1)
+                .map_err(|error| Text::from(format!("Z3 scope restoration: {error}")))?;
             result
         };
         let valid_rank = Bool::and(&[&self.expression.ge(0), &self.well_founded_constraint]);

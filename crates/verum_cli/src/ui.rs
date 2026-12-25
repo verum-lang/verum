@@ -259,7 +259,7 @@ pub fn output(msg: &str) {
 ///
 /// ```text
 ///  ╔══════════════════════════════════════╗
-///  ║ verum build · AOT (LLVM 21) ║
+///  ║ verum build · AOT (LLVM 23) ║
 ///  ╚══════════════════════════════════════╝
 /// ```
 pub fn build_header(command: &str, detail_text: &str) {

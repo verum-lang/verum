@@ -1,12 +1,11 @@
 use verum_llvm_sys::core::LLVMGetArrayLength2;
 use verum_llvm_sys::prelude::LLVMTypeRef;
 
-use crate::AddressSpace;
 use crate::context::ContextRef;
 use crate::support::LLVMString;
 use crate::types::enums::BasicMetadataTypeEnum;
 use crate::types::traits::AsTypeRef;
-use crate::types::{BasicTypeEnum, FunctionType, PointerType, Type};
+use crate::types::{BasicTypeEnum, FunctionType, Type};
 use crate::values::{ArrayValue, IntValue};
 
 use std::fmt::{self, Display};
@@ -45,28 +44,6 @@ impl<'ctx> ArrayType<'ctx> {
     /// ```
     pub fn size_of(self) -> Option<IntValue<'ctx>> {
         self.array_type.size_of()
-    }
-
-    /// Creates a `PointerType` with this `ArrayType` for its element type.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// // This example is ignored because LLVM 21 uses opaque pointers
-    /// // and get_element_type() no longer exists
-    /// use verum_llvm::context::Context;
-    /// use verum_llvm::AddressSpace;
-    ///
-    /// let context = Context::create();
-    /// let i8_type = context.i8_type();
-    /// let i8_array_type = i8_type.array_type(3);
-    /// let i8_array_ptr_type = i8_array_type.ptr_type(AddressSpace::default());
-    ///
-    /// assert_eq!(i8_array_ptr_type.get_element_type().into_array_type(), i8_array_type);
-    /// ```
-    #[deprecated(note = "LLVM 21 uses opaque pointers. Use Context::ptr_type instead.")]
-    pub fn ptr_type(self, address_space: AddressSpace) -> PointerType<'ctx> {
-        self.array_type.ptr_type(address_space)
     }
 
     /// Gets a reference to the `Context` this `ArrayType` was created in.

@@ -670,7 +670,11 @@ impl DimensionConstraintSystem {
         // Set timeout via params
         let mut params = z3::Params::new();
         params.set_u32("timeout", self.timeout_ms as u32);
-        solver.set_params(&params);
+        solver
+            .set_params(&params)
+            .map_err(|error| ShapeError::ConstraintUnknown {
+                reason: format!("Z3 parameters: {error}").into(),
+            })?;
 
         // Create Z3 variables for all dimensions
         let mut z3_vars: Map<Text, Int> = Map::new();
@@ -788,7 +792,11 @@ impl DimensionConstraintSystem {
 
         let mut params = z3::Params::new();
         params.set_u32("timeout", self.timeout_ms as u32);
-        solver.set_params(&params);
+        solver
+            .set_params(&params)
+            .map_err(|error| ShapeError::ConstraintUnknown {
+                reason: format!("Z3 parameters: {error}").into(),
+            })?;
 
         // Create variables
         let mut z3_vars: Map<Text, Int> = Map::new();
@@ -876,7 +884,11 @@ impl DimensionConstraintSystem {
 
         let mut params = z3::Params::new();
         params.set_u32("timeout", self.timeout_ms as u32);
-        solver.set_params(&params);
+        solver
+            .set_params(&params)
+            .map_err(|error| ShapeError::ConstraintUnknown {
+                reason: format!("Z3 parameters: {error}").into(),
+            })?;
 
         // Create variables
         let mut z3_vars: Map<Text, Int> = Map::new();

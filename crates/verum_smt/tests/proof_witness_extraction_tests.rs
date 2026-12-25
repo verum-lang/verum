@@ -169,7 +169,7 @@ fn test_proof_witness_storage_bounded() {
             let _ = solver.check_sat();
             let _ = solver.get_proof_witness();
 
-            solver.pop();
+            solver.pop().unwrap();
         }
 
         // Verify that stored proofs are bounded (max 100)

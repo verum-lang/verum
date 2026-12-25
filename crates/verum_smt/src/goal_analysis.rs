@@ -32,6 +32,22 @@ use verum_common::{List, Text};
 
 // ==================== Core Types ====================
 
+/// Z3 tactics split a goal into alternatives. A single satisfying branch
+/// suffices. Refutation requires every branch to be conclusively unsatisfiable.
+/// The decision predicates also check the direction of any approximation.
+/// No returned branches provide no evidence. A returned empty *goal* is
+/// different: its conjunction is true if the approximation permits SAT.
+pub fn classify_subgoals(goals: &[Goal]) -> Maybe<SatResult> {
+    let mut all_unsat = !goals.is_empty();
+    for goal in goals {
+        if goal.is_decided_sat() {
+            return Some(SatResult::Sat);
+        }
+        all_unsat &= goal.is_decided_unsat();
+    }
+    all_unsat.then_some(SatResult::Unsat)
+}
+
 /// Goal analyzer for fast path detection and tactic selection
 ///
 /// Analyzes formulas using Z3 Goal API to detect trivial contradictions
@@ -69,7 +85,7 @@ impl GoalAnalyzer {
         }
     }
 
-    /// Quick contradiction detection using goal.is_inconsistent()
+    /// Quick contradiction detection using the precision-aware UNSAT predicate.
     ///
     /// This checks if the goal contains the formula `false` explicitly.
     /// Note: Z3's Goal API does NOT perform simplification automatically,
@@ -82,7 +98,7 @@ impl GoalAnalyzer {
     /// Performance: <10μs for most formulas
     pub fn is_trivially_unsat(&mut self, goal: &Goal) -> bool {
         let start = Instant::now();
-        let result = goal.is_inconsistent();
+        let result = goal.is_decided_unsat();
 
         self.stats.fast_path_checks += 1;
         if result {
@@ -102,38 +118,16 @@ impl GoalAnalyzer {
     pub fn apply_simplify_tactic(&mut self, goal: &Goal) -> Maybe<SatResult> {
         let start = Instant::now();
 
-        // Apply simplify tactic
-        let simplify = Tactic::new("simplify");
-        match simplify.apply(goal, None) {
-            Ok(apply_result) => {
-                let subgoals: List<Goal> = apply_result.list_subgoals().collect();
-
-                // If no subgoals, formula is UNSAT
-                if subgoals.is_empty() {
-                    self.stats.trivial_unsat_detected += 1;
-                    self.stats.fast_path_time_us += start.elapsed().as_micros() as u64;
-                    return Maybe::Some(SatResult::Unsat);
-                }
-
-                // Check if any subgoal is decided
-                for subgoal in &subgoals {
-                    if subgoal.is_inconsistent() {
-                        self.stats.trivial_unsat_detected += 1;
-                        self.stats.fast_path_time_us += start.elapsed().as_micros() as u64;
-                        return Maybe::Some(SatResult::Unsat);
-                    }
-                    if subgoal.is_decided_sat() {
-                        self.stats.decided_sat += 1;
-                        self.stats.fast_path_time_us += start.elapsed().as_micros() as u64;
-                        return Maybe::Some(SatResult::Sat);
-                    }
-                }
-
-                // Not determined
-                Maybe::None
-            }
-            Err(_) => Maybe::None,
+        let applied = Tactic::new("simplify").apply(goal, None).ok()?;
+        let subgoals: List<Goal> = applied.list_subgoals().collect();
+        let decision = classify_subgoals(subgoals.as_slice())?;
+        match decision {
+            SatResult::Unsat => self.stats.trivial_unsat_detected += 1,
+            SatResult::Sat => self.stats.decided_sat += 1,
+            SatResult::Unknown => return None,
         }
+        self.stats.fast_path_time_us += start.elapsed().as_micros() as u64;
+        Some(decision)
     }
 
     /// Check if goal result is already predetermined

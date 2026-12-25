@@ -8,21 +8,52 @@ what the project expects from a PR.
 
 - Rust toolchain: **nightly**, pinned by `rust-toolchain.toml`. Running
   `cargo` in the repo auto-installs the correct channel.
-- LLVM 21.x built locally under `llvm/install/` (see
-  `llvm/build.sh`). `verum_llvm_sys` and `verum_codegen` link against
-  it.
-- The SMT backend (for SMT verification) — ships vendored via `smt-backend-sys`.
-- macOS / Linux. Windows is not currently tested on CI.
+- LLVM, LLD, MLIR and TableGen from [LLVM 23.1.8](https://github.com/llvm/llvm-project/releases/tag/llvmorg-23.1.8).
+  The [SDK pin](llvm/llvm.toml) selects the source commit and targets.
+  The [bindings inventory](crates/llvm/UPSTREAM.md) records the upstream
+  sources. Building LLVM and the solver needs CMake, Ninja and a C++20 compiler.
+- Initialize the pinned Z3 5.5.0 source with
+  `git submodule update --init --depth 1 -- vendor/z3`. The repository's
+  `z3-src` build driver checks the source version and links Z3 statically.
+  Check the library actually linked with
+  `cargo test --locked -p verum_smt --test native_z3`.
+  Optional cvc5 builds have [separate instructions](crates/cvc5-sys/README.md).
+- Windows builds use the MSVC toolchain and Git Bash. Run `build-windows.ps1`
+  from a developer shell so that `lld-link` is available to Cargo.
+
+## Build the native SDK
+
+Use `bash llvm/build.sh` for a fresh workspace. The build checks the exact
+tag and commit before compiling. An existing installation is checked before
+reuse. To keep build artifacts on a separate volume or replace an older
+toolchain without modifying its sources, select a new absolute directory.
+
+```bash
+export VERUM_LLVM_BUILD_ROOT="/absolute/path/to/verum-llvm-23.1.8"
+export VERUM_LLVM_DIR="$VERUM_LLVM_BUILD_ROOT/install"
+export VERUM_LLVM_BIN_DIR="$VERUM_LLVM_DIR/bin"
+bash llvm/build.sh
+bash llvm/build.sh --check
+python3 -B scripts/ci/check_llvm_sdk.py "$VERUM_LLVM_DIR"
+```
+
+`VERUM_LLVM_DIR` selects the installation that supplies the host headers
+and libraries. External bitcode tools use `VERUM_LLVM_BIN_DIR`, then the
+selected SDK's `bin` directory if no bin directory was specified. With
+neither variable set they search `PATH` for the pinned release. An
+incomplete explicit selection is an error. The SDK smoke test runs
+`llvm-link`, `opt` and `llc` and checks the object format and target
+architecture. Running the resulting code requires separate platform tests.
 
 ## Quick Build
 
 ```bash
 # Workspace build. Must produce zero non-vendored Rust warnings —
 # the CI `unit` job blocks on RUSTFLAGS=-D warnings.
-cargo build --workspace
+cargo build --locked --workspace
 
 # Fast-path: rebuild only the CLI.
-cargo build -p verum_cli --release
+cargo build --locked -p verum_cli --release
 ```
 
 ## Running the Test Suites

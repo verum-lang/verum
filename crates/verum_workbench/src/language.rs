@@ -72,7 +72,6 @@ impl Drop for CancelOnDrop {
 pub struct Language {
     fast: mpsc::Sender<Command>,
     slow: mpsc::Sender<Command>,
-    watched: mpsc::Sender<Vec<PathBuf>>,
 }
 
 fn is_fast_method(method: &str) -> bool {
@@ -118,8 +117,9 @@ impl Language {
     ) -> Result<Self> {
         let (fast, mut fast_rx) = mpsc::channel::<Command>(32);
         let (slow, mut slow_rx) = mpsc::channel::<Command>(8);
-        let (watched, mut watched_rx) = mpsc::channel::<Vec<PathBuf>>(32);
-        let watched_for_hub = watched.clone();
+        // Subscribe before starting the worker. Use the existing bounded
+        // broadcast ring directly so a full second queue cannot lose edits.
+        let mut events = events.map(|hub| hub.workspace_updates());
         let root_for_hub = root.clone();
         std::thread::Builder::new()
             .name("studio-language".into())
@@ -131,24 +131,6 @@ impl Language {
                     return;
                 };
                 runtime.block_on(async move {
-                    if let Some(hub) = events {
-                        let mut rx = hub.subscribe();
-                        tokio::spawn(async move {
-                            while let Ok(seq_event) = rx.recv().await {
-                                if let crate::events::StudioEvent::FilesChanged { paths } =
-                                    seq_event.event
-                                {
-                                    let abs: Vec<PathBuf> = paths
-                                        .iter()
-                                        .map(|rel| root_for_hub.join(rel.as_str()))
-                                        .collect();
-                                    if !abs.is_empty() {
-                                        let _ = watched_for_hub.try_send(abs);
-                                    }
-                                }
-                            }
-                        });
-                    }
                     let mut session = Session::new(root, library, formatter).await;
                     let handle_cmd = async |session: &mut Result<Session>, command: Command| {
                         if command.reply.is_closed() || command.control.is_cancelled() {
@@ -172,13 +154,30 @@ impl Language {
                     };
                     loop {
                         tokio::select! {
-                            biased;
-                            Some(paths) = watched_rx.recv() => {
-                                if let Ok(sess) = &mut session {
-                                    sess.notify_watched_files(&paths).await;
+                            event = async {
+                                match events.as_mut() {
+                                    Some(updates) => updates.recv().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => {
+                                use crate::events::StudioEvent;
+                                let Ok(sess) = &mut session else {
+                                    events = None;
+                                    continue;
+                                };
+                                match event {
+                                    Some(StudioEvent::FilesChanged { paths }) => {
+                                        let paths: verum_common::List<PathBuf> = paths.iter()
+                                            .map(|rel| root_for_hub.join(rel.as_str())).collect();
+                                        sess.notify_watched_files(&paths).await;
+                                    }
+                                    Some(StudioEvent::Resync) => sess.service.inner().rescan_workspace().await,
+                                    Some(_) => {}
+                                    None => events = None,
                                 }
                             }
-                            Some(command) = fast_rx.recv() => {
+                            command = fast_rx.recv() => {
+                                let Some(command) = command else { break };
                                 handle_cmd(&mut session, command).await;
                             }
                             Some(command) = slow_rx.recv() => {
@@ -189,18 +188,7 @@ impl Language {
                     }
                 });
             })?;
-        Ok(Self {
-            fast,
-            slow,
-            watched,
-        })
-    }
-    /// Forward external filesystem changes to the embedded LSP server
-    /// (`workspace/didChangeWatchedFiles`) without blocking the caller.
-    pub fn notify_watched_files(&self, paths: Vec<PathBuf>) {
-        if !paths.is_empty() {
-            let _ = self.watched.try_send(paths);
-        }
+        Ok(Self { fast, slow })
     }
     pub async fn request(
         &self,

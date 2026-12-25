@@ -3,6 +3,7 @@ use verum_llvm_sys::prelude::LLVMValueRef;
 use verum_llvm_sys::{LLVMTypeKind, LLVMValueKind};
 
 use crate::types::{AnyTypeEnum, BasicTypeEnum};
+use crate::values::ByteValue;
 use crate::values::traits::AsValueRef;
 use crate::values::{
     ArrayValue, FloatValue, FunctionValue, InstructionValue, IntValue, MetadataValue, PhiValue,
@@ -68,9 +69,9 @@ macro_rules! enum_value_set {
 }
 
 enum_value_set! {AggregateValueEnum: ArrayValue, StructValue}
-enum_value_set! {AnyValueEnum: ArrayValue, IntValue, FloatValue, PhiValue, FunctionValue, PointerValue, StructValue, VectorValue, ScalableVectorValue, InstructionValue, MetadataValue}
-enum_value_set! {BasicValueEnum: ArrayValue, IntValue, FloatValue, PointerValue, StructValue, VectorValue, ScalableVectorValue}
-enum_value_set! {BasicMetadataValueEnum: ArrayValue, IntValue, FloatValue, PointerValue, StructValue, VectorValue, ScalableVectorValue, MetadataValue}
+enum_value_set! {AnyValueEnum: ArrayValue, ByteValue, IntValue, FloatValue, PhiValue, FunctionValue, PointerValue, StructValue, VectorValue, ScalableVectorValue, InstructionValue, MetadataValue}
+enum_value_set! {BasicValueEnum: ArrayValue, ByteValue, IntValue, FloatValue, PointerValue, StructValue, VectorValue, ScalableVectorValue}
+enum_value_set! {BasicMetadataValueEnum: ArrayValue, ByteValue, IntValue, FloatValue, PointerValue, StructValue, VectorValue, ScalableVectorValue, MetadataValue}
 
 impl<'ctx> AnyValueEnum<'ctx> {
     /// Get a value from an [LLVMValueRef].
@@ -89,6 +90,7 @@ impl<'ctx> AnyValueEnum<'ctx> {
                 AnyValueEnum::FloatValue(FloatValue::new(value))
             }
             LLVMTypeKind::LLVMBFloatTypeKind => AnyValueEnum::FloatValue(FloatValue::new(value)),
+            LLVMTypeKind::LLVMByteTypeKind => AnyValueEnum::ByteValue(ByteValue::new(value)),
             LLVMTypeKind::LLVMIntegerTypeKind => AnyValueEnum::IntValue(IntValue::new(value)),
             LLVMTypeKind::LLVMStructTypeKind => AnyValueEnum::StructValue(StructValue::new(value)),
             LLVMTypeKind::LLVMPointerTypeKind => match LLVMGetValueKind(value) {
@@ -145,6 +147,10 @@ impl<'ctx> AnyValueEnum<'ctx> {
         matches!(self, AnyValueEnum::ArrayValue(_))
     }
 
+    pub fn is_byte_value(self) -> bool {
+        matches!(self, AnyValueEnum::ByteValue(_))
+    }
+
     pub fn is_int_value(self) -> bool {
         matches!(self, AnyValueEnum::IntValue(_))
     }
@@ -187,6 +193,15 @@ impl<'ctx> AnyValueEnum<'ctx> {
             v
         } else {
             panic!("Found {self:?} but expected the ArrayValue variant")
+        }
+    }
+
+    #[track_caller]
+    pub fn into_byte_value(self) -> ByteValue<'ctx> {
+        if let AnyValueEnum::ByteValue(v) = self {
+            v
+        } else {
+            panic!("Found {self:?} but expected the ByteValue variant")
         }
     }
 
@@ -289,6 +304,7 @@ impl<'ctx> BasicValueEnum<'ctx> {
                 BasicValueEnum::FloatValue(FloatValue::new(value))
             }
             LLVMTypeKind::LLVMBFloatTypeKind => BasicValueEnum::FloatValue(FloatValue::new(value)),
+            LLVMTypeKind::LLVMByteTypeKind => BasicValueEnum::ByteValue(ByteValue::new(value)),
             LLVMTypeKind::LLVMIntegerTypeKind => BasicValueEnum::IntValue(IntValue::new(value)),
             LLVMTypeKind::LLVMStructTypeKind => {
                 BasicValueEnum::StructValue(StructValue::new(value))
@@ -311,6 +327,7 @@ impl<'ctx> BasicValueEnum<'ctx> {
     pub fn get_name(&self) -> &CStr {
         match self {
             BasicValueEnum::ArrayValue(v) => v.get_name(),
+            BasicValueEnum::ByteValue(v) => v.get_name(),
             BasicValueEnum::IntValue(v) => v.get_name(),
             BasicValueEnum::FloatValue(v) => v.get_name(),
             BasicValueEnum::PointerValue(v) => v.get_name(),
@@ -324,6 +341,7 @@ impl<'ctx> BasicValueEnum<'ctx> {
     pub fn set_name(&self, name: &str) {
         match self {
             BasicValueEnum::ArrayValue(v) => v.set_name(name),
+            BasicValueEnum::ByteValue(v) => v.set_name(name),
             BasicValueEnum::IntValue(v) => v.set_name(name),
             BasicValueEnum::FloatValue(v) => v.set_name(name),
             BasicValueEnum::PointerValue(v) => v.set_name(name),
@@ -339,6 +357,10 @@ impl<'ctx> BasicValueEnum<'ctx> {
 
     pub fn is_array_value(self) -> bool {
         matches!(self, BasicValueEnum::ArrayValue(_))
+    }
+
+    pub fn is_byte_value(self) -> bool {
+        matches!(self, BasicValueEnum::ByteValue(_))
     }
 
     pub fn is_int_value(self) -> bool {
@@ -371,6 +393,15 @@ impl<'ctx> BasicValueEnum<'ctx> {
             v
         } else {
             panic!("Found {self:?} but expected the ArrayValue variant")
+        }
+    }
+
+    #[track_caller]
+    pub fn into_byte_value(self) -> ByteValue<'ctx> {
+        if let BasicValueEnum::ByteValue(v) = self {
+            v
+        } else {
+            panic!("Found {self:?} but expected the ByteValue variant")
         }
     }
 
@@ -488,6 +519,9 @@ impl<'ctx> BasicMetadataValueEnum<'ctx> {
             LLVMTypeKind::LLVMBFloatTypeKind => {
                 BasicMetadataValueEnum::FloatValue(FloatValue::new(value))
             }
+            LLVMTypeKind::LLVMByteTypeKind => {
+                BasicMetadataValueEnum::ByteValue(ByteValue::new(value))
+            }
             LLVMTypeKind::LLVMIntegerTypeKind => {
                 BasicMetadataValueEnum::IntValue(IntValue::new(value))
             }
@@ -515,6 +549,10 @@ impl<'ctx> BasicMetadataValueEnum<'ctx> {
 
     pub fn is_array_value(self) -> bool {
         matches!(self, BasicMetadataValueEnum::ArrayValue(_))
+    }
+
+    pub fn is_byte_value(self) -> bool {
+        matches!(self, BasicMetadataValueEnum::ByteValue(_))
     }
 
     pub fn is_int_value(self) -> bool {
@@ -551,6 +589,15 @@ impl<'ctx> BasicMetadataValueEnum<'ctx> {
             v
         } else {
             panic!("Found {self:?} but expected the ArrayValue variant")
+        }
+    }
+
+    #[track_caller]
+    pub fn into_byte_value(self) -> ByteValue<'ctx> {
+        if let BasicMetadataValueEnum::ByteValue(v) = self {
+            v
+        } else {
+            panic!("Found {self:?} but expected the ByteValue variant")
         }
     }
 
@@ -637,6 +684,7 @@ impl<'ctx> TryFrom<AnyValueEnum<'ctx>> for BasicValueEnum<'ctx> {
         use AnyValueEnum::*;
         Ok(match value {
             ArrayValue(av) => av.into(),
+            ByteValue(iv) => iv.into(),
             IntValue(iv) => iv.into(),
             FloatValue(fv) => fv.into(),
             PointerValue(pv) => pv.into(),
@@ -657,6 +705,7 @@ impl<'ctx> TryFrom<AnyValueEnum<'ctx>> for BasicMetadataValueEnum<'ctx> {
         use AnyValueEnum::*;
         Ok(match value {
             ArrayValue(av) => av.into(),
+            ByteValue(iv) => iv.into(),
             IntValue(iv) => iv.into(),
             FloatValue(fv) => fv.into(),
             PointerValue(pv) => pv.into(),
@@ -676,6 +725,7 @@ impl<'ctx> TryFrom<BasicMetadataValueEnum<'ctx>> for BasicValueEnum<'ctx> {
         use BasicMetadataValueEnum::*;
         Ok(match value {
             ArrayValue(av) => av.into(),
+            ByteValue(iv) => iv.into(),
             IntValue(iv) => iv.into(),
             FloatValue(fv) => fv.into(),
             PointerValue(pv) => pv.into(),

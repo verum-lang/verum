@@ -674,12 +674,12 @@ impl Worker {
 
         match &self.strategy {
             SolvingStrategy::BitBlasting => {
-                params.set_bool("bit_blast", true);
-                params.set_u32("bv_solver", 2);
+                // In Z3 5.5, mode 0 is bit-blasting. Mode 2 is IntBlast.
+                params.set_u32("bv.solver", 0);
             }
             SolvingStrategy::LinearArithmetic => {
                 params.set_bool("arith.nl", false);
-                params.set_symbol("arith.solver", "simplex");
+                params.set_u32("arith.solver", 2);
             }
             SolvingStrategy::NonLinearArithmetic => {
                 params.set_bool("arith.nl", true);
@@ -707,76 +707,29 @@ impl Worker {
             params.set_u32("random_seed", seed);
         }
 
-        // Simplification level
-        match custom.simplify_level {
-            0 => params.set_bool("simplify", false),
-            1 => params.set_u32("simplify_level", 1),
-            2 => params.set_u32("simplify_level", 2),
-            _ => params.set_u32("simplify_level", 3),
-        }
-
-        // Configure restart strategy
+        // Z3 uses individual preprocessing flags and numeric SMT heuristics.
+        // An unrecognised option rejects the entire parameter set.
+        params.set_bool("solve_eqs", custom.simplify_level >= 1);
+        params.set_bool("elim_unconstrained", custom.simplify_level >= 2);
+        params.set_bool("solve_eqs.non_ground", custom.simplify_level >= 3);
         match custom.restart_strategy {
-            RestartStrategy::None => {
-                params.set_bool("restart", false);
-            }
-            RestartStrategy::Linear => {
-                params.set_symbol("restart", "linear");
-            }
-            RestartStrategy::Geometric => {
-                params.set_symbol("restart", "geometric");
-            }
-            RestartStrategy::Luby => {
-                params.set_symbol("restart", "luby");
-            }
+            RestartStrategy::None => params.set_u32("restart.max", 0),
+            RestartStrategy::Linear => params.set_u32("restart_strategy", 4),
+            RestartStrategy::Geometric => params.set_u32("restart_strategy", 0),
+            RestartStrategy::Luby => params.set_u32("restart_strategy", 2),
         }
-
-        // Phase selection
-        match custom.phase_selection {
-            PhaseSelection::Always(val) => {
-                params.set_symbol(
-                    "phase_selection",
-                    if val { "always_true" } else { "always_false" },
-                );
-            }
-            PhaseSelection::Random => {
-                params.set_symbol("phase_selection", "random");
-            }
-            PhaseSelection::Caching => {
-                params.set_symbol("phase_selection", "caching");
-            }
-        }
-
-        // Case splitting strategy: Z3's `smt.case_split` parameter
-        // chooses how the SAT layer picks the next variable to
-        // branch on. Pre-fix, `StrategyParams.case_split` was
-        // populated by `aggressive()` (Dynamic) and
-        // `conservative()` (Sequential) but no consumer routed it
-        // through to the solver — every worker silently used Z3's
-        // default heuristic regardless of what the strategy said.
-        // Z3 accepts integer values: 0 = sat-style decision,
-        // 1 = use a slow but more activity-aware mechanism,
-        // 2 = arithmetic-aware, 3 = activity (default), 5 = relevance.
-        // Map the high-level strategy onto the closest documented
-        // Z3 mode rather than picking a free-form one — keeps the
-        // semantics auditable and survives Z3 docs revisions.
-        match custom.case_split {
-            CaseSplitStrategy::Sequential => {
-                // 0 = pick the first unassigned variable (deterministic).
-                params.set_u32("case_split", 0);
-            }
-            CaseSplitStrategy::Random => {
-                // 5 = relevance-driven (the closest Z3 setting to
-                // a randomised tie-breaker — combined with the
-                // already-wired `random_seed`).
-                params.set_u32("case_split", 5);
-            }
-            CaseSplitStrategy::Dynamic => {
-                // 3 = activity-based VSIDS-like heuristic
-                // (Z3's default; explicit so embedders see it set).
-                params.set_u32("case_split", 3);
-            }
-        }
+        let phase = match custom.phase_selection {
+            PhaseSelection::Always(value) => u32::from(value),
+            PhaseSelection::Random => 5,
+            PhaseSelection::Caching => 2,
+        };
+        params.set_u32("phase_selection", phase);
+        let split = match custom.case_split {
+            CaseSplitStrategy::Sequential => 0,
+            CaseSplitStrategy::Random => 5,
+            CaseSplitStrategy::Dynamic => 3,
+        };
+        params.set_u32("case_split", split);
     }
 
     /// Run worker
@@ -788,7 +741,13 @@ impl Worker {
 
         // Configure solver based on strategy
         let params = self.strategy_to_params();
-        solver.set_params(&params);
+        if let Err(error) = solver.set_params(&params) {
+            let _ = self.result_tx.send(WorkerMessage::Failed {
+                worker_id: self.id,
+                error: format!("Z3 strategy parameters: {error}").into(),
+            });
+            return;
+        }
 
         // Load problem
         if !self.load_problem(&solver) {

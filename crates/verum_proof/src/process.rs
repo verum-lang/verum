@@ -39,6 +39,13 @@ fn inconclusive(code: &str, message: &str) -> WorkerFailure {
     failure(ReplayOutcome::Inconclusive, code, message)
 }
 
+fn monitor_unavailable(error: sysinfo::Error) -> WorkerFailure {
+    inconclusive(
+        "sandbox_unavailable",
+        &format!("Could not initialize the worker resident-memory monitor: {error}"),
+    )
+}
+
 fn exhausted(code: &str, message: &str) -> WorkerFailure {
     failure(ReplayOutcome::ResourceExhausted, code, message)
 }
@@ -353,6 +360,12 @@ fn run_worker_command(
         input.seek(SeekFrom::Start(0))?;
         let mut output = tempfile::tempfile()?;
         let start = Instant::now();
+        // Acquire the RSS monitor within the wall budget and before launching
+        // the checker. In particular, macOS has no enforced RLIMIT_AS fallback.
+        let mut monitor = match sysinfo::System::new() {
+            Ok(monitor) => monitor,
+            Err(error) => return Ok(Err(monitor_unavailable(error))),
+        };
         let mut child = Running(
             Command::new(executable)
                 .args(trusted_args)
@@ -363,7 +376,6 @@ fn run_worker_command(
                 .spawn()?,
         );
         let pid = sysinfo::Pid::from_u32(child.0.id());
-        let mut monitor = sysinfo::System::new();
         loop {
             if start.elapsed() >= Duration::from_millis(limits.process.wall_time_ms) {
                 return Ok(Err(exhausted(

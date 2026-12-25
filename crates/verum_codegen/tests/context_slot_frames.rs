@@ -1,9 +1,12 @@
 //! Lower the public context facade, including the scope delimiters, into one linked program.
 #![cfg(target_os = "macos")]
+#[path = "support/native_symbols.rs"]
+mod native_symbols;
+
 #[path = "../../verum_vbc/tests/fixtures/context_slots.rs"]
 mod fixture;
 #[path = "support/source_image.rs"]
-mod source_image;
+pub mod source_image;
 
 #[test]
 fn protocol_results_keep_their_value_type_for_borrowing_methods() {
@@ -166,18 +169,8 @@ fn elf_context_lookups_address_tls_without_a_libc_resolver() {
             .unwrap()
             .create_object_file()
             .unwrap();
-        let mut found_lookup = false;
-        for symbol in object.get_symbols().filter_map(|symbol| {
-            symbol
-                .get_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        }) {
-            found_lookup |= symbol == "verum_ctx_slot_get";
-            assert!(
-                !symbol.contains("tls_get_addr"),
-                "{target} imports {symbol}"
-            );
+        for symbol in native_symbols::checked_imports(&object, &["verum_ctx_slot_get"]) {
+            assert!(!symbol.contains("tls_get_addr"), "{target} imports {symbol}");
         }
-        assert!(found_lookup, "{target}");
     }
 }

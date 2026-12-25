@@ -300,3 +300,77 @@ libraries = ["base_lib"]
     let release = config.linker_config_for_profile("release");
     assert_eq!(release.lto, "none");
 }
+
+#[test]
+fn target_selects_its_own_manifest_settings_and_runtime() {
+    use verum_codegen::link::Platform;
+    for (triple, platform, expected) in [
+        (
+            "x86_64-unknown-linux-gnu",
+            Platform::Linux,
+            Some("linux-only"),
+        ),
+        ("aarch64-apple-darwin", Platform::MacOS, Some("mac-only")),
+        (
+            "aarch64-pc-windows-msvc",
+            Platform::Windows,
+            Some("windows-only"),
+        ),
+        ("riscv64-unknown-elf", Platform::Embedded, None),
+        ("wasm32-unknown-unknown", Platform::WasmEmbedded, None),
+    ] {
+        let config = LinkerTomlConfig::from_str(&format!(
+            r#"[linker]
+            target = "{triple}"
+            [linker.linux]
+            extra_flags = ["linux-only"]
+            [linker.macos]
+            extra_flags = ["mac-only"]
+            [linker.windows]
+            extra_flags = ["windows-only"]"#
+        ))
+        .unwrap();
+        let cfg = config.to_linking_config("image".into()).unwrap();
+        assert_eq!(cfg.no_libc_config.as_ref().unwrap().platform, platform);
+        assert!(
+            cfg.extra_flags.iter().map(|s| s.as_str()).eq(expected),
+            "{triple}"
+        );
+    }
+}
+
+#[test]
+fn a_linker_only_target_cannot_retarget_the_host_object() {
+    let mut project = ProjectConfig::default();
+    project.linker.target = Some("armv7-none-eabi".into());
+    let err = project.linker_for_codegen("release", None).err().unwrap();
+    let message = err.to_string();
+    for phrase in [
+        "armv7-none-eabi",
+        "[linker].target",
+        "--target",
+        "[llvm].target_triple",
+    ] {
+        assert!(message.contains(phrase), "{message}");
+    }
+    let cfg = project
+        .linker_for_codegen("release", Some("riscv64-unknown-elf"))
+        .unwrap();
+    assert_eq!(
+        cfg.target_triple.as_ref().unwrap().as_str(),
+        "riscv64-unknown-elf"
+    );
+    assert_eq!(
+        cfg.no_libc_config.unwrap().platform,
+        verum_codegen::link::Platform::Embedded
+    );
+}
+
+#[test]
+fn unknown_linker_target_does_not_inherit_host_abi() {
+    let bad = "x86_64-unknown-mystery";
+    let mut config = LinkerTomlConfig::default();
+    config.linker.target = Some(bad.into());
+    let err = config.to_linking_config("image".into()).err().unwrap();
+    assert!(err.to_string().contains(bad));
+}

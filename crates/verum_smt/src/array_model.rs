@@ -361,7 +361,9 @@ impl ArrayModel {
             )),
         };
 
-        self.solver.pop(1);
+        self.solver
+            .pop(1)
+            .map_err(|error| SmtError::SolverError(error.to_string().into()))?;
 
         self.stats.total_verification_time_ms += start.elapsed().as_millis() as u64;
         result
@@ -595,8 +597,10 @@ impl ArrayModel {
     }
 
     /// Pop a scope from the solver
-    pub fn pop(&mut self) {
-        self.solver.pop(1);
+    pub fn pop(&mut self) -> Result<(), SmtError> {
+        self.solver
+            .pop(1)
+            .map_err(|error| SmtError::SolverError(error.to_string().into()))
     }
 
     /// Reset the solver state

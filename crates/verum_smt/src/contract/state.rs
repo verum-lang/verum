@@ -218,7 +218,9 @@ fn failure(message: String) -> ContractError {
 }
 
 fn prove(context: &Context, proposition: Bool, message: &str) -> ContractResult<()> {
-    let solver = context.solver();
+    let solver = context
+        .solver()
+        .map_err(|error| ContractError::Solver(format!("Z3 parameters: {error}").into()))?;
     context.assert(&solver, &proposition.not());
     match context.check(&solver) {
         SatResult::Unsat => Ok(()),

@@ -8,6 +8,7 @@ use verum_llvm::{
     passes::PassBuilderOptions,
     targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target},
 };
+use verum_llvm_sys::lld::{Linker, LinkerFlavor};
 
 pub fn check(
     module: &Module<'_>,
@@ -69,22 +70,17 @@ pub fn check(
         .write_to_file(module, FileType::Object, &object)
         .unwrap();
     let config = verum_codegen::link::NoLibcConfig::linux();
-    let lld = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../llvm/install/bin/ld.lld");
-    let linked = Command::new(if lld.is_file() { lld } else { "ld.lld".into() })
+    // The test must exercise the driver embedded in this compiler, including
+    // when the SDK lives outside the checkout or PATH contains an older LLD.
+    Linker::new(LinkerFlavor::Elf)
         .arg("-static")
         .args(config.linker_flags())
         .arg("-e")
         .arg(&config.entry_point)
-        .arg("-o")
-        .arg(&exe)
-        .arg(object)
-        .output()
-        .unwrap();
-    assert!(
-        linked.status.success(),
-        "{}",
-        String::from_utf8_lossy(&linked.stderr)
-    );
+        .output(&exe)
+        .add_object(object)
+        .link_in_process()
+        .unwrap_or_else(|error| panic!("{case} [{arch}]: {error}"));
     if let Some(out) = std::env::var_os("VERUM_TEST_LINUX_ELF_DIR") {
         std::fs::copy(&exe, PathBuf::from(out).join(format!("{case}-{arch}"))).unwrap();
     }

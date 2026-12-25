@@ -32,7 +32,7 @@ pub const LLVMDIFlagTypePassByReference: LLVMDIFlags = 1 << 23;
 pub const LLVMDIFlagEnumClass: LLVMDIFlags = 1 << 24;
 pub const LLVMDIFlagThunk: LLVMDIFlags = 1 << 25;
 pub const LLVMDIFlagNonTrivial: LLVMDIFlags = 1 << 26;
-pub const LLVMDIFlagBigendian: LLVMDIFlags = 1 << 27;
+pub const LLVMDIFlagBigEndian: LLVMDIFlags = 1 << 27;
 pub const LLVMDIFlagLittleEndian: LLVMDIFlags = 1 << 28;
 pub const LLVMDIFlagIndirectVirtualBase: LLVMDIFlags = (1 << 2) | (1 << 5);
 pub const LLVMDIFlagAccessibility: LLVMDIFlags =
@@ -165,6 +165,14 @@ pub enum LLVMMetadataKind {
     LLVMDIFixedPointTypeMetadataKind,
 }
 
+#[repr(C)]
+#[derive(Debug)]
+pub enum LLVMChecksumKind {
+    CSK_MD5,
+    CSK_SHA1,
+    CSK_SHA256,
+}
+
 pub type LLVMDWARFTypeEncoding = ::libc::c_uint;
 
 #[repr(C)]
@@ -225,6 +233,19 @@ unsafe extern "C" {
         FilenameLen: ::libc::size_t,
         Directory: *const ::libc::c_char,
         DirectoryLen: ::libc::size_t,
+    ) -> LLVMMetadataRef;
+    /// Create a file descriptor to hold debugging information for a file.
+    pub fn LLVMDIBuilderCreateFileWithChecksum(
+        Builder: LLVMDIBuilderRef,
+        Filename: *const ::libc::c_char,
+        FilenameLen: ::libc::size_t,
+        Directory: *const ::libc::c_char,
+        DirectoryLen: ::libc::size_t,
+        ChecksumKind: LLVMChecksumKind,
+        Checksum: *const ::libc::c_char,
+        ChecksumLen: ::libc::size_t,
+        Source: *const ::libc::c_char,
+        SourceLen: ::libc::size_t,
     ) -> LLVMMetadataRef;
 
     /// Creates a new descriptor for a module with the specified parent scope.
@@ -511,7 +532,7 @@ unsafe extern "C" {
         Size: u64,
         AlignInBits: u32,
         Ty: LLVMMetadataRef,
-        Subscripts: LLVMMetadataRef,
+        Subscripts: *mut LLVMMetadataRef,
         NumSubscripts: ::libc::c_uint,
         DataLocation: LLVMMetadataRef,
         Associated: LLVMMetadataRef,
@@ -860,7 +881,7 @@ unsafe extern "C" {
     /// Get the source line where this \c DIVariable is declared.
     pub fn LLVMDIVariableGetLine(Var: LLVMMetadataRef) -> ::libc::c_uint;
 
-    /// Create a new temporary \c MDNode. Suitable for use in constructing cyclic
+    /// Create a new temporary \c MDNode.  Suitable for use in constructing cyclic
     pub fn LLVMTemporaryMDNode(
         Ctx: LLVMContextRef,
         Data: *mut LLVMMetadataRef,
@@ -981,6 +1002,12 @@ unsafe extern "C" {
     /// Get the line associated with a given subprogram.
     pub fn LLVMDISubprogramGetLine(Subprogram: LLVMMetadataRef) -> ::libc::c_uint;
 
+    /// Replace a subprogram's subroutine type.
+    pub fn LLVMDISubprogramReplaceType(
+        Subprogram: LLVMMetadataRef,
+        SubroutineType: LLVMMetadataRef,
+    );
+
     /// Get the debug location for the given instruction.
     pub fn LLVMInstructionGetDebugLoc(Inst: LLVMValueRef) -> LLVMMetadataRef;
 
@@ -994,7 +1021,7 @@ unsafe extern "C" {
         Name: *const ::libc::c_char,
         NameLen: ::libc::size_t,
         File: LLVMMetadataRef,
-        LineNo: ::libc::size_t,
+        LineNo: ::libc::c_uint,
         AlwaysPreserve: LLVMBool,
     ) -> LLVMMetadataRef;
 
@@ -1012,7 +1039,7 @@ unsafe extern "C" {
         LabelInfo: LLVMMetadataRef,
         Location: LLVMMetadataRef,
         InsertAtEnd: LLVMBasicBlockRef,
-    );
+    ) -> LLVMDbgRecordRef;
 
     /// Obtain the enumerated type of a metadata instance.
     pub fn LLVMGetMetadataKind(Metadata: LLVMMetadataRef) -> LLVMMetadataKind;

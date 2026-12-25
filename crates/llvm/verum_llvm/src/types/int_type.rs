@@ -9,9 +9,8 @@ use crate::context::ContextRef;
 use crate::support::LLVMString;
 use crate::types::traits::AsTypeRef;
 
-use crate::AddressSpace;
 use crate::types::ScalableVectorType;
-use crate::types::{ArrayType, FunctionType, PointerType, Type, VectorType};
+use crate::types::{ArrayType, FunctionType, Type, VectorType};
 use crate::values::{ArrayValue, GenericValue, IntValue};
 
 use crate::types::enums::BasicMetadataTypeEnum;
@@ -99,6 +98,15 @@ impl<'ctx> IntType<'ctx> {
     /// When `sign_extend` is true, the value is sign-extended to fill the integer type's width.
     /// When false, the value is zero-extended.
     pub fn const_int(self, value: u64, sign_extend: bool) -> IntValue<'ctx> {
+        // LLVM requires its input to fit when the destination is narrower than
+        // a machine word. The extension flag only affects widths above 64 bits.
+        let width = self.get_bit_width();
+        let (value, sign_extend) = if width < u64::BITS {
+            (value & ((1u64 << width) - 1), false)
+        } else {
+            (value, sign_extend)
+        };
+        // SAFETY: The integer type is live and the word has been reduced to its width.
         unsafe { IntValue::new(LLVMConstInt(self.as_type_ref(), value, sign_extend as i32)) }
     }
 
@@ -301,27 +309,6 @@ impl<'ctx> IntType<'ctx> {
     /// ```
     pub fn size_of(self) -> IntValue<'ctx> {
         self.int_type.size_of().unwrap()
-    }
-
-    /// Creates a `PointerType` with this `IntType` for its element type.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// // This example is ignored because LLVM 21 uses opaque pointers
-    /// // and get_element_type() no longer exists
-    /// use verum_llvm::context::Context;
-    /// use verum_llvm::AddressSpace;
-    ///
-    /// let context = Context::create();
-    /// let i8_type = context.i8_type();
-    /// let i8_ptr_type = i8_type.ptr_type(AddressSpace::default());
-    ///
-    /// assert_eq!(i8_ptr_type.get_element_type().into_int_type(), i8_type);
-    /// ```
-    #[deprecated(note = "LLVM 21 uses opaque pointers. Use Context::ptr_type instead.")]
-    pub fn ptr_type(self, address_space: AddressSpace) -> PointerType<'ctx> {
-        self.int_type.ptr_type(address_space)
     }
 
     /// Gets the bit width of an `IntType`.

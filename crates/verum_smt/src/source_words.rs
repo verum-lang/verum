@@ -1009,7 +1009,11 @@ fn check_source(
     if !enc.has_words && !auto && enc.obligations.is_empty() && premise_checks.is_empty() {
         return Ok(AutoCheck::NeedsTactic);
     }
-    let solver = ctx.solver();
+    let solver = ctx.solver().map_err(|error| {
+        Refutation::Stopped(SolverStop::Unknown(
+            format!("Z3 parameters: {error}").into(),
+        ))
+    })?;
     for hyp in &enc.domain {
         solver.assert(hyp);
     }
@@ -1027,7 +1031,7 @@ fn check_source(
             }
             let mut params = z3::Params::new();
             params.set_u32("timeout", left.min(u128::from(u32::MAX)) as u32);
-            solver.set_params(&params);
+            solver.set_params(&params).map_err(|error| Refutation::Stopped(SolverStop::Unknown(format!("Z3 parameters: {error}").into())))?;
         }
         if crate::solver_diagnostics::dump_smt_dir().is_some()
             || crate::solver_diagnostics::protocol_enabled()
@@ -1057,7 +1061,7 @@ fn check_source(
                 "a source premise may be undefined on the declared input domain".into(),
             ));
         }
-        solver.pop(1);
+        solver.pop(1).map_err(|error| Refutation::Stopped(SolverStop::Unknown(format!("Z3 scope restoration: {error}").into())))?;
     }
     for hyp in &hypotheses {
         solver.assert(hyp);

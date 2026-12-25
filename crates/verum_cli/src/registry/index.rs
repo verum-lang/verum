@@ -23,6 +23,19 @@ pub(super) fn index_url(base: &str, name: &str) -> Result<Url> {
     if name.len() > MAX_COORDINATE_BYTES || !crate::config::is_valid_cog_name(name) {
         return Err(CliError::Registry("Invalid package index name".into()));
     }
+    api_url(base, &["cogs", name, "index"])
+}
+
+/// Encode search terms as data, preserving the selected registry's path prefix.
+pub(super) fn search_url(base: &str, query: &str, limit: usize) -> Result<Url> {
+    let mut url = api_url(base, &["search"])?;
+    url.query_pairs_mut()
+        .append_pair("q", query)
+        .append_pair("limit", &limit.to_string());
+    Ok(url)
+}
+
+fn api_url(base: &str, endpoint: &[&str]) -> Result<Url> {
     let mut url = Url::parse(base)
         .map_err(|error| CliError::Registry(format!("Invalid registry base URL: {error}")))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
@@ -38,7 +51,8 @@ pub(super) fn index_url(base: &str, name: &str) -> Result<Url> {
     url.path_segments_mut()
         .map_err(|_| CliError::Registry("Registry base URL cannot contain path segments".into()))?
         .pop_if_empty()
-        .extend(["api", "v1", "cogs", name, "index"]);
+        .extend(["api", "v1"])
+        .extend(endpoint);
     Ok(url)
 }
 

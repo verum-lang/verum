@@ -84,12 +84,8 @@ runs:
       run: |
         set -euo pipefail
 
-        if [[ -f llvm/install/bin/llc || -f llvm/install/bin/llc.exe ]] \
-           && { [[ -f llvm/install/bin/llvm-config ]] || [[ -f llvm/install/bin/llvm-config.exe ]]; }; then
-          # Keyed on `llc` as well as `llvm-config`: a half-populated
-          # install/ used to satisfy this check and skip the download
-          # that would have repaired it.
-          echo "llvm/install/ already present — skipping download"
+        if [[ -d llvm/install ]]; then
+          bash llvm/build.sh --check
           echo "fetched=already_present" >> "$GITHUB_OUTPUT"
           exit 0
         fi
@@ -110,12 +106,11 @@ runs:
         fi
 
         # Verify checksum (sha256sum on Linux/Windows-git-bash, shasum on macOS)
-        if [[ -f "${ARCHIVE}.sha256" ]]; then
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum -c "${ARCHIVE}.sha256"
-          else
-            shasum -a 256 -c "${ARCHIVE}.sha256"
-          fi
+        test -s "${ARCHIVE}.sha256" || { echo "::error::Missing LLVM digest"; exit 1; }
+        if command -v sha256sum >/dev/null 2>&1; then
+          sha256sum -c "${ARCHIVE}.sha256"
+        else
+          shasum -a 256 -c "${ARCHIVE}.sha256"
         fi
 
         mkdir -p llvm
@@ -134,22 +129,6 @@ runs:
         # 32122539690: the no-libc invariant job failed exactly that way.
         #
         # Check the tools Phase 7.5 actually shells out to.
-        missing=""
-        for tool in llvm-config llc opt llvm-link; do
-          if [[ ! -f "llvm/install/bin/${tool}" && ! -f "llvm/install/bin/${tool}.exe" ]]; then
-            missing="${missing} ${tool}"
-          fi
-        done
-        if [[ -n "${missing}" ]]; then
-          # WARN, DO NOT FAIL.  Most jobs (unit tests, lints, source
-          # gates) never shell out to these tools, and failing the fetch
-          # took every one of them down — a worse outcome than the single
-          # job that actually needs them. The AOT-facing steps assert
-          # their own prerequisite; this makes the cause visible an hour
-          # before they do.
-          echo "::warning::prebuilt LLVM for this triple unpacked without:${missing} — AOT steps that shell out to them will fail. Re-run the 'Build LLVM (prebuilt cache)' workflow, or delete the release asset so this action falls back to a source build."
-          ls llvm/install/bin | head -40 || true
-        fi
         echo "fetched=hit" >> "$GITHUB_OUTPUT"
 
     - name: Build LLVM from source (fallback)
@@ -176,45 +155,18 @@ runs:
         fi
         cd llvm && ./build.sh
 
-    - name: Expose toolchain to later steps
-      # Runtime consumers (Phase 7.5 linking shells out to `llvm-link` /
-      # `opt`) resolve tools via `VERUM_LLVM_BIN_DIR` first — without
-      # this export the ubuntu runners fail the no-libc smoke with
-      # "Failed to execute llvm-link" (GitHub's Linux images ship no
-      # bare `llvm-link`). Deliberately ENV-only, NOT a GITHUB_PATH
-      # prepend: putting the fetched clang ahead of the host toolchain
-      # broke every build-script bindgen run ("'inttypes.h' file not
-      # found" — the fetched clang has no host SDK sysroot). Runs LAST
-      # so both install paths (prebuilt download and source-build
-      # fallback) are covered.
+    - name: Require the pinned LLVM, LLD and MLIR installation
       shell: bash
       run: |
         set -euo pipefail
-        if [[ -d llvm/install/bin ]]; then
-          echo "VERUM_LLVM_BIN_DIR=${PWD}/llvm/install/bin" >> "$GITHUB_ENV"
+        bash llvm/build.sh --check
+        sdk="$PWD/llvm/install"
+        clang_dir="$sdk/lib"
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          # Rust, clang-sys and lld-link consume native paths, not /d/a/...
+          sdk=$(cygpath -am "$sdk")
+          clang_dir="$sdk/bin"
+          echo "$sdk/bin" >> "$GITHUB_PATH"
         fi
-
-    - name: Assert the fetched LLVM carries the tools the compiler runs
-      # Phase 7.5 shells out to llc / opt / llvm-link. When the prebuilt
-      # lacks them the compiler silently falls back to the host's
-      # `opt-18`, mixes LLVM versions, and dies somewhere else — the
-      # failure surfaces as a no-libc smoke error, which is not what
-      # broke. One job in ci.yml asserted this; every OTHER job that
-      # fetches LLVM inherited the confusing failure instead. Measured
-      # 2026-09-04: the published linux prebuilt shipped 35 tools and
-      # none of the three, because the packaging step's keep-list had
-      # drifted from `REQUIRED_LLVM_TOOLS`.
-      shell: bash
-      run: |
-        set -euo pipefail
-        missing=""
-        for tool in llc opt llvm-link; do
-          [[ -f "llvm/install/bin/${tool}" || -f "llvm/install/bin/${tool}.exe" ]] \
-            || missing="${missing} ${tool}"
-        done
-        if [[ -n "${missing}" ]]; then
-          echo "::error::the LLVM fetched for this job lacks:${missing} —" \
-               "Phase 7.5 shells out to these and will fail later with an" \
-               "unrelated-looking error"
-          exit 1
-        fi
+        echo "LIBCLANG_PATH=$clang_dir" >> "$GITHUB_ENV"
+        echo "VERUM_LLVM_BIN_DIR=$sdk/bin" >> "$GITHUB_ENV"

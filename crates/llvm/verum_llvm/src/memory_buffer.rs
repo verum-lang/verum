@@ -1,16 +1,13 @@
 use verum_llvm_sys::core::{
-    LLVMCreateMemoryBufferWithContentsOfFile, LLVMCreateMemoryBufferWithMemoryRange,
-    LLVMCreateMemoryBufferWithMemoryRangeCopy, LLVMCreateMemoryBufferWithSTDIN,
-    LLVMDisposeMemoryBuffer, LLVMGetBufferSize, LLVMGetBufferStart,
+    LLVMCreateMemoryBufferWithContentsOfFile, LLVMCreateMemoryBufferWithMemoryRangeCopy,
+    LLVMCreateMemoryBufferWithSTDIN, LLVMDisposeMemoryBuffer, LLVMGetBufferSize,
+    LLVMGetBufferStart,
 };
-#[allow(deprecated)]
-use verum_llvm_sys::object::LLVMCreateObjectFile;
 use verum_llvm_sys::prelude::LLVMMemoryBufferRef;
 
 use crate::object_file::ObjectFile;
 use crate::support::{LLVMString, to_c_str};
 
-use std::mem::{MaybeUninit, forget};
 use std::path::Path;
 use std::ptr;
 use std::slice;
@@ -31,75 +28,56 @@ impl MemoryBuffer {
         self.memory_buffer
     }
 
+    /// # Safety
+    /// Non-null output buffers and diagnostics must be owned LLVM allocations.
+    pub(crate) unsafe fn from_output(
+        status: libc::c_int,
+        message: *mut libc::c_char,
+        buffer: LLVMMemoryBufferRef,
+        fallback: &std::ffi::CStr,
+    ) -> Result<Self, LLVMString> {
+        // LLVMTargetMachineEmitToMemoryBuffer produces an owned buffer even
+        // when emission fails. Acquire it before propagating the status.
+        // SAFETY: the caller transfers a non-null buffer exactly once.
+        let output = (!buffer.is_null()).then(|| unsafe { Self::new(buffer) });
+        // SAFETY: the caller also transfers any message from this call.
+        unsafe { LLVMString::check_status(status, message, fallback) }?;
+        output.ok_or_else(|| LLVMString::create_from_c_str(c"LLVM returned no memory buffer"))
+    }
+
     pub fn create_from_file(path: &Path) -> Result<Self, LLVMString> {
-        let path = to_c_str(
-            path.to_str()
-                .expect("Did not find a valid Unicode path string"),
-        );
-        let mut memory_buffer = ptr::null_mut();
-        let mut err_string = MaybeUninit::uninit();
-
-        let return_code = unsafe {
-            LLVMCreateMemoryBufferWithContentsOfFile(
-                path.as_ptr() as *const ::libc::c_char,
-                &mut memory_buffer,
-                err_string.as_mut_ptr(),
-            )
-        };
-
-        // LLVM C API: non-zero return code indicates error
-        if return_code == 1 {
-            unsafe {
-                return Err(LLVMString::new(err_string.assume_init()));
-            }
+        let path = crate::support::llvm_path(path)?;
+        let mut buffer = ptr::null_mut();
+        let mut message = ptr::null_mut();
+        // SAFETY: the path stays live, both output slots are initialized and
+        // any returned allocations are uniquely owned by this call.
+        unsafe {
+            let status =
+                LLVMCreateMemoryBufferWithContentsOfFile(path.as_ptr(), &mut buffer, &mut message);
+            Self::from_output(status, message, buffer, c"LLVM could not read the file")
         }
-
-        unsafe { Ok(MemoryBuffer::new(memory_buffer)) }
     }
 
     pub fn create_from_stdin() -> Result<Self, LLVMString> {
-        let mut memory_buffer = ptr::null_mut();
-        let mut err_string = MaybeUninit::uninit();
-
-        let return_code =
-            unsafe { LLVMCreateMemoryBufferWithSTDIN(&mut memory_buffer, err_string.as_mut_ptr()) };
-
-        // LLVM C API: non-zero return code indicates error
-        if return_code == 1 {
-            unsafe {
-                return Err(LLVMString::new(err_string.assume_init()));
-            }
-        }
-
-        unsafe { Ok(MemoryBuffer::new(memory_buffer)) }
-    }
-
-    /// This function is likely slightly cheaper than `create_from_memory_range_copy` since it intentionally
-    /// leaks data to LLVM so that it doesn't have to reallocate. `create_from_memory_range_copy` may be removed
-    /// in the future
-    pub fn create_from_memory_range(input: &[u8], name: &str) -> Self {
-        let name_c_string = to_c_str(name);
-
-        let memory_buffer = unsafe {
-            LLVMCreateMemoryBufferWithMemoryRange(
-                input.as_ptr() as *const ::libc::c_char,
-                input.len(),
-                name_c_string.as_ptr(),
-                false as i32,
+        let mut buffer = ptr::null_mut();
+        let mut message = ptr::null_mut();
+        // SAFETY: as above, both output slots receive owned allocations or null.
+        unsafe {
+            let status = LLVMCreateMemoryBufferWithSTDIN(&mut buffer, &mut message);
+            Self::from_output(
+                status,
+                message,
+                buffer,
+                c"LLVM could not read standard input",
             )
-        };
-
-        unsafe { MemoryBuffer::new(memory_buffer) }
+        }
     }
 
-    /// This will create a new `MemoryBuffer` from the given input.
-    ///
-    /// This function is likely slightly more expensive than `create_from_memory_range` since it does not leak
-    /// data to LLVM, forcing LLVM to make a copy. This function may be removed in the future in favor of
-    /// `create_from_memory_range`
+    /// Make an owned buffer. The source may be dropped immediately after the call.
     pub fn create_from_memory_range_copy(input: &[u8], name: &str) -> Self {
         let name_c_string = to_c_str(name);
 
+        // SAFETY: LLVM copies the slice and buffer name before returning.
         let memory_buffer = unsafe {
             LLVMCreateMemoryBufferWithMemoryRangeCopy(
                 input.as_ptr() as *const ::libc::c_char,
@@ -125,19 +103,9 @@ impl MemoryBuffer {
         unsafe { LLVMGetBufferSize(self.memory_buffer) }
     }
 
-    /// Convert this `MemoryBuffer` into an `ObjectFile`. LLVM does not currently
-    /// provide any way to determine the cause of error if conversion fails.
-    pub fn create_object_file(self) -> Result<ObjectFile, ()> {
-        #[allow(deprecated)]
-        let object_file = unsafe { LLVMCreateObjectFile(self.memory_buffer) };
-
-        forget(self);
-
-        if object_file.is_null() {
-            return Err(());
-        }
-
-        unsafe { Ok(ObjectFile::new(object_file)) }
+    /// Parse an object and keep its backing allocation alive for LLVM.
+    pub fn create_object_file(self) -> Result<ObjectFile, LLVMString> {
+        ObjectFile::parse(self)
     }
 }
 

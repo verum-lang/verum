@@ -2,15 +2,12 @@ mod region_like;
 
 pub use self::region_like::RegionLike;
 use super::Block;
-use std::{
-    marker::PhantomData,
-    mem::{forget, transmute},
-    ops::Deref,
-};
+use std::{marker::PhantomData, mem::forget, ops::Deref};
 use verum_mlir_sys::{MlirRegion, mlirRegionCreate, mlirRegionDestroy, mlirRegionEqual};
 
 /// A region.
 #[derive(Debug)]
+#[repr(transparent)]
 pub struct Region<'c> {
     raw: MlirRegion,
     _block: PhantomData<Block<'c>>,
@@ -35,8 +32,8 @@ impl Region<'_> {
     }
 }
 
-impl<'c: 'a, 'a> RegionLike<'c, 'a> for Region<'c> {
-    fn to_raw(&self) -> MlirRegion {
+impl<'c: 'a, 'a> RegionLike<'c, 'a> for &'a Region<'c> {
+    fn to_raw(self) -> MlirRegion {
         self.raw
     }
 }
@@ -96,7 +93,7 @@ impl RegionRef<'_, '_> {
 }
 
 impl<'c: 'a, 'a> RegionLike<'c, 'a> for RegionRef<'c, 'a> {
-    fn to_raw(&self) -> MlirRegion {
+    fn to_raw(self) -> MlirRegion {
         self.raw
     }
 }
@@ -105,7 +102,9 @@ impl<'c> Deref for RegionRef<'c, '_> {
     type Target = Region<'c>;
 
     fn deref(&self) -> &Self::Target {
-        unsafe { transmute(self) }
+        // SAFETY: Region is transparent over MlirRegion. Borrow only the
+        // native handle field, preserving this reference's lifetime and owner.
+        unsafe { &*std::ptr::from_ref(&self.raw).cast::<Self::Target>() }
     }
 }
 
@@ -146,7 +145,7 @@ mod tests {
         let region = Region::new();
 
         let block = region.append_block(Block::new(&[]));
-        region.insert_block_after(block, Block::new(&[]));
+        region.insert_block_after(block, Block::new(&[])).unwrap();
 
         assert_eq!(region.first_block(), Some(block));
     }
@@ -156,7 +155,7 @@ mod tests {
         let region = Region::new();
 
         let block = region.append_block(Block::new(&[]));
-        let block = region.insert_block_before(block, Block::new(&[]));
+        let block = region.insert_block_before(block, Block::new(&[])).unwrap();
 
         assert_eq!(region.first_block(), Some(block));
     }

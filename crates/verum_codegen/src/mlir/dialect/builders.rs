@@ -8,15 +8,13 @@ use crate::mlir::dialect::types::RefTier;
 use crate::mlir::error::{MlirError, Result};
 use verum_mlir::{
     Context,
-    dialect::{arith, cf, func, llvm, memref, scf},
+    dialect::{arith, func, llvm, memref, scf},
     ir::attribute::{
         DenseI32ArrayAttribute, DenseI64ArrayAttribute, FlatSymbolRefAttribute, FloatAttribute,
         IntegerAttribute, StringAttribute, TypeAttribute,
     },
     ir::r#type::{FunctionType, IntegerType, MemRefType},
-    ir::{
-        Block, Identifier, Location, Operation, Region, RegionLike, Type, Value,
-    },
+    ir::{Block, Identifier, Location, Operation, Region, RegionLike, Type, Value},
 };
 
 /// Builder for constructing Verum MLIR operations.
@@ -868,41 +866,6 @@ impl<'c> VerumOpBuilder<'c> {
             StringAttribute::new(self.context, intrinsic_name),
             args,
             result_types,
-            location,
-        )
-    }
-
-    // =========================================================================
-    // Control Flow Operations (cf dialect)
-    // =========================================================================
-
-    /// Build a cf.br operation (unconditional branch).
-    pub fn cf_br(
-        &self,
-        dest: &Block<'c>,
-        dest_args: &[Value<'c, '_>],
-        location: Location<'c>,
-    ) -> Operation<'c> {
-        cf::br(dest, dest_args, location)
-    }
-
-    /// Build a cf.cond_br operation (conditional branch).
-    pub fn cf_cond_br(
-        &self,
-        condition: Value<'c, '_>,
-        true_dest: &Block<'c>,
-        true_args: &[Value<'c, '_>],
-        false_dest: &Block<'c>,
-        false_args: &[Value<'c, '_>],
-        location: Location<'c>,
-    ) -> Operation<'c> {
-        cf::cond_br(
-            self.context,
-            condition,
-            true_dest,
-            false_dest,
-            true_args,
-            false_args,
             location,
         )
     }

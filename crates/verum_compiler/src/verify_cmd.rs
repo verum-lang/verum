@@ -1992,7 +1992,12 @@ impl<'s> VerifyCommand<'s> {
         if requires.is_empty() {
             return Ok(());
         }
-        let solver = ctx.solver();
+        let solver = ctx.solver().map_err(|error| {
+            VerifyError::Stopped(
+                SolverStop::Unknown(format!("Z3 parameters: {error}").into()),
+                "requires".into(),
+            )
+        })?;
         Self::assert_requirements(&solver, translator, requires)?;
         let result = self.measure_contract_query(|| solver.check());
         let reason = if matches!(result, z3::SatResult::Unknown) {
@@ -2039,7 +2044,12 @@ impl<'s> VerifyCommand<'s> {
             return Ok(());
         }
 
-        let solver = ctx.solver();
+        let solver = ctx.solver().map_err(|error| {
+            VerifyError::Stopped(
+                SolverStop::Unknown(format!("Z3 parameters: {error}").into()),
+                "ensures".into(),
+            )
+        })?;
 
         // Inject the refinement-reflection SMT-LIB block BEFORE any
         // assertions. The block defines every `@logic` function in
@@ -2050,7 +2060,12 @@ impl<'s> VerifyCommand<'s> {
         // `proof_search.rs::apply_decision_procedure` line ~4529.
         if !reflection_registry.is_empty() {
             let block = reflection_registry.to_smtlib_block();
-            solver.from_string(block.as_str().to_string());
+            solver.load_smtlib2(block.as_str()).map_err(|error| {
+                VerifyError::Stopped(
+                    SolverStop::Unknown(format!("invalid reflected SMT-LIB: {error}").into()),
+                    "ensures".into(),
+                )
+            })?;
         }
 
         Self::assert_requirements(&solver, translator, requires)?;
@@ -2456,7 +2471,12 @@ impl<'s> VerifyCommand<'s> {
                                         Text::from("counterexample exists (model unavailable)"),
                                     ),
                                 };
-                                solver.pop(1);
+                                solver.pop(1).map_err(|error| {
+                                    VerifyError::Stopped(
+                                        SolverStop::Unknown(format!("Z3 scope restoration failed: {error}").into()),
+                                        "ensures".into(),
+                                    )
+                                })?;
                                 return Err(VerifyError::Failed(
                                     format!("Postcondition violation\n{}", ce_summary.as_str())
                                         .to_text(),
@@ -2465,11 +2485,21 @@ impl<'s> VerifyCommand<'s> {
                             }
                             z3::SatResult::Unsat => {
                                 // No counterexample - postcondition holds
-                                solver.pop(1);
+                                solver.pop(1).map_err(|error| {
+                                    VerifyError::Stopped(
+                                        SolverStop::Unknown(format!("Z3 scope restoration failed: {error}").into()),
+                                        "ensures".into(),
+                                    )
+                                })?;
                             }
                             z3::SatResult::Unknown => {
                                 let stop = SolverStop::from_z3(solver.get_reason_unknown().as_deref());
-                                solver.pop(1);
+                                solver.pop(1).map_err(|error| {
+                                    VerifyError::Stopped(
+                                        SolverStop::Unknown(format!("Z3 scope restoration failed: {error}").into()),
+                                        "ensures".into(),
+                                    )
+                                })?;
                                 if !matches!(stop, SolverStop::Unknown(_)) {
                                     return Err(VerifyError::Stopped(stop, "ensures".into()));
                                 }

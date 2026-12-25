@@ -505,7 +505,9 @@ impl SmtAliasVerifier {
         let solver = Solver::new();
         let mut params = z3::Params::new();
         params.set_u32("timeout", self.timeout_ms as u32);
-        solver.set_params(&params);
+        if solver.set_params(&params).is_err() {
+            return SmtAliasResult::Unknown;
+        }
 
         let ptr1 = match self.encode_pointer_constraint(constraint1) {
             Maybe::Some(p) => p,

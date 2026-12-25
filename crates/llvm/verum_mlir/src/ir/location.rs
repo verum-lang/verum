@@ -17,6 +17,7 @@ use verum_mlir_sys::{
 
 /// A location
 #[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
 pub struct Location<'c> {
     raw: MlirLocation,
     _context: PhantomData<&'c Context>,
@@ -36,19 +37,21 @@ impl<'c> Location<'c> {
     }
 
     /// Creates a fused location.
-    pub fn fused(context: &'c Context, locations: &[Self], attribute: Attribute) -> Self {
+    pub fn fused(context: &'c Context, locations: &[Self], attribute: Attribute<'c>) -> Self {
+        // SAFETY: each Location is transparent over MlirLocation. The slice
+        // and the context-owned handles remain live for the complete call.
         unsafe {
             Self::from_raw(mlirLocationFusedGet(
                 context.to_raw(),
                 locations.len() as isize,
-                locations as *const _ as *const _,
+                locations.as_ptr().cast(),
                 attribute.to_raw(),
             ))
         }
     }
 
     /// Creates a name location.
-    pub fn name(context: &'c Context, name: &str, child: Location) -> Self {
+    pub fn name(context: &'c Context, name: &str, child: Self) -> Self {
         unsafe {
             Self::from_raw(mlirLocationNameGet(
                 context.to_raw(),
@@ -59,7 +62,7 @@ impl<'c> Location<'c> {
     }
 
     /// Creates a call site location.
-    pub fn call_site(callee: Location, caller: Location) -> Self {
+    pub fn call_site(callee: Self, caller: Self) -> Self {
         unsafe { Self::from_raw(mlirLocationCallSiteGet(callee.to_raw(), caller.to_raw())) }
     }
 
@@ -130,8 +133,8 @@ mod tests {
         Location::fused(
             &context,
             &[
-                Location::new(&Context::new(), "foo", 1, 1),
-                Location::new(&Context::new(), "foo", 2, 2),
+                Location::new(&context, "foo", 1, 1),
+                Location::new(&context, "foo", 2, 2),
             ],
             Attribute::parse(&context, "42").unwrap(),
         );

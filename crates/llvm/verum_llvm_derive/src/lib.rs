@@ -1,7 +1,7 @@
 //! Procedural macros for verum_llvm.
 //!
 //! This crate provides derive macros for safe LLVM enum conversions.
-//! Simplified from inkwell_internals for LLVM 21 only (no version conditionals).
+//! Simplified from inkwell_internals for LLVM 23.1.8 (no version conditionals).
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -82,8 +82,6 @@ struct EnumVariants {
 
 impl Fold for EnumVariants {
     fn fold_variant(&mut self, mut variant: Variant) -> Variant {
-        use syn::Meta;
-
         if self.error.is_some() {
             return variant;
         }
@@ -98,13 +96,8 @@ impl Fold for EnumVariants {
             return variant;
         };
 
-        if let Meta::List(meta) = &attr.meta
-            && let Ok(Meta::Path(name)) = meta.parse_args()
-        {
-            self.variants.push(EnumVariant::with_name(
-                &variant,
-                name.get_ident().unwrap().clone(),
-            ));
+        if let Ok(name) = attr.parse_args::<Ident>() {
+            self.variants.push(EnumVariant::with_name(&variant, name));
             variant
                 .attrs
                 .retain(|attr| !attr.path().is_ident("llvm_variant"));

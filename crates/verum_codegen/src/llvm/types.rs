@@ -5,7 +5,8 @@
 
 use verum_llvm::context::Context;
 use verum_llvm::types::{
-    ArrayType, BasicMetadataTypeEnum, BasicTypeEnum, FloatType, FunctionType, IntType, PointerType, VoidType,
+    ArrayType, BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FloatType, FunctionType, IntType,
+    PointerType, VoidType,
 };
 use verum_vbc::types::{TypeId, TypeRef};
 
@@ -145,16 +146,7 @@ impl<'ctx> TypeLowering<'ctx> {
 
     /// Create an array type from a BasicTypeEnum element type.
     fn make_array_type(&self, elem: BasicTypeEnum<'ctx>, size: u32) -> Result<ArrayType<'ctx>> {
-        use BasicTypeEnum::*;
-        Ok(match elem {
-            ArrayType(t) => t.array_type(size),
-            FloatType(t) => t.array_type(size),
-            IntType(t) => t.array_type(size),
-            PointerType(t) => t.array_type(size),
-            StructType(t) => t.array_type(size),
-            VectorType(t) => t.array_type(size),
-            ScalableVectorType(t) => t.array_type(size),
-        })
+        Ok(elem.array_type(size))
     }
 
     /// Create a function type from a BasicTypeEnum return type.
@@ -164,16 +156,7 @@ impl<'ctx> TypeLowering<'ctx> {
         params: &[BasicMetadataTypeEnum<'ctx>],
         is_var_args: bool,
     ) -> FunctionType<'ctx> {
-        use BasicTypeEnum::*;
-        match ret {
-            ArrayType(t) => t.fn_type(params, is_var_args),
-            FloatType(t) => t.fn_type(params, is_var_args),
-            IntType(t) => t.fn_type(params, is_var_args),
-            PointerType(t) => t.fn_type(params, is_var_args),
-            StructType(t) => t.fn_type(params, is_var_args),
-            VectorType(t) => t.fn_type(params, is_var_args),
-            ScalableVectorType(t) => t.fn_type(params, is_var_args),
-        }
+        ret.fn_type(params, is_var_args)
     }
 
     /// Lower function parameter types for declaration.

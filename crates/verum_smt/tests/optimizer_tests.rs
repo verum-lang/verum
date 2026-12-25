@@ -27,11 +27,11 @@ fn test_maxsat_solver() {
     let y = Bool::new_const("y");
 
     solver.add_hard(Bool::or(&[&x, &y]));
-    solver.add_soft(x.clone(), 1);
-    solver.add_soft(y.clone(), 2);
+    solver.add_soft(x.clone(), 1).unwrap();
+    solver.add_soft(y.clone(), 2).unwrap();
 
     let result = solver.solve();
-    assert!(result.sat);
+    assert_eq!(result.status, z3::SatResult::Sat);
 }
 
 // =============================================================================
@@ -94,4 +94,28 @@ fn optimizer_constructor_accepts_all_methods_without_panic() {
         let _opt = Z3Optimizer::new(cfg);
         // If we got here, set_params accepted the priority.
     }
+}
+
+#[test]
+fn maxsat_groups_penalties_and_does_not_wrap_the_cost() {
+    let mut solver = MaxSATSolver::new();
+    let flag = Bool::new_const("flag");
+    solver.add_soft(flag.clone(), 1).unwrap();
+    solver.add_soft(flag.not(), 3).unwrap();
+    for _ in 0..2 {
+        solver.add_soft(Bool::from_bool(false), u64::MAX).unwrap();
+    }
+    let result = solver.solve();
+    assert_eq!(result.status, z3::SatResult::Sat);
+    assert_eq!(result.cost, Some(u128::from(u64::MAX) * 2 + 1));
+    assert_eq!(result.satisfied_clauses.as_slice(), &[1]);
+}
+
+#[test]
+fn unsatisfiable_maxsat_has_no_optimum() {
+    let mut solver = MaxSATSolver::new();
+    solver.add_hard(Bool::from_bool(false));
+    let result = solver.solve();
+    assert_eq!(result.status, z3::SatResult::Unsat);
+    assert_eq!(result.cost, None);
 }
