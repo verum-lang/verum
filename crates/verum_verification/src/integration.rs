@@ -877,7 +877,7 @@ pub(crate) fn numeric_binary(
             SmtBinOp::Sub => Real::sub(&[&a, &b]).into(),
             SmtBinOp::Mul => Real::mul(&[&a, &b]).into(),
             SmtBinOp::Div => {
-                if b.eq(Real::from_rational(0, 1)).simplify().as_bool() != Some(false) {
+                if b.eq(Real::from_rational(0, 1)).simplify().as_bool() == Some(true) {
                     return Err(WPError::TypeError(
                         "Real division requires a known nonzero denominator".into(),
                     ));
@@ -941,9 +941,12 @@ pub(crate) fn numeric_ite(
     else_value: z3::ast::Dynamic,
 ) -> Result<z3::ast::Dynamic, WPError> {
     use z3::ast::Ast;
-    if then_value.get_sort() != else_value.get_sort() {
-        return Err(WPError::TypeError("ITE branches must have the same sort".into()));
-    }
+    let (then_value, else_value) = if then_value.get_sort() != else_value.get_sort() {
+        HoareZ3Verifier::coerce_same_sort(then_value, else_value)
+            .map_err(|_| WPError::TypeError("ITE branches must have the same sort".into()))?
+    } else {
+        (then_value, else_value)
+    };
     Ok(condition.ite(&then_value, &else_value))
 }
 

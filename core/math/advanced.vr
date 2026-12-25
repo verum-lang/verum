@@ -377,6 +377,7 @@ public fn tensor_with_buffer<T: RealField + Copy>(
 // strides and interleaving spans even if some coordinates fall in gaps.
 // The span check bounds every product and their sum by the slice length.
 fn require_host_axes(@noescape shape: &[USize], @noescape strides: &[ISize]) {
+    assert(shape.len() == strides.len(), "writable tensor shape and strides rank mismatch");
     if shape_element_count(shape) == 0 { return; }
     for axis in 0..shape.len() {
         if shape[axis] > 1 {

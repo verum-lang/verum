@@ -1741,6 +1741,9 @@ pub struct VCGenerator {
     /// Callee names encountered at call sites whose postconditions were
     /// withheld because those callees had not been independently discharged (T6049).
     unverified_postcondition_calls: Set<Text>,
+    /// Active function's return postcondition (used by `ExprKind::Return`
+    /// instead of fallthrough sequential `postcondition`).
+    current_return_postcondition: Formula,
 }
 
 /// Internal SMT symbols use a prefix outside the Verum identifier alphabet.
@@ -1802,6 +1805,7 @@ impl VCGenerator {
             source_file: Text::from("<unknown>"),
             termination_required: false,
             unverified_postcondition_calls: Set::new(),
+            current_return_postcondition: Formula::True,
         }
     }
 
@@ -1958,6 +1962,8 @@ impl VCGenerator {
         // properly: the body verifies its obligations *under* the
         // assumption that the caller honoured the precondition.
         self.current_precondition = Maybe::Some(precondition.clone());
+        let saved_return_postcondition =
+            std::mem::replace(&mut self.current_return_postcondition, postcondition.clone());
 
         // A function-level `@verify(thorough)` / `@verify(certified)`
         // makes termination obligations mandatory for THIS function's
@@ -2019,6 +2025,7 @@ impl VCGenerator {
         // don't inherit a stale obligation.
         self.current_precondition = Maybe::None;
         self.current_function = Maybe::None;
+        self.current_return_postcondition = saved_return_postcondition;
         self.termination_required = saved_termination_required;
         self.vcs.clone()
     }
@@ -2068,7 +2075,20 @@ impl VCGenerator {
         // precondition obligation and failed a trivially-safe
         // call (T0657).
         if let Some(expr) = &block.expr {
-            current_post = self.wp_return(Some(expr), &current_post);
+            current_post = if matches!(
+                &expr.kind,
+                ExprKind::If { .. }
+                    | ExprKind::Match { .. }
+                    | ExprKind::While { .. }
+                    | ExprKind::For { .. }
+                    | ExprKind::Loop { .. }
+                    | ExprKind::Return(_)
+                    | ExprKind::Block(_)
+            ) {
+                self.wp_expr(expr, &current_post)
+            } else {
+                self.wp_return(Some(expr), &current_post)
+            };
         }
 
         // Then the statements, in reverse order.
@@ -2360,13 +2380,24 @@ impl VCGenerator {
                     BinOp::Div | BinOp::Rem | BinOp::DivAssign | BinOp::RemAssign => {
                         let right_obl = self.obligations_expr(right);
                         let divisor = self.translate_expr(right);
-                        let guard = self.label_obligation(
-                            VCKind::DivisionByZero,
-                            "divisor is non-zero",
-                            expr.span,
-                            Formula::Ne(Box::new(divisor), Box::new(SmtExpr::int(0))),
-                        );
-                        Formula::and([left_obl, right_obl, guard])
+                        // IEEE-754 floating-point division (`/`) is total (yields
+                        // ±Inf/NaN and never traps). Only integer/unknown-sort
+                        // division and remainder carry a runtime trap guard.
+                        let is_ieee_float_div = matches!(op, BinOp::Div | BinOp::DivAssign)
+                            && (self.is_real_ast_expr(left, 0)
+                                || self.is_real_ast_expr(right, 0)
+                                || Self::is_real_smt_expr(&divisor, 0));
+                        if is_ieee_float_div {
+                            Formula::and([left_obl, right_obl])
+                        } else {
+                            let guard = self.label_obligation(
+                                VCKind::DivisionByZero,
+                                "divisor is non-zero",
+                                expr.span,
+                                Formula::Ne(Box::new(divisor), Box::new(SmtExpr::int(0))),
+                            );
+                            Formula::and([left_obl, right_obl, guard])
+                        }
                     }
                     _ => Formula::and([left_obl, self.obligations_expr(right)]),
                 }
@@ -2869,6 +2900,163 @@ impl VCGenerator {
         plan
     }
 
+    /// True iff every assignment to `var` inside `body` assigns the bare
+    /// identifier `source_var` (`var = source_var`), using an explicit bounded
+    /// worklist (zero unbounded recursion per AGENTS.md).
+    fn assigned_only_to_var(body: &Block, var: &str, source_var: &str) -> bool {
+        enum Work<'a> {
+            Block(&'a Block),
+            Expr(&'a Expr),
+        }
+        let mut saw_assign = false;
+        let mut stack: Vec<Work<'_>> = vec![Work::Block(body)];
+        let mut steps = 0usize;
+        while let Some(item) = stack.pop() {
+            steps += 1;
+            if steps > 4096 {
+                return false;
+            }
+            match item {
+                Work::Block(b) => {
+                    for stmt in b.stmts.iter() {
+                        match &stmt.kind {
+                            StmtKind::Expr { expr, .. } => stack.push(Work::Expr(expr)),
+                            StmtKind::Let { value: Some(v), .. } => stack.push(Work::Expr(v)),
+                            StmtKind::LetElse { value, else_block, .. } => {
+                                stack.push(Work::Expr(value));
+                                stack.push(Work::Block(else_block));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(e) = &b.expr {
+                        stack.push(Work::Expr(e));
+                    }
+                }
+                Work::Expr(e) => match &e.kind {
+                    ExprKind::Binary { op, left, right } if op.is_assignment() => {
+                        let lhs_matches = matches!(
+                            &left.kind,
+                            ExprKind::Path(p)
+                                if p.segments.len() == 1
+                                    && p.segments.first().is_some_and(|s| path_segment_to_str(s) == var)
+                        );
+                        if lhs_matches {
+                            let rhs_matches = matches!(op, BinOp::Assign)
+                                && matches!(
+                                    &right.kind,
+                                    ExprKind::Path(p)
+                                        if p.segments.len() == 1
+                                            && p.segments
+                                                .first()
+                                                .is_some_and(|s| path_segment_to_str(s) == source_var)
+                                );
+                            if !rhs_matches {
+                                return false;
+                            }
+                            saw_assign = true;
+                        }
+                        stack.push(Work::Expr(right));
+                    }
+                    ExprKind::If {
+                        then_branch,
+                        else_branch,
+                        ..
+                    } => {
+                        stack.push(Work::Block(then_branch));
+                        if let Some(eb) = else_branch {
+                            stack.push(Work::Expr(eb));
+                        }
+                    }
+                    ExprKind::Match { arms, .. } => {
+                        for arm in arms.iter() {
+                            stack.push(Work::Expr(&arm.body));
+                        }
+                    }
+                    ExprKind::Block(b)
+                    | ExprKind::While { body: b, .. }
+                    | ExprKind::Loop { body: b, .. }
+                    | ExprKind::For { body: b, .. } => stack.push(Work::Block(b)),
+                    ExprKind::Paren(inner) => stack.push(Work::Expr(inner)),
+                    _ => {}
+                },
+            }
+        }
+        saw_assign
+    }
+
+    /// Bounded structural check for whether an `SmtExpr` has Real/Float sort.
+    fn is_real_smt_expr(expr: &SmtExpr, depth: usize) -> bool {
+        if depth >= 32 {
+            return false;
+        }
+        match expr {
+            SmtExpr::RealConst(_) => true,
+            SmtExpr::Var(v) => matches!(v.ty, Some(VarType::Real)),
+            SmtExpr::BinOp(op, l, r) if !matches!(op, SmtBinOp::Select) => {
+                Self::is_real_smt_expr(l, depth + 1) || Self::is_real_smt_expr(r, depth + 1)
+            }
+            SmtExpr::UnOp(SmtUnOp::Neg | SmtUnOp::Abs, inner) => {
+                Self::is_real_smt_expr(inner, depth + 1)
+            }
+            SmtExpr::Ite(_, t, e) => {
+                Self::is_real_smt_expr(t, depth + 1) || Self::is_real_smt_expr(e, depth + 1)
+            }
+            SmtExpr::Let(_, _, body) => Self::is_real_smt_expr(body, depth + 1),
+            _ => false,
+        }
+    }
+
+    /// Bounded structural check for whether an AST expression has IEEE-754 Float type.
+    fn is_real_ast_expr(&self, expr: &Expr, depth: usize) -> bool {
+        if depth >= 32 {
+            return false;
+        }
+        match &expr.kind {
+            ExprKind::Literal(lit) => matches!(lit.kind, verum_ast::LiteralKind::Float(_)),
+            ExprKind::Cast { ty, .. } => matches!(self.translate_type(ty), VarType::Real),
+            ExprKind::Path(p) if p.segments.len() == 1 => {
+                let name = path_segment_to_str(&p.segments[0]);
+                matches!(self.symbol_table.get_variable_type(name), Some(VarType::Real))
+            }
+            ExprKind::Call { func, .. } => {
+                if let ExprKind::Path(p) = &func.kind
+                    && let Some(id) = p.as_ident()
+                    && let Maybe::Some(sig) = self.symbol_table.get_function(id.as_str())
+                {
+                    matches!(sig.return_type, VarType::Real)
+                } else {
+                    false
+                }
+            }
+            ExprKind::Paren(inner) | ExprKind::Unary { expr: inner, .. } => {
+                self.is_real_ast_expr(inner, depth + 1)
+            }
+            ExprKind::Binary { op, left, right }
+                if matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+                ) =>
+            {
+                self.is_real_ast_expr(left, depth + 1) || self.is_real_ast_expr(right, depth + 1)
+            }
+            ExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                then_branch
+                    .expr
+                    .as_ref()
+                    .is_some_and(|e| self.is_real_ast_expr(e, depth + 1))
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|e| self.is_real_ast_expr(e, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
     /// Environment pre-pass: record every let binding's declared
     /// sort and statically-known array length BEFORE wp runs.
     ///
@@ -2915,17 +3103,25 @@ impl VCGenerator {
                             }
                             let var_ty = self.translate_type(ty);
                             self.symbol_table.add_variable(name.as_str(), var_ty);
-                        } else if let Some(val_expr) = value
-                            && let Some(var_ty) = Self::var_type_from_literal(val_expr)
-                        {
-                            // Un-annotated binding initialized by a
-                            // literal: the sort is evident from the
-                            // literal itself. Without it,
-                            // `let arr = [1, 2, 3]` leaves `arr` at
-                            // the Int default and every `arr[i]`
-                            // dies in translation ("Select requires
-                            // array").
-                            self.symbol_table.add_variable(name.as_str(), var_ty);
+                        } else if let Some(val_expr) = value {
+                            if let Some(var_ty) = Self::var_type_from_literal(val_expr) {
+                                // Un-annotated binding initialized by a
+                                // literal: the sort is evident from the
+                                // literal itself. Without it,
+                                // `let arr = [1, 2, 3]` leaves `arr` at
+                                // the Int default and every `arr[i]`
+                                // dies in translation ("Select requires
+                                // array").
+                                self.symbol_table.add_variable(name.as_str(), var_ty);
+                            } else if self.is_real_ast_expr(val_expr, 0) {
+                                // Un-annotated binding initialized by a
+                                // float expression (e.g. `let d = x - y`
+                                // where `x: Float`): seed `VarType::Real`
+                                // so downstream `a / d` is recognized as
+                                // IEEE-754 Float division rather than
+                                // integer division.
+                                self.symbol_table.add_variable(name.as_str(), VarType::Real);
+                            }
                         }
                         if let Some(val_expr) = value {
                             if let Some(length) = self.extract_array_literal_length(val_expr) {
@@ -3706,6 +3902,42 @@ impl VCGenerator {
                     // body's obligations to `start <= v < end`.
                     let body_obl = self.wp_block(body, &Formula::True);
                     let mut plan = self.havoc_plan(body);
+                    // For a range loop `for lv in start..end`, any variable
+                    // whose ONLY assignments inside `body` are `v = lv`
+                    // satisfies `v' == v_entry || (start <= v' && v' < end)`
+                    // both during and after the loop (e.g. `found = i`).
+                    if is_range {
+                        let mut range_assigned_hyps: Vec<Formula> = Vec::new();
+                        for (old_var, fresh_var) in &plan.renames {
+                            if Self::assigned_only_to_var(
+                                body,
+                                old_var.name.as_str(),
+                                loop_var.name.as_str(),
+                            ) {
+                                range_assigned_hyps.push(Formula::or([
+                                    Formula::eq(
+                                        SmtExpr::Var(fresh_var.clone()),
+                                        SmtExpr::Var(old_var.clone()),
+                                    ),
+                                    Formula::and([
+                                        Formula::ge(
+                                            SmtExpr::Var(fresh_var.clone()),
+                                            start_bound.clone(),
+                                        ),
+                                        Formula::lt(
+                                            SmtExpr::Var(fresh_var.clone()),
+                                            end_bound.clone(),
+                                        ),
+                                    ]),
+                                ]));
+                            }
+                        }
+                        if !range_assigned_hyps.is_empty() {
+                            range_assigned_hyps.insert(0, plan.entry_hypothesis.clone());
+                            plan.entry_hypothesis = Formula::and(range_assigned_hyps);
+                        }
+                    }
+                    let after_entry_hypothesis = plan.entry_hypothesis.clone();
                     // The loop binder is fresh state per iteration
                     // too; its bound comes from the range itself.
                     let lv_fresh = self.fresh_iteration_variable(loop_var.ty.clone());
@@ -3725,8 +3957,8 @@ impl VCGenerator {
                     // Q after the loop: the binder is out of scope;
                     // the assigned variables stay havocked (their
                     // stand-ins remain quantified, Q is rewritten
-                    // onto them).
-                    let after = plan.apply(postcondition);
+                    // onto them under their loop-exit entry bounds).
+                    let after = Formula::implies(after_entry_hypothesis, plan.apply(postcondition));
                     Formula::and([
                         iter_obl,
                         Formula::Forall(
@@ -3814,10 +4046,118 @@ impl VCGenerator {
                     }
                 }
             }
-            ExprKind::Return(maybe_expr) => match maybe_expr {
-                Some(ret_expr) => self.wp_return(Some(ret_expr), postcondition),
-                None => self.wp_return(None, postcondition),
-            },
+            ExprKind::Return(maybe_expr) => {
+                // `return e;` exits the enclosing function immediately — it
+                // discharges the function's own return postcondition, NEVER
+                // the fallthrough sequential `postcondition` of statements
+                // that come after an early-return guard (T6132).
+                let fn_post = self.current_return_postcondition.clone();
+                match maybe_expr {
+                    Some(ret_expr) => self.wp_return(Some(ret_expr), &fn_post),
+                    None => self.wp_return(None, &fn_post),
+                }
+            }
+            ExprKind::Match { expr: scrutinee, arms } => {
+                let mut parts = vec![self.obligations_expr(scrutinee)];
+                let scrutinee_smt = self.translate_expr(scrutinee);
+                for arm in arms.iter() {
+                    let arm_cond = self.pattern_match_condition(&arm.pattern, &scrutinee_smt);
+                    let guard_formula = match &arm.guard {
+                        Maybe::Some(g) => {
+                            let g_obl = self.obligations_expr(g);
+                            parts.push(Formula::implies(arm_cond.clone(), g_obl));
+                            self.translate_expr_to_formula(g)
+                        }
+                        Maybe::None => Formula::True,
+                    };
+                    let mut arm_wp = self.wp_expr_inner(&arm.body, postcondition);
+                    if let PatternKind::Ident { name, .. } = &arm.pattern.kind {
+                        arm_wp = arm_wp.substitute(&Variable::new(name.as_str()), &scrutinee_smt);
+                    }
+                    parts.push(Formula::implies(
+                        Formula::and([arm_cond, guard_formula]),
+                        arm_wp,
+                    ));
+                }
+                Formula::and(parts)
+            }
+            ExprKind::Try(inner) => {
+                // `e?` evaluates `e` (incurring its obligations) and ONLY
+                // continues to `postcondition` when `e` produced `Ok`/`Some`.
+                // When `e` is a verified contracted call, both its verified
+                // postcondition and `is_ok(e)` hold on the fallthrough path.
+                let obligations = self.obligations_expr(inner);
+                let with_knowledge = match self.call_contract(inner) {
+                    Some((_, post_knowledge)) if post_knowledge != Formula::True => {
+                        let call_term = self.translate_expr(inner);
+                        let is_ok_fact = self.expr_to_formula(&SmtExpr::Apply(
+                            Text::from("is_ok"),
+                            vec![call_term].into(),
+                        ));
+                        Formula::implies(
+                            Formula::and([post_knowledge, is_ok_fact]),
+                            postcondition.clone(),
+                        )
+                    }
+                    _ => postcondition.clone(),
+                };
+                Formula::and([obligations, with_knowledge])
+            }
+            ExprKind::Call { func, args, .. }
+                if matches!(
+                    &func.kind,
+                    ExprKind::Path(p)
+                        if p.as_ident().is_some_and(|id| matches!(
+                            id.as_str(),
+                            "panic" | "unreachable" | "abort" | "assert" | "assert_eq" | "assert_ne"
+                        ))
+                ) =>
+            {
+                let callee = match &func.kind {
+                    ExprKind::Path(p) => p.as_ident().map(|id| id.as_str()).unwrap_or(""),
+                    _ => "",
+                };
+                let args_obl = Formula::and(
+                    args.iter()
+                        .map(|a| self.obligations_expr(a))
+                        .collect::<Vec<_>>(),
+                );
+                match callee {
+                    "panic" | "unreachable" | "abort" => args_obl,
+                    "assert" => {
+                        if let Some(cond) = args.first() {
+                            let cond_formula = self.translate_expr_to_formula(cond);
+                            Formula::and([
+                                args_obl,
+                                Formula::implies(cond_formula, postcondition.clone()),
+                            ])
+                        } else {
+                            Formula::and([args_obl, postcondition.clone()])
+                        }
+                    }
+                    "assert_eq" if args.len() >= 2 => {
+                        let eq_formula = Formula::eq(
+                            self.translate_expr(&args[0]),
+                            self.translate_expr(&args[1]),
+                        );
+                        Formula::and([
+                            args_obl,
+                            Formula::implies(eq_formula, postcondition.clone()),
+                        ])
+                    }
+                    "assert_ne" if args.len() >= 2 => {
+                        let ne_formula = Formula::Ne(
+                            Box::new(self.translate_expr(&args[0])),
+                            Box::new(self.translate_expr(&args[1])),
+                        );
+                        Formula::and([
+                            args_obl,
+                            Formula::implies(ne_formula, postcondition.clone()),
+                        ])
+                    }
+                    _ => Formula::and([args_obl, postcondition.clone()]),
+                }
+            }
             ExprKind::Block(block) => self.wp_block(block, postcondition),
             ExprKind::Binary { op, left, right } if op.is_assignment() => {
                 // Assignment: wp(x = e, Q) = obligations(e) && Q[x/e].
@@ -4078,6 +4418,24 @@ impl VCGenerator {
             }
             ExprKind::Block(block) => self.translate_block_to_expr(block),
             ExprKind::Paren(inner) => self.translate_expr(inner),
+            ExprKind::Cast { expr: inner, ty } => {
+                // Integer-to-integer casts preserve the integer value (e.g. `slice.len() as Int`).
+                // Never truncate Real -> Int silently.
+                let target_ty = self.translate_type(ty);
+                match target_ty {
+                    VarType::Int => {
+                        let inner_smt = self.translate_expr(inner);
+                        if !Self::is_real_smt_expr(&inner_smt, 0)
+                            && !self.is_real_ast_expr(inner, 0)
+                        {
+                            inner_smt
+                        } else {
+                            self.fresh_unknown_term()
+                        }
+                    }
+                    _ => self.fresh_unknown_term(),
+                }
+            }
             ExprKind::Array(arr_expr) => {
                 // An array literal is a REAL term: a store chain over
                 // a fresh array base, so `[1,2,3][0] == 1` is a fact

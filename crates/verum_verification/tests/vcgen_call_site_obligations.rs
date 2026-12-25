@@ -548,3 +548,237 @@ fn correct() -> Int { shadow(12) }
     }
     assert!(discharge_body_obligations(source, "correct").1.is_none());
 }
+
+#[test]
+fn t6132_early_return_guard_and_assert_hypothesis_and_negative_controls() {
+    // Positive: early return guards division by zero, assert guards index bounds.
+    let valid = r#"
+fn safe_div(a: Int, b: Int) -> Int {
+    if b == 0 { return 0; }
+    a / b
+}
+
+fn safe_index(a: &[Int], b: &[Int]) -> Int {
+    assert(a.len() == b.len());
+    let mut sum = 0;
+    for i in 0..a.len() {
+        sum += a[i] + b[i];
+    }
+    sum
+}
+"#;
+    assert!(
+        discharge_body_obligations(valid, "safe_div").1.is_none(),
+        "early return guard must discharge subsequent division"
+    );
+    assert!(
+        discharge_body_obligations(valid, "safe_index").1.is_none(),
+        "assert(a.len() == b.len()) must discharge b[i] bounds"
+    );
+
+    // Negative controls: flawed guard and missing assert must FAIL.
+    let bad = r#"
+fn unsafe_div(a: Int, b: Int) -> Int {
+    if b == 1 { return 0; }
+    a / b
+}
+
+fn unsafe_index(a: &[Int], b: &[Int]) -> Int {
+    let mut sum = 0;
+    for i in 0..a.len() {
+        sum += a[i] + b[i];
+    }
+    sum
+}
+"#;
+    assert!(
+        discharge_body_obligations(bad, "unsafe_div").1.is_some(),
+        "negative control: b == 1 early return must NOT discharge a / b"
+    );
+    assert!(
+        discharge_body_obligations(bad, "unsafe_index").1.is_some(),
+        "negative control: unasserted b[i] must fail bounds check"
+    );
+}
+
+#[test]
+fn t6132_match_early_return_and_range_loop_found_index_and_negative_controls() {
+    let valid = r#"
+fn guarded_match(tag: Int, args: &[Int]) -> Int {
+    match tag {
+        0 => {
+            if args.len() != 1 { return -1; }
+            args[0]
+        }
+        _ => {
+            if args.len() != 2 { return -1; }
+            args[0] + args[1]
+        }
+    }
+}
+
+fn find_item(items: &[Int], target: Int) -> Int {
+    let mut found = items.len();
+    for i in 0..items.len() {
+        if items[i] == target {
+            if found != items.len() { return -2; }
+            found = i;
+        }
+    }
+    if found == items.len() { return -1; }
+    items[found]
+}
+"#;
+    assert!(
+        discharge_body_obligations(valid, "guarded_match").1.is_none(),
+        "match arm early return must guard args[0]/args[1]"
+    );
+    assert!(
+        discharge_body_obligations(valid, "find_item").1.is_none(),
+        "range loop `found = i` + `found == len` guard must discharge items[found]"
+    );
+
+    let bad = r#"
+fn bad_match(tag: Int, args: &[Int]) -> Int {
+    match tag {
+        0 => {
+            if args.len() != 1 { return -1; }
+            args[1]
+        }
+        _ => 0
+    }
+}
+
+fn bad_find(items: &[Int], target: Int) -> Int {
+    let mut found = items.len();
+    for i in 0..items.len() {
+        if items[i] == target {
+            found = i;
+        }
+    }
+    items[found]
+}
+"#;
+    assert!(
+        discharge_body_obligations(bad, "bad_match").1.is_some(),
+        "negative control: args[1] when args.len() == 1 must fail"
+    );
+    assert!(
+        discharge_body_obligations(bad, "bad_find").1.is_some(),
+        "negative control: indexing items[found] without found == len check must fail"
+    );
+}
+
+#[test]
+fn t6132_try_operator_propagates_verified_is_ok_postcondition_and_rejects_unverified() {
+    // Positive: callee proves `result.is_ok() => (0 <= idx && idx < len)`, caller uses `?`.
+    let valid_src = r#"
+fn check_idx(len: Int, idx: Int) -> Int
+    ensures result.is_ok() => (0 <= idx && idx < len)
+{
+    if idx < 0 || idx >= len { return -1; }
+    0
+}
+
+fn read_checked(buf: &[Int], idx: Int) -> Int {
+    check_idx(buf.len(), idx)?;
+    buf[idx]
+}
+"#;
+    let module = FastParser::new()
+        .parse_module_str(valid_src, FileId::new(0))
+        .expect("parse");
+    let mut table = VCGenerator::build_module_contract_table(&module);
+    // Simulate verified callee postcondition (T6049 promotion).
+    table.mark_clause_postcondition_verified("check_idx");
+    let reader = module
+        .items
+        .iter()
+        .find_map(|it| match &it.kind {
+            verum_ast::ItemKind::Function(f) if f.name.as_str() == "read_checked" => Some(f),
+            _ => None,
+        })
+        .unwrap();
+    let mut vcgen = VCGenerator::new().with_symbol_table(table);
+    let vcs = vcgen.generate_body_obligation_vcs(reader);
+    assert!(!vcs.is_empty(), "expected bounds VC on buf[idx]");
+    let ctx = SmtContext::new();
+    let verifier = HoareZ3Verifier::new(&ctx).with_timeout(5_000);
+    for vc in &vcs {
+        let f = vc.formula.simplify();
+        if f == Formula::True {
+            continue;
+        }
+        let r = verifier.verify_labeled_formula(&f).expect("verify vc");
+        assert!(r.valid, "verified check_idx? must discharge buf[idx]: {r:?}");
+    }
+
+    // Negative control 1: unverified callee postcondition must NOT discharge buf[idx].
+    let unverified_table = VCGenerator::build_module_contract_table(&module);
+    let mut vcgen_unv = VCGenerator::new().with_symbol_table(unverified_table);
+    let vcs_unv = vcgen_unv.generate_body_obligation_vcs(reader);
+    let mut saw_fail = false;
+    for vc in &vcs_unv {
+        let f = vc.formula.simplify();
+        if f != Formula::True && !verifier.verify_labeled_formula(&f).expect("verify").valid {
+            saw_fail = true;
+        }
+    }
+    assert!(
+        saw_fail,
+        "negative control: unverified callee postcondition must NOT discharge `?` fallthrough"
+    );
+
+    // Negative control 2: off-by-one postcondition `idx <= len` must FAIL buf[idx].
+    let off_by_one_src = r#"
+fn check_idx(len: Int, idx: Int) -> Int
+    ensures result.is_ok() => (0 <= idx && idx <= len)
+{ 0 }
+fn read_checked(buf: &[Int], idx: Int) -> Int {
+    check_idx(buf.len(), idx)?;
+    buf[idx]
+}
+"#;
+    let mod2 = FastParser::new()
+        .parse_module_str(off_by_one_src, FileId::new(0))
+        .expect("parse");
+    let mut table2 = VCGenerator::build_module_contract_table(&mod2);
+    table2.mark_clause_postcondition_verified("check_idx");
+    let reader2 = mod2
+        .items
+        .iter()
+        .find_map(|it| match &it.kind {
+            verum_ast::ItemKind::Function(f) if f.name.as_str() == "read_checked" => Some(f),
+            _ => None,
+        })
+        .unwrap();
+    let mut vcgen2 = VCGenerator::new().with_symbol_table(table2);
+    let vcs2 = vcgen2.generate_body_obligation_vcs(reader2);
+    let mut saw_fail2 = false;
+    for vc in &vcs2 {
+        let f = vc.formula.simplify();
+        if f != Formula::True && !verifier.verify_labeled_formula(&f).expect("verify").valid {
+            saw_fail2 = true;
+        }
+    }
+    assert!(
+        saw_fail2,
+        "negative control: off-by-one idx <= len must NOT discharge buf[idx]"
+    );
+
+    // Also confirm Float `/` produces no integer DivisionByZero trap while Int `/` still does.
+    let float_vs_int = r#"
+fn float_ratio(x: Float, y: Float) -> Float {
+    let d = x - y;
+    x / d
+}
+fn int_ratio(x: Int, y: Int) -> Int {
+    let d = x - y;
+    x / d
+}
+"#;
+    let (_, float_inv) = discharge_body_obligations(float_vs_int, "float_ratio");
+    assert!(float_inv.is_none(), "IEEE-754 Float `/` has no integer trap");
+    let (_, int_inv) = discharge_body_obligations(float_vs_int, "int_ratio");
+    assert!(int_inv.is_some(), "negative control: unguarded Int `/` must fail");
+}
