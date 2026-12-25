@@ -11,94 +11,151 @@
 # verification. The handles are now opaque types that cannot be added,
 # so those statements are no longer expressible.
 #
-# T0230 stdlib proof-gate ratchet manifest — regenerate with proof_gate.py --seed
-# file	status	proved	failed
-core/action/effects.vr	failures	4	9
-core/action/ludics.vr	failures	2	5
-core/action/ludics_lazy.vr	failures	5	2
-core/action/monads/exception.vr	failures	10	5
-core/action/monads/io.vr	clean	13	0
-core/action/monads/nondeterm.vr	clean	19	0
-core/action/monads/probability.vr	failures	6	5
-core/action/monads/pure.vr	failures	5	4
-core/action/monads/quantum.vr	failures	6	4
-core/action/monads/reader.vr	failures	6	4
-core/action/monads/state.vr	failures	10	4
-core/action/monads/writer.vr	failures	6	4
-core/database/sqlite/native/verify/btree_invariants.vr	failures	9	1
-core/math/advanced.vr	clean	26	0
-core/math/agent.vr	unverifiable	0	0
-core/math/algebra.vr	clean	37	0
-core/math/analysis.vr	clean	15	0
-core/math/autodiff.vr	clean	61	0
-core/math/bits.vr	clean	44	0
-core/math/calculus.vr	clean	41	0
-core/math/category.vr	clean	21	0
-core/math/checked.vr	clean	38	0
-core/math/coding.vr	clean	12	0
-core/math/cohesive.vr	failures	43	6
-core/math/complex.vr	clean	8	0
-core/math/concrete_accessible.vr	failures	0	1
-core/math/constants.vr	clean	3	0
-core/math/cubical.vr	unverifiable	0	0
-core/math/day_convolution.vr	failures	9	7
-core/math/diakrisis_primitive.vr	clean	7	0
-core/math/distributed.vr	clean	22	0
-core/math/dual_absolute_layer_theorems.vr	failures	0	1
-core/math/elementary.vr	failures	59	3
-core/math/epistemic.vr	failures	8	10
-core/math/examples.vr	failures	246	7
-core/math/fibration.vr	clean	15	0
-core/math/frameworks/msfs/self_containment.vr	failures	1	1
-core/math/giry.vr	clean	27	0
-core/math/gpu.vr	clean	38	0
-core/math/guardrails.vr	unverifiable	0	0
-core/math/hott_theorems.vr	unverifiable	0	0
-core/math/hyperbolic.vr	failures	14	5
-core/math/ieee754.vr	clean	39	0
-core/math/infinity_category.vr	clean	27	0
-core/math/infinity_topos.vr	clean	22	0
-core/math/integers.vr	failures	39	6
-core/math/internal.vr	clean	34	0
-core/math/kan_extension.vr	failures	19	2
-core/math/libm.vr	clean	46	0
-core/math/linalg.vr	clean	45	0
-core/math/logic.vr	clean	28	0
-core/math/meta_cls_theorems.vr	failures	0	3
-core/math/model_category.vr	clean	12	0
-core/math/nn.vr	clean	46	0
-core/math/number_theory.vr	clean	24	0
-core/math/open_question.vr	failures	8	1
-core/math/operad.vr	clean	13	0
-core/math/rag.vr	unverifiable	0	0
-core/math/s_definable/theorems.vr	failures	1	2
-core/math/s_definable/lemma_3_4.vr	failures	0	1
-core/math/simple.vr	clean	38	0
-core/math/simplicial.vr	clean	38	0
-core/math/special.vr	failures	22	2
-core/math/ssm.vr	unverifiable	0	0
-core/math/syn_mod.vr	failures	0	2
-core/math/tactics.vr	clean	60	0
-core/math/tensor.vr	unverifiable	0	0
-core/math/topology.vr	clean	30	0
-core/meta/oracle.vr	clean	9	0
-# b9efff543 moved core/math/random.vr here. Keep the same historical floor.
-core/random/deterministic.vr	unverifiable	0	0
-core/theory_interop/core.vr	unverifiable	0	0
-core/verify/kernel_v0/context.vr	clean	1	0
-core/verify/kernel_v0/lemmas/beta.vr	failures	1	1
-core/verify/kernel_v0/lemmas/cartesian.vr	failures	4	1
-core/verify/kernel_v0/lemmas/eta.vr	failures	2	1
-core/verify/kernel_v0/lemmas/sub.vr	failures	1	1
-core/verify/kernel_v0/lemmas/subst.vr	failures	4	1
-core/verify/kernel_v0/rules/k_app_elim.vr	clean	2	0
-core/verify/kernel_v0/rules/k_beta.vr	clean	2	0
-core/verify/kernel_v0/rules/k_eta.vr	clean	2	0
-core/verify/kernel_v0/rules/k_fwax.vr	failures	1	1
-core/verify/kernel_v0/rules/k_lam_intro.vr	clean	2	0
-core/verify/kernel_v0/rules/k_pi_form.vr	failures	1	1
-core/verify/kernel_v0/rules/k_pos.vr	failures	3	1
-core/verify/kernel_v0/rules/k_sub.vr	failures	1	1
-core/verify/kernel_v0/rules/k_univ.vr	failures	1	1
-core/verify/kernel_v0/rules/k_var.vr	failures	1	1
-core/verify/kernel_v0/soundness.vr	clean	2	0
+# RATCHET EXCEPTION (T6148, 2026-12-25, legacy 4-column -> modern 5-column
+# per-symbol reconciliation across all 96 strict targets):
+#
+# 1. Honest `NoObligations` & `tactic_checked` separation (5d62386cf,
+#    T3003/T3004; enforced by 7b5ab27f5, T5872): the 4-column floors seeded
+#    in 8015e822d / 551eb6e11 / 31e2cf2ad counted obligation-free top-level
+#    functions (`without obligations`) as `proved` and merged theorems into
+#    the same column. Upgrading every row to the 5-column format
+#    (`file\tstatus\tproved\tfailed\ttactics`) enforces BOTH `proved` and
+#    `tactic-checked` floors separately with `failed == 0`, strictly stronger
+#    than the legacy combined floor.
+#
+# 2. Six non-theorem/axiom-only entries removed from the manifest (zero
+#    real theorems or explicit contracts remain):
+#    - core/math/concrete_accessible.vr: fabricated theorem
+#      `grothendieck_construction_n_1_constructive` and 4 axioms removed in
+#      8e7bb709b (T2222); file is now an executable `TerminalCategory` model.
+#    - core/verify/kernel_v0/lemmas/{beta,cartesian,eta,sub,subst}.vr:
+#      vacuous meta-theoretic stubs separated into honest axiom-only
+#      trust-boundary modules in 7d05f9633 (T6139), tracked by `--inventory`.
+#
+# 3. Symbol-level Git provenance for files whose total declarations changed
+#    between 31e2cf2ad and 84dde21bf:
+#    - core/verify/kernel_v0/rules/k_{app_elim,beta,eta,lam_intro,pos}.vr:
+#      `introduce_*`, `is_strictly_positive`, and `occurs_in` moved to
+#      core/verify/kernel_v0/{judgment,core_term}.vr in 4855e59e6 (T3055);
+#      both destination modules are now locked as strict targets below.
+#    - core/math/autodiff.vr: 3 bogus Int arithmetic theorems removed in
+#      84a602a37 (T5869); replaced by 18 proved derivative/checkpoint
+#      obligations (5203fdea7, 84dde21bf).
+#    - core/math/cohesive.vr: all 10 theorems retained and proved (a9969055e,
+#      5203fdea7); 10 obligation-free constructors consolidated into
+#      `cohesive_topos_data` / `differentially_cohesive_data` (fb7f352b3,
+#      e68521752).
+#    - core/math/internal.vr: all 2 theorems retained and proved; 16 unimplemented
+#      MLIR/raw-pointer stubs replaced by 7 proved checked byte-span / tensor
+#      helpers (814e708b2, 3d97716c8, 442bf4a02, b81ed575e).
+#    - core/math/number_theory.vr: all 9 theorems retained and proved; 10
+#      axioms separated to core/math/number_theory_axioms.vr (fe37ef2c3,
+#      T6128) and duplicate `gcd`/`lcm` consolidated into core/math/integers.vr
+#      (160b3494f, T3241).
+#
+# 4. Fourteen additional contract-bearing strict targets added and locked at
+#    `clean` (core/base/coinductive.vr, core/collections/adjacency_list.vr,
+#    core/configuration/error.vr, core/database/mysql/wire/backend.vr,
+#    core/math/{bitvec,graph,sdg}.vr, core/proof/pcc.vr, core/search/types.vr,
+#    core/sys/io_engine.vr, core/types/{qtt,two_level}.vr,
+#    core/verify/kernel_v0/{core_term,judgment}.vr).
+#
+# T0230 / T6148 stdlib proof-gate ratchet manifest (96 strict targets)
+# file	status	proved	failed	tactics
+core/action/effects.vr	clean	1	0	9
+core/action/ludics.vr	clean	3	0	5
+core/action/ludics_lazy.vr	clean	1	0	3
+core/action/monads/exception.vr	clean	0	0	6
+core/action/monads/io.vr	clean	0	0	5
+core/action/monads/nondeterm.vr	clean	4	0	7
+core/action/monads/probability.vr	clean	4	0	5
+core/action/monads/pure.vr	clean	0	0	4
+core/action/monads/quantum.vr	clean	0	0	7
+core/action/monads/reader.vr	clean	0	0	4
+core/action/monads/state.vr	clean	0	0	5
+core/action/monads/writer.vr	clean	0	0	4
+core/base/coinductive.vr	clean	9	0	0
+core/collections/adjacency_list.vr	clean	4	0	0
+core/configuration/error.vr	clean	23	0	0
+core/database/mysql/wire/backend.vr	clean	9	0	0
+core/database/sqlite/native/verify/btree_invariants.vr	clean	6	0	1
+core/math/advanced.vr	clean	11	0	3
+core/math/agent.vr	clean	28	0	1
+core/math/algebra.vr	clean	0	0	37
+core/math/analysis.vr	clean	0	0	15
+core/math/autodiff.vr	clean	18	0	0
+core/math/bits.vr	clean	3	0	6
+core/math/bitvec.vr	clean	16	0	0
+core/math/calculus.vr	clean	24	0	6
+core/math/category.vr	clean	0	0	21
+core/math/checked.vr	clean	2	0	6
+core/math/coding.vr	clean	11	0	2
+core/math/cohesive.vr	clean	3	0	10
+core/math/complex.vr	clean	0	0	8
+core/math/constants.vr	clean	0	0	3
+core/math/cubical.vr	clean	0	0	10
+core/math/day_convolution.vr	clean	1	0	7
+core/math/diakrisis_primitive.vr	clean	5	0	1
+core/math/distributed.vr	clean	14	0	2
+core/math/dual_absolute_layer_theorems.vr	clean	0	0	1
+core/math/elementary.vr	clean	28	0	5
+core/math/epistemic.vr	clean	8	0	10
+core/math/examples.vr	clean	141	0	94
+core/math/fibration.vr	clean	0	0	15
+core/math/frameworks/msfs/self_containment.vr	clean	0	0	2
+core/math/giry.vr	clean	8	0	12
+core/math/gpu.vr	clean	14	0	3
+core/math/graph.vr	clean	8	0	0
+core/math/guardrails.vr	clean	8	0	2
+core/math/hott_theorems.vr	clean	0	0	30
+core/math/hyperbolic.vr	clean	13	0	3
+core/math/ieee754.vr	clean	0	0	3
+core/math/infinity_category.vr	clean	9	0	17
+core/math/infinity_topos.vr	clean	10	0	14
+core/math/integers.vr	clean	30	0	13
+core/math/internal.vr	clean	7	0	2
+core/math/kan_extension.vr	clean	6	0	14
+core/math/libm.vr	clean	5	0	3
+core/math/linalg.vr	clean	70	0	10
+core/math/logic.vr	clean	0	0	33
+core/math/meta_cls_theorems.vr	clean	0	0	3
+core/math/model_category.vr	clean	0	0	12
+core/math/nn.vr	clean	23	0	1
+core/math/number_theory.vr	clean	13	0	9
+core/math/open_question.vr	clean	0	0	1
+core/math/operad.vr	clean	2	0	13
+core/math/rag.vr	clean	21	0	2
+core/math/s_definable/lemma_3_4.vr	clean	0	0	1
+core/math/s_definable/theorems.vr	clean	0	0	3
+core/math/sdg.vr	clean	27	0	0
+core/math/simple.vr	clean	9	0	3
+core/math/simplicial.vr	clean	34	0	21
+core/math/special.vr	clean	14	0	4
+core/math/ssm.vr	clean	51	0	3
+core/math/syn_mod.vr	clean	0	0	2
+core/math/tactics.vr	clean	3	0	55
+core/math/tensor.vr	clean	48	0	6
+core/math/topology.vr	clean	0	0	30
+core/meta/oracle.vr	clean	5	0	4
+core/proof/pcc.vr	clean	9	0	0
+# b9efff543 moved core/math/random.vr here. Upgraded to clean 5-column floor.
+core/random/deterministic.vr	clean	10	0	3
+core/search/types.vr	clean	4	0	0
+core/sys/io_engine.vr	clean	25	0	0
+core/theory_interop/core.vr	clean	8	0	5
+core/types/qtt.vr	clean	10	0	0
+core/types/two_level.vr	clean	9	0	0
+core/verify/kernel_v0/context.vr	clean	5	0	0
+core/verify/kernel_v0/core_term.vr	clean	10	0	0
+core/verify/kernel_v0/judgment.vr	clean	5	0	0
+core/verify/kernel_v0/rules/k_app_elim.vr	clean	0	0	1
+core/verify/kernel_v0/rules/k_beta.vr	clean	0	0	1
+core/verify/kernel_v0/rules/k_eta.vr	clean	0	0	1
+core/verify/kernel_v0/rules/k_fwax.vr	clean	0	0	1
+core/verify/kernel_v0/rules/k_lam_intro.vr	clean	0	0	1
+core/verify/kernel_v0/rules/k_pi_form.vr	clean	0	0	1
+core/verify/kernel_v0/rules/k_pos.vr	clean	0	0	1
+core/verify/kernel_v0/rules/k_sub.vr	clean	0	0	1
+core/verify/kernel_v0/rules/k_univ.vr	clean	0	0	1
+core/verify/kernel_v0/rules/k_var.vr	clean	0	0	1
+core/verify/kernel_v0/soundness.vr	clean	0	0	1

@@ -499,9 +499,15 @@ class StrictProofGateTests(unittest.TestCase):
         rel = "core/random/deterministic.vr"
         self.assertTrue((Path(gate.ROOT) / rel).is_file())
         self.assertIn(rel, reviewed)
+        self.assertGreaterEqual(reviewed[rel].completed, 13)
         self.assertIn("core/verify/kernel_v0/context.vr", reviewed)
-        self.assertGreaterEqual(reviewed["core/verify/kernel_v0/context.vr"].completed, 1)
-        self.assertGreaterEqual(reviewed["core/math/autodiff.vr"].completed, 61)
+        self.assertGreaterEqual(reviewed["core/verify/kernel_v0/context.vr"].completed, 5)
+        self.assertIn("core/math/autodiff.vr", reviewed)
+        self.assertGreaterEqual(reviewed["core/math/autodiff.vr"].proved, 18)
+        for path, row in reviewed.items():
+            self.assertEqual(row.status, "clean", f"{path} must remain clean")
+            self.assertEqual(row.failed, 0, f"{path} must have zero failures")
+            self.assertIsNotNone(row.tactics, f"{path} must carry separate proved/tactic floors")
 
     def test_reject_changed_inputs_and_seed_without_publishing(self):
         def change_source(cmd, **kwargs):
