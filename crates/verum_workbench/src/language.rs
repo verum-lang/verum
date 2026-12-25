@@ -90,6 +90,7 @@ fn is_fast_method(method: &str) -> bool {
     matches!(
         method,
         LIBRARY_SOURCE
+            | "peek"
             | "textDocument/hover"
             | "textDocument/definition"
             | "textDocument/typeDefinition"
@@ -218,7 +219,7 @@ impl Language {
         ensure!(
             DOCUMENT_QUERIES.contains(&method)
                 || STUDIO_LSP_METHODS.contains(&method)
-                || matches!(method, "project" | "evidence" | "textDocument/formatting"),
+                || matches!(method, "project" | "evidence" | "peek" | "textDocument/formatting"),
             "Unsupported language operation"
         );
         self.request_inner(
@@ -341,12 +342,22 @@ struct LibrarySource {
     hash: Text,
 }
 
+fn checked_position(argument: &Value, source: &str) -> Result<tower_lsp::lsp_types::Position> {
+    let position = serde_json::from_value(argument.clone()).context("Expected LSP position")?;
+    ensure!(
+        verum_common::span_utils::lsp::lsp_position_to_offset(position, source).is_some(),
+        "Position outside source"
+    );
+    Ok(position)
+}
+
 struct Session {
     service: LspService<Backend>,
     documents: Map<Text, (Text, i32, SourceMode)>,
-    // One immutable source per session covers the burst of requests from
-    // opening a tab. Keep the regular bounded open-document ledger below.
+    // A source read does not open a document. Keep the most recent source
+    // and the one active SDK AST independent of the editable buffer budget.
     last_library: Option<Arc<LibrarySource>>,
+    active_library: Option<(Url, Text)>,
     sequence: i64,
     capabilities: Value,
 }
@@ -376,6 +387,7 @@ impl Session {
             service,
             documents: Map::new(),
             last_library: None,
+            active_library: None,
             sequence: 0,
             capabilities: Value::Null,
         };
@@ -458,26 +470,39 @@ impl Session {
         Ok(document)
     }
 
-    async fn evidence(&mut self, command: &Command, uri: &Url, hash: &Text, active: Option<(Text, i32, SourceMode)>) -> Result<Value> {
+    /// Borrow an exact editor revision or temporarily open a closed source.
+    /// Neither a preview nor an evidence read owns a persistent overlay.
+    async fn scoped_read(&mut self, command: &Command, uri: &Url, hash: &Text, active: Option<(Text, i32, SourceMode)>) -> Result<Value> {
         let DocumentInput::Workspace(_, source, mode) = &command.input else {
-            bail!("Evidence requires a workspace source");
+            bail!("Expected a workspace source");
         };
         let source_mode = *mode;
-        let expected = command.argument["expectedSourceHash"].as_str().context("Evidence requires a SHA-256 source hash")?;
-        ensure!(expected.eq_ignore_ascii_case(hash.as_str()), "Evidence source hash differs from the requested revision");
+        let (method, mut params) = match command.method.as_str() {
+            "evidence" => {
+                let expected = command.argument["expectedSourceHash"].as_str().context("Evidence requires a SHA-256 source hash")?;
+                ensure!(expected.eq_ignore_ascii_case(hash.as_str()), "Evidence source hash differs from the requested revision");
+                ("verum/documentEvidence", command.argument.clone())
+            }
+            "peek" => {
+                let position = checked_position(&command.argument, source)?;
+                ("textDocument/hover", json!({"position": position}))
+            }
+            _ => bail!("Unsupported scoped read"),
+        };
         let transient = active.is_none();
         let version = if let Some((active_hash, version, mode)) = active {
-            ensure!(active_hash == *hash && mode == source_mode, "Another source revision or mode is active in Studio; refresh analysis before requesting evidence");
+            ensure!(active_hash == *hash && mode == source_mode, "Another source revision or mode is active in Studio; refresh analysis before requesting {}", command.method);
             version
         } else {
-            // A cold evidence read must not evict an editor buffer or keep a stale disk overlay.
             self.open_document(uri, source, source_mode).await?;
             1
         };
-        let mut params = command.argument.clone();
         params["textDocument"] = json!({"uri":uri});
-        params["version"] = json!(version);
-        let result = self.rpc("verum/documentEvidence", params, true).await;
+        if command.method == "evidence" {
+            params["version"] = json!(version);
+        }
+        // Close even when the request fails or its caller has stopped waiting.
+        let result = self.rpc(method, params, true).await;
         if transient {
             if let Err(error) = self.rpc("textDocument/didClose", json!({"textDocument":{"uri":uri}}), false).await {
                 self.documents.insert(uri.as_str().into(), (hash.clone(), version, source_mode));
@@ -485,72 +510,47 @@ impl Session {
             }
         }
         command.control.check()?;
-        result
-    }
-    async fn call(&mut self, command: &Command) -> Result<Value> {
-        command.control.check()?;
-        if command.method == "project" {
-            let result = self.rpc("verum/projectSnapshot", json!({}), true).await?;
-            command.control.check()?;
-            return Ok(result);
-        }
-        let library;
-        let (uri, source, source_mode, hash) = match &command.input {
-            DocumentInput::Workspace(path, text, mode) => (
-                Url::from_file_path(path).map_err(|_| anyhow::anyhow!("Source URI"))?,
-                text.as_str(),
-                *mode,
-                crate::workspace::digest(text.as_bytes()),
-            ),
-            DocumentInput::Library(raw) => {
-                library = self.read_library(raw.as_str()).await?;
-                command.control.check()?;
-                if command.method == LIBRARY_SOURCE {
-                    return Ok(json!({
-                        "uri": library.uri, "text": library.text, "languageId": "verum"
-                    }));
-                }
-                (
-                    library.uri.clone(),
-                    library.text.as_str(),
-                    SourceMode::Source,
-                    library.hash.clone(),
-                )
-            }
-        };
-        let key = Text::from(uri.as_str());
-        let mut previous = self.documents.get(&key).cloned();
         if command.method == "evidence" {
-            return self.evidence(command, &uri, &hash, previous).await;
+            return result;
         }
-        if command.method == "check" {
-            let params = match previous {
-                Some((old_hash, version, old_mode))
-                    if old_hash == hash && old_mode == source_mode =>
-                {
-                    json!({
-                        "textDocument": { "uri": uri },
-                        "version": version,
-                    })
-                }
-                _ => json!({
-                    "textDocument": { "uri": uri },
-                    "source": source,
-                    "sourceMode": source_mode,
-                }),
-            };
-            let result = self.rpc("verum/checkSnapshot", params, true).await?;
-            command.control.check()?;
-            return Ok(result);
+        Ok(self.language_reply(hash, source_mode, version, result?))
+    }
+
+    fn language_reply(&self, hash: &Text, mode: SourceMode, version: i32, result: Value) -> Value {
+        json!({"source_hash":hash,"source_mode":mode,"version":version,"result":result,"server":self.capabilities["serverInfo"]})
+    }
+
+    async fn deactivate_library(&mut self) -> Result<()> {
+        if let Some((uri, _)) = &self.active_library {
+            let params = json!({"textDocument":{"uri":uri}});
+            self.rpc("textDocument/didClose", params, false).await?;
+            self.active_library = None;
         }
-        if matches!(&command.input, DocumentInput::Library(_))
-            && let Some((active, _, mode)) = &previous
+        Ok(())
+    }
+
+    async fn activate_library(&mut self, source: &LibrarySource) -> Result<()> {
+        if let Some((uri, hash)) = &self.active_library
+            && *uri == source.uri
         {
-            ensure!(
-                *active == hash && *mode == SourceMode::Source,
-                "Standard library source changed within an immutable SDK"
-            );
+            ensure!(*hash == source.hash, "Standard library source changed within an immutable SDK");
+            return Ok(());
         }
+        self.deactivate_library().await?;
+        self.open_document(&source.uri, &source.text, SourceMode::Source).await?;
+        self.active_library = Some((source.uri.clone(), source.hash.clone()));
+        Ok(())
+    }
+
+    async fn sync_workspace(
+        &mut self,
+        uri: &Url,
+        source: &str,
+        source_mode: SourceMode,
+        hash: &Text,
+        mut previous: Option<(Text, i32, SourceMode)>,
+    ) -> Result<i32> {
+        let key = Text::from(uri.as_str());
         if previous.as_ref().is_some_and(|entry| entry.2 != source_mode) {
             self.rpc("textDocument/didClose", json!({"textDocument":{"uri":uri}}), false).await?;
             self.documents.remove(&key);
@@ -570,7 +570,7 @@ impl Session {
             }
         }
         let version = match previous {
-            Some((old, version, _)) if old == hash => version,
+            Some((old, version, _)) if old == *hash => version,
             Some((_, version, _)) => {
                 let version = version
                     .checked_add(1)
@@ -579,11 +579,70 @@ impl Session {
                 version
             }
             None => {
-                self.open_document(&uri, source, source_mode).await?;
+                self.open_document(uri, source, source_mode).await?;
                 1
             }
         };
         self.documents.insert(key, (hash.clone(), version, source_mode));
+        Ok(version)
+    }
+
+    async fn call(&mut self, command: &Command) -> Result<Value> {
+        command.control.check()?;
+        if matches!(&command.input, DocumentInput::Workspace(..)) {
+            // Workspace queries (including references and project snapshots)
+            // must never inherit a virtual document from an earlier preview.
+            self.deactivate_library().await?;
+        }
+        if command.method == "project" {
+            let result = self.rpc("verum/projectSnapshot", json!({}), true).await?;
+            command.control.check()?;
+            return Ok(result);
+        }
+        let library;
+        let (uri, source, source_mode, hash, version) = match &command.input {
+            DocumentInput::Workspace(path, text, mode) => {
+                let uri = Url::from_file_path(path).map_err(|_| anyhow::anyhow!("Source URI"))?;
+                let hash = crate::workspace::digest(text.as_bytes());
+                let previous = self.documents.get_borrowed(uri.as_str()).cloned();
+                match command.method.as_str() {
+                    "peek" | "evidence" => {
+                        return self.scoped_read(command, &uri, &hash, previous).await;
+                    }
+                    "check" => {
+                        let params = match previous {
+                            Some((old_hash, version, old_mode)) if old_hash == hash && old_mode == *mode => {
+                                json!({"textDocument": {"uri": uri}, "version": version})
+                            }
+                            _ => json!({"textDocument": {"uri": uri}, "source": text, "sourceMode": mode}),
+                        };
+                        let result = self.rpc("verum/checkSnapshot", params, true).await?;
+                        command.control.check()?;
+                        return Ok(result);
+                    }
+                    _ => {}
+                }
+                let version = self.sync_workspace(&uri, text, *mode, &hash, previous).await?;
+                (uri, text.as_str(), *mode, hash, version)
+            }
+            DocumentInput::Library(raw) => {
+                library = self.read_library(raw.as_str()).await?;
+                command.control.check()?;
+                if command.method == LIBRARY_SOURCE {
+                    return Ok(json!({
+                        "uri": library.uri, "text": library.text, "languageId": "verum"
+                    }));
+                }
+                self.activate_library(&library).await?;
+                (
+                    library.uri.clone(),
+                    library.text.as_str(),
+                    SourceMode::Source,
+                    library.hash.clone(),
+                    1,
+                )
+            }
+        };
         command.control.check()?;
         let result = if command.method == "analyze" {
             self.rpc(
@@ -787,14 +846,7 @@ impl Session {
             )
             .await?
         } else {
-            let position: tower_lsp::lsp_types::Position =
-                serde_json::from_value(command.argument.clone())
-                    .context("Expected LSP position")?;
-            ensure!(
-                verum_common::span_utils::lsp::lsp_position_to_offset(position, source)
-                    .is_some(),
-                "Position outside source"
-            );
+            let position = checked_position(&command.argument, source)?;
             self.rpc(
                 &command.method,
                 json!({"textDocument":{"uri":uri},"position":position}),
@@ -803,9 +855,7 @@ impl Session {
             .await?
         };
         command.control.check()?;
-        Ok(
-            json!({"source_hash":hash,"source_mode":source_mode,"version":version,"result":result,"server":self.capabilities["serverInfo"]}),
-        )
+        Ok(self.language_reply(&hash, source_mode, version, result))
     }
 }
 

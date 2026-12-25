@@ -521,7 +521,10 @@ async function peekDefinition(locations: SourceLocation[], current: () => boolea
       return { path, source, source_mode: sourceModes.get(path) ?? 'source' };
     },
     async documentation(revision, position) {
-      const reply = await languageRequest<{contents: unknown} | null>(revision, 'textDocument/hover', position);
+      // A preview can be the only reader of a closed workspace file. Never
+      // turn that disk snapshot into a persistent language-server overlay.
+      const method = isLibrarySource(revision.path) ? 'textDocument/hover' : 'peek';
+      const reply = await languageRequest<{contents: unknown} | null>(revision, method, position);
       return reply.result?.contents;
     },
     open(target, preview) {

@@ -108,6 +108,40 @@ async fn studio_sdk_navigation_opens_exact_sources_and_nested_definitions() {
 }
 
 #[tokio::test]
+async fn sdk_navigation_never_becomes_a_workspace_overlay() {
+    let root = tempfile::tempdir().unwrap();
+    let studio = studio(root.path());
+    let draft = json!({"path":"main.vr","source":"fn answer() -> Int { 12 }"});
+    let active = studio.call("language.request", draft.clone()).await.unwrap();
+    for file in ["units.vr", "math/wrapper.vr", "units.vr"] {
+        let reply = studio
+            .call(
+                "language.request",
+                json!({"path":uri(file), "method":"textDocument/documentSymbol"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["version"], 1);
+        assert!(reply["result"].is_array(), "{reply:#}");
+    }
+    let project = studio.call("project.inspect", json!({})).await.unwrap();
+    let documents = project["analysis"]["documents"].as_array().unwrap();
+    assert_eq!(documents.len(), 1, "{project:#}");
+    assert_eq!(documents[0]["source_hash"], active["source_hash"]);
+    let current = studio.call("language.request", draft).await.unwrap();
+    assert_eq!(current["version"], active["version"]);
+    let reopened = studio
+        .call(
+            "language.request",
+            json!({"path":uri("units.vr"), "method":"textDocument/documentSymbol"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reopened["source_hash"], digest(UNITS.as_bytes()).as_str());
+    assert_eq!(reopened["result"][0]["name"], "Count");
+}
+
+#[tokio::test]
 async fn studio_sdk_rejects_invalid_versions_overlays_and_workspace_operations() {
     let root = tempfile::tempdir().unwrap();
     let studio = studio(root.path());
@@ -134,6 +168,7 @@ async fn studio_sdk_rejects_invalid_versions_overlays_and_workspace_operations()
         json!({"path":path,"method":"textDocument/documentSymbol","source":"fn injected() {}"}),
         json!({"path":path,"method":"textDocument/documentSymbol","source_mode":"script"}),
         json!({"path":path,"method":"textDocument/hover","position":{"line":99,"character":0}}),
+        json!({"path":path,"method":"peek","position":{"line":1,"character":12}}),
         json!({"path":path,"method":"textDocument/rename"}),
         json!({"path":path,"method":"textDocument/formatting"}),
         json!({"path":path,"method":"analyze"}),

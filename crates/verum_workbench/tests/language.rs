@@ -1,6 +1,9 @@
 use serde_json::{Value, json};
 use verum_workbench::{Config, Studio};
 
+#[path = "language/preview.rs"]
+mod preview;
+
 #[path = "language/stdlib.rs"]
 mod stdlib;
 

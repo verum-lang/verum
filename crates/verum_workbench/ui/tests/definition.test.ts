@@ -241,6 +241,30 @@ test('navigation cannot arrive after an intervening cursor move or a mismatched 
   } finally { view.destroy(); }
 });
 
+test('Peek borrows a closed workspace source without registering a persistent editor hover', async () => {
+  const mount = await mounted;
+  const { editor, requests, responses, modal, languageRevision, document } = mount('Linux x86_64');
+  try {
+    document.getElementById('workspace-root').dataset.root = '/project';
+    const path = 'dependency.vr', source = 'public fn answer() -> Int { 42 }';
+    responses.set('textDocument/definition', {
+      source_mode: 'source', result: { uri: 'file:///project/dependency.vr', range: range(0, 10, 16) },
+    });
+    responses.set('document.read', { path, source, hash: 'disk' });
+    const peek = editor.peekDefinition();
+    await settle();
+    assert.equal(modal.querySelector('mark').textContent, 'answer');
+    const reads = requests.filter(r => r.method === 'language.request' && r.args.path === path);
+    assert.equal(reads.length, 1);
+    assert.equal(reads[0].args.method, 'peek');
+    assert.equal(reads[0].args.source, source);
+    assert.equal(reads[0].args.position.character, 10);
+    modal.close('cancel'); await peek;
+    assert.equal(languageRevision().path, 'main.vr');
+    assert.equal(document.getElementById('navigate-back').disabled, true);
+  } finally { editor.view.destroy(); }
+});
+
 test('Peek cancellation does not record a jump, and a multi-target definition opens only the chosen result', async () => {
   const mount = await mounted;
   const { editor, requests, responses, modal, languageRevision, document } = mount('Linux x86_64');
@@ -249,6 +273,8 @@ test('Peek cancellation does not record a jump, and a multi-target definition op
     await settle();
     assert.equal(modal.open, true);
     assert.equal(modal.querySelector('mark').textContent, 'RoundingMode');
+    assert.ok(requests.some(r => r.args.path === typeUri && r.args.method === 'textDocument/hover'));
+    assert.ok(!requests.some(r => r.args.path === typeUri && r.args.method === 'peek'));
     modal.close('cancel'); await peek;
     assert.equal(languageRevision().path, 'main.vr');
     assert.equal(document.getElementById('navigate-back').disabled, true);
