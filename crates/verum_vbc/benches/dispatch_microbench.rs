@@ -23,25 +23,28 @@
 //!
 //! ## Methodology notes
 //!
-//! - **Straight-line, no branches**: We avoid loop frameworks so
+//! - **Straight-line, no branches**: Most groups avoid loop frameworks so
 //!  the measurement is dominated by the dispatch + execute of the
 //!  target opcode rather than the loop bookkeeping (CmpI, JmpNot,
-//!  UnaryI, Jmp). The trade-off is that some opcodes (e.g. Call)
-//!  need different parameters per copy; we stamp out N variants
-//!  programmatically.
+//!  UnaryI, Jmp). The separate `script_loop` group exercises a real
+//!  loop with and without a direct call and a typed scalar drop.
 //! - **N is large** (default 1024) so per-iteration setup (state
 //!  allocation, function lookup) is amortised below 1 % of the
 //!  measurement.
-//! - **Module + InterpreterState reused** across iterations of the
-//!  same bench: only `execute_table` is timed, mirroring the
-//!  typical hot-path where one VBC module runs many times.
+//! - The straight-line groups construct a new state on each iteration.
+//!  The script loop reuses a warmed VM and times execution only.
 //!
 //! Run with:
 //! ```sh
 //! cargo bench -p verum_vbc --bench dispatch_microbench
+//! cargo bench --locked -p verum_vbc --bench dispatch_microbench -- script_loop
 //! ```
 
+#[path = "dispatch_microbench/script_loop.rs"]
+mod script_loop;
+
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use script_loop::bench_script_loop;
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Duration;
@@ -513,7 +516,7 @@ fn bench_jmp_dispatch(c: &mut Criterion) {
 //
 
 // Future extensions (not yet wired — tracked with #102 follow-up):
-//  * Call / CallM: requires a target function in the same module
+//  * Straight-line Call / CallM: requires a target function in the same module
 //  and a body op-factory that stamps out distinct callsites.
 //  Target < 50 cycles.
 //  * NewList / NewMap / NewSet: requires runtime allocator
@@ -529,5 +532,6 @@ criterion_group!(
     bench_compare,
     bench_unary,
     bench_jmp_dispatch,
+    bench_script_loop,
 );
 criterion_main!(dispatch_microbench);

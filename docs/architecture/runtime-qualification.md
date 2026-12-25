@@ -177,3 +177,82 @@ the development volume.
 This small sample motivates the investigation. It cannot establish
 portable speed ratios. In particular the costs of populating an empty
 home include any local compilation and publication performed by the host.
+
+## Isolating the script closure on one SSD
+
+Both executables, all four language runtimes and the test homes were on
+the same internal APFS volume on the Apple Silicon Mac. Build 65 is the
+original executable above. The candidate reused the release dependencies
+from the 65b build, with its CLI compiled and linked separately by rustc
+on the SSD. Its 4,175 source and build input checksums matched the frozen
+inputs. Its SHA-256 is
+`c89453db975bd5bc9fb5ca20219024627e76712f361894270f258d5cf6791b85`.
+This measurement predates the direct-call operand, manifest snapshot and
+deferred CLI parsing experiments. It does not qualify a distribution.
+
+The comparison ran `scripts/ci/measure_script_runtime.py` with two
+`--verum` arguments, `--cold 5 --warm 30 --loops 15 --trace-startup`.
+The two traced processes per executable are separate from the timing
+samples. The cache column counts bytes in the VBC payload only. Every
+process printed the expected result. The loop returned 534766 after
+200,000 steps.
+
+| Executable | File bytes | Hello VBC bytes | Miss wall / CPU, ms | Hit wall / CPU, ms | Loop ns/step |
+|---|---:|---:|---:|---:|---:|
+| 65 | 428,783,032 | 5,713,380 | 6,640.96 / 3,329.84 | 494.73 / 362.03 | 532.90 |
+| 65b SSD | 428,780,264 | 603 | 1,858.80 / 795.97 | 33.22 / 23.32 | 330.04 |
+
+These are medians under concurrent build load. The trials include all
+changes between the binaries. The CPU measurements and the exact payload
+size distinguish the change in work from variability in elapsed time.
+The run does not isolate the contribution of a single optimization.
+
+A second run used `scripts/ci/compare_script_hosts.py` with
+`--cold 5 --warm 100 --loops 15`. Each launch starts a new process.
+The loop timing comes from inside the guest. It excludes process startup.
+
+| Runtime | Miss wall / CPU, ms | Hit wall / CPU, ms | Hit wall p95, ms | Loop ns/step |
+|---|---:|---:|---:|---:|
+| Verum 65b SSD | 1,028.06 / 748.61 | 30.45 / 21.39 | 56.70 | 343.74 |
+| Python 3.12.8 | 27.94 / 16.51 | 26.90 / 15.69 | 50.46 | 99.40 |
+| Node 24.13.0 | 50.44 / 32.65 | 45.62 / 31.20 | 91.27 | 12.68 |
+| Bun 1.4.4 | 21.82 / 9.65 | 17.90 / 8.89 | 47.75 | 14.01 |
+
+The comparison supports continuing work on source checking, process
+startup and VM execution separately. No threshold is waived on the basis
+of a faster cache hit. The 22 ms warm-launch target remains open.
+
+The phase trace for the SSD candidate shows zero requested names for
+the built-in output call. No execution target was requested on either
+path. One traced miss still used 582.65 ms for type checking inside a
+691.13 ms interpreter pipeline, including 345.6 ms missing from the
+fine-grained type checker counters. That pipeline timing excludes both
+launch and teardown. The declaration registry still covered 159 modules
+and built 137 entries. A small executable closure does not imply a small
+declaration environment.
+
+The release archive was 30,359,076 bytes. All 587 members decoded. The
+archive scanners found zero lenient panic stubs and zero explicit
+runtime-unavailable markers. Six strings require interpretation, including
+messages about SQLite scrypt, BLAKE3 extended output and file descriptor
+passing. A successful archive scan does not establish support for these
+operations or prove the standard library.
+
+### Packaging and command construction
+
+Running `scripts/ci/qualify_macos_runtime.py` on the SSD candidate reduced
+the executable to 352,692,464 bytes, saving 76,087,800 bytes. The separate
+818,825,660-byte dSYM resolved a local frame in `run_prepared` to
+`file.rs:534` with UUID `7B2E3722-ABB9-3A86-B706-449DE1204287`.
+This is local ad-hoc signing for an experiment. The release service must
+retain the matching symbol file for each distributed build.
+
+Deferring argument construction until a command is selected initially
+changed the help headings for 11 commands. After removing the accidental
+descriptions from flattened argument groups, all 132 checked help pages
+matched the original output. Forty alternating launches per executable
+on the same SSD measured median wall times of 29.81 → 29.18 ms for
+`--version`, 32.48 → 32.74 ms for `run --interp hello.vr` and
+33.32 → 32.55 ms for `run hello.vr`. The two script commands used
+verified VBC hits. These small differences do not establish a meaningful
+end-to-end latency win from argument handling.

@@ -101,10 +101,37 @@ queues and register access. The first optimization is to recognize types
 with a proven trivial destruction plan. Retirement, generation changes,
 exception ownership and budget exhaustion remain observable.
 
-For the next comparison, count actual instructions and direct calls in both
-loops. Test a validated fixed-arity call with one operand read, one capacity
-check and one initialization of each argument slot. Check failed entry,
-aliasing, cancellation and recursion limits before measuring the result.
-Record guest instruction counts, debugger PCs and error positions. Preserve
-the original execution path for operands whose calling convention is
-dynamic. Do not trade correctness for an arithmetic microbenchmark.
+The `script_loop` cases in `dispatch_microbench` isolate the ordinary
+fixed-arity call path and retirement of a single integer. A checked run
+first confirms the dynamic instruction count, call count, result and empty
+stack. Each timed invocation starts with a fresh execution budget on the
+same validated module. Reset and checking the result are outside the
+timed interval. Use the same feature set on both sides.
+
+```sh
+cargo bench --locked --profile release -p verum_vbc --no-default-features \
+  --features compression,table_dispatch --bench dispatch_microbench -- script_loop
+```
+
+An Apple Silicon comparison used the same benchmark source and isolated
+release builds before and after changing only the direct-call and trivial
+retirement handlers. The temporary benchmark manifest omitted the unused
+`verum_types` dev dependency. The module executes 200,000 iterations,
+returns 534766 and never targets a native backend.
+
+| VBC program | Instructions | Calls | Before, ms | After, ms |
+|---|---:|---:|---:|---:|
+| Inline arithmetic | 1,800,006 | 0 | 17.41 | 17.41 |
+| Inline with integer retirement | 2,000,006 | 0 | 56.07 | 40.56 |
+| Direct call | 2,200,006 | 200,000 | 33.43 | 50.21 |
+| Direct call with integer retirement | 2,400,006 | 200,000 | 72.86 | 41.49 |
+
+The first direct-call result had high variance under concurrent compilation.
+Reversing run order gave 31.68 ms for the changed code and 33.26 ms for
+the baseline. The inline controls took 18.18 ms and 18.80 ms respectively.
+Twenty interleaved process pairs in Criterion test mode gave median CPU
+times of 76.90 → 72.33 ms for direct calls and 153.10 → 80.37 ms for
+calls with retirement. Process time includes validation and the untimed
+control run. Only the reduction for integer retirement was large and
+consistent. Retain the cross-checks on mixed workloads and ordinary release
+builds before drawing conclusions about call throughput.

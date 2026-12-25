@@ -5,6 +5,10 @@
 `85758ae59`. The proposed types describe responsibilities. They do not
 introduce new public runtime APIs.
 
+See the [startup investigation](script-startup-analysis.md) for measured
+costs, the distinction between archive and script caches, and the order
+in which to remove repeated work.
+
 Optimize for two users. A short script should reach its first useful
 operation with minimal setup. A long-running service should amortize
 dispatch, lookup and allocation costs without unbounded memory growth.
@@ -75,11 +79,57 @@ Never recompile and replay a partially executed program.
 
 ## Cache admission and invalidation
 
-The current file path spans `verum_cli/src/commands/file.rs`,
-`script/context.rs` and `script/cache.rs`. Lookup can read and decompress
-the payload before checking dependencies. A hit can construct
-`CompilationPipeline::new`, which probes Git. Both are avoidable costs
-for an unchanged standalone script.
+### Local script execution
+
+`FileRun` in `verum_cli/src/commands/file.rs` binds the input snapshot,
+effective settings and start time before choosing an execution route.
+A named stdin buffer keeps its own bytes even if a file exists at its
+logical path. The compiler retains the registered entry file ID. Replacing
+the entry symlink during preparation must never redirect compilation.
+
+The VBC lookup key covers the source, selected language features and
+project membership. The compiler and CLI share the project file enumerator
+so a newly added sibling can invalidate a hit even if every previously
+recorded dependency still matches. Content hashes for those dependencies
+live in the cache descriptor. Lookup validates the bounded descriptor and
+its dependencies before reading the payload. The payload digest binds the
+bytes to the descriptor across concurrent replacements. These checks detect
+staleness and corruption in the user's local cache. A writer with control of
+both files can create a matching digest.
+
+On a standalone hit, `Session::run_compiled_vbc` bypasses construction of
+the compilation pipeline and its Git probe. Project entries still need
+declaration resolution. The interpreter obtains immutable machine facts
+from the session, initializes a new VM and installs the invocation policy
+before running constructors. An explicit target always requires admission.
+On a cache hit with the default host the VM can omit machine discovery
+when the complete byte stream contains no machine-query instruction header.
+An operand resembling a header may cause an extra lookup. Source compilation
+still requests the machine layout in an AOT-enabled build.
+
+The executable's immutable archive is opened through the same index parser
+as external archives. Loading a selected member borrows its compressed byte
+range. Full-list access materializes owned copies. Mutable access also
+retires decoded pages and bases. Each page and base has its own first-load
+lock. Failed decodes can be retried. The public member index remains
+independently editable and its checks apply on cache hits.
+
+An ambient VBC output call contributes its arguments and formatting
+requirements to archive selection. A named import, alias, matching wildcard
+export or first-class function value can still require a library function of
+the same name. Collect local declarations and imports across the source
+units before resolving those demands. Resolve formatted variables within
+their own source unit and combine the resulting demands.
+
+`verum run --timings` reports the selected route on stderr. Interpreted
+timings include VM execution. Native timings end at handoff. For total
+elapsed times use the [process benchmark](runtime-qualification.md).
+`diff-tiers` requires two successful child exits, a confirmed route for
+each tier and identical stdout bytes, including the final newline. An
+execution failure, a missing route and a byte mismatch are distinct
+reasons for a failed comparison.
+
+### Requirements for distributed components
 
 1. Derive a deterministic lookup key from canonical, length-delimited
    semantic fields. Include the input kind, logical and resolved entry
