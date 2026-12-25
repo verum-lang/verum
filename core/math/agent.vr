@@ -497,15 +497,14 @@ implement<M: Module<DynTensor<USize>, DynTensor<Float>>> ContinuousBatcher<M> {
         let active = replace(&mut self.active_requests, List.new());
         let mut completed: List<(U64, List<U32>)> = List.new();
         for mut request in active {
-            let finished = if request.max_new_tokens == 0 {
-                true
-            } else {
+            let mut finished = true;
+            if request.max_new_tokens > 0 {
                 assert(0 <= row && row < next_tokens.len(), "predicted token row out of bounds");
                 let token = next_tokens[row];
                 row = row + 1;
                 request.generated.push(token);
-                token == EOS_TOKEN || (request.generated.len() as USize) >= request.max_new_tokens
-            };
+                finished = token == EOS_TOKEN || (request.generated.len() as USize) >= request.max_new_tokens;
+            }
             if finished {
                 completed.push((request.id, request.generated));
             } else {

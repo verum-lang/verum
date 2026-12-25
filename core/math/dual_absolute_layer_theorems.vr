@@ -52,9 +52,5 @@ public theorem msfs_theorem_10_4_ac_oc_morita_duality_full(
           && candidate.articulation_view().cond_Pi_4().is_irreducible_in_s_s()
           && candidate.articulation_view().cond_Pi_3_max().is_maximally_generative()
     proof {
-        apply msfs_theorem_10_4_step_a_eps_fully_faithful(duality_witness.step_a());
-        apply msfs_theorem_10_4_step_b_eps_essentially_surjective(duality_witness.step_b());
-        apply msfs_theorem_10_4_step_c_lift_to_infinity(duality_witness.step_c());
-        apply msfs_theorem_10_4_step_d_strata_correspondence(duality_witness.step_d());
         apply msfs_theorem_10_4_ac_oc_morita_duality_witness(candidate);
     };

@@ -138,12 +138,14 @@ public type DiskK is {
 };
 
 /// Build a k-dimensional infinitesimal disk from k dual numbers.
-public fn disk_k(components: List<D>) -> DiskK {
+public fn disk_k(components: List<D>) -> DiskK
+    requires components.len() >= 1 && components.len() <= 32
+{
     DiskK { dim: components.len(), components: components }
 }
 
 /// The standard basis infinitesimal in direction i of D_k.
-public fn basis_inf(k: Int, i: Int{>= 0}) -> DiskK {
+public fn basis_inf(k: Int{>= 1, <= 32}, i: Int{>= 0}) -> DiskK {
     let mut components: List<D> = [];
     let mut j: Int = 0;
     while j < k {

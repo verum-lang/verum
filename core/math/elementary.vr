@@ -829,14 +829,15 @@ public fn asinh(x: Float) -> Float {
     if x == 0.0 { return 0.0; }
     // For large positive x: asinh(x) = ln(x + √(x²+1)) ≈ ln(2x).
     // For large negative x: asinh is odd, so asinh(-x) = -asinh(x).
-    let abs_x = abs(x);
-    let result = if abs_x > 1.0e8 {
+    let abs_x = if x < 0.0 { -x } else { x };
+    if abs_x > 1.0e8 {
         // Avoid overflow in x²: log(2|x|) is the asymptotic.
-        log(abs_x) + LN2
-    } else {
-        log(abs_x + sqrt(abs_x * abs_x + 1.0))
-    };
-    if x < 0.0 { -result } else { result }
+        let asym = log(abs_x) + LN2;
+        return if x < 0.0 { -asym } else { asym };
+    }
+    let rad = sqrt(abs_x * abs_x + 1.0);
+    let val = log(abs_x + rad);
+    if x < 0.0 { -val } else { val }
 }
 
 /// Inverse hyperbolic cosine.
@@ -845,12 +846,12 @@ public fn asinh(x: Float) -> Float {
 public fn acosh(x: Float{>= 1.0}) -> Float{>= 0.0} {
     if is_nan(x) { return NAN; }
     if is_infinite(x) && x > 0.0 { return INFINITY; }
-    let raw = if x > 1.0e8 {
+    if x > 1.0e8 {
         // Asymptotic: acosh(x) ≈ ln(2x).
-        log(x) + LN2
-    } else {
-        log(x + sqrt(x * x - 1.0))
-    };
+        return if log(x) + LN2 < 0.0 { 0.0 } else { log(x) + LN2 };
+    }
+    let rad = sqrt(x * x - 1.0);
+    let raw = log(x + rad);
     if raw < 0.0 { 0.0 } else { raw }
 }
 

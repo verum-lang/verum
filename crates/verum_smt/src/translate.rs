@@ -619,8 +619,15 @@ impl<'ctx> Translator<'ctx> {
     fn member_type_name(&self, expr: &Expr) -> Option<String> {
         match &expr.kind {
             ExprKind::Path(p) => {
-                let id = p.as_ident()?;
-                self.value_types.borrow().get(id.as_str()).cloned()
+                let name = if matches!(
+                    p.segments.as_slice(),
+                    [verum_ast::PathSegment::SelfValue]
+                ) {
+                    "self"
+                } else {
+                    p.as_ident()?.as_str()
+                };
+                self.value_types.borrow().get(name).cloned()
             }
             ExprKind::Field { expr: obj, field } => {
                 let t = self.member_type_name(obj)?;
@@ -2634,7 +2641,23 @@ impl<'ctx> Translator<'ctx> {
                         BinOp::BitOr => l.bvor(&r),
                         _ => l.bvxor(&r),
                     };
-                    Ok(Dynamic::from_ast(&bits.to_int(true)))
+                    let res = bits.to_int(true);
+                    // Exact 64-bit two's-complement mask bound: whenever either
+                    // operand of `&` is a concrete non-negative 64-bit integer
+                    // `m >= 0` (MSB = 0), every bit of `x & m` is a subset of
+                    // `m`, so `0 <= (x & m) <= m` holds unconditionally.
+                    if matches!(op, BinOp::BitAnd) {
+                        if let Some(mask) = right_int.as_i64().filter(|&v| v >= 0) {
+                            let mut axioms = self.pending_axioms.borrow_mut();
+                            axioms.push(res.ge(&Int::from_i64(0)));
+                            axioms.push(res.le(&Int::from_i64(mask)));
+                        } else if let Some(mask) = left_int.as_i64().filter(|&v| v >= 0) {
+                            let mut axioms = self.pending_axioms.borrow_mut();
+                            axioms.push(res.ge(&Int::from_i64(0)));
+                            axioms.push(res.le(&Int::from_i64(mask)));
+                        }
+                    }
+                    Ok(Dynamic::from_ast(&res))
                 }
                 BinOp::And | BinOp::Or => Err(TranslationError::TypeMismatch(Text::from(
                     format!(

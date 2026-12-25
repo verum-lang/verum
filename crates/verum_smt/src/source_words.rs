@@ -16,7 +16,7 @@ use verum_common::{List, Maybe};
 use z3::ast::{self, Ast, BV, Bool};
 
 const MAX_DEPTH: usize = 48;
-const MAX_NODES: usize = 65536;
+const MAX_NODES: usize = 262_144;
 const MAX_CONCRETE_WHILE_ITERS: usize = 256;
 const MAX_SEQ_LEN: usize = 64;
 
@@ -354,6 +354,40 @@ struct WordUse {
     depth: usize,
     visited: usize,
     calls: BTreeSet<String>,
+    float_vars: BTreeSet<String>,
+}
+
+fn type_is_float(ty: &Type) -> bool {
+    match &ty.kind {
+        TypeKind::Float => true,
+        TypeKind::Path(p) => p
+            .as_ident()
+            .is_some_and(|id| matches!(id.as_str(), "Float" | "Float32" | "Float64")),
+        TypeKind::Refined { base, .. } => type_is_float(base),
+        TypeKind::Reference { inner, .. } => type_is_float(inner),
+        _ => false,
+    }
+}
+
+fn expr_is_float_typed(expr: &Expr, float_vars: &BTreeSet<String>) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(lit) => matches!(lit.kind, LiteralKind::Float(_)),
+        ExprKind::Path(p) => p
+            .as_ident()
+            .is_some_and(|id| float_vars.contains(id.as_str())),
+        ExprKind::Paren(inner) => expr_is_float_typed(inner, float_vars),
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr: inner,
+        } => expr_is_float_typed(inner, float_vars),
+        ExprKind::Binary { op, left, right }
+            if matches!(op.category(), BinOpCategory::Arithmetic) =>
+        {
+            expr_is_float_typed(left, float_vars) || expr_is_float_typed(right, float_vars)
+        }
+        ExprKind::Cast { ty, .. } => type_is_float(ty),
+        _ => false,
+    }
 }
 
 impl Visitor for WordUse {
@@ -367,21 +401,44 @@ impl Visitor for WordUse {
             return;
         }
         match &expr.kind {
-            ExprKind::Binary { op, .. }
-                if matches!(
-                    op.category(),
-                    BinOpCategory::Arithmetic | BinOpCategory::Bitwise
-                ) =>
+            // Arithmetic/bitwise operations on integers can wrap or trap in 64-bit
+            // signed machine words. Float arithmetic (`1.0 - x`, `a / b` on Float)
+            // is real-valued, not 64-bit integer word arithmetic; `walk_expr` below
+            // still inspects subexpressions so integer arithmetic nested inside a
+            // float cast still triggers word checking.
+            ExprKind::Binary { op, left, right }
+                if matches!(op.category(), BinOpCategory::Arithmetic) =>
             {
-                self.found = true
+                if !(expr_is_float_typed(left, &self.float_vars)
+                    || expr_is_float_typed(right, &self.float_vars))
+                {
+                    self.found = true;
+                }
             }
-            ExprKind::Binary {
-                op: BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
-                ..
+            ExprKind::Binary { op, .. }
+                if matches!(op.category(), BinOpCategory::Bitwise) =>
+            {
+                self.found = true;
             }
-            | ExprKind::Unary {
-                op: UnOp::Neg | UnOp::BitNot,
-                ..
+            // Bare order comparisons (`<`, `<=`, `>`, `>=`) never overflow:
+            // signed 64-bit ordering is an order-isomorphism of mathematical `Z`.
+            // Unary negation on a non-overflowing negative literal (e.g. `-1`) or
+            // on a Float expression also cannot overflow signed `Int`.
+            ExprKind::Unary {
+                op: UnOp::Neg,
+                expr: inner,
+            } => {
+                let is_safe_neg_lit = matches!(
+                    &inner.kind,
+                    ExprKind::Literal(lit)
+                        if matches!(&lit.kind, LiteralKind::Int(n) if n.value >= 0 && n.value <= i64::MAX as i128)
+                );
+                if !is_safe_neg_lit && !expr_is_float_typed(inner, &self.float_vars) {
+                    self.found = true;
+                }
+            }
+            ExprKind::Unary {
+                op: UnOp::BitNot, ..
             } => self.found = true,
             ExprKind::Forall { bindings, .. } | ExprKind::Exists { bindings, .. }
                 if bindings.iter().any(|b| {
@@ -408,6 +465,13 @@ impl Visitor for WordUse {
 
 fn needs_word_check(theorem: &TheoremDecl, conclusion: &Expr, module: Option<&Module>) -> bool {
     let mut uses = WordUse::default();
+    for param in &theorem.params {
+        if let Some((name, ty)) = parameter(param)
+            && type_is_float(ty)
+        {
+            uses.float_vars.insert(name.to_owned());
+        }
+    }
     uses.visit_expr(conclusion);
     for hyp in &theorem.requires {
         uses.visit_expr(hyp);
@@ -891,7 +955,29 @@ impl Encoding<'_> {
         Some((sv, hi))
     }
 
-    fn exec_stmt(&mut self, stmt: &verum_ast::Stmt, locals: &mut Bindings, depth: usize) -> Option<StmtFlow> {
+    fn exec_block_stmts(
+        &mut self,
+        body: &Block,
+        locals: &mut Bindings,
+        depth: usize,
+    ) -> Option<StmtFlow> {
+        for s in &body.stmts {
+            if let StmtFlow::Return(v) = self.exec_stmt(s, locals, depth)? {
+                return Some(StmtFlow::Return(v));
+            }
+        }
+        if let Some(te) = &body.expr {
+            return self.exec_expr_stmt(te, locals, depth);
+        }
+        Some(StmtFlow::Continue)
+    }
+
+    fn exec_stmt(
+        &mut self,
+        stmt: &verum_ast::Stmt,
+        locals: &mut Bindings,
+        depth: usize,
+    ) -> Option<StmtFlow> {
         match &stmt.kind {
             StmtKind::Let {
                 pattern,
@@ -909,43 +995,44 @@ impl Encoding<'_> {
                 locals.insert(name.to_owned(), value);
                 Some(StmtFlow::Continue)
             }
-            StmtKind::Expr { expr, .. } if matches!(&expr.kind, ExprKind::Return(Some(_))) => {
-                let ExprKind::Return(Some(val)) = &expr.kind else {
-                    return None;
-                };
+            StmtKind::Expr { expr, .. } => self.exec_expr_stmt(expr, locals, depth),
+            _ => None,
+        }
+    }
+
+    fn exec_expr_stmt(
+        &mut self,
+        expr: &Expr,
+        locals: &mut Bindings,
+        depth: usize,
+    ) -> Option<StmtFlow> {
+        match &expr.kind {
+            ExprKind::Return(Some(val)) => {
                 Some(StmtFlow::Return(self.value(val, locals, depth)?))
             }
+            ExprKind::Block(blk) => self.exec_block_stmts(blk, locals, depth),
+            ExprKind::Tuple(elems) if elems.is_empty() => Some(StmtFlow::Continue),
             // `assert(cond, ...);` inside a pure helper is a mandatory
             // well-definedness obligation on the caller's arguments.
-            StmtKind::Expr { expr, .. }
-                if matches!(
-                    &expr.kind,
-                    ExprKind::Call { func, args, .. }
-                        if !args.is_empty()
-                            && matches!(
-                                &func.kind,
-                                ExprKind::Path(p)
-                                    if p.as_ident().is_some_and(|id| id.as_str() == "assert")
-                            )
-                ) =>
+            ExprKind::Call { func, args, .. }
+                if !args.is_empty()
+                    && matches!(
+                        &func.kind,
+                        ExprKind::Path(p)
+                            if p.as_ident().is_some_and(|id| id.as_str() == "assert")
+                    ) =>
             {
-                if let ExprKind::Call { args, .. } = &expr.kind {
-                    let cond = self.value(&args[0], locals, depth)?.truth()?;
-                    self.obligations.push(cond);
-                }
+                let cond = self.value(&args[0], locals, depth)?.truth()?;
+                self.obligations.push(cond);
                 Some(StmtFlow::Continue)
             }
             // Concrete bounded `list.push(val)` statement.
-            StmtKind::Expr { expr, .. }
-                if matches!(
-                    &expr.kind,
-                    ExprKind::MethodCall { method, args, .. }
-                        if method.as_str() == "push" && args.len() == 1
-                ) =>
-            {
-                let ExprKind::MethodCall { receiver, args, .. } = &expr.kind else {
-                    return None;
-                };
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if method.as_str() == "push" && args.len() == 1 => {
                 let ExprKind::Path(p) = &receiver.kind else {
                     return None;
                 };
@@ -960,15 +1047,7 @@ impl Encoding<'_> {
                 elems.push(item);
                 Some(StmtFlow::Continue)
             }
-            StmtKind::Expr { expr, .. }
-                if matches!(
-                    &expr.kind,
-                    ExprKind::Binary { op, .. } if op.is_assignment()
-                ) =>
-            {
-                let ExprKind::Binary { op, left, right } = &expr.kind else {
-                    return None;
-                };
+            ExprKind::Binary { op, left, right } if op.is_assignment() => {
                 if matches!(op, BinOp::Assign)
                     && let ExprKind::Index {
                         expr: arr_expr,
@@ -1019,57 +1098,29 @@ impl Encoding<'_> {
                 locals.insert(name.to_owned(), new_val);
                 Some(StmtFlow::Continue)
             }
-            StmtKind::Expr { expr, .. } if matches!(&expr.kind, ExprKind::If { .. }) => {
-                let ExprKind::If {
-                    condition,
-                    then_branch,
-                    else_branch,
-                } = &expr.kind
-                else {
-                    return None;
-                };
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
                 let [ConditionKind::Expr(test)] = condition.conditions.as_slice() else {
                     return None;
                 };
                 let guard = self.value(test, locals, depth)?.truth()?;
                 if let Some(taken) = guard.simplify().as_bool() {
                     if taken {
-                        for s in &then_branch.stmts {
-                            if let StmtFlow::Return(v) = self.exec_stmt(s, locals, depth)? {
-                                return Some(StmtFlow::Return(v));
-                            }
-                        }
-                        if let Some(te) = &then_branch.expr
-                            && let ExprKind::Return(Some(val)) = &te.kind
-                        {
-                            return Some(StmtFlow::Return(self.value(val, locals, depth)?));
-                        }
-                    } else if let Some(el) = else_branch
-                        && let ExprKind::Block(eb) = &el.kind
-                    {
-                        for s in &eb.stmts {
-                            if let StmtFlow::Return(v) = self.exec_stmt(s, locals, depth)? {
-                                return Some(StmtFlow::Return(v));
-                            }
-                        }
-                        if let Some(te) = &eb.expr
-                            && let ExprKind::Return(Some(val)) = &te.kind
-                        {
-                            return Some(StmtFlow::Return(self.value(val, locals, depth)?));
-                        }
-                    } else if else_branch.is_some() {
-                        return None;
+                        return self.exec_block_stmts(then_branch, locals, depth);
+                    } else if let Some(el) = else_branch {
+                        return self.exec_expr_stmt(el, locals, depth);
                     }
                     return Some(StmtFlow::Continue);
                 }
                 let mut yes_locals = locals.clone();
                 let start = self.obligations.len();
-                for s in &then_branch.stmts {
-                    if matches!(self.exec_stmt(s, &mut yes_locals, depth)?, StmtFlow::Return(_)) {
-                        return None;
-                    }
-                }
-                if then_branch.expr.is_some() {
+                if matches!(
+                    self.exec_block_stmts(then_branch, &mut yes_locals, depth)?,
+                    StmtFlow::Return(_)
+                ) {
                     return None;
                 }
                 for check in &mut self.obligations.as_mut_slice()[start..] {
@@ -1077,16 +1128,11 @@ impl Encoding<'_> {
                 }
                 let mut no_locals = locals.clone();
                 if let Some(el) = else_branch {
-                    let ExprKind::Block(eb) = &el.kind else {
-                        return None;
-                    };
                     let start = self.obligations.len();
-                    for s in &eb.stmts {
-                        if matches!(self.exec_stmt(s, &mut no_locals, depth)?, StmtFlow::Return(_)) {
-                            return None;
-                        }
-                    }
-                    if eb.expr.is_some() {
+                    if matches!(
+                        self.exec_expr_stmt(el, &mut no_locals, depth)?,
+                        StmtFlow::Return(_)
+                    ) {
                         return None;
                     }
                     for check in &mut self.obligations.as_mut_slice()[start..] {
@@ -1104,30 +1150,19 @@ impl Encoding<'_> {
                 }
                 Some(StmtFlow::Continue)
             }
-            StmtKind::Expr { expr, .. } if matches!(&expr.kind, ExprKind::For { .. }) => {
-                let ExprKind::For {
-                    pattern,
-                    iter,
-                    body,
-                    ..
-                } = &expr.kind
-                else {
-                    return None;
-                };
+            ExprKind::For {
+                pattern,
+                iter,
+                body,
+                ..
+            } => {
                 let loop_var = binding_name(pattern)?;
                 let (sv, hi) = self.eval_concrete_range(iter, locals, depth)?;
                 let saved = locals.get(loop_var).cloned();
                 for i in sv..hi {
                     locals.insert(loop_var.to_owned(), Value::Word(BV::from_i64(i, i64::BITS)));
-                    for s in &body.stmts {
-                        if let StmtFlow::Return(v) = self.exec_stmt(s, locals, depth)? {
-                            return Some(StmtFlow::Return(v));
-                        }
-                    }
-                    if let Some(te) = &body.expr
-                        && let ExprKind::Return(Some(val)) = &te.kind
-                    {
-                        return Some(StmtFlow::Return(self.value(val, locals, depth)?));
+                    if let StmtFlow::Return(v) = self.exec_block_stmts(body, locals, depth)? {
+                        return Some(StmtFlow::Return(v));
                     }
                 }
                 match saved {
@@ -1140,13 +1175,9 @@ impl Encoding<'_> {
                 }
                 Some(StmtFlow::Continue)
             }
-            StmtKind::Expr { expr, .. } if matches!(&expr.kind, ExprKind::While { .. }) => {
-                let ExprKind::While {
-                    condition, body, ..
-                } = &expr.kind
-                else {
-                    return None;
-                };
+            ExprKind::While {
+                condition, body, ..
+            } => {
                 // Support `while let Maybe.Some(var) = stack.pop() { ... }`
                 if let ExprKind::Is {
                     expr: scrutinee,
@@ -1194,10 +1225,8 @@ impl Encoding<'_> {
                             return Some(StmtFlow::Continue);
                         };
                         locals.insert(bind.to_owned(), item);
-                        for s in &body.stmts {
-                            if let StmtFlow::Return(v) = self.exec_stmt(s, locals, depth)? {
-                                return Some(StmtFlow::Return(v));
-                            }
+                        if let StmtFlow::Return(v) = self.exec_block_stmts(body, locals, depth)? {
+                            return Some(StmtFlow::Return(v));
                         }
                     }
                     return None;
@@ -1207,10 +1236,10 @@ impl Encoding<'_> {
                     match cond_val.as_bool() {
                         Some(false) => return Some(StmtFlow::Continue),
                         Some(true) => {
-                            for s in &body.stmts {
-                                if let StmtFlow::Return(v) = self.exec_stmt(s, locals, depth)? {
-                                    return Some(StmtFlow::Return(v));
-                                }
+                            if let StmtFlow::Return(v) =
+                                self.exec_block_stmts(body, locals, depth)?
+                            {
+                                return Some(StmtFlow::Return(v));
                             }
                         }
                         None => return None,

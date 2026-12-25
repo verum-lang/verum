@@ -1120,15 +1120,11 @@ public fn to_device<T: Copy>(host_data: &[T], device: DeviceId) -> GPUBuffer<T> 
         assert(buffer.is_valid(), "GPU buffer allocation failed");
         let staging = HostTransfer { data: alloc(bytes, 8), bytes };
         let destination = staging.data as *mut Byte;
-        let mut i: Int = 0;
-        while i < count as Int
-            invariant 0 <= i && i <= host_data.len()
-        {
+        for i in 0..host_data.len() {
             // SAFETY: the element type has a packed numeric representation and i is in bounds.
             let bits = transfer_word<T>(host_data[i]);
             let address = unsafe { ptr_offset_mut<Byte>(destination, (i * T.stride) as ISize) };
             unsafe { write_transfer_word(address, T.stride, bits); };
-            i = i + 1;
         }
         @vbc(GPU_MEMCPY_H2D, buffer.ptr.as_ptr(), destination, bytes);
     }

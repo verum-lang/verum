@@ -182,6 +182,471 @@ fn collect_loop_assignments(
     }
 }
 
+/// Collect every local identifier that is assigned anywhere in `stmts` (at any
+/// nesting depth), taken by `&mut`, or shadowed by a duplicate `let` / parameter
+/// name. Variables NOT in this set are guaranteed immutable after their single
+/// top-level `let` initialization across every return path of the block.
+fn all_mutated_or_shadowed_locals(
+    params: &[verum_ast::decl::FunctionParam],
+    stmts: &[verum_ast::stmt::Stmt],
+) -> std::collections::HashSet<String> {
+    use verum_ast::ExprKind;
+    use verum_ast::decl::FunctionParamKind;
+    use verum_ast::expr::{ConditionKind, UnOp};
+    use verum_ast::pattern::PatternKind;
+    use verum_ast::stmt::StmtKind;
+
+    fn root_ident(expr: &Expr) -> Option<String> {
+        let mut cur = expr;
+        loop {
+            match &cur.kind {
+                ExprKind::Path(p) => return p.as_ident().map(|id| id.as_str().to_string()),
+                ExprKind::Field { expr: inner, .. }
+                | ExprKind::Index { expr: inner, .. }
+                | ExprKind::TupleIndex { expr: inner, .. }
+                | ExprKind::Paren(inner) => cur = inner,
+                _ => return None,
+            }
+        }
+    }
+
+    fn walk_expr(
+        expr: &Expr,
+        declared: &mut std::collections::HashSet<String>,
+        mutated: &mut std::collections::HashSet<String>,
+        depth: usize,
+    ) {
+        if depth >= 32 {
+            return;
+        }
+        match &expr.kind {
+            ExprKind::Closure { .. } | ExprKind::Async(_) => {}
+            ExprKind::Binary { op, left, right } => {
+                if op.is_assignment()
+                    && let Some(id) = root_ident(left)
+                {
+                    mutated.insert(id);
+                }
+                walk_expr(left, declared, mutated, depth + 1);
+                walk_expr(right, declared, mutated, depth + 1);
+            }
+            ExprKind::Unary { op, expr: inner } => {
+                if matches!(op, UnOp::RefMut)
+                    && let Some(id) = root_ident(inner)
+                {
+                    mutated.insert(id);
+                }
+                walk_expr(inner, declared, mutated, depth + 1);
+            }
+            ExprKind::Paren(inner)
+            | ExprKind::Field { expr: inner, .. }
+            | ExprKind::TupleIndex { expr: inner, .. }
+            | ExprKind::Cast { expr: inner, .. }
+            | ExprKind::Try(inner)
+            | ExprKind::Await(inner) => walk_expr(inner, declared, mutated, depth + 1),
+            ExprKind::Return(verum_common::Maybe::Some(inner)) => {
+                walk_expr(inner, declared, mutated, depth + 1);
+            }
+            ExprKind::Index { expr: base, index } => {
+                walk_expr(base, declared, mutated, depth + 1);
+                walk_expr(index, declared, mutated, depth + 1);
+            }
+            ExprKind::Call { func, args, .. } => {
+                walk_expr(func, declared, mutated, depth + 1);
+                for a in args.iter() {
+                    walk_expr(a, declared, mutated, depth + 1);
+                }
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                walk_expr(receiver, declared, mutated, depth + 1);
+                for a in args.iter() {
+                    walk_expr(a, declared, mutated, depth + 1);
+                }
+            }
+            ExprKind::Tuple(elems) => {
+                for el in elems.iter() {
+                    walk_expr(el, declared, mutated, depth + 1);
+                }
+            }
+            ExprKind::Record { fields, .. } => {
+                for f in fields.iter() {
+                    if let verum_common::Maybe::Some(v) = &f.value {
+                        walk_expr(v, declared, mutated, depth + 1);
+                    }
+                }
+            }
+            ExprKind::Block(blk) => walk_block(blk, declared, mutated, depth + 1),
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                for c in &condition.conditions {
+                    if let ConditionKind::Expr(ce) = c {
+                        walk_expr(ce, declared, mutated, depth + 1);
+                    }
+                }
+                walk_block(then_branch, declared, mutated, depth + 1);
+                if let verum_common::Maybe::Some(eb) = else_branch {
+                    walk_expr(eb, declared, mutated, depth + 1);
+                }
+            }
+            ExprKind::While {
+                condition, body, ..
+            } => {
+                walk_expr(condition, declared, mutated, depth + 1);
+                walk_block(body, declared, mutated, depth + 1);
+            }
+            ExprKind::For { iter, body, .. } => {
+                walk_expr(iter, declared, mutated, depth + 1);
+                walk_block(body, declared, mutated, depth + 1);
+            }
+            ExprKind::ForAwait {
+                async_iterable,
+                body,
+                ..
+            } => {
+                walk_expr(async_iterable, declared, mutated, depth + 1);
+                walk_block(body, declared, mutated, depth + 1);
+            }
+            ExprKind::Loop { body, .. } => walk_block(body, declared, mutated, depth + 1),
+            ExprKind::Match { expr: scrut, arms } => {
+                walk_expr(scrut, declared, mutated, depth + 1);
+                for arm in arms.iter() {
+                    if let verum_common::Maybe::Some(g) = &arm.guard {
+                        walk_expr(g, declared, mutated, depth + 1);
+                    }
+                    walk_expr(&arm.body, declared, mutated, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn walk_block(
+        blk: &verum_ast::expr::Block,
+        declared: &mut std::collections::HashSet<String>,
+        mutated: &mut std::collections::HashSet<String>,
+        depth: usize,
+    ) {
+        if depth >= 32 {
+            return;
+        }
+        for s in &blk.stmts {
+            match &s.kind {
+                StmtKind::Let { pattern, value, .. } => {
+                    if let verum_common::Maybe::Some(v) = value {
+                        walk_expr(v, declared, mutated, depth + 1);
+                    }
+                    if let PatternKind::Ident { name, .. } = &pattern.kind
+                        && !declared.insert(name.as_str().to_string())
+                    {
+                        mutated.insert(name.as_str().to_string());
+                    }
+                }
+                StmtKind::Expr { expr, .. } => walk_expr(expr, declared, mutated, depth + 1),
+                _ => {}
+            }
+        }
+        if let verum_common::Maybe::Some(te) = &blk.expr {
+            walk_expr(te, declared, mutated, depth + 1);
+        }
+    }
+
+    let mut declared: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut mutated: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in params {
+        if let FunctionParamKind::Regular { pattern, .. } = &p.kind
+            && let PatternKind::Ident { name, .. } = &pattern.kind
+        {
+            declared.insert(name.as_str().to_string());
+        }
+    }
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Let { pattern, value, .. } => {
+                if let verum_common::Maybe::Some(v) = value {
+                    walk_expr(v, &mut declared, &mut mutated, 0);
+                }
+                if let PatternKind::Ident { name, .. } = &pattern.kind
+                    && !declared.insert(name.as_str().to_string())
+                {
+                    mutated.insert(name.as_str().to_string());
+                }
+            }
+            StmtKind::Expr { expr, .. } => walk_expr(expr, &mut declared, &mut mutated, 0),
+            _ => {}
+        }
+    }
+    mutated
+}
+
+fn expr_references_any(expr: &Expr, names: &std::collections::HashSet<String>, depth: usize) -> bool {
+    use verum_ast::ExprKind;
+    if names.is_empty() {
+        return false;
+    }
+    if depth >= 24 {
+        return true;
+    }
+    match &expr.kind {
+        ExprKind::Path(p) => p.as_ident().is_some_and(|id| names.contains(id.as_str())),
+        ExprKind::Paren(inner)
+        | ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Field { expr: inner, .. }
+        | ExprKind::TupleIndex { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. } => expr_references_any(inner, names, depth + 1),
+        ExprKind::Binary { left, right, .. } => {
+            expr_references_any(left, names, depth + 1)
+                || expr_references_any(right, names, depth + 1)
+        }
+        ExprKind::Index { expr: base, index } => {
+            expr_references_any(base, names, depth + 1)
+                || expr_references_any(index, names, depth + 1)
+        }
+        ExprKind::Call { func, args, .. } => {
+            expr_references_any(func, names, depth + 1)
+                || args.iter().any(|a| expr_references_any(a, names, depth + 1))
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_references_any(receiver, names, depth + 1)
+                || args.iter().any(|a| expr_references_any(a, names, depth + 1))
+        }
+        ExprKind::Tuple(elems) => elems.iter().any(|e| expr_references_any(e, names, depth + 1)),
+        ExprKind::Literal(_) => false,
+        _ => true,
+    }
+}
+
+/// Collect EVERY return expression reachable in `stmts` together with the final
+/// tail expression `tail`. Returns `None` if any bare `return;` or nested return
+/// inside a return value is encountered.
+fn collect_block_return_sites<'a>(
+    stmts: &'a [verum_ast::stmt::Stmt],
+    tail: &'a Expr,
+) -> Option<Vec<&'a Expr>> {
+    use verum_ast::ExprKind;
+    use verum_ast::expr::ConditionKind;
+    use verum_ast::stmt::StmtKind;
+
+    fn has_return(expr: &Expr, depth: usize) -> bool {
+        if depth >= 24 {
+            return true;
+        }
+        match &expr.kind {
+            ExprKind::Closure { .. } | ExprKind::Async(_) => false,
+            ExprKind::Return(_) => true,
+            ExprKind::Paren(inner)
+            | ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Field { expr: inner, .. }
+            | ExprKind::TupleIndex { expr: inner, .. }
+            | ExprKind::Cast { expr: inner, .. }
+            | ExprKind::Try(inner)
+            | ExprKind::Await(inner) => has_return(inner, depth + 1),
+            ExprKind::Binary { left, right, .. } => {
+                has_return(left, depth + 1) || has_return(right, depth + 1)
+            }
+            ExprKind::Index { expr: base, index } => {
+                has_return(base, depth + 1) || has_return(index, depth + 1)
+            }
+            ExprKind::Call { func, args, .. } => {
+                has_return(func, depth + 1) || args.iter().any(|a| has_return(a, depth + 1))
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                has_return(receiver, depth + 1) || args.iter().any(|a| has_return(a, depth + 1))
+            }
+            ExprKind::Tuple(elems) => elems.iter().any(|e| has_return(e, depth + 1)),
+            ExprKind::Record { fields, .. } => fields.iter().any(|f| {
+                matches!(&f.value, verum_common::Maybe::Some(v) if has_return(v, depth + 1))
+            }),
+            ExprKind::Block(blk) => {
+                blk.stmts.iter().any(|s| match &s.kind {
+                    StmtKind::Let {
+                        value: verum_common::Maybe::Some(v),
+                        ..
+                    } => has_return(v, depth + 1),
+                    StmtKind::Expr { expr, .. } => has_return(expr, depth + 1),
+                    _ => false,
+                }) || matches!(&blk.expr, verum_common::Maybe::Some(te) if has_return(te, depth + 1))
+            }
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                condition
+                    .conditions
+                    .iter()
+                    .any(|c| matches!(c, ConditionKind::Expr(e) if has_return(e, depth + 1)))
+                    || then_branch.stmts.iter().any(|s| match &s.kind {
+                        StmtKind::Let {
+                            value: verum_common::Maybe::Some(v),
+                            ..
+                        } => has_return(v, depth + 1),
+                        StmtKind::Expr { expr, .. } => has_return(expr, depth + 1),
+                        _ => false,
+                    })
+                    || matches!(&then_branch.expr, verum_common::Maybe::Some(te) if has_return(te, depth + 1))
+                    || matches!(else_branch, verum_common::Maybe::Some(eb) if has_return(eb, depth + 1))
+            }
+            ExprKind::While { .. }
+            | ExprKind::For { .. }
+            | ExprKind::ForAwait { .. }
+            | ExprKind::Loop { .. }
+            | ExprKind::Match { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn walk_expr<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>, depth: usize) -> Option<()> {
+        if depth >= 32 {
+            return None;
+        }
+        match &expr.kind {
+            ExprKind::Closure { .. } | ExprKind::Async(_) => Some(()),
+            ExprKind::Return(verum_common::Maybe::Some(inner)) => {
+                if has_return(inner, 0) {
+                    return None;
+                }
+                out.push(inner);
+                Some(())
+            }
+            ExprKind::Return(verum_common::Maybe::None) => None,
+            ExprKind::Block(blk) => walk_block(blk, out, depth + 1),
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                for c in &condition.conditions {
+                    if let ConditionKind::Expr(ce) = c {
+                        walk_expr(ce, out, depth + 1)?;
+                    }
+                }
+                walk_block(then_branch, out, depth + 1)?;
+                if let verum_common::Maybe::Some(eb) = else_branch {
+                    walk_expr(eb, out, depth + 1)?;
+                }
+                Some(())
+            }
+            ExprKind::While {
+                condition, body, ..
+            } => {
+                walk_expr(condition, out, depth + 1)?;
+                walk_block(body, out, depth + 1)
+            }
+            ExprKind::For { iter, body, .. } => {
+                walk_expr(iter, out, depth + 1)?;
+                walk_block(body, out, depth + 1)
+            }
+            ExprKind::ForAwait {
+                async_iterable,
+                body,
+                ..
+            } => {
+                walk_expr(async_iterable, out, depth + 1)?;
+                walk_block(body, out, depth + 1)
+            }
+            ExprKind::Loop { body, .. } => walk_block(body, out, depth + 1),
+            ExprKind::Match { expr: scrut, arms } => {
+                walk_expr(scrut, out, depth + 1)?;
+                for arm in arms.iter() {
+                    if let verum_common::Maybe::Some(g) = &arm.guard {
+                        walk_expr(g, out, depth + 1)?;
+                    }
+                    walk_expr(&arm.body, out, depth + 1)?;
+                }
+                Some(())
+            }
+            ExprKind::Binary { left, right, .. } => {
+                walk_expr(left, out, depth + 1)?;
+                walk_expr(right, out, depth + 1)
+            }
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Paren(inner)
+            | ExprKind::Field { expr: inner, .. }
+            | ExprKind::TupleIndex { expr: inner, .. }
+            | ExprKind::Cast { expr: inner, .. }
+            | ExprKind::Try(inner)
+            | ExprKind::Await(inner) => walk_expr(inner, out, depth + 1),
+            ExprKind::Index { expr: base, index } => {
+                walk_expr(base, out, depth + 1)?;
+                walk_expr(index, out, depth + 1)
+            }
+            ExprKind::Call { func, args, .. } => {
+                walk_expr(func, out, depth + 1)?;
+                for a in args.iter() {
+                    walk_expr(a, out, depth + 1)?;
+                }
+                Some(())
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                walk_expr(receiver, out, depth + 1)?;
+                for a in args.iter() {
+                    walk_expr(a, out, depth + 1)?;
+                }
+                Some(())
+            }
+            ExprKind::Tuple(elems) => {
+                for el in elems.iter() {
+                    walk_expr(el, out, depth + 1)?;
+                }
+                Some(())
+            }
+            ExprKind::Record { fields, .. } => {
+                for f in fields.iter() {
+                    if let verum_common::Maybe::Some(v) = &f.value {
+                        walk_expr(v, out, depth + 1)?;
+                    }
+                }
+                Some(())
+            }
+            _ => Some(()),
+        }
+    }
+
+    fn walk_block<'a>(
+        blk: &'a verum_ast::expr::Block,
+        out: &mut Vec<&'a Expr>,
+        depth: usize,
+    ) -> Option<()> {
+        if depth >= 32 {
+            return None;
+        }
+        for s in &blk.stmts {
+            match &s.kind {
+                StmtKind::Let {
+                    value: verum_common::Maybe::Some(v),
+                    ..
+                } => walk_expr(v, out, depth + 1)?,
+                StmtKind::Expr { expr, .. } => walk_expr(expr, out, depth + 1)?,
+                _ => {}
+            }
+        }
+        if let verum_common::Maybe::Some(te) = &blk.expr {
+            walk_expr(te, out, depth + 1)?;
+        }
+        Some(())
+    }
+
+    let mut sites = Vec::new();
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Let {
+                value: verum_common::Maybe::Some(v),
+                ..
+            } => walk_expr(v, &mut sites, 0)?,
+            StmtKind::Expr { expr, .. } => walk_expr(expr, &mut sites, 0)?,
+            _ => {}
+        }
+    }
+    if has_return(tail, 0) {
+        return None;
+    }
+    sites.push(tail);
+    Some(sites)
+}
+
 /// `v + c` with `c` a non-negative integer literal or `expr & nonneg_lit`
 /// (whose two's-complement result is always non-negative), read as "v grows".
 fn is_self_plus_nonneg(e: &Expr, name: &str) -> bool {
@@ -335,9 +800,76 @@ fn determines_result_with_local_mut(
 
 /// Audited bodyless IEEE-754 hardware intrinsics whose documented return range
 /// is guaranteed directly by the target ISA / LLVM specification (analogous to
-/// `llvm.ctpop.i64` in `source_words.rs`).
+/// `llvm.ctpop.i64` in `source_words.rs`). Restricted strictly to the exact
+/// IEEE-754 §5.4.1 non-negativity signature `Float{>= 0.0} -> Float{>= 0.0}`
+/// (or `Float32{>= 0.0} -> Float32{>= 0.0}`) with no extra `ensures` clauses,
+/// so forged bounds on `@intrinsic("llvm.sqrt.*")` can never be trusted.
 fn is_audited_ieee_sqrt_intrinsic(func: &FunctionDecl) -> bool {
-    if func.body.is_some() {
+    use verum_ast::decl::FunctionParamKind;
+    use verum_ast::expr::BinOp;
+    use verum_ast::literal::LiteralKind;
+    use verum_ast::{ExprKind, TypeKind};
+
+    fn is_nonneg_float_refinement(ty: &Type) -> bool {
+        let TypeKind::Refined { base, predicate } = &ty.kind else {
+            return false;
+        };
+        let is_float_base = matches!(base.kind, TypeKind::Float)
+            || matches!(
+                &base.kind,
+                TypeKind::Path(p)
+                    if p.as_ident()
+                        .is_some_and(|id| matches!(id.as_str(), "Float" | "Float32" | "Float64"))
+            );
+        if !is_float_base {
+            return false;
+        }
+        let ExprKind::Binary {
+            op: BinOp::Ge,
+            left,
+            right,
+        } = &predicate.expr.kind
+        else {
+            return false;
+        };
+        let lhs_is_it = matches!(
+            &left.kind,
+            ExprKind::Path(p)
+                if p.as_ident().is_some_and(|id| {
+                    matches!(id.as_str(), "it" | "self")
+                        || predicate
+                            .binding
+                            .as_ref()
+                            .is_some_and(|b| b.as_str() == id.as_str())
+                })
+        );
+        let rhs_is_zero = match &right.kind {
+            ExprKind::Literal(lit) => match &lit.kind {
+                LiteralKind::Float(f) => f.value == 0.0,
+                LiteralKind::Int(i) => i.value == 0,
+                _ => false,
+            },
+            _ => false,
+        };
+        lhs_is_it && rhs_is_zero
+    }
+
+    if func.body.is_some() || !func.requires.is_empty() || !func.ensures.is_empty() {
+        return false;
+    }
+    if func.params.len() != 1 {
+        return false;
+    }
+    let FunctionParamKind::Regular { ty: param_ty, .. } = &func.params[0].kind else {
+        return false;
+    };
+    if !is_nonneg_float_refinement(param_ty) {
+        return false;
+    }
+    let verum_common::Maybe::Some(ret_ty) = &func.return_type else {
+        return false;
+    };
+    if !is_nonneg_float_refinement(ret_ty) {
         return false;
     }
     func.attributes.iter().any(|attr| {
@@ -346,10 +878,10 @@ fn is_audited_ieee_sqrt_intrinsic(func: &FunctionDecl) -> bool {
                 args.len() == 1
                     && matches!(
                         &args[0].kind,
-                        verum_ast::ExprKind::Literal(lit)
+                        ExprKind::Literal(lit)
                             if matches!(
                                 &lit.kind,
-                                verum_ast::literal::LiteralKind::Text(
+                                LiteralKind::Text(
                                     verum_ast::literal::StringLit::Regular(s)
                                 ) if matches!(s.as_str(), "llvm.sqrt.f64" | "llvm.sqrt.f32")
                             )
@@ -672,6 +1204,7 @@ fn bind_record_result_fields(
     verified_record_returners: &std::collections::HashMap<Text, Text>,
     return_record_name: Option<&str>,
     return_refinement_ensures: &[Expr],
+    excluded_locals: Option<&std::collections::HashSet<String>>,
     guard: Option<&z3::ast::Bool>,
     depth: usize,
 ) {
@@ -691,6 +1224,7 @@ fn bind_record_result_fields(
                 verified_record_returners,
                 return_record_name,
                 return_refinement_ensures,
+                excluded_locals,
                 guard,
                 depth + 1,
             );
@@ -705,6 +1239,7 @@ fn bind_record_result_fields(
                     verified_record_returners,
                     return_record_name,
                     return_refinement_ensures,
+                    excluded_locals,
                     guard,
                     depth + 1,
                 );
@@ -755,6 +1290,9 @@ fn bind_record_result_fields(
                         &shorthand_expr
                     }
                 };
+                if excluded_locals.is_some_and(|ex| expr_references_any(value, ex, 0)) {
+                    continue;
+                }
                 // If this record field is initialized from a local collection
                 // variable whose length we tracked (`Context { types: out }`),
                 // assert `length_result.<field> == tracked_len`.
@@ -847,6 +1385,7 @@ fn bind_record_result_fields(
                     verified_record_returners,
                     return_record_name,
                     return_refinement_ensures,
+                    excluded_locals,
                     Some(&then_guard),
                     depth + 1,
                 );
@@ -860,6 +1399,7 @@ fn bind_record_result_fields(
                     verified_record_returners,
                     return_record_name,
                     return_refinement_ensures,
+                    excluded_locals,
                     Some(&else_guard),
                     depth + 1,
                 );
@@ -1698,8 +2238,12 @@ impl<'s> VerifyCommand<'s> {
 
                 // Grant downstream callers access to this callee's clause
                 // postconditions ONLY after an independent `Proved` verdict
-                // on a function with an actual body (T6049).
-                if result.is_ok() && func.body.is_some() {
+                // on a function with an actual body (T6049) or an audited
+                // IEEE-754 hardware `sqrt` intrinsic matching the exact
+                // `Float{>= 0.0} -> Float{>= 0.0}` contract.
+                if result.is_ok()
+                    && (func.body.is_some() || is_audited_ieee_sqrt_intrinsic(func))
+                {
                     contract_table.mark_clause_postcondition_verified(func.name.as_str());
                     if let verum_common::Maybe::Some(ret_ty) = &func.return_type
                         && let Some(rec_name) =
@@ -3899,6 +4443,11 @@ impl<'s> VerifyCommand<'s> {
             let mut safe_encoding = true;
             let folded_body: Option<Expr>;
             let mut has_semi_stmt = false;
+            let mut multi_return_block: Option<(&[Stmt], &Expr)> = None;
+            let mut mutated_locals: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut saw_control_flow = false;
+            let mut has_assert_after_cf = false;
 
             match b {
                 FunctionBody::Expr(e) => {
@@ -3906,6 +4455,7 @@ impl<'s> VerifyCommand<'s> {
                 }
                 FunctionBody::Block(blk) => {
                     let loop_locals = loop_assigned_locals(&blk.stmts);
+                    mutated_locals = all_mutated_or_shadowed_locals(&func.params, &blk.stmts);
                     let all_loop_locals_summarised =
                         loop_locals.values().all(|monotone| *monotone);
                     let mut has_unmodelled_stmt = false;
@@ -3978,15 +4528,35 @@ impl<'s> VerifyCommand<'s> {
                                                 let var = z3::ast::Int::new_const(n);
                                                 solver.assert(&var.ge(&v_int));
                                             }
-                                        } else if let Some(v_int) = val_z3.as_int() {
-                                            let var = z3::ast::Int::new_const(n);
-                                            solver.assert(&var.eq(&v_int));
-                                        } else if let Some(v_bool) = val_z3.as_bool() {
-                                            let var = z3::ast::Bool::new_const(n);
-                                            solver.assert(&var.iff(&v_bool));
-                                        } else if let Some(v_real) = val_z3.as_real() {
-                                            let var = z3::ast::Real::new_const(n);
-                                            solver.assert(&var.eq(&v_real));
+                                        } else if !mutated_locals.contains(n) {
+                                            if let Some(v_int) = val_z3.as_int() {
+                                                let var = z3::ast::Int::new_const(n);
+                                                solver.assert(&var.eq(&v_int));
+                                                if n != "result" {
+                                                    translator.bind(
+                                                        Text::from(n),
+                                                        z3::ast::Dynamic::from_ast(&var),
+                                                    );
+                                                }
+                                            } else if let Some(v_bool) = val_z3.as_bool() {
+                                                let var = z3::ast::Bool::new_const(n);
+                                                solver.assert(&var.iff(&v_bool));
+                                                if n != "result" {
+                                                    translator.bind(
+                                                        Text::from(n),
+                                                        z3::ast::Dynamic::from_ast(&var),
+                                                    );
+                                                }
+                                            } else if let Some(v_real) = val_z3.as_real() {
+                                                let var = z3::ast::Real::new_const(n);
+                                                solver.assert(&var.eq(&v_real));
+                                                if n != "result" {
+                                                    translator.bind(
+                                                        Text::from(n),
+                                                        z3::ast::Dynamic::from_ast(&var),
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -4000,6 +4570,9 @@ impl<'s> VerifyCommand<'s> {
                                     if let Ok(cond_z3) = translator.translate_expr(cond)
                                         && let Some(cond_bool) = cond_z3.as_bool()
                                     {
+                                        if saw_control_flow {
+                                            has_assert_after_cf = true;
+                                        }
                                         solver.assert(&cond_bool);
                                         true
                                     } else {
@@ -4080,6 +4653,7 @@ impl<'s> VerifyCommand<'s> {
                                     // can never be asserted soundly.
                                     list_lengths.clear();
                                     has_semi_stmt = true;
+                                    saw_control_flow = true;
                                     let is_loop = matches!(
                                         &expr.kind,
                                         ExprKind::While { .. }
@@ -4148,6 +4722,7 @@ impl<'s> VerifyCommand<'s> {
                                     && (has_unmodelled_stmt
                                         || !all_loop_locals_summarised) =>
                                 {
+                                    multi_return_block = Some((body_stmts, boxed));
                                     None
                                 }
                                 None => Some(boxed),
@@ -4195,6 +4770,7 @@ impl<'s> VerifyCommand<'s> {
                     return_record_name,
                     implicit_return_ensures,
                     None,
+                    None,
                     0,
                 );
                 if let Ok(body_z3) = translated {
@@ -4228,6 +4804,123 @@ impl<'s> VerifyCommand<'s> {
                         solver.assert(&result_var.eq(&body_real));
                     }
                 }
+            } else if safe_encoding
+                && !has_assert_after_cf
+                && return_record_name.is_some()
+                && let Some((mr_stmts, mr_tail)) = multi_return_block
+                && let Some(return_sites) = collect_block_return_sites(mr_stmts, mr_tail)
+                && !return_sites.is_empty()
+            {
+                // Sound per-return-site verification for record-returning functions
+                // with loops and/or early `return`s: EVERY reachable return site
+                // (all early `return`s + final tail) must independently prove ALL
+                // `ensures` using ONLY immutable top-level bindings (any field
+                // mentioning a mutated or shadowed local is skipped).
+                for axiom in translator.drain_stdlib_axioms() {
+                    solver.assert(&axiom);
+                }
+                let empty_lengths: std::collections::HashMap<String, z3::ast::Int> =
+                    std::collections::HashMap::new();
+                for site in return_sites {
+                    solver.push();
+                    bind_record_result_fields(
+                        site,
+                        &solver,
+                        translator,
+                        &empty_lengths,
+                        verified_record_returners,
+                        return_record_name,
+                        implicit_return_ensures,
+                        Some(&mutated_locals),
+                        None,
+                        0,
+                    );
+                    for axiom in translator.drain_stdlib_axioms() {
+                        solver.assert(&axiom);
+                    }
+                    for (ens_idx, ens) in ensures.iter().enumerate() {
+                        let _timer =
+                            self.time_obligation(|| format!("ensures[{ens_idx}]").into());
+                        let z3_expr = match translator.translate_expr(ens) {
+                            Ok(e) => e,
+                            Err(e) => {
+                                let _ = solver.pop(1);
+                                return Err(VerifyError::Stopped(
+                                    SolverStop::Unknown(e.to_string().into()),
+                                    "ensures".into(),
+                                ));
+                            }
+                        };
+                        let Some(bool_expr) = z3_expr.as_bool() else {
+                            let _ = solver.pop(1);
+                            return Err(VerifyError::Failed(
+                                "Postcondition is not boolean".into(),
+                                None,
+                            ));
+                        };
+                        solver.push();
+                        for axiom in translator.drain_stdlib_axioms() {
+                            solver.assert(&axiom);
+                        }
+                        solver.assert(&bool_expr.not());
+                        match self.measure_contract_query(|| solver.check()) {
+                            z3::SatResult::Unsat => {
+                                solver.pop(1).map_err(|error| {
+                                    VerifyError::Stopped(
+                                        SolverStop::Unknown(
+                                            format!("Z3 scope restoration failed: {error}").into(),
+                                        ),
+                                        "ensures".into(),
+                                    )
+                                })?;
+                            }
+                            z3::SatResult::Sat => {
+                                let (ce_opt, ce_summary) = match solver.get_model() {
+                                    Some(m) => {
+                                        let ce = build_counterexample_from_model(&m, func)
+                                            .map_err(|(name, reason)| {
+                                                let loc = self.extract_file_location(func.span);
+                                                witness::unresolved(
+                                                    &name,
+                                                    &reason,
+                                                    &format!("{loc}:{} (ensures)", loc.column),
+                                                )
+                                            })?;
+                                        let summary = ce.format_with_suggestions(&[]);
+                                        (Some(ce), summary)
+                                    }
+                                    None => (
+                                        None,
+                                        Text::from("counterexample exists (model unavailable)"),
+                                    ),
+                                };
+                                let _ = solver.pop(1);
+                                let _ = solver.pop(1);
+                                return Err(VerifyError::Failed(
+                                    format!("Postcondition violation\n{}", ce_summary.as_str())
+                                        .to_text(),
+                                    ce_opt,
+                                ));
+                            }
+                            z3::SatResult::Unknown => {
+                                let stop =
+                                    SolverStop::from_z3(solver.get_reason_unknown().as_deref());
+                                let _ = solver.pop(1);
+                                let _ = solver.pop(1);
+                                return Err(VerifyError::Stopped(stop, "ensures".into()));
+                            }
+                        }
+                    }
+                    solver.pop(1).map_err(|error| {
+                        VerifyError::Stopped(
+                            SolverStop::Unknown(
+                                format!("Z3 scope restoration failed: {error}").into(),
+                            ),
+                            "ensures".into(),
+                        )
+                    })?;
+                }
+                return Ok(());
             }
         }
 

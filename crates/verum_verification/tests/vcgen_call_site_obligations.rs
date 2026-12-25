@@ -1031,3 +1031,110 @@ fn bad_lanczos_oob(x: Float) -> Float {
         "negative control: off-by-one 1..coeffs.len() + 1 MUST fail bounds check"
     );
 }
+
+#[test]
+fn t6145_compound_assign_and_tuple_index_with_negative_controls() {
+    let src = r#"
+fn require_pos(v: Int{>= 1}) -> Int { v }
+
+fn ok_sub_assign(n: Int{>= 2}) -> Int {
+    let mut rem = n;
+    rem -= 1;
+    require_pos(rem)
+}
+
+fn bad_sub_assign(n: Int{>= 2}) -> Int {
+    let mut rem = n;
+    rem -= 2;
+    require_pos(rem)
+}
+
+fn ok_loop_mul_add_assign(n: Int{>= 0}) -> Int{>= 1} {
+    let mut res = 1;
+    let mut i = 2;
+    while i <= n
+        invariant i >= 2 && res >= 1
+    {
+        res *= i;
+        i += 1;
+    }
+    res
+}
+
+fn bad_loop_sub_assign(n: Int{>= 0}) -> Int{>= 1} {
+    let mut res = 1;
+    let mut i = 2;
+    while i <= n
+        invariant i >= 2 && res >= 1
+    {
+        res -= i;
+        i += 1;
+    }
+    res
+}
+
+fn ok_div_assign(a: Int, d: Int{!= 0}) -> Int {
+    let mut x = a;
+    x /= d;
+    x
+}
+
+fn bad_div_assign_zero(a: Int, d: Int) -> Int {
+    let mut x = a;
+    x /= d;
+    x
+}
+
+fn extent(h: Int, k: Int) -> Int
+    ensures result >= 1
+{
+    if h >= k { h - k + 1 } else { 1 }
+}
+
+fn ok_tuple_index(h: Int, kernel: (Int, Int)) -> Int {
+    let rows = extent(h, kernel.0);
+    require_pos(rows)
+}
+
+fn bad_tuple_index(h: Int, kernel: (Int, Int)) -> Int {
+    let rows = extent(h, kernel.0);
+    require_pos(rows - 1)
+}
+"#;
+    assert!(
+        discharge_body_obligations(src, "ok_sub_assign").1.is_none(),
+        "rem -= 1 from n >= 2 implies rem >= 1"
+    );
+    assert!(
+        discharge_body_obligations(src, "bad_sub_assign").1.is_some(),
+        "negative control: rem -= 2 from n >= 2 admits rem == 0"
+    );
+    assert!(
+        discharge_body_obligations(src, "ok_loop_mul_add_assign").1.is_none(),
+        "res *= i; i += 1 preserves i >= 2 && res >= 1"
+    );
+    assert!(
+        discharge_body_obligations(src, "bad_loop_sub_assign").1.is_some(),
+        "negative control: res -= i violates res >= 1"
+    );
+    assert!(
+        discharge_body_obligations(src, "ok_div_assign").1.is_none(),
+        "x /= d with d != 0 must discharge"
+    );
+    assert!(
+        discharge_body_obligations(src, "bad_div_assign_zero").1.is_some(),
+        "negative control: x /= d with unconstrained d MUST fail div-by-zero"
+    );
+    assert!(
+        discharge_body_obligations_with_verified(src, "ok_tuple_index", &["extent"])
+            .1
+            .is_none(),
+        "kernel.0 must translate deterministically so verified postcondition flows"
+    );
+    assert!(
+        discharge_body_obligations_with_verified(src, "bad_tuple_index", &["extent"])
+            .1
+            .is_some(),
+        "negative control: rows - 1 admits 0 even with verified extent >= 1"
+    );
+}

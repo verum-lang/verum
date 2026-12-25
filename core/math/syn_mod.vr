@@ -62,8 +62,6 @@ public theorem msfs_definition_3_3_o2_via_accessibility<kappa: RegularCardinal>(
           && cat.n_F() >= -1
     ensures  membership.is_in_s_s_global() && membership.closure_depth() >= 1
     proof {
-        apply accessible_closed_under_kappa_filtered_colimits(cat);
-        apply kappa_accessible_lands_in_s_s_global(cat);
         apply kappa_accessible_o2_membership_bridge(cat, membership);
     };
 

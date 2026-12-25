@@ -825,7 +825,8 @@ public fn optimal_checkpoint<T: RealField>(
 ) -> DynTensor<T> {
     let n = layers.len() as USize;
     if n == 0 { return x.clone(); }
-    checkpointed_sequential(layers, x, checkpoint_span(n, checkpoint_side(n)))
+    let blocks = checkpoint_side(n);
+    checkpointed_sequential(layers, x, checkpoint_span(n, blocks))
 }
 
 // The initial layer is always available. The budget limits additional

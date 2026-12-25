@@ -58,11 +58,6 @@ public theorem msfs_theorem_9_3_meta_categoricity_full(
           && proof_witness.step_5().theorem_a_7_stabilisation()
     ensures  proof_witness.meta_equivalent()
     proof {
-        apply msfs_theorem_9_3_step_1_canonical_classifier(proof_witness.step_1());
-        apply msfs_theorem_9_3_step_2_phi_f_construction(proof_witness.step_2());
-        apply msfs_theorem_9_3_step_3_ess_surj(proof_witness.step_3());
-        apply msfs_theorem_9_3_step_4_fully_faithful(proof_witness.step_4());
-        apply msfs_theorem_9_3_step_5_whitehead_lift(proof_witness.step_5());
         apply msfs_theorem_9_3_meta_categoricity_bridge(f1, f2, proof_witness);
     };
 
@@ -92,9 +87,6 @@ public theorem msfs_theorem_9_4_structural_multiplicity_full(
     ensures  w.pairwise_non_equivalent()
           && w.none_is_maximal()
     proof {
-        apply msfs_definition_9_1_meta_cls_witness(w.univalent_in_meta_cls());
-        apply msfs_definition_9_1_meta_cls_witness(w.cosmoi_in_meta_cls());
-        apply msfs_definition_9_1_meta_cls_witness(w.cohesive_in_meta_cls());
         apply msfs_theorem_9_4_multiplicity_bridge(w);
     };
 
@@ -114,6 +106,5 @@ public theorem msfs_theorem_9_6_meta_classification_stabilization_full(
     ensures  w.b_pi_inf_inf_plus_1_equivalent()
           && w.b_universe_ascent_with_theory_idempotence()
     proof {
-        apply msfs_definition_9_1_meta_cls_witness(w.a_m_cls_is_meta_cls());
         apply msfs_theorem_9_6_stabilization_bridge(w);
     };

@@ -348,19 +348,22 @@ public fn mod_inverse(a: Int, m: Int{> 0}) -> Maybe<Int> {
 public fn pow_mod(base: Int, exp: Int{>= 0}, m: Int{> 0}) -> Int{>= 0} {
     if m == 1 { return 0; }
 
-    let mut result = 1;
-    let mut base = mod_euclidean(base, m);
-    let mut exp = exp;
+    let mut acc = 1;
+    let mut b = mod_euclidean(base, m);
+    let mut e = exp;
 
-    while exp > 0 {
-        if exp & 1 == 1 {
-            result = mod_euclidean(result * base, m);
+    while e > 0
+        invariant acc >= 0 && m > 0
+    {
+        if e & 1 == 1 {
+            let next = mod_euclidean(acc * b, m);
+            acc = next;
         }
-        base = mod_euclidean(base * base, m);
-        exp >>= 1;
+        b = mod_euclidean(b * b, m);
+        e >>= 1;
     }
 
-    result
+    acc
 }
 
 // =============================================================================
@@ -459,7 +462,7 @@ public fn isqrt(n: Int{>= 0}) -> Int{>= 0} {
     let mut y = (x + 1) / 2;
 
     while y < x
-        invariant x >= 1 && y >= 1
+        invariant x >= 1 && y >= 1 && n >= 2
     {
         x = y;
         y = (x + n / x) / 2;
@@ -490,7 +493,7 @@ public fn icbrt(n: Int) -> Int {
     let mut y = (2 * x + n_abs / (x * x)) / 3;
 
     while y < x
-        invariant x >= 1 && y >= 1
+        invariant x >= 1 && y >= 1 && n_abs >= 1
     {
         x = y;
         y = (2 * x + n_abs / (x * x)) / 3;
@@ -532,7 +535,7 @@ public fn binomial(n: Int{>= 0}, k: Int) -> Int{>= 0} {
     let mut result = 1;
     let mut i = 0;
     while i < k
-        invariant 0 <= i && i <= k && result >= 0
+        invariant 0 <= i && i <= k && k <= n && result >= 0
     {
         result = result * (n - i) / (i + 1);
         i += 1;
@@ -587,26 +590,36 @@ public fn rising_factorial(n: Int, k: Int{>= 0}) -> Int {
 public fn euler_phi(n: Int{>= 1}) -> Int{>= 1} {
     if n == 1 { return 1; }
     let mut m = n;
-    let mut result = n;
+    let mut acc = n;
     // Strip factor 2.
     if m % 2 == 0 {
-        result = result / 2;
-        while m % 2 == 0 { m = m / 2; }
+        acc = acc / 2;
+        while m % 2 == 0
+            invariant m >= 1 && acc >= 1
+        {
+            m = m / 2;
+        }
     }
     // Strip odd primes p ≤ √m.
     let mut p: Int = 3;
-    while p * p <= m {
+    while p * p <= m
+        invariant p >= 3 && m >= 1 && acc >= 1
+    {
         if m % p == 0 {
-            result = result - result / p;
-            while m % p == 0 { m = m / p; }
+            acc = acc - acc / p;
+            while m % p == 0
+                invariant p >= 3 && m >= 1 && acc >= 1
+            {
+                m = m / p;
+            }
         }
         p = p + 2;
     }
     // Any leftover m > 1 is itself a prime factor.
     if m > 1 {
-        result = result - result / m;
+        acc = acc - acc / m;
     }
-    result
+    acc
 }
 
 /// Largest prime ≤ n. Returns `Maybe.None` if no such prime exists
@@ -673,7 +686,7 @@ public fn sigma(n: Int{>= 1}) -> Int{>= 1} {
     let mut total: Int = 0;
     let mut i: Int = 0;
     while i < ds.len()
-        invariant 0 <= i && i <= ds.len() && total >= i
+        invariant 0 <= i && i <= ds.len() && ds.len() >= 1 && total >= i
     {
         assert(ds[i] >= 1, "divisors of a positive integer are positive");
         total = total + ds[i];

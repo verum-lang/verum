@@ -4643,6 +4643,9 @@ impl VCGenerator {
             ExprKind::Block(block) => self.wp_block(block, postcondition),
             ExprKind::Binary { op, left, right } if op.is_assignment() => {
                 // Assignment: wp(x = e, Q) = obligations(e) && Q[x/e].
+                // Compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`) update `x`
+                // to `x op e` rather than overwriting `x` with `e`, and integer
+                // `/=` / `%=` incur a non-zero divisor obligation.
                 // An indexed target (`a[i] = e`) contributes its own
                 // bounds obligation via the left-side walk.
                 let lhs_obligations = if matches!(&left.kind, ExprKind::Path(_)) {
@@ -4650,13 +4653,46 @@ impl VCGenerator {
                 } else {
                     self.obligations_expr(left)
                 };
-                let obligations =
-                    Formula::and([lhs_obligations, self.obligations_expr(right)]);
+                let rhs_obligations = self.obligations_expr(right);
+                let div_guard = if matches!(op, BinOp::DivAssign | BinOp::RemAssign) {
+                    let divisor = self.translate_expr(right);
+                    let is_ieee_float_div = matches!(op, BinOp::DivAssign)
+                        && (self.is_real_ast_expr(left, 0)
+                            || self.is_real_ast_expr(right, 0)
+                            || Self::is_real_smt_expr(&divisor, 0));
+                    if is_ieee_float_div {
+                        Formula::True
+                    } else {
+                        self.label_obligation(
+                            VCKind::DivisionByZero,
+                            "divisor is non-zero",
+                            expr.span,
+                            Formula::Ne(Box::new(divisor), Box::new(SmtExpr::int(0))),
+                        )
+                    }
+                } else {
+                    Formula::True
+                };
+                let obligations = Formula::and([lhs_obligations, rhs_obligations, div_guard]);
                 if let ExprKind::Path(path) = &left.kind
                     && let Some(seg) = path.segments.first()
                 {
                     let var = Variable::new(path_segment_to_str(seg));
-                    let smt_value = self.translate_expr(right);
+                    let rhs_smt = self.translate_expr(right);
+                    let lhs_var = SmtExpr::Var(var.clone());
+                    let smt_value = match op {
+                        BinOp::Assign => rhs_smt,
+                        BinOp::AddAssign => SmtExpr::add(lhs_var, rhs_smt),
+                        BinOp::SubAssign => SmtExpr::sub(lhs_var, rhs_smt),
+                        BinOp::MulAssign => SmtExpr::mul(lhs_var, rhs_smt),
+                        BinOp::DivAssign => {
+                            SmtExpr::BinOp(SmtBinOp::Div, Box::new(lhs_var), Box::new(rhs_smt))
+                        }
+                        BinOp::RemAssign => {
+                            SmtExpr::BinOp(SmtBinOp::Mod, Box::new(lhs_var), Box::new(rhs_smt))
+                        }
+                        _ => self.fresh_unknown_term(),
+                    };
                     return Formula::and([
                         obligations,
                         postcondition.substitute(&var, &smt_value),
@@ -4951,6 +4987,13 @@ impl VCGenerator {
                 let base = self.translate_expr(expr);
                 SmtExpr::Apply(
                     Text::from(format!("field_{}", field.as_str())),
+                    vec![base].into(),
+                )
+            }
+            ExprKind::TupleIndex { expr, index } => {
+                let base = self.translate_expr(expr);
+                SmtExpr::Apply(
+                    Text::from(format!("tuple_{index}")),
                     vec![base].into(),
                 )
             }

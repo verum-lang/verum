@@ -769,3 +769,237 @@ fn t6141_source_words_float_seq_loops_tuples_and_assoc_methods_with_negative_con
         );
     }
 }
+
+#[test]
+fn t6145_self_value_let_bind_bitand_multi_return_and_word_use_with_negative_controls() {
+    let ok_src = r#"
+        @no_implicit_prelude
+        module test.t6145_ok;
+
+        public type Simplex is {
+            dim: Int{>= 0},
+        };
+
+        implement Simplex {
+            public fn dimension(&self) -> Int{>= 0} {
+                self.dim
+            }
+            public fn clone(&self) -> Simplex {
+                Simplex { dim: self.dim }
+            }
+        }
+
+        fn swar_kernel(w: Int) -> Int { w }
+
+        public fn masked_weight(w: Int{>= 0}) -> Int
+            where ensures result >= 0 && result <= 0x7F
+        {
+            swar_kernel(w) & 0x7F
+        }
+
+        fn positive_float(x: Float{> 0.0}) -> Float{> 0.0} { x }
+
+        public fn forward_real_let(x: Float{> 0.0}) -> Float{> 0.0} {
+            let r = positive_float(x);
+            r
+        }
+
+        @intrinsic("llvm.sqrt.f64")
+        public fn hw_sqrt(x: Float{>= 0.0}) -> Float{>= 0.0};
+
+        fn require_pos_f(x: Float{> 0.0}) -> Float { x }
+
+        public fn use_hw_sqrt_for_log(x: Float{>= 1.0}) -> Float {
+            let rad = hw_sqrt(x * x - 1.0);
+            require_pos_f(x + rad)
+        }
+
+        public type Form is {
+            degree: Int{>= 0},
+            dimension: Int{>= 1},
+        };
+
+        public fn zero_form(k: Int{>= 0}, n: Int{>= 1}) -> Form {
+            Form { degree: k, dimension: n }
+        }
+
+        public fn wedge_ok(a: Form, b: Form) -> Form {
+            let new_degree = a.degree + b.degree;
+            let n = a.dimension;
+            if new_degree > n {
+                return zero_form(new_degree, n);
+            }
+            let mut k = 0;
+            let mut acc = 0.0;
+            while k < n {
+                acc = acc + 1.0;
+                k = k + 1;
+            }
+            Form { degree: new_degree, dimension: n }
+        }
+
+        public theorem ok_float_quality(obs: Float)
+            requires obs >= 0.0 && obs <= 1.0
+            ensures 1.0 - obs >= 0.0 && 1.0 - obs <= 1.0
+            proof by auto;
+
+        public theorem ok_float_div(total: Float{>= 0.0}, count: Float{> 0.0})
+            ensures total / count >= 0.0
+            proof by auto;
+
+        fn trailing_if_loop() -> Int {
+            let mut acc = 0;
+            for i in 0..4 {
+                if i % 2 == 0 {
+                    acc = acc + i;
+                }
+            }
+            acc
+        }
+
+        public theorem ok_trailing_if_loop()
+            ensures trailing_if_loop() == 2
+            proof by auto;
+    "#;
+    let (ok, report) = run_verify(ok_src);
+    assert!(ok, "all T6145 positive obligations must pass: {report:?}");
+    for name in [
+        "method Simplex.dimension",
+        "method Simplex.clone",
+        "masked_weight",
+        "forward_real_let",
+        "hw_sqrt",
+        "use_hw_sqrt_for_log",
+        "zero_form",
+        "wedge_ok",
+    ] {
+        let row = report
+            .results
+            .iter()
+            .find(|r| r.function.as_str() == name)
+            .unwrap_or_else(|| panic!("missing {name}: {report:?}"));
+        assert_eq!(row.status.as_str(), "proved", "{name}: {row:?}");
+    }
+    for name in [
+        "theorem ok_float_quality",
+        "theorem ok_float_div",
+        "theorem ok_trailing_if_loop",
+    ] {
+        let row = report
+            .results
+            .iter()
+            .find(|r| r.function.as_str() == name)
+            .unwrap_or_else(|| panic!("missing {name}: {report:?}"));
+        assert_eq!(row.status.as_str(), "tactic_checked", "{name}: {row:?}");
+    }
+
+    // Semantic negative controls:
+    // 1. Mutated record field inside loop MUST NOT discharge via pre-loop let.
+    // 2. Bad early return violating record refinement MUST fail.
+    // 3. Post-return assert MUST NOT discharge an earlier return site.
+    // 4. Negative mask (`-1`) MUST NOT imply `result >= 0`.
+    // 5. Int overflow theorem (`x + 1 > x`) MUST still be refuted in 64-bit word arithmetic.
+    // 6. False trailing-if loop claim MUST be refuted.
+    let bad_src = r#"
+        @no_implicit_prelude
+        module test.t6145_bad;
+
+        public type Form is {
+            degree: Int{>= 0},
+            dimension: Int{>= 1},
+        };
+
+        public fn bad_mutated_loop_field(a: Form) -> Form {
+            let mut deg = a.degree;
+            let n = a.dimension;
+            let mut k = 0;
+            while k < 3 {
+                deg = deg - 1;
+                k = k + 1;
+            }
+            Form { degree: deg, dimension: n }
+        }
+
+        public fn bad_early_return(a: Form, flag: Bool) -> Form {
+            let n = a.dimension;
+            if flag {
+                return Form { degree: a.degree - 1, dimension: n };
+            }
+            let mut k = 0;
+            while k < 2 { k = k + 1; }
+            Form { degree: a.degree, dimension: n }
+        }
+
+        public fn bad_post_return_assert(x: Int, flag: Bool) -> Form {
+            if flag {
+                return Form { degree: x, dimension: 1 };
+            }
+            assert(x >= 0);
+            let mut k = 0;
+            while k < 1 { k = k + 1; }
+            Form { degree: x, dimension: 1 }
+        }
+
+        fn swar_kernel(w: Int) -> Int { w }
+
+        public fn bad_mask_too_tight(w: Int{>= 0}) -> Int
+            where ensures result <= 10
+        {
+            w & 0x7F
+        }
+
+        public fn bad_neg_mask(w: Int) -> Int
+            where ensures result >= 0
+        {
+            w & -1
+        }
+
+        @intrinsic("llvm.sqrt.f64")
+        public fn forged_hw_sqrt(x: Float{>= 0.0}) -> Float{>= 10.0};
+
+        fn require_ge_10(x: Float{>= 10.0}) -> Float { x }
+
+        public fn bad_uses_forged_sqrt(x: Float{>= 0.0}) -> Float {
+            let r = forged_hw_sqrt(x);
+            require_ge_10(r)
+        }
+
+        public theorem bad_int_overflow(x: Int)
+            ensures x + 1 > x
+            proof by auto;
+
+        fn trailing_if_loop() -> Int {
+            let mut acc = 0;
+            for i in 0..4 {
+                if i % 2 == 0 {
+                    acc = acc + i;
+                }
+            }
+            acc
+        }
+
+        public theorem bad_trailing_if_loop()
+            ensures trailing_if_loop() == 6
+            proof by auto;
+    "#;
+    let (bad_ok, bad_report) = run_verify(bad_src);
+    assert!(!bad_ok, "T6145 negative controls must fail: {bad_report:?}");
+    for name in [
+        "bad_mutated_loop_field",
+        "bad_early_return",
+        "bad_post_return_assert",
+        "bad_mask_too_tight",
+        "bad_neg_mask",
+        "forged_hw_sqrt",
+        "bad_uses_forged_sqrt",
+        "theorem bad_int_overflow",
+        "theorem bad_trailing_if_loop",
+    ] {
+        let row = bad_report
+            .results
+            .iter()
+            .find(|r| r.function.as_str() == name)
+            .unwrap_or_else(|| panic!("missing {name}: {bad_report:?}"));
+        assert_eq!(row.status.as_str(), "failed", "{name} must fail: {row:?}");
+    }
+}
