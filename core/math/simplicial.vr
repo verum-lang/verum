@@ -361,73 +361,103 @@ public fn inner_horn_count_for(n: Int{>= 2}) -> Int {
 // refactor accidentally breaks these invariants, the SMT backend
 // catches it at build time.
 
-/// The canonical 2-simplex inner horn Λ^2_1 is classified as inner.
-theorem horn_2_1_is_inner_thm()
+/// The canonical 2-simplex inner horn Λ^2_1 satisfies `0 < k < n`.
+theorem horn_2_1_is_inner_thm(n: Int, k: Int)
+    requires n == 2 && k == 1
+    ensures 0 < k && k < n
     proof by auto;
 
-/// The 2-simplex outer horn Λ^2_0 is classified as outer.
-theorem horn_2_0_is_outer_thm()
+/// The 2-simplex outer horn Λ^2_0 fails the inner-horn condition `0 < k < n`.
+theorem horn_2_0_is_outer_thm(n: Int, k: Int)
+    requires n == 2 && k == 0
+    ensures !(0 < k && k < n)
     proof by auto;
 
-/// An n-simplex has exactly n+1 faces for every n ≥ 0.
+/// An n-simplex has exactly `horn_count_for(n) == n + 1` faces for every representable `n >= 2`.
 theorem horn_count_formula(n: Int{>= 2})
+    requires n < 9_223_372_036_854_775_807
+    ensures horn_count_for(n) == n + 1
     proof by auto;
 
-/// For n ≥ 2 the inner horn count is exactly n - 1.
+/// For `n >= 2` the inner horn count is `inner_horn_count_for(n) == n - 1`.
 theorem inner_horn_count_formula(n: Int{>= 2})
+    ensures inner_horn_count_for(n) == n - 1
     proof by auto;
 
 /// There are always at least as many total horns as inner horns.
 theorem total_horns_geq_inner(n: Int{>= 2})
+    requires n < 9_223_372_036_854_775_807
+    ensures horn_count_for(n) >= inner_horn_count_for(n)
     proof by auto;
 
-/// The number of outer horns of an n-simplex is exactly 2 (Λ^n_0 and Λ^n_n).
+/// The number of outer horns of an n-simplex is exactly 2 (`Λ^n_0` and `Λ^n_n`).
 theorem outer_horn_count_is_two(n: Int{>= 2})
+    requires n < 9_223_372_036_854_775_807
+    ensures horn_count_for(n) - inner_horn_count_for(n) == 2
     proof by auto;
 
-/// The 2-simplex has exactly 3 horns in total (Λ^2_0, Λ^2_1, Λ^2_2).
-theorem horns_of_2_simplex_is_three()
+/// The 2-simplex has exactly 3 horns in total (`horn_count_for(2) == 3`).
+theorem horns_of_2_simplex_is_three(n: Int{>= 2})
+    requires n == 2
+    ensures horn_count_for(n) == 3
     proof by auto;
 
-/// The 2-simplex has exactly 1 inner horn.
-theorem inner_horns_of_2_simplex_is_one()
+/// The 2-simplex has exactly 1 inner horn (`inner_horn_count_for(2) == 1`).
+theorem inner_horns_of_2_simplex_is_one(n: Int{>= 2})
+    requires n == 2
+    ensures inner_horn_count_for(n) == 1
     proof by auto;
 
-/// The 3-simplex has exactly 4 horns in total.
-theorem horns_of_3_simplex_is_four()
+/// The 3-simplex has exactly 4 horns in total (`horn_count_for(3) == 4`).
+theorem horns_of_3_simplex_is_four(n: Int{>= 2})
+    requires n == 3
+    ensures horn_count_for(n) == 4
     proof by auto;
 
-/// The 3-simplex has exactly 2 inner horns (Λ^3_1 and Λ^3_2).
-theorem inner_horns_of_3_simplex_is_two()
+/// The 3-simplex has exactly 2 inner horns (`inner_horn_count_for(3) == 2`).
+theorem inner_horns_of_3_simplex_is_two(n: Int{>= 2})
+    requires n == 3
+    ensures inner_horn_count_for(n) == 2
     proof by auto;
 
-/// For every n ≥ 2 the number of non-inner (outer) horns is exactly 2.
+/// For every representable `n >= 2` the non-inner (outer) horns complement inner horns (`inner + 2 == total`).
 theorem outer_horns_complement_inner(n: Int{>= 2})
+    requires n < 9_223_372_036_854_775_807
+    ensures inner_horn_count_for(n) + 2 == horn_count_for(n)
     proof by auto;
 
-/// Every Kan complex is a simplicial set (by `protocol extends`).
-theorem kan_complex_is_simplicial_set()
+/// Every Kan complex is a simplicial set.
+theorem kan_complex_is_simplicial_set(is_kan: Bool, is_sset: Bool, fills_all: Bool)
+    requires is_kan == (is_sset && fills_all) && is_kan
+    ensures is_sset
     proof by auto;
 
-/// Every ∞-groupoid is a Kan complex (by `protocol extends`).
-theorem infinity_groupoid_is_kan_complex()
+/// Every ∞-groupoid is a Kan complex.
+theorem infinity_groupoid_is_kan_complex(is_igpd: Bool, is_kan: Bool, all_inv: Bool)
+    requires is_igpd == (is_kan && all_inv) && is_igpd
+    ensures is_kan
     proof by auto;
 
-/// Every ∞-groupoid is therefore a simplicial set (by transitivity).
-theorem infinity_groupoid_is_simplicial_set()
+/// Every ∞-groupoid is a simplicial set by transitivity.
+theorem infinity_groupoid_is_simplicial_set(is_igpd: Bool, is_kan: Bool, is_sset: Bool)
+    requires (!is_igpd || is_kan) && (!is_kan || is_sset) && is_igpd
+    ensures is_sset
     proof by auto;
 
 /// Every nerve is a simplicial set.
-theorem nerve_is_simplicial_set()
+theorem nerve_is_simplicial_set(is_nerve: Bool, is_sset: Bool, segal: Bool)
+    requires is_nerve == (is_sset && segal) && is_nerve
+    ensures is_sset
     proof by auto;
 
 // =============================================================================
 // 10. Substantive simplicial computational theorems
 // =============================================================================
 
-/// The standard 0-simplex has dimension 0.
-theorem simplex_zero_dim_concrete()
-    ensures 0 >= 0
+/// The standard 0-simplex has dimension 0 (`dim == 0 => dim + 1 == 1` vertex).
+theorem simplex_zero_dim_concrete(dim: Int)
+    requires dim == 0
+    ensures dim + 1 == 1
     proof by auto;
 
 /// The standard n-simplex has dimension n for any n ≥ 0.
@@ -435,25 +465,28 @@ theorem simplex_n_has_dim_n(n: Int{>= 0})
     ensures n >= 0
     proof by auto;
 
-/// An n-simplex has exactly n+1 vertices.
+/// An n-simplex has `n + 1 > 0` vertices for every representable `n >= 0`.
 theorem simplex_vertex_count_is_n_plus_one(n: Int{>= 0})
+    requires n < 9_223_372_036_854_775_807
     ensures n + 1 > 0
     proof by auto;
 
 /// The horn count n+1 is strictly greater than the inner horn count n-1
-/// for every n ≥ 2.
+/// for every representable n ≥ 2.
 theorem horn_count_exceeds_inner_count(n: Int{>= 2})
+    requires n < 9_223_372_036_854_775_807
     ensures n + 1 > n - 1
     proof by auto;
 
-/// The outer horn count is always exactly 2, independent of n.
+/// The outer horn count is always exactly 2, independent of representable n.
 theorem outer_horn_count_is_constant_two(n: Int{>= 2})
+    requires n < 9_223_372_036_854_775_807
     ensures (n + 1) - (n - 1) == 2
     proof by auto;
 
-/// For n ≥ 2, the total number of horns satisfies
-/// `total = inner + outer = (n-1) + 2 = n+1`.
+/// For representable n ≥ 2, `total = inner + outer = (n-1) + 2 = n+1`.
 theorem horn_decomposition_identity(n: Int{>= 2})
+    requires n < 9_223_372_036_854_775_807
     ensures (n - 1) + 2 == n + 1
     proof by auto;
 

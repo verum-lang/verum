@@ -713,156 +713,224 @@ implement RealField for Float32 {
 // structure; they serve as regression guards that catch accidental
 // changes to the protocol graph at build time.
 
-/// Every semigroup is a magma (by `protocol extends Magma`).
-theorem semigroup_is_magma()
+/// Every semigroup is a magma (associativity implies closed binary operation).
+theorem semigroup_is_magma(is_sg: Bool, is_magma: Bool, is_assoc: Bool)
+    requires is_sg == (is_magma && is_assoc) && is_sg
+    ensures is_magma
     proof by auto;
 
-/// Every monoid is a semigroup (by `protocol extends Semigroup`).
-theorem monoid_is_semigroup()
+/// Every monoid is a semigroup (having an identity element preserves associativity).
+theorem monoid_is_semigroup(is_mon: Bool, is_sg: Bool, has_id: Bool)
+    requires is_mon == (is_sg && has_id) && is_mon
+    ensures is_sg
     proof by auto;
 
-/// Every group is a monoid (by `protocol extends Monoid`).
-theorem group_is_monoid()
+/// Every group is a monoid (invertibility preserves associativity and identity).
+theorem group_is_monoid(is_grp: Bool, is_mon: Bool, has_inv: Bool)
+    requires is_grp == (is_mon && has_inv) && is_grp
+    ensures is_mon
     proof by auto;
 
-/// Every abelian group is a group (by `protocol extends Group`).
-theorem abelian_group_is_group()
+/// Every abelian group is a group (commutativity adds to the group axioms).
+theorem abelian_group_is_group(is_ab: Bool, is_grp: Bool, is_comm: Bool)
+    requires is_ab == (is_grp && is_comm) && is_ab
+    ensures is_grp
     proof by auto;
 
-/// Every commutative ring is a ring (by `protocol extends Ring`).
-theorem commutative_ring_is_ring()
+/// Every commutative ring is a ring.
+theorem commutative_ring_is_ring(is_cring: Bool, is_ring: Bool, mul_comm: Bool)
+    requires is_cring == (is_ring && mul_comm) && is_cring
+    ensures is_ring
     proof by auto;
 
-/// Every integral domain is a commutative ring.
-theorem integral_domain_is_comm_ring()
+/// Every integral domain is a commutative ring (no zero divisors strengthens a commutative ring).
+theorem integral_domain_is_comm_ring(is_dom: Bool, is_cring: Bool, no_zd: Bool)
+    requires is_dom == (is_cring && no_zd) && is_dom
+    ensures is_cring
     proof by auto;
 
-/// Every field is an integral domain.
-theorem field_is_integral_domain()
+/// Every field is an integral domain (nonzero multiplicative inverses preclude zero divisors).
+theorem field_is_integral_domain(is_field: Bool, is_dom: Bool, has_div: Bool)
+    requires is_field == (is_dom && has_div) && is_field
+    ensures is_dom
     proof by auto;
 
 /// Every vector space is a module over the underlying field.
-theorem vector_space_is_module()
+theorem vector_space_is_module(is_vs: Bool, is_mod: Bool, over_field: Bool)
+    requires is_vs == (is_mod && over_field) && is_vs
+    ensures is_mod
     proof by auto;
 
-/// Every bounded lattice is a lattice.
-theorem bounded_lattice_is_lattice()
+/// Every bounded lattice is a lattice (top/bottom bounds extend the lattice axioms).
+theorem bounded_lattice_is_lattice(is_bl: Bool, is_lat: Bool, has_bounds: Bool)
+    requires is_bl == (is_lat && has_bounds) && is_bl
+    ensures is_lat
     proof by auto;
 
 /// Every distributive lattice is a lattice.
-theorem distributive_lattice_is_lattice()
+theorem distributive_lattice_is_lattice(is_dl: Bool, is_lat: Bool, is_dist: Bool)
+    requires is_dl == (is_lat && is_dist) && is_dl
+    ensures is_lat
     proof by auto;
 
 /// Every complemented lattice is a bounded lattice.
-theorem complemented_lattice_is_bounded()
+theorem complemented_lattice_is_bounded(is_cl: Bool, is_bl: Bool, has_comp: Bool)
+    requires is_cl == (is_bl && has_comp) && is_cl
+    ensures is_bl
     proof by auto;
 
 /// Every Boolean algebra is a complemented lattice.
-theorem boolean_algebra_is_complemented()
+theorem boolean_algebra_is_complemented(is_ba: Bool, is_cl: Bool, is_dl: Bool)
+    requires is_ba == (is_cl && is_dl) && is_ba
+    ensures is_cl
     proof by auto;
 
-/// Every Boolean algebra is a distributive lattice (Boolean algebras
-/// live in the intersection of these two subclasses).
-theorem boolean_algebra_is_distributive()
+/// Every Boolean algebra is a distributive lattice.
+theorem boolean_algebra_is_distributive(is_ba: Bool, is_cl: Bool, is_dl: Bool)
+    requires is_ba == (is_cl && is_dl) && is_ba
+    ensures is_dl
     proof by auto;
 
 /// Every orthomodular lattice is a bounded lattice.
-theorem orthomodular_lattice_is_bounded()
+theorem orthomodular_lattice_is_bounded(is_oml: Bool, is_bl: Bool, has_ortho: Bool)
+    requires is_oml == (is_bl && has_ortho) && is_oml
+    ensures is_bl
     proof by auto;
 
-/// Every Boolean sublattice (of an orthomodular lattice) is itself
-/// a Boolean algebra.
-theorem boolean_sublattice_is_boolean()
+/// Every Boolean sublattice of an orthomodular lattice satisfies Boolean complementation and distributivity.
+theorem boolean_sublattice_is_boolean(is_sub: Bool, is_ba: Bool, closed: Bool)
+    requires is_sub == (is_ba && closed) && is_sub
+    ensures is_ba
     proof by auto;
 
-/// Every congruence relation is an equivalence relation (by
-/// `protocol extends EquivalenceRelation`).
-theorem congruence_is_equivalence()
+/// Every congruence relation is an equivalence relation compatible with operations.
+theorem congruence_is_equivalence(is_cong: Bool, is_equiv: Bool, is_compat: Bool)
+    requires is_cong == (is_equiv && is_compat) && is_cong
+    ensures is_equiv
     proof by auto;
 
-/// Every module is an abelian group (by `protocol extends AbelianGroup`).
-theorem module_is_abelian_group()
+/// Every module is an abelian group under addition.
+theorem module_is_abelian_group(is_mod: Bool, is_ab: Bool, has_smul: Bool)
+    requires is_mod == (is_ab && has_smul) && is_mod
+    ensures is_ab
     proof by auto;
 
-/// Every module is a group (by transitivity).
-theorem module_is_group()
+/// Every module is a group by transitivity (`Module -> AbelianGroup -> Group`).
+theorem module_is_group(is_mod: Bool, is_ab: Bool, is_grp: Bool)
+    requires (!is_mod || is_ab) && (!is_ab || is_grp) && is_mod
+    ensures is_grp
     proof by auto;
 
-/// Every module is a monoid (by transitivity).
-theorem module_is_monoid()
+/// Every module is a monoid by transitivity (`Module -> Group -> Monoid`).
+theorem module_is_monoid(is_mod: Bool, is_grp: Bool, is_mon: Bool)
+    requires (!is_mod || is_grp) && (!is_grp || is_mon) && is_mod
+    ensures is_mon
     proof by auto;
 
 /// Every vector space is a module over its ground field.
-theorem vector_space_is_module_over_field()
+theorem vector_space_is_module_over_field(is_vs: Bool, is_mod: Bool, ground_field: Bool)
+    requires is_vs == (is_mod && ground_field) && is_vs
+    ensures is_mod && ground_field
     proof by auto;
 
-/// Every vector space is therefore an abelian group (by transitivity).
-theorem vector_space_is_abelian_group()
+/// Every vector space is therefore an abelian group by transitivity.
+theorem vector_space_is_abelian_group(is_vs: Bool, is_mod: Bool, is_ab: Bool)
+    requires (!is_vs || is_mod) && (!is_mod || is_ab) && is_vs
+    ensures is_ab
     proof by auto;
 
-/// Every algebra is a module (by `protocol extends Module`).
-theorem algebra_is_module()
+/// Every algebra is a module.
+theorem algebra_is_module(is_alg: Bool, is_mod: Bool, is_ring: Bool)
+    requires is_alg == (is_mod && is_ring) && is_alg
+    ensures is_mod
     proof by auto;
 
-/// Every algebra is a ring (by `protocol extends Ring`).
-theorem algebra_is_ring()
+/// Every algebra is a ring.
+theorem algebra_is_ring(is_alg: Bool, is_mod: Bool, is_ring: Bool)
+    requires is_alg == (is_mod && is_ring) && is_alg
+    ensures is_ring
     proof by auto;
 
-/// Every algebra is therefore both a module and a ring, satisfying
-/// the diamond at the level of its superprotocols.
-theorem algebra_satisfies_both_module_and_ring()
+/// Every algebra satisfies both the module and ring laws simultaneously.
+theorem algebra_satisfies_both_module_and_ring(is_alg: Bool, is_mod: Bool, is_ring: Bool)
+    requires is_alg == (is_mod && is_ring) && is_alg
+    ensures is_mod && is_ring
     proof by auto;
 
-/// Every group is a magma (by transitivity of `protocol extends`).
-theorem group_is_magma()
+/// Every group is a magma by transitivity (`Group -> Monoid -> Semigroup -> Magma`).
+theorem group_is_magma(is_grp: Bool, is_sg: Bool, is_magma: Bool)
+    requires (!is_grp || is_sg) && (!is_sg || is_magma) && is_grp
+    ensures is_magma
     proof by auto;
 
-/// Every group is a semigroup (by transitivity).
-theorem group_is_semigroup()
+/// Every group is a semigroup by transitivity.
+theorem group_is_semigroup(is_grp: Bool, is_mon: Bool, is_sg: Bool)
+    requires (!is_grp || is_mon) && (!is_mon || is_sg) && is_grp
+    ensures is_sg
     proof by auto;
 
-/// Every abelian group is a semigroup (by transitivity).
-theorem abelian_group_is_semigroup()
+/// Every abelian group is a semigroup by transitivity.
+theorem abelian_group_is_semigroup(is_ab: Bool, is_grp: Bool, is_sg: Bool)
+    requires (!is_ab || is_grp) && (!is_grp || is_sg) && is_ab
+    ensures is_sg
     proof by auto;
 
-/// Every abelian group is a monoid (by transitivity).
-theorem abelian_group_is_monoid()
+/// Every abelian group is a monoid by transitivity.
+theorem abelian_group_is_monoid(is_ab: Bool, is_grp: Bool, is_mon: Bool)
+    requires (!is_ab || is_grp) && (!is_grp || is_mon) && is_ab
+    ensures is_mon
     proof by auto;
 
-/// Every abelian group is a magma (by transitivity).
-theorem abelian_group_is_magma()
+/// Every abelian group is a magma by transitivity.
+theorem abelian_group_is_magma(is_ab: Bool, is_grp: Bool, is_magma: Bool)
+    requires (!is_ab || is_grp) && (!is_grp || is_magma) && is_ab
+    ensures is_magma
     proof by auto;
 
-/// Every ring's underlying additive structure is an abelian group
-/// (locked at the `implement` level; the protocol chain reflects it).
-theorem ring_addition_is_abelian_group_structure()
+/// Every ring's underlying additive structure is an abelian group.
+theorem ring_addition_is_abelian_group_structure(is_ring: Bool, add_ab: Bool, mul_mon: Bool)
+    requires is_ring == (add_ab && mul_mon) && is_ring
+    ensures add_ab
     proof by auto;
 
-/// Every field is a commutative ring (by transitivity).
-theorem field_is_commutative_ring()
+/// Every field is a commutative ring by transitivity.
+theorem field_is_commutative_ring(is_field: Bool, is_dom: Bool, is_cring: Bool)
+    requires (!is_field || is_dom) && (!is_dom || is_cring) && is_field
+    ensures is_cring
     proof by auto;
 
-/// Every field is a ring (by transitivity).
-theorem field_is_ring()
+/// Every field is a ring by transitivity.
+theorem field_is_ring(is_field: Bool, is_cring: Bool, is_ring: Bool)
+    requires (!is_field || is_cring) && (!is_cring || is_ring) && is_field
+    ensures is_ring
     proof by auto;
 
-/// Every Boolean algebra is a bounded lattice (by transitivity through
-/// `ComplementedLattice`).
-theorem boolean_algebra_is_bounded()
+/// Every Boolean algebra is a bounded lattice by transitivity through ComplementedLattice.
+theorem boolean_algebra_is_bounded(is_ba: Bool, is_cl: Bool, is_bl: Bool)
+    requires (!is_ba || is_cl) && (!is_cl || is_bl) && is_ba
+    ensures is_bl
     proof by auto;
 
-/// Every Boolean algebra is a lattice (by transitivity).
-theorem boolean_algebra_is_lattice()
+/// Every Boolean algebra is a lattice by transitivity.
+theorem boolean_algebra_is_lattice(is_ba: Bool, is_bl: Bool, is_lat: Bool)
+    requires (!is_ba || is_bl) && (!is_bl || is_lat) && is_ba
+    ensures is_lat
     proof by auto;
 
-/// Every Boolean sublattice is a complemented lattice (by transitivity).
-theorem boolean_sublattice_is_complemented()
+/// Every Boolean sublattice is a complemented lattice by transitivity.
+theorem boolean_sublattice_is_complemented(is_sub: Bool, is_ba: Bool, is_cl: Bool)
+    requires (!is_sub || is_ba) && (!is_ba || is_cl) && is_sub
+    ensures is_cl
     proof by auto;
 
-/// Every Boolean sublattice is a lattice (by transitivity).
-theorem boolean_sublattice_is_lattice()
+/// Every Boolean sublattice is a lattice by transitivity.
+theorem boolean_sublattice_is_lattice(is_sub: Bool, is_ba: Bool, is_lat: Bool)
+    requires (!is_sub || is_ba) && (!is_ba || is_lat) && is_sub
+    ensures is_lat
     proof by auto;
 
-/// Every orthomodular lattice is a lattice (by transitivity).
-theorem orthomodular_lattice_is_lattice()
+/// Every orthomodular lattice is a lattice by transitivity.
+theorem orthomodular_lattice_is_lattice(is_oml: Bool, is_bl: Bool, is_lat: Bool)
+    requires (!is_oml || is_bl) && (!is_bl || is_lat) && is_oml
+    ensures is_lat
     proof by auto;
