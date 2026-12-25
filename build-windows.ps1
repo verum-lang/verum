@@ -112,7 +112,7 @@ if (-not $env:VERUM_LLVM_DIR) {
         Pop-Location
     }
 }
-Set-VerumLlvmEnvironment -Repository $repo -Install $llvmInstall
+Set-VerumLlvmEnvironment -Repository $repo -Install $llvmInstall -Managed:(-not $env:VERUM_LLVM_DIR)
 if (-not (Test-Path -LiteralPath (Join-Path $repo 'vendor/z3/CMakeLists.txt'))) {
     throw "Run git submodule update --init --depth 1 -- vendor/z3 before building."
 }

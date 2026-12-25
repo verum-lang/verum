@@ -8,7 +8,7 @@ description: |
 
   The matching prebuild release is produced by
   `.github/workflows/build-llvm.yml`, tagged
-  `llvm-prebuilt-<llvmorg-tag>`.
+  `llvm-prebuilt-<llvmorg-tag>-<recipe>`.
 
 inputs:
   repository:
@@ -29,12 +29,9 @@ runs:
       run: |
         set -euo pipefail
 
-        LLVM_TAG=$(awk -F'"' '/^tag[[:space:]]*=/ { print $2; exit }' llvm/llvm.toml)
-        if [[ -z "${LLVM_TAG}" ]]; then
-          echo "::error::Could not read \`tag\` from llvm/llvm.toml"
-          exit 1
-        fi
-        PREBUILT_TAG="llvm-prebuilt-${LLVM_TAG}"
+        source scripts/ci/llvm_sdk_recipe.sh
+        echo "recipe=$RECIPE" >> "$GITHUB_OUTPUT"
+        echo "VERUM_LLVM_RECIPE=$RECIPE" >> "$GITHUB_ENV"
 
         case "${RUNNER_OS}-${RUNNER_ARCH}" in
           Linux-X64)     TRIPLE=x86_64-unknown-linux-gnu ;;
@@ -49,7 +46,7 @@ runs:
             exit 0 ;;
         esac
 
-        ARCHIVE="verum-llvm-${LLVM_TAG}-${TRIPLE}.tar.zst"
+        ARCHIVE=$(llvm_sdk_archive_name "$TRIPLE")
         URL="https://github.com/${{ inputs.repository }}/releases/download/${PREBUILT_TAG}/${ARCHIVE}"
 
         echo "tag=${LLVM_TAG}"             >> "$GITHUB_OUTPUT"
@@ -97,6 +94,7 @@ runs:
              --repo "${{ inputs.repository }}" \
              --pattern "${ARCHIVE}" \
              --pattern "${ARCHIVE}.sha256" \
+             --pattern "${ARCHIVE}.manifest" \
              --dir . 2>/dev/null ; then
           echo "Downloaded via gh release download"
         else
@@ -104,6 +102,9 @@ runs:
           echo "fetched=miss" >> "$GITHUB_OUTPUT"
           exit 0
         fi
+
+        grep -qxF "recipe=${{ steps.resolve.outputs.recipe }}" "${ARCHIVE}.manifest" || {
+          echo "::error::LLVM archive does not match this SDK recipe"; exit 1; }
 
         # Verify checksum (sha256sum on Linux/Windows-git-bash, shasum on macOS)
         test -s "${ARCHIVE}.sha256" || { echo "::error::Missing LLVM digest"; exit 1; }
@@ -118,17 +119,7 @@ runs:
         # into llvm/. Decompress via explicit zstd pipe: bsdtar/GNU-tar
         # `--zstd` support varies across runner images.
         zstd -d -c "${ARCHIVE}" | tar -xf - -C llvm
-        rm -f "${ARCHIVE}" "${ARCHIVE}.sha256"
-
-        # Completeness, not existence.  `llvm-config` alone proved only
-        # that SOMETHING unpacked: a truncated archive leaves it in place
-        # while `llc` / `opt` are missing, and the failure then surfaces
-        # an hour later inside a compile as "Failed to execute llc" —
-        # after the runtime has already fallen back to the host's
-        # `/usr/bin/opt-18`, mixing LLVM versions.  Measured on CI run
-        # 32122539690: the no-libc invariant job failed exactly that way.
-        #
-        # Check the tools Phase 7.5 actually shells out to.
+        rm -f "${ARCHIVE}" "${ARCHIVE}.sha256" "${ARCHIVE}.manifest"
         echo "fetched=hit" >> "$GITHUB_OUTPUT"
 
     - name: Build LLVM from source (fallback)

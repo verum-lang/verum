@@ -17,6 +17,7 @@ target/
 llvm/*
 !llvm/build.sh
 !llvm/llvm.toml
+!llvm/emission-profiles.json
 
 # IDE
 .vscode/

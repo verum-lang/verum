@@ -5,31 +5,24 @@ name: Build LLVM (prebuilt cache)
 # main CI / release workflows can download a matching binary instead
 # of rebuilding LLVM from source on every run.
 #
-# Why not just re-use upstream LLVM releases?
-#   `crates/llvm/verum_llvm_sys/build.rs` explicitly refuses system
-#   or upstream LLVM — it needs the exact projects (`clang + lld + mlir`),
-#   targets, and `MinSizeRel` static libraries produced by our
-#   `llvm/build.sh`. Hence: one heavy build per LLVM version,
-#   amortised across every downstream CI run.
+# The SDK includes one specific LLVM, LLD and MLIR build. LLVM version
+# alone cannot distinguish archives with different backends or host tools.
+# scripts/ci/llvm_sdk_recipe.sh provides the same release tag and archive
+# names to the builder and consumer.
 #
-# Tag scheme: `llvm-prebuilt-<llvmorg-tag>` — e.g. `llvm-prebuilt-llvmorg-23.1.8`.
-# The composite action at `.github/actions/fetch-llvm` derives this
-# tag from `llvm/llvm.toml` and downloads the matching archive.
-#
-# The resolve job checks WHICH per-triple archives are already attached
-# to the release and only builds the missing ones — so adding a new
-# triple to the matrix later back-fills that one asset instead of
-# rebuilding the world (or being skipped entirely because the release
-# object already exists).
+# The resolve job builds only absent or stale archives for that recipe.
 
 on:
   push:
     branches: [main]
     paths:
       - 'llvm/llvm.toml'
+      - 'llvm/emission-profiles.json'
       - 'llvm/build.sh'
+      - 'scripts/ci/llvm_sdk_recipe.sh'
       - 'scripts/ci/check_llvm_sdk.py'
       - 'scripts/ci/tests/test_llvm_install.py'
+      - 'scripts/ci/tests/test_llvm_sdk.py'
       - '.github/workflows/build-llvm.yml'
       - '.github/actions/fetch-llvm/**'
   workflow_dispatch:
@@ -69,20 +62,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check pinned SDK selection and rejection paths
-        run: python3 -B scripts/ci/tests/test_llvm_install.py
+        run: |
+          python3 -B scripts/ci/tests/test_llvm_install.py
+          python3 -B scripts/ci/tests/test_llvm_sdk.py
 
       - id: v
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          LLVM_TAG=$(awk -F'"' '/^tag[[:space:]]*=/ { print $2; exit }' llvm/llvm.toml)
-          if [[ -z "${LLVM_TAG}" ]]; then
-            echo "::error::Could not read \`tag\` from llvm/llvm.toml"
-            exit 1
-          fi
-          RECIPE=$(git rev-parse HEAD:llvm/build.sh HEAD:llvm/llvm.toml HEAD:scripts/ci/check_llvm_sdk.py | git hash-object --stdin)
-          PREBUILT_TAG="llvm-prebuilt-${LLVM_TAG}"
+          source scripts/ci/llvm_sdk_recipe.sh
           echo "tag=${LLVM_TAG}"                     >> "$GITHUB_OUTPUT"
           echo "prebuilt_tag=${PREBUILT_TAG}"        >> "$GITHUB_OUTPUT"
 
@@ -107,7 +96,7 @@ jobs:
           for entry in "${TRIPLES[@]}"; do
             triple="${entry%% *}"
             runner="${entry##* }"
-            archive="verum-llvm-${LLVM_TAG}-${triple}.tar.zst"
+            archive=$(llvm_sdk_archive_name "$triple")
             if [[ "${FORCE}" != "true" ]] && grep -qxF "${archive}" <<< "${EXISTING}"; then
               # Published is not enough: the archive must satisfy TODAY'S
               # tool requirements. The manifest is a tiny companion asset;
@@ -256,11 +245,14 @@ jobs:
           python3 -B scripts/ci/check_llvm_sdk.py llvm/install
 
       - name: Package archive
-        working-directory: llvm
         shell: bash
         run: |
           set -euo pipefail
-          ARCHIVE="verum-llvm-${{ needs.resolve.outputs.tag }}-${{ matrix.triple }}.tar.zst"
+          source scripts/ci/llvm_sdk_recipe.sh
+          [[ "$PREBUILT_TAG" == "${{ needs.resolve.outputs.prebuilt_tag }}" ]] || {
+            echo "::error::SDK recipe differs from the resolve job"; exit 1; }
+          ARCHIVE=$(llvm_sdk_archive_name "${{ matrix.triple }}")
+          cd llvm
           # Pipe through zstd explicitly — bsdtar/GNU-tar `--zstd` support
           # varies across runner images, the pipe form works everywhere.
           tar -cf - install | zstd -T0 -19 -o "${ARCHIVE}"
@@ -270,8 +262,10 @@ jobs:
           # llc/opt/llvm-link assert, 2026-08-18) never invalidate the
           # month-old asset: the builder skips (asset exists), the
           # consumer asserts and dies, and no path rebuilds.
-          RECIPE=$(git rev-parse HEAD:llvm/build.sh HEAD:llvm/llvm.toml HEAD:scripts/ci/check_llvm_sdk.py | git hash-object --stdin)
-          ls install/bin | sed 's/\.exe$//' > "${ARCHIVE}.manifest"
+          for path in install/bin/*; do
+            tool=${path##*/}
+            printf '%s\n' "${tool%.exe}"
+          done > "${ARCHIVE}.manifest"
           echo "recipe=$RECIPE" >> "${ARCHIVE}.manifest"
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
@@ -336,7 +330,7 @@ jobs:
               echo
               echo "Built from \`llvm/llvm.toml\` by \`llvm/build.sh\` with:"
               echo "- projects: \`clang + lld + mlir\`"
-              echo "- targets:  full cross-compile matrix (see \`llvm/llvm.toml\`)"
+              echo "- LLVM backends from \`llvm/llvm.toml\`. Runtime and ABI coverage are validated separately."
               echo "- build_type: \`MinSizeRel\` (static libraries)"
               echo
               echo "Consumed automatically by \`.github/actions/fetch-llvm\`"
@@ -345,6 +339,7 @@ jobs:
             } > "${NOTES_FILE}"
             gh release create "${TAG}" \
               --repo "${GITHUB_REPOSITORY}" \
+              --target "$GITHUB_SHA" \
               --prerelease \
               --title "Prebuilt LLVM ${{ needs.resolve.outputs.tag }}" \
               --notes-file "${NOTES_FILE}"

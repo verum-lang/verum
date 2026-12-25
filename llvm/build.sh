@@ -75,7 +75,18 @@ parse_config() {
     LLVM_VERSION="${LLVM_TAG#llvmorg-}"
     LLVM_REPO=$(grep '^repo' "$CONFIG_FILE" | head -1 | cut -d'"' -f2)
     LLVM_PROJECTS=$(grep '^projects' "$CONFIG_FILE" | cut -d'[' -f2 | cut -d']' -f1 | tr -d '" ' | tr ',' ';')
-    LLVM_TARGETS=$(grep '^targets' "$CONFIG_FILE" | cut -d'[' -f2 | cut -d']' -f1 | tr -d '" ' | tr ',' ';')
+    # These simple readers accept only the canonical single-line string list.
+    # An incomplete line must never silently reduce the managed profile.
+    LLVM_TARGETS=$(LC_ALL=C awk '
+        /^targets[[:space:]]*=/ {
+            if (++lines != 1 || $0 !~ /^targets[[:space:]]*=[[:space:]]*\[[[:space:]]*"[A-Za-z][A-Za-z0-9_]*"([[:space:]]*,[[:space:]]*"[A-Za-z][A-Za-z0-9_]*")*[[:space:]]*\][[:space:]]*$/) exit 1
+            sub(/^[^[]*\[/, ""); gsub(/[][:space:]"]/, "")
+            n = split($0, names, ",")
+            for (i = 1; i <= n; i++) if (seen[names[i]]++) exit 1
+            gsub(/,/, ";"); print
+        }
+        END { if (lines != 1) exit 1 }
+    ' "$CONFIG_FILE") || { log_error "Invalid or duplicate targets in $CONFIG_FILE"; exit 1; }
     BUILD_TYPE=$(grep '^build_type' "$CONFIG_FILE" | cut -d'"' -f2)
     SHALLOW=$(grep '^shallow' "$CONFIG_FILE" | cut -d'=' -f2 | tr -d ' ')
 
@@ -86,9 +97,48 @@ parse_config() {
     }
 }
 
+# Targets.def controls LLVMInitializeAllTargets. Check it independently
+# from the linked configuration, including extra or repeated entries.
+check_targets() {
+    local header="$INSTALL_DIR/include/llvm/Config/Targets.def" built
+    [[ -s "$header" ]] || { log_error "Missing $header"; return 1; }
+    built=$("$1" --targets-built) || { log_error "Failed to read LLVM targets from $1"; return 1; }
+    LC_ALL=C awk -v required="$LLVM_TARGETS" -v reported="$built" '
+        function reject(source, detail) {
+            print source ": " detail > "/dev/stderr"
+            bad = 1
+        }
+        BEGIN {
+            n = split(required, list, ";")
+            for (i = 1; i <= n; i++) wanted[list[i]] = 1
+            gsub(/[[:space:]]+/, " ", reported)
+            n = split(reported, list, " ")
+            for (i = 1; i <= n; i++)
+                if (!(list[i] in wanted) || built[list[i]]++)
+                    reject("llvm-config --targets-built", "unexpected or duplicate backend " list[i])
+        }
+        /^[[:space:]]*LLVM_TARGET/ {
+            if ($0 !~ /^[[:space:]]*LLVM_TARGET[[:space:]]*\([[:space:]]*[A-Za-z][A-Za-z0-9_]*[[:space:]]*\)[[:space:]]*$/) {
+                reject(FILENAME, "malformed entry " $0)
+                next
+            }
+            sub(/^[^(]*\(/, ""); gsub(/[)[:space:]]/, "")
+            if (!($0 in wanted) || declared[$0]++)
+                reject(FILENAME, "unexpected or duplicate backend " $0)
+        }
+        END {
+            for (name in wanted) {
+                if (!built[name]) reject("llvm-config --targets-built", "missing backend " name)
+                if (!declared[name]) reject(FILENAME, "missing backend " name)
+            }
+            if (bad) exit 1
+        }
+    ' "$header" || { log_error "Expected backends from $CONFIG_FILE. Use a fresh VERUM_LLVM_BUILD_ROOT."; return 1; }
+}
+
 # A successful command alone says nothing about the LLVM API it provides.
 check_install() {
-    local config version targets name tool output
+    local config version name tool output
     config=$(llvm_config_path)
     [[ -x "$config" ]] || { log_error "Missing $config"; return 1; }
     version=$("$config" --version | tr -d '\r')
@@ -100,10 +150,7 @@ check_install() {
         log_error "Missing or stale LLVM source receipt for $LLVM_COMMIT"
         return 1
     }
-    targets=$("$config" --targets-built | tr -d '\r')
-    for name in ${LLVM_TARGETS//;/ }; do
-        [[ " $targets " == *" $name "* ]] || { log_error "Missing LLVM backend $name"; return 1; }
-    done
+    check_targets "$config"
     for name in llc opt llvm-link; do
         tool="$INSTALL_DIR/bin/$name"
         [[ ! -f "$tool.exe" ]] || tool="$tool.exe"
@@ -309,8 +356,9 @@ clean() {
 
 # Create tarball for release
 package() {
-    local OS=$(uname -s | tr '[:upper:]' '[:lower:]')
-    local ARCH=$(uname -m)
+    local OS ARCH
+    OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+    ARCH=$(uname -m)
 
     # Normalize arch names
     case "$ARCH" in

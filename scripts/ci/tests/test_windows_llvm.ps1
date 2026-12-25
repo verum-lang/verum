@@ -18,6 +18,25 @@ foreach ($argsToReject in @(@{Prefix='relative'}, @{BuildRoot='relative'; Prefix
     if (-not $rejected) { throw 'Relative SDK path accepted.' }
 }
 
+$defs = @('#ifndef LLVM_TARGET', '#endif', 'LLVM_TARGET(X86)', 'LLVM_TARGET(AVR)')
+Assert-VerumLlvmTargets -Definitions $defs -Reported "AVR X86"
+Assert-VerumLlvmTargets -Definitions $defs -Reported "AVR X86" -Required @('X86', 'AVR')
+foreach ($invalid in @(
+    @{Definitions=$defs; Reported='AVR X86'; Required=@('AVR', 'X86', 'Mips')},
+    @{Definitions=$defs; Reported='AVR X86'; Required=@('AVR', 'X86', 'X86')},
+    @{Definitions=$defs; Reported='AVR x86'},
+    @{Definitions=$defs; Reported='AVR X86 X86'},
+    @{Definitions=$defs; Reported='AVR'},
+    @{Definitions=($defs + 'LLVM_TARGET(AVR)'); Reported='AVR X86'},
+    @{Definitions=($defs + 'LLVM_TARGET(AVR) etc'); Reported='AVR X86'},
+    @{Definitions=@(); Reported=''}
+)) {
+    $rejected = $false
+    try { Assert-VerumLlvmTargets @invalid }
+    catch { $rejected = $true }
+    if (-not $rejected) { throw 'Invalid SDK target set accepted.' }
+}
+
 # A junction keeps the full installation in place while exercising actual
 # executable lookup and invocation through an absolute path with spaces.
 $root = Join-Path $env:RUNNER_TEMP ("Verum SDK " + [guid]::NewGuid())

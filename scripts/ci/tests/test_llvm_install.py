@@ -16,7 +16,7 @@ VERSION = CONFIG["tag"].removeprefix("llvmorg-")
 @unittest.skipUnless(shutil.which("bash") and os.name == "posix", "POSIX SDK fixtures")
 class NativeSdk(unittest.TestCase):
     def setUp(self):
-        storage = tempfile.TemporaryDirectory()
+        storage = tempfile.TemporaryDirectory(prefix="Verum SDK ")
         self.addCleanup(storage.cleanup)
         self.root = Path(storage.name)
         self.install = self.root / "install"
@@ -36,6 +36,8 @@ class NativeSdk(unittest.TestCase):
             path.write_bytes(b"stub")
         self.header = self.install / "include/llvm/Config/llvm-config.h"
         self.header.parent.mkdir(parents=True)
+        self.definitions = self.header.with_name("Targets.def")
+        self.declare(CONFIG["targets"])
         self.header.write_text(f'#define LLVM_VERSION_STRING "{VERSION}"\n')
         (self.install / "include/lld/Common/Version.inc").write_text(
             f'#define LLD_VERSION_STRING "{VERSION}"\n'
@@ -49,6 +51,13 @@ class NativeSdk(unittest.TestCase):
         path = self.install / "bin" / name
         path.write_text(f"#!/bin/sh\n{body}\n")
         path.chmod(0o755)
+
+    def declare(self, targets):
+        self.definitions.write_bytes((
+            "#ifndef LLVM_TARGET\r\n#  error Please define LLVM_TARGET(TargetName)\r\n#endif\r\n"
+            + "".join(f"LLVM_TARGET({name})\r\n" for name in targets)
+            + "#undef LLVM_TARGET\r\n"
+        ).encode("ascii"))
 
     def config(self, version, targets):
         self.tool("llvm-config", f"""case "$1" in
@@ -64,6 +73,36 @@ class NativeSdk(unittest.TestCase):
             env=dict(os.environ, VERUM_LLVM_BUILD_ROOT=str(self.root), VERUM_LLVM_REBUILD="0"),
         )
 
+    @unittest.skipUnless(shutil.which("git"), "SDK archive identity uses git hash-object")
+    def test_archive_release_tracks_the_recipe_across_checkout_styles(self):
+        work = self.root / "recipe"
+        helper = "scripts/ci/llvm_sdk_recipe.sh"
+        for name in (helper, "llvm/llvm.toml", "llvm/emission-profiles.json", "llvm/build.sh", "scripts/ci/check_llvm_sdk.py",
+                     ".github/workflows/build-llvm.yml"):
+            path = work / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((ROOT / name).read_bytes() if name in (helper, "llvm/llvm.toml") else b"fixture\n")
+
+        def resolve():
+            return subprocess.check_output(
+                ["bash", "-euo", "pipefail", "-c",
+                 f'source {helper}\necho "$PREBUILT_TAG"\nllvm_sdk_archive_name x86_64-pc-windows-msvc'],
+                cwd=work, text=True, timeout=10,
+            ).splitlines()
+
+        release, archive = resolve()
+        self.assertRegex(release, rf'^llvm-prebuilt-{CONFIG["tag"]}-[0-9a-f]{{40,64}}$')
+        self.assertEqual(archive, f'verum-llvm-{CONFIG["tag"]}-x86_64-pc-windows-msvc.tar.zst')
+        pin = work / "llvm/llvm.toml"
+        text = pin.read_text()
+        pin.write_bytes(text.replace("\n", "\r\n").encode())
+        self.assertEqual(resolve(), [release, archive])
+        pin.write_text(text.replace('"AVR", ', ''))
+        self.assertNotEqual(resolve()[0], release)
+        pin.write_text(text)
+        (work / "llvm/build.sh").write_text("different configuration\n")
+        self.assertNotEqual(resolve()[0], release)
+
     def test_reuse(self):
         for args in [(), ("--check",)]:
             result = self.invoke(*args)
@@ -77,7 +116,7 @@ class NativeSdk(unittest.TestCase):
         self.assertFalse((self.root / "build").exists())
 
     def test_managed_sdk_rejects_missing_bindgen_and_codegen_inputs(self):
-        for path in (self.clang, self.install / "lib/libLLVMTableGen.a",
+        for path in (self.clang, self.definitions, self.install / "lib/libLLVMTableGen.a",
                      self.install / "lib/libMLIRCAPIExecutionEngine.a",
                      self.install / "include/mlir/IR/OpBase.td"):
             with self.subTest(path=path):
@@ -108,6 +147,27 @@ class NativeSdk(unittest.TestCase):
         self.config(VERSION, CONFIG["targets"])
         (self.install / "verum-llvm.commit").write_text("0" * 40)
         self.assertNotEqual(self.invoke("--check").returncode, 0)
+
+    def test_managed_backend_profile_and_cross_checks(self):
+        full = CONFIG["targets"]
+        self.assertEqual(len(full), 20)
+        self.assertEqual(len(set(full)), 20)
+        self.config(VERSION, list(reversed(full)))
+        result = self.invoke("--check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for bad in ([], full[:-1], full + full[:1], full + ["Unknown"], [*full[:-1], full[-1].lower()]):
+            for declared, reported in [(full, bad), (bad, full), (bad, bad)]:
+                with self.subTest(declared=declared, reported=reported):
+                    self.declare(declared)
+                    self.config(VERSION, reported)
+                    result = self.invoke("--check")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("backend", result.stderr)
+        self.config(VERSION, full)
+        self.declare(full)
+        with self.definitions.open("a") as header:
+            header.write("LLVM_TARGET(AVR) trailing\n")
+        self.assertIn("malformed entry", self.invoke("--check").stderr)
 
     def test_ambiguous_banner_and_extra_arguments(self):
         self.tool("llc", f'echo "Homebrew LLVM version {VERSION}"')
