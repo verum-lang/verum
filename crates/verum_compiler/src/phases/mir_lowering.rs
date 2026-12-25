@@ -68,6 +68,7 @@ use verum_ast::{
 use verum_common::{ConstValue, List, Text};
 use verum_diagnostics::{Diagnostic, DiagnosticBuilder, Severity};
 use verum_types::const_eval::ConstEvaluator;
+use verum_vbc::codegen::{CodegenConfig as QueryConfig, DeclarationQueries};
 
 use super::{CompilationPhase, PhaseData, PhaseInput, PhaseMetrics, PhaseOutput};
 
@@ -1052,6 +1053,9 @@ pub struct LoweringContext {
     type_registry: TypeRegistry,
     /// Const evaluator for compile-time expressions
     const_evaluator: ConstEvaluator,
+    query_config: QueryConfig,
+    extent_error: Option<usize>,
+    queries: Option<DeclarationQueries>,
     /// Statistics
     stats: LoweringStats,
     /// Diagnostics
@@ -1112,10 +1116,27 @@ impl LoweringContext {
             type_cache: HashMap::new(),
             type_registry: TypeRegistry::new(),
             const_evaluator: ConstEvaluator::new(),
+            query_config: {
+                let mut config = QueryConfig::new("main");
+                let width = verum_vbc::target_layout::TargetLayout::VBC.pointer_bits();
+                config.target_config.target_pointer_width = width.to_string().into();
+                config
+            },
+            extent_error: None,
+            queries: None,
             stats: LoweringStats::default(),
             diagnostics: List::new(),
             recursion_depth: 0,
         }
+    }
+
+    /// Analysis for a selected machine must use the session's verified ABI.
+    /// The parameterless constructor targets the portable VBC machine.
+    pub fn for_session(session: &crate::Session) -> Result<Self, Diagnostic> {
+        Ok(Self {
+            query_config: session_queries(session)?,
+            ..Self::new()
+        })
     }
 
     /// Convert AST Span to diagnostic LineColSpan
@@ -1791,6 +1812,30 @@ impl Default for LoweringContext {
 // =============================================================================
 
 impl LoweringContext {
+    fn checked_extent(&self, expr: &Expr) -> Result<usize, Diagnostic> {
+        // Closed arithmetic also covers stand-alone lower_type callers.
+        if let Ok(count) = verum_ast::checked_const::evaluate_closed_integer(expr) {
+            return usize::try_from(count)
+                .map_err(|_| self.query_error(expr.span, "invalid array extent"));
+        }
+        if self.current_func.is_some() && self.receiver_binding(expr)?.is_some() {
+            return Err(self.query_error(expr.span, "array extent refers to a runtime value"));
+        }
+        let standalone;
+        let queries = match &self.queries {
+            Some(queries) => queries,
+            None => {
+                standalone = DeclarationQueries::new(self.query_config.clone(), None)
+                    .map_err(|error| self.query_error(expr.span, error))?;
+                &standalone
+            }
+        };
+        queries.count(expr)
+            .map_err(|error| self.query_error(expr.span, error))?
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or_else(|| self.query_error(expr.span, "array extent must be a nonnegative constant"))
+    }
+
     /// Lower AST type to MIR type
     pub fn lower_type(&mut self, ty: &Type) -> MirType {
         match &ty.kind {
@@ -1821,41 +1866,18 @@ impl LoweringContext {
             }
             TypeKind::Array { element, size } => {
                 let elem = Box::new(self.lower_type(element));
-                // Evaluate array size at compile time
-                let size = size
-                    .as_ref()
-                    .and_then(|size_expr| {
-                        match self.const_evaluator.eval(size_expr) {
-                            Ok(ConstValue::UInt(n)) => Some(n as usize),
-                            Ok(ConstValue::Int(n)) if n >= 0 => Some(n as usize),
-                            Ok(val) => {
-                                // Report diagnostic for non-integer size
-                                self.diagnostics.push(
-                                    DiagnosticBuilder::error()
-                                        .message(format!(
-                                            "array size must be an integer, found: {}",
-                                            val
-                                        ))
-                                        .build(),
-                                );
-                                Some(0)
-                            }
-                            Err(e) => {
-                                // Report diagnostic for failed evaluation
-                                self.diagnostics.push(
-                                    DiagnosticBuilder::error()
-                                        .message(format!(
-                                            "failed to evaluate array size at compile time: {}",
-                                            e
-                                        ))
-                                        .build(),
-                                );
-                                Some(0)
-                            }
-                        }
-                    })
-                    .unwrap_or(0);
-                MirType::Array(elem, size)
+                let Some(count) = size.as_deref() else { return MirType::Infer };
+                if verum_ast::checked_const::is_inferred_array_extent(count) {
+                    return MirType::Infer;
+                }
+                match self.checked_extent(count) {
+                    Ok(count) => MirType::Array(elem, count),
+                    Err(error) => {
+                        self.extent_error.get_or_insert(self.diagnostics.len());
+                        self.diagnostics.push(error);
+                        MirType::Infer
+                    }
+                }
             }
             TypeKind::Slice(inner) => MirType::Slice(Box::new(self.lower_type(inner))),
             TypeKind::Reference { mutable, inner } => {
@@ -2521,7 +2543,25 @@ impl LoweringContext {
             } => self.lower_method_call(receiver.as_ref(), method, args, current_block, dest),
 
             ExprKind::Field { expr: obj, field } => {
-                let obj_temp = self.new_temp(MirType::Infer);
+                let mut object_type = MirType::Infer;
+                if let Some(property) = layout_member(field.as_str()) {
+                    if let Some(id) = self.receiver_binding(obj)? {
+                        if matches!(obj.kind, ExprKind::Path(_)) {
+                            object_type = self.type_cache.get(&id).cloned().unwrap_or(MirType::Infer);
+                        }
+                    } else if let Some(ty) = self.declarations(expr.span)?
+                        .field_operand(obj, field.as_str())
+                        .map_err(|error| self.query_error(expr.span, error))?
+                    {
+                        let constant = self.layout_constant(&ty, property, expr.span)?;
+                        self.push_statement(
+                            current_block,
+                            MirStatement::Assign(dest, Rvalue::Use(Operand::Constant(constant))),
+                        );
+                        return Ok(current_block);
+                    }
+                }
+                let obj_temp = self.new_temp(object_type);
                 let block = self.lower_expr(obj, current_block, Place::local(obj_temp))?;
 
                 // Resolve field index from type information
@@ -2718,35 +2758,7 @@ impl LoweringContext {
                     let value_temp = self.new_temp(MirType::Infer);
                     let block1 = self.lower_expr(value, current_block, Place::local(value_temp))?;
 
-                    // Evaluate repeat count as compile-time constant
-                    let repeat_count = match self.const_evaluator.eval(count) {
-                        Ok(ConstValue::UInt(n)) => n as usize,
-                        Ok(ConstValue::Int(n)) if n >= 0 => n as usize,
-                        Ok(val) => {
-                            self.diagnostics.push(
-                                DiagnosticBuilder::error()
-                                    .message(format!(
-                                        "array repeat count must be an integer, found: {}",
-                                        val
-                                    ))
-                                    .span_label(self.span_to_diag(count.span), "not an integer")
-                                    .build(),
-                            );
-                            0
-                        }
-                        Err(e) => {
-                            self.diagnostics.push(
-                                DiagnosticBuilder::error()
-                                    .message(format!(
-                                        "failed to evaluate array repeat count at compile time: {}",
-                                        e
-                                    ))
-                                    .span_label(self.span_to_diag(count.span), "evaluation failed")
-                                    .build(),
-                            );
-                            0
-                        }
-                    };
+                    let repeat_count = self.checked_extent(count)?;
 
                     // Emit repeat rvalue with evaluated count
                     self.push_statement(
@@ -5075,35 +5087,9 @@ impl LoweringContext {
                 use verum_ast::expr::TypeProperty;
 
                 let constant = match property {
-                    TypeProperty::Size => {
-                        let size = self.compute_type_size(ty);
-                        MirConstant::Int(size)
-                    }
-                    TypeProperty::Alignment => {
-                        let align = self.compute_type_alignment(ty);
-                        MirConstant::Int(align)
-                    }
-                    TypeProperty::Stride => {
-                        let size = self.compute_type_size(ty);
-                        let align = self.compute_type_alignment(ty);
-                        // Round up size to next multiple of alignment
-                        MirConstant::Int((size + align - 1) / align * align)
-                    }
-                    TypeProperty::Bits => {
-                        let size = self.compute_type_size(ty);
-                        MirConstant::Int(size * 8)
-                    }
                     TypeProperty::Name => {
                         let name = self.compute_type_name(ty);
                         MirConstant::String(name)
-                    }
-                    TypeProperty::Min => {
-                        // Return minimum value for numeric types
-                        self.compute_type_min_constant(ty)
-                    }
-                    TypeProperty::Max => {
-                        // Return maximum value for numeric types
-                        self.compute_type_max_constant(ty)
                     }
                     TypeProperty::Id => {
                         // TYPEINFO-ID-CANON-1 (task #2): hash the CANONICAL
@@ -5123,17 +5109,7 @@ impl LoweringContext {
                         hasher.update_str(key);
                         MirConstant::Int(hasher.finalize().to_u64() as i64)
                     }
-                    TypeProperty::IsSigned => {
-                        // T0216: signedness from the canonical registry, the
-                        // same authority the VBC and meta surfaces use — a
-                        // local name list here is how the three would drift.
-                        use verum_common::well_known_types::type_names;
-                        let name = self.compute_type_name(ty);
-                        MirConstant::Bool(
-                            type_names::is_signed_integer_type(name.as_str())
-                                || type_names::is_float_type(name.as_str()),
-                        )
-                    }
+                    _ => self.layout_constant(ty, *property, expr.span)?,
                 };
 
                 self.push_statement(
@@ -6187,58 +6163,107 @@ impl LoweringContext {
         }
     }
 
-    /// Compute the size of a type in bytes (for TypeProperty lowering).
-    ///
-    /// Reads scalar widths from the canonical `verum_common::layout`
-    /// module — the single source of truth shared with the typechecker,
-    /// `@const` evaluator, and codegen. The fallback `POINTER_SIZE` for
-    /// unrecognized named / compound types matches the conservative
-    /// answer the legacy hand-table returned.
-    fn compute_type_size(&self, ty: &verum_ast::ty::Type) -> i64 {
-        use verum_ast::ty::TypeKind;
-        use verum_common::layout::{
-            BOOL_SIZE, CHAR_SIZE, FLOAT_SIZE, INT_SIZE, POINTER_SIZE, TEXT_SIZE,
-            primitive_size_by_name,
-        };
-        let size: u64 = match &ty.kind {
-            TypeKind::Unit => 0,
-            TypeKind::Bool => BOOL_SIZE,
-            TypeKind::Char => CHAR_SIZE,
-            TypeKind::Int => INT_SIZE,
-            TypeKind::Float => FLOAT_SIZE,
-            TypeKind::Text => TEXT_SIZE,
-            TypeKind::Path(path) => path
-                .as_ident()
-                .and_then(|i| primitive_size_by_name(i.as_str()))
-                .unwrap_or(POINTER_SIZE),
-            _ => POINTER_SIZE,
-        };
-        size as i64
+    fn query_error(&self, span: AstSpan, message: impl std::fmt::Display) -> Diagnostic {
+        DiagnosticBuilder::error()
+            .message(format!("MIR declaration query failed: {message}"))
+            .span_label(self.span_to_diag(span), "declaration required here")
+            .build()
     }
 
-    /// Compute the alignment of a type in bytes (for TypeProperty lowering).
-    ///
-    /// Routes through `primitive_alignment_by_name` for known scalars and
-    /// falls back to pointer width for compound / unknown types — matches
-    /// the legacy hand-table answers and stays in sync via the canonical
-    /// `verum_common::layout` module.
-    fn compute_type_alignment(&self, ty: &verum_ast::ty::Type) -> i64 {
-        use verum_ast::ty::TypeKind;
-        use verum_common::layout::{
-            BOOL_SIZE, CHAR_SIZE, INT_SIZE, POINTER_SIZE, primitive_alignment_by_name,
+    fn declarations(&self, span: AstSpan) -> Result<&DeclarationQueries, Diagnostic> {
+        self.queries
+            .as_ref()
+            .ok_or_else(|| self.query_error(span, "missing declaration context"))
+    }
+
+    // Check lexical value bindings before asking VBC to resolve a type.
+    fn receiver_binding(&self, base: &Expr) -> Result<Option<LocalId>, Diagnostic> {
+        use verum_ast::visitor::{IterativeCallbacks, IterativeVisitor, VisitControl};
+        struct Probe<'a>(&'a LoweringContext, Option<LocalId>);
+        impl IterativeCallbacks for Probe<'_> {
+            fn enter_expr(&mut self, expr: &Expr) -> VisitControl {
+                if self.1.is_none()
+                    && let ExprKind::Path(path) = &expr.kind
+                    && let Some(verum_ast::ty::PathSegment::Name(root)) = path.segments.first()
+                {
+                    self.1 = self.0.lookup_var(root.as_str());
+                }
+                if self.1.is_some() {
+                    VisitControl::Prune
+                } else {
+                    VisitControl::Descend
+                }
+            }
+        }
+        let mut scan = IterativeVisitor::new(Probe(self, None));
+        scan.traverse_expr(base)
+            .map_err(|_| self.query_error(base.span, "receiver scan exceeded its node limit"))?;
+        Ok(scan.into_inner().1)
+    }
+
+    fn layout_constant(
+        &self,
+        ty: &Type,
+        property: verum_ast::TypeProperty,
+        span: AstSpan,
+    ) -> Result<MirConstant, Diagnostic> {
+        use verum_ast::TypeProperty as P;
+        use verum_vbc::{instruction::LayoutProperty as L, type_layout::NumericBound};
+        let queries = self.declarations(span)?;
+        let unknown = || {
+            self.query_error(
+                span,
+                format!(
+                    "cannot resolve {}.{} for this target",
+                    self.compute_type_name(ty),
+                    property.as_str()
+                ),
+            )
         };
-        let align: u64 = match &ty.kind {
-            TypeKind::Unit => 1,
-            TypeKind::Bool => BOOL_SIZE,
-            TypeKind::Char => CHAR_SIZE,
-            TypeKind::Int | TypeKind::Float | TypeKind::Text => INT_SIZE,
-            TypeKind::Path(path) => path
-                .as_ident()
-                .and_then(|i| primitive_alignment_by_name(i.as_str()))
-                .unwrap_or(POINTER_SIZE),
-            _ => POINTER_SIZE,
+        let overflow = || {
+            self.query_error(
+                span,
+                format!(
+                    "{}.{} exceeds the MIR integer range",
+                    self.compute_type_name(ty),
+                    property.as_str()
+                ),
+            )
         };
-        align as i64
+        let layout = match property {
+            P::Size => L::Size,
+            P::Alignment => L::Alignment,
+            P::Stride => L::Stride,
+            P::Bits => L::Bits,
+            P::IsSigned => L::IsSigned,
+            P::Max | P::Min => {
+                let bound = queries
+                    .bound(ty, property == P::Max)
+                    .map_err(|error| self.query_error(span, error))?
+                    .ok_or_else(unknown)?;
+                return Ok(match bound {
+                    NumericBound::Integer {
+                        raw, signed: true, ..
+                    } => MirConstant::Int(i64::try_from(raw as i128).map_err(|_| overflow())?),
+                    NumericBound::Integer {
+                        raw, signed: false, ..
+                    } => MirConstant::UInt(u64::try_from(raw).map_err(|_| overflow())?),
+                    NumericBound::Float { value, .. } => MirConstant::Float(value),
+                });
+            }
+            P::Id | P::Name => return Err(unknown()),
+        };
+        let value = queries
+            .layout(ty, layout)
+            .map_err(|error| self.query_error(span, error))?
+            .ok_or_else(unknown)?;
+        if property == P::IsSigned {
+            Ok(MirConstant::Bool(value != 0))
+        } else {
+            Ok(MirConstant::Int(
+                i64::try_from(value).map_err(|_| overflow())?,
+            ))
+        }
     }
 
     /// Compute the name of a type (for TypeProperty lowering)
@@ -6256,61 +6281,6 @@ impl LoweringContext {
                 Text::from(ty.kind.primitive_name().unwrap())
             }
             _ => Text::from("<unknown>"),
-        }
-    }
-
-    /// Compute the minimum value constant for numeric types
-    fn compute_type_min_constant(&self, ty: &verum_ast::ty::Type) -> MirConstant {
-        use verum_ast::ty::TypeKind;
-        match &ty.kind {
-            TypeKind::Int => MirConstant::Int(i64::MIN),
-            TypeKind::Float => MirConstant::Float(f64::MIN),
-            TypeKind::Path(path) => {
-                if let Some(ident) = path.as_ident() {
-                    match ident.as_str() {
-                        "I8" => MirConstant::Int(i8::MIN as i64),
-                        "I16" => MirConstant::Int(i16::MIN as i64),
-                        "I32" => MirConstant::Int(i32::MIN as i64),
-                        "I64" | "Int" => MirConstant::Int(i64::MIN),
-                        "U8" | "U16" | "U32" | "U64" | "UInt" => MirConstant::Int(0),
-                        "F32" => MirConstant::Float(f32::MIN as f64),
-                        "F64" | "Float" => MirConstant::Float(f64::MIN),
-                        _ => MirConstant::Undef,
-                    }
-                } else {
-                    MirConstant::Undef
-                }
-            }
-            _ => MirConstant::Undef,
-        }
-    }
-
-    /// Compute the maximum value constant for numeric types
-    fn compute_type_max_constant(&self, ty: &verum_ast::ty::Type) -> MirConstant {
-        use verum_ast::ty::TypeKind;
-        match &ty.kind {
-            TypeKind::Int => MirConstant::Int(i64::MAX),
-            TypeKind::Float => MirConstant::Float(f64::MAX),
-            TypeKind::Path(path) => {
-                if let Some(ident) = path.as_ident() {
-                    match ident.as_str() {
-                        "I8" => MirConstant::Int(i8::MAX as i64),
-                        "I16" => MirConstant::Int(i16::MAX as i64),
-                        "I32" => MirConstant::Int(i32::MAX as i64),
-                        "I64" | "Int" => MirConstant::Int(i64::MAX),
-                        "U8" => MirConstant::Int(u8::MAX as i64),
-                        "U16" => MirConstant::Int(u16::MAX as i64),
-                        "U32" => MirConstant::Int(u32::MAX as i64),
-                        "U64" | "UInt" => MirConstant::Int(i64::MAX), // Capped to i64::MAX
-                        "F32" => MirConstant::Float(f32::MAX as f64),
-                        "F64" | "Float" => MirConstant::Float(f64::MAX),
-                        _ => MirConstant::Undef,
-                    }
-                } else {
-                    MirConstant::Undef
-                }
-            }
-            _ => MirConstant::Undef,
         }
     }
 
@@ -9291,12 +9261,78 @@ impl LoweringContext {
 // Module Lowering
 // =============================================================================
 
+fn session_queries(session: &crate::Session) -> Result<QueryConfig, Diagnostic> {
+    let layout = session
+        .declaration_layout()
+        .map_err(|error| Diagnostic::simple_error(format!("unresolved target layout: {error}")))?
+        .ok_or_else(|| {
+            Diagnostic::simple_error(
+                "unresolved target layout: explicit target requires a verified machine layout",
+            )
+        })?;
+    Ok(QueryConfig::new("main")
+        .with_target(session.target_config().clone())
+        .with_target_layout(Some(layout)))
+}
+
+fn layout_member(name: &str) -> Option<verum_ast::TypeProperty> {
+    use verum_ast::TypeProperty;
+    TypeProperty::from_str(name)
+        .or_else(|| verum_vbc::type_layout::word_property(name))
+        .filter(|property| !matches!(property, TypeProperty::Name | TypeProperty::Id))
+}
+
+// Do not impose declaration collection on modules with no type queries.
+fn needs_declarations(module: &Module) -> Result<bool, Diagnostic> {
+    use verum_ast::visitor::{IterativeCallbacks, IterativeVisitor, VisitControl};
+    struct Probe(bool);
+    impl IterativeCallbacks for Probe {
+        fn enter_expr(&mut self, expr: &Expr) -> VisitControl {
+            self.0 |= matches!(
+                &expr.kind,
+                ExprKind::TypeProperty { .. } | ExprKind::Array(ArrayExpr::Repeat { .. })
+            ) || matches!(&expr.kind, ExprKind::Field{field,..} if layout_member(field.as_str()).is_some());
+            if self.0 {
+                VisitControl::Prune
+            } else {
+                VisitControl::Descend
+            }
+        }
+        fn enter_type(&mut self, ty: &Type) -> VisitControl {
+            self.0 |= matches!(&ty.kind, TypeKind::Array { .. });
+            if self.0 {
+                VisitControl::Prune
+            } else {
+                VisitControl::Descend
+            }
+        }
+    }
+    let mut scan = IterativeVisitor::new(Probe(false));
+    for item in &module.items {
+        scan.traverse_item(item).map_err(|_| {
+            Diagnostic::simple_error("MIR declaration scan exceeded its node limit")
+        })?;
+        if scan.inner().0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl LoweringContext {
     /// Lower a module to MIR
     pub fn lower_module(&mut self, module: &Module) -> Result<MirModule, Diagnostic> {
         let mut functions = List::new();
         let mut types = List::new();
         let globals = List::new();
+
+        self.extent_error = None;
+        self.type_registry = TypeRegistry::new();
+        self.queries = None;
+        if needs_declarations(module)? {
+            self.queries = Some(DeclarationQueries::new(self.query_config.clone(), Some(module))
+                .map_err(|error| self.query_error(module.span, error))?);
+        }
 
         // First pass: Register all type definitions in the type registry
         // This must happen before lowering functions so field/variant resolution works
@@ -9357,8 +9393,14 @@ impl LoweringContext {
         for item in module.items.iter() {
             match &item.kind {
                 ItemKind::Function(func) => {
-                    let mir_func = self.lower_function(func)?;
-                    functions.push(mir_func);
+                    if let Some(queries) = &mut self.queries {
+                        queries.select_function(Some(func));
+                    }
+                    let result = self.lower_function(func);
+                    if let Some(queries) = &mut self.queries {
+                        queries.select_function(None);
+                    }
+                    functions.push(result?);
                 }
                 ItemKind::Type(type_decl) => {
                     // Lower type definitions for MIR output
@@ -9410,6 +9452,9 @@ impl LoweringContext {
             }
         }
 
+        if let Some(index) = self.extent_error.take() {
+            return Err(self.diagnostics[index].clone());
+        }
         Ok(MirModule {
             name: format!("module_{}", module.file_id.raw()).into(),
             functions,
@@ -9525,17 +9570,27 @@ impl LoweringContext {
 /// MIR Lowering Phase
 pub struct MirLoweringPhase {
     stats: LoweringStats,
+    query_config: Option<QueryConfig>,
 }
 
 impl MirLoweringPhase {
+    /// Bind a verified execution machine before running the optional MIR pass.
+    pub fn for_session(session: &crate::Session) -> Result<Self, Diagnostic> {
+        Ok(Self { query_config: Some(session_queries(session)?), ..Self::new() })
+    }
+
     pub fn new() -> Self {
         Self {
+            query_config: None,
             stats: LoweringStats::default(),
         }
     }
 
     fn lower_modules(&mut self, modules: &[Module]) -> Result<List<MirModule>, List<Diagnostic>> {
         let mut ctx = LoweringContext::new();
+        if let Some(config) = &self.query_config {
+            ctx.query_config = config.clone();
+        }
         let mut mir_modules = List::new();
 
         for module in modules {
@@ -9581,6 +9636,13 @@ impl CompilationPhase for MirLoweringPhase {
 
         // Create mutable phase for statistics
         let mut phase = Self::new();
+        phase.query_config = self.query_config.clone();
+        if input.context.target_tier == super::ExecutionTier::Aot
+            && (phase.query_config.is_none() || !cfg!(feature = "aot"))
+        {
+            // An AOT tier alone does not identify a machine.
+            phase.query_config = Some(QueryConfig::new("main").with_target_layout(None));
+        }
 
         // Lower modules to MIR
         let mut mir_modules = phase.lower_modules(modules)?;

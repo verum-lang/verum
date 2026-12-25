@@ -481,7 +481,7 @@ impl VbcCodegen {
 
     /// Distinguish an actual primitive owner from a coincidental spelling
     /// before consulting unqualified constructor aliases or folding a count.
-    fn fixed_numeric_operand(
+    pub(super) fn fixed_numeric_operand(
         &self,
         base: &Expr,
         member: &str,
@@ -47652,7 +47652,7 @@ impl VbcCodegen {
     /// Resolve primitive constants with the same lexical precedence as
     /// lowercase properties. A type parameter, a value or a same-spelled
     /// nominal owns its fields; neither its spelling nor PTR alone suffices.
-    fn word_static_property(
+    pub(super) fn word_static_property(
         &self,
         receiver: &Expr,
         member: &str,

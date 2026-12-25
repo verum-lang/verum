@@ -58,6 +58,7 @@ mod scalar_capture;
 mod bootstrap_types;
 pub use bootstrap_types::BootstrapNominalCatalog;
 mod type_queries;
+pub use type_queries::DeclarationQueries;
 mod source_mounts;
 mod mount_filesystem;
 mod mount_traversal;
