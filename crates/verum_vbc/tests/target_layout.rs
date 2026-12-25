@@ -226,6 +226,59 @@ fn checked_field_arguments_keep_word_layout_only_in_the_executable_witness() {
 }
 
 #[test]
+fn inferred_word_array_results_keep_their_owned_mutable_projection() {
+    let ast = Parser::new(
+        r#"
+        fn snapshot<T>(input: &T) -> T {
+            let copied = *input;
+            copied
+        }
+        fn probe() -> Int {
+            let sizes: [USize; 2] = [13, 21];
+            let offsets: [ISize; 2] = [-8, 5];
+            let mut a = snapshot<[USize; 2]>(&sizes);
+            let mut b = snapshot<[ISize; 2]>(&offsets);
+            a[0] = 34;
+            b[1] = -1;
+            if sizes[0] != 13 || offsets[1] != 5 { return -1; }
+            if a[0] != 34 || a[1] != 21 || b[0] != -8 || b[1] != -1 { return -2; }
+            73
+        }
+    "#,
+    )
+    .parse_module()
+    .unwrap();
+    let image = VbcCodegen::new().compile_module(&ast).unwrap();
+    let wire = deserialize_module_validated(&serialize_module(&image).unwrap()).unwrap();
+    for layout in [
+        machine((2, 1), (4, 2)),
+        machine((4, 4), (4, 4)),
+        TargetLayout::VBC,
+    ] {
+        for module in [&image, &wire] {
+            run(module, layout, &[("probe", 73)]);
+        }
+    }
+}
+
+#[test]
+fn inferred_word_array_results_do_not_grant_mutation_through_a_shared_borrow() {
+    let ast = Parser::new(
+        r#"
+        fn observe<T>(input: &T) -> &T { input }
+        fn invalid(sizes: &[USize; 2]) {
+            let mut observed = observe<[USize; 2]>(sizes);
+            observed[0] = 34;
+        }
+    "#,
+    )
+    .parse_module()
+    .unwrap();
+    let error = VbcCodegen::new().compile_module(&ast).expect_err("shared array");
+    assert!(error.to_string().contains("no declared mutable projection"), "{error}");
+}
+
+#[test]
 fn passing_word_arguments_still_checks_the_declared_operand_and_sign() {
     for actual in ["UInt32", "ISize", "Bool", "Text"] {
         let source = format!(

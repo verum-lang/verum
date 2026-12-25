@@ -9,6 +9,18 @@ use crate::target_layout::TargetLayout;
 use crate::types::{CbgrTier, TypeDescriptor, TypeId, TypeKind, TypeRef};
 use verum_common::layout as abi;
 
+/// Target word properties lower directly to VBC. The archive dependency
+/// collector uses the same roster so constants do not seed unrelated modules.
+pub fn word_property(member: &str) -> Option<verum_ast::TypeProperty> {
+    use verum_ast::TypeProperty;
+    match member {
+        "MIN" | "min_value" => Some(TypeProperty::Min),
+        "MAX" | "max_value" => Some(TypeProperty::Max),
+        "BITS" => Some(TypeProperty::Bits),
+        _ => None,
+    }
+}
+
 /// Resolve a portable VM declaration layout, never a native ABI.
 pub fn query(module: &VbcModule, ty: &TypeRef, property: LayoutProperty) -> Option<u64> {
     query_with(ty, property, |id| module.get_type(id))

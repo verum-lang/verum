@@ -2718,9 +2718,7 @@ impl<'a> ArchiveCtxCache<'a> {
     ) -> Result<(), CtxLoadError> {
         let archive = self.archive();
         let mut harvest = Harvest::default();
-        for item in user_module.items.iter() {
-            collect_referenced_function_names(item, &mut harvest);
-        }
+        harvest.collect_scope(&user_module.items);
         let (mut wanted, _, glob_modules) = harvest.into_wanted();
         expand_glob_mounts_on_demand(&glob_modules, archive, &mut wanted);
         // TEXT-DEBUG-STATIC-1 wanted-pair: the codegen rewrites a
@@ -2913,9 +2911,7 @@ impl<'a> ArchiveCtxCache<'a> {
     ) -> Result<usize, CtxLoadError> {
         let archive = self.archive();
         let mut harvest = Harvest::default();
-        for item in user_module.items.iter() {
-            collect_referenced_function_names(item, &mut harvest);
-        }
+        harvest.collect_scope(&user_module.items);
         let (mut wanted, _, glob_modules) = harvest.into_wanted();
         expand_glob_mounts_on_demand(&glob_modules, archive, &mut wanted);
         if wanted.is_empty() {
@@ -3180,15 +3176,11 @@ impl<'a> ArchiveCtxCache<'a> {
             crate::pipeline::vbc_codegen::seed_reexport_type_aliases_from_index(codegen, &metadata);
         }
         let mut harvest = Harvest::default();
-        for item in user_module.items.iter() {
-            collect_referenced_function_names(item, &mut harvest);
-        }
+        harvest.collect_scope(&user_module.items);
         // T1126: the cog's sibling files, harvested into the SAME set.
         // A mount is a mount whichever file it sits in.
         for sib in sibling_modules {
-            for item in sib.items.iter() {
-                collect_referenced_function_names(item, &mut harvest);
-            }
+            harvest.collect_scope(&sib.items);
         }
         let (mut wanted, bare_method_seeds, glob_modules) = harvest.into_wanted();
         expand_glob_mounts_on_demand(&glob_modules, archive, &mut wanted);
@@ -5671,6 +5663,9 @@ fn harvest_names_in_pattern(
 /// reasoning was never applied.
 #[derive(Default)]
 pub(crate) struct Harvest {
+    /// Only free function calls in this lexical module are shadowed. A
+    /// sibling module, selector or qualified call has independent ownership.
+    local_functions: Option<verum_common::Shared<verum_common::Set<verum_common::Text>>>,
     /// Unqualified references and explicitly qualified paths.
     names: HashSet<String>,
     /// A binding shadows a value but never a selector on a receiver.
@@ -5684,6 +5679,22 @@ pub(crate) struct Harvest {
 }
 
 impl Harvest {
+    fn collect_scope(&mut self, items: &[verum_ast::Item]) {
+        let mut defined = verum_common::Set::new();
+        for item in items {
+            if let verum_ast::ItemKind::Function(function) = &item.kind
+                && function.body.is_some()
+            {
+                defined.insert(function.name.name.clone());
+            }
+        }
+        let previous = self.local_functions.replace(verum_common::Shared::new(defined));
+        for item in items {
+            collect_referenced_function_names(item, self);
+        }
+        self.local_functions = previous;
+    }
+
     fn insert(&mut self, name: String) -> bool {
         self.names.insert(name)
     }
@@ -5792,9 +5803,7 @@ fn collect_referenced_function_names(
         // so it is not nesting as such but the multi-file assembly).
         ItemKind::Module(decl) => {
             if let verum_common::Maybe::Some(items) = &decl.items {
-                for item in items.iter() {
-                    collect_referenced_function_names(item, out);
-                }
+                out.collect_scope(items);
             }
         }
         // NO WILDCARD, DELIBERATELY (T1126).
@@ -5869,7 +5878,10 @@ fn harvest_names_in_function(
     // by block. The case that costs: a name bound somewhere in the body AND
     // genuinely referring to a stdlib symbol elsewhere in the same body. It
     // fails LOUDLY (an undefined-name diagnostic), never silently.
-    let mut local = Harvest::default();
+    let mut local = Harvest {
+        local_functions: out.local_functions.clone(),
+        ..Harvest::default()
+    };
     let mut bound: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for param in func.params.iter() {
@@ -6451,7 +6463,12 @@ fn harvest_names_in_expr(
         }
         ExprKind::NamedArg { value, .. } => harvest_names_in_expr(value, out),
         ExprKind::Call { func, type_args, args } => {
-            harvest_names_in_expr(func, out);
+            let local = matches!(&func.kind, ExprKind::Path(path)
+                if path.as_ident().is_some_and(|name| out.local_functions.as_ref()
+                    .is_some_and(|functions| functions.contains(&name.name))));
+            if !local {
+                harvest_names_in_expr(func, out);
+            }
             for ga in type_args.iter() {
                 harvest_names_in_generic_arg(ga, out);
             }
@@ -6507,6 +6524,15 @@ fn harvest_names_in_expr(
             }
         }
         ExprKind::Field { expr, field } => {
+            // These source declarations are lowered by the target layout
+            // resolver. Neither MIN/MAX/BITS nor the host archive's 64-bit
+            // constants implement a target word property.
+            if matches!(&expr.kind, ExprKind::Path(path)
+                if path.as_ident().is_some_and(|id| verum_common::well_known_types::type_names::is_pointer_width_integer_type(id.as_str())))
+                && verum_vbc::type_layout::word_property(field.name.as_str()).is_some()
+            {
+                return;
+            }
             // Harvest `<base>.<field>` for associated-const access like
             // `Int.MIN` — mirrors the MethodCall arm's `Type.method`
             // harvest above. Without this, a `Type.CONST` field access is
@@ -6828,6 +6854,11 @@ fn harvest_names_in_type(
 ) {
     use verum_ast::ty::TypeKind;
     match &ty.kind {
+        // Word types parse as paths, unlike Int. A bare signature or
+        // annotation is not a request to load all the scalar's methods.
+        TypeKind::Path(path) if path.as_ident().is_some_and(|id|
+            verum_common::well_known_types::type_names::is_pointer_width_integer_type(id.as_str())
+        ) => {}
         TypeKind::Path(path) => harvest_names_in_path(path, out),
         TypeKind::Generic { base, args } => {
             harvest_names_in_type(base, out);

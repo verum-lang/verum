@@ -9996,6 +9996,28 @@ impl VbcCodegen {
         Ok(output)
     }
 
+    /// Project a checked source argument into the executable CallG slot. Use
+    /// the same projection when checking that call's result against its source.
+    pub(super) fn retain_call_word_witness(
+        &self, witness: &mut crate::types::TypeRef, argument: &verum_ast::ty::GenericArg,
+    ) {
+        use crate::types::TypeRef;
+        if !matches!(witness, TypeRef::Concrete(_) | TypeRef::Array { .. }) { return; }
+        let projected;
+        let source = match argument {
+            verum_ast::ty::GenericArg::Type(ty) => ty,
+            _ => {
+                let Some(ty) = argument.type_for_declared_slot() else { return };
+                projected = ty;
+                &projected
+            }
+        };
+        crate::type_layout::retain_word_witness(witness, source, |name| {
+            !self.ctx.generic_type_params.contains(name)
+                && self.current_source_substitution.get(name).is_none()
+        });
+    }
+
     /// Apply source arguments to their declaration-owned slots after inference.
     /// Explicit arguments win over enclosing return hints; holes can only use
     /// the matching structural expected type, never an unrelated positional slot.
@@ -10094,20 +10116,7 @@ impl VbcCodegen {
             for (argument, slot) in explicit.iter().zip(&info.explicit_type_param_ids) {
                 let Some(id) = slot else { continue };
                 let Some(witness) = bindings.get_mut(&id.0) else { continue };
-                if !matches!(witness, TypeRef::Concrete(_) | TypeRef::Array { .. }) { continue; }
-                let projected;
-                let source = match argument {
-                    GenericArg::Type(ty) => ty,
-                    _ => {
-                        let Some(ty) = argument.type_for_declared_slot() else { continue };
-                        projected = ty;
-                        &projected
-                    }
-                };
-                crate::type_layout::retain_word_witness(witness, source, |name| {
-                    !self.ctx.generic_type_params.contains(name)
-                        && self.current_source_substitution.get(name).is_none()
-                });
+                self.retain_call_word_witness(witness, argument);
             }
         }
         let result: Vec<TypeRef> = info
@@ -47611,13 +47620,7 @@ impl VbcCodegen {
         scope: Option<&str>,
         inspect_runtime_bindings: bool,
     ) -> Option<(verum_ast::Type, verum_ast::TypeProperty)> {
-        use verum_ast::TypeProperty;
-        let property = match member {
-            "MIN" | "min_value" => TypeProperty::Min,
-            "MAX" | "max_value" => TypeProperty::Max,
-            "BITS" => TypeProperty::Bits,
-            _ => return None,
-        };
+        let property = crate::type_layout::word_property(member)?;
         let ty = self.declaration_property_operand_in_scope(receiver, scope, inspect_runtime_bindings)?;
         let verum_ast::TypeKind::Path(path) = &ty.kind else { return None };
         let name = path.as_ident()?.as_str();

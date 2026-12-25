@@ -730,12 +730,26 @@ impl VbcCodegen {
         // Its old binding cannot contradict the actual selected call's
         // witness, even when it appears to bind every result parameter.
         let witnesses = match op {
-            Instruction::CallG { type_args, .. } => {
-                if info.type_param_ids.len() != type_args.len() { return None; }
-                for (id, witness) in info.type_param_ids.iter().zip(type_args) {
-                    if substitution.get(*id).is_some_and(|bound| bound != witness) { return None; }
+            Instruction::CallG { type_args: emitted, .. } => {
+                if info.type_param_ids.len() != emitted.len() { return None; }
+                let mut explicit_by_slot = None;
+                for (id, witness) in info.type_param_ids.iter().zip(emitted) {
+                    let Some(bound) = substitution.get(*id) else { continue };
+                    if bound == witness { continue; }
+                    // Only the written argument for this exact slot can explain
+                    // a word-layout marker. Preserve the source substitution for
+                    // the result, including its reference and array structure.
+                    if info.nominal_constructor_type().is_some() { return None; }
+                    let explicit = explicit_by_slot.get_or_insert_with(|| {
+                        info.explicit_type_param_ids.iter().zip(type_args)
+                            .filter_map(|(slot, arg)| slot.map(|slot| (slot, arg)))
+                            .collect::<verum_common::Map<_, _>>()
+                    });
+                    let mut projected = bound.clone();
+                    self.retain_call_word_witness(&mut projected, explicit.get(id)?);
+                    if &projected != witness { return None; }
                 }
-                Some(type_args)
+                Some(emitted)
             }
             _ => None,
         };
@@ -751,7 +765,9 @@ impl VbcCodegen {
         if params.len() != source_args.len() { return None; }
         let result = self.source_call_result(info, None, type_args, source_args, None, depth)?;
         for (id, witness) in info.type_param_ids.iter().zip(witnesses) {
-            substitution.bind(*id, witness.clone());
+            if substitution.get(*id).is_none() {
+                substitution.bind(*id, witness.clone());
+            }
         }
         (super::constructor_types::fully_bound(&return_type, &substitution)
             && result == substitution.apply(&return_type).ok()?).then_some(result)
