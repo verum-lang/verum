@@ -1,11 +1,10 @@
 // @test: run-interpreter
 // @tier: 0
 // @level: L0
-// @tags: vbc, generics, call_v, call_c, protocol, dynamic
+// @tags: vbc, generics, call_v, protocol, dynamic
 // @timeout: 5000
 //
-// Test: CALL_V (virtual dispatch), CALL_C (inline cached)
-// Verifies protocol-based dynamic dispatch
+// Test: protocol-based virtual dispatch
 
 // =============================================================================
 // Protocol definitions

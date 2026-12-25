@@ -944,17 +944,6 @@ fn write_instruction(
             vtable_slot,
             reg_range(args)
         ),
-        CallC {
-            dst,
-            cache_id,
-            args,
-        } => write!(
-            out,
-            "CALL_C    {}, cache={} {}",
-            r(dst),
-            cache_id,
-            reg_range(args)
-        ),
         // ── Autodiff ──
         GradBegin {
             scope_id,

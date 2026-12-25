@@ -43,7 +43,7 @@ vbc/
 │
 ├── generics/              # Opcodes 0x80-0x8F
 │   ├── 001_generic_functions.vr   # CALL_G, INSTANTIATE, SIZE_OF_G
-│   └── 002_virtual_dispatch.vr    # CALL_V, CALL_C, protocols
+│   └── 002_virtual_dispatch.vr    # Protocol-based virtual dispatch
 │
 ├── pattern-matching/      # Opcodes 0x90-0x9F
 │   ├── 001_variants.vr            # IS_VAR, AS_VAR, MAKE_VARIANT

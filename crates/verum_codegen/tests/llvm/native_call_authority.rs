@@ -60,6 +60,38 @@ fn recovery_keeps_the_uses_of_the_selected_callee_and_handler() {
 }
 
 #[test]
+fn native_lowering_rejects_a_cache_slot_even_if_it_names_a_real_callee() {
+    use verum_vbc::{Instruction, VbcError, bytecode, deserialize, serialize};
+
+    let source = compile(
+        "fn probe(value: Int) -> Int { later(value) + 1 } fn later(value: Int) -> Int { value + 7 }",
+    );
+    let bytes = serialize::serialize_module(&source).unwrap();
+    let mut wire = deserialize::deserialize_module_validated(&bytes).unwrap();
+    let context = Context::create();
+    let lower = |module: &VbcModule| {
+        VbcToLlvmLowering::new(&context, LoweringConfig::debug("call_wire").with_debug_info(false))
+            .lower_module(module)
+    };
+    lower(&wire).expect("ordinary direct call must lower from wire");
+
+    let caller = &wire.functions[id(&wire, "probe") as usize];
+    let mut pc = caller.bytecode_offset as usize;
+    let end = pc + caller.bytecode_length as usize;
+    let site = loop {
+        assert!(pc < end, "expected direct call to later");
+        let site = pc;
+        let instruction = bytecode::decode_instruction(&wire.bytecode[..end], &mut pc).unwrap();
+        if matches!(instruction, Instruction::Call { func_id, .. } if func_id == id(&wire, "later")) {
+            break site;
+        }
+    };
+    wire.bytecode[site] = 0x82;
+    let error = lower(&wire).unwrap_err().to_string();
+    assert!(error.contains(&VbcError::InvalidOpcode(0x82).to_string()), "{error}");
+}
+
+#[test]
 fn native_receipts_follow_forward_calls_and_actual_result_words() {
     let vbc = compile(
         "fn probe(value: Int) -> Int { later(value) } fn later(value: Int) -> Int { value + 7 }",

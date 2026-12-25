@@ -707,9 +707,7 @@ impl<'a> Validator<'a> {
     /// the type-checker / codegen pipeline would never produce. Catches:
     ///
     ///  * Out-of-range `FunctionId` in `Call` / `TailCall` / `CallG`
-    ///  / `CallC` — would cause `FunctionNotFound` at execution time
-    ///  in the well-defined case; here we catch it before any code
-    ///  runs.
+    ///    fail before any code runs.
     ///  * Out-of-range register references — would write past the
     ///  function's register file, corrupting an adjacent frame.
     ///  * Branch offsets that fall outside the function's bytecode
@@ -1934,16 +1932,6 @@ impl<'a> Validator<'a> {
                 if let Some(target) = self.call_target(*func_id, function_count) {
                     self.check_call_arity(target, args.count as u32, &func_name);
                 }
-                self.check_reg_range(*args, max_reg, &func_name);
-            }
-            // CallC: `cache_id` is an inline-cache slot, not a
-            // function-table index — only validate registers.
-            Instruction::CallC {
-                dst,
-                cache_id: _,
-                args,
-            } => {
-                self.check_reg(*dst, max_reg, &func_name);
                 self.check_reg_range(*args, max_reg, &func_name);
             }
             // CallM uses method_id which is a string-id (the bare

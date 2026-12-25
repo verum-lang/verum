@@ -2241,7 +2241,6 @@ fn step_state<'ctx>(
         I::AtomicLoad { dst, .. }
         | I::AtomicCas { dst, .. }
         | I::CallV { dst, .. }
-        | I::CallC { dst, .. }
         | I::CallR { dst, .. }
         | I::IsType { dst, .. }
         | I::LoadF { dst, .. }

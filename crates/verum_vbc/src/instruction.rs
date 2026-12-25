@@ -161,9 +161,32 @@ impl RegRange {
     }
 }
 
+// Define the wire discriminants and checked decoder together. A retired
+// byte must never become a different opcode or an invalid enum value.
+macro_rules! define_opcodes {
+    ($(#[$attr:meta])* pub enum $name:ident {
+        $($(#[$doc:meta])* $variant:ident = $byte:literal,)*
+    }) => {
+        $(#[$attr])*
+        pub enum $name {
+            $($(#[$doc])* $variant = $byte,)*
+        }
+
+        impl $name {
+            /// Decode a top-level opcode. Unassigned bytes have no instruction.
+            #[inline]
+            pub const fn from_byte(byte: u8) -> Option<Self> {
+                match byte {
+                    $($byte => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+define_opcodes! {
 /// VBC opcode enumeration.
-///
-/// All 256 opcodes are defined here, organized by category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Opcode {
@@ -552,8 +575,8 @@ pub enum Opcode {
     CallG = 0x80,
     /// Virtual dispatch.
     CallV = 0x81,
-    /// Inline cached call.
-    CallC = 0x82,
+    // 0x82 permanently retired. A cache slot cannot identify a callee.
+    // Keep call-site caches out of the wire format.
     /// Size of generic type.
     SizeOfG = 0x83,
     /// Align of generic type.
@@ -953,6 +976,7 @@ pub enum Opcode {
     /// Format: `[0xFD] [sub_opcode:u8] [operands...]`
     MlExtended = 0xFD,
     // 0xFE + 0xFF: free (Phase 4 reclaim — were TensorFull / TensorFromSlice)
+}
 }
 
 // ============================================================================
@@ -9984,8 +10008,7 @@ impl TextSubOpcode {
     }
 }
 
-// Compile-time assertion: Opcode must have exactly 256 variants (one per u8 value).
-// If this fails, from_byte's transmute is unsound.
+// Keep the single-byte representation of top-level opcodes.
 const _: () = {
     // The enum must be exactly 1 byte (u8-sized)
     assert!(
@@ -10636,30 +10659,6 @@ impl ExtendedSubOpcode {
 }
 
 impl Opcode {
-    /// Creates an opcode from a byte value.
-    ///
-    /// # Safety invariant
-    ///
-    /// Phase 4 of the sub-opcode refactor reclaimed bytes 0xF0-0xF7,
-    /// 0xFE, and 0xFF (the legacy top-level Tensor* opcodes).  T0852
-    /// re-populated 0xF0-0xF3 with the family gateways (TimeExtended /
-    /// SysExtended / MachExtended / SyncExtended); 0xF4-0xF7, 0xFE and
-    /// 0xFF remain reclaimed and map to `Opcode::Unreachable` — the
-    /// closest existing sentinel — which the decoder catches via the
-    /// match-all path returning `Instruction::Unreachable`.  When a
-    /// future opcode reuses one of the reclaimed bytes, remove that
-    /// range from the explicit guard below.
-    pub fn from_byte(byte: u8) -> Self {
-        if matches!(byte, 0xF4..=0xF7 | 0xFE | 0xFF) {
-            return Opcode::Unreachable;
-        }
-        // SAFETY: every byte outside the reclaimed range above maps to
-        // a valid `Opcode` variant.  Verified by (1) the compile-time
-        // size assertion above, (2) the enum definition assigning
-        // every byte in 0x00..=0xF3, 0xF8..=0xFD a variant.
-        unsafe { std::mem::transmute(byte) }
-    }
-
     /// Returns the byte value of this opcode.
     pub fn to_byte(self) -> u8 {
         self as u8
@@ -10788,7 +10787,6 @@ impl Opcode {
             // Generic + Variant (0x80-0x8F)
             Opcode::CallG => "CALL_G",
             Opcode::CallV => "CALL_V",
-            Opcode::CallC => "CALL_C",
             Opcode::SizeOfG => "SIZE_OF_G",
             Opcode::AlignOfG => "ALIGN_OF_G",
             Opcode::Instantiate => "INSTANTIATE",
@@ -10945,7 +10943,6 @@ impl Opcode {
                 | Opcode::CallR
                 | Opcode::CallG
                 | Opcode::CallV
-                | Opcode::CallC
         )
     }
 
@@ -11950,16 +11947,6 @@ pub enum Instruction {    // ===================================================
         /// Argument registers (excluding receiver).
         args: RegRange,
     },
-    /// Inline cached call.
-    CallC {
-        /// Destination register for return value.
-        dst: Reg,
-        /// Inline cache identifier.
-        cache_id: u32,
-        /// Argument registers.
-        args: RegRange,
-    },
-
     // ========================================================================
     // Pattern Matching
     // ========================================================================
@@ -15498,16 +15485,11 @@ mod tests {
     #[test]
     fn test_opcode_roundtrip() {
         for byte in 0..=255u8 {
-            // Phase 4: bytes 0xF0-0xF7, 0xFE, 0xFF were reclaimed
-            // (legacy Tensor* opcodes deleted).  `from_byte` maps
-            // them to `Unreachable` rather than transmuting into an
-            // invalid discriminant; the roundtrip on those bytes is
-            // therefore lossy by design and excluded.
-            if matches!(byte, 0xF4..=0xF7 | 0xFE | 0xFF) {
-                assert_eq!(Opcode::from_byte(byte), Opcode::Unreachable);
+            if matches!(byte, 0x82 | 0xF4..=0xF7 | 0xFE | 0xFF) {
+                assert_eq!(Opcode::from_byte(byte), None);
                 continue;
             }
-            let op = Opcode::from_byte(byte);
+            let op = Opcode::from_byte(byte).unwrap();
             assert_eq!(op.to_byte(), byte);
         }
     }
@@ -15585,9 +15567,9 @@ mod tests {
 
     #[test]
     fn test_opcode_from_byte() {
-        assert_eq!(Opcode::from_byte(0x00), Opcode::Mov);
-        assert_eq!(Opcode::from_byte(0x50), Opcode::Jmp);
-        assert_eq!(Opcode::from_byte(0xFC), Opcode::TensorExtended);
+        assert_eq!(Opcode::from_byte(0x00), Some(Opcode::Mov));
+        assert_eq!(Opcode::from_byte(0x50), Some(Opcode::Jmp));
+        assert_eq!(Opcode::from_byte(0xFC), Some(Opcode::TensorExtended));
     }
 
     #[test]
@@ -15657,7 +15639,6 @@ mod tests {
         assert!(Opcode::CallClosure.is_call());
         assert!(Opcode::CallG.is_call());
         assert!(Opcode::CallV.is_call());
-        assert!(Opcode::CallC.is_call());
         assert!(!Opcode::Ret.is_call());
         assert!(!Opcode::Jmp.is_call());
 

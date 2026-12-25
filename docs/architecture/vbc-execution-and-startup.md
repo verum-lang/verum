@@ -136,14 +136,13 @@ the same logical operands. Keep operation semantics explicit and reviewable.
 Require coverage for every registered opcode and intrinsic. An unknown or
 unbound instruction must fail with the function, PC and reason.
 
-An example found by static inspection is `CallC` (T6112). In
-`bytecode.rs` the encoding is destination, cache ID and argument range.
-`validate.rs` treats the ID as a slot. The handler in
-`dispatch_table/handlers/calls.rs` reads a function ID and one extra byte,
-while `verum_codegen/src/llvm/instruction.rs` uses the ID as a function.
-Reachability from a real source program still needs confirmation. Resolve
-the authoritative target and wire semantics before specializing calls.
-A performance hint can never determine which function executes.
+Top-level byte `0x82` is permanently retired (T6112). The former `CallC`
+encoded a cache slot without identifying an authorized callee. Keep
+specialization data outside executable bytecode. A direct `Call` still
+identifies the function, and a method call still requires resolution of
+the receiver and implementation. Decoders reject the retired opcode at
+its own byte offset, even if the following bytes form valid operands for
+a direct call. Extended instructions have independent sub-opcode spaces.
 
 ### 2. Reduce work before dispatch
 

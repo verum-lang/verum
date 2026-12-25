@@ -45,7 +45,7 @@ pub(super) mod comparison;
 // Control flow + logic (0x50-0x5F subset: jumps, returns, logic)
 pub(super) mod control_flow;
 
-// Call operations (0x5B-0x5F, 0x80-0x82, 0x8A)
+// Call operations (0x5B-0x5F, 0x80-0x81, 0x8A)
 pub(super) mod calls;
 
 // High-level Rust intercepts for shell-runtime calls (sh_check, sh).

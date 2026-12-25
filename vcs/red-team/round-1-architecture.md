@@ -157,7 +157,7 @@ against the module's tables.
 **Implementation:** linear walk over each function's bytecode region
 via `decode_instruction`; per-instruction validation via a
 `match instr` that pattern-matches on the high-value variants
-(Call/TailCall/CallG/CallC/CallM/CallV/CallR/CallClosure/LoadK/Jmp/
+(Call/TailCall/CallG/CallM/CallV/CallR/CallClosure/LoadK/Jmp/
 JmpIf/JmpNot/JmpCmp).  Cost is O(N) in total instruction count.
 Skip via `ValidationOptions::skip_bytecode_validation = true` for
 trusted-source loads (e.g. self-emitted bytecode in the same

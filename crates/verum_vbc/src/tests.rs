@@ -597,15 +597,9 @@ fn test_validate_invalid_type_reference() {
 // ============================================================================
 
 #[test]
-fn test_opcode_all_values_valid() {
-    // Ensure every byte value either maps to a live opcode (round-trip
-    // preserved) or to the Phase-4-reclaimed sentinel `Unreachable`
-    // (lossy by design — see `Opcode::from_byte` doc comment).
+fn test_opcode_roundtrips_preserve_declared_bytes() {
     for byte in 0..=255u8 {
-        let op = Opcode::from_byte(byte);
-        if matches!(byte, 0xF4..=0xF7 | 0xFE | 0xFF) {
-            assert_eq!(op, Opcode::Unreachable);
-        } else {
+        if let Some(op) = Opcode::from_byte(byte) {
             assert_eq!(op.to_byte(), byte);
         }
     }

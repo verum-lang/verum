@@ -1,7 +1,7 @@
 //! Call operation handlers for VBC interpreter dispatch.
 //!
 //! Handles: Call (0x5B), CallR (0x5F), CallG (0x80), CallV (0x81),
-//! CallC (0x82), CallClosure (0x5E), TailCall (0x5C), NewClosure (0x8A)
+//! CallClosure (0x5E), TailCall (0x5C), NewClosure (0x8A)
 
 use super::super::super::autodiff_record::{propagate_arg, propagate_tail_args};
 use super::super::super::error::{InterpreterError, InterpreterResult};
@@ -1002,70 +1002,6 @@ pub(super) fn get_builtin_type_id(val: Value) -> TypeId {
     } else {
         TypeId::PTR
     }
-}
-
-/// CallC (0x82) - Inline cached call.
-///
-/// Uses a cache slot to speed up repeated calls to the same target.
-pub(in super::super) fn handle_call_cached(
-    state: &mut InterpreterState,
-) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let func_id = FunctionId(read_varint(state)? as u32);
-    let _cache_slot = read_u8(state)?; // Cache slot for PIC (optimization, ignored in interpreter)
-    let args = read_reg_range(state)?;
-
-    // Get function descriptor — extract needed fields to release borrow
-    let func = state
-        .module
-        .get_function(func_id)
-        .ok_or(InterpreterError::FunctionNotFound(func_id))?;
-    let bytecode_length = func.bytecode_length;
-    let has_intrinsic_marker = func.intrinsic_name.is_some();
-    let declared_intrinsic = func.requires_intrinsic_implementation();
-    let reg_count = func.register_count;
-
-    // Intercept external/intrinsic functions with no bytecode body
-    if declared_intrinsic || (bytecode_length == 0 && !has_intrinsic_marker) {
-        let caller_base = state.reg_base();
-        if let Some(result) = try_dispatch_intrinsic_function(
-            state,
-            func_id,
-            dst,
-            args.start,
-            args.count,
-            caller_base,
-        )? {
-            state.set_reg(dst, result);
-            return Ok(DispatchResult::Continue);
-        }
-    }
-
-    let return_pc = state.pc();
-    let caller_base = state.reg_base();
-
-    // Push new frame
-    let new_base = state
-        .call_stack
-        .push_frame(func_id, reg_count, return_pc, dst)?;
-
-    // Allocate registers for new frame
-    state.registers.push_frame(reg_count);
-
-    // Copy arguments from caller to callee
-    for i in 0..args.count {
-        let src = Reg(args.start.0 + i as u16);
-        let dst_reg = Reg(i as u16);
-        let arg_value = state.registers.get(caller_base, src);
-        state.registers.set(new_base, dst_reg, arg_value);
-        propagate_arg(state, caller_base, src, new_base, dst_reg);
-    }
-
-    // Reset PC to start of function
-    state.set_pc(0);
-
-    state.record_call();
-    Ok(DispatchResult::Continue)
 }
 
 /// Call closure: `dst = closure(args...)`

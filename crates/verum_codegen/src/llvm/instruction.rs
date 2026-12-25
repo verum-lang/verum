@@ -7970,46 +7970,6 @@ fn lower_instruction_impl<'ctx>(
         }
 
         // ====================================================================
-        // CallC: Inline Cached Call
-        // ====================================================================
-        Instruction::CallC {
-            dst,
-            cache_id,
-            args,
-        } => {
-            // Inline cached call — same as Call for AOT (caching is interpreter optimization)
-            let func_id = *cache_id;
-            let vbc_mod = ctx
-                .vbc_module()
-                .or_internal("CallC requires VBC module")?;
-            let func_info = vbc_mod.get_function(FunctionId(func_id)).or_internal_else(|| format!("CallC: function {} not found", func_id))?;
-            let func_name = vbc_mod.get_string(func_info.name).unwrap_or("<unknown>");
-            let llvm_fn = ctx.get_module().get_function(func_name).or_internal_else(|| format!(
-                    "CallC: LLVM function '{}' not found",
-                    func_name
-                ))?;
-            let arg_vals: Vec<BasicMetadataValueEnum> = args
-                .iter()
-                .enumerate()
-                .filter_map(|(i, r)| {
-                    ctx.get_register(r.0).ok().map(|v| {
-                        as_i64(ctx, v, &format!("callc_arg{}", i))
-                            .map(|iv| iv.into())
-                            .unwrap_or(v.into())
-                    })
-                })
-                .collect();
-            let result = ctx
-                .builder()
-                .build_call(llvm_fn, &arg_vals, "callc")
-                .or_llvm_err()?;
-            if let Some(val) = result.try_as_basic_value().basic() {
-                ctx.set_register(dst.0, val);
-            }
-            Ok(())
-        }
-
-        // ====================================================================
         // Generator Operations
         // ====================================================================
         Instruction::GenCreate { dst, func_id, args } => {

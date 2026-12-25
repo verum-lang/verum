@@ -173,7 +173,6 @@ fn overwrites_register(op: &Instruction, target: verum_vbc::Reg) -> bool {
         | I::CallM { dst, .. }
         | I::CallG { dst, .. }
         | I::CallV { dst, .. }
-        | I::CallC { dst, .. }
         | I::CallR { dst, .. }
         | I::CallClosure { dst, .. }
         | I::CallClosureTyped { dst, .. }

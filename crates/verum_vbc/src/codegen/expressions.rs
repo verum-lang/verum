@@ -3402,8 +3402,7 @@ impl VbcCodegen {
             });
             return Ok(Some(dest));
         }
-        // Function-reference shape — load the func_id as an Int the
-        // caller can dispatch through `CallV` / `CallC` later.
+        // The function-reference form returns the resolved ID as an Int.
         let dest = self.ctx.alloc_temp();
         self.ctx.emit(Instruction::LoadI {
             dst: dest,

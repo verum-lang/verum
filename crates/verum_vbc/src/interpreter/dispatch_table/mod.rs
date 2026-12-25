@@ -109,7 +109,7 @@ use handlers::string_ops::{handle_char_to_str, handle_concat, handle_to_string};
 
 // Call operations
 use handlers::calls::{
-    handle_call, handle_call_cached, handle_call_closure, handle_call_generic,
+    handle_call, handle_call_closure, handle_call_generic,
     handle_call_indirect, handle_call_virtual, handle_new_closure, handle_tail_call_op,
 };
 
@@ -378,7 +378,7 @@ const fn build_dispatch_table() -> [Handler; 256] {
     // ========================================================================
     table[0x80] = handle_call_generic; // CallG = 0x80 (generic function call)
     table[0x81] = handle_call_virtual; // CallV = 0x81 (virtual dispatch)
-    table[0x82] = handle_call_cached; // CallC = 0x82 (inline cached call)
+    // 0x82 is retired. The default handler reports InvalidOpcode at the call site.
     table[0x83] = handle_size_of; // SizeOfG = 0x83 (size of generic type)
     table[0x84] = handle_align_of; // AlignOfG = 0x84 (align of generic type)
     table[0x85] = handle_specialize; // Instantiate = 0x85 (instantiate generic)
