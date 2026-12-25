@@ -34,6 +34,9 @@ adding any new indirection.
 
 ## Size and cost model
 
+The [macOS packaging experiment](runtime-qualification.md) measures a
+distribution copy with a matching external symbol file and the full VM.
+
 Local release build 62, revision `576386d6ef61e4f96afbfdd6353298776c8fb16d`,
 `aarch64-apple-darwin`, LLVM 23.1.8, workspace release profile.
 Executable SHA-256
