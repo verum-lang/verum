@@ -629,19 +629,19 @@ fn probe() -> Int {{
         .expect("probe instructions");
     // By-value self receives exactly one checked read. Passing the address
     // into the scalar ABI or performing a second read is equally incorrect.
-    let reads: List<_> = instructions.iter().enumerate().filter_map(|(pc, instruction)| {
-        match instruction {
-            Instruction::Deref { dst, ref_reg } => Some((pc, *dst, *ref_reg)),
-            _ => None,
-        }
-    }).collect();
-    let [(pc, value, reference)] = reads.as_slice() else {
-        panic!("expected one managed scalar read: {instructions:?}");
-    };
-    assert!(instructions[..*pc].iter().any(|i|
-        matches!(i, Instruction::ChkRef { ref_reg } if ref_reg == reference)), "{instructions:?}");
-    assert!(instructions[*pc + 1..].iter().any(|i| matches!(i, Instruction::CallM { method_id, receiver, .. }
-        if receiver == value && module.get_string(verum_vbc::StringId(*method_id))
+    let producer = module.find_function_by_name("numeric_owner.borrowed").expect("borrowed producer");
+    assert_eq!(instructions.iter().filter(|i| matches!(i, Instruction::Deref { .. })).count(),
+        1, "expected one managed scalar read: {instructions:?}");
+    assert!(instructions.windows(6).any(|chain| matches!(chain, [
+        Instruction::Call { dst: returned, func_id, .. },
+        Instruction::Mov { dst: binding, src },
+        Instruction::ChkRef { ref_reg: checked },
+        Instruction::Deref { dst: value, ref_reg },
+        Instruction::CloneTyped { dst: owned, src: copied, type_ref },
+        Instruction::CallM { method_id, receiver, .. },
+    ] if *func_id == producer.0 && src == returned && checked == binding && ref_reg == checked
+        && copied == value && *type_ref == verum_vbc::TypeRef::Concrete(verum_vbc::TypeId::U64)
+        && receiver == owned && module.get_string(verum_vbc::StringId(*method_id))
             == Some("numeric_owner.USize.to_be_bytes"))), "{instructions:?}");
     assert!(!instructions.iter().any(|i| matches!(i, Instruction::MemExtended { sub_op, .. }
         if *sub_op == verum_vbc::instruction::MemSubOpcode::DerefValue as u8)), "{instructions:?}");

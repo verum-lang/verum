@@ -19435,17 +19435,41 @@ impl VbcCodegen {
         // NOT from func_info. When there are multiple impl blocks for the same method
         // (e.g., multiple FromResidual implementations for Result), the func_info might
         // contain param_names from a different impl block that overwrote the registration.
-        // Generate placeholder names for parameters whose names can't be extracted
-        // (e.g., complex patterns in extern functions)
-        let params_with_mutability: Vec<(String, bool)> = func
+        // An owned parameter needs a real binding inventory before the
+        // prologue. An ABI placeholder cannot establish ownership of the
+        // individual fields of a destructuring pattern, even in an empty body.
+        let owns_parameters = func.body.is_some() && !func_info.is_generator;
+        let mut discarded = verum_common::List::new();
+        let mut params_with_mutability: Vec<(String, bool)> = func
             .params
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                self.extract_param_name_and_mutable(p)
-                    .unwrap_or_else(|| (format!("_arg{}", i), false))
+                use verum_ast::{FunctionParamKind, PatternKind};
+                if owns_parameters && let FunctionParamKind::Regular { pattern, .. } = &p.kind {
+                    let mut binding = pattern;
+                    while let PatternKind::Paren(inner) = &binding.kind {
+                        binding = inner;
+                    }
+                    return match &binding.kind {
+                        PatternKind::Ident { by_ref: false, mutable, name, subpattern: None }
+                            if name.as_str() != "_" => Ok((name.name.to_string(), *mutable)),
+                        // The parser can also retain a bare '_' as an identifier.
+                        // Discards own separate slots, inaccessible from source.
+                        PatternKind::Wildcard | PatternKind::Ident { by_ref: false, subpattern: None, .. } => {
+                            discarded.push(i);
+                            Ok((format!("$discard{i}"), false))
+                        }
+                        _ => Err(CodegenError::unsupported_expr(
+                            "owned parameter requires a complete declaration and binding inventory. \
+                             Bind the parameter to one name and destructure it with an explicit `let` in the body",
+                        ).at_source(pattern.span).with_context(format!("in function {lookup_name} (parameter {})", i + 1))),
+                    };
+                }
+                Ok(self.extract_param_name_and_mutable(p)
+                    .unwrap_or_else(|| (format!("_arg{}", i), false)))
             })
-            .collect();
+            .collect::<CodegenResult<_>>()?;
 
         // Begin function compilation
         self.current_source_callable_parent = Some(func_info.id);
@@ -19772,12 +19796,18 @@ impl VbcCodegen {
         let parameter_types = self.source_semantic_parameters(
             func, &self.ctx.current_generic_param_ids, &receiver_generics, &declared_ids,
         );
-        // Every eager source body owns its value parameters. An intrinsic
-        // annotation can also describe a source body, including an empty one.
-        let owns_parameters = func.body.is_some() && !func_info.is_generator;
         for (index, (param, ty)) in func.params.iter().zip(parameter_types).enumerate() {
             let name = &params_with_mutability[index].0;
+            // alloc_parameters assigns slots in source order. A later
+            // same-named binding cannot stand in for an earlier owner.
             let binding = self.ctx.lookup_var(name).map(|binding| binding.reg);
+            if owns_parameters && let Some(slot) = binding && usize::from(slot.0) != index {
+                let duplicate = func.params.get(usize::from(slot.0)).map_or(param.span, |p| p.span);
+                return Err(CodegenError::unsupported_expr(format!(
+                    "owned parameter requires a complete declaration and binding inventory. \
+                     Give each parameter a distinct name instead of repeating `{name}`",
+                )).at_source(duplicate).with_context(format!("in function {lookup_name}")));
+            }
             if let Some(count) = ty.as_ref().and_then(|declaration| self.fixed_parameter_extent(declaration)) {
                 self.ctx.set_fixed_array_count(name, Self::checked_packed_count(count, 1, param.span)?);
             }
@@ -20025,13 +20055,14 @@ impl VbcCodegen {
         // function can be published. The common emitter binds either the
         // explicit subject or both implicit spellings (`it` and `self`) in a
         // nested scope, preserving the surrounding parameter bindings.
-        for param in func.params.iter() {
+        for ((binding, _), param) in params_with_mutability.iter().zip(&func.params) {
             let verum_ast::FunctionParamKind::Regular { ty, .. } = &param.kind else {
                 continue;
             };
-            let Some((param_name, _)) = self.extract_param_name_and_mutable(param) else {
+            let name = self.extract_param_name_and_mutable(param);
+            if !owns_parameters && name.is_none() {
                 continue;
-            };
+            }
 
             // The predicate this annotation carries — inline
             // (`Int{ it > 0 }`) or behind a named type
@@ -20040,7 +20071,11 @@ impl VbcCodegen {
             // two spellings agree; before it, a parameter written with
             // the name was never asserted (T1063).
             let obligations = self.refinements_of_annotation(ty)?;
-            let param_reg = self.ctx.get_var_reg(&param_name)?;
+            if obligations.is_empty() { continue; }
+            // Each discard owns its original slot. Its source spelling is
+            // only a diagnostic label and cannot identify a register.
+            let param_reg = self.ctx.get_var_reg(binding)?;
+            let param_name = name.as_ref().map_or("_", |(name, _)| name.as_str());
             let message = format!("refinement violation: parameter `{param_name}` of `{lookup_name}`");
             for info in obligations {
                 self.emit_refinement_assert_on_reg(param_reg, &info, &message)?;
@@ -20472,6 +20507,10 @@ impl VbcCodegen {
             func, &render_generic_param_map,
             &descriptor.type_params.iter().map(|p| p.id).collect::<verum_common::List<_>>(),
         ).or_else(|| self.can_infer_source_result(func).then_some(inferred_result).flatten());
+        // Private register keys never become source parameter names.
+        for index in discarded {
+            params_with_mutability[index].0 = "_".into();
+        }
         for (index, ((param_name, is_mut), param)) in
             params_with_mutability.iter().zip(func.params.iter()).enumerate()
         {

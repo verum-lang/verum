@@ -53,6 +53,64 @@ fn run(source: &str) {
 }
 
 #[test]
+fn discarded_parameters_keep_independent_owners_and_no_source_name() {
+    run(r#"
+        fn consume(_: Ticket, (_): Ticket, ((_arg0)): Int) -> Int { _arg0 }
+        fn probe() -> Int {
+            let mut count = Count { value: 0 };
+            let result = consume(Ticket { counter: &mut count }, Ticket { counter: &mut count }, 73);
+            if count.value == 2 { result } else { 0 }
+        }
+    "#);
+}
+
+#[test]
+fn discarded_parameter_predicates_still_check_each_input() {
+    for unit in [false, true] {
+        let module = compile(
+            "fn probe(_: Int{it > 0}, (_): Int{it < 0}) -> Int { 73 }", unit,
+        ).expect("two discarded parameters");
+        let entry = module.find_function_by_name("parameter_ownership.probe").unwrap();
+        for (a, b, valid) in [(1, -1, true), (0, -1, false), (1, 0, false)] {
+            let mut vm = Interpreter::new(module.clone().into());
+            let result = vm.execute_function_with_args(entry, &[
+                verum_vbc::Value::from_i64(a), verum_vbc::Value::from_i64(b),
+            ]);
+            if valid {
+                assert_eq!(result.unwrap().try_as_i64(), Some(73));
+            } else {
+                assert!(matches!(result, Err(verum_vbc::interpreter::InterpreterError::AssertionFailed { .. })),
+                    "unit={unit}, a={a}, b={b}: {result:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_named_tuple_parameter_supports_an_explicit_destructuring_let() {
+    run(r#"
+        fn take(pair: (Int, Int)) -> Int { let (left, right) = pair; left + right }
+        fn probe() -> Int { take((31, 42)) }
+    "#);
+}
+
+#[test]
+fn unsupported_parameter_bindings_fail_before_the_body_or_inventory_receipt() {
+    for (declaration, hint) in [
+        ("fn take((left, right): (Ticket, Int)) -> Int { left.counter.value + right }", "explicit `let`"),
+        ("fn take((_, (left, right)): (Int, (Ticket, Int))) {}", "explicit `let`"),
+        ("fn take(left: Ticket, left: Ticket) {}", "distinct name"),
+    ] {
+        for unit in [false, true] {
+            let error = compile(declaration, unit).expect_err("the parameter inventory must be complete");
+            let message = error.to_string();
+            assert!(message.contains("complete declaration and binding inventory") && message.contains(hint),
+                "unit={unit}: {declaration}: {error}");
+        }
+    }
+}
+
+#[test]
 fn unused_temporary_parameter_is_cleaned_at_normal_return() {
     run(r#"
         fn take(value: Ticket) {}
