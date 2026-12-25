@@ -1979,7 +1979,7 @@ impl VCGenerator {
                 match &bound.kind {
                     verum_ast::ty::TypeBoundKind::Protocol(path) => {
                         let last = path.segments.last().map(path_segment_to_str).unwrap_or("");
-                        if matches!(last, "RealField" | "Field") {
+                        if matches!(last, "RealField" | "Field" | "AutodiffScalar") {
                             self.real_type_params.insert(Text::from(param_name));
                         }
                     }
@@ -2048,9 +2048,36 @@ impl VCGenerator {
                 };
                 if slice_element(ty).is_some() {
                     let input = SmtExpr::Var(Variable::typed(name.as_str(), var_ty.clone()));
-                    let length = SmtExpr::UnOp(SmtUnOp::Len, verum_common::Heap::new(input));
+                    let length = SmtExpr::UnOp(SmtUnOp::Len, verum_common::Heap::new(input.clone()));
                     lengths.push(Formula::ge(length.clone(), SmtExpr::int(0)));
+                    if let Some(elem_ty) = slice_element(ty)
+                        && Self::is_unsigned_int_type(elem_ty)
+                    {
+                        let idx_var = Variable::typed(
+                            format!("{GENERATED_SYMBOL_PREFIX}u_idx!{}", name.as_str()),
+                            VarType::Int,
+                        );
+                        let idx_expr = SmtExpr::Var(idx_var.clone());
+                        let elem_select =
+                            SmtExpr::Select(Box::new(input), Box::new(idx_expr.clone()));
+                        lengths.push(Formula::Forall(
+                            vec![idx_var].into(),
+                            Box::new(Formula::implies(
+                                Formula::and([
+                                    Formula::ge(idx_expr.clone(), SmtExpr::int(0)),
+                                    Formula::lt(idx_expr, length.clone()),
+                                ]),
+                                Formula::ge(elem_select, SmtExpr::int(0)),
+                            )),
+                        ));
+                    }
                     self.symbol_table.add_array_length(name.as_str(), length);
+                }
+                if Self::is_unsigned_int_type(ty) {
+                    lengths.push(Formula::ge(
+                        SmtExpr::Var(Variable::typed(name.as_str(), VarType::Int)),
+                        SmtExpr::int(0),
+                    ));
                 }
                 self.symbol_table.add_variable(name.as_str(), var_ty);
 
@@ -3345,7 +3372,9 @@ impl VCGenerator {
                     && p.segments.len() == 1
                 {
                     let head = path_segment_to_str(&p.segments[0]);
-                    if self.real_type_params.contains(&Text::from(head)) {
+                    if self.real_type_params.contains(&Text::from(head))
+                        || verum_common::well_known_types::type_names::is_float_type(head)
+                    {
                         return true;
                     }
                 }
@@ -3355,6 +3384,18 @@ impl VCGenerator {
                 receiver, method, ..
             } => {
                 let m = method.as_str();
+                if m == "to_float" {
+                    return true;
+                }
+                if matches!(m, "from_bits" | "from_float")
+                    && let ExprKind::Path(p) = &receiver.kind
+                    && p.segments.len() == 1
+                    && verum_common::well_known_types::type_names::is_float_type(
+                        path_segment_to_str(&p.segments[0]),
+                    )
+                {
+                    return true;
+                }
                 if self
                     .symbol_table
                     .method_return_sorts
@@ -3369,12 +3410,16 @@ impl VCGenerator {
                         "zero" | "one" | "epsilon" | "abs" | "sqrt" | "hypot" | "norm_sq" | "min"
                             | "max" | "floor" | "ceil" | "round" | "trunc" | "sin" | "cos"
                             | "tan" | "exp" | "ln" | "log" | "powf" | "recip" | "mul_inverse"
+                            | "conj"
                     )
                 {
                     return true;
                 }
                 false
             }
+            ExprKind::Match { arms, .. } => arms
+                .iter()
+                .any(|arm| self.is_real_ast_expr(&arm.body, depth + 1)),
             ExprKind::Paren(inner) | ExprKind::Unary { expr: inner, .. } => {
                 self.is_real_ast_expr(inner, depth + 1)
             }
@@ -3502,7 +3547,22 @@ impl VCGenerator {
                                     ExprKind::Tuple(elems) => elems
                                         .get(idx)
                                         .is_some_and(|el| self.is_real_ast_expr(el, 0)),
-                                    _ => false,
+                                    ExprKind::Call { func, .. } => {
+                                    if let ExprKind::Path(p) = &func.kind
+                                        && let Some(id) = p.as_ident()
+                                        && let Some(ret_ty) = self
+                                            .symbol_table
+                                            .record_field_types
+                                            .get(&(Text::from("__fn_ret__"), id.name.clone()))
+                                        && let verum_ast::ty::TypeKind::Tuple(elems) = &ret_ty.kind
+                                    {
+                                        return elems
+                                            .get(idx)
+                                            .is_some_and(|t| self.is_real_ast_type(t));
+                                    }
+                                    false
+                                }
+                                _ => false,
                                 }
                             };
                             match &val_expr.kind {
@@ -3520,6 +3580,21 @@ impl VCGenerator {
                                                 check_branch(e)
                                             }
                                         })
+                                }
+                                ExprKind::Call { func, .. } => {
+                                    if let ExprKind::Path(p) = &func.kind
+                                        && let Some(id) = p.as_ident()
+                                        && let Some(ret_ty) = self
+                                            .symbol_table
+                                            .record_field_types
+                                            .get(&(Text::from("__fn_ret__"), id.name.clone()))
+                                        && let verum_ast::ty::TypeKind::Tuple(elems) = &ret_ty.kind
+                                    {
+                                        return elems
+                                            .get(idx)
+                                            .is_some_and(|t| self.is_real_ast_type(t));
+                                    }
+                                    false
                                 }
                                 _ => false,
                             }
@@ -4753,6 +4828,9 @@ impl VCGenerator {
                 }
                 Formula::and(conditions)
             }
+            PatternKind::Or(pats) => {
+                Formula::or(pats.iter().map(|p| self.pattern_match_condition(p, value)))
+            }
             _ => Formula::True,
         }
     }
@@ -4875,6 +4953,26 @@ impl VCGenerator {
             }
             ExprKind::Block(block) => self.translate_block_to_expr(block),
             ExprKind::Paren(inner) => self.translate_expr(inner),
+            ExprKind::Try(inner) => match &inner.kind {
+                ExprKind::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                } if args.len() == 1 => match method.as_str() {
+                    "checked_add" => {
+                        SmtExpr::add(self.translate_expr(receiver), self.translate_expr(&args[0]))
+                    }
+                    "checked_sub" => {
+                        SmtExpr::sub(self.translate_expr(receiver), self.translate_expr(&args[0]))
+                    }
+                    "checked_mul" => {
+                        SmtExpr::mul(self.translate_expr(receiver), self.translate_expr(&args[0]))
+                    }
+                    _ => self.fresh_unknown_term(),
+                },
+                _ => self.fresh_unknown_term(),
+            },
             ExprKind::Cast { expr: inner, ty } => {
                 // Integer-to-integer casts preserve the integer value (e.g. `slice.len() as Int`).
                 // Never truncate Real -> Int silently.
@@ -4959,6 +5057,18 @@ impl VCGenerator {
     /// implication between an opaque UF atom and a real disequality
     /// that Z3 rightly refuted with `is_true(..)=true, b=0` (T0657
     /// guarded-call false failure).
+    fn is_bool_smt_expr(expr: &SmtExpr) -> bool {
+        match expr {
+            SmtExpr::BoolConst(_) => true,
+            SmtExpr::Var(v) => matches!(v.ty, Some(VarType::Bool)),
+            SmtExpr::Apply(name, _) => matches!(
+                name.as_str(),
+                "=" | "distinct" | "<" | "<=" | ">" | ">=" | "and" | "or" | "not" | "=>"
+            ),
+            _ => false,
+        }
+    }
+
     fn expr_to_formula(&self, expr: &SmtExpr) -> Formula {
         match expr {
             SmtExpr::BoolConst(b) => {
@@ -4970,9 +5080,25 @@ impl VCGenerator {
             }
             SmtExpr::Var(v) => Formula::Var(v.clone()),
             SmtExpr::Apply(name, args) => match (name.as_str(), args.len()) {
-                ("=", 2) => Formula::Eq(Box::new(args[0].clone()), Box::new(args[1].clone())),
+                ("=", 2) => {
+                    if Self::is_bool_smt_expr(&args[0]) || Self::is_bool_smt_expr(&args[1]) {
+                        Formula::Iff(
+                            Box::new(self.expr_to_formula(&args[0])),
+                            Box::new(self.expr_to_formula(&args[1])),
+                        )
+                    } else {
+                        Formula::Eq(Box::new(args[0].clone()), Box::new(args[1].clone()))
+                    }
+                }
                 ("distinct", 2) => {
-                    Formula::Ne(Box::new(args[0].clone()), Box::new(args[1].clone()))
+                    if Self::is_bool_smt_expr(&args[0]) || Self::is_bool_smt_expr(&args[1]) {
+                        Formula::not(Formula::Iff(
+                            Box::new(self.expr_to_formula(&args[0])),
+                            Box::new(self.expr_to_formula(&args[1])),
+                        ))
+                    } else {
+                        Formula::Ne(Box::new(args[0].clone()), Box::new(args[1].clone()))
+                    }
                 }
                 ("<", 2) => Formula::Lt(Box::new(args[0].clone()), Box::new(args[1].clone())),
                 ("<=", 2) => Formula::Le(Box::new(args[0].clone()), Box::new(args[1].clone())),
@@ -5122,6 +5248,34 @@ impl VCGenerator {
         }
     }
 
+    fn is_unsigned_int_type(ty: &verum_ast::ty::Type) -> bool {
+        use verum_ast::ty::TypeKind;
+        match &ty.kind {
+            TypeKind::Reference { inner, .. }
+            | TypeKind::CheckedReference { inner, .. }
+            | TypeKind::UnsafeReference { inner, .. }
+            | TypeKind::Refined { base: inner, .. } => Self::is_unsigned_int_type(inner),
+            TypeKind::Path(path) => path.as_ident().is_some_and(|id| {
+                matches!(
+                    id.as_str(),
+                    "USize"
+                        | "usize"
+                        | "UInt"
+                        | "UInt8"
+                        | "UInt16"
+                        | "UInt32"
+                        | "UInt64"
+                        | "U8"
+                        | "U16"
+                        | "U32"
+                        | "U64"
+                        | "Byte"
+                )
+            }),
+            _ => false,
+        }
+    }
+
     /// Translate AST type to variable type
     fn translate_type(&self, ty: &verum_ast::ty::Type) -> VarType {
         use verum_ast::ty::TypeKind;
@@ -5143,6 +5297,20 @@ impl VCGenerator {
                     match n {
                         _ if verum_common::well_known_types::type_names::is_signed_integer_type(
                             n,
+                        ) || matches!(
+                            n,
+                            "USize"
+                                | "usize"
+                                | "UInt"
+                                | "UInt8"
+                                | "UInt16"
+                                | "UInt32"
+                                | "UInt64"
+                                | "U8"
+                                | "U16"
+                                | "U32"
+                                | "U64"
+                                | "Byte"
                         ) =>
                         {
                             VarType::Int
@@ -5214,6 +5382,7 @@ impl VCGenerator {
     /// - For collections: symbolic bounds and is_range = false
     fn extract_for_bounds(&self, iter: &Expr) -> (SmtExpr, SmtExpr, bool) {
         match &iter.kind {
+            ExprKind::Paren(inner) => self.extract_for_bounds(inner),
             // Range expression: start..end or start..=end
             ExprKind::Range {
                 start,
@@ -5241,11 +5410,15 @@ impl VCGenerator {
                 (start_expr, end_expr, true)
             }
 
-            // Method call like iter.range() or collection.iter()
+            // Method call like (0..n).rev(), iter.range(), or collection.iter()
             ExprKind::MethodCall {
-                receiver, method, ..
+                receiver,
+                method,
+                args,
+                ..
             } => {
                 match method.as_str() {
+                    "rev" if args.is_empty() => self.extract_for_bounds(receiver),
                     "iter" | "into_iter" | "iter_mut" => {
                         // Collection iterator - use abstract bounds
                         let collection = self.translate_expr(receiver);
@@ -5308,6 +5481,18 @@ impl VCGenerator {
                         Some(self.translate_expr(count))
                     }
                 }
+            }
+            ExprKind::Comprehension { clauses, .. } => {
+                use verum_ast::expr::ComprehensionClauseKind;
+                if clauses.len() == 1
+                    && let ComprehensionClauseKind::For { iter, .. } = &clauses[0].kind
+                {
+                    let (start, end, is_range) = self.extract_for_bounds(iter);
+                    if is_range && start == SmtExpr::int(0) {
+                        return Some(end);
+                    }
+                }
+                None
             }
             _ => None, // Not an array literal
         }

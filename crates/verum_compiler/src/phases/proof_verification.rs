@@ -2276,12 +2276,12 @@ fn verify_structured_proof(
                             discharge_subgoals(engine, smt_ctx, &sub_goals, "conclusion")
                         {
                             let mut unproved = List::new();
-                            let mut suggestions = heuristic_suggestions(
+                            let mut suggestions = build_suggestions_from_pv_error(&e);
+                            suggestions.extend(heuristic_suggestions(
                                 &proposition,
                                 &hypotheses,
                                 pv_error_tactic_name(&e),
-                            );
-                            suggestions.extend(build_suggestions_from_pv_error(&e));
+                            ));
                             unproved.push(UnprovedSubgoal {
                                 goal: format_expr(&proposition),
                                 hypotheses: hypotheses.iter().map(|h| format_expr(h)).collect(),
@@ -2302,9 +2302,12 @@ fn verify_structured_proof(
                     }
                     Err(e) => {
                         let mut unproved = List::new();
-                        let mut suggestions =
-                            heuristic_suggestions(&proposition, &hypotheses, Maybe::None);
-                        suggestions.extend(build_suggestions_from_pv_error(&e));
+                        let mut suggestions = build_suggestions_from_pv_error(&e);
+                        suggestions.extend(heuristic_suggestions(
+                            &proposition,
+                            &hypotheses,
+                            Maybe::None,
+                        ));
                         unproved.push(UnprovedSubgoal {
                             goal: format_expr(&proposition),
                             hypotheses: hypotheses.iter().map(|h| format_expr(h)).collect(),
@@ -2330,9 +2333,12 @@ fn verify_structured_proof(
                     .and_then(|sub_goals| discharge_subgoals(engine, smt_ctx, &sub_goals, "closer"));
                 if let Err(e) = closer_result {
                     let mut unproved = List::new();
-                    let mut suggestions =
-                        heuristic_suggestions(&proposition, &hypotheses, Maybe::None);
-                    suggestions.extend(build_suggestions_from_pv_error(&e));
+                    let mut suggestions = build_suggestions_from_pv_error(&e);
+                    suggestions.extend(heuristic_suggestions(
+                        &proposition,
+                        &hypotheses,
+                        Maybe::None,
+                    ));
                     unproved.push(UnprovedSubgoal {
                         goal: format_expr(&proposition),
                         hypotheses: hypotheses.iter().map(|h| format_expr(h)).collect(),
@@ -2366,12 +2372,12 @@ fn verify_structured_proof(
         }
         Err(e) => {
             let mut unproved = List::new();
-            let mut suggestions = heuristic_suggestions(
+            let mut suggestions = build_suggestions_from_pv_error(&e);
+            suggestions.extend(heuristic_suggestions(
                 &proposition,
                 &accumulated_hypotheses,
                 pv_error_tactic_name(&e),
-            );
-            suggestions.extend(build_suggestions_from_pv_error(&e));
+            ));
             unproved.push(UnprovedSubgoal {
                 goal: format_expr(&proposition),
                 hypotheses: accumulated_hypotheses

@@ -892,3 +892,109 @@ fn bad_complex_int_div(a: Complex<Int>, b: Complex<Int>) -> Complex<Int> {
     let (_, bad_ci) = discharge_body_obligations(complex_div_src, "bad_complex_int_div");
     assert!(bad_ci.is_some(), "negative control: Complex<Int> `/` must still require divisor != 0");
 }
+
+#[test]
+fn t6138_forall_blame_rev_usize_checked_add_and_bool_eq_with_negative_controls() {
+    // 1. Refuted obligation inside a `for` loop (universally quantified VC)
+    //    must name the exact violated label (`division by zero`), not drop blame.
+    let loop_div_src = r#"
+fn bad_loop_div(layers: Int, interval: Int) -> Int
+    requires layers > 0
+{
+    let mut count = 0;
+    for i in 0..layers {
+        if i % interval == 0 {
+            count = count + 1;
+        }
+    }
+    count
+}
+"#;
+    let (vcgen, bad_outcome) = discharge_body_obligations(loop_div_src, "bad_loop_div");
+    let outcome = bad_outcome.expect("interval == 0 in for loop must fail");
+    let messages: Vec<String> = outcome
+        .failed_labels
+        .iter()
+        .filter_map(|id| vcgen.obligation_meta(*id))
+        .map(|m| format!("{} ({})", m.message, m.kind.description()))
+        .collect();
+    assert!(
+        messages.iter().any(|m| m.contains("division by zero")),
+        "refuted Forall VC must name division by zero label, got: {messages:?}"
+    );
+
+    // 2. `.rev()` range bounds, `USize` non-negativity, `checked_add` `?`,
+    //    `Bool != (a == b)`, and `Field + StarRing` `.conj()` match division.
+    let src = r#"
+fn ok_rev_horner(xs: &[Float]) -> Float {
+    let mut acc = 0.0;
+    for i in (0..xs.len()).rev() {
+        acc = acc + xs[i];
+    }
+    acc
+}
+
+fn bad_rev_oob(xs: &[Float]) -> Float {
+    let mut acc = 0.0;
+    for i in (0..xs.len() + 1).rev() {
+        acc = acc + xs[i];
+    }
+    acc
+}
+
+fn require_nonneg(i: Int{>= 0}) -> Int { i }
+
+fn ok_checked_add(index: Int{>= 0}, amount: Int) -> Int {
+    if amount < 0 { return 0; }
+    let shifted = index.checked_add(amount)?;
+    require_nonneg(shifted)
+}
+
+fn bad_checked_add(index: Int{>= 0}, amount: Int) -> Int {
+    let shifted = index.checked_add(amount)?;
+    require_nonneg(shifted)
+}
+
+fn ok_bool_ne_eq(should_sync: Bool, completed: Int, steps: Int) -> Bool
+    requires steps > 0
+{
+    if should_sync != (completed == steps - 1) {
+        return false;
+    }
+    true
+}
+
+fn ok_field_conj_div<T: Field + StarRing>(d: T, flag: Bool) -> T {
+    let denom = match flag {
+        true => d.conj(),
+        false => d,
+    };
+    d / denom
+}
+
+fn bad_int_match_div(d: Int, flag: Bool) -> Int {
+    let denom = match flag {
+        true => d,
+        false => d,
+    };
+    10 / denom
+}
+"#;
+    let (_, ok_rev) = discharge_body_obligations(src, "ok_rev_horner");
+    assert!(ok_rev.is_none(), "valid .rev() indexing must discharge: {ok_rev:?}");
+    let (_, bad_rev) = discharge_body_obligations(src, "bad_rev_oob");
+    assert!(bad_rev.is_some(), "negative control: out-of-bounds .rev() MUST fail");
+
+    let (_, ok_ca) = discharge_body_obligations(src, "ok_checked_add");
+    assert!(ok_ca.is_none(), "guarded checked_add? must discharge nonneg: {ok_ca:?}");
+    let (_, bad_ca) = discharge_body_obligations(src, "bad_checked_add");
+    assert!(bad_ca.is_some(), "negative control: unguarded amount in checked_add? MUST fail");
+
+    let (_, ok_bne) = discharge_body_obligations(src, "ok_bool_ne_eq");
+    assert!(ok_bne.is_none(), "Bool != (a == b) must encode cleanly as Iff: {ok_bne:?}");
+
+    let (_, ok_fc) = discharge_body_obligations(src, "ok_field_conj_div");
+    assert!(ok_fc.is_none(), "Field+StarRing match .conj() `/` has no int trap: {ok_fc:?}");
+    let (_, bad_im) = discharge_body_obligations(src, "bad_int_match_div");
+    assert!(bad_im.is_some(), "negative control: Int match `/` must still require denom != 0");
+}

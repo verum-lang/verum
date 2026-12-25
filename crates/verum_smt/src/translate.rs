@@ -835,9 +835,69 @@ impl<'ctx> Translator<'ctx> {
         use verum_common::Set;
 
         let unsupported = |reason: &str| TranslationError::UnsupportedExpr(reason.to_text());
-        let subject = self.translate_expr(scrutinee)?;
+        let subject = match self.translate_expr(scrutinee) {
+            Ok(s) => s,
+            Err(orig_err) => {
+                // If every arm matches `Maybe.{Some,None}` or `Result.{Ok,Err}`
+                // (plus optional wildcard), an opaque scrutinee such as
+                // `self.out_edges_ref(v)` can soundly be modeled as a canonical
+                // uninterpreted constant of sort `Verum!Maybe` / `Verum!Result`,
+                // forcing BOTH branches to satisfy the postcondition.
+                let mut seen_maybe = false;
+                let mut seen_result = false;
+                for arm in arms {
+                    let mut p = &arm.pattern;
+                    while let PatternKind::Paren(inner) = &p.kind {
+                        p = inner;
+                    }
+                    if let PatternKind::Variant { path, .. } = &p.kind {
+                        match path.segments.as_slice() {
+                            [PathSegment::Name(o), PathSegment::Name(c)]
+                                if o.as_str() == "Maybe"
+                                    && matches!(c.as_str(), "Some" | "None") =>
+                            {
+                                seen_maybe = true;
+                            }
+                            [PathSegment::Name(c)] if matches!(c.as_str(), "Some" | "None") => {
+                                seen_maybe = true;
+                            }
+                            [PathSegment::Name(o), PathSegment::Name(c)]
+                                if o.as_str() == "Result"
+                                    && matches!(c.as_str(), "Ok" | "Err") =>
+                            {
+                                seen_result = true;
+                            }
+                            [PathSegment::Name(c)] if matches!(c.as_str(), "Ok" | "Err") => {
+                                seen_result = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let sort_name = if seen_maybe && !seen_result {
+                    Some("Verum!Maybe")
+                } else if seen_result && !seen_maybe {
+                    Some("Verum!Result")
+                } else {
+                    None
+                };
+                match sort_name {
+                    Some(sn) => {
+                        let key = format!(
+                            "match_subj_{}",
+                            verum_ast::pretty::format_expr(strip_paren(scrutinee))
+                        );
+                        let sort = Sort::uninterpreted(Symbol::String(sn.to_string()));
+                        z3::FuncDecl::new(key.as_str(), &[], &sort).apply(&[])
+                    }
+                    None => return Err(orig_err),
+                }
+            }
+        };
         let mut tests = List::with_capacity(arms.len());
         let mut booleans = [false; 2];
+        let mut maybe_arms = [false; 2]; // [Some, None]
+        let mut result_arms = [false; 2]; // [Ok, Err]
         let mut constructors = Set::new();
         let mut variant_type = None;
         let mut has_default = false;
@@ -854,6 +914,93 @@ impl<'ctx> Translator<'ctx> {
             let mut pattern = &arm.pattern;
             while let PatternKind::Paren(inner) = &pattern.kind {
                 pattern = inner;
+            }
+            // Exhaustive discriminant encoding for `Maybe.Some(x)` / `Maybe.None`
+            // and `Result.Ok(x)` / `Result.Err(e)` when bound payload names do not
+            // shadow outer bindings (preventing hypothesis capture).
+            if let PatternKind::Variant { path, data } = &pattern.kind {
+                let ctor_pair = match path.segments.as_slice() {
+                    [PathSegment::Name(owner), PathSegment::Name(ctor)] => {
+                        Some((owner.as_str(), ctor.as_str()))
+                    }
+                    [PathSegment::Name(ctor)]
+                        if matches!(ctor.as_str(), "Some" | "None" | "Ok" | "Err") =>
+                    {
+                        let owner = if matches!(ctor.as_str(), "Some" | "None") {
+                            "Maybe"
+                        } else {
+                            "Result"
+                        };
+                        Some((owner, ctor.as_str()))
+                    }
+                    _ => None,
+                };
+                if let Some((owner @ ("Maybe" | "Result"), ctor)) = ctor_pair {
+                    let payload_ok = match (ctor, data) {
+                        ("None", None) => true,
+                        ("Some" | "Ok" | "Err", Some(verum_ast::pattern::VariantPatternData::Tuple(pats)))
+                            if pats.len() == 1 =>
+                        {
+                            match &pats[0].kind {
+                                PatternKind::Wildcard => true,
+                                PatternKind::Ident { name, subpattern: None, .. } => {
+                                    !self.bindings.contains_key(&name.name)
+                                }
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                    if payload_ok {
+                        let subj_sort = subject.get_sort();
+                        let bool_sort = Sort::bool();
+                        let pred_name = match (owner, ctor) {
+                            ("Maybe", "Some") => {
+                                maybe_arms[0] = true;
+                                "is_some"
+                            }
+                            ("Maybe", "None") => {
+                                maybe_arms[1] = true;
+                                "is_none"
+                            }
+                            ("Result", "Ok") => {
+                                result_arms[0] = true;
+                                "is_ok"
+                            }
+                            ("Result", "Err") => {
+                                result_arms[1] = true;
+                                "is_err"
+                            }
+                            _ => unreachable!(),
+                        };
+                        let pred = FuncDecl::new(pred_name, &[&subj_sort], &bool_sort);
+                        let test_bool = pred
+                            .apply(&[&subject])
+                            .as_bool()
+                            .ok_or_else(|| unsupported("discriminant predicate is not boolean"))?;
+                        if owner == "Maybe" {
+                            let some_f = FuncDecl::new("is_some", &[&subj_sort], &bool_sort);
+                            let none_f = FuncDecl::new("is_none", &[&subj_sort], &bool_sort);
+                            if let (Some(sb), Some(nb)) = (
+                                some_f.apply(&[&subject]).as_bool(),
+                                none_f.apply(&[&subject]).as_bool(),
+                            ) {
+                                self.pending_axioms.borrow_mut().push(sb.iff(&nb.not()));
+                            }
+                        } else {
+                            let ok_f = FuncDecl::new("is_ok", &[&subj_sort], &bool_sort);
+                            let err_f = FuncDecl::new("is_err", &[&subj_sort], &bool_sort);
+                            if let (Some(ob), Some(eb)) = (
+                                ok_f.apply(&[&subject]).as_bool(),
+                                err_f.apply(&[&subject]).as_bool(),
+                            ) {
+                                self.pending_axioms.borrow_mut().push(ob.iff(&eb.not()));
+                            }
+                        }
+                        tests.push(Some(test_bool));
+                        continue;
+                    }
+                }
             }
             let key = match &pattern.kind {
                 PatternKind::Wildcard => {
@@ -917,7 +1064,12 @@ impl<'ctx> Translator<'ctx> {
                 !known.is_empty() && known.iter().all(|ctor| constructors.contains(&ctor.as_str()))
             })
         });
-        if !has_default && booleans != [true, true] && !exhaustive_variant {
+        if !has_default
+            && booleans != [true, true]
+            && maybe_arms != [true, true]
+            && result_arms != [true, true]
+            && !exhaustive_variant
+        {
             return Err(unsupported("match arms are not known to be exhaustive"));
         }
         let mut chain: Option<Dynamic> = None;
@@ -1584,6 +1736,16 @@ impl<'ctx> Translator<'ctx> {
                             }
                         }
                         Ok(app)
+                    }
+
+                    "to_text" if args.is_empty() => {
+                        let recv = self.translate_expr(receiver)?;
+                        if recv.as_string().is_some() {
+                            return Ok(recv);
+                        }
+                        Err(TranslationError::UnsupportedFunction(Text::from(
+                            "method: to_text",
+                        )))
                     }
 
                     // Qualified Result / Maybe constructor calls parsed as

@@ -295,30 +295,454 @@ fn body_constructs_record_literal(body: &verum_common::Maybe<verum_ast::decl::Fu
     }
 }
 
-/// Bind `field_result__<name>` for a record-literal body, including shorthand
-/// `{ field }` initializers and `if`/`else` branches returning record literals.
+/// Whether `func` has any mutable reference parameter (`&mut self` or `&mut T`).
+fn has_mut_ref_param(func: &FunctionDecl) -> bool {
+    func.params.iter().any(|p| match &p.kind {
+        FunctionParamKind::SelfRefMut
+        | FunctionParamKind::SelfRefCheckedMut
+        | FunctionParamKind::SelfRefUnsafeMut => true,
+        FunctionParamKind::Regular { ty, .. } => matches!(
+            &ty.kind,
+            TypeKind::Reference { mutable: true, .. }
+                | TypeKind::CheckedReference { mutable: true, .. }
+                | TypeKind::UnsafeReference { mutable: true, .. }
+        ),
+        _ => false,
+    })
+}
+
+/// Whether `func` is a deterministic function of its arguments for Step 2
+/// result binding: allows purely local stack mutation (`let mut`) when no
+/// `&mut` parameter and no external/IO/FFI/async effects are present.
+fn determines_result_with_local_mut(
+    func: &FunctionDecl,
+    props: &verum_types::computational_properties::PropertySet,
+) -> bool {
+    use verum_types::computational_properties::ComputationalProperty;
+    if props.determines_result_from_arguments() {
+        return true;
+    }
+    const DISALLOWED: [ComputationalProperty; 6] = [
+        ComputationalProperty::IO,
+        ComputationalProperty::ReadsExternal,
+        ComputationalProperty::WritesExternal,
+        ComputationalProperty::FFI,
+        ComputationalProperty::Async,
+        ComputationalProperty::Spawns,
+    ];
+    !has_mut_ref_param(func) && !DISALLOWED.iter().any(|p| props.contains(p))
+}
+
+/// Audited bodyless IEEE-754 hardware intrinsics whose documented return range
+/// is guaranteed directly by the target ISA / LLVM specification (analogous to
+/// `llvm.ctpop.i64` in `source_words.rs`).
+fn is_audited_ieee_sqrt_intrinsic(func: &FunctionDecl) -> bool {
+    if func.body.is_some() {
+        return false;
+    }
+    func.attributes.iter().any(|attr| {
+        attr.name.as_str() == "intrinsic"
+            && attr.args.as_ref().is_some_and(|args| {
+                args.len() == 1
+                    && matches!(
+                        &args[0].kind,
+                        verum_ast::ExprKind::Literal(lit)
+                            if matches!(
+                                &lit.kind,
+                                verum_ast::literal::LiteralKind::Text(
+                                    verum_ast::literal::StringLit::Regular(s)
+                                ) if matches!(s.as_str(), "llvm.sqrt.f64" | "llvm.sqrt.f32")
+                            )
+                    )
+            })
+    })
+}
+
+/// Whether `body` contains any `while` or `for` loop carrying explicit
+/// user-written `invariant` annotations.
+fn body_has_explicit_loop_invariant(
+    body: &verum_common::Maybe<verum_ast::decl::FunctionBody>,
+) -> bool {
+    use verum_ast::ExprKind;
+    use verum_ast::decl::FunctionBody;
+    use verum_ast::visitor::{IterativeCallbacks, IterativeVisitor, VisitControl};
+
+    struct InvFinder {
+        found: bool,
+    }
+    impl IterativeCallbacks for InvFinder {
+        fn enter_expr(&mut self, expr: &Expr) -> VisitControl {
+            if self.found {
+                return VisitControl::Prune;
+            }
+            match &expr.kind {
+                ExprKind::While { invariants, .. } | ExprKind::For { invariants, .. }
+                    if !invariants.is_empty() =>
+                {
+                    self.found = true;
+                    VisitControl::Prune
+                }
+                _ => VisitControl::Descend,
+            }
+        }
+    }
+    let mut visitor = IterativeVisitor::new(InvFinder { found: false });
+    match body {
+        verum_common::Maybe::Some(FunctionBody::Expr(e)) => {
+            let _ = visitor.traverse_expr(e);
+        }
+        verum_common::Maybe::Some(FunctionBody::Block(b)) => {
+            let _ = visitor.traverse_block(b);
+        }
+        verum_common::Maybe::None => {}
+    }
+    visitor.into_inner().found
+}
+
+/// Extract a concrete string literal from a simple return expression such as
+/// `"toml"` or `"toml".to_text()`.
+fn extract_concrete_text_literal(expr: &Expr) -> Option<&str> {
+    use verum_ast::ExprKind;
+    use verum_ast::literal::{LiteralKind, StringLit};
+    let mut cur = expr;
+    loop {
+        match &cur.kind {
+            ExprKind::Paren(inner) => cur = inner,
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if method.as_str() == "to_text" && args.is_empty() => cur = receiver,
+            ExprKind::Literal(lit) => match &lit.kind {
+                LiteralKind::Text(StringLit::Regular(s) | StringLit::MultiLine(s)) => {
+                    return Some(s.as_str());
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+}
+
+/// Bounded, sound evaluator for pure local byte-slice text predicates of shape
+/// `fn pred(value: &Text) -> Bool { let bytes = value.as_bytes(); ... }` on a
+/// concrete UTF-8 string literal. Returns `Some(true)` / `Some(false)` ONLY
+/// when every operation evaluates exactly within a strict 512-step budget.
+fn eval_pure_text_predicate(module: &Module, pred_name: &str, text: &str) -> Option<bool> {
+    use verum_ast::decl::FunctionBody;
+    use verum_ast::expr::{BinOp, ConditionKind, UnOp};
+    use verum_ast::literal::LiteralKind;
+    use verum_ast::pattern::PatternKind;
+    use verum_ast::stmt::StmtKind;
+    use verum_ast::ExprKind;
+
+    let mut matching = module.items.iter().filter_map(|it| match &it.kind {
+        ItemKind::Function(f) if f.name.as_str() == pred_name => Some(f),
+        _ => None,
+    });
+    let func = matching.next()?;
+    if matching.next().is_some()
+        || !func.generics.is_empty()
+        || func.params.len() != 1
+        || func.is_async
+        || func.is_unsafe
+        || !func.contexts.is_empty()
+    {
+        return None;
+    }
+    let param_name = match &func.params[0].kind {
+        FunctionParamKind::Regular { pattern, .. } => match &pattern.kind {
+            PatternKind::Ident { name, .. } => name.name.as_str(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let verum_common::Maybe::Some(FunctionBody::Block(block)) = &func.body else {
+        return None;
+    };
+
+    #[derive(Clone)]
+    enum Ev {
+        Int(i64),
+        Bool(bool),
+        Bytes(Vec<u8>),
+    }
+
+    fn eval_expr(
+        expr: &Expr,
+        env: &std::collections::HashMap<String, Ev>,
+        fuel: &mut usize,
+    ) -> Option<Ev> {
+        *fuel = fuel.checked_sub(1)?;
+        match &expr.kind {
+            ExprKind::Paren(inner) => eval_expr(inner, env, fuel),
+            ExprKind::Literal(lit) => match &lit.kind {
+                LiteralKind::Int(i) => Some(Ev::Int(i64::try_from(i.value).ok()?)),
+                LiteralKind::Bool(b) => Some(Ev::Bool(*b)),
+                LiteralKind::ByteChar(b) => Some(Ev::Int(i64::from(*b))),
+                LiteralKind::Char(c) => Some(Ev::Int(*c as i64)),
+                _ => None,
+            },
+            ExprKind::Path(p) => env.get(p.as_ident()?.as_str()).cloned(),
+            ExprKind::Unary { op: UnOp::Not, expr } => match eval_expr(expr, env, fuel)? {
+                Ev::Bool(b) => Some(Ev::Bool(!b)),
+                _ => None,
+            },
+            ExprKind::Unary { op: UnOp::Neg, expr } => match eval_expr(expr, env, fuel)? {
+                Ev::Int(n) => Some(Ev::Int(n.checked_neg()?)),
+                _ => None,
+            },
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if args.is_empty() => match (method.as_str(), eval_expr(receiver, env, fuel)?) {
+                ("as_bytes", Ev::Bytes(bs)) => Some(Ev::Bytes(bs)),
+                ("len", Ev::Bytes(bs)) => Some(Ev::Int(i64::try_from(bs.len()).ok()?)),
+                _ => None,
+            },
+            ExprKind::Index { expr: arr, index } => {
+                let Ev::Bytes(bs) = eval_expr(arr, env, fuel)? else {
+                    return None;
+                };
+                let Ev::Int(idx) = eval_expr(index, env, fuel)? else {
+                    return None;
+                };
+                let u = usize::try_from(idx).ok()?;
+                Some(Ev::Int(i64::from(*bs.get(u)?)))
+            }
+            ExprKind::Binary { op, left, right } => match op {
+                BinOp::And => {
+                    let Ev::Bool(l) = eval_expr(left, env, fuel)? else {
+                        return None;
+                    };
+                    if !l {
+                        return Some(Ev::Bool(false));
+                    }
+                    let Ev::Bool(r) = eval_expr(right, env, fuel)? else {
+                        return None;
+                    };
+                    Some(Ev::Bool(r))
+                }
+                BinOp::Or => {
+                    let Ev::Bool(l) = eval_expr(left, env, fuel)? else {
+                        return None;
+                    };
+                    if l {
+                        return Some(Ev::Bool(true));
+                    }
+                    let Ev::Bool(r) = eval_expr(right, env, fuel)? else {
+                        return None;
+                    };
+                    Some(Ev::Bool(r))
+                }
+                _ => {
+                    let l = eval_expr(left, env, fuel)?;
+                    let r = eval_expr(right, env, fuel)?;
+                    match (op, l, r) {
+                        (BinOp::Eq, Ev::Int(a), Ev::Int(b)) => Some(Ev::Bool(a == b)),
+                        (BinOp::Ne, Ev::Int(a), Ev::Int(b)) => Some(Ev::Bool(a != b)),
+                        (BinOp::Lt, Ev::Int(a), Ev::Int(b)) => Some(Ev::Bool(a < b)),
+                        (BinOp::Le, Ev::Int(a), Ev::Int(b)) => Some(Ev::Bool(a <= b)),
+                        (BinOp::Gt, Ev::Int(a), Ev::Int(b)) => Some(Ev::Bool(a > b)),
+                        (BinOp::Ge, Ev::Int(a), Ev::Int(b)) => Some(Ev::Bool(a >= b)),
+                        (BinOp::Add, Ev::Int(a), Ev::Int(b)) => Some(Ev::Int(a.checked_add(b)?)),
+                        (BinOp::Sub, Ev::Int(a), Ev::Int(b)) => Some(Ev::Int(a.checked_sub(b)?)),
+                        _ => None,
+                    }
+                }
+            },
+            _ => None,
+        }
+    }
+
+    fn exec_block(
+        blk: &verum_ast::expr::Block,
+        env: &mut std::collections::HashMap<String, Ev>,
+        fuel: &mut usize,
+    ) -> Option<Result<Option<Ev>, Ev>> {
+        for stmt in &blk.stmts {
+            *fuel = fuel.checked_sub(1)?;
+            match &stmt.kind {
+                StmtKind::Let {
+                    pattern,
+                    value: verum_common::Maybe::Some(rhs),
+                    ..
+                } => {
+                    let PatternKind::Ident { name, .. } = &pattern.kind else {
+                        return None;
+                    };
+                    let v = eval_expr(rhs, env, fuel)?;
+                    env.insert(name.name.as_str().to_string(), v);
+                }
+                StmtKind::Expr { expr, .. } => match &expr.kind {
+                    ExprKind::Return(verum_common::Maybe::Some(val)) => {
+                        return Some(Err(eval_expr(val, env, fuel)?));
+                    }
+                    ExprKind::Binary {
+                        op: op @ (BinOp::Assign | BinOp::AddAssign | BinOp::SubAssign),
+                        left,
+                        right,
+                    } => {
+                        let ExprKind::Path(p) = &left.kind else {
+                            return None;
+                        };
+                        let name = p.as_ident()?.as_str().to_string();
+                        let rhs = eval_expr(right, env, fuel)?;
+                        let next = match (op, env.get(&name)?, rhs) {
+                            (BinOp::Assign, _, r) => r,
+                            (BinOp::AddAssign, Ev::Int(a), Ev::Int(b)) => {
+                                Ev::Int(a.checked_add(b)?)
+                            }
+                            (BinOp::SubAssign, Ev::Int(a), Ev::Int(b)) => {
+                                Ev::Int(a.checked_sub(b)?)
+                            }
+                            _ => return None,
+                        };
+                        env.insert(name, next);
+                    }
+                    ExprKind::If {
+                        condition,
+                        then_branch,
+                        else_branch,
+                    } => {
+                        let [ConditionKind::Expr(c)] = condition.conditions.as_slice() else {
+                            return None;
+                        };
+                        let Ev::Bool(taken) = eval_expr(c, env, fuel)? else {
+                            return None;
+                        };
+                        if taken {
+                            if let Err(ret) = exec_block(then_branch, env, fuel)? {
+                                return Some(Err(ret));
+                            }
+                        } else if let verum_common::Maybe::Some(el) = else_branch {
+                            let ExprKind::Block(eb) = &el.kind else {
+                                return None;
+                            };
+                            if let Err(ret) = exec_block(eb, env, fuel)? {
+                                return Some(Err(ret));
+                            }
+                        }
+                    }
+                    ExprKind::While {
+                        condition, body, ..
+                    } => loop {
+                        let Ev::Bool(keep) = eval_expr(condition, env, fuel)? else {
+                            return None;
+                        };
+                        if !keep {
+                            break;
+                        }
+                        if let Err(ret) = exec_block(body, env, fuel)? {
+                            return Some(Err(ret));
+                        }
+                    },
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        match &blk.expr {
+            verum_common::Maybe::Some(tail) => Some(Ok(Some(eval_expr(tail, env, fuel)?))),
+            verum_common::Maybe::None => Some(Ok(None)),
+        }
+    }
+
+    let mut env = std::collections::HashMap::new();
+    env.insert(param_name.to_string(), Ev::Bytes(text.as_bytes().to_vec()));
+    let mut fuel = 1024usize;
+    match exec_block(block, &mut env, &mut fuel)? {
+        Err(Ev::Bool(b)) | Ok(Some(Ev::Bool(b))) => Some(b),
+        _ => None,
+    }
+}
+
+/// Bind `field_result__<name>` (and record projection terms + tracked local
+/// collection lengths) for a record-literal body, including shorthand `{ field }`
+/// initializers and `if`/`else` branches returning record literals or calls to
+/// already-verified functions returning the same record type.
 fn bind_record_result_fields(
     expr: &Expr,
     solver: &z3::Solver,
     translator: &Translator<'_>,
+    list_lengths: &std::collections::HashMap<String, z3::ast::Int>,
+    verified_record_returners: &std::collections::HashMap<Text, Text>,
+    return_record_name: Option<&str>,
+    return_refinement_ensures: &[Expr],
     guard: Option<&z3::ast::Bool>,
     depth: usize,
 ) {
     use verum_ast::ExprKind;
     use verum_ast::expr::ConditionKind;
+    use z3::ast::Ast;
     if depth >= 12 {
         return;
     }
     match &expr.kind {
-        ExprKind::Paren(inner) => {
-            bind_record_result_fields(inner, solver, translator, guard, depth + 1);
+        ExprKind::Paren(inner) | ExprKind::Return(verum_common::Maybe::Some(inner)) => {
+            bind_record_result_fields(
+                inner,
+                solver,
+                translator,
+                list_lengths,
+                verified_record_returners,
+                return_record_name,
+                return_refinement_ensures,
+                guard,
+                depth + 1,
+            );
         }
         ExprKind::Block(blk) if blk.stmts.is_empty() => {
             if let verum_common::Maybe::Some(tail) = &blk.expr {
-                bind_record_result_fields(tail, solver, translator, guard, depth + 1);
+                bind_record_result_fields(
+                    tail,
+                    solver,
+                    translator,
+                    list_lengths,
+                    verified_record_returners,
+                    return_record_name,
+                    return_refinement_ensures,
+                    guard,
+                    depth + 1,
+                );
+            }
+        }
+        ExprKind::Call { func, .. } => {
+            // Modular soundness: if this branch returns the output of a
+            // top-level callee that was ALREADY independently proved to return
+            // a valid instance of `return_record_name`, then on this branch
+            // `result` satisfies the return type's inline record refinements.
+            if let Some(expected_rec) = return_record_name
+                && let ExprKind::Path(p) = &func.kind
+                && let Some(callee) = p.as_ident()
+                && verified_record_returners
+                    .get(&callee.name)
+                    .is_some_and(|r| r.as_str() == expected_rec)
+            {
+                for ens in return_refinement_ensures {
+                    if let Ok(ens_z3) = translator.translate_expr(ens)
+                        && let Some(ens_bool) = ens_z3.as_bool()
+                    {
+                        if let Some(g) = guard {
+                            solver.assert(&g.implies(&ens_bool));
+                        } else {
+                            solver.assert(&ens_bool);
+                        }
+                    }
+                }
             }
         }
         ExprKind::Record { fields, .. } => {
+            let result_ident_expr = Expr::new(
+                ExprKind::Path(verum_ast::Path::from_ident(verum_ast::ty::Ident::new(
+                    "result",
+                    expr.span,
+                ))),
+                expr.span,
+            );
             for f in fields.iter() {
                 let shorthand_expr;
                 let value: &Expr = match &f.value {
@@ -331,21 +755,54 @@ fn bind_record_result_fields(
                         &shorthand_expr
                     }
                 };
+                // If this record field is initialized from a local collection
+                // variable whose length we tracked (`Context { types: out }`),
+                // assert `length_result.<field> == tracked_len`.
+                if let ExprKind::Path(vp) = &value.kind
+                    && let Some(vid) = vp.as_ident()
+                    && let Some(tracked_len) = list_lengths.get(vid.as_str())
+                {
+                    let len_key = format!("length_result.{}", f.name.name.as_str());
+                    let lhs_len = z3::ast::Int::new_const(len_key.as_str());
+                    let eq_fact = lhs_len.eq(tracked_len);
+                    if let Some(g) = guard {
+                        solver.assert(&g.implies(&eq_fact));
+                    } else {
+                        solver.assert(&eq_fact);
+                    }
+                }
                 let Ok(field_z3) = translator.translate_expr(value) else {
                     continue;
                 };
-                let key = format!("field_result__{}", f.name.name.as_str());
-                let eq_opt = if let Some(field_int) = field_z3.as_int() {
-                    let lhs = z3::ast::Int::new_const(key.as_str());
-                    Some(lhs.eq(&field_int))
-                } else if let Some(field_bool) = field_z3.as_bool() {
-                    let lhs = z3::ast::Bool::new_const(key.as_str());
-                    Some(lhs.iff(&field_bool))
-                } else if let Some(field_real) = field_z3.as_real() {
-                    let lhs = z3::ast::Real::new_const(key.as_str());
-                    Some(lhs.eq(&field_real))
+                let result_field_expr = Expr::new(
+                    ExprKind::Field {
+                        expr: verum_common::Heap::new(result_ident_expr.clone()),
+                        field: f.name.clone(),
+                    },
+                    f.name.span,
+                );
+                let eq_opt = if let Ok(lhs_dyn) = translator.translate_expr(&result_field_expr)
+                    && lhs_dyn.get_sort() == field_z3.get_sort()
+                {
+                    if let (Some(lb), Some(rb)) = (lhs_dyn.as_bool(), field_z3.as_bool()) {
+                        Some(lb.iff(&rb))
+                    } else {
+                        Some(lhs_dyn.eq(&field_z3))
+                    }
                 } else {
-                    None
+                    let key = format!("field_result__{}", f.name.name.as_str());
+                    if let Some(field_int) = field_z3.as_int() {
+                        let lhs = z3::ast::Int::new_const(key.as_str());
+                        Some(lhs.eq(&field_int))
+                    } else if let Some(field_bool) = field_z3.as_bool() {
+                        let lhs = z3::ast::Bool::new_const(key.as_str());
+                        Some(lhs.iff(&field_bool))
+                    } else if let Some(field_real) = field_z3.as_real() {
+                        let lhs = z3::ast::Real::new_const(key.as_str());
+                        Some(lhs.eq(&field_real))
+                    } else {
+                        None
+                    }
                 };
                 if let Some(eq_fact) = eq_opt {
                     if let Some(g) = guard {
@@ -386,6 +843,10 @@ fn bind_record_result_fields(
                     then_tail,
                     solver,
                     translator,
+                    list_lengths,
+                    verified_record_returners,
+                    return_record_name,
+                    return_refinement_ensures,
                     Some(&then_guard),
                     depth + 1,
                 );
@@ -395,6 +856,10 @@ fn bind_record_result_fields(
                     else_expr,
                     solver,
                     translator,
+                    list_lengths,
+                    verified_record_returners,
+                    return_record_name,
+                    return_refinement_ensures,
                     Some(&else_guard),
                     depth + 1,
                 );
@@ -404,17 +869,17 @@ fn bind_record_result_fields(
     }
 }
 
-/// Iteratively test whether `requires`, `ensures`, or `body` mentions any
-/// symbol declared in `reflection_registry`. Avoids loading unrelated recursive
-/// reflected axioms (e.g., `binom`) into Z3 queries that never touch them.
+/// Iteratively test whether `requires`, `ensures`, or the modeled `tail_expr`
+/// mentions any symbol declared in `reflection_registry`. Avoids loading
+/// unrelated recursive reflected axioms (e.g., `binom`) into Z3 queries whose
+/// contract and bound return expression never touch them.
 fn query_references_reflected_symbol(
     requires: &[Expr],
     ensures: &[Expr],
-    body: verum_common::Maybe<&verum_ast::decl::FunctionBody>,
+    tail_expr: Option<&Expr>,
     reflection_registry: &verum_smt::refinement_reflection::RefinementReflectionRegistry,
 ) -> bool {
     use verum_ast::ExprKind;
-    use verum_ast::decl::FunctionBody;
     use verum_ast::visitor::{IterativeCallbacks, IterativeVisitor, VisitControl};
 
     struct Finder<'r> {
@@ -446,20 +911,44 @@ fn query_references_reflected_symbol(
             return true;
         }
     }
-    match body {
-        verum_common::Maybe::Some(FunctionBody::Expr(e)) => {
-            if visitor.traverse_expr(e).is_err() {
-                return true;
-            }
-        }
-        verum_common::Maybe::Some(FunctionBody::Block(b)) => {
-            if visitor.traverse_block(b).is_err() {
-                return true;
-            }
-        }
-        verum_common::Maybe::None => {}
+    if let Some(e) = tail_expr
+        && visitor.traverse_expr(e).is_err()
+    {
+        return true;
     }
     visitor.into_inner().found
+}
+
+/// Canonical SMT length-constant key matching `verum_smt::translate::length_key_for_expr`.
+fn smt_length_key(expr: &Expr) -> String {
+    let mut cur = expr;
+    while let verum_ast::ExprKind::Paren(inner) = &cur.kind {
+        cur = inner.as_ref();
+    }
+    format!("length_{}", verum_ast::pretty::format_expr(cur))
+}
+
+/// If `ty` (unwrapping outer references / generic args) names a known record
+/// in `record_layouts`, return that record type name.
+fn known_record_type_name(
+    ty: &Type,
+    record_layouts: &std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, (String, Option<String>)>,
+    >,
+) -> Option<String> {
+    let unwrapped = unwrap_reference_type(ty);
+    let candidate = match &unwrapped.kind {
+        TypeKind::Path(p) => p.as_ident().map(|id| id.as_str()),
+        TypeKind::Generic { base, .. } => match &base.kind {
+            TypeKind::Path(p) => p.as_ident().map(|id| id.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }?;
+    record_layouts
+        .contains_key(candidate)
+        .then(|| candidate.to_string())
 }
 
 fn declared_sort_of(
@@ -1095,6 +1584,8 @@ impl<'s> VerifyCommand<'s> {
         );
         let ordered_functions =
             verum_verification::VCGenerator::ordered_top_level_functions(module, filter);
+        let mut verified_record_returners: std::collections::HashMap<Text, Text> =
+            std::collections::HashMap::new();
         report.preparation = report.start_time.elapsed();
         for (item, is_requested_target) in ordered_functions {
             if let ItemKind::Function(func) = &item.kind {
@@ -1113,6 +1604,7 @@ impl<'s> VerifyCommand<'s> {
                 let query_offset = self.contract_queries.get().0 + self.body_queries.get().0;
                 let start_time = Instant::now();
                 let result = self.verify_function(
+                    module,
                     func,
                     &source_values,
                     timeout,
@@ -1121,6 +1613,8 @@ impl<'s> VerifyCommand<'s> {
                     &record_inline_refinements,
                     &alias_bases,
                     &record_fields,
+                    &reflection_env.record_fields,
+                    &verified_record_returners,
                     &reflection_registry,
                     &callee_signatures_for_module,
                     &contract_table,
@@ -1142,6 +1636,13 @@ impl<'s> VerifyCommand<'s> {
                 // on a function with an actual body (T6049).
                 if result.is_ok() && func.body.is_some() {
                     contract_table.mark_clause_postcondition_verified(func.name.as_str());
+                    if let verum_common::Maybe::Some(ret_ty) = &func.return_type
+                        && let Some(rec_name) =
+                            known_record_type_name(ret_ty, &reflection_env.record_fields)
+                    {
+                        verified_record_returners
+                            .insert(func.name.name.clone(), Text::from(rec_name));
+                    }
                 }
 
                 if !is_requested_target {
@@ -1224,6 +1725,7 @@ impl<'s> VerifyCommand<'s> {
                 let query_offset = self.contract_queries.get().0 + self.body_queries.get().0;
                 let start_time = Instant::now();
                 let result = self.verify_function_in_scope(
+                    module,
                     method,
                     Some(self_ty),
                     impl_decl.generics.as_slice(),
@@ -1235,6 +1737,8 @@ impl<'s> VerifyCommand<'s> {
                     &record_inline_refinements,
                     &alias_bases,
                     &record_fields,
+                    &reflection_env.record_fields,
+                    &verified_record_returners,
                     &reflection_registry,
                     &callee_signatures_for_module,
                     &contract_table,
@@ -1329,6 +1833,7 @@ impl<'s> VerifyCommand<'s> {
                     type_decl.span,
                 );
                 let result = self.verify_function_in_scope(
+                    module,
                     &effective_decl,
                     Some(&protocol_self_ty),
                     type_decl.generics.as_slice(),
@@ -1340,6 +1845,8 @@ impl<'s> VerifyCommand<'s> {
                     &record_inline_refinements,
                     &alias_bases,
                     &record_fields,
+                    &reflection_env.record_fields,
+                    &verified_record_returners,
                     &reflection_registry,
                     &callee_signatures_for_module,
                     &contract_table,
@@ -1732,6 +2239,7 @@ impl<'s> VerifyCommand<'s> {
     /// 3. Refinement types in parameters and return type
     fn verify_function(
         &self,
+        module: &Module,
         func: &FunctionDecl,
         source_values: &SourceValues,
         timeout: Duration,
@@ -1740,6 +2248,11 @@ impl<'s> VerifyCommand<'s> {
         record_inline_refinements: &std::collections::HashMap<Text, Vec<Expr>>,
         alias_bases: &std::collections::HashMap<Text, Type>,
         record_fields: &std::collections::HashMap<Text, Vec<(Text, Text)>>,
+        record_layouts: &std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, (String, Option<String>)>,
+        >,
+        verified_record_returners: &std::collections::HashMap<Text, Text>,
         reflection_registry: &verum_smt::refinement_reflection::RefinementReflectionRegistry,
         callee_signatures_for_module: &[(Text, Vec<Text>, Text)],
         contract_table: &verum_verification::SymbolTable,
@@ -1747,6 +2260,7 @@ impl<'s> VerifyCommand<'s> {
         module_properties: &mut verum_types::computational_properties::PropertyInferrer,
     ) -> Result<Maybe<verum_smt::ProofResult>, VerifyError> {
         self.verify_function_in_scope(
+            module,
             func,
             None,
             &[],
@@ -1758,6 +2272,8 @@ impl<'s> VerifyCommand<'s> {
             record_inline_refinements,
             alias_bases,
             record_fields,
+            record_layouts,
+            verified_record_returners,
             reflection_registry,
             callee_signatures_for_module,
             contract_table,
@@ -1768,6 +2284,7 @@ impl<'s> VerifyCommand<'s> {
 
     fn verify_function_in_scope(
         &self,
+        module: &Module,
         func: &FunctionDecl,
         self_ty: Option<&Type>,
         owner_generics: &[verum_ast::ty::GenericParam],
@@ -1779,6 +2296,11 @@ impl<'s> VerifyCommand<'s> {
         record_inline_refinements: &std::collections::HashMap<Text, Vec<Expr>>,
         alias_bases: &std::collections::HashMap<Text, Type>,
         record_fields: &std::collections::HashMap<Text, Vec<(Text, Text)>>,
+        record_layouts: &std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, (String, Option<String>)>,
+        >,
+        verified_record_returners: &std::collections::HashMap<Text, Text>,
         reflection_registry: &verum_smt::refinement_reflection::RefinementReflectionRegistry,
         callee_signatures_for_module: &[(Text, Vec<Text>, Text)],
         contract_table: &verum_verification::SymbolTable,
@@ -2061,6 +2583,25 @@ impl<'s> VerifyCommand<'s> {
             translator.register_variant_type(tname.as_str(), ctor_names);
         }
 
+        // Register declared record layouts so field accesses like
+        // `result.min_confidence >= 0.0` (Float -> Real) and
+        // `self.format` (`FormatId` alias -> Text -> String) carry their
+        // declared SMT sort instead of falling back to Int.
+        for (tname, fields) in record_layouts {
+            let mut resolved_fields = std::collections::HashMap::with_capacity(fields.len());
+            for (fname, (sort_name, field_ty_name)) in fields {
+                let resolved_sort = if let Some(ftn) = field_ty_name.as_deref()
+                    && let Some(base_ty) = alias_bases.get(&Text::from(ftn))
+                {
+                    verum_smt::expr_to_smtlib::type_to_sort_and_name(base_ty).0
+                } else {
+                    sort_name.clone()
+                };
+                resolved_fields.insert(fname.clone(), (resolved_sort, field_ty_name.clone()));
+            }
+            translator.register_record_type(tname.as_str(), resolved_fields);
+        }
+
         // Bind `self` when verifying a method inside an `implement` block.
         if has_self_param && let Some(st) = self_ty {
             let unwrapped_st = unwrap_reference_type(st);
@@ -2074,6 +2615,9 @@ impl<'s> VerifyCommand<'s> {
             let effective_self_ty = resolved_self.as_ref().unwrap_or(unwrapped_st);
             if let Ok(z3_self) = translator.create_var("self", effective_self_ty) {
                 translator.bind(Text::from("self"), z3_self);
+            }
+            if let Some(rec_name) = known_record_type_name(effective_self_ty, record_layouts) {
+                translator.register_value_type("self", rec_name.as_str());
             }
         }
         // Bind enclosing meta-generic parameters (e.g. `D: meta USize{D > 0}`).
@@ -2104,6 +2648,9 @@ impl<'s> VerifyCommand<'s> {
                     let effective_ty: &Type = resolved.as_ref().unwrap_or(unwrapped_ty);
                     if let Ok(z3_var) = translator.create_var(name.as_str(), effective_ty) {
                         translator.bind(name.clone(), z3_var);
+                    }
+                    if let Some(rec_name) = known_record_type_name(effective_ty, record_layouts) {
+                        translator.register_value_type(name.as_str(), rec_name.as_str());
                     }
                 }
             }
@@ -2187,14 +2734,8 @@ impl<'s> VerifyCommand<'s> {
             // fell to the translator's Int default and every
             // Float-returning refined function died in translation
             // ("incompatible types for binary operation").
+            let mut return_record_name: Option<String> = None;
             if let Some(ret_ty) = &effective_return_type {
-                // A NAMED refinement is unwrapped too. `-> Int{it > 0}`
-                // carries its base in the AST node and always worked;
-                // `-> Pos` for `type Pos is Int{it > 0}` did not, so
-                // `result` was declared at `Verum!Pos` and the
-                // synthesised `result > 0` failed to translate —
-                // "incompatible types for binary operation >". The
-                // obligation was stated and unreadable (T0964).
                 let unwrapped_ret = unwrap_reference_type(ret_ty);
                 let resolved: Option<Type> = match &unwrapped_ret.kind {
                     TypeKind::Path(path) => path
@@ -2211,9 +2752,13 @@ impl<'s> VerifyCommand<'s> {
                 if let Ok(z3_result) = translator.create_var("result", base_ty) {
                     translator.bind(Text::from("result"), z3_result);
                 }
+                if let Some(rec_name) = known_record_type_name(base_ty, record_layouts) {
+                    translator.register_value_type("result", rec_name.as_str());
+                    return_record_name = Some(rec_name);
+                }
             }
 
-            if is_abstract_protocol_method {
+            if is_abstract_protocol_method || is_audited_ieee_sqrt_intrinsic(func) {
                 let _timer = self.time_obligation(|| "protocol realizability".into());
                 self.verify_protocol_contract_realizable(
                     &ctx,
@@ -2224,26 +2769,9 @@ impl<'s> VerifyCommand<'s> {
                 )?;
                 debug!("Protocol contract realizability verified for {}", func.name);
             } else {
-                // `result == body` is asserted only when the body IS a
-                // function of the arguments. For one that is not, the
-                // equation is simply false, and asserting it let a
-                // postcondition be PROVED that the program violates
-                // (T0982). Withholding it leaves `result` free, so such a
-                // postcondition reports Failed — which is the honest answer
-                // available without a stronger analysis.
-                // Asked of the SEEDED inferrer, not a fresh one: the
-                // seeding registered every function in the module to a
-                // fixpoint, so a callee declared later is known here
-                // (T0985). Inferred directly rather than looked up by name
-                // — a method and a free function can share a bare name, and
-                // a map keyed on that would answer for the wrong one.
                 let props = module_properties.infer_function_decl(func);
                 let body_for_binding = match () {
-                    _ if !props.determines_result_from_arguments() => {
-                        // Say WHY on the tracing channel: a postcondition
-                        // that stops proving after this change has exactly
-                        // two possible causes, and "the body was not bound"
-                        // must not be one of the silent ones.
+                    _ if !determines_result_with_local_mut(func, &props) => {
                         tracing::debug!(
                             "verify: `{}` gets no body binding — its result is not a function of its arguments ({:?})",
                             func.name,
@@ -2255,16 +2783,56 @@ impl<'s> VerifyCommand<'s> {
                 };
 
                 let post_result = self.verify_postconditions(
+                    module,
                     func,
                     &ctx,
                     &mut translator,
                     &effective_requires,
                     &effective_ensures,
+                    &implicit_return_ensures,
+                    return_record_name.as_deref(),
+                    verified_record_returners,
                     body_for_binding,
                     timeout,
                     reflection_registry,
                 );
-                post_result?;
+                if let Err(orig_err) = post_result {
+                    if body_has_explicit_loop_invariant(&func.body) {
+                        // Explicit Hoare loop-invariant postcondition proof:
+                        // generate init + preservation + exit VCs for the
+                        // function's effective requires/ensures and discharge
+                        // them through the Hoare Z3 backend.
+                        let mut hoare_func = func.clone();
+                        hoare_func.requires = effective_requires.clone();
+                        hoare_func.ensures = effective_ensures.clone();
+                        let mut hoare_vcgen = verum_verification::VCGenerator::new()
+                            .with_mandatory_termination(strategy.mandatory_termination())
+                            .with_self_type(self_ty)
+                            .with_owner_generics(owner_generics)
+                            .with_symbol_table(contract_table.clone());
+                        let hoare_vcs = hoare_vcgen.generate_vcs(&hoare_func);
+                        if !hoare_vcs.is_empty()
+                            && self
+                                .verify_body_obligations(
+                                    &hoare_vcgen,
+                                    &hoare_vcs,
+                                    &hoare_func,
+                                    timeout,
+                                    start,
+                                )
+                                .is_ok()
+                        {
+                            debug!(
+                                "Postconditions verified via Hoare loop invariant for {}",
+                                func.name
+                            );
+                        } else {
+                            return Err(orig_err);
+                        }
+                    } else {
+                        return Err(orig_err);
+                    }
+                }
                 debug!("Postconditions verified for {}", func.name);
             }
         }
@@ -2812,7 +3380,7 @@ impl<'s> VerifyCommand<'s> {
             && query_references_reflected_symbol(
                 requires,
                 ensures,
-                verum_common::Maybe::None,
+                None,
                 reflection_registry,
             )
         {
@@ -2886,11 +3454,15 @@ impl<'s> VerifyCommand<'s> {
     /// Verify postconditions hold given preconditions
     fn verify_postconditions(
         &self,
+        module: &Module,
         func: &FunctionDecl,
         ctx: &SmtContext,
         translator: &mut Translator<'_>,
         requires: &[Expr],
         ensures: &[Expr],
+        implicit_return_ensures: &[Expr],
+        return_record_name: Option<&str>,
+        verified_record_returners: &std::collections::HashMap<Text, Text>,
         body: verum_common::Maybe<&verum_ast::decl::FunctionBody>,
         timeout: Duration,
         reflection_registry: &verum_smt::refinement_reflection::RefinementReflectionRegistry,
@@ -2906,25 +3478,6 @@ impl<'s> VerifyCommand<'s> {
             )
         })?;
 
-        // Inject the refinement-reflection SMT-LIB block BEFORE any
-        // assertions. The block defines every `@logic` function in
-        // the module as `declare-fun` + `forall` axiom pair. With it
-        // in scope, Z3 can unfold a call like `prime(n)` into its
-        // boolean body during proof search rather than leaving it
-        // opaque. Mirrors the theorem-path wiring at
-        // `proof_search.rs::apply_decision_procedure` line ~4529.
-        if !reflection_registry.is_empty()
-            && query_references_reflected_symbol(requires, ensures, body, reflection_registry)
-        {
-            let block = reflection_registry.to_smtlib_block();
-            solver.load_smtlib2(block.as_str()).map_err(|error| {
-                VerifyError::Stopped(
-                    SolverStop::Unknown(format!("invalid reflected SMT-LIB: {error}").into()),
-                    "ensures".into(),
-                )
-            })?;
-        }
-
         Self::assert_requirements(&solver, translator, requires)?;
 
         if std::env::var("VERUM_TRACE_RESULT_BIND").is_ok() {
@@ -2935,33 +3488,35 @@ impl<'s> VerifyCommand<'s> {
             );
         }
 
-        // Bind `result` to the function body's return expression.
-        //
+        let mut concrete_text_return: Option<String> = None;
+        let mut bound_tail_expr: Option<Expr> = None;
+        let mut list_lengths: std::collections::HashMap<String, z3::ast::Int> =
+            std::collections::HashMap::new();
 
-        // Without this step, `result` is an unconstrained Z3 variable and
-        // every postcondition of shape `result <op> expr` finds a
-        // spurious counterexample. For functions whose body is a single
-        // expression (FunctionBody::Expr(e)) or a block with an empty
-        // statement list and a tail expression, we translate the
-        // expression and assert `result == body_expr`. Functions with
-        // real statement sequences (loops, intermediate lets, early
-        // returns) are out of scope here — they need the VBC/WP pipeline
-        // — and we simply skip the result binding, leaving `result` free;
-        // that's weaker but sound for existential reading of `ensures`.
         if let verum_common::Maybe::Some(b) = body {
             use verum_ast::ExprKind;
             use verum_ast::decl::FunctionBody;
+            use verum_ast::expr::{ArrayExpr, ConditionKind};
             use verum_ast::pattern::PatternKind;
             use verum_ast::stmt::{Stmt, StmtKind};
 
-            // Assert each `let name = expr;` in the block's statement
-            // list as a fresh Z3 binding so the tail expression can
-            // reference intermediate values. We ignore let statements
-            // whose pattern isn't a plain identifier (destructuring
-            // patterns fall through — a future WP pipeline will handle
-            // them) and any statement kind other than Let / tail Expr,
-            // which means early returns, defers, and assignments bail
-            // the encoding conservatively and leave `result` free.
+            // Helper: recognize `target.push(...)` returning target ident name.
+            let push_target = |e: &Expr| -> Option<String> {
+                if let ExprKind::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                } = &e.kind
+                    && method.as_str() == "push"
+                    && args.len() == 1
+                    && let ExprKind::Path(p) = &receiver.kind
+                {
+                    return p.as_ident().map(|id| id.as_str().to_string());
+                }
+                None
+            };
+
             let mut tail_expr: Option<&Expr> = None;
             let mut safe_encoding = true;
             let folded_body: Option<Expr>;
@@ -2972,36 +3527,12 @@ impl<'s> VerifyCommand<'s> {
                     tail_expr = Some(e);
                 }
                 FunctionBody::Block(blk) => {
-                    // What the loops in this block change, and whether
-                    // each change is a monotone count. A local a loop
-                    // touches must NOT have its `let` value asserted —
-                    // that value is the PRE-loop one — but a monotone
-                    // counter still carries `v >= v0` afterwards, and
-                    // that is exactly what an `Int{it >= 0}` return
-                    // needs (T0966).
                     let loop_locals = loop_assigned_locals(&blk.stmts);
                     let all_loop_locals_summarised =
                         loop_locals.values().all(|monotone| *monotone);
                     let mut has_unmodelled_stmt = false;
                     let last_index = blk.stmts.len().saturating_sub(1);
                     for (i, stmt) in blk.stmts.iter().enumerate() {
-                        // The only statement whose value the block
-                        // RETURNS is a final one without a semicolon,
-                        // and only when the block states no `expr` of
-                        // its own. Everything else runs for effect,
-                        // semicolon or not — `while c { … }` in the
-                        // middle of a block carries no semicolon and
-                        // changes everything after it.
-                        //
-                        // Measured: without this distinction a body
-                        // whose loop the fold could not decide fell
-                        // back to the bare tail, the solver still held
-                        // `acc == 0` from the `let`, and
-                        // `ensures result == 0` PROVED for a function
-                        // that never returns. That is the T0954 hole
-                        // reopening through the no-semicolon door, and
-                        // the negative spec written for the loop work
-                        // is what caught it.
                         let is_the_tail = i == last_index
                             && matches!(blk.expr, verum_common::Maybe::None)
                             && matches!(
@@ -3022,16 +3553,48 @@ impl<'s> VerifyCommand<'s> {
                                 ..
                             } => {
                                 if let PatternKind::Ident { name, .. } = &pattern.kind {
+                                    let n = name.as_str();
+                                    // Track initial length of fresh local lists
+                                    // (`List.new()`, `[]`, `[a, b]`, `src.clone()`).
+                                    match &val.kind {
+                                        ExprKind::Array(ArrayExpr::List(elems)) => {
+                                            list_lengths.insert(
+                                                n.to_string(),
+                                                z3::ast::Int::from_i64(elems.len() as i64),
+                                            );
+                                        }
+                                        ExprKind::MethodCall {
+                                            receiver,
+                                            method,
+                                            args,
+                                            ..
+                                        } if matches!(
+                                            method.as_str(),
+                                            "new" | "with_capacity"
+                                        ) && matches!(
+                                            &receiver.kind,
+                                            ExprKind::Path(p)
+                                                if p.as_ident().is_some_and(|id| id.as_str() == "List")
+                                        ) =>
+                                        {
+                                            list_lengths
+                                                .insert(n.to_string(), z3::ast::Int::from_i64(0));
+                                        }
+                                        ExprKind::MethodCall {
+                                            receiver,
+                                            method,
+                                            args,
+                                            ..
+                                        } if method.as_str() == "clone" && args.is_empty() => {
+                                            let key = smt_length_key(receiver);
+                                            let src_len = z3::ast::Int::new_const(key.as_str());
+                                            solver.assert(&src_len.ge(&z3::ast::Int::from_i64(0)));
+                                            list_lengths.insert(n.to_string(), src_len);
+                                        }
+                                        _ => {}
+                                    }
+
                                     if let Ok(val_z3) = translator.translate_expr(val) {
-                                        let n = name.as_str();
-                                        // A local a loop CHANGES keeps no
-                                        // equality: `n == 0` is true only
-                                        // before the loop, and asserting it
-                                        // beside a tail that reads the
-                                        // post-loop value is the defect this
-                                        // area was fixed for. A monotone
-                                        // counter gets the inequality it
-                                        // really has instead.
                                         if let Some(monotone) = loop_locals.get(n) {
                                             if *monotone && let Some(v_int) = val_z3.as_int() {
                                                 let var = z3::ast::Int::new_const(n);
@@ -3051,11 +3614,6 @@ impl<'s> VerifyCommand<'s> {
                                 }
                             }
                             StmtKind::Expr { expr, .. } => {
-                                // An explicit `assert(cond, ...);` guard either
-                                // diverges on `!cond` or continues with `cond` true.
-                                // Asserting `cond` into the solver is sound for
-                                // partial-correctness postcondition checking and
-                                // does not mutate any state.
                                 let is_assert_guard = if let ExprKind::Call { func, args, .. } = &expr.kind
                                     && let ExprKind::Path(p) = &func.kind
                                     && p.as_ident().is_some_and(|id| id.as_str() == "assert")
@@ -3072,7 +3630,77 @@ impl<'s> VerifyCommand<'s> {
                                 } else {
                                     false
                                 };
+
+                                // Track exact list-length effect of straight-line
+                                // `out.push(...)`, single-push `for _ in src[.iter()] { out.push(...); }`,
+                                // and `if out.is_empty() { out.push(...); }`.
+                                let mut modeled_list_stmt = false;
                                 if !is_the_tail && !is_assert_guard {
+                                    if let Some(target) = push_target(expr)
+                                        && let Some(cur) = list_lengths.get(&target).cloned()
+                                    {
+                                        list_lengths.insert(target, cur + z3::ast::Int::from_i64(1));
+                                        modeled_list_stmt = true;
+                                    } else if let ExprKind::For { iter, body, .. } = &expr.kind
+                                        && body.stmts.len() == 1
+                                        && body.expr.is_none()
+                                        && let StmtKind::Expr { expr: inner, .. } = &body.stmts[0].kind
+                                        && let Some(target) = push_target(inner)
+                                        && let Some(cur) = list_lengths.get(&target).cloned()
+                                    {
+                                        let iter_src: &Expr = match &iter.kind {
+                                            ExprKind::MethodCall {
+                                                receiver,
+                                                method,
+                                                args,
+                                                ..
+                                            } if method.as_str() == "iter" && args.is_empty() => {
+                                                receiver.as_ref()
+                                            }
+                                            _ => iter.as_ref(),
+                                        };
+                                        let key = smt_length_key(iter_src);
+                                        let iter_len = z3::ast::Int::new_const(key.as_str());
+                                        solver.assert(&iter_len.ge(&z3::ast::Int::from_i64(0)));
+                                        list_lengths.insert(target, cur + iter_len);
+                                        modeled_list_stmt = true;
+                                    } else if let ExprKind::If {
+                                        condition,
+                                        then_branch,
+                                        else_branch: verum_common::Maybe::None,
+                                    } = &expr.kind
+                                        && let [ConditionKind::Expr(c)] = condition.conditions.as_slice()
+                                        && let ExprKind::MethodCall {
+                                            receiver: c_recv,
+                                            method: c_m,
+                                            args: c_args,
+                                            ..
+                                        } = &c.kind
+                                        && c_m.as_str() == "is_empty"
+                                        && c_args.is_empty()
+                                        && let ExprKind::Path(cp) = &c_recv.kind
+                                        && let Some(cid) = cp.as_ident()
+                                        && then_branch.stmts.len() == 1
+                                        && then_branch.expr.is_none()
+                                        && let StmtKind::Expr { expr: inner, .. } =
+                                            &then_branch.stmts[0].kind
+                                        && let Some(target) = push_target(inner)
+                                        && target == cid.as_str()
+                                        && let Some(cur) = list_lengths.get(&target).cloned()
+                                    {
+                                        let zero = z3::ast::Int::from_i64(0);
+                                        let one = z3::ast::Int::from_i64(1);
+                                        let next = cur.eq(&zero).ite(&one, &cur);
+                                        list_lengths.insert(target, next);
+                                        modeled_list_stmt = true;
+                                    }
+                                }
+
+                                if !is_the_tail && !is_assert_guard && !modeled_list_stmt {
+                                    // Conservatively drop tracked list lengths on
+                                    // any unmodeled statement so stale lengths
+                                    // can never be asserted soundly.
+                                    list_lengths.clear();
                                     has_semi_stmt = true;
                                     let is_loop = matches!(
                                         &expr.kind,
@@ -3086,20 +3714,13 @@ impl<'s> VerifyCommand<'s> {
                                 }
                             }
                             _ => {
+                                list_lengths.clear();
                                 safe_encoding = false;
                                 break;
                             }
                         }
                     }
                     if safe_encoding {
-                        // A block states its tail in one of two shapes: its
-                        // own `expr`, or a final statement without a
-                        // semicolon. They mean the same thing, so they are
-                        // reduced to one pair here — the statements that
-                        // run, and the expression whose value is returned —
-                        // and everything below sees a single shape. Keeping
-                        // two paths is how one of them acquires a fix the
-                        // other does not.
                         let (body_stmts, body_tail) = match &blk.expr {
                             verum_common::Maybe::Some(boxed) => match &boxed.kind {
                                 ExprKind::Return(verum_common::Maybe::Some(inner)) => {
@@ -3141,56 +3762,10 @@ impl<'s> VerifyCommand<'s> {
                             },
                         };
                         if let Some(boxed) = body_tail {
-                            // FOLD the block, do not read its tail alone.
-                            //
-                            // The walk above asserts each `let` into the
-                            // solver, which is right until a statement
-                            // CHANGES one: `let mut acc = 0; acc = 1; acc`
-                            // told the solver `acc == 0`, said nothing about
-                            // the assignment, and then bound `result` to the
-                            // bare tail `acc` — so `ensures result == 1`
-                            // came back with the counterexample
-                            // `acc = 0, result = 0`, the function's own body
-                            // arguing against its own contract. Every
-                            // imperative body was unverifiable for this
-                            // reason, and the registry showcase attributed
-                            // it to loops, which are only the loudest case.
-                            //
-                            // `fold_block_to_expr` is the same answer
-                            // reflection uses, so the two cannot drift.
-                            // It returns `None` for anything the
-                            // substitution model does not represent, and
-                            // then the bare tail is used exactly as before.
                             folded_body =
                                 verum_smt::expr_to_smtlib::fold_block_to_expr(body_stmts, boxed);
                             tail_expr = match &folded_body {
                                 Some(f) => Some(f),
-                                // The fold declined. Reading the bare tail
-                                // is only correct when nothing between the
-                                // `let`s and the tail changed anything —
-                                // otherwise the solver holds `acc == 0`
-                                // from a `let`, hears nothing of `acc = 1;`
-                                // and PROVES `result == 0` for a function
-                                // that returns 1. A false postcondition is
-                                // worse than an unproved one, so when the
-                                // body has a statement the fold could not
-                                // model, `result` is left free and the
-                                // obligation simply does not discharge.
-                                //
-                                // A block of nothing but `let`s and a tail
-                                // still encodes as before: the fold can
-                                // decline it for length alone, and there
-                                // is no effect to have missed.
-                                // The fold declined. Reading the bare
-                                // tail is sound when every effectful
-                                // statement is a LOOP whose locals are
-                                // monotone counters — those locals carry
-                                // `v >= v0` rather than an equality, so
-                                // the tail is read against facts that
-                                // hold AFTER the loop. Anything else
-                                // effectful leaves `result` free: an
-                                // unproved obligation beats a false
-                                // proof (T0963, T0966).
                                 None if has_semi_stmt
                                     && (has_unmodelled_stmt
                                         || !all_loop_locals_summarised) =>
@@ -3207,21 +3782,21 @@ impl<'s> VerifyCommand<'s> {
             }
 
             if let Some(e) = tail_expr {
-                // THE REASON, RESTORED. This binding is what makes a
-                // postcondition non-vacuous, and when the body cannot be
-                // translated the failure is silent: `result` stays a free
-                // constant and every refined return reports a
-                // counterexample that names no cause. A function whose
-                // body is `match s { K.A => 0, K.B => 1 }` failed
-                // `Int{it >= 0}` with `result = (- 1)` for exactly this
-                // reason, and nothing said so (T0914).
+                bound_tail_expr = Some(e.clone());
+                if let Some(lit) = extract_concrete_text_literal(e) {
+                    concrete_text_return = Some(lit.to_string());
+                }
+                // Assert tracked final list lengths onto `length_<var>` so
+                // `values.len()` in record literals or return expressions sees
+                // the exact post-statement length.
+                for (var_name, tracked_len) in &list_lengths {
+                    let key = format!("length_{var_name}");
+                    let len_const = z3::ast::Int::new_const(key.as_str());
+                    solver.assert(&len_const.eq(tracked_len));
+                }
+
                 let translated = translator.translate_expr(e);
                 if let Err(why) = &translated {
-                    // ALWAYS AUDIBLE UNDER THE TRACE FLAG. This was a
-                    // `tracing::debug!` and printed nothing, because the
-                    // verify command installs no subscriber — so the one
-                    // reason that explains the whole failure was written
-                    // to a channel nobody reads.
                     if std::env::var("VERUM_TRACE_RESULT_BIND").is_ok() {
                         eprintln!(
                             "[result-bind] SKIPPED: body did not translate: {:?}",
@@ -3233,24 +3808,17 @@ impl<'s> VerifyCommand<'s> {
                         why
                     );
                 }
-                // A body that is a RECORD LITERAL binds nothing above:
-                // it translates to no Int, Bool or Real, so `result`
-                // stayed free and a postcondition naming one of its
-                // FIELDS could never be discharged. Measured:
-                // `ensures result.v > b.v` on `Box { v: b.v + 1 }`
-                // FAILED, while `ensures result > n` on a scalar body
-                // proved — and it failed on a record carrying no
-                // refinement at all, so this is not the refinement
-                // question (T0995).
-                //
-                // Bind the FIELDS instead. A field access `p.x`
-                // translates to the constant `field_p__x`, so binding
-                // `field_result__v` to the literal's own field
-                // expression gives the postcondition exactly what it
-                // reads. Per field, mirroring how a record-typed
-                // PARAMETER hands over one hypothesis per field
-                // (T0994).
-                bind_record_result_fields(e, &solver, translator, None, 0);
+                bind_record_result_fields(
+                    e,
+                    &solver,
+                    translator,
+                    &list_lengths,
+                    verified_record_returners,
+                    return_record_name,
+                    implicit_return_ensures,
+                    None,
+                    0,
+                );
                 if let Ok(body_z3) = translated {
                     use z3::ast::Ast;
                     if std::env::var("VERUM_TRACE_RESULT_BIND").is_ok() {
@@ -3285,18 +3853,27 @@ impl<'s> VerifyCommand<'s> {
             }
         }
 
-        // Push stdlib invariants the translator accumulated while
-        // lowering requires / body / ensures. Currently this is the
-        // "length/size/count constants are non-negative" axiom set
-        // — one assertion per length constant seen during
-        // translation. Must run AFTER all expression translation so
-        // the translator has observed every `len` call; running it
-        // once here (after body + requires, before the first ensures
-        // check) picks up everything seen so far, and subsequent
-        // ensures translations add to the set but those new
-        // constants will be flushed before their individual SAT
-        // check by walking the queue again inside the push/pop
-        // scope below.
+        // Load reflected `@logic` definitions ONLY when `requires`, `ensures`,
+        // or the actually-bound `tail_expr` mentions a reflected symbol. This
+        // prevents unrelated recursive axioms (e.g. `binom` inside an
+        // unmodeled loop) from stalling Z3 on trivial field refinements.
+        if !reflection_registry.is_empty()
+            && query_references_reflected_symbol(
+                requires,
+                ensures,
+                bound_tail_expr.as_ref(),
+                reflection_registry,
+            )
+        {
+            let block = reflection_registry.to_smtlib_block();
+            solver.load_smtlib2(block.as_str()).map_err(|error| {
+                VerifyError::Stopped(
+                    SolverStop::Unknown(format!("invalid reflected SMT-LIB: {error}").into()),
+                    "ensures".into(),
+                )
+            })?;
+        }
+
         for axiom in translator.drain_stdlib_axioms() {
             solver.assert(&axiom);
         }
@@ -3305,6 +3882,50 @@ impl<'s> VerifyCommand<'s> {
         // (i.e., check if NOT(postcondition) is satisfiable)
         for (ens_idx, ens) in ensures.iter().enumerate() {
             let _timer = self.time_obligation(|| format!("ensures[{ens_idx}]").into());
+            // Sound bounded ground evaluation for `pred(result)` / `pred(&result)`
+            // when the function returns a concrete string literal (e.g. `"toml"`).
+            if let Some(lit_str) = concrete_text_return.as_deref()
+                && let verum_ast::ExprKind::Call {
+                    func: pred_fn,
+                    args: pred_args,
+                    ..
+                } = &ens.kind
+                && pred_args.len() == 1
+                && let verum_ast::ExprKind::Path(pp) = &pred_fn.kind
+                && let Some(pred_ident) = pp.as_ident()
+            {
+                let arg_is_result = match &pred_args[0].kind {
+                    verum_ast::ExprKind::Path(ap) => {
+                        ap.as_ident().is_some_and(|id| id.as_str() == "result")
+                    }
+                    verum_ast::ExprKind::Unary {
+                        op: verum_ast::UnOp::Ref | verum_ast::UnOp::RefMut,
+                        expr: inner,
+                    } => matches!(
+                        &inner.kind,
+                        verum_ast::ExprKind::Path(ap)
+                            if ap.as_ident().is_some_and(|id| id.as_str() == "result")
+                    ),
+                    _ => false,
+                };
+                if arg_is_result
+                    && let Some(holds) =
+                        eval_pure_text_predicate(module, pred_ident.as_str(), lit_str)
+                {
+                    if holds {
+                        continue;
+                    }
+                    return Err(VerifyError::Failed(
+                        format!(
+                            "Postcondition violation: {}({:?}) evaluated to false",
+                            pred_ident.as_str(),
+                            lit_str
+                        )
+                        .to_text(),
+                        None,
+                    ));
+                }
+            }
             match translator.translate_expr(ens) {
                 Ok(z3_expr) => {
                     if let Some(bool_expr) = z3_expr.as_bool() {

@@ -150,16 +150,20 @@ impl SourceValues {
             let Some(value) = self.values.get(name) else {
                 continue;
             };
-            let required_by_obligation =
-                contract_names.read.contains(name) || vc_free_names.contains(name);
+            let required_by_contract = contract_names.read.contains(name);
+            let required_by_vc = vc_free_names.contains(name);
             let Some((_, value)) = value else {
-                if required_by_obligation {
+                if required_by_contract || required_by_vc {
                     return Err(unresolved(format!("ambiguous constant `{name}`")));
                 }
                 continue;
             };
             let Some(value) = value else {
-                if required_by_obligation {
+                // Non-scalar constants (e.g. `INFINITY = 1.0 / 0.0`, `NAN = 0.0 / 0.0`)
+                // must reject contracts that reference them directly, whereas a body VC
+                // branch guard (`if x == INFINITY { return ...; }`) can soundly leave
+                // them as uninterpreted variables (strictly weaker than any fixed value).
+                if required_by_contract {
                     return Err(unresolved(format!(
                         "no exact scalar value for constant `{name}`"
                     )));
@@ -174,7 +178,7 @@ impl SourceValues {
                     .map_err(|e| unresolved(e.to_string()))?
                     .into(),
                 _ => {
-                    if required_by_obligation {
+                    if required_by_contract || required_by_vc {
                         return Err(unresolved(format!("unsupported constant `{name}`")));
                     }
                     continue;

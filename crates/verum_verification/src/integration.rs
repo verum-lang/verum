@@ -413,10 +413,46 @@ impl<'ctx> HoareZ3Verifier<'ctx> {
                         }
                     }
 
-                    failed_labels = refuted_labels(formula, |node| {
-                        let expr = self.translate_formula(node, &var_decls).ok()?;
-                        model.eval(&expr, false)?.as_bool()
-                    });
+                    failed_labels = refuted_labels(
+                        formula,
+                        |node| {
+                            let expr = self.translate_formula(node, &var_decls).ok()?;
+                            model.eval(&expr, false)?.as_bool()
+                        },
+                        |bound_vars, guards| {
+                            let probe = self.context.solver().ok()?;
+                            let mut probe_decls = var_decls.clone();
+                            let mut bound_names: std::collections::HashSet<Text> =
+                                std::collections::HashSet::new();
+                            for bv in bound_vars {
+                                let smt_name = bv.smtlib_name();
+                                let fresh = self.declare_variable(&smt_name, bv);
+                                probe_decls.insert(smt_name.clone(), fresh);
+                                bound_names.insert(smt_name);
+                            }
+                            for (name, term) in &var_decls {
+                                if bound_names.contains(name) {
+                                    continue;
+                                }
+                                if let Some(val) = model.eval(term, false)
+                                    && (val.as_int().is_some()
+                                        || val.as_bool().is_some()
+                                        || val.as_real().is_some())
+                                {
+                                    probe.assert(&term.eq(&val));
+                                }
+                            }
+                            let guard_formula = Formula::and(guards.to_vec());
+                            let guard_z3 =
+                                self.translate_formula(&guard_formula, &probe_decls).ok()?;
+                            probe.assert(&guard_z3);
+                            match probe.check() {
+                                z3::SatResult::Sat => Some(true),
+                                z3::SatResult::Unsat => Some(false),
+                                z3::SatResult::Unknown => None,
+                            }
+                        },
+                    );
                 }
                 Ok(LabeledVerificationResult {
                     valid: false,
@@ -1140,6 +1176,7 @@ fn model_elements(model: &z3::Model, array: &z3::ast::Array) -> Option<List<Text
 fn refuted_labels(
     root: &Formula,
     mut truth: impl FnMut(&Formula) -> Option<bool>,
+    mut exists_satisfiable: impl FnMut(&[crate::vcgen::Variable], &[Formula]) -> Option<bool>,
 ) -> List<u64> {
     let mut failed = List::new();
     let mut pending = List::new();
@@ -1159,6 +1196,42 @@ fn refuted_labels(
                 let free = inner.free_variables();
                 if !vars.iter().any(|var| free.contains(var)) {
                     pending.push(inner);
+                } else if matches!(node, Formula::Forall(..)) {
+                    // When a universally quantified loop/range VC contains a
+                    // labeled obligation `label_inner` whose free variables are
+                    // ALL outer-scope variables (disjoint from `vars`), the
+                    // outer counterexample model evaluates `label_inner`
+                    // directly; blame it iff its enclosing guards are
+                    // satisfiable for some iteration witness under that model.
+                    let mut body_stack: Vec<(&Formula, Vec<Formula>)> =
+                        vec![(inner.as_ref(), Vec::new())];
+                    while let Some((sub, ctx_guards)) = body_stack.pop() {
+                        match sub {
+                            Formula::Labeled(id, label_inner) => {
+                                let label_free = label_inner.free_variables();
+                                if !vars.iter().any(|v| label_free.contains(v))
+                                    && truth(label_inner) == Some(false)
+                                    && (ctx_guards.is_empty()
+                                        || exists_satisfiable(vars.as_slice(), &ctx_guards)
+                                            == Some(true))
+                                {
+                                    failed.push(*id);
+                                    body_stack.push((label_inner, ctx_guards));
+                                }
+                            }
+                            Formula::And(parts) => {
+                                for p in parts.iter().rev() {
+                                    body_stack.push((p, ctx_guards.clone()));
+                                }
+                            }
+                            Formula::Implies(g, c) => {
+                                let mut next_guards = ctx_guards;
+                                next_guards.push((**g).clone());
+                                body_stack.push((c, next_guards));
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             Formula::Let(var, _, inner) if !inner.free_variables().contains(var) => {

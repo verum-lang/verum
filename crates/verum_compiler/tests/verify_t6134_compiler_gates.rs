@@ -330,3 +330,161 @@ fn t6136_pow2_self_type_and_path_trans_assert_with_negative_control() {
         "negative control: unguarded call to path_trans MUST fail assert obligation: {bad_report:?}"
     );
 }
+
+#[test]
+fn t6138_record_sorts_list_lengths_text_predicates_and_source_words_with_negative_controls() {
+    let ok_src = r#"
+        @no_implicit_prelude
+        module test.t6138_ok;
+
+        implement Text {
+            public fn as_bytes(&self) -> &[Byte] { loop {} }
+        }
+
+        public const MASK7: Int = 85;
+
+        public type Status is Low | High;
+
+        implement Status {
+            public fn rank(&self) -> Int {
+                match self {
+                    Status.Low => 0,
+                    Status.High => 6,
+                }
+            }
+        }
+
+        public type OracleCfg is {
+            min_confidence: Float,
+        };
+
+        public fn default_cfg() -> OracleCfg
+            ensures result.min_confidence >= 0.0 && result.min_confidence <= 1.0
+        {
+            OracleCfg { min_confidence: 0.5 }
+        }
+
+        public type BitRec is {
+            width: Int{>= 1, <= 64},
+            bits: Int,
+        };
+
+        public fn make_zero(w: Int{>= 1, <= 64}) -> BitRec {
+            BitRec { width: w, bits: 0 }
+        }
+
+        public fn shift_rec(a: BitRec, n: Int{>= 0}) -> BitRec {
+            if n >= a.width { make_zero(a.width) }
+            else { BitRec { width: a.width, bits: a.bits } }
+        }
+
+        public fn is_lower_id(value: &Text) -> Bool {
+            let bytes = value.as_bytes();
+            let len = bytes.len();
+            if len == 0 { return false; }
+            let mut i = 0;
+            while i < len {
+                let b = bytes[i];
+                if !(b >= b'a' && b <= b'z') {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+
+        public type LowerId is Text where |id| is_lower_id(&id);
+
+        public fn id_toml() -> LowerId {
+            "toml"
+        }
+
+        public theorem ok_int_max_split(source: Int, left: Int, right: Int)
+            requires source >= 0 && source < Int.MAX
+            requires left == (source + 1) / 2 && right == (source + 1) - left
+            ensures left + right == source + 1 && right >= 1
+            proof by auto;
+
+        public theorem ok_enum_rank()
+            ensures Status.High.rank() == 6 && Status.Low.rank() == 0
+            proof by auto;
+
+        public theorem ok_const_mask(x: Int)
+            requires x >= 0 && x < 128
+            ensures (x & MASK7) >= 0 && (x & MASK7) <= MASK7
+            proof by auto;
+    "#;
+    let (ok, report) = run_verify(ok_src);
+    assert!(ok, "all T6138 positive obligations must pass: {report:?}");
+    for name in ["default_cfg", "make_zero", "shift_rec", "id_toml"] {
+        let row = report
+            .results
+            .iter()
+            .find(|r| r.function.as_str() == name)
+            .unwrap_or_else(|| panic!("missing {name}: {report:?}"));
+        assert_eq!(row.status.as_str(), "proved", "{name}: {row:?}");
+    }
+    for name in [
+        "theorem ok_int_max_split",
+        "theorem ok_enum_rank",
+        "theorem ok_const_mask",
+    ] {
+        let row = report
+            .results
+            .iter()
+            .find(|r| r.function.as_str() == name)
+            .unwrap_or_else(|| panic!("missing {name}: {report:?}"));
+        assert_eq!(row.status.as_str(), "tactic_checked", "{name}: {row:?}");
+    }
+
+    // Negative controls: uppercase text literal and invalid float field MUST fail.
+    let bad_src = r#"
+        @no_implicit_prelude
+        module test.t6138_bad;
+
+        implement Text {
+            public fn as_bytes(&self) -> &[Byte] { loop {} }
+        }
+
+        public type OracleCfg is {
+            min_confidence: Float,
+        };
+
+        public fn bad_cfg() -> OracleCfg
+            ensures result.min_confidence >= 0.0
+        {
+            OracleCfg { min_confidence: -0.25 }
+        }
+
+        public fn is_lower_id(value: &Text) -> Bool {
+            let bytes = value.as_bytes();
+            let len = bytes.len();
+            if len == 0 { return false; }
+            let mut i = 0;
+            while i < len {
+                let b = bytes[i];
+                if !(b >= b'a' && b <= b'z') {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+
+        public type LowerId is Text where |id| is_lower_id(&id);
+
+        public fn id_bad() -> LowerId {
+            "TOML"
+        }
+    "#;
+    let (bad_ok, bad_report) = run_verify(bad_src);
+    assert!(!bad_ok, "negative controls must fail: {bad_report:?}");
+    for name in ["bad_cfg", "id_bad"] {
+        let row = bad_report
+            .results
+            .iter()
+            .find(|r| r.function.as_str() == name)
+            .unwrap_or_else(|| panic!("missing {name}: {bad_report:?}"));
+        assert_eq!(row.status.as_str(), "failed", "{name} must fail: {row:?}");
+    }
+}

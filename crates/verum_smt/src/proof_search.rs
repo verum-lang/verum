@@ -2591,10 +2591,31 @@ impl ProofSearchEngine {
     /// Try assumption tactic
     ///
     /// Check if goal is in hypotheses
+    fn hyp_entails_goal(hyp: &Expr, target: &Expr, depth: usize) -> bool {
+        if depth >= 64 {
+            return false;
+        }
+        if Self::expr_eq(target, hyp) {
+            return true;
+        }
+        match &hyp.kind {
+            ExprKind::Paren(inner) => Self::hyp_entails_goal(inner, target, depth + 1),
+            ExprKind::Binary {
+                op: BinOp::And,
+                left,
+                right,
+            } => {
+                Self::hyp_entails_goal(left, target, depth + 1)
+                    || Self::hyp_entails_goal(right, target, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
     fn try_assumption(&mut self, goal: &ProofGoal) -> Result<List<ProofGoal>, ProofError> {
         for hyp in &goal.hypotheses {
-            if Self::expr_eq(&goal.goal, hyp) {
-                // Goal is a hypothesis, proven
+            if Self::hyp_entails_goal(hyp, &goal.goal, 0) {
+                // Goal is a hypothesis (or a conjunct of a hypothesis), proven
                 return Ok(List::new());
             }
         }

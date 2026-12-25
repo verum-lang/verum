@@ -398,3 +398,125 @@ fn t6136_result_and_maybe_sorts_unify_across_create_var_and_ctors() {
     assert_eq!(maybe_var.get_sort(), some_val.get_sort());
     assert_eq!(maybe_var.get_sort(), none_val.get_sort());
 }
+
+#[test]
+fn t6138_conjunctive_assumption_and_maybe_match_with_negative_control() {
+    use verum_ast::PathSegment;
+    use verum_ast::pattern::{MatchArm, Pattern, PatternKind, VariantPatternData};
+    use verum_smt::proof_search::ProofTactic;
+
+    // 1. Conjunction elimination in `try_assumption`: `(A && B) && C |- B`,
+    //    while unrelated `D` must NOT be discharged.
+    let conj_hyp = bin(
+        BinOp::And,
+        bin(
+            BinOp::And,
+            mcall(var("w"), "step_a", vec![]),
+            mcall(var("w"), "step_b", vec![]),
+        ),
+        mcall(var("w"), "step_c", vec![]),
+    );
+    let mut engine = ProofSearchEngine::new();
+    let ok_goal = ProofGoal::with_hypotheses(
+        mcall(var("w"), "step_b", vec![]),
+        List::from_iter([conj_hyp.clone()]),
+    );
+    let sub = engine
+        .execute_tactic(&ProofTactic::Assumption, &ok_goal)
+        .expect("conjunct of hypothesis must discharge by Assumption");
+    assert!(sub.is_empty());
+
+    let bad_goal = ProofGoal::with_hypotheses(
+        mcall(var("w"), "step_d", vec![]),
+        List::from_iter([conj_hyp]),
+    );
+    assert!(
+        engine.execute_tactic(&ProofTactic::Assumption, &bad_goal).is_err(),
+        "negative control: unrelated goal must NOT discharge by Assumption"
+    );
+
+    // 2. Exhaustive Maybe.Some(edges) / Maybe.None match proves `result >= 0`
+    //    via length_edges >= 0, while `result > 0` fails on the None branch.
+    let ctx = Context::new();
+    let translator = Translator::new(&ctx);
+    let some_pat = Pattern::new(
+        PatternKind::Variant {
+            path: Path::new(
+                List::from_iter([
+                    PathSegment::Name(Ident::new("Maybe", sp())),
+                    PathSegment::Name(Ident::new("Some", sp())),
+                ]),
+                sp(),
+            ),
+            data: Maybe::Some(VariantPatternData::Tuple(List::from_iter([Pattern::ident(
+                Ident::new("edges", sp()),
+                false,
+                sp(),
+            )]))),
+        },
+        sp(),
+    );
+    let none_pat = Pattern::new(
+        PatternKind::Variant {
+            path: Path::new(
+                List::from_iter([
+                    PathSegment::Name(Ident::new("Maybe", sp())),
+                    PathSegment::Name(Ident::new("None", sp())),
+                ]),
+                sp(),
+            ),
+            data: Maybe::None,
+        },
+        sp(),
+    );
+    let match_expr = Expr::new(
+        ExprKind::Match {
+            expr: Heap::new(mcall(var("self"), "out_edges_ref", vec![var("v")])),
+            arms: List::from_iter([
+                MatchArm {
+                    pattern: some_pat,
+                    guard: Maybe::None,
+                    body: Heap::new(mcall(var("edges"), "len", vec![])),
+                    with_clause: Maybe::None,
+                    attributes: List::new(),
+                    span: sp(),
+                },
+                MatchArm {
+                    pattern: none_pat,
+                    guard: Maybe::None,
+                    body: Heap::new(int_lit(0)),
+                    with_clause: Maybe::None,
+                    attributes: List::new(),
+                    span: sp(),
+                },
+            ]),
+        },
+        sp(),
+    );
+    let match_z3 = translator
+        .translate_expr(&match_expr)
+        .expect("Maybe match must translate")
+        .as_int()
+        .expect("Maybe match returns Int");
+    let solver = ctx.solver().expect("solver");
+    for ax in translator.drain_stdlib_axioms() {
+        solver.assert(&ax);
+    }
+    solver.push();
+    solver.assert(&match_z3.lt(&z3::ast::Int::from_i64(0)));
+    assert_eq!(
+        solver.check(),
+        z3::SatResult::Unsat,
+        "Maybe.Some(edges) => edges.len() | None => 0 must be >= 0"
+    );
+    solver.pop(1).expect("pop");
+
+    solver.push();
+    solver.assert(&match_z3.le(&z3::ast::Int::from_i64(0)));
+    assert_eq!(
+        solver.check(),
+        z3::SatResult::Sat,
+        "negative control: Maybe.None => 0 must refute result > 0"
+    );
+    solver.pop(1).expect("pop");
+}
