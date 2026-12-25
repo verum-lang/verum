@@ -465,12 +465,12 @@ impl<'s> CompilationPipeline<'s> {
             codegen.import_mount_bindings(&self.resolved_mount_bindings);
         }
 
-        // T0363 — CODEGEN-MOUNT-ALIAS-DISPATCH-1: seed cross-module TYPE
-        // re-export renames into this module's `type_aliases`. Shared with
-        // the test compilation unit
-        // so alias resolution is identical across tiers — see
-        // `seed_reexport_type_aliases`.
-        if let Some(metadata) = self.stdlib_metadata.get() {
+        // The mandatory embedded archive load below seeds its aliases even
+        // for an empty import set. Only a separately supplied index needs
+        // an earlier pass, so its declarations win on name collisions.
+        if !self.stdlib_metadata.is_embedded()
+            && let Some(metadata) = self.stdlib_metadata.get()
+        {
             seed_reexport_type_aliases_from_index(&mut codegen, metadata);
         }
 
@@ -1059,14 +1059,13 @@ impl<'s> CompilationPipeline<'s> {
 ///
 /// Classification mirrors loading.rs's fold: only a leaf whose alias spelling
 /// differs from the true name AND whose true name is a declared TYPE (not a
-/// function/module rename) becomes a type alias — in the current stdlib that
-/// is exactly the one `LayoutConstraint as Constraint` pair; the other
-/// renames (`read as read_file`, `libsystem as sys_ffi`, …) are
-/// functions/modules and are skipped. `import_type_aliases` is
+/// function/module rename) becomes a type alias. For example, retain
+/// `LayoutConstraint as Constraint` but skip `read as read_file`.
+/// `import_type_aliases` is
 /// additive/first-wins, so a module's own alias declarations always win.
 ///
-/// Called from BOTH `compile_ast_to_vbc` (interpreter/build path) and
-/// source-unit codegen for interpreted tests.
+/// The embedded archive loader supplies this index for ordinary compiles.
+/// A pipeline with injected metadata seeds its own declarations first.
 pub(crate) fn seed_reexport_type_aliases_from_index(
     codegen: &mut VbcCodegen,
     metadata: &verum_types::core_metadata_index::CoreMetadataIndex,

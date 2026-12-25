@@ -3134,8 +3134,9 @@ impl<'a> ArchiveCtxCache<'a> {
         // `verum run` compiled with an EMPTY alias table while `verum
         // build`/`verum test` had one — three entry points, two
         // behaviours, one class of unresolvable `Byte.*` dispatch
-        // names. Idempotent (import_type_aliases is first-wins) and
-        // cheap (one pass over metadata.types per compilation).
+        // names. Seed before the empty-harvest return. Each pass walks
+        // every nominal re-export and alias in the index, so the pipeline
+        // leaves embedded seeding here and supplies only explicit overrides.
         if crate::embedded_stdlib_vbc::is_embedded_runtime_archive(archive)
             && let Some(metadata) = crate::embedded_stdlib_metadata::get_runtime_metadata_index()
         {

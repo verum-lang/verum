@@ -43,6 +43,7 @@ use verum_diagnostics::{DiagnosticBuilder, Severity};
 use verum_smt::{Context as SmtContext, CostTracker};
 use verum_types::TypeChecker;
 
+use crate::archive_ctx_loader::loadcost;
 use crate::phases::type_error_to_diagnostic;
 
 use super::CompilationPipeline;
@@ -50,6 +51,20 @@ use super::CompilationPipeline;
 enum ContextWarnings {
     Trace,
     Session,
+}
+
+/// Attribute consecutive preparation steps without reading the clock or
+/// touching the thread-local trace buffer when load tracing is disabled.
+/// Start a fresh sequence after independently timed declaration registration.
+fn preparation_steps() -> impl FnMut(&'static str) {
+    let mut previous = loadcost::enabled().then(Instant::now);
+    move |stage| {
+        if let Some(start) = &mut previous {
+            loadcost::record(stage, start.elapsed());
+            // Keep trace bookkeeping out of the next measured step.
+            *start = Instant::now();
+        }
+    }
 }
 
 impl<'s> CompilationPipeline<'s> {
@@ -98,15 +113,17 @@ impl<'s> CompilationPipeline<'s> {
             return Ok(());
         };
         // Include constructors in value position and lazy receiver lookup.
-        crate::archive_ctx_loader::loadcost::timed("tc_stdlib_types_for_module", || {
+        loadcost::timed("tc_stdlib_types_for_module", || {
             checker.register_stdlib_types_for_module(module)
         });
-        crate::archive_ctx_loader::loadcost::timed("tc_blanket_impls", || {
+        loadcost::timed("tc_blanket_impls", || {
             self.seed_typechecker_protocols(checker)
         })?;
-        for (name, decl) in metadata.context_decl_nodes() {
-            checker.register_stdlib_context_full(name.clone(), decl.clone());
-        }
+        loadcost::timed("tc_stdlib_contexts_full", || {
+            for (name, decl) in metadata.context_decl_nodes() {
+                checker.register_stdlib_context_full(name.clone(), decl.clone());
+            }
+        });
         Ok(())
     }
 
@@ -274,7 +291,8 @@ impl<'s> CompilationPipeline<'s> {
         // Mode selection:
         // - NormalBuild (stdlib_metadata = Some): Use pre-compiled stdlib types
         // - StdlibBootstrap (stdlib_metadata = None): Use builtins only
-        let mut checker = crate::archive_ctx_loader::loadcost::timed("tc_new_with_core", || match self.stdlib_metadata.get() {
+        let mut step = preparation_steps();
+        let mut checker = match self.stdlib_metadata.get() {
             None if core_owner.is_some() => self.bootstrap_semantics().configured_checker(),
             Some(metadata) => {
                 debug!(
@@ -288,30 +306,35 @@ impl<'s> CompilationPipeline<'s> {
                 // Compiling stdlib itself - use minimal context
                 TypeChecker::with_minimal_context()
             }
-        });
+        };
+        step("tc_new_with_core");
 
         let registry = self.configure_checker_inputs(&mut checker);
+        step("tc_configure_inputs");
 
         // Computational properties for the whole module, seeded BEFORE
         // passes 0-4 — those register function signatures, and
         // registering a signature infers its body's properties. A fact
         // recorded after that is recorded too late (T0982, T0985).
         checker.seed_module_properties(&module.items);
+        step("tc_module_properties");
 
         // Register built-in types and functions
         // NOTE: In NormalBuild mode, these may already be loaded from stdlib metadata,
         // but register_builtins() is idempotent and ensures core intrinsics are available.
-        crate::archive_ctx_loader::loadcost::timed("tc_register_builtins", || checker.register_builtins());
+        checker.register_builtins();
+        step("tc_register_builtins");
 
         // Post-cycle-break (2026-04-24): `RefinementChecker` no longer
         // auto-constructs a Z3 backend. Install the concrete bridge from
         // `verum_smt` so refinement subsumption keeps working.
         #[cfg(feature = "smt-verification")]
-        crate::archive_ctx_loader::loadcost::timed("tc_smt_backend", || {
+        {
             checker.set_smt_backend(Box::new(
                 verum_smt::refinement_backend::LazyRefinementZ3Backend::new(),
-            ))
-        });
+            ));
+            step("tc_smt_backend");
+        }
 
         // Enable lenient contexts if the module has meta functions with using clauses.
         // Meta contexts (MetaTypes, MetaRuntime, etc.) are handled at the meta evaluation
@@ -405,11 +428,13 @@ impl<'s> CompilationPipeline<'s> {
             ));
         }
 
+        step("tc_meta_and_proof_modes");
         if let Some(owner) = core_owner {
             // The selected source registry already contains the entry. Reuse
             // ordinary stdlib admission, retaining the checker for later phases.
             self.check_protocol_coherence(module, owner)?;
             self.check_profile_boundaries(module)?;
+            step("tc_source_boundaries");
             let body_start = Instant::now();
             if let Err(diagnostics) = crate::owned_source_semantics::check_source_types(
                 &mut checker, owner, module, &registry,
@@ -422,6 +447,7 @@ impl<'s> CompilationPipeline<'s> {
             return self.finish_entry_types(module, checker, owner.to_owned(), start, body_start);
         }
         self.register_checker_declarations(&mut checker, module)?;
+        let mut step = preparation_steps();
 
         // Compute the current module path for resolving relative imports (self, super)
         // For single-file checking, we need to find the project's src root by looking
@@ -503,6 +529,7 @@ impl<'s> CompilationPipeline<'s> {
             })
         };
 
+        step("tc_source_root");
         // The entry is intentionally absent from the sibling compilation queue.
         // Its own lexical declarations and mounts still belong to the registry
         // used for type checking, under the same owner as in check_project.
@@ -531,8 +558,10 @@ impl<'s> CompilationPipeline<'s> {
                     "conflicting source parts for owner {current_module_path_str}"
                 );
             }
+            step("tc_entry_identity");
             let id = registry.read().allocate_id();
             let exports = verum_modules::extract_exports_from_module(module, id, &path)?;
+            step("tc_entry_exports");
             let mut info = verum_modules::ModuleInfo::new(
                 id, path, module.clone(), module.file_id, source.source.clone(),
             );
@@ -561,6 +590,7 @@ impl<'s> CompilationPipeline<'s> {
         if !current_module_path_str.is_empty() {
             checker.set_current_module_path(current_module_path_str.as_str());
         }
+        step("tc_entry_registry");
 
         // Load imported modules into the registry for single-file checking.
         // This ensures that imported types, functions, and contexts are available
@@ -584,14 +614,17 @@ impl<'s> CompilationPipeline<'s> {
             loaded_paths.len(),
             self.collected_contexts.len()
         );
+        step("tc_load_imported_modules");
 
         // Re-register cross-file contexts after loading imported modules
         // (new contexts may have been discovered)
         for context_name in &self.collected_contexts {
             checker.register_protocol_as_context(context_name.clone());
         }
+        step("tc_imported_contexts");
 
         checker.prepare_checked_count_file(module);
+        step("tc_checked_count_file");
 
         // Shared declaration preparation retains the compiler's existing inline
         // root and stdlib pass boundary; imports finish before local signatures.
@@ -785,7 +818,7 @@ impl<'s> CompilationPipeline<'s> {
         // Source location never relaxes type or context validation. Dependencies
         // must be resolved before checking bodies, including standard-library bodies.
 
-        crate::archive_ctx_loader::loadcost::record("tc_passes_0_to_4", t_passes.elapsed());
+        loadcost::record("tc_passes_0_to_4", t_passes.elapsed());
         let t_bodies = std::time::Instant::now();
         // Pass 5: Type check all items (function bodies, impl blocks, etc.)
         for item in &module.items {
@@ -837,9 +870,9 @@ impl<'s> CompilationPipeline<'s> {
         }
         self.deferred_verification_goals = deferred_goals;
 
-        crate::archive_ctx_loader::loadcost::record("tc_pass5_bodies", t_bodies.elapsed());
+        loadcost::record("tc_pass5_bodies", t_bodies.elapsed());
         let elapsed = start.elapsed();
-        crate::archive_ctx_loader::loadcost::report("phase_type_check", elapsed);
+        loadcost::report("phase_type_check", elapsed);
         if self.session.options().profile_verification {
             self.session.record_phase_metrics("Entry type checking", elapsed, 0);
         }
