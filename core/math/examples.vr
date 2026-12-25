@@ -4406,11 +4406,12 @@ public type EpistemicTheorySite is {
 public fn propagated_rank(claims: &[EpistemicClaim], i: Int) -> Int {
     assert(i >= 0 && i < claims.len(), "claim index outside the theory");
     let mut pending: List<Int> = [i];
-    let mut seen: List<Bool> = List.with_capacity(claims.len());
-    for index in 0..claims.len() { seen.push(false); }
+    let mut seen: List<Bool> = [false for _ in 0..claims.len()];
+    assert(seen.len() == claims.len(), "visited mask matches claim count");
     seen[i] = true;
     let mut lowest = claims[i].rank;
     while let Maybe.Some(index) = pending.pop() {
+        assert(index >= 0 && index < claims.len(), "queued claim index outside the theory");
         let claim = &claims[index];
         if claim.rank < lowest { lowest = claim.rank; }
         for position in 0..claim.deps.len() {

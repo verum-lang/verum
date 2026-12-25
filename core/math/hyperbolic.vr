@@ -83,11 +83,7 @@ public fn sinh(x: Float) -> Float {
 // cosh(x) = (e^x + e^(-x)) / 2
 //
 
-// Always >= 1, symmetric: cosh(-x) = cosh(x)
-public fn cosh(x: Float) -> Float{it >= 1.0 || it != it} {
-    if is_nan(x) { return NAN; }
-    if is_infinite(x) { return INFINITY; }
-
+fn cosh_finite(x: Float) -> Float {
     let ax = abs(x);
 
     if ax < 1e-10 {
@@ -107,20 +103,16 @@ public fn cosh(x: Float) -> Float{it >= 1.0 || it != it} {
     }
 }
 
-// Hyperbolic tangent
-// Domain: (-∞, ∞), Range: (-1, 1)
-//
-
-// tanh(x) = sinh(x) / cosh(x) = (e^2x - 1) / (e^2x + 1)
-//
-
-// Asymptotes to ±1 as x → ±∞
-public fn tanh(x: Float) -> Float{(it >= -1.0 && it <= 1.0) || it != it} {
+// Always >= 1, symmetric: cosh(-x) = cosh(x)
+public fn cosh(x: Float) -> Float{it >= 1.0 || it != it} {
     if is_nan(x) { return NAN; }
+    if is_infinite(x) { return INFINITY; }
 
-    if x > 20.0 { return 1.0; }
-    if x < -20.0 { return -1.0; }
+    let raw = cosh_finite(x);
+    if raw < 1.0 { 1.0 } else { raw }
+}
 
+fn tanh_finite(x: Float) -> Float {
     if abs(x) < 1e-10 {
         // Taylor: x - x³/3 + 2x⁵/15 - ...
         x - x * x * x / 3.0
@@ -137,13 +129,33 @@ public fn tanh(x: Float) -> Float{(it >= -1.0 && it <= 1.0) || it != it} {
     }
 }
 
+// Hyperbolic tangent
+// Domain: (-∞, ∞), Range: (-1, 1)
+//
+
+// tanh(x) = sinh(x) / cosh(x) = (e^2x - 1) / (e^2x + 1)
+//
+
+// Asymptotes to ±1 as x → ±∞
+public fn tanh(x: Float) -> Float{(it >= -1.0 && it <= 1.0) || it != it} {
+    if is_nan(x) { return NAN; }
+
+    if x > 20.0 { return 1.0; }
+    if x < -20.0 { return -1.0; }
+
+    let raw = tanh_finite(x);
+    if raw < -1.0 { -1.0 } else if raw > 1.0 { 1.0 } else { raw }
+}
+
 // Hyperbolic secant
 // Domain: (-∞, ∞), Range: (0, 1]
 //
 
 // sech(x) = 1 / cosh(x) = 2 / (e^x + e^(-x))
 public fn sech(x: Float) -> Float{(it >= 0.0 && it <= 1.0) || it != it} {
-    1.0 / cosh(x)
+    let c = cosh(x);
+    if is_nan(c) { return NAN; }
+    1.0 / c
 }
 
 // Hyperbolic cosecant
@@ -208,12 +220,7 @@ public fn asinh(x: Float) -> Float {
 // acosh(x) = ln(x + √(x² - 1))
 //
 
-// Only defined for x >= 1.
-public fn acosh(x: Float{>= 1.0}) -> Float{>= 0.0} {
-    if x == 1.0 { return 0.0; }
-    if is_nan(x) { return NAN; }
-    if is_infinite(x) { return INFINITY; }
-
+fn acosh_finite(x: Float{>= 1.0}) -> Float {
     if x > 1e10 {
         // Large x: acosh(x) ≈ ln(2) + ln(x)
         LN2 + log(x)
@@ -227,6 +234,16 @@ public fn acosh(x: Float{>= 1.0}) -> Float{>= 0.0} {
         // General case: ln(x + √(x² - 1))
         log(x + sqrt(x * x - 1.0))
     }
+}
+
+// Only defined for x >= 1.
+public fn acosh(x: Float{>= 1.0}) -> Float{>= 0.0} {
+    if x == 1.0 { return 0.0; }
+    if is_nan(x) { return NAN; }
+    if is_infinite(x) { return INFINITY; }
+
+    let raw = acosh_finite(x);
+    if raw < 0.0 { 0.0 } else { raw }
 }
 
 // Safe inverse hyperbolic cosine

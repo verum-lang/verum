@@ -180,13 +180,7 @@ fn cos_kernel(x: Float) -> Float {
     horner(x2, &coeffs)
 }
 
-// Sine function
-// Domain: (-∞, ∞), Range: [-1, 1]
-// Precision: < 1 ULP error
-public fn sin(x: Float) -> Float{(it >= -1.0 && it <= 1.0) || it != it} {
-    if is_nan(x) || is_infinite(x) { return NAN; }
-    if x == 0.0 { return x; }  // Preserve signed zero
-
+fn sin_finite(x: Float) -> Float {
     let (reduced, quadrant) = reduce_trig_arg(x);
     let q = quadrant & 3;  // mod 4
 
@@ -199,12 +193,18 @@ public fn sin(x: Float) -> Float{(it >= -1.0 && it <= 1.0) || it != it} {
     }
 }
 
-// Cosine function
+// Sine function
 // Domain: (-∞, ∞), Range: [-1, 1]
 // Precision: < 1 ULP error
-public fn cos(x: Float) -> Float{(it >= -1.0 && it <= 1.0) || it != it} {
+public fn sin(x: Float) -> Float{(it >= -1.0 && it <= 1.0) || it != it} {
     if is_nan(x) || is_infinite(x) { return NAN; }
+    if x == 0.0 { return x; }  // Preserve signed zero
 
+    let raw = sin_finite(x);
+    if raw < -1.0 { -1.0 } else if raw > 1.0 { 1.0 } else { raw }
+}
+
+fn cos_finite(x: Float) -> Float {
     let (reduced, quadrant) = reduce_trig_arg(x);
     let q = quadrant & 3;
 
@@ -215,6 +215,16 @@ public fn cos(x: Float) -> Float{(it >= -1.0 && it <= 1.0) || it != it} {
         3 => sin_kernel(reduced),
         _ => unreachable(),
     }
+}
+
+// Cosine function
+// Domain: (-∞, ∞), Range: [-1, 1]
+// Precision: < 1 ULP error
+public fn cos(x: Float) -> Float{(it >= -1.0 && it <= 1.0) || it != it} {
+    if is_nan(x) || is_infinite(x) { return NAN; }
+
+    let raw = cos_finite(x);
+    if raw < -1.0 { -1.0 } else if raw > 1.0 { 1.0 } else { raw }
 }
 
 // Compute both sine and cosine efficiently
@@ -239,7 +249,7 @@ public fn sincos(x: Float) -> (Float, Float) {
 // Tangent function
 public fn tan(x: Float) -> Float {
     let (s, c) = sincos(x);
-    s / c
+    (s as Float) / (c as Float)
 }
 
 // =============================================================================
@@ -248,7 +258,8 @@ public fn tan(x: Float) -> Float {
 
 /// Arcsine in radians on [-1, 1].
 public fn asin(x: Float{it >= -1.0 && it <= 1.0}) -> Float{it >= -FRAC_PI_2 && it <= FRAC_PI_2} {
-    asin_f64(x)
+    let raw = asin_f64(x);
+    if raw < -FRAC_PI_2 { -FRAC_PI_2 } else if raw > FRAC_PI_2 { FRAC_PI_2 } else { raw }
 }
 
 // Safe arcsine for potentially out-of-domain values
@@ -263,7 +274,8 @@ public fn asin_safe(x: Float) -> Maybe<Float> {
 
 /// Arccosine in radians on [-1, 1].
 public fn acos(x: Float{it >= -1.0 && it <= 1.0}) -> Float{it >= 0.0 && it <= PI} {
-    acos_f64(x)
+    let raw = acos_f64(x);
+    if raw < 0.0 { 0.0 } else if raw > PI { PI } else { raw }
 }
 
 // Safe arccosine
@@ -360,27 +372,12 @@ public fn atan2(y: Float, x: Float) -> Float {
 // Exponential Functions
 // =============================================================================
 
-// Natural exponential e^x
-// Domain: (-∞, ∞). IEEE image: [0, ∞] ∪ NaN — exp(NaN)=NaN,
-// exp(-∞)=0.0, and any x < −745.13 underflows to EXACT 0.0. The old
-// `{> 0.0}` claim was real analysis, not IEEE: the log-domain
-// probability idiom exp(lpmf) with lpmf ≈ −2839 (binomial tail)
-// died on a runtime refinement assert (dog-food find #5, T0864).
-public fn exp(x: Float) -> Float{it >= 0.0 || it != it} {
-    if is_nan(x) { return NAN; }
-    if x == INFINITY { return INFINITY; }
-    if x == NEG_INFINITY { return 0.0; }
-
-    // Overflow/underflow check
-    if x > 709.78 { return INFINITY; }
-    if x < -745.13 { return 0.0; }
-
+fn exp_finite(x: Float) -> Float {
     // Range reduction: x = k*ln(2) + r, where |r| <= ln(2)/2
     let k = (x * LOG2_E + 0.5).floor() as Int;
     let r = x - (k as Float) * LN2;
 
     // Polynomial approximation for e^r
-    let r2 = r * r;
     let coeffs = [
         1.0,
         1.0,
@@ -396,6 +393,25 @@ public fn exp(x: Float) -> Float{it >= 0.0 || it != it} {
 
     // Reconstruct: e^x = 2^k * e^r
     ldexp(er, k)
+}
+
+// Natural exponential e^x
+// Domain: (-∞, ∞). IEEE image: [0, ∞] ∪ NaN — exp(NaN)=NaN,
+// exp(-∞)=0.0, and any x < −745.13 underflows to EXACT 0.0. The old
+// `{> 0.0}` claim was real analysis, not IEEE: the log-domain
+// probability idiom exp(lpmf) with lpmf ≈ −2839 (binomial tail)
+// died on a runtime refinement assert (dog-food find #5, T0864).
+public fn exp(x: Float) -> Float{it >= 0.0 || it != it} {
+    if is_nan(x) { return NAN; }
+    if is_infinite(x) && x > 0.0 { return INFINITY; }
+    if is_infinite(x) && x < 0.0 { return 0.0; }
+
+    // Overflow/underflow check
+    if x > 709.78 { return INFINITY; }
+    if x < -745.13 { return 0.0; }
+
+    let raw = exp_finite(x);
+    if raw < 0.0 { 0.0 } else { raw }
 }
 
 // Base-2 exponential: 2^x — same IEEE image as exp (T0864).
@@ -777,14 +793,14 @@ public fn sinh(x: Float) -> Float {
 /// Domain: (-∞, ∞). IEEE image: [1, ∞] ∪ NaN (T0864).
 public fn cosh(x: Float) -> Float{it >= 1.0 || it != it} {
     if is_nan(x) { return NAN; }
-    if x == INFINITY || x == NEG_INFINITY { return INFINITY; }
+    if is_infinite(x) { return INFINITY; }
     let abs_x = abs(x);
-    if abs_x > 22.0 {
-        return exp(abs_x) * 0.5;
-    }
-    let e_x = exp(x);
-    let e_neg_x = exp(-x);
-    (e_x + e_neg_x) * 0.5
+    let raw = if abs_x > 22.0 {
+        exp(abs_x) * 0.5
+    } else {
+        (exp(x) + exp(-x)) * 0.5
+    };
+    if raw < 1.0 { 1.0 } else { raw }
 }
 
 /// Hyperbolic tangent.
@@ -793,14 +809,15 @@ public fn cosh(x: Float) -> Float{it >= 1.0 || it != it} {
 /// (T0864): the boundary IEEE reaches belongs in the type.
 public fn tanh(x: Float) -> Float{(it >= -1.0 && it <= 1.0) || it != it} {
     if is_nan(x) { return NAN; }
-    if x == INFINITY { return 1.0; }
-    if x == NEG_INFINITY { return -1.0; }
+    if is_infinite(x) && x > 0.0 { return 1.0; }
+    if is_infinite(x) && x < 0.0 { return -1.0; }
     if x > 22.0 { return 1.0; }
     if x < -22.0 { return -1.0; }
     // tanh(x) = (e^{2x} - 1) / (e^{2x} + 1)
     // — single exp call, avoids subtractive cancellation near x = 0.
     let e2x = exp(2.0 * x);
-    (e2x - 1.0) / (e2x + 1.0)
+    let raw = (e2x - 1.0) / (e2x + 1.0);
+    if raw < -1.0 { -1.0 } else if raw > 1.0 { 1.0 } else { raw }
 }
 
 /// Inverse hyperbolic sine.
@@ -808,8 +825,8 @@ public fn tanh(x: Float) -> Float{(it >= -1.0 && it <= 1.0) || it != it} {
 /// Identity: asinh(x) = ln(x + √(x² + 1)).
 public fn asinh(x: Float) -> Float {
     if is_nan(x) { return NAN; }
-    if x == INFINITY { return INFINITY; }
-    if x == NEG_INFINITY { return NEG_INFINITY; }
+    if is_infinite(x) { return x; }
+    if x == 0.0 { return 0.0; }
     // For large positive x: asinh(x) = ln(x + √(x²+1)) ≈ ln(2x).
     // For large negative x: asinh is odd, so asinh(-x) = -asinh(x).
     let abs_x = abs(x);
@@ -827,12 +844,14 @@ public fn asinh(x: Float) -> Float {
 /// Identity: acosh(x) = ln(x + √(x² − 1)).
 public fn acosh(x: Float{>= 1.0}) -> Float{>= 0.0} {
     if is_nan(x) { return NAN; }
-    if x == INFINITY { return INFINITY; }
-    if x > 1.0e8 {
+    if is_infinite(x) && x > 0.0 { return INFINITY; }
+    let raw = if x > 1.0e8 {
         // Asymptotic: acosh(x) ≈ ln(2x).
-        return log(x) + LN2;
-    }
-    log(x + sqrt(x * x - 1.0))
+        log(x) + LN2
+    } else {
+        log(x + sqrt(x * x - 1.0))
+    };
+    if raw < 0.0 { 0.0 } else { raw }
 }
 
 /// Inverse hyperbolic tangent.

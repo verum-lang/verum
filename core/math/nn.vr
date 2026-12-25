@@ -1698,7 +1698,9 @@ fn mean_axes(x: &DynTensor<Float>, axes: &[USize]) -> DynTensor<Float> {
     let mut result = x.clone();
     // Reduce axes in reverse order to maintain correct indices
     let mut remaining = axes.len();
-    while remaining > 0 {
+    while remaining > 0
+        invariant remaining >= 0 && remaining <= axes.len()
+    {
         remaining -= 1;
         result = mean_axis(&result, axes[remaining] as ISize);
     }

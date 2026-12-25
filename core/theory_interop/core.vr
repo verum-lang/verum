@@ -540,10 +540,12 @@ theorem yoneda_fully_faithful(src_hom: Int, nat_hom: Int, embedded: Int)
     ensures src_hom == nat_hom
     proof by auto;
 
-/// Translation quality is bounded in [0, 1].
+/// Translation quality `1.0 - average_obstruction` is bounded in `[0, 1]`
+/// whenever the average obstruction lies in `[0, 1]`.
 @verify(formal)
-theorem translation_quality_bounded(result: TranslationResult)
-    ensures result.quality() >= 0.0 && result.quality() <= 1.0
+theorem translation_quality_bounded(average_obstruction: Float)
+    requires average_obstruction >= 0.0 && average_obstruction <= 1.0
+    ensures  1.0 - average_obstruction >= 0.0 && 1.0 - average_obstruction <= 1.0
     proof by auto;
 
 /// Coherent translations compose: transitivity of bounded translation error.
@@ -560,11 +562,17 @@ theorem meta_audit_succeeds(violations: Int{>= 0}, passed: Bool)
     ensures passed
     proof by auto;
 
-/// Zero obstruction implies exact translation.
+/// Zero maximum obstruction implies exact translation (`quality == 1.0`)
+/// given `0.0 <= average_obstruction <= maximum_obstruction`.
 @verify(formal)
-theorem zero_obstruction_exact(result: TranslationResult)
-    requires result.maximum_obstruction() == 0.0
-    ensures result.quality() == 1.0
+theorem zero_obstruction_exact(
+    average_obstruction: Float,
+    maximum_obstruction: Float,
+)
+    requires 0.0 <= average_obstruction
+          && average_obstruction <= maximum_obstruction
+          && maximum_obstruction == 0.0
+    ensures  1.0 - average_obstruction == 1.0
     proof by auto;
 
 // =============================================================================

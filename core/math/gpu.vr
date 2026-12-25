@@ -1121,7 +1121,9 @@ public fn to_device<T: Copy>(host_data: &[T], device: DeviceId) -> GPUBuffer<T> 
         let staging = HostTransfer { data: alloc(bytes, 8), bytes };
         let destination = staging.data as *mut Byte;
         let mut i: Int = 0;
-        while i < count as Int {
+        while i < count as Int
+            invariant 0 <= i && i <= host_data.len()
+        {
             // SAFETY: the element type has a packed numeric representation and i is in bounds.
             let bits = transfer_word<T>(host_data[i]);
             let address = unsafe { ptr_offset_mut<Byte>(destination, (i * T.stride) as ISize) };
@@ -1248,7 +1250,9 @@ implement LaunchConfig {
     }
 
     // Auto-configure for 1D workload
-    public fn for_elements(n: USize, block_size: U32) -> Self {
+    public fn for_elements(n: USize, block_size: U32) -> Self
+        requires block_size > 0
+    {
         let grid_size = ((n as U32) + block_size - 1) / block_size;
         LaunchConfig {
             grid: Dim3.d1(grid_size),
@@ -1259,7 +1263,9 @@ implement LaunchConfig {
     }
 
     // Auto-configure for 2D workload (e.g., matrix operations)
-    public fn for_matrix(rows: USize, cols: USize, block_x: U32, block_y: U32) -> Self {
+    public fn for_matrix(rows: USize, cols: USize, block_x: U32, block_y: U32) -> Self
+        requires block_x > 0 && block_y > 0
+    {
         let grid_x = ((cols as U32) + block_x - 1) / block_x;
         let grid_y = ((rows as U32) + block_y - 1) / block_y;
         LaunchConfig {
@@ -1274,7 +1280,9 @@ implement LaunchConfig {
     public fn for_volume(
         dim_x: USize, dim_y: USize, dim_z: USize,
         block_x: U32, block_y: U32, block_z: U32,
-    ) -> Self {
+    ) -> Self
+        requires block_x > 0 && block_y > 0 && block_z > 0
+    {
         let grid_x = ((dim_x as U32) + block_x - 1) / block_x;
         let grid_y = ((dim_y as U32) + block_y - 1) / block_y;
         let grid_z = ((dim_z as U32) + block_z - 1) / block_z;

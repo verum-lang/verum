@@ -277,6 +277,9 @@ implement PagedKVCache {
 
     // Allocate blocks for new request
     public fn allocate(&mut self, request_id: U64, num_tokens: USize) -> Result<(), Error> {
+        if self.block_size == 0 {
+            return Result.Err(Error.new("PagedKVCache block_size must be positive"));
+        }
         if self.block_tables.contains_key(request_id) {
             return Result.Err(Error.new("Request already owns attention pages"));
         }
@@ -497,6 +500,7 @@ implement<M: Module<DynTensor<USize>, DynTensor<Float>>> ContinuousBatcher<M> {
             let finished = if request.max_new_tokens == 0 {
                 true
             } else {
+                assert(0 <= row && row < next_tokens.len(), "predicted token row out of bounds");
                 let token = next_tokens[row];
                 row = row + 1;
                 request.generated.push(token);

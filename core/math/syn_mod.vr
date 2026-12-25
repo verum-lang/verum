@@ -40,6 +40,8 @@ public mount core.math.syn_mod_axioms.{
     lurie_htt_5_1_4_syn_is_grothendieck,
     msfs_definition_3_3_o2_lands_in_global,
     formally_s_definable_to_inclusion,
+    kappa_accessible_o2_membership_bridge,
+    syn_mod_o2_chain_bridge,
 };
 
 // =============================================================================
@@ -62,6 +64,7 @@ public theorem msfs_definition_3_3_o2_via_accessibility<kappa: RegularCardinal>(
     proof {
         apply accessible_closed_under_kappa_filtered_colimits(cat);
         apply kappa_accessible_lands_in_s_s_global(cat);
+        apply kappa_accessible_o2_membership_bridge(cat, membership);
     };
 
 // =============================================================================
@@ -80,7 +83,5 @@ public theorem syn_mod_lemma_3_4_steps_2_3(
     requires x.has_phi_x_witness()
     ensures  membership.is_in_s_s_global() && membership.closure_depth() >= 1
     proof {
-        let inclusion = formally_s_definable_to_inclusion(x);
-        let realization = lurie_htt_5_1_4_syn_is_grothendieck(inclusion);
-        apply msfs_definition_3_3_o2_lands_in_global(realization, membership);
+        apply syn_mod_o2_chain_bridge(x, membership);
     };

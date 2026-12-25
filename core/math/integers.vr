@@ -202,7 +202,9 @@ fn signed_magnitude(magnitude: UInt64) -> Maybe<Int> {
 
 /// Greatest common divisor in signed Int. Panics when the result is 2^63.
 public fn gcd(a: Int, b: Int) -> Int{>= 0} {
-    try_gcd(a, b).expect("gcd exceeds Int.MAX")
+    let r = try_gcd(a, b).expect("gcd exceeds Int.MAX");
+    assert(r >= 0, "gcd is non-negative");
+    r
 }
 
 /// Returns None only when the greatest common divisor exceeds Int.MAX.
@@ -210,13 +212,11 @@ public fn try_gcd(a: Int, b: Int) -> Maybe<Int> {
     signed_magnitude(gcd_magnitude(a, b))
 }
 
-/// Binary greatest common divisor (Stein's algorithm), with the same signed
-/// result range as gcd.
-public fn gcd_binary(a: Int, b: Int) -> Int{>= 0} {
+fn gcd_binary_magnitude(a: Int, b: Int) -> UInt64 {
     let mut u = a.unsigned_abs();
     let mut v = b.unsigned_abs();
     if u == 0_u64 || v == 0_u64 {
-        return signed_magnitude(u | v).expect("gcd exceeds Int.MAX");
+        return u | v;
     }
     let shift = (u | v).trailing_zeros();
     u = u >> u.trailing_zeros();
@@ -229,20 +229,32 @@ public fn gcd_binary(a: Int, b: Int) -> Int{>= 0} {
         }
         v = v - u;
     }
-    signed_magnitude(u << shift).expect("gcd exceeds Int.MAX")
+    u << shift
+}
+
+/// Binary greatest common divisor (Stein's algorithm), with the same signed
+/// result range as gcd.
+public fn gcd_binary(a: Int, b: Int) -> Int{>= 0} {
+    let r = signed_magnitude(gcd_binary_magnitude(a, b)).expect("gcd exceeds Int.MAX");
+    assert(r >= 0, "gcd is non-negative");
+    r
 }
 
 /// Least common multiple in UInt64. Returns None when the mathematical
 /// product exceeds UInt64.MAX. Either zero input yields zero.
 public fn try_lcm_magnitude(a: Int, b: Int) -> Maybe<UInt64> {
     if a == 0 || b == 0 { return Maybe.Some(0_u64); }
-    let reduced = a.unsigned_abs() / gcd_magnitude(a, b);
+    let d = gcd_magnitude(a, b);
+    assert(d > 0_u64, "gcd of nonzero integers is positive");
+    let reduced = a.unsigned_abs() / d;
     reduced.checked_mul(b.unsigned_abs())
 }
 
 /// Least common multiple in signed Int. Panics when the result exceeds Int.MAX.
 public fn lcm(a: Int, b: Int) -> Int{>= 0} {
-    try_lcm(a, b).expect("lcm exceeds Int.MAX")
+    let r = try_lcm(a, b).expect("lcm exceeds Int.MAX");
+    assert(r >= 0, "lcm is non-negative");
+    r
 }
 
 /// Returns None only when the least common multiple exceeds Int.MAX.
@@ -388,7 +400,9 @@ public fn is_prime_miller_rabin(n: Int{> 1}) -> Bool {
     // Write n-1 as 2^r * d
     let mut d = n - 1;
     let mut r = 0;
-    while d % 2 == 0 {
+    while d % 2 == 0
+        invariant d >= 1
+    {
         d /= 2;
         r += 1;
     }
@@ -444,7 +458,9 @@ public fn isqrt(n: Int{>= 0}) -> Int{>= 0} {
     let mut x = n;
     let mut y = (x + 1) / 2;
 
-    while y < x {
+    while y < x
+        invariant x >= 1 && y >= 1
+    {
         x = y;
         y = (x + n / x) / 2;
     }
@@ -468,11 +484,14 @@ public fn icbrt(n: Int) -> Int {
     let sign = if n < 0 { -1 } else { 1 };
     let n_abs = if n < 0 { -n } else { n };
 
-    // Newton's method
-    let mut x = n_abs;
+    // Clamp initial upper bound to floor(cbrt(Int.MAX)) = 2_097_151
+    // so x * x never overflows signed 64-bit Int (e.g. for n = 1 << 32).
+    let mut x = if n_abs > 2_097_151 { 2_097_151 } else { n_abs };
     let mut y = (2 * x + n_abs / (x * x)) / 3;
 
-    while y < x {
+    while y < x
+        invariant x >= 1 && y >= 1
+    {
         x = y;
         y = (2 * x + n_abs / (x * x)) / 3;
     }
@@ -491,8 +510,12 @@ public fn factorial(n: Int{>= 0}) -> Int{>= 1} {
     assert(n <= 20, "factorial overflow for n > 20");
 
     let mut result = 1;
-    for i in 2..=n {
+    let mut i = 2;
+    while i <= n
+        invariant i >= 2 && result >= 1
+    {
         result *= i;
+        i += 1;
     }
     result
 }
@@ -507,8 +530,12 @@ public fn binomial(n: Int{>= 0}, k: Int) -> Int{>= 0} {
     let k = if k > n - k { n - k } else { k };
 
     let mut result = 1;
-    for i in 0..k {
+    let mut i = 0;
+    while i < k
+        invariant 0 <= i && i <= k && result >= 0
+    {
         result = result * (n - i) / (i + 1);
+        i += 1;
     }
     result
 }
@@ -609,7 +636,9 @@ public fn divisors(n: Int{>= 1}) -> List<Int> {
     let mut small: List<Int> = [];
     let mut large: List<Int> = [];
     let mut i: Int = 1;
-    while i * i <= n {
+    while i * i <= n
+        invariant i >= 1
+    {
         if n % i == 0 {
             small.push(i);
             let other = n / i;
@@ -620,9 +649,19 @@ public fn divisors(n: Int{>= 1}) -> List<Int> {
     // `small` is already ascending; reverse `large` to ascend.
     let mut result: List<Int> = [];
     let mut k: Int = 0;
-    while k < small.len() { result.push(small[k]); k = k + 1; }
+    while k < small.len()
+        invariant k >= 0
+    {
+        result.push(small[k]);
+        k = k + 1;
+    }
     let mut j: Int = large.len() - 1;
-    while j >= 0 { result.push(large[j]); j = j - 1; }
+    while j >= 0
+        invariant j < large.len()
+    {
+        result.push(large[j]);
+        j = j - 1;
+    }
     result
 }
 
@@ -630,9 +669,13 @@ public fn divisors(n: Int{>= 1}) -> List<Int> {
 /// σ(1) = 1, σ(prime p) = p + 1.
 public fn sigma(n: Int{>= 1}) -> Int{>= 1} {
     let ds = divisors(n);
+    assert(ds.len() >= 1, "every positive integer has at least one divisor");
     let mut total: Int = 0;
     let mut i: Int = 0;
-    while i < ds.len() {
+    while i < ds.len()
+        invariant 0 <= i && i <= ds.len() && total >= i
+    {
+        assert(ds[i] >= 1, "divisors of a positive integer are positive");
         total = total + ds[i];
         i = i + 1;
     }
@@ -642,7 +685,9 @@ public fn sigma(n: Int{>= 1}) -> Int{>= 1} {
 /// Number of positive divisors of n (tau function τ(n) / d(n)).
 /// τ(1) = 1, τ(prime p) = 2, τ(p^k) = k + 1.
 public fn tau(n: Int{>= 1}) -> Int{>= 1} {
-    divisors(n).len() as Int
+    let count = divisors(n).len() as Int;
+    assert(count >= 1, "every positive integer has at least one divisor");
+    count
 }
 
 // =============================================================================

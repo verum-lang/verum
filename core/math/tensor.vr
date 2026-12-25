@@ -243,6 +243,7 @@ public(in core.math) fn shape_element_count(shape: &[USize]) -> USize {
     let mut count: USize = 1;
     for axis in 0..shape.len() {
         let dimension = shape[axis];
+        assert(dimension > 0, "tensor axis must be non-zero");
         assert(count <= max_count / dimension, "tensor shape exceeds USize");
         count *= dimension;
     }
@@ -792,7 +793,9 @@ public(in core.math) fn stride_magnitude(step: ISize) -> USize {
 // the axis box. Consume the available distance in each direction. Dividing
 // before multiplying bounds every product, sum and difference, even when
 // the stride is the minimum signed value.
-public(in core.math) fn require_view_span(capacity: USize, shape: &[USize], strides: &[ISize], offset: USize) {
+public(in core.math) fn require_view_span(capacity: USize, shape: &[USize], strides: &[ISize], offset: USize)
+    ensures shape.len() == strides.len()
+{
     assert(shape.len() == strides.len(), "tensor view stride rank mismatch");
     assert(shape.len() <= 8, "tensor view rank exceeds eight axes");
     let count = shape_element_count(shape);
@@ -903,6 +906,7 @@ implement<T: RealField> TensorView<T> {
     /// prefix is still a subrange. The base kernel applies its own strides
     /// when reading each logical index, including for a transposed base.
     public fn to_tensor(&self) -> DynTensor<T> {
+        assert(self.strides.len() == self.shape.len(), "tensor view stride rank mismatch");
         let count = shape_element_count(self.shape.as_slice());
         if self.offset == 0 && count == self.base.numel() && self.is_contiguous() {
             return reshape<T>(&self.base, self.shape.as_slice());
@@ -912,9 +916,12 @@ implement<T: RealField> TensorView<T> {
             let mut remaining = i as USize;
             let mut source = self.offset;
             let mut axis = self.shape.len();
-            while axis > 0 {
+            while axis > 0
+                invariant axis <= self.shape.len()
+            {
                 axis -= 1;
                 let extent = self.shape[axis];
+                assert(extent > 0, "non-empty tensor axis must be positive");
                 let step = self.strides[axis];
                 let delta = (remaining % extent) * stride_magnitude(step);
                 if step < 0 { source -= delta; } else { source += delta; }
@@ -1714,6 +1721,7 @@ public fn group_norm_lang<T: RealField>(
     // after reshape; assumes the spatial dims are already trailing.
     let shape = x.shape();
     assert(shape.len() >= 2, "group_norm requires rank >= 2 input");
+    assert(num_groups > 0, "group_norm requires num_groups > 0");
     assert(shape[1] % num_groups == 0, "channels must be divisible by num_groups");
     // Reshape [N, C, *] → [N, G, C/G * prod(spatial)]
     let g_size = shape[1] / num_groups;
@@ -3119,11 +3127,13 @@ public fn bmm<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<T> 
 
 // Map an output batch coordinate to a right-aligned operand with singleton axes.
 fn matmul_batch_index(output: &[USize], operand: &[USize], index: USize) -> USize {
+    assert(output.len() >= operand.len(), "batch output rank must be at least operand rank");
     let mut remaining = index;
     let mut offset: USize = 0;
     let mut stride: USize = 1;
     for i in 0..operand.len() {
         let width = output[output.len() - 1 - i];
+        assert(width > 0, "batch output axis must be positive");
         let dimension = operand[operand.len() - 1 - i];
         if dimension != 1 { offset += (remaining % width) * stride; }
         remaining /= width;
@@ -3400,11 +3410,14 @@ public fn scatter_add<T: RealField>(
         let mut d = x.rank();
         while d > 0 {
             d -= 1;
-            let coordinate = if d == target { index } else { rest % src.dim(d) };
+            let dim = src.dim(d);
+            assert(dim > 0, "non-empty tensor axis must be positive");
+            let coordinate = if d == target { index } else { rest % dim };
             offset += coordinate * step;
             step *= x.dim(d);
-            rest /= src.dim(d);
+            rest /= dim;
         }
+        assert(offset < values.len(), "scatter_add destination offset out of bounds");
         values[offset] = values[offset] + scalar_at(src, i as USize);
     }
     *x = real_result(x, values.as_slice(), x.shape());
@@ -3418,6 +3431,7 @@ public fn slice_assign<T: RealField>(
 ) {
     let bounds = slice_bounds(x.shape(), ranges);
     assert(x.rank() == src.rank(), "slice_assign requires equal ranks");
+    assert(bounds.len() == 2 * x.rank(), "slice bounds length mismatch");
     assert(x.device() == src.device(), "slice_assign requires one device");
     for d in 0..src.rank() {
         let start = bounds[2 * d];
@@ -3431,12 +3445,17 @@ public fn slice_assign<T: RealField>(
         let mut offset: USize = 0;
         let mut step: USize = 1;
         let mut d = x.rank();
-        while d > 0 {
+        while d > 0
+            invariant d <= x.rank()
+        {
             d -= 1;
-            offset += (bounds[2 * d] + rest % src.dim(d)) * step;
+            let dim = src.dim(d);
+            assert(dim > 0, "non-empty tensor axis must be positive");
+            offset += (bounds[2 * d] + rest % dim) * step;
             step *= x.dim(d);
-            rest /= src.dim(d);
+            rest /= dim;
         }
+        assert(offset < values.len(), "slice_assign destination offset out of bounds");
         values[offset] = scalar_at(src, i as USize);
     }
     *x = real_result(x, values.as_slice(), x.shape());
@@ -3515,6 +3534,7 @@ public fn einsum<T: RealField>(expr: Text, tensors: &[DynTensor<T>]) -> DynTenso
 /// Equivalent to np.flip / torch.flip.
 public fn flip<T: RealField>(x: &DynTensor<T>, axes: &[USize]) -> DynTensor<T> {
     let selected = selected_axes(x.rank(), axes);
+    assert(selected.len() == x.rank(), "selected axes mask length mismatch");
     if axes.len() == 0 { return x.clone(); }
     let count = x.numel();
     let mut values = tensor_buffer(count);
@@ -3523,9 +3543,12 @@ public fn flip<T: RealField>(x: &DynTensor<T>, axes: &[USize]) -> DynTensor<T> {
         let mut offset: USize = 0;
         let mut step: USize = 1;
         let mut d = x.rank();
-        while d > 0 {
+        while d > 0
+            invariant d <= x.rank()
+        {
             d -= 1;
             let length = x.dim(d);
+            assert(length > 0, "non-empty tensor axis must be positive");
             let index = rest % length;
             let coordinate = if selected[d] { length - 1 - index } else { index };
             offset += coordinate * step;
@@ -3561,14 +3584,18 @@ public fn chunk<T: RealField>(x: &DynTensor<T>, chunk_size: USize, dim: USize) -
 //
 // Number of windows fitting the padded extent. These checks also bound the
 // last address generated by output_index * stride + tap * dilation.
-fn window_extent(length: USize, kernel: USize, stride: USize, padding: USize, dilation: USize) -> USize {
+fn window_extent(length: USize, kernel: USize, stride: USize, padding: USize, dilation: USize) -> USize
+    ensures result >= 1
+{
     assert(length > 0 && kernel > 0, "window and input lengths must be positive");
     assert(stride > 0 && dilation > 0, "stride and dilation must be positive");
     let limit = ~(0 as USize);
     assert(padding <= (limit - length) / 2, "window padding exceeds USize");
     let padded = length + 2 * padding;
     assert(kernel - 1 <= (padded - 1) / dilation, "window exceeds padded input");
-    (padded - 1 - (kernel - 1) * dilation) / stride + 1
+    let extent = (padded - 1 - (kernel - 1) * dilation) / stride + 1;
+    assert(extent >= 1, "window extent must be positive");
+    extent
 }
 
 /// 1-D convolution: input `[N, C_in, L]`, kernel `[C_out, C_in, K]`

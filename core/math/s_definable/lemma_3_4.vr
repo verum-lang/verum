@@ -48,5 +48,5 @@ public theorem msfs_lemma_3_4_outputs_in_s_s_global(
     requires x.has_phi_x_witness()
     ensures  membership.is_in_s_s_global() && membership.closure_depth() >= 1
     proof {
-        apply syn_mod_lemma_3_4_steps_2_3(x, membership);
+        apply msfs_lemma_3_4_grothendieck_o2_bridge(x, membership);
     };

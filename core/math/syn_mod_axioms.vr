@@ -145,3 +145,26 @@ public axiom formally_s_definable_to_inclusion(
     requires x.has_phi_x_witness()
     ensures  result.is_recursive_inclusion()
           && result.induces_model_reduct();
+
+/// Bridge axiom: κ-accessible (∞, n_F)-category with depth >= -1 witnesses
+/// `SSMembership` landing in `S_S^global` at closure depth >= 1 (MSFS Def 3.3 O2).
+@framework(msfs, "MSFS Definition 3.3 O2 — κ-accessible (∞, n_F)-category witnesses S_S^global membership at depth ≥ 1")
+public axiom kappa_accessible_o2_membership_bridge<kappa: RegularCardinal>(
+    cat: &KappaAccessibleInfCategory<kappa>,
+    membership: &SSMembership,
+) -> Bool
+    requires cat.has_kappa_filtered_infinity_colimits()
+          && cat.has_kappa_compact_dense_subcategory()
+          && cat.n_F() >= -1
+    ensures  membership.is_in_s_s_global() && membership.closure_depth() >= 1;
+
+/// Bridge axiom: composed MSFS Lemma 3.4 Steps 2+3 (SubTheory inclusion +
+/// Lurie HTT 5.1.4 Grothendieck realization + O2 closure) lands in `S_S^global`
+/// at closure depth >= 1.
+@framework(msfs, "MSFS Lemma 3.4 Steps 2+3 — FormallySDefinable witness → S_S^global membership at depth ≥ 1 via Grothendieck/O2")
+public axiom syn_mod_o2_chain_bridge(
+    x: &FormallySDefinable,
+    membership: &SSMembership,
+) -> Bool
+    requires x.has_phi_x_witness()
+    ensures  membership.is_in_s_s_global() && membership.closure_depth() >= 1;

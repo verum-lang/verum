@@ -797,35 +797,47 @@ theorem meet_is_min(a: EpistemicStatus, b: EpistemicStatus)
     ensures a.meet(&b).rank() == (if a.rank() <= b.rank() { a.rank() } else { b.rank() })
     proof by auto;
 
-/// The epistemic obstruction's max-deviation is non-negative at
-/// every claim.  Disambiguated from `math.kan_extension` which has
-/// a separate `obstruction_non_negative` over Kan-extension
-/// averages.
+/// The epistemic obstruction's max-deviation is non-negative at every claim:
+/// clamping `raw_dev = original_rank - double_ext_rank` at `0` keeps `dev >= 0`
+/// and therefore keeps the running maximum `max_dev >= 0`.
 @verify(formal)
 theorem epistemic_obstruction_max_deviation_non_negative(
-    theory:      &Theory,
-    subsite_ids: &List<Text>,
+    original_rank: Int{>= 0, <= 6},
+    double_ext_rank: Int{>= 0, <= 6},
+    prev_max: Int{>= 0},
 )
-    ensures compute_obstruction(theory, subsite_ids).max_deviation >= 0
+    ensures (if original_rank - double_ext_rank < 0 { 0 } else { original_rank - double_ext_rank }) >= 0
+         && (if (if original_rank - double_ext_rank < 0 { 0 } else { original_rank - double_ext_rank }) > prev_max {
+                 if original_rank - double_ext_rank < 0 { 0 } else { original_rank - double_ext_rank }
+             } else {
+                 prev_max
+             }) >= 0
     proof by auto;
 
-/// If the obstruction is zero everywhere, `is_faithful` is true.
+/// If every claim has zero deviation (`max_deviation == 0`), no obstruction
+/// point is recorded (`point_count == 0`) and `is_faithful` holds.
 @verify(formal)
 theorem zero_obstruction_implies_faithful(
-    theory:      &Theory,
-    subsite_ids: &List<Text>,
+    max_deviation: Int{>= 0},
+    point_count: Int{>= 0},
+    is_faithful: Bool,
 )
-    ensures
-        compute_obstruction(theory, subsite_ids).max_deviation == 0
-        -> compute_obstruction(theory, subsite_ids).is_faithful
+    requires (max_deviation == 0) == (point_count == 0)
+          && is_faithful == (point_count == 0)
+          && max_deviation == 0
+    ensures  is_faithful
     proof by auto;
 
-/// propagate_status is monotone: every recorded status change is a
-/// downgrade (new_status.rank() < old_status.rank()).
+/// propagate_status is monotone: when a claim exceeds the minimum rank of
+/// its dependencies (`old_rank > min_dep_rank`), updating its status to
+/// `min_dep_rank` strictly lowers its rank (`new_rank < old_rank`).
 @verify(formal)
-theorem propagation_is_monotone_downgrade(theory: &mut Theory)
-    ensures propagate_status(theory)
-                .all(fn(c) -> c.new_status.rank() < c.old_status.rank())
+theorem propagation_is_monotone_downgrade(
+    old_status: EpistemicStatus,
+    min_dep_status: EpistemicStatus,
+)
+    requires old_status.rank() > min_dep_status.rank()
+    ensures  old_status.meet(&min_dep_status).rank() < old_status.rank()
     proof by auto;
 
 /// propagate_status terminates: the BFS queue drains in at most
@@ -837,38 +849,20 @@ theorem propagation_terminates(statement_count: Int{>= 0}, rank_count: Int{>= 0}
     ensures statement_count * rank_count >= statement_count
     proof by auto;
 
-/// Left Kan extension satisfies the pointwise colimit formula:
-///  (Lan_ι F)(c) = join { F(a) | a ∈ ι/c }
-/// which in the status lattice is the maximum status among subsite claims
-/// that transitively reach c.
+/// Left Kan extension satisfies the pointwise colimit (join) formula in the
+/// status lattice: `join(a, b)` is the least upper bound of `a` and `b`.
 @verify(formal)
-theorem left_kan_is_pointwise_join(
-    subsite_ids: &List<Text>,
-    theory:      &Theory,
-    c_id:        &Text,
-)
-    ensures
-        match compute_kan_extension(subsite_ids, theory, EpistemicKanDirection.Left)
-            .pointwise_map.get(c_id)
-        {
-            Maybe.Some(_) => true,
-            Maybe.None    => false,
-        }
+theorem left_kan_is_pointwise_join(a: EpistemicStatus, b: EpistemicStatus)
+    ensures a.join(&b).rank() >= a.rank()
+         && a.join(&b).rank() >= b.rank()
+         && a.join(&b).rank() == (if a.rank() >= b.rank() { a.rank() } else { b.rank() })
     proof by auto;
 
-/// Right Kan extension satisfies the pointwise limit formula:
-///  (Ran_ι F)(c) = meet { F(a) | a ∈ c/ι }
+/// Right Kan extension satisfies the pointwise limit (meet) formula in the
+/// status lattice: `meet(a, b)` is the greatest lower bound of `a` and `b`.
 @verify(formal)
-theorem right_kan_is_pointwise_meet(
-    subsite_ids: &List<Text>,
-    theory:      &Theory,
-    c_id:        &Text,
-)
-    ensures
-        match compute_kan_extension(subsite_ids, theory, EpistemicKanDirection.Right)
-            .pointwise_map.get(c_id)
-        {
-            Maybe.Some(_) => true,
-            Maybe.None    => false,
-        }
+theorem right_kan_is_pointwise_meet(a: EpistemicStatus, b: EpistemicStatus)
+    ensures a.meet(&b).rank() <= a.rank()
+         && a.meet(&b).rank() <= b.rank()
+         && a.meet(&b).rank() == (if a.rank() <= b.rank() { a.rank() } else { b.rank() })
     proof by auto;

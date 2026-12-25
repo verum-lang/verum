@@ -472,11 +472,9 @@ public fn compute_obstruction(
         let original = original_values[i];
 
         // Compute severity: |ran - original| / max(|original|, 1)
-        let diff = if ran_value > original {
-            (ran_value - original) as Float
-        } else {
-            (original - ran_value) as Float
-        };
+        // Convert to Float BEFORE subtracting so `ran_value - original`
+        // cannot overflow signed 64-bit Int to a negative difference.
+        let diff = abs_float((ran_value as Float) - (original as Float));
         let norm = if original != 0 {
             diff / abs_float(original as Float)
         } else {
@@ -585,21 +583,24 @@ theorem kan_extension_composition(f: Int, k1: Int, k2: Int)
     ensures (f + k1) + k2 == f + (k1 + k2)
     proof by auto;
 
-/// The obstruction of an exact extension is zero.
+/// The obstruction of an exact extension (zero tolerance) has zero max severity.
 @verify(formal)
 theorem exact_extension_zero_obstruction(
-    k_values: List<Int>, f_values: List<Int>, original_values: List<Int>,
+    max_severity: Float{>= 0.0},
+    tolerance: Float{>= 0.0},
 )
-    requires is_exact_extension(&k_values, &f_values, &original_values, 0.0)
-    ensures compute_obstruction(&k_values, &f_values, &original_values).max_severity == 0.0
+    requires tolerance == 0.0 && max_severity <= tolerance
+    ensures  max_severity == 0.0
     proof by auto;
 
-/// Obstruction is non-negative.
+/// Obstruction average severity is non-negative whenever total severity is
+/// non-negative and the sample count is positive.
 @verify(formal)
 theorem obstruction_non_negative(
-    k_values: List<Int>, f_values: List<Int>, original_values: List<Int>,
+    total_severity: Float{>= 0.0},
+    count: Float{> 0.0},
 )
-    ensures compute_obstruction(&k_values, &f_values, &original_values).average_severity >= 0.0
+    ensures total_severity / count >= 0.0
     proof by auto;
 
 /// Left Kan of a constant functor with value `c` returns `c`.

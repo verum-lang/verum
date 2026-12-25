@@ -418,11 +418,15 @@ implement CechNerve {
     public fn component(&self, level: Int, ordinal: Int) -> Maybe<List<Int>> {
         if !self.has_component(level, ordinal) { return Maybe.None; }
         let members = self.covering.len();
+        if members <= 0 { return Maybe.None; }
         let mut place = self.radix_power(level);
+        if place <= 0 { return Maybe.None; }
         let mut result: List<Int> = List.new();
         let mut k = 0;
         while k <= level {
+            if place <= 0 { return Maybe.None; }
             let position = (ordinal / place) % members;
+            if position < 0 || position >= members { return Maybe.None; }
             result.push(self.covering[position]);
             place /= members;
             k += 1;
@@ -435,8 +439,10 @@ implement CechNerve {
         if level < 1 || position < 0 || position > level || !self.has_component(level, ordinal) {
             return Maybe.None;
         }
+        let members = self.covering.len();
         let place = self.radix_power(level - position);
-        let above = (ordinal / place) / self.covering.len();
+        if members <= 0 || place <= 0 { return Maybe.None; }
+        let above = (ordinal / place) / members;
         Maybe.Some(above * place + ordinal % place)
     }
 
@@ -447,6 +453,7 @@ implement CechNerve {
         }
         let place = self.radix_power(level - position);
         let members = self.covering.len();
+        if members <= 0 || place <= 0 { return Maybe.None; }
         let through = ordinal / place;
         Maybe.Some((through * members + through % members) * place + ordinal % place)
     }

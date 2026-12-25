@@ -795,16 +795,22 @@ public fn checkpointed_sequential<T: RealField>(
 
 // Both operands are positive. Subtract before dividing so rounding up
 // cannot overflow, even for a single block spanning USize.MAX layers.
-fn checkpoint_span(n: USize, blocks: USize) -> USize {
+fn checkpoint_span(n: USize, blocks: USize) -> USize
+    requires n > 0 && blocks > 0
+{
     (n - 1) / blocks + 1
 }
 
 // Least positive side whose square covers n. Compare by division so
 // neither the square nor the midpoint overflows.
-public(in core.math) fn checkpoint_side(n: USize) -> USize {
+public(in core.math) fn checkpoint_side(n: USize) -> USize
+    ensures result >= 1
+{
     let mut low: USize = 1;
     let mut high: USize = n;
-    while low < high {
+    while low < high
+        invariant low >= 1
+    {
         let mid: USize = low + (high - low) / 2;
         if (n - 1) / mid < mid { high = mid; }
         else { low = mid + 1; }
@@ -1277,12 +1283,30 @@ implement<T: AutodiffScalar, R: TensorRule<T>> TensorTape<T, R> {
             }
         }
         let out: DynTensor<T> = match op {
-            OpType.Add => add(&inputs[0], &inputs[1]),
-            OpType.Sub => sub(&inputs[0], &inputs[1]),
-            OpType.Mul => mul(&inputs[0], &inputs[1]),
-            OpType.Div => div(&inputs[0], &inputs[1]),
-            OpType.Neg => neg(&inputs[0]),
-            OpType.Sum => sum_axis(&inputs[0].reshape(&[inputs[0].numel()]), 0),
+            OpType.Add => {
+                if inputs.len() < 2 { return Result.Err(TensorTapeError.InvalidArity); }
+                add(&inputs[0], &inputs[1])
+            }
+            OpType.Sub => {
+                if inputs.len() < 2 { return Result.Err(TensorTapeError.InvalidArity); }
+                sub(&inputs[0], &inputs[1])
+            }
+            OpType.Mul => {
+                if inputs.len() < 2 { return Result.Err(TensorTapeError.InvalidArity); }
+                mul(&inputs[0], &inputs[1])
+            }
+            OpType.Div => {
+                if inputs.len() < 2 { return Result.Err(TensorTapeError.InvalidArity); }
+                div(&inputs[0], &inputs[1])
+            }
+            OpType.Neg => {
+                if inputs.len() < 1 { return Result.Err(TensorTapeError.InvalidArity); }
+                neg(&inputs[0])
+            }
+            OpType.Sum => {
+                if inputs.len() < 1 { return Result.Err(TensorTapeError.InvalidArity); }
+                sum_axis(&inputs[0].reshape(&[inputs[0].numel()]), 0)
+            }
             _ => unreachable(),
         };
         self.record_output(op, ids, out)

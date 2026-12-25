@@ -41,16 +41,11 @@ implement<K> Graph<Int, Int> for OrderedGraph<K> {
     }
 
     fn degree(&self, vertex: &Int) -> Int{>= 0} { self.out_edges(vertex).len() }
-    proof truncation by trivial;
 }
 
-implement UndirectedGraph<Int, Int> for OrderedGraph<Undirected> {
-    proof symmetric by trivial;
-}
+implement UndirectedGraph<Int, Int> for OrderedGraph<Undirected> {}
 
-implement DAG<Int, Int> for OrderedGraph<Acyclic> {
-    proof acyclic_directed by trivial;
-}
+implement DAG<Int, Int> for OrderedGraph<Acyclic> {}
 
 fn arc(src: Int, tgt: Int) -> Edge<Int, Int> { Edge { src, tgt, label: 0 } }
 

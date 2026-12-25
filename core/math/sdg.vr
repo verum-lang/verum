@@ -738,7 +738,9 @@ public type SmoothPath is {
 };
 
 /// Straight-line path from `start` to `end_pt` in R^n.
-public fn straight_path(start: List<Float>, end_pt: List<Float>) -> SmoothPath {
+public fn straight_path(start: List<Float>, end_pt: List<Float>) -> SmoothPath
+    requires start.len() >= 1
+{
     let n = start.len();
     let mut components: List<Polynomial> = [];
     let mut i: Int = 0;

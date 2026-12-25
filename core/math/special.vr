@@ -88,7 +88,9 @@ public fn gamma(x: Float) -> Float {
 // Gamma function for positive arguments
 // Refinement type guarantees positive input and output.
 public fn gamma_positive(x: Float{> 0.0}) -> Float{> 0.0} {
-    gamma(x)
+    let r = gamma(x);
+    assert(r > 0.0, "gamma is strictly positive on positive reals");
+    r
 }
 
 // Log-gamma function: ln(|Γ(x)|)
@@ -189,18 +191,13 @@ public fn lbeta(a: Float, b: Float) -> Float {
 // erf(x) = (2/√π) ∫₀ˣ e^(-t²) dt
 //
 
-// Used in statistics: normal CDF = 0.5 * (1 + erf(x / √2))
-public fn erf(x: Float) -> Float{(it >= -1.0 && it <= 1.0) || it != it} {
-    if is_nan(x) { return NAN; }
-    if x == INFINITY { return 1.0; }
-    if x == NEG_INFINITY { return -1.0; }
-
+fn erf_finite(x: Float) -> Float {
     // erf(-x) = -erf(x)
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = abs(x);
+    let ax = abs(x);
 
     // Abramowitz & Stegun approximation
-    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
     let coeffs = [
         0.254829592,
         -0.284496736,
@@ -211,17 +208,27 @@ public fn erf(x: Float) -> Float{(it >= -1.0 && it <= 1.0) || it != it} {
 
     let poly = t * (coeffs[0] + t * (coeffs[1] + t * (coeffs[2] + t * (coeffs[3] + t * coeffs[4]))));
 
-    let neg_x_sq: Float = -1.0 * x * x;
+    let neg_x_sq: Float = -1.0 * ax * ax;
     let exp_val: Float = exp(neg_x_sq);
     sign * (1.0 - poly * exp_val)
+}
+
+// Used in statistics: normal CDF = 0.5 * (1 + erf(x / √2))
+public fn erf(x: Float) -> Float{(it >= -1.0 && it <= 1.0) || it != it} {
+    if is_nan(x) { return NAN; }
+    if is_infinite(x) && x > 0.0 { return 1.0; }
+    if is_infinite(x) && x < 0.0 { return -1.0; }
+
+    let raw = erf_finite(x);
+    if raw < -1.0 { -1.0 } else if raw > 1.0 { 1.0 } else { raw }
 }
 
 // Complementary error function erfc(x) = 1 - erf(x)
 // More accurate than 1 - erf(x) for large x.
 public fn erfc(x: Float) -> Float {
     if is_nan(x) { return NAN; }
-    if x == NEG_INFINITY { return 2.0; }
-    if x == INFINITY { return 0.0; }
+    if is_infinite(x) && x < 0.0 { return 2.0; }
+    if is_infinite(x) && x > 0.0 { return 0.0; }
 
     if abs(x) < 0.5 {
         1.0 - erf(x)
@@ -431,7 +438,7 @@ public fn jn(n: Int, x: Float) -> Float {
 // γ(a, x) = ∫₀ˣ t^(a-1) e^(-t) dt
 public fn gammainc_lower(a: Float{> 0.0}, x: Float{>= 0.0}) -> Float {
     if x == 0.0 { return 0.0; }
-    if x == INFINITY { return gamma(a); }
+    if is_infinite(x) && x > 0.0 { return gamma(a); }
 
     if x < a + 1.0 {
         // Series expansion
@@ -453,7 +460,7 @@ public fn gammainc_lower(a: Float{> 0.0}, x: Float{>= 0.0}) -> Float {
 // Γ(a, x) = ∫ₓ^∞ t^(a-1) e^(-t) dt
 public fn gammainc_upper(a: Float{> 0.0}, x: Float{>= 0.0}) -> Float {
     if x == 0.0 { return gamma(a); }
-    if x == INFINITY { return 0.0; }
+    if is_infinite(x) && x > 0.0 { return 0.0; }
 
     if x < a + 1.0 {
         // Use complement
