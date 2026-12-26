@@ -1,11 +1,16 @@
 #![cfg(feature = "codegen")]
 
 use verum_vbc::{
-    bytecode::{decode_instructions, encode_instructions_with_fixup},
+    bytecode::{
+        decode_instructions, encode_instructions_with_fixup, jump_offsets_to_instr_indices,
+    },
     codegen::{CodegenConfig, VbcCodegen},
     instruction::{Instruction as I, Reg, RegRange},
     module::{FunctionId, VbcModule},
-    mono::{InstantiationGraph, discover_call_instantiations, monomorphize_minimal},
+    mono::{
+        BytecodeSpecializer, InstantiationGraph, TypeSubstitution, discover_call_instantiations,
+        monomorphize_minimal,
+    },
     types::{TypeId, TypeRef},
 };
 
@@ -72,8 +77,23 @@ fn bounded_source_uses_the_protocol_application_and_requires_its_input_declarati
             "missing bounded static dispatch: {ops:?}"
         );
         let entry = function(&module, "probe");
-        check_execution(module.clone(), entry);
-        check_execution(specialize(module), entry);
+        let cost = check_execution(module.clone(), entry);
+        let target = function(&module, "Answer.from_value");
+        let result = specialize(module);
+        let direct = specialized_body(&result);
+        assert_eq!(direct.len() + 1, ops.len(), "{direct:?}");
+        assert!(
+            direct.iter().any(|op| matches!(op,
+                I::CallG { func_id, type_args, .. } if *func_id == target.0 && type_args.is_empty()
+            )),
+            "wrong direct call: {direct:?}"
+        );
+        assert!(
+            !direct
+                .iter()
+                .any(|op| matches!(op, I::CallM { .. } | I::BindProtocolReceiver { .. }))
+        );
+        assert_eq!(check_execution(result, entry), cost);
     }
 }
 
@@ -151,6 +171,9 @@ fn function(module: &VbcModule, suffix: &str) -> FunctionId {
         .id
 }
 fn specialize(module: VbcModule) -> VbcModule {
+    specialize_named(module, "Answer.from_value")
+}
+fn specialize_named(module: VbcModule, implementation: &str) -> VbcModule {
     let mut graph = InstantiationGraph::new();
     for f in &module.functions {
         discover_call_instantiations(&module, &body(&module, f.id), 0, &mut graph).unwrap();
@@ -159,7 +182,7 @@ fn specialize(module: VbcModule) -> VbcModule {
     let request = &graph.all_instantiations()[0];
     assert_eq!(request.function_id, function(&module, "Factory.build"));
     let answer = module
-        .get_function(function(&module, "Answer.from_value"))
+        .get_function(function(&module, implementation))
         .unwrap();
     assert_eq!(
         request.type_args.as_slice(),
@@ -201,15 +224,23 @@ fn positive(nested: bool, borrowed: bool) {
     );
     check_execution(result, entry);
 }
-fn check_execution(result: VbcModule, entry: FunctionId) {
+fn check_execution(result: VbcModule, entry: FunctionId) -> u64 {
     let bytes = verum_vbc::serialize::serialize_module(&result).unwrap();
     let decoded = verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
+    let mut count = None;
     for module in [result, decoded] {
         let mut vm =
             verum_vbc::interpreter::Interpreter::try_new_validated(std::sync::Arc::new(module))
                 .expect("the module must validate at its execution boundary");
+        vm.state.config.count_instructions = true;
         assert_eq!(vm.execute_function(entry).unwrap().as_i64(), 7);
+        let executed = vm.state.global_instruction_count;
+        assert!(executed > 0);
+        if let Some(expected) = count.replace(executed) {
+            assert_eq!(expected, executed);
+        }
     }
+    count.unwrap()
 }
 #[test]
 fn source_field_argument_keeps_the_concrete_type_method_target() {
@@ -227,6 +258,7 @@ fn borrowed_receiver_field_uses_its_declared_pointee() {
 fn mutate_body(module: &mut VbcModule, change: impl FnOnce(&mut Vec<I>)) {
     let id = function(module, "Factory.build");
     let mut ops = body(module, id);
+    jump_offsets_to_instr_indices(&mut ops);
     change(&mut ops);
     install_body(module, id, ops);
 }
@@ -325,4 +357,214 @@ fn missing_owner_arguments_do_not_bind_fields_from_method_generic_ids() {
     };
     f.params[0].type_ref = TypeRef::Concrete(*base);
     remains_dynamic(module);
+}
+
+// Exercise the transformation in isolation for malformed evidence. Some of
+// these inputs must subsequently be rejected by discovery or validation;
+// the pass must never erase that error by manufacturing a direct edge.
+fn assert_preserved_binding(module: &VbcModule) {
+    let build = module
+        .get_function(function(module, "Factory.build"))
+        .unwrap();
+    let answer = module
+        .get_function(function(module, "Answer.from_value"))
+        .unwrap();
+    let types = [
+        TypeRef::Concrete(TypeId::INT),
+        TypeRef::Concrete(answer.parent_type.unwrap()),
+    ];
+    let substitution = TypeSubstitution::from_function(build, &types).unwrap();
+    let graph = InstantiationGraph::new();
+    let body = BytecodeSpecializer::new(module, &substitution, &graph)
+        .specialize(build, &types)
+        .unwrap();
+    let ops = decode_instructions(&body.bytecode).unwrap();
+    assert!(
+        ops.windows(2)
+            .any(|pair| matches!(pair, [I::BindProtocolReceiver { .. }, I::CallM { .. }])),
+        "lost receiver binding: {ops:?}"
+    );
+}
+
+#[test]
+fn static_binding_requires_the_actual_argument_and_an_exclusive_entry() {
+    let source = compile(&source(false, true)).unwrap();
+    let changes: &[fn(&mut Vec<I>)] = &[
+        |ops| {
+            let Some(I::GetF { field_idx, .. }) = ops.first_mut() else {
+                panic!("field")
+            };
+            *field_idx = 900;
+        },
+        |ops| {
+            let Some(I::CloneTyped { type_ref, .. }) =
+                ops.iter_mut().find(|op| matches!(op, I::CloneTyped { .. }))
+            else {
+                panic!("copy")
+            };
+            *type_ref = TypeRef::Concrete(TypeId::TEXT);
+        },
+        |ops| {
+            let Some(I::CloneTyped { type_ref, .. }) =
+                ops.iter_mut().find(|op| matches!(op, I::CloneTyped { .. }))
+            else {
+                panic!("copy")
+            };
+            *type_ref = TypeRef::Concrete(TypeId::BOOL);
+        },
+        |ops| {
+            let Some(I::CallM { args, receiver, .. }) =
+                ops.iter_mut().find(|op| matches!(op, I::CallM { .. }))
+            else {
+                panic!("call")
+            };
+            args.start = *receiver;
+        },
+        |ops| {
+            let bind = ops
+                .iter()
+                .position(|op| matches!(op, I::BindProtocolReceiver { .. }))
+                .unwrap();
+            ops.insert(bind, I::SetCallWitness { type_args: vec![] });
+        },
+        |ops| {
+            let bind = ops
+                .iter()
+                .position(|op| matches!(op, I::BindProtocolReceiver { .. }))
+                .unwrap();
+            // A later edge can reach the prefix without the field read.
+            ops.push(I::Jmp {
+                offset: bind as i32 - ops.len() as i32,
+            });
+        },
+    ];
+    for change in changes {
+        let mut altered = source.clone();
+        mutate_body(&mut altered, change);
+        assert_preserved_binding(&altered);
+    }
+}
+
+#[test]
+fn static_binding_does_not_guess_a_method_from_the_receiver_or_its_name() {
+    let mut module = compile(&source(false, true)).unwrap();
+    let sibling = module
+        .intern_string("dyn:field_calls.FromValue.from_value")
+        .0;
+    let mut instance = module.clone();
+    mutate_body(&mut instance, |ops| {
+        let Some(I::CallM { method_id, .. }) =
+            ops.iter_mut().find(|op| matches!(op, I::CallM { .. }))
+        else {
+            panic!("call")
+        };
+        *method_id = sibling;
+    });
+    assert_preserved_binding(&instance);
+    mutate_body(&mut module, |ops| {
+        let Some(I::BindProtocolReceiver {
+            application: TypeRef::Instantiated { args, .. },
+            ..
+        }) = ops
+            .iter_mut()
+            .find(|op| matches!(op, I::BindProtocolReceiver { .. }))
+        else {
+            panic!("application")
+        };
+        args[0] = TypeRef::Concrete(TypeId::BOOL);
+    });
+    assert_preserved_binding(&module);
+}
+
+#[test]
+fn static_binding_requires_a_compatible_declared_body_and_signature() {
+    use verum_vbc::module::{CallingConvention, FunctionDescriptor};
+    let module = compile(&source(false, true)).unwrap();
+    let target = function(&module, "Answer.from_value");
+    let changes: &[fn(&mut FunctionDescriptor)] = &[
+        |f| f.owned_value_parameters = false,
+        |f| f.calling_convention = CallingConvention::Win64,
+        |f| f.semantic_params = None,
+        |f| f.semantic_return = Some(TypeRef::Concrete(TypeId::BOOL)),
+        |f| f.source_definition = None,
+        |f| f.source_receiver = None,
+        |f| f.closure_capture_count = Some(0),
+    ];
+    for change in changes {
+        let mut altered = module.clone();
+        change(altered.get_function_mut(target).unwrap());
+        assert_preserved_binding(&altered);
+    }
+}
+
+#[test]
+fn selected_source_body_survives_a_runtime_intercept_name() {
+    // The ordinary Call interceptor for block_on returns its first operand.
+    // Here that would be an integer instead of the declared Answer record.
+    let text = source(false, false).replace("from_value", "block_on");
+    let module = compile(&text).unwrap();
+    let target = function(&module, "Answer.block_on");
+    let entry = function(&module, "probe");
+    let cost = check_execution(module.clone(), entry);
+    let result = specialize_named(module, "Answer.block_on");
+    assert!(specialized_body(&result).iter().any(|op| matches!(op,
+        I::CallG { func_id, type_args, .. } if *func_id == target.0 && type_args.is_empty()
+    )));
+    assert_eq!(check_execution(result, entry), cost);
+}
+
+#[test]
+fn static_binding_preserves_the_typed_copy_failure_and_cleanup_edge() {
+    let module = compile(&source(false, false)).unwrap();
+    let entry = function(&module, "probe");
+    let result = specialize(module.clone());
+    let mut ops = specialized_body(&result);
+    jump_offsets_to_instr_indices(&mut ops);
+    let Some(I::TryBegin { handler_offset }) = ops.first() else {
+        panic!("handler")
+    };
+    assert!(matches!(
+        &ops[*handler_offset as usize..],
+        [I::DropTyped { src: Reg(0), .. }, I::RethrowException, ..]
+    ));
+    let failure = |module| {
+        let mut vm =
+            verum_vbc::interpreter::Interpreter::try_new_validated(std::sync::Arc::new(module))
+                .unwrap();
+        vm.state.config.count_instructions = true;
+        vm.state.config.typed_copy_limits.max_work = 0;
+        let error = vm
+            .execute_function(entry)
+            .expect_err("the copy must consume work");
+        assert!(
+            error
+                .to_string()
+                .contains(verum_vbc::copy_plan::CopyFailure::WorkLimit.message()),
+            "{error}"
+        );
+        vm.state.global_instruction_count
+    };
+    assert_eq!(failure(module), failure(result));
+}
+
+#[test]
+fn a_static_borrow_keeps_its_reference_and_method_binding() {
+    let text = source(false, false)
+        .replace("from_value(value: T)", "from_value(value: &T)")
+        .replace("from_value(value: Int)", "from_value(value: &Int)")
+        .replace("Answer { value }", "Answer { value: *value }")
+        .replace(
+            "Output.from_value(self.value)",
+            "Output.from_value(&self.value)",
+        );
+    let module = compile(&text).unwrap();
+    let entry = function(&module, "probe");
+    let cost = check_execution(module.clone(), entry);
+    let result = specialize(module);
+    assert!(
+        specialized_body(&result)
+            .windows(2)
+            .any(|pair| matches!(pair, [I::BindProtocolReceiver { .. }, I::CallM { .. }]))
+    );
+    assert_eq!(check_execution(result, entry), cost);
 }

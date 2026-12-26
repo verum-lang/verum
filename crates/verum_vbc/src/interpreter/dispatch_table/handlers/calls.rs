@@ -733,7 +733,10 @@ pub(in super::super) fn handle_call_generic(
     let key = if trace { None } else { GenericSite::current(state) };
     if let Some((body, witnesses)) = key.and_then(|key| key.lookup(&state.direct_calls)) {
         state.set_pc(body.resume);
-        return enter_generic_body(state, body, WitnessTable::Shared(witnesses));
+        return match witnesses {
+            Some(table) => enter_generic_body(state, body, WitnessTable::Shared(table)),
+            None => enter_body(state, body),
+        };
     }
     resolve_generic_call(state, key, trace)
 }
@@ -857,6 +860,7 @@ fn resolve_generic_call(
     let reg_count = func.register_count;
     let has_intrinsic_marker = func.intrinsic_name.is_some();
     let declared_intrinsic = func.requires_intrinsic_implementation();
+    let monomorphic = !func.is_generic && func.type_params.is_empty();
 
     if trace {
         let func_name: String = state
@@ -897,15 +901,22 @@ fn resolve_generic_call(
     }
 
     let body = Body { target: func_id, resume: state.pc(), dst, registers: reg_count, args };
-    if let Some(key) = key
-        && !declared_intrinsic && !has_intrinsic_marker
-        && wrapper.is_none() && bytecode_length != 0
-        && !type_args.is_empty()
-        && ConcreteArguments::from_witnesses(&type_args).is_some()
-    {
+    let key = key.filter(|_| !declared_intrinsic && !has_intrinsic_marker
+        && wrapper.is_none() && bytecode_length != 0);
+    // A closed static method can be emitted as CallG with no type arguments.
+    // Keep CallG resolution and cache identity, but transfer the live values
+    // like a plain call. An absent table is distinct from an empty binding.
+    if type_args.is_empty() {
+        let result = enter_body(state, body)?;
+        if let Some(key) = key && monomorphic {
+            key.remember(&mut state.direct_calls, body, None);
+        }
+        return Ok(result);
+    }
+    if let Some(key) = key && ConcreteArguments::from_witnesses(&type_args).is_some() {
         let shared: std::sync::Arc<[crate::TypeRef]> = type_args.into_boxed_slice().into();
         let result = enter_generic_body(state, body, WitnessTable::Shared(shared.clone()))?;
-        key.remember(&mut state.direct_calls, body, shared);
+        key.remember(&mut state.direct_calls, body, Some(shared));
         return Ok(result);
     }
     enter_generic_body(state, body, WitnessTable::Owned(type_args.into_boxed_slice()))
@@ -918,9 +929,7 @@ fn enter_generic_body(
 ) -> InterpreterResult<DispatchResult> {
     let caller_base = state.reg_base();
     let new_base = state.call_stack.push_frame(body.target, body.registers, body.resume, body.dst)?;
-    if !matches!(&witnesses, WitnessTable::Owned(args) if args.is_empty()) {
-        state.call_stack.attach_witnesses(witnesses);
-    }
+    state.call_stack.attach_witnesses(witnesses);
     state.registers.push_frame(body.registers);
     let args = body.args;
     for i in 0..args.count {

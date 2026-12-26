@@ -423,6 +423,10 @@ mod generic {
     use crate::types::{TypeParamDescriptor, TypeParamId};
 
     fn machine() -> InterpreterState {
+        machine_with([TypeRef::Generic(TypeParamId(3)), TypeRef::Generic(TypeParamId(7))])
+    }
+
+    fn machine_with<const N: usize>(type_args: [TypeRef; N]) -> InterpreterState {
         let mut m = VbcModule::new("generic".into());
         let mut caller = FunctionDescriptor::new(m.intern_string("caller"));
         caller.id = FunctionId(0);
@@ -438,10 +442,7 @@ mod generic {
                 dst: Reg(0),
                 func_id: 1,
                 args: RegRange::new(Reg(1), 1),
-                type_args: vec![
-                    TypeRef::Generic(TypeParamId(3)),
-                    TypeRef::Generic(TypeParamId(7)),
-                ],
+                type_args: type_args.into(),
             },
             &mut m.bytecode,
         );
@@ -468,6 +469,103 @@ mod generic {
     fn bind(s: &mut InterpreterState, args: [TypeRef; 2]) {
         s.call_stack.clear_current_generic_witnesses();
         s.call_stack.set_generic_witnesses(Box::new(args));
+    }
+
+    #[test]
+    fn closed_generic_call_caches_operands_without_installing_a_table() {
+        let mut s = machine_with([]);
+        for explicit_empty in [false, true] {
+            if explicit_empty {
+                s.call_stack.set_generic_witnesses(Box::new([]));
+            }
+            let key = GenericSite::current(&mut s).unwrap();
+            assert!(key.lookup(&s.direct_calls).is_none());
+            for n in [25., 47.] {
+                s.set_reg(Reg(1), Value::from_f64(n));
+                s.pending_call_witness = Some(Box::new([TypeRef::Concrete(TypeId::INT)]));
+                // Enable recording only on the hit. The cached operands must
+                // still follow the live transfer path for this invocation.
+                s.grad_recording = n == 47.;
+                let origin = (TensorId(5), n.to_bits());
+                if s.grad_recording {
+                    let src = s.registers.physical_slot(1);
+                    s.grad_reg_nodes.insert(src, origin);
+                }
+                handle_call_generic(&mut s).unwrap();
+                assert!(s.pending_call_witness.is_none());
+                assert!(s.call_stack.current_generic_witnesses().is_none());
+                assert!(!s.call_stack.current().unwrap().parameter_convention_checked);
+                assert_eq!(s.get_reg(Reg(0)).try_as_f64(), Some(n));
+                if s.grad_recording {
+                    let dst = s.registers.physical_slot(s.reg_base());
+                    assert_eq!(s.grad_reg_nodes.get(&dst), Some(&origin));
+                }
+                let (body, table) = key.lookup(&s.direct_calls).unwrap();
+                assert!(table.is_none());
+                assert_eq!(body.target, FunctionId(1));
+                assert_eq!(leave(&mut s), body.resume);
+                assert_eq!(s.call_stack.current_generic_witnesses().is_some(), explicit_empty);
+            }
+        }
+        s.reset();
+        assert!(s.direct_calls.generics.is_empty());
+    }
+
+    #[test]
+    fn closed_generic_call_checks_envelope_and_live_wrapper_after_image_replacement() {
+        let mut s = machine_with([]);
+        let key = GenericSite::current(&mut s).unwrap();
+        handle_call_generic(&mut s).unwrap();
+        let resume = leave(&mut s);
+        let frame = s.call_stack.current_mut().unwrap();
+        let end = frame.operand_end;
+        frame.operand_end = resume - 1;
+        assert!(matches!(
+            handle_call_generic(&mut s),
+            Err(InterpreterError::InvalidBytecode { pc: 4, .. })
+        ));
+        assert_eq!(s.call_stack.depth(), 1);
+        s.call_stack.current_mut().unwrap().operand_end = end;
+        s.set_pc(1);
+        assert!(key.lookup(&s.direct_calls).is_some());
+        let m = Arc::make_mut(&mut s.module);
+        let name = m.intern_string("Heap.into_raw");
+        m.functions[1].name = name;
+        // An ordinary operand falls through to the body. This is not evidence
+        // that a subsequent heap cell may skip the wrapper.
+        s.set_reg(Reg(1), Value::from_f64(11.));
+        handle_call_generic(&mut s).unwrap();
+        leave(&mut s);
+        assert!(key.lookup(&s.direct_calls).is_none());
+        let cell = allocate_heap_cell(&mut s, Value::from_i64(19), None).unwrap();
+        s.set_reg(Reg(1), cell);
+        handle_call_generic(&mut s).unwrap();
+        assert_eq!(s.call_stack.depth(), 1);
+        assert_eq!(s.get_reg(Reg(0)).as_ptr::<u8>(), cell.as_ptr::<u8>());
+        assert!(key.lookup(&s.direct_calls).is_none());
+    }
+
+    #[test]
+    fn empty_arguments_do_not_authorize_open_callees_or_bypass_stack_limits() {
+        let mut s = machine_with([]);
+        let key = GenericSite::current(&mut s).unwrap();
+        Arc::make_mut(&mut s.module).functions[1].is_generic = true;
+        handle_call_generic(&mut s).unwrap();
+        leave(&mut s);
+        assert!(key.lookup(&s.direct_calls).is_none());
+        Arc::make_mut(&mut s.module).functions[1].is_generic = false;
+        handle_call_generic(&mut s).unwrap();
+        let resume = leave(&mut s);
+        assert!(key.lookup(&s.direct_calls).is_some());
+        s.call_stack = CallStack::with_max_depth(1);
+        s.call_stack.push_frame(FunctionId(0), 2, 0, Reg(0)).unwrap();
+        s.set_pc(1);
+        assert!(matches!(
+            handle_call_generic(&mut s),
+            Err(InterpreterError::StackOverflow { depth: 1, .. })
+        ));
+        assert_eq!(s.pc(), resume);
+        assert_eq!(s.registers.top(), 2);
     }
 
     #[test]
@@ -502,6 +600,7 @@ mod generic {
                 assert_eq!(active, [values[1].clone(), values[0].clone()]);
                 if let Some(key) = key {
                     let (_, plan) = key.lookup(&s.direct_calls).unwrap();
+                    let plan = plan.expect("nonempty type arguments need a shared table");
                     assert!(std::ptr::eq(active, plan.as_ref()));
                     if let Some(old) = previous {
                         assert!(Arc::ptr_eq(&plan, &old));
@@ -565,13 +664,13 @@ mod generic {
         );
         handle_call_generic(&mut s).unwrap();
         let old = Arc::downgrade(
-            &s.direct_calls
+            s.direct_calls
                 .generics
                 .iter()
                 .flatten()
                 .next()
                 .unwrap()
-                .witnesses,
+                .witnesses.as_ref().expect("nonempty witnesses"),
         );
         s.pending_call_witness = Some(Box::new([TypeRef::Concrete(TypeId::INT)]));
         s.pending_deref_receiver = Some(Value::from_f64(9.));

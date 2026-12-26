@@ -7,6 +7,8 @@ use crate::module::{FunctionDescriptor, FunctionId, VbcModule};
 use crate::types::{StringId, TypeId, TypeRef};
 use std::collections::HashMap;
 
+mod applied;
+
 /// Match declarations after the caller has validated actual generic binder IDs.
 /// Pattern and actual generics belong to separate scopes; actuals remain intact.
 pub(crate) fn match_declared_types(pattern: &TypeRef, actual: &TypeRef, bindings: &mut TypeSubstitution) -> bool {
@@ -454,7 +456,7 @@ pub(super) fn resolve_typed_operations(
     function: &FunctionDescriptor,
     substitution: &TypeSubstitution,
     entries: &[bool],
-    instructions: &mut [I],
+    instructions: &mut Vec<I>,
     stats: &mut super::SpecializerStats,
 ) -> Result<(), super::SpecializationError> {
     let mut values: HashMap<u16, TypeRef> = function
@@ -468,6 +470,7 @@ pub(super) fn resolve_typed_operations(
     let mut pending: Option<Vec<TypeRef>> = None;
     let mut pending_index = None;
     let mut consumed_sidecars = Vec::new();
+    let mut first_application = None;
     for (index, instruction) in instructions.iter_mut().enumerate() {
         if entries[index] {
             values.clear();
@@ -649,6 +652,9 @@ pub(super) fn resolve_typed_operations(
                 pending_index = None;
             }
             _ => {
+                if matches!(instruction, I::BindProtocolReceiver { .. }) {
+                    first_application.get_or_insert(index);
+                }
                 values.clear();
                 tokens.clear();
                 pending = None;
@@ -658,6 +664,9 @@ pub(super) fn resolve_typed_operations(
     }
     for index in consumed_sidecars {
         instructions[index] = I::Nop;
+    }
+    if let Some(prefix) = first_application {
+        applied::specialize(module, function, substitution, entries, instructions, prefix);
     }
     Ok(())
 }

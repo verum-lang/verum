@@ -127,7 +127,8 @@ pub(super) struct GenericSite {
 struct GenericBody {
     key: GenericSite,
     body: Body,
-    witnesses: Arc<[TypeRef]>,
+    // A direct monomorphic CallG does not install a witness table.
+    witnesses: Maybe<Arc<[TypeRef]>>,
 }
 
 // Bound both the number of sites and the size of each admitted table.
@@ -152,16 +153,16 @@ impl GenericSite {
     }
 
     #[inline]
-    pub(super) fn lookup(self, sites: &Sites) -> Maybe<(Body, Arc<[TypeRef]>)> {
+    pub(super) fn lookup(self, sites: &Sites) -> Maybe<(Body, Maybe<Arc<[TypeRef]>>)> {
         let cached = sites.generics.get(self.slot())?.as_ref()?;
-        (cached.key == self).then(|| (cached.body, Arc::clone(&cached.witnesses)))
+        (cached.key == self).then(|| (cached.body, cached.witnesses.clone()))
     }
 
     pub(super) fn remember(
         self,
         sites: &mut Sites,
         body: Body,
-        witnesses: Arc<[TypeRef]>,
+        witnesses: Maybe<Arc<[TypeRef]>>,
     ) {
         if sites.generics.is_empty() {
             sites.generics.resize_with(GENERIC_SLOTS, || None);
