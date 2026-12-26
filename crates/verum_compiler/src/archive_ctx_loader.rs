@@ -6941,6 +6941,33 @@ fn harvest_names_in_generic_arg(
     }
 }
 
+/// CoreMetadata stores (published name, original declaration name, declaring
+/// module). Asking for the module alone would import all its declarations.
+fn expand_glob_reexports(
+    reexports: &List<(Text, Text, Text)>,
+    used_roots: &HashSet<String>,
+    mount_uses: &verum_common::Set<Text>,
+    additions: &mut List<String>,
+) {
+    for (exported_name, original_name, owner_module) in reexports {
+        if !used_roots.contains(exported_name.as_str()) {
+            continue;
+        }
+        if mount_uses.contains(exported_name) && exported_name != original_name {
+            additions.push(exported_name.to_string());
+        }
+        // Match the spellings of a precise mount, including the unqualified
+        // parent needed by the variant registration pass.
+        additions.push(original_name.to_string());
+        if !owner_module.is_empty() && owner_module.as_str() != "core" {
+            additions.push(format!("{owner_module}.{original_name}"));
+            if let Some(stripped) = owner_module.as_str().strip_prefix("core.") {
+                additions.push(format!("{stripped}.{original_name}"));
+            }
+        }
+    }
+}
+
 /// Expand glob mounts (`mount core.*;`, `mount core.prelude.*;`, etc.) on
 /// demand against the symbols actually referenced in `wanted` (T0828).
 ///
@@ -6986,7 +7013,7 @@ fn expand_glob_mounts_on_demand(
         .cloned()
         .collect();
 
-    let mut additions: Vec<String> = Vec::new();
+    let mut additions = List::new();
 
     for glob_mod in glob_modules.iter() {
         let glob_str = glob_mod.as_str();
@@ -6997,20 +7024,7 @@ fn expand_glob_mounts_on_demand(
         if let Some(meta) = metadata.as_ref() {
             if let Some(reexports) = meta.module_reexports().get(glob_mod) {
                 resolved_via_index = true;
-                for (exported_name, owner_module, original_name) in reexports.iter() {
-                    if used_roots.contains(exported_name.as_str()) {
-                        if mount_uses.contains(exported_name) {
-                            additions.push(exported_name.to_string());
-                        }
-                        additions.push(original_name.as_str().to_string());
-                        if !owner_module.is_empty() && owner_module.as_str() != "core" {
-                            additions.push(format!("{owner_module}.{original_name}"));
-                            if let Some(stripped) = owner_module.as_str().strip_prefix("core.") {
-                                additions.push(format!("{stripped}.{original_name}"));
-                            }
-                        }
-                    }
-                }
+                expand_glob_reexports(reexports, &used_roots, mount_uses, &mut additions);
             }
         }
 
@@ -9643,6 +9657,10 @@ mod explicit_generic_param_tests;
 #[cfg(test)]
 #[path = "../tests/archive/bootstrap_glue.rs"]
 mod bootstrap_glue_tests;
+
+#[cfg(test)]
+#[path = "../tests/archive/glob_reexports.rs"]
+mod glob_reexports;
 
 #[cfg(test)]
 #[path = "../tests/archive/wanted_leaf_index.rs"]
