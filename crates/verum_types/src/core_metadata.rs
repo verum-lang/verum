@@ -149,37 +149,45 @@ pub(crate) fn validate_metadata_descriptors(metadata: &CoreMetadata) -> Result<(
     validate_archive_array_extents(metadata)?;
     NominalSourceOwners::default().admit(metadata)?;
     for descriptor in metadata.functions.values() {
-        if let Some(signature) = &descriptor.source_signature {
-            if descriptor.is_unsafe && !signature.is_unsafe {
-                return Err("unsafe function descriptor has a safe source signature".into());
-            }
-            if descriptor.parent_type.is_none()
-                && verum_ast::source_signature::checked_shared_receiver_origin(signature).is_some()
-            {
-                return Err("a shared receiver result has no declaring implementation".into());
-            }
-            if descriptor.parent_type.is_none()
-                && verum_ast::source_signature::checked_shared_receiver_mappers(signature).is_some()
-            {
-                return Err("shared receiver mappers have no declaring implementation".into());
-            }
-            if descriptor.parent_type.is_some()
-                && verum_ast::source_signature::checked_payload_only_inputs(signature).is_some()
-            {
-                return Err("payload-only inputs belong to free function declarations".into());
-            }
-            if descriptor.parent_type.is_none()
-                && verum_ast::source_signature::checked_forwarded_borrowed_call(signature).is_some()
-            {
-                return Err("a forwarded borrowed call has no declaring implementation".into());
-            }
-            verum_ast::source_signature::validate_published_source_signature(signature, descriptor.parent_type.is_some())?;
-            if signature.name.name.as_str() != descriptor.name.as_str().rsplit('.').next().unwrap_or("")
-                || signature.params.len() != descriptor.params.len()
-            {
-                return Err("source signature does not belong to its metadata function descriptor".into());
-            }
-        }
+        validate_function_source(descriptor)?;
+    }
+    Ok(())
+}
+
+/// Descriptor-local checks apply before publication, including on a lazy
+/// shard. Lexical ownership across declarations still needs the full graph.
+pub(crate) fn validate_function_source(descriptor: &FunctionDescriptor) -> Result<(), Text> {
+    let Some(signature) = &descriptor.source_signature else {
+        return Ok(());
+    };
+    if descriptor.is_unsafe && !signature.is_unsafe {
+        return Err("unsafe function descriptor has a safe source signature".into());
+    }
+    if descriptor.parent_type.is_none()
+        && verum_ast::source_signature::checked_shared_receiver_origin(signature).is_some()
+    {
+        return Err("a shared receiver result has no declaring implementation".into());
+    }
+    if descriptor.parent_type.is_none()
+        && verum_ast::source_signature::checked_shared_receiver_mappers(signature).is_some()
+    {
+        return Err("shared receiver mappers have no declaring implementation".into());
+    }
+    if descriptor.parent_type.is_some()
+        && verum_ast::source_signature::checked_payload_only_inputs(signature).is_some()
+    {
+        return Err("payload-only inputs belong to free function declarations".into());
+    }
+    if descriptor.parent_type.is_none()
+        && verum_ast::source_signature::checked_forwarded_borrowed_call(signature).is_some()
+    {
+        return Err("a forwarded borrowed call has no declaring implementation".into());
+    }
+    verum_ast::source_signature::validate_published_source_signature(signature, descriptor.parent_type.is_some())?;
+    if signature.name.name.as_str() != descriptor.name.as_str().rsplit('.').next().unwrap_or("")
+        || signature.params.len() != descriptor.params.len()
+    {
+        return Err("source signature does not belong to its metadata function descriptor".into());
     }
     Ok(())
 }

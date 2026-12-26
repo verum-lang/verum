@@ -24,7 +24,7 @@ use crate::core_metadata::{
     ProtocolDescriptor, ReceiverExchange, ReceiverProjection, StaticDescriptor, SynchronousBody,
     TypeDescriptor, TypeDescriptorKind, VariantCase, compute_nominal_source_digest,
     dedup_ordered_map, nominal_declaring_key, validate_archive_array_spelling,
-    validate_archive_callable_spelling, validate_metadata_descriptors,
+    validate_archive_callable_spelling, validate_function_source, validate_metadata_descriptors,
 };
 use crate::module_projection::compute_surfaces;
 use bincode::Options;
@@ -755,12 +755,7 @@ impl CoreMetadataIndex {
             }
         }
         for fd in shard.functions.unique() {
-            if let Some(sig) = &fd.source_signature {
-                verum_ast::source_signature::validate_published_source_signature(
-                    sig,
-                    fd.parent_type.is_some(),
-                )?;
-            }
+            validate_function_source(fd)?;
             let has_source = fd.source_signature.is_some();
             validate_archive_array_spelling(fd.return_type.as_str())?;
             validate_archive_callable_spelling(fd.return_type.as_str(), has_source)?;

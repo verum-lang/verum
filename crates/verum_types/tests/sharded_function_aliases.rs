@@ -175,8 +175,8 @@ fn public_map_roundtrips_without_changing_live_aliases() {
 
 // Rebuild the last compressed frame and its checksum so malformed data reaches
 // the actual descriptor decoder and cannot pass due only to an integrity error.
-fn corrupt_last(edit: impl FnOnce(&mut [u8])) -> CoreMetadataIndex {
-    let mut wire = encode_metadata_v2(&fixture()).unwrap();
+fn rewrite_last(metadata: &CoreMetadata, edit: impl FnOnce(&mut List<u8>)) -> std::sync::Arc<[u8]> {
+    let mut wire = encode_metadata_v2(metadata).unwrap();
     let header = CORE_METADATA_V2_HEADER_LEN;
     let start = header + u32::from_le_bytes(wire[56..60].try_into().unwrap()) as usize;
     let directory = zstd::stream::decode_all(&wire[header..start]).unwrap();
@@ -184,9 +184,10 @@ fn corrupt_last(edit: impl FnOnce(&mut [u8])) -> CoreMetadataIndex {
     let last = directory.shards.last_mut().unwrap();
     assert_eq!(last.module_path.as_str(), "core.worker");
     let offset = start + last.offset as usize;
-    let mut raw = zstd::stream::decode_all(&wire[offset..]).unwrap();
+    let mut raw = List::from(zstd::stream::decode_all(&wire[offset..]).unwrap());
     edit(&mut raw);
     let frame = zstd::stream::encode_all(raw.as_slice(), 1).unwrap();
+    last.uncompressed_len = raw.len() as u32;
     last.compressed_len = frame.len() as u32;
     last.blake3 = *blake3::hash(&frame).as_bytes();
     let directory = bincode::serialize(&directory).unwrap();
@@ -196,7 +197,12 @@ fn corrupt_last(edit: impl FnOnce(&mut [u8])) -> CoreMetadataIndex {
     wire.truncate(offset);
     wire.splice(header..start, compressed);
     wire.extend_from_slice(&frame);
-    CoreMetadataIndex::open_owned(wire.into()).unwrap()
+    wire.into()
+}
+
+fn corrupt_last(edit: impl FnOnce(&mut [u8])) -> CoreMetadataIndex {
+    let wire = rewrite_last(&fixture(), |raw| edit(raw.as_mut_slice()));
+    CoreMetadataIndex::open_owned(wire).unwrap()
 }
 
 fn location(bytes: &[u8], needle: &[u8]) -> usize {
@@ -418,4 +424,81 @@ fn matching_directory_owner_cannot_admit_a_damaged_descriptor() {
     );
     assert_eq!(index.loaded_shard_count(), 1);
     assert!(index.materialize_full().is_err());
+}
+
+fn signed_fixture() -> CoreMetadata {
+    let mut metadata = fixture();
+    let ast = verum_fast_parser::Parser::new("public fn act(value: Int) -> Int { value }")
+        .parse_module()
+        .unwrap();
+    let verum_ast::ItemKind::Function(function) = &ast.items[0].kind else {
+        panic!("expected a function")
+    };
+    let signature = std::sync::Arc::new(
+        verum_ast::source_signature::capture_source_signature(function, false).unwrap(),
+    );
+    for key in ["act", "core.worker.act", "core.facade.act"] {
+        metadata.functions.get_mut(&Text::from(key)).unwrap().source_signature =
+            Some(signature.clone());
+    }
+    metadata
+}
+
+#[test]
+fn signed_aliases_share_one_validated_declaration_without_loading_other_shards() {
+    let metadata = signed_fixture();
+    let wire = encode_metadata_v2(&metadata).unwrap();
+    let index = CoreMetadataIndex::open_owned(wire.clone().into()).unwrap();
+    assert_eq!(index.loaded_shard_count(), 0);
+    let first = index.get_function("core.facade.act").unwrap();
+    let signature = first.source_signature.as_ref().unwrap();
+    assert_eq!(signature.name.name.as_str(), "act");
+    assert_eq!(signature.params.len(), 1);
+    for key in ["act", "core.worker.act"] {
+        assert!(ptr::eq(first, index.get_function(key).unwrap()));
+    }
+    let shard = index.load_shard(2).unwrap();
+    let owned = shard.functions.get(&Text::from("act")).unwrap();
+    assert!(std::sync::Arc::ptr_eq(signature, owned.source_signature.as_ref().unwrap()));
+    assert_eq!(index.loaded_shard_count(), 1);
+    assert_eq!(encode_metadata_v2(&index.materialize_full().unwrap()).unwrap(), wire);
+}
+
+#[test]
+fn a_mismatched_source_blocks_the_entire_shard_before_alias_publication() {
+    const MISMATCH: &str = "source signature does not belong to its metadata function descriptor";
+    type Edit = fn(&mut FunctionDescriptor);
+    let edits: [(Edit, &str); 3] = [
+        (|fd| fd.name = "other".into(), MISMATCH),
+        (|fd| fd.params.clear(), MISMATCH),
+        (|fd| fd.is_unsafe = true, "unsafe function descriptor has a safe source signature"),
+    ];
+    let metadata = signed_fixture();
+    let key = Text::from("core.worker.act");
+    for (edit, reason) in edits {
+        let mut invalid = metadata.clone();
+        edit(invalid.functions.get_mut(&key).unwrap());
+        assert_eq!(encode_metadata_v2(&invalid).unwrap_err().as_str(), reason);
+
+        // Keep the other aliases intact. Re-encode only the damaged shard,
+        // including a valid length and checksum, without running the publisher.
+        let wire = rewrite_last(&metadata, |raw| {
+            let mut shard: ModuleMetadataShard = bincode::deserialize(raw.as_slice()).unwrap();
+            edit(shard.functions.get_mut(&key).unwrap());
+            *raw = bincode::serialize(&shard).unwrap().into();
+        });
+        let index = CoreMetadataIndex::open_owned(wire.clone()).unwrap();
+        assert_eq!(index.loaded_shard_count(), 0);
+        assert!(index.get_function("core.facade.act").is_none());
+        assert!(index.get_type("Packet").is_none());
+        assert_eq!(index.load_shard(2).unwrap_err().as_str(), reason);
+        assert_eq!(index.load_shard(2).unwrap_err().as_str(), reason);
+        assert_eq!(index.loaded_shard_count(), 1);
+        assert!(index.get_function("core.other.act").is_some());
+        assert_eq!(index.materialize_full().unwrap_err().as_str(), reason);
+        assert_eq!(
+            verum_types::core_metadata::decode_metadata(&wire).unwrap_err().as_str(),
+            reason
+        );
+    }
 }
