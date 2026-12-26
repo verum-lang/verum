@@ -59,17 +59,66 @@ pub fn decode_bounded<T: for<'de> Deserialize<'de>>(
     if payload.len() > max_bytes {
         return Err(Text::from(format!("{label} exceeds its byte budget")));
     }
-    let mut cursor = std::io::Cursor::new(payload);
-    let mut de = bincode::Deserializer::with_reader(&mut cursor, binary_options(max_bytes));
+    let mut cursor = Payload(payload);
+    let mut de = bincode::Deserializer::with_bincode_read(&mut cursor, binary_options(max_bytes));
     let value = T::deserialize(DepthLimitedDeserializer {
         inner: &mut de,
         remaining: max_depth,
     })
     .map_err(|error| Text::from(format!("invalid {label}: {error}")))?;
-    if cursor.position() as usize != payload.len() {
+    if !cursor.0.is_empty() {
         return Err(Text::from(format!("invalid {label}: trailing bytes")));
     }
     Ok(value)
+}
+
+/// Expose the unread slice for exact framing without staging variable-length
+/// fields in the I/O reader. Keep bincode's byte limit active, and reject
+/// lengths larger than the remaining input *before* allocating an owned field.
+struct Payload<'a>(&'a [u8]);
+
+impl<'a> Payload<'a> {
+    #[inline]
+    fn field(&mut self, len: usize) -> bincode::Result<&'a [u8]> {
+        let (field, rest) = self
+            .0
+            .split_at_checked(len)
+            .ok_or(std::io::ErrorKind::UnexpectedEof)
+            .map_err(std::io::Error::from)?;
+        self.0 = rest;
+        Ok(field)
+    }
+}
+
+impl std::io::Read for Payload<'_> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+
+    #[inline]
+    fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        self.0.read_exact(buf)
+    }
+}
+
+impl<'de> bincode::BincodeRead<'de> for &mut Payload<'de> {
+    #[inline]
+    fn forward_read_str<V: Visitor<'de>>(&mut self, len: usize, visitor: V) -> bincode::Result<V::Value> {
+        let text = std::str::from_utf8(self.field(len)?)
+            .map_err(bincode::ErrorKind::InvalidUtf8Encoding)?;
+        visitor.visit_borrowed_str(text)
+    }
+
+    #[inline]
+    fn forward_read_bytes<V: Visitor<'de>>(&mut self, len: usize, visitor: V) -> bincode::Result<V::Value> {
+        visitor.visit_borrowed_bytes(self.field(len)?)
+    }
+
+    #[inline]
+    fn get_byte_buffer(&mut self, len: usize) -> bincode::Result<Vec<u8>> {
+        Ok(self.field(len)?.to_vec())
+    }
 }
 
 // ============================================================================
