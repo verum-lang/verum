@@ -30,7 +30,7 @@ fn law_interval_period_round_trip() {
 }
 
 // =============================================================================
-// §B  AsyncInterval period_ns = Duration.as_nanos()
+// §B  AsyncInterval.period() == Duration
 // =============================================================================
 
 @test
@@ -43,12 +43,13 @@ fn law_async_interval_period_ns_eq_duration_nanos() {
     ];
     for d in cases.iter() {
         let ai = AsyncInterval.new(*d);
-        assert_eq(ai.period_ns, d.as_nanos());
+        assert_eq(ai.period(), *d);
+        assert_eq(ai.period().as_nanos(), d.as_nanos());
     }
 }
 
 // =============================================================================
-// §C  interval(d).period_ns = d.as_nanos()
+// §C  interval(d).period() == d
 // =============================================================================
 
 @test
@@ -58,12 +59,13 @@ fn law_interval_factory_period_ns() {
     ];
     for d in durations.iter() {
         let ai = interval(*d);
-        assert_eq(ai.period_ns, d.as_nanos());
+        assert_eq(ai.period(), *d);
+        assert_eq(ai.period().as_nanos(), d.as_nanos());
     }
 }
 
 // =============================================================================
-// §D  interval_ms(n).period_ns = n * 1_000_000
+// §D  interval_ms(n).period().as_nanos() == max(0, n) * 1_000_000
 // =============================================================================
 
 @test
@@ -72,20 +74,23 @@ fn law_interval_ms_period_ns_eq_n_times_million() {
     let cases: List<Int> = [0, 1, 100, 1000, 60000];
     for &n in cases.iter() {
         let ai = interval_ms(n);
-        assert_eq(ai.period_ns, n * ns_per_ms);
+        assert_eq(ai.period().as_nanos(), n * ns_per_ms);
     }
+    assert_eq(interval_ms(-1).period(), Duration.zero());
+    assert_eq(interval_ms(-500).period().as_nanos(), 0);
 }
 
 // =============================================================================
-// §E  @test_case — interval_ms factored correctly
+// §E  @test_case — interval_ms factored correctly (including negative clamp)
 // =============================================================================
 
+@test_case(-10,  0)
 @test_case(0,    0)
 @test_case(1,    1_000_000)
 @test_case(100,  100_000_000)
 @test_case(1000, 1_000_000_000)
 fn parametrised_interval_ms_period_ns(ms: Int, expected_ns: Int) {
-    assert_eq(interval_ms(ms).period_ns, expected_ns);
+    assert_eq(interval_ms(ms).period().as_nanos(), expected_ns);
 }
 
 fn main() {}

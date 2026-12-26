@@ -184,6 +184,11 @@ implement AsyncInterval {
         }
     }
 
+    /// Return the configured tick period (negative periods clamp to zero).
+    public fn period(&self) -> Duration {
+        Duration.from_nanos(self.period_ns)
+    }
+
     /// Reset the interval so the next tick fires after one full period.
     public fn reset(&mut self) {
         let now = Time.monotonic();

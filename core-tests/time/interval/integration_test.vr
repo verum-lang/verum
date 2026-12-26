@@ -45,14 +45,14 @@ fn test_interval_from_parsed_iso_pt5m() {
 fn test_async_interval_from_parsed_100ms() {
     let d = parse(&"100ms".to_text()).unwrap();
     let ai = interval(d);
-    assert_eq(ai.period_ns, 100_000_000);
+    assert_eq(ai.period().as_nanos(), 100_000_000);
 }
 
 @test
 fn test_async_interval_from_parsed_1s() {
     let d = parse(&"1s".to_text()).unwrap();
     let ai = interval(d);
-    assert_eq(ai.period_ns, 1_000_000_000);
+    assert_eq(ai.period().as_nanos(), 1_000_000_000);
 }
 
 // =============================================================================
@@ -86,9 +86,9 @@ fn test_reset_preserves_period() {
 fn test_async_reset_preserves_period_ns() {
     let d = Duration.millis(75);
     let mut ai = AsyncInterval.new(d);
-    let original_period_ns = ai.period_ns;
+    let original_period = ai.period();
     ai.reset();
-    assert_eq(ai.period_ns, original_period_ns);
+    assert_eq(ai.period(), original_period);
 }
 
 // =============================================================================
@@ -98,19 +98,19 @@ fn test_async_reset_preserves_period_ns() {
 @test
 fn test_heartbeat_100ms_period() {
     let heartbeat = interval_ms(100);
-    assert_eq(heartbeat.period_ns, Duration.millis(100).as_nanos());
+    assert_eq(heartbeat.period().as_nanos(), Duration.millis(100).as_nanos());
 }
 
 @test
 fn test_polling_interval_250ms() {
     let poller = interval_ms(250);
-    assert_eq(poller.period_ns, Duration.millis(250).as_nanos());
+    assert_eq(poller.period().as_nanos(), Duration.millis(250).as_nanos());
 }
 
 @test
 fn test_slow_interval_60000ms_equals_1_minute() {
     let slow = interval_ms(60000);
-    assert_eq(slow.period_ns, Duration.mins(1).as_nanos());
+    assert_eq(slow.period().as_nanos(), Duration.mins(1).as_nanos());
 }
 
 // =============================================================================
