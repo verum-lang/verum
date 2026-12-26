@@ -75,7 +75,7 @@ _DOCS_ROOT = os.environ.get("VERUM_DOCS_DIR")
 DOCS = pathlib.Path(_DOCS_ROOT) if _DOCS_ROOT else REPO.parent / "website" / "docs"
 
 MOUNT_LIST = re.compile(
-    r"mount\s+((?:core|cog)(?:\.[a-z_][a-z0-9_]*)+)\s*\.\s*\{([^}]{0,400})\}"
+    r"mount\s+(core(?:\.[a-z_][a-z0-9_]*)+)\s*\.\s*\{([^}]{0,400})\}"
 )
 # THE MODIFIER SET IS THE GRAMMAR'S, NOT A GUESS.  `verum.ebnf` gives
 #
@@ -94,7 +94,7 @@ MOUNT_LIST = re.compile(
 DECL = re.compile(
     r"^\s*(?:public\s+|pub\s+)?"
     r"(?:pure\s+)?(?:meta\s+)?(?:async\s+)?(?:cofix\s+)?(?:unsafe\s+)?"
-    r"(?:fn\*?|type|const|let|context(?:\s+(?:protocol|type))?)\s+"
+    r"(?:fn\*?|type|const|let|using|context(?:\s+(?:protocol|type))?)\s+"
     r"(?:(?:affine|linear|unique|shared|mut)\s+)*([A-Za-z_][A-Za-z0-9_]*)",
     re.M,
 )
@@ -115,7 +115,7 @@ DEMONSTRATION = re.compile(r"//.*error<E\d+>")
 # both of its first findings were real: `stats_prometheus.listener_exporter`
 # and `cli.plugin.discover`, neither declared anywhere in core/.
 CALL_PATH = re.compile(
-    r"\b((?:core|cog)(?:\.[a-z_][a-z0-9_]*){2,})\.([a-z_][a-z0-9_]*)\s*\("
+    r"\b(core(?:\.[a-z_][a-z0-9_]*){2,})\.([a-z_][a-z0-9_]*)\s*\("
 )
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -221,11 +221,12 @@ def self_test() -> int:
          "public pure async unsafe fn raw() -> Int { 0 }\n"
          "public async fn* ticks() { }\n",
          {"ctrl_c", "raw", "ticks"}),
-        ("context protocol/type and public let",
+        ("context protocol/type, public using group, and public let",
          "public context protocol ComputeDevice { fn device() -> U16; }\n"
          "public context type Logger is protocol { fn log(); }\n"
+         "public using MetaDerive = [TypeInfo, AstAccess, CompileDiag];\n"
          "public let i0: I = @builtin_i0;\n",
-         {"ComputeDevice", "Logger", "i0"}),
+         {"ComputeDevice", "Logger", "MetaDerive", "i0"}),
         ("commented re-export list",
          "public mount .circuit.{\n"
          "    // Constraints\n"
@@ -272,10 +273,13 @@ def self_test() -> int:
         print(f"self-test: a dotted call path was not read: {call}", file=sys.stderr)
         bad += 1
 
-    # A method chain on a VALUE is not a module path, and one segment
-    # after the root is a module, not a function in one.
+    # A method chain on a VALUE is not a module path, one segment after
+    # the root is a module rather than a function in one, and `cog.*`
+    # refers to the reader's own project cog rather than `core/`.
     for src in ("accepted.stats().snapshot().pretty();\n",
-                "core.time.now();\n"):
+                "core.time.now();\n",
+                "mount cog.domain.{Link, parse_code};\n",
+                "cog.parser.parse_loop(rx);\n"):
         if scan(src):
             print(f"self-test: read a module call out of {src!r}", file=sys.stderr)
             bad += 1
