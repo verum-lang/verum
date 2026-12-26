@@ -1,0 +1,188 @@
+-- The driver and the six Verum terms are supplied by check.py.
+private def steps (n : Nat) (P : Nat → Type) (zero : P 0)
+    (step : ∀ i, P i → P i.succ) : P n :=
+  Nat.rec (motive := P) zero step n
+
+theorem cycle (d : Nat) : advance (d + 4) seed = advance d seed := by
+  -- One closed computation discharges the cycle premise at the seed.
+  have ret : Orbit.VerumCertificate.Identity (tick (tick (tick (tick seed)))) seed := .refl
+  have h := Orbit.VerumCertificate.checked Nat 0 Nat.succ Stock seed tick
+    (fun i => advance i seed) .refl (fun _ => .refl) ret steps d
+  exact (fun {x y : Stock} (p : Orbit.VerumCertificate.Identity x y) =>
+    show x = y by cases p; rfl) h
+
+theorem period (d : Nat) : port (d + 4) = port d :=
+  congrArg (fun t => first (signal t)) (cycle d)
+
+theorem reading (d : Nat) : port d = some (decide (2 ≤ d % 4)) := by
+  have liftPeriod : ∀ k : Nat, port (d % 4 + 4 * k) = port (d % 4) := by
+    intro k
+    induction k with
+    | zero => rfl
+    | succ k ih => rw [Nat.mul_succ, ← Nat.add_assoc, period, ih]
+  have small : ∀ i : Fin 4, port i.val = some (decide (2 ≤ i.val)) := by decide
+  have red := liftPeriod (d / 4)
+  rw [Nat.mod_add_div] at red
+  exact red.trans (small ⟨d % 4, Nat.mod_lt d (by decide)⟩)
+
+theorem selected (d : Nat) : ∃ b, port d = some b := ⟨_, reading d⟩
+
+-- The high bit of the delayed phase includes the carry of the two low bits.
+-- This equation relates the concrete sensor to the Boolean model in residues.vr.
+theorem delayed (i d : Nat) :
+    port (i+d) = some ((decide (2 ≤ i%4) != decide (2 ≤ d%4)) !=
+        (decide (i%2 = 1) && decide (d%2 = 1))) := by
+  have carry : ∀ a b : Fin 4, decide (2 ≤ (a.val+b.val)%4) =
+      ((decide (2 ≤ a.val) != decide (2 ≤ b.val)) !=
+        (decide (a.val%2 = 1) && decide (b.val%2 = 1))) := by decide
+  have h := carry ⟨i%4, Nat.mod_lt i (by decide)⟩ ⟨d%4, Nat.mod_lt d (by decide)⟩
+  dsimp only at h
+  rw [Nat.mod_mod_of_dvd i (by decide : 2 ∣ 4), Nat.mod_mod_of_dvd d (by decide : 2 ∣ 4)] at h
+  rw [reading, Nat.add_mod i d 4, h]
+
+theorem windows_periodic (d : Nat) : windows (d + 4) = windows d := by
+  funext i
+  unfold windows
+  rw [← Nat.add_assoc, period]
+
+#print axioms cycle
+#print axioms period
+#print axioms reading
+#print axioms selected
+#print axioms delayed
+#print axioms windows_periodic
+-- PLift keeps the logical content of the actual GST predicates while
+-- making each a small type for the exported Pi and Sigma binders.
+private abbrev M (w : Trace) (i : Phase) (x : Demand) := PLift (member w i x)
+private abbrev arrows (w : Trace) (s : Incidence.Node Demand Phase) (x : Demand) :=
+  PLift (Incidence.below (member w) s (vertex x))
+
+private def factorEq {T : Type} {x y : T} (e : x = y) :
+    FactorTest.VerumCertificate.Identity x y := by cases e; exact .refl
+
+private theorem factorOfEq {T : Type} {x y : T}
+    (e : FactorTest.VerumCertificate.Identity x y) : x = y := by cases e; rfl
+
+-- Match the five components and one equation of the incidence factor.
+private theorem factorFromPhase (w : Trace) (x y : Demand)
+    (i : Phase) (hx : M w i x) (hy : M w i y) : Factors w (pair x y) := by
+  have mem : ∀ b, M w i (pair x y b) := by
+    intro b
+    cases b with
+    | false => exact hx
+    | true => exact hy
+  let site := Incidence.site (member w)
+  let f := FactorTest.VerumCertificate.checked Phase Demand (M w)
+    (Incidence.Node Demand Phase) base vertex cap site.Hom
+    (fun _ _ _ f g => site.comp f g)
+    (fun _ _ h => h) (fun _ => ⟨True.intro⟩)
+    (fun s f g => factorEq (Subsingleton.elim
+      (α := PLift (Incidence.below (member w) s cap)) f g))
+    Bool (pair x y) ⟨i, mem⟩
+  exact ⟨⟨f.1,f.2.1,f.2.2.1,f.2.2.2.1,f.2.2.2.2.1,
+    fun b => factorOfEq (f.2.2.2.2.2 b)⟩⟩
+
+private def demandCases (P : Demand → Type) (a : P A) (b : P B) (c : P C) :
+    ∀ x, P x
+  | A => a
+  | B => b
+  | C => c
+
+private theorem allFromWindows (w : Trace) (ll lr rl : Phase)
+    (la : member w ll A) (lb : member w ll B)
+    (ra : member w lr A) (rc : member w lr C)
+    (sb : member w rl B) (sc : member w rl C) : AllPairs w := by
+  intro x y
+  let f := Three.VerumCertificate.checked Phase Demand A B C (M w) demandCases
+    ll lr rl ⟨la⟩ ⟨lb⟩ ⟨ra⟩ ⟨rc⟩ ⟨sb⟩ ⟨sc⟩ x y
+  exact factorFromPhase w x y f.1 f.2.1 f.2.2
+
+private def vertexEq {x y : Demand} (e : x = y) :
+    PairTest.VerumCertificate.Identity x y := by cases e; exact .refl
+
+private def chooseNode (s : Incidence.Node Demand Phase) (P : Incidence.Node Demand Phase → Type)
+    (b : ∀ i, P (base i)) (v : ∀ x, P (vertex x)) (c : P cap) : P s := by
+  cases s with
+  | base i => exact b i
+  | vertex x => exact v x
+  | cap => exact c
+
+-- Do not assume all singleton demands have witnesses. At lag zero C has none.
+private theorem extractPhase (w : Trace) {x y : Demand} (ne : x ≠ y)
+    (q : Factors w (pair x y)) : ∃ i, member w i x ∧ member w i y := by
+  obtain ⟨q⟩ := q
+  let f := PairTest.VerumCertificate.checked Phase Demand (M w)
+    (Incidence.Node Demand Phase) base vertex cap (arrows w) Empty
+    (fun _ h => h.elim) (fun _ _ h => h) (fun _ _ h => vertexEq h.down)
+    (fun _ h => False.elim h.down) x y
+    (fun e => False.elim (ne (by cases e; rfl))) q.src (q.into false) (q.into true)
+    (chooseNode q.src)
+  exact ⟨f.1, f.2.1.down, f.2.2.down⟩
+
+private def valueEq {x y : Option Bool} (e : x = y) :
+    JointTest.VerumCertificate.Identity x y := by cases e; exact .refl
+
+private theorem fromValueEq {x y : Option Bool}
+    (e : JointTest.VerumCertificate.Identity x y) : x = y := by cases e; rfl
+
+private theorem noJoint (w : Trace) : ¬ Joint w := by
+  intro q
+  obtain ⟨q⟩ := q
+  have legs : ∀ x, Incidence.below (member w) q.src (vertex x) := fun x => (q.into x).down
+  generalize q.src = s at legs
+  cases s with
+  | cap => exact legs A
+  | vertex v =>
+    have e : A = B := (show v = A from legs A).symm.trans (legs B)
+    cases e
+  | base i =>
+    let h := JointTest.VerumCertificate.checked Phase (Option Bool) (some false)
+      (fun j => (w j).1) (fun j => (w j).2) Demand A B C (M w)
+      (fun _ m => valueEq m.down) (fun _ m => valueEq m.down) Empty
+      (fun _ m e => False.elim (m.down (fromValueEq e))) ⟨i,fun x => ⟨legs x⟩⟩
+    exact h.elim
+
+private def delayEq {T : Type} {x y : T} (e : x = y) :
+    Delays.VerumCertificate.Identity x y := by cases e; exact .refl
+
+private abbrev Fact (w : Trace) (x y : Demand) := PLift (Factors w (pair x y))
+
+private theorem lagZero : ¬ Factors (windows 0) (pair A C) := by
+  intro q
+  obtain ⟨_,_,hc⟩ := extractPhase _ (fun h => by cases h) q
+  exact hc rfl
+
+private theorem lagTwo : ¬ Factors (windows 2) (pair A B) := by
+  intro q
+  obtain ⟨i, ha, hb⟩ := extractPhase _ (fun h => by cases h) q
+  have opposite : ∀ j : Fin 4, port j.val ≠ port (j.val + 2) := by decide
+  exact opposite i (ha.trans hb.symm)
+
+private theorem lagOne : AllPairs (windows 1) :=
+  allFromWindows (windows 1) 0 1 3 rfl rfl rfl (by unfold member; decide) rfl (by unfold member; decide)
+
+private theorem lagThree : AllPairs (windows 3) :=
+  allFromWindows (windows 3) 1 0 2 rfl rfl rfl (by unfold member; decide) rfl (by unfold member; decide)
+
+private theorem restrict (w : Trace) (h : Joint w) : AllPairs w := by
+  obtain ⟨q⟩ := h
+  intro x y
+  exact ⟨⟨q.src, q.dst, q.diagonal, fun b => q.into (pair x y b),
+    fun b => q.out (pair x y b), fun b => q.same (pair x y b)⟩⟩
+
+-- check.py takes the theorem header, and only the header, from GST.
+{{classification}}
+  let c := Delays.VerumCertificate.checked Nat 0 Nat.succ Trace windows Nat
+    (fun n => n % 2) (fun n => delayEq (windows_periodic n))
+    (fun n => delayEq (Nat.add_mod_right n 2)) steps
+    (fun r => PLift (r = 1)) Demand A B C Fact (fun w => PLift (Joint w)) Empty
+    (fun _ h => h.elim) (fun w x y q => ⟨restrict w q.down x y⟩)
+    (fun h => False.elim (Nat.zero_ne_one h.down)) ⟨rfl⟩
+    (fun q => False.elim (lagZero q.down)) (fun q => False.elim (lagTwo q.down))
+    (fun x y => ⟨lagOne x y⟩) (fun x y => ⟨lagThree x y⟩)
+    (fun q => False.elim (noJoint _ q.down)) (fun q => False.elim (noJoint _ q.down)) d
+  exact ⟨⟨fun a => (c.1 (fun x y => ⟨a x y⟩)).down,
+    fun h x y => (c.2.1 ⟨h⟩ x y).down⟩,fun q => (c.2.2 ⟨q⟩).elim⟩
+
+#print axioms classification
+end GSTPort
