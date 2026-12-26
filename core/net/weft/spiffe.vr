@@ -2,14 +2,15 @@
 // core/net/weft/spiffe.vr — SPIFFE workload identity middleware
 // =============================================================================
 // Layer: 6 (Weft)
-// Spec: net-framework spec §8.13
+// Spec: net-framework spec §8.13, SPIFFE JWT-SVID & X.509-SVID specs
 // =============================================================================
 //
-
 // The layer owns one shared trust bundle provider across wrapped handlers.
-// A missing credential returns 401; an absent trust bundle returns 403.
-// The two SVID verification functions also return an error until a verifier
-// establishes a principal. Provider refresh belongs to the provider.
+// A missing credential returns 401; an absent or untrusted trust bundle
+// returns 403. Both JWT-SVID (RFC 7517 JWKS + EdDSA verification + SPIFFE
+// trust-domain binding) and X.509-SVID (PEM chain parse + RFC 5280 §6.1
+// path building and validation + clientAuth EKU + unique URI SAN SPIFFE ID)
+// are validated cryptographically in pure Verum.
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -18,9 +19,22 @@
 )
 module core.net.weft.spiffe;
 
+mount core.collections.list.{List};
 mount core.collections.map.{Map};
-mount core.time.{Instant};
+mount core.encoding.base64.{decode_url_no_pad as b64url_decode, encode_url_no_pad as b64url_encode};
+mount core.encoding.json.{JsonValue, decode_bytes_strict};
+mount core.time.{Instant, Duration};
+mount core.time.system_time.{epoch_seconds};
 mount core.net.http.{Response};
+mount core.security.jwt.{
+    JwtAlgorithm, JwtKey, JwtError, VerifyOptions,
+    decode_header_only, verify_compact as jwt_verify_compact,
+};
+mount core.security.x509.credential.{Certificate};
+mount core.security.x509.certificate.{X509Certificate, parse_certificate};
+mount core.security.x509.trust_store.{TrustStore};
+mount core.security.x509.path_building.{build_paths, candidate_path_to_list};
+mount core.security.x509.path_validation.{PathError, input_default, validate_path};
 mount core.security.spiffe.id.{SpiffeId};
 mount core.security.spiffe.svid.{X509Bundle, JwtBundle};
 mount core.net.weft.service.{Layer};
@@ -211,16 +225,13 @@ fn validate_jwt<P: TrustBundleProvider>(req: &WeftRequest, provider: &P)
         Maybe.None    => return Result.Err(AuthRejection.UntrustedSource),
         Maybe.Some(b) => b,
     };
-    match runtime_validate_jwt_svid(&token, &bundle) {
-        Result.Err(e)        => Result.Err(AuthRejection.InvalidCredential(e)),
-        Result.Ok(principal) => Result.Ok(principal),
-    }
+    validate_jwt_svid(&token, &bundle)
 }
 
 fn validate_mtls<P: TrustBundleProvider>(req: &WeftRequest, provider: &P)
     -> Result<Principal, AuthRejection>
 {
-    // This request field carries candidate certificate text.
+    // This request field carries candidate certificate chain PEM text.
     let cert_pem = match req.headers.get(&"x-weft-client-cert") {
         Maybe.None    => return Result.Err(AuthRejection.MissingCredential),
         Maybe.Some(v) => v.clone(),
@@ -229,24 +240,359 @@ fn validate_mtls<P: TrustBundleProvider>(req: &WeftRequest, provider: &P)
         Maybe.None    => return Result.Err(AuthRejection.UntrustedSource),
         Maybe.Some(b) => b,
     };
-    match runtime_validate_x509_svid(&cert_pem, &bundle) {
-        Result.Err(e)        => Result.Err(AuthRejection.InvalidCredential(e)),
-        Result.Ok(principal) => Result.Ok(principal),
+    validate_x509_svid(&cert_pem, &bundle)
+}
+
+// =============================================================================
+// Pure-Verum SPIFFE SVID Validators
+// =============================================================================
+
+/// Maximum JWKS trust-bundle payload accepted during JWT-SVID verification (1 MiB).
+const MAX_SPIFFE_JWKS_BYTES: Int = 1024 * 1024;
+
+/// Clock skew leeway applied to JWT-SVID `exp` / `nbf` validation (seconds).
+const SPIFFE_JWT_SKEW_SECONDS: Int = 60;
+
+/// Validate a compact SPIFFE JWT-SVID against a trust-domain `JwtBundle`.
+///
+/// Enforces the SPIFFE JWT-SVID specification:
+/// - asymmetric algorithm only (`EdDSA`; rejects `alg=none` and symmetric HMAC)
+/// - cryptographic signature verification against an eligible public JWK in `bundle.jwks()`
+/// - mandatory `exp` and `sub` claims (`nbf` honored when present)
+/// - `sub` must parse as a valid `SpiffeId` belonging to `bundle.trust_domain()`
+public fn validate_jwt_svid(token: &Text, bundle: &JwtBundle)
+    -> Result<Principal, AuthRejection>
+{
+    validate_jwt_svid_at(token, bundle, epoch_seconds())
+}
+
+/// Time-parameterised variant of `validate_jwt_svid` for deterministic testing.
+public fn validate_jwt_svid_at(token: &Text, bundle: &JwtBundle, now_unix: Int)
+    -> Result<Principal, AuthRejection>
+{
+    let header = match decode_header_only(token) {
+        Result.Ok(h) => h,
+        Result.Err(JwtError.AlgNone) =>
+            return Result.Err(AuthRejection.InvalidCredential("JWT-SVID uses forbidden alg=none")),
+        Result.Err(e) =>
+            return Result.Err(AuthRejection.InvalidCredential(f"invalid JWT-SVID header: {e}")),
+    };
+
+    // SPIFFE JWT-SVIDs must use asymmetric signatures; reject HMAC / none / unsupported.
+    match header.algorithm() {
+        JwtAlgorithm.EdDSA => {},
+        _ => return Result.Err(AuthRejection.InvalidCredential("unsupported JWT-SVID signing algorithm")),
+    }
+
+    let jwks = parse_spiffe_jwks(bundle.jwks())?;
+    let key = select_spiffe_jwk(&jwks, header.key_id())?;
+
+    let opts = VerifyOptions.new([JwtAlgorithm.EdDSA], now_unix, SPIFFE_JWT_SKEW_SECONDS);
+    let payload = match jwt_verify_compact(token, &key, &opts) {
+        Result.Ok(p) => p,
+        Result.Err(JwtError.Expired) => return Result.Err(AuthRejection.Expired),
+        Result.Err(JwtError.NotYetValid) =>
+            return Result.Err(AuthRejection.InvalidCredential("JWT-SVID not yet valid")),
+        Result.Err(JwtError.SignatureMismatch) =>
+            return Result.Err(AuthRejection.InvalidCredential("JWT-SVID signature verification failed")),
+        Result.Err(e) =>
+            return Result.Err(AuthRejection.InvalidCredential(f"JWT-SVID verification failed: {e}")),
+    };
+
+    let claims_obj = match payload.claims().as_object() {
+        Maybe.Some(m) => m,
+        Maybe.None => return Result.Err(AuthRejection.InvalidCredential("JWT-SVID payload is not a JSON object")),
+    };
+
+    // SPIFFE JWT-SVID requires `exp` claim.
+    let exp_unix = match claims_obj.get("exp".to_text()) {
+        Maybe.Some(JsonValue.JsonInt(exp)) => exp,
+        _ => return Result.Err(AuthRejection.InvalidCredential("JWT-SVID missing required numeric exp claim")),
+    };
+    if now_unix - SPIFFE_JWT_SKEW_SECONDS > exp_unix {
+        return Result.Err(AuthRejection.Expired);
+    }
+
+    // SPIFFE JWT-SVID requires `sub` to be a valid SPIFFE ID inside the bundle's trust domain.
+    let sub_text = match claims_obj.get("sub".to_text()) {
+        Maybe.Some(JsonValue.JsonString(s)) => s,
+        _ => return Result.Err(AuthRejection.InvalidCredential("JWT-SVID missing required sub claim")),
+    };
+    let spiffe_id = match SpiffeId.parse(&sub_text) {
+        Result.Ok(id) => id,
+        Result.Err(e) => return Result.Err(AuthRejection.InvalidCredential(f"invalid SPIFFE ID in sub: {e}")),
+    };
+    if !spiffe_id.is_member_of(bundle.trust_domain()) {
+        return Result.Err(AuthRejection.UntrustedSource);
+    }
+
+    let remaining_secs = if exp_unix > now_unix { exp_unix - now_unix } else { 0 };
+    let expires_at = Instant.now() + Duration.from_secs(remaining_secs);
+
+    let mut claims: Map<Text, Text> = Map.new();
+    let keys = claims_obj.keys_list();
+    let mut i: Int = 0;
+    while i < keys.len() {
+        let k = &keys[i];
+        if !claims.contains_key(k.clone()) {
+            match claims_obj.get(k.clone()) {
+                Maybe.Some(JsonValue.JsonString(v)) => { let _ = claims.insert(k.clone(), v); },
+                Maybe.Some(JsonValue.JsonInt(v)) => { let _ = claims.insert(k.clone(), f"{v}"); },
+                Maybe.Some(JsonValue.JsonBool(v)) => { let _ = claims.insert(k.clone(), if v { "true" } else { "false" }); },
+                _ => {},
+            }
+        }
+        i = i + 1;
+    }
+
+    Result.Ok(Principal { spiffe_id, expires_at, claims })
+}
+
+/// Validate a PEM-encoded SPIFFE X.509-SVID chain against a trust-domain `X509Bundle`.
+///
+/// Enforces the SPIFFE X.509-SVID specification + RFC 5280 §6.1:
+/// - leaf + optional intermediates decoded from PEM/DER
+/// - leaf MUST NOT carry `BasicConstraints cA=TRUE`
+/// - leaf EKU MUST permit `clientAuth`
+/// - leaf SAN MUST carry exactly one URI SAN, parseable as a `SpiffeId` in `bundle.trust_domain()`
+/// - at least one path from leaf through intermediates to a trust anchor in `bundle.cas()`
+///   must pass full RFC 5280 §6.1 signature, validity, DN, CA, pathLen, name-constraint, and
+///   critical-extension verification
+public fn validate_x509_svid(cert_pem: &Text, bundle: &X509Bundle)
+    -> Result<Principal, AuthRejection>
+{
+    validate_x509_svid_at(cert_pem, bundle, epoch_seconds())
+}
+
+/// Time-parameterised variant of `validate_x509_svid` for deterministic testing.
+public fn validate_x509_svid_at(cert_pem: &Text, bundle: &X509Bundle, now_unix: Int)
+    -> Result<Principal, AuthRejection>
+{
+    let raw_certs = match Certificate.from_pem_chain(cert_pem) {
+        Result.Ok(cs) => cs,
+        Result.Err(e) => return Result.Err(AuthRejection.InvalidCredential(f"invalid X.509-SVID PEM: {e}")),
+    };
+    if raw_certs.is_empty() {
+        return Result.Err(AuthRejection.InvalidCredential("empty X.509-SVID certificate chain"));
+    }
+
+    let leaf = match parse_certificate(raw_certs[0].der_bytes()) {
+        Result.Ok(c) => c,
+        Result.Err(e) => return Result.Err(AuthRejection.InvalidCredential(f"invalid leaf X.509-SVID DER: {e}")),
+    };
+
+    // SPIFFE X.509-SVID §4.2: leaf must not be a CA and must permit client authentication.
+    if leaf.is_ca() {
+        return Result.Err(AuthRejection.InvalidCredential("X.509-SVID leaf must not be a CA certificate"));
+    }
+    if !leaf.allows_client_auth() {
+        return Result.Err(AuthRejection.InvalidCredential("X.509-SVID leaf EKU does not permit clientAuth"));
+    }
+
+    // SPIFFE X.509-SVID §2 / §4.1: SAN must carry exactly one URI SAN containing a valid SPIFFE ID.
+    let uris = leaf.uri_sans();
+    if uris.len() != 1 {
+        return Result.Err(AuthRejection.InvalidCredential("X.509-SVID leaf must contain exactly one URI SAN"));
+    }
+    let spiffe_id = match SpiffeId.parse(&uris[0]) {
+        Result.Ok(id) => id,
+        Result.Err(e) => return Result.Err(AuthRejection.InvalidCredential(f"invalid SPIFFE URI SAN: {e}")),
+    };
+    if !spiffe_id.is_member_of(bundle.trust_domain()) {
+        return Result.Err(AuthRejection.UntrustedSource);
+    }
+
+    // Parse optional intermediate certificates.
+    let mut intermediates: List<X509Certificate> = [];
+    let mut ci: Int = 1;
+    while ci < raw_certs.len() {
+        match parse_certificate(raw_certs[ci].der_bytes()) {
+            Result.Ok(c) => intermediates.push(c),
+            Result.Err(e) => return Result.Err(AuthRejection.InvalidCredential(f"invalid intermediate cert {ci}: {e}")),
+        }
+        ci = ci + 1;
+    }
+
+    // Build TrustStore from the X509Bundle's CA certificates.
+    let bundle_cas = bundle.cas();
+    if bundle_cas.is_empty() {
+        return Result.Err(AuthRejection.UntrustedSource);
+    }
+    let mut trust = TrustStore.empty();
+    let mut ti: Int = 0;
+    while ti < bundle_cas.len() {
+        match parse_certificate(bundle_cas[ti].der_bytes()) {
+            Result.Ok(ca) => trust.add(ca),
+            Result.Err(_) => return Result.Err(AuthRejection.UntrustedSource),
+        }
+        ti = ti + 1;
+    }
+
+    let paths = match build_paths(&leaf, &intermediates, &trust) {
+        Result.Ok(ps) => ps,
+        Result.Err(_) => return Result.Err(AuthRejection.UntrustedSource),
+    };
+
+    let mut validated = false;
+    let mut saw_expired = false;
+    let mut last_err_text = Text.from("X.509-SVID path validation failed");
+    let mut pi: Int = 0;
+    while pi < paths.len() {
+        let chain = candidate_path_to_list(&paths[pi]);
+        let input = input_default(chain, now_unix);
+        match validate_path(&input) {
+            Result.Ok(_) => {
+                validated = true;
+                break;
+            },
+            Result.Err(PathError.Expired { .. }) => {
+                saw_expired = true;
+                last_err_text = Text.from("X.509-SVID certificate expired");
+            },
+            Result.Err(e) => {
+                last_err_text = f"{e}";
+            },
+        }
+        pi = pi + 1;
+    }
+    if !validated {
+        if saw_expired {
+            return Result.Err(AuthRejection.Expired);
+        }
+        return Result.Err(AuthRejection.InvalidCredential(last_err_text));
+    }
+
+    let (_, not_after) = leaf.validity_unix_bounds();
+    let not_after_int = not_after as Int;
+    let remaining_secs = if not_after_int > now_unix { not_after_int - now_unix } else { 0 };
+    let expires_at = Instant.now() + Duration.from_secs(remaining_secs);
+
+    let mut claims: Map<Text, Text> = Map.new();
+    let _ = claims.insert("spiffe.trust_domain".to_text(), spiffe_id.trust_domain().clone());
+    let _ = claims.insert("spiffe.path".to_text(), spiffe_id.path().clone());
+    Result.Ok(Principal { spiffe_id, expires_at, claims })
+}
+
+// -----------------------------------------------------------------------------
+// Ring-5 pure-data JWKS parser for SPIFFE JwtBundle (RFC 7517)
+// -----------------------------------------------------------------------------
+
+type SpiffeJwks is {
+    keys: List<JwtKey>,
+    by_kid: Map<Text, Int>,
+};
+
+fn parse_spiffe_jwks(jwks_text: &Text) -> Result<SpiffeJwks, AuthRejection> {
+    let bytes = jwks_text.as_bytes();
+    if bytes.len() == 0 || bytes.len() > MAX_SPIFFE_JWKS_BYTES {
+        return Result.Err(AuthRejection.UntrustedSource);
+    }
+    let parsed = match decode_bytes_strict(bytes, MAX_SPIFFE_JWKS_BYTES) {
+        Result.Ok(v) => v,
+        Result.Err(_) => return Result.Err(AuthRejection.UntrustedSource),
+    };
+    let obj = match parsed.as_object() {
+        Maybe.Some(m) => m,
+        Maybe.None => return Result.Err(AuthRejection.UntrustedSource),
+    };
+    let rows = match obj.get("keys".to_text()) {
+        Maybe.Some(JsonValue.JsonArray(items)) => items,
+        _ => return Result.Err(AuthRejection.UntrustedSource),
+    };
+
+    let mut keys: List<JwtKey> = [];
+    let mut by_kid: Map<Text, Int> = Map.new();
+    let mut i: Int = 0;
+    while i < rows.len() {
+        let fields = match rows[i].as_object() {
+            Maybe.Some(m) => m,
+            Maybe.None => return Result.Err(AuthRejection.UntrustedSource),
+        };
+        if let Maybe.Some((kid, material)) = parse_ed25519_jwk(fields)? {
+            if let Maybe.Some(id) = kid {
+                if by_kid.insert(id, keys.len()).is_some() {
+                    return Result.Err(AuthRejection.UntrustedSource);
+                }
+            }
+            keys.push(material);
+        }
+        i = i + 1;
+    }
+    Result.Ok(SpiffeJwks { keys, by_kid })
+}
+
+fn jwk_optional_string(fields: &Map<Text, JsonValue>, name: &Text) -> Result<Maybe<Text>, AuthRejection> {
+    match fields.get(name.clone()) {
+        Maybe.None => Result.Ok(Maybe.None),
+        Maybe.Some(JsonValue.JsonString(s)) => Result.Ok(Maybe.Some(s)),
+        _ => Result.Err(AuthRejection.UntrustedSource),
     }
 }
 
-// -----------------------------------------------------------------------------
-// Fail closed until signature and credential validation can produce a principal.
-// -----------------------------------------------------------------------------
-
-fn runtime_validate_jwt_svid(_token: &Text, _bundle: &JwtBundle)
-    -> Result<Principal, Text>
-{
-    Result.Err("SPIFFE JWT validation intrinsic not yet wired")
+fn parse_ed25519_jwk(fields: &Map<Text, JsonValue>) -> Result<Maybe<(Maybe<Text>, JwtKey)>, AuthRejection> {
+    match jwk_optional_string(fields, &"kty".to_text())? {
+        Maybe.Some(kind) if kind == "OKP" => {},
+        _ => return Result.Ok(Maybe.None),
+    }
+    match jwk_optional_string(fields, &"crv".to_text())? {
+        Maybe.Some(crv) if crv == "Ed25519" => {},
+        _ => return Result.Ok(Maybe.None),
+    }
+    if let Maybe.Some(alg) = jwk_optional_string(fields, &"alg".to_text())? {
+        if alg != "EdDSA" { return Result.Ok(Maybe.None); }
+    }
+    if let Maybe.Some(usage) = jwk_optional_string(fields, &"use".to_text())? {
+        if usage != "sig" { return Result.Ok(Maybe.None); }
+    }
+    // Reject any JWK carrying private key material ("d").
+    if fields.contains_key("d".to_text()) {
+        return Result.Err(AuthRejection.UntrustedSource);
+    }
+    let encoded = match jwk_optional_string(fields, &"x".to_text())? {
+        Maybe.Some(x) => x,
+        Maybe.None => return Result.Err(AuthRejection.UntrustedSource),
+    };
+    if encoded.len() != 43 {
+        return Result.Err(AuthRejection.UntrustedSource);
+    }
+    let raw = match b64url_decode(&encoded) {
+        Result.Ok(b) => b,
+        Result.Err(_) => return Result.Err(AuthRejection.UntrustedSource),
+    };
+    if raw.len() != 32 || b64url_encode(raw.as_slice()) != encoded {
+        return Result.Err(AuthRejection.UntrustedSource);
+    }
+    let mut key_bytes: [Byte; 32] = [0_u8; 32];
+    let mut j: Int = 0;
+    while j < 32 {
+        key_bytes[j] = raw[j];
+        j = j + 1;
+    }
+    let kid = jwk_optional_string(fields, &"kid".to_text())?;
+    Result.Ok(Maybe.Some((kid, JwtKey.Ed25519Public(key_bytes))))
 }
 
-fn runtime_validate_x509_svid(_cert: &Text, _bundle: &X509Bundle)
-    -> Result<Principal, Text>
-{
-    Result.Err("SPIFFE X.509 validation intrinsic not yet wired")
+fn select_spiffe_jwk(jwks: &SpiffeJwks, kid: Maybe<Text>) -> Result<JwtKey, AuthRejection> {
+    match kid {
+        Maybe.Some(id) => {
+            match jwks.by_kid.get(id) {
+                Maybe.Some(idx) => clone_jwt_key(&jwks.keys[idx]),
+                Maybe.None => Result.Err(AuthRejection.UntrustedSource),
+            }
+        },
+        Maybe.None => {
+            if jwks.keys.len() == 1 {
+                clone_jwt_key(&jwks.keys[0])
+            } else {
+                Result.Err(AuthRejection.UntrustedSource)
+            }
+        },
+    }
+}
+
+fn clone_jwt_key(key: &JwtKey) -> Result<JwtKey, AuthRejection> {
+    match key {
+        JwtKey.Ed25519Public(bytes) => Result.Ok(JwtKey.Ed25519Public(*bytes)),
+        _ => Result.Err(AuthRejection.UntrustedSource),
+    }
 }

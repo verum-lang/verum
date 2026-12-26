@@ -184,6 +184,21 @@ implement ExtensionSet {
         }
     }
 
+    public(in core.security.x509) fn uri_sans(&self) -> List<Text> {
+        let mut out: List<Text> = [];
+        if let Maybe.Some((_, san)) = &self.subject_alt_name {
+            let names = san.names();
+            let mut i: Int = 0;
+            while i < names.len() {
+                if let GeneralName.Uri(uri) = &names[i] {
+                    out.push(uri.clone());
+                }
+                i = i + 1;
+            }
+        }
+        out
+    }
+
     public fn empty() -> ExtensionSet {
         ExtensionSet {
             basic_constraints: Maybe.None,

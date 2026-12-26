@@ -72,7 +72,7 @@ mount core.security.x509.algorithm.{
 mount core.security.x509.name.{DistinguishedName, parse_name};
 mount core.security.x509.spki.{Spki, SubjectPublicKey, parse_spki};
 mount core.security.x509.time.{CertValidity};
-mount core.security.x509.ext.{ExtensionSet, parse_extensions};
+mount core.security.x509.ext.{ExtensionSet, ExtKeyUsagePurpose, parse_extensions};
 
 // =============================================================================
 // Types
@@ -308,5 +308,18 @@ implement X509Certificate {
     /// serverAuth / anyExtendedKeyUsage.
     public fn allows_server_auth(&self) -> Bool {
         self.fields().tbs.extensions.permits_server_auth()
+    }
+
+    /// Accept a clientAuth connection? Requires the extendedKeyUsage
+    /// extension to either be absent (permissive) or include
+    /// clientAuth / anyExtendedKeyUsage.
+    public fn allows_client_auth(&self) -> Bool {
+        self.fields().tbs.extensions.permits_purpose(&ExtKeyUsagePurpose.ClientAuth)
+    }
+
+    /// Return all uniformResourceIdentifier (URI) Subject Alternative Names
+    /// carried on this certificate (RFC 5280 §4.2.1.6; used by SPIFFE X.509-SVID).
+    public fn uri_sans(&self) -> List<Text> {
+        self.fields().tbs.extensions.uri_sans()
     }
 }
