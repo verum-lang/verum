@@ -7,7 +7,7 @@ use verum_vbc::{
     error::VbcError,
     module::FunctionDescriptor,
     serialize::serialize_module,
-    types::{ContextRef, TypeId, TypeParamId, TypeRef},
+    types::{ContextRef, TypeId, TypeParamDescriptor, TypeParamId, TypeRef},
 };
 
 fn generic(id: u16) -> TypeRef {
@@ -50,7 +50,14 @@ fn instruction(ty: TypeRef) -> Vec<u8> {
 #[test]
 fn nested_scopes_round_trip_through_module_instruction_and_archive() {
     let ty = scoped();
-    let module = module(ty.clone());
+    let mut module = module(ty.clone());
+    // Generic(1) under one binder and Generic(3) under three both name T.
+    let name = module.intern_string("T");
+    module.functions[0].type_params.push(TypeParamDescriptor {
+        id: TypeParamId(0),
+        name,
+        ..Default::default()
+    });
     let bytes = serialize_module(&module).unwrap();
     let loaded = deserialize_module(&bytes).unwrap();
     assert_eq!(loaded.header.version_minor, verum_vbc::VERSION_MINOR);
@@ -67,6 +74,22 @@ fn nested_scopes_round_trip_through_module_instruction_and_archive() {
         builder.finish().load_module("scoped").unwrap().functions[0].return_type,
         ty
     );
+}
+
+#[test]
+fn archive_refuses_nested_scopes_without_the_outer_declaration() {
+    let mut builder = ArchiveBuilder::new();
+    builder
+        .add_module("scoped", &module(scoped()), &[])
+        .unwrap();
+    assert!(matches!(
+        builder.finish().load_module("scoped"),
+        Err(VbcError::MultipleErrors(errors))
+            if matches!(errors.as_slice(), [
+                VbcError::InvalidTypeParamId(1),
+                VbcError::InvalidTypeParamId(3)
+            ])
+    ));
 }
 
 #[test]
