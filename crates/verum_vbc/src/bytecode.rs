@@ -3686,6 +3686,40 @@ fn registry_driven_tensor_arity(sub_op: u8) -> Option<usize> {
     })
 }
 
+/// A wider key must never select an existing lexical or named slot by its
+/// low bits. Raw VM dispatch uses these same decoders before slot lookup.
+#[inline]
+pub(crate) fn decode_context_key(data: &[u8], offset: &mut usize) -> VbcResult<u32> {
+    u32::try_from(decode_varint(data, offset)?)
+        .map_err(|_| VbcError::Deserialization("context key exceeds its wire bound".into()))
+}
+
+#[inline]
+pub(crate) fn decode_context_offset(data: &[u8], offset: &mut usize) -> VbcResult<i32> {
+    i32::try_from(decode_signed_varint(data, offset)?)
+        .map_err(|_| VbcError::Deserialization("context scope offset exceeds its wire bound".into()))
+}
+
+#[inline]
+pub(crate) fn decode_context_member(data: &[u8], offset: &mut usize) -> VbcResult<u16> {
+    u16::try_from(decode_varint(data, offset)?)
+        .map_err(|_| VbcError::Deserialization("structural context operand exceeds its wire bound".into()))
+}
+
+/// A function id or method selector is a wire u32. Reject high bits before
+/// looking up local declarations, cross-module symbols or cached call sites.
+#[inline]
+pub(crate) fn decode_call_target(data: &[u8], offset: &mut usize) -> VbcResult<u32> {
+    u32::try_from(decode_varint(data, offset)?)
+        .map_err(|_| VbcError::Deserialization("call target exceeds its wire bound".into()))
+}
+
+#[inline]
+pub(crate) fn decode_spawn_target(data: &[u8], offset: &mut usize) -> VbcResult<u32> {
+    u32::try_from(decode_varint(data, offset)?)
+        .map_err(|_| VbcError::Deserialization("invalid spawn target".into()))
+}
+
 /// Decodes an instruction from bytecode.
 ///
 /// Updates `offset` to point past the decoded instruction.
@@ -4000,13 +4034,13 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
 
         Opcode::Call => {
             let dst = decode_reg(data, offset)?;
-            let func_id = decode_varint(data, offset)? as u32;
+            let func_id = decode_call_target(data, offset)?;
             let args = decode_reg_range(data, offset)?;
             Ok(Instruction::Call { dst, func_id, args })
         }
 
         Opcode::TailCall => {
-            let func_id = decode_varint(data, offset)? as u32;
+            let func_id = decode_call_target(data, offset)?;
             let args = decode_reg_range(data, offset)?;
             Ok(Instruction::TailCall { func_id, args })
         }
@@ -4014,7 +4048,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
         Opcode::CallM => {
             let dst = decode_reg(data, offset)?;
             let receiver = decode_reg(data, offset)?;
-            let method_id = decode_varint(data, offset)? as u32;
+            let method_id = decode_call_target(data, offset)?;
             let args = decode_reg_range(data, offset)?;
             Ok(Instruction::CallM {
                 dst,
@@ -4033,7 +4067,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
 
         Opcode::NewClosure => {
             let dst = decode_reg(data, offset)?;
-            let func_id = decode_varint(data, offset)? as u32;
+            let func_id = decode_call_target(data, offset)?;
             let captures = decode_reg_vec(data, offset)?;
             Ok(Instruction::NewClosure {
                 owns_captures: false,
@@ -4254,7 +4288,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
         // ====================================================================
         Opcode::CallG => {
             let dst = decode_reg(data, offset)?;
-            let func_id = decode_varint(data, offset)? as u32;
+            let func_id = decode_call_target(data, offset)?;
             // Type args are static TypeRefs (see `Instruction::CallG` doc).
             let type_arg_count = crate::mono::checked_witness_count(decode_varint(data, offset)?)
                 .map_err(|error| VbcError::Deserialization(error.to_string()))?;
@@ -4274,7 +4308,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
         Opcode::CallV => {
             let dst = decode_reg(data, offset)?;
             let receiver = decode_reg(data, offset)?;
-            let vtable_slot = decode_varint(data, offset)? as u32;
+            let vtable_slot = decode_call_target(data, offset)?;
             let args = decode_reg_range(data, offset)?;
             Ok(Instruction::CallV {
                 dst,
@@ -4377,7 +4411,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
         // ====================================================================
         Opcode::GenCreate => {
             let dst = decode_reg(data, offset)?;
-            let func_id = decode_varint(data, offset)? as u32;
+            let func_id = decode_call_target(data, offset)?;
             let args = decode_reg_range(data, offset)?;
             Ok(Instruction::GenCreate { dst, func_id, args })
         }
@@ -4399,7 +4433,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
         // ====================================================================
         Opcode::Spawn => {
             let dst = decode_reg(data, offset)?;
-            let func_id = decode_varint(data, offset)? as u32;
+            let func_id = decode_spawn_target(data, offset)?;
             let args = decode_reg_range(data, offset)?;
             Ok(Instruction::Spawn { dst, func_id, lexical_types: Vec::new(), args })
         }
@@ -4495,14 +4529,14 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
         // ====================================================================
         Opcode::CtxGet => {
             let dst = decode_reg(data, offset)?;
-            let ctx_type = decode_varint(data, offset)? as u32;
+            let ctx_type = decode_context_key(data, offset)?;
             Ok(Instruction::CtxGet { dst, ctx_type })
         }
 
         Opcode::CtxProvide => {
-            let ctx_type = decode_varint(data, offset)? as u32;
+            let ctx_type = decode_context_key(data, offset)?;
             let value = decode_reg(data, offset)?;
-            let body_offset = decode_signed_varint(data, offset)? as i32;
+            let body_offset = decode_context_offset(data, offset)?;
             Ok(Instruction::CtxProvide {
                 ctx_type,
                 value,
@@ -5531,8 +5565,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
             match ExtendedSubOpcode::from_byte(sub_op) {
                 Some(ExtendedSubOpcode::SpawnWitnessed) => {
                     let dst = decode_reg(data, offset)?;
-                    let func_id = u32::try_from(decode_varint(data, offset)?)
-                        .map_err(|_| VbcError::Deserialization("invalid spawn target".into()))?;
+                    let func_id = decode_spawn_target(data, offset)?;
                     let count = decode_varint(data, offset)?;
                     if !(1..=u64::from(u16::MAX)).contains(&count) {
                         return Err(VbcError::Deserialization("invalid spawn witness count".into()));
@@ -5544,7 +5577,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                 }
                 Some(kind @ (ExtendedSubOpcode::NewClosureTyped | ExtendedSubOpcode::NewClosureWitnessed)) => {
                     let dst = decode_reg(data, offset)?;
-                    let func_id = decode_varint(data, offset)? as u32;
+                    let func_id = decode_call_target(data, offset)?;
                     let captures = decode_reg_vec(data, offset)?;
                     let witnessed = kind == ExtendedSubOpcode::NewClosureWitnessed;
                     let flags = if witnessed { decode_u8(data, offset)? } else { 1 };
@@ -5592,7 +5625,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                     let bad = || VbcError::Deserialization("structural context operand exceeds its wire bound".into());
                     let ctx_type = u32::try_from(decode_varint(data, offset)?).map_err(|_| bad())?;
                     let value = decode_reg(data, offset)?;
-                    let body_offset = i32::try_from(decode_signed_varint(data, offset)?).map_err(|_| bad())?;
+                    let body_offset = decode_context_offset(data, offset)?;
                     let receiver = decode_type_ref(data, offset)?;
                     let count = decode_varint(data, offset)?;
                     if count > crate::module::MAX_CONTEXT_METHODS as u64 { return Err(bad()); }
@@ -5608,7 +5641,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                     Ok(Instruction::CallContextMethod {
                         dst: decode_reg(data, offset)?, receiver: decode_reg(data, offset)?,
                         ctx_type: u32::try_from(decode_varint(data, offset)?).map_err(|_| bad())?,
-                        member: u16::try_from(decode_varint(data, offset)?).map_err(|_| bad())?,
+                        member: decode_context_member(data, offset)?,
                         args: decode_reg_range(data, offset)?,
                     })
                 }
@@ -6278,12 +6311,12 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
 
         // ---------- Context (extended) ----------
         Opcode::PushContext => {
-            let name = decode_varint(data, offset)? as u32;
+            let name = decode_context_key(data, offset)?;
             let handler = decode_reg(data, offset)?;
             Ok(Instruction::PushContext { name, handler })
         }
         Opcode::PopContext => {
-            let name = decode_varint(data, offset)? as u32;
+            let name = decode_context_key(data, offset)?;
             Ok(Instruction::PopContext { name })
         }
         Opcode::Attenuate => {

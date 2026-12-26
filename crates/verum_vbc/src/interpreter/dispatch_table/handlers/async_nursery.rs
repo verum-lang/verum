@@ -75,9 +75,7 @@ pub(super) fn spawn(
         });
     }
     let dst = read_reg(state)?;
-    let raw = u32::try_from(read_varint(state)?).map_err(|_| InterpreterError::InvalidBytecode {
-        pc: state.pc() as usize, message: "invalid spawn target".into(),
-    })?;
+    let raw = read_operand(state, crate::bytecode::decode_spawn_target)?;
     let func_id = state.module.resolve_band_id(raw).unwrap_or(FunctionId(raw));
     let expected = state.module.get_function(func_id)
         .ok_or(InterpreterError::FunctionNotFound(func_id))?.type_params.len();

@@ -75,7 +75,7 @@ pub(super) fn read_call_operands(
     read_operand_group(state, |bytes, next, operand_pc| {
         let dst = encoding::decode_reg(bytes, next)?;
         *operand_pc = *next;
-        let function = crate::module::FunctionId(encoding::decode_varint(bytes, next)? as u32);
+        let function = crate::module::FunctionId(crate::bytecode::decode_call_target(bytes, next)?);
         *operand_pc = *next;
         let args = encoding::decode_reg_range(bytes, next)?;
         Ok((dst, function, args))

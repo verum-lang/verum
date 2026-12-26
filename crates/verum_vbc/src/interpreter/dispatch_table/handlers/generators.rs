@@ -23,7 +23,7 @@ pub(in super::super) fn handle_generator_create(
     // Arguments are stored in the generator's initial register state for use when
     // first resumed via GenNext.
     let dst = read_reg(state)?;
-    let func_id = FunctionId(read_varint(state)? as u32);
+    let func_id = FunctionId(read_operand(state, crate::bytecode::decode_call_target)?);
     let args = read_reg_range(state)?;
 
     // Collect argument values from registers

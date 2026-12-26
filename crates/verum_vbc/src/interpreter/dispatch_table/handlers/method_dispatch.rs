@@ -21,7 +21,7 @@ use crate::value::{Capabilities, ThinRef};
 use verum_common::well_known_types::WellKnownType as WKT;
 
 // Re-import bytecode I/O functions
-use super::bytecode_io::{read_reg, read_reg_range, read_varint};
+use super::bytecode_io::{read_operand, read_reg, read_reg_range};
 
 // Re-import string helper functions
 use super::string_helpers::{
@@ -767,7 +767,7 @@ pub(super) fn handle_bound_method(
     let instruction_pc = state.pc().saturating_sub(1);
     let dst = read_reg(state)?;
     let receiver_reg = read_reg(state)?;
-    let method_id = read_varint(state)? as u32;
+    let method_id = read_operand(state, crate::bytecode::decode_call_target)?;
     let args = read_reg_range(state)?;
     if state.method_profile.is_some() {
         return state.profile_method_dispatch(instruction_pc, StringId(method_id), |state| {

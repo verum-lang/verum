@@ -697,7 +697,7 @@ pub(in super::super) fn handle_call_generic(
     // CallG supplies its own witnesses; never leak a method sidecar onward.
     state.pending_call_witness = None;
     let dst = read_reg(state)?;
-    let func_id = FunctionId(read_varint(state)? as u32);
+    let func_id = FunctionId(read_operand(state, crate::bytecode::decode_call_target)?);
     // Read type_args as a TypeRef vector: varint(count) + TypeRef * count.
     // #44-B: materialize them for the callee frame — a `LoadT` on a
     // `TypeRef::Generic` payload inside the shared generic body resolves
@@ -893,7 +893,7 @@ pub(in super::super) fn handle_call_virtual(
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
     let receiver = read_reg(state)?;
-    let vtable_slot = read_varint(state)? as u32;
+    let vtable_slot = read_operand(state, crate::bytecode::decode_call_target)?;
     let args = read_reg_range(state)?;
 
     // Get receiver value
@@ -1197,7 +1197,7 @@ pub(in super::super) fn handle_tail_call_op(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     super::super::super::autodiff_record::check_recording_return(state)?;
-    let func_id = FunctionId(read_varint(state)? as u32);
+    let func_id = FunctionId(read_operand(state, crate::bytecode::decode_call_target)?);
     let args = read_reg_range(state)?;
 
     // Get function descriptor
@@ -1286,7 +1286,7 @@ fn create_closure(
     witnessed: bool,
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
-    let func_id = read_varint(state)? as u32;
+    let func_id = read_operand(state, crate::bytecode::decode_call_target)?;
     let capture_count = read_varint(state)?;
     if capture_count > u16::MAX as u64 {
         return Err(InterpreterError::Panic { message: "excessive closure capture count".into() });

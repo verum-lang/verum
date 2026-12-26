@@ -16,6 +16,7 @@ use super::bytecode_io::*;
 use super::cbgr_helpers::{
     decode_cbgr_ref, is_cbgr_ref, is_cbgr_ref_mutable, strip_cbgr_ref_mutability,
 };
+use crate::bytecode::{decode_context_key, decode_context_member, decode_context_offset};
 use crate::value::Value;
 use verum_common::cbgr::caps;
 
@@ -37,7 +38,7 @@ pub(in super::super) fn handle_ctx_get(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
-    let ctx_type = read_varint(state)? as u32;
+    let ctx_type = read_operand(state, decode_context_key)?;
 
     // CTX-STORE-AUTHORITY-1: key the ContextStack by the dense slot from
     // the module-level ONE authority — the SAME slot the CtxProvide path
@@ -71,9 +72,9 @@ pub(in super::super) fn handle_ctx_get(
 pub(in super::super) fn handle_ctx_provide(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let ctx_type = read_varint(state)? as u32;
+    let ctx_type = read_operand(state, decode_context_key)?;
     let value_reg = read_reg(state)?;
-    let _body_offset = read_signed_varint(state)?; // Reserved for future use
+    let _body_offset = read_operand(state, decode_context_offset)?;
 
     // CTX-STORE-AUTHORITY-1: install under the dense slot (see handle_ctx_get).
     let slot = state.ctx_dense_slot(ctx_type)?;
@@ -88,7 +89,7 @@ pub(super) fn provide_methods(state: &mut InterpreterState) -> InterpreterResult
     let invalid = |message: &str| InterpreterError::InvalidOperand { message: message.to_owned() };
     let context = u32::try_from(read_varint(state)?).map_err(|_| invalid("invalid context slot"))?;
     let value = read_reg(state)?;
-    let _end = read_signed_varint(state)?;
+    let _end = read_operand(state, decode_context_offset)?;
     let receiver = read_type_ref(state)?;
     let receiver = state.resolve_generic_witness(&receiver)?;
     let count = read_varint(state)?;
@@ -110,7 +111,7 @@ pub(super) fn call_method(state: &mut InterpreterState) -> InterpreterResult<Dis
     let dst = read_reg(state)?;
     let receiver = read_reg(state)?;
     let context = u32::try_from(read_varint(state)?).map_err(|_| invalid("invalid context slot"))?;
-    let member = usize::try_from(read_varint(state)?).map_err(|_| invalid("invalid context method"))?;
+    let member = usize::from(read_operand(state, decode_context_member)?);
     let args = read_reg_range(state)?;
     let slot = state.ctx_dense_slot(context)?;
     let value = state.get_reg(receiver);
@@ -129,8 +130,8 @@ pub(super) fn call_method(state: &mut InterpreterState) -> InterpreterResult<Dis
 /// Enforce negative context exclusion (`using [!Context]`): panic iff the
 /// excluded context is currently provided on the task-local context stack.
 pub(super) fn check_negative(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
-    let ctx_type = read_varint(state)? as u32;
-    let func_name_id = read_varint(state)? as u32;
+    let ctx_type = read_operand(state, decode_context_key)?;
+    let func_name_id = read_operand(state, decode_context_key)?;
     let slot = state.ctx_dense_slot(ctx_type)?;
     if state.context_stack.get(slot).is_some() {
         let ctx_name = state
@@ -165,7 +166,7 @@ pub(in super::super) fn handle_ctx_pop(
 pub(in super::super) fn handle_ctx_push(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let name = read_varint(state)? as u32;
+    let name = read_operand(state, decode_context_key)?;
     let handler = read_reg(state)?;
     let slot = state.ctx_dense_slot(name)?;
     state.context_stack.provide(slot, state.get_reg(handler), state.call_stack.depth());
@@ -175,7 +176,7 @@ pub(in super::super) fn handle_ctx_push(
 pub(in super::super) fn handle_ctx_pop_named(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let name = read_varint(state)? as u32;
+    let name = read_operand(state, decode_context_key)?;
     let slot = state.ctx_dense_slot(name)?;
     state.context_stack.end_lexical_by_type(slot);
     Ok(DispatchResult::Continue)
