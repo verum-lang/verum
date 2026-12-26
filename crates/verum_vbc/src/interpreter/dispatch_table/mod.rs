@@ -1319,61 +1319,8 @@ fn dispatch_loop_outcome(
     result
 }
 
-#[cold]
-#[inline(never)]
-fn validate_frame_parameter_convention(state: &mut InterpreterState) -> InterpreterResult<()> {
-    if let Some(frame) = state.call_stack.current() {
-        let callee = state
-            .module
-            .get_function(frame.function)
-            .ok_or_else(|| InterpreterError::FunctionNotFound(frame.function))?;
-        let validity = if let Some(parent) = state.call_stack.parent() {
-            let caller = state
-                .module
-                .get_function(parent.function)
-                .ok_or_else(|| InterpreterError::FunctionNotFound(parent.function))?;
-            state.module.validate_parameter_call(caller, callee)
-        } else {
-            crate::parameter_convention::validate_body(callee)
-        };
-        validity.map_err(|message| InterpreterError::InvalidBytecode {
-            pc: 0,
-            message: message.into_string(),
-        })?;
-        // Resolve the signedness of an indexed place once, at frame entry.
-        // A physical pointer never acquires a managed projection here.
-        {
-            use crate::types::{Mutability, TypeRef};
-            let captures = usize::from(callee.closure_capture_count.unwrap_or(0));
-            for (index, param) in callee.params.iter().enumerate() {
-                let slot = captures + index;
-                if slot >= usize::from(frame.reg_count) {
-                    break;
-                }
-                let ty = callee.semantic_parameter_types()
-                    .and_then(|types| types.get(index)?.as_ref())
-                    .unwrap_or(&param.type_ref);
-                let TypeRef::Reference { inner, mutability, .. } = ty else { continue };
-                let reg = Reg(slot as u16);
-                let argument = state.registers.get(frame.reg_base, reg);
-                if !state.heap.is_packed_element(argument)? { continue; }
-                let TypeRef::Concrete(id) = state.resolve_generic_witness(inner)? else {
-                    return Err(InterpreterError::InvalidOperand {
-                        message: "packed reference requires a concrete scalar type".into(),
-                    });
-                };
-                let grant = state.heap.typed_array_referent(argument, id, *mutability == Mutability::Mutable)?;
-                state.registers.set(frame.reg_base, reg, grant);
-            }
-        }
-        state
-            .call_stack
-            .current_mut()
-            .expect("validated current frame")
-            .parameter_convention_checked = true;
-    }
-    Ok(())
-}
+pub(super) mod conventions;
+use conventions::validate_frame_parameter_convention;
 
 #[cold]
 #[inline(never)]

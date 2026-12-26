@@ -176,6 +176,33 @@ pub fn validate_body(function: &FunctionDescriptor) -> Result<(), Text> {
     Ok(())
 }
 
+/// All valid call edges factor through these declaration classes. No
+/// instantiation or register value participates in this comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParameterConvention {
+    Legacy,
+    Owned,
+    Intrinsic,
+}
+
+impl ParameterConvention {
+    pub(crate) fn checked(function: &FunctionDescriptor) -> Result<Self, Text> {
+        validate_body(function)?;
+        Ok(if function.requires_intrinsic_implementation() {
+            Self::Intrinsic
+        } else if function.owned_value_parameters {
+            Self::Owned
+        } else {
+            Self::Legacy
+        })
+    }
+
+    #[inline]
+    pub(crate) fn accepts(self, caller: Self) -> bool {
+        self == Self::Intrinsic || (caller == Self::Owned) == (self == Self::Owned)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CallableUse {
     Declaration,
@@ -233,20 +260,24 @@ impl VbcModule {
         caller: &FunctionDescriptor,
         callee: &FunctionDescriptor,
     ) -> Result<(), Text> {
-        validate_body(caller)?;
-        validate_body(callee)?;
-        if !callee.requires_intrinsic_implementation()
-            && caller.owned_value_parameters != callee.owned_value_parameters
-        {
-            let label = |function: &FunctionDescriptor| {
-                let name = self.get_string(function.name).unwrap_or("<unnamed>");
-                format!("{name} [#{}]", function.id.0)
-            };
-            return Err(format!(
-                "incompatible owned parameter calling conventions: {} calls {}",
-                label(caller), label(callee)
-            ).into());
+        let from = ParameterConvention::checked(caller)?;
+        if !ParameterConvention::checked(callee)?.accepts(from) {
+            return Err(self.parameter_mismatch(caller, callee));
         }
         Ok(())
+    }
+
+    #[cold]
+    pub(crate) fn parameter_mismatch(
+        &self, caller: &FunctionDescriptor, callee: &FunctionDescriptor,
+    ) -> Text {
+        let label = |function: &FunctionDescriptor| {
+            let name = self.get_string(function.name).unwrap_or("<unnamed>");
+            format!("{name} [#{}]", function.id.0)
+        };
+        format!(
+            "incompatible owned parameter calling conventions: {} calls {}",
+            label(caller), label(callee)
+        ).into()
     }
 }

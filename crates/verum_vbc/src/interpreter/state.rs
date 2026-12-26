@@ -473,6 +473,9 @@ pub struct InterpreterState {
     /// Cached bytecode slice for the active function frame (Track D4).
     pub(super) bc_cache: ActiveBytecodeCache,
 
+    /// Declaration-only parameter layouts for the active linked image.
+    pub(super) conventions: super::dispatch_table::conventions::Conventions,
+
     /// Loaded modules (for cross-module calls).
     pub modules: HashMap<String, Arc<VbcModule>>,
 
@@ -2947,6 +2950,7 @@ impl InterpreterState {
         Self {
             module,
             bc_cache: ActiveBytecodeCache::default(),
+            conventions: Default::default(),
             modules,
             host_globals: HashMap::new(),
             host_call_ctx: None,
@@ -3596,6 +3600,7 @@ impl InterpreterState {
     /// to prevent unbounded memory growth across repeated executions.
     pub fn reset(&mut self) {
         self.bc_cache.invalidate();
+        self.conventions = Default::default();
         self.cbgr_diagnostics = None;
         self.method_profile = None;
         self.host_callable_lifetime = Arc::new(());
