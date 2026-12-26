@@ -130,7 +130,7 @@ impl<'s> CompilationPipeline<'s> {
     /// Declaration well-formedness is independent of the verification mode
     /// and safety policy. Validate entry and sibling modules before checking
     /// their bodies. Inline modules do not get a separate pipeline invocation.
-    pub(super) fn phase_attribute_targets(&self, module: &Module) -> Result<()> {
+    pub(super) fn diagnose_attribute_targets(&self, module: &Module) -> usize {
         use verum_ast::ItemKind;
 
         // Keep source order with one iterator per level of module nesting.
@@ -172,13 +172,7 @@ impl<'s> CompilationPipeline<'s> {
                 );
             }
         }
-        if rejected > 0 {
-            return Err(anyhow::anyhow!(
-                "{} attribute(s) applied to a target they do not support",
-                rejected
-            ));
-        }
-        Ok(())
+        rejected
     }
 
     pub(super) fn validate_safety_gate_local(
@@ -261,12 +255,16 @@ impl<'s> CompilationPipeline<'s> {
         self.mounted_proof_types.clear();
         debug!("Type checking module");
 
+        // Direct AST clients may bypass parsing. Expansion may also introduce
+        // declarations after the source module passed on_module_parsed.
+        let rejected = self.diagnose_attribute_targets(module);
+        anyhow::ensure!(rejected == 0, "{rejected} invalid attribute target(s)");
+
         // Safety-gate pre-pass. Still invoked here (in addition to the
         // callsites in run_interpreter / run_native_compilation) so any
         // pipeline entry point that jumps directly to type_check keeps
         // the gate active. Idempotent — running twice costs one extra
         // walk on the fast path (no violations).
-        self.phase_attribute_targets(module)?;
         self.phase_safety_gate(module)?;
 
         // Stdlib-hazard lint pass — AST-only, emits W05xx

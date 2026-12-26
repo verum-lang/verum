@@ -983,7 +983,8 @@ jobs:
       - name: Project module discovery and independent test entries
         timeout-minutes: 10
         run: |
-          cargo test --locked --release -p verum_compiler --test multi_file_project_runs
+          cargo test --locked --release -p verum_compiler \
+            --test multi_file_project_runs --test check_project_reports_body_errors
           cargo test --locked --release -p verum_cli \
             --test test_entry_selection --test test_case_rows_run_on_the_default_tier \
             --test run_project_entry --test script_cache_validation --test runtime_diagnostics \

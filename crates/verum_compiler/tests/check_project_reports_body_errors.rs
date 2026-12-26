@@ -73,6 +73,34 @@ fn errors_for(root: &Path) -> usize {
 }
 
 #[test]
+fn project_reports_invalid_layout_targets_alongside_body_errors() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
+
+    let root = scaffold(
+        "invalid-layout-targets",
+        "@repr(C) fn misplaced() {}\n",
+        "module nested {\n@repr(C) fn other() {}\n}\nfn bad() { let count: Int = \"x\"; }",
+    );
+    let mut session = Session::new(CompilerOptions {
+        input: root.join("src"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_check(&mut session).check_project().unwrap();
+    // Keep checking every file and body, even after a declaration error.
+    assert_eq!(result.user_errors, 3, "{}", session.format_diagnostics());
+    let diagnostics = session.diagnostics();
+    for (file, line) in [("main.vr", 2), ("lib.vr", 3)] {
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.is_error()
+                && diagnostic.message().contains("@repr")
+                && diagnostic.primary_span().is_some_and(|span| {
+                    span.file.ends_with(file) && (span.line, span.column) == (line, 1)
+                })
+        }), "{}", session.format_diagnostics());
+    }
+}
+
+#[test]
 fn a_recovered_annotation_mismatch_is_reported_in_project_mode() {
     let root = scaffold(
         "three-errors",

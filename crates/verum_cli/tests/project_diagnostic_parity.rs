@@ -125,6 +125,23 @@ fn independently_invalid_modules_keep_both_diagnostics_in_all_three_commands() {
 }
 
 #[test]
+fn layout_error_names_the_sibling_in_check_and_run() {
+    let dir = project(false, false);
+    fs::write(
+        dir.path().join("src/measurements.vr"),
+        "module firstapp.measurements;\n@repr(C) public fn answer() -> Int { 1 }\n",
+    )
+    .unwrap();
+    for args in [&["check"][..], &["run", "--tier", "interpret"]] {
+        let log = invoke(&dir, args, false);
+        assert!(
+            log.contains("measurements.vr:2:1") && log.contains("@repr"),
+            "{args:?} lost the attribute location\n{log}"
+        );
+    }
+}
+
+#[test]
 fn valid_project_still_executes_the_imported_bodies() {
     let dir = project(false, false);
     invoke(&dir, &["check"], true);

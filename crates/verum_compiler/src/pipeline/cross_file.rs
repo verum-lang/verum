@@ -1232,6 +1232,9 @@ impl<'s> CompilationPipeline<'s> {
     /// and that spread is precisely how this one came to be invoked
     /// from none.
     pub(crate) fn on_module_parsed(&self, module: &Module) -> Result<()> {
+        // Project checks accumulate diagnostics across files. Entry parsing
+        // and sibling checks each reject errors before publishing a result.
+        self.diagnose_attribute_targets(module);
         self.phase_ats_v(module)?;
         self.check_documentation(module)
     }
