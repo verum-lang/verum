@@ -1,0 +1,54 @@
+// Cube 3 = ((Cube 1, F2), F2). Inequality implements addition in F2.
+fn cd2(a: Bool, b: Bool, x: Bool, y: Bool) -> Bool {
+    let first = a && x;
+    let twist = b && (x != y);
+    first != twist
+}
+
+fn cd3(a: Bool, b: Bool, c: Bool, x: Bool, y: Bool, z: Bool) -> Bool {
+    let base = if z { cd2(x,y,a,b) } else { cd2(a,b,x,y) };
+    let twist = c && ((x || y) != z);
+    base != twist
+}
+
+fn unit(a: Bool, b: Bool, c: Bool) -> Bool ensures result {
+    !cd3(false,false,false,a,b,c) && !cd3(a,b,c,false,false,false)
+}
+
+// For signs s(A),s(D),s(B),s(C), the coefficients are s(A)+t*s(D), t*s(B)+s(C).
+fn visible(a: Bool, d: Bool, b: Bool, c: Bool) -> Bool {
+    let positive = (a == d) || (b == c);
+    let negative = (a != d) || (b != c);
+    positive && negative
+}
+
+fn probe(a: Bool, b: Bool, c: Bool, x: Bool, y: Bool, z: Bool, u: Bool, v: Bool, w: Bool)
+    -> Bool
+{
+    let p = a != u;
+    let q = b != v;
+    let r = c != w;
+    let h = x != u;
+    let j = y != v;
+    let k = z != w;
+    visible(cd3(a,b,c,x,y,z), cd3(p,q,r,h,j,k),
+            cd3(a,b,c,h,j,k), cd3(p,q,r,x,y,z))
+}
+
+// The four-bit model without visibility uses the normalized zero cochain.
+fn zero4(a: Bool, b: Bool, c: Bool, d: Bool, x: Bool, y: Bool, z: Bool, t: Bool) -> Bool {
+    false
+}
+
+fn unit4(a: Bool, b: Bool, c: Bool, d: Bool) -> Bool ensures result {
+    !zero4(false,false,false,false,a,b,c,d) && !zero4(a,b,c,d,false,false,false,false)
+}
+
+// At p = r = 0 every nonzero displacement is dark for one polarity.
+fn dark_origin4(a: Bool, b: Bool, c: Bool, d: Bool) -> Bool ensures result {
+    !(a || b || c || d) || !visible(
+        zero4(false,false,false,false,false,false,false,false),
+        zero4(a,b,c,d,a,b,c,d),
+        zero4(false,false,false,false,a,b,c,d),
+        zero4(a,b,c,d,false,false,false,false))
+}

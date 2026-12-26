@@ -1,0 +1,8 @@
+// Equal readouts of a shared encoder imply equal labels when one decoder is a left inverse.
+public theorem left_inverse_injective(
+    label: Type, address: Type,
+    encode: fn(label)->address, decode: fn(address)->label,
+    reads: fn<i:meta label>()->Path<label>(decode(encode(i)),i),
+    x: label, y: label, collision: Path<address>(encode(x),encode(y))
+): x == y
+proof by rewrite < (reads(x)); rewrite(collision); rewrite(reads(y)); reflexivity;

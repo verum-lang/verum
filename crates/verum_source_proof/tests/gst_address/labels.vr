@@ -1,0 +1,61 @@
+// Hamming column for label i, including the zero label. First coordinate is least significant.
+type Label is L0 | L1 | L2 | L3 | L4 | L5 | L6 | L7;
+
+fn low(i: Label) -> Bool {
+    match i { Label.L1 => true, Label.L3 => true, Label.L5 => true, Label.L7 => true, _ => false }
+}
+fn middle(i: Label) -> Bool {
+    match i { Label.L2 => true, Label.L3 => true, Label.L6 => true, Label.L7 => true, _ => false }
+}
+fn high(i: Label) -> Bool {
+    match i { Label.L4 => true, Label.L5 => true, Label.L6 => true, Label.L7 => true, _ => false }
+}
+fn decode(a: Bool, b: Bool, c: Bool) -> Label {
+    if c {
+        if b { if a { Label.L7 } else { Label.L6 } }
+        else { if a { Label.L5 } else { Label.L4 } }
+    } else {
+        if b { if a { Label.L3 } else { Label.L2 } }
+        else { if a { Label.L1 } else { Label.L0 } }
+    }
+}
+fn same(i: Label, j: Label) -> Bool {
+    match i {
+        Label.L0 => match j { Label.L0 => true, _ => false },
+        Label.L1 => match j { Label.L1 => true, _ => false },
+        Label.L2 => match j { Label.L2 => true, _ => false },
+        Label.L3 => match j { Label.L3 => true, _ => false },
+        Label.L4 => match j { Label.L4 => true, _ => false },
+        Label.L5 => match j { Label.L5 => true, _ => false },
+        Label.L6 => match j { Label.L6 => true, _ => false },
+        Label.L7 => match j { Label.L7 => true, _ => false },
+    }
+}
+fn reads_label(i: Label) -> Bool ensures result {
+    same(decode(low(i), middle(i), high(i)), i)
+}
+fn reads_address(a: Bool, b: Bool, c: Bool) -> Bool ensures result {
+    let i = decode(a,b,c);
+    (low(i) == a) && (middle(i) == b) && (high(i) == c)
+}
+
+// A fourth wire stores the high digit of 8*h + i. This gives all 16 labels
+// after dropping visibility, including the fault-free label (Lower, L0).
+type Half is Lower | Upper;
+
+fn fourth(h: Half) -> Bool {
+    match h { Half.Lower => false, Half.Upper => true }
+}
+
+fn unpack(d: Bool) -> Half {
+    if d { Half.Upper } else { Half.Lower }
+}
+
+fn reads_extended(i: Label, h: Half) -> Bool ensures result {
+    let top = unpack(fourth(h));
+    let right_half = match h {
+        Half.Lower => match top { Half.Lower => true, Half.Upper => false },
+        Half.Upper => match top { Half.Lower => false, Half.Upper => true },
+    };
+    same(decode(low(i), middle(i), high(i)), i) && right_half
+}
