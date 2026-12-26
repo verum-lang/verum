@@ -8,6 +8,7 @@
 
 mount core.security.kdf.hkdf.{
     MAX_EXPAND_OUTPUT_256, MAX_EXPAND_OUTPUT_384, MAX_EXPAND_OUTPUT_512,
+    hkdf_extract_sha256, hkdf_expand_sha256, hkdf_sha256, HkdfError,
 };
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
@@ -77,6 +78,108 @@ fn test_hkdf_max_output_512_is_double_256() {
     // 64-byte SHA-512 output is 2× 32-byte SHA-256 output, so the
     // 255×N limits relate the same way.
     assert_eq(MAX_EXPAND_OUTPUT_512, MAX_EXPAND_OUTPUT_256 * 2);
+}
+
+// =============================================================================
+// Section 3: RFC 5869 Appendix A test vectors (SHA-256) and error paths
+// =============================================================================
+
+@test
+fn test_hkdf_sha256_rfc5869_test_case_1() {
+    let ikm: [Byte; 22] = [0x0b_u8; 22];
+    let salt: [Byte; 13] = [
+        0x00_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8, 0x05_u8, 0x06_u8,
+        0x07_u8, 0x08_u8, 0x09_u8, 0x0a_u8, 0x0b_u8, 0x0c_u8,
+    ];
+    let info: [Byte; 10] = [
+        0xf0_u8, 0xf1_u8, 0xf2_u8, 0xf3_u8, 0xf4_u8,
+        0xf5_u8, 0xf6_u8, 0xf7_u8, 0xf8_u8, 0xf9_u8,
+    ];
+    let expected_prk: [Byte; 32] = [
+        7_u8, 119_u8, 9_u8, 54_u8, 44_u8, 46_u8, 50_u8, 223_u8,
+        13_u8, 220_u8, 63_u8, 13_u8, 196_u8, 123_u8, 186_u8, 99_u8,
+        144_u8, 182_u8, 199_u8, 59_u8, 181_u8, 15_u8, 156_u8, 49_u8,
+        34_u8, 236_u8, 132_u8, 74_u8, 215_u8, 194_u8, 179_u8, 229_u8,
+    ];
+    let expected_okm: [Byte; 42] = [
+        60_u8, 178_u8, 95_u8, 37_u8, 250_u8, 172_u8, 213_u8, 122_u8,
+        144_u8, 67_u8, 79_u8, 100_u8, 208_u8, 54_u8, 47_u8, 42_u8,
+        45_u8, 45_u8, 10_u8, 144_u8, 207_u8, 26_u8, 90_u8, 76_u8,
+        93_u8, 176_u8, 45_u8, 86_u8, 236_u8, 196_u8, 197_u8, 191_u8,
+        52_u8, 0_u8, 114_u8, 8_u8, 213_u8, 184_u8, 135_u8, 24_u8,
+        88_u8, 101_u8,
+    ];
+
+    let prk = hkdf_extract_sha256(&salt[..], &ikm[..]);
+    for i in 0..32 {
+        assert_eq(prk[i], expected_prk[i]);
+    }
+
+    let mut okm: List<Byte> = [];
+    assert(hkdf_sha256(&salt[..], &ikm[..], &info[..], 42, &mut okm).is_ok());
+    assert_eq(okm.len(), 42);
+    for i in 0..42 {
+        assert_eq(okm[i], expected_okm[i]);
+    }
+}
+
+@test
+fn test_hkdf_sha256_rfc5869_test_case_3_empty_salt_and_info() {
+    let ikm: [Byte; 22] = [0x0b_u8; 22];
+    let empty: List<Byte> = [];
+    let expected_prk: [Byte; 32] = [
+        25_u8, 239_u8, 36_u8, 163_u8, 44_u8, 113_u8, 123_u8, 22_u8,
+        127_u8, 51_u8, 169_u8, 29_u8, 111_u8, 100_u8, 139_u8, 223_u8,
+        150_u8, 89_u8, 103_u8, 118_u8, 175_u8, 219_u8, 99_u8, 119_u8,
+        172_u8, 67_u8, 76_u8, 28_u8, 41_u8, 60_u8, 203_u8, 4_u8,
+    ];
+    let expected_okm: [Byte; 42] = [
+        141_u8, 164_u8, 231_u8, 117_u8, 165_u8, 99_u8, 193_u8, 143_u8,
+        113_u8, 95_u8, 128_u8, 42_u8, 6_u8, 60_u8, 90_u8, 49_u8,
+        184_u8, 161_u8, 31_u8, 92_u8, 94_u8, 225_u8, 135_u8, 158_u8,
+        195_u8, 69_u8, 78_u8, 95_u8, 60_u8, 115_u8, 141_u8, 45_u8,
+        157_u8, 32_u8, 19_u8, 149_u8, 250_u8, 164_u8, 182_u8, 26_u8,
+        150_u8, 200_u8,
+    ];
+
+    let prk = hkdf_extract_sha256(empty.as_slice(), &ikm[..]);
+    for i in 0..32 {
+        assert_eq(prk[i], expected_prk[i]);
+    }
+
+    let mut okm: List<Byte> = [];
+    assert(hkdf_sha256(empty.as_slice(), &ikm[..], empty.as_slice(), 42, &mut okm).is_ok());
+    assert_eq(okm.len(), 42);
+    for i in 0..42 {
+        assert_eq(okm[i], expected_okm[i]);
+    }
+}
+
+@test
+fn test_hkdf_expand_sha256_error_paths() {
+    let short_prk: [Byte; 16] = [0_u8; 16];
+    let ok_prk: [Byte; 32] = [1_u8; 32];
+    let empty: List<Byte> = [];
+    let mut out: List<Byte> = [];
+
+    match hkdf_expand_sha256(&short_prk[..], empty.as_slice(), 32, &mut out) {
+        Result.Err(e) => {
+            assert(e is HkdfError.InvalidPrk { .. });
+            assert_eq(f"{e}", "HKDF pseudo-random key has invalid length: 16");
+        }
+        Result.Ok(_) => assert(false),
+    }
+
+    match hkdf_expand_sha256(&ok_prk[..], empty.as_slice(), MAX_EXPAND_OUTPUT_256 + 1, &mut out) {
+        Result.Err(e) => {
+            assert(e is HkdfError.OutputTooLong { .. });
+            assert_eq(f"{e}", "HKDF output length 8161 exceeds RFC 5869 limit 8160");
+        }
+        Result.Ok(_) => assert(false),
+    }
+
+    assert(hkdf_expand_sha256(&ok_prk[..], empty.as_slice(), 0, &mut out).is_ok());
+    assert_eq(out.len(), 0);
 }
 
 fn main() {}
