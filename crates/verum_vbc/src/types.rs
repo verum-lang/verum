@@ -1205,13 +1205,20 @@ impl TypeRef {
             Self::Generic(_) | Self::RecordFieldProjection { .. } => return true,
             _ => {}
         }
-        let mut pending = List::from_iter([(self, 0u32)]);
-        while let Some((ty, binders)) = pending.pop() {
+        // Stay on the current path for unary types. Wide nodes can enqueue
+        // their entire argument slice in one reservation.
+        let mut pending = List::new();
+        let (mut ty, mut binders) = (self, 0u32);
+        loop {
             match ty {
                 Self::Generic(id) if u32::from(id.0) >= binders => return true,
                 Self::RecordFieldProjection { .. } => return true,
                 Self::Instantiated { args, .. } | Self::Tuple(args) => {
-                    pending.extend(args.iter().map(|arg| (arg, binders)))
+                    if let [child] = args.as_slice() {
+                        ty = child;
+                        continue;
+                    }
+                    pending.extend(args.iter().map(|arg| (arg, binders)));
                 }
                 Self::Function {
                     params,
@@ -1219,7 +1226,8 @@ impl TypeRef {
                     ..
                 } => {
                     pending.extend(params.iter().map(|param| (param, binders)));
-                    pending.push((return_type, binders));
+                    ty = return_type;
+                    continue;
                 }
                 Self::Rank2Function {
                     type_param_count,
@@ -1227,16 +1235,20 @@ impl TypeRef {
                     return_type,
                     ..
                 } => {
-                    let binders = binders.saturating_add(u32::from(*type_param_count));
+                    binders = binders.saturating_add(u32::from(*type_param_count));
                     pending.extend(params.iter().map(|param| (param, binders)));
-                    pending.push((return_type, binders));
+                    ty = return_type;
+                    continue;
                 }
                 Self::Dynamic(object) => {
                     pending.extend(object.types().map(|ty| (ty, binders.saturating_add(1))))
                 }
                 Self::Reference { inner, .. }
                 | Self::Slice(inner)
-                | Self::Array { element: inner, .. } => pending.push((inner, binders)),
+                | Self::Array { element: inner, .. } => {
+                    ty = inner;
+                    continue;
+                }
                 Self::AssociatedProjection {
                     base,
                     qualifier,
@@ -1257,8 +1269,11 @@ impl TypeRef {
                 | Self::ConstValue(_)
                 | Self::ConstSequence(_) => {}
             }
+            let Some(sibling) = pending.pop() else {
+                return false;
+            };
+            (ty, binders) = sibling;
         }
-        false
     }
 
     /// Returns the base type ID if this is a concrete or instantiated type.

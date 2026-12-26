@@ -66,6 +66,25 @@ instantiation are distinct. Nested, open or wider applications and output
 witnesses outside this representation use the normal resolver. Cache
 neither absence nor failure. See [collision and replacement tests](../../crates/verum_vbc/tests/interpreter/bound_cache.rs).
 
+### What must be repeated for each witness?
+
+The [substitution check](../../crates/verum_vbc/src/mono/substitution.rs)
+validates the shape that will be produced, including lifted replacements.
+It keeps the current item locally and defers only its siblings. Count that
+item against the frontier budget before visiting any child. Otherwise a
+malformed child can change the first error for an already oversized type.
+The [frontier tests](../../crates/verum_vbc/tests/substitution_frontier.rs)
+exercise this ordering, the shared output budget and simultaneous binding.
+
+The separate [free-parameter query](../../crates/verum_vbc/src/types.rs)
+follows references, arrays, slices and single arguments directly. Wide
+argument lists enter the work list in bulk. In a function, defer the
+parameters together and visit the result immediately. A saved sibling
+carries its own binder depth. Leaving a nested function or a dynamic
+protocol must restore the enclosing depth. A projection can contain a
+free variable in its qualifier even when all argument types are closed.
+See the [scope tests](../../crates/verum_vbc/tests/generic_scope.rs).
+
 ## Where can execution advance?
 
 The [scalar path](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/scalar_run.rs)
