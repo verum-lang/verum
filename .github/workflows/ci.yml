@@ -260,7 +260,11 @@ jobs:
           cache-on-failure: true
 
       - name: Check standalone CPU and accelerated Studio dependency graphs
-        run: python3 -B scripts/ci/check_studio_dependencies.py
+        run: |
+          python3 -B scripts/ci/check_studio_dependencies.py
+          python3 -B scripts/ci/check_runtime_graph.py
+          python3 -B scripts/ci/tests/test_runtime_graph.py
+          python3 -B scripts/ci/tests/test_stage_runtime_components.py
 
       - name: Run tests/ for the pure tier
         # One crate per --package; --tests selects ONLY integration targets
