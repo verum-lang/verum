@@ -84,8 +84,8 @@ def output(data, *command):
                           timeout=30, check=True).stdout
 
 
-def export(binaries, stem, name, namespace):
-    source = (HERE.parent / "gst_port" / (stem + ".vr")).read_bytes()
+def export(binaries, stem, name, namespace, *, source_dir=HERE.parent / "gst_port"):
+    source = (source_dir / (stem + ".vr")).read_bytes()
     request = dict(profile="verum-source-pi-id/1", source=source.decode(), declaration=name)
     report = json.loads(output(json.dumps(request).encode(),
                                binaries / "verum-source-replay", "--worker"))

@@ -1,0 +1,290 @@
+end
+variable {V : Type} (S : System V)
+
+-- A slot records *which* occurrence supplied a premise, even with repeats.
+private inductive Slot : List V → V → Type where
+  | head (x : V) (ps : List V) : Slot (x :: ps) x
+  | tail (x : V) (ps : List V) (y : V) : Slot ps y → Slot (x :: ps) y
+
+private def split (P : V → Type) (x : V) (ps : List V)
+    (a : P x) (b : ∀ y, Slot ps y → P y) : ∀ y, Slot (x :: ps) y → P y
+  | _, .head .. => a
+  | y, .tail _ _ _ m => b y m
+
+private theorem erase {ps : List V} {x : V} (m : Slot ps x) : x ∈ ps := by
+  induction m with
+  | head => exact List.mem_cons_self
+  | tail y _ _ _ ih => exact List.mem_cons_of_mem y ih
+
+private theorem slotOf {ps : List V} {x : V} (h : x ∈ ps) : Nonempty (Slot ps x) := by
+  induction h with
+  | head => exact ⟨.head ..⟩
+  | tail _ _ ih => exact ih.elim fun m => ⟨.tail _ _ _ m⟩
+
+-- Construct a tuple of data *under* Nonempty by finite list induction.
+private theorem gather (P : V → Type) (ps : List V) (h : ∀ x ∈ ps, Nonempty (P x)) :
+    Nonempty (∀ x, Slot ps x → P x) := by
+  induction ps with
+  | nil => exact ⟨fun _ m => nomatch m⟩
+  | cons x xs ih =>
+    obtain ⟨a⟩ := h x List.mem_cons_self
+    obtain ⟨b⟩ := ih fun y m => h y (List.mem_cons_of_mem x m)
+    exact ⟨split P x xs a b⟩
+
+private def lists (P : List V → Type) (z : P []) (s : ∀ x xs, P xs → P (x :: xs)) :
+    ∀ xs, P xs
+  | [] => z
+  | x :: xs => s x xs (lists P z s xs)
+
+private abbrev Root (x : V) := PLift (S.root x)
+private abbrev Rule (x : V) (ps : List V) := PLift (S.rule x ps)
+private inductive Tree : Nat → V → Type where
+  | root (x : V) : Root S x → Tree 0 x
+  | keep {n : Nat} {x : V} : Tree n x → Tree (n+1) x
+  | step {n : Nat} {x : V} {ps : List V} :
+    Rule S x ps → (∀ y, Slot ps y → Tree n y) → Tree (n+1) x
+
+private theorem present (n : Nat) (x : V) : stage S n x ↔ Nonempty (Tree S n x) := by
+  induction n generalizing x with
+  | zero =>
+    constructor
+    · intro h
+      exact ⟨.root x ⟨h⟩⟩
+    · rintro ⟨t⟩
+      cases t with
+      | root _ h => exact h.down
+  | succ n ih =>
+    constructor
+    · intro h
+      rcases h with h | ⟨ps,r,a⟩
+      · obtain ⟨t⟩ := (ih x).mp h
+        exact ⟨.keep t⟩
+      · obtain ⟨children⟩ := gather (Tree S n) ps fun y m => (ih y).mp (a y m)
+        exact ⟨.step ⟨r⟩ children⟩
+    · rintro ⟨t⟩
+      cases t with
+      | keep sub => exact Or.inl ((ih x).mpr ⟨sub⟩)
+      | step r children =>
+        exact Or.inr ⟨_,r.down,fun y m => (slotOf m).elim fun s => (ih y).mpr ⟨children y s⟩⟩
+
+private abbrev Derivation (x : V) := (n : Nat) × Tree S n x
+
+private theorem represented (x : V) : grounded S x ↔ Nonempty (Derivation S x) := by
+  constructor
+  · rintro ⟨n,h⟩
+    exact ((present S n x).mp h).elim fun t => ⟨⟨n,t⟩⟩
+  · rintro ⟨⟨n,t⟩⟩
+    exact ⟨n,(present S n x).mpr ⟨t⟩⟩
+
+private def weaken {i j : Nat} {x : V} (le : i ≤ j) (t : Tree S i x) : Tree S j x := by
+  let extend : ∀ k, Tree S (i + k) x :=
+    Nat.rec (motive := fun k => Tree S (i+k) x) t (fun _ s => .keep s)
+  exact (Nat.add_sub_of_le le) ▸ extend (j-i)
+
+private def bound (ps : List V) (h : ∀ x, Slot ps x → Derivation S x) :=
+  Bound.VerumCertificate.checked V (List V) [] List.cons Slot Nat 0 Nat.max
+    (Tree S) (Derivation S) (fun _ _ m => nomatch m) Slot.head Slot.tail split lists
+    (fun i j _ => weaken S (Nat.le_max_left i j))
+    (fun i j _ => weaken S (Nat.le_max_right i j)) (fun _ d => d) ps h
+
+{{common_stage}}
+  obtain ⟨children⟩ := gather (Derivation S) ps fun y m => (represented S y).mp (h y m)
+  let result := bound S ps children
+  exact ⟨result.1, fun y m => (slotOf m).elim fun s =>
+    (present S result.1 y).mpr ⟨result.2 y s⟩⟩
+
+private def closure :=
+  Least.VerumCertificate.checked V (List V) Slot (Root S) (Rule S)
+    Nat 0 Nat.succ (Tree S) (Derivation S) (fun P z s => Nat.rec (motive := P) z s)
+    Tree.root (fun _ t => by cases t with | root _ h => exact h)
+    (fun _ _ _ r all => .step r all)
+    (fun _ _ _ t keep add => by
+      cases t with
+      | keep sub => exact keep sub
+      | step r all => exact add _ r all)
+    (fun n _ t => ⟨n,t⟩) (fun _ d => d) (bound S)
+
+{{least}}
+  constructor
+  · constructor
+    · exact fun x h => (represented S x).mpr ⟨(closure S).1 x ⟨h⟩⟩
+    · intro x ps r h
+      obtain ⟨a⟩ := gather (Derivation S) ps fun y m => (represented S y).mp (h y m)
+      exact (represented S x).mpr ⟨(closure S).2.1 x ps ⟨r⟩ a⟩
+  · intro P c x h
+    obtain ⟨t⟩ := (represented S x).mp h
+    exact ((closure S).2.2 (fun y => PLift (P y))
+      (fun y r => ⟨c.1 y r.down⟩)
+      (fun y ps r ih => ⟨c.2 y ps r.down fun z m =>
+        (slotOf m).elim fun s => (ih z s).down⟩) x t).down
+
+
+-- A negative goal can consume local data under double negation.
+private abbrev DoubleNeg (X : Type) := (X → False) → False
+
+private theorem gatherDoubleNeg (P : V → Type) (ps : List V)
+    (h : ∀ x ∈ ps, DoubleNeg (P x)) : DoubleNeg (∀ x, Slot ps x → P x) := by
+  intro k
+  induction ps with
+  | nil => exact k fun _ m => nomatch m
+  | cons x xs ih =>
+    exact h x List.mem_cons_self fun a =>
+      ih (fun y m => h y (List.mem_cons_of_mem x m)) fun b => k (split P x xs a b)
+
+-- One annotated rule supplies an offending input whenever its head is blocked.
+private abbrev Flag (C : V → Prop) (x : V) := PLift (C x)
+private abbrev Route (C : V → Prop) (x : V) (ps : List V) :=
+  Rule S x ps × (Flag C x → (y : V) × (_ : Slot ps y) × Flag C y)
+
+private theorem routeExists (C : V → Prop) (hc : blocked S C)
+    (x : V) (ps : List V) (r : S.rule x ps) : DoubleNeg (Route S C x ps) := by
+  intro k
+  refine k ⟨⟨r⟩,fun b => False.elim ?_⟩
+  obtain ⟨y,member,hy⟩ := (hc x b.down).2 ps r
+  obtain ⟨m⟩ := slotOf member
+  exact k ⟨⟨r⟩,fun _ => ⟨y,m,⟨hy⟩⟩⟩
+
+-- Inductive derivations for the two auxiliary rule families below.
+private inductive Derives {L : Type} (mem : L → V → Type) (rule : V → L → Type) :
+    V → Type where
+  | root (x : V) : Root S x → Derives mem rule x
+  | step (x : V) (ps : L) :
+    rule x ps → (∀ y, mem ps y → Derives mem rule y) → Derives mem rule x
+
+private def fold {L : Type} {mem : L → V → Type} {rule : V → L → Type}
+    (P : V → Type) (start : ∀ x, Root S x → P x)
+    (step : ∀ x ps, rule x ps → (∀ y, mem ps y → P y) → P x)
+    : ∀ x, Derives S mem rule x → P x
+  | x, .root _ r => start x r
+  | x, .step _ ps r children => step x ps r fun y m => fold P start step y (children y m)
+
+private abbrev Routed (C : V → Prop) := Derives S Slot (Route S C)
+
+{{no_bootstrap}}
+  intro v b h
+  have annotated : closed S (fun x => DoubleNeg (Routed S C x)) := by
+    refine ⟨fun x r k => k (.root x ⟨r⟩),fun x ps r family k => ?_⟩
+    exact routeExists S C hc x ps r fun route =>
+      gatherDoubleNeg (Routed S C) ps family fun children => k (.step x ps route children)
+  apply (least S).2 _ annotated v h
+  intro tree
+  exact (Block.VerumCertificate.checked V (List V) Slot (Root S) (Route S C) (Routed S C)
+    Empty (fold S) v
+    ⟨Flag C,⟨⟨b⟩,fun x hx => ⟨fun r => False.elim ((hc x hx.down).1 r.down),
+        fun _ route => route.2 hx⟩⟩⟩ tree).elim
+
+private abbrev Fact (x : V) := PLift (grounded S x)
+
+private def test (dec : ∀ x, Decidable (grounded S x)) (x : V) (R : Type)
+    (yes : Fact S x → R) (no : (Fact S x → Empty) → R) : R :=
+  match dec x with
+  | isTrue h => yes ⟨h⟩
+  | isFalse h => no (fun f => False.elim (h f.down))
+
+{{obstruction}}
+  constructor
+  · intro h
+    let c := (least S).1
+    let result := Obstruction.VerumCertificate.checked V (List V) [] List.cons Slot
+      (Root S) (Rule S) (Fact S) Empty (fun _ e => e.elim)
+      (fun _ m => nomatch m) Slot.head Slot.tail split lists
+      (fun x r => ⟨c.1 x r.down⟩)
+      (fun x ps r all => ⟨c.2 x ps r.down fun y m =>
+        (slotOf m).elim fun pos => (all y pos).down⟩)
+      (test S dec) v (fun proof => False.elim (h proof.down))
+    refine ⟨fun x => Nonempty (result.1 x), ⟨result.2.1⟩, ?_⟩
+    rintro x ⟨hx⟩
+    let blockedHere := result.2.2 x hx
+    refine ⟨fun r => (blockedHere.1 ⟨r⟩).elim, fun ps rule => ?_⟩
+    let witness := blockedHere.2 ps ⟨rule⟩
+    exact ⟨witness.1, erase witness.2.1, ⟨witness.2.2⟩⟩
+  · rintro ⟨C,member,blockedC⟩
+    exact no_bootstrap S C blockedC v member
+
+private def first (x : V) : ∀ ps, Rule S x ps → (y : V) × Slot ps y
+  | [], r => False.elim (S.inhabited r.down rfl)
+  | y :: ys, _ => ⟨y,.head y ys⟩
+
+{{no_roots}}
+  intro g
+  obtain ⟨tree⟩ := (represented S v).mp g
+  exact (NoRoots.VerumCertificate.checked V (List V) Slot (Root S) (Rule S) (Derivation S)
+    Empty (closure S).2.2 (first S) (fun x r => False.elim (h x r.down)) v tree).elim
+
+-- Keep every original rule. A second kind of rule for a marked x asks
+-- for *all* lower marked vertices. It is admissible by justified, and
+-- its premise family can be infinite. No choice of a particular rule
+-- is needed to build this family in Type.
+private abbrev Premises (V : Type) := Sum (List V) V
+
+private def needs (P : V → Prop) (rank : V → Nat) : Premises V → V → Type
+  | .inl ps, y => Slot ps y
+  | .inr x, y => PLift (P y ∧ rank y < rank x)
+
+private def license (P : V → Prop) (x : V) : Premises V → Type
+  | .inl ps => Rule S x ps
+  | .inr y => PLift (P x ∧ x = y)
+
+private abbrev Extended (P : V → Prop) (rank : V → Nat) :=
+  Derives S (needs P rank) (license S P)
+
+private theorem preserves (P : V → Prop) (rank : V → Nat) (h : justified S P rank)
+    (x : V) : grounded S x ↔ Nonempty (Extended S P rank x) := by
+  constructor
+  · apply (least S).2 (fun y => Nonempty (Extended S P rank y)) _ x
+    refine ⟨fun y r => ⟨.root y ⟨r⟩⟩, fun y ps r all => ?_⟩
+    obtain ⟨a⟩ := gather (Extended S P rank) ps all
+    exact ⟨.step y (.inl ps) ⟨r⟩ a⟩
+  · rintro ⟨t⟩
+    let c := (least S).1
+    have consume : ∀ y ps, license S P y ps →
+        (∀ z, needs P rank ps z → Fact S z) → Fact S y := by
+      intro y ps r all
+      refine ⟨?_⟩
+      cases ps with
+      | inl xs =>
+        exact c.2 y xs r.down fun z m =>
+          (slotOf m).elim fun s => (all z s).down
+      | inr v =>
+        obtain ⟨hy,eq⟩ := r.down
+        subst v
+        rcases h y hy with root | ⟨xs,rule,children⟩
+        · exact c.1 y root
+        · exact c.2 y xs rule fun z m => (all z ⟨children z m⟩).down
+    exact (fold S (Fact S) (fun y r => ⟨c.1 y r.down⟩) consume x t).down
+
+private abbrev Less (i j : Nat) := PLift (i < j)
+
+private def smaller (rank : V → Nat) (P : V → Type)
+    (step : ∀ x, (∀ y, Less (rank y) (rank x) → P y) → P x) : ∀ x, P x :=
+  (InvImage.wf rank Nat.lt_wfRel.wf).fix (C := P)
+    fun x ih => step x fun y lt => ih y lt.down
+
+{{certificate}}
+  intro v
+  have close : ∀ x ps, license S P x ps →
+      (∀ y, needs P rank ps y → Flag P y) → Flag P x := by
+    intro x ps r all
+    cases ps with
+    | inl xs =>
+      exact ⟨complete.2 x xs r.down fun y m =>
+        (slotOf m).elim fun s => (all y s).down⟩
+    | inr y => exact ⟨r.down.1⟩
+  let checkedProof := Rank.VerumCertificate.checked V (Premises V) (needs P rank)
+    (Root S) (license S P) (Extended S P rank) (Flag P) Nat rank Less
+    (smaller rank) Derives.root Derives.step (fold S)
+    (fun x _ b _ fire => fire (.inr x) ⟨b.down,rfl⟩
+      (fun _ m => ⟨m.down.1⟩) (fun _ m => ⟨m.down.2⟩))
+    (fun x r => ⟨complete.1 x r.down⟩) close v
+  have eq := preserves S P rank sound v
+  exact ⟨fun m => eq.mpr ⟨checkedProof.1 ⟨m⟩⟩,
+    fun g => (eq.mp g).elim fun d => (checkedProof.2 d).down⟩
+
+end GSTGrounding
+#print axioms GSTGrounding.certificate
+
+#print axioms GSTGrounding.common_stage
+#print axioms GSTGrounding.least
+#print axioms GSTGrounding.no_bootstrap
+#print axioms GSTGrounding.obstruction
+#print axioms GSTGrounding.no_roots
