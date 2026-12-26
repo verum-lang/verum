@@ -732,24 +732,24 @@ public type DnsRecord is
     | A(Ipv4Addr)                              // IPv4 address
     | AAAA(Ipv6Addr)                           // IPv6 address
     | CNAME(Text)                              // Canonical name
-    | MX { priority: Int, exchange: Text }     // Mail exchange
+    | MX { public priority: Int, public exchange: Text }     // Mail exchange
     | TXT(Text)                                // Text record
     | NS(Text)                                 // Name server
     | PTR(Text)                                // Pointer (reverse DNS)
     | SRV {                                    // Service record
-        priority: Int,
-        weight: Int,
-        port: Int,
-        target: Text,
+        public priority: Int,
+        public weight: Int,
+        public port: Int,
+        public target: Text,
     }
     | SOA {                                    // Start of authority
-        mname: Text,
-        rname: Text,
-        serial: Int,
-        refresh: Int,
-        retry: Int,
-        expire: Int,
-        minimum: Int,
+        public mname: Text,
+        public rname: Text,
+        public serial: Int,
+        public refresh: Int,
+        public retry: Int,
+        public expire: Int,
+        public minimum: Int,
     };
 
 implement DnsRecord {
@@ -797,9 +797,9 @@ implement Debug for DnsRecord {
 /// DNS record with TTL information.
 public type DnsRecordEntry is {
     /// The DNS record data.
-    record: DnsRecord,
+    public record: DnsRecord,
     /// Time-to-live in seconds.
-    ttl: Int,
+    public ttl: Int,
 };
 
 /// DNS record type for queries.
