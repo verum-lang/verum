@@ -38,6 +38,7 @@ struct Plan {
     payload: Maybe<Reg>,
     after_use: u32,
     distance: u64,
+    direct_operand: Maybe<u16>,
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +52,7 @@ struct Ticket {
     arity: u32,
     after_use: u32,
     due: u64,
+    direct_operand: Maybe<u16>,
 }
 
 #[derive(Default)]
@@ -197,6 +199,7 @@ pub(super) fn produced(
         arity,
         after_use: plan.after_use,
         due,
+        direct_operand: plan.direct_operand,
     });
 }
 
@@ -227,6 +230,16 @@ pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, ari
         || frame.reg_base != t.base
         || frame.pc != t.after_use
         || state.get_reg(reg).to_bits() != t.bits
+    {
+        return;
+    }
+    // The plan stores only an obligation, never a cached permission.
+    // Check it at the release point, including after a reset or a cold miss.
+    if let Some(pc) = t.direct_operand
+        && (frame.operand_end != u32::MAX
+            || !super::dispatch_table::handlers::direct_calls::Sites::reads_only_arguments(
+                state, t.caller, pc,
+            ))
     {
         return;
     }
@@ -292,7 +305,7 @@ fn prove(module: &VbcModule, site: Site) -> Maybe<Plan> {
             Instruction::Ret { value }
                 if value == last && payload.is_some() == (site.arity == 1) =>
             {
-                let (end, reads) = consumer::last_use(
+                let (end, reads, direct_operand) = consumer::last_use(
                     module,
                     caller,
                     site.resume as usize,
@@ -304,6 +317,7 @@ fn prove(module: &VbcModule, site: Site) -> Maybe<Plan> {
                     payload,
                     after_use: u32::try_from(end).ok()?,
                     distance: distance + reads,
+                    direct_operand,
                 });
             }
             _ => return None,

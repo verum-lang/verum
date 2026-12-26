@@ -57,7 +57,7 @@ fn unresolved_xmod_call(
 }
 
 const IV_UNKNOWN: u8 = 0;
-const IV_NONE: u8 = 1;
+pub(super) const IV_NONE: u8 = 1;
 const IV_WRAPPER_ONLY: u8 = 2;
 
 /// Call function: `dst = fn(args...)`

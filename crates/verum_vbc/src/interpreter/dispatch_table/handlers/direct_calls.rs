@@ -81,6 +81,32 @@ impl Sites {
         (saved == site).then_some(body)
     }
 
+    /// A last-use proof may cross a plain Call only if this exact site
+    /// already entered an ordinary frame. A target ID or a prior invocation
+    /// in a different image cannot rule out implicit intercept arguments.
+    /// Match handle_call without warming a site or changing its verdict.
+    pub(in crate::interpreter) fn reads_only_arguments(
+        state: &InterpreterState,
+        caller: FunctionId,
+        operand_pc: u16,
+    ) -> bool {
+        let sites = &state.direct_calls;
+        sites.owner.as_ptr() == Arc::as_ptr(&state.module)
+            && !crate::interpreter::env_flags::is_set(
+                crate::interpreter::env_flags::Flag::TraceCalls,
+            )
+            && sites
+                .lookup(Site {
+                    caller,
+                    pc: u32::from(operand_pc),
+                    limit: u32::MAX,
+                })
+                .is_some_and(|body| {
+                    state.intercept_verdicts.get(body.target.0 as usize)
+                        == Some(&super::calls::IV_NONE)
+                })
+    }
+
     pub(super) fn remember(&mut self, module: &VbcModule, site: Site, body: Body) {
         let caller = site.caller.0 as usize;
         if caller >= MAX_WORDS || self.bodies.len() >= MAX_BODIES {

@@ -151,16 +151,12 @@ impl Step {
         Some(step)
     }
 
-    fn observes(&self, reg: Reg) -> bool {
+    fn reads_explicitly(&self, reg: Reg) -> bool {
         self.reads.contains(&Some(reg))
             || self.args.is_some_and(|range| {
-                // Ordinary and dynamic intercepts can read implicit positions.
-                // Only a proven entry into a method frame has this exact ABI.
-                !self.exact_call
-                    || reg
-                        .0
-                        .checked_sub(range.start.0)
-                        .is_some_and(|i| i < u16::from(range.count))
+                reg.0
+                    .checked_sub(range.start.0)
+                    .is_some_and(|i| i < u16::from(range.count))
             })
     }
 }
@@ -255,7 +251,7 @@ impl<'a> Body<'a> {
     // The predicate rejects an observation, continues on a live slot and
     // stops on a definite overwrite. Seed ALL handlers, even those installed
     // before the call. A fault before a write can bypass that write.
-    fn walk(&self, start: usize, follow: impl Fn(&Step) -> Maybe<bool>) -> Maybe<()> {
+    fn walk(&self, start: usize, mut follow: impl FnMut(&Step) -> Maybe<bool>) -> Maybe<()> {
         let mut seen = vec![false; self.steps.len()];
         let mut pending = List::new();
         let mut enqueue = |pending: &mut List<usize>, index: usize| -> Maybe<()> {
@@ -322,7 +318,7 @@ pub(super) fn last_use(
     reg: Reg,
     tag: u32,
     arity: usize,
-) -> Maybe<(usize, u64)> {
+) -> Maybe<(usize, u64, Maybe<u16>)> {
     let body = Body::read(module, caller)?;
     if body.steps.iter().any(|step| step.receiver == Some(reg)) {
         return None;
@@ -372,12 +368,23 @@ pub(super) fn last_use(
         }
         _ => return None,
     };
+    let mut direct_operand = None;
     body.walk(start, |step| {
         // Reads precede any destination store, including overlapping calls.
-        if step.observes(reg) {
+        if step.reads_explicitly(reg) {
             return None;
+        }
+        if step.args.is_some() && !step.exact_call {
+            // Only Call and CallM have ranges in our closed vocabulary.
+            // No unbound method, and at most one plain Call across the
+            // entire graph (including handlers). Record its operand PC
+            // so the live dispatcher can rule out implicit reads.
+            if step.receiver.is_some() || direct_operand.is_some() {
+                return None;
+            }
+            direct_operand = Some(u16::try_from(step.pc.checked_add(1)?).ok()?);
         }
         Some(step.writes != Some(reg))
     })?;
-    Some((pc, count))
+    Some((pc, count, direct_operand))
 }

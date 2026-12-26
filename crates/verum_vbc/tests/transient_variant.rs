@@ -432,3 +432,192 @@ fn the_next_bound_method_overwrites_the_slot_on_the_back_edge() {
     // Keep the cell, release exactly two distinct allocation generations.
     check(Path::Loop, true, 73, 29, 3, 2);
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Follow {
+    Plain,
+    Empty,
+    Overwrite,
+    Overlap,
+    Second,
+    Intercept,
+    Handler,
+}
+
+fn across_call(follow: Follow, strict: bool) -> Interpreter {
+    let mut module = VbcModule::new("liveness".into());
+    let path = if follow == Follow::Empty {
+        Path::Empty
+    } else {
+        Path::Present
+    };
+    declarations(&mut module, path);
+    let mut main = FunctionDescriptor::new(module.intern_string("liveness.start"));
+    main.return_type = INT;
+    let mut ops = List::from_iter([
+        I::LoadI {
+            dst: Reg(0),
+            value: 73,
+        },
+        I::Call {
+            dst: Reg(2),
+            func_id: 1,
+            args: RegRange::new(Reg(0), 1),
+        },
+        I::IsVar {
+            dst: Reg(3),
+            value: Reg(2),
+            tag: 0,
+        },
+        I::JmpIf {
+            cond: Reg(3),
+            offset: 3,
+        },
+        I::GetVariantData {
+            dst: Reg(4),
+            variant: Reg(2),
+            field: 0,
+        },
+        I::Jmp { offset: 2 },
+        I::LoadI {
+            dst: Reg(4),
+            value: -17,
+        },
+    ]);
+    if follow == Follow::Handler {
+        ops.push(I::TryBegin { handler_offset: 4 });
+    }
+    let overlap = follow == Follow::Overlap;
+    let result = if overlap || follow == Follow::Overwrite {
+        Reg(2)
+    } else {
+        Reg(5)
+    };
+    let invoke = || I::Call {
+        dst: result,
+        func_id: 2,
+        args: RegRange::new(if overlap { Reg(2) } else { Reg(4) }, 1),
+    };
+    ops.push(invoke());
+    if follow == Follow::Second {
+        ops.push(invoke());
+    }
+    if follow == Follow::Handler {
+        ops.push(I::TryEnd);
+    }
+    ops.push(I::Ret { value: result });
+    if follow == Follow::Handler {
+        // A throw from the ordinary call could bypass its destination.
+        ops.push(I::GetVariantData {
+            dst: Reg(4),
+            variant: Reg(2),
+            field: 0,
+        });
+        ops.push(I::Ret { value: Reg(4) });
+    }
+    add(&mut module, main, ops);
+    producer(&mut module, path);
+
+    let mut callee =
+        FunctionDescriptor::new(module.intern_string(if follow == Follow::Intercept {
+            // The wrapper can depend on the carrier even when this invocation
+            // falls through to the source body.
+            "Heap.into_raw"
+        } else {
+            "liveness.forward"
+        }));
+    callee.return_type = INT;
+    callee.params.push(ParamDescriptor {
+        name: module.intern_string("argument"),
+        type_ref: if overlap {
+            TypeRef::Concrete(STEP)
+        } else {
+            INT
+        },
+        ..Default::default()
+    });
+    let mut body = List::new();
+    if overlap {
+        // The argument read occurs before the same slot receives the result.
+        body.push(I::GetVariantData {
+            dst: Reg(0),
+            variant: Reg(0),
+            field: 0,
+        });
+    }
+    body.push(I::Ret { value: Reg(0) });
+    add(&mut module, callee, body);
+    let mut vm = if strict {
+        InterpreterImage::decode(&serialize_module(&module).unwrap())
+            .unwrap()
+            .instantiate(InterpreterConfig::default())
+            .unwrap()
+    } else {
+        Interpreter::try_new(module.into()).unwrap()
+    };
+    vm.run_global_ctors().unwrap();
+    vm
+}
+
+fn consume_then_call(vm: &mut Interpreter, freed: u64) -> (i64, u64) {
+    let initial = vm.state.heap.stats().clone();
+    let live = vm.state.heap.object_count();
+    let before = vm.state.global_instruction_count;
+    let value = vm.execute_function(FunctionId(0)).unwrap();
+    let heap = &vm.state.heap;
+    assert_eq!(heap.stats().total_allocs - initial.total_allocs, 1);
+    assert_eq!(heap.stats().total_frees - initial.total_frees, freed);
+    assert_eq!(heap.object_count(), live + 1 - freed as usize);
+    (
+        value.try_as_i64().unwrap(),
+        vm.state.global_instruction_count - before,
+    )
+}
+
+#[test]
+fn a_direct_call_needs_live_site_evidence_on_every_entry() {
+    for follow in [Follow::Plain, Follow::Empty, Follow::Overwrite] {
+        let mut strict = across_call(follow, true);
+        let mut ordinary = across_call(follow, false);
+        let expected = if follow == Follow::Empty {
+            (-17, 10)
+        } else {
+            (73, 14)
+        };
+        for freed in [0, 1, 1] {
+            assert_eq!(consume_then_call(&mut ordinary, 0), expected, "{follow:?}");
+            assert_eq!(
+                consume_then_call(&mut strict, freed),
+                expected,
+                "{follow:?}"
+            );
+        }
+        // A surviving control-flow plan must not retain call authority.
+        strict.reset();
+        assert_eq!(consume_then_call(&mut strict, 0), expected);
+        assert_eq!(consume_then_call(&mut strict, 1), expected);
+        strict.state.module = std::sync::Arc::new((*strict.state.module).clone());
+        assert_eq!(consume_then_call(&mut strict, 0), expected);
+    }
+}
+
+#[test]
+fn implicit_observers_and_escaping_arguments_keep_the_owner_even_when_warm() {
+    for (follow, steps) in [
+        (Follow::Overlap, 15),
+        (Follow::Second, 16),
+        (Follow::Intercept, 14),
+        (Follow::Handler, 16),
+    ] {
+        let mut strict = across_call(follow, true);
+        let mut ordinary = across_call(follow, false);
+        for _ in 0..3 {
+            assert_eq!(
+                consume_then_call(&mut ordinary, 0),
+                (73, steps),
+                "{follow:?}"
+            );
+            assert_eq!(consume_then_call(&mut strict, 0), (73, steps), "{follow:?}");
+        }
+    }
+}
