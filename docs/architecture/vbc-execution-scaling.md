@@ -87,6 +87,41 @@ format specifications, argument evaluation order, failures, and
 cold and cached runs. Compare both compiler tiers against the
 [archive dispatch contract](archive-dispatch-coverage.md).
 
+### What explicit imports add
+
+A second comparison held the output and argument constant and varied
+how the two values were obtained. All four cases used interpolation.
+For each input, invoke the executable directly with the script path and
+one argument, `"hello, script"`. The two-import input was
+
+```verum
+#!/usr/bin/env verum
+mount core.math.integers.{gcd};
+mount core.shell.script.{args};
+let words = args();
+let n = gcd(54, 24);
+println(f"{words[0]} {n}");
+```
+
+For the integer control, omit its mount and use `let n = 6;`. For the
+text control, omit its mount, bind `let word = "hello, script";` and
+interpolate `word`. The four cases ran in separate homes, with one cold
+process followed by eight fresh processes per case. The same payload
+remained on disk across those eight repeats. The route-checked comparison
+above uses a different command and records the CLI's own route markers.
+
+| Sources of values | Functions | Raw bytes | Cold CPU ms | Repeat CPU ms | Repeat RSS MiB |
+|---|---:|---:|---:|---:|---:|
+| Local values | 9,805 | 45,609,625 | 2,501 | 319 | 248.8 |
+| Integer from gcd | 10,559 | 53,626,981 | 3,004 | 368 | 297.7 |
+| Text from args | 12,569 | 61,219,353 | 4,908 | 413 | 335.6 |
+| Both | 13,293 | 69,134,081 | 5,576 | 493 | 378.4 |
+
+This establishes a large baseline before either mount. Changing the
+source of a value also changes calls, indexing and cleanup. The deltas
+cannot be attributed solely to loading the two named functions.
+Recheck all four cases after narrowing formatting dependencies.
+
 ## What the loader pays for
 
 These are independent measurements of optimized VBC at `390ab35e1` using
