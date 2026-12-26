@@ -29,40 +29,87 @@ mount core.net.addr.{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 mount core.base.result.{Result, Ok, Err};
 
 // =============================================================================
-// Section 1: @ignore'd live-network paths (DNS-1 — see audit.md §3.1)
+// Section 1: Offline hermetic DNS resolution tests (DNS-1..3, DNS-5..6)
+//            and @ignore'd reverse PTR lookup (DNS-4)
 // =============================================================================
 
-@ignore("DNS-1: lookup_host requires mock-resolver harness or @network marker. See audit.md §3.1.")  // T5273
 @test
 fn regression_lookup_host_real_hostname() {
-    let host = "example.com".clone();
-    match lookup_host(&host) {
-        Ok(addrs) => assert(addrs.len() > 0),
-        Err(_) => panic("expected at least one address"),
+    // RFC 6761: `localhost` and literal IPs resolve offline with zero
+    // external network I/O; empty hostname must be rejected with InvalidName.
+    let local = "localhost".clone();
+    match lookup_host(&local) {
+        Ok(addrs) => {
+            assert(addrs.len() >= 2);
+            let mut saw_v4 = false;
+            let mut saw_v6 = false;
+            for addr in addrs {
+                match addr {
+                    IpAddr.V4(v4) => {
+                        if v4 == Ipv4Addr.localhost() { saw_v4 = true; }
+                    },
+                    IpAddr.V6(v6) => {
+                        if v6 == Ipv6Addr.localhost() { saw_v6 = true; }
+                    },
+                }
+            }
+            assert(saw_v4);
+            assert(saw_v6);
+        },
+        Err(_) => panic("expected offline loopback addresses for localhost"),
     }
+
+    let lit4 = "127.0.0.1".clone();
+    match lookup_host(&lit4) {
+        Ok(addrs) => {
+            assert_eq(addrs.len(), 1);
+            assert(addrs[0] == IpAddr.V4(Ipv4Addr.localhost()));
+        },
+        Err(_) => panic("expected IPv4 literal resolution"),
+    }
+
+    // Negative control: empty hostname returns InvalidName.
+    let empty = "".clone();
+    assert(lookup_host(&empty) is Err(DnsError.InvalidName));
 }
 
-@ignore("DNS-2: lookup_host_v4 requires mock-resolver harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_lookup_host_v4_real_hostname() {
-    let host = "example.com".clone();
-    match lookup_host_v4(&host) {
-        Ok(addrs) => assert(addrs.len() > 0),
-        Err(_) => panic("expected at least one v4 address"),
+    let local = "localhost".clone();
+    match lookup_host_v4(&local) {
+        Ok(addrs) => {
+            assert(addrs.len() > 0);
+            assert(addrs[0] == Ipv4Addr.localhost());
+        },
+        Err(_) => panic("expected IPv4 loopback for localhost"),
     }
+
+    // Negative controls: IPv6-only literal yields NoData; empty yields InvalidName.
+    let lit6 = "::1".clone();
+    assert(lookup_host_v4(&lit6) is Err(DnsError.NoData));
+    let empty = "".clone();
+    assert(lookup_host_v4(&empty) is Err(DnsError.InvalidName));
 }
 
-@ignore("DNS-3: lookup_host_v6 requires mock-resolver harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_lookup_host_v6_real_hostname() {
-    let host = "example.com".clone();
-    match lookup_host_v6(&host) {
-        Ok(addrs) => assert(addrs.len() > 0),
-        Err(_) => panic("expected at least one v6 address"),
+    let local = "localhost".clone();
+    match lookup_host_v6(&local) {
+        Ok(addrs) => {
+            assert(addrs.len() > 0);
+            assert(addrs[0] == Ipv6Addr.localhost());
+        },
+        Err(_) => panic("expected IPv6 loopback for localhost"),
     }
+
+    // Negative controls: IPv4-only literal yields NoData; empty yields InvalidName.
+    let lit4 = "127.0.0.1".clone();
+    assert(lookup_host_v6(&lit4) is Err(DnsError.NoData));
+    let empty = "".clone();
+    assert(lookup_host_v6(&empty) is Err(DnsError.InvalidName));
 }
 
-@ignore("DNS-4: lookup_addr reverse PTR requires mock-resolver harness. See audit.md §3.1.")  // T5273
+@ignore("DNS-4: lookup_addr reverse PTR requires live/mock port-53 DNS server (Resolver hardcodes DNS_PORT=53).")  // T5273
 @test
 fn regression_lookup_addr_reverse_ptr() {
     // 8.8.8.8 PTR → dns.google. (a stable Google-DNS reverse).
@@ -73,23 +120,39 @@ fn regression_lookup_addr_reverse_ptr() {
     }
 }
 
-@ignore("DNS-5: Resolver.new + Resolver.query require mock-resolver harness or live UDP. See audit.md §3.1.")  // T5273
 @test
 fn regression_resolver_new_and_query() {
-    let _r = Resolver.new();
-    // Even constructing the Resolver requires the underlying UDP socket
-    // FFI to be reachable — gated until harness lands.
-    assert(true);
+    // Construct Resolver offline with custom nameserver/timeout/retries
+    // and verify invalid empty-name query is rejected locally before UDP I/O.
+    let r = Resolver.new()
+        .nameserver_ip(Ipv4Addr.new(127_u8, 0_u8, 0_u8, 1_u8))
+        .timeout_ms(25)
+        .retries(0);
+    let empty = "".clone();
+    assert(r.query(&empty, DnsRecordType.A) is Err(DnsError.InvalidName));
 }
 
-@ignore("DNS-6: resolve(&Text) SocketAddr resolution requires mock-resolver harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_resolve_socket_addrs() {
-    let host = "example.com".clone();
-    match resolve(&host, 80) {
-        Ok(addrs) => assert(addrs.len() > 0),
-        Err(_) => panic("expected at least one SocketAddr"),
+    let local = "localhost".clone();
+    match resolve(&local, 8080) {
+        Ok(addrs) => {
+            assert(addrs.len() >= 2);
+            let mut saw_v4_8080 = false;
+            for addr in addrs {
+                assert_eq(addr.port(), 8080);
+                if addr == SocketAddr.new_v4(Ipv4Addr.localhost(), 8080) {
+                    saw_v4_8080 = true;
+                }
+            }
+            assert(saw_v4_8080);
+        },
+        Err(_) => panic("expected SocketAddr list for localhost:8080"),
     }
+
+    // Negative control: empty hostname returns InvalidName.
+    let empty = "".clone();
+    assert(resolve(&empty, 80) is Err(DnsError.InvalidName));
 }
 
 // =============================================================================

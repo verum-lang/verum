@@ -20,6 +20,18 @@ mount core.net.quic.version.{VERSION_NEGOTIATION, VERSION_1, VERSION_2,
                               is_supported, is_greased};
 mount core.net.quic.error.{TransportErrorCode, ApplicationErrorCode, QuicError};
 mount core.net.quic.frame.{QuicFrame, StreamFlags, FrameError, encode_frame, decode_frame};
+mount core.net.quic.transport_params.{
+    TransportParams, TpError,
+    encode as encode_transport_params,
+    decode as decode_transport_params,
+};
+mount core.net.quic.connection_id.{ConnectionId};
+mount core.net.quic.multipath.{
+    PathId, PerPathState, PathSet,
+    MultipathScheduler, RoundRobinScheduler, WeightedScheduler, LowestRttScheduler,
+    MP_NEW_PATH_FRAME_TYPE, MP_RETIRE_PATH_FRAME_TYPE,
+    MP_ACK_FRAME_TYPE, MP_ACK_ECN_FRAME_TYPE,
+};
 
 // =============================================================================
 // Section 1: Active LOCK-IN pins — QUIC version constants
@@ -106,7 +118,6 @@ fn regression_quic_v1_is_supported_pinned() {
 // Section 4: @ignore'd functional pins — QUIC-1 codec + state machine
 // =============================================================================
 
-@ignore("T5273: check padding wire bytes, offsets and truncation on both tiers")
 @test
 fn regression_quic_frame_padding_round_trip() {
     // PADDING=0x00. Encode a PaddingRun(N) -> N x 0x00 bytes,
@@ -133,7 +144,6 @@ fn regression_quic_frame_padding_round_trip() {
     assert(decode_frame(bytes.as_slice(), 10) is Err(FrameError.Truncated));
 }
 
-@ignore("T5273: check ACK ranges and ECN counters on both tiers")
 @test
 fn regression_quic_ack_frame_with_ecn_round_trip() {
     // ACK_ECN for packets 8..10 and 4..5, with three distinct counters.
@@ -165,15 +175,65 @@ fn regression_quic_connection_state_machine_dispatch() {
     assert(true);
 }
 
-@ignore("QUIC-1: Transport-parameter codec round-trip (RFC 9000 §18) deferred. See audit.md §3.1.")  // T5273
 @test
 fn regression_quic_transport_parameter_codec_round_trip() {
     // RFC 9000 §18 — TransportParams encode + decode via varint codec.
-    // The 19 well-known parameter IDs (0x00-0x10 + 0x20 +
-    // 0x2ab2) live in `transport_params.vr` as module-private consts;
-    // round-trip pinning requires either re-exporting them or testing
-    // through the encode/decode API.
-    assert(true);
+    let client = TransportParams.client_defaults();
+    assert(client.bounds_ok());
+    let mut client_wire: List<Byte> = [];
+    encode_transport_params(&client, &mut client_wire);
+    assert(client_wire.len() > 0);
+
+    let decoded_client = decode_transport_params(client_wire.as_slice()).unwrap();
+    assert(decoded_client.bounds_ok());
+    let mut re_encoded_client: List<Byte> = [];
+    encode_transport_params(&decoded_client, &mut re_encoded_client);
+    assert_eq(re_encoded_client.len(), client_wire.len());
+    let mut i = 0;
+    while i < client_wire.len() {
+        assert_eq(re_encoded_client[i], client_wire[i]);
+        i = i + 1;
+    }
+
+    // Server defaults must encode to a distinct canonical byte sequence
+    // and survive encode -> decode -> encode identically.
+    let server = TransportParams.server_defaults();
+    assert(server.bounds_ok());
+    let mut server_wire: List<Byte> = [];
+    encode_transport_params(&server, &mut server_wire);
+    assert(server_wire.len() > 0);
+    let decoded_server = decode_transport_params(server_wire.as_slice()).unwrap();
+    assert(decoded_server.bounds_ok());
+    let mut re_encoded_server: List<Byte> = [];
+    encode_transport_params(&decoded_server, &mut re_encoded_server);
+    assert_eq(re_encoded_server.len(), server_wire.len());
+    let mut j = 0;
+    while j < server_wire.len() {
+        assert_eq(re_encoded_server[j], server_wire[j]);
+        j = j + 1;
+    }
+
+    // RFC 9000 §18: unknown / greased parameter IDs (e.g. 0x1b, len 2)
+    // must be ignored rather than failing decode.
+    let greased: List<Byte> = [0x1b_u8, 0x02_u8, 0xde_u8, 0xad_u8];
+    assert(decode_transport_params(greased.as_slice()).is_ok());
+
+    // Negative controls:
+    // 1. Truncated length-prefixed payload must fail with Truncated.
+    let truncated: List<Byte> = [0x01_u8, 0x04_u8, 0x00_u8];
+    assert(decode_transport_params(truncated.as_slice()) is Err(TpError.Truncated));
+
+    // 2. Duplicate parameter ID (0x01 twice) must fail with InvalidValue.
+    let duplicate: List<Byte> = [0x01_u8, 0x01_u8, 0x0a_u8, 0x01_u8, 0x01_u8, 0x0a_u8];
+    assert(decode_transport_params(duplicate.as_slice()) is Err(TpError.InvalidValue(_)));
+
+    // 3. ack_delay_exponent (0x0a) = 21 (> 20) violates RFC 9000 §18.2.
+    let bad_exponent: List<Byte> = [0x0a_u8, 0x01_u8, 21_u8];
+    assert(decode_transport_params(bad_exponent.as_slice()) is Err(TpError.InvalidValue(_)));
+
+    // 4. max_udp_payload_size (0x03) = 16 (< 1200) violates RFC 9000 §18.2.
+    let bad_mtu: List<Byte> = [0x03_u8, 0x01_u8, 16_u8];
+    assert(decode_transport_params(bad_mtu.as_slice()) is Err(TpError.InvalidValue(_)));
 }
 
 @ignore("QUIC-2: RFC 9369 v2 dual-stack handshake support gated on stdlib. See audit.md §3.2.")  // T5273
@@ -185,10 +245,82 @@ fn regression_quic_v2_handshake_negotiation() {
     assert(true);
 }
 
-@ignore("QUIC-1: Multipath QUIC scheduler + path validation gated on harness. See audit.md §3.3.")  // T5273
 @test
 fn regression_quic_multipath_scheduler_round_trip() {
-    // IETF Multipath QUIC extension partial impl in multipath.vr.
-    // End-to-end multipath frame dispatch covered at L2 specs.
-    assert(true);
+    // draft-ietf-quic-multipath-21: PathSet + RoundRobin / Weighted / LowestRtt
+    // schedulers, path validation/retirement transitions, and empty/all-retired
+    // negative controls.
+    assert_eq(MP_NEW_PATH_FRAME_TYPE, 0x15228c00_u64);
+    assert_eq(MP_RETIRE_PATH_FRAME_TYPE, 0x15228c01_u64);
+    assert_eq(MP_ACK_FRAME_TYPE, 0x15228c02_u64);
+    assert_eq(MP_ACK_ECN_FRAME_TYPE, 0x15228c03_u64);
+
+    let paths = PathSet.new();
+    let rr = RoundRobinScheduler.new();
+    let wrr = WeightedScheduler.new();
+    let lrtt = LowestRttScheduler.new();
+
+    // Negative control: empty PathSet yields Maybe.None for all three schedulers.
+    assert(rr.next_path(&paths).is_none());
+    assert(wrr.next_path(&paths).is_none());
+    assert(lrtt.next_path(&paths).is_none());
+
+    let cid0 = ConnectionId.from_bytes(&[0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8]).unwrap();
+    let cid0_peer = ConnectionId.from_bytes(&[0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8]).unwrap();
+    let cid1 = ConnectionId.from_bytes(&[0x11_u8, 0x12_u8, 0x13_u8, 0x14_u8]).unwrap();
+    let cid1_peer = ConnectionId.from_bytes(&[0x11_u8, 0x12_u8, 0x13_u8, 0x14_u8]).unwrap();
+    let p0 = PerPathState.new(PathId.new(0_u64), cid0, cid0_peer).with_weight(3);
+    let p1 = PerPathState.new(PathId.new(1_u64), cid1, cid1_peer).with_weight(1);
+
+    // Per-path PN-space monotonic allocation and EWMA RTT sample update.
+    assert_eq(p0.allocate_pn(), 0);
+    assert_eq(p0.allocate_pn(), 1);
+    assert(!p0.is_validated());
+    p0.record_rtt_sample(20_000);   // pulls p0 below initial 333ms
+    p1.record_rtt_sample(800_000);  // pulls p1 above initial 333ms
+    assert(p0.smoothed_rtt().as_micros() < p1.smoothed_rtt().as_micros());
+
+    paths.add(p0);
+    paths.add(p1);
+    assert_eq(paths.count(), 2);
+    assert_eq(paths.active_count(), 2);
+    assert_eq(paths.index_of(PathId.new(1_u64)), 1);
+    assert_eq(paths.index_of(PathId.new(99_u64)), -1);
+    paths.validate(PathId.new(0_u64));
+
+    // RoundRobin alternates 0, 1, 0.
+    assert_eq(rr.next_path(&paths).unwrap().raw(), 0_u64);
+    assert_eq(rr.next_path(&paths).unwrap().raw(), 1_u64);
+    assert_eq(rr.next_path(&paths).unwrap().raw(), 0_u64);
+
+    // LowestRtt picks path 0 while both are active.
+    assert_eq(lrtt.next_path(&paths).unwrap().raw(), 0_u64);
+
+    // WeightedScheduler (weight 3 vs 1) picks path 0 more often over 4 picks.
+    let mut p0_picks = 0;
+    let mut p1_picks = 0;
+    let mut k = 0;
+    while k < 4 {
+        if wrr.next_path(&paths).unwrap().raw() == 0_u64 {
+            p0_picks = p0_picks + 1;
+        } else {
+            p1_picks = p1_picks + 1;
+        }
+        k = k + 1;
+    }
+    assert_eq(p0_picks, 3);
+    assert_eq(p1_picks, 1);
+
+    // Retiring path 0 forces LowestRtt and RoundRobin onto path 1.
+    paths.retire(PathId.new(0_u64));
+    assert_eq(paths.active_count(), 1);
+    assert_eq(lrtt.next_path(&paths).unwrap().raw(), 1_u64);
+    assert_eq(rr.next_path(&paths).unwrap().raw(), 1_u64);
+
+    // Retiring all paths yields Maybe.None across all schedulers.
+    paths.retire(PathId.new(1_u64));
+    assert_eq(paths.active_count(), 0);
+    assert(rr.next_path(&paths).is_none());
+    assert(wrr.next_path(&paths).is_none());
+    assert(lrtt.next_path(&paths).is_none());
 }

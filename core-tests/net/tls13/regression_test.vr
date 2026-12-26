@@ -19,16 +19,27 @@
 //
 // =============================================================================
 
+mount core.net.tls13.version.{ProtocolVersion, TLS_1_3, LEGACY_VERSION_TLS_1_2};
 mount core.net.tls13.{
-    ProtocolVersion, TLS_1_3, LEGACY_VERSION_TLS_1_2,
     CipherSuite, HashKind, AeadKind,
     NamedGroup,
     AlertLevel, AlertDescription, AlertRecord,
     ContentType,
     MAX_PLAINTEXT_SIZE, MAX_CIPHERTEXT_SIZE,
-    TlsError
+    TlsError,
+    SecretBytes, EarlySecret, AeadState, Tls13RecordError,
 };
 mount core.net.tls13.sig_scheme.{SignatureScheme};
+mount core.net.tls13.keyschedule.hkdf_label.{encode_hkdf_label, hkdf_expand_label};
+mount core.net.tls13.handshake.zero_rtt_antireplay.{ReplayConfig, ReplayCache};
+mount core.net.tls13.cert_compress.{
+    CertCompressionAlgorithm, CompressCertificate, CompressCertificateError,
+    CompressedCertificate, HST_COMPRESSED_CERTIFICATE,
+    encode_compress_certificate, decode_compress_certificate,
+    encode_compressed_certificate, decode_compressed_certificate,
+};
+mount core.time.instant.{Instant};
+mount core.time.duration.{Duration};
 mount core.net.tls13.handshake.extension.{
     EXT_SUPPORTED_GROUPS, EXT_SIGNATURE_ALGORITHMS, EXT_ALPN,
     EXT_SUPPORTED_VERSIONS, EXT_KEY_SHARE,
@@ -182,19 +193,19 @@ fn regression_tls13_sig_ecdsa_secp256r1_pinned_0x0403() {
 
 @test
 fn regression_tls13_protocol_version_tls13_pinned_0x0304() {
-    // RFC 8446 §4.1.3: TLS 1.3 = ProtocolVersion { 0x03, 0x04 }.
+    // RFC 8446 §4.1.3: TLS 1.3 = ProtocolVersion { 0x03, 0x04 } = 0x0304.
     // Used only inside the supported_versions extension; the wire
     // ProtocolVersion field stays at TLS 1.2 for compat.
-    assert_eq(TLS_1_3.major, 0x03_u8);
-    assert_eq(TLS_1_3.minor, 0x04_u8);
+    let v: ProtocolVersion = TLS_1_3;
+    assert_eq(v.to_u16(), 0x0304_u16);
 }
 
 @test
 fn regression_tls13_legacy_version_pinned_0x0303() {
     // RFC 8446 §4.1.2: legacy_version field MUST be 0x0303 (TLS 1.2)
     // on every TLS 1.3 ClientHello / ServerHello.
-    assert_eq(LEGACY_VERSION_TLS_1_2.major, 0x03_u8);
-    assert_eq(LEGACY_VERSION_TLS_1_2.minor, 0x03_u8);
+    let v: ProtocolVersion = LEGACY_VERSION_TLS_1_2;
+    assert_eq(v.to_u16(), 0x0303_u16);
 }
 
 @test
@@ -215,22 +226,135 @@ fn regression_tls13_max_ciphertext_size_pinned_16640() {
 // Section 7: @ignore'd functional pins — TLS13-1 handshake state machine
 // =============================================================================
 
-@ignore("TLS13-1: AeadState seal/open requires fixture key + harness. See audit.md §3.1.")  // T5273
 @test
 fn regression_tls13_aead_seal_open_round_trip() {
-    // RFC 8446 §5.2: AeadState.seal + AeadState.open round-trip with
-    // a known traffic-secret derived key + nonce + ContentType.
-    // Functional coverage at L2 specs.
-    assert(true);
+    // RFC 8446 §5.2: AeadState.seal + AeadState.open round-trip for
+    // AES-128-GCM and ChaCha20-Poly1305 with monotonic sequence counters,
+    // padding stripping, and tamper / bad-outer-type rejection.
+    let key16: List<Byte> = [
+        0xdb_u8, 0xcd_u8, 0xd1_u8, 0x31_u8, 0xd8_u8, 0xcc_u8, 0x22_u8, 0x15_u8,
+        0x79_u8, 0x76_u8, 0x46_u8, 0xaf_u8, 0x02_u8, 0xe1_u8, 0x27_u8, 0x87_u8,
+    ];
+    let iv12: [Byte; 12] = [
+        0x41_u8, 0xe2_u8, 0x93_u8, 0x8f_u8, 0x40_u8, 0x55_u8,
+        0x24_u8, 0x50_u8, 0x2c_u8, 0xff_u8, 0xd9_u8, 0xfc_u8,
+    ];
+    let mut tx = AeadState.new(AeadKind.Aes128Gcm, SecretBytes.from(key16.clone()), iv12);
+    let mut rx = AeadState.new(AeadKind.Aes128Gcm, SecretBytes.from(key16), iv12);
+    assert_eq(tx.seq(), 0_u64);
+    assert_eq(rx.seq(), 0_u64);
+
+    let msg: List<Byte> = [0x68_u8, 0x65_u8, 0x6c_u8, 0x6c_u8, 0x6f_u8, 0x2d_u8, 0x31_u8, 0x33_u8];
+    let wire = tx.seal(msg.as_slice(), ContentType.ApplicationData, 4).unwrap();
+    assert_eq(tx.seq(), 1_u64);
+    assert_eq(wire[0], ContentType.ApplicationData.to_u8());
+    assert_eq(wire[1], 0x03_u8);
+    assert_eq(wire[2], 0x03_u8);
+
+    // Negative control 1: tampered ciphertext byte must fail with AeadFailure
+    // without advancing rx.seq().
+    let mut tampered = wire.clone();
+    let last_idx = tampered.len() - 1;
+    tampered[last_idx] = tampered[last_idx] ^ 0x01_u8;
+    assert(rx.open(tampered.as_slice()) is Err(Tls13RecordError.AeadFailure));
+    assert_eq(rx.seq(), 0_u64);
+
+    // Negative control 2: wrong outer content type must fail with BadContentType.
+    let mut bad_ct = wire.clone();
+    bad_ct[0] = ContentType.Handshake.to_u8();
+    assert(rx.open(bad_ct.as_slice()) is Err(Tls13RecordError.BadContentType));
+    assert_eq(rx.seq(), 0_u64);
+
+    // Valid decrypt succeeds, strips padding, restores inner ContentType and advances seq.
+    let (ct, plain) = rx.open(wire.as_slice()).unwrap();
+    assert_eq(ct.to_u8(), ContentType.ApplicationData.to_u8());
+    assert_eq(plain.len(), msg.len());
+    let mut i = 0;
+    while i < msg.len() {
+        assert_eq(plain[i], msg[i]);
+        i = i + 1;
+    }
+    assert_eq(rx.seq(), 1_u64);
+
+    // Second record uses seq=1 nonce (different ciphertext for identical plaintext).
+    let wire2 = tx.seal(msg.as_slice(), ContentType.Handshake, 0).unwrap();
+    assert_eq(tx.seq(), 2_u64);
+    let (ct2, plain2) = rx.open(wire2.as_slice()).unwrap();
+    assert_eq(ct2.to_u8(), ContentType.Handshake.to_u8());
+    assert_eq(plain2.len(), msg.len());
+    assert_eq(rx.seq(), 2_u64);
+
+    // ChaCha20-Poly1305 32-byte key round-trip + tamper negative.
+    let key32: List<Byte> = [
+        0x10_u8, 0x11_u8, 0x12_u8, 0x13_u8, 0x14_u8, 0x15_u8, 0x16_u8, 0x17_u8,
+        0x18_u8, 0x19_u8, 0x1a_u8, 0x1b_u8, 0x1c_u8, 0x1d_u8, 0x1e_u8, 0x1f_u8,
+        0x20_u8, 0x21_u8, 0x22_u8, 0x23_u8, 0x24_u8, 0x25_u8, 0x26_u8, 0x27_u8,
+        0x28_u8, 0x29_u8, 0x2a_u8, 0x2b_u8, 0x2c_u8, 0x2d_u8, 0x2e_u8, 0x2f_u8,
+    ];
+    let mut cc_tx = AeadState.new(AeadKind.ChaCha20Poly1305, SecretBytes.from(key32.clone()), iv12);
+    let mut cc_rx = AeadState.new(AeadKind.ChaCha20Poly1305, SecretBytes.from(key32), iv12);
+    let cc_wire = cc_tx.seal(msg.as_slice(), ContentType.Alert, 0).unwrap();
+    let (cc_ct, cc_plain) = cc_rx.open(cc_wire.as_slice()).unwrap();
+    assert_eq(cc_ct.to_u8(), ContentType.Alert.to_u8());
+    assert_eq(cc_plain.len(), msg.len());
+    assert_eq(cc_plain[0], msg[0]);
 }
 
-@ignore("TLS13-1: HKDF-Expand-Label vectors per RFC 8446 §7.1 deferred. See audit.md §3.1.")  // T5273
 @test
 fn regression_tls13_hkdf_expand_label_test_vector() {
-    // RFC 8446 §7.1: HKDF-Expand-Label("c hs traffic", ...) vectors
-    // pinned at language level — require landing the test-vector
-    // fixture format.
-    assert(true);
+    // RFC 8448 §3 + RFC 8446 §7.1: SHA-256 zero-PSK EarlySecret ->
+    // "derived" secret, and HKDF-Expand-Label("key" / "iv") wire vectors.
+    let early = EarlySecret.derive_no_psk(HashKind.Sha256).unwrap();
+    let derived = early.to_handshake_input().unwrap();
+    let expected_derived: [Byte; 32] = [
+        0x6f_u8, 0x26_u8, 0x15_u8, 0xa1_u8, 0x08_u8, 0xc7_u8, 0x02_u8, 0xc5_u8,
+        0x67_u8, 0x8f_u8, 0x54_u8, 0xfc_u8, 0x9d_u8, 0xba_u8, 0xb6_u8, 0x97_u8,
+        0x16_u8, 0xc0_u8, 0x76_u8, 0x18_u8, 0x9c_u8, 0x48_u8, 0x25_u8, 0x0c_u8,
+        0xeb_u8, 0xea_u8, 0xc3_u8, 0x57_u8, 0x6c_u8, 0x36_u8, 0x11_u8, 0xba_u8,
+    ];
+    let derived_bytes = derived.as_slice();
+    assert_eq(derived_bytes.len(), 32);
+    let mut j = 0;
+    while j < 32 {
+        assert_eq(derived_bytes[j], expected_derived[j]);
+        j = j + 1;
+    }
+
+    // Verify encode_hkdf_label wire structure: uint16(16) || len("tls13 key")=9 || "tls13 key" || len("")=0.
+    let key_label: [Byte; 3] = [0x6b_u8, 0x65_u8, 0x79_u8];
+    let empty_ctx: [Byte; 0] = [];
+    let wire_label = encode_hkdf_label(16, &key_label[..], &empty_ctx[..]);
+    assert_eq(wire_label.len(), 13);
+    assert_eq(wire_label[0], 0x00_u8);
+    assert_eq(wire_label[1], 0x10_u8);
+    assert_eq(wire_label[2], 9_u8);
+    assert_eq(wire_label[12], 0_u8);
+
+    // Exact HKDF-Expand-Label("key", "", 16) and ("iv", "", 12) outputs.
+    let key16 = hkdf_expand_label(HashKind.Sha256, derived_bytes, &key_label[..], &empty_ctx[..], 16).unwrap();
+    let expected_key16: [Byte; 16] = [
+        0xdb_u8, 0xcd_u8, 0xd1_u8, 0x31_u8, 0xd8_u8, 0xcc_u8, 0x22_u8, 0x15_u8,
+        0x79_u8, 0x76_u8, 0x46_u8, 0xaf_u8, 0x02_u8, 0xe1_u8, 0x27_u8, 0x87_u8,
+    ];
+    assert_eq(key16.len(), 16);
+    let mut k = 0;
+    while k < 16 {
+        assert_eq(key16[k], expected_key16[k]);
+        k = k + 1;
+    }
+
+    let iv_label: [Byte; 2] = [0x69_u8, 0x76_u8];
+    let iv12 = hkdf_expand_label(HashKind.Sha256, derived_bytes, &iv_label[..], &empty_ctx[..], 12).unwrap();
+    let expected_iv12: [Byte; 12] = [
+        0x41_u8, 0xe2_u8, 0x93_u8, 0x8f_u8, 0x40_u8, 0x55_u8,
+        0x24_u8, 0x50_u8, 0x2c_u8, 0xff_u8, 0xd9_u8, 0xfc_u8,
+    ];
+    assert_eq(iv12.len(), 12);
+    let mut m = 0;
+    while m < 12 {
+        assert_eq(iv12[m], expected_iv12[m]);
+        m = m + 1;
+    }
 }
 
 @ignore("TLS13-1: ClientHello → Finished handshake driver requires harness. See audit.md §3.1.")  // T5273
@@ -242,18 +366,84 @@ fn regression_tls13_client_hello_to_finished_happy_path() {
     assert(true);
 }
 
-@ignore("TLS13-1: 0-RTT session-ticket round-trip + antireplay deferred. See audit.md §3.1.")  // T5273
 @test
 fn regression_tls13_0rtt_session_ticket_round_trip() {
-    // RFC 8446 §4.6.1 + §8: NewSessionTicket → resumption with early_data.
-    // Anti-replay needs the strike-register or single-use cache at L2.
-    assert(true);
+    // RFC 8446 §8: deterministic two-bucket Bloom anti-replay cache
+    // accepts fresh (psk_id, ch_hash) once, rejects immediate replay,
+    // accepts distinct pairs, and continues rejecting replays across
+    // the half-window bucket rotation grace overlap.
+    let cfg = ReplayConfig.default();
+    let t0 = Instant.now();
+    let mut cache = ReplayCache.new_at(cfg, t0.clone());
+
+    let psk_a: [Byte; 4] = [0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8];
+    let ch_a:  [Byte; 4] = [0xaa_u8, 0xbb_u8, 0xcc_u8, 0xdd_u8];
+    let ch_b:  [Byte; 4] = [0x11_u8, 0x22_u8, 0x33_u8, 0x44_u8];
+
+    assert(cache.try_admit(&psk_a[..], &ch_a[..], t0.clone()));
+    // Replay of identical pair must be rejected.
+    assert(!cache.try_admit(&psk_a[..], &ch_a[..], t0.clone()));
+    // Distinct ClientHello hash under same PSK must be admitted.
+    assert(cache.try_admit(&psk_a[..], &ch_b[..], t0.clone()));
+
+    // Advance past half-window (default 10_000ms -> half = 5_000ms) ->
+    // active rotates into retired; replay of (psk_a, ch_a) must STILL
+    // be rejected via retired bucket while a fresh pair is admitted.
+    let t_rot = t0.add(Duration.from_millis(5500));
+    assert(!cache.try_admit(&psk_a[..], &ch_a[..], t_rot.clone()));
+    let ch_c: [Byte; 4] = [0x55_u8, 0x66_u8, 0x77_u8, 0x88_u8];
+    assert(cache.try_admit(&psk_a[..], &ch_c[..], t_rot));
 }
 
-@ignore("TLS13-2: RFC 8879 cert-compression Brotli + Zstd round-trip deferred. See audit.md §3.2.")  // T5273
 @test
 fn regression_tls13_cert_compression_brotli_round_trip() {
-    // RFC 8879: cert_compress.vr ships Brotli + Zstd codec round-trip
-    // gated on test-fixture for compressed-vs-uncompressed cert chain.
-    assert(true);
+    // RFC 8879: compress_certificate extension + CompressedCertificate
+    // handshake message (type 25) wire round-trip and error rejection.
+    assert_eq(HST_COMPRESSED_CERTIFICATE, 25_u8);
+    assert_eq(CertCompressionAlgorithm.Zlib.to_u16(), 1_u16);
+    assert_eq(CertCompressionAlgorithm.Brotli.to_u16(), 2_u16);
+    assert_eq(CertCompressionAlgorithm.Zstd.to_u16(), 3_u16);
+    assert(CertCompressionAlgorithm.Brotli.is_registered());
+    assert(!CertCompressionAlgorithm.from_u16(0x2a2a_u16).is_registered());
+
+    // Extension wire bytes: len=6, Brotli(0x0002), Zstd(0x0003), GREASE(0x2a2a).
+    let ext_in: [Byte; 7] = [0x06_u8, 0x00_u8, 0x02_u8, 0x00_u8, 0x03_u8, 0x2a_u8, 0x2a_u8];
+    let dec_ext = decode_compress_certificate(&ext_in[..]).unwrap();
+    let mut ext_out: List<Byte> = [];
+    encode_compress_certificate(&dec_ext, &mut ext_out).unwrap();
+    assert_eq(ext_out.len(), 7);
+    let mut i = 0;
+    while i < 7 {
+        assert_eq(ext_out[i], ext_in[i]);
+        i = i + 1;
+    }
+
+    // Negative controls on extension codec.
+    let zero_len: [Byte; 1] = [0_u8];
+    assert(decode_compress_certificate(&zero_len[..]) is Err(CompressCertificateError.BadAlgorithmListLength));
+    let odd_len: [Byte; 4] = [3_u8, 0x00_u8, 0x02_u8, 0x00_u8];
+    assert(decode_compress_certificate(&odd_len[..]) is Err(CompressCertificateError.BadAlgorithmListLength));
+    let short_ext: [Byte; 2] = [4_u8, 0x00_u8];
+    assert(decode_compress_certificate(&short_ext[..]) is Err(CompressCertificateError.Truncated));
+
+    // CompressedCertificate handshake message (Brotli=0x0002, uncompressed=1024, compressed_len=6).
+    let msg_in: [Byte; 14] = [
+        0x00_u8, 0x02_u8,
+        0x00_u8, 0x04_u8, 0x00_u8,
+        0x00_u8, 0x00_u8, 0x06_u8,
+        0x1b_u8, 0x05_u8, 0x00_u8, 0xf8_u8, 0x25_u8, 0x84_u8,
+    ];
+    let dec_msg = decode_compressed_certificate(&msg_in[..]).unwrap();
+    let mut msg_out: List<Byte> = [];
+    encode_compressed_certificate(&dec_msg, &mut msg_out);
+    assert_eq(msg_out.len(), 14);
+    let mut j = 0;
+    while j < 14 {
+        assert_eq(msg_out[j], msg_in[j]);
+        j = j + 1;
+    }
+
+    // Truncated CompressedCertificate must fail with Truncated.
+    assert(decode_compressed_certificate(&msg_in[..7]) is Err(CompressCertificateError.Truncated));
+    assert(decode_compressed_certificate(&msg_in[..10]) is Err(CompressCertificateError.Truncated));
 }

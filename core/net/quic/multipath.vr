@@ -197,16 +197,27 @@ implement PathSet {
     }
 
     public fn add(&self, path: PerPathState) {
-        let mut p = self.paths.lock().unwrap_or_else(|p| p.into_inner());
-        p.push(path);
+        let mut guard = match self.paths.lock() {
+            Result.Ok(g) => g,
+            Result.Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.deref_mut().push(path);
     }
 
     public fn count(&self) -> Int {
-        self.paths.lock().unwrap_or_else(|p| p.into_inner()).len()
+        let guard = match self.paths.lock() {
+            Result.Ok(g) => g,
+            Result.Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.deref().len()
     }
 
     public fn active_count(&self) -> Int {
-        let p = self.paths.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = match self.paths.lock() {
+            Result.Ok(g) => g,
+            Result.Err(poisoned) => poisoned.into_inner(),
+        };
+        let p = guard.deref();
         let mut n: Int = 0;
         let mut i: Int = 0;
         while i < p.len() {
@@ -218,7 +229,11 @@ implement PathSet {
 
     /// Find a path by id — returns the index, or -1 when absent.
     public fn index_of(&self, id: PathId) -> Int {
-        let p = self.paths.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = match self.paths.lock() {
+            Result.Ok(g) => g,
+            Result.Err(poisoned) => poisoned.into_inner(),
+        };
+        let p = guard.deref();
         let mut i: Int = 0;
         while i < p.len() {
             if p[i].id.eq(&id) { return i; }
@@ -229,7 +244,11 @@ implement PathSet {
 
     /// Retire a path by id. Idempotent.
     public fn retire(&self, id: PathId) {
-        let p = self.paths.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = match self.paths.lock() {
+            Result.Ok(g) => g,
+            Result.Err(poisoned) => poisoned.into_inner(),
+        };
+        let p = guard.deref();
         let mut i: Int = 0;
         while i < p.len() {
             if p[i].id.eq(&id) {
@@ -242,7 +261,11 @@ implement PathSet {
 
     /// Validate (PATH_RESPONSE received) a path by id.
     public fn validate(&self, id: PathId) {
-        let p = self.paths.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = match self.paths.lock() {
+            Result.Ok(g) => g,
+            Result.Err(poisoned) => poisoned.into_inner(),
+        };
+        let p = guard.deref();
         let mut i: Int = 0;
         while i < p.len() {
             if p[i].id.eq(&id) {
@@ -281,7 +304,11 @@ implement RoundRobinScheduler {
 
 implement MultipathScheduler for RoundRobinScheduler {
     fn next_path(&self, paths: &PathSet) -> Maybe<PathId> {
-        let p = paths.paths.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = match paths.paths.lock() {
+            Result.Ok(g) => g,
+            Result.Err(poisoned) => poisoned.into_inner(),
+        };
+        let p = guard.deref();
         let n = p.len();
         if n == 0 { return Maybe.None; }
         // Scan up to n entries starting from cursor; first
@@ -369,7 +396,11 @@ implement LowestRttScheduler {
 
 implement MultipathScheduler for LowestRttScheduler {
     fn next_path(&self, paths: &PathSet) -> Maybe<PathId> {
-        let p = paths.paths.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = match paths.paths.lock() {
+            Result.Ok(g) => g,
+            Result.Err(poisoned) => poisoned.into_inner(),
+        };
+        let p = guard.deref();
         let n = p.len();
         if n == 0 { return Maybe.None; }
         let mut best: Int = -1;

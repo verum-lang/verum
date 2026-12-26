@@ -21,6 +21,7 @@
 
 mount core.net.unix.{UnixError, PeerCred, FdPassingError};
 mount core.io.IoErrorKind;
+mount core.io.protocols.{Read, Write};
 mount core.net.unix.{UnixListener, UnixStream, ShutdownKind};
 mount core.sys.common.FileDesc;
 mount core.io.fs.remove_file;
@@ -29,7 +30,11 @@ mount core.intrinsics.runtime.time.realtime_nanos;
 @cfg(target_os = "linux")
 mount core.sys.linux.syscall.{fcntl, F_GETFD, FD_CLOEXEC, write, close};
 @cfg(target_os = "macos")
-mount core.sys.darwin.libsystem.{safe_fcntl as fcntl, F_GETFD, FD_CLOEXEC, safe_write as write, safe_close as close};
+mount core.sys.darwin.libsystem.{safe_fcntl as fcntl, safe_write as write, safe_close as close};
+@cfg(target_os = "macos")
+const F_GETFD: Int = 1;
+@cfg(target_os = "macos")
+const FD_CLOEXEC: Int = 1;
 
 @test
 fn test_unix_transport_error_keeps_its_kind_and_optional_message() {
@@ -46,43 +51,92 @@ fn test_unix_transport_error_keeps_its_kind_and_optional_message() {
 }
 
 // =============================================================================
-// UNIX-1 — UnixListener.bind(&Text path)
+// UNIX-1 — UnixListener.bind(&Text path) + duplicate-path rejection
 // =============================================================================
 
-@ignore("UNIX-1: UnixListener.bind needs a path-based socket harness. See audit.md §3.1.")  // T5273
 @test
+@cfg(any(target_os = "linux", target_os = "macos"))
 fn regression_unix_listener_bind_path() {
-    assert(true);
+    let path = f"/tmp/verum-unix-bind-{realtime_nanos()}.sock";
+    let listener = UnixListener.bind(&path).unwrap();
+    assert(*listener.local_addr() == path);
+    // Binding a second listener on the same live path must fail.
+    assert(UnixListener.bind(&path) is Result.Err(_));
+    assert(remove_file(&Path.new(&path)) is Result.Ok(_));
 }
 
 // =============================================================================
-// UNIX-2 — UnixStream.connect(&Text path)
+// UNIX-2 — UnixStream.connect(&Text path) + missing-path rejection
 // =============================================================================
 
-@ignore("UNIX-2: UnixStream.connect needs a listening peer from harness. See audit.md §3.1.")  // T5273
 @test
+@cfg(any(target_os = "linux", target_os = "macos"))
 fn regression_unix_stream_connect_path() {
-    assert(true);
+    let missing = f"/tmp/verum-unix-missing-{realtime_nanos()}.sock";
+    assert(UnixStream.connect(&missing) is Result.Err(UnixError.NotFound(_)));
+
+    let path = f"/tmp/verum-unix-conn-{realtime_nanos()}.sock";
+    let listener = UnixListener.bind(&path).unwrap();
+    let mut client = UnixStream.connect(&path).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+
+    let payload: [Byte; 7] = [117, 110, 105, 120, 45, 104, 105]; // "unix-hi"
+    assert_eq(client.write(&payload[..]).unwrap(), 7);
+    let mut buf: [Byte; 16] = [0; 16];
+    assert_eq(server.read(&mut buf[..]).unwrap(), 7);
+    assert_eq(buf[0], 117 as Byte);
+    assert_eq(buf[6], 105 as Byte);
+    assert(remove_file(&Path.new(&path)) is Result.Ok(_));
 }
 
 // =============================================================================
-// UNIX-3 — AsyncRead / AsyncWrite over UnixStream
+// UNIX-3 — Async read/write byte round-trip over UnixStream
 // =============================================================================
 
-@ignore("UNIX-3: AsyncRead+Write over UnixStream needs a paired socket from harness. See audit.md §3.1.")  // T5273
 @test
-fn regression_unix_stream_async_read_write_round_trip() {
-    assert(true);
+@cfg(any(target_os = "linux", target_os = "macos"))
+async fn regression_unix_stream_async_read_write_round_trip() {
+    let path = f"/tmp/verum-unix-async-{realtime_nanos()}.sock";
+    let listener = UnixListener.bind(&path).unwrap();
+    let mut client = UnixStream.connect(&path).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+
+    let out: List<Byte> = [65_u8, 83_u8, 89_u8, 78_u8, 67_u8]; // "ASYNC"
+    let wrote = client.write_async(&out).await.unwrap();
+    assert_eq(wrote, 5);
+    client.shutdown(ShutdownKind.Write).unwrap();
+
+    let mut received: List<Byte> = List.new();
+    let n = server.read_async(&mut received).await.unwrap();
+    assert_eq(n, 5);
+    assert_eq(received.len(), 5);
+    assert_eq(received[0], 65_u8);
+    assert_eq(received[4], 67_u8);
+    // Peer shut down write end -> EOF (0 bytes).
+    let mut eof_buf: List<Byte> = List.new();
+    let eof = server.read_async(&mut eof_buf).await.unwrap();
+    assert_eq(eof, 0);
+    assert(remove_file(&Path.new(&path)) is Result.Ok(_));
 }
 
 // =============================================================================
-// UNIX-4 — PeerCred query via SO_PEERCRED
+// UNIX-4 — PeerCred query via SO_PEERCRED / LOCAL_PEERCRED
 // =============================================================================
 
-@ignore("UNIX-4: peer_cred() needs a live connected UnixStream. See audit.md §3.1.")  // T5273
 @test
+@cfg(any(target_os = "linux", target_os = "macos"))
 fn regression_unix_stream_peer_cred_query() {
-    assert(true);
+    let path = f"/tmp/verum-unix-cred-{realtime_nanos()}.sock";
+    let listener = UnixListener.bind(&path).unwrap();
+    let client = UnixStream.connect(&path).unwrap();
+    let (server, _) = listener.accept().unwrap();
+
+    let c_cred = client.peer_cred().unwrap();
+    let s_cred = server.peer_cred().unwrap();
+    // Both ends belong to the same test process -> identical uid & gid.
+    assert_eq(c_cred.uid, s_cred.uid);
+    assert_eq(c_cred.gid, s_cred.gid);
+    assert(remove_file(&Path.new(&path)) is Result.Ok(_));
 }
 
 // =============================================================================

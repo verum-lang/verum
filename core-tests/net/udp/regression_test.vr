@@ -7,38 +7,94 @@
 
 mount core.net.addr.{Ipv4Addr, SocketAddr};
 mount core.net.udp.{UdpSocket};
+mount core.io.IoErrorKind;
 
 // =============================================================================
-// UDP-1 — bind_to localhost:0 returns a socket
+// UDP-1 — bind_to localhost:0 returns a socket with an ephemeral port
 // =============================================================================
 
-@ignore("UDP-1: UdpSocket.bind needs a socket-bind harness. See audit.md §3.1.")  // T5273
+@cfg(any(target_os = "linux", target_os = "macos"))
 @test
 fn regression_udp_bind_localhost_ephemeral() {
-    // Live bind on "127.0.0.1:0" requesting an ephemeral port —
-    // gated on harness. Placeholder body keeps the registration
-    // point reachable so un-ignoring is a one-line flip.
-    assert(true);
+    let lo = SocketAddr.new_v4(Ipv4Addr.localhost(), 0);
+    let s1 = UdpSocket.bind(lo).unwrap();
+    let s2 = UdpSocket.bind(lo).unwrap();
+    let a1 = s1.local_addr().unwrap();
+    let a2 = s2.local_addr().unwrap();
+    assert(a1.ip().is_loopback());
+    assert(a2.ip().is_loopback());
+    assert(a1.port() > 0);
+    assert(a2.port() > 0);
+    assert(a1.port() != a2.port());
 }
 
 // =============================================================================
-// UDP-2 — send_to round-trip via socketpair
+// UDP-2 — send_to round-trip via loopback pair
 // =============================================================================
 
-@ignore("UDP-2: send_to round-trip needs a socketpair-style harness. See audit.md §3.1.")  // T5273
+@cfg(any(target_os = "linux", target_os = "macos"))
 @test
 fn regression_udp_send_to_round_trip() {
-    assert(true);
+    let lo = SocketAddr.new_v4(Ipv4Addr.localhost(), 0);
+    let server = UdpSocket.bind(lo).unwrap();
+    let client = UdpSocket.bind(lo).unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let client_addr = client.local_addr().unwrap();
+    server.set_read_timeout(Maybe.Some(2_000)).unwrap();
+    client.set_read_timeout(Maybe.Some(2_000)).unwrap();
+
+    let ping: [Byte; 8] = [118, 101, 114, 117, 109, 117, 100, 112]; // "verumudp"
+    let sent = client.send_to(&ping[..], server_addr).unwrap();
+    assert_eq(sent, 8);
+
+    let mut recv_buf: [Byte; 64] = [0; 64];
+    let (n, peer) = server.recv_from(&mut recv_buf[..]).unwrap();
+    assert_eq(n, 8);
+    assert_eq(peer.port(), client_addr.port());
+    assert_eq(recv_buf[0], 118 as Byte);
+    assert_eq(recv_buf[7], 112 as Byte);
+
+    // Reply back to observed peer address.
+    let pong: [Byte; 4] = [112, 111, 110, 103]; // "pong"
+    assert_eq(server.send_to(&pong[..], peer).unwrap(), 4);
+    let mut reply_buf: [Byte; 16] = [0; 16];
+    let (rn, from) = client.recv_from(&mut reply_buf[..]).unwrap();
+    assert_eq(rn, 4);
+    assert_eq(from.port(), server_addr.port());
+    assert_eq(reply_buf[0], 112 as Byte);
+    assert_eq(reply_buf[3], 103 as Byte);
 }
 
 // =============================================================================
-// UDP-3 — recv_from blocking + nonblocking variants
+// UDP-3 — recv_from nonblocking WouldBlock + blocking delivery
 // =============================================================================
 
-@ignore("UDP-3: recv_from needs a bound UdpSocket from harness. See audit.md §3.1.")  // T5273
+@cfg(any(target_os = "linux", target_os = "macos"))
 @test
 fn regression_udp_recv_from_blocking_and_nonblocking() {
-    assert(true);
+    let lo = SocketAddr.new_v4(Ipv4Addr.localhost(), 0);
+    let server = UdpSocket.bind(lo).unwrap();
+    let client = UdpSocket.bind(lo).unwrap();
+    let server_addr = server.local_addr().unwrap();
+
+    // Negative path: nonblocking recv_from on an empty socket returns WouldBlock.
+    server.set_nonblocking(true).unwrap();
+    let mut buf: [Byte; 32] = [0; 32];
+    match server.recv_from(&mut buf[..]) {
+        Result.Err(e) => assert(e.kind() is IoErrorKind.WouldBlock),
+        Result.Ok(_) => panic("expected WouldBlock on empty nonblocking UDP socket"),
+    }
+
+    // Queue a datagram, switch back to blocking with timeout, observe delivery.
+    let msg: [Byte; 5] = [110, 98, 45, 111, 107]; // "nb-ok"
+    assert_eq(client.send_to(&msg[..], server_addr).unwrap(), 5);
+    server.set_nonblocking(false).unwrap();
+    server.set_read_timeout(Maybe.Some(2_000)).unwrap();
+    let (n, src) = server.recv_from(&mut buf[..]).unwrap();
+    assert_eq(n, 5);
+    assert(src.ip().is_loopback());
+    assert_eq(buf[0], 110 as Byte);
+    assert_eq(buf[4], 107 as Byte);
 }
 
 // =============================================================================
@@ -85,15 +141,15 @@ fn regression_udp_socket_type_resolves_through_mount() {
 }
 
 // =============================================================================
-// UDP-6 — UdpSocket.bind on bogus addr surface (no live bind)
+// UDP-6 — UdpSocket.bind rejects invalid and non-local addresses
 // =============================================================================
 
-@ignore("UDP-6: bind on bogus addr still invokes syscall — needs harness gate. See audit.md §3.1.")  // T5273
+@cfg(any(target_os = "linux", target_os = "macos"))
 @test
 fn regression_udp_bind_bogus_addr_returns_err() {
-    // Even a syntactically-invalid host would still hit the syscall
-    // layer in `UdpSocket.bind<A: ToSocketAddrs>(...)` — keep
-    // @ignore'd until harness lands so we don't depend on DNS /
-    // localhost resolver state for the test pass.
-    assert(true);
+    // Non-local RFC 5737 TEST-NET-1 address cannot be bound locally (EADDRNOTAVAIL).
+    let nonlocal = SocketAddr.new_v4(Ipv4Addr.new(192, 0, 2, 1), 0);
+    assert(UdpSocket.bind(nonlocal) is Result.Err(_));
+    // Malformed address string must also return Err without panicking.
+    assert(UdpSocket.bind("not-an-address:::99999") is Result.Err(_));
 }

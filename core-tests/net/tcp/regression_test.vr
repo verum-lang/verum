@@ -21,48 +21,106 @@
 mount core.net.tcp.{Shutdown, TcpListener, TcpStream};
 mount core.net.addr.{Ipv4Addr, Ipv6Addr, SocketAddr};
 mount core.io.IoErrorKind;
+mount core.io.protocols.{Read, Write};
 
 // =============================================================================
-// TCP-1 — TcpStream.connect against loopback fixture
+// TCP-1 — TcpStream.connect against loopback listener + refused-port negative
 // =============================================================================
 
-@ignore("TCP-1: TcpStream.connect needs loopback fixture harness. See audit.md §3.1.")  // T5273
 @test
+@cfg(any(target_os = "linux", target_os = "macos"))
 fn regression_tcp_stream_connect_loopback() {
-    // Live connect target on 127.0.0.1:<port> — gated on harness.
-    // Placeholder body keeps the registration point reachable so
-    // un-ignoring once the harness lands is a one-line flip.
-    assert(true);
+    let listener = TcpListener.bind(SocketAddr.new_v4(Ipv4Addr.localhost(), 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    assert(addr.ip().is_loopback());
+    assert(addr.port() > 0);
+
+    let client = TcpStream.connect(addr).unwrap();
+    let (server, peer) = listener.accept().unwrap();
+    assert_eq(client.peer_addr().unwrap().port(), addr.port());
+    assert_eq(server.peer_addr().unwrap().port(), client.local_addr().unwrap().port());
+    assert_eq(peer.port(), client.local_addr().unwrap().port());
+
+    // Negative control: malformed address must return Err.
+    assert(TcpStream.connect("not-a-valid-host:::99999") is Result.Err(_));
 }
 
 // =============================================================================
-// TCP-2 — TcpListener.bind + accept
+// TCP-2 — TcpListener.bind + accept + byte round-trip + EOF on write shutdown
 // =============================================================================
 
-@ignore("TCP-2: TcpListener.bind + accept needs harness. See audit.md §3.1.")  // T5273
 @test
+@cfg(any(target_os = "linux", target_os = "macos"))
 fn regression_tcp_listener_bind_accept() {
-    assert(true);
+    let listener = TcpListener.bind(SocketAddr.new_v4(Ipv4Addr.localhost(), 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream.connect(addr).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+
+    let msg: [Byte; 6] = [116, 99, 112, 45, 111, 107]; // "tcp-ok"
+    assert_eq(client.write(&msg[..]).unwrap(), 6);
+    client.shutdown(Shutdown.Write).unwrap();
+
+    let mut buf: [Byte; 16] = [0; 16];
+    assert_eq(server.read(&mut buf[..]).unwrap(), 6);
+    assert_eq(buf[0], 116 as Byte);
+    assert_eq(buf[5], 107 as Byte);
+    // After client Shutdown.Write, subsequent read observes EOF (0).
+    assert_eq(server.read(&mut buf[..]).unwrap(), 0);
 }
 
 // =============================================================================
-// TCP-3 — AsyncRead / AsyncWrite round-trip
+// TCP-3 — Async write_all_bytes + bidirectional round-trip
 // =============================================================================
 
-@ignore("TCP-3: AsyncRead/AsyncWrite round-trip needs harness. See audit.md §3.1.")  // T5273
 @test
-fn regression_tcp_stream_async_read_write_round_trip() {
-    assert(true);
+@cfg(any(target_os = "linux", target_os = "macos"))
+async fn regression_tcp_stream_async_read_write_round_trip() {
+    let listener = TcpListener.bind(SocketAddr.new_v4(Ipv4Addr.localhost(), 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream.connect_async(addr).await.unwrap();
+    let (mut server, _) = listener.accept_async().await.unwrap();
+
+    let payload: [Byte; 5] = [97, 115, 121, 110, 99]; // "async"
+    client.write_all_bytes(&payload[..]).await.unwrap();
+    client.shutdown(Shutdown.Write).unwrap();
+
+    let mut buf: [Byte; 16] = [0; 16];
+    let n = server.read(&mut buf[..]).unwrap();
+    assert_eq(n, 5);
+    assert_eq(buf[0], 97 as Byte);
+    assert_eq(buf[4], 99 as Byte);
+    assert_eq(server.read(&mut buf[..]).unwrap(), 0);
 }
 
 // =============================================================================
-// TCP-4 — socket options: set_nodelay / set_keepalive / set_linger
+// TCP-4 — socket options: set_nodelay / set_keepalive / timeouts / nonblocking
 // =============================================================================
 
-@ignore("TCP-4: socket-option setters need bound TcpStream from harness. See audit.md §3.1.")  // T5273
 @test
+@cfg(any(target_os = "linux", target_os = "macos"))
 fn regression_tcp_stream_socket_options() {
-    assert(true);
+    let listener = TcpListener.bind(SocketAddr.new_v4(Ipv4Addr.localhost(), 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream.connect(addr).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+
+    client.set_nodelay(true).unwrap();
+    client.set_nodelay(false).unwrap();
+    client.set_keepalive(true).unwrap();
+    client.set_keepalive(false).unwrap();
+    client.set_read_timeout(Maybe.Some(500)).unwrap();
+    client.set_write_timeout(Maybe.Some(500)).unwrap();
+    client.set_read_timeout(Maybe.None).unwrap();
+    client.set_write_timeout(Maybe.None).unwrap();
+
+    // Nonblocking server read with no bytes queued must return WouldBlock.
+    server.set_nonblocking(true).unwrap();
+    let mut buf: [Byte; 8] = [0; 8];
+    match server.read(&mut buf[..]) {
+        Result.Err(e) => assert(e.kind() is IoErrorKind.WouldBlock),
+        Result.Ok(_) => panic("expected WouldBlock on idle nonblocking TcpStream"),
+    }
 }
 
 // =============================================================================
@@ -117,7 +175,8 @@ fn incoming_retries_after_would_block_and_accepts_the_bound_client() {
     let wrong = SocketAddr.new_v6(Ipv6Addr.localhost(), 0);
     assert(TcpStream.connect_from(wrong, destination).is_err());
     let mut client: Maybe<TcpStream> = Maybe.None;
-    for connection in listener.incoming() {
+    let mut incoming = listener.incoming();
+    while let Maybe.Some(connection) = incoming.next() {
         match connection {
             Result.Err(error) => {
                 assert(client.is_none());

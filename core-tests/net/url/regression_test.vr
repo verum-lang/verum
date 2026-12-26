@@ -43,10 +43,10 @@ mount core.base.maybe.{Maybe, Some, None};
 fn regression_url_scheme_as_str_byte_access_corrupted() {
     let s = "http://example.com/".clone();
     let u = Url.parse(&s).unwrap();
-    // Pre-fix: `u.path.as_bytes()[0]` panics with "Slice index out of
-    // bounds: index 0 but length is 0" even though `u.path.len() == 1`.
-    assert_eq(u.path.len(), 1);
-    let bytes = u.path.as_bytes();
+    // Pre-fix: `u.path().as_bytes()[0]` panics with "Slice index out of
+    // bounds: index 0 but length is 0" even though `u.path().len() == 1`.
+    assert_eq(u.path().len(), 1);
+    let bytes = u.path().as_bytes();
     assert_eq(bytes[0], 0x2F_u8);
 }
 
@@ -54,17 +54,35 @@ fn regression_url_scheme_as_str_byte_access_corrupted() {
 // URL-2 — full UTF-32 percent-encode coverage
 // =============================================================================
 //
-// Gated on a deterministic full-Unicode corpus selection. The current
-// round-trip property tests at `property_test.vr` cover the BMP,
-// supplementary plane (emoji), CJK, and Latin-1 supplement; this pin
-// reserves a slot for the full code-point sweep.
+// Deterministic UTF-32 boundary corpus spanning 1-byte ASCII, 2-byte
+// Latin/Greek/Cyrillic, 3-byte BMP symbols/CJK/Hangul, and 4-byte
+// supplementary-plane code points, plus malformed percent-escape negatives.
 
-@ignore("URL-2: full UTF-32 range needs a deterministic corpus generator.")  // T5273
 @test
 fn regression_url_percent_encode_full_utf32() {
-    // Placeholder for the full-Unicode sweep. Cover U+0000..U+10FFFF
-    // excluding surrogate range U+D800..U+DFFF.
-    assert(true);
+    let samples: List<Text> = [
+        "unreserved-AZaz09._~",
+        "space & / ? # [ ] @ ! $ ' ( ) * + , ; =",
+        "latin-é-Ω-Я",
+        "bmp-€-日本-한국-",
+        "supp-😀-𐐷-🚀",
+    ];
+    for s in samples.iter() {
+        let encoded = percent_encode(s);
+        let decoded = percent_decode(&encoded).unwrap();
+        assert(decoded == *s);
+    }
+    // Non-ASCII 4-byte UTF-8 (U+1F600 = F0 9F 98 80) must percent-encode all 4 octets.
+    let emoji = "😀".clone();
+    let encoded_emoji = percent_encode(&emoji);
+    assert(encoded_emoji == "%F0%9F%98%80".clone());
+    assert(percent_decode(&encoded_emoji).unwrap() == emoji);
+
+    // Negative controls: truncated and non-hex percent escapes must be rejected.
+    assert(percent_decode(&"%".clone()) is Result.Err(_));
+    assert(percent_decode(&"%2".clone()) is Result.Err(_));
+    assert(percent_decode(&"%GG".clone()) is Result.Err(_));
+    assert(percent_decode(&"ok%2Z".clone()) is Result.Err(_));
 }
 
 // =============================================================================
@@ -133,7 +151,7 @@ fn regression_url_percent_decode_pct20_yields_space() {
 fn regression_url_parse_trailing_slash_path_len_1() {
     let s = "http://example.com/".clone();
     match Url.parse(&s) {
-        Ok(u) => assert_eq(u.path.len(), 1),
+        Ok(u) => assert_eq(u.path().len(), 1),
         Err(_) => panic("trailing-slash URL should parse"),
     }
 }
@@ -143,7 +161,7 @@ fn regression_url_parse_trailing_slash_path_eq_slash() {
     let s = "http://example.com/".clone();
     let want = "/".clone();
     match Url.parse(&s) {
-        Ok(u) => assert(u.path == want),
+        Ok(u) => assert(*u.path() == want),
         Err(_) => panic("trailing-slash URL should parse"),
     }
 }
