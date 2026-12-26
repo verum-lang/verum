@@ -33,6 +33,13 @@
 module core.runtime.thread;
 
 mount core.sync.atomic.{AtomicU32, AtomicU64, MemoryOrdering};
+mount core.sync.mutex.{Mutex};
+mount core.collections.map.{Map};
+mount core.base.memory.{Shared};
+mount core.intrinsics.atomic.{
+    atomic_load_u64, atomic_cas_u64,
+    ORDERING_ACQUIRE, ORDERING_RELEASE, ORDERING_RELAXED,
+};
 mount core.mem.allocator.{cbgr_alloc, cbgr_dealloc};
 mount core.runtime.pool.dispatch_async_worker;
 @cfg(target_os = "macos")
@@ -52,25 +59,29 @@ mount core.time.{Duration, Time};
 mount core.sys.common.get_thread_id;
 mount core.intrinsics.runtime.time.num_cpus;
 
-// Platform-specific thread imports
+// Platform-specific thread imports (canonical futex_wait/futex_wake on all platforms)
 @cfg(target_os = "linux")
 mount core.sys.linux.thread.{
     LinuxThread as PlatformThread,
     yield_now as platform_yield,
+    futex_wait as platform_futex_wait,
+    futex_wake as platform_futex_wake,
 };
 
 @cfg(target_os = "macos")
 mount core.sys.darwin.thread.{
     DarwinThread as PlatformThread,
     yield_now as platform_yield,
+    futex_wait as platform_futex_wait,
+    futex_wake as platform_futex_wake,
 };
 
 @cfg(target_os = "windows")
 mount core.sys.windows.thread.{
     WindowsThread as PlatformThread,
     yield_now as platform_yield,
-    futex_wait as windows_futex_wait,
-    futex_wake as windows_futex_wake,
+    futex_wait as platform_futex_wait,
+    futex_wake as platform_futex_wake,
 };
 
 // =============================================================================
@@ -420,56 +431,109 @@ implement Thread {
 
     /// This is a low-level synchronization primitive. Prefer using
     /// higher-level constructs like channels, mutexes, or condvars.
+    ///
+    /// Blocks the calling thread until a matching `Thread.unpark` token is
+    /// available for `ThreadId.current()`. If `unpark` ran before `park`,
+    /// the stored token is consumed immediately without blocking.
     public fn park() {
-        @cfg(target_os = "linux")
-        {
-            sys.linux.syscall.futex_wait(&PARK_FLAG, 0, Maybe.None);
+        let slot = park_slot_for(ThreadId.current().id);
+        let cell = slot.borrow();
+
+        // Fast path: consume a pre-posted unpark token without sleeping.
+        if park_slot_cas(cell, PARK_NOTIFIED, PARK_EMPTY) {
+            return;
         }
 
-        @cfg(target_os = "macos")
-        {
-            // `sys.darwin.thread` has no `park` — it never did. What it
-            // has is `futex_wait`, documented in place as "compatible
-            // with sys/linux/thread.futex_wait signature", which is
-            // exactly what the Linux arm above calls. Naming a function
-            // that does not exist is not a compile error today (T0806):
-            // the call returns nil, so parking on macOS returned
-            // immediately and every caller spun.
-            sys.darwin.thread.futex_wait(&PARK_FLAG, 0, Maybe.None);
+        // Transition EMPTY -> PARKED. If unpark raced in and set NOTIFIED,
+        // consume that token and return immediately.
+        if !park_slot_cas(cell, PARK_EMPTY, PARK_PARKED) {
+            let _ = park_slot_swap(cell, PARK_EMPTY);
+            return;
         }
 
-        @cfg(target_os = "windows")
-        {
-            windows_futex_wait(&PARK_FLAG, 0, Maybe.None);
+        // Block in the platform futex until an unparker transitions
+        // PARKED -> NOTIFIED and issues a wake on this exact slot word.
+        loop {
+            let _ = platform_futex_wait(&cell.state, PARK_PARKED, Maybe.None);
+            if park_slot_cas(cell, PARK_NOTIFIED, PARK_EMPTY) {
+                return;
+            }
         }
     }
 
-    /// Unpark a parked thread.
+    /// Unpark a parked thread identified by `thread_id`.
+    ///
+    /// Posts a wake token into the target thread's park slot and wakes it
+    /// via the platform futex layer if it is currently blocked in `park()`.
     public fn unpark(thread_id: ThreadId) {
-        @cfg(target_os = "linux")
-        {
-            sys.linux.syscall.futex_wake(&PARK_FLAG, 1);
-        }
-
-        @cfg(target_os = "macos")
-        {
-            // Same pair as `park` above: `unpark` does not exist,
-            // `futex_wake` does, and it is the twin of the Linux arm.
-            // The thread id is not a parameter of the futex protocol —
-            // the wake is addressed by the flag both sides share.
-            sys.darwin.thread.futex_wake(&PARK_FLAG, 1);
-        }
-
-        @cfg(target_os = "windows")
-        {
-            windows_futex_wake(&PARK_FLAG, 1);
+        let slot = park_slot_for(thread_id.id);
+        let cell = slot.borrow();
+        let prev = park_slot_swap(cell, PARK_NOTIFIED);
+        if prev == PARK_PARKED {
+            let _ = platform_futex_wake(&cell.state, 1);
         }
     }
 }
 
-// Thread-local park flag (used by park/unpark)
-@thread_local
-static mut PARK_FLAG: Int = 0;
+// Per-thread parker state machine (EMPTY -> PARKED -> NOTIFIED -> EMPTY).
+const PARK_EMPTY: Int = 0;
+const PARK_NOTIFIED: Int = 1;
+const PARK_PARKED: Int = 2;
+
+type ParkSlot is {
+    state: Int,
+};
+
+static PARK_TABLE: Mutex<Maybe<Map<UInt64, Shared<ParkSlot>>>> = Mutex.new(Maybe.None);
+
+fn park_slot_for(tid: UInt64) -> Shared<ParkSlot> {
+    let mut guard = PARK_TABLE.lock().unwrap();
+    if guard.is_none() {
+        *guard = Maybe.Some(Map.new());
+    }
+    match &mut *guard {
+        Maybe.Some(map) => {
+            match map.get(tid) {
+                Maybe.Some(slot) => slot,
+                Maybe.None => {
+                    let slot = Shared.new(ParkSlot { state: PARK_EMPTY });
+                    map.insert(tid, slot.clone());
+                    slot
+                }
+            }
+        }
+        Maybe.None => unreachable(),
+    }
+}
+
+fn park_slot_cas(cell: &ParkSlot, expected: Int, desired: Int) -> Bool {
+    let ptr = &cell.state as *const Int as *mut UInt64;
+    let (_, ok) = atomic_cas_u64(
+        ptr,
+        expected as UInt64,
+        desired as UInt64,
+        ORDERING_ACQUIRE,
+        ORDERING_RELAXED,
+    );
+    ok
+}
+
+fn park_slot_swap(cell: &ParkSlot, desired: Int) -> Int {
+    let ptr = &cell.state as *const Int as *mut UInt64;
+    loop {
+        let cur = atomic_load_u64(ptr as *const UInt64, ORDERING_ACQUIRE);
+        let (old, ok) = atomic_cas_u64(
+            ptr,
+            cur,
+            desired as UInt64,
+            ORDERING_RELEASE,
+            ORDERING_RELAXED,
+        );
+        if ok {
+            return old as Int;
+        }
+    }
+}
 
 // =============================================================================
 // Thread Error

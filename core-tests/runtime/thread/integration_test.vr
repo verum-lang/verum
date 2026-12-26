@@ -46,6 +46,27 @@ fn test_yield_now_returns() {
     assert(true);
 }
 
+@test
+fn test_park_unpark_pre_posted_token() {
+    // Unparking the current thread stores a single permit in its per-ThreadId
+    // ParkSlot so the following park() consumes it without blocking (T0809).
+    let me = Thread.current_id();
+    Thread.unpark(me);
+    Thread.park();
+    assert(true);
+}
+
+@test
+fn test_park_unpark_coalesced_tokens() {
+    // Repeated unparks before park() coalesce into a single permit and return
+    // immediately without spinning or trapping (T0809).
+    let me = Thread.current_id();
+    Thread.unpark(me);
+    Thread.unpark(me);
+    Thread.park();
+    assert(true);
+}
+
 // =============================================================================
 // Section 2: sleep — lower-bound contract with core.time
 // =============================================================================

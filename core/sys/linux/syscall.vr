@@ -634,48 +634,17 @@ public fn isatty(fd: FileDesc) -> Bool {
 // =============================================================================
 // Futex Operations
 // =============================================================================
+//
+// Canonical `futex_wait` / `futex_wake` live in `core.sys.linux.thread`
+// (uniform across Linux, Darwin, and Windows with `Maybe<UInt64>` timeouts
+// and `@intrinsic("futex_wait")` / `@intrinsic("futex_wake")` lowering).
+// The op constants below remain exported for raw `SYS_FUTEX` callers.
 
 /// Futex operation codes.
 public const FUTEX_WAIT: Int = 0;
 public const FUTEX_WAKE: Int = 1;
 public const FUTEX_WAIT_PRIVATE: Int = 128;
 public const FUTEX_WAKE_PRIVATE: Int = 129;
-
-/// Futex wait operation.
-public fn futex_wait(addr: &Int, expected: Int, timeout_ns: Maybe<Int>) -> Result<(), OSError> {
-    let (timeout_ptr, timeout_sec, timeout_nsec) = match timeout_ns {
-        Maybe.Some(ns) => {
-            let sec = ns / 1_000_000_000;
-            let nsec = ns % 1_000_000_000;
-            let ts: [Int; 2] = [sec, nsec];
-            (&ts as Int, sec, nsec)
-        }
-        Maybe.None => (0, 0, 0),
-    };
-
-    let result = unsafe {
-        syscall_raw(SYS_FUTEX, addr as Int, FUTEX_WAIT_PRIVATE, expected, timeout_ptr, 0, 0)
-    };
-
-    if result < 0 {
-        Result.Err(OSError.from_code(-result as Int))
-    } else {
-        Result.Ok(())
-    }
-}
-
-/// Futex wake operation.
-public fn futex_wake(addr: &Int, count: Int) -> Result<Int, OSError> {
-    let result = unsafe {
-        syscall_raw(SYS_FUTEX, addr as Int, FUTEX_WAKE_PRIVATE, count, 0, 0, 0)
-    };
-
-    if result < 0 {
-        Result.Err(OSError.from_code(-result as Int))
-    } else {
-        Result.Ok(result)
-    }
-}
 
 // =============================================================================
 // Clock Operations

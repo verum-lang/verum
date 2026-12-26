@@ -20,7 +20,7 @@ thread and observes the lifetime of its result.
 |---|---|---|
 | `crates/verum_codegen/src/llvm/thread.rs` (per-arch thread spawn lowering) | `clone(2)` flags on Linux; `pthread_create_minimal` shim on Darwin (libSystem.B.dylib); `CreateThread` on Windows | HOST gating instead of TARGET miscompiles cross builds. |
 | `sched_yield` syscall numbers (`thread.vr:321-322`) | x86_64=24, aarch64=124 | Per-arch number table — drift silently calls the wrong syscall. |
-| `PARK_FLAG` thread-local (`thread.vr:384`) | shared park/unpark cell | Park lifecycle hazard if PARK_FLAG isn't actually thread-local under interp. |
+| `PARK_TABLE` per-`ThreadId` table (`thread.vr`) | shared `Mutex<Maybe<Map<UInt64, Shared<ParkSlot>>>>` | Resolved `T0809`: each thread parks/unparks on its own `ParkSlot` word via canonical `core.sys.<platform>.thread.{futex_wait, futex_wake}` on Linux, macOS, and Windows. |
 | `ThreadJoinHandle.id()` | The child publishes its OS identifier before invoking the callback. | A read before startup can still return zero. |
 
 ## 3. Language-implementation gaps
@@ -39,15 +39,16 @@ result to the caller. Dropping the handle detaches the worker and relinquishes
 the result. The two entry points accept synchronous, environment-free
 callbacks whose result satisfies `Send`.
 
-### §C — `Thread.park` / `Thread.unpark` use a process-global PARK_FLAG
+### §C — `Thread.park` / `Thread.unpark` (RESOLVED by T0809)
 
-The `PARK_FLAG` static at `thread.vr:384` is `@thread_local` — each
-thread sees its own.  Pinned for soundness.  HOWEVER the `unpark`
-flow on Linux calls `futex_wake(&PARK_FLAG, 1)` against the unparker's
-view of the flag, not the parked thread's.  This is broken — a
-proper park/unpark needs to address the TARGET thread's PARK_FLAG.
-Audit recommendation: refactor `Thread.unpark(thread_id)` to address
-the target's TLS slot, not the caller's.  Live test gated on §A.
+Replaced `@thread_local static mut PARK_FLAG` and the broken per-platform arms
+with a per-`ThreadId` `ParkSlot` state machine (`PARK_EMPTY` / `PARK_NOTIFIED` /
+`PARK_PARKED`) routed uniformly through `core.sys.<platform>.thread.{futex_wait,
+futex_wake}` across Linux, macOS, and Windows. Removed the duplicate
+`futex_wait`/`futex_wake` definitions from `core/sys/linux/syscall.vr` and
+re-exported the canonical `core.sys.linux.thread` symbols from
+`core/sys/linux/mod.vr`. `Thread.yield_now()` delegates uniformly to
+`core.sys.<platform>.thread.yield_now` on all three platforms.
 
 ### §D — `Thread.yield_now` uses raw `@syscall` for x86_64+aarch64 only
 
@@ -80,8 +81,8 @@ taken three calls deep.
 
 | Item | Scope | Estimated effort |
 |---|---|---|
-| §C Refactor `Thread.unpark` to target the correct TLS slot | `core/runtime/thread.vr` | 1 day |
 | §D Fall back to libc-style `sched_yield` on unsupported arches | `core/runtime/thread.vr` + sys/ | 1 day (multi-arch) |
+| Two-OS-thread macOS native `Thread.park`/`Thread.unpark` handshake pin | `crates/verum_codegen/tests/darwin_pthread.rs` | blocked locally on pinned LLVM 23.1.8 SDK rebuild; Tier-0 pre-unpark, coalesce, yield, and real `futex_wait` blocking verified live |
 | Display/Debug rendering tests for ThreadError | this folder | gated on Display protocol surface stability |
 
 ## Execution coverage

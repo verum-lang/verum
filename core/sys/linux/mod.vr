@@ -106,10 +106,6 @@ public mount .syscall.{
     nanosleep,
     getrandom,
 
-    // Basic futex
-    futex_wait,
-    futex_wake,
-
     // Syscall numbers (for advanced use). Portable across x86_64/aarch64.
     SYS_READ, SYS_WRITE, SYS_CLOSE,
     SYS_MMAP, SYS_MUNMAP, SYS_MPROTECT,
@@ -232,7 +228,9 @@ public mount .thread.{
     CLONE_VM, CLONE_FS, CLONE_FILES, CLONE_SIGHAND,
     CLONE_THREAD, CLONE_SETTLS, CLONE_THREAD_FLAGS,
 
-    // Extended futex operations
+    // Futex operations (canonical spelling from core.sys.linux.thread)
+    futex_wait,
+    futex_wake,
     futex_requeue,
     futex_cmp_requeue,
     futex_wait_bitset,
