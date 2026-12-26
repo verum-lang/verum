@@ -840,35 +840,26 @@ impl CoreMetadataIndex {
         self.type_dir_entry(key).map(|e| e.is_public)
     }
 
-    /// Directory-only O(1) lookup for a nominal declaring key's generic arity.
+    /// Directory-only lookup for a nominal declaring key's generic arity.
     pub fn nominal_generic_arity(&self, declaring_key: &str) -> Option<usize> {
         if let Some(m) = self.as_in_memory() {
-            return crate::TypeChecker::metadata_type_with_declaring_key(m, &Text::from(declaring_key))
-                .map(|td| td.generic_params.len());
+            return m.md_declaring_type(declaring_key).map(|td| td.generic_params.len());
         }
-        let check = |k: &str| {
-            self.type_dir_entry(k)
-                .filter(|e| e.declaring_key.as_str() == declaring_key)
-                .map(|e| e.generic_arity as usize)
-        };
-        if let Some(a) = check(declaring_key) {
-            return Some(a);
-        }
-        let (mut module, name) = declaring_key.rsplit_once('.')?;
-        loop {
-            if let Some((_, stripped)) = module.split_once('.') {
-                if let Some(a) = check(&format!("{stripped}.{name}")) {
-                    return Some(a);
-                }
+        self.lookup_declaring_entry(declaring_key, |entry| Some(entry.generic_arity as usize))
+    }
+
+    fn lookup_declaring_entry<T>(
+        &self,
+        declaring_key: &str,
+        accept: impl Fn(&TypeDirEntry) -> Option<T>,
+    ) -> Option<T> {
+        probe_declaring_keys(declaring_key, |key| {
+            let entry = self.type_dir_entry(key)?;
+            if entry.declaring_key.as_str() != declaring_key {
+                return None;
             }
-            let Some((parent, _)) = module.rsplit_once('.') else {
-                return check(name);
-            };
-            module = parent;
-            if let Some(a) = check(&format!("{module}.{name}")) {
-                return Some(a);
-            }
-        }
+            accept(entry)
+        })
     }
 
     /// Directory-only lookup for public homonym recovery (`ensure_stdlib_type_loaded`):
@@ -1363,7 +1354,21 @@ impl CoreMetadataIndex {
         if let Some(m) = self.as_in_memory() {
             return m.types.get(&Text::from(key)).map(TypeDescriptorRef::from);
         }
-        let entry = self.type_dir_entry(key)?;
+        self.replay_entry(self.type_dir_entry(key)?)
+    }
+
+    pub(crate) fn declaring_type_for_replay(&self, declaring_key: &str) -> Option<TypeDescriptorRef<'_>> {
+        if let Some(m) = self.as_in_memory() {
+            return m.md_declaring_type(declaring_key).map(TypeDescriptorRef::from);
+        }
+        // A different owner cannot yield a valid match. For a possible match,
+        // decode_shard_uncached verifies the actual owner against this exact
+        // directory entry. Keep admission inside the probe so a failed shard
+        // does not hide a later valid alias.
+        self.lookup_declaring_entry(declaring_key, |entry| self.replay_entry(entry))
+    }
+
+    fn replay_entry(&self, entry: &TypeDirEntry) -> Option<TypeDescriptorRef<'_>> {
         let shard = self.compact_shard(entry.shard_id).ok()?;
         // decode_shard_uncached validates every published source declaration
         // before OnceLock can expose any member of this shard.
@@ -2253,12 +2258,43 @@ pub fn encode_metadata_v2(metadata: &CoreMetadata) -> Result<Vec<u8>, Text> {
     Ok(out)
 }
 
+/// Preserve the archive's probe order: exact, root-stripped, ancestor,
+/// root-stripped ancestor, and finally bare. Reuse one scratch buffer for
+/// all ancestors. A key alone never establishes the declaration owner.
+fn probe_declaring_keys<T>(declaring_key: &str, probe: impl Fn(&str) -> Option<T>) -> Option<T> {
+    if let Some(found) = probe(declaring_key) {
+        return Some(found);
+    }
+    let (mut module, name) = declaring_key.rsplit_once('.')?;
+    let mut key = Text::with_capacity(declaring_key.len());
+    let mut qualified = |prefix: &str| {
+        key.clear();
+        key.push_str(prefix);
+        key.push('.');
+        key.push_str(name);
+        probe(key.as_str())
+    };
+    while let Some((parent, _)) = module.rsplit_once('.') {
+        if let Some((_, stripped)) = module.split_once('.')
+            && let Some(found) = qualified(stripped)
+        {
+            return Some(found);
+        }
+        if let Some(found) = qualified(parent) {
+            return Some(found);
+        }
+        module = parent;
+    }
+    probe(name)
+}
+
 /// Shared demand-loaded read surface implemented by both [`CoreMetadata`] and
 /// [`CoreMetadataIndex`] so all VBC evidence verifiers run natively without
 /// materializing unvisited shards.
 pub(crate) trait MetadataLookup {
     fn md_version(&self) -> u32;
     fn md_type(&self, key: &str) -> Option<&TypeDescriptor>;
+    fn md_declaring_type(&self, declaring_key: &str) -> Option<&TypeDescriptor>;
     fn md_function(&self, key: &str) -> Option<&FunctionDescriptor>;
     fn md_inherent_implementations(
         &self,
@@ -2290,6 +2326,10 @@ impl<T: MetadataLookup> MetadataLookup for Arc<T> {
     #[inline]
     fn md_type(&self, key: &str) -> Option<&TypeDescriptor> {
         (**self).md_type(key)
+    }
+    #[inline]
+    fn md_declaring_type(&self, declaring_key: &str) -> Option<&TypeDescriptor> {
+        (**self).md_declaring_type(declaring_key)
     }
     #[inline]
     fn md_function(&self, key: &str) -> Option<&FunctionDescriptor> {
@@ -2361,6 +2401,10 @@ impl<T: MetadataLookup + ?Sized> MetadataLookup for &T {
         (**self).md_type(key)
     }
     #[inline]
+    fn md_declaring_type(&self, declaring_key: &str) -> Option<&TypeDescriptor> {
+        (**self).md_declaring_type(declaring_key)
+    }
+    #[inline]
     fn md_function(&self, key: &str) -> Option<&FunctionDescriptor> {
         (**self).md_function(key)
     }
@@ -2430,6 +2474,12 @@ impl MetadataLookup for CoreMetadata {
         self.types.get(&Text::from(key))
     }
     #[inline]
+    fn md_declaring_type(&self, declaring_key: &str) -> Option<&TypeDescriptor> {
+        probe_declaring_keys(declaring_key, |key| {
+            self.md_type(key).filter(|td| nominal_declaring_key(td).as_str() == declaring_key)
+        })
+    }
+    #[inline]
     fn md_function(&self, key: &str) -> Option<&FunctionDescriptor> {
         self.functions.get(&Text::from(key))
     }
@@ -2496,6 +2546,10 @@ impl MetadataLookup for CoreMetadataIndex {
     #[inline]
     fn md_type(&self, key: &str) -> Option<&TypeDescriptor> {
         self.get_type(key)
+    }
+    #[inline]
+    fn md_declaring_type(&self, declaring_key: &str) -> Option<&TypeDescriptor> {
+        self.declaring_type_for_replay(declaring_key).map(TypeDescriptorRef::descriptor)
     }
     #[inline]
     fn md_function(&self, key: &str) -> Option<&FunctionDescriptor> {

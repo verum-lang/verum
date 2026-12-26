@@ -353,3 +353,69 @@ fn invalid_type_alias_never_publishes_a_partial_shard() {
         "unreferenced type descriptor",
     );
 }
+
+#[test]
+fn owner_lookup_skips_foreign_aliases_and_recovers_the_exact_origin() {
+    for key in [
+        "core.worker.deep.Packet",
+        "worker.deep.Packet",
+        "core.worker.Packet",
+        "worker.Packet",
+        "core.Packet",
+        "Packet",
+    ] {
+        let mut metadata = fixture();
+        // The exact key and every fallback except the selected alias can
+        // refer to a homonym. A facade alone grants no owner authority.
+        let mut local = record("Packet");
+        local.origin_module_path = Some("core.worker.deep".into());
+        local.resource_discipline = ResourceDiscipline::Linear;
+        metadata.types.insert(key.into(), local);
+        let owner = "core.worker.deep.Packet";
+        let index = std::sync::Arc::new(
+            CoreMetadataIndex::open_owned(encode_metadata_v2(&metadata).unwrap().into()).unwrap(),
+        );
+        let live = verum_types::TypeChecker::new_with_core_index(std::sync::Arc::new(
+            CoreMetadataIndex::from_metadata(std::sync::Arc::new(metadata)),
+        ));
+        let cold = verum_types::TypeChecker::new_with_core_index(index.clone());
+        for checker in [&live, &cold] {
+            assert_eq!(
+                checker.declared_resource_discipline("core.facade.Packet"),
+                ResourceDiscipline::Unknown,
+                "{key}"
+            );
+        }
+        assert_eq!(index.loaded_shard_count(), 0, "{key}");
+        assert_eq!(index.nominal_generic_arity(owner), Some(0), "{key}");
+        assert_eq!(index.loaded_shard_count(), 0, "{key}");
+        for checker in [&live, &cold] {
+            assert_eq!(
+                checker.declared_resource_discipline(owner),
+                ResourceDiscipline::Linear,
+                "{key}"
+            );
+        }
+        assert_eq!(index.loaded_shard_count(), 1, "{key}");
+        assert!(index.get_type("core.facade.Packet").is_some());
+        assert_eq!(index.loaded_shard_count(), 2, "{key}");
+    }
+}
+
+#[test]
+fn matching_directory_owner_cannot_admit_a_damaged_descriptor() {
+    let index = std::sync::Arc::new(corrupt_last(|raw| {
+        let key = b"core.worker.Packet";
+        let slot = location(raw, key) + key.len();
+        raw[slot..slot + 4].copy_from_slice(&1u32.to_le_bytes());
+    }));
+    let checker = verum_types::TypeChecker::new_with_core_index(index.clone());
+    assert_eq!(index.nominal_generic_arity("core.worker.Packet"), Some(0));
+    assert_eq!(index.loaded_shard_count(), 0);
+    assert_eq!(
+        checker.declared_resource_discipline("core.worker.Packet"),
+        ResourceDiscipline::Unknown
+    );
+    assert_eq!(index.loaded_shard_count(), 1);
+    assert!(index.materialize_full().is_err());
+}

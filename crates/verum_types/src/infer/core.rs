@@ -2700,36 +2700,7 @@ impl TypeChecker {
         metadata: &'a M,
         declaring_key: &Text,
     ) -> Maybe<&'a crate::core_metadata::TypeDescriptor> {
-        Self::lookup_declaring_type(declaring_key, |key| metadata.md_type(key).map(TypeDescriptorRef::from))
-            .map(TypeDescriptorRef::descriptor)
-    }
-
-    fn lookup_declaring_type<'a>(
-        declaring_key: &Text,
-        lookup: impl Fn(&str) -> Option<TypeDescriptorRef<'a>>,
-    ) -> Option<TypeDescriptorRef<'a>> {
-        let exact = |key: &Text| {
-            lookup(key.as_str())
-                .filter(|source| Self::metadata_declaring_key(source.descriptor()) == *declaring_key)
-        };
-        if let Some(descriptor) = exact(declaring_key) {
-            return Some(descriptor);
-        }
-        let (mut module, name) = declaring_key.rsplit_once('.')?;
-        loop {
-            if let Some((_, stripped)) = module.split_once('.')
-                && let Some(descriptor) = exact(&format!("{stripped}.{name}").into())
-            {
-                return Some(descriptor);
-            }
-            let Some((parent, _)) = module.rsplit_once('.') else {
-                return exact(&name.into());
-            };
-            module = parent;
-            if let Some(descriptor) = exact(&format!("{module}.{name}").into()) {
-                return Some(descriptor);
-            }
-        }
+        metadata.md_declaring_type(declaring_key.as_str())
     }
 
     /// A nominal record and its field template are separate registrations.
@@ -3741,9 +3712,7 @@ impl TypeChecker {
         // The local Arc keeps this precise index and its shards alive across
         // mutable checker calls. Borrow the selected declaration, including its
         // source and methods, even when a nested signature mounts it again.
-        let Some(source) =
-            Self::lookup_declaring_type(&owning_key, |key| metadata.type_for_replay(key))
-        else {
+        let Some(source) = metadata.declaring_type_for_replay(owning_key.as_str()) else {
             return Ok(None);
         };
         let desc = source.descriptor();
