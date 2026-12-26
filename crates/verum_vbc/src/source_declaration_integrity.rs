@@ -5,6 +5,7 @@
 //! slots; it does not establish the declaration's typing or proof obligations.
 //! Incomplete import stubs must be enriched before carrying a semantic AST.
 
+use crate::deserialize::DecodedTypeDescriptor;
 use crate::module::StringTable;
 use crate::types::{FieldDescriptor, TypeDescriptor, TypeKind, TypeRef, VariantKind};
 use verum_ast::{
@@ -115,6 +116,32 @@ pub(crate) fn validate_type_descriptor_diagnostic(
     descriptor: &TypeDescriptor,
     strings: &StringTable,
 ) -> Result<(), SourceDeclarationDiagnostic> {
+    check_descriptor(DescriptorInput::Existing(descriptor), strings)
+}
+
+pub(crate) fn validate_decoded_type_descriptor(
+    decoded: &DecodedTypeDescriptor,
+    strings: &StringTable,
+) -> Result<(), Text> {
+    check_descriptor(DescriptorInput::Decoded(decoded), strings).map_err(|error| error.message)
+}
+
+enum DescriptorInput<'a> {
+    Existing(&'a TypeDescriptor),
+    Decoded(&'a DecodedTypeDescriptor),
+}
+
+fn check_descriptor(
+    input: DescriptorInput<'_>,
+    strings: &StringTable,
+) -> Result<(), SourceDeclarationDiagnostic> {
+    // The codec bounds the AST before checking version-specific constraints.
+    // Only its immutable result can reuse that pass. Mutable descriptors
+    // must establish the bounds here, before any semantic traversal.
+    let (descriptor, check_source) = match input {
+        DescriptorInput::Existing(descriptor) => (descriptor, true),
+        DescriptorInput::Decoded(decoded) => (decoded.descriptor(), false),
+    };
     if let Some(methods) = &descriptor.structural_context_methods {
         if descriptor.kind != TypeKind::Protocol || descriptor.source_declaration.is_some()
             || descriptor.variants.len() != methods.len() || methods.len() > crate::module::MAX_CONTEXT_METHODS {
@@ -122,8 +149,10 @@ pub(crate) fn validate_type_descriptor_diagnostic(
         }
         let mut names = Set::new();
         for (index, (method, slot)) in methods.iter().zip(&descriptor.variants).enumerate() {
-            verum_ast::source_signature::validate_source_signature(method, true)
-                .map_err(SourceDeclarationDiagnostic::from)?;
+            if check_source {
+                verum_ast::source_signature::validate_source_signature(method, true)
+                    .map_err(SourceDeclarationDiagnostic::from)?;
+            }
             let count = method.params.iter().filter(|p| matches!(p.kind, FunctionParamKind::Regular { .. })).count();
             if !names.insert(&method.name.name)
                 || strings.get(slot.name) != Some(method.name.as_str()) || slot.tag != index as u32
@@ -152,9 +181,7 @@ pub(crate) fn validate_type_descriptor_diagnostic(
     {
         return Err("data variant cannot declare a protocol method receiver".into());
     }
-    // Bound every retained AST node before any semantic traversal, including
-    // the dependency-pattern walk used for record-field correspondence below.
-    if let Some(declaration) = &descriptor.source_declaration {
+    if check_source && let Some(declaration) = &descriptor.source_declaration {
         verum_ast::source_signature::validate_source_type_declaration(declaration)
             .map_err(|message| SourceDeclarationDiagnostic::from(message).at(declaration.span))?;
     }

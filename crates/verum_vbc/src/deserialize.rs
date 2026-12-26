@@ -101,6 +101,17 @@ pub fn deserialize_module(data: &[u8]) -> VbcResult<VbcModule> {
 /// No mutable access or reusable validity flag escapes to a caller.
 pub(crate) struct DecodedModule(VbcModule);
 
+/// Only the descriptor parser constructs this after the source codec has
+/// checked every retained type declaration and structural method. Descriptor
+/// correspondence still has to be established against the module strings.
+pub(crate) struct DecodedTypeDescriptor(TypeDescriptor);
+
+impl DecodedTypeDescriptor {
+    pub(crate) fn descriptor(&self) -> &TypeDescriptor {
+        &self.0
+    }
+}
+
 impl DecodedModule {
  pub(crate) fn module(&self) -> &VbcModule {
   &self.0
@@ -437,9 +448,9 @@ impl<'a> Deserializer<'a> {
  let mut types = Vec::with_capacity(header.type_table_count as usize);
  for _ in 0..header.type_table_count {
  let descriptor = self.parse_type_descriptor()?;
- crate::source_declaration_integrity::validate_type_descriptor(&descriptor, &strings)
+ crate::source_declaration_integrity::validate_decoded_type_descriptor(&descriptor, &strings)
      .map_err(|message| VbcError::Deserialization(message.to_string()))?;
- types.push(descriptor);
+ types.push(descriptor.0);
  }
 
  // 4. Parse function table
@@ -866,7 +877,7 @@ impl<'a> Deserializer<'a> {
  }
 
  /// Parses a type descriptor.
- fn parse_type_descriptor(&mut self) -> VbcResult<TypeDescriptor> {
+ fn parse_type_descriptor(&mut self) -> VbcResult<DecodedTypeDescriptor> {
  let id = TypeId(decode_u32(self.data, &mut self.offset)?);
  let name = StringId(decode_u32(self.data, &mut self.offset)?);
  let kind = TypeKind::try_from(decode_u8(self.data, &mut self.offset)?)
@@ -1057,7 +1068,7 @@ impl<'a> Deserializer<'a> {
          _ => return Err(VbcError::Deserialization("invalid structural context marker".into())),
      }
  } else { None };
- Ok(TypeDescriptor {
+ Ok(DecodedTypeDescriptor(TypeDescriptor {
  structural_context_methods,
  blanket_implementations,
  source_inherent_implementations,
@@ -1080,7 +1091,7 @@ impl<'a> Deserializer<'a> {
  alias_target_name,
  origin_module,
  is_transparent_wrapper,
- })
+ }))
  }
 
  fn parse_protocol_rows(&mut self) -> VbcResult<SmallVec<[ProtocolImpl; 2]>> {

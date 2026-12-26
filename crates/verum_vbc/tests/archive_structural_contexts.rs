@@ -188,3 +188,93 @@ fn wrong_context_ordinal_is_rejected_after_import() {
         "{error}"
     );
 }
+
+// Change one source carrier without moving sections. A valid fingerprint
+// makes the source or descriptor check, rather than the hash, decisive.
+fn reject_source_change<T: serde::Serialize>(
+    bytes: &[u8],
+    select: impl FnOnce(&mut VbcModule) -> &mut T,
+    change: impl FnOnce(&mut T),
+    expected: &str,
+) {
+    let mut module = deserialize_module_validated(bytes).unwrap();
+    let source = select(&mut module);
+    let original = serde_json::to_vec(source).unwrap();
+    change(source);
+    let mut replacement = serde_json::to_vec(source).unwrap();
+    assert!(replacement.len() <= original.len());
+    replacement.resize(original.len(), b' ');
+
+    let mut wire = bytes.to_owned();
+    let start = wire
+        .windows(original.len())
+        .position(|window| window == original)
+        .expect("source declaration in the descriptor table");
+    wire[start..start + original.len()].copy_from_slice(&replacement);
+    let hash = blake3::hash(&wire[verum_vbc::format::HEADER_SIZE..]);
+    wire[72..80].copy_from_slice(&hash.as_bytes()[..8]);
+
+    for error in [
+        verum_vbc::deserialize::deserialize_module(&wire).unwrap_err(),
+        deserialize_module_validated(&wire).unwrap_err(),
+        verum_vbc::deserialize::deserialize_archive_member_validated(&wire).unwrap_err(),
+        verum_vbc::validate::validate_module(&module).unwrap_err(),
+        serialize_module(&module).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn descriptor_source_checks_are_bound_to_the_exact_decode() {
+    fn key(module: &mut VbcModule) -> &mut verum_ast::TypeDecl {
+        module
+            .types
+            .iter_mut()
+            .filter_map(|ty| ty.source_declaration.as_mut())
+            .find(|source| source.name.as_str() == "Key")
+            .unwrap()
+    }
+    fn read(module: &mut VbcModule) -> &mut verum_ast::FunctionDecl {
+        module
+            .types
+            .iter_mut()
+            .filter_map(|ty| ty.structural_context_methods.as_mut())
+            .flatten()
+            .find(|method| method.name.as_str() == "read")
+            .unwrap()
+    }
+
+    let bytes = serialize_module(&library()).unwrap();
+    verum_vbc::deserialize::deserialize_archive_member_validated(&bytes).unwrap();
+    reject_source_change(
+        &bytes,
+        key,
+        |source| source.name.name = "K.y".into(),
+        "nonempty unqualified source identifier",
+    );
+    reject_source_change(
+        &bytes,
+        key,
+        |source| source.name.name = "Kez".into(),
+        "declaration does not belong to its descriptor",
+    );
+    reject_source_change(
+        &bytes,
+        read,
+        |method| {
+            // Free enough space in the encoded header for an illicit method body.
+            method.params.clear();
+            method.body = Some(verum_ast::decl::FunctionBody::Block(
+                verum_ast::expr::Block::empty(method.span),
+            ));
+        },
+        "source signature must not contain a function body",
+    );
+    reject_source_change(
+        &bytes,
+        read,
+        |method| method.name.name = "next".into(),
+        "structural context operation differs from its declaration",
+    );
+}
