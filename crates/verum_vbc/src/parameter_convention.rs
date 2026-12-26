@@ -52,7 +52,9 @@ pub fn validate_callable_contract(provided: &TypeRef, expected: &TypeRef) -> Res
         return Err("callable ownership requires a declared function contract".into());
     }
     let mismatch = || Text::from("callable ownership producer does not match the parameter signature");
-    let mut pending = List::from_iter([(expected, provided)]);
+    // Keep the parameter pair and return pair of a unary call inline.
+    let mut pending = smallvec::SmallVec::<[_; 2]>::new();
+    pending.push((expected, provided));
     while let Some((expected, provided)) = pending.pop() {
         match (expected, provided) {
             (TypeRef::Rank2Function { type_param_count: required, .. },

@@ -64,7 +64,10 @@ fn check_term(
     scope: crate::associated_types::WitnessUse,
     parameters: Parameters,
 ) -> Result<(), (SignaturePart, &'static str)> {
-    let mut pending = verum_common::List::from_iter([(ty, 0u32, 0usize, scope, SignaturePart::Signature)]);
+    // A unary callable needs its argument and result live at the same time.
+    // Wider signatures spill under the same node and depth budgets.
+    let mut pending = smallvec::SmallVec::<[_; 2]>::new();
+    pending.push((ty, 0u32, 0usize, scope, SignaturePart::Signature));
     let mut remaining = crate::types::MAX_TYPE_REF_NODES - 1;
     while let Some((ty, binders, depth, scope, part)) = pending.pop() {
         if depth >= crate::types::MAX_TYPE_REF_DEPTH {
