@@ -10,7 +10,7 @@
 //!  * `expand_module` — Pass-2 macro expansion entry; walks
 //!  every item, collects macro/meta invocations, dispatches
 //!  to `MacroExpander`.
-//!  * `load_imported_modules` — recursive loader that resolves
+//!  * `load_imported_modules` — iterative loader that resolves
 //!  `mount foo.bar` import statements.
 //!  * `extract_import_module_path` — `MountTreeKind` → string.
 //!  * `resolve_import_path` — relative / cog / super resolution.
@@ -127,6 +127,29 @@ impl<'s> CompilationPipeline<'s> {
     /// 5. Registers the module in the session's ModuleRegistry
     /// 6. Iteratively loads that module's imports using a work queue
     ///
+    /// Record the outgoing edges while the syntax is borrowed. A declaration
+    /// without an inline body also loads a sibling, even in single-file mode.
+    fn pending_imports(&self, module: &Module, current_path: &str) -> List<Text> {
+        let mut paths = List::new();
+        for item in &module.items {
+            match &item.kind {
+                ItemKind::Mount(import) => {
+                    paths.push(self.extract_import_module_path(&import.tree.kind).into());
+                }
+                ItemKind::Module(decl) if decl.items.is_none() => {
+                    let name = &decl.name.name;
+                    paths.push(if current_path.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{current_path}.{name}").into()
+                    });
+                }
+                _ => {}
+            }
+        }
+        paths
+    }
+
     /// Cross-module resolution: imports resolved to file paths, loaded, parsed,
     /// and registered. Uses a work queue for transitive import resolution.
     ///
@@ -143,18 +166,28 @@ impl<'s> CompilationPipeline<'s> {
             ModuleInfo, ModulePath, extract_contexts_from_module, extract_exports_from_module,
         };
 
-        // Work queue for iterative module loading
-        // Each item is (module, current_module_path)
-        let mut work_queue = vec![(Arc::new(module.clone()), current_module_path.to_owned())];
-        let src_root = src_root.canonicalize()?;
-        let project = match self.session.script_project_for(module.file_id) {
-            Some(prepared) => prepared.owner.as_deref()
-                .filter(|pkg| Self::owns_source_dir(pkg.root(), &src_root))
-                .map(|pkg| (pkg.root().to_owned(), pkg.prefix.to_string())),
-            None => Self::nearest_manifest_root(&src_root)
-                .filter(|root| Self::owns_source_dir(root, &src_root))
-                .map(|root| (root.to_owned(), Self::project_prefix_for(root))),
+        let imports = self.pending_imports(module, current_module_path);
+        if imports.is_empty() {
+            return Ok(());
+        }
+        let mut work_queue = vec![(imports, current_module_path.to_owned())];
+        // A prepared buffer can have an unsaved directory. Its identity
+        // already resolves the longest existing prefix. Anonymous buffers
+        // have no local import root, but can still mount the selected SDK.
+        let prepared = self.session.script_project_for(module.file_id);
+        let src_root = match prepared {
+            Some(project) if project.is_virtual() => None,
+            Some(_) => Some(src_root.to_owned()),
+            None => Some(src_root.canonicalize()?),
         };
+        let project = src_root.as_deref().and_then(|root| match prepared {
+            Some(entry) => entry.owner.as_deref()
+                .filter(|pkg| Self::owns_source_dir(pkg.root(), root))
+                .map(|pkg| (pkg.root().to_owned(), pkg.prefix.to_string())),
+            None => Self::nearest_manifest_root(root)
+                .filter(|pkg| Self::owns_source_dir(pkg, root))
+                .map(|pkg| (pkg.to_owned(), Self::project_prefix_for(pkg))),
+        });
 
         // A metadata-backed checker already observed its projected registry,
         // including missing modules. An adjacent SDK must not replace those
@@ -174,60 +207,13 @@ impl<'s> CompilationPipeline<'s> {
             })
         });
 
-        while let Some((current_module, current_path)) = work_queue.pop() {
-            // Collect every module path this file pulls in transitively:
-            //
-            //   1. `mount foo.bar`              → extract via mount-tree walker
-            //   2. `public module X;`           → sibling file at same dir
-            //      (or `module X;` — visibility doesn't matter for loading;
-            //       any sibling declaration triggers a load so the
-            //       single-file checker can resolve cross-module types
-            //       declared via `module X;` in mod.vr).  Inline modules
-            //       (`module X { ... }`) carry their own items and don't
-            //       need a separate file load.
-            //
-            // Without (2) the single-file `verum check` mode would miss
-            // every type declared in a sibling module that the entry
-            // file's mod.vr just registers — surfaces as phantom
-            // "type not found" diagnostics for any signature
-            // referencing those types.  Closes the long-standing
-            // single-file resolver gap (see feedback memory
-            // `feedback_verum_check_single_file_2026-05-04.md`).
-            let mut pending_imports: Vec<String> = Vec::new();
-            for item in &current_module.items {
-                match &item.kind {
-                    ItemKind::Mount(import) => {
-                        pending_imports
-                            .push(self.extract_import_module_path(&import.tree.kind));
-                    }
-                    ItemKind::Module(module_decl) if module_decl.items.is_none() => {
-                        // Sibling-module declaration: synthesise its
-                        // dotted path by appending the declared name
-                        // to the current file's module path.
-                        let name = module_decl.name.name.as_str();
-                        let sibling_path = if current_path.is_empty() {
-                            name.to_string()
-                        } else {
-                            format!("{}.{}", current_path, name)
-                        };
-                        pending_imports.push(sibling_path);
-                    }
-                    _ => {}
-                }
-            }
-
+        while let Some((pending_imports, current_path)) = work_queue.pop() {
             // Process each pending import path: resolve to a file,
             // parse, register exports/contexts, and queue for transitive
             // resolution.
-            for import_path in pending_imports {
+            for path in pending_imports {
                 {
-                    // Block scope keeps the diff to existing code minimal:
-                    // the original loop body is preserved verbatim, only
-                    // the source of `import_path` changed (was extracted
-                    // from `import.tree.kind` per Mount item, now drawn
-                    // from the unified `pending_imports` list).
-
-                    // Determine the base directory for the import
+                    let import_path = path.as_str();
                     // Determine if this is a stdlib import by checking if the
                     // first path segment matches a known stdlib top-level module.
                     // "core.*" and "std.*" are canonical prefixes; bare module names
@@ -260,13 +246,13 @@ impl<'s> CompilationPipeline<'s> {
                             // Strip "core." prefix since stdlib_dir already points to core/
                             import_path[5..].to_string()
                         } else {
-                            import_path.clone()
+                            import_path.to_owned()
                         };
                         (canonical_path, stdlib_dir.clone(), true)
                     } else {
                         // User module import - resolve relative paths
                         let resolved_path = match self
-                            .resolve_import_path(&import_path, &current_path)
+                            .resolve_import_path(import_path, &current_path)
                         {
                             Ok(path) => path,
                             Err(e) => {
@@ -284,7 +270,8 @@ impl<'s> CompilationPipeline<'s> {
                             };
                             (relative.to_owned(), stdlib_dir.clone(), true)
                         } else {
-                            (resolved_path, src_root.clone(), false)
+                            let Some(root) = &src_root else { continue };
+                            (resolved_path, root.clone(), false)
                         }
                     };
 
@@ -334,9 +321,10 @@ impl<'s> CompilationPipeline<'s> {
                                 }
                                 let key = Text::from(owner.as_str());
                                 let parsed = self.project_modules.get(&key)
-                                    .or_else(|| self.modules.get(&key)).cloned()
-                                    .unwrap_or_else(|| Arc::new(existing.ast.clone()));
-                                work_queue.push((parsed, owner));
+                                    .or_else(|| self.modules.get(&key))
+                                    .map(|parsed| parsed.as_ref())
+                                    .unwrap_or(&existing.ast);
+                                work_queue.push((self.pending_imports(parsed, &owner), owner));
                                 loaded = true;
                                 break;
                             }
@@ -475,7 +463,7 @@ impl<'s> CompilationPipeline<'s> {
                             }
 
                             // Add to work queue instead of recursive call
-                            work_queue.push((imported_module, owner));
+                            work_queue.push((self.pending_imports(&imported_module, &owner), owner));
 
                             loaded = true;
                             break;

@@ -521,9 +521,43 @@ fn anonymous_labels_do_not_follow_dangling_links_but_named_stdin_rejects_them() 
     let stdin = child.wait_with_output().unwrap();
     assert!(stdin.status.success(), "{stdin:?}");
     assert_eq!(stdin.stdout, b"stdin\n");
+    for output in [&eval, &stdin] {
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        assert!(!stderr.contains("Error loading imported modules"), "{stderr}");
+    }
     let named = run_named_policy_probe(root, Path::new("<stdin>"));
     assert!(!named.status.success(), "{named:?}");
     assert!(named.stdout.is_empty(), "{named:?}");
+}
+
+#[test]
+fn archived_mounts_do_not_require_a_materialized_buffer_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = b"mount core.context.standard.{Config};\n\
+        fn first() -> Bool using [Config] { Config.has(\"key\") }\n\
+        fn main() { print(\"checked\"); }\n";
+    for named in [false, true] {
+        let mut run = command(root);
+        if named {
+            run.args(["--stdin-mode", "source", "--stdin-filepath", "new/sub/buffer.vr"]);
+        }
+        let mut child = run
+            .arg("-")
+            .env("RUST_LOG", "warn")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(source).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"checked\n");
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        assert!(!stderr.contains("Error loading imported modules"), "{stderr}");
+        assert!(!root.join("new").exists());
+    }
 }
 
 #[test]
