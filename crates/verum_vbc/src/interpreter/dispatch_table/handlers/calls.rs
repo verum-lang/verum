@@ -9,6 +9,7 @@ use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
 use super::bytecode_io::*;
 use super::ctx_runtime::EXPLICIT_LIFETIME_DEPTH;
+use super::direct_calls::{Body, Site, Sites};
 use crate::instruction::{Reg, RegRange};
 use crate::module::FunctionId;
 use crate::types::TypeId;
@@ -54,6 +55,10 @@ fn unresolved_xmod_call(
     }
 }
 
+const IV_UNKNOWN: u8 = 0;
+const IV_NONE: u8 = 1;
+const IV_WRAPPER_ONLY: u8 = 2;
+
 /// Call function: `dst = fn(args...)`
 ///
 /// Format: `[0x5B] [dst:reg] [func_id:varint] [args:reg_range]`
@@ -62,6 +67,24 @@ pub(in super::super) fn handle_call(
 ) -> InterpreterResult<DispatchResult> {
     // A sidecar belongs only to the immediately following method call.
     state.pending_call_witness = None;
+    let site = Sites::current(state);
+    let trace = crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceCalls);
+    if !trace
+        && let Some(site) = site
+        && let Some(body) = state.direct_calls.lookup(site)
+        && state.intercept_verdicts.get(body.target.0 as usize) == Some(&IV_NONE)
+    {
+        state.set_pc(body.resume);
+        return enter_body(state, body);
+    }
+    resolve_call(state, site, trace)
+}
+
+fn resolve_call(
+    state: &mut InterpreterState,
+    site: verum_common::Maybe<Site>,
+    trace: bool,
+) -> InterpreterResult<DispatchResult> {
     let (dst, func_id, args) = read_call_operands(state)?;
 
     // Task #16 stages 1+2 unresolved-stub detection (deferred reland
@@ -230,8 +253,12 @@ pub(in super::super) fn handle_call(
     let reg_count = func.register_count;
     let has_intrinsic_marker = func.intrinsic_name.is_some();
     let declared_intrinsic = func.requires_intrinsic_implementation();
+    let ordinary = !trace && !has_intrinsic_marker && bytecode_length != 0
+        && func.id == func_id && func.type_params.is_empty()
+        && func.closure_capture_count.is_none() && func.params.len() == usize::from(args.count)
+        && reg_count >= u16::from(args.count);
 
-    if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceCalls) {
+    if trace {
         let func_name: String = state
             .module
             .strings
@@ -262,9 +289,6 @@ pub(in super::super) fn handle_call(
     // 1 = no rung's name matches (skip everything — the mass path),
     // 2 = only the wrapper rung's NAME matches (try just it),
     // 0 = unknown (first call: run the ladder, then classify).
-    const IV_UNKNOWN: u8 = 0;
-    const IV_NONE: u8 = 1;
-    const IV_WRAPPER_ONLY: u8 = 2;
     let iv = state
         .intercept_verdicts
         .get(func_id.0 as usize)
@@ -572,15 +596,23 @@ pub(in super::super) fn handle_call(
         // but empty bytecode (e.g., placeholder stubs that immediately return).
     }
 
-    let return_pc = state.pc();
+    let body = Body { target: func_id, resume: state.pc(), dst, registers: reg_count, args };
+    let result = enter_body(state, body)?;
+    if ordinary && let Some(site) = site
+        && state.intercept_verdicts.get(func_id.0 as usize) == Some(&IV_NONE)
+    {
+        state.direct_calls.remember(&state.module, site, body);
+    }
+    Ok(result)
+}
+
+/// Both routes push an unchecked frame. Convention checks still run at
+/// the first instruction, even if the caller's values changed since decode.
+#[inline]
+fn enter_body(state: &mut InterpreterState, body: Body) -> InterpreterResult<DispatchResult> {
     let caller_base = state.reg_base();
-
-    // Push new frame
-    let new_base = state
-        .call_stack
-        .push_frame(func_id, reg_count, return_pc, dst)?;
-
-    push_function_arguments(state, caller_base, new_base, reg_count, args);
+    let new_base = state.call_stack.push_frame(body.target, body.registers, body.resume, body.dst)?;
+    push_function_arguments(state, caller_base, new_base, body.registers, body.args);
     state.record_call();
     Ok(DispatchResult::Continue)
 }

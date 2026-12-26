@@ -38,6 +38,24 @@ empty images, duplicate ids, wrapper preparation, capacity and edits.
 The [binding tests](../../crates/verum_vbc/tests/decoded_callable_identity.rs)
 check ambiguous names, mutated mappings and malformed unused functions.
 
+## What can an ordinary call reuse?
+
+An ordinary [call site](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/direct_calls.rs)
+remembers its decoded operands and resolved body after successful frame
+entry. The lookup first indexes the caller, then a group of five byte
+positions, the minimum width of a call. The saved caller, exact operand
+position and enclosing byte limit must all match. Entries belong to a single
+module allocation. The two index tables each hold at most 65,535 entries,
+and the interpreter retains at most 8,192 reached sites. On exhaustion the
+ordinary resolver continues to handle uncached sites.
+
+Tracing still runs the resolver. Intrinsics and wrapper interceptions retain
+their own dispatch rules. Every hit allocates a fresh activation, reads the
+current argument values and differentiable origins, and checks the selected
+frame's parameter convention before its first instruction. The instruction
+counter advances in the dispatcher. [Regression tests](../../crates/verum_vbc/tests/interpreter/direct_calls.rs)
+exercise recursion, changing operands, collisions, limits and module edits.
+
 ## What belongs in the compiler?
 
 [Register placement](../../crates/verum_vbc/src/codegen/direct_registers.rs)

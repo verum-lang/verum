@@ -477,6 +477,8 @@ pub struct InterpreterState {
     pub(super) conventions: super::dispatch_table::conventions::Conventions,
     /// Bounded monomorphic typed closure plans. No value or heap authority.
     pub(super) typed_call: Option<Box<super::dispatch_table::handlers::typed_calls::Plan>>,
+    /// Direct calls and intercept classifications belong to one linked image.
+    pub(super) direct_calls: super::dispatch_table::handlers::direct_calls::Sites,
 
     /// Loaded modules (for cross-module calls).
     pub modules: HashMap<String, Arc<VbcModule>>,
@@ -2954,6 +2956,7 @@ impl InterpreterState {
             bc_cache: ActiveBytecodeCache::default(),
             conventions: Default::default(),
             typed_call: None,
+            direct_calls: Default::default(),
             modules,
             host_globals: HashMap::new(),
             host_call_ctx: None,
@@ -3605,6 +3608,8 @@ impl InterpreterState {
         self.bc_cache.invalidate();
         self.conventions = Default::default();
         self.typed_call = None;
+        self.direct_calls = Default::default();
+        self.intercept_verdicts.clear();
         self.cbgr_diagnostics = None;
         self.method_profile = None;
         self.host_callable_lifetime = Arc::new(());

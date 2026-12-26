@@ -48,6 +48,7 @@ pub(super) mod control_flow;
 
 // Call operations (0x5B-0x5F, 0x80-0x81, 0x8A)
 pub(super) mod calls;
+pub(in crate::interpreter) mod direct_calls;
 pub(in crate::interpreter) mod typed_calls;
 
 // High-level Rust intercepts for shell-runtime calls (sh_check, sh).
