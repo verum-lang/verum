@@ -25,7 +25,8 @@ fn v216_descriptors_remain_unknown_without_consuming_the_next_descriptor() {
     let bytes = [V216_RECORD, next].concat();
     let mut reader = reader(&bytes, 16);
     for (end, id) in [(28, 0x1122_3344), (56, 0x1234_5678)] {
-        let record = reader.parse_type_descriptor().unwrap();
+        let decoded = reader.parse_type_descriptor().unwrap();
+        let record = decoded.descriptor();
         assert_eq!(record.id, TypeId(id));
         assert_eq!((record.size, record.alignment), (16, 8));
         assert_eq!(record.declared_layout, None);
@@ -51,10 +52,10 @@ fn v217_layout_tail_rejects_unknown_tags_and_truncation() {
     bytes.extend(V216_RECORD);
     bytes.push(0); // next declaration has no known layout
     let mut reader = reader(&bytes, 17);
-    let layout = reader.parse_type_descriptor().unwrap().declared_layout.unwrap();
+    let layout = reader.parse_type_descriptor().unwrap().descriptor().declared_layout.unwrap();
     assert_eq!((layout.size, layout.alignment), (64, 32));
     assert_eq!(reader.offset, boundary);
-    assert_eq!(reader.parse_type_descriptor().unwrap().declared_layout, None);
+    assert_eq!(reader.parse_type_descriptor().unwrap().descriptor().declared_layout, None);
     assert_eq!(reader.offset, bytes.len());
 }
 
@@ -71,7 +72,8 @@ fn protocol_rows_remain_aligned_across_versions_279_and_280() {
         let bytes = [record.as_slice(), record.as_slice()].concat();
         let mut parser = reader(&bytes, minor);
         for boundary in [record.len(), bytes.len()] {
-            let protocol = parser.parse_type_descriptor().unwrap();
+            let decoded = parser.parse_type_descriptor().unwrap();
+            let protocol = decoded.descriptor();
             assert_eq!(protocol.kind, TypeKind::Protocol);
             assert!(protocol.blanket_implementations.is_empty());
             assert_eq!(parser.offset, boundary);
