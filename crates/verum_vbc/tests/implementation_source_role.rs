@@ -103,7 +103,7 @@ fn resealed_protocol_row_rejects_a_well_formed_inherent_declaration() {
         .source_implementation
         .as_ref()
         .unwrap();
-    let encode = |s: &Source| serde_json::to_vec(s).unwrap();
+    let encode = |s: &Source| s.encode_for_replay().unwrap();
     let original = encode(protocol);
     // Only the provenance string needs padding. The substituted declaration
     // is valid on its own and changes no offsets or section lengths.
@@ -126,5 +126,66 @@ fn resealed_protocol_row_rejects_a_well_formed_inherent_declaration() {
         InterpreterImage::decode(&wire).map(|_| ()),
     ] {
         assert!(matches!(result, Err(VbcError::Deserialization(s)) if s == PROTOCOL_ERROR));
+    }
+}
+
+#[test]
+fn relabelled_legacy_json_is_rejected_after_header_and_checksum_verification() {
+    use verum_vbc::{
+        format::{HEADER_SIZE, VERSION_MINOR},
+    };
+    let mut module = fixture();
+    let slot = &mut module.types[1].protocols[0].source_implementation;
+    let old = slot.as_ref().unwrap();
+    // The retained implementation field in 2.156 was the standalone JSON
+    // encoding. No other field of this type-only fixture changed in 2.157.
+    let json = serde_json::to_vec(old).unwrap();
+    assert_eq!(&serde_json::from_slice::<Source>(&json).unwrap(), old);
+    let declaration = old.declaration_ref().unwrap();
+    let empty = Source::new("".into(), declaration).unwrap();
+    let pad = json
+        .len()
+        .checked_sub(empty.encode_for_replay().unwrap().len())
+        .unwrap();
+    // Emit a binary field of exactly the required size so the length prefix,
+    // offsets and every unrelated byte remain valid after the substitution.
+    let padded = Source::new("a".repeat(pad).into(), declaration).unwrap();
+    let field = padded.encode_for_replay().unwrap();
+    assert_eq!(field.len(), json.len());
+    *slot = Some(padded);
+    let mut wire = serialize_module(&module).unwrap();
+    deserialize_module_validated(&wire).unwrap();
+    let at = wire
+        .windows(field.len())
+        .position(|w| w == field.as_slice())
+        .unwrap();
+    wire[at..at + field.len()].copy_from_slice(&json);
+    let hash = blake3::hash(&wire[HEADER_SIZE..]);
+    wire[72..80].copy_from_slice(&hash.as_bytes()[..8]);
+    wire[6..8].copy_from_slice(&156u16.to_le_bytes());
+    assert!(matches!(
+        deserialize_module_validated(&wire),
+        Err(VbcError::UnsupportedVersion {
+            major: 2,
+            minor: 156,
+            ..
+        })
+    ));
+
+    // The content digest excludes the header. A forged current version
+    // clears the version gate but never authorizes the prior carrier.
+    wire[6..8].copy_from_slice(&VERSION_MINOR.to_le_bytes());
+    assert_eq!(blake3::hash(&wire[HEADER_SIZE..]), hash);
+    for result in [
+        deserialize_module(&wire).map(|_| ()),
+        deserialize_module_validated(&wire).map(|_| ()),
+        deserialize_archive_member_validated(&wire).map(|_| ()),
+        InterpreterImage::decode(&wire).map(|_| ()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(VbcError::Deserialization(s))
+                if s == "source implementation owner length exceeds remaining bytes"
+        ));
     }
 }

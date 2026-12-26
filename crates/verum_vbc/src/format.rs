@@ -251,7 +251,8 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.155 carries the exclusive GPU partition on each function descriptor.
 /// VBC 2.156 defines the shared function signature table. Earlier descriptors
 /// have a different layout and must be rebuilt before any table is read.
-pub const VERSION_MINOR: u16 = 156;
+/// VBC 2.157 uses the bounded binary source implementation envelope.
+pub const VERSION_MINOR: u16 = 157;
 
 pub(crate) const fn is_current_version(major: u16, minor: u16) -> bool {
     major == VERSION_MAJOR && minor == VERSION_MINOR

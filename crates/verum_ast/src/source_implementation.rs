@@ -73,8 +73,8 @@ pub struct AssociatedImplementationSource {
     open_receiver: Option<(usize, Text)>,
     blanket_receiver: Option<(usize, Text)>,
     borrowed_receiver: Option<(usize, bool, Text)>,
-    /// Capture and JSON replay retain their checked tree. Binary archive
-    /// members populate this slot only when a consumer requests the AST.
+    /// Capture and explicit replay retain their checked tree. Standalone
+    /// metadata members populate it only when a consumer requests the AST.
     parsed: Arc<OnceLock<Arc<ImplDecl>>>,
 }
 
@@ -181,14 +181,38 @@ fn encode_binary(declaration: &ImplDecl) -> Result<Arc<[u8]>, Text> {
     Ok(Arc::from(bytes))
 }
 
+// The binary envelope is flat. Borrow only ranges inside this row and give
+// the same length error on hosts of different widths. Never reserve from the
+// declared size or compute an unchecked offset plus length.
+fn replay_field<'a>(input: &mut &'a [u8], field: &'static str) -> Result<&'a [u8], Text> {
+    let (length, remaining) = input.split_first_chunk::<8>().ok_or_else(|| {
+        Text::from(format!("source implementation {field} length is truncated"))
+    })?;
+    let (data, rest) = usize::try_from(u64::from_le_bytes(*length))
+        .ok()
+        .and_then(|n| remaining.split_at_checked(n))
+        .ok_or_else(|| {
+            Text::from(format!("source implementation {field} length exceeds remaining bytes"))
+        })?;
+    *input = rest;
+    Ok(data)
+}
+
 fn decode_binary(payload: &[u8]) -> Result<ImplDecl, Text> {
+    decode_validated(payload, crate::source_signature::validate_source_associated_implementation)
+}
+
+fn decode_validated(
+    payload: &[u8],
+    check: impl FnOnce(&ImplDecl) -> Result<(), Text>,
+) -> Result<ImplDecl, Text> {
     let declaration: ImplDecl = crate::bounded_bincode::decode_bounded(
         payload,
         MAX_BYTES,
         MAX_DEPTH,
         "associated implementation source",
     )?;
-    crate::source_signature::validate_source_associated_implementation(&declaration)?;
+    check(&declaration)?;
     Ok(declaration)
 }
 
@@ -336,9 +360,54 @@ impl AssociatedImplementationSource {
     /// the checked tree alongside the canonical bytes used for identity.
     fn from_validated(origin_module: Text, declaration: ImplDecl) -> Result<Self, Text> {
         let payload = encode_binary(&declaration)?;
+        Ok(Self::retain(origin_module, declaration, payload))
+    }
+
+    fn retain(origin_module: Text, declaration: ImplDecl, payload: Arc<[u8]>) -> Self {
         let source = Self::from_parts(origin_module, &declaration, payload);
         let _ = source.parsed.set(Arc::new(declaration));
-        Ok(source)
+        source
+    }
+
+    /// Emit the same two fields as the binary metadata carrier. Both lengths
+    /// use bincode's little-endian fixed-width u64. Do not walk the AST to
+    /// reconstruct it. Replay preserves the exact validated declaration bytes;
+    /// it never silently canonicalizes an alternative representation.
+    pub fn encode_for_replay(&self) -> Result<List<u8>, Text> {
+        let owner = self.origin_module.as_bytes();
+        let len = owner.len().checked_add(self.declaration.len())
+            .and_then(|n| n.checked_add(16))
+            .filter(|&n| n <= MAX_BYTES)
+            .ok_or_else(|| Text::from("source implementation exceeds byte budget"))?;
+        crate::source_signature::validate_replay_implementation(self.declaration_ref()?)?;
+        let mut out = List::with_capacity(len);
+        out.extend_from_slice(&(owner.len() as u64).to_le_bytes());
+        out.extend_from_slice(owner);
+        out.extend_from_slice(&(self.declaration.len() as u64).to_le_bytes());
+        out.extend_from_slice(&self.declaration);
+        Ok(out)
+    }
+
+    /// Read an implementation whose checked AST the consuming verifier
+    /// needs immediately. Ordinary metadata deserialization remains lazy.
+    pub fn decode_for_replay(bytes: &[u8]) -> Result<Self, Text> {
+        if bytes.len() > MAX_BYTES {
+            return Err("source implementation exceeds byte budget".into());
+        }
+        let mut remaining = bytes;
+        let owner = replay_field(&mut remaining, "owner")?;
+        let payload = replay_field(&mut remaining, "declaration")?;
+        if !remaining.is_empty() {
+            return Err("source implementation has trailing bytes".into());
+        }
+        if payload.is_empty() {
+            return Err("source implementation declaration is empty".into());
+        }
+        let owner = Text::from(std::str::from_utf8(owner)
+            .map_err(|_| Text::from("source implementation owner is not UTF-8"))?);
+        Self::validate_origin(&owner)?;
+        let declaration = decode_validated(payload, crate::source_signature::validate_replay_implementation)?;
+        Ok(Self::retain(owner, declaration, Arc::from(payload)))
     }
 
     /// Read the declaration's role without materializing a lazy archive tree.

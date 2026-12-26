@@ -1804,6 +1804,7 @@ struct Budget {
     nodes: usize,
     bytes: usize,
     skip_root_type_body: bool,
+    finite_literals: bool,
 }
 impl Budget {
     fn new() -> Self {
@@ -1811,6 +1812,7 @@ impl Budget {
             nodes: 0,
             bytes: 0,
             skip_root_type_body: false,
+            finite_literals: false,
         }
     }
     fn visit<T: ?Sized + Serialize>(
@@ -1918,10 +1920,17 @@ impl<'a> serde::Serializer for Frame<'a> {
         serialize_u32(u32),
         serialize_u64(u64),
         serialize_u128(u128),
-        serialize_f32(f32),
-        serialize_f64(f64),
         serialize_char(char)
     );
+    fn serialize_f32(self, value: f32) -> std::result::Result<(), BudgetError> {
+        self.serialize_f64(f64::from(value))
+    }
+    fn serialize_f64(self, value: f64) -> std::result::Result<(), BudgetError> {
+        if self.budget.finite_literals && !value.is_finite() {
+            return Err(BudgetError("nonfinite source literal in implementation".into()));
+        }
+        Ok(())
+    }
     fn serialize_str(self, value: &str) -> std::result::Result<(), BudgetError> {
         self.budget.text(value.len())
     }
@@ -2185,9 +2194,24 @@ pub fn validate_source_associated_implementation(
 fn scan_source_associated_implementation(
     declaration: &crate::decl::ImplDecl,
 ) -> Result<SignatureScan> {
+    scan_implementation(declaration, Budget::new())
+}
+
+/// Binary floating point also represents values the source JSON carrier
+/// could never admit. Enforce that boundary during the existing size walk.
+pub(crate) fn validate_replay_implementation(declaration: &crate::decl::ImplDecl) -> Result<()> {
+    let mut budget = Budget::new();
+    budget.finite_literals = true;
+    scan_implementation(declaration, budget).map(|_| ())
+}
+
+fn scan_implementation(
+    declaration: &crate::decl::ImplDecl,
+    mut budget: Budget,
+) -> Result<SignatureScan> {
     use crate::decl::{ImplItemKind, ImplKind};
     use crate::ty::GenericArg;
-    Budget::new()
+    budget
         .visit(declaration, 0)
         .map_err(|error| error.0)?;
     let (for_type, protocol_args) = match &declaration.kind {

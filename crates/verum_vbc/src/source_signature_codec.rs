@@ -298,17 +298,16 @@ pub(crate) fn decode_type(bytes: &[u8]) -> VbcResult<TypeDecl> {
 pub(crate) fn encode_implementation(
     source: &verum_ast::source_implementation::AssociatedImplementationSource,
 ) -> VbcResult<Vec<u8>> {
-    encode_payload(source, |source| source.declaration_ref().map(|_| ()))
+    source
+        .encode_for_replay()
+        .map(Into::into)
+        .map_err(|reason| VbcError::Serialization(reason.to_string()))
 }
 pub(crate) fn decode_implementation(
     bytes: &[u8],
 ) -> VbcResult<verum_ast::source_implementation::AssociatedImplementationSource> {
-    let source = decode_payload(
-        bytes,
-        |source: &verum_ast::source_implementation::AssociatedImplementationSource| {
-            source.declaration_ref().map(|_| ())
-        },
-    )?;
+    let source = verum_ast::source_implementation::AssociatedImplementationSource::decode_for_replay(bytes)
+        .map_err(|reason| VbcError::Deserialization(reason.to_string()))?;
     let implementation = source.declaration_ref().map_err(|reason| VbcError::Deserialization(reason.to_string()))?;
     for item in &implementation.items {
         if let verum_ast::decl::ImplItemKind::Function(function) = &item.kind {

@@ -2009,7 +2009,8 @@ pub(crate) const PRECOMPILE_SCHEMA_VERSION: &str =
     // lost the partition, so even a last-good archive must be rebuilt.
     // v121: function signatures in VBC 2.156 use checked, table-local references.
     // An archive of earlier members cannot be reused, even on bake failure.
-    "v121-indexed-signatures-vbc2.156-vrmeta2-v51";
+    // v122: VBC 2.157 stores bounded binary implementation declarations.
+    "v122-binary-implementations-vbc2.157-vrmeta2-v51";
 
 /// T3: blake3 hash of every `core/**/*.vr` file's content, sorted
 /// by relative path, mixed with [`PRECOMPILE_SCHEMA_VERSION`].

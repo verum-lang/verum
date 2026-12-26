@@ -74,7 +74,7 @@ to its own. Versions 1.1 and 1.2 require both `SHARED_BASE` and `COMPRESSED`.
 Readers without compression support reject both. Older readers reject
 newer minor versions before interpreting any payload. A 1.2 reader
 can open 1.0 and 1.1 containers. Each selected member must independently
-pass the [VBC version check](#vbc-2156-source-signatures).
+pass the [VBC version check](#vbc-2157-source-declarations).
 The stdlib metadata sidecar has its own `VRMETA2\0` magic and little-endian
 `u32` schema number at offset 8 (`CORE_METADATA_VERSION`, currently 51).
 Opening the container or its sidecar grants no authority to decode a member
@@ -115,10 +115,10 @@ that belong to the linked unit. Individual sections can use bincode.
 Applying bincode directly to the entire member bypasses the VBC header
 and section layout.
 
-#### VBC 2.156 source signatures
+#### VBC 2.157 source declarations
 
 Every module reader requires the 96-byte `VBC1` header with little-endian
-`u16` major 2 at offset 4 and minor 156 at offset 6. Reject any other
+`u16` major 2 at offset 4 and minor 157 at offset 6. Reject any other
 pair with `UnsupportedVersion` before reading tables. Rebuild older modules
 from source. Rewriting the minor alone leaves incompatible descriptors.
 The diagnostic command `verum vbc-version --raw` can report
@@ -158,6 +158,28 @@ in `crates/verum_ast/src/source_signature.rs` (depth 128, 65,536 nodes,
 reference** using checked arithmetic. Reject a sum above 1 GiB per function
 table. This bounds repeated declaration processing
 even when a large declaration occupies only 37 bytes per repeated use.
+
+Type descriptors carry a separate binary implementation record for
+inherent, protocol and blanket implementations. The enclosing VBC length
+is a varint and covers the entire record, up to 1 MiB. Read the following
+fields in order.
+
+| Field | Encoding |
+| --- | --- |
+| Owner length | Little-endian `u64` byte count |
+| Owner | Exactly that many UTF-8 bytes, checked as an origin module |
+| Declaration length | Little-endian `u64` byte count |
+| Declaration | Exactly that many bytes of the fixed-integer binary `ImplDecl` used by the metadata codec |
+
+Check each count against the remaining slice before consuming it. Reject
+truncation, malformed owners, empty declarations, trailing data inside or
+outside the declaration, nonfinite literals and mismatched implementation
+roles. Decode with the AST depth and size limits above. Check the declaration
+and retain its validated bytes and parsed tree for VBC consumers. The
+standalone VRMETA2 reader still defers materialization until requested.
+Function signatures retain their JSON representation and the outer VBCA
+container version is unchanged. Rebuild 2.156 members from source even if
+their content checksums match.
 
 Strict byte readers also verify the module hashes, instruction stream
 and applicable call targets. For an already assembled module,
