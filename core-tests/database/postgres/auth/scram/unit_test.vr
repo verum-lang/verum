@@ -39,23 +39,18 @@ fn test_scram_error_mechanism_rejected_variant() {
     assert(e is SeMechanismRejected);
 }
 
-// §A — record-payload variant construction (named fields) hits the
-// cross-module record-payload variant tag defect. Same sister class as
-// btree_pattern_match_ref_generic_class / journal §A.
-@ignore("[[btree_pattern_match_ref_generic_class]] — record-payload variant `SeMalformedServerMessage { stage, reason }` mis-tags through cross-module construction. Multi-day codegen fix.")  // T5277
 @test
 fn test_scram_error_malformed_server_message_variant() {
-    let e: ScramError = SeMalformedServerMessage {
+    let e: ScramError = ScramError.SeMalformedServerMessage {
         stage: "server-first".to_text(),
         reason: "missing r=".to_text(),
     };
     assert(e is SeMalformedServerMessage);
 }
 
-@ignore("[[btree_pattern_match_ref_generic_class]] — record-payload variant `SeBadIterationCount { iterations }` mis-tags through cross-module construction. Multi-day codegen fix.")  // T5277
 @test
 fn test_scram_error_bad_iteration_count_variant() {
-    let e: ScramError = SeBadIterationCount { iterations: 100 };
+    let e: ScramError = ScramError.SeBadIterationCount { iterations: 100 };
     assert(e is SeBadIterationCount);
 }
 
@@ -109,10 +104,9 @@ fn test_scram_error_server_sig_disjoint_from_kdf_failed() {
     assert(!(kf is SeServerSignatureMismatch));
 }
 
-@ignore("[[btree_pattern_match_ref_generic_class]] — record-payload variant tag drift cascades through disjointness test.")  // T5277
 @test
 fn test_scram_error_payload_variants_disjoint() {
-    let bi: ScramError = SeBadIterationCount { iterations: 1 };
+    let bi: ScramError = ScramError.SeBadIterationCount { iterations: 1 };
     let cb: ScramError = SeUnsupportedChannelBinding("x".to_text());
     assert(bi is SeBadIterationCount && !(bi is SeUnsupportedChannelBinding));
     assert(cb is SeUnsupportedChannelBinding && !(cb is SeBadIterationCount));
@@ -122,10 +116,9 @@ fn test_scram_error_payload_variants_disjoint() {
 // Section 3: ScramError payload preservation via match
 // =============================================================================
 
-@ignore("[[btree_pattern_match_ref_generic_class]] — record-payload variant mis-tags; match fallthrough to wildcard.")  // T5277
 @test
 fn test_scram_error_bad_iteration_count_preserves_payload() {
-    let e: ScramError = SeBadIterationCount { iterations: 1000 };
+    let e: ScramError = ScramError.SeBadIterationCount { iterations: 1000 };
     match e {
         SeBadIterationCount { iterations } => assert_eq(iterations, 1000),
         _ => panic("expected SeBadIterationCount"),

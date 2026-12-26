@@ -62,8 +62,8 @@ mount core.subtle.constant_time.{constant_time_eq};
 
 public type ScramError is
       SeMechanismRejected
-    | SeMalformedServerMessage { stage: Text, reason: Text }
-    | SeBadIterationCount { iterations: Int }
+    | SeMalformedServerMessage { public stage: Text, public reason: Text }
+    | SeBadIterationCount { public iterations: Int }
     | SeBase64DecodeFailed
     | SeNonceMismatch
     | SeServerSignatureMismatch
