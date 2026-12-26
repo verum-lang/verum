@@ -1,14 +1,27 @@
+mod supervised;
+
 use std::io::{Read, Write};
 use verum_proof::{admission::MAX_BYTES, process::install_worker_limits_with_policy};
 use verum_source_proof::{SourceReport, WORKER_LIMITS, replay, replay_with_requires};
+
+fn input() -> std::io::Result<verum_common::List<u8>> {
+    let mut bytes = verum_common::List::new();
+    std::io::copy(&mut std::io::stdin().take(MAX_BYTES as u64 + 1), &mut bytes)?;
+    Ok(bytes)
+}
+
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
-    let mode = match (args.next().as_deref(), args.next()) {
-        (Some("--worker"), None) => replay,
-        (Some("--check-requires"), None) => replay_with_requires,
+    let mode = match (args.next().as_deref(), args.next().as_deref(), args.next()) {
+        (Some("--worker"), None, None) => replay,
+        (Some("--check-requires"), None, None) => replay_with_requires,
+        (Some("--supervised"), None, None) => return supervised::run(false),
+        (Some("--supervised"), Some("--check-requires"), None) => return supervised::run(true),
+        (Some(supervised::WORKER), None, None) => return supervised::worker(false),
+        (Some(supervised::REQUIRES_WORKER), None, None) => return supervised::worker(true),
         _ => {
             eprintln!(
-                "usage: verum-source-replay (--worker | --check-requires) < source-request.json"
+                "usage: verum-source-replay (--worker | --check-requires | --supervised [--check-requires]) < source-request.json"
             );
             std::process::exit(2);
         }
@@ -21,11 +34,7 @@ fn main() -> std::io::Result<()> {
             "The source worker could not install required process limits.",
         )
     } else {
-        let mut bytes = Vec::new();
-        std::io::stdin()
-            .take(MAX_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        mode(&bytes)
+        mode(input()?.as_slice())
     };
     let mut encoded = serde_json::to_vec(&report).map_err(std::io::Error::other)?;
     // Keep the primary rejection when an optional proof exceeds the envelope.

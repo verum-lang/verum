@@ -68,8 +68,9 @@ fn report_failure(foundation: Foundation, limits: ReplayLimits, failure: WorkerF
 
 /// Compute the actual inherited OS ceilings. The same calculation runs in the
 /// parent before launch and in the child before parsing; the receipt must match.
+/// This read-only prediction does not install limits or attest that a child ran.
 #[cfg(unix)]
-fn effective_limits(limits: ProcessLimits) -> std::io::Result<InstalledLimits> {
+pub fn effective_limits(limits: ProcessLimits) -> std::io::Result<InstalledLimits> {
     use nix::sys::resource::{Resource, getrlimit};
     let bound = |resource: Resource, requested: u64| -> std::io::Result<u64> {
         let (soft, hard) = getrlimit(resource).map_err(std::io::Error::from)?;
@@ -86,8 +87,9 @@ fn effective_limits(limits: ProcessLimits) -> std::io::Result<InstalledLimits> {
     })
 }
 
+/// Return an error on hosts without supported worker ceilings.
 #[cfg(not(unix))]
-fn effective_limits(_limits: ProcessLimits) -> std::io::Result<InstalledLimits> {
+pub fn effective_limits(_limits: ProcessLimits) -> std::io::Result<InstalledLimits> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "native proof worker needs supported process limits",
