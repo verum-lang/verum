@@ -5,6 +5,7 @@ A cold sample has an empty script cache. Filesystem page caches are not flushed.
 Use the same machine, storage volume and flags for compared artifacts. For an
 interleaved comparison pass --verum more than once. Capture stdout as JSON.
 Use --import-samples for a separate instrumented cold-start distribution.
+Use --trace-packaged-script for the release script's isolated cold/warm pair.
 """
 import argparse
 import concurrent.futures
@@ -109,12 +110,24 @@ def parse_output(stdout, name, checksum):
     return int(result[2]) / ITERATIONS
 
 
-def trace_startup(exe, root, cached, timeout):
+def validate_packaged_trace(p, cached):
+    # The shebang suppresses the human "Running" banner. --timings reports
+    # the route actually taken, independently of the requested --interp tier.
+    route = b"CachedVbc" if cached else b"Interpreter"
+    markers = [line.strip() for line in p.stderr.splitlines() if b"Run route" in line]
+    if (p.returncode or p.stdout != b"hello, script 6\n" or len(markers) != 1
+            or not re.fullmatch(rb"Run route " + route + rb"(?: \([^)]+\) \d+(?:\.\d+)? ms)?", markers[0])):
+        raise RuntimeError(f"{p.args} expected {route!r}, exit={p.returncode}, "
+                           f"stdout={p.stdout[:200]!r}, routes={markers[:3]!r}: {p.stderr[:1500]!r}")
+
+
+def trace_startup(exe, root, cached, timeout, *, packaged=False):
     """A separate instrumented process. Pipe times are observations by the parent."""
     env = child_environment(root)
     env.update(VERUM_TRACE_PHASES="1", VERUM_TRACE_LOADCOST="1", VERUM_TRACE_CODEGEN_PATH="1",
                VERUM_TRACE_WANTED="", VERUM_TRACE_DECODE="1", VERUM_TRACE_ACCEPT="1")
-    cmd = [str(exe), "run", "--interp", "--timings", "hello.vr"]
+    cmd = [str(exe), "run", "--interp", "--timings"]
+    cmd.extend(["entry.vr", "--", "hello, script"] if packaged else ["hello.vr"])
 
     def read(stream):
         first = stream.read(1)
@@ -145,8 +158,12 @@ def trace_startup(exe, root, cached, timeout):
             end = time.perf_counter_ns()
             out_seen, out = stdout.result()
             err_seen, err = stderr.result()
-    validate_route(subprocess.CompletedProcess(cmd, child.returncode, out, err), "hello", cached)
-    parse_output(out, "hello", None)
+    completed = subprocess.CompletedProcess(cmd, child.returncode, out, err)
+    if packaged:
+        validate_packaged_trace(completed, cached)
+    else:
+        validate_route(completed, "hello", cached)
+        parse_output(out, "hello", None)
     cpu_ms = None
     if resource:
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -201,6 +218,10 @@ def run(args):
                    "startup_cold_cpu_ms": [], "startup_warm_cpu_ms": []}
                for p in paths}
     checksum = expected_value()
+    source = {"hello": HELLO, "loop": LOOP}
+    if getattr(args, "trace_packaged_script", False):
+        from check_packaged_script import SCRIPT
+        source["packaged_script"] = SCRIPT
     with tempfile.TemporaryDirectory(dir=args.work_dir, prefix="verum-benchmark-") as tmp:
         roots = {}
         for i in range(args.cold):
@@ -237,13 +258,19 @@ def run(args):
                     imports[p].append(measure_imports(p, wd, args.timeout))
             for p in paths:
                 results[p]["prep_imports_cold_ms"] = distribution(imports[p])
+        def trace_pair(p, *, packaged=False):
+            wd = Path(tempfile.mkdtemp(dir=tmp))
+            filename = "entry.vr" if packaged else "hello.vr"
+            text = source["packaged_script" if packaged else "hello"]
+            (wd / filename).write_bytes(text.encode("utf-8"))
+            return [trace_startup(p, wd, cached, args.timeout, packaged=packaged)
+                    for cached in (False, True)]
+
         for p in paths:
             if args.trace_startup:
-                wd = Path(tempfile.mkdtemp(dir=tmp))
-                (wd / "hello.vr").write_bytes(HELLO.encode())
-                results[p]["startup_trace"] = [
-                    trace_startup(p, wd, cached, args.timeout) for cached in (False, True)
-                ]
+                results[p]["startup_trace"] = trace_pair(p)
+            if "packaged_script" in source:
+                results[p]["packaged_script_trace"] = trace_pair(p, packaged=True)
             if digest(p) != baseline[p]:
                 raise RuntimeError(f"executable changed while benchmarking {p}")
             for key in ("startup_cold_ms", "startup_warm_ms", "vm_ns_per_step"):
@@ -251,7 +278,7 @@ def run(args):
             for key in ("startup_cold_cpu_ms", "startup_warm_cpu_ms"):
                 results[p][key] = distribution(results[p][key]) if resource else None
     return {"schema": "verum.script-benchmark/1", "host": platform.platform(),
-            "steps": ITERATIONS, "checksum": checksum, "source": {"hello": HELLO, "loop": LOOP},
+            "steps": ITERATIONS, "checksum": checksum, "source": source,
             "artifacts": list(results.values())}
 
 
@@ -267,6 +294,8 @@ if __name__ == "__main__":
                         help="additional cold processes tracing only load costs")
     parser.add_argument("--trace-startup", action="store_true",
                         help="After sampling, trace a fresh and cached hello in a new home")
+    parser.add_argument("--trace-packaged-script", action="store_true",
+                        help="Trace the release script with imports and argv in its own fresh home")
     options = parser.parse_args()
     if options.import_samples < 0:
         parser.error("import samples must be non-negative")

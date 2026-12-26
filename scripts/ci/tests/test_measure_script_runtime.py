@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -100,6 +101,76 @@ mark.touch()
                 self.assertEqual(missing, [])
             with self.assertRaises(RuntimeError):
                 bench.trace_startup(sys.executable, root, False, 10)
+
+    def test_packaged_trace_requires_one_correct_route_and_exact_result(self):
+        cold = b"  Run route Interpreter (script preparation through VM execution) 510.241 ms\n"
+        warm = cold.replace(b"Interpreter", b"CachedVbc")
+
+        def validate(stderr, cached=False, rc=0, stdout=b"hello, script 6\n"):
+            bench.validate_packaged_trace(subprocess.CompletedProcess([], rc, stdout, stderr), cached)
+
+        validate(cold)
+        validate(warm, cached=True)
+        for stderr in [b"", b"Running entry.vr (interpreter)\n", warm, cold * 2, cold + warm,
+                       cold.replace(b"Interpreter", b"InterpreterExtra")]:
+            with self.subTest(stderr=stderr), self.assertRaises(RuntimeError):
+                validate(stderr)
+        with self.assertRaises(RuntimeError):
+            validate(cold, cached=True)
+        with self.assertRaises(RuntimeError):
+            validate(warm, cached=True, rc=1)
+        for wrong in [b"hello, script 5\n", b"hello, script 6", b"hello, script 6\nextra"]:
+            with self.assertRaises(RuntimeError):
+                validate(cold, stdout=wrong)
+
+    def test_packaged_pair_uses_its_own_home_and_the_real_release_source(self):
+        from check_packaged_script import SCRIPT
+        homes = []
+        trace = bench.trace_startup
+
+        def observe(exe, root, cached, timeout, *, packaged):
+            if not packaged:
+                return {"cached": cached}
+            homes.append(root)
+            self.assertEqual((root / "entry.vr").read_bytes(), SCRIPT.encode("utf-8"))
+            self.assertFalse((root / "hello.vr").exists())
+            (root / "run").write_text(r"""
+import os, sys
+from pathlib import Path
+assert Path(os.environ["HOME"]).samefile(Path.cwd())
+assert sys.argv[1:] == ["--interp", "--timings", "entry.vr", "--", "hello, script"]
+payload = Path(".verum/script-cache/entry/cog.vbc")
+route = "CachedVbc" if payload.exists() else "Interpreter"
+payload.parent.mkdir(parents=True, exist_ok=True)
+payload.write_bytes(b"packaged")
+print("first", file=sys.stderr)
+print(f"  Run route {route} (script preparation through VM execution) 1.000 ms", file=sys.stderr)
+print("last", file=sys.stderr)
+sys.stdout.buffer.write(b"hello, script 6\n")
+""", encoding="utf-8")
+            return trace(exe, root, cached, timeout, packaged=True)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "resource", None), \
+                patch.object(bench, "measure", return_value=1), \
+                patch.object(bench, "trace_startup", side_effect=observe) as traced:
+            args = SimpleNamespace(verum=[Path(sys.executable)], work_dir=tmp, cold=1, warm=1,
+                                   loops=1, timeout=10, import_samples=0, trace_startup=True)
+            default = bench.run(args)
+            self.assertNotIn("packaged_script_trace", default["artifacts"][0])
+            self.assertNotIn("packaged_script", default["source"])
+            args.trace_packaged_script = True
+            result = bench.run(args)
+            self.assertEqual(result["source"]["packaged_script"], SCRIPT)
+            self.assertEqual(len(homes), 2)
+            self.assertEqual(homes[0], homes[1])
+            self.assertNotEqual(homes[0], traced.call_args_list[-3].args[1])
+            pair = result["artifacts"][0]["packaged_script_trace"]
+            self.assertEqual([t["cached"] for t in pair], [False, True])
+            for t in pair:
+                self.assertEqual(t["cached_payload_bytes"], [8])
+                self.assertEqual(t["stderr"][::2], ["first", "last"])
+                self.assertGreater(t["first_stdout_ms"], 0)
+                self.assertGreater(t["process_ms"], 0)
 
     def test_trace_reaps_a_stalled_child(self):
         with tempfile.TemporaryDirectory() as tmp:
