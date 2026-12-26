@@ -303,7 +303,7 @@ implement Metadata {
     /// Only meaningful on Unix systems.
     @cfg(unix)
     public fn permissions(&self) -> Permissions {
-        Permissions { mode: self.raw.mode }
+        Permissions { mode: self.raw.mode & PERM_MASK }
     }
 
     /// Check if file is read-only.

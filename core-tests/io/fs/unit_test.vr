@@ -325,4 +325,23 @@ fn test_read_link_returns_the_target() {
     let _ = remove_dir_all(&root.as_path());
 }
 
+@test
+fn test_metadata_permissions_masks_file_type_bits() {
+    let root = scratch(&Text.from("perm_mask"));
+    let _ = create_dir_all(&root.as_path());
+    let mut f = root.clone();
+    f.push(&Path.new(&Text.from("sample.txt")));
+    let body: [Byte; 3] = [1_u8, 2_u8, 3_u8];
+    let _ = write_bytes(&f.to_text(), &body[..]);
+
+    let meta = metadata(&f.as_path()).unwrap();
+    let perms = meta.permissions();
+    let mode = perms.mode();
+    // S_IFREG (0o100000) and other file-type bits must NOT leak into Permissions.mode().
+    assert_eq(mode & !0o7777, 0);
+    assert(mode > 0);
+    assert_eq(perms.mode(), Permissions.from_mode(mode).mode());
+    let _ = remove_dir_all(&root.as_path());
+}
+
 fn main() {}
