@@ -2,6 +2,9 @@
 
 T6279 · local release 81 · macOS arm64 · 26 December 2026
 
+For the implementation and the follow-up experiment, see
+[VBC register placement, call resolution and scalar execution](vbc-execution-path.md).
+
 The first two candidates for the interpreter are **reuse of protocol lookup
 evidence** and **removal of redundant argument and result traffic**. The
 former addresses a real scientific workload. The latter survived both a

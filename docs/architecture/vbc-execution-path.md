@@ -1,0 +1,315 @@
+# VBC register placement, call resolution and scalar execution
+
+The [initial measurements](vbc-execution-costs.md) separate repeated protocol
+resolution from the cost of small calls. Each change below has a different
+lifetime. The byte stream remains portable. Prepared state contains no
+addresses into register storage or into a particular process's code.
+
+| Lifetime | Work | When to discard it |
+|---|---|---|
+| Compilation | Choose register ranges and result destinations | A new compilation makes these choices again |
+| Linked image in one interpreter | Prepare parameter layouts and remember successful protocol selections | Replacing or mutating the shared module invalidates its identity |
+| Activation | Assign arguments and witnesses, validate access to packed elements | On return, throw, cancellation or unwinding |
+| Dispatch | Consume a bounded run of scalar instructions | At its first guard failure or observable boundary |
+
+## What belongs in the compiler?
+
+[Register placement](../../crates/verum_vbc/src/codegen/direct_registers.rs)
+relies on declaration evidence that a decoder cannot reconstruct from a
+sequence of register numbers. A plain synchronous call can use the existing
+argument range when those immutable, initialized integer bindings are
+adjacent and in parameter order. Evaluating the complete argument list must
+have emitted no instructions. Even a single later argument that mutates a
+place can make an earlier snapshot necessary. References, aliases, pinned
+places, captures in cells, conversions and reordering keep staging.
+
+For a result, prove that the producer owns a temporary, the destination is
+reserved and the copy has no incoming branch. A branch result or a new
+binding can then be written directly. Do not erase a named owner's cleanup
+or merge unrelated source locations. Source-mapped generation retains the
+original stepping sequence. See the [generator and reload tests](../../crates/verum_vbc/tests/direct_registers.rs).
+
+Changing emitted code may change logical instruction counts. For a **fixed**
+image every engine must charge every logical instruction, including those
+inside a scalar run. Compare limits and fault locations on identical images.
+
+## Which call facts survive a return?
+
+The [frame layout](../../crates/verum_vbc/src/interpreter/dispatch_table/conventions.rs)
+is prepared on demand. Its dense part is indexed by the actual function
+slot. Only functions with reference parameters need an auxiliary list.
+Check the caller and callee conventions in the original rejection order.
+At entry, combine the prepared parameter indices with the capture prefix
+and actual frame length. The active witnesses, referent layout, signedness
+and permissions still belong to this activation.
+
+The [protocol cache](../../crates/verum_vbc/src/interpreter/bound_cache.rs)
+has three distinct questions to answer.
+
+1. Does a concrete, witness-free call already have a body with no output
+   witnesses? The receiver ID, full selector and arity suffice for this case.
+2. Is the *entire* closed application the same? Include the actual receiver,
+   projected protocol, selector, arity and ordered method witnesses. A hit
+   reconstructs fresh witnesses in the resolver's **output** order.
+3. If those checks miss, is the declaring protocol known for this nominal
+   step, selector and static/instance mode? This saves a declaration scan.
+   The resolver still checks the actual implementation, substitutions,
+   arity, alias precedence and ambiguity.
+
+Each table has 256 slots, allocated on first use. A weak module reference
+prevents address reuse without retaining the old module contents. Slot
+selection is only a hint. Equality compares the whole stored key. The
+[bounded application representation](../../crates/verum_vbc/src/interpreter/bound_cache/application.rs)
+accepts concrete IDs and one level of nominal instantiation with up to two
+concrete arguments. An absent protocol, a concrete protocol and an empty
+instantiation are distinct. Nested, open or wider applications and output
+witnesses outside this representation use the normal resolver. Cache
+neither absence nor failure. See [collision and replacement tests](../../crates/verum_vbc/tests/interpreter/bound_cache.rs).
+
+## Where can execution advance?
+
+The [scalar path](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/scalar_run.rs)
+starts at a move or integer literal. It consumes at most eight consecutive
+operations directly from the current frame's operand envelope. It shares
+move, literal, inline arithmetic and slot retirement semantics with the
+single-instruction handlers. Each guard must succeed before its instruction
+can write. If a wide register, boxed operand, unsupported operation or
+truncated operand interrupts the run, resume at the first unconsumed byte.
+Previously committed operations must never run twice.
+
+The dispatcher has already charged the initial instruction. It charges
+exactly the remaining completed operations and never advances through the
+next cancellation or deadline poll. Near fuel exhaustion the ordinary path
+handles the boundary. Tracing, individual instruction statistics, reference
+diagnostics, pending yields and entry-depth returns also require individual
+dispatch. The debugger keeps its own stepping loop. There is no mutable
+bytecode, compiled trace, speculative branch or cache of raw pointers here.
+
+Relevant controls cover [fallthrough and traps](../../crates/verum_vbc/tests/scalar_run.rs)
+and [outer dispatch and cancellation](../../crates/verum_vbc/tests/scalar_entry.rs).
+
+## What can sibling modules share?
+
+The interpreter's [project pipeline](../../crates/verum_compiler/src/pipeline/compile_orchestration.rs)
+can prepare the compiler-inserted prelude once for siblings with a uniform
+declaration prefix. The [seed](../../crates/verum_types/src/infer/core/sibling_prelude.rs)
+is local to a single compilation with an embedded library. Capture it after
+import checks and before checking the first function body. A user mount, a
+nested module, non-function declarations or attributes disqualify the group.
+
+Each reuse requires the same registration roots, module parent, metadata
+identity, registry generation, method table, target and checker settings.
+Only a clean prelude can be cloned. Keep bounds and import receipts with
+the variables and declarations to which they belong. The destination keeps
+its own module path and file, and checks every function body. Changing
+one file cannot turn a previous success into evidence for the edited body.
+The directory checker, entry parser and sibling checker share the same
+[declaration checks](../../crates/verum_compiler/src/pipeline/cross_file.rs).
+This matters even if a file is ineligible for prelude reuse. For example,
+a layout attribute on a free function must name the offending file and
+position, including inside an inline module. The
+[project diagnostic test](../../crates/verum_compiler/tests/check_project_reports_body_errors.rs)
+also requires a body error in the same project to survive.
+The [invalidation tests](../../crates/verum_types/tests/sibling_prelude.rs)
+exercise both hits and misses. Check the actual hit count with
+`VERUM_TRACE_PHASES=1` on a fresh project run. A hit here says nothing
+about reuse of previously compiled function bodies between processes.
+
+## How to separate application execution from startup
+
+Use a trusted project, a private home and an explicitly identified binary.
+First verify the output and the two routes with `verum run --interp --timings .`
+from that project. Expect `ProjectInterpreter` then `ProjectCachedVbc`.
+Retain the LZ4 project payload, its metadata and an independent expected
+stdout. Pin the payload BLAKE3 digest, compressed length and decoded length
+from that run. A digest supplied by the same untrusted party as an image
+does not establish its origin.
+
+Pin one [measurement executable source](../../crates/verum_vbc/examples/measure_project_image.rs)
+for all revisions. Keep the compiler, dependency graph, features,
+optimization settings, input and invocation directory identical.
+The following commands apply to revisions that register the example.
+
+```sh
+cargo build --locked --release -p verum_vbc --example measure_project_image \
+  --no-default-features --features compression,table_dispatch
+cargo test --locked -p verum_vbc --example measure_project_image \
+  --no-default-features --features compression,table_dispatch
+```
+
+The first four historical revisions predate this example. For those
+comparisons we compiled the same harness separately against each revision's
+library, with one codegen unit for the harness and 32 for the library.
+
+Run the resulting binary directly in the application directory. Supply
+the digest as 64 hex digits and lengths in bytes.
+
+```sh
+"$BENCH" "$IMAGE" "$PAYLOAD_BLAKE3" "$VBC_LEN" "$DECODED_LEN" "$QUALIFIED_MAIN" \
+  > "$OUT/observed" 2> "$OUT/measurements" &&
+  cmp "$EXPECTED" "$OUT/observed"
+```
+
+The last stderr line gives load, constructor and entry durations plus
+logical counts. Bound the process externally, since host I/O can block.
+Keep the exit status, stdout digest, CPU, elapsed time, first output and
+per-process peak RSS. Reverse the run order in the second round. A changed
+answer, count on the same image, timeout or error invalidates a timing
+comparison. This measures a validated image in isolation. It omits source
+admission, cache selection and CLI preparation including synthesis of
+intrinsic wrappers and the `resolve_protocol_dispatch` pass. Dynamic protocol
+lookups during execution remain in the measurement. Use the
+[cross-host workload](../../scripts/ci/compare_project_hosts.py) for full
+process comparisons, including the one-file edit.
+
+## Measurements on fixed images
+
+Apple Silicon, 2026-12-26. Each entry is the mean of two processes, run
+in increasing and then decreasing revision order. Values are process CPU
+seconds. The same compiler, library dependencies, optimization level 3,
+32 codegen units and abort-on-panic settings were used for all five VM
+variants. Code generation was excluded from these harness builds. Both
+images predate the register-placement change. All 20 runs reproduced the
+respective reference stdout byte for byte.
+
+| Cumulative VM change | 97-file calibration | 7-file scientific application |
+|---|---:|---:|
+| Baseline `f5faae343` | 10.390 | 80.988 |
+| Frame layouts `899800b79` | 9.066 | 81.001 |
+| Declaring owner `6bad4b05f` | 8.918 | 58.102 |
+| Scalar groups `bfbea9f29` | 7.623 | 56.765 |
+| Closed applications `e0360d2ad` | 7.474 | 45.014 |
+
+Including constructors, the respective instruction counts stayed at
+570,104,974 and 678,989,075. The scientific workload ran 10,000 states.
+Its source is private. It was compared against its own baseline output,
+without an independent validation of the scientific model. The calibration
+uses 96 channels, 24 stages and 16,384 inputs.
+
+Other builds were running. On the scientific application, mean elapsed
+time fell from 115.16 to 89.72 seconds while time to the first output
+rose from 0.47 to 1.07 seconds. Mean peak RSS stayed within 1 MiB of
+baseline for both workloads. Small differences and first-output latency
+need more samples on an idle host. Use end-to-end runs with a fresh user
+cache to assess source admission and changes in emitted code.
+
+### What work disappeared?
+
+Separate instrumented runs counted visits inside the entry function
+and its callees. Their timings are excluded. For each run the logical
+count equals dispatcher iterations plus grouped operations minus group
+entries. A separate decoder also checked the calibration's executed
+opcode counts against the input recurrence and branch targets.
+
+| Calibration | Logical instructions | Dispatch iterations | Mov | DropTyped |
+|---|---:|---:|---:|---:|
+| Baseline | 570,104,846 | 570,104,846 | 195,035,139 | 75,513,859 |
+| New VM, original image | 570,104,846 | 311,519,574 | 195,035,139 | 75,513,859 |
+| New VM, register placement enabled | 381,361,166 | 252,787,310 | 6,291,459 | 75,513,859 |
+
+The number of direct calls stayed at 39,321,600. The placement change
+removed 188,743,680 moves, many already grouped by the new VM. The
+reductions in instructions and dispatch iterations are not additive.
+
+As a control, inline every stage in the source for 16 channels, eight
+stages and 32,768 inputs. Compare the script's entry body with the body
+from the one-file project used for counting. In each version the two
+bodies were byte-identical. Their full images differ. Register placement
+reduced the frame from 807 to 295 registers and the body from 10,436 to
+7,346 bytes. With zero calls in the entry, the logical count changed from
+50,513,198 to 42,124,590. The entire difference is 8,388,608 fewer moves.
+Both VMs on both project images returned the same output as each CLI
+invocation of the source, `469742`.
+
+On the unchanged scientific image, 10,562,699 requests reached the
+protocol resolver before caching. Afterward, one full resolution inspected
+33 implementation rows and eight candidate bodies. The other 10,562,698
+requests hit the closed-application cache. Originally those inspections
+totaled 348,569,067 rows and 84,501,592 bodies. The hit ratio reflects a
+particularly repetitive workload. It does not predict hit rates on open
+or deeply instantiated types.
+
+### Dispatcher alternatives
+
+An experimental arm64 build derived a direct match from the table's
+229 explicit and 27 default opcode entries. Disassembly confirmed that
+the ordinary dispatcher used direct handler calls. The test executable
+grew by 15,696 bytes. On the images from build 82, mean CPU time for the table
+and match was respectively 6.342 and 6.300 seconds on calibration,
+43.413 and 43.650 seconds on the scientific application. Two samples
+per variant give no basis to replace the table.
+
+A shared narrow-operand decoder also passed the boundary tests but
+increased calibration CPU from 7.818 to 8.020 seconds on the image from
+build 81 (six samples each) and from 6.087 to 6.273 seconds on the image
+from build 82 (four samples each). Neither experiment is enabled in the runtime.
+
+The scalar loop already retires trivial typed slots inside a group.
+Allowing a group to *start* on `Extended/DropTyped` reduced calibration
+CPU from 7.440 to 7.138 seconds on the image from build 81 and from 6.161 to
+5.852 on the image from build 83. On the scientific workload, CPU increased
+from 42.825 to 44.527 and from 43.255 to 44.538 seconds respectively.
+Each pair ran twice, in opposite orders. Outputs and logical counts
+matched across engines on each fixed image. This variant was rejected.
+Trivial destruction still requires
+clearing the value and advancing the physical slot's generation.
+
+## Compiler and process measurements
+
+The [project comparison](../../scripts/ci/compare_project_hosts.py)
+uses 96 modules plus an entry file. Each process must print `332542`
+before the one-function edit and `348926` after it. Compare CPU time
+within each series. The first process has an empty application cache.
+The second column of timings is the median of three new processes.
+Each edit and its following launch are single observations. The OS page
+cache was warm. Separate versions were measured under different system
+loads, so small changes in the figures are inconclusive.
+
+On the intermediate build with scalar windows, three separately traced
+runs spent 22.120, 20.411 and 21.166 seconds of elapsed time in the outer
+`phase_type_check`. In the build at `b072f811c` the three times were
+3.231, 2.986 and 2.681 seconds. All three runs reused a single prefix in
+95 of 96 sibling modules. These elapsed times already include the work
+reported by the inner type-check timer. Keep them separate from CPU
+measurements with tracing off.
+
+The table gives process CPU seconds on macOS arm64. These are local
+runtime-only release builds with the full default precompiled library.
+The rows correspond to builds 81 through 84 in order.
+The first four timings are from the generated cross-host calibration.
+The last two are single observations on the scientific application.
+
+| Snapshot | First | Repeat | Edit | Repeat edit | Scientific first | Scientific repeat | CLI bytes after stripping |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Baseline | 33.546 | 8.965 | 31.984 | 8.993 | 85.298 | 79.985 | 148,079,424 |
+| Intermediate scalar windows and register placement | 30.896 | 5.981 | 29.914 | 6.295 | 62.066 | 56.407 | 148,359,184 |
+| Full call keys and prelude sharing | 11.139 | 5.592 | 11.379 | 5.725 | 47.154 | 42.758 | 148,376,128 |
+| Sibling attribute checks at `14c895bcd` | 11.266 | 5.783 | 11.537 | 6.133 | 49.197 | 44.803 | 148,376,432 |
+
+From the first to the last snapshot, elapsed seconds on the first and
+repeated runs went from 41.19 and 11.94 to 16.81 and 7.21 for calibration,
+and from 153.83 and 162.10 to 66.73 and 53.96 for the scientific project.
+Peak RSS on first use rose from 1,462 to 1,542.5 MiB and from 2,036 to
+2,097 MiB respectively. Repeat RSS was about 269 and 1,007 MiB on the
+last snapshot. Rechecking the source after an edit remains expensive.
+
+On that last calibration, the repeat medians for Python 3.12.8, Node
+24.13.0, Node with `--jitless`, Bun 1.4.4 and Deno 2.9.8 were 1.843,
+0.380, 0.862, 0.473 and 0.298 CPU seconds respectively. Each host runs
+the same recurrence in its own language. Only Verum reports the compiler
+and cache route. The scientific application was run only in Verum.
+
+The three repository scripts show why the project results cannot be
+generalized to all startup costs. With an empty application cache,
+`raw_decode.vr` took 9.006 CPU seconds in build 81 and 9.234 in build 84
+(one run each). Its median of three cached runs fell from 0.911 to 0.874
+seconds. The corresponding cached medians for `290_interp_interpreter.vr`
+were 0.339 and 0.332 seconds, and for `term_compose_demo.vr`, 0.493 and 0.467.
+
+The measurements predate the follow-up unifying declaration diagnostics
+for directory checks. The measured release rejected all eight malformed
+layout-attribute runs, but six lacked a source location at the CLI.
+After the change at `e804d0cac`, a separate development build reported the
+expected path, line and column in all eight runs and four directory checks.
+The [CLI regression](../../crates/verum_cli/tests/project_diagnostic_parity.rs)
+covers both commands. Release validation on other targets remains open.
