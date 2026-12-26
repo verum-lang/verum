@@ -55,6 +55,7 @@ module core.time;
 // Re-export submodules
 public mount .duration.{Duration};
 public mount .instant.{Instant};
+public mount .stopwatch.{Stopwatch};
 public mount .system_time.{SystemTime, SystemTimeError};
 // `Interval` moved to `core.async.interval`: an async timer mounts
 // async.poll and async.stream, so it belongs to the async layer, which

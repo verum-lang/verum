@@ -30,8 +30,9 @@
 @cfg(target_os = "linux")
 module test.stdlib.sys.linux.time_test;
 
+mount core.time.{Stopwatch};
 mount core.sys.linux.time.{
-    Timespec, Duration, Instant, Stopwatch,
+    Timespec, Duration, Instant,
     clock_gettime,
     monotonic_nanos, monotonic_micros, monotonic_millis,
     monotonic_raw_nanos, monotonic_coarse_nanos,

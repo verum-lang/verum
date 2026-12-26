@@ -1,0 +1,77 @@
+// =============================================================================
+// core-tests/time/stopwatch/unit_test.vr
+// =============================================================================
+//
+// Cross-platform `core.time.Stopwatch` conformance tests (T0804).
+// =============================================================================
+
+mount core.time.{Duration, Stopwatch, Time};
+
+@test
+fn test_stopwatch_stopped_starts_at_zero() {
+    let sw = Stopwatch.stopped();
+    assert(!sw.is_running());
+    assert_eq(sw.elapsed().as_nanos(), 0);
+}
+
+@test
+fn test_stopwatch_new_and_started_run_immediately() {
+    let sw1 = Stopwatch.new();
+    let sw2 = Stopwatch.started();
+    assert(sw1.is_running());
+    assert(sw2.is_running());
+}
+
+@test
+fn test_stopwatch_stop_freezes_elapsed_and_start_resumes() {
+    let mut sw = Stopwatch.new();
+    Time.sleep_ms(10);
+    sw.stop();
+    assert(!sw.is_running());
+    let paused = sw.elapsed();
+    assert(paused.as_millis() >= 9);
+
+    Time.sleep_ms(10);
+    assert_eq(sw.elapsed().as_nanos(), paused.as_nanos());
+
+    sw.start();
+    assert(sw.is_running());
+    Time.sleep_ms(5);
+    assert(sw.elapsed().as_nanos() > paused.as_nanos());
+}
+
+@test
+fn test_stopwatch_reset_and_restart() {
+    let mut sw = Stopwatch.new();
+    Time.sleep_ms(5);
+    assert(sw.elapsed().as_nanos() > 0);
+
+    sw.reset();
+    assert(!sw.is_running());
+    assert_eq(sw.elapsed().as_nanos(), 0);
+
+    sw.restart();
+    assert(sw.is_running());
+    Time.sleep_ms(5);
+    assert(sw.elapsed().as_millis() >= 4);
+}
+
+@test
+fn test_stopwatch_lap_resets_counter_and_preserves_running_state() {
+    let mut sw = Stopwatch.new();
+    Time.sleep_ms(10);
+    let lap1 = sw.lap();
+    assert(sw.is_running());
+    assert(lap1.as_millis() >= 9);
+
+    Time.sleep_ms(5);
+    let lap2 = sw.lap();
+    assert(sw.is_running());
+    assert(lap2.as_millis() >= 4);
+
+    sw.stop();
+    let paused_lap = sw.lap();
+    assert(!sw.is_running());
+    assert_eq(sw.elapsed().as_nanos(), 0);
+    assert(paused_lap.as_nanos() >= 0);
+}

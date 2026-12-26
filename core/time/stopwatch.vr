@@ -1,0 +1,120 @@
+// =============================================================================
+// time/stopwatch.vr — Cross-platform monotonic stopwatch (T0804)
+// =============================================================================
+// Layer: 2 (Time)
+// Dependencies: core.time.duration, core.intrinsics.runtime.time
+// =============================================================================
+//
+// Single canonical cross-platform `Stopwatch` declaration following the same
+// one-type-platform-inside-methods pattern as `Instant` and `Duration`:
+// monotonic timestamps come from `core.intrinsics.runtime.time.monotonic_nanos`
+// (Tier 0 interpreter intrinsic; Tier 1 target-triple LLVM lowering), and
+// elapsed spans are returned as canonical `core.time.Duration`.
+// =============================================================================
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.time.stopwatch;
+
+mount core.intrinsics.runtime.time.{monotonic_nanos};
+mount core.time.duration.{Duration};
+
+/// Cross-platform monotonic stopwatch for timing code sections.
+///
+/// Follows the `Instant` / `Duration` pattern: one declaration reachable on
+/// every target, delegating clock reads to `monotonic_nanos()`.
+@derive(Clone, Copy)
+public type Stopwatch is {
+    start_ns: UInt64,
+    running: Bool,
+    accumulated_ns: UInt64,
+};
+
+implement Stopwatch {
+    /// Create and immediately start a new stopwatch.
+    public fn new() -> Stopwatch {
+        Stopwatch {
+            start_ns: monotonic_nanos(),
+            running: true,
+            accumulated_ns: 0,
+        }
+    }
+
+    /// Create and immediately start a new stopwatch (explicit alias for `new`).
+    public fn started() -> Stopwatch {
+        Stopwatch.new()
+    }
+
+    /// Create a new stopwatch in the stopped state with zero elapsed time.
+    public fn stopped() -> Stopwatch {
+        Stopwatch {
+            start_ns: 0,
+            running: false,
+            accumulated_ns: 0,
+        }
+    }
+
+    /// Start or resume the stopwatch. No-op if already running.
+    public fn start(&mut self) {
+        if !self.running {
+            self.start_ns = monotonic_nanos();
+            self.running = true;
+        }
+    }
+
+    /// Pause the stopwatch, preserving accumulated elapsed time.
+    public fn stop(&mut self) {
+        if self.running {
+            let now = monotonic_nanos();
+            if now >= self.start_ns {
+                self.accumulated_ns = self.accumulated_ns + (now - self.start_ns);
+            }
+            self.running = false;
+        }
+    }
+
+    /// Reset accumulated elapsed time to zero and stop the stopwatch.
+    public fn reset(&mut self) {
+        self.start_ns = 0;
+        self.running = false;
+        self.accumulated_ns = 0;
+    }
+
+    /// Reset accumulated elapsed time to zero and start immediately.
+    public fn restart(&mut self) {
+        self.accumulated_ns = 0;
+        self.start_ns = monotonic_nanos();
+        self.running = true;
+    }
+
+    /// Return total elapsed time as a `Duration`.
+    public fn elapsed(&self) -> Duration {
+        let total_ns = if self.running {
+            let now = monotonic_nanos();
+            let delta = if now >= self.start_ns { now - self.start_ns } else { 0 };
+            self.accumulated_ns + delta
+        } else {
+            self.accumulated_ns
+        };
+        Duration.from_nanos(total_ns as Int)
+    }
+
+    /// Return true if the stopwatch is currently running.
+    public fn is_running(&self) -> Bool {
+        self.running
+    }
+
+    /// Return elapsed time since the previous lap or start, resetting the
+    /// elapsed counter to zero while preserving the running state.
+    public fn lap(&mut self) -> Duration {
+        let current = self.elapsed();
+        self.accumulated_ns = 0;
+        if self.running {
+            self.start_ns = monotonic_nanos();
+        }
+        current
+    }
+}

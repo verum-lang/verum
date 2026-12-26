@@ -27,8 +27,9 @@
 @cfg(target_os = "windows")
 module test.stdlib.sys.windows.time_test;
 
+mount core.time.{Stopwatch};
 mount core.sys.windows.time.{
-    Duration, Instant, Stopwatch, PerfCounter, DeadlineTimer,
+    Duration, Instant, PerfCounter, DeadlineTimer,
     monotonic_nanos, monotonic_micros, monotonic_millis,
     sleep, sleep_ms, sleep_us,
     get_perf_freq, perf_counter_to_nanos,

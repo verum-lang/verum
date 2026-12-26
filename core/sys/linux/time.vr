@@ -499,11 +499,7 @@ implement LinuxStopwatch {
 }
 
 /// Platform-local bare aliases (T0442, the T0435 Stat=DarwinStat
-/// precedent): the concrete LinuxStopwatch / LinuxPerfCounter /
-/// LinuxDeadlineTimer are the declarations; the bare cross-platform
-/// names resolve HERE on this platform, so portable code can mount
-/// sys.<platform>.time.{{Stopwatch}} without naming the platform in
-/// the type.
-public type Stopwatch is LinuxStopwatch;
+/// precedent): `Stopwatch` moved to its single cross-platform
+/// declaration in `core.time.Stopwatch` (T0804).
 public type PerfCounter is LinuxPerfCounter;
 public type DeadlineTimer is LinuxDeadlineTimer;
