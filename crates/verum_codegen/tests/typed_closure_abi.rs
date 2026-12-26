@@ -370,13 +370,16 @@ fn dispose<T>(value: T) {{}}
     function.bytecode_offset = start;
     function.bytecode_length = end - start;
     function.instructions = None;
-    let mut module = verum_vbc::deserialize::deserialize_module(&verum_vbc::serialize::serialize_module(&module).unwrap()).unwrap();
+    let image = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let mut module = verum_vbc::deserialize::deserialize_module_validated(&image).unwrap();
     // The production vbc_mono phase materializes archive bodies before LLVM.
     for function in &mut module.functions {
         if function.instructions.is_none() && function.bytecode_length != 0 {
             let start = function.bytecode_offset as usize;
             let end = start + function.bytecode_length as usize;
-            function.instructions = Some(verum_vbc::bytecode::decode_instructions(&module.bytecode[start..end]).unwrap().into());
+            let mut instructions = verum_vbc::bytecode::decode_instructions(&module.bytecode[start..end]).unwrap();
+            verum_vbc::bytecode::jump_offsets_to_instr_indices(&mut instructions);
+            function.instructions = Some(instructions);
         }
     }
     specialize_closures(module)
@@ -646,26 +649,67 @@ fn documented_shared_environments_execute_in_both_tiers() {
 
 #[test]
 fn captured_missing_targets_cannot_become_lenient_fallback_bodies() {
+    use verum_vbc::{
+        Instruction,
+        bytecode::{decode_instructions, encode_instructions_with_fixup, jump_offsets_to_instr_indices},
+    };
+    // The conditional branch must cross the operand whose varint grows.
+    let original = compile(
+        "fn probe() -> Int { let value: Int = 7; if value == 7 { let f = || value; f() } else { 9 } }",
+    );
+    let image = verum_vbc::serialize::serialize_module(&original).unwrap();
+    let original = verum_vbc::deserialize::deserialize_module_validated(&image).unwrap();
+    let probe = original.find_function_by_name("probe").unwrap();
+    let mut vm = Interpreter::try_new_validated(original.clone().into()).unwrap();
+    assert_eq!(vm.execute_function(probe).unwrap().try_as_i64(), Some(7));
+    with_native(&original, |library| {
+        // SAFETY: the adapter exports probe's nullary Int ABI.
+        let probe = unsafe { library.get::<unsafe extern "C" fn() -> i64>(b"invoke_probe").unwrap() };
+        assert_eq!(unsafe { probe() }, 7);
+    });
     for target in [0x7FFF_FFFF, 0x2000_0000] {
-        let mut module = compile("fn probe() -> Int { let value: Int = 7; let f = || value; f() }");
-        let original = std::mem::take(&mut module.bytecode);
+        let mut module = original.clone();
+        module.bytecode.clear();
+        let mut changed = 0;
         for function in &mut module.functions {
-            let mut body = verum_vbc::bytecode::decode_instructions(&original[function.bytecode_offset as usize..(function.bytecode_offset + function.bytecode_length) as usize]).unwrap();
-            for instruction in &mut body {
-                if let verum_vbc::Instruction::NewClosure { func_id, captures, .. } = instruction {
-                    if !captures.is_empty() { *func_id = target; }
-                }
+            let start = function.bytecode_offset as usize;
+            let end = start + function.bytecode_length as usize;
+            let mut body = decode_instructions(&original.bytecode[start..end]).unwrap();
+            // Recover instruction-relative edges while the original widths still apply.
+            jump_offsets_to_instr_indices(&mut body);
+            for pc in 0..body.len() {
+                let Instruction::NewClosure { func_id, captures, .. } = &mut body[pc] else { continue };
+                if captures.is_empty() { continue; }
+                assert_eq!(function.id, probe);
+                assert_ne!(*func_id, target);
+                *func_id = target;
+                changed += 1;
+                assert!(body[..pc].iter().enumerate().any(|(from, op)| match op {
+                    Instruction::JmpIf { offset, .. } | Instruction::JmpNot { offset, .. }
+                    | Instruction::JmpCmp { offset, .. } => from as i32 + *offset > pc as i32,
+                    _ => false,
+                }), "the jump must span the changed closure");
             }
-            verum_vbc::bytecode::fixup_jump_offsets(&mut body);
-            function.bytecode_offset = module.bytecode.len() as u32;
-            for instruction in &body { verum_vbc::bytecode::encode_instruction(instruction, &mut module.bytecode); }
-            function.bytecode_length = module.bytecode.len() as u32 - function.bytecode_offset;
+            let offset = module.bytecode.len();
+            let size = encode_instructions_with_fixup(&body, &mut module.bytecode);
+            if function.id == probe {
+                assert!(size > end - start, "missing target must widen the instruction");
+            }
+            let mut decoded = decode_instructions(&module.bytecode[offset..]).unwrap();
+            jump_offsets_to_instr_indices(&mut decoded);
+            assert_eq!(decoded, body, "wire and cached branch targets must agree");
+            function.bytecode_offset = offset as u32;
+            function.bytecode_length = size as u32;
             function.instructions = Some(body);
         }
+        assert_eq!(changed, 1);
         let context = Context::create();
         let mut lower = VbcToLlvmLowering::new(&context, LoweringConfig::debug("missing_capture_target").with_debug_info(false));
         let error = lower.lower_module(&module).unwrap_err();
-        assert!(matches!(error, verum_codegen::llvm::LlvmLoweringError::UnprovenCallableEnvironment(_)), "{error}");
+        assert!(matches!(&error,
+            verum_codegen::llvm::LlvmLoweringError::UnprovenCallableEnvironment(reason)
+            if reason.as_str() == format!("captured closure target {target} has no declaration")
+        ), "{error}");
     }
 }
 
