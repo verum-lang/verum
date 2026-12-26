@@ -3927,9 +3927,28 @@ impl VbcCodegen {
             };
             id.is_integer() || matches!(id, TypeId::BOOL | TypeId::CHAR)
         });
-        let is_primitive = declared_scalar_cmp || (left_is_prim && right_is_prim)
+        let mut is_primitive = declared_scalar_cmp || (left_is_prim && right_is_prim)
             || (left_is_prim && right_unknown)
             || (left_unknown && right_is_prim);
+        // T6417: A field spelling can still name T after the enclosing
+        // application has established T = Int. As in infer_binop, built-in
+        // Int addition takes precedence over looking up a method named add.
+        // Only a fitting unsuffixed literal can acquire a missing RHS type.
+        if !is_primitive && !is_float && !is_text && op == BinOp::Add
+            && let Some(ty) = &left_declaration
+            && matches!(ty, crate::types::TypeRef::Concrete(crate::types::TypeId::INT))
+            && right_declaration.as_ref().map_or_else(
+                || self.contextual_numeric_literal(right, ty).flatten().is_some(),
+                |rhs| rhs == ty,
+            )
+        {
+            is_primitive = true;
+            // Keep the result declaration for an enclosing copy or call even
+            // when the literal has no independent source declaration.
+            if let Some(span) = result_span {
+                self.ctx.declared_result_types.insert(span, Some(ty.clone()));
+            }
+        }
         // Check if either operand is unsigned — ordering comparisons need CmpU
         let declared_unsigned = [&left_declaration, &right_declaration].into_iter().any(|operand| {
             use crate::types::{TypeId, TypeRef};
