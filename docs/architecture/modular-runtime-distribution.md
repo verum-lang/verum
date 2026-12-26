@@ -47,6 +47,21 @@ selection still requires a verified machine layout. MLIR acceleration and
 native target support belong to the native build. The split retains some
 duplicated code, including frontend code and parts of the SDK.
 
+For a single-file script host, select `runtime` on its own. This keeps the
+standard library embedded while leaving LLVM and Studio out of the binary.
+The host can run from an empty directory. Adding the sidecar builds of the
+optional tools later also requires installing their matching `stdlib/` files.
+
+```sh
+cargo build --locked --release -p verum_cli --bin verum \
+  --no-default-features --features runtime
+cp "$CARGO_TARGET_DIR/release/verum" "$work/verum-single"
+python3 -B scripts/ci/measure_script_runtime.py --work-dir "$work" \
+  --verum "$work/verum-single" --verum "$work/install/verum" \
+  --cold 11 --warm 60 --loops 24 --import-samples 7 --trace-startup \
+  --trace-packaged-script
+```
+
 The staging tool creates a new directory and preserves the existing
 installation. Run the executable checks only on trusted builds. The local
 manifest checks byte identity. Distribution signing and atomic installation
@@ -71,6 +86,146 @@ are separate release requirements.
   session token on a private input stream. Standalone `--verum` resolves
   relative to the launch directory. Without that option Studio selects the
   sibling runtime. Navigation and diagnostics share the LSP metadata reader.
+
+## Measured packaging trade-offs
+
+On macOS 27.2.1 arm64, one interleaved series compared four local release
+builds after separating debug symbols (`strip -S -x`, local ad hoc signing).
+The monolith and intermediate control used earlier source snapshots. The
+two script hosts used the same 4,469-file input snapshot and matching
+precompiled library. Its VBC archive contained 587 modules. These samples
+predate the larger read blocks, owner filter and subsequent archive loader
+changes. They do not qualify a public release.
+
+Each cell with two times reports median / p95. The first two timing columns
+measure elapsed milliseconds for a fresh process running `hello` with an
+empty script cache (11 launches) or a confirmed VBC hit (60). The next
+column reports median child CPU milliseconds for those two cases. Import
+preparation was timed separately in seven instrumented cold processes.
+The VM column uses 24 runs of 200,000 steps with checksum 534766.
+Filesystem caches remained warm and other work was running on the host.
+
+| Build | Executable bytes | Cold ms | Hit ms | CPU cold / hit ms | Imports ms | VM ns/step |
+|---|---:|---:|---:|---:|---:|---:|
+| 71 · monolith | 352,747,664 | 455 / 555 | 28.7 / 40.7 | 435 / 23.1 | 308 / 380 | 208 / 249 |
+| 72 · Studio and library embedded | 154,243,280 | 428 / 467 | 13.5 / 23.2 | 411 / 10.0 | 317 / 368 | 209 / 275 |
+| 74 · external library | 105,772,128 | 438 / 1,392 | 34.9 / 78.9 | 435 / 39.8 | 303 / 412 | 214 / 231 |
+| 76 · embedded library | 150,569,664 | 422 / 463 | 13.7 / 23.0 | 407 / 9.4 | 302 / 433 | 214 / 229 |
+
+Build 74 also requires 44,734,090 bytes of library data. With the 397-byte
+manifest its minimum installation saves only 63,049 bytes over build 76.
+The standalone host with embedded data is the better script candidate in
+this series. The staged installation with both optional tools costs
+515,930,401 bytes including one external library, manifest, the 304,252,784-byte
+native tool and 61,170,784-byte Studio. Figures exclude debug files, user
+caches and a separate source tree. The split increases full SDK size.
+
+In build 76 the Mach-O instruction section spans 66,003,900 bytes.
+An exact byte search for the build outputs identified 74,082,280 bytes
+of embedded library data. Build 74 still embeds 29,348,190 bytes of that
+data, including the 25,065,692-byte symbol graph and 3,817,861-byte
+compressed source archive. Moving the remaining data to files would
+reduce executable size without removing the cost of an offline installation.
+
+The packaged script mounts `gcd` and `args`, receives one argument and
+prints `hello, script 6`. With `run --interp --timings`, four cold runs
+and twelve confirmed cache hits gave medians of 4,761 / 569 ms on build 71
+and 4,795 / 504 ms on build 76. In a separate build 76 trace the loader
+retained 13,074 functions from 31 entries and wrote 11,419,595 bytes of
+cached VBC. Keep both workloads in startup reviews. A trivial script alone
+misses most of the cost of linking a library body. Neither series establishes
+a consistent improvement in VM throughput.
+
+### Separating graph cost from startup cost
+
+Version 6 of the [symbol graph](../../crates/verum_compiler/src/symbol_graph_baked.rs)
+uses the sorted declarations as the leading entries of its string table.
+An edge into that prefix already names its exact destination. The other
+entries retain their original spellings for late resolution. An ordered
+list of outgoing edges is stored once, preserving duplicates. Two aliases
+can share storage while keeping distinct names and module identities.
+
+The same 587-module library had 255,716 function rows, 553,605 edges
+and 465,908 exact destinations. The graph shrank from 25,065,692 to
+22,546,144 bytes. A complete traversal resolving every edge took a median
+194.25 ms with version 5 and 13.57 ms with version 6 in nine alternating
+trials. A script normally consults only part of the graph. In particular,
+the packaged example still had to import bodies and check types.
+
+Use a separate empty destination for each executable. The qualification
+script checks the UUID, executable code, linkage and a symbolized Rust frame
+against that component's own debug file before publishing the local copy.
+
+```sh
+python3 -B scripts/ci/qualify_macos_runtime.py --component verum-studio \
+  --binary "$work/verum-studio" --dwarf "$studio_dwarf" \
+  --destination "$work/qualified-studio"
+```
+
+Each row below compares two locally staged builds with embedded data on
+the same arm64 Mac. Medians run from the earlier to the later build within
+each row. The measurements alternate executables in separate processes
+with a fresh Verum home for each cold launch. Each build contributed 15
+cold and 60 cached launches of `hello`, nine separate traced import samples,
+24 loops of 200,000 steps and eight cold and 40 cached launches of the
+`gcd` and `args` script. The latter checks the entire output and run route
+with `--timings`. Elapsed milliseconds include process exit. CPU times
+include user and system time in the child.
+
+| Pair | Later executable bytes | Hello cold ms | Cold CPU ms | Hello hit ms | Imports ms | VM ns/step | Two imports cold ms | Two imports hit ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 77 → 78 | 148,058,608 | 400 → 405 | 391 → 392 | 11.3 → 11.3 | 251 → 250 | 210 → 213 | 3,679 → 3,785 | 478 → 442 |
+| 78 → 79 | 148,079,408 | 1,078 → 910 | 488 → 473 | 31.0 → 25.4 | 1,072 → 1,049 | 388 → 349 | 8,498 → 8,162 | 803 → 794 |
+| 79 → 80 | 148,079,392 | 1,117 → 997 | 506 → 494 | 18.8 → 21.3 | 500 → 442 | 342 → 330 | 8,349 → 8,578 | 1,041 → 768 |
+| 80 → 81 | 148,079,424 | 478 → 557 | 428 → 430 | 12.7 → 12.4 | 273 → 271 | 259 → 240 | 5,153 → 5,036 | 652 → 536 |
+
+Build 77 occupied 150,553,424 bytes. The smaller graph in build 78 saved
+2,494,816 executable bytes. The elapsed results vary substantially across
+series, including repeated measurements of the same executable during
+concurrent builds. No consistent cold-start reduction follows from the
+graph traversal result. Import observations come from independent samples
+and cannot be subtracted from the cold median.
+
+The [project workload protocol](interpreter-workloads.md) distinguishes
+recompilation, verified bytecode reuse and execution after a source edit.
+An additional seven-source-file project (3,078 lines) exercised protocol
+dispatch across 10,000 states. The check required a matching 742-byte
+output including all invariant checks and a numerical checksum. The output
+SHA-256 was `2ad3212a223227bc9d857ad105b33b11317e3ae0d82f96763fc42256942329f7`.
+Each entry below is a single observation. The repeat uses the checked
+project image in a new process, so its in-memory method cache starts empty.
+
+| Build | CPU s, cold / repeat | Elapsed s, cold / repeat | Peak RSS MB, cold / repeat |
+|---|---:|---:|---:|
+| 79 | 144.4 / 151.5 | 194.7 / 265.6 | 1,955 / 1,052 |
+| 80 | 87.2 / 81.6 | 210.4 / 256.8 | 2,100 / 1,051 |
+| 81 | 87.5 / 78.0 | 216.5 / 98.6 | 2,190 / 1,056 |
+
+Build 80 compares qualified names without constructing new strings and
+keeps a bounded per-VM cache of concrete method resolutions. Cache identity
+includes the active module allocation, receiver, selector and arity.
+Explicit protocols, generic receivers and calls with witnesses still go
+through resolution. Successful hits use ordinary call admission. CPU usage
+fell on this workload. The cold elapsed time and peak memory both rose.
+Repeat these measurements on an idle machine before setting a release budget.
+
+Build 81 retained identical library bytecode, metadata and symbol graph
+bytes. Its packaged executable used 148,079,424 bytes after separating
+symbols from the 171,058,328-byte build output. The 97-file project and
+the single-file script below performed the same 2.36 million calls and
+returned identical output for each corresponding input. Cold and edited
+rows are single launches. Repeats are medians of three fresh processes.
+
+| Source layout | CPU ms, cold / repeat / edited | Elapsed ms, cold / repeat / edited |
+|---|---:|---:|
+| Single file | 4,024 / 814 / 4,154 | 3,531 / 891 / 4,056 |
+| 97 files | 24,524 / 955 / 24,060 | 50,979 / 3,990 / 34,495 |
+
+The project still pays nearly the entire preparation cost after an edit.
+The seven-file application above has a different bottleneck. Even a
+validated cache hit consumes 78 seconds of CPU. Profile dispatch and
+execution separately from module preparation before extrapolating startup
+measurements to application throughput.
 
 ## Developer contract
 

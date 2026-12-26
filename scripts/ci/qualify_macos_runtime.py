@@ -76,29 +76,33 @@ def code_section(binary, address):
     return {"start": start, "bytes": size, "sha256": digest.hexdigest()}
 
 
-def source_probe(binary):
+def source_probe(binary, component):
     # Use a local text symbol which the staged copy will actually lose.
     # Pass its unslid VM address and the external DWARF explicitly.
+    symbol = (rb"__RNvCs\w+_12verum_studio4main$" if component == "verum-studio"
+              else rb"__RNvNtNtCs\w+_5verum8commands4file\d+")
     with subprocess.Popen(["nm", "-n", binary], stdout=subprocess.PIPE) as nm:
         for line in nm.stdout:
             fields = line.split()
-            if (len(fields) == 3 and fields[1] == b"t"
-                    and re.match(rb"__RNvNtNtCs\w+_5verum8commands4file\d+", fields[2])):
+            if len(fields) == 3 and fields[1] == b"t" and re.match(symbol, fields[2]):
                 address = hex(int(fields[0], 16))
                 break
         else:
-            raise ValueError("missing local Verum command symbol")
+            raise ValueError(f"missing local {component} symbol")
     return address, code_section(binary, address)
 
 
-def symbolize(dwarf, arch, address):
+def symbolize(dwarf, arch, address, component="verum"):
     result = run("atos", "-arch", arch, "-o", dwarf, "-i", address).strip()
-    require("verum" in result and re.search(r"file\.rs:[1-9]\d*", result),
+    source = r"main\.rs:[1-9]\d*" if component == "verum-studio" else r"file\.rs:[1-9]\d*"
+    owner = "verum_studio" if component == "verum-studio" else "verum"
+    require(any(owner in line and re.search(source, line) for line in result.splitlines()),
             f"expected a named Rust frame for {address}, got {result!r}")
     return result
 
 
-def qualify(binary, dwarf, destination):
+def qualify(binary, dwarf, destination, component="verum"):
+    require(component in ("verum", "verum-aot", "verum-studio"), "unexpected component")
     require(sys.platform == "darwin", "requires the macOS toolchain")
     require(not destination.exists(), "choose a fresh qualification directory")
     before = file_record(binary)
@@ -109,9 +113,9 @@ def qualify(binary, dwarf, destination):
             "requires a local ad-hoc linker signature")
     run("codesign", "--verify", "--strict", binary)
     original = linkage(binary)
-    address, text = source_probe(binary)
+    address, text = source_probe(binary, component)
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
-        path = Path(tmp) / "verum"
+        path = Path(tmp) / component
         run("env", "-u", "STRIP_NLISTS", "xcrun", "strip", "-S", "-x",
             "-o", path, binary)
         path.chmod(0o755)
@@ -120,8 +124,9 @@ def qualify(binary, dwarf, destination):
         require(identity(path) == (uuid, arch), "UUID or CPU changed")
         require(linkage(path) == original, "linked libraries, imports or exports changed")
         require(code_section(path, address) == text, "executable text or addresses changed")
-        frame = symbolize(dwarf, arch, address)
-        require(run(path, "--version") == run(binary, "--version"), "version changed")
+        frame = symbolize(dwarf, arch, address, component)
+        flag = "--help" if component == "verum-studio" else "--version"
+        require(run(path, flag) == run(binary, flag), f"{flag} output changed")
         after = file_record(path)
         require(after["bytes"] < before["bytes"], "no size reduction")
         require(file_record(binary) == before, "input changed during staging")
@@ -133,15 +138,16 @@ def qualify(binary, dwarf, destination):
             "linkage_sha256": hashlib.sha256(json.dumps(original).encode()).hexdigest(),
         }
         destination.mkdir()
-        os.rename(path, destination / "verum")
+        os.rename(path, destination / component)
         return report
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--component", choices=("verum", "verum-aot", "verum-studio"), default="verum")
     parser.add_argument("--dwarf", type=Path, required=True, help="DWARF file inside .dSYM")
     parser.add_argument("--destination", type=Path, required=True)
     args = parser.parse_args()
     print(json.dumps(qualify(args.binary.resolve(strict=True), args.dwarf.resolve(strict=True),
-                             args.destination.absolute()), indent=2))
+                             args.destination.absolute(), args.component), indent=2))

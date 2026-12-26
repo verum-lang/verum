@@ -39,6 +39,21 @@ class MacOSQualificationTests(unittest.TestCase):
             with patch.object(probe, "run", return_value=result), self.assertRaises(ValueError):
                 probe.symbolize("verum", "arm64", "0x1000")
 
+    def test_studio_requires_its_own_source_frame(self):
+        frame = "_RNvCs123_12verum_studio4main (in dwarf) (main.rs:25)"
+        with patch.object(probe, "run", return_value=frame):
+            self.assertEqual(probe.symbolize("dwarf", "arm64", "0x1000", "verum-studio"), frame)
+            with self.assertRaises(ValueError):
+                probe.symbolize("dwarf", "arm64", "0x1000", "verum-aot")
+        for text in ("verum (main.rs:25)", "verum_studio (main.rs:0)",
+                     "verum_studio (file.rs:25)\nother (main.rs:25)"):
+            with patch.object(probe, "run", return_value=text), self.assertRaises(ValueError):
+                probe.symbolize("dwarf", "arm64", "0x1000", "verum-studio")
+
+    def test_unknown_target_name_is_refused_before_staging(self):
+        with self.assertRaisesRegex(ValueError, "unexpected component"):
+            probe.qualify(None, None, None, "../verum")
+
 
 if __name__ == "__main__":
     unittest.main()
