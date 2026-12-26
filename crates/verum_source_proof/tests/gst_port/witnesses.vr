@@ -1,0 +1,39 @@
+// Three readings with witnesses for AB, AC and BC. The demand eliminator
+// covers repeated and reversed pairs too. The returned index depends on x,y.
+public theorem three_windows(
+    phase: Type, D: Type, a: D, b: D, c: D, member: fn(phase,D)->Type,
+    split: fn<p:meta fn(D)->Type>(p(a),p(b),p(c))->fn<t:meta D>()->p(t),
+    ll: phase, lr: phase, rl: phase,
+    la: member(ll,a), lb: member(ll,b), ra: member(lr,a), rc: member(lr,c),
+    sb: member(rl,b), sc: member(rl,c)
+): forall x:D. forall y:D. exists i:phase. exists hx:member(i,x). member(i,y)
+proof {
+    have row: forall u:D. forall i:phase. forall j:phase. forall k:phase.
+        member(i,u) implies member(i,a) implies member(j,u) implies member(j,b) implies
+        member(k,u) implies member(k,c) implies
+        (forall y:D. exists t:phase. exists h:member(t,u). member(t,y))
+        by intro(u,i,j,k,ui,ai,uj,bj,uk,ck), exact(split(
+            |v:D| exists t:phase. exists h:member(t,u). member(t,v),
+            (i,(ui,ai)),(j,(uj,bj)),(k,(uk,ck))));
+    exact(split(|u:D| forall v:D. exists i:phase. exists h:member(i,u). member(i,v),
+        row(a,ll,ll,lr,la,la,la,lb,ra,rc),
+        row(b,ll,ll,rl,lb,la,lb,lb,sb,sc),
+        row(c,lr,rl,lr,rc,ra,sc,sb,rc,rc)));
+}
+
+// One phase satisfying all demands contradicts the change condition.
+// The caller may choose any result type for that contradiction.
+public theorem no_joint(
+    phase: Type, value: Type, left: value, now: fn(phase)->value, later: fn(phase)->value,
+    D: Type, a: D, b: D, c: D, member: fn(phase,D)->Type,
+    read_a: fn<i:meta phase>(member(i,a))->Path<value>(now(i),left),
+    read_b: fn<i:meta phase>(member(i,b))->Path<value>(later(i),left),
+    r: Type,
+    changed: fn<i:meta phase>(member(i,c),Path<value>(now(i),later(i)))->r
+): (exists i:phase. forall x:D. member(i,x)) implies r
+proof {
+    intro(q);
+    have same: now(q.0) == later(q.0)
+        by rewrite(read_a(q.0,q.1(a))), rewrite(read_b(q.0,q.1(b))), reflexivity;
+    exact(changed(q.0,q.1(c),same));
+}

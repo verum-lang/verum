@@ -1,0 +1,53 @@
+// A common phase constructs all five pieces of a Factor and the equation
+// for each leg. Only uniqueness of arrows into the cap is needed here.
+public theorem incidence_factor(
+    phase: Type, D: Type, member: fn(phase,D)->Type,
+    node: Type, base: fn(phase)->node, vertex: fn(D)->node, cap: node,
+    hom: fn(node,node)->Type,
+    comp: fn<a:meta node,b:meta node,c:meta node>(hom(a,b),hom(b,c))->hom(a,c),
+    incoming: fn<i:meta phase,x:meta D>(member(i,x))->hom(base(i),vertex(x)),
+    terminal: fn<t:meta node>()->hom(t,cap),
+    unique: fn<t:meta node,f:meta hom(t,cap),g:meta hom(t,cap)>()->Path<hom(t,cap)>(f,g),
+    I: Type, label: fn(I)->D
+): (exists i:phase. forall j:I. member(i,label(j))) implies
+    exists src:node. exists dst:node. exists k:hom(src,dst).
+    exists lower:fn<j:meta I>()->hom(src,vertex(label(j))).
+    exists upper:fn<j:meta I>()->hom(vertex(label(j)),dst).
+    forall j:I. comp(src,vertex(label(j)),dst,lower(j),upper(j)) == k
+proof {
+    intro(face);
+    exact((base(face.0),(cap,(terminal(base(face.0)),(
+        |j:I| incoming(face.0,label(j),face.1(j)),(
+        |j:I| terminal(vertex(label(j))),
+        |j:I| unique(base(face.0),
+            comp(base(face.0),vertex(label(j)),cap,
+                incoming(face.0,label(j),face.1(j)),terminal(vertex(label(j)))),
+            terminal(base(face.0)))))))));
+}
+
+// Conversely, two incoming legs with a common source suffice when the
+// demands are distinct. No singleton witness is assumed, even at lag zero.
+public theorem pair_witness(
+    phase: Type, D: Type, member: fn(phase,D)->Type,
+    node: Type, base: fn(phase)->node, vertex: fn(D)->node, cap: node,
+    into: fn(node,D)->Type, bottom: Type, absurd: fn<r:meta Type>(bottom)->r,
+    at_base: fn<i:meta phase,u:meta D>(into(base(i),u))->member(i,u),
+    at_vertex: fn<t:meta D,u:meta D>(into(vertex(t),u))->Path<D>(t,u),
+    at_cap: fn<u:meta D>(into(cap,u))->bottom,
+    x: D, y: D, distinct: fn(Path<D>(x,y))->bottom,
+    src: node, first: into(src,x), second: into(src,y),
+    split: fn<p:meta fn(node)->Type>(
+        fn<i:meta phase>()->p(base(i)),fn<v:meta D>()->p(vertex(v)),p(cap))->p(src)
+): exists i:phase. exists h:member(i,x). member(i,y)
+proof {
+    have equal: forall v:D. forall f:into(vertex(v),x). forall g:into(vertex(v),y). x == y
+        by intro(v,f,g), rewrite < at_vertex(v,x,f), exact(at_vertex(v,y,g));
+    exact(split(
+        |t:node| into(t,x) implies into(t,y) implies (exists i:phase. exists h:member(i,x). member(i,y)),
+        |i:phase| |f:into(base(i),x)| |g:into(base(i),y)| (i,(at_base(i,x,f),at_base(i,y,g))),
+        |v:D| |f:into(vertex(v),x)| |g:into(vertex(v),y)|
+            absurd((exists i:phase. exists h:member(i,x). member(i,y)),distinct(equal(v,f,g))),
+        |f:into(cap,x)| |g:into(cap,y)|
+            absurd((exists i:phase. exists h:member(i,x). member(i,y)),at_cap(x,f)),
+        first,second));
+}

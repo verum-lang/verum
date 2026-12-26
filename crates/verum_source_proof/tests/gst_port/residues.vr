@@ -1,0 +1,34 @@
+// The selected port in phases 00, 01, 10, 11 is the high bit.
+// The low-bit carry contributes to the port at the delayed phase.
+fn later(hi: Bool, lo: Bool, dh: Bool, dl: Bool) -> Bool {
+    (hi != dh) != (lo && dl)
+}
+
+// A asks for left now, B for left later, C for a change.
+fn ab(now: Bool, end: Bool) -> Bool { !now && !end }
+fn ac(now: Bool, end: Bool) -> Bool { !now && (now != end) }
+fn bc(now: Bool, end: Bool) -> Bool { !end && (now != end) }
+fn abc(now: Bool, end: Bool) -> Bool { !now && !end && (now != end) }
+
+fn residues(dh: Bool, dl: Bool) -> Bool
+    ensures result
+{
+    let p = later(false, false, dh, dl);
+    let q = later(false, true, dh, dl);
+    let r = later(true, false, dh, dl);
+    let t = later(true, true, dh, dl);
+
+    let pair_ab = ab(false, p) || ab(false, q) || ab(true, r) || ab(true, t);
+    let pair_ac = ac(false, p) || ac(false, q) || ac(true, r) || ac(true, t);
+    let pair_bc = bc(false, p) || bc(false, q) || bc(true, r) || bc(true, t);
+    let common = abc(false, p) || abc(false, q) || abc(true, r) || abc(true, t);
+
+    let pairs = pair_ab && pair_ac && pair_bc;
+    (pairs == dl) && !common
+}
+
+fn zero_lag(hi: Bool, lo: Bool) -> Bool
+    ensures result
+{
+    !(hi != later(hi, lo, false, false))
+}

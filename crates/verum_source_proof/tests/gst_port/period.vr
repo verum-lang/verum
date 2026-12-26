@@ -1,0 +1,95 @@
+// A recurrence with one seed transports the four-tick return at that seed
+// to every step of the orbit.
+public theorem period(
+    N: Type, z: N, s: fn(N)->N,
+    stock: Type, seed: stock, tick: fn(stock)->stock, orbit: fn(N)->stock,
+    start: Path<stock>(orbit(z),seed),
+    step: fn<n:meta N>()->Path<stock>(orbit(s(n)),tick(orbit(n))),
+    cycle: Path<stock>(tick(tick(tick(tick(seed)))),seed),
+    steps: fn<d:meta N,M:meta fn(N)->Type>(M(z), fn<k:meta N>(M(k))->M(s(k)))->M(d)
+): forall d:N. orbit(s(s(s(s(d))))) == orbit(d)
+proof {
+    intro(d);
+    have base: orbit(s(s(s(s(z))))) == orbit(z)
+        by rewrite(step(s(s(s(z))))), rewrite(step(s(s(z)))), rewrite(step(s(z))),
+           rewrite(step(z)), rewrite(start), exact(cycle);
+    have next: forall k:N. (orbit(s(s(s(s(k))))) == orbit(k)) implies
+          (orbit(s(s(s(s(s(k)))))) == orbit(s(k)))
+        by intro(k,ih), rewrite(step(s(s(s(s(k)))))), rewrite(step(k)), rewrite(ih), reflexivity;
+    exact(steps(d, |i:N| orbit(s(s(s(s(i))))) == orbit(i), base, next));
+}
+
+// The parameters pair and joint denote the two factorization predicates.
+// The four base cases, parity laws, restriction of a common factor and
+// equality of windows are explicit hypotheses (see the accompanying note).
+public theorem pair_delays(
+    N: Type, z: N, s: fn(N)->N,
+    T: Type, win: fn(N)->T, parity: Type, par: fn(N)->parity,
+    period: fn<n:meta N>()->Path<T>(win(s(s(s(s(n))))),win(n)),
+    twice: fn<n:meta N>()->Path<parity>(par(s(s(n))),par(n)),
+    steps: fn<d:meta N,M:meta fn(N)->Type>(M(z), fn<k:meta N>(M(k))->M(s(k)))->M(d),
+    odd: fn(parity)->Type, D: Type, a: D, b: D, c: D,
+    pair: fn(T,D,D)->Type, joint: fn(T)->Type,
+    bottom: Type, absurd: fn<r:meta Type>(bottom)->r,
+    restrict: fn<w:meta T,x:meta D,y:meta D>(joint(w))->pair(w,x,y),
+    even0: fn(odd(par(z)))->bottom, odd1: odd(par(s(z))),
+    fail0: fn(pair(win(z),a,c))->bottom,
+    fail2: fn(pair(win(s(s(z))),a,b))->bottom,
+    pairs1: fn<x:meta D,y:meta D>()->pair(win(s(z)),x,y),
+    pairs3: fn<x:meta D,y:meta D>()->pair(win(s(s(s(z)))),x,y),
+    no1: fn(joint(win(s(z))))->bottom,
+    no3: fn(joint(win(s(s(s(z))))))->bottom
+): forall d:N.
+    exists forward:fn(fn<x:meta D,y:meta D>()->pair(win(d),x,y))->odd(par(d)).
+    exists backward:fn(odd(par(d)))->fn<x:meta D,y:meta D>()->pair(win(d),x,y).
+    (joint(win(d)) implies bottom)
+proof {
+    intro(d);
+    // Shift three entries and advance the oldest by four.
+    have shift: forall law:fn(N)->Type.
+        (forall i:N. law(i) implies law(s(s(s(s(i)))))) implies forall k:N.
+        (exists a0:law(k). exists a1:law(s(k)). exists a2:law(s(s(k))). law(s(s(s(k))))) implies
+        (exists a0:law(s(k)). exists a1:law(s(s(k))). exists a2:law(s(s(s(k)))). law(s(s(s(s(k))))))
+        by intro(law,advance,k,h), exact((h.1.0,(h.1.1.0,(h.1.1.1,advance(k,h.0)))));
+    have four: forall law:fn(N)->Type. law(z) implies law(s(z)) implies law(s(s(z))) implies
+        law(s(s(s(z)))) implies (forall i:N. law(i) implies law(s(s(s(s(i)))))) implies law(d)
+        by intro(law,h0,h1,h2,h3,advance), exact(steps(d,
+            |i:N| exists a0:law(i). exists a1:law(s(i)). exists a2:law(s(s(i))). law(s(s(s(i)))),
+            (h0,(h1,(h2,h3))), shift(law,advance)).0);
+
+    // Equality of windows and parity transports any such law.
+    have step: forall pred:fn(T,parity)->Type. forall n:N.
+        pred(win(n),par(n)) implies pred(win(s(s(s(s(n))))),par(s(s(s(s(n))))))
+        by intro(pred,n,h), rewrite(period(n)), rewrite(twice(s(s(n)))), rewrite(twice(n)), exact(h);
+    have extend: forall pred:fn(T,parity)->Type.
+        pred(win(z),par(z)) implies pred(win(s(z)),par(s(z))) implies
+        pred(win(s(s(z))),par(s(s(z)))) implies pred(win(s(s(s(z)))),par(s(s(s(z))))) implies
+        pred(win(d),par(d))
+        by intro(pred,p0,p1,p2,p3), exact(four(|n:N| pred(win(n),par(n)),p0,p1,p2,p3,step(pred)));
+    have even2: odd(par(s(s(z)))) implies bottom by rewrite(twice(z)), exact(even0);
+    have odd3: odd(par(s(s(s(z))))) by rewrite(twice(s(z))), exact(odd1);
+    have failed: forall w:T. forall e:parity. forall i:D. forall j:D.
+        (odd(e) implies bottom) implies (pair(w,i,j) implies bottom) implies
+        (exists forward:fn(fn<x:meta D,y:meta D>()->pair(w,x,y))->odd(e).
+            exists backward:fn(odd(e))->fn<x:meta D,y:meta D>()->pair(w,x,y).
+            (joint(w) implies bottom))
+        by intro(w,e,i,j,even,missing), exact((
+            |all:fn<x:meta D,y:meta D>()->pair(w,x,y)| absurd(odd(e),missing(all(i,j))),
+            (|h:odd(e)| |x:D| |y:D| absurd(pair(w,x,y),even(h)),
+            |q:joint(w)| missing(restrict(w,i,j,q)))));
+    have success: forall w:T. forall e:parity. odd(e) implies
+        (forall x:D. forall y:D. pair(w,x,y)) implies (joint(w) implies bottom) implies
+        (exists forward:fn(fn<x:meta D,y:meta D>()->pair(w,x,y))->odd(e).
+            exists backward:fn(odd(e))->fn<x:meta D,y:meta D>()->pair(w,x,y).
+            (joint(w) implies bottom))
+        by intro(w,e,h,all,no), exact((
+            |p:fn<x:meta D,y:meta D>()->pair(w,x,y)| h, (|q:odd(e)| all, no)));
+    exact(extend(
+        |w:T| |e:parity| (exists forward:fn(fn<x:meta D,y:meta D>()->pair(w,x,y))->odd(e).
+            exists backward:fn(odd(e))->fn<x:meta D,y:meta D>()->pair(w,x,y).
+            (joint(w) implies bottom)),
+        failed(win(z),par(z),a,c,even0,fail0),
+        success(win(s(z)),par(s(z)),odd1,pairs1,no1),
+        failed(win(s(s(z))),par(s(s(z))),a,b,even2,fail2),
+        success(win(s(s(s(z)))),par(s(s(s(z)))),odd3,pairs3,no3)));
+}
