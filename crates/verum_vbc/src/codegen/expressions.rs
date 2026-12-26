@@ -1726,7 +1726,7 @@ impl VbcCodegen {
             {
                 self.compile_tensor_binary(*op, left, right, expr.span)
             }
-            ExprKind::Binary { op, left, right } => self.compile_binary(*op, left, right, expr.span),
+            ExprKind::Binary { op, left, right } => self.compile_binary(*op, left, right, expr.span, demand),
             ExprKind::Unary { op, expr: inner } => self.compile_unary_at(*op, inner, Some(expr.span)),
 
             // === Function Calls ===
@@ -2085,7 +2085,7 @@ impl VbcCodegen {
                 } else {
                     self.compile_compound_destructuring(pattern, op, value, value_reg, value_start)?;
                 }
-                Ok(None) // Assignment doesn't produce a value
+                Ok(self.assignment_result(None, demand))
             }
 
             // Calc blocks are proof constructs - at runtime they are no-ops
@@ -3613,8 +3613,12 @@ impl VbcCodegen {
         left: &Expr,
         right: &Expr,
         span: verum_ast::Span,
+        demand: ResultDemand,
     ) -> CodegenResult<Option<Reg>> {
         let result = self.compile_binary_inner(op, left, right, None, Some(span))?;
+        if op.is_assignment() {
+            return Ok(self.assignment_result(result, demand));
+        }
         let Some(reg) = result else { return Ok(None); };
         if !Self::integer_result_can_widen(op) {
             return Ok(Some(reg));
@@ -4718,6 +4722,19 @@ impl VbcCodegen {
         self.ctx.define_label(&end_label);
 
         Ok(Some(dest))
+    }
+
+    /// A store can leave its destination or a scratch register behind. Neither
+    /// is the expression's value. Retire scratch only after emitting the store.
+    fn assignment_result(&mut self, stored: Option<Reg>, demand: ResultDemand) -> Option<Reg> {
+        if let Some(reg) = stored {
+            self.ctx.free_temp(reg);
+        }
+        demand.is_used().then(|| {
+            let dst = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::LoadUnit { dst });
+            dst
+        })
     }
 
     /// Compiles simple assignment.
