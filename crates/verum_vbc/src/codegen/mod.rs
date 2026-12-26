@@ -7864,13 +7864,19 @@ impl VbcCodegen {
         Ok(())
     }
 
+    fn checked_type_scope_owners(
+        &mut self, module: &crate::module::VbcModule, descriptor: &TypeDescriptor,
+    ) -> CodegenResult<impl Iterator<Item = Text> + use<>> {
+        crate::module::declaration_type_scope_owners(descriptor, &module.name, |id| module.strings.get(id))
+            .map(IntoIterator::into_iter)
+            .map_err(|message| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.into_string())))
+            .inspect_err(|error| self.record_source_declaration_error(error.clone()))
+    }
+
     fn retain_type_declaration_scopes(
         &mut self, module: &crate::module::VbcModule, descriptor: &TypeDescriptor,
     ) -> CodegenResult<()> {
-        let owners = crate::module::declaration_type_scope_owners(descriptor, &module.name, |id| module.strings.get(id))
-            .map_err(|message| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.into_string())))
-            .inspect_err(|error| self.record_source_declaration_error(error.clone()))?;
-        for owner in owners {
+        for owner in self.checked_type_scope_owners(module, descriptor)? {
             self.retain_declaration_type_scope(module, &owner)?;
         }
         Ok(())
@@ -7882,15 +7888,27 @@ impl VbcCodegen {
         if let Err(message) = crate::declaration_bindings_codec::validate_module(module) {
             return self.reject_source_declaration(message);
         }
+        // A single immutable input has one binding map (or none) per owner.
+        // Validate every origin, but compare that map only on its first use.
+        // Another import must check again, even for the same module name.
+        let mut retained = Set::<Text>::new();
         for descriptor in &module.types {
-            self.retain_type_declaration_scopes(module, descriptor)?;
+            for owner in self.checked_type_scope_owners(module, descriptor)? {
+                if !retained.contains(&owner) {
+                    self.retain_declaration_type_scope(module, &owner)?;
+                    retained.insert(owner);
+                }
+            }
         }
         for descriptor in &module.functions {
             if descriptor.source_signature.is_some() {
                 let owner = crate::module::declaration_origin(&module.name, descriptor.origin_module, |id| module.strings.get(id))
                     .map_err(|message| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.into_string())))
                     .inspect_err(|error| self.record_source_declaration_error(error.clone()))?;
-                self.retain_declaration_type_scope(module, owner)?;
+                if !retained.contains_borrowed(owner) {
+                    self.retain_declaration_type_scope(module, owner)?;
+                    retained.insert(owner.into());
+                }
             }
         }
         Ok(())
