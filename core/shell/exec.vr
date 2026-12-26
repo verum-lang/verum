@@ -57,7 +57,7 @@ mount core.time.instant.{Instant};
 mount core.async.cancellation.{CancellationToken};
 mount core.shell.escape.{ShellFlavour, ShellEscape, default_flavour};
 mount core.shell.result.{ShellResult, ShellError};
-mount core.shell.context.{ShellContext, MockResponse, PermissionSet};
+mount core.shell.context.{ShellContext, MockResponse, PermissionSet, current_shell_context};
 
 // =============================================================================
 // run() — exec a program with explicit argv (no shell interpretation)
@@ -74,8 +74,17 @@ public async fn run(program: &Text, args: List<Text>)
     -> Result<ShellResult, ShellError>
 
 {
+    let ctx = current_shell_context();
+    run_in(&ctx, program, args).await
+}
+
+/// Like `run()`, executing explicitly under `ctx` without mutating the
+/// ambient `ShellContext` stack.
+public async fn run_in(ctx: &ShellContext, program: &Text, args: List<Text>)
+    -> Result<ShellResult, ShellError>
+{
     let request = ProcessRequest.Program(program.clone(), args, true);
-    ProcessFuture.new(request, JobCancellation.new(), Duration.zero()).await
+    ProcessFuture.new_with_context(request, ctx.clone(), JobCancellation.new(), Duration.zero()).await
 }
 
 // =============================================================================
@@ -96,30 +105,62 @@ public async fn sh(cmd_text: &Text) -> ShellResult {
     }
 }
 
+/// Like `sh()`, executing explicitly under `ctx`.
+public async fn sh_in(ctx: &ShellContext, cmd_text: &Text) -> ShellResult {
+    match sh_check_in(ctx, cmd_text).await {
+        Result.Ok(r)  => r,
+        Result.Err(e) => ShellResult.from_error(e),
+    }
+}
+
 /// Like `sh()` but returns `Result<ShellResult, ShellError>` so the `?`
 /// operator works at the call site without an extra `.ok()`.
 public async fn sh_check(cmd_text: &Text)
     -> Result<ShellResult, ShellError>
 
 {
+    let ctx = current_shell_context();
+    sh_check_in(&ctx, cmd_text).await
+}
+
+/// Like `sh_check()`, executing explicitly under `ctx`.
+public async fn sh_check_in(ctx: &ShellContext, cmd_text: &Text)
+    -> Result<ShellResult, ShellError>
+{
     let request = ProcessRequest.Script(cmd_text.clone());
-    ProcessFuture.new(request, JobCancellation.new(), Duration.zero()).await
+    ProcessFuture.new_with_context(request, ctx.clone(), JobCancellation.new(), Duration.zero()).await
 }
 
 /// Executes an argv command with cancellable, bounded reads from both child pipes.
 public async fn run_with_cancel(
     program: &Text, args: List<Text>, token: &CancellationToken, grace: Duration,
 ) -> Result<ShellResult, ShellError> {
+    let ctx = current_shell_context();
+    run_with_cancel_in(&ctx, program, args, token, grace).await
+}
+
+/// Like `run_with_cancel()`, executing explicitly under `ctx`.
+public async fn run_with_cancel_in(
+    ctx: &ShellContext, program: &Text, args: List<Text>, token: &CancellationToken, grace: Duration,
+) -> Result<ShellResult, ShellError> {
     let request = ProcessRequest.Program(program.clone(), args, false);
-    ProcessFuture.new(request, token.clone(), grace).await
+    ProcessFuture.new_with_context(request, ctx.clone(), token.clone(), grace).await
 }
 
 /// Executes a cancellable command through the configured shell.
 public async fn sh_with_cancel(
     cmd_text: &Text, token: &CancellationToken, grace: Duration,
 ) -> Result<ShellResult, ShellError> {
+    let ctx = current_shell_context();
+    sh_with_cancel_in(&ctx, cmd_text, token, grace).await
+}
+
+/// Like `sh_with_cancel()`, executing explicitly under `ctx`.
+public async fn sh_with_cancel_in(
+    ctx: &ShellContext, cmd_text: &Text, token: &CancellationToken, grace: Duration,
+) -> Result<ShellResult, ShellError> {
     let request = ProcessRequest.CancellableScript(cmd_text.clone());
-    ProcessFuture.new(request, token.clone(), grace).await
+    ProcessFuture.new_with_context(request, ctx.clone(), token.clone(), grace).await
 }
 
 type ProcessRequest is Program(Text, List<Text>, Bool) | Script(Text) | CancellableScript(Text);
@@ -177,9 +218,8 @@ type affine RunningProcess is {
 
 implement RunningProcess {
     fn start(
-        request: ProcessRequest, cancellation: Maybe<Text>, active: &mut Maybe<RunningProcess>,
+        request: ProcessRequest, ctx: &ShellContext, cancellation: Maybe<Text>, active: &mut Maybe<RunningProcess>,
     ) -> Result<Maybe<ShellResult>, ShellError> {
-        let ctx = ShellContext.default();
         let (program, args, display_cmd, verbose_dispatch): (Text, List<Text>, Text, Bool) = match request {
             ProcessRequest.Program(program, args, verbose) => {
                 let label = render_argv(&program, &args);
@@ -313,7 +353,7 @@ implement Drop for RunningProcess {
 }
 
 public(in super) type ProcessFuture<C> is {
-    request: Maybe<ProcessRequest>, active: Maybe<RunningProcess>, cancel: C, grace: Duration,
+    request: Maybe<ProcessRequest>, context: ShellContext, active: Maybe<RunningProcess>, cancel: C, grace: Duration,
 };
 
 // A live process transfers its sole OS handle, the owned descriptors and buffers
@@ -322,8 +362,12 @@ implement<C: Send> Send for ProcessFuture<C> {}
 
 implement<C> ProcessFuture<C> {
     fn new(request: ProcessRequest, cancel: C, grace: Duration) -> ProcessFuture<C> {
+        ProcessFuture.new_with_context(request, current_shell_context(), cancel, grace)
+    }
+
+    fn new_with_context(request: ProcessRequest, context: ShellContext, cancel: C, grace: Duration) -> ProcessFuture<C> {
         let grace = if grace.as_millis() == 0 { Duration.from_millis(5000) } else { grace };
-        ProcessFuture { request: Maybe.Some(request), active: Maybe.None, cancel, grace }
+        ProcessFuture { request: Maybe.Some(request), context, active: Maybe.None, cancel, grace }
     }
 }
 
@@ -333,7 +377,7 @@ implement<C: ProcessCancellation> Future for ProcessFuture<C> {
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<ShellResult, ShellError>> {
         let empty: Maybe<ProcessRequest> = Maybe.None;
         if let Maybe.Some(request) = replace(&mut self.request, empty) {
-            match RunningProcess.start(request, self.cancel.cancellation_message(), &mut self.active) {
+            match RunningProcess.start(request, &self.context, self.cancel.cancellation_message(), &mut self.active) {
                 Result.Ok(Maybe.None) => {},
                 Result.Ok(Maybe.Some(result)) => return Poll.Ready(Result.Ok(result)),
                 Result.Err(error) => return Poll.Ready(Result.Err(error)),

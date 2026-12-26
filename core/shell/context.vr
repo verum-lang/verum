@@ -45,6 +45,7 @@ mount core.text.format.{Formatter};
 mount core.base.protocols.{FormatError};
 mount core.io.fs.{current_dir as fs_current_dir};
 mount core.io.process.{Command};
+mount core.sync.mutex.{Mutex, MutexGuard};
 mount core.shell.escape.{ShellFlavour, default_flavour};
 mount core.shell.result.{ShellResult, ShellError};
 
@@ -310,25 +311,133 @@ implement Debug for ShellContext {
 }
 
 // =============================================================================
-// Free helpers — `cd`, `set_env`, `cwd` — sugar over the context system
+// Active ShellContext stack — scoped runtime DI for core.shell
+// =============================================================================
+
+type ShellContextStack is {
+    entries: List<ShellContext>,
+};
+
+implement Clone for ShellContextStack {
+    fn clone(&self) -> ShellContextStack {
+        let mut entries: List<ShellContext> = [];
+        for ctx in self.entries.iter() {
+            entries.push(ctx.clone());
+        }
+        ShellContextStack { entries }
+    }
+}
+
+static SHELL_CONTEXT_STACK: Mutex<ShellContextStack> = Mutex.new(ShellContextStack { entries: [] });
+
+fn shell_context_lock() -> &'static Mutex<ShellContextStack> { &SHELL_CONTEXT_STACK }
+
+/// Return a snapshot of the active `ShellContext`, falling back to
+/// `ShellContext.default()` when no context has been installed.
+public fn current_shell_context() -> ShellContext {
+    let guard: MutexGuard<ShellContextStack> = shell_context_lock().lock_recover();
+    let stack: &ShellContextStack = &*guard;
+    let n = stack.entries.len();
+    if n > 0 {
+        stack.entries[n - 1].clone()
+    } else {
+        ShellContext.default()
+    }
+}
+
+/// Push `ctx` as the active `ShellContext`. Pair with `pop_shell_context()`,
+/// or prefer `ShellContextGuard.enter(ctx)` / `with_shell_context(ctx, f)`.
+public fn push_shell_context(ctx: ShellContext) {
+    let mut guard: MutexGuard<ShellContextStack> = shell_context_lock().lock_recover();
+    let stack: &mut ShellContextStack = &mut *guard;
+    stack.entries.push(ctx);
+}
+
+/// Pop and return the most recently pushed `ShellContext`, if any.
+public fn pop_shell_context() -> Maybe<ShellContext> {
+    let mut guard: MutexGuard<ShellContextStack> = shell_context_lock().lock_recover();
+    let stack: &mut ShellContextStack = &mut *guard;
+    stack.entries.pop()
+}
+
+/// Replace the active `ShellContext` at the top of the stack (or push it
+/// when the stack is empty).
+public fn set_shell_context(ctx: ShellContext) {
+    let mut guard: MutexGuard<ShellContextStack> = shell_context_lock().lock_recover();
+    let stack: &mut ShellContextStack = &mut *guard;
+    let n = stack.entries.len();
+    if n > 0 {
+        stack.entries[n - 1] = ctx;
+    } else {
+        stack.entries.push(ctx);
+    }
+}
+
+/// Clear all installed `ShellContext` frames, restoring `ShellContext.default()`.
+public fn reset_shell_context() {
+    let mut guard: MutexGuard<ShellContextStack> = shell_context_lock().lock_recover();
+    let stack: &mut ShellContextStack = &mut *guard;
+    stack.entries.clear();
+}
+
+/// RAII scope guard that pushes a `ShellContext` on entry and pops it on drop.
+public type affine ShellContextGuard is {
+    active: Bool,
+};
+
+implement ShellContextGuard {
+    /// Push `ctx` onto the active `ShellContext` stack until this guard drops.
+    public fn enter(ctx: ShellContext) -> ShellContextGuard {
+        push_shell_context(ctx);
+        ShellContextGuard { active: true }
+    }
+
+    /// Pop the installed `ShellContext` immediately and disarm the guard.
+    public fn release(mut self) {
+        if self.active {
+            self.active = false;
+            let _ = pop_shell_context();
+        }
+    }
+}
+
+implement Drop for ShellContextGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = pop_shell_context();
+        }
+    }
+}
+
+/// Execute `body` with `ctx` installed as the active `ShellContext`, restoring
+/// the previous context when `body` returns or unwinds.
+public fn with_shell_context<R>(ctx: ShellContext, body: fn() -> R) -> R {
+    let _guard = ShellContextGuard.enter(ctx);
+    body()
+}
+
+// =============================================================================
+// Free helpers — `cd`, `set_env`, `cwd` — sugar over the active ShellContext
 // =============================================================================
 
 /// Returns the current working directory considering the active ShellContext.
 public fn cwd() -> Maybe<Text> {
-    let ctx = ShellContext.default();
+    let ctx = current_shell_context();
     ctx.effective_cwd()
 }
 
-/// Returns a new ShellContext with cwd set to `path`. The caller is expected
-/// to `provide` it back into the relevant scope. This avoids global mutation
-/// — parallel branches see independent cwds.
+/// Returns a new ShellContext with cwd set to `path`, derived from the active
+/// `ShellContext`. Install via `with_shell_context` / `ShellContextGuard.enter`
+/// or `provide` to avoid process-global mutation.
 public fn cd(path: &Text) -> ShellContext {
-    let ctx = ShellContext.default();
-    ctx.clone().with_cwd(path.clone())
+    let ctx = current_shell_context();
+    ctx.with_cwd(path.clone())
 }
 
-/// Returns a new ShellContext with `key=value` overlay added.
+/// Returns a new ShellContext with `key=value` overlay added on top of the
+/// active `ShellContext`.
 public fn set_env(key: &Text, value: &Text) -> ShellContext {
-    let ctx = ShellContext.default();
-    ctx.clone().with_env(key.clone(), value.clone())
+    let ctx = current_shell_context();
+    ctx.with_env(key.clone(), value.clone())
 }

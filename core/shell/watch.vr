@@ -21,7 +21,7 @@ mount core.async.timer.{sleep};
 mount core.io.path.PathBuf;
 mount core.io.fs.metadata as fs_metadata;
 mount core.time.duration.{Duration};
-mount core.shell.context.{ShellContext};
+mount core.shell.context.{ShellContext, current_shell_context};
 mount core.shell.glob.{glob_in, glob_watch_in};
 mount core.shell.jobs.{JobHandle};
 mount core.shell.result.{ShellError, ShellResult};
@@ -151,7 +151,7 @@ pub async fn watch_native(pattern: &Text)
     -> Result<WatchHandle, ShellError>
 
 {
-    let ctx = ShellContext.default();
+    let ctx = current_shell_context();
     let base = match ctx.effective_cwd() {
         Maybe.Some(c) => PathBuf.from(c),
         Maybe.None    => PathBuf.from("."),
@@ -250,7 +250,7 @@ pub async fn watch_with(
 ) -> Result<WatchHandle, ShellError>
 
 {
-    let ctx = ShellContext.default();
+    let ctx = current_shell_context();
     let base = match ctx.effective_cwd() {
         Maybe.Some(c) => PathBuf.from(c),
         Maybe.None    => PathBuf.from("."),

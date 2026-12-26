@@ -85,14 +85,18 @@ public mount .escape.{
 public mount .result.{ ShellResult, ShellError };
 
 public mount .context.{
-    ShellContext,
+    ShellContext, ShellContextGuard,
     MockLayer, MockResponse,
+    current_shell_context, push_shell_context, pop_shell_context,
+    set_shell_context, reset_shell_context, with_shell_context,
     cd, set_env, cwd,
 };
 
 public mount .exec.{
     run, sh, sh_check,
     run_with_cancel, sh_with_cancel,
+    run_in, sh_in, sh_check_in,
+    run_with_cancel_in, sh_with_cancel_in,
 };
 
 public mount .command.ShellCommand;

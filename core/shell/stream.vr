@@ -40,7 +40,7 @@ mount core.sync.Send;
 mount core.time.instant.Instant;
 mount core.shell.exec.schedule_pipe_retry;
 mount core.io.process.{Command, Child, ExitStatus, Stdio};
-mount core.shell.context.{ShellContext};
+mount core.shell.context.{ShellContext, current_shell_context};
 mount core.shell.jobs.{JobHandle};
 mount core.shell.result.{ShellResult, ShellError};
 
@@ -215,7 +215,7 @@ pub async fn stream_lines_bounded(
             });
         }
     }
-    let ctx = ShellContext.default();
+    let ctx = current_shell_context();
     let shell_prog = ctx.resolve_shell();
     let flag = ctx.shell_command_flag();
 

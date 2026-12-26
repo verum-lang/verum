@@ -36,7 +36,10 @@ mount core.async.cancellation.{CancellationToken, CancelReason};
 mount core.async.backoff.{Backoff, BackoffStrategy};
 mount core.io.process.{ExitStatus};
 mount core.shell.context.{ShellContext};
-mount core.shell.exec.{run, sh_check, run_with_cancel, sh_with_cancel};
+mount core.shell.exec.{
+    run, sh_check, run_with_cancel, sh_with_cancel,
+    run_with_cancel_in, sh_with_cancel_in,
+};
 mount core.shell.result.{ShellResult, ShellError};
 
 // =============================================================================
@@ -126,6 +129,8 @@ public type Executor is {
     timeout:        Maybe<Duration>,
     retry:          Maybe<ShellRetryPolicy>,
     cancel_token:   Maybe<CancellationToken>,
+    /// Optional explicit ShellContext override; when None, uses the active context.
+    context:        Maybe<ShellContext>,
     /// Grace period before SIGKILL after SIGTERM. Default: 5s.
     grace:          Duration,
 }
@@ -136,6 +141,7 @@ implement Executor {
             timeout:      Maybe.None,
             retry:        Maybe.None,
             cancel_token: Maybe.None,
+            context:      Maybe.None,
             grace:        Duration.from_millis(5000),
         }
     }
@@ -149,8 +155,25 @@ implement Executor {
     public fn with_cancel(mut self, t: CancellationToken) -> Executor {
         self.cancel_token = Maybe.Some(t); self
     }
+    public fn with_context(mut self, ctx: ShellContext) -> Executor {
+        self.context = Maybe.Some(ctx); self
+    }
     public fn with_grace(mut self, g: Duration) -> Executor {
         self.grace = g; self
+    }
+
+    async fn dispatch_sh(&self, cmd_text: &Text, token: &CancellationToken) -> Result<ShellResult, ShellError> {
+        match &self.context {
+            Maybe.Some(ctx) => sh_with_cancel_in(ctx, cmd_text, token, self.grace).await,
+            Maybe.None      => sh_with_cancel(cmd_text, token, self.grace).await,
+        }
+    }
+
+    async fn dispatch_run(&self, program: &Text, args: List<Text>, token: &CancellationToken) -> Result<ShellResult, ShellError> {
+        match &self.context {
+            Maybe.Some(ctx) => run_with_cancel_in(ctx, program, args, token, self.grace).await,
+            Maybe.None      => run_with_cancel(program, args, token, self.grace).await,
+        }
     }
 
     /// Dispatch via the shell (`sh -c "..."`). Honours timeout / retry /
@@ -162,7 +185,7 @@ implement Executor {
         let token = self.acquire_token();
         // Inline retry loop — generic dispatch closure can't be expressed
         // as an `async fn` trait bound in current grammar.
-        let mut outcome = sh_with_cancel(cmd_text, &token, self.grace).await;
+        let mut outcome = self.dispatch_sh(cmd_text, &token).await;
         if let Maybe.Some(policy) = &self.retry {
             let mut backoff = policy.backoff.clone();
             let mut attempt = 1;
@@ -178,7 +201,7 @@ implement Executor {
                             Maybe.Some(d) => self.wait_before_retry(&d, &token).await,
                         }
                         attempt = attempt + 1;
-                        outcome = sh_with_cancel(cmd_text, &token, self.grace).await;
+                        outcome = self.dispatch_sh(cmd_text, &token).await;
                     }
                 }
             }
@@ -193,7 +216,7 @@ implement Executor {
 
     {
         let token = self.acquire_token();
-        let mut outcome = run_with_cancel(program, args.clone(), &token, self.grace).await;
+        let mut outcome = self.dispatch_run(program, args.clone(), &token).await;
         if let Maybe.Some(policy) = &self.retry {
             let mut backoff = policy.backoff.clone();
             let mut attempt = 1;
@@ -209,7 +232,7 @@ implement Executor {
                             Maybe.Some(d) => self.wait_before_retry(&d, &token).await,
                         }
                         attempt = attempt + 1;
-                        outcome = run_with_cancel(program, args.clone(), &token, self.grace).await;
+                        outcome = self.dispatch_run(program, args.clone(), &token).await;
                     }
                 }
             }
@@ -264,6 +287,7 @@ implement Clone for Executor {
             timeout:      self.timeout,
             retry:        self.retry.clone(),
             cancel_token: self.cancel_token.clone(),
+            context:      self.context.clone(),
             grace:        self.grace,
         }
     }
