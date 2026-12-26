@@ -4580,7 +4580,18 @@ impl TypeChecker {
                     })
                     .unwrap_or_default()
             } else {
-                let raw = metadata.implementations_for_owner(requested_owner.as_str());
+                let raw = match metadata.implementations_for_owner(requested_owner.as_str()) {
+                    Ok(candidates) => candidates,
+                    Err(error) => {
+                        self.deferred_soundness_errors.push(TypeError::OtherWithCode {
+                            code: "E405".into(),
+                            msg: format!(
+                                "cannot load implementations for `{requested_owner}` from the standard library: {error}. Rebuild the metadata archive."
+                            ).into(),
+                        });
+                        return proto_deps;
+                    }
+                };
                 let mut seen = Set::with_capacity(raw.len());
                 raw.into_iter().filter(|(_, imp)| seen.insert(*imp)).collect()
             };

@@ -1451,9 +1451,14 @@ impl CoreMetadataIndex {
 
     /// Return every `(global_position, &ImplementationDescriptor)` attached to
     /// `owner_declaring_key`, decoding ONLY the 1–2 shards that hold them.
-    pub fn implementations_for_owner(&self, owner: &str) -> Vec<(usize, &ImplementationDescriptor)> {
+    /// A missing owner has no candidates. A failed or inconsistent route
+    /// cannot prove absence or uniqueness, even if another shard succeeded.
+    pub fn implementations_for_owner(
+        &self,
+        owner: &str,
+    ) -> Result<List<(usize, &ImplementationDescriptor)>, Text> {
         if let Some(m) = self.as_in_memory() {
-            let mut out = Vec::new();
+            let mut out = List::new();
             for (pos, imp) in m.implementations.iter().enumerate() {
                 let imp_owner = m
                     .types
@@ -1464,29 +1469,44 @@ impl CoreMetadataIndex {
                     out.push((pos, imp));
                 }
             }
-            return out;
+            return Ok(out);
         }
-        let Some(dir) = self.directory.as_deref() else {
-            return Vec::new();
-        };
+        let dir = self.directory.as_deref()
+            .ok_or_else(|| Text::from("missing implementation directory for sharded metadata"))?;
         let Some(shard_ids) = dir.impl_owner_shards.get(&Text::from(owner)) else {
-            return Vec::new();
+            return Ok(List::new());
         };
-        let mut out = Vec::new();
+        if shard_ids.is_empty() || shard_ids.len() > dir.shards.len() {
+            return Err(format!("VRMETA2 invalid implementation routes for `{owner}`").into());
+        }
+        let mut seen = Set::new();
+        let mut out = List::new();
         for &sid in shard_ids {
-            if let Ok(shard) = self.compact_shard(sid) {
-                for (pos, imp) in &shard.implementations {
-                    let imp_owner = self
-                        .nominal_declaring_key_for(imp.attachment_owner().as_str())
-                        .unwrap_or_else(|| imp.attachment_owner().clone());
-                    if imp_owner.as_str() == owner {
-                        out.push((*pos as usize, imp));
+            if shard_ids.len() > 1 && !seen.insert(sid) {
+                return Err(format!("VRMETA2 duplicate implementation shard {sid} for `{owner}`").into());
+            }
+            let shard = self.compact_shard(sid)?;
+            let before = out.len();
+            for (pos, imp) in &shard.implementations {
+                let target = imp.attachment_owner();
+                let declaring_key = self.type_dir_entry(target)
+                    .map_or(target, |entry| &entry.declaring_key);
+                if declaring_key.as_str() == owner {
+                    if *pos >= dir.total_implementations {
+                        return Err(format!("VRMETA2 implementation position {pos} out of range for `{owner}`").into());
                     }
+                    out.push((*pos as usize, imp));
                 }
+            }
+            if out.len() == before {
+                return Err(format!("VRMETA2 implementation shard {sid} has no entry for `{owner}`").into());
             }
         }
         out.sort_by_key(|(pos, _)| *pos);
-        out
+        if out.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(format!("VRMETA2 duplicate implementation position for `{owner}`").into());
+        }
+        Ok(out)
     }
 
     /// Look up all type directory entries whose leaf name matches `leaf`.
@@ -2244,7 +2264,6 @@ pub(crate) trait MetadataLookup {
         &self,
         owner: &str,
     ) -> Option<&List<AssociatedImplementationSource>>;
-    fn md_implementations_for_owner(&self, owner: &str) -> Vec<&ImplementationDescriptor>;
     fn md_declaration_type_bindings(&self, owner: &str) -> Option<&OrderedMap<Text, Option<Text>>>;
     fn md_count_constant(&self, key: &str) -> Option<&i64>;
     fn md_statics_contains(&self, key: &str) -> bool;
@@ -2282,10 +2301,6 @@ impl<T: MetadataLookup> MetadataLookup for Arc<T> {
         owner: &str,
     ) -> Option<&List<AssociatedImplementationSource>> {
         (**self).md_inherent_implementations(owner)
-    }
-    #[inline]
-    fn md_implementations_for_owner(&self, owner: &str) -> Vec<&ImplementationDescriptor> {
-        (**self).md_implementations_for_owner(owner)
     }
     #[inline]
     fn md_declaration_type_bindings(&self, owner: &str) -> Option<&OrderedMap<Text, Option<Text>>> {
@@ -2357,10 +2372,6 @@ impl<T: MetadataLookup + ?Sized> MetadataLookup for &T {
         (**self).md_inherent_implementations(owner)
     }
     #[inline]
-    fn md_implementations_for_owner(&self, owner: &str) -> Vec<&ImplementationDescriptor> {
-        (**self).md_implementations_for_owner(owner)
-    }
-    #[inline]
     fn md_declaration_type_bindings(&self, owner: &str) -> Option<&OrderedMap<Text, Option<Text>>> {
         (**self).md_declaration_type_bindings(owner)
     }
@@ -2429,23 +2440,6 @@ impl MetadataLookup for CoreMetadata {
     ) -> Option<&List<AssociatedImplementationSource>> {
         self.inherent_implementations.get(&Text::from(owner))
     }
-    fn md_implementations_for_owner(&self, owner: &str) -> Vec<&ImplementationDescriptor> {
-        self.implementations
-            .iter()
-            .filter(|imp| {
-                self.types
-                    .get(&imp.target_type)
-                    .is_some_and(|t| nominal_declaring_key(t).as_str() == owner)
-                    || self
-                        .types
-                        .get(imp.attachment_owner())
-                        .map(nominal_declaring_key)
-                        .as_deref()
-                        == Some(owner)
-                    || imp.attachment_owner().as_str() == owner
-            })
-            .collect()
-    }
     #[inline]
     fn md_declaration_type_bindings(&self, owner: &str) -> Option<&OrderedMap<Text, Option<Text>>> {
         self.declaration_type_bindings.get(&Text::from(owner))
@@ -2513,12 +2507,6 @@ impl MetadataLookup for CoreMetadataIndex {
         owner: &str,
     ) -> Option<&List<AssociatedImplementationSource>> {
         self.get_inherent_implementations(owner)
-    }
-    fn md_implementations_for_owner(&self, owner: &str) -> Vec<&ImplementationDescriptor> {
-        self.implementations_for_owner(owner)
-            .into_iter()
-            .map(|(_, imp)| imp)
-            .collect()
     }
     #[inline]
     fn md_declaration_type_bindings(&self, owner: &str) -> Option<&OrderedMap<Text, Option<Text>>> {

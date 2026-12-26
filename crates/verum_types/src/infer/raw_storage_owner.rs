@@ -157,11 +157,11 @@ impl TypeChecker {
                         .filter_map(|index| in_mem.implementations.get(*index))
                         .collect()
                 } else {
-                    metadata
-                        .implementations_for_owner(key.as_str())
-                        .into_iter()
-                        .map(|(_, imp)| imp)
-                        .collect()
+                    // A partial bucket cannot establish a unique storage witness.
+                    let Ok(headers) = metadata.implementations_for_owner(key.as_str()) else {
+                        return false;
+                    };
+                    headers.into_iter().map(|(_, imp)| imp).collect()
                 };
             candidate_impls
                 .into_iter()

@@ -402,7 +402,7 @@ fn borrowing_checked_impl_declarations_keeps_checker_admission_local() {
     let index = Arc::new(
         CoreMetadataIndex::open_owned(encode_metadata_v2(&metadata).unwrap().into()).unwrap(),
     );
-    let entries = index.implementations_for_owner("owner.Container");
+    let entries = index.implementations_for_owner("owner.Container").unwrap();
     assert_eq!(entries.len(), 1);
     let source = entries[0].1.source_implementation.as_ref().unwrap();
     let tree = source.declaration_arc().unwrap();
@@ -449,4 +449,101 @@ fn cfg_filtered_implementation_publishes_only_the_admitted_members() {
     assert!(checker.take_deferred_errors().is_empty());
     assert_eq!(item(&mut checker, "owner.Container"), Some(Type::Int));
     assert_eq!(Arc::strong_count(&original), before);
+}
+
+fn reroute_owner(
+    edit: impl FnOnce(&mut List<u16>),
+    damage_fallback: bool,
+) -> Arc<verum_types::CoreMetadataIndex> {
+    use verum_types::core_metadata_index::{
+        CORE_METADATA_V2_HEADER_LEN, CoreMetadataIndex, MetadataDirectory, encode_metadata_v2,
+    };
+    let mut data = metadata(List::from_single(descriptor()));
+    data.version = CORE_METADATA_VERSION;
+    let mut wire = encode_metadata_v2(&data).unwrap();
+    let header = CORE_METADATA_V2_HEADER_LEN;
+    let start = header + u32::from_le_bytes(wire[56..60].try_into().unwrap()) as usize;
+    let raw = zstd::stream::decode_all(&wire[header..start]).unwrap();
+    let mut directory: MetadataDirectory = bincode::deserialize(&raw).unwrap();
+    assert_eq!(directory.shards[0].module_path.as_str(), "");
+    let routes = directory
+        .impl_owner_shards
+        .get_mut(&"owner.Container".into())
+        .unwrap();
+    assert_eq!(routes.as_slice(), &[1]);
+    edit(routes);
+    if damage_fallback {
+        wire[start] ^= 1;
+    }
+    let raw = bincode::serialize(&directory).unwrap();
+    let payload = zstd::stream::encode_all(raw.as_slice(), 1).unwrap();
+    wire[56..60].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    wire[60..64].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+    wire.splice(header..start, payload);
+    Arc::new(CoreMetadataIndex::open_owned(wire.into()).unwrap())
+}
+
+#[test]
+fn corrupt_second_route_rejects_the_whole_bucket_before_admission() {
+    let index = reroute_owner(|routes| routes.push(0), true);
+    assert!(
+        index
+            .implementations_for_owner("other.Type")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(index.loaded_shard_count(), 0);
+    let mut checker = TypeChecker::new_with_core_index(index.clone());
+    for name in ["Container", "exports.First"] {
+        load(&mut checker, name);
+        let errors = checker.take_deferred_errors();
+        assert!(
+            errors.iter().any(|err| matches!(
+                err,
+                verum_types::TypeError::OtherWithCode { code, msg }
+                    if code == "E405" && msg.contains("owner.Container") && msg.contains("BLAKE3")
+            )),
+            "{errors:?}"
+        );
+        assert_eq!(checker.metrics().metadata_impl_candidates, 0);
+        assert_eq!(
+            checker.protocol_checker.read().try_find_associated_type(
+                &parse_descriptor_type_string("owner.Container<Int>").unwrap(),
+                &"Item".into(),
+            ),
+            None
+        );
+    }
+    let error = index
+        .implementations_for_owner("owner.Container")
+        .unwrap_err();
+    assert!(error.contains("BLAKE3"), "{error}");
+    assert_eq!(index.loaded_shard_count(), 2);
+}
+
+#[test]
+fn inconsistent_implementation_routes_are_not_empty_buckets() {
+    for extra in [0, 1, u16::MAX] {
+        let index = reroute_owner(|routes| routes.push(extra), false);
+        assert!(index.implementations_for_owner("owner.Container").is_err());
+    }
+    let index = reroute_owner(|routes| routes.clear(), false);
+    assert!(index.implementations_for_owner("owner.Container").is_err());
+}
+
+#[test]
+fn corruption_outside_the_requested_routes_is_still_lazy() {
+    let index = reroute_owner(|_| {}, true);
+    assert_eq!(
+        index
+            .implementations_for_owner("owner.Container")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(index.loaded_shard_count(), 1);
+    let mut checker = TypeChecker::new_with_core_index(index);
+    load(&mut checker, "exports.First");
+    assert!(checker.take_deferred_errors().is_empty());
+    assert_eq!(item(&mut checker, "owner.Container"), Some(Type::Int));
 }
