@@ -17,7 +17,10 @@ finite entry condition. The direct commands install OS limits and return
 a `SourceReport`. Only the supervised commands monitor a child, including
 wall time and resident memory. The executable and policy are fixed by
 the supervisor. Supply the request on stdin and capture stdout through
-a pipe. A successful CLI exit indicates a completed exchange. Inspect
+a pipe. When redirecting stdout to a regular file, allow enough space
+under the caller's file size limit for the entire receipt. A stricter
+limit can interrupt the caller even while writing a short diagnostic.
+A successful CLI exit indicates a completed exchange. Inspect
 the JSON outcome for the proof result.
 
 ## verum-source-supervised/1

@@ -497,6 +497,18 @@ impl SourceReport {
                     "Refused source report contains success evidence or lacks a diagnostic",
                 );
             }
+            // An interrupted exchange cannot establish a semantic refusal,
+            // even when the child could not produce a native judgment.
+            if matches!(
+                outcome,
+                SourceOutcome::Rejected | SourceOutcome::Unsupported
+            ) && self
+                .diagnostic
+                .as_ref()
+                .is_some_and(|d| matches!(d.stage.as_str(), "process" | "protocol"))
+            {
+                return Err("A process or protocol failure cannot establish a semantic refusal");
+            }
             if let Some(native) = &self.native {
                 let expected = match native.outcome {
                     ReplayOutcome::Rejected => SourceOutcome::Rejected,

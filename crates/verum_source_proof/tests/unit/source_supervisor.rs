@@ -58,6 +58,9 @@ fn damaged_mixed_or_unbound_worker_output_is_inconclusive() {
         assert!(receipt.report.is_none() && receipt.worker.installed.is_none());
     };
     let bytes = frame(&header, &report);
+    refuses(b"", false, expected);
+    let header_end = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
+    refuses(&bytes.as_slice()[..header_end], false, expected);
     refuses(&bytes.as_slice()[..bytes.len() - 1], false, expected);
     refuses(&bytes, true, expected);
     refuses(
@@ -104,6 +107,45 @@ fn damaged_mixed_or_unbound_worker_output_is_inconclusive() {
     let mut valid = Receipt::new(&input, false);
     valid.consume(&bytes, expected, &request).unwrap();
     assert_eq!(valid.outcome, ReplayOutcome::Accepted);
+}
+
+#[test]
+fn execution_failures_cannot_masquerade_as_semantic_source_refusals() {
+    let (mut request, _, mut header, _) = sample(false);
+    request.source = "theorem t(A:Type,x:A):A proof=A;".into();
+    let input = serde_json::to_vec(&request).unwrap();
+    header.request_sha256 = sha256(&input).into();
+    let mut report = replay(&input);
+    assert!(report.native.is_none());
+    assert_eq!(report.validate_for(&request), Ok(SourceOutcome::Rejected));
+    for (stage, code) in [
+        ("process", "worker_failed"),
+        ("process", "output_limit"),
+        ("protocol", "invalid_native_report"),
+    ] {
+        report.diagnostic = Some(diagnostic(stage, code, "arbitrary diagnostic text"));
+        for status in ["rejected", "unsupported"] {
+            report.status = status.into();
+            let mut receipt = Receipt::new(&input, false);
+            let error = receipt
+                .consume(&frame(&header, &json!(report)), header.installed, &request)
+                .unwrap_err();
+            assert_eq!(error.code, "worker_protocol");
+            assert_eq!(interrupted(&error), ReplayOutcome::Inconclusive);
+            assert!(receipt.report.is_none() && receipt.worker.installed.is_none());
+        }
+        report.status = "inconclusive".into();
+        let mut receipt = Receipt::new(&input, false);
+        receipt
+            .consume(&frame(&header, &json!(report)), header.installed, &request)
+            .unwrap();
+        let expected = if code == "output_limit" {
+            ReplayOutcome::ResourceExhausted
+        } else {
+            ReplayOutcome::Inconclusive
+        };
+        assert_eq!(receipt.outcome, expected);
+    }
 }
 
 #[test]
