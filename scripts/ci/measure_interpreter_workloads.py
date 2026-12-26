@@ -56,7 +56,7 @@ def curves(channels, stages, modules, edited):
                13 + 2 * channel, (29 + 47 * channel) % 1024, steps)
 
 
-def calibration(channels, stages, samples, project, edited=False, modules=None):
+def calibration(channels, stages, samples, project, edited=False, modules=None, *, inline_stages=False):
     """Each sensor has its own transfer curve. The edit changes one leaf function."""
     if modules is None:
         modules = channels
@@ -71,7 +71,12 @@ def calibration(channels, stages, samples, project, edited=False, modules=None):
         for stage, (name, pivot, delta, bias) in enumerate(steps):
             functions.append(f"fn {name}(x: Int) -> Int {{\n"
                              f"    if x > {pivot} {{ x - {delta} }} else {{ x + {bias} }}\n}}")
-            chain.append(f"    let x{stage + 1} = {name}(x{stage});")
+            # Retain the same declarations in both variants. Only the read
+            # function changes. A compiler may still prune the unused leaves.
+            x = f"x{stage}"
+            expr = (f"if {x} > {pivot} {{ {x} - {delta} }} else {{ {x} + {bias} }}"
+                    if inline_stages else f"{name}({x})")
+            chain.append(f"    let x{stage + 1} = {expr};")
             values = [v + (bias if v <= pivot else -delta) for v in values]
         total += sum(values)
         functions.append(f"public fn {read}(sample: Int) -> Int {{\n"

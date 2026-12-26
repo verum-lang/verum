@@ -12,7 +12,7 @@ import compare_script_hosts as hosts
 import measure_interpreter_workloads as bench
 
 
-def sources(language, channels, stages, samples, modules, edited):
+def sources(language, channels, stages, samples, modules, edited, *, inline_stages=False):
     python = language == "python"
     ext = "py" if python else "mjs"
     result, imports, calls = {}, [], []
@@ -22,14 +22,19 @@ def sources(language, channels, stages, samples, modules, edited):
         initial = f"(sample * {gain} + {offset}) % 1024"
         chain = [f"    x0 = {initial}" if python else f"    const x0 = {initial};"]
         for i, (name, pivot, delta, bias) in enumerate(steps):
+            x = f"x{i}"
             if python:
                 definitions.append(f"def {name}(x):\n"
                                    f"    return x - {delta} if x > {pivot} else x + {bias}")
-                chain.append(f"    x{i+1} = {name}(x{i})")
+                expr = (f"{x} - {delta} if {x} > {pivot} else {x} + {bias}"
+                        if inline_stages else f"{name}({x})")
+                chain.append(f"    x{i+1} = {expr}")
             else:
                 definitions.append(f"function {name}(x) {{\n"
                                    f"    return x > {pivot} ? x - {delta} : x + {bias};\n}}")
-                chain.append(f"    const x{i+1} = {name}(x{i});")
+                expr = (f"{x} > {pivot} ? {x} - {delta} : {x} + {bias}"
+                        if inline_stages else f"{name}({x})")
+                chain.append(f"    const x{i+1} = {expr};")
         call = f"        total = (total + {read}(stamp)) % 1000003"
         if python:
             definitions.append(f"def {read}(sample):\n" + "\n".join(chain) + f"\n    return x{stages}")
@@ -86,10 +91,12 @@ def run(args):
     if min(modules, args.stages, args.samples, args.repeats, args.timeout) <= 0 or modules > args.channels:
         raise ValueError("invalid dimensions or timeout")
     spec = (args.channels, args.stages, args.samples)
+    inline = getattr(args, "inline_stages", False)
     files, expected = {}, {}
     for edit in (False, True):
-        vr, expected[edit] = bench.calibration(*spec, True, edited=edit, modules=modules)
-        files[edit] = {"verum": vr, **{lang: sources(lang, *spec, modules, edit)
+        vr, expected[edit] = bench.calibration(*spec, True, edited=edit, modules=modules,
+                                               inline_stages=inline)
+        files[edit] = {"verum": vr, **{lang: sources(lang, *spec, modules, edit, inline_stages=inline)
                                       for lang in ("python", "js")}}
     if expected[False] == expected[True]:
         raise ValueError("the reference result must change after the edit")
@@ -99,7 +106,9 @@ def run(args):
     if getattr(args, "include_node_jitless", False):
         commands["node_jitless"] = ["--jitless", "main.mjs"]
     report = dict(schema="verum.project-hosts/1", host=platform.platform(), channels=spec[0],
-                  stages=spec[1], samples=spec[2], modules=modules, hosts={}, order=[])
+                  stages=spec[1], samples=spec[2], modules=modules, hosts={}, order=[],
+                  inline_stages=inline, stage_evaluations=spec[0] * spec[1] * spec[2],
+                  expected_stdout=[expected[edit].decode() for edit in (False, True)])
     with tempfile.TemporaryDirectory(dir=args.work_dir) as base:
         for host, argv in commands.items():
             engine = "node" if host == "node_jitless" else host
@@ -159,6 +168,9 @@ if __name__ == "__main__":
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--include-node-jitless", action="store_true",
                         help="Also run the same Node executable with --jitless in its own home")
+    parser.add_argument("--inline-stages", action="store_true",
+                        help="Replace stage calls with their expressions on every host. "
+                             "Keep all declarations, module edges and calibration inputs.")
     results, ok = run(parser.parse_args())
     print(json.dumps(results, indent=2))
     raise SystemExit(0 if ok else 1)

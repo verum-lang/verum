@@ -12,6 +12,33 @@ import compare_project_hosts as app
 
 
 class ProjectHosts(unittest.TestCase):
+    def test_inlining_keeps_modules_leaf_definitions_and_the_edited_result(self):
+        for edit in (False, True):
+            direct, expected = app.bench.calibration(3, 4, 20, True, edit, 2)
+            inline, result = app.bench.calibration(3, 4, 20, True, edit, 2, inline_stages=True)
+            self.assertEqual(result, expected)
+            for lang in ("verum", "python", "js"):
+                if lang != "verum":
+                    direct = app.sources(lang, 3, 4, 20, 2, edit)
+                    inline = app.sources(lang, 3, 4, 20, 2, edit, inline_stages=True)
+                self.assertEqual(set(direct), set(inline))
+                for path in direct:
+                    if "sensor" not in path:
+                        self.assertEqual(direct[path], inline[path])
+                        continue
+                    lines = zip(direct[path].splitlines(), inline[path].splitlines(), strict=True)
+                    changed = [(a, b) for a, b in lines if a != b]
+                    self.assertEqual(len(changed), 8 if "sensor0" in path else 4)
+                    for before, after in changed:
+                        self.assertIn("= trim_", before)
+                        self.assertNotIn("trim_", after)
+                if lang == "python":
+                    with tempfile.TemporaryDirectory() as temp:
+                        app.stage(Path(temp), {}, inline)
+                        output = subprocess.check_output([sys.executable, "main.py"], cwd=temp,
+                                                         env=app.environment(Path(temp), host="python"))
+                        self.assertEqual(output, expected)
+
     def test_edit_must_be_observable_before_launching_hosts(self):
         args = SimpleNamespace(channels=2, modules=None, stages=2,
                                samples=1_000_003, repeats=1, timeout=60)
