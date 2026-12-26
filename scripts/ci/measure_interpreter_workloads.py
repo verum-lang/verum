@@ -37,22 +37,12 @@ ROUTE = re.compile(rb"Run route (\w+) \((project|script) preparation through VM 
                    rb"([0-9]+(?:\.[0-9]+)?) ms")
 
 
-def calibration(channels, stages, samples, project, edited=False, modules=None):
-    """Each sensor has its own transfer curve. The edit changes one leaf function."""
-    if modules is None:
-        modules = channels
+def curves(channels, stages, modules, edited):
+    """Language-independent coefficients. The edit changes one leaf function."""
     if not 1 <= modules <= channels:
         raise ValueError("modules must be between 1 and the channel count")
-    files = {}
-    partitions = {}
-    imports, calls, body = [], [], []
-    total = 0
     for channel in range(channels):
-        gain = 13 + 2 * channel
-        offset = (29 + 47 * channel) % 1024
-        functions = []
-        values = [(stamp * gain + offset) % 1024 for stamp in range(samples)]
-        chain = [f"    let x0 = (sample * {gain} + {offset}) % 1024;"]
+        steps = []
         for stage in range(stages):
             pivot = 256 + (channel * 23 + stage * 59) % 512
             delta = 1 + (7 * channel + 3 * stage) % 13
@@ -60,18 +50,33 @@ def calibration(channels, stages, samples, project, edited=False, modules=None):
             if edited and channel == channels - 1 and stage == stages - 1:
                 bias += 1
                 delta -= 1
-            name = f"trim_{channel}_{stage}"
+            steps.append((f"trim_{channel}_{stage}", pivot, delta, bias))
+        yield (channel * modules // channels, f"reading{channel}",
+               13 + 2 * channel, (29 + 47 * channel) % 1024, steps)
+
+
+def calibration(channels, stages, samples, project, edited=False, modules=None):
+    """Each sensor has its own transfer curve. The edit changes one leaf function."""
+    if modules is None:
+        modules = channels
+    files = {}
+    partitions = {}
+    imports, calls, body = [], [], []
+    total = 0
+    for owner, read, gain, offset, steps in curves(channels, stages, modules, edited):
+        functions = []
+        values = [(stamp * gain + offset) % 1024 for stamp in range(samples)]
+        chain = [f"    let x0 = (sample * {gain} + {offset}) % 1024;"]
+        for stage, (name, pivot, delta, bias) in enumerate(steps):
             functions.append(f"fn {name}(x: Int) -> Int {{\n"
                              f"    if x > {pivot} {{ x - {delta} }} else {{ x + {bias} }}\n}}")
             chain.append(f"    let x{stage + 1} = {name}(x{stage});")
             values = [v + (bias if v <= pivot else -delta) for v in values]
         total += sum(values)
-        read = f"reading{channel}"
         functions.append(f"public fn {read}(sample: Int) -> Int {{\n"
                          + "\n".join(chain) + f"\n    x{stages}\n}}")
         source = "\n\n".join(functions) + "\n"
         if project:
-            owner = channel * modules // channels
             partitions.setdefault(owner, []).append(source)
             imports.append(f"mount calibration.sensor{owner}.{{{read}}};")
         else:
@@ -108,7 +113,7 @@ def read_pipes(child, start, remaining):
     return first, bytes(stdout), bytes(stderr)
 
 
-def observe(cmd, cwd, home, timeout):
+def observe(cmd, cwd, home, timeout, *, environment=child_environment):
     """Wait for this PID only. A cumulative child high-water mark would hide smaller samples."""
     def reap():
         if not hasattr(os, "wait4"):
@@ -132,7 +137,7 @@ def observe(cmd, cwd, home, timeout):
         return seconds
 
     posix = os.name == "posix"
-    env = child_environment(home)
+    env = environment(home)
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         start = time.perf_counter_ns()
         with subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,

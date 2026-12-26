@@ -985,6 +985,7 @@ jobs:
           python3 -B scripts/ci/tests/test_measure_interpreter_workloads.py
           python3 -B scripts/ci/tests/test_measure_interpreter_examples.py
           python3 -B scripts/ci/tests/test_compare_script_hosts.py
+          python3 -B scripts/ci/tests/test_compare_project_hosts.py
           python3 -B scripts/ci/tests/test_qualify_macos_runtime.py
           cargo test --locked --release -p verum_cli --lib -- \
             script::cache:: script::script_selection:: script_dependency_tests --test-threads=1

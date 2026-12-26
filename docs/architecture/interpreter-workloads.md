@@ -62,6 +62,54 @@ self-contained script or a project manifest and its `src` tree. The reference
 output must come from an independent check. Review programs before running
 them. An isolated working directory still permits host calls.
 
+## Cross-runtime control
+
+Run the same integer operations in a new process per sample. Supply direct
+executable paths. The shorter script comparison also accepts `--deno`.
+
+```sh
+python3 -B scripts/ci/compare_project_hosts.py \
+  --work-dir "$work" --verum "$exe" --python "$python" \
+  --node "$node" --bun "$bun" --deno "$deno" \
+  --channels 96 --modules 96 --stages 24 --samples 1024 --repeats 3
+```
+
+The shared coefficients produce 96 independent transfer curves with 24
+stages each. Every run makes 98,304 calls to the reading functions and
+2,359,296 calls to the individual stages at source level. Integer intermediate
+values fit exactly in JS numbers. Node, Deno and Bun run identical ES modules.
+CPython can write its usual import cache. All five use separate application
+trees and homes on the same filesystem. The order rotates after each phase.
+The change touches only the final leaf module and advances its timestamp
+even on a filesystem with one-second resolution. The driver checks the
+complete output and process status on every invocation. Verum must additionally
+confirm the expected cold or cached route.
+
+The first run and the first run after editing each contribute one observation.
+The unchanged result is the median of three fresh processes. The measurements
+include preparation and execution. Each language retains its normal semantics
+and validation obligations. This comparison does not measure a standalone
+JIT, or the VM in isolation.
+
+On one busy macOS arm64 machine, the 97-source-file workload produced
+`395785` and, after editing, `396809` on all five hosts. The Verum runtime
+had embedded library data and no bundled LLVM or Studio (build 80, executable
+digest prefix `0ea1100a`). The outputs below are child CPU milliseconds and
+resident high-water marks in decimal MB. Shared pages count toward RSS.
+
+| Host | First CPU ms | Repeat CPU ms | Edited CPU ms | First peak MB | Repeat peak MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Verum 0.1.0 | 27,059 | 993 | 27,322 | 1,481 | 281 |
+| CPython 3.12.8 | 239 | 154 | 163 | 17 | 16 |
+| Node 24.13.0 | 263 | 284 | 288 | 333 | 340 |
+| Bun 1.4.4 | 215 | 199 | 238 | 50 | 44 |
+| Deno 2.9.8 | 248 | 196 | 185 | 229 | 198 |
+
+The first Verum process took 82.97 seconds of elapsed time under contention.
+These observations identify the scale of the gap for this particular program.
+Use repeated paired trials on an idle host for release decisions. In particular,
+a language can spend more CPU than elapsed time by using multiple cores.
+
 ## Baseline on macOS arm64
 
 One run of the 32-channel case on the 150,569,664-byte embedded runtime
