@@ -142,8 +142,9 @@ fn regression_atomic_int_holds_the_largest_value_below_the_boundary() {
     assert_eq(a.load(MemoryOrdering.Acquire), 140737488355327);
 }
 
+// Promoted from @ignore (T5286): verified passing on both Tier-0 (--interp)
+// and Tier-1 (--aot) — 2^47 round-trips without bit-47 truncation.
 @test
-@ignore("An atomic loses any value at or above 2^47: load reads the raw eight bytes of the field, so a NaN-boxed value comes back as its box. Measured 2026-09-12 either side of the boundary (A118).")  // T5286
 fn regression_atomic_int_holds_a_value_at_the_boundary() {
     let a = AtomicInt.new(140737488355328);
     assert_eq(a.load(MemoryOrdering.Acquire), 140737488355328);
