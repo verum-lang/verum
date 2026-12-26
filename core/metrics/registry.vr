@@ -118,6 +118,15 @@ implement MetricFamily {
     public fn help(&self) -> &Text { &self.help }
     public fn kind(&self) -> MetricKind { self.kind }
     public fn label_names(&self) -> &List<Text> { &self.label_names }
+    public fn buckets(&self) -> &HistogramBuckets { &self.buckets }
+
+    fn validate_label_values(&self, labels: &LabelSet) {
+        let expected = self.label_names.len();
+        let actual = labels.len();
+        if actual != expected {
+            panic(&f"metric {self.name}: expected {expected} label value(s), got {actual}");
+        }
+    }
 
     /// Read each series once and retain its label values with the observation.
     public fn snapshot_entries(&self) -> List<MetricEntry> {
@@ -127,6 +136,7 @@ implement MetricFamily {
     }
 
     fn resolve_counter(&self, labels: &LabelSet) -> Shared<Counter> {
+        self.validate_label_values(labels);
         let mut guard = self.entries.get().lock_recover();
         let entries: &mut List<MetricSeries> = &mut *guard;
         let mut i = 0;
@@ -153,6 +163,7 @@ implement MetricFamily {
     }
 
     fn resolve_up_down(&self, labels: &LabelSet) -> Shared<UpDownCounter> {
+        self.validate_label_values(labels);
         let mut guard = self.entries.get().lock_recover();
         let entries: &mut List<MetricSeries> = &mut *guard;
         let mut i = 0;
@@ -175,6 +186,7 @@ implement MetricFamily {
     }
 
     fn resolve_gauge(&self, labels: &LabelSet) -> Shared<Gauge> {
+        self.validate_label_values(labels);
         let mut guard = self.entries.get().lock_recover();
         let entries: &mut List<MetricSeries> = &mut *guard;
         let mut i = 0;
@@ -197,6 +209,7 @@ implement MetricFamily {
     }
 
     fn resolve_histogram(&self, labels: &LabelSet) -> Shared<Histogram> {
+        self.validate_label_values(labels);
         let mut guard = self.entries.get().lock_recover();
         let entries: &mut List<MetricSeries> = &mut *guard;
         let mut i = 0;
@@ -293,13 +306,19 @@ implement Registry {
         let mut i = 0;
         while i < families.len() {
             if *families[i].get().name() == name {
-                // Validate kind + label shape match.
+                // Validate kind, ordered label schema, and histogram bucket bounds match.
                 match (families[i].get().kind(), kind) {
                     (MetricKind.KCounter, MetricKind.KCounter) => {}
                     (MetricKind.KUpDownCounter, MetricKind.KUpDownCounter) => {}
                     (MetricKind.KGauge, MetricKind.KGauge) => {}
                     (MetricKind.KHistogram, MetricKind.KHistogram) => {}
                     _ => panic(&f"metric {name}: kind mismatch on re-register"),
+                }
+                if !label_names_match(families[i].get().label_names(), &label_names) {
+                    panic(&f"metric {name}: label schema mismatch on re-register");
+                }
+                if kind is MetricKind.KHistogram && !buckets_match(families[i].get().buckets(), &buckets) {
+                    panic(&f"metric {name}: histogram bucket bounds mismatch on re-register");
                 }
                 return families[i].clone();
             }
@@ -375,6 +394,28 @@ implement HistogramHandle {
 }
 
 // -------------------------------------------------------------------------
+
+fn label_names_match(a: &List<Text>, b: &List<Text>) -> Bool {
+    if a.len() != b.len() { return false; }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn buckets_match(a: &HistogramBuckets, b: &HistogramBuckets) -> Bool {
+    let ab = a.bounds();
+    let bb = b.bounds();
+    if ab.len() != bb.len() { return false; }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
 
 fn snapshot_series(series: &List<MetricSeries>) -> List<MetricEntry> {
     let mut out: List<MetricEntry> = List.with_capacity(series.len());

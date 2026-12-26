@@ -8,8 +8,11 @@
 mount core.metrics.registry.{
     MAX_LABEL_CARDINALITY_PER_FAMILY,
     MetricKind,
-    CounterConfig, UpDownCounterConfig, GaugeConfig,
+    Registry,
+    CounterConfig, UpDownCounterConfig, GaugeConfig, HistogramConfig,
 };
+mount core.metrics.histogram.{HistogramBuckets};
+mount core.metrics.prometheus.{encode};
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
 
@@ -154,6 +157,129 @@ fn test_up_down_counter_config_construction() {
         labels: empty,
     };
     assert_eq(cfg.name, "active_sessions");
+}
+
+// =============================================================================
+// Section 6: Schema validation on re-registration & label binding (T3957)
+// =============================================================================
+
+@test
+fn test_reregister_identical_schema_and_buckets_reuses_family() {
+    let reg = Registry.new();
+    let c1 = reg.counter(CounterConfig {
+        name: "http_requests_total".to_text(),
+        help: "HTTP requests".to_text(),
+        labels: ["method".to_text(), "status".to_text()],
+    });
+    let c2 = reg.counter(CounterConfig {
+        name: "http_requests_total".to_text(),
+        help: "HTTP requests".to_text(),
+        labels: ["method".to_text(), "status".to_text()],
+    });
+    let m = "GET".to_text();
+    let s = "200".to_text();
+    c1.with(&[&m, &s]).get().inc();
+    c2.with(&[&m, &s]).get().add(2.0);
+    assert_eq(c1.with(&[&m, &s]).get().value(), 3.0);
+
+    let bounds: [Float; 2] = [0.1, 1.0];
+    let h1 = reg.histogram(HistogramConfig {
+        name: "req_latency".to_text(),
+        help: "Latency".to_text(),
+        labels: ["route".to_text()],
+        buckets: HistogramBuckets.custom(&bounds[..]),
+    });
+    let h2 = reg.histogram(HistogramConfig {
+        name: "req_latency".to_text(),
+        help: "Latency".to_text(),
+        labels: ["route".to_text()],
+        buckets: HistogramBuckets.custom(&bounds[..]),
+    });
+    let r = "/api".to_text();
+    h1.with(&[&r]).get().observe(0.5);
+    assert_eq(h2.with(&[&r]).get().snapshot().count(), 1);
+
+    let exported = encode(&reg);
+    assert(exported.contains("http_requests_total{method=\"GET\",status=\"200\"} 3"));
+    assert(exported.contains("req_latency_count{route=\"/api\"} 1"));
+}
+
+@test
+@should_panic(expected = "label schema mismatch on re-register")
+fn test_reregister_rejects_different_label_names() {
+    let reg = Registry.new();
+    let _ = reg.counter(CounterConfig {
+        name: "req".to_text(),
+        help: "h".to_text(),
+        labels: ["method".to_text()],
+    });
+    let _ = reg.counter(CounterConfig {
+        name: "req".to_text(),
+        help: "h".to_text(),
+        labels: ["path".to_text()],
+    });
+}
+
+@test
+@should_panic(expected = "label schema mismatch on re-register")
+fn test_reregister_rejects_reordered_label_names() {
+    let reg = Registry.new();
+    let _ = reg.counter(CounterConfig {
+        name: "req".to_text(),
+        help: "h".to_text(),
+        labels: ["a".to_text(), "b".to_text()],
+    });
+    let _ = reg.counter(CounterConfig {
+        name: "req".to_text(),
+        help: "h".to_text(),
+        labels: ["b".to_text(), "a".to_text()],
+    });
+}
+
+@test
+@should_panic(expected = "histogram bucket bounds mismatch on re-register")
+fn test_reregister_rejects_different_histogram_buckets() {
+    let reg = Registry.new();
+    let b1: [Float; 2] = [0.1, 1.0];
+    let b2: [Float; 2] = [0.1, 2.0];
+    let _ = reg.histogram(HistogramConfig {
+        name: "lat".to_text(),
+        help: "h".to_text(),
+        labels: [],
+        buckets: HistogramBuckets.custom(&b1[..]),
+    });
+    let _ = reg.histogram(HistogramConfig {
+        name: "lat".to_text(),
+        help: "h".to_text(),
+        labels: [],
+        buckets: HistogramBuckets.custom(&b2[..]),
+    });
+}
+
+@test
+@should_panic(expected = "expected 2 label value(s), got 0")
+fn test_bind_rejects_missing_label_values() {
+    let reg = Registry.new();
+    let c = reg.counter(CounterConfig {
+        name: "req".to_text(),
+        help: "h".to_text(),
+        labels: ["method".to_text(), "status".to_text()],
+    });
+    let _ = c.unlabeled();
+}
+
+@test
+@should_panic(expected = "expected 1 label value(s), got 2")
+fn test_bind_rejects_extra_label_values() {
+    let reg = Registry.new();
+    let g = reg.gauge(GaugeConfig {
+        name: "q".to_text(),
+        help: "h".to_text(),
+        labels: ["zone".to_text()],
+    });
+    let a = "us".to_text();
+    let b = "extra".to_text();
+    let _ = g.with(&[&a, &b]);
 }
 
 fn main() {}

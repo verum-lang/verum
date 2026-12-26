@@ -154,13 +154,16 @@ fn write_label_block(
     labels: &LabelSet,
     extra: Maybe<(Text, Text)>,
 ) {
+    let values = labels.values();
+    if values.len() != label_names.len() {
+        panic(&f"prometheus export: label value count ({values.len()}) does not match label schema ({label_names.len()})");
+    }
     let any_label = !label_names.is_empty() || extra.is_some();
     if !any_label { return; }
     out.push('{');
     let mut first = true;
-    let values = labels.values();
     let mut i = 0;
-    while i < label_names.len() && i < values.len() {
+    while i < label_names.len() {
         if !first { out.push(','); }
         first = false;
         out.push_str(&label_names[i]);
