@@ -78,8 +78,10 @@ public type ObjectMetadata is {
     content_type:  Text,
     /// Opaque backend version identifier for conditional requests.
     etag:          Text,
-    /// Last-modified timestamp.
-    last_modified: Rfc3339Time,
+    /// Last-modified timestamp reported by the backend, if available.
+    /// `Maybe.None` when the operation response carries no authoritative
+    /// service timestamp (for example, an S3 write-only PUT).
+    last_modified: Maybe<Rfc3339Time>,
     /// User-supplied metadata key-value pairs (`x-amz-meta-*` for S3,
     /// equivalent for other backends). Keys lowercase.
     user_metadata: UserMetadata,
@@ -88,7 +90,7 @@ public type ObjectMetadata is {
 implement ObjectMetadata {
     public fn new(
         key: Text, content_length: Int, content_type: Text,
-        etag: Text, last_modified: Rfc3339Time, user_metadata: UserMetadata,
+        etag: Text, last_modified: Maybe<Rfc3339Time>, user_metadata: UserMetadata,
     ) -> Result<ObjectMetadata, StorageError> {
         if content_length < 0 { return Err(StorageError.Backend("negative object length")); }
         Ok(ObjectMetadata { key, content_length, content_type, etag, last_modified, user_metadata })
@@ -98,7 +100,7 @@ implement ObjectMetadata {
     public fn content_length(&self) -> Int { self.content_length }
     public fn content_type(&self) -> &Text { &self.content_type }
     public fn etag(&self) -> &Text { &self.etag }
-    public fn last_modified(&self) -> &Rfc3339Time { &self.last_modified }
+    public fn last_modified(&self) -> Maybe<Rfc3339Time> { self.last_modified }
     public fn user_metadata(&self) -> &UserMetadata { &self.user_metadata }
 }
 

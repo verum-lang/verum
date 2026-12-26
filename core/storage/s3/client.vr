@@ -213,8 +213,9 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
             return Result.Err(StorageError.Backend(f"PUT HTTP {resp.status_code()} {extract_error_message(&resp)}"));
         }
         let etag = header_etag(resp.headers());
+        let last_modified = parse_optional_last_modified(resp.headers())?;
         ObjectMetadata.new(key.clone(), data.len(), options.content_type.clone(), etag,
-            now_rfc3339(), options.user_metadata.clone())
+            last_modified, options.user_metadata.clone())
     }
 
     async fn get(
@@ -237,7 +238,8 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
         if !resp.is_success() {
             return Result.Err(StorageError.Backend(f"GET HTTP {resp.status_code()} {extract_error_message(&resp)}"));
         }
-        let meta = parse_metadata_from_headers(key, resp.headers(), resp.body_bytes().len())?;
+        let content_length = resolve_get_content_length(&resp)?;
+        let meta = parse_metadata_from_headers(key, resp.headers(), content_length)?;
         Result.Ok((meta, resp.into_body()))
     }
 
@@ -247,7 +249,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
         if !resp.is_success() {
             return Result.Err(StorageError.Backend(f"HEAD HTTP {resp.status_code()}"));
         }
-        let cl = resp.content_length().unwrap_or(0);
+        let cl = parse_required_content_length(resp.headers(), "HEAD")?;
         parse_metadata_from_headers(key, resp.headers(), cl)
     }
 
@@ -345,14 +347,7 @@ fn parse_metadata_from_headers(
         Maybe.Some(value) => value.clone(),
         Maybe.None => "application/octet-stream".to_text(),
     };
-    let modified = match headers.get(&"last-modified") {
-        Maybe.Some(value) => http_date_to_rfc3339(value),
-        Maybe.None => Maybe.None,
-    };
-    let last_modified = match modified {
-        Maybe.Some(time) => time,
-        Maybe.None => now_rfc3339(),
-    };
+    let last_modified = parse_optional_last_modified(headers)?;
     let mut user_metadata = UserMetadata.new();
     for (k, v) in headers.iter() {
         if k.starts_with("x-amz-meta-") {
@@ -363,15 +358,178 @@ fn parse_metadata_from_headers(
     ObjectMetadata.new(key.clone(), content_length, content_type, etag, last_modified, user_metadata)
 }
 
-fn http_date_to_rfc3339(_http_date: &Text) -> Maybe<Rfc3339Time> {
-    // RFC 7231 §7.1.1.1 IMF-fixdate parser. The full implementation
-    // lives in `core.time.imf_fixdate` (separate task). For now
-    // surface the request timestamp as a best-effort fallback.
-    Maybe.None
+fn parse_optional_last_modified(headers: &Headers) -> Result<Maybe<Rfc3339Time>, StorageError> {
+    match headers.get(&"last-modified") {
+        Maybe.Some(value) => match http_date_to_rfc3339(value) {
+            Result.Ok(ts) => Result.Ok(Maybe.Some(ts)),
+            Result.Err(reason) => Result.Err(StorageError.Backend(f"invalid Last-Modified header: {reason}")),
+        },
+        Maybe.None => Result.Ok(Maybe.None),
+    }
 }
 
-fn now_rfc3339() -> Rfc3339Time {
-    core.time.rfc3339.now_utc()
+fn parse_required_content_length(headers: &Headers, op: &Text) -> Result<Int, StorageError> {
+    match headers.get(&"content-length") {
+        Maybe.Some(raw) => match parse_ascii_uint(raw.trim()) {
+            Maybe.Some(n) => Result.Ok(n),
+            Maybe.None => Result.Err(StorageError.Backend(f"{op} response has invalid Content-Length")),
+        },
+        Maybe.None => Result.Err(StorageError.Backend(f"{op} response missing Content-Length")),
+    }
+}
+
+fn resolve_get_content_length(resp: &Response) -> Result<Int, StorageError> {
+    let body_len = resp.body_bytes().len();
+    let status = resp.status_code().code();
+    let headers = resp.headers();
+    if status == 206 || headers.contains(&"content-range") {
+        let raw = match headers.get(&"content-range") {
+            Maybe.Some(v) => v,
+            Maybe.None => return Result.Err(StorageError.Backend("206 Partial Content response missing Content-Range")),
+        };
+        return parse_content_range_total(raw, body_len);
+    }
+    if let Maybe.Some(raw) = headers.get(&"content-length") {
+        let declared = match parse_ascii_uint(raw.trim()) {
+            Maybe.Some(n) => n,
+            Maybe.None => return Result.Err(StorageError.Backend("GET response has invalid Content-Length")),
+        };
+        if declared != body_len {
+            return Result.Err(StorageError.Backend(f"GET Content-Length ({declared}) does not match body length ({body_len})"));
+        }
+        return Result.Ok(declared);
+    }
+    Result.Ok(body_len)
+}
+
+/// Parse RFC 9110 §14.4 `Content-Range: bytes <first>-<last>/<total>` and return
+/// the complete object length `<total>`, verifying the slice bounds match `body_len`.
+fn parse_content_range_total(header: &Text, body_len: Int) -> Result<Int, StorageError> {
+    let trimmed = header.trim();
+    if !trimmed.starts_with("bytes ") {
+        return Result.Err(StorageError.Backend("Content-Range must use bytes unit"));
+    }
+    let spec = trimmed.slice(6, trimmed.len());
+    let slash = match spec.find(&"/") {
+        Maybe.Some(idx) => idx,
+        Maybe.None => return Result.Err(StorageError.Backend("Content-Range missing '/'")),
+    };
+    let range_part = spec.slice(0, slash);
+    let total_part = spec.slice(slash + 1, spec.len());
+    if total_part == "*" {
+        return Result.Err(StorageError.Backend("Content-Range omits complete object length"));
+    }
+    let dash = match range_part.find(&"-") {
+        Maybe.Some(idx) => idx,
+        Maybe.None => return Result.Err(StorageError.Backend("Content-Range missing '-'")),
+    };
+    let first = match parse_ascii_uint(range_part.slice(0, dash)) {
+        Maybe.Some(n) => n,
+        Maybe.None => return Result.Err(StorageError.Backend("invalid Content-Range start")),
+    };
+    let last = match parse_ascii_uint(range_part.slice(dash + 1, range_part.len())) {
+        Maybe.Some(n) => n,
+        Maybe.None => return Result.Err(StorageError.Backend("invalid Content-Range end")),
+    };
+    let total = match parse_ascii_uint(total_part) {
+        Maybe.Some(n) => n,
+        Maybe.None => return Result.Err(StorageError.Backend("invalid Content-Range total length")),
+    };
+    if last < first || total <= last {
+        return Result.Err(StorageError.Backend("Content-Range bounds are inconsistent"));
+    }
+    if (last - first + 1) != body_len {
+        return Result.Err(StorageError.Backend(f"Content-Range span ({last - first + 1}) does not match body length ({body_len})"));
+    }
+    Result.Ok(total)
+}
+
+fn parse_ascii_uint(s: Text) -> Maybe<Int> {
+    let b = s.as_bytes();
+    if b.len() == 0 { return Maybe.None; }
+    let mut acc: Int = 0;
+    let mut i: Int = 0;
+    while i < b.len() {
+        let ch = b[i];
+        if ch < b'0' || ch > b'9' { return Maybe.None; }
+        let digit = (ch - b'0') as Int;
+        if acc > (9223372036854775807 - digit) / 10 { return Maybe.None; }
+        acc = acc * 10 + digit;
+        i += 1;
+    }
+    Maybe.Some(acc)
+}
+
+/// Parse RFC 9110 §5.6.7 / RFC 7231 §7.1.1.1 IMF-fixdate:
+/// `day-name "," SP 2DIGIT SP month SP 4DIGIT SP 2DIGIT ":" 2DIGIT ":" 2DIGIT SP "GMT"`
+/// Example: `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn http_date_to_rfc3339(http_date: &Text) -> Result<Rfc3339Time, Text> {
+    let trimmed = http_date.trim();
+    let b = trimmed.as_bytes();
+    if b.len() != 29 {
+        return Result.Err("IMF-fixdate must be 29 ASCII bytes".to_text());
+    }
+    if b[3] != b',' || b[4] != b' ' || b[7] != b' ' || b[11] != b' '
+        || b[16] != b' ' || b[19] != b':' || b[22] != b':' || b[25] != b' '
+        || b[26] != b'G' || b[27] != b'M' || b[28] != b'T' {
+        return Result.Err("malformed IMF-fixdate delimiters or timezone".to_text());
+    }
+    let expected_dow = match parse_imf_weekday(trimmed.slice(0, 3)) {
+        Maybe.Some(d) => d,
+        Maybe.None => return Result.Err("invalid IMF-fixdate weekday".to_text()),
+    };
+    let month_num = match parse_imf_month(trimmed.slice(8, 11)) {
+        Maybe.Some(m) => m,
+        Maybe.None => return Result.Err("invalid IMF-fixdate month".to_text()),
+    };
+    let dd = trimmed.slice(5, 7);
+    let yyyy = trimmed.slice(12, 16);
+    let hh = trimmed.slice(17, 19);
+    let mi = trimmed.slice(20, 22);
+    let ss = trimmed.slice(23, 25);
+    let mm = if month_num < 10 { f"0{month_num}" } else { f"{month_num}" };
+    let rfc = f"{yyyy}-{mm}-{dd}T{hh}:{mi}:{ss}Z";
+    let parsed = match core.time.rfc3339.parse(&rfc) {
+        Result.Ok(ts) => ts,
+        Result.Err(e) => return Result.Err(f"{e}"),
+    };
+    let days = if parsed.unix_seconds >= 0 {
+        parsed.unix_seconds / 86400
+    } else {
+        (parsed.unix_seconds - 86399) / 86400
+    };
+    let actual_dow = ((days + 4) % 7 + 7) % 7;
+    if actual_dow != expected_dow {
+        return Result.Err("IMF-fixdate weekday does not match calendar date".to_text());
+    }
+    Result.Ok(parsed)
+}
+
+fn parse_imf_weekday(day: Text) -> Maybe<Int> {
+    if day == "Sun" { Maybe.Some(0) }
+    else if day == "Mon" { Maybe.Some(1) }
+    else if day == "Tue" { Maybe.Some(2) }
+    else if day == "Wed" { Maybe.Some(3) }
+    else if day == "Thu" { Maybe.Some(4) }
+    else if day == "Fri" { Maybe.Some(5) }
+    else if day == "Sat" { Maybe.Some(6) }
+    else { Maybe.None }
+}
+
+fn parse_imf_month(mon: Text) -> Maybe<Int> {
+    if mon == "Jan" { Maybe.Some(1) }
+    else if mon == "Feb" { Maybe.Some(2) }
+    else if mon == "Mar" { Maybe.Some(3) }
+    else if mon == "Apr" { Maybe.Some(4) }
+    else if mon == "May" { Maybe.Some(5) }
+    else if mon == "Jun" { Maybe.Some(6) }
+    else if mon == "Jul" { Maybe.Some(7) }
+    else if mon == "Aug" { Maybe.Some(8) }
+    else if mon == "Sep" { Maybe.Some(9) }
+    else if mon == "Oct" { Maybe.Some(10) }
+    else if mon == "Nov" { Maybe.Some(11) }
+    else if mon == "Dec" { Maybe.Some(12) }
+    else { Maybe.None }
 }
 
 fn current_iso8601_basic() -> Text {
@@ -426,7 +584,7 @@ fn parse_list_v2_response(body: &[Byte]) -> Result<ListPage, StorageError> {
                 .map_err(|_| StorageError.Backend("invalid list entry modification time"))?,
             Maybe.None => return Err(StorageError.Backend("list entry has no modification time")),
         };
-        objects.push(ObjectMetadata.new(key, size, "application/octet-stream", etag, last, UserMetadata.new())?);
+        objects.push(ObjectMetadata.new(key, size, "application/octet-stream", etag, Maybe.Some(last), UserMetadata.new())?);
         i = end + 11;
     }
 

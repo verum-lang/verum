@@ -2,7 +2,9 @@
 // Service errors are returned only after checking the signed outgoing request.
 mount core.net.http.{Headers, HttpClient, HttpError, Method, Request, Response, StatusCode, Version};
 mount core.storage.{ObjectStore, StorageError, ListOptions, get_options_default, put_options_default, presign_options_get};
-mount core.storage.s3.{AwsCredentials, S3Config, s3_config, s3_client};
+mount core.security.aws_credentials.{AwsCredentials};
+mount core.storage.s3.{S3Config, s3_config, s3_client};
+mount core.time.rfc3339.{Rfc3339Time};
 
 type InspectStorageTransport is { status: Int };
 
@@ -12,9 +14,9 @@ implement HttpClient for InspectStorageTransport {
         if !(version is Version.Http11) || !headers.contains(&"authorization") || !headers.contains(&"x-amz-date") {
             return Err(HttpError.InvalidUrl("unsigned request"));
         }
-        let host = match headers.get(&"host") { Some(value) => value, None => return Err(HttpError.InvalidUrl("missing host")) };
+        let host = match headers.get(&"host") { Some(value) => value.clone(), None => return Err(HttpError.InvalidUrl("missing host")) };
         if method is Method.Put {
-            if *host != "bucket.store.example:9000" || url != "https://bucket.store.example:9000/base/%252F//caf%C3%A9%20x" {
+            if host != "bucket.store.example:9000" || url != "https://bucket.store.example:9000/base/%252F//caf%C3%A9%20x" {
                 return Err(HttpError.InvalidUrl("PUT target"));
             }
             if !headers.contains(&"if-none-match") || !headers.contains(&"x-amz-meta-owner") {
@@ -25,12 +27,12 @@ implement HttpClient for InspectStorageTransport {
             return Ok(Response.new(StatusCode.new(self.status)).header("etag", "\"revision\""));
         }
         if method is Method.Get && url == "http://store.example:9000/base/bucket/a%20b" {
-            let range = match headers.get(&"range") { Some(value) => value, None => return Err(HttpError.InvalidUrl("missing range")) };
-            if *host != "store.example:9000" || *range != "bytes=2-5" { return Err(HttpError.InvalidUrl("GET range or host")); }
+            let range = match headers.get(&"range") { Some(value) => value.clone(), None => return Err(HttpError.InvalidUrl("missing range")) };
+            if host != "store.example:9000" || range != "bytes=2-5" { return Err(HttpError.InvalidUrl("GET range or host")); }
             return Ok(Response.new(StatusCode.new(self.status)));
         }
         if method is Method.Get && url == "http://store.example:9000/base/bucket?continuation-token=a%2Bb&list-type=2&max-keys=3" {
-            if *host != "store.example:9000" { return Err(HttpError.InvalidUrl("LIST host")); }
+            if host != "store.example:9000" { return Err(HttpError.InvalidUrl("LIST host")); }
             let xml = if self.status == 200 {
                 "<ListBucketResult><Contents><Key>dir/a&amp;b</Key><Size>7</Size><ETag>&quot;one&quot;</ETag><LastModified>2020-01-01T00:00:00Z</LastModified></Contents><CommonPrefixes><Prefix>child/</Prefix></CommonPrefixes><NextContinuationToken>b+c</NextContinuationToken></ListBucketResult>"
             } else { "<ListBucketResult><Contents><Key>x</Key><Size>-1</Size><LastModified>2020-01-01T00:00:00Z</LastModified></Contents></ListBucketResult>" };
@@ -90,4 +92,125 @@ async fn test_s3_object_store_requests() {
     assert_eq(probe_s3_put().await, 1);
     assert_eq(probe_s3_read_and_list().await, 1);
     assert_eq(probe_s3_presigned_target(), 1);
+}
+
+// =============================================================================
+// T3665: Service modification timestamps, missing vs zero length, Content-Range,
+//        and write-only PUT without fabricated local timestamps.
+// =============================================================================
+
+type MetadataFixtureTransport is { mode: Int };
+
+implement HttpClient for MetadataFixtureTransport {
+    async fn send(&self, req: Request) -> Result<Response, HttpError> {
+        let (method, _url, _version, _headers, _body) = req.into_parts();
+        if self.mode == 1 {
+            // Write-only PUT: succeeds without Last-Modified; rejects any read/HEAD.
+            if method is Method.Put {
+                return Ok(Response.new(StatusCode.new(200)).header("etag", "\"w1\""));
+            }
+            return Ok(Response.new(StatusCode.new(403)));
+        }
+        if self.mode == 2 {
+            // HEAD with valid IMF-fixdate and Content-Length: 0 (empty object).
+            return Ok(Response.new(StatusCode.new(200))
+                .header("content-length", "0")
+                .header("etag", "\"empty\"")
+                .header("last-modified", "Sun, 06 Nov 1994 08:49:37 GMT"));
+        }
+        if self.mode == 3 {
+            // HEAD missing Content-Length entirely (must NOT become 0).
+            return Ok(Response.new(StatusCode.new(200))
+                .header("etag", "\"nolength\"")
+                .header("last-modified", "Sun, 06 Nov 1994 08:49:37 GMT"));
+        }
+        if self.mode == 4 {
+            // HEAD with invalid Last-Modified (weekday mismatch: 06 Nov 1994 was Sun, not Mon).
+            return Ok(Response.new(StatusCode.new(200))
+                .header("content-length", "4")
+                .header("last-modified", "Mon, 06 Nov 1994 08:49:37 GMT"));
+        }
+        if self.mode == 5 {
+            // HEAD with malformed Last-Modified string.
+            return Ok(Response.new(StatusCode.new(200))
+                .header("content-length", "4")
+                .header("last-modified", "not-an-http-date"));
+        }
+        if self.mode == 6 {
+            // Ranged GET 206 Partial Content: body is 4 bytes (2..=5), complete object is 10 bytes.
+            let slice_body: List<Byte> = [0x63_u8, 0x64_u8, 0x65_u8, 0x66_u8];
+            return Ok(Response.new(StatusCode.new(206))
+                .header("content-length", "4")
+                .header("content-range", "bytes 2-5/10")
+                .header("etag", "\"ranged\"")
+                .header("last-modified", "Thu, 01 Jan 1970 00:00:00 GMT")
+                .body(slice_body));
+        }
+        if self.mode == 7 {
+            // Ranged GET 206 with unknown complete length (`/*`) must be rejected.
+            let slice_body: List<Byte> = [0x63_u8, 0x64_u8];
+            return Ok(Response.new(StatusCode.new(206))
+                .header("content-range", "bytes 0-1/*")
+                .body(slice_body));
+        }
+        if self.mode == 8 {
+            // HEAD with leap-day IMF-fixdate (valid) vs non-leap-day check in mode 9.
+            return Ok(Response.new(StatusCode.new(200))
+                .header("content-length", "12")
+                .header("last-modified", "Sat, 29 Feb 2020 23:59:59 GMT"));
+        }
+        if self.mode == 9 {
+            // Invalid non-leap-year Feb 29.
+            return Ok(Response.new(StatusCode.new(200))
+                .header("content-length", "12")
+                .header("last-modified", "Mon, 29 Feb 2021 00:00:00 GMT"));
+        }
+        Err(HttpError.InvalidUrl("unknown fixture mode"))
+    }
+}
+
+@test
+async fn test_s3_metadata_timestamps_lengths_and_ranged_get() {
+    // 1. Write-only PUT succeeds without a service timestamp and does not fabricate one.
+    let write_only = s3_client(test_config(true), MetadataFixtureTransport { mode: 1 });
+    let opts = put_options_default();
+    let payload: List<Byte> = [1_u8, 2_u8, 3_u8];
+    let put_meta = write_only.put(&"obj", &payload, &opts).await.unwrap();
+    assert_eq(put_meta.content_length(), 3);
+    assert(put_meta.last_modified() is Maybe.None);
+
+    // 2. HEAD with valid IMF-fixdate and Content-Length: 0 preserves timestamp and zero length.
+    let head_zero = s3_client(test_config(true), MetadataFixtureTransport { mode: 2 });
+    let zero_meta = head_zero.head(&"empty").await.unwrap();
+    assert_eq(zero_meta.content_length(), 0);
+    let expected_ts = Rfc3339Time { unix_seconds: 784111777, nanos: 0, offset_minutes: 0 };
+    assert_eq(zero_meta.last_modified(), Maybe.Some(expected_ts));
+
+    // 3. HEAD without Content-Length is rejected (distinct from zero-length object).
+    let head_missing = s3_client(test_config(true), MetadataFixtureTransport { mode: 3 });
+    assert(head_missing.head(&"missing_len").await is Err(StorageError.Backend(_)));
+
+    // 4 & 5. Invalid IMF-fixdate (weekday mismatch or garbage) is rejected, never fabricated.
+    let bad_dow = s3_client(test_config(true), MetadataFixtureTransport { mode: 4 });
+    assert(bad_dow.head(&"bad_dow").await is Err(StorageError.Backend(_)));
+    let bad_date = s3_client(test_config(true), MetadataFixtureTransport { mode: 5 });
+    assert(bad_date.head(&"bad_date").await is Err(StorageError.Backend(_)));
+
+    // 6. Ranged GET (206) reports complete object length from Content-Range (10), not slice (4).
+    let ranged = s3_client(test_config(true), MetadataFixtureTransport { mode: 6 });
+    let range_opts = get_options_default().with_range(2, 5).unwrap();
+    let (ranged_meta, ranged_body) = ranged.get(&"part", &range_opts).await.unwrap();
+    assert_eq(ranged_body.len(), 4);
+    assert_eq(ranged_meta.content_length(), 10);
+    assert_eq(ranged_meta.last_modified(), Maybe.Some(Rfc3339Time { unix_seconds: 0, nanos: 0, offset_minutes: 0 }));
+
+    // 7. Ranged GET (206) with unknown complete length (`/*`) is rejected.
+    let unknown_total = s3_client(test_config(true), MetadataFixtureTransport { mode: 7 });
+    assert(unknown_total.get(&"part", &range_opts).await is Err(StorageError.Backend(_)));
+
+    // 8 & 9. Leap-year Feb 29 accepted; non-leap-year Feb 29 rejected.
+    let leap_ok = s3_client(test_config(true), MetadataFixtureTransport { mode: 8 });
+    assert(leap_ok.head(&"leap").await.unwrap().last_modified() is Maybe.Some(_));
+    let leap_bad = s3_client(test_config(true), MetadataFixtureTransport { mode: 9 });
+    assert(leap_bad.head(&"noleap").await is Err(StorageError.Backend(_)));
 }
