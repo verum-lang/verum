@@ -312,7 +312,7 @@ impl TypeChecker {
         // A nested constructor can lend an argument for the whole call.
         // End temporary loans when the result cannot carry them. An explicit
         // store into an outer place has already extended its own region.
-        let call = matches!(expr.kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. });
+        let call = matches!(expr.kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Pipeline { .. });
         if call { self.borrow_tracker.enter_scope(); }
         let result = infer(self);
         if call { self.finish_result_borrow_scope(&result); }
@@ -7942,9 +7942,33 @@ impl TypeChecker {
                 self.synth_expr(func)?
             }
         };
+        let prepared = PreparedCall {
+            callable: func_result.ty,
+            callee_name,
+            builtin_assertion,
+            protocol_bounds: pending_protocol_bounds,
+            type_bounds: pending_type_bounds,
+        };
+        self.resolve_prepared_call(expr, prepared, effective_func_name.is_some()).map(CallPreparation::Apply)
+    }
+
+    /// Borrow the original operands so ownership observations refer to the
+    /// same AST nodes throughout resolution, argument checking and transfer.
+    fn call_operands(expr: &Expr) -> (&Expr, &[Expr]) {
+        match &expr.kind {
+            ExprKind::Call { func, args, .. } => (func, args.as_slice()),
+            ExprKind::Pipeline { left, right } => (right, std::slice::from_ref(left.as_ref())),
+            _ => unreachable!(),
+        }
+    }
+
+    fn resolve_prepared_call(
+        &mut self, expr: &Expr, mut prepared: PreparedCall, redirected: bool,
+    ) -> Result<PreparedCall> {
+        let (func, args) = Self::call_operands(expr);
         // The caller's exact equations determine its parameter's callable
         // shape before the inferred-call path may create a fresh signature.
-        let func_ty_raw = self.type_under_caller_equalities(&func_result.ty, func.span)?;
+        let func_ty_raw = self.type_under_caller_equalities(&prepared.callable, func.span)?;
         // Explicit type arguments have already fixed their slots. Remaining
         // declaration equations provide expected types for ordinary arguments.
         self.seed_pending_call_equalities(&func_ty_raw, expr.span)?;
@@ -8002,7 +8026,7 @@ impl TypeChecker {
         };
 
         let mut func_ty = func_ty;
-        if let Some(scheme) = callee_name.as_ref()
+        if let Some(scheme) = prepared.callee_name.as_ref()
             .and_then(|name| self.callee_scheme_with_mount_authority(name))
         {
             if self.has_unbound_callable_input(&func_ty) {
@@ -8012,11 +8036,11 @@ impl TypeChecker {
                 let owner = Self::term_owner_in(module, declaration);
                 func_ty = self.apply_term_inputs(&func_ty, &owner, None, args, expr.span)?;
             }
-            if let Some(name) = callee_name.as_ref() {
+            if let Some(name) = prepared.callee_name.as_ref() {
                 self.record_mounted_callable_target(name, func.span, &scheme);
             }
-            if effective_func_name.is_none() {
-                builtin_assertion = scheme.builtin_assertion
+            if !redirected {
+                prepared.builtin_assertion = scheme.builtin_assertion
                     && matches!(&func.kind, ExprKind::Path(path) if path.as_ident().is_some());
             }
             self.register_declared_static_target(expr.span, func_ty.clone(), &scheme);
@@ -8028,13 +8052,8 @@ impl TypeChecker {
             self.type_registry.register_call_target(expr.span, func_ty.clone());
         }
 
-        Ok(CallPreparation::Apply(PreparedCall {
-            callable: func_ty,
-            callee_name,
-            builtin_assertion,
-            protocol_bounds: pending_protocol_bounds,
-            type_bounds: pending_type_bounds,
-        }))
+        prepared.callable = func_ty;
+        Ok(prepared)
     }
 
     fn apply_expr_call(&mut self, expr: &Expr, prepared: PreparedCall) -> Result<InferResult> {
@@ -8529,9 +8548,7 @@ impl TypeChecker {
     }
 
     fn finish_function_call(&mut self, expr: &Expr, prepared: PreparedCall) -> Result<InferResult> {
-        let ExprKind::Call { func, args, .. } = &expr.kind else {
-            unreachable!()
-        };
+        let (func, args) = Self::call_operands(expr);
         let PreparedCall {
             callable,
             callee_name,
@@ -8638,7 +8655,7 @@ impl TypeChecker {
             let scoped = self.selected_scoped_inputs(expr.span)?;
             // A selected assertion lowers to a conditional trap with no captured
             // environment. Its arguments may still call code that replaces a loan.
-            let environment = (!builtin_assertion).then_some(func.as_ref());
+            let environment = (!builtin_assertion).then_some(func);
             self.retain_possible_call_writes(expr.span, args, Some(&params), environment, None, &scoped)?;
         }
         if preserves_input_payloads {
@@ -10570,53 +10587,69 @@ impl TypeChecker {
     }
 
     fn infer_expr_pipeline(&mut self, expr: &Expr) -> Result<InferResult> {
-        use ExprKind::*;
-        let ExprKind::Pipeline { left, right } = &expr.kind else { unreachable!() };
-        // Infer the type of the value being piped
-        let left_result = self.synth_expr(left)?;
-        let left_ty = left_result.ty;
+        let (right, args) = Self::call_operands(expr);
+        self.with_call_place_types(right, args, |checker| {
+            // Observe the input exactly once, before evaluating the callable.
+            // Its formal parameter decides whether this place will move.
+            let input = checker.with_call_argument_context(|checker| checker.synth_expr(&args[0]))?;
+            let callable = checker.synth_expr(right)?.ty;
+            checker.apply_pipeline(expr, input, callable)
+        })
+    }
 
-        // Infer the type of the function/callable
-        let right_result = self.synth_expr(right)?;
-
-        match &right_result.ty {
-            Type::Function {
-                params,
-                return_type,
-                ..
-            } => {
-                // Check that the function accepts at least one argument
-                if params.is_empty() {
-                    return Err(TypeError::Other(verum_common::Text::from(
-                        "Pipeline target function must accept at least one argument",
-                    )));
-                }
-
-                // Check that left type is compatible with first parameter
-                if !self.subtyping.is_subtype(&left_ty, &params[0]) {
-                    self.unifier.unify(&left_ty, &params[0], left.span)?;
-                }
-
-                // Return the function's return type
-                Ok(InferResult::new((**return_type).clone()))
-            }
-            _ => {
-                // Try to treat the right side as a callable (could be a closure or other callable)
-                // For simplicity, we'll try unification
-                let ret_ty = Type::Var(TypeVar::fresh());
-                let expected_fn = Type::Function {
-                    property_requirement: crate::computational_properties::PropertyRequirement::Unrestricted,
-                    params: vec![left_ty].into(),
-                    return_type: Box::new(ret_ty.clone()),
-                    properties: None,
-                    contexts: None,
-                    type_params: vec![].into(),
-                };
-                self.unifier
-                    .unify(&right_result.ty, &expected_fn, right.span)?;
-                Ok(InferResult::new(ret_ty))
-            }
+    fn apply_pipeline(&mut self, expr: &Expr, input: InferResult, callable: Type) -> Result<InferResult> {
+        let (right, args) = Self::call_operands(expr);
+        let left = &args[0];
+        // A local value must not inherit defaults or capabilities from a
+        // declaration with the same spelling.
+        let callee_name = match &right.kind {
+            ExprKind::Path(path) if !path.as_ident().is_some_and(|id|
+                self.ctx.env.is_locally_bound_value(id.name.as_str())) => Some(self.path_to_string(path)),
+            _ => None,
+        };
+        if let Some(name) = &callee_name {
+            self.record_call_site(name.clone(), expr.span);
+            self.check_negative_context_violation(name.as_str(), expr.span)?;
         }
+        // The RHS is a value. Its instantiation already retained the bounds
+        // in the surrounding obligation scope.
+        let mut prepared = self.resolve_prepared_call(expr, PreparedCall {
+            callable, callee_name, builtin_assertion: false,
+            protocol_bounds: Map::new(), type_bounds: Map::new(),
+        }, false)?;
+        if !matches!(prepared.callable, Type::Function { .. }) {
+            let expected = Type::Function {
+                property_requirement: crate::computational_properties::PropertyRequirement::Unrestricted,
+                params: verum_common::list![input.ty.clone()],
+                return_type: Heap::new(Type::Var(TypeVar::fresh())),
+                properties: None, contexts: None, type_params: List::new(),
+            };
+            self.unifier.unify(&prepared.callable, &expected, right.span)?;
+            prepared.callable = expected;
+        }
+        self.apply_function_term_arguments(&mut prepared.callable, args, expr.span)?;
+        let Type::Function { params, contexts, .. } = &prepared.callable else { unreachable!() };
+        let has_defaults = params.len() > 1 && prepared.callee_name.as_ref().is_some_and(|name| {
+            self.function_required_params.get(name).copied()
+                .or_else(|| self.required_params_from_metadata(name.as_str()))
+                .is_some_and(|required| required <= 1)
+        });
+        if params.len() != 1 && !has_defaults {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E102".into(),
+                msg: format!("Pipeline supplies one argument, but the target takes {}", params.len()).into(),
+                span: right.span,
+            });
+        }
+        if let Some(required) = contexts {
+            self.check_callable_contexts(required, expr.span)?;
+        }
+        let parameter = self.specialize_call_parameter(&params[0], 0, args, &[])?;
+        self.with_call_argument_context(|checker| {
+            checker.check_synthesized_value(left, &parameter, input)
+        })?;
+        let result = self.finish_function_call(expr, prepared)?;
+        self.finish_selected_call(expr, result, None)
     }
 
     /// Report every `linear` obligation that is still outstanding, minus

@@ -68,6 +68,32 @@ mod eager_comprehensions;
 #[path = "sum_constructor_values.rs"]
 mod sum_constructor_values;
 
+/// Borrow the original argument expressions during call resolution. In
+/// particular, a chain of pipes must not clone its entire left subtree at
+/// each step.
+#[derive(Clone, Copy)]
+enum CallInputs<'a> {
+    Ordinary(&'a [Expr]),
+    Pipeline(&'a Expr),
+}
+
+impl<'a> CallInputs<'a> {
+    fn operands(self) -> &'a [Expr] {
+        match self {
+            Self::Ordinary(args) => args,
+            Self::Pipeline(left) => std::slice::from_ref(left),
+        }
+    }
+}
+
+/// A pipeline evaluates its operand before the callable. A value already
+/// received from a local place must not be copied or transferred twice.
+enum PipelineOperand {
+    Borrowed(Reg, crate::TypeRef),
+    Received(Reg),
+    Evaluated(Reg, Option<crate::TypeRef>),
+}
+
 struct ActiveIteration {
     control: super::context::LoopContext,
     element: Reg,
@@ -1709,7 +1735,7 @@ impl VbcCodegen {
                 args,
                 type_args,
             } => {
-                let output = self.compile_call(func, args, type_args)?;
+                let output = self.compile_call(func, CallInputs::Ordinary(args), type_args)?;
                 let end = self.ctx.instructions.len();
                 if let Some(reg) = output {
                     self.record_refined_call_storage(expr.span, reg, start, end);
@@ -7201,13 +7227,15 @@ impl VbcCodegen {
 
     // ==================== Function Calls ====================
 
-    /// Compiles a function call.
+    /// Compile a call using the source-selected declaration for both
+    /// ordinary syntax and pipelines.
     fn compile_call(
         &mut self,
         func: &Expr,
-        args: &verum_common::List<Expr>,
+        inputs: CallInputs<'_>,
         type_args: &verum_common::List<verum_ast::ty::GenericArg>,
     ) -> CodegenResult<Option<Reg>> {
+        let args = inputs.operands();
         if let Some(info) = self.selected_function_path(func)?.cloned() {
             return self.compile_static_method_call(&info, args, type_args);
         }
@@ -7245,7 +7273,7 @@ impl VbcCodegen {
                                 || self.ctx.is_thread_local(&name).is_some()
                                 || constant.is_some_and(|info| info.is_const)
                             {
-                                return self.compile_indirect_call(func, args);
+                                return self.compile_indirect_call(func, inputs);
                             }
                             if self.refinement_scope_active {
                                 let owner = self.ctx.current_source_module.as_deref()
@@ -7312,7 +7340,7 @@ impl VbcCodegen {
             }
             _ => {
                 // Indirect call (closure, function pointer)
-                return self.compile_indirect_call(func, args);
+                return self.compile_indirect_call(func, inputs);
             }
         };
 
@@ -9406,6 +9434,14 @@ impl VbcCodegen {
     fn compile_invocation_operand(
         &mut self, argument: &Expr, parameter: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<Option<Reg>> {
+        self.compile_invocation_input(argument, parameter).map(|(value, _)| value)
+    }
+
+    /// Preserve the selected implicit borrow when a pipeline compiles its
+    /// operand before the callable has supplied the final signature.
+    fn compile_invocation_input<'p>(
+        &mut self, argument: &Expr, parameter: Option<&'p crate::types::TypeRef>,
+    ) -> CodegenResult<(Option<Reg>, Option<&'p crate::TypeRef>)> {
         if let Some(parameter) = parameter
             && Self::implicit_borrow_target(parameter).is_some()
             && let Some(source) = self.source_expression_declaration(argument, None, 0)
@@ -9413,9 +9449,10 @@ impl VbcCodegen {
                 parameter, &source, &mut crate::mono::TypeSubstitution::empty(),
             )
         {
-            return self.compile_unary(operator, Self::normalized_place(argument));
+            let value = self.compile_unary(operator, Self::normalized_place(argument))?;
+            return Ok((value, Some(parameter)));
         }
-        self.compile_call_operand(argument, parameter)
+        Ok((self.compile_call_operand(argument, parameter)?, None))
     }
 
     /// Scope a nested operand's expected result to this particular expression.
@@ -10008,7 +10045,7 @@ impl VbcCodegen {
     }
 
     fn compile_nominal_constructor_call(
-        &mut self, function: &FunctionInfo, args: &verum_common::List<Expr>,
+        &mut self, function: &FunctionInfo, args: &[Expr],
         explicit: &verum_common::List<verum_ast::ty::GenericArg>,
     ) -> CodegenResult<Option<Reg>> {
         let fields = self.constructor_operands(function, args)?;
@@ -10740,7 +10777,7 @@ impl VbcCodegen {
     /// evaluated once and follows the same unwinder in its Text register.
     fn emit_panic_family(
         &mut self,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
         default_message: &str,
     ) -> CodegenResult<()> {
         let Some(message) = args.first() else {
@@ -10826,7 +10863,7 @@ impl VbcCodegen {
     fn try_compile_builtin(
         &mut self,
         name: &str,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
     ) -> CodegenResult<Option<Option<Reg>>> {
         match name {
             name if Self::is_direct_output_builtin(name) => {
@@ -11672,7 +11709,7 @@ impl VbcCodegen {
             // Empty cover: the type checker verifies the indexed family and
             // equivalence. No boundary is evaluated on the empty face. Require
             // the primitive endpoint itself even in standalone AST lowering.
-            "@builtin_glue_empty" if let [face, family, evidence, base] = args.as_slice()
+            "@builtin_glue_empty" if let [face, family, evidence, base] = args
                 && matches!(&face.kind, ExprKind::MetaFunction { name, args, .. }
                     if name.name == "builtin_i0" && args.is_empty())
                 && self.empty_glue_carrier(family, evidence, base).is_some() =>
@@ -11689,7 +11726,7 @@ impl VbcCodegen {
                 self.ctx.free_temp(zero);
                 Ok(Some(Some(dst)))
             }
-            "@builtin_unglue" if let [arg] = args.as_slice()
+            "@builtin_unglue" if let [arg] = args
                 && let Some(carrier) = self.glue_operand_carrier(arg) =>
             {
                 let graph = self.compile_expr(arg)?.or_internal("unglue argument has no value")?;
@@ -11788,7 +11825,7 @@ impl VbcCodegen {
             // Reversal is injective on the interval and checks the incoming
             // coordinate in both execution tiers. Comparing the reversed values
             // therefore validates both operands at a public call boundary.
-            "@builtin_interval_eq" if let [left, right] = args.as_slice() => {
+            "@builtin_interval_eq" if let [left, right] = args => {
                 let mut reverse = |coordinate: &verum_ast::Expr| -> CodegenResult<Reg> {
                     let input = self.compile_expr(coordinate)?.or_internal("interval_eq arg has no value")?;
                     let result = self.ctx.alloc_temp();
@@ -11989,8 +12026,13 @@ impl VbcCodegen {
     fn compile_indirect_call(
         &mut self,
         func: &Expr,
-        args: &verum_common::List<Expr>,
+        inputs: CallInputs<'_>,
     ) -> CodegenResult<Option<Reg>> {
+        let args = inputs.operands();
+        let mut pipeline = match inputs {
+            CallInputs::Ordinary(_) => None,
+            CallInputs::Pipeline(left) => Some(self.compile_pipeline_operand(left, func)?),
+        };
         // Evaluate function expression
         let func_reg = self
             .compile_expr(func)?
@@ -12046,6 +12088,16 @@ impl VbcCodegen {
             Some(crate::types::TypeRef::Function { params, .. }) => Some(params),
             _ => None,
         };
+        if pipeline.is_some()
+            && let Some(params) = parameters
+            && params.len() != args.len()
+        {
+            return Err(CodegenError::with_span(CodegenErrorKind::WrongArgumentCount {
+                expected: params.len(),
+                found: args.len(),
+                function: "pipeline target".into(),
+            }, func.span));
+        }
 
         // Compile arguments into consecutive registers
         // IMPORTANT: Use the same Phase 1/2/3 approach as compile_call to guarantee
@@ -12056,10 +12108,33 @@ impl VbcCodegen {
             let mut arg_results: Vec<Reg> = Vec::with_capacity(args.len());
             for (index, arg) in args.iter().enumerate() {
                 let parameter = parameters.as_ref().and_then(|params| params.get(index));
-                let start = self.ctx.instructions.len();
-                let arg_val = self.compile_invocation_operand(arg, parameter)?
-                    .or_internal("indirect call arg has no value")?;
-                let actual = self.copy_source_type(arg, arg_val, start, self.ctx.instructions.len());
+                let (arg_val, actual) = match pipeline.take() {
+                    Some(PipelineOperand::Borrowed(reg, formal)) => {
+                        if parameter != Some(&formal) {
+                            return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                                "pipeline borrow differs from the selected callable parameter".into()), func.span));
+                        }
+                        (reg, Some(formal))
+                    }
+                    Some(ref evaluated)
+                        if matches!(parameter, Some(crate::TypeRef::Reference { .. }))
+                            && !matches!(evaluated, PipelineOperand::Evaluated(_, Some(crate::TypeRef::Reference { .. }))) =>
+                    {
+                        return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                            "pipeline input requires a known reference before evaluating the callable".into()), func.span));
+                    }
+                    Some(PipelineOperand::Received(reg)) => {
+                        arg_results.push(reg);
+                        continue;
+                    }
+                    Some(PipelineOperand::Evaluated(reg, actual)) => (reg, actual),
+                    None => {
+                        let start = self.ctx.instructions.len();
+                        let reg = self.compile_invocation_operand(arg, parameter)?
+                            .or_internal("indirect call arg has no value")?;
+                        (reg, self.copy_source_type(arg, reg, start, self.ctx.instructions.len()))
+                    }
+                };
                 let arg_val = self.emit_declared_call_argument(parameter, arg, arg_val, actual.as_ref())?;
                 arg_results.push(arg_val);
             }
@@ -12233,7 +12308,7 @@ impl VbcCodegen {
     fn compile_variant_constructor_with_tag(
         &mut self,
         tag: u32,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
     ) -> CodegenResult<Option<Reg>> {
         self.compile_variant_constructor_with_tag_named(None, tag, args)
     }
@@ -12356,7 +12431,7 @@ impl VbcCodegen {
         &mut self,
         target: &verum_ast::expr::ResolvedCallTarget,
         receiver: Option<&Expr>,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
         method: &verum_ast::Ident,
         type_args: &verum_common::List<verum_ast::ty::GenericArg>,
     ) -> CodegenResult<Option<Reg>> {
@@ -12819,7 +12894,7 @@ impl VbcCodegen {
         &mut self,
         variant_name: Option<&str>,
         tag: u32,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
     ) -> CodegenResult<Option<Reg>> {
         self.compile_variant_constructor_with_tag_named_and_parent(variant_name, tag, args, None)
     }
@@ -12836,7 +12911,7 @@ impl VbcCodegen {
         &mut self,
         variant_name: Option<&str>,
         tag: u32,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
         explicit_parent: Option<&str>,
     ) -> CodegenResult<Option<Reg>> {
         let result = self.ctx.alloc_temp();
@@ -12859,7 +12934,7 @@ impl VbcCodegen {
     fn compile_variant_constructor(
         &mut self,
         name: &str,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
     ) -> CodegenResult<Option<Reg>> {
         self.compile_variant_constructor_hinted(name, args, None)
     }
@@ -13089,7 +13164,7 @@ impl VbcCodegen {
     fn compile_variant_constructor_hinted(
         &mut self,
         name: &str,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
         explicit_parent: Option<&str>,
     ) -> CodegenResult<Option<Reg>> {
         // Look up the variant tag from the registered FunctionInfo.
@@ -13373,7 +13448,7 @@ impl VbcCodegen {
         qualified_name: &str,
         method_name: &str,
         receiver: &Expr,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
         type_args: &verum_common::List<verum_ast::ty::GenericArg>,
         checked_source: Option<&(verum_common::Text, verum_ast::Span)>,
     ) -> CodegenResult<Option<Option<Reg>>> {
@@ -14073,7 +14148,7 @@ impl VbcCodegen {
         owner: &str,
         depth: usize,
         method: &verum_ast::Ident,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
         resolved_target: Option<&verum_ast::expr::ResolvedCallTarget>,
         type_args: &verum_common::List<verum_ast::ty::GenericArg>,
     ) -> CodegenResult<Option<Reg>> {
@@ -14140,7 +14215,7 @@ impl VbcCodegen {
         receiver_type: &str,
         depth: usize,
         method: &verum_ast::Ident,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
         resolved_target: Option<&verum_ast::expr::ResolvedCallTarget>,
         type_args: &verum_common::List<verum_ast::ty::GenericArg>,
     ) -> CodegenResult<Option<Reg>> {
@@ -14193,7 +14268,7 @@ impl VbcCodegen {
         declaration: Option<crate::types::TypeRef>,
         span: verum_ast::Span,
         method: &verum_ast::Ident,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
         resolved_target: Option<&verum_ast::expr::ResolvedCallTarget>,
         type_args: &verum_common::List<verum_ast::ty::GenericArg>,
         receiver_is_borrowed: bool,
@@ -14369,7 +14444,7 @@ impl VbcCodegen {
         &mut self,
         receiver: &Expr,
         method: &verum_ast::Ident,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
         resolved_target: Option<&verum_ast::expr::ResolvedCallTarget>,
         type_args: &verum_common::List<verum_ast::ty::GenericArg>,
     ) -> CodegenResult<Option<Reg>> {
@@ -14425,7 +14500,7 @@ impl VbcCodegen {
         &mut self,
         receiver: &Expr,
         method: &verum_ast::Ident,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
         resolved_target: Option<&verum_ast::expr::ResolvedCallTarget>,
         type_args: &verum_common::List<verum_ast::ty::GenericArg>,
         receiver_is_borrowed: bool,
@@ -14979,8 +15054,7 @@ impl VbcCodegen {
                 || conversion.external_intrinsic().is_some()
                 || self.declared_callable_descriptors.contains_key(&conversion.id))
         {
-            let arguments = std::iter::once(receiver.clone()).collect();
-            return self.compile_static_method_call(&conversion, &arguments, type_args);
+            return self.compile_static_method_call(&conversion, std::slice::from_ref(receiver), type_args);
         }
 
         // Resolve the receiver as a static type name when the user wrote either
@@ -15485,14 +15559,14 @@ impl VbcCodegen {
                     let callable = Expr::new(ExprKind::Path(Path::new(selected.split('.')
                         .map(|part| PathSegment::Name(verum_ast::Ident::new(part, receiver.span))).collect(),
                         receiver.span)), receiver.span);
-                    return self.compile_call(&callable, args, type_args);
+                    return self.compile_call(&callable, CallInputs::Ordinary(args), type_args);
                 } else if self.source_module_owners.is_module(&owner, scope, self.source_module_root())
                     && let Ok(Some((selected, _))) = self.resolve_source_value_export(&format!("{owner}.{}", method.name), scope)
                 {
                     let callable = Expr::new(ExprKind::Path(Path::new(selected.split('.')
                         .map(|part| PathSegment::Name(verum_ast::Ident::new(part, receiver.span))).collect(),
                         receiver.span)), receiver.span);
-                    return self.compile_call(&callable, args, type_args);
+                    return self.compile_call(&callable, CallInputs::Ordinary(args), type_args);
                 }
             }
             parts.push(method.name.to_string());
@@ -18290,7 +18364,7 @@ impl VbcCodegen {
         &mut self,
         receiver: &Expr,
         method: &verum_ast::Ident,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
         type_args: &verum_common::List<verum_ast::ty::GenericArg>,
     ) -> CodegenResult<Option<Option<Reg>>> {
         let ExprKind::Path(ref path) = receiver.kind else {
@@ -19339,7 +19413,7 @@ impl VbcCodegen {
     fn compile_static_method_call(
         &mut self,
         func_info: &FunctionInfo,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
         type_args: &verum_common::List<verum_ast::ty::GenericArg>,
     ) -> CodegenResult<Option<Reg>> {
         self.compile_static_call_on(func_info, args, type_args, None)
@@ -19348,7 +19422,7 @@ impl VbcCodegen {
     fn compile_static_call_on(
         &mut self,
         func_info: &FunctionInfo,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
         type_args: &verum_common::List<verum_ast::ty::GenericArg>,
         owner: Option<FactoryReceiver<'_>>,
     ) -> CodegenResult<Option<Reg>> {
@@ -19611,7 +19685,7 @@ impl VbcCodegen {
         &mut self,
         type_param: &str,
         method: &verum_ast::ty::Ident,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
     ) -> CodegenResult<Option<Reg>> {
         // Compile arguments into consecutive registers
         let args_start = if !args.is_empty() {
@@ -35943,68 +36017,77 @@ impl VbcCodegen {
         Ok(Some(dest))
     }
 
-    /// Compiles pipeline operator: x |> f |> g
-    ///
-    /// Equivalent to g(f(x)) but reads left-to-right.
     fn compile_pipeline(&mut self, left: &Expr, right: &Expr) -> CodegenResult<Option<Reg>> {
-        // Evaluate left (the argument)
-        let arg_reg = self
-            .compile_expr(left)?
-            .or_internal("pipeline left has no value")?;
-
-        // Right should be a function or closure - compile it as a call with arg
-        match &right.kind {
-            ExprKind::Path(path) => {
-                // Simple function call: x |> f becomes f(x)
-                let func_name = path
-                    .segments
-                    .iter()
-                    .filter_map(|s| match s {
-                        PathSegment::Name(ident) => Some(ident.name.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("::");
-
-                let func_id = self
-                    .ctx
-                    .lookup_function_in_scope(&func_name)
-                    .map(|f| f.id)
-                    .ok_or_else(|| {
-                        CodegenError::with_span(
-                            CodegenErrorKind::UndefinedFunction(func_name),
-                            right.span,
-                        )
-                    })?;
-
-                // Set up argument in contiguous register for Call
-                let dest = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::Call {
-                    dst: dest,
-                    func_id: func_id.0,
-                    args: RegRange::new(arg_reg, 1),
-                });
-                self.ctx.free_temp(arg_reg);
-                Ok(Some(dest))
+        self.compile_call(right, CallInputs::Pipeline(left), &List::new()).map_err(|mut error| {
+            if error.span.is_none() && matches!(error.kind, CodegenErrorKind::WrongArgumentCount { .. }) {
+                error.span = Some(right.span);
             }
-            _ => {
-                // For more complex right-hand sides, compile as indirect call
-                let func_reg = self
-                    .compile_expr(right)?
-                    .or_internal("pipeline right has no value")?;
+            error
+        })
+    }
 
-                let dest = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::Push { src: arg_reg });
-                self.ctx.emit(Instruction::CallR {
-                    dst: dest,
-                    func: func_reg,
-                    argc: 1,
-                });
-                self.ctx.free_temp(func_reg);
-                self.ctx.free_temp(arg_reg);
-                Ok(Some(dest))
-            }
+    /// A block or branch is compiled later. Only a common explicit parameter
+    /// on every result path can supply the missing context now. Never resolve
+    /// a block-local name in the surrounding scope.
+    fn pipeline_parameter(&self, right: &Expr) -> Option<crate::TypeRef> {
+        let signature = self.declared_expression_result(right, None, 0, 0)
+            .or_else(|| self.source_expression_declaration(right, None, 0));
+        if let Some(crate::TypeRef::Function { params, .. }) =
+            signature.as_ref().map(crate::receiver_methods::pointee)
+        {
+            return params.first().cloned();
         }
+        // Same traversal limits as branch_result_evidence. Running out of
+        // evidence cannot authorize an implicit borrow.
+        let mut remaining = crate::types::MAX_TYPE_REF_NODES;
+        let mut pending = List::from_single((right, crate::types::MAX_TYPE_REF_DEPTH));
+        let mut common = None;
+        while let Some((value, depth)) = pending.pop() {
+            remaining = remaining.checked_sub(1)?;
+            let depth = depth.checked_sub(1)?;
+            match &Self::normalized_place(value).kind {
+                ExprKind::Block(block) | ExprKind::Unsafe(block) => pending.push((block.expr.as_deref()?, depth)),
+                ExprKind::If { then_branch, else_branch, .. } => {
+                    pending.push((then_branch.expr.as_deref()?, depth));
+                    pending.push((else_branch.as_deref()?, depth));
+                }
+                ExprKind::Closure { params, .. } if params.len() == 1 => {
+                    let formal = self.explicit_type_witness(params[0].ty.as_ref()?, None)?;
+                    if common.as_ref().is_some_and(|ty| *ty != formal) { return None; }
+                    common = Some(formal);
+                }
+                _ => return None,
+            }
+            if pending.len() > remaining { return None; }
+        }
+        common
+    }
+
+    fn compile_pipeline_operand(&mut self, left: &Expr, right: &Expr) -> CodegenResult<PipelineOperand> {
+        let parameter = self.pipeline_parameter(right);
+        let parameter = parameter.as_ref();
+        let start = self.ctx.instructions.len();
+        let (value, borrowed) = self.compile_invocation_input(left, parameter)?;
+        let reg = value.or_internal("pipeline left has no value")?;
+        if let Some(formal) = borrowed {
+            return Ok(PipelineOperand::Borrowed(reg, formal.clone()));
+        }
+        let actual = self.copy_source_type(left, reg, start, self.ctx.instructions.len());
+        let operand = if self.ctx.registers.is_local_register(reg) {
+            // A later RHS assignment may overwrite a local register. Capture
+            // its value now, respecting the ownership of the original place.
+            let received = self.emit_declared_call_argument(parameter.or(actual.as_ref()), left, reg, actual.as_ref())?;
+            if received != reg {
+                PipelineOperand::Received(received)
+            } else {
+                let snapshot = self.ctx.registers.alloc_fresh();
+                self.ctx.emit(Instruction::Mov { dst: snapshot, src: reg });
+                PipelineOperand::Evaluated(snapshot, actual)
+            }
+        } else {
+            PipelineOperand::Evaluated(reg, actual)
+        };
+        Ok(operand)
     }
 
     // ==================== Null Coalescing ====================
@@ -38819,7 +38902,7 @@ impl VbcCodegen {
     fn try_compile_flat_record_rw(
         &mut self,
         function: &FunctionInfo,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
     ) -> CodegenResult<Option<Reg>> {
         let selected = |name| self.ctx.functions.get(name)
             .is_some_and(|declaration| declaration.id == function.id);
@@ -38908,7 +38991,7 @@ impl VbcCodegen {
         &mut self,
         intrinsic: &IntrinsicInfo,
         function: &FunctionInfo,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
         type_args: &[verum_ast::ty::GenericArg],
         receiver: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<Option<Reg>> {
@@ -38937,7 +39020,7 @@ impl VbcCodegen {
     fn compile_imported_intrinsic_call(
         &mut self,
         info: &IntrinsicInfo,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
         declared_return: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<Option<Reg>> {
         // ARITY IS PART OF THE OPCODE CONTRACT (T0693). An intrinsic
@@ -38971,10 +39054,10 @@ impl VbcCodegen {
 
         let dest = self.ctx.alloc_temp();
         if matches!(info.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::FixedArraySplat) {
-            return self.compile_fixed_array_splat(args.as_slice(), dest, declared_return);
+            return self.compile_fixed_array_splat(args, dest, declared_return);
         }
         if matches!(info.intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::RetainCopy) {
-            return self.compile_retain_copy(args.as_slice(), dest);
+            return self.compile_retain_copy(args, dest);
         }
 
         let arg_regs = self.compile_intrinsic_operands(info, args, IntrinsicOperands::Call)?;
@@ -46768,7 +46851,7 @@ impl VbcCodegen {
     /// anonymous form.
     fn try_compile_format_call(
         &mut self,
-        args: &verum_common::List<Expr>,
+        args: &[Expr],
     ) -> CodegenResult<Option<Option<Reg>>> {
         if args.is_empty() {
             return Ok(None);
