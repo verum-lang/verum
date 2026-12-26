@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare separate Verum, Python, Node and Bun processes on one scratch volume.
+"""Compare Verum, Python, Node, Bun and optionally Deno on one scratch volume.
 
 Cold samples use new application homes. Repeats reuse the last cold home of
 that host and workload. OS page caches stay warm. Loop timing includes function
@@ -59,13 +59,18 @@ SOURCES = {
     "py": {"hello": 'print("hello")\n', "loop": PY_LOOP},
     "js": {"hello": 'console.log("hello");\n', "loop": JS_LOOP},
 }
-EXTENSIONS = {"verum": "vr", "python": "py", "node": "js", "bun": "js"}
+EXTENSIONS = {"verum": "vr", "python": "py", "node": "js", "bun": "js", "deno": "js"}
+DENO_OFFLINE = ("--no-config", "--no-lock", "--no-remote", "--no-npm", "--cached-only", "--no-prompt")
+RUN_FLAGS = {"verum": ("run", "--interp"), "deno": ("run", *DENO_OFFLINE, "--deny-net")}
 
 
-def environment(root):
+def environment(root, host):
     env = {k: v for k, v in bench.child_environment(root).items()
-           if not k.startswith(("NODE_", "BUN_", "PYTHON", "__PYVENV_", "VIRTUAL_ENV"))}
+           if not k.startswith(("NODE_", "BUN_", "DENO_", "PYTHON", "__PYVENV_", "VIRTUAL_ENV"))}
     env.update(PYTHONDONTWRITEBYTECODE="1", APPDATA=str(root), LOCALAPPDATA=str(root))
+    if host == "deno":
+        # Deno's system cache otherwise lives outside HOME on some hosts.
+        env.update(DENO_DIR=str(root / ".deno"), DENO_NO_UPDATE_CHECK="1")
     return env
 
 
@@ -76,9 +81,12 @@ def version(host, exe, root, timeout):
     elif host in ("node", "bun"):
         probe = ["-e", "console.log(JSON.stringify([typeof Bun === 'undefined' ? "
                  "process.release.name : 'bun', process.execPath, process.versions.bun || process.version]))"]
+    elif host == "deno":
+        probe = ["eval", *DENO_OFFLINE,
+                 'console.log(JSON.stringify(["deno", Deno.execPath(), Deno.version.deno]))']
     else:
         probe = ["--version"]
-    child = subprocess.run([str(exe), *probe], cwd=root, env=environment(root),
+    child = subprocess.run([str(exe), *probe], cwd=root, env=environment(root, host),
                            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=timeout)
     if host == "verum":
         match = re.fullmatch(rb"verum (\S+)\r?\n", child.stdout)
@@ -97,7 +105,7 @@ def cpu_seconds():
 
 
 def sample(command, host, root, name, cached, checksum, timeout):
-    env = environment(root)
+    env = environment(root, host)
     if bench.resource:
         before = cpu_seconds()
     start = time.perf_counter_ns()
@@ -120,14 +128,15 @@ def run(args):
     if min(args.cold, args.warm, args.loops, args.timeout) < 1:
         raise ValueError("sample counts and timeout must be positive")
     work = args.work_dir.resolve(strict=True)
-    paths = {host: getattr(args, host).resolve(strict=True) for host in EXTENSIONS}
+    paths = {host: getattr(args, host).resolve(strict=True) for host in EXTENSIONS
+             if host != "deno" or getattr(args, host, None) is not None}
     if len({(p.stat().st_dev, p.stat().st_ino) for p in paths.values()}) != len(paths):
         raise ValueError("provide distinct executable paths")
     checksum = bench.expected_value()
     hosts, roots, order = {}, {}, []
     with tempfile.TemporaryDirectory(dir=work, prefix="script-hosts-") as tmp:
         for host, exe in paths.items():
-            command = [str(exe)] + (["run", "--interp"] if host == "verum" else [])
+            command = [str(exe), *RUN_FLAGS.get(host, ())]
             hosts[host] = {
                 "executable": str(exe), "bytes": exe.stat().st_size, "device": exe.stat().st_dev,
                 "sha256": bench.digest(exe), "extension": EXTENSIONS[host], "command": command,
@@ -172,7 +181,7 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for engine in EXTENSIONS:
-        parser.add_argument(f"--{engine}", type=Path, required=True)
+        parser.add_argument(f"--{engine}", type=Path, required=engine != "deno")
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--cold", type=int, default=3)
     parser.add_argument("--warm", type=int, default=30)
