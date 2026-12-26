@@ -705,6 +705,7 @@ pub struct InterpreterState {
     /// (primitives, nil); those retain the old by-method-name behavior since
     /// they have no concrete receiver type anyway.
     pub method_cache: HashMap<(u32, u32), crate::FunctionId>,
+    pub(super) bound_cache: super::bound_cache::BoundCache,
 
     /// Operator-method dispatch memo for the generic-arithmetic object
     /// arm: receiver type, operand type and operator name identify the resolved
@@ -2993,6 +2994,7 @@ impl InterpreterState {
             gpu_shared_memory: None,
             gpu_shared_mem_offset: 0,
             method_cache: HashMap::new(),
+            bound_cache: Default::default(),
             operator_method_cache: HashMap::new(),
             type_name_index,
             protocol_name_index,
@@ -3627,6 +3629,7 @@ impl InterpreterState {
         self.gpu_shared_memory = None;
         self.gpu_shared_mem_offset = 0;
         self.method_cache.clear();
+        self.bound_cache = Default::default();
         self.stdout_buffer.clear();
         self.stderr_buffer.clear();
         self.exception_handlers.clear();

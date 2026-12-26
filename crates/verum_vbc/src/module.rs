@@ -2843,9 +2843,9 @@ impl VbcModule {
                 let name = self.get_string(protocol.name)
                     .ok_or_else(|| "protocol declaration has no name".to_owned())?;
                 let origin = protocol.origin_module.and_then(|id| self.get_string(id)).unwrap_or(&self.name);
-                let identity = qualify_module_name(origin, name);
                 if !qualifiers.split('+').map(str::trim)
-                    .any(|qualifier| qualifier == identity || (!qualifier.contains('.') && qualifier == name))
+                    .any(|qualifier| (!qualifier.contains('.') && qualifier == name)
+                        || verum_common::qualified_name::is_qualified_module_name(origin, name, qualifier))
                 {
                     continue;
                 }

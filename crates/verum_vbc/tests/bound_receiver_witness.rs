@@ -192,9 +192,7 @@ fn a_branch_cannot_skip_the_bound_receivers_declaration() {
         if *offset as usize == jump && *target as usize == next + (call - prefix)), "{error:?}");
 }
 
-#[test]
-fn a_bound_instance_method_uses_its_protocol_slot_with_a_same_named_sibling() {
-    use verum_vbc::types::{TypeId, TypeRef};
+fn same_named_protocol_methods() -> verum_vbc::VbcModule {
     let ast = Parser::new(r#"
         module app;
         type First is protocol { fn marker(&self) -> Int; };
@@ -208,6 +206,13 @@ fn a_bound_instance_method_uses_its_protocol_slot_with_a_same_named_sibling() {
     let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
     let mut module = verum_vbc::deserialize::deserialize_module(&wire).unwrap();
     module.resolve_protocol_dispatch();
+    module
+}
+
+#[test]
+fn a_bound_instance_method_uses_its_protocol_slot_with_a_same_named_sibling() {
+    use verum_vbc::types::{TypeId, TypeRef};
+    let module = same_named_protocol_methods();
     let selector = module.strings.lookup("dyn:app.Second.marker").unwrap();
     let (target, witnesses) = module.try_bound_method(&TypeRef::Concrete(TypeId::TEXT), selector, 0)
         .unwrap().expect("declared Second.marker implementation");
@@ -217,6 +222,44 @@ fn a_bound_instance_method_uses_its_protocol_slot_with_a_same_named_sibling() {
     let mut vm = Interpreter::new(Arc::new(module));
     assert_ne!(probe, target);
     assert_eq!(vm.execute_function(probe).unwrap().as_i64(), 73);
+    // Both a repeated execution and a fresh dispatch after VM reset
+    // must select the same protocol even though the member name is shared.
+    assert_eq!(vm.execute_function(probe).unwrap().as_i64(), 73);
+    vm.reset();
+    assert_eq!(vm.execute_function(probe).unwrap().as_i64(), 73);
+}
+
+#[test]
+fn protocol_selectors_require_one_matching_owner_and_member() {
+    use verum_vbc::types::{TypeId, TypeRef};
+    let mut module = same_named_protocol_methods();
+    let receiver = TypeRef::Concrete(TypeId::TEXT);
+    let mut select = |name: &str| {
+        let selector = module.intern_string(name);
+        module.try_bound_method(&receiver, selector, 0)
+    };
+    let first = select("dyn:app.First.marker").unwrap().unwrap();
+    let second = select("dyn:app.Second.marker").unwrap().unwrap();
+    assert_ne!(first.0, second.0);
+    assert_eq!(select("dyn:Second.marker").unwrap().unwrap(), second);
+    let selected = select("dyn:foreign.First + app.Second.marker").unwrap();
+    assert_eq!(selected, Some(second));
+
+    for name in [
+        "dyn:app.First + app.Second.marker",
+        "dyn:app.Second + app.First.marker",
+    ] {
+        let error = select(name).unwrap_err();
+        assert!(
+            error.contains("ambiguous declared protocol member `marker`"),
+            "{error}"
+        );
+    }
+    for member in ["foreign.Second.marker", "app.Second.missing"] {
+        let error = select(&format!("dyn:{member}")).unwrap_err();
+        let expected = format!("no implementation of declared protocol member `{member}`");
+        assert!(error.contains(&expected), "{error}");
+    }
 }
 
 #[test]

@@ -11,6 +11,7 @@
 use super::super::DispatchResult;
 use crate::instruction::{Reg, RegRange};
 use crate::interpreter::error::{InterpreterError, InterpreterResult};
+use crate::interpreter::bound_cache::Key as BoundMethodKey;
 use crate::interpreter::heap;
 use crate::interpreter::state::GeneratorId;
 use crate::interpreter::state::InterpreterState;
@@ -460,7 +461,7 @@ fn declared_instance_method<'a>(
             let Some(stored) = state.module.get_string(function.name) else { return false };
             let origin = function.origin_module.and_then(|id| state.module.get_string(id))
                 .unwrap_or(&state.module.name);
-            stored == method || crate::module::qualify_module_name(origin, stored) == method
+            stored == method || verum_common::qualified_name::is_qualified_module_name(origin, stored, method)
         }).filter(|(_, function)| function.has_source_body && function.bytecode_length > 0
             && function.params.len() == usize::from(argument_count) + 1);
     let (fid, function) = candidates.next()?;
@@ -895,13 +896,26 @@ fn execute_method_call(
         } else {
             (declared_receiver, declared_protocol)
         };
-    if let Some(application) = &declared_receiver
-        && let Some((target, arguments)) = state.module.bound_protocol_method(application, StringId(method_id), args.count, declared_protocol.as_ref(),
-            call_witness_sidecar.as_deref().unwrap_or_default())
-            .map_err(|message| InterpreterError::InvalidBytecode { pc: instruction_pc as usize, message })?
-    {
-        return enter_resolved_method(state, target, receiver, receiver_reg, args, dst,
-            (!arguments.is_empty()).then(|| arguments.into_boxed_slice()));
+    if let Some(application) = &declared_receiver {
+        let witnesses = call_witness_sidecar.as_deref().unwrap_or_default();
+        let method = StringId(method_id);
+        let key = BoundMethodKey::new(
+            application, method, args.count, declared_protocol.as_ref(), witnesses,
+        );
+        if let Some(key) = key
+            && let Some(target) = state.bound_cache.lookup(&state.module, key)
+        {
+            return enter_resolved_method(state, target, receiver, receiver_reg, args, dst, None);
+        }
+        if let Some((target, arguments)) = state.module.bound_protocol_method(
+            application, method, args.count, declared_protocol.as_ref(), witnesses,
+        ).map_err(|message| InterpreterError::InvalidBytecode { pc: instruction_pc as usize, message })? {
+            if let Some(key) = key && arguments.is_empty() {
+                state.bound_cache.record(&state.module, key, target);
+            }
+            return enter_resolved_method(state, target, receiver, receiver_reg, args, dst,
+                (!arguments.is_empty()).then(|| arguments.into_boxed_slice()));
+        }
     }
     if let Some(witness) = call_witness_sidecar.as_deref()
         && let Some((target, arguments)) = state.module
