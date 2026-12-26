@@ -809,6 +809,7 @@ fn owner_waves_reuse_local_edges_but_resolve_against_the_current_owners() {
         }
         let mut owners = RequiredArchiveOwners::default();
         let kept = compute_merge_keep_sets_with_graph(
+            None,
             &decoded,
             &HashMap::new(),
             &roots,
@@ -891,12 +892,12 @@ fn distinct_descriptors_share_encoded_ranges_without_crossing_owner_boundaries()
     let original = facts.get(0, "first", &first, &first.functions[0]).unwrap();
     assert!(matches!(
         original.edges.as_slice(),
-        [Edge::Direct(XMOD_CALL_ID_BAND_BASE)]
+        [Edge::Direct(XMOD_CALL_ID_BAND_BASE, retention::Callable::Call)]
     ));
     let shared = facts.get(0, "first", &first, &alias).unwrap();
     assert!(matches!(
         shared.edges.as_slice(),
-        [Edge::Direct(XMOD_CALL_ID_BAND_BASE)]
+        [Edge::Direct(XMOD_CALL_ID_BAND_BASE, retention::Callable::Call)]
     ));
     // Equal ranges in a different member have a different string/id space.
     facts
@@ -921,7 +922,7 @@ fn exhausting_retention_memory_cannot_drop_or_change_an_edge() {
             .unwrap();
         assert!(matches!(
             body.edges.as_slice(),
-            [Edge::Direct(XMOD_CALL_ID_BAND_BASE)]
+            [Edge::Direct(XMOD_CALL_ID_BAND_BASE, retention::Callable::Call)]
         ));
     }
     assert_eq!(facts.counts(), (2, 0, 2));

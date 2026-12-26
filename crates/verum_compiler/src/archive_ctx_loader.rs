@@ -54,6 +54,7 @@ mod formatting;
 pub(crate) use formatting::CheckedFormatting;
 mod mounted_calls;
 mod retention;
+mod retention_trace;
 use retention::{Bodies, Edge};
 
 /// Per-phase accounting for the archive→ctx load (T0753).
@@ -3625,6 +3626,7 @@ impl<'a> ArchiveCtxCache<'a> {
             let mut owners = RequiredArchiveOwners::default();
             let kept = loadcost::timed("keep_set_fixpoint", || {
                 compute_merge_keep_sets_with_graph(
+                    retention_trace::Probe::from_env("primary"),
                     &decoded,
                     &registered_ids_by_entry,
                     &reached_qualified,
@@ -3973,6 +3975,7 @@ impl<'a> ArchiveCtxCache<'a> {
                 }
                 let prune_disabled = std::env::var("VERUM_NO_MOUNT_PRUNE").is_ok();
                 let keep2 = compute_merge_keep_sets_with_graph(
+                    retention_trace::Probe::from_env("supplemental"),
                     &decoded,
                     &registered_ids_by_entry,
                     &supplemental_seeds,
@@ -4382,7 +4385,7 @@ fn is_local_type_descriptor(
                 .is_some_and(|rest| rest.starts_with('.')))
 }
 
-fn collect_type_ref_nominal_ids(root: &TypeRef, out: &mut Vec<u32>) {
+fn collect_type_ref_nominal_ids(root: &TypeRef, out: &mut List<u32>) {
     visit_nominal_ids(root, |id| out.push(id));
 }
 
@@ -4412,6 +4415,7 @@ fn compute_merge_keep_sets(
     keep_all: bool,
 ) -> HashMap<String, HashSet<u32>> {
     compute_merge_keep_sets_with_graph(
+        None,
         decoded,
         registered_by_entry,
         reached_names,
@@ -4426,6 +4430,7 @@ fn compute_merge_keep_sets(
 
 #[allow(clippy::too_many_arguments)]
 fn compute_merge_keep_sets_with_graph(
+    probe: Maybe<retention_trace::Probe>,
     decoded: &[(String, VbcModule)],
     registered_by_entry: &HashMap<String, HashSet<u32>>,
     reached_names: &HashSet<String>,
@@ -4632,15 +4637,34 @@ fn compute_merge_keep_sets_with_graph(
             }
         }
     }
-
+    use retention_trace::Node;
+    // A disabled observer must not allocate, serialize, or resolve additional
+    // names. Record *before* each cut so fan-in survives the worklist dedup.
+    macro_rules! trace {
+        ($event:expr) => {
+            if let Some(trace) = &probe {
+                trace.emit($event);
+            }
+        };
+    }
+    if let Some(trace) = &probe {
+        trace.header(primary, keep_all, decoded.len());
+        for (idx, (name, module)) in decoded.iter().enumerate() {
+            trace.emit(("entry", idx, name, module.functions.len(), module.types.len()));
+        }
+    }
     let mut keep: Vec<HashSet<u32>> = vec![HashSet::new(); decoded.len()];
     let mut worklist: Vec<(usize, u32)> = Vec::new();
     macro_rules! push_fn {
-        ($idx:expr, $fid:expr) => {
+        ($idx:expr, $fid:expr $(, $src:expr, $why:expr, $detail:expr)?) => {{
+            $(
+                trace!(("edge", $src, Node::F($idx, $fid), $why, $detail));
+            )?
             if keep[$idx].insert($fid) {
+                trace!(("admit", $idx, $fid));
                 worklist.push(($idx, $fid));
             }
-        };
+        }};
     }
 
     // Lazily-built per-entry index: type name → local fn ids whose
@@ -4651,14 +4675,12 @@ fn compute_merge_keep_sets_with_graph(
     fn build_methods_index<'m>(a: &EntryAux<'m>) -> HashMap<&'m str, Vec<u32>> {
         let mut m: HashMap<&str, Vec<u32>> = HashMap::new();
         for (fid, name) in &a.fn_name_by_id {
-            let segs: Vec<&str> = name.split('.').collect();
-            if segs.len() >= 2 {
-                m.entry(segs[0]).or_default().push(*fid);
-                if segs.len() >= 3 {
-                    let penult = segs[segs.len() - 2];
-                    if penult != segs[0] {
-                        m.entry(penult).or_default().push(*fid);
-                    }
+            let Some((first, rest)) = name.split_once('.') else { continue };
+            m.entry(first).or_default().push(*fid);
+            if let Some((prefix, _)) = rest.rsplit_once('.') {
+                let penult = prefix.rsplit('.').next().unwrap_or_default();
+                if penult != first {
+                    m.entry(penult).or_default().push(*fid);
                 }
             }
         }
@@ -4667,17 +4689,29 @@ fn compute_merge_keep_sets_with_graph(
 
     // A glue reference can be a local body or a canonical external name.
     macro_rules! keep_glue {
-        ($idx:expr, $fid:expr) => {
+        ($idx:expr, $fid:expr, $src:expr, $why:expr, $tid:expr) => {
             if let Some(name) = aux[$idx].external_name_by_id.get(&$fid) {
                 if let Some(&(owner, fid)) = name_to_loc.get(*name) {
-                    push_fn!(owner, fid);
+                    push_fn!(owner, fid, $src, $why, ($tid, $fid, *name));
                 } else {
+                    trace!(("need", $src, "glue", *name));
                     owners.require_call(name);
                 }
             } else if aux[$idx].desc_by_id.contains_key(&$fid) {
-                push_fn!($idx, $fid);
+                push_fn!($idx, $fid, $src, $why, ($tid, $fid));
             }
         };
+    }
+
+    macro_rules! keep_lifecycle_glue {
+        ($idx:expr, $tid:expr, $ty:expr) => {{
+            if let Some(dfn) = $ty.drop_fn {
+                keep_glue!($idx, dfn, Node::Life($idx, $tid), "life.drop", $tid);
+            }
+            if let Some(cfn) = $ty.clone_fn {
+                keep_glue!($idx, cfn, Node::Life($idx, $tid), "life.clone", $tid);
+            }
+        }};
     }
 
     // Demand-driven lifecycle glue (T5583 / M3B-1B): for any constructed,
@@ -4685,20 +4719,22 @@ fn compute_merge_keep_sets_with_graph(
     // primary or auxiliary entries), keep its drop/clone glue and recursively
     // walk nominal component types via an explicit bounded worklist.
     let mut seen_lifecycle: HashSet<(usize, u32)> = HashSet::new();
+    let mut pending_tids = List::new();
     macro_rules! keep_type_lifecycle {
-        ($idx:expr, $tid:expr) => {{
-            let mut pending_tids: Vec<u32> = vec![$tid];
+        ($idx:expr, $tid:expr, $surface_glue:expr) => {{
+            pending_tids.push($tid);
             while let Some(cur_tid) = pending_tids.pop() {
                 if !seen_lifecycle.insert(($idx, cur_tid)) {
                     continue;
                 }
                 if let Some(ty) = aux[$idx].type_by_id.get(&cur_tid).copied() {
-                    if let Some(dfn) = ty.drop_fn {
-                        keep_glue!($idx, dfn);
+                    // Surface expansion has already scheduled the head's
+                    // glue in ABI order. Nested types and lifetime-only
+                    // demands must still follow their own glue normally.
+                    if !$surface_glue || cur_tid != $tid {
+                        keep_lifecycle_glue!($idx, cur_tid, ty);
                     }
-                    if let Some(cfn) = ty.clone_fn {
-                        keep_glue!($idx, cfn);
-                    }
+                    let begin = pending_tids.len();
                     for field in &ty.fields {
                         collect_type_ref_nominal_ids(&field.type_ref, &mut pending_tids);
                     }
@@ -4708,6 +4744,11 @@ fn compute_merge_keep_sets_with_graph(
                         }
                         for field in &variant.fields {
                             collect_type_ref_nominal_ids(&field.type_ref, &mut pending_tids);
+                        }
+                    }
+                    if let Some(probe) = &probe {
+                        for &child in &pending_tids.as_slice()[begin..] {
+                            probe.emit(("edge", Node::Life($idx, cur_tid), Node::Life($idx, child), "component", ()));
                         }
                     }
                 }
@@ -4720,21 +4761,24 @@ fn compute_merge_keep_sets_with_graph(
     // code.  `seen_types` makes the rule idempotent per (entry, tid).
     let mut seen_types: HashSet<(usize, u32)> = HashSet::new();
     macro_rules! keep_type_surface {
-        ($idx:expr, $tid:expr) => {
+        ($idx:expr, $tid:expr, $src:expr, $why:expr, $life:expr) => {{
+            trace!(("edge", $src, Node::Life($idx, $tid), $life, ()));
+            if $idx < primary {
+                trace!(("edge", $src, Node::Surface($idx, $tid), $why, ()));
+            }
             if $idx < primary && seen_types.insert(($idx, $tid)) {
                 if let Some(ty) = aux[$idx].type_by_id.get(&$tid).copied() {
-                    for pi in ty.protocols.iter().chain(&ty.blanket_implementations) {
-                        for raw in pi.methods.iter().copied() {
+                    for (row, pi) in ty.protocols.iter().chain(&ty.blanket_implementations).enumerate() {
+                        for (slot, raw) in pi.methods.iter().copied().enumerate() {
                             if aux[$idx].desc_by_id.contains_key(&raw) {
-                                push_fn!($idx, raw);
+                                push_fn!($idx, raw, Node::Surface($idx, $tid), if row < ty.protocols.len() { "surface.protocol" } else { "surface.blanket" }, (row, pi.protocol.0, slot));
                             }
                         }
                     }
-                    if let Some(dfn) = ty.drop_fn {
-                        keep_glue!($idx, dfn);
-                    }
-                    if let Some(cfn) = ty.clone_fn {
-                        keep_glue!($idx, cfn);
+                    if (ty.drop_fn.is_some() || ty.clone_fn.is_some())
+                        && !seen_lifecycle.contains(&($idx, $tid))
+                    {
+                        keep_lifecycle_glue!($idx, $tid, ty);
                     }
                     if let Some(tname) = aux[$idx].module.get_string(ty.name) {
                         if methods_index[$idx].is_none() {
@@ -4744,13 +4788,19 @@ fn compute_merge_keep_sets_with_graph(
                             && let Some(fids) = map.get(tname)
                         {
                             for &fid in fids {
-                                push_fn!($idx, fid);
+                                push_fn!($idx, fid, Node::Surface($idx, $tid), "surface.name", tname);
                             }
                         }
                     }
                 }
+                // Every new primary surface visits its components before
+                // another body can run. Repeated requests need no second
+                // traversal. An auxiliary receiver has no local surface.
+                keep_type_lifecycle!($idx, $tid, true);
+            } else if $idx >= primary {
+                keep_type_lifecycle!($idx, $tid, false);
             }
-        };
+        }};
     }
 
     // Extra entries contribute implementation bodies only.  Index their
@@ -4804,15 +4854,18 @@ fn compute_merge_keep_sets_with_graph(
             && let Some(reg) = registered_by_entry.get(entry_name)
         {
             for fid in reg {
-                push_fn!(idx, *fid);
+                push_fn!(idx, *fid, Node::Root, "registered", ());
             }
         }
         if keep_all {
             for id in aux[idx].desc_by_id.keys() {
-                push_fn!(idx, *id);
+                push_fn!(idx, *id, Node::Root, "keep_all", ());
             }
         }
         let seed_tls = idx < primary || keep_all;
+        if seed_tls {
+            trace!(("edge", Node::Root, Node::Tls(idx), "seed.tls", ()));
+        }
         let named: Vec<u32> = aux[idx]
             .fn_name_by_id
             .iter()
@@ -4822,6 +4875,16 @@ fn compute_merge_keep_sets_with_graph(
             .map(|(fid, _)| *fid)
             .collect();
         for fid in named {
+            if let Some(probe) = &probe
+                && let Some(&key) = aux[idx].fn_name_by_id.get(&fid)
+            {
+                if seed_tls && key.starts_with("__tls_init_") {
+                    probe.emit(("edge", Node::Tls(idx), Node::F(idx, fid), "tls.init", ()));
+                }
+                if reached_names.contains(key) {
+                    probe.emit(("edge", Node::Root, Node::F(idx, fid), "reached.local", key));
+                }
+            }
             push_fn!(idx, fid);
         }
         // Demand-gated primary-entry retention (T0753 / T5583):
@@ -4844,7 +4907,7 @@ fn compute_merge_keep_sets_with_graph(
         for tid in glue_tids {
             if let Some(ty) = aux[idx].type_by_id.get(&tid).copied() {
                 if idx < primary {
-                    for pi in ty.protocols.iter().chain(&ty.blanket_implementations) {
+                    for (row, pi) in ty.protocols.iter().chain(&ty.blanket_implementations).enumerate() {
                         let proto_wanted = eager_primary_keep
                             || aux[idx]
                                 .type_by_id
@@ -4858,9 +4921,9 @@ fn compute_merge_keep_sets_with_graph(
                                             .is_some_and(|leaf| wanted.contains(leaf))
                                 });
                         if proto_wanted {
-                            for raw in pi.methods.iter().copied() {
+                            for (slot, raw) in pi.methods.iter().copied().enumerate() {
                                 if aux[idx].desc_by_id.contains_key(&raw) {
-                                    push_fn!(idx, raw);
+                                    push_fn!(idx, raw, Node::Root, if eager_primary_keep { "eager.protocol" } else { "wanted.protocol" }, (idx, tid, row >= ty.protocols.len(), row, pi.protocol.0, slot));
                                 }
                             }
                         }
@@ -4877,10 +4940,10 @@ fn compute_merge_keep_sets_with_graph(
                             )))
                 {
                     if let Some(dfn) = ty.drop_fn {
-                        keep_glue!(idx, dfn);
+                        keep_glue!(idx, dfn, Node::Root, "eager.drop", tid);
                     }
                     if let Some(cfn) = ty.clone_fn {
-                        keep_glue!(idx, cfn);
+                        keep_glue!(idx, cfn, Node::Root, "eager.clone", tid);
                     }
                 }
             }
@@ -4901,8 +4964,7 @@ fn compute_merge_keep_sets_with_graph(
             .map(|(tid, _)| *tid)
             .collect();
         for tid in wanted_tids {
-            keep_type_surface!(idx, tid);
-            keep_type_lifecycle!(idx, tid);
+            keep_type_surface!(idx, tid, Node::Root, "wanted.surface", "wanted.life");
         }
     }
     // STUB-STAGE-INSUITE-1: resolve seed names through the FULL
@@ -4915,7 +4977,7 @@ fn compute_merge_keep_sets_with_graph(
     // silently dropped and the target body stayed pruned.
     for name in reached_names.iter() {
         if let Some(&(eidx, efid)) = name_to_loc.get(name.as_str()) {
-            push_fn!(eidx, efid);
+            push_fn!(eidx, efid, Node::Root, "reached.lookup", name);
         }
     }
     // USER-CALLM seed (ARCHIVE-MERGE-MISSING-FN, task #24 leg 2): the
@@ -4952,7 +5014,7 @@ fn compute_merge_keep_sets_with_graph(
         };
         if let Some(locs) = locs {
             for &(eidx, fid) in locs {
-                push_fn!(eidx, fid);
+                push_fn!(eidx, fid, Node::Root, if dots == 0 { "wanted.bare" } else { "wanted.suffix" }, name);
             }
         }
     }
@@ -4968,7 +5030,7 @@ fn compute_merge_keep_sets_with_graph(
                     && function.parent_type == Some(*id)
                     && function.source_definition.is_some_and(|s| s.implementation_scope.is_some())
                 {
-                    push_fn!(idx, function.id.0);
+                    push_fn!(idx, function.id.0, Node::Root, "auxiliary.scalar", id.0);
                 }
             }
             continue;
@@ -4992,12 +5054,10 @@ fn compute_merge_keep_sets_with_graph(
                 .fn_name_by_id
                 .iter()
                 .filter(|(_fid, n)| {
-                    let segs: Vec<&str> = n.split('.').collect();
-                    if segs.len() < 2 {
+                    let Some((suffix, _)) = method_keys(n) else {
                         return false;
-                    }
-                    let owner = segs[segs.len() - 2];
-                    let method = segs[segs.len() - 1];
+                    };
+                    let Some((owner, method)) = suffix.split_once('.') else { return false };
                     let is_prim = tn::is_integer_type(owner)
                         || tn::is_float_type(owner)
                         || matches!(owner, "Bool" | "Char" | "Text" | "Unit");
@@ -5014,12 +5074,12 @@ fn compute_merge_keep_sets_with_graph(
                     core_hook
                         || wanted.contains(method)
                         || wanted.contains(**n)
-                        || wanted.contains(&format!("{owner}.{method}"))
+                        || wanted.contains(suffix)
                 })
                 .map(|(fid, _)| *fid)
                 .collect();
             for fid in prim_fids {
-                push_fn!(idx, fid);
+                push_fn!(idx, fid, Node::Root, if eager_primary_keep { "eager.scalar" } else { "primitive" }, has_fmt_demand);
             }
         }
     }
@@ -5042,34 +5102,39 @@ fn compute_merge_keep_sets_with_graph(
             );
         }
         let body = bodies.get(idx, &decoded[idx].0, aux[idx].module, desc)?;
-        visit_witness_owners(idx, aux[idx].module, &body.methods, &mut static_requests, |origin, scope, member| {
-            owners.witnesses.insert(Text::from(origin));
-            if let Some(candidates) = witnesses.get(&(scope, Text::from(member))) {
-                for &(target, id) in candidates {
-                    push_fn!(target, id);
+        visit_witness_owners(idx, fid, aux[idx].module, &body.methods, &mut static_requests,
+            probe.as_ref(), |source, origin, scope, member| {
+                trace!(("need", source, "witness", (origin, scope, member)));
+                owners.witnesses.insert(Text::from(origin));
+                if let Some(candidates) = witnesses.get(&(scope, Text::from(member))) {
+                    for &(target, id) in candidates {
+                        push_fn!(target, id, source, "witness", (origin, scope, member));
+                    }
                 }
-            }
-        });
+            });
         // Open calls acquire a receiver at specialization or at run time.
         // A named protocol parameter (&P) can carry only the qualified
         // dyn: selector. Its default bodies are materialized on each owner,
         // so looking up the literal suffix P.method would lose them.
         // A bound concrete receiver still uses its own implementation scope.
-        for method in &body.methods {
+        for (ordinal, method) in body.methods.iter().enumerate() {
             if method.open
                 && let Some(selector) = aux[idx].module.get_string(method.selector)
                     .and_then(|name| name.strip_prefix("dyn:"))
                 && let Some(candidates) = open_members.get_borrowed(selector)
-                && requested_members.insert(Text::from(selector))
             {
+                trace!(("edge", Node::Method(idx, fid, ordinal), Node::Open(selector), "request.open", ()));
+                if !requested_members.insert(Text::from(selector)) {
+                    continue;
+                }
                 for &(target, id) in candidates {
-                    push_fn!(target, id);
+                    push_fn!(target, id, Node::Open(selector), "open.member", ());
                 }
             }
         }
         for edge in &body.edges {
             match edge {
-                Edge::Direct(func_id) => {
+                Edge::Direct(func_id, kind) => {
                     if let Some(needle) = trace_needle.as_deref() {
                         let callee_desc = aux[idx]
                             .fn_name_by_id
@@ -5094,7 +5159,7 @@ fn compute_merge_keep_sets_with_graph(
                         }
                     }
                     if aux[idx].desc_by_id.contains_key(func_id) {
-                        push_fn!(idx, *func_id);
+                        push_fn!(idx, *func_id, Node::F(idx, fid), "direct.local", (*func_id, kind));
                     } else if let Some(name) =
                         aux[idx].external_name_by_id.get(func_id).copied()
                     {
@@ -5109,23 +5174,25 @@ fn compute_merge_keep_sets_with_graph(
                         let loc = name_to_loc.get(name).copied().or_else(|| {
                             // A suffix match may keep a homonym alive but cannot
                             // satisfy the external declaration's qualified edge.
+                            trace!(("need", Node::F(idx, fid), "direct", name));
                             owners.require_call(name);
                             let (suffix, _) = method_keys(name)?;
                             name_to_loc.get(suffix).copied()
                         });
                         if let Some((eidx, efid)) = loc {
-                            push_fn!(eidx, efid);
+                            push_fn!(eidx, efid, Node::F(idx, fid), if name_to_loc.contains_key(name) { "direct.external" } else { "direct.suffix" }, (*func_id, name, kind));
                         }
                     }
                 }
                 Edge::Construct(type_id) => {
-                    keep_type_surface!(idx, *type_id);
-                    keep_type_lifecycle!(idx, *type_id);
+                    keep_type_surface!(idx, *type_id, Node::F(idx, fid), "construct.surface", "construct.life");
                 }
                 Edge::Lifecycle(tid) => {
-                    keep_type_lifecycle!(idx, *tid);
+                    trace!(("edge", Node::F(idx, fid), Node::Life(idx, *tid), "lifecycle", ()));
+                    keep_type_lifecycle!(idx, *tid, false);
                 }
                 Edge::Tls => {
+                    trace!(("edge", Node::F(idx, fid), Node::Tls(idx), "tls.access", ()));
                     if !tls_seeded[idx] {
                         tls_seeded[idx] = true;
                         let init_fids: Vec<u32> = aux[idx]
@@ -5135,7 +5202,7 @@ fn compute_merge_keep_sets_with_graph(
                             .map(|(fid, _)| *fid)
                             .collect();
                         for init_fid in init_fids {
-                            push_fn!(idx, init_fid);
+                            push_fn!(idx, init_fid, Node::Tls(idx), "tls.init", ());
                         }
                     }
                 }
@@ -5152,13 +5219,12 @@ fn compute_merge_keep_sets_with_graph(
                     if let Some(raw) = aux[idx].module.get_string(method.selector) {
                         if let Some(targets) = auxiliary_methods.get_borrowed(raw) {
                             for &(entry, id) in targets {
-                                push_fn!(entry, id);
+                                push_fn!(entry, id, Node::Method(idx, fid, *index), "method.auxiliary", ());
                             }
                         }
                         if !method.open {
                             if let Some(tid) = method.head {
-                                keep_type_surface!(idx, tid.0);
-                                keep_type_lifecycle!(idx, tid.0);
+                                keep_type_surface!(idx, tid.0, Node::Method(idx, fid, *index), "receiver.surface", "receiver.life");
                                 // Narrow only bare method calls on concrete, non-wrapper,
                                 // primary-entry receivers whose exact `{Type}.{method}`
                                 // target actually exists in the index. Transparent deref
@@ -5197,7 +5263,7 @@ fn compute_merge_keep_sets_with_graph(
                                         && !locs.is_empty()
                                     {
                                         for &(eidx, efid) in locs {
-                                            push_fn!(eidx, efid);
+                                            push_fn!(eidx, efid, Node::Method(idx, fid, *index), "method.concrete", ());
                                         }
                                         continue;
                                     }
@@ -5235,7 +5301,7 @@ fn compute_merge_keep_sets_with_graph(
                                 }
                             }
                             for &(eidx, efid) in locs {
-                                push_fn!(eidx, efid);
+                                push_fn!(eidx, efid, Node::Method(idx, fid, *index), if name.contains('.') { "method.suffix" } else { "method.bare" }, ());
                             }
                         }
                     }
@@ -5325,6 +5391,16 @@ fn compute_merge_keep_sets_with_graph(
             );
         }
     }
+    if let Some(probe) = &probe {
+        for (idx, set) in keep.iter().enumerate() {
+            for &fid in set {
+                let descriptor = aux[idx].desc_by_id.get(&fid);
+                probe.emit(("kept", idx, fid, aux[idx].fn_name_by_id.get(&fid),
+                    descriptor.map(|f| f.bytecode_length), descriptor.and_then(|f| f.parent_type.map(|id| id.0))));
+            }
+        }
+        probe.finish(keep.iter().map(|set| set.len()).sum());
+    }
     Ok(decoded
         .iter()
         .enumerate()
@@ -5340,12 +5416,21 @@ fn compute_merge_keep_sets_with_graph(
 /// Slot ownership and receiver matching stay with the VBC importer.
 fn visit_witness_owners(
     entry: usize,
+    caller: u32,
     module: &VbcModule,
     methods: &[retention::Method],
     static_requests: &mut verum_common::Set<(usize, TypeId, StringId, Option<TypeId>)>,
-    mut require: impl FnMut(&str, [u8; 32], &str),
+    probe: Maybe<&retention_trace::Probe>,
+    mut require: impl FnMut(retention_trace::Node<'static>, &str, [u8; 32], &str),
 ) {
-    for method in methods {
+    use retention_trace::Node;
+    for (ordinal, method) in methods.iter().enumerate() {
+        let site = Node::Method(entry, caller, ordinal);
+        if let Some(trace) = probe {
+            trace.emit(("edge", Node::F(entry, caller), site, "method",
+                (method.selector.0, module.get_string(method.selector), method.head.map(|id| id.0),
+                    method.open, method.protocol.map(|(base, arity)| (base.0, arity)))));
+        }
         let head = method.head;
         let Some(name) = module.get_string(method.selector) else { continue };
         if let Some((base, arity)) = method.protocol
@@ -5363,8 +5448,14 @@ fn visit_witness_owners(
                 || !protocol.variants.iter().any(|slot| module.get_string(slot.name) == Some(member)
                     && slot.method_dispatch.is_some_and(|dispatch|
                         dispatch.receiver == verum_ast::method_dispatch::ReceiverKind::None))
-                || !static_requests.insert((entry, base, method.selector, head))
             {
+                continue;
+            }
+            let request = Node::Static(entry, base.0, method.selector.0, head.map(|id| id.0));
+            if let Some(trace) = probe {
+                trace.emit(("edge", site, request, "request.static", ()));
+            }
+            if !static_requests.insert((entry, base, method.selector, head)) {
                 continue;
             }
             // A default method may call a static member through an open
@@ -5378,7 +5469,7 @@ fn visit_witness_owners(
                 if let (Some(source), Some(applied)) = (&row.source_implementation, &row.application)
                     && applied.arguments.len() == arity
                 {
-                    require(source.origin_module(), applied.scope, member);
+                    require(request, source.origin_module(), applied.scope, member);
                 }
             }
             continue;
@@ -5416,7 +5507,7 @@ fn visit_witness_owners(
                     .iter()
                     .any(|v| module.get_string(v.name) == Some(member))
             {
-                require(source.origin_module(), application.scope, member);
+                require(site, source.origin_module(), application.scope, member);
             }
         }
     }
@@ -9641,6 +9732,10 @@ mod wanted_leaf_index_tests;
 #[cfg(test)]
 #[path = "../tests/archive/symbol_graph_declaring_owner.rs"]
 mod symbol_graph_declaring_owner_tests;
+
+#[cfg(test)]
+#[path = "../tests/archive/retention_trace.rs"]
+mod retention_trace_tests;
 
 #[cfg(test)]
 #[path = "../tests/archive/declared_function_bodies.rs"]

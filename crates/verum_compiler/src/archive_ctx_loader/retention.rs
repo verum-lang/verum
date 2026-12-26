@@ -4,9 +4,23 @@
 use super::{CtxLoadError, Instruction, List, Map, Maybe, StringId, TypeId, TypeRef, VbcModule};
 use verum_vbc::{VbcError, instruction::HeapSlotAction, module::FunctionDescriptor};
 
+/// Diagnostic provenance only. The VBC operand visitor remains the sole
+/// authority for the actual targets, including future instruction forms.
+#[derive(Clone, Copy, serde::Serialize)]
+pub(super) enum Callable {
+    Call,
+    Tail,
+    Generic,
+    Closure,
+    Generator,
+    Spawn,
+    Context,
+    Other,
+}
+
 #[derive(Clone)]
 pub(super) enum Edge {
-    Direct(u32),
+    Direct(u32, Callable),
     Construct(u32),
     Lifecycle(u32),
     Tls,
@@ -81,7 +95,17 @@ impl Body {
                 facts.lifecycle(type_ref);
             }
             for id in instruction.direct_callable_operands() {
-                facts.edges.push(Edge::Direct(*id));
+                let kind = match instruction {
+                    Instruction::Call { .. } => Callable::Call,
+                    Instruction::TailCall { .. } => Callable::Tail,
+                    Instruction::CallG { .. } => Callable::Generic,
+                    Instruction::NewClosure { .. } => Callable::Closure,
+                    Instruction::GenCreate { .. } => Callable::Generator,
+                    Instruction::Spawn { .. } => Callable::Spawn,
+                    Instruction::ProvideContextMethods { .. } => Callable::Context,
+                    _ => Callable::Other,
+                };
+                facts.edges.push(Edge::Direct(*id, kind));
             }
             match instruction {
                 Instruction::New { type_id, .. }
