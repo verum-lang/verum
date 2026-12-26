@@ -16,6 +16,52 @@
 // =============================================================================
 
 mount core.net.proxy.retry.{RetryBudget, RetryLayer, NonIdempotentPolicy};
+mount core.net.weft.service.{Layer};
+mount core.net.weft.handler.{WeftRequest, Handler};
+mount core.net.weft.error.{WeftError};
+mount core.net.http.{Method, Headers, Response, StatusCode};
+mount core.sync.atomic.{AtomicInt, MemoryOrdering};
+
+// Deterministic scripted handler for retry behavior verification.
+// kind: 0 = always 503, 1 = 503 until attempts >= succeed_on then 200,
+//       2 = Err(BadRequest) non-retryable, 3 = Err(UpstreamIo) retryable.
+type RetryScriptHandler is {
+    kind: Int,
+    succeed_on: Int,
+    attempts: Shared<AtomicInt>,
+};
+
+implement Handler for RetryScriptHandler {
+    type Error = WeftError;
+
+    async fn handle(&self, _req: WeftRequest) -> Result<Response, WeftError> {
+        let n = self.attempts.fetch_add(1, MemoryOrdering.AcqRel) + 1;
+        match self.kind {
+            0 => Result.Ok(Response.new(StatusCode.new(503))),
+            1 => {
+                if n >= self.succeed_on {
+                    Result.Ok(Response.new(StatusCode.new(200)))
+                } else {
+                    Result.Ok(Response.new(StatusCode.new(503)))
+                }
+            },
+            2 => Result.Err(WeftError.BadRequest("invalid payload".clone())),
+            _ => Result.Err(WeftError.UpstreamIo("connection reset".clone())),
+        }
+    }
+}
+
+fn get_req() -> WeftRequest {
+    WeftRequest.new(Method.Get, "/items".clone(), Maybe.None, Headers.new(), List.new())
+}
+
+fn post_req(with_key: Bool) -> WeftRequest {
+    let mut headers = Headers.new();
+    if with_key {
+        headers.append(&"idempotency-key", &"req-42");
+    }
+    WeftRequest.new(Method.Post, "/orders".clone(), Maybe.None, headers, List.new())
+}
 
 // =============================================================================
 // Active LOCK-IN pins
@@ -57,37 +103,117 @@ fn regression_retry_budget_admits_exactly_ceiling() {
 }
 
 // =============================================================================
-// Deferred — gated on module-public backoff helper + Handler mocks
+// Observed retry backoff, 503 retries, category gating, and idempotency keys
 // =============================================================================
 
-@ignore("RT-1: backoff_ms_for(attempt) is module-private (line 162). The formula 2^attempt × base capped at max cannot be directly pinned from a user test. Promote to public to land.")  // T5275
 @test
 fn regression_backoff_formula_capped_at_max() {
     // For backoff_base_ms=50, backoff_max_ms=5_000:
     //   attempt=1 -> 100, attempt=2 -> 200, attempt=3 -> 400,
     //   attempt=4 -> 800, attempt=5 -> 1600, attempt=6 -> 3200,
     //   attempt=7 -> 5000 (capped), attempt=8 -> 5000 (still capped).
-    let _l = RetryLayer.new(8);
-    assert(false);
+    let l = RetryLayer.new(8);
+    assert_eq(l.backoff_ms_for(1), 100);
+    assert_eq(l.backoff_ms_for(2), 200);
+    assert_eq(l.backoff_ms_for(3), 400);
+    assert_eq(l.backoff_ms_for(4), 800);
+    assert_eq(l.backoff_ms_for(5), 1_600);
+    assert_eq(l.backoff_ms_for(6), 3_200);
+    assert_eq(l.backoff_ms_for(7), 5_000);
+    assert_eq(l.backoff_ms_for(8), 5_000);
 }
 
-@ignore("RT-4: RetryHandler.handle with a mock Handler returning 503 should retry up to max_attempts then surface UpstreamIo error.")  // T5275
 @test
-fn regression_retry_handler_retries_on_503() {
-    let _l = RetryLayer.new(3);
-    assert(false);
+async fn regression_retry_handler_retries_on_503() {
+    // 1. Always-503 upstream exhausts all 3 attempts and surfaces UpstreamIo.
+    let attempts_fail = Shared.new(AtomicInt.new(0));
+    let h_fail = RetryLayer.new(3).with_backoff(0, 0).wrap(RetryScriptHandler {
+        kind: 0,
+        succeed_on: 99,
+        attempts: attempts_fail.clone(),
+    });
+    assert(h_fail.handle(get_req()).await is Result.Err(WeftError.UpstreamIo(_)));
+    assert_eq(attempts_fail.load(MemoryOrdering.Acquire), 3);
+
+    // 2. Transient 503 that recovers on attempt 3 succeeds with 200 OK.
+    let attempts_ok = Shared.new(AtomicInt.new(0));
+    let h_ok = RetryLayer.new(3).with_backoff(0, 0).wrap(RetryScriptHandler {
+        kind: 1,
+        succeed_on: 3,
+        attempts: attempts_ok.clone(),
+    });
+    let resp = h_ok.handle(get_req()).await.unwrap();
+    assert_eq(resp.status_code().code(), 200);
+    assert_eq(attempts_ok.load(MemoryOrdering.Acquire), 3);
+
+    // 3. Exhausted RetryBudget(1) caps retries to initial + 1 retry = 2 calls.
+    let attempts_budget = Shared.new(AtomicInt.new(0));
+    let h_budget = RetryLayer.new(5)
+        .with_backoff(0, 0)
+        .with_budget(RetryBudget.new(1))
+        .wrap(RetryScriptHandler {
+            kind: 0,
+            succeed_on: 99,
+            attempts: attempts_budget.clone(),
+        });
+    assert(h_budget.handle(get_req()).await is Result.Err(WeftError.UpstreamIo(_)));
+    assert_eq(attempts_budget.load(MemoryOrdering.Acquire), 2);
 }
 
-@ignore("RT-4: RetryLayer respects ErrorCategory.is_retryable — Permanent / Client / Security errors must NOT retry even within budget.")  // T5275
 @test
-fn regression_retry_handler_skips_non_retryable_category() {
-    let _l = RetryLayer.new(3);
-    assert(false);
+async fn regression_retry_handler_skips_non_retryable_category() {
+    // Client / Permanent errors (BadRequest -> ErrClient) must NOT retry even
+    // when max_attempts=4 and budget has ample capacity.
+    let attempts_client = Shared.new(AtomicInt.new(0));
+    let h_client = RetryLayer.new(4)
+        .with_backoff(0, 0)
+        .with_budget(RetryBudget.new(10))
+        .wrap(RetryScriptHandler {
+            kind: 2,
+            succeed_on: 99,
+            attempts: attempts_client.clone(),
+        });
+    assert(h_client.handle(get_req()).await is Result.Err(WeftError.BadRequest(_)));
+    assert_eq(attempts_client.load(MemoryOrdering.Acquire), 1);
+
+    // Contrast: UpstreamIo IS retryable and runs all 3 attempts.
+    let attempts_up = Shared.new(AtomicInt.new(0));
+    let h_up = RetryLayer.new(3).with_backoff(0, 0).wrap(RetryScriptHandler {
+        kind: 3,
+        succeed_on: 99,
+        attempts: attempts_up.clone(),
+    });
+    assert(h_up.handle(get_req()).await is Result.Err(WeftError.UpstreamIo(_)));
+    assert_eq(attempts_up.load(MemoryOrdering.Acquire), 3);
 }
 
-@ignore("RT-4: with_idempotency_key_retry — POST request carrying `idempotency-key` header retries; same request without header does not.")  // T5275
 @test
-fn regression_retry_idempotency_key_gates_post_retry() {
-    let _l = RetryLayer.new(3).with_idempotency_key_retry();
-    assert(false);
+async fn regression_retry_idempotency_key_gates_post_retry() {
+    let layer = RetryLayer.new(3).with_backoff(0, 0).with_idempotency_key_retry();
+
+    // Positive side: POST carrying `idempotency-key` header IS retried until 200.
+    let with_key = post_req(true);
+    assert(layer.would_retry(&with_key));
+    let attempts_keyed = Shared.new(AtomicInt.new(0));
+    let h_keyed = layer.wrap(RetryScriptHandler {
+        kind: 1,
+        succeed_on: 3,
+        attempts: attempts_keyed.clone(),
+    });
+    let resp = h_keyed.handle(with_key).await.unwrap();
+    assert_eq(resp.status_code().code(), 200);
+    assert_eq(attempts_keyed.load(MemoryOrdering.Acquire), 3);
+
+    // Negative side: POST without `idempotency-key` header does NOT retry (1 call).
+    let without_key = post_req(false);
+    assert(!layer.would_retry(&without_key));
+    let attempts_unkeyed = Shared.new(AtomicInt.new(0));
+    let h_unkeyed = layer.wrap(RetryScriptHandler {
+        kind: 1,
+        succeed_on: 3,
+        attempts: attempts_unkeyed.clone(),
+    });
+    let r503 = h_unkeyed.handle(without_key).await.unwrap();
+    assert_eq(r503.status_code().code(), 503);
+    assert_eq(attempts_unkeyed.load(MemoryOrdering.Acquire), 1);
 }

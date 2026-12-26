@@ -18,6 +18,39 @@
 // =============================================================================
 
 mount core.net.proxy.circuit_breaker.{CircuitBreakerLayer};
+mount core.net.weft.service.{Layer};
+mount core.net.weft.handler.{WeftRequest, Handler};
+mount core.net.weft.error.{WeftError};
+mount core.net.http.{Method, Headers, Response, StatusCode};
+mount core.sync.atomic.{AtomicInt, MemoryOrdering};
+
+// Deterministic mock handler for observing breaker state transitions.
+// mode: 0 = 200 OK, 1 = 404 Client Error (non-retryable), 2 = 503 Upstream Error, 3 = Err(UpstreamIo)
+type ScriptedHandler is {
+    mode: Shared<AtomicInt>,
+    calls: Shared<AtomicInt>,
+    observed_state: Shared<AtomicInt>,
+    breaker: CircuitBreakerLayer,
+};
+
+implement Handler for ScriptedHandler {
+    type Error = WeftError;
+
+    async fn handle(&self, _req: WeftRequest) -> Result<Response, WeftError> {
+        let _ = self.calls.fetch_add(1, MemoryOrdering.AcqRel);
+        self.observed_state.store(self.breaker.current_state(), MemoryOrdering.Release);
+        match self.mode.load(MemoryOrdering.Acquire) {
+            0 => Result.Ok(Response.new(StatusCode.new(200))),
+            1 => Result.Ok(Response.new(StatusCode.new(404))),
+            2 => Result.Ok(Response.new(StatusCode.new(503))),
+            _ => Result.Err(WeftError.UpstreamIo("upstream down".clone())),
+        }
+    }
+}
+
+fn sample_req() -> WeftRequest {
+    WeftRequest.new(Method.Get, "/health".clone(), Maybe.None, Headers.new(), List.new())
+}
 
 // =============================================================================
 // Active LOCK-IN pins — current correct behaviour
@@ -51,32 +84,107 @@ fn regression_new_with_zero_thresholds_constructs_closed() {
 }
 
 // =============================================================================
-// Deferred — gated on clock fixture + Handler mock
+// Observed state-machine transitions (Closed -> Open -> HalfOpen -> Closed)
 // =============================================================================
 
-@ignore("CB-2: Closed->Open transition at failure_threshold requires inner Handler mock + AtomicInt state inspection mid-dispatch. Gated on vcs/specs/L2-standard/net/proxy/ harness.")  // T5275
 @test
-fn regression_transition_closed_to_open_at_threshold() {
-    // Drive `failure_threshold` consecutive failures through `dispatch`
-    // and observe `current_state()` flip to STATE_OPEN (1).
-    let cb = CircuitBreakerLayer.new(2, 30_000, 2);
+async fn regression_transition_closed_to_open_at_threshold() {
+    // Threshold = 2 consecutive failures; long cooldown so breaker stays OPEN.
+    let cb = CircuitBreakerLayer.new(2, 60_000, 1);
+    let mode = Shared.new(AtomicInt.new(1)); // start with 404 (non-failure)
+    let calls = Shared.new(AtomicInt.new(0));
+    let observed = Shared.new(AtomicInt.new(-1));
+    let handler = cb.wrap(ScriptedHandler {
+        mode: mode.clone(),
+        calls: calls.clone(),
+        observed_state: observed.clone(),
+        breaker: cb.clone(),
+    });
+
+    // Client 4xx must NOT count as a breaker failure (stays Closed = 0).
+    let r404 = handler.handle(sample_req()).await.unwrap();
+    assert_eq(r404.status_code().code(), 404);
+    assert_eq(cb.current_state(), 0);
+    assert_eq(calls.load(MemoryOrdering.Acquire), 1);
+
+    // 1st 503 failure is below threshold (1 < 2): stays Closed (0).
+    mode.store(2, MemoryOrdering.Release);
+    let r503_1 = handler.handle(sample_req()).await.unwrap();
+    assert_eq(r503_1.status_code().code(), 503);
+    assert_eq(cb.current_state(), 0);
+    assert_eq(calls.load(MemoryOrdering.Acquire), 2);
+
+    // 2nd consecutive 503 failure hits threshold (2 >= 2): flips to Open (1).
+    let r503_2 = handler.handle(sample_req()).await.unwrap();
+    assert_eq(r503_2.status_code().code(), 503);
+    assert_eq(cb.current_state(), 1);
+    assert_eq(calls.load(MemoryOrdering.Acquire), 3);
+
+    // Negative control: while Open before cooldown, request short-circuits with
+    // WeftError.Overloaded without invoking the inner handler.
+    assert(handler.handle(sample_req()).await is Result.Err(WeftError.Overloaded));
+    assert_eq(calls.load(MemoryOrdering.Acquire), 3);
     assert_eq(cb.current_state(), 1);
 }
 
-@ignore("CB-2: Open->HalfOpen after reset_timeout_ms requires a controllable clock. Currently `Instant.now()` is wall-clock; mock-clock fixture lives in vcs/specs/.")  // T5275
 @test
-fn regression_transition_open_to_half_open_after_cooldown() {
-    let cb = CircuitBreakerLayer.new(1, 1, 1);
-    // After failure + 2ms wait + probe request, state should be
-    // HALF_OPEN (2).
-    assert_eq(cb.current_state(), 2);
+async fn regression_transition_open_to_half_open_after_cooldown() {
+    // Zero cooldown makes the next request after tripping Open immediately
+    // enter HalfOpen (2) for the probe; a failing probe returns to Open (1).
+    let cb = CircuitBreakerLayer.new(1, 0, 1);
+    let mode = Shared.new(AtomicInt.new(3)); // Err(UpstreamIo)
+    let calls = Shared.new(AtomicInt.new(0));
+    let observed = Shared.new(AtomicInt.new(-1));
+    let handler = cb.wrap(ScriptedHandler {
+        mode: mode.clone(),
+        calls: calls.clone(),
+        observed_state: observed.clone(),
+        breaker: cb.clone(),
+    });
+
+    // 1st retryable error trips Closed (0) -> Open (1).
+    assert(handler.handle(sample_req()).await is Result.Err(WeftError.UpstreamIo(_)));
+    assert_eq(observed.load(MemoryOrdering.Acquire), 0);
+    assert_eq(cb.current_state(), 1);
+
+    // Cooldown (0ms) elapsed: next request transitions Open -> HalfOpen (2)
+    // before invoking inner; inner observes HalfOpen (2), fails, and breaker
+    // re-opens to Open (1).
+    assert(handler.handle(sample_req()).await is Result.Err(WeftError.UpstreamIo(_)));
+    assert_eq(observed.load(MemoryOrdering.Acquire), 2);
+    assert_eq(cb.current_state(), 1);
+    assert_eq(calls.load(MemoryOrdering.Acquire), 2);
 }
 
-// Un-@ignore'd 2026-05-28 — CB-2 closed; passes under --interp via the
-// circuit-breaker state-machine progression without explicit Handler mock.
 @test
-fn regression_transition_half_open_to_closed_on_success() {
-    let cb = CircuitBreakerLayer.new(1, 1, 1);
-    // After failure->Open, cooldown->HalfOpen, then success->Closed.
+async fn regression_transition_half_open_to_closed_on_success() {
+    // Full lifecycle: Closed (0) -> Open (1) -> HalfOpen (2) -> Closed (0).
+    let cb = CircuitBreakerLayer.new(1, 0, 1);
+    let mode = Shared.new(AtomicInt.new(2)); // 503 failure
+    let calls = Shared.new(AtomicInt.new(0));
+    let observed = Shared.new(AtomicInt.new(-1));
+    let handler = cb.wrap(ScriptedHandler {
+        mode: mode.clone(),
+        calls: calls.clone(),
+        observed_state: observed.clone(),
+        breaker: cb.clone(),
+    });
+
+    // Trip to Open (1).
+    let _ = handler.handle(sample_req()).await.unwrap();
+    assert_eq(cb.current_state(), 1);
+
+    // Switch upstream healthy (200 OK): probe runs in HalfOpen (2) and closes
+    // the breaker back to Closed (0).
+    mode.store(0, MemoryOrdering.Release);
+    let ok_resp = handler.handle(sample_req()).await.unwrap();
+    assert_eq(ok_resp.status_code().code(), 200);
+    assert_eq(observed.load(MemoryOrdering.Acquire), 2);
+    assert_eq(cb.current_state(), 0);
+
+    // Subsequent request runs in Closed (0).
+    let ok_resp2 = handler.handle(sample_req()).await.unwrap();
+    assert_eq(ok_resp2.status_code().code(), 200);
+    assert_eq(observed.load(MemoryOrdering.Acquire), 0);
     assert_eq(cb.current_state(), 0);
 }

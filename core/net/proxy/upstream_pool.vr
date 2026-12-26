@@ -58,13 +58,13 @@ mount core.net.http.{HttpPoolConfig, PoolKey};
 
 /// An upstream origin. `scheme` is `"http"` or `"https"`.
 public type Upstream is {
-    scheme: Text,
-    host: Text,
-    port: Int,
+    public scheme: Text,
+    public host: Text,
+    public port: Int,
     /// Human-friendly label — logged, emitted as a metric label.
-    name: Text,
+    public name: Text,
     /// Weight used by weighted load balancers (§6 spec, typically 1..100).
-    weight: Int,
+    public weight: Int,
 };
 
 implement Upstream {

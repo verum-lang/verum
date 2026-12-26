@@ -57,41 +57,89 @@ fn regression_loadbalancer_three_variant_disjoint() {
 }
 
 // =============================================================================
-// Deferred — gated on UpstreamEntry mock harness
+// Observed load-balancer strategy transitions + boundary conditions
 // =============================================================================
 
-@ignore("LB-2: RoundRobin cycle invariant requires UpstreamEntry mock for healthy()=true. Construct N=3 entries, pick repeatedly, assert indices cycle 0,1,2,0,1,2 modulo cursor.")  // T5275
 @test
 fn regression_round_robin_cycles_through_indices() {
-    let upstreams: List<Upstream> = List.new();
+    let mut upstreams: List<Upstream> = List.new();
+    upstreams.push(Upstream.new("http".clone(), "10.0.0.1".clone(), 8080));
+    upstreams.push(Upstream.new("http".clone(), "10.0.0.2".clone(), 8080));
+    upstreams.push(Upstream.new("http".clone(), "10.0.0.3".clone(), 8080));
     let p = LbPool.new(LoadBalancer.RoundRobin, upstreams);
-    // Three sequential picks should return 0, 1, 2 (modulo n) when all
-    // entries are healthy.
-    assert(p.pick(0).is_some());
+
+    // Two full cycles over 3 independent healthy upstreams: 0, 1, 2, 0, 1, 2.
+    assert_eq(p.pick(0).unwrap(), 0);
+    assert_eq(p.pick(0).unwrap(), 1);
+    assert_eq(p.pick(0).unwrap(), 2);
+    assert_eq(p.pick(0).unwrap(), 0);
+    assert_eq(p.pick(0).unwrap(), 1);
+    assert_eq(p.pick(0).unwrap(), 2);
 }
 
-@ignore("LB-3: WeightedLeastConn picks the entry with the lowest score=(in_flight*1000)/weight. Requires in_flight atomic manipulation on UpstreamEntry.")  // T5275
 @test
 fn regression_weighted_least_conn_picks_lowest_score() {
-    let upstreams: List<Upstream> = List.new();
+    let mut upstreams: List<Upstream> = List.new();
+    upstreams.push(Upstream.new("http".clone(), "10.0.0.1".clone(), 8080).with_weight(1));
+    upstreams.push(Upstream.new("http".clone(), "10.0.0.2".clone(), 8080).with_weight(2));
     let p = LbPool.new(LoadBalancer.WeightedLeastConn, upstreams);
-    // With two entries (weight=1 each), the one with in_flight=0 should
-    // win over the one with in_flight=10.
-    assert(p.pick(0).is_some());
+
+    // Initially both have in_flight=0 -> tie goes to index 0 (score 0 vs 0).
+    assert_eq(p.pick(0).unwrap(), 0);
+
+    // Acquire 1 on upstream 0: score(0)=1000/1=1000 vs score(1)=0/2=0 -> picks 1.
+    p.entry(0).unwrap().mark_acquire();
+    assert_eq(p.pick(0).unwrap(), 1);
+
+    // Acquire 1 on upstream 1: score(0)=1000 vs score(1)=1000/2=500 -> still picks 1.
+    p.entry(1).unwrap().mark_acquire();
+    assert_eq(p.pick(0).unwrap(), 1);
+
+    // Acquire 2 more on upstream 1 (in_flight=3): score(1)=3000/2=1500 > score(0)=1000 -> picks 0.
+    p.entry(1).unwrap().mark_acquire();
+    p.entry(1).unwrap().mark_acquire();
+    assert_eq(p.pick(0).unwrap(), 0);
+
+    // Release 2 on upstream 1 (back to in_flight=1, score=500 < 1000) -> picks 1 again.
+    p.entry(1).unwrap().mark_release();
+    p.entry(1).unwrap().mark_release();
+    assert_eq(p.pick(0).unwrap(), 1);
 }
 
-@ignore("LB-2: scan_healthy skips unhealthy entries. With entries [healthy, unhealthy, healthy], RoundRobin picks index 0 then 2.")  // T5275
 @test
 fn regression_lb_pool_skips_unhealthy_upstreams() {
-    let upstreams: List<Upstream> = List.new();
+    let mut upstreams: List<Upstream> = List.new();
+    upstreams.push(Upstream.new("http".clone(), "10.0.0.1".clone(), 8080));
+    upstreams.push(Upstream.new("http".clone(), "10.0.0.2".clone(), 8080));
+    upstreams.push(Upstream.new("http".clone(), "10.0.0.3".clone(), 8080));
     let p = LbPool.new(LoadBalancer.RoundRobin, upstreams);
-    assert(p.pick(0).is_some());
+
+    // Mark middle upstream unhealthy: picks must skip index 1 (0, 2, 2 or 0, 2, 0).
+    p.entry(1).unwrap().health.mark_unhealthy();
+    assert(!p.entry(1).unwrap().healthy());
+    assert_eq(p.pick(0).unwrap(), 0); // start=0 -> 0
+    assert_eq(p.pick(0).unwrap(), 2); // start=1 (unhealthy) -> scans to 2
+    assert_eq(p.pick(0).unwrap(), 2); // start=2 -> 2
+    assert_eq(p.pick(0).unwrap(), 0); // start=0 -> 0
+
+    // Negative control: when ALL upstreams are unhealthy, pick() returns Maybe.None.
+    p.entry(0).unwrap().health.mark_unhealthy();
+    p.entry(2).unwrap().health.mark_unhealthy();
+    assert(p.pick(0).is_none());
+
+    // Recovering upstream 1 restores selection to index 1.
+    p.entry(1).unwrap().health.mark_healthy();
+    assert_eq(p.pick(0).unwrap(), 1);
 }
 
 @test
 fn regression_weighted_least_conn_zero_weight_clamps() {
-    let upstreams: List<Upstream> = List.new();
+    // Zero weight must clamp to scheduling_weight=1 without divide-by-zero panic.
+    let mut upstreams: List<Upstream> = List.new();
+    upstreams.push(Upstream.new("http".clone(), "10.0.0.1".clone(), 8080).with_weight(0));
+    upstreams.push(Upstream.new("http".clone(), "10.0.0.2".clone(), 8080).with_weight(0));
     let p = LbPool.new(LoadBalancer.WeightedLeastConn, upstreams);
-    // No divide-by-zero panic even when caller mis-sets weight=0.
-    assert(p.pick(0).is_none());
+    assert_eq(p.pick(0).unwrap(), 0);
+    p.entry(0).unwrap().mark_acquire();
+    assert_eq(p.pick(0).unwrap(), 1);
 }

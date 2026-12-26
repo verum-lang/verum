@@ -49,7 +49,7 @@ mount core.net.weft.error.{WeftError};
 /// Configured by `new(max_retries)`.
 public type RetryBudget is {
     remaining: Shared<AtomicInt>,
-    ceiling: Int,
+    public ceiling: Int,
 };
 
 implement RetryBudget {
@@ -83,10 +83,10 @@ implement RetryBudget {
 // =============================================================================
 
 public type RetryLayer is {
-    max_attempts: Int,
-    backoff_base_ms: Int,
-    backoff_max_ms: Int,
-    budget: Maybe<RetryBudget>,
+    public max_attempts: Int,
+    public backoff_base_ms: Int,
+    public backoff_max_ms: Int,
+    public budget: Maybe<RetryBudget>,
     /// Non-idempotent retry policy. The default `Disabled` matches
     /// pre-Phase-2 behaviour: only safe idempotent methods are
     /// retried, body or no body. The `WhenIdempotencyKeyed` mode
@@ -94,14 +94,14 @@ public type RetryLayer is {
     /// RFC-9110-style `Idempotency-Key` header (or an explicitly
     /// configured header name) — caller is responsible for
     /// server-side dedupe.
-    non_idempotent_policy: NonIdempotentPolicy,
+    public non_idempotent_policy: NonIdempotentPolicy,
 };
 
 /// How RetryLayer treats methods that aren't safe to replay by
 /// default (POST, PATCH, ...). See RFC 9110 §9.2.2.
 public type NonIdempotentPolicy is
       Disabled
-    | WhenIdempotencyKeyed { header_name: Text };
+    | WhenIdempotencyKeyed { public header_name: Text };
 
 implement RetryLayer {
     public fn new(max_attempts: Int) -> RetryLayer {
@@ -158,7 +158,7 @@ implement RetryLayer {
         }
     }
 
-    fn backoff_ms_for(&self, attempt: Int) -> Int {
+    public fn backoff_ms_for(&self, attempt: Int) -> Int {
         // attempt starts at 1 for the first retry.
         let exp = pow2(attempt);
         let v = exp * self.backoff_base_ms;

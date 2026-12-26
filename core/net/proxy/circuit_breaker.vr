@@ -113,6 +113,12 @@ implement CircuitBreakerLayer {
     }
 }
 
+implement Clone for CircuitBreakerLayer {
+    fn clone(&self) -> CircuitBreakerLayer {
+        CircuitBreakerLayer { state: self.state.clone() }
+    }
+}
+
 implement<H: Handler<Error = WeftError>> Layer<H> for CircuitBreakerLayer {
     type Wrapped = CircuitBreakerHandler<H>;
     fn wrap(&self, inner: H) -> CircuitBreakerHandler<H> {

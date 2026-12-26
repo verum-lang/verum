@@ -15,6 +15,10 @@
 // =============================================================================
 
 mount core.net.proxy.upstream_pool.{Upstream, UpstreamPool};
+mount core.net.http.{HttpPoolConfig};
+mount core.net.tcp.{TcpListener};
+mount core.net.addr.{Ipv4Addr, SocketAddr};
+mount core.async.timer;
 
 // =============================================================================
 // Active LOCK-IN pins
@@ -54,39 +58,90 @@ fn regression_upstream_eq_ignores_name_and_weight() {
 }
 
 // =============================================================================
-// Deferred — gated on socket harness + clock fixture
+// Observed loopback acquire, drop-reuse, close, and idle-timeout expiry
 // =============================================================================
 
-@ignore("UP-1: UpstreamPool.acquire requires TcpStream.connect against a loopback fixture. Currently every acquire would attempt real DNS+TCP. Gated on vcs/specs/L2-standard/net/proxy/.")  // T5275
 @test
-fn regression_acquire_returns_lease() {
-    let _pool = UpstreamPool.default();
-    let _u = Upstream.new("http".clone(), "127.0.0.1".clone(), 65535);
-    // pool.acquire(&u).await should return Result.Ok(ConnectionLease).
-    assert(false);
+async fn regression_acquire_returns_lease() {
+    let listener = TcpListener.bind(SocketAddr.new_v4(Ipv4Addr.localhost(), 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let pool = UpstreamPool.default();
+    let u = Upstream.new("http".clone(), "127.0.0.1".clone(), port);
+
+    let mut lease = pool.acquire(&u).await.unwrap();
+    let _ = lease.stream_mut();
+    let (_server_stream, _peer) = listener.accept().unwrap();
+    lease.close();
+    assert_eq(pool.idle_count(&u), 0);
+
+    // Negative control: acquiring against an unbound/closed loopback port fails cleanly.
+    let closed_listener = TcpListener.bind(SocketAddr.new_v4(Ipv4Addr.localhost(), 0)).unwrap();
+    let dead_port = closed_listener.local_addr().unwrap().port();
+    core.base.memory.drop(closed_listener);
+    let dead = Upstream.new("http".clone(), "127.0.0.1".clone(), dead_port);
+    assert(pool.acquire(&dead).await.is_err());
 }
 
-@ignore("UP-2: ConnectionLease drop returns the connection to its bucket. After acquire + drop + re-acquire, idle_count should reflect the reuse.")  // T5275
 @test
-fn regression_lease_drop_returns_to_pool() {
+async fn regression_lease_drop_returns_to_pool() {
+    let listener = TcpListener.bind(SocketAddr.new_v4(Ipv4Addr.localhost(), 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
     let pool = UpstreamPool.default();
-    let u = Upstream.new("http".clone(), "127.0.0.1".clone(), 65535);
-    // After acquire + drop, idle_count(&u) should be 1.
+    let u = Upstream.new("http".clone(), "127.0.0.1".clone(), port);
+    let other = Upstream.new("http".clone(), "127.0.0.1".clone(), port + 1);
+
+    {
+        let _lease = pool.acquire(&u).await.unwrap();
+        assert_eq(pool.idle_count(&u), 0);
+    }
+    // Dropping the lease returns the connection to `u`'s bucket only.
     assert_eq(pool.idle_count(&u), 1);
+    assert_eq(pool.idle_count(&other), 0);
+
+    // Drain the first server-side connection from accept queue.
+    let _accepted1 = listener.accept().unwrap();
+
+    // Second acquire reuses the idle connection (idle_count drops 1 -> 0) and
+    // does NOT open a second TCP connection to the listener.
+    let lease2 = pool.acquire(&u).await.unwrap();
+    assert_eq(pool.idle_count(&u), 0);
+    assert(listener.accept().is_err());
+    lease2.close();
 }
 
-@ignore("UP-2: ConnectionLease.close() drops without re-pooling. After acquire + close, idle_count(&u) stays at 0.")  // T5275
 @test
-fn regression_lease_close_does_not_return_to_pool() {
+async fn regression_lease_close_does_not_return_to_pool() {
+    let listener = TcpListener.bind(SocketAddr.new_v4(Ipv4Addr.localhost(), 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
     let pool = UpstreamPool.default();
-    let u = Upstream.new("http".clone(), "127.0.0.1".clone(), 65535);
+    let u = Upstream.new("http".clone(), "127.0.0.1".clone(), port);
+
+    let lease = pool.acquire(&u).await.unwrap();
+    let _server = listener.accept().unwrap();
+    lease.close();
     assert_eq(pool.idle_count(&u), 0);
 }
 
-@ignore("UP-1: Idle-timeout expiry — after acquire + drop + clock advance past idle_timeout_ms, next acquire opens a fresh socket. Requires clock fixture + socket harness.")  // T5275
 @test
-fn regression_idle_timeout_drops_stale_conns() {
-    let pool = UpstreamPool.default();
-    let u = Upstream.new("http".clone(), "127.0.0.1".clone(), 65535);
+async fn regression_idle_timeout_drops_stale_conns() {
+    let listener = TcpListener.bind(SocketAddr.new_v4(Ipv4Addr.localhost(), 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cfg = HttpPoolConfig.new().with_idle_timeout_ms(15);
+    let pool = UpstreamPool.new(cfg);
+    let u = Upstream.new("http".clone(), "127.0.0.1".clone(), port);
+
+    {
+        let _lease = pool.acquire(&u).await.unwrap();
+    }
+    let _server1 = listener.accept().unwrap();
+    assert_eq(pool.idle_count(&u), 1);
+
+    // Wait past idle_timeout_ms (15ms): next acquire discards the expired idle
+    // connection and dials a fresh socket (observed as a 2nd server accept).
+    timer.sleep_ms(30).await;
+    let lease2 = pool.acquire(&u).await.unwrap();
     assert_eq(pool.idle_count(&u), 0);
+    let _server2 = listener.accept().unwrap();
+    lease2.close();
 }

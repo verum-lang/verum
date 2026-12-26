@@ -90,11 +90,11 @@ public type RateLimiter is protocol {
 // =============================================================================
 
 public type TokenBucket is {
-    capacity:   UInt64,
+    public capacity:   UInt64,
     /// Tokens refilled per second.
-    rate_per_s: UInt64,
+    public rate_per_s: UInt64,
     /// Current reserve. ≤ capacity.
-    tokens:     UInt64,
+    public tokens:     UInt64,
     last:       Instant,
 };
 
@@ -152,9 +152,9 @@ implement RateLimiter for TokenBucket {
 // =============================================================================
 
 public type LeakyBucket is {
-    capacity:   UInt64,
-    rate_per_s: UInt64,
-    queued:     UInt64,
+    public capacity:   UInt64,
+    public rate_per_s: UInt64,
+    public queued:     UInt64,
     last:       Instant,
 };
 
@@ -218,12 +218,12 @@ implement RateLimiter for LeakyBucket {
 // =============================================================================
 
 public type SlidingWindow is {
-    limit:        UInt64,
-    window_ms:    UInt64,
+    public limit:        UInt64,
+    public window_ms:    UInt64,
     /// Time at which the current window started.
     window_start: Instant,
-    current:      UInt64,
-    previous:     UInt64,
+    public current:      UInt64,
+    public previous:     UInt64,
 };
 
 implement SlidingWindow {

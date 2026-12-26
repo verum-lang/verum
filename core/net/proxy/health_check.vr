@@ -91,17 +91,17 @@ public type HealthCheck is
     | Disabled
     /// Active HTTP probe; runs every `period_ms` and updates status.
     | Active {
-        period_ms: Int,
-        path: Text,                     // e.g. "/healthz"
-        timeout_ms: Int,
-        healthy_threshold: Int,         // successive OKs to mark healthy
-        unhealthy_threshold: Int,       // successive failures to mark unhealthy
+        public period_ms: Int,
+        public path: Text,                     // e.g. "/healthz"
+        public timeout_ms: Int,
+        public healthy_threshold: Int,         // successive OKs to mark healthy
+        public unhealthy_threshold: Int,       // successive failures to mark unhealthy
     }
     /// Passive: mark unhealthy after N consecutive live-traffic errors;
     /// re-probe after `recovery_interval_ms`.
     | Passive {
-        unhealthy_threshold: Int,
-        recovery_interval_ms: Int,
+        public unhealthy_threshold: Int,
+        public recovery_interval_ms: Int,
     };
 
 implement HealthCheck {

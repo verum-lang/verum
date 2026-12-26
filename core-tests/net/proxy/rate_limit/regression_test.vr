@@ -15,9 +15,10 @@
 // =============================================================================
 
 mount core.net.proxy.rate_limit.{
-    RateDecision, TokenBucket, LeakyBucket, SlidingWindow
+    RateDecision, RateLimiter, TokenBucket, LeakyBucket, SlidingWindow
 };
 mount core.time.duration.{Duration};
+mount core.time.instant.{Instant};
 
 // =============================================================================
 // Active LOCK-IN pins
@@ -58,27 +59,116 @@ fn regression_sliding_window_initial_counters_zero() {
 }
 
 // =============================================================================
-// Deferred — gated on Instant fixture / async harness
+// Observed deterministic timing + threshold boundary transitions
 // =============================================================================
 
-@ignore("RL-2: TokenBucket.try_admit semantics require a controllable Instant for refill. With capacity=10, rate=10/s, after 10 admits + 1s wait, the 11th should Admit.")  // T5275
 @test
 fn regression_token_bucket_refills_at_rate() {
-    let _tb = TokenBucket.new(10_u64, 10_u64);
-    // Admit 10 times, sleep 1s, admit 11th → should Admit not NotNow.
-    assert(false);
+    // capacity=10, rate=10/s: initial burst of 10 admits empties the bucket;
+    // 11th at t0 is rejected; +500ms refills 5 tokens; +2s caps at capacity=10.
+    let mut tb = TokenBucket.new(10_u64, 10_u64);
+    let t0 = Instant.now();
+    let mut i = 0;
+    while i < 10 {
+        assert(tb.try_admit(1_u64, t0.clone()) is RateDecision.Admit);
+        i = i + 1;
+    }
+    assert_eq(tb.tokens, 0_u64);
+    match tb.try_admit(1_u64, t0.clone()) {
+        RateDecision.NotNow(wait) => {
+            let w: Duration = wait;
+            assert(w.as_micros() >= 100_000);
+        },
+        RateDecision.Admit => panic("expected NotNow when bucket is empty"),
+    }
+
+    // Half-second advance -> 5 tokens refilled: 5 admits pass, 6th rejects.
+    let t1 = t0.add(Duration.from_millis(500));
+    let mut j = 0;
+    while j < 5 {
+        assert(tb.try_admit(1_u64, t1.clone()) is RateDecision.Admit);
+        j = j + 1;
+    }
+    assert(tb.try_admit(1_u64, t1.clone()) is RateDecision.NotNow(_));
+
+    // Long advance (+2s = 20 tokens raw) must clamp at capacity=10, not 20.
+    let t2 = t1.add(Duration.from_secs(2));
+    assert(tb.try_admit(1_u64, t2.clone()) is RateDecision.Admit);
+    assert_eq(tb.tokens, 9_u64);
 }
 
-@ignore("RL-2: LeakyBucket.try_admit drain semantics. After filling to capacity, sleeping `capacity/rate` seconds, then trying again should Admit.")  // T5275
 @test
 fn regression_leaky_bucket_drains_at_rate() {
-    let _lb = LeakyBucket.new(10_u64, 5_u64);
-    assert(false);
+    // capacity=10, rate=5/s: 10 admits fill queue to capacity; 11th rejects;
+    // +1s drains 5 slots (5 pass, 6th rejects); +3s drains completely to 0.
+    let mut lb = LeakyBucket.new(10_u64, 5_u64);
+    let t0 = Instant.now();
+    let mut i = 0;
+    while i < 10 {
+        assert(lb.try_admit(1_u64, t0.clone()) is RateDecision.Admit);
+        i = i + 1;
+    }
+    assert_eq(lb.queued, 10_u64);
+    match lb.try_admit(1_u64, t0.clone()) {
+        RateDecision.NotNow(wait) => {
+            let w: Duration = wait;
+            assert(w.as_micros() >= 200_000);
+        },
+        RateDecision.Admit => panic("expected NotNow when leaky bucket is full"),
+    }
+
+    // +1s at 5/s drains 5 -> queued drops to 5; 5 more pass, 6th rejects.
+    let t1 = t0.add(Duration.from_secs(1));
+    let mut j = 0;
+    while j < 5 {
+        assert(lb.try_admit(1_u64, t1.clone()) is RateDecision.Admit);
+        j = j + 1;
+    }
+    assert_eq(lb.queued, 10_u64);
+    assert(lb.try_admit(1_u64, t1.clone()) is RateDecision.NotNow(_));
+
+    // +3s drains 15 >= 10 -> clamps cleanly to 0, then admits cost=1 -> queued=1.
+    let t2 = t1.add(Duration.from_secs(3));
+    assert(lb.try_admit(1_u64, t2) is RateDecision.Admit);
+    assert_eq(lb.queued, 1_u64);
 }
 
-@ignore("RL-2: SlidingWindow rollover at window_ms. After `limit` admits in window N, the (limit+1)th in window N+1 should Admit (no carry-over above weighted prev).")  // T5275
 @test
 fn regression_sliding_window_rolls_over_at_window_ms() {
-    let _sw = SlidingWindow.new(5_u64, 1_000_u64);
-    assert(false);
+    // limit=5, window_ms=1000: 5 admits pass in window 0, 6th rejects.
+    let mut sw = SlidingWindow.new(5_u64, 1_000_u64);
+    let t0 = Instant.now();
+    let mut i = 0;
+    while i < 5 {
+        assert(sw.try_admit(1_u64, t0.clone()) is RateDecision.Admit);
+        i = i + 1;
+    }
+    assert_eq(sw.current, 5_u64);
+    assert(sw.try_admit(1_u64, t0.clone()) is RateDecision.NotNow(_));
+
+    // At exact rollover (t0 + 1000ms): previous=5, current=0, elapsed=0 ->
+    // weighted_prev = 5 so immediate burst at window boundary is still rejected.
+    let t1 = t0.add(Duration.from_millis(1_000));
+    assert(sw.try_admit(1_u64, t1.clone()) is RateDecision.NotNow(_));
+    assert_eq(sw.previous, 5_u64);
+    assert_eq(sw.current, 0_u64);
+
+    // Mid-window (t1 + 500ms): weighted_prev = 5 * 500 / 1000 = 2 ->
+    // exactly 3 admits pass (2 + 3 <= 5), 4th rejects.
+    let t_mid = t1.add(Duration.from_millis(500));
+    assert(sw.try_admit(1_u64, t_mid.clone()) is RateDecision.Admit);
+    assert(sw.try_admit(1_u64, t_mid.clone()) is RateDecision.Admit);
+    assert(sw.try_admit(1_u64, t_mid.clone()) is RateDecision.Admit);
+    assert(sw.try_admit(1_u64, t_mid.clone()) is RateDecision.NotNow(_));
+
+    // Skipping >= 2 full windows clears both previous and current -> full 5 admits pass.
+    let t_fresh = t_mid.add(Duration.from_millis(2_500));
+    let mut k = 0;
+    while k < 5 {
+        assert(sw.try_admit(1_u64, t_fresh.clone()) is RateDecision.Admit);
+        k = k + 1;
+    }
+    assert_eq(sw.previous, 0_u64);
+    assert_eq(sw.current, 5_u64);
+    assert(sw.try_admit(1_u64, t_fresh) is RateDecision.NotNow(_));
 }

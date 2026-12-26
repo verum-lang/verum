@@ -50,8 +50,8 @@ public type LoadBalancer is
 
 /// A concrete upstream entry with live counters the LB can read.
 public type UpstreamEntry is {
-    upstream: Upstream,
-    health: ProxyHealthStatus,
+    public upstream: Upstream,
+    public health: ProxyHealthStatus,
     in_flight: Shared<AtomicInt>,
 };
 

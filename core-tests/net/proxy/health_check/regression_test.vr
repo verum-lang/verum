@@ -15,8 +15,35 @@
 // =============================================================================
 
 mount core.net.proxy.health_check.{
-    ProxyHealthStatus, HealthCheck, HealthCheckError
+    ProxyHealthStatus, HealthCheck, HealthCheckError,
+    ActiveHealthChecker, HealthProbe,
 };
+mount core.net.proxy.upstream_pool.{Upstream};
+mount core.sync.atomic.{AtomicInt, MemoryOrdering};
+
+// Deterministic HealthProbe mock: mode 0 -> Ok(true), 1 -> Ok(false), 2 -> Err(Timeout).
+type ScriptedProbe is {
+    mode: Shared<AtomicInt>,
+    calls: Shared<AtomicInt>,
+};
+
+implement HealthProbe for ScriptedProbe {
+    async fn probe(
+        &self,
+        _upstream: &Upstream,
+        path: &Text,
+        timeout_ms: Int,
+    ) -> Result<Bool, HealthCheckError> {
+        assert_eq(*path, "/healthz");
+        assert_eq(timeout_ms, 500);
+        let _ = self.calls.fetch_add(1, MemoryOrdering.AcqRel);
+        match self.mode.load(MemoryOrdering.Acquire) {
+            0 => Result.Ok(true),
+            1 => Result.Ok(false),
+            _ => Result.Err(HealthCheckError.Timeout),
+        }
+    }
+}
 
 // =============================================================================
 // Active LOCK-IN pins
@@ -59,32 +86,114 @@ fn regression_health_check_error_eq_reflexive() {
 }
 
 // =============================================================================
-// Deferred — gated on HealthProbe mock + async harness
+// Observed active + passive health-check threshold transitions
 // =============================================================================
 
-@ignore("HC-1: ActiveHealthChecker.tick requires a HealthProbe mock impl. The protocol is async; in-tree HTTP probe lives in callers (line 289).")  // T5275
 @test
-fn regression_active_checker_tick_marks_unhealthy_after_threshold() {
-    // After `unhealthy_threshold` consecutive failed ticks, the bound
-    // ProxyHealthStatus.is_healthy() must flip to false.
-    let s = ProxyHealthStatus.new();
-    assert(!s.is_healthy());
+async fn regression_active_checker_tick_marks_unhealthy_after_threshold() {
+    let upstream_a = Upstream.new("http".clone(), "10.0.0.1".clone(), 8080);
+    let status_a = ProxyHealthStatus.new();
+    let status_b = ProxyHealthStatus.new(); // independent upstream must remain healthy
+    let cfg = HealthCheck.Active {
+        period_ms: 100,
+        path: "/healthz".clone(),
+        timeout_ms: 500,
+        healthy_threshold: 2,
+        unhealthy_threshold: 3,
+    };
+    let checker = ActiveHealthChecker.new(upstream_a, status_a.clone_handle(), cfg);
+    let mode = Shared.new(AtomicInt.new(1)); // failing probes
+    let calls = Shared.new(AtomicInt.new(0));
+    let probe = ScriptedProbe { mode: mode.clone(), calls: calls.clone() };
+
+    // Below threshold (fails 1 and 2 of 3): stays healthy.
+    assert_eq(checker.tick(&probe).await.unwrap(), false);
+    assert(status_a.is_healthy());
+    assert_eq(checker.tick(&probe).await.unwrap(), false);
+    assert(status_a.is_healthy());
+
+    // At threshold (3rd consecutive fail): flips unhealthy; peer B unaffected.
+    assert_eq(checker.tick(&probe).await.unwrap(), false);
+    assert(!status_a.is_healthy());
+    assert(status_b.is_healthy());
+    assert_eq(checker.probes_attempted(), 3);
+    assert_eq(checker.probes_ok(), 0);
+
+    // Transport error propagates without incrementing probes_ok().
+    mode.store(2, MemoryOrdering.Release);
+    assert(checker.tick(&probe).await is Result.Err(HealthCheckError.Timeout));
+    assert_eq(checker.probes_attempted(), 4);
+    assert_eq(checker.probes_ok(), 0);
+    assert(!status_a.is_healthy());
+
+    // Recovery: 1st OK below healthy_threshold (1 < 2) stays unhealthy; 2nd OK flips healthy.
+    mode.store(0, MemoryOrdering.Release);
+    assert_eq(checker.tick(&probe).await.unwrap(), true);
+    assert(!status_a.is_healthy());
+    assert_eq(checker.tick(&probe).await.unwrap(), true);
+    assert(status_a.is_healthy());
+    assert_eq(checker.probes_ok(), 2);
 }
 
 @test
-fn regression_active_checker_run_exits_on_stop() {
-    // Spawn run() into a nursery, call stop(), assert the loop exits
-    // within a bounded number of ticks.
-    let s = ProxyHealthStatus.new();
-    assert(s.is_healthy());
+async fn regression_active_checker_run_exits_on_stop() {
+    let upstream = Upstream.new("http".clone(), "10.0.0.2".clone(), 8080);
+    let status = ProxyHealthStatus.new();
+    let cfg = HealthCheck.Active {
+        period_ms: 1,
+        path: "/healthz".clone(),
+        timeout_ms: 500,
+        healthy_threshold: 1,
+        unhealthy_threshold: 1,
+    };
+    let checker = ActiveHealthChecker.new(upstream.clone(), status.clone_handle(), cfg);
+    let probe = ScriptedProbe {
+        mode: Shared.new(AtomicInt.new(0)),
+        calls: Shared.new(AtomicInt.new(0)),
+    };
+
+    // Calling stop() before run() guarantees immediate graceful exit with 0 ticks.
+    checker.stop();
+    assert(checker.run(&probe).await.is_ok());
+    assert_eq(checker.probes_attempted(), 0);
+    assert(status.is_healthy());
+
+    // Disabled config also exits immediately without probing.
+    let disabled = ActiveHealthChecker.new(upstream, status.clone_handle(), HealthCheck.Disabled);
+    assert(disabled.run(&probe).await.is_ok());
+    assert_eq(disabled.probes_attempted(), 0);
 }
 
-@ignore("HC-2: passive policy requires controllable clock for recovery_interval_ms expiry. After N failures + interval elapsed, status must re-probe.")  // T5275
 @test
 fn regression_passive_recovery_after_interval() {
     let h = HealthCheck.passive_default();
-    assert(h is HealthCheck.Passive);
-    // Live transition: failures > threshold -> unhealthy; clock ticks
-    // past recovery_interval_ms -> re-probe.
-    assert(false);
+    match &h {
+        HealthCheck.Passive { unhealthy_threshold, recovery_interval_ms } => {
+            assert_eq(*unhealthy_threshold, 5);
+            assert_eq(*recovery_interval_ms, 30_000);
+        },
+        _ => panic("expected HealthCheck.Passive"),
+    }
+
+    // Exercise Passive outcome transitions on independent upstreams:
+    // failing outcome marks upstream A unhealthy while upstream B stays healthy;
+    // subsequent OK outcome recovers upstream A and bumps probes_ok.
+    let status_a = ProxyHealthStatus.new();
+    let status_b = ProxyHealthStatus.new();
+    let checker = ActiveHealthChecker.new(
+        Upstream.new("http".clone(), "10.0.0.3".clone(), 8080),
+        status_a.clone_handle(),
+        h,
+    );
+    assert(status_a.is_healthy());
+    assert(status_b.is_healthy());
+
+    checker.record_outcome(false);
+    assert(!status_a.is_healthy());
+    assert(status_b.is_healthy());
+    assert_eq(checker.probes_ok(), 0);
+
+    checker.record_outcome(true);
+    assert(status_a.is_healthy());
+    assert_eq(checker.probes_ok(), 1);
 }
