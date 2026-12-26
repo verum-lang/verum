@@ -609,6 +609,8 @@ fn cubical_alias_preserves_the_kernel_marker_without_inventing_storage() {
 #[cfg(feature = "codegen")]
 #[test]
 fn real_cubical_glue_interface_keeps_its_dependent_telescope_on_wire() {
+    use verum_vbc::drop_plan::{self, DropPlan};
+
     let source = include_str!("../../../core/math/cubical.vr");
     let mut ast = Parser::new(source).parse_module().unwrap();
     ast.items
@@ -627,16 +629,36 @@ fn real_cubical_glue_interface_keeps_its_dependent_telescope_on_wire() {
         glue.alias_target_name.and_then(|id| loaded.get_string(id)),
         Some("@builtin_glue")
     );
-    let instantiated = TypeRef::Instantiated {
-        base: glue.id,
-        args: vec![TypeRef::Concrete(TypeId::INT)],
-    };
-    let error = verum_vbc::drop_plan::build(&loaded, &instantiated).unwrap_err();
-    assert!(error.contains("no resolved declaration target"), "{error}");
+    assert!(glue.alias_storage_target().is_none());
     let ItemKind::Type(source) = &ast.items[0].kind else {
         unreachable!()
     };
     assert_eq!(glue.source_declaration.as_ref(), Some(source));
+
+    // Retiring a graph ticket leaves its base alive even when that base
+    // would require cleanup as an owned value.
+    let base = glue.id;
+    let ticket = |carrier| TypeRef::Instantiated {
+        base,
+        args: vec![TypeRef::Concrete(carrier)],
+    };
+    assert!(matches!(
+        drop_plan::build(&loaded, &TypeRef::Concrete(TypeId::TEXT)).unwrap(),
+        DropPlan::Text
+    ));
+    for carrier in [TypeId::INT, TypeId::TEXT] {
+        let plan = drop_plan::build(&loaded, &ticket(carrier)).unwrap();
+        assert!(matches!(plan, DropPlan::Ignore), "{carrier:?}: {plan:?}");
+    }
+    let error = drop_plan::build(&loaded, &TypeRef::Concrete(base)).unwrap_err();
+    assert!(error.contains("generic arity"), "{error}");
+
+    // The same name and @builtin_glue marker alone grant no ownership rule.
+    let mut marker_only = loaded;
+    let alias = marker_only.types.iter_mut().find(|ty| ty.id == base).unwrap();
+    alias.source_declaration = None;
+    let error = drop_plan::build(&marker_only, &ticket(TypeId::INT)).unwrap_err();
+    assert!(error.contains("no resolved declaration target"), "{error}");
 }
 
 #[test]
