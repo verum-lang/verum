@@ -1092,50 +1092,31 @@ impl FromAttribute for VerifyAttr {
         let mut modes = List::new();
         let mut timeout_ms = Maybe::None;
 
-        match &attr.args {
-            Maybe::None => {
-                return Err(AttributeConversionError::invalid_args(
-                    "@verify requires a mode: proof, static, runtime, assume",
-                    attr.span,
-                ));
-            }
-            Maybe::Some(args) => {
-                for arg in args.iter() {
-                    // Check for mode identifier
-                    if let Ok(name) = extract_ident(arg) {
-                        if let Maybe::Some(m) = VerificationMode::from_str(name.as_str()) {
-                            modes.push(m);
-                            continue;
-                        }
-                    }
+        fn mode(expr: &Expr) -> Result<VerificationMode, AttributeConversionError> {
+            let name = extract_ident(expr)?;
+            VerificationMode::from_str(name.as_str()).ok_or_else(|| {
+                AttributeConversionError::invalid_args(
+                    format!("unknown verification mode '{name}'"),
+                    expr.span,
+                )
+            })
+        }
 
-                    // Check for array of modes: [proof, static, runtime]
-                    if let ExprKind::Array(crate::expr::ArrayExpr::List(arr)) = &arg.kind {
-                        for elem in arr.iter() {
-                            let name = extract_ident(elem)?;
-                            match VerificationMode::from_str(name.as_str()) {
-                                Maybe::Some(m) => modes.push(m),
-                                Maybe::None => {
-                                    return Err(AttributeConversionError::invalid_args(
-                                        format!(
-                                            "unknown verification mode '{}', expected: proof, static, runtime, assume",
-                                            name
-                                        ),
-                                        elem.span,
-                                    ));
-                                }
-                            }
-                        }
-                        continue;
-                    }
-
-                    // Check for timeout: N
-                    if let Some(timeout_expr) =
-                        extract_named_arg(std::slice::from_ref(arg), "timeout")
-                    {
-                        timeout_ms = Maybe::Some(extract_u64(timeout_expr)?);
-                    }
+        for arg in attr.args.iter().flatten() {
+            if let Some(timeout) = extract_named_arg(std::slice::from_ref(arg), "timeout") {
+                timeout_ms = Maybe::Some(extract_u64(timeout)?);
+            } else if let ExprKind::Array(crate::expr::ArrayExpr::List(items)) = &arg.kind {
+                if items.is_empty() {
+                    return Err(AttributeConversionError::invalid_args(
+                        "empty verification mode list",
+                        arg.span,
+                    ));
                 }
+                for item in items {
+                    modes.push(mode(item)?);
+                }
+            } else {
+                modes.push(mode(arg)?);
             }
         }
 

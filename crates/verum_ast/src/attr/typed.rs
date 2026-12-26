@@ -1834,6 +1834,20 @@ impl VerificationMode {
     }
 
     pub fn from_str(s: &str) -> Maybe<Self> {
+        // The spellings accepted by VerificationLevel::from_annotation
+        // retain their distinct strategies here, before level projection.
+        match s {
+            "quick" | "rapid" => return Maybe::Some(Self::Fast),
+            "robust" => return Maybe::Some(Self::Thorough),
+            "cross_validate" | "cross-validate" | "crossvalidate" => {
+                return Maybe::Some(Self::Certified);
+            }
+            "synthesis" | "synth" => return Maybe::Some(Self::Synthesize),
+            "complexity-typed" | "complexitytyped" => return Maybe::Some(Self::ComplexityTyped),
+            "coherent-static" | "coherentstatic" => return Maybe::Some(Self::CoherentStatic),
+            "coherent-runtime" | "coherentruntime" => return Maybe::Some(Self::CoherentRuntime),
+            _ => {}
+        }
         let mut i = 0;
         while i < Self::ALL.len() {
             let v = Self::ALL[i];
@@ -6753,10 +6767,7 @@ impl FrameworkTranslateAttr {
                 Some(Expr {
                     kind: ExprKind::Path(path),
                     ..
-                }) => path.segments.last().and_then(|seg| match seg {
-                    crate::ty::PathSegment::Name(ident) => Some(ident.name.clone()),
-                    _ => None,
-                }),
+                }) => path.as_ident().map(|ident| ident.name.clone()),
                 _ => None,
             }
         };

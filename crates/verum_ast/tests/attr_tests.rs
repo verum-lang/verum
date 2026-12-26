@@ -985,6 +985,35 @@ fn test_framework_translate_extracts_from_generic_attribute() {
 }
 
 #[test]
+fn test_framework_translate_rejects_qualified_endpoints() {
+    use verum_ast::ty::{Path, PathSegment};
+
+    let span = Span::default();
+    let qualified = |prefix, name| {
+        let mut path = Path::single(Ident::new(name, span));
+        path.segments.insert(0, prefix);
+        Expr::path(path)
+    };
+    for prefix in [
+        PathSegment::Name(Ident::new("local", span)),
+        PathSegment::Cog,
+        PathSegment::SelfValue,
+        PathSegment::Super,
+        PathSegment::Relative,
+    ] {
+        let mut both = build_framework_translate_attr("owl2_fs", "lurie_htt", "Bridge");
+        for (index, name) in ["owl2_fs", "lurie_htt"].into_iter().enumerate() {
+            let mut raw = build_framework_translate_attr("owl2_fs", "lurie_htt", "Bridge");
+            let arg = qualified(prefix.clone(), name);
+            both.args.as_mut().unwrap()[index] = arg.clone();
+            raw.args.as_mut().unwrap()[index] = arg;
+            assert_eq!(FrameworkTranslateAttr::from_attribute(&raw), Maybe::None);
+        }
+        assert_eq!(FrameworkTranslateAttr::from_attribute(&both), Maybe::None);
+    }
+}
+
+#[test]
 fn test_framework_translate_rejects_wrong_name() {
     let raw = build_framework_attr("lurie_htt", "HTT 6.2.2.7");
     assert!(matches!(
