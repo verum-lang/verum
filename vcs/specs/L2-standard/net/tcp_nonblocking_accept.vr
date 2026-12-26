@@ -1,0 +1,25 @@
+// @test: run
+// @tier: 0
+// @level: L2
+// @tags: net, tcp, nonblocking
+// @expected-exit: 0
+// @description: After set_nonblocking(true), accept() on an empty listener returns WouldBlock immediately instead of blocking.
+
+mount core.net.addr.{Ipv4Addr, SocketAddr};
+mount core.net.tcp.{TcpListener};
+mount core.io.IoErrorKind;
+
+fn main() {
+    let local = SocketAddr.new_v4(Ipv4Addr.localhost(), 0);
+    let listener = TcpListener.bind(local).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    match listener.accept() {
+        Result.Err(err) => {
+            assert(err.kind() is IoErrorKind.WouldBlock);
+        }
+        Result.Ok(_) => {
+            panic("non-blocking accept on an idle loopback listener must not return a peer");
+        }
+    }
+}
