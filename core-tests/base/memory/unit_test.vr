@@ -12,6 +12,7 @@
 // =============================================================================
 
 mount core.prelude.*;
+mount core.base.memory.{swap, replace, take};
 mount core.collections.list.List;
 
 // =============================================================================
@@ -62,15 +63,24 @@ fn test_shared_clone_shares_state() {
 
 @test
 fn test_cow_borrowed_initially() {
-    let original = "borrowed";
-    let cow: Cow<Text> = Cow.borrowed(&original);
-    assert_eq(&*cow, &original);
+    let original = "borrowed".to_text();
+    let owned: Text = {
+        let cow: Cow<Text> = Cow.borrowed(&original);
+        assert(cow.is_borrowed());
+        assert(!cow.is_owned());
+        assert_eq(*cow.as_ref(), "borrowed");
+        cow.into_owned()
+    };
+    assert_eq(owned, original);
 }
 
 @test
 fn test_cow_owned_construction() {
     let cow: Cow<Text> = Cow.owned("owned".to_text());
-    assert_eq(&*cow, &"owned");
+    assert(cow.is_owned());
+    assert(!cow.is_borrowed());
+    assert_eq(*cow.as_ref(), "owned");
+    assert_eq(cow.into_owned(), "owned");
 }
 
 // =============================================================================
@@ -136,7 +146,6 @@ type LeakedPair is { x: Int, y: Int };
 
 
 @test
-@ignore("Heap.leak refuses by design until T1189: the interpreter substitutes its own CBGR cell for Heap.new while the stdlib body expects the declared record Heap<T> { ptr, generation, epoch }, so reading its fields off the cell is out of bounds. The panic says exactly that and names the task -- a loud refusal, which is the honest behaviour. These three are the acceptance for it.")  // T5270
 fn test_heap_leak_returns_a_reference_to_the_same_value() {
     let h = Heap.new(1234);
     let r = h.leak();
@@ -144,7 +153,6 @@ fn test_heap_leak_returns_a_reference_to_the_same_value() {
 }
 
 @test
-@ignore("Heap.leak refuses by design until T1189: the interpreter substitutes its own CBGR cell for Heap.new while the stdlib body expects the declared record Heap<T> { ptr, generation, epoch }, so reading its fields off the cell is out of bounds. The panic says exactly that and names the task -- a loud refusal, which is the honest behaviour. These three are the acceptance for it.")  // T5270
 fn test_heap_leak_yields_a_writable_reference() {
     // `&mut T`, not `&T`: a version that handed back a read-only view
     // would still satisfy the read above.
@@ -155,7 +163,7 @@ fn test_heap_leak_yields_a_writable_reference() {
 }
 
 @test
-@ignore("Heap.leak refuses by design until T1189: the interpreter substitutes its own CBGR cell for Heap.new while the stdlib body expects the declared record Heap<T> { ptr, generation, epoch }, so reading its fields off the cell is out of bounds. The panic says exactly that and names the task -- a loud refusal, which is the honest behaviour. These three are the acceptance for it.")  // T5270
+@ignore("VBC codegen (source bodies) fails to resolve file-local nominal type LeakedPair in generic Heap<T>.leak() under --interp; passes on --aot (T6325).")  // T6325
 fn test_heap_leak_preserves_a_record_field_by_field() {
     // A scalar can survive a pointer that is off by a header; a record
     // read field by field cannot.
