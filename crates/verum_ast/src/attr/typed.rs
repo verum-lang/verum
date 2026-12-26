@@ -6645,10 +6645,7 @@ impl FrameworkAttr {
             Some(Expr {
                 kind: ExprKind::Path(path),
                 ..
-            }) => path.segments.last().and_then(|seg| match seg {
-                crate::ty::PathSegment::Name(ident) => Some(ident.name.clone()),
-                _ => None,
-            }),
+            }) => path.as_ident().map(|ident| ident.name.clone()),
             _ => None,
         };
         let citation: Option<Text> = match args.get(1) {

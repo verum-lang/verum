@@ -811,6 +811,36 @@ fn test_framework_attr_rejects_wrong_name() {
 }
 
 #[test]
+fn test_framework_attr_rejects_qualified_names_with_catalogue_tail() {
+    use verum_ast::ty::{Path, PathSegment};
+
+    let span = Span::default();
+    for prefix in [
+        PathSegment::Name(Ident::new("local", span)),
+        PathSegment::Cog,
+        PathSegment::SelfValue,
+        PathSegment::Super,
+        PathSegment::Relative,
+    ] {
+        // The parser can recover local::lurie_htt as a multi-segment path.
+        // Its final segment alone must never determine the framework.
+        let mut path = Path::single(Ident::new("lurie_htt", span));
+        path.segments.insert(0, prefix);
+        let mut raw = build_framework_attr("lurie_htt", "HTT 6.2.2.7");
+        raw.args.as_mut().unwrap()[0] = Expr::path(path);
+        assert_eq!(FrameworkAttr::from_attribute(&raw), Maybe::None, "{raw:?}");
+    }
+}
+
+#[test]
+fn test_framework_attr_keeps_unregistered_short_names() {
+    let raw = build_framework_attr("local_theory", "Section 2");
+    let fw = FrameworkAttr::from_attribute(&raw).expect("a single name is well formed");
+    assert_eq!(fw.name.as_str(), "local_theory");
+    assert_eq!(fw.citation.as_str(), "Section 2");
+}
+
+#[test]
 fn test_framework_attr_rejects_missing_args() {
     let raw = Attribute::new(Text::from("framework"), Maybe::None, Span::default());
     assert!(matches!(FrameworkAttr::from_attribute(&raw), Maybe::None));
