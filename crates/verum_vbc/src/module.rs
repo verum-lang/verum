@@ -307,14 +307,21 @@ pub enum EntryMain {
 pub struct TypeTable {
     entries: Vec<TypeDescriptor>,
     #[serde(skip)]
-    index: std::sync::OnceLock<TypeLookupIndex>,
+    index: std::sync::OnceLock<TypePositions>,
 }
 
 type ImplementationSyntax = Result<verum_common::Shared<verum_ast::decl::ImplDecl>, Text>;
 
 #[derive(Debug, Clone, Default)]
+struct TypePositions {
+    by_id: Map<TypeId, usize>,
+    // Keep the dispatch cache inside the ID snapshot. A concurrent clone
+    // can never observe a dispatch index without its matching positions.
+    dispatch: std::sync::OnceLock<TypeLookupIndex>,
+}
+
+#[derive(Debug, Clone, Default)]
 struct TypeLookupIndex {
-    by_id: HashMap<TypeId, usize>,
     by_name: Map<StringId, List<usize>>,
     // A linked scalar carrier can contain rows from both word declarations.
     word_rows: Map<TypeId, List<(usize, usize)>>,
@@ -335,7 +342,7 @@ impl TypeLookupIndex {
         }
     }
 
-    fn insert(&mut self, position: usize, descriptor: &TypeDescriptor) {
+    fn insert(&mut self, position: usize, descriptor: &TypeDescriptor, first_id: bool) {
         self.by_name.entry(descriptor.name).or_default().push(position);
         // Build this index before ID deduplication. Before finalization the
         // signed and unsigned declarations can occupy separate descriptors.
@@ -349,8 +356,7 @@ impl TypeLookupIndex {
                 }
             }
         }
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.by_id.entry(descriptor.id) {
-            entry.insert(position);
+        if first_id {
             for (row, implementation) in descriptor.protocols.iter().enumerate() {
                 if implementation.source_implementation.is_some() {
                     self.implementation_sources.insert((descriptor.id, row), Default::default());
@@ -364,12 +370,22 @@ impl TypeLookupIndex {
 }
 
 impl TypeTable {
-    fn lookup_index(&self) -> &TypeLookupIndex {
+    fn positions(&self) -> &TypePositions {
         self.index.get_or_init(|| {
-            let mut index = TypeLookupIndex::default();
-            index.by_id.reserve(self.entries.len());
+            let mut by_id = Map::with_capacity(self.entries.len());
             for (position, descriptor) in self.entries.iter().enumerate() {
-                index.insert(position, descriptor);
+                by_id.entry(descriptor.id).or_insert(position);
+            }
+            TypePositions { by_id, dispatch: Default::default() }
+        })
+    }
+
+    fn lookup_index(&self) -> &TypeLookupIndex {
+        let positions = self.positions();
+        positions.dispatch.get_or_init(|| {
+            let mut index = TypeLookupIndex::default();
+            for (position, descriptor) in self.entries.iter().enumerate() {
+                index.insert(position, descriptor, positions.by_id.get(&descriptor.id) == Some(&position));
             }
             index
         })
@@ -378,7 +394,11 @@ impl TypeTable {
     /// Append without discarding an already populated index.
     pub fn push(&mut self, descriptor: TypeDescriptor) {
         if let Some(index) = self.index.get_mut() {
-            index.insert(self.entries.len(), &descriptor);
+            let position = self.entries.len();
+            let first_id = *index.by_id.entry(descriptor.id).or_insert(position) == position;
+            if let Some(dispatch) = index.dispatch.get_mut() {
+                dispatch.insert(position, &descriptor, first_id);
+            }
         }
         self.entries.push(descriptor);
     }
@@ -1158,7 +1178,24 @@ impl VbcModule {
     /// The first descriptor declaring this ID. Descriptor IDs may be sparse,
     /// duplicated, or in the builtin range, and are never vector positions.
     pub fn type_index_by_id(&self, id: TypeId) -> Option<usize> {
-        self.types.lookup_index().by_id.get(&id).copied()
+        self.types.positions().by_id.get(&id).copied()
+    }
+
+    /// The decoded tables are complete. ID-only checks should not allocate
+    /// name, protocol or structural dispatch indexes. Builders still use
+    /// linear reads after mutation until they explicitly prepare a lookup.
+    pub(crate) fn prepare_decoded_ids(&self) {
+        // Amortize hashing over repeated lookups. A large, unused descriptor
+        // section or just one receiver does not justify a positions map.
+        const MIN_TYPES: usize = 64;
+        const MIN_RECEIVERS: usize = 32;
+        if self.types.len() < MIN_TYPES || self.functions.len() < MIN_RECEIVERS {
+            return;
+        }
+        let mut receivers = self.functions.iter().filter(|f| f.parent_type.is_some());
+        if receivers.nth(MIN_RECEIVERS - 1).is_some() {
+            self.types.positions();
+        }
     }
 
     /// Activates indexed reads for immutable VM modules. A builder that later

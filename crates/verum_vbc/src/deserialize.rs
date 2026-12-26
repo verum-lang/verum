@@ -110,6 +110,7 @@ impl DecodedModule {
 fn decode(data: &[u8]) -> VbcResult<DecodedModule> {
  let mut deserializer = Deserializer::new(data);
  let mut module = deserializer.deserialize()?;
+ module.prepare_decoded_ids();
  crate::callable_identity::validate_module(&module)
      .map_err(|message| VbcError::Deserialization(message.into_string()))?;
  crate::declaration_bindings_codec::validate_module(&module)
