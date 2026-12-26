@@ -36,6 +36,42 @@ fn consumer(target: &str) -> (String, VbcModule) {
     ("consumer".to_owned(), module)
 }
 #[test]
+fn method_keys_borrow_the_complete_receiver_and_member_segments() {
+    let mut module = VbcModule::new("primary".into());
+    for spelling in [
+        "outer.inner.Δείγμα.走る",
+        "Other.走る",
+        "outer.inner.Δείγμα.走",
+        "outer.inner.前Δείγμα.走る",
+        "走る",
+    ] {
+        let mut function = FunctionDescriptor::new(module.strings.intern(spelling));
+        function.id = FunctionId(module.functions.len() as u32);
+        function.instructions = Some(vec![Instruction::RetV]);
+        module.functions.push(function);
+    }
+    let decoded = [("primary".to_owned(), module)];
+    for (wanted, expected) in [
+        ("Δείγμα.走る", HashSet::from([0])),
+        ("Other.走る", HashSet::from([1])),
+        ("走る", HashSet::from([0, 1, 3])),
+        ("Δείγμα.走", HashSet::from([2])),
+        ("είγμα.走る", HashSet::new()),
+    ] {
+        let kept = compute_merge_keep_sets(
+            &decoded,
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::from([wanted.to_owned()]),
+            &mut RequiredArchiveOwners::default(),
+            decoded.len(),
+            false,
+        );
+        assert_eq!(kept["primary"], expected, "{wanted}");
+    }
+}
+
+#[test]
 fn named_external_glue_is_kept_by_exact_declaring_file_identity() {
     for reversed in [false, true] {
         let mut decoded = vec![owner("alpha"), owner("beta"), consumer("alpha.memory")];

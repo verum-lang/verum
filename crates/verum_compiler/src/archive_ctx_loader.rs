@@ -4321,13 +4321,13 @@ impl RequiredArchiveOwners {
 fn is_local_type_descriptor(
     entry_name: &str,
     ty: &verum_vbc::types::TypeDescriptor,
-    name_by_id: &HashMap<StringId, &str>,
+    module: &VbcModule,
     graph: Option<&SymbolGraph>,
 ) -> bool {
     let Some(origin_id) = ty.origin_module else {
         return true;
     };
-    let Some(origin) = name_by_id.get(&origin_id).copied() else {
+    let Some(origin) = module.get_string(origin_id) else {
         return true;
     };
     if origin.is_empty() {
@@ -4401,8 +4401,6 @@ fn compute_merge_keep_sets_with_graph(
 
     struct EntryAux<'m> {
         module: &'m VbcModule,
-        /// StringId → interned string.
-        name_by_id: HashMap<StringId, &'m str>,
         /// archive-local fn id → descriptor.
         desc_by_id: HashMap<u32, &'m FunctionDescriptor>,
         /// archive-local fn id → descriptor name.
@@ -4411,6 +4409,14 @@ fn compute_merge_keep_sets_with_graph(
         external_name_by_id: HashMap<u32, &'m str>,
         /// archive-local type id → descriptor.
         type_by_id: HashMap<u32, &'m TypeDescriptor>,
+    }
+
+    // Method lookup indexes the final two segments, including any empty
+    // segment. Both keys borrow the same spelling from the decoded module.
+    fn method_keys(name: &str) -> Option<(&str, &str)> {
+        let (prefix, method) = name.rsplit_once('.')?;
+        let start = prefix.rfind('.').map_or(0, |dot| dot + 1);
+        Some((&name[start..], method))
     }
 
     let mut aux: Vec<EntryAux<'_>> = Vec::with_capacity(decoded.len());
@@ -4465,44 +4471,38 @@ fn compute_merge_keep_sets_with_graph(
     // implementation bodies. Retain their full source selector only.
     // Publishing a short alias would enlarge unrelated dispatch sets.
     let mut auxiliary_methods = Map::<Text, List<(usize, u32)>>::new();
-    let mut methods_by_suffix2: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
-    let mut methods_by_bare: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
+    let mut methods_by_suffix2: HashMap<&str, List<(usize, u32)>> = HashMap::new();
+    let mut methods_by_bare: HashMap<&str, List<(usize, u32)>> = HashMap::new();
     for (idx, (_entry_name, module)) in decoded.iter().enumerate() {
-        let name_by_id: HashMap<StringId, &str> =
-            module.strings.iter().map(|(s, id)| (id, s)).collect();
+        // StringTable already owns the validated reverse index. Reuse it
+        // across owner waves instead of rehashing all strings on each pass.
         let mut desc_by_id: HashMap<u32, &FunctionDescriptor> =
             HashMap::with_capacity(module.functions.len());
         let mut fn_name_by_id: HashMap<u32, &str> =
             HashMap::with_capacity(module.functions.len());
         for f in &module.functions {
             desc_by_id.insert(f.id.0, f);
-            if let Some(n) = name_by_id.get(&f.name) {
-                fn_name_by_id.insert(f.id.0, *n);
-                let segs: Vec<&str> = n.split('.').collect();
+            if let Some(n) = module.get_string(f.name) {
+                fn_name_by_id.insert(f.id.0, n);
                 if idx >= primary && f.has_source_body && f.has_definition()
                     && f.source_receiver.is_some() && f.source_signature.is_some()
                     && let Some(origin) = f.origin_module.and_then(|id| module.get_string(id))
                     && !origin.is_empty()
                     && n.strip_prefix(origin).is_some_and(|tail| tail.starts_with('.'))
                 {
-                    auxiliary_methods.entry(Text::from(*n)).or_default().push((idx, f.id.0));
+                    auxiliary_methods.entry(Text::from(n)).or_default().push((idx, f.id.0));
                 }
-                if idx < primary && segs.len() >= 2 {
-                    let suffix2 =
-                        format!("{}.{}", segs[segs.len() - 2], segs[segs.len() - 1]);
-                    methods_by_suffix2.entry(suffix2).or_default().push((idx, f.id.0));
-                    methods_by_bare
-                        .entry(segs[segs.len() - 1].to_string())
-                        .or_default()
-                        .push((idx, f.id.0));
+                if idx < primary && let Some((suffix, method)) = method_keys(n) {
+                    methods_by_suffix2.entry(suffix).or_default().push((idx, f.id.0));
+                    methods_by_bare.entry(method).or_default().push((idx, f.id.0));
                 }
             }
         }
         let mut external_name_by_id: HashMap<u32, &str> =
             HashMap::with_capacity(module.external_function_names.len());
         for (fid, sid) in module.external_function_names.iter() {
-            if let Some(n) = name_by_id.get(sid) {
-                external_name_by_id.insert(fid.0, *n);
+            if let Some(n) = module.get_string(*sid) {
+                external_name_by_id.insert(fid.0, n);
             }
         }
         let mut type_by_id: HashMap<u32, &TypeDescriptor> =
@@ -4518,10 +4518,10 @@ fn compute_merge_keep_sets_with_graph(
             }
             // 2-segment `Type.method` suffix of deep promoted names
             // (`base.fmt.Formatter.new` → `Formatter.new`).
-            let segs: Vec<&str> = n.split('.').collect();
-            if segs.len() >= 3 {
-                let suffix = format!("{}.{}", segs[segs.len() - 2], segs[segs.len() - 1]);
-                name_to_loc.entry(suffix).or_insert((idx, *fid));
+            if let Some((suffix, _)) = method_keys(n)
+                && suffix.len() < n.len()
+            {
+                name_to_loc.entry(suffix.to_owned()).or_insert((idx, *fid));
             }
         }
         for function in &module.functions {
@@ -4535,7 +4535,6 @@ fn compute_merge_keep_sets_with_graph(
         }
         aux.push(EntryAux {
             module,
-            name_by_id,
             desc_by_id,
             fn_name_by_id,
             external_name_by_id,
@@ -4697,15 +4696,14 @@ fn compute_merge_keep_sets_with_graph(
                     if let Some(cfn) = ty.clone_fn {
                         keep_glue!($idx, cfn);
                     }
-                    if let Some(tname) = aux[$idx].name_by_id.get(&ty.name).copied() {
+                    if let Some(tname) = aux[$idx].module.get_string(ty.name) {
                         if methods_index[$idx].is_none() {
                             methods_index[$idx] = Some(build_methods_index(&aux[$idx]));
                         }
                         if let Some(map) = methods_index[$idx].as_ref()
                             && let Some(fids) = map.get(tname)
                         {
-                            let fids = fids.clone();
-                            for fid in fids {
+                            for &fid in fids {
                                 push_fn!($idx, fid);
                             }
                         }
@@ -4811,9 +4809,9 @@ fn compute_merge_keep_sets_with_graph(
                             || aux[idx]
                                 .type_by_id
                                 .get(&pi.protocol.0)
-                                .and_then(|pt| aux[idx].name_by_id.get(&pt.name))
+                                .and_then(|pt| aux[idx].module.get_string(pt.name))
                                 .is_some_and(|pname| {
-                                    wanted.contains(*pname)
+                                    wanted.contains(pname)
                                         || pname
                                             .rsplit('.')
                                             .next()
@@ -4834,7 +4832,7 @@ fn compute_merge_keep_sets_with_graph(
                             && is_local_type_descriptor(
                                 entry_name,
                                 ty,
-                                &aux[idx].name_by_id,
+                                aux[idx].module,
                                 graph,
                             )))
                 {
@@ -4856,9 +4854,9 @@ fn compute_merge_keep_sets_with_graph(
             .iter()
             .filter(|(_tid, ty)| {
                 aux[idx]
-                    .name_by_id
-                    .get(&ty.name)
-                    .is_some_and(|n| wanted.contains(*n))
+                    .module
+                    .get_string(ty.name)
+                    .is_some_and(|n| wanted.contains(n))
             })
             .map(|(tid, _)| *tid)
             .collect();
@@ -4903,7 +4901,7 @@ fn compute_merge_keep_sets_with_graph(
     const BARE_KEEP_FANOUT_CAP: usize = 8;
     for name in wanted.iter() {
         let dots = name.matches('.').count();
-        let locs: Option<&Vec<(usize, u32)>> = if dots == 0 {
+        let locs = if dots == 0 {
             methods_by_bare
                 .get(name.as_str())
                 .filter(|l| l.len() <= BARE_KEEP_FANOUT_CAP)
@@ -4913,8 +4911,7 @@ fn compute_merge_keep_sets_with_graph(
             None
         };
         if let Some(locs) = locs {
-            let locs = locs.clone();
-            for (eidx, fid) in locs {
+            for &(eidx, fid) in locs {
                 push_fn!(eidx, fid);
             }
         }
@@ -5114,21 +5111,8 @@ fn compute_merge_keep_sets_with_graph(
                         // A suffix match may keep a homonym alive but cannot
                         // satisfy the external declaration's qualified edge.
                         owners.require_call(name);
-                        let segs: Vec<&str> = name.split('.').collect();
-                        if segs.len() >= 3 {
-                            name_to_loc
-                                .get(
-                                    format!(
-                                        "{}.{}",
-                                        segs[segs.len() - 2],
-                                        segs[segs.len() - 1]
-                                    )
-                                    .as_str(),
-                                )
-                                .copied()
-                        } else {
-                            None
-                        }
+                        let (suffix, _) = method_keys(name)?;
+                        name_to_loc.get(suffix).copied()
                     });
                     if let Some((eidx, efid)) = loc {
                         push_fn!(eidx, efid);
@@ -5174,7 +5158,7 @@ fn compute_merge_keep_sets_with_graph(
                 // same-named method in the archive.
                 Instruction::CallM { method_id, .. } => {
                     if let Some(raw) =
-                        aux[idx].name_by_id.get(&StringId(*method_id)).copied()
+                        aux[idx].module.get_string(StringId(*method_id))
                     {
                         if let Some(targets) = auxiliary_methods.get_borrowed(raw) {
                             for &(entry, id) in targets {
@@ -5215,7 +5199,7 @@ fn compute_merge_keep_sets_with_graph(
                                         verum_vbc::types::TypeKind::Protocol
                                             | verum_vbc::types::TypeKind::Alias
                                     )
-                                    && let Some(tname) = aux[idx].name_by_id.get(&ty.name).copied()
+                                    && let Some(tname) = aux[idx].module.get_string(ty.name)
                                     && !matches!(
                                         tname,
                                         "Shared"
@@ -5231,10 +5215,10 @@ fn compute_merge_keep_sets_with_graph(
                                 {
                                     let bare = raw.strip_prefix("ctx:").unwrap_or(raw);
                                     let suffix2 = format!("{tname}.{bare}");
-                                    if let Some(locs) = methods_by_suffix2.get(&suffix2).cloned()
+                                    if let Some(locs) = methods_by_suffix2.get(suffix2.as_str())
                                         && !locs.is_empty()
                                     {
-                                        for (eidx, efid) in locs {
+                                        for &(eidx, efid) in locs {
                                             push_fn!(eidx, efid);
                                         }
                                         continue;
@@ -5247,14 +5231,8 @@ fn compute_merge_keep_sets_with_graph(
                             .or_else(|| raw.strip_prefix("static:"))
                             .or_else(|| raw.strip_prefix("ctx:"))
                             .unwrap_or(raw);
-                        let locs: Option<&Vec<(usize, u32)>> = if name.contains('.') {
-                            let segs: Vec<&str> = name.split('.').collect();
-                            let suffix2 = format!(
-                                "{}.{}",
-                                segs[segs.len() - 2],
-                                segs[segs.len() - 1]
-                            );
-                            methods_by_suffix2.get(&suffix2)
+                        let locs = if let Some((suffix, _)) = method_keys(name) {
+                            methods_by_suffix2.get(suffix)
                         } else {
                             methods_by_bare.get(name)
                         };
@@ -5278,8 +5256,7 @@ fn compute_merge_keep_sets_with_graph(
                                     e.1 += locs.len();
                                 }
                             }
-                            let locs = locs.clone();
-                            for (eidx, efid) in locs {
+                            for &(eidx, efid) in locs {
                                 push_fn!(eidx, efid);
                             }
                         }
@@ -5301,8 +5278,8 @@ fn compute_merge_keep_sets_with_graph(
         let mut kept_type_names: HashSet<&str> = HashSet::new();
         for (eidx, tid) in seen_types.iter() {
             if let Some(ty) = aux[*eidx].type_by_id.get(tid) {
-                if let Some(n) = aux[*eidx].name_by_id.get(&ty.name) {
-                    kept_type_names.insert(*n);
+                if let Some(n) = aux[*eidx].module.get_string(ty.name) {
+                    kept_type_names.insert(n);
                 }
             }
         }
