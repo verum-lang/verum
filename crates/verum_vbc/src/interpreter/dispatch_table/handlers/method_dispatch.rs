@@ -11,7 +11,6 @@
 use super::super::DispatchResult;
 use crate::instruction::{Reg, RegRange};
 use crate::interpreter::error::{InterpreterError, InterpreterResult};
-use crate::interpreter::bound_cache::Key as BoundMethodKey;
 use crate::interpreter::heap;
 use crate::interpreter::state::GeneratorId;
 use crate::interpreter::state::InterpreterState;
@@ -899,20 +898,9 @@ fn execute_method_call(
     if let Some(application) = &declared_receiver {
         let witnesses = call_witness_sidecar.as_deref().unwrap_or_default();
         let method = StringId(method_id);
-        let key = BoundMethodKey::new(
-            application, method, args.count, declared_protocol.as_ref(), witnesses,
-        );
-        if let Some(key) = key
-            && let Some(target) = state.bound_cache.lookup(&state.module, key)
-        {
-            return enter_resolved_method(state, target, receiver, receiver_reg, args, dst, None);
-        }
-        if let Some((target, arguments)) = state.bound_cache.resolve(
+        if let Some((target, arguments)) = state.bound_cache.dispatch(
             &state.module, application, method, args.count, declared_protocol.as_ref(), witnesses,
         ).map_err(|message| InterpreterError::InvalidBytecode { pc: instruction_pc as usize, message })? {
-            if let Some(key) = key && arguments.is_empty() {
-                state.bound_cache.record(&state.module, key, target);
-            }
             return enter_resolved_method(state, target, receiver, receiver_reg, args, dst,
                 (!arguments.is_empty()).then(|| arguments.into_boxed_slice()));
         }

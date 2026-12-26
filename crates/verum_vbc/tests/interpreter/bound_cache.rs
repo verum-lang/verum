@@ -1,5 +1,35 @@
 use super::*;
 
+#[test]
+fn closed_application_keys_keep_all_witnesses_and_never_truncate_types() {
+    let a = TypeRef::Concrete(TypeId::INT);
+    let b = TypeRef::Concrete(TypeId::BOOL);
+    let head = TypeId(500);
+    let pair = TypeRef::instantiated(head, [a.clone(), b.clone()]);
+    let nested = TypeRef::instantiated(head, [pair.clone()]);
+    let selector = StringId(39);
+    let make = |receiver: &TypeRef, protocol: Maybe<&TypeRef>, args: &[TypeRef]| {
+        Application::new(receiver, selector, 1, protocol, args)
+    };
+    let key = make(&pair, Some(&a), &[a.clone(), b.clone()]).unwrap();
+    for variant in [
+        make(&pair, Some(&a), &[b.clone(), a.clone()]),
+        make(&pair, None, &[a.clone(), b.clone()]),
+        make(&pair, Some(&b), &[a.clone(), b.clone()]),
+        make(&pair, Some(&a), &[a.clone()]),
+        make(&TypeRef::Concrete(head), Some(&a), &[a.clone(), b.clone()]),
+    ] {
+        assert_ne!(key, variant.unwrap());
+    }
+    assert!(make(&nested, None, &[]).is_none());
+    assert!(make(&pair, Some(&nested), &[]).is_none());
+    assert!(make(&pair, None, &[nested.clone()]).is_none());
+    let wide = [a.clone(), a.clone(), b];
+    assert!(make(&pair, None, &wide).is_none());
+    assert!(Specialization::new(key, FunctionId(0), &wide).is_none());
+    assert!(Specialization::new(key, FunctionId(0), &[nested]).is_none());
+}
+
 fn key(receiver: u32, selector: u32, arity: u8) -> Key {
     Key::new(
         &TypeRef::Concrete(TypeId(receiver)),
@@ -137,6 +167,70 @@ mod applied {
         assert_eq!(first.0, second.0);
         assert_ne!(first.1, second.1);
         assert_eq!((cache.owner_scans, cache.owner_hits), (1, 1));
+
+        // These receivers collide by design. Results must include a fresh
+        // ordered witness array even when the selected body is the same.
+        for (left, right, expected) in [
+            (TypeId::U8, TypeId::U32, &first),
+            (TypeId::U32, TypeId::U8, &second),
+            (TypeId::U8, TypeId::U32, &first),
+        ] {
+            let ty =
+                TypeRef::instantiated(pair, [TypeRef::Concrete(left), TypeRef::Concrete(right)]);
+            for _ in 0..2 {
+                let mut found = cache
+                    .dispatch(&image, &ty, selector, 0, None, &[])
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&found, expected);
+                found.1.clear();
+            }
+        }
+        assert_eq!(cache.application_hits, 3);
+    }
+
+    #[test]
+    fn complete_binding_never_bypasses_rejection_or_image_replacement() {
+        let mut image = Arc::new(reader());
+        let mut cache = BoundCache::default();
+        let head = named(&image, "Reader");
+        let receiver = TypeRef::Concrete(head);
+        let selector = image.strings.lookup("dyn:application.Mark.mark").unwrap();
+        let mark = named(&image, "Mark");
+        let int = TypeRef::instantiated(mark, [TypeRef::Concrete(TypeId::INT)]);
+        let boolean = TypeRef::instantiated(mark, [TypeRef::Concrete(TypeId::BOOL)]);
+        let mut compare = |module: &Arc<VbcModule>, protocol, arity, witnesses: &[TypeRef]| {
+            let expected =
+                module.try_applied_bound_method(&receiver, selector, arity, protocol, witnesses);
+            let found = cache.dispatch(module, &receiver, selector, arity, protocol, witnesses);
+            assert_eq!(found, expected);
+            found
+        };
+        let first = compare(&image, Some(&int), 0, &[]).unwrap().unwrap();
+        assert_eq!(
+            compare(&image, Some(&int), 0, &[]).unwrap(),
+            Some(first.clone())
+        );
+        assert!(compare(&image, Some(&int), 1, &[]).is_err());
+        assert!(compare(&image, Some(&int), 0, &[TypeRef::Concrete(TypeId::INT)]).is_err());
+        let second = compare(&image, Some(&boolean), 0, &[]).unwrap().unwrap();
+        assert_ne!(first.0, second.0);
+        assert_eq!(compare(&image, Some(&int), 0, &[]).unwrap(), Some(first));
+        let ty = Arc::make_mut(&mut image)
+            .types
+            .iter_mut()
+            .find(|ty| ty.id == head)
+            .unwrap();
+        let row = ty
+            .protocols
+            .iter_mut()
+            .find(|row| row.methods.first() == Some(&second.0.0))
+            .unwrap();
+        row.application.as_mut().unwrap().arguments = vec![TypeRef::Concrete(TypeId::INT)];
+        for _ in 0..2 {
+            assert!(compare(&image, Some(&int), 0, &[]).is_err());
+        }
+        assert_eq!(cache.application_hits, 1);
     }
 
     #[test]

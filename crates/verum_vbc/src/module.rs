@@ -2547,8 +2547,8 @@ impl VbcModule {
 
     /// Resolve a qualified protocol selector against the caller's actual type
     /// argument. Interpreted and specialized calls use the same declaration slot.
-    /// Only the declaration lookup can be memoized. Each alias or structural
-    /// head still needs independent selection, unification and ambiguity checks.
+    /// A cached declaration alone cannot select an implementation. Each alias
+    /// or structural head still requires unification and ambiguity checks.
     pub(crate) fn bound_protocol_method(
         &self, receiver: &TypeRef, method: StringId, argc: u8,
         applied: Option<&TypeRef>, method_arguments: &[TypeRef],

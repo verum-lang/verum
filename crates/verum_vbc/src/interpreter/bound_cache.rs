@@ -1,7 +1,10 @@
-//! Per-VM protocol declarations and fully resolved monomorphic calls.
+//! Per-VM protocol declarations and resolved calls for closed type applications.
+mod application;
+
 use crate::module::BoundMethodResult;
 use crate::types::{ProtocolId, StringId, TypeId, TypeRef};
 use crate::{FunctionId, VbcModule};
+use application::{Application, Specialization};
 use std::sync::{Arc, Weak};
 use verum_common::{List, Maybe};
 
@@ -16,7 +19,7 @@ fn slot(receiver: TypeId, selector: StringId, tag: u8) -> usize {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Key {
+struct Key {
     receiver: TypeId,
     selector: StringId,
     arity: u8,
@@ -26,7 +29,7 @@ impl Key {
     /// Only the concrete, witness-free form is completely described by
     /// these three IDs. Applied protocols and generic methods use the resolver.
     #[inline]
-    pub(super) fn new(
+    fn new(
         receiver: &TypeRef,
         selector: StringId,
         arity: u8,
@@ -65,6 +68,9 @@ pub(super) struct BoundCache {
     owner: Weak<VbcModule>,
     slots: List<Maybe<(Key, FunctionId)>>,
     members: List<Maybe<Member>>,
+    applications: List<Maybe<Specialization>>,
+    #[cfg(test)]
+    application_hits: usize,
     #[cfg(test)]
     owner_hits: usize,
     #[cfg(test)]
@@ -73,7 +79,7 @@ pub(super) struct BoundCache {
 
 impl BoundCache {
     #[inline]
-    pub(super) fn lookup(&self, module: &Arc<VbcModule>, key: Key) -> Maybe<FunctionId> {
+    fn lookup(&self, module: &Arc<VbcModule>, key: Key) -> Maybe<FunctionId> {
         if self.owner.as_ptr() != Arc::as_ptr(module) {
             return None;
         }
@@ -85,13 +91,14 @@ impl BoundCache {
         if self.owner.as_ptr() != Arc::as_ptr(module) {
             self.slots.clear();
             self.members.clear();
+            self.applications.clear();
             self.owner = Arc::downgrade(module);
         }
     }
 
     /// Record positive results only, after checking all candidate rows and
     /// confirming the chosen body requires no synthesized type arguments.
-    pub(super) fn record(&mut self, module: &Arc<VbcModule>, key: Key, target: FunctionId) {
+    fn record(&mut self, module: &Arc<VbcModule>, key: Key, target: FunctionId) {
         self.prepare(module);
         if self.slots.is_empty() {
             self.slots.resize(SLOTS, None);
@@ -99,10 +106,62 @@ impl BoundCache {
         self.slots[key.slot()] = Some((key, target));
     }
 
+    /// Called after dynamic receiver resolution and witness validation.
+    /// Only the selector result is reusable. Every call still enters a fresh
+    /// frame and transfers its own values, witnesses and access grants.
+    #[inline]
+    pub(super) fn dispatch(
+        &mut self,
+        module: &Arc<VbcModule>,
+        receiver: &TypeRef,
+        selector: StringId,
+        arity: u8,
+        applied: Maybe<&TypeRef>,
+        witnesses: &[TypeRef],
+    ) -> BoundMethodResult {
+        if let Some(key) = Key::new(receiver, selector, arity, applied, witnesses) {
+            if let Some(target) = self.lookup(module, key) {
+                return Ok(Some((target, Default::default())));
+            }
+            let found = self.resolve(module, receiver, selector, arity, applied, witnesses)?;
+            if let Some((target, arguments)) = &found
+                && arguments.is_empty()
+            {
+                self.record(module, key, *target);
+            }
+            return Ok(found);
+        }
+
+        let key = Application::new(receiver, selector, arity, applied, witnesses);
+        if let Some(key) = key
+            && self.owner.as_ptr() == Arc::as_ptr(module)
+            && let Some(Some(hit)) = self.applications.get(key.slot())
+            && hit.key == key
+        {
+            #[cfg(test)]
+            {
+                self.application_hits += 1;
+            }
+            return Ok(Some((hit.target, hit.arguments().collect())));
+        }
+        let found = self.resolve(module, receiver, selector, arity, applied, witnesses)?;
+        if let Some(key) = key
+            && let Some((target, arguments)) = &found
+            && let Some(entry) = Specialization::new(key, *target, arguments)
+        {
+            self.prepare(module);
+            if self.applications.is_empty() {
+                self.applications.resize(SLOTS, None);
+            }
+            self.applications[key.slot()] = Some(entry);
+        }
+        Ok(found)
+    }
+
     /// The selector names both the qualifier and member in this module. Cache
     /// only their unique declaration for this exact nominal step. The actual
     /// implementation and all type arguments are resolved on every call.
-    pub(super) fn resolve(
+    fn resolve(
         &mut self,
         module: &Arc<VbcModule>,
         receiver: &TypeRef,
