@@ -38,6 +38,37 @@ def wave(reverse=False):
 
 
 class RetentionReport(unittest.TestCase):
+    def test_only_exclusive_construction_of_the_declaring_type_counts(self):
+        # The protocol edge is removed from the fixture, as is the self-edge.
+        records = [row for row in wave() if row[0] != "edge" or (
+            row[3] != "surface.protocol" and row[1] != {"F": [0, 7]})]
+
+        def leaves(extra=()):
+            result = report(complete(records + list(extra)), construction=True)
+            return result["construction_leaves"]
+
+        self.assertEqual(leaves(), [(0, 7, "A.finish", 4, 1)])
+        surface, method = {"Surface": [0, 1]}, {"F": [0, 7]}
+        for source, target, reason in [
+            ("Root", method, "registered"),
+            ("Root", surface, "wanted.surface"),
+            ({"F": [1, 5]}, surface, "receiver.surface"),
+            (surface, method, "surface.protocol"),
+            (surface, method, "surface.blanket"),
+            (method, method, "direct.local"),
+            ({"F": [0, 5]}, method, "future.reason"),
+        ]:
+            with self.subTest(reason=reason):
+                detail = [7, "Call"] if reason.startswith("direct.") else None
+                self.assertEqual(leaves([["edge", source, target, reason, detail]]), [])
+        records[-1][-1] = 2
+        self.assertEqual(leaves(), [])
+        records[-1][-1] = 1
+        records[-2][3] = "A.finish"
+        self.assertEqual(leaves(), [])
+        records[0][-1] = "supplemental"
+        self.assertRaises(ValueError, leaves)
+
     def test_first_visitor_can_change_without_changing_canonical_paths(self):
         a, b = (report(complete(wave(reverse)), {"A.finish"}) for reverse in (False, True))
         self.assertNotEqual(a["actual_admission"], b["actual_admission"])

@@ -5,6 +5,8 @@ Run python3 -B retention_report.py DIR/keep-*.jsonl [--watch Qualified.method].
 Only complete waves are accepted. Do not time an observed build. Counts are
 archive-local bodies and source bytecode lengths, before linker merge. Cutting
 edges in the report measures reachability, not permission to remove code.
+Use --construction-leaves on a final primary wave for the independent
+archive_retention_obligations check. It also needs the linked VBC.
 """
 import argparse
 import hashlib
@@ -40,7 +42,41 @@ def node(value):
     return kind, *ids
 
 
-def report(records, watches=()):
+def construction_leaves(primary, kept, arcs):
+    """Find single-cause leaves without hypothesizing any removed callers.
+
+    Each candidate has just one predecessor in the entire retained graph.
+    That predecessor is its own type, required exclusively by construction.
+    This deliberately excludes self-supporting cycles and ambiguous owners.
+    """
+    observed, other, constructors, names = set(), set(), set(), set()
+    for src, targets in arcs.items():
+        for label, dst in targets:
+            if dst[0] == "Surface":
+                if label == "construct.surface" and src[0] == "F":
+                    constructors.add(dst)
+                else:
+                    observed.add(dst)
+            if dst[0] == "F":
+                parent = kept[dst][2]
+                if (label == "surface.name" and parent is not None
+                        and src == ("Surface", dst[1], parent)):
+                    names.add(dst)
+                else:
+                    other.add(dst)
+    unique = Counter(name for name, _, _ in kept.values())
+    result = []
+    for key in sorted(names - other):
+        _, entry, fid = key
+        name, size, parent = kept[key]
+        owner = ("Surface", entry, parent)
+        if (entry < primary and owner in constructors and owner not in observed
+                and name and unique[name] == 1 and size):
+            result.append((entry, fid, name, size, parent))
+    return result
+
+
+def report(records, watches=(), *, construction=False):
     owners, actual, kept = {}, {}, {}
     arcs = defaultdict(Counter)
     incoming = defaultdict(Counter)
@@ -163,7 +199,7 @@ def report(records, watches=()):
                                 canonical_path=path(key), incoming=incoming[key]))
     surfaces = sum(k[0] == "Surface" for k in first)
     repeated = sum(edges[tag] for tag in ("construct.surface", "wanted.surface", "receiver.surface"))
-    return dict(schema=header[0], pid=pid, wave=wave, phase=phase, primary=primary,
+    result = dict(schema=header[0], pid=pid, wave=wave, phase=phase, primary=primary,
                 keep_all=keep_all, owners=owners, census=stats(kept), calls=calls,
                 topology_sha256=digest.hexdigest(), edges=edges, needs=needs,
                 repeated_surface_requests=repeated - surfaces,
@@ -172,6 +208,10 @@ def report(records, watches=()):
                 canonical_admission=Counter(first[k][1] for k in kept),
                 unreachable_if_edges_ignored={"+".join(g): delta(omit=g) for g in groups},
                 watch=watched, watched_name_edges_ignored=delta(cuts=cuts) if cuts else None)
+    if construction:
+        require(not keep_all and phase == "primary", "need a pruned primary owner wave")
+        result["construction_leaves"] = construction_leaves(primary, kept, arcs)
+    return result
 
 
 def read(path):
@@ -185,6 +225,7 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("files", nargs="+", type=Path)
     cli.add_argument("--watch", action="append", default=[])
+    cli.add_argument("--construction-leaves", action="store_true")
     args = cli.parse_args()
     for file in args.files:
-        print(canonical(report(read(file), set(args.watch))))
+        print(canonical(report(read(file), set(args.watch), construction=args.construction_leaves)))
