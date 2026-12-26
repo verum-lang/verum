@@ -280,7 +280,7 @@ pub(in super::super) fn alloc_variant_into(
     // type_id is not". Prefer `alloc_variant_into_with_type_id`
     // when the codegen knows the parent sum-type id.
     let synthetic_id = verum_common::layout::synthetic_variant_type_id(tag);
-    alloc_variant_into_with_type_id(state, dst, tag, field_count, TypeId(synthetic_id))
+    alloc_variant_into_with_type_id(state, dst, tag, field_count, TypeId(synthetic_id)).map(|_| ())
 }
 
 /// Same as `alloc_variant_into` but the caller supplies the concrete
@@ -298,12 +298,12 @@ pub(in super::super) fn alloc_variant_into_with_type_id(
     tag: u32,
     field_count: u32,
     type_id: TypeId,
-) -> InterpreterResult<()> {
+) -> InterpreterResult<heap::Object> {
     let obj = state.heap.alloc_variant(type_id, tag, field_count)?;
     state.record_allocation();
 
     state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
-    Ok(())
+    Ok(obj)
 }
 
 /// SetVariantData (0x87) - Set a field in a variant's payload.
@@ -377,6 +377,7 @@ pub(in super::super) fn handle_get_variant_data(
         state.set_reg(dst, Value::nil());
     }
 
+    crate::interpreter::transient::consumed(state, variant_reg, variant, 1);
     Ok(DispatchResult::Continue)
 }
 
@@ -539,6 +540,7 @@ pub(in super::super) fn handle_match_tag(
         );
     }
     state.set_reg(dst, Value::from_bool(matches));
+    crate::interpreter::transient::consumed(state, value_reg, value, 0);
     Ok(DispatchResult::Continue)
 }
 

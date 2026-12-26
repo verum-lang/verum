@@ -199,7 +199,7 @@ impl RegisterFile {
     }
 
     #[inline(always)]
-    fn direct_access(&self) -> bool {
+    pub(super) fn direct_access(&self) -> bool {
         debug_assert!(!self.direct_access || self.flat_slots());
         self.direct_access
     }

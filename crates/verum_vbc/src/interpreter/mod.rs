@@ -95,6 +95,7 @@ mod bound_cache;
 mod registers;
 pub mod script_engine;
 mod stack;
+mod transient;
 mod static_scalars;
 mod state;
 pub(crate) mod task_pool;

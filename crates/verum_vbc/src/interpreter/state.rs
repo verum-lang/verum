@@ -477,6 +477,8 @@ pub struct InterpreterState {
     pub(super) conventions: super::dispatch_table::conventions::Conventions,
     /// Bounded monomorphic typed closure plans. No value or heap authority.
     pub(super) typed_call: Option<Box<super::dispatch_table::handlers::typed_calls::Plan>>,
+    /// Single-use ownership evidence for locally consumed scalar sums.
+    pub(super) transient: super::transient::Sites,
     /// Direct calls and intercept classifications belong to one linked image.
     pub(super) direct_calls: super::dispatch_table::handlers::direct_calls::Sites,
 
@@ -2957,6 +2959,7 @@ impl InterpreterState {
             conventions: Default::default(),
             typed_call: None,
             direct_calls: Default::default(),
+            transient: Default::default(),
             modules,
             host_globals: HashMap::new(),
             host_call_ctx: None,
@@ -3621,6 +3624,7 @@ impl InterpreterState {
         self.conventions = Default::default();
         self.typed_call = None;
         self.direct_calls = Default::default();
+        self.transient.leave(false);
         // An interrupted prefix or Deref retry belongs to the old frame.
         self.pending_call_witness = None;
         self.pending_deref_receiver = None;

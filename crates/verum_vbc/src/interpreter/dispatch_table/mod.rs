@@ -1331,7 +1331,9 @@ fn dispatch_loop_outcome(
     }
     let may_suspend = state.task_may_suspend;
     if entry_depth > 0 { state.task_may_suspend = false; }
+    let enabled = state.transient.enter(entry_depth, &state.module);
     let result = dispatch_until_return_inner(state, entry_depth, preserve_throw);
+    state.transient.leave(enabled);
     state.task_may_suspend = may_suspend;
     state.dispatch_deadline = saved;
     // A fault can leave a handler's frame without executing a Return.
@@ -1436,6 +1438,7 @@ fn handle_dispatch_error(
     opcode_byte: u8,
     error: InterpreterError,
 ) -> InterpreterResult<bool> {
+    state.transient.cancel();
     state.observe_cbgr_dispatch(diagnostic_site, &error);
     // T1536: panic-class errors follow the bytecode handler stack too.
     // A synchronous nested dispatch must propagate to its Rust caller

@@ -17,6 +17,8 @@ pub struct InterpreterImage {
     module: Arc<VbcModule>,
     contexts: ContextIds,
     dispatch: Dispatch,
+    /// Only original bytecode accepted by the strict decoder, excluding synthetic wrappers.
+    verified_functions: usize,
 }
 
 enum Dispatch {
@@ -30,6 +32,7 @@ impl From<Arc<VbcModule>> for InterpreterImage {
         Self {
             module,
             contexts: ContextIds::default(),
+            verified_functions: 0,
             dispatch: Dispatch::Assembled,
         }
     }
@@ -46,6 +49,7 @@ impl InterpreterImage {
             Some(&mut contexts),
         )?;
         Ok(Self {
+            verified_functions: module.functions.len(),
             module: Arc::new(module),
             contexts,
             dispatch: Dispatch::Decoded,
@@ -56,6 +60,7 @@ impl InterpreterImage {
         Self {
             module,
             contexts,
+            verified_functions: 0,
             dispatch: Dispatch::Assembled,
         }
     }
@@ -105,6 +110,9 @@ impl InterpreterImage {
         let mut vm = Interpreter::try_new_with_config(self.module, config)?;
         if !self.contexts.is_empty() {
             vm.state.install_context_slots(self.contexts.slots());
+        }
+        if self.verified_functions != 0 {
+            vm.state.transient.admit(&vm.state.module, self.verified_functions);
         }
         Ok(vm)
     }

@@ -823,13 +823,14 @@ pub(in super::super) fn handle_extended(
 
             validate_make_variant_typed(&state.module, type_id, tag, field_count)?;
 
-            super::pattern_matching::alloc_variant_into_with_type_id(
+            let object = super::pattern_matching::alloc_variant_into_with_type_id(
                 state,
                 dst_reg,
                 tag,
                 field_count,
                 type_id,
             )?;
+            crate::interpreter::transient::produced(state, &object, dst_reg, type_id, tag, field_count);
             Ok(DispatchResult::Continue)
         }
         Some(ExtendedSubOpcode::ProcessExit) => {

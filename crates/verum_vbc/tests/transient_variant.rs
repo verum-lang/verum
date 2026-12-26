@@ -1,0 +1,434 @@
+//! A fresh sum can be retired after its final projection only when the
+//! producer, consumer and executing image establish that ownership together.
+use verum_common::List;
+use verum_vbc::{
+    FunctionDescriptor, FunctionId, VbcModule,
+    bytecode::encode_instructions_with_fixup,
+    instruction::{Instruction as I, Reg, RegRange},
+    interpreter::{Interpreter, InterpreterConfig, InterpreterImage},
+    module::ParamDescriptor,
+    serialize::serialize_module,
+    types::{
+        FieldDescriptor, ProtocolId, ProtocolImpl, TypeDescriptor, TypeId, TypeKind, TypeRef,
+        VariantDescriptor, VariantKind,
+    },
+};
+
+const STEP: TypeId = TypeId(TypeId::FIRST_USER);
+const CELL: TypeId = TypeId(TypeId::FIRST_USER + 1);
+const SOURCE: TypeId = TypeId(TypeId::FIRST_USER + 2);
+const INT: TypeRef = TypeRef::Concrete(TypeId::INT);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Path {
+    Present,
+    Empty,
+    ReadAgain,
+    ConditionalRead,
+    HandlerRead,
+    LexicalDrop,
+    Escape,
+    Method,
+    Loop,
+}
+
+fn field(module: &mut VbcModule, name: &str, ty: TypeRef) -> FieldDescriptor {
+    FieldDescriptor {
+        name: module.intern_string(name),
+        type_ref: ty.clone(),
+        declaration_type: Some(ty),
+        ..Default::default()
+    }
+}
+
+fn declarations(module: &mut VbcModule, path: Path) {
+    let mut step = TypeDescriptor {
+        id: STEP,
+        name: module.intern_string("Turn"),
+        kind: TypeKind::Sum,
+        ..Default::default()
+    };
+    step.variants.push(VariantDescriptor {
+        name: module.intern_string("End"),
+        tag: 0,
+        ..Default::default()
+    });
+    let mut item = VariantDescriptor {
+        name: module.intern_string("Item"),
+        tag: 1,
+        kind: VariantKind::Tuple,
+        arity: 1,
+        payload: Some(INT),
+        ..Default::default()
+    };
+    item.fields.push(field(module, "_0", INT));
+    step.variants.push(item);
+    module.types.push(step);
+    if matches!(path, Path::Escape | Path::Method | Path::Loop) {
+        let mut cell = TypeDescriptor {
+            id: CELL,
+            name: module.intern_string("Cell"),
+            kind: TypeKind::Record,
+            ..Default::default()
+        };
+        let ty = if path == Path::Escape {
+            TypeRef::Concrete(STEP)
+        } else {
+            INT
+        };
+        cell.fields.push(field(module, "current", ty));
+        if matches!(path, Path::Method | Path::Loop) {
+            cell.protocols.push(ProtocolImpl {
+                protocol: ProtocolId(SOURCE.0),
+                methods: vec![1],
+                source_implementation: None,
+                application: None,
+                associated_types: Default::default(),
+                protocol_args_text: Default::default(),
+                type_param_fn_bounds: Default::default(),
+            });
+        }
+        module.types.push(cell);
+    }
+    if matches!(path, Path::Method | Path::Loop) {
+        let mut source = TypeDescriptor {
+            id: SOURCE,
+            name: module.intern_string("Source"),
+            kind: TypeKind::Protocol,
+            ..Default::default()
+        };
+        source.variants.push(VariantDescriptor {
+            name: module.intern_string("advance"),
+            ..Default::default()
+        });
+        module.types.push(source);
+    }
+    module.header.type_table_count = module.types.len() as u32;
+}
+
+fn add(module: &mut VbcModule, mut function: FunctionDescriptor, ops: List<I>) {
+    function.id = FunctionId(module.functions.len() as u32);
+    function.has_source_body = true;
+    function.semantic_return = Some(function.return_type.clone());
+    function.semantic_params = Some(
+        function
+            .params
+            .iter()
+            .map(|p| Some(p.type_ref.clone()))
+            .collect(),
+    );
+    function.register_count = 6;
+    function.bytecode_offset = module.bytecode.len() as u32;
+    encode_instructions_with_fixup(ops.as_slice(), &mut module.bytecode);
+    function.bytecode_length = module.bytecode.len() as u32 - function.bytecode_offset;
+    module.add_function(function);
+    module.header.function_table_count = module.functions.len() as u32;
+}
+
+fn producer(module: &mut VbcModule, path: Path) {
+    let method = matches!(path, Path::Method | Path::Loop);
+    let mut f = FunctionDescriptor::new(module.intern_string(if method {
+        "Cell.advance"
+    } else {
+        "advance"
+    }));
+    f.return_type = TypeRef::Concrete(STEP);
+    let mut ops = List::new();
+    if method {
+        f.parent_type = Some(CELL);
+        f.params.push(ParamDescriptor {
+            name: module.intern_string("self"),
+            type_ref: TypeRef::Concrete(CELL),
+            ..Default::default()
+        });
+        ops.push(I::GetF {
+            dst: Reg(0),
+            obj: Reg(0),
+            field_idx: 0,
+        });
+    } else {
+        f.params.push(ParamDescriptor {
+            name: module.intern_string("item"),
+            type_ref: INT,
+            ..Default::default()
+        });
+    }
+    if path == Path::Escape {
+        f.params.push(ParamDescriptor {
+            name: module.intern_string("cell"),
+            type_ref: TypeRef::Concrete(CELL),
+            ..Default::default()
+        });
+        ops.push(I::Mov {
+            dst: Reg(3),
+            src: Reg(1),
+        });
+    }
+    let count = u32::from(path != Path::Empty);
+    ops.push(I::MakeVariantTyped {
+        dst: Reg(1),
+        type_id: STEP.0,
+        tag: count,
+        field_count: count,
+    });
+    if path == Path::Empty {
+        ops.push(I::Ret { value: Reg(1) });
+    } else {
+        ops.push(I::SetVariantData {
+            variant: Reg(1),
+            field: 0,
+            value: Reg(0),
+        });
+        ops.push(I::Mov {
+            dst: Reg(2),
+            src: Reg(1),
+        });
+        if path == Path::Escape {
+            // The returning register's sibling is now observable via the caller's cell.
+            ops.push(I::SetF {
+                obj: Reg(3),
+                field_idx: 0,
+                value: Reg(1),
+            });
+        }
+        ops.push(I::DropTyped {
+            src: Reg(0),
+            type_ref: INT,
+        });
+        ops.push(I::Ret { value: Reg(2) });
+    }
+    add(module, f, ops);
+}
+
+fn fixture(path: Path) -> VbcModule {
+    let mut m = VbcModule::new("turn".into());
+    declarations(&mut m, path);
+    let mut main = FunctionDescriptor::new(m.intern_string("turn.main"));
+    main.return_type = INT;
+    let mut ops = List::new();
+    ops.push(I::LoadI {
+        dst: Reg(0),
+        value: 73,
+    });
+    if matches!(path, Path::Escape | Path::Method | Path::Loop) {
+        ops.push(I::New {
+            dst: Reg(1),
+            type_id: CELL.0,
+            field_count: 1,
+        });
+    }
+    if matches!(path, Path::Method | Path::Loop) {
+        ops.push(I::SetF {
+            obj: Reg(1),
+            field_idx: 0,
+            value: Reg(0),
+        });
+        if path == Path::Loop {
+            ops.push(I::LoadTrue { dst: Reg(5) });
+        }
+        ops.push(I::BindMethodReceiver {
+            type_ref: TypeRef::Concrete(CELL),
+        });
+        ops.push(I::CallM {
+            dst: Reg(2),
+            receiver: Reg(1),
+            method_id: m.intern_string("dyn:turn.Source.advance").0,
+            args: RegRange::default(),
+        });
+    } else {
+        ops.push(I::Call {
+            dst: Reg(2),
+            func_id: 1,
+            args: RegRange::new(Reg(0), if path == Path::Escape { 2 } else { 1 }),
+        });
+    }
+    ops.push(I::IsVar {
+        dst: Reg(3),
+        value: Reg(2),
+        tag: 0,
+    });
+    let mut present = List::new();
+    present.push(I::GetVariantData {
+        dst: Reg(4),
+        variant: Reg(2),
+        field: 0,
+    });
+    if path == Path::ReadAgain {
+        present.push(I::GetTag {
+            dst: Reg(4),
+            variant: Reg(2),
+        });
+    }
+    if path == Path::LexicalDrop {
+        present.push(I::DropTyped {
+            src: Reg(2),
+            type_ref: TypeRef::Concrete(STEP),
+        });
+    }
+    if matches!(path, Path::ConditionalRead | Path::HandlerRead) {
+        // The normal path does not take the alternate edge. Both destinations
+        // contain only operations admitted by the liveness analysis.
+        let mut normal = List::new();
+        if path == Path::HandlerRead {
+            normal.push(I::TryEnd);
+        }
+        normal.push(I::Ret { value: Reg(4) });
+        let offset = 1 + normal.len() as i32;
+        present.push(if path == Path::ConditionalRead {
+            I::JmpIf {
+                cond: Reg(3),
+                offset,
+            }
+        } else {
+            I::TryBegin {
+                handler_offset: offset,
+            }
+        });
+        present.extend(normal);
+        present.push(I::GetVariantData {
+            dst: Reg(4),
+            variant: Reg(2),
+            field: 0,
+        });
+    }
+    if path == Path::Loop {
+        present.push(I::JmpNot {
+            cond: Reg(5),
+            offset: 3,
+        });
+        present.push(I::LoadFalse { dst: Reg(5) });
+        let head = ops
+            .iter()
+            .position(|op| matches!(op, I::BindMethodReceiver { .. }))
+            .unwrap();
+        let jump = ops.len() + 1 + present.len();
+        present.push(I::Jmp {
+            offset: head as i32 - jump as i32,
+        });
+    }
+    present.push(I::Ret { value: Reg(4) });
+    ops.push(I::JmpIf {
+        cond: Reg(3),
+        offset: 1 + present.len() as i32,
+    });
+    ops.extend(present);
+    ops.push(I::LoadI {
+        dst: Reg(4),
+        value: -17,
+    });
+    ops.push(I::Ret { value: Reg(4) });
+    add(&mut m, main, ops);
+    producer(&mut m, path);
+    m
+}
+
+fn check(path: Path, strict: bool, result: i64, steps: u64, allocations: u64, frees: u64) {
+    let module = fixture(path);
+    let mut vm = if strict {
+        let image = InterpreterImage::decode(&serialize_module(&module).unwrap()).unwrap();
+        image.instantiate(InterpreterConfig::default()).unwrap()
+    } else {
+        Interpreter::try_new(module.into()).unwrap()
+    };
+    vm.run_global_ctors().unwrap();
+    for _ in 0..2 {
+        let initial = vm.state.heap.stats().clone();
+        let live = vm.state.heap.object_count();
+        let before = vm.state.global_instruction_count;
+        let value = vm.execute_function(FunctionId(0)).unwrap();
+        assert_eq!(value.try_as_i64(), Some(result), "{path:?}");
+        assert_eq!(
+            vm.state.global_instruction_count - before,
+            steps,
+            "{path:?}"
+        );
+        let heap = &vm.state.heap;
+        assert_eq!(
+            heap.stats().total_allocs - initial.total_allocs,
+            allocations,
+            "{path:?}"
+        );
+        assert_eq!(
+            heap.stats().total_frees - initial.total_frees,
+            frees,
+            "{path:?}"
+        );
+        assert_eq!(
+            heap.object_count(),
+            live + (allocations - frees) as usize,
+            "{path:?}"
+        );
+    }
+}
+
+#[test]
+fn final_projection_retires_only_the_fresh_sum() {
+    check(Path::Present, true, 73, 11, 1, 1);
+}
+
+#[test]
+fn empty_edge_retires_the_exact_zero_field_variant() {
+    check(Path::Empty, true, -17, 8, 1, 1);
+}
+
+#[test]
+fn a_later_read_keeps_the_owner() {
+    check(Path::ReadAgain, true, 1, 12, 1, 0);
+}
+
+#[test]
+fn an_alias_published_by_the_producer_keeps_the_owner() {
+    check(Path::Escape, true, 73, 14, 2, 0);
+}
+
+#[test]
+fn an_unvalidated_interpreter_never_assumes_ownership() {
+    check(Path::Present, false, 73, 11, 1, 0);
+}
+
+#[test]
+fn bound_method_dispatch_preserves_the_receiver_and_retires_the_fresh_sum() {
+    // BindMethodReceiver and its adjacent CallM run in one dispatch.
+    check(Path::Method, true, 73, 14, 2, 1);
+}
+
+#[test]
+fn all_successors_must_agree_on_last_use() {
+    check(Path::ConditionalRead, true, 73, 12, 1, 0);
+    check(Path::HandlerRead, true, 73, 13, 1, 0);
+}
+
+#[test]
+fn explicit_cleanup_remains_the_unique_owner() {
+    check(Path::LexicalDrop, true, 73, 12, 1, 1);
+}
+
+#[test]
+fn interruption_before_the_last_read_does_not_retire_the_owner() {
+    use verum_vbc::interpreter::InterpreterError;
+    let bytes = serialize_module(&fixture(Path::Present)).unwrap();
+    let mut vm = InterpreterImage::decode(&bytes)
+        .unwrap()
+        .instantiate(InterpreterConfig {
+            max_instructions: 9,
+            ..InterpreterConfig::default()
+        })
+        .unwrap();
+    vm.run_global_ctors().unwrap();
+    let live = vm.state.heap.object_count();
+    let result = vm.execute_function(FunctionId(0));
+    assert!(
+        matches!(
+            result,
+            Err(InterpreterError::InstructionLimitExceeded { limit: 9, .. })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(vm.state.heap.object_count(), live + 1);
+}
+
+#[test]
+fn the_next_bound_method_overwrites_the_slot_on_the_back_edge() {
+    // Keep the cell, release exactly two distinct allocation generations.
+    check(Path::Loop, true, 73, 29, 3, 2);
+}
