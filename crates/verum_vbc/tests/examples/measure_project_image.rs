@@ -1,6 +1,22 @@
 use super::*;
 use verum_vbc::{Instruction, bytecode::encode_instruction, module::FunctionDescriptor};
 
+#[test]
+fn cpu_intervals_distinguish_missing_or_reversed_readings_from_idle() {
+    let a = Some(Duration::new(1, 999_999_990));
+    let b = Some(Duration::new(2, 10));
+    assert_eq!(cpu_ns(a, b), Some(20));
+    assert_eq!(cpu_ns(a, a), Some(0));
+    assert_eq!(cpu_ns(b, a), None);
+    assert_eq!(cpu_ns(None, b), None);
+    assert_eq!(cpu_ns(a, None), None);
+    let start = process_cpu();
+    let end = process_cpu();
+    if start.is_some() && end.is_some() {
+        assert!(cpu_ns(start, end).is_some());
+    }
+}
+
 fn payload(bytes: &[u8], decoded: u32) -> Payload {
     Payload {
         digest: blake3::hash(bytes),

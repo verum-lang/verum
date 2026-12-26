@@ -6,7 +6,9 @@
 //! Run in the project's working directory and compare stdout byte for byte
 //! with a reference run. The last stderr line on success is a JSON record.
 //! Loading includes validation and VM setup. Constructor and entry timings
-//! are separate. Neither compiler work nor the process lifecycle is timed.
+//! are separate. Each phase reports elapsed time and, when available, CPU
+//! time used by all threads in this process. Neither compiler work nor the
+//! process lifecycle is timed.
 //!
 //! This is a measurement tool, not a sandbox. VM deadlines are cooperative
 //! per invocation. Use an external process timeout, including for host I/O.
@@ -14,7 +16,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use verum_common::List;
 use verum_vbc::{
     Value, VbcModule, compression,
@@ -30,6 +32,65 @@ const USAGE: &str =
 const MAX_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_INSTRUCTIONS: u64 = 1_000_000_000;
 const TIMEOUT_MS: u64 = 300_000;
+
+// Read at phase boundaries only. In particular, sampling must never change
+// dispatch, guest clocks, instruction budgets or the timer inside a call.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd"
+))]
+fn process_cpu() -> Option<Duration> {
+    let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: the output pointer addresses one writable timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, ts.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: clock_gettime initialized the output on success.
+    let ts = unsafe { ts.assume_init() };
+    Some(Duration::new(
+        ts.tv_sec.try_into().ok()?,
+        ts.tv_nsec.try_into().ok()?,
+    ))
+}
+
+#[cfg(windows)]
+fn process_cpu() -> Option<Duration> {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    let mut times = [FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    }; 4];
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: the pseudo-handle belongs to this process and each output
+    // points to a distinct writable FILETIME.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) } == 0 {
+        return None;
+    }
+    let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Some(Duration::from_nanos(
+        ticks(kernel).checked_add(ticks(user))?.checked_mul(100)?,
+    ))
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd"
+)))]
+fn process_cpu() -> Option<Duration> {
+    None
+}
+
+fn cpu_ns(start: Option<Duration>, end: Option<Duration>) -> Option<u128> {
+    Some(end?.checked_sub(start?)?.as_nanos())
+}
 
 struct Payload {
     digest: blake3::Hash,
@@ -96,6 +157,7 @@ fn measure() -> Result<()> {
         decoded: decoded.to_str().ok_or(USAGE)?.parse()?,
     };
     let name = name.to_str().ok_or(USAGE)?;
+    let begin_cpu = process_cpu();
     let begin = Instant::now();
     let file = File::open(path)?;
     let meta = file.metadata()?;
@@ -113,14 +175,17 @@ fn measure() -> Result<()> {
         },
     )?;
     let loaded = Instant::now();
+    let loaded_cpu = process_cpu();
     vm.run_global_ctors()
         .map_err(|e| format!("global initialization failed: {e}"))?;
     let ctor_steps = vm.state.global_instruction_count;
     let ready = Instant::now();
+    let ready_cpu = process_cpu();
     let value = vm
         .execute_function(entry)
         .map_err(|e| format!("entry {name:?} failed: {e}"))?;
     let elapsed = ready.elapsed();
+    let finished_cpu = process_cpu();
     if !successful(value) {
         return Err("application must return unit or integer zero".into());
     }
@@ -142,6 +207,9 @@ fn measure() -> Result<()> {
             "load_ns": loaded.duration_since(begin).as_nanos(),
             "ctors_ns": ready.duration_since(loaded).as_nanos(),
             "execution_ns": elapsed.as_nanos(),
+            "load_cpu_ns": cpu_ns(begin_cpu, loaded_cpu),
+            "ctors_cpu_ns": cpu_ns(loaded_cpu, ready_cpu),
+            "execution_cpu_ns": cpu_ns(ready_cpu, finished_cpu),
             "ctor_instructions": ctor_steps,
             "entry_instructions": steps,
         })

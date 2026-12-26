@@ -220,6 +220,24 @@ lookups during execution remain in the measurement. Use the
 [cross-host workload](../../scripts/ci/compare_project_hosts.py) for full
 process comparisons, including the one-file edit.
 
+### Distinguishing CPU work from elapsed time
+
+Use the same measurement executable source for each side of a comparison.
+Pair `load_ns`, `ctors_ns` and `execution_ns` with `load_cpu_ns`,
+`ctors_cpu_ns` and `execution_cpu_ns`, respectively. CPU readings cover the
+whole process between phase boundaries. An unavailable or decreasing clock
+produces JSON `null`. A measured zero is possible for a short phase. The
+process totals also include startup and teardown outside these boundaries.
+
+Keep the individual observations, including slow runs. Repeat the two
+builds in opposite orders on the same payload, then repeat each build
+against itself if the signs disagree. For a serial workload, compare the
+change in elapsed time with the change in CPU time and the remaining
+interval. The latter can include waiting for scheduling, I/O and faults.
+Use an independent scheduler trace or runnable-time counter to distinguish
+them. On a parallel workload, CPU times add across threads and can exceed
+elapsed time. Do not interpret their difference as a wait measurement.
+
 ## Measurements on fixed images
 
 Apple Silicon, 2026-12-26. Each entry is the mean of two processes, run
