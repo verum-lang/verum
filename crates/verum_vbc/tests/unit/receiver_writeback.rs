@@ -21,6 +21,78 @@ fn thin(slot: &mut Value) -> Value {
     ))
 }
 
+fn check_plain_pointer(state: &InterpreterState, value: Value) {
+    assert!(value.is_regular_ptr());
+    assert!(!state.cbgr_mutable_ptrs.contains(&(value.as_ptr::<u8>() as usize)));
+    let actual = resolve_receiver_place(state, value).unwrap();
+    let walked = super::resolve_receiver_chain(state, value).unwrap();
+    for place in [actual, walked] {
+        assert_eq!(place.value.bits(), value.bits());
+        assert_eq!(place.reference.bits(), value.bits());
+        assert_eq!(place.capabilities, Capabilities::FULL);
+    }
+}
+
+#[test]
+fn pointer_resolution_follows_live_slot_tracking_without_reading_other_addresses() {
+    let mut state = state();
+    let mut slot = Value::from_i64(17);
+    let address = &mut slot as *mut Value;
+    let pointer = Value::from_ptr(address);
+    check_plain_pointer(&state, pointer);
+    check_plain_pointer(&state, Value::from_ptr(address.cast::<u8>().wrapping_add(1)));
+    // A high address bit is encoded in the sign bit. Neither route may
+    // dereference an untracked address or classify it as a managed handle.
+    #[cfg(target_pointer_width = "64")]
+    check_plain_pointer(&state, Value::from_ptr(std::ptr::without_provenance_mut::<u8>(1 << 47)));
+
+    state.cbgr_mutable_ptrs.insert(address as usize);
+    let tracked = resolve_receiver_place(&state, pointer).unwrap();
+    assert_eq!(tracked.value.try_as_i64(), Some(17));
+    assert_eq!(tracked.reference.bits(), pointer.bits());
+    write_through_ref(&mut state, tracked.reference, Value::from_i64(23)).unwrap();
+    assert_eq!(slot.try_as_i64(), Some(23));
+    state.cbgr_mutable_ptrs.remove(&(address as usize));
+    check_plain_pointer(&state, pointer);
+}
+
+#[test]
+fn an_owned_pointer_does_not_replace_its_borrow_or_projection_authority() {
+    use crate::interpreter::CbgrViolationKind;
+    use crate::value::FatRef;
+
+    let mut state = state();
+    let object = state.heap.alloc_array(crate::TypeId::TUPLE, 1).unwrap();
+    let pointer = Value::from_ptr(object.as_ptr());
+    check_plain_pointer(&state, pointer);
+    state.registers.set_absolute(0, pointer);
+    let register = super::encode_cbgr_ref(0, state.registers.get_generation(0));
+    let mut slot = pointer;
+    let thin = Value::from_thin_ref(ThinRef::new(
+        (&mut slot as *mut Value).cast(), 1, 0, Capabilities::READ_ONLY,
+    ));
+    // A projected slot contains a terminal object pointer too.
+    let owner = state.heap.alloc_array(crate::TypeId::TUPLE, 1).unwrap();
+    // SAFETY: owner has a fresh, aligned, one-Value payload.
+    unsafe { owner.data_ptr().cast::<Value>().write(pointer) };
+    let projection = state.heap.project_object_field(
+        owner.as_ptr() as usize, 0, Capabilities::READ_ONLY,
+    ).unwrap();
+    let fat = Value::from_fat_ref(FatRef::new(
+        object.as_ptr().cast(), object.generation(), object.epoch(), Capabilities::READ_ONLY, 1,
+    ));
+    for reference in [register, thin, projection, fat] {
+        let receiver = resolve_receiver_place(&state, reference).unwrap().into_record(&state).unwrap();
+        assert_eq!(receiver.value.bits(), pointer.bits());
+        assert_eq!(receiver.reference.bits(), reference.bits());
+        assert!(matches!(receiver.require_write(), Err(InterpreterError::CapabilityDenied { .. })));
+    }
+    // SAFETY: the live owner is retired once, before reusing the projection.
+    unsafe { state.heap.free(owner) };
+    assert!(matches!(resolve_receiver_place(&state, projection),
+        Err(InterpreterError::CbgrViolation { kind: CbgrViolationKind::UseAfterFree, .. })));
+}
+
 #[test]
 fn ordinary_register_store_replaces_reference_value_without_following_it() {
     let mut state = state();
@@ -105,8 +177,12 @@ fn bridge_extent_wins_over_interior_slot_tracking() {
     let slot = address as *mut Value;
     // SAFETY: the actual bridge allocator owns one complete aligned Value slot.
     unsafe { slot.write(Value::from_i64(17)) };
-    state.cbgr_mutable_ptrs.insert(address as usize);
     let reference = Value::from_ptr(slot);
+    check_plain_pointer(&state, reference);
+    state.cbgr_mutable_ptrs.insert(address as usize);
+    let receiver = resolve_receiver_place(&state, reference).unwrap();
+    assert_eq!(receiver.reference.bits(), reference.bits());
+    assert_eq!(receiver.value.bits(), reference.bits());
     let observed = resolve_arg_value(&state, reference).unwrap();
     let written = write_through_ref(&mut state, reference, Value::from_i64(23)).unwrap();
     // SAFETY: same live allocation; deallocate only after taking the snapshot.

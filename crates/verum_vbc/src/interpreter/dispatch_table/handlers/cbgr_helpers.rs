@@ -571,7 +571,28 @@ impl ReceiverPlace {
 /// A loaded owned record is a terminal value: its first field must not be
 /// confused with another indirection. Fat references already address their
 /// aggregate storage and do not introduce a Value-slot load.
+#[inline]
 pub(super) fn resolve_receiver_place(
+    state: &InterpreterState,
+    receiver: Value,
+) -> InterpreterResult<ReceiverPlace> {
+    // Only at entry are there no prior capabilities or writeback targets.
+    // The raw pointer encoding excludes register, thin, fat and projected
+    // references. Its sole possible hop in reference_value_slot requires
+    // interior tracking. This grants no permission to read the address.
+    if receiver.is_regular_ptr()
+        && !state.cbgr_mutable_ptrs.contains(&(receiver.as_ptr::<u8>() as usize))
+    {
+        return Ok(ReceiverPlace {
+            value: receiver,
+            reference: receiver,
+            capabilities: Capabilities::FULL,
+        });
+    }
+    resolve_receiver_chain(state, receiver)
+}
+
+fn resolve_receiver_chain(
     state: &InterpreterState,
     receiver: Value,
 ) -> InterpreterResult<ReceiverPlace> {
