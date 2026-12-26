@@ -273,6 +273,36 @@ fn checked_project(entry: &str, sibling: Option<&str>, flat: bool) -> (tempfile:
 }
 
 #[test]
+fn sibling_prelude_keeps_body_checks_and_diagnostic_ownership() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
+
+    let entry = "mount sample.neighbor.left; mount sample.other.right; fn main() { print(left() + right()); }";
+    let (_dir, input) = checked_project(entry, Some("public fn left() -> Int { 19 }"), false);
+    let other = input.with_file_name("other.vr");
+    write(&other, "public fn right() -> Int { 23 }");
+    let run = |input: PathBuf| {
+        let mut session = Session::new(CompilerOptions { input, ..Default::default() });
+        let run = CompilationPipeline::new_interpreter(&mut session).run_for_test();
+        (run, session)
+    };
+    let result = run(input.clone()).0.unwrap();
+    assert!(result.success(), "{}", result.stderr);
+    assert_eq!(result.stdout.trim(), "42");
+
+    // A signature-identical edit must fail even when the import prefix hits.
+    let invalid = "public fn right() -> Int { missing_sibling_value() }";
+    write(&other, invalid);
+    let (result, session) = run(input);
+    assert!(result.is_err());
+    assert!(session.diagnostics().iter().any(|diagnostic| {
+        diagnostic.code() == Some("E100")
+            && diagnostic.primary_span().is_some_and(|span| {
+                span.file.ends_with("other.vr") && (span.line, span.column) == (1, 28)
+            })
+    }));
+}
+
+#[test]
 fn headerless_entry_keeps_the_checked_owner_in_generic_calls() {
     use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
 

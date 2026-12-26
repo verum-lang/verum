@@ -333,7 +333,7 @@ pub(crate) struct SourceTypeRegistrationSeed {
 impl SourceTypeRegistration {
     pub(crate) fn capture_seed(
         &self,
-        frozen_deps: Shared<ModuleDependencies>,
+        frozen_deps: Option<Shared<ModuleDependencies>>,
     ) -> Option<SourceTypeRegistrationSeed> {
         if self.depth != 0
             || !self.pending.is_empty()
@@ -353,7 +353,7 @@ impl SourceTypeRegistration {
                     AcceptedSourceType {
                         declaration: v.declaration.clone(),
                         lexical_source: v.lexical_source.clone(),
-                        dependencies: frozen_deps.clone(),
+                        dependencies: frozen_deps.as_ref().unwrap_or(&v.dependencies).clone(),
                     },
                 )
             })

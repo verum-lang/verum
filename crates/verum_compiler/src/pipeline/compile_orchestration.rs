@@ -1675,6 +1675,17 @@ impl<'s> CompilationPipeline<'s> {
                 .then_with(|| a.as_str().cmp(b.as_str()))
         });
 
+        // A single session, one embedded archive and a uniform declaration
+        // prefix. Never bypass a user-written mount or reuse user type facts.
+        let share_prelude = self.mode == CompilationMode::Interpret
+            && siblings.len() > 1
+            && self.stdlib_metadata.is_embedded()
+            && self.stdlib_source_root().is_none()
+            && siblings.iter().all(|(path, module)| {
+                verum_types::SiblingPrelude::eligible(path.as_str(), module)
+            });
+        let mut prelude: Option<verum_types::SiblingPrelude> = None;
+        let mut prelude_hits = 0usize;
         let mut first_err: Option<anyhow::Error> = None;
         for (path, module) in &siblings {
             if let Err(err) = self.on_module_parsed(module)
@@ -1689,7 +1700,7 @@ impl<'s> CompilationPipeline<'s> {
             }
             self.validate_context_for_owner(module, path.as_str());
 
-            let mut checker = TypeChecker::with_shared_methods(shared_inherent_methods.clone());
+            let mut checker = Box::new(TypeChecker::with_shared_methods(shared_inherent_methods.clone()));
             let registry = self.configure_checker_inputs(&mut checker);
             for ctx_name in &extra_contexts {
                 checker.register_protocol_as_context(ctx_name.clone());
@@ -1718,8 +1729,6 @@ impl<'s> CompilationPipeline<'s> {
                     verum_smt::dependent_backend::SmtDependentTypeChecker::new(),
                 ));
             }
-            self.register_checker_declarations(&mut checker, module)?;
-
             fn process_sibling_imports(
                 checker: &mut TypeChecker,
                 items: &[verum_ast::Item],
@@ -1728,7 +1737,8 @@ impl<'s> CompilationPipeline<'s> {
                     parking_lot::RwLock<verum_modules::ModuleRegistry>,
                 >,
                 session: &crate::session::Session,
-            ) {
+            ) -> bool {
+                let mut complete = true;
                 for item in items {
                     match &item.kind {
                         verum_ast::ItemKind::Mount(import) => {
@@ -1738,13 +1748,14 @@ impl<'s> CompilationPipeline<'s> {
                                 current_module_path,
                                 &registry_snapshot,
                             ) {
+                                complete = false;
                                 let diag = type_error_to_diagnostic(&type_error, Some(session));
                                 session.emit_diagnostic(diag);
                             }
                         }
                         verum_ast::ItemKind::Module(m) => {
                             if let verum_common::Maybe::Some(inner_items) = &m.items {
-                                process_sibling_imports(
+                                complete &= process_sibling_imports(
                                     checker,
                                     inner_items.as_slice(),
                                     current_module_path,
@@ -1756,14 +1767,27 @@ impl<'s> CompilationPipeline<'s> {
                         _ => {}
                     }
                 }
+                complete
             }
-            process_sibling_imports(
-                &mut checker,
-                module.items.as_slice(),
-                path.as_str(),
-                &registry,
-                self.session,
-            );
+            let eligible = share_prelude && first_err.is_none() && !self.session.has_errors();
+            if eligible && let Some(fork) = prelude.as_ref().and_then(|s| s.fork(&checker, module)) {
+                checker = fork;
+                prelude_hits += 1;
+            } else {
+                let before = (eligible && prelude.is_none()).then(|| registry.read().clone());
+                self.register_checker_declarations(&mut checker, module)?;
+                let complete = process_sibling_imports(
+                    &mut checker,
+                    module.items.as_slice(),
+                    path.as_str(),
+                    &registry,
+                    self.session,
+                );
+                if complete && !self.session.has_errors() && let Some(before) = before
+                {
+                    prelude = verum_types::SiblingPrelude::capture(&checker, module, &before);
+                }
+            }
             checker.prepare_checked_count_file(module);
             for item in &module.items {
                 if let verum_ast::ItemKind::Module(module_decl) = &item.kind {
@@ -1886,6 +1910,12 @@ impl<'s> CompilationPipeline<'s> {
             }
         }
 
+        if std::env::var_os("VERUM_TRACE_PHASES").is_some() {
+            eprintln!(
+                "[run_interpreter] sibling prelude hits {prelude_hits}/{} eligible={share_prelude} captured={}",
+                siblings.len(), prelude.is_some(),
+            );
+        }
         if let Some(err) = first_err {
             return Err(err);
         }

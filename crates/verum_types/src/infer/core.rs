@@ -392,19 +392,33 @@ impl TypeChecker {
         frozen_registry: &ModuleRegistry,
         prelude_owners: Set<Text>,
     ) -> Option<std::sync::Arc<PreludeSeed>> {
+        if self.core_metadata.is_some() {
+            return None;
+        }
+        self.capture_prelude_state(frozen_registry, prelude_owners)
+    }
+
+    fn capture_prelude_state(
+        &self,
+        registry: &ModuleRegistry,
+        prelude_owners: Set<Text>,
+    ) -> Option<std::sync::Arc<PreludeSeed>> {
         if !self.diagnostics.is_empty()
             || !self.deferred_soundness_errors.is_empty()
             || !self.deferred_refinement_names.is_empty()
             || !self.diagnostic_sources().is_empty()
-            || self.core_metadata.is_some()
         {
             return None;
         }
-        let (_, obs) = frozen_registry.observe_snapshot();
-        let frozen_deps = Shared::new(obs.finish());
+        // Only the frozen source library can share a single receipt. A live
+        // project registry retains each declaration's observed dependencies.
+        let frozen_deps = self.core_metadata.is_none().then(|| {
+            let (_, obs) = registry.observe_snapshot();
+            Shared::new(obs.finish())
+        });
         let source_type_registration = self.source_type_registration.capture_seed(frozen_deps)?;
         Some(std::sync::Arc::new(PreludeSeed {
-            registry_generation: frozen_registry.generation(),
+            registry_generation: registry.generation(),
             prelude_owners,
             ctx: self.ctx.clone(),
             unifier: self.unifier.clone_seed_state(),
@@ -468,9 +482,19 @@ impl TypeChecker {
     /// debug call frames stay tiny on ordinary thread stacks.
     #[inline(never)]
     pub fn fork_from_prelude_seed(seed: &std::sync::Arc<PreludeSeed>) -> Box<Self> {
+        let methods = Shared::new(parking_lot::RwLock::new(seed.inherent_methods.clone()));
+        let mut checker = Self::fork_seed(seed, methods);
+        checker.install_projection_resolver();
+        checker
+    }
+
+    fn fork_seed(
+        seed: &std::sync::Arc<PreludeSeed>,
+        inherent_methods: Shared<parking_lot::RwLock<Map<Text, Map<Text, crate::context::TypeScheme>>>>,
+    ) -> Box<Self> {
         let mut property_inferrer = crate::computational_properties::PropertyInferrer::new();
         property_inferrer.set_cfg_target(seed.target_config.clone());
-        let mut checker = Box::new(Self {
+        Box::new(Self {
             analysis_control: None,
             evaluated_value_origins: Map::new(),
             payload_loops: List::new(),
@@ -542,7 +566,7 @@ impl TypeChecker {
             context_method_signatures: seed.context_method_signatures.clone(),
             current_source_contexts: List::new(),
             method_capability_mapper: seed.method_capability_mapper.clone(),
-            inherent_methods: Shared::new(parking_lot::RwLock::new(seed.inherent_methods.clone())),
+            inherent_methods,
             variance_checker: seed.variance_checker.clone(),
             variant_type_names: seed.variant_type_names.clone(),
             variant_collision_log: seed.variant_collision_log.clone(),
@@ -626,11 +650,12 @@ impl TypeChecker {
             prelude_seed: Some(std::sync::Arc::clone(seed)),
             prelude_seed_applied: true,
             seen_eq_type: Cell::new(false),
-        });
-        checker.install_projection_resolver();
-        checker
+        })
     }
 }
+
+mod sibling_prelude;
+pub use sibling_prelude::SiblingPrelude;
 
 /// Owned commit payload extracted from a `TypeChecker` before dropping it so
 /// AST mutations can be committed on the main thread without pinning worker
