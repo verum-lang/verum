@@ -1,5 +1,6 @@
 //! Closure ownership evidence is issued by formation, never inferred from bits.
 use super::{Heap, Object, ObjectHeader, closure_header};
+use std::borrow::Cow;
 use crate::interpreter::{InterpreterError, InterpreterResult};
 use crate::{
     module::{FunctionId, VbcModule},
@@ -21,6 +22,13 @@ pub(super) struct CallableReceipt {
 pub(crate) struct CallableOwner {
     address: usize,
     generation: u32,
+}
+
+struct Carrier<'a> {
+    function: FunctionId,
+    witnesses: &'a [TypeRef],
+    captures: usize,
+    owner: Option<CallableOwner>,
 }
 
 fn invalid(message: &str) -> InterpreterError {
@@ -60,7 +68,7 @@ impl Heap {
         value: Value,
         expected: &TypeRef,
     ) -> InterpreterResult<Option<CallableOwner>> {
-        self.check_callable(module, value, expected, true).map(|(owner, _)| owner)
+        self.check_callable(module, value, Cow::Borrowed(expected), true).map(|(owner, _)| owner)
     }
 
     /// A persistent registration can retain an owned environment or store a
@@ -82,13 +90,21 @@ impl Heap {
 
     /// Invocation borrows a live environment. Only copying or destroying a
     /// captured environment needs its producer's independent owner counter.
-    pub(crate) fn validate_callable_call(&self, module: &VbcModule, value: Value, expected: &TypeRef)
+    pub(crate) fn validate_callable_call(&self, module: &VbcModule, value: Value, expected: Cow<'_, TypeRef>)
         -> InterpreterResult<List<TypeRef>> {
         self.check_callable(module, value, expected, false).map(|(_, witnesses)| witnesses)
     }
 
-    fn check_callable(&self, module: &VbcModule, value: Value, expected: &TypeRef, needs_owner: bool)
-        -> InterpreterResult<(Option<CallableOwner>, List<TypeRef>)> {
+    // A plan is only a fact about two declarations. Require the same live
+    // carrier checks as a miss, including *this* activation's lexical scope.
+    pub(in crate::interpreter) fn monomorphic_call_target(
+        &self, value: Value,
+    ) -> InterpreterResult<Option<(FunctionId, usize)>> {
+        let carrier = self.callable_carrier(value, false)?;
+        Ok(carrier.witnesses.is_empty().then_some((carrier.function, carrier.captures)))
+    }
+
+    fn callable_carrier(&self, value: Value, needs_owner: bool) -> InterpreterResult<Carrier<'_>> {
         let (function, witnesses, captures, owner) = if value.is_func_ref() {
             (value.as_func_id(), &[][..], 0, None)
         } else if value.is_regular_ptr() {
@@ -131,14 +147,20 @@ impl Heap {
                 "callable ownership requires a declared function carrier",
             ));
         };
+        Ok(Carrier { function, witnesses, captures, owner })
+    }
+
+    fn check_callable(&self, module: &VbcModule, value: Value, expected: Cow<'_, TypeRef>, needs_owner: bool)
+        -> InterpreterResult<(Option<CallableOwner>, List<TypeRef>)> {
+        let Carrier { function, witnesses, captures, owner } = self.callable_carrier(value, needs_owner)?;
         let producer = module.resolve_callable_producer(function, captures, witnesses)
             .map_err(|message| invalid(&message))?;
         if needs_owner {
-            module.validate_callable_binding(&producer.signature, expected)
+            module.validate_callable_binding(&producer.signature, expected.as_ref())
                 .map_err(|message| invalid(&message))?;
             return Ok((owner, List::new()));
         }
-        let invocation = module.callable_invocation_arguments(&producer.signature, expected)
+        let invocation = module.resolve_invocation(Cow::Owned(producer.signature), expected)
             .map_err(|message| invalid(&message))?;
         Ok((owner, invocation))
     }

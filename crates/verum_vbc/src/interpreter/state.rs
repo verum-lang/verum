@@ -475,6 +475,8 @@ pub struct InterpreterState {
 
     /// Declaration-only parameter layouts for the active linked image.
     pub(super) conventions: super::dispatch_table::conventions::Conventions,
+    /// Bounded monomorphic typed closure plans. No value or heap authority.
+    pub(super) typed_call: Option<Box<super::dispatch_table::handlers::typed_calls::Plan>>,
 
     /// Loaded modules (for cross-module calls).
     pub modules: HashMap<String, Arc<VbcModule>>,
@@ -2951,6 +2953,7 @@ impl InterpreterState {
             module,
             bc_cache: ActiveBytecodeCache::default(),
             conventions: Default::default(),
+            typed_call: None,
             modules,
             host_globals: HashMap::new(),
             host_call_ctx: None,
@@ -3601,6 +3604,7 @@ impl InterpreterState {
     pub fn reset(&mut self) {
         self.bc_cache.invalidate();
         self.conventions = Default::default();
+        self.typed_call = None;
         self.cbgr_diagnostics = None;
         self.method_profile = None;
         self.host_callable_lifetime = Arc::new(());

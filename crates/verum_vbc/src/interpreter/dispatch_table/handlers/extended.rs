@@ -532,16 +532,8 @@ pub(in super::super) fn handle_extended(
             let closure = read_reg(state)?;
             let start = read_reg(state)?;
             let count = read_u8(state)?;
-            let signature = read_type_ref(state)?;
-            let signature = if signature.is_generic() {
-                state.resolve_generic_witness(&signature)?
-            } else {
-                signature
-            };
-            if !matches!(&signature, crate::TypeRef::Function { params, .. } if params.len() == usize::from(count)) {
-                return Err(InterpreterError::InvalidOperand { message: "typed closure call argument count mismatch".into() });
-            }
-            super::calls::call_closure(state, dst, closure, start, count, Some(&signature))
+            let signature = super::typed_calls::Operand::read(state, count)?;
+            super::calls::call_closure(state, dst, closure, start, count, Some(signature))
         }
         Some(ExtendedSubOpcode::TakePanic) => {
             let message = read_reg(state)?;

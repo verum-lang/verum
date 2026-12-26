@@ -587,7 +587,7 @@ fn source_owner_slot(
                 let callable = unsafe { slot.read() };
                 state
                     .heap
-                    .validate_callable_call(&state.module, callable, &element)?;
+                    .validate_callable_call(&state.module, callable, std::borrow::Cow::Borrowed(&element))?;
                 let (_, captures) = super::super::synchronous_callable(state, callable)?;
                 if captures == 0 {
                     let plan = crate::drop_plan::DropPlan::Callable { signature: element };

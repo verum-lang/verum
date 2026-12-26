@@ -1,5 +1,6 @@
 //! Executable calling-convention compatibility, independent of source typing.
 use crate::{module::{FunctionDescriptor, FunctionId, VbcModule}, types::TypeRef};
+use std::borrow::Cow;
 use verum_common::{List, Text};
 
 /// An executable declaration paired with the signature instantiated from it.
@@ -215,28 +216,35 @@ enum CallableUse {
 impl VbcModule {
     /// Compare the declared contracts after resolving transparent aliases.
     pub fn validate_callable_contract(&self, provided: &TypeRef, expected: &TypeRef) -> Result<(), Text> {
-        self.resolve_callable_use(provided, expected, CallableUse::Declaration).map(|_| ())
+        self.resolve_callable_use(Cow::Borrowed(provided), Cow::Borrowed(expected), CallableUse::Declaration).map(|_| ())
     }
 
     /// Check a producer being bound to a typed slot, copied or retired. A
     /// concrete slot can select one complete instance of a live family. Its
     /// producer retains the original declaration for subsequent activations.
     pub fn validate_callable_binding(&self, provided: &TypeRef, expected: &TypeRef) -> Result<(), Text> {
-        self.resolve_callable_use(provided, expected, CallableUse::Binding).map(|_| ())
+        self.resolve_callable_use(Cow::Borrowed(provided), Cow::Borrowed(expected), CallableUse::Binding).map(|_| ())
     }
 
     /// Only a concrete call signature can select an activation. Ordinary
     /// functions require no additional type arguments.
     pub fn callable_invocation_arguments(&self, provided: &TypeRef, expected: &TypeRef)
         -> Result<List<TypeRef>, Text> {
+        self.resolve_invocation(Cow::Borrowed(provided), Cow::Borrowed(expected))
+    }
+
+    /// The VM may consume a freshly instantiated producer and a decoded
+    /// operand. Persistent declarations and slot types must stay unchanged.
+    pub(crate) fn resolve_invocation(&self, provided: Cow<'_, TypeRef>, expected: Cow<'_, TypeRef>)
+        -> Result<List<TypeRef>, Text> {
         self.resolve_callable_use(provided, expected, CallableUse::Invocation)
     }
 
-    fn resolve_callable_use(&self, provided: &TypeRef, expected: &TypeRef, usage: CallableUse)
+    fn resolve_callable_use(&self, provided: Cow<'_, TypeRef>, expected: Cow<'_, TypeRef>, usage: CallableUse)
         -> Result<List<TypeRef>, Text> {
-        let normalize = |ty: &TypeRef| -> Result<TypeRef, Text> {
-            crate::mono::check_callable_signature(ty)?;
-            let mut result = ty.clone();
+        let normalize = |ty: Cow<'_, TypeRef>| -> Result<TypeRef, Text> {
+            crate::mono::check_callable_signature(ty.as_ref())?;
+            let mut result = ty.into_owned();
             crate::associated_types::normalize_for(self, &mut result, crate::associated_types::WitnessUse::CallableContract)
                 .map_err(|error| Text::from(error.to_string()))?;
             Ok(result)

@@ -1044,7 +1044,7 @@ pub(in super::super) fn handle_call_closure(
     call_closure(state, dst, closure_reg, args_start, arg_count, None)
 }
 
-pub(super) fn call_closure(state: &mut InterpreterState, dst: Reg, closure_reg: Reg, args_start: Reg, arg_count: u8, signature: Option<&crate::TypeRef>)
+pub(super) fn call_closure(state: &mut InterpreterState, dst: Reg, closure_reg: Reg, args_start: Reg, arg_count: u8, signature: Option<super::typed_calls::Operand>)
     -> InterpreterResult<DispatchResult>
 {
     let frame = state.call_stack.current().ok_or(InterpreterError::StackUnderflow)?;
@@ -1067,9 +1067,9 @@ pub(super) fn call_closure(state: &mut InterpreterState, dst: Reg, closure_reg: 
         });
     }
     let closure_val = state.get_reg(closure_reg);
-    let invocation = match signature {
-        Some(ty) => state.heap.validate_callable_call(&state.module, closure_val, ty)?,
-        None => verum_common::List::new(),
+    let (invocation, site) = match signature {
+        Some(operand) => operand.activate(state, closure_val)?,
+        None => (verum_common::List::new(), None),
     };
 
     // Extract function ID and captures from closure object.
@@ -1120,6 +1120,9 @@ pub(super) fn call_closure(state: &mut InterpreterState, dst: Reg, closure_reg: 
             operation: "call_closure",
         });
     };
+    if let Some(site) = site && invocation.is_empty() {
+        site.remember(state, func_id, capture_count);
+    }
     let func = state
         .module
         .get_function(func_id)
