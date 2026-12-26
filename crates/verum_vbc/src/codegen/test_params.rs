@@ -1159,45 +1159,15 @@ fn test_compile_stdlib_math_linalg() {
     compile_stdlib_file(path).expect("Failed to compile math/linalg.vr");
 }
 
+#[path = "../../tests/codegen/tensor_view_ownership.rs"]
+mod tensor_view_ownership;
+
 /// Tests compilation of core/math/tensor.vr
 #[test]
 fn test_compile_stdlib_math_tensor() {
-    use crate::{Instruction, types::TypeRef};
-
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../core/math/tensor.vr");
     let module = compile_stdlib_module(path).expect("Failed to compile math/tensor.vr");
-    let handle = module
-        .types
-        .iter()
-        .find(|ty| {
-            ty.origin_module.and_then(|id| module.get_string(id)) == Some("core.math.tensor")
-                && matches!(
-                    module.get_string(ty.name),
-                    Some("TensorHandle" | "core.math.tensor.TensorHandle")
-                )
-        })
-        .expect("tensor storage handle");
-    for method in ["as_strided", "transpose", "permute"] {
-        let name = format!("core.math.tensor.TensorView.{method}");
-        let entry = module.find_function_by_name(&name).expect(&name);
-        let code = module
-            .get_function(entry)
-            .unwrap()
-            .instructions
-            .as_ref()
-            .unwrap();
-        // The view's first field owns a typed handle copy, including the
-        // retain for the kernel allocation. A borrowed register cannot escape.
-        assert!(
-            code.windows(2).any(|pair| {
-                matches!(pair, [
-                    Instruction::CloneTyped { dst, type_ref: TypeRef::Concrete(id), .. },
-                    Instruction::SetF { field_idx: 0, value, .. }
-                ] if *id == handle.id && dst == value)
-            }),
-            "{name} must own its base"
-        );
-    }
+    tensor_view_ownership::check(&module);
 }
 
 /// Tests compilation of core/math/special.vr
