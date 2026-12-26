@@ -51,6 +51,7 @@ interpreter_flags! {
     TraceEncbuf => "VERUM_TRACE_ENCBUF",
     TraceEnvstub => "VERUM_TRACE_ENVSTUB",
     TraceEqRuntime => "VERUM_TRACE_EQ_RUNTIME",
+    TraceExceptions => "VBC_EXC_TRACE",
     TraceFatrefRoute => "VERUM_TRACE_FATREF_ROUTE",
     TraceFieldaddr => "VERUM_TRACE_FIELDADDR",
     TraceGetf => "VERUM_TRACE_GETF",

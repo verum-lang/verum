@@ -1,5 +1,6 @@
 //! Exception handling instruction handlers for VBC interpreter.
 
+use super::super::super::env_flags::{self, Flag};
 use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::state::{InterpreterState, PendingException};
 use super::super::DispatchResult;
@@ -158,7 +159,7 @@ pub(in super::super) fn dispatch_thrown_value(
     discard_unread_panic(state)?;
     state.current_exception = Some(PendingException::Thrown(error_value));
 
-    let debug = std::env::var("VBC_EXC_TRACE").is_ok();
+    let debug = env_flags::is_set(Flag::TraceExceptions);
     if debug {
         eprintln!(
             "[THROW] pc={} value=0x{:x} stack_depth={} handlers={}",
@@ -251,7 +252,7 @@ pub(in super::super) fn handle_try_begin(
         reg_base,
         func_id,
     };
-    if std::env::var("VBC_EXC_TRACE").is_ok() {
+    if env_flags::is_set(Flag::TraceExceptions) {
         eprintln!(
             "[TRY_BEGIN] pc={} handler_pc={} stack_depth={} reg_base={} func={:?}",
             state.pc(),
@@ -294,7 +295,7 @@ pub(in super::super) fn handle_get_exception(
         None => Value::unit(),
     };
     state.current_exception = None;
-    if std::env::var("VBC_EXC_TRACE").is_ok() {
+    if env_flags::is_set(Flag::TraceExceptions) {
         eprintln!(
             "[GET_EXC] pc={} dst={:?} value=0x{:x}",
             state.pc(),
