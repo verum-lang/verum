@@ -360,6 +360,45 @@ impl SourceReport {
         self.validate_for_mode(request, false)
     }
 
+    // Walk the bounded Pi/Lam prefix in lockstep. The remaining conclusion may
+    // itself start with a Pi. This binds the displayed goal to the certificate,
+    // but does not independently elaborate the source or authenticate a file.
+    fn matches_goal(&self, judgment: &admission::Judgment) -> bool {
+        if self.profile == crate::finite::PROFILE {
+            return self.telescope.is_empty()
+                && self.universe_bindings.is_empty()
+                && self.conclusion.as_ref() == Some(&judgment.statement);
+        }
+        // These tags are emitted by the logical source profile. They have no
+        // role in the native kernel or in the finite certificate format.
+        let metadata = &judgment.certificate.metadata;
+        if metadata.get("profile") != Some(&self.profile)
+            || metadata.get("declaration") != Some(&self.source.declaration)
+        {
+            return false;
+        }
+        let mut ty = &judgment.statement;
+        let mut proof = &judgment.certificate.term;
+        let mut previous_id = None;
+        for entry in &self.telescope {
+            let (Term::Pi(domain, rest), Term::Lam(argument, body)) = (ty, proof) else {
+                return false;
+            };
+            // Elab::fresh also allocates local binders inside parameter types,
+            // so IDs increase in declaration order but may contain gaps.
+            if previous_id.is_some_and(|id| entry.id <= id)
+                || **domain != entry.domain
+                || **argument != entry.domain
+            {
+                return false;
+            }
+            previous_id = Some(entry.id);
+            ty = rest;
+            proof = body;
+        }
+        self.conclusion.as_ref() == Some(ty)
+    }
+
     fn validate_for_mode(
         &self,
         request: &SourceRequest,
@@ -430,6 +469,9 @@ impl SourceReport {
                 || self.source.span.is_none()
             {
                 return Err("Verified source report lacks consistent native evidence");
+            }
+            if !self.matches_goal(judgment) {
+                return Err("Displayed source goal does not match its declaration and judgment");
             }
             if check_requires && self.profile != crate::finite::PROFILE {
                 return Err("Checking input existence requires a finite contract");

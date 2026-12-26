@@ -40,11 +40,11 @@ on stderr, a nonzero exit and no successful qualification.
 
 Set `CANDIDATE` to a directory containing both reviewed candidate binaries.
 Select the corresponding label explicitly. The installed GST policy remains
-the default. Substituting the other candidate's native binary fails even
-when their checker identities are identical.
+the default. Each binary must match the selected digest. T6295 and T6297
+share a native binary and require different source executables.
 
 ```sh
-python3 -B scripts/gst/check_replay.py "$GST" "$CANDIDATE/verum-source-replay" --candidate T6295
+python3 -B scripts/gst/check_replay.py "$GST" "$CANDIDATE/verum-source-replay" --candidate T6297
 ```
 
 | Candidate | Artifact | SHA-256 |
@@ -53,6 +53,8 @@ python3 -B scripts/gst/check_replay.py "$GST" "$CANDIDATE/verum-source-replay" -
 | T6278 | verum-proof | `42f114e5007a74ebe5c3396841e1dce97f004db2fffa49097ecca2d3f626f8fe` |
 | T6295 | verum-source-replay | `73ec05a08d175c4f68fab64b64957fe8c0ca10239bfc3afe337765c6b66386a8` |
 | T6295 | verum-proof | `faa4aa7f202a7ba65bf00f0abdddd95ba1830ea695125318871ed7116f47937b` |
+| T6297 | verum-source-replay | `004eb439129fddd8f87369dc25baee559d5d0ec325f72745701195a746d0fc49` |
+| T6297 | verum-proof | `faa4aa7f202a7ba65bf00f0abdddd95ba1830ea695125318871ed7116f47937b` |
 
 T6278 uses Verum `525be1b24ae0ee01680b28545d41c13ed08ef249`.
 T6295 was built from `14c895bcdcb8e5022434ec0ec063fff7979e676c` with
@@ -77,6 +79,18 @@ Their shared native checker is
 The validator checks the pinned elaborator and checker before replacing
 only their reviewed identity fields with the candidate values. Every other
 field must remain equal, including terms and auxiliary evidence.
+
+T6297 has source elaborator identity
+`6b992c43bd9b81d6138c047823337101405317edc7db9b9bdf9e181685e0611c`.
+The direct and supervised decoders both check the displayed context against
+the Pi and lambda domains, the remaining conclusion, the increasing binder
+IDs and the logical certificate's profile and declaration tags. A finite
+report displays its entire statement with an empty telescope and no universe
+bindings. Run `cargo test --locked -p verum_source_proof --test report_goal`
+to exercise these checks. They detect inconsistent fields. A party able to
+replace the entire judgment, tags and context coherently can still present
+a different goal. Bind the expected goal and source independently before
+trusting a retained record.
 
 Candidate success prints `verum-gst-qualification/2` with both policies
 and `matches_gst_pin: false`. For each direct request the validator sends
@@ -124,7 +138,7 @@ replace the GST policy, publish data or contact a remote service.
 
 ```sh
 python3 -B scripts/gst/check_noesis.py "$GST" "$BIN/verum-source-replay" "$NOESIS"
-python3 -B scripts/gst/check_noesis.py "$GST" "$CANDIDATE/verum-source-replay" "$NOESIS" --candidate T6295
+python3 -B scripts/gst/check_noesis.py "$GST" "$CANDIDATE/verum-source-replay" "$NOESIS" --candidate T6297
 ```
 
 The exchange checks a mismatched policy before interpreting any success
@@ -140,8 +154,9 @@ Compare each case's `subject.blob`, `status` and `roles` with
 `request_sha256`, `status` and the keys of `supervised_native` in the
 qualification for the same pair. The local reference Noesis CLI had SHA-256
 `06c1c6e68960903532c94998a1bb09b2319fa30c0bbf9d62743d72b837c75d1d`.
-All 68 draft bindings matched for both the installed pair and T6295 using
-its temporary policy. The original policy refused T6295.
+All 68 draft bindings matched for the installed pair and for T6295 and
+T6297 under their separate temporary policies. The original policy
+refused both candidates.
 
 Noesis uses direct source replay and the installed native supervisor.
 Its embedded process adapter at `4e9f7c3f` has a 64 KiB response ceiling.

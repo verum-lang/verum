@@ -7,7 +7,6 @@ use verum_proof::{
     admission::{self, Diagnostic, ReplayOutcome},
     limits::{InstalledLimits, WorkerReceipt},
     process::{effective_limits, install_worker_limits_with_policy, run_worker_with_limits},
-    proof_checker::Term,
 };
 use verum_source_proof::{
     SourceOutcome, SourceProfile, SourceReport, SourceRequest, WORKER_LIMITS, elaborator_identity,
@@ -118,29 +117,6 @@ fn interrupted(d: &Diagnostic) -> ReplayOutcome {
     }
 }
 
-// Check that the displayed goal closes to the claimed judgment. Walk the
-// already bounded binders without constructing or reducing another term.
-fn matches_goal(report: &SourceReport) -> bool {
-    let Some(judgment) = &report.judgment else {
-        return false;
-    };
-    let mut ty = &judgment.statement;
-    let mut proof = &judgment.certificate.term;
-    for entry in &report.telescope {
-        let (Term::Pi(domain, rest), Term::Lam(argument, body)) = (ty, proof) else {
-            return false;
-        };
-        if **domain != entry.domain || **argument != entry.domain {
-            return false;
-        }
-        ty = rest;
-        proof = body;
-    }
-    report.conclusion.as_ref() == Some(ty)
-        && (report.implementation.is_none()
-            || (report.telescope.is_empty() && report.universe_bindings.is_empty()))
-}
-
 fn classify(
     report: &SourceReport,
     status: SourceOutcome,
@@ -161,9 +137,6 @@ fn classify(
     }
     let outcome = match status {
         SourceOutcome::Verified => {
-            if !matches_goal(report) {
-                return Err(protocol());
-            }
             // The implication can be verified even if its input check ran out of resources.
             if let Some(Outcome::Inconclusive { diagnostic }) = evidence {
                 return Ok((interrupted(diagnostic), Some(diagnostic.clone())));

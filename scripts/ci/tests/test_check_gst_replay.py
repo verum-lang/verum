@@ -45,6 +45,18 @@ def identity():
 
 
 class ReplayTests(unittest.TestCase):
+    def test_shared_native_checker_does_not_license_an_old_source_report(self):
+        query, fixture = identity()
+        fixture["elaborator"] = gate.GST_ELABORATOR
+        pinned = dict(checker=CHECKER)
+        old = gate.expected_report(fixture, pinned, "T6295")
+        current = gate.expected_report(fixture, pinned, "T6297")
+        self.assertEqual(old["native"], current["native"])
+        self.assertNotEqual(old["elaborator"], current["elaborator"])
+        self.assertNotEqual(gate.toolchain(pinned, "T6295"), gate.toolchain(pinned, "T6297"))
+        with self.assertRaisesRegex(ValueError, "direct report"):
+            gate.check_direct(query, old, current, True, current["native"]["checker"])
+
     def test_candidate_rebinding_is_explicit_and_cannot_replace_nested_data(self):
         query, fixture = identity()
         fixture["elaborator"] = gate.GST_ELABORATOR
