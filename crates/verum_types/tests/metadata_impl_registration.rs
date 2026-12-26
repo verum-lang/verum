@@ -406,6 +406,7 @@ fn borrowing_checked_impl_declarations_keeps_checker_admission_local() {
     assert_eq!(entries.len(), 1);
     let source = entries[0].1.source_implementation.as_ref().unwrap();
     let tree = source.declaration_arc().unwrap();
+    let before = Arc::strong_count(&tree);
     for first in ["Container", "exports.First"] {
         let mut checker = TypeChecker::new_with_core_index(index.clone());
         load(&mut checker, first);
@@ -413,9 +414,39 @@ fn borrowing_checked_impl_declarations_keeps_checker_admission_local() {
         assert_eq!(item(&mut checker, "owner.Container"), Some(Type::Int));
         assert_eq!(item(&mut checker, "foreign.Container"), None);
         assert!(checker.take_deferred_errors().is_empty());
+        // One exact tree is shared with this checker's registry. Reaching it
+        // under a second spelling must not admit another implementation.
+        assert_eq!(Arc::strong_count(&tree), before + 1);
         assert!(std::ptr::eq(
             tree.as_ref(),
             source.declaration_ref().unwrap()
         ));
     }
+    assert_eq!(Arc::strong_count(&tree), before);
+}
+
+#[test]
+fn cfg_filtered_implementation_publishes_only_the_admitted_members() {
+    let mut implementation = descriptor();
+    implementation.source_implementation = Some(implementation_source(
+        1,
+        r#"implement<T> owner.Inspect for owner.Container<T> {
+            @cfg(feature = "inactive_for_test") type NotDeclaredByProtocol = Text;
+            type Item = T;
+        }"#,
+    ));
+    let data = Arc::new(metadata(List::from_iter([implementation])));
+    let original = data.implementations[0]
+        .source_implementation
+        .as_ref()
+        .unwrap()
+        .declaration_arc()
+        .unwrap();
+    assert_eq!(original.items.len(), 2);
+    let mut checker = TypeChecker::new_with_core(data);
+    let before = Arc::strong_count(&original);
+    load(&mut checker, "Container");
+    assert!(checker.take_deferred_errors().is_empty());
+    assert_eq!(item(&mut checker, "owner.Container"), Some(Type::Int));
+    assert_eq!(Arc::strong_count(&original), before);
 }

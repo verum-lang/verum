@@ -1363,6 +1363,31 @@ impl ProtocolBound {
 
 // ==================== Protocol Implementation ====================
 
+/// Exact tree used for admission. Published archive declarations already have
+/// a stable allocation. Source trees and target-filtered views are borrowed
+/// until publication succeeds, when the registry needs its own copy.
+#[derive(Clone, Copy)]
+pub(crate) enum ImplSource<'a> {
+    Borrowed(&'a verum_ast::decl::ImplDecl),
+    Archived(&'a Arc<verum_ast::decl::ImplDecl>),
+}
+
+impl<'a> ImplSource<'a> {
+    pub(crate) fn declaration(self) -> &'a verum_ast::decl::ImplDecl {
+        match self {
+            Self::Borrowed(tree) => tree,
+            Self::Archived(tree) => tree,
+        }
+    }
+
+    fn retain(self) -> Arc<verum_ast::decl::ImplDecl> {
+        match self {
+            Self::Borrowed(tree) => Arc::new(tree.clone()),
+            Self::Archived(tree) => Arc::clone(tree),
+        }
+    }
+}
+
 /// An implementation of a protocol for a specific type
 ///
 /// Now with support for:
@@ -5821,9 +5846,10 @@ impl ProtocolChecker {
     pub(crate) fn register_source_impl(
         &mut self,
         owner: &Text,
-        declaration: &verum_ast::decl::ImplDecl,
+        source: ImplSource<'_>,
         implementation: ProtocolImpl,
     ) -> crate::Result<()> {
+        let declaration = source.declaration();
         if self.has_source_impl(owner, declaration)? {
             return Ok(());
         }
@@ -5862,7 +5888,7 @@ impl ProtocolChecker {
         }
         self.source_impls.insert(
             (owner.clone(), declaration.span),
-            (Arc::new(declaration.clone()), index),
+            (source.retain(), index),
         );
         self.source_impl_owners.entry(declaration.span).or_default().push(owner.clone());
         Ok(())

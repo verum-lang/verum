@@ -4419,7 +4419,7 @@ impl TypeChecker {
     ) -> Result<()> {
         let source = descriptor.source_implementation.as_ref()
             .ok_or_else(|| TypeError::Other("missing source implementation".into()))?;
-        let declaration = source.declaration_ref().map_err(TypeError::Other)?;
+        let declaration = source.declaration_arc().map_err(TypeError::Other)?;
         let protocol = metadata.nominal_declaring_key_for(descriptor.protocol.as_str())
             .or_else(|| metadata.get_protocol(descriptor.protocol.as_str()).map(|protocol| {
                 let owner = protocol.origin_module_path.as_ref().filter(|owner| !owner.is_empty())
@@ -4456,7 +4456,7 @@ impl TypeChecker {
             ImplementationReceiver::Attached(&target)
         };
         self.with_metadata_implementation_source(source, |checker|
-            checker.register_owned_impl_block(declaration, &protocol, receiver))
+            checker.register_owned_impl_block(&declaration, &protocol, receiver))
     }
 
     /// Check declaration-bearing implementations through the same lazy admission

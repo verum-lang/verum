@@ -21,7 +21,7 @@ use crate::meta_context::{MetaContextValidation, MetaContextValidator};
 #[allow(unused_imports)]
 use crate::operator_protocols::{OperatorProtocols, OutputStrategy};
 #[allow(unused_imports)]
-use crate::protocol::ProtocolChecker;
+use crate::protocol::{ImplSource, ProtocolChecker};
 #[allow(unused_imports)]
 use crate::refinement::RefinementChecker;
 #[allow(unused_imports)]
@@ -5970,7 +5970,7 @@ impl TypeChecker {
                 };
 
                 checker.protocol_checker.write().register_source_impl(
-                    &checker.current_module_path, impl_decl, protocol_impl,
+                    &checker.current_module_path, ImplSource::Borrowed(impl_decl), protocol_impl,
                 )?;
                 for (name, scheme) in declared_methods {
                     if scheme.receiver_kind == Some(crate::core_metadata::ReceiverKind::None) {
@@ -9060,7 +9060,9 @@ impl TypeChecker {
         }
         self.ctx.exit_scope();
         let implementation = result?;
-        self.protocol_checker.write().register_source_impl(&self.current_module_path, source, implementation)
+        self.protocol_checker.write().register_source_impl(
+            &self.current_module_path, ImplSource::Borrowed(source), implementation,
+        )
     }
 
     /// Import all public items from a module (glob import).

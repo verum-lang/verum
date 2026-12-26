@@ -16,7 +16,7 @@ use crate::integer_hierarchy::IntegerHierarchy;
 #[allow(unused_imports)]
 use crate::operator_protocols::{OperatorProtocols, OutputStrategy};
 #[allow(unused_imports)]
-use crate::protocol::ProtocolChecker;
+use crate::protocol::{ImplSource, ProtocolChecker};
 #[allow(unused_imports)]
 use crate::refinement::RefinementChecker;
 #[allow(unused_imports)]
@@ -4605,16 +4605,19 @@ impl TypeChecker {
     /// Register method signatures from an implementation block.
     ///
     pub fn register_impl_block(&mut self, impl_decl: &verum_ast::decl::ImplDecl) -> Result<()> {
-        self.register_impl_block_expected(impl_decl, None)
+        self.register_impl_block_expected(ImplSource::Borrowed(impl_decl), None)
     }
 
     pub(super) fn register_owned_impl_block(
         &mut self,
-        impl_decl: &verum_ast::decl::ImplDecl,
+        impl_decl: &std::sync::Arc<ImplDecl>,
         expected_protocol: &Text,
         expected_target: ImplementationReceiver<'_>,
     ) -> Result<()> {
-        self.register_impl_block_expected(impl_decl, Some(ExpectedImplementation::Protocol(expected_protocol, expected_target)))
+        self.register_impl_block_expected(
+            ImplSource::Archived(impl_decl),
+            Some(ExpectedImplementation::Protocol(expected_protocol, expected_target)),
+        )
     }
 
     pub(super) fn register_owned_inherent_impl_block(
@@ -4622,7 +4625,10 @@ impl TypeChecker {
         declaration: &verum_ast::decl::ImplDecl,
         expected_target: &Type,
     ) -> Result<()> {
-        self.register_impl_block_expected(declaration, Some(ExpectedImplementation::Inherent(expected_target)))
+        self.register_impl_block_expected(
+            ImplSource::Borrowed(declaration),
+            Some(ExpectedImplementation::Inherent(expected_target)),
+        )
     }
 
     /// Nominal attachment never changes the full receiver used by selection.
@@ -4832,11 +4838,13 @@ impl TypeChecker {
 
     fn register_impl_block_expected(
         &mut self,
-        impl_decl: &verum_ast::decl::ImplDecl,
+        source: ImplSource<'_>,
         expected: Option<ExpectedImplementation<'_>>,
     ) -> Result<()> {
-        let filtered = self.cfg_filtered_impl(impl_decl);
-        let declaration = filtered.as_ref().unwrap_or(impl_decl);
+        // A filtered tree must never publish the unfiltered archive payload.
+        let filtered = self.cfg_filtered_impl(source.declaration());
+        let source = filtered.as_ref().map(ImplSource::Borrowed).unwrap_or(source);
+        let declaration = source.declaration();
         if matches!(expected, Some(ExpectedImplementation::Inherent(_)))
             && !matches!(declaration.kind, verum_ast::decl::ImplKind::Inherent(_)) {
             return Err(TypeError::Other("inherent metadata contains a protocol implementation".into()));
@@ -4865,7 +4873,7 @@ impl TypeChecker {
             });
         }
         self.with_impl_parameter_scope(declaration, |checker, owner|
-            checker.register_impl_block_inner(declaration, expected, owner)
+            checker.register_impl_block_inner(source, expected, owner)
         )?;
         if matches!(expected, Some(ExpectedImplementation::Protocol(_, _)))
             && self.protocol_checker.read().source_impl(&self.current_module_path, declaration)?.is_none()
@@ -5136,11 +5144,12 @@ impl TypeChecker {
 
     fn register_impl_block_inner(
         &mut self,
-        impl_decl: &verum_ast::decl::ImplDecl,
+        source: ImplSource<'_>,
         expected: Option<ExpectedImplementation<'_>>,
         owner: &indexmap::IndexMap<Text, Type>,
     ) -> Result<()> {
         use verum_ast::decl::ImplKind;
+        let impl_decl = source.declaration();
         let names = owner.keys().cloned().collect();
         let (clauses, callables) = self.enter_source_impl_conditions(impl_decl, owner)?;
         match &impl_decl.kind {
@@ -5156,7 +5165,7 @@ impl TypeChecker {
                 )
             }
             ImplKind::Protocol { .. } => self.register_protocol_impl_methods(
-                impl_decl, &names, owner, clauses, callables,
+                source, &names, owner, clauses, callables,
                 match expected {
                     Some(ExpectedImplementation::Protocol(protocol, target)) => Some((protocol, target)),
                     _ => None,
@@ -5736,7 +5745,7 @@ impl TypeChecker {
     /// inherits default methods from the protocol, and commits the ProtocolImpl.
     fn register_protocol_impl_methods(
         &mut self,
-        impl_decl: &verum_ast::decl::ImplDecl,
+        source: ImplSource<'_>,
         type_param_names: &List<verum_common::Text>,
         owner_frame: &indexmap::IndexMap<Text, Type>,
         impl_where_clauses: List<crate::protocol::WhereClause>,
@@ -5745,6 +5754,7 @@ impl TypeChecker {
     ) -> Result<()> {
         use verum_ast::decl::{FunctionParamKind, ImplItemKind, ImplKind};
         use verum_common::Text;
+        let impl_decl = source.declaration();
         self.check_no_duplicate_impl_items(impl_decl)?;
         let ImplKind::Protocol { protocol, protocol_args, for_type } = &impl_decl.kind
             else { unreachable!() };
@@ -6329,13 +6339,13 @@ impl TypeChecker {
                         protocol_args: resolved_protocol_args,
                         for_type: for_type_resolved,
                         where_clauses: impl_where_clauses,
-                        methods: methods.clone(),
+                        methods,
                         associated_types,
                         associated_consts: Map::new(),
                         specialization,
                         impl_crate: Maybe::Some(self.current_module_path.clone()),
                         span: impl_decl.span,
-                        type_param_fn_bounds: type_param_fn_bounds.clone(),
+                        type_param_fn_bounds,
                     };
 
                     // DEBUG: Log FromResidual impl registration
@@ -6362,7 +6372,7 @@ impl TypeChecker {
                     }
                     self.check_source_impl_signatures(impl_decl, &protocol_impl, owner_frame)?;
                     self.protocol_checker.write().register_source_impl(
-                        &self.current_module_path, impl_decl, protocol_impl,
+                        &self.current_module_path, source, protocol_impl,
                     )
                 })();
                 self.set_current_self_type(previous_self_type);
