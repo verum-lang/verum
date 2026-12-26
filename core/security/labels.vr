@@ -70,7 +70,7 @@ public type Label is
     /// canonical chain. Custom labels never flow into chain
     /// labels and vice versa unless the caller supplies an
     /// explicit ordering predicate.
-    | Custom { name: Text };
+    | Custom { public name: Text };
 
 // =============================================================================
 // 2. Labeled values
@@ -80,8 +80,8 @@ public type Label is
 /// tracks the label statically; only operations annotated to
 /// accept the label may unwrap the value.
 public type Labeled<T> is {
-    label: Label,
-    value: T,
+    public label: Label,
+    public value: T,
 };
 
 /// Build a labeled value.
