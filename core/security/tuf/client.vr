@@ -89,6 +89,7 @@ mount core.encoding.json.{JsonValue, JsonMap, decode_bytes_strict as json_decode
 mount core.encoding.hex.{encode as hex_encode};
 mount core.hash.crypto.sha256.{digest};
 mount core.hash.crypto.sha512.{digest as sha512_digest};
+mount core.subtle.constant_time.{constant_time_eq_text};
 mount core.time.rfc3339.{parse as parse_rfc3339};
 
 mount core.security.tuf.types.{
@@ -617,7 +618,7 @@ fn verify_hashes(bytes: &List<Byte>, expected: &Map<Text, Text>, what: &Text) ->
             "sha512" => hex_encode(&sha512_digest(bytes.as_slice())),
             _        => return Result.Err(UnsupportedHashAlgorithm(alg.clone())),
         };
-        if !ct_eq_hex(&computed, expected_hex) {
+        if !constant_time_eq_text(&computed, expected_hex) {
             return Result.Err(HashMismatch {
                 what: f"{what}/{alg}",
                 expected: expected_hex.clone(),
@@ -626,19 +627,6 @@ fn verify_hashes(bytes: &List<Byte>, expected: &Map<Text, Text>, what: &Text) ->
         }
     }
     Result.Ok(())
-}
-
-fn ct_eq_hex(a: &Text, b: &Text) -> Bool {
-    if a.len() != b.len() { return false; }
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let mut diff: Int = 0;
-    let mut i: Int = 0;
-    while i < ab.len() {
-        diff = diff | (ab[i] as Int) ^ (bb[i] as Int);
-        i = i + 1;
-    }
-    diff == 0
 }
 
 // =============================================================================

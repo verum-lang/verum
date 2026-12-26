@@ -54,6 +54,7 @@ mount core.hash.crypto.sha256.Sha256;
 mount core.mac.hmac.hmac_sha256;
 mount core.security.kdf.pbkdf2.pbkdf2_hmac_sha256;
 mount core.encoding.base64.{encode, decode};
+mount core.subtle.constant_time.{constant_time_eq};
 
 // -----------------------------------------------------------------------------
 // Errors
@@ -465,7 +466,7 @@ implement ScramClient {
                 return Result.Err(SeBase64DecodeFailed);
             }
         };
-        if !ct_eq(&server_sig, &self.expected_server_signature) {
+        if !constant_time_eq(server_sig.as_slice(), self.expected_server_signature.as_slice()) {
             self.state = SsFailed;
             return Result.Err(SeServerSignatureMismatch);
         }
@@ -630,19 +631,4 @@ fn xor_bytes(a: &List<Byte>, b: &List<Byte>) -> List<Byte> {
         i = i + 1;
     }
     out
-}
-
-fn ct_eq(a: &List<Byte>, b: &List<Byte>) -> Bool {
-    // Constant-time byte comparison — accumulates differences across
-    // the entire shorter operand to avoid a length-leak via short-
-    // circuit. When the lengths differ the result is `false`
-    // unconditionally.
-    if a.len() != b.len() { return false; }
-    let mut diff: Int = 0;
-    let mut i = 0;
-    while i < a.len() as Int {
-        diff = diff | ((a[i] as Int) ^ (b[i] as Int));
-        i = i + 1;
-    }
-    diff == 0
 }

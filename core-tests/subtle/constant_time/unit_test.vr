@@ -1,0 +1,139 @@
+// =============================================================================
+// core-tests/subtle/constant_time/unit_test.vr
+// =============================================================================
+//
+// Behavioral verification for `core.subtle.constant_time` (`constant_time_eq`,
+// `constant_time_eq_text`, `constant_time_compare`) and migrated constant-time
+// comparison sites (`core.net.tls13.handshake.psk.verify_binder`,
+// `core.database.postgres.auth.scram`).
+// =============================================================================
+
+mount core.collections.list.{List};
+mount core.subtle.constant_time.{
+    constant_time_eq,
+    constant_time_eq_text,
+    constant_time_compare,
+};
+mount core.net.tls13.cipher_suite.{HashKind};
+mount core.net.tls13.keyschedule.schedule.{SecretBytes};
+mount core.net.tls13.handshake.psk.{compute_binder, verify_binder};
+mount core.database.postgres.auth.scram.{
+    ScramClient, ScramError, ChannelBinding, scram_client_new,
+};
+mount core.mac.hmac.{hmac_sha256};
+mount core.security.kdf.pbkdf2.{pbkdf2_hmac_sha256};
+mount core.encoding.base64.{encode as b64_encode};
+
+@test
+fn test_constant_time_eq_bytes_match_and_mismatch() {
+    let a_s = "0123456789abcdef";
+    let b_s = "0123456789abcdef";
+    let first_s = "1123456789abcdef";
+    let last_s = "0123456789abcdee";
+    let short_s = "0123456789abcde";
+    let empty_s = "";
+
+    assert(constant_time_eq(a_s.as_bytes(), b_s.as_bytes()));
+    assert(constant_time_eq(empty_s.as_bytes(), empty_s.as_bytes()));
+    assert(!constant_time_eq(a_s.as_bytes(), first_s.as_bytes()));
+    assert(!constant_time_eq(a_s.as_bytes(), last_s.as_bytes()));
+    assert(!constant_time_eq(a_s.as_bytes(), short_s.as_bytes()));
+}
+
+@test
+fn test_constant_time_eq_text_match_and_mismatch() {
+    let expected = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_text();
+    let same = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_text();
+    let flip_first = "f3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_text();
+    let flip_last = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b854".to_text();
+    let short = "e3b0c442".to_text();
+    let empty_a = "".to_text();
+    let empty_b = "".to_text();
+
+    assert(constant_time_eq_text(&expected, &same));
+    assert(constant_time_eq_text(&empty_a, &empty_b));
+    assert(!constant_time_eq_text(&expected, &flip_first));
+    assert(!constant_time_eq_text(&expected, &flip_last));
+    assert(!constant_time_eq_text(&expected, &short));
+}
+
+@test
+fn test_constant_time_compare_ordering() {
+    let a_s = "abcd";
+    let b_s = "abcd";
+    let c_s = "abce";
+    let d_s = "abc";
+
+    assert_eq(constant_time_compare(a_s.as_bytes(), b_s.as_bytes()), 0);
+    assert_eq(constant_time_compare(a_s.as_bytes(), c_s.as_bytes()), -1);
+    assert_eq(constant_time_compare(c_s.as_bytes(), a_s.as_bytes()), 1);
+    assert_eq(constant_time_compare(d_s.as_bytes(), a_s.as_bytes()), -1);
+    assert_eq(constant_time_compare(a_s.as_bytes(), d_s.as_bytes()), 1);
+}
+
+@test
+fn test_tls13_psk_verify_binder_equal_and_unequal() {
+    let key_s = "0123456789abcdef0123456789abcdef";
+    let key_bytes = List.from_slice(key_s.as_bytes());
+    let binder_key = SecretBytes.from(key_bytes);
+    let transcript_s = "fedcba9876543210fedcba9876543210";
+
+    let binder = compute_binder(HashKind.Sha256, &binder_key, transcript_s.as_bytes()).unwrap();
+    assert_eq(verify_binder(HashKind.Sha256, &binder_key, transcript_s.as_bytes(), binder.as_slice()).unwrap(), true);
+
+    let mut tampered = binder.clone();
+    tampered[0] = ((tampered[0] as Int) ^ 1) as Byte;
+    assert_eq(verify_binder(HashKind.Sha256, &binder_key, transcript_s.as_bytes(), tampered.as_slice()).unwrap(), false);
+
+    let mut truncated = binder.clone();
+    let _ = truncated.pop();
+    assert_eq(verify_binder(HashKind.Sha256, &binder_key, transcript_s.as_bytes(), truncated.as_slice()).unwrap(), false);
+}
+
+@test
+fn test_scram_server_signature_equal_and_unequal() {
+    let user = "user".to_text();
+    let pass = "pencil".to_text();
+    let cnonce = "rOprNGfwEbeRWgbNEkqO".to_text();
+    let salt_raw = "W22ZaJ0SNY7soEsUEjb6gQ==".to_text();
+    let server_first = f"r={cnonce}servernonce,s={salt_raw},i=4096";
+
+    // Build two clients through client-first and server-first.
+    let mut c_ok = scram_client_new(user.clone(), pass.clone(), ChannelBinding.CbNone, cnonce.clone());
+    let _ = c_ok.client_first_message();
+    let _ = c_ok.server_first_to_client_final(server_first.as_bytes()).unwrap();
+
+    // Derive the authentic ServerSignature independently per RFC 7677.
+    let salt_bytes = core.encoding.base64.decode(&salt_raw).unwrap();
+    let salted = pbkdf2_hmac_sha256(pass.as_bytes(), salt_bytes.as_slice(), 4096, 32).unwrap();
+    let server_key = hmac_sha256(salted.as_slice(), "Server Key".as_bytes());
+    let auth_msg = f"n=user,r={cnonce},{server_first},c=biws,r={cnonce}servernonce";
+    let expected_sig = hmac_sha256(&server_key[..], auth_msg.as_bytes());
+    let good_final = f"v={b64_encode(&expected_sig[..])}";
+
+    // Authentic server-final succeeds.
+    assert(c_ok.verify_server_final(good_final.as_bytes()).is_ok());
+    assert(c_ok.is_authenticated());
+
+    // Tampered server-final is rejected with SeServerSignatureMismatch.
+    let mut c_bad = scram_client_new(user, pass, ChannelBinding.CbNone, cnonce);
+    let _ = c_bad.client_first_message();
+    let _ = c_bad.server_first_to_client_final(server_first.as_bytes()).unwrap();
+    let mut bad_sig: List<Byte> = List.from_slice(&expected_sig[..]);
+    bad_sig[0] = ((bad_sig[0] as Int) ^ 1) as Byte;
+    let bad_final = f"v={b64_encode(bad_sig.as_slice())}";
+    match c_bad.verify_server_final(bad_final.as_bytes()) {
+        Result.Err(ScramError.SeServerSignatureMismatch) => {},
+        _ => panic("expected SeServerSignatureMismatch on tampered SCRAM server signature"),
+    }
+    assert(c_bad.has_failed());
+}
+
+fn main() {
+    test_constant_time_eq_bytes_match_and_mismatch();
+    test_constant_time_eq_text_match_and_mismatch();
+    test_constant_time_compare_ordering();
+    test_tls13_psk_verify_binder_equal_and_unequal();
+    test_scram_server_signature_equal_and_unequal();
+    print("T0817 constant_time + psk + scram RUN verification PASSED");
+}

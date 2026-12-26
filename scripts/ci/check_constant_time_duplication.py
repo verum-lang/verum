@@ -72,12 +72,9 @@ DECL = re.compile(
 # The key is `(name, file)` and carries NO line number: a roster keyed on
 # positions goes red when an unrelated edit above shifts a line, which
 # teaches the reader to re-baseline without looking.
-KNOWN: set[tuple[str, str]] = {
-    ("ct_eq", "core/database/postgres/auth/scram.vr"),
-    ("constant_time_eq", "core/net/tls13/handshake/psk.vr"),
-    ("ct_eq_bytes", "core/security/kdf/argon2.vr"),
-    ("ct_eq_hex", "core/security/tuf/client.vr"),
-}
+# Emptied to zero by T0817: all private constant-time comparators outside
+# `core/subtle/` have been removed and routed through `core.subtle.constant_time`.
+KNOWN: set[tuple[str, str]] = set()
 
 
 def compare(

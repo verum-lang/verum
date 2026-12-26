@@ -35,6 +35,7 @@ mount core.collections.list.{List};
 mount core.encoding.base64;
 mount core.random.secure.secure_random_bytes;
 mount core.security.password_hash.{PasswordHasher, PasswordHashError};
+mount core.subtle.constant_time.{constant_time_eq};
 
 // =============================================================================
 // Parameter limits (RFC 9106 §3)
@@ -270,7 +271,7 @@ implement PasswordHasher for Argon2idHasher {
             parsed.tag.len(),
         )?;
         // Constant-time compare.
-        Result.Ok(ct_eq_bytes(computed_tag.as_slice(), parsed.tag.as_slice()))
+        Result.Ok(constant_time_eq(computed_tag.as_slice(), parsed.tag.as_slice()))
     }
 }
 
@@ -380,21 +381,6 @@ fn generate_salt(n: Int) -> Result<List<Byte>, PasswordHashError> {
             f"argon2id: salt {n} bytes outside [{ARGON2_MIN_SALT_BYTES}, {ARGON2_MAX_SALT_BYTES}]"));
     }
     Result.Ok(secure_random_bytes(n))
-}
-
-// =============================================================================
-// Constant-time equality
-// =============================================================================
-
-fn ct_eq_bytes(a: &[Byte], b: &[Byte]) -> Bool {
-    if a.len() != b.len() { return false; }
-    let mut diff: Int = 0;
-    let mut i: Int = 0;
-    while i < a.len() {
-        diff = diff | ((a[i] as Int) ^ (b[i] as Int));
-        i = i + 1;
-    }
-    diff == 0
 }
 
 // =============================================================================

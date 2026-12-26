@@ -43,6 +43,7 @@ module core.net.tls13.handshake.psk;
 mount core.collections.list.{List};
 mount core.mac.hmac.{HmacSha256, HmacSha384};
 mount core.security.kdf.hkdf.{HkdfError};
+mount core.subtle.constant_time.{constant_time_eq};
 // `mount X as Y` rename-aliases don't surface to AOT codegen
 // function-table lookup (task #17/#39 mount-scope-aware defect class).
 // Use fully-qualified path at the call site below instead.
@@ -245,13 +246,6 @@ public fn verify_binder(
 ) -> Result<Bool, HkdfError> {
     let expected = compute_binder(hash, binder_key, truncated_ch_hash)?;
     Result.Ok(constant_time_eq(expected.as_slice(), received_binder))
-}
-
-/// Delegates to the audited, @verify(constant_time)-annotated helper
-/// in core.subtle.constant_time — keeps the call-site readable
-/// without duplicating the constant-time discipline.
-fn constant_time_eq(a: &[Byte], b: &[Byte]) -> Bool {
-    core.subtle.constant_time.constant_time_eq(a, b)
 }
 
 // =============================================================================

@@ -107,6 +107,17 @@ public fn constant_time_eq(a: &[Byte], b: &[Byte]) -> Bool {
     diff == 0
 }
 
+/// Timing-safe equality for UTF-8 `Text` values (e.g. hex digests,
+/// tokens, base64 MACs).
+///
+/// Delegates directly to `constant_time_eq` over the underlying UTF-8
+/// byte slices so secret string comparisons share the single audited
+/// constant-time accumulator.
+@verify(constant_time)
+public fn constant_time_eq_text(a: &Text, b: &Text) -> Bool {
+    constant_time_eq(a.as_bytes(), b.as_bytes())
+}
+
 /// Timing-safe three-way comparison — returns `-1`, `0`, `+1` like
 /// strcmp but without timing leak. Useful for MPI / big-integer compare
 /// in crypto primitives.
