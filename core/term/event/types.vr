@@ -134,14 +134,17 @@ implement MouseEvent {
 
 /// Terminal resize event with new dimensions.
 public type ResizeEvent is {
-    columns: Int,
-    rows: Int,
+    public columns: Int,
+    public rows: Int,
 };
 
 implement ResizeEvent {
     public fn new(columns: Int, rows: Int) -> ResizeEvent {
         ResizeEvent { columns: columns, rows: rows }
     }
+
+    public fn columns(&self) -> Int { self.columns }
+    public fn rows(&self) -> Int { self.rows }
 }
 
 // =============================================================================

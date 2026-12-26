@@ -21,7 +21,7 @@ mount super.super.raw.wincon.WindowsTerminal as TerminalBackend;
 mount super.super.style.profile.ColorProfile;
 mount super.super.raw.capabilities.ColorSupportLevel;
 mount super.super.layout.Rect;
-mount super.super.widget.protocol.Widget;
+mount super.super.widget.protocol.{Widget, StatefulWidget};
 
 /// Frame — draw context provided to widgets.
 /// Contains a mutable reference to the buffer and the drawing area.
@@ -43,6 +43,21 @@ implement Frame {
     /// Render a widget in the given area.
     public fn render_widget(&mut self, widget: &(dyn Widget), area: Rect) {
         widget.render(area, &mut self.buffer);
+    }
+
+    /// Render a stateful widget with its mutable state in the given area.
+    public fn render_stateful_widget<W: StatefulWidget>(
+        &mut self,
+        widget: W,
+        area: Rect,
+        state: &mut W.State,
+    ) {
+        widget.render(area, &mut self.buffer, state);
+    }
+
+    /// Mutable reference to the frame's backing cell buffer.
+    public fn buffer_mut(&mut self) -> &mut Buffer {
+        &mut self.buffer
     }
 
     /// Set cursor position (for text input fields).
