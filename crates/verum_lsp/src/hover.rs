@@ -19,6 +19,34 @@ use tower_lsp::lsp_types::*;
 use verum_ast::attr::{ArgSpec, ArgType, AttributeTarget};
 use verum_types::attr::registry;
 
+/// Navigation selects the identifier. The outline stores the complete
+/// declaration span. Match both on the same AST node, never by containment
+/// (a declaration may contain an unrelated binding of the same name).
+pub(crate) fn describes_target(
+    document: &DocumentState,
+    symbol: &crate::document::SymbolInfo,
+    target: Range,
+) -> bool {
+    if ast_span_to_range(&symbol.def_span, &document.text) == target {
+        return true;
+    }
+    let Some(module) = &document.module else {
+        return false;
+    };
+    use verum_ast::ItemKind;
+    module.items.iter().any(|item| {
+        let (span, name) = match (&item.kind, symbol.kind) {
+            (ItemKind::Function(f), SymbolKind::Function) => (f.span, &f.name),
+            (ItemKind::Type(t), SymbolKind::Type | SymbolKind::Protocol) => (t.span, &t.name),
+            (ItemKind::Protocol(p), SymbolKind::Protocol) => (p.span, &p.name),
+            _ => return false,
+        };
+        span == symbol.def_span
+            && name.as_str() == symbol.name
+            && ast_span_to_range(&name.span, &document.text) == target
+    })
+}
+
 /// Attach comments only to the exact declaration selected by navigation.
 /// Preserve receiver types, verified analysis and other contextual metadata.
 pub(crate) fn documented(
@@ -484,6 +512,7 @@ fn format_symbol_hover(
                 for item in module.items.iter() {
                     if let verum_ast::ItemKind::Function(func) = &item.kind
                         && func.name.as_str() == name
+                        && func.span == symbol.def_span
                     {
                         hover.push_str(&format_function_hover(func));
 
@@ -501,10 +530,14 @@ fn format_symbol_hover(
             if let Some(module) = &document.module {
                 for item in module.items.iter() {
                     match &item.kind {
-                        verum_ast::ItemKind::Type(decl) if decl.name.as_str() == name => {
+                        verum_ast::ItemKind::Type(decl)
+                            if decl.name.as_str() == name && decl.span == symbol.def_span =>
+                        {
                             hover.push_str(&format_type_decl_hover(decl));
                         }
-                        verum_ast::ItemKind::Protocol(decl) if decl.name.as_str() == name => {
+                        verum_ast::ItemKind::Protocol(decl)
+                            if decl.name.as_str() == name && decl.span == symbol.def_span =>
+                        {
                             hover.push_str(&format_protocol_hover(decl));
                         }
                         _ => continue,

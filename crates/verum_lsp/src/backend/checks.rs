@@ -103,12 +103,39 @@ impl Checks {
             .send_replace(Some(EditWindow::Waiting { limit, due }));
     }
 
+    /// Promote just the currently scheduled edit, under the same gate that
+    /// protects document identity. Subsequent writers get their own debounce.
+    /// Never disturb a running check: its receiver also guards publication.
+    pub(super) fn expedite_edit(&self, _gate: &tokio::sync::MutexGuard<'_, ()>) {
+        let now = Instant::now();
+        self.diagnostic_generation.send_if_modified(|window| {
+            if let Some(EditWindow::Waiting { due, .. }) = window
+                && *due > now
+            {
+                *due = now;
+                return true;
+            }
+            false
+        });
+    }
+
     async fn check_edits(self: Arc<Self>, mut edits: watch::Receiver<Option<EditWindow>>) {
-        while edits.changed().await.is_ok() {
-            let Some(EditWindow::Waiting { due, .. }) = *edits.borrow_and_update() else {
+        loop {
+            let current = *edits.borrow_and_update();
+            let Some(EditWindow::Waiting { due, .. }) = current else {
+                if edits.changed().await.is_err() {
+                    return;
+                }
                 continue;
             };
-            tokio::time::sleep_until(due).await;
+            // An explicit reader can bring the deadline forward while this
+            // worker is asleep. Re-read the latest window on every wakeup.
+            // Poll even an elapsed timer so a writer already runnable at
+            // the hard deadline can publish the last edit in that window.
+            tokio::select! {
+                _ = tokio::time::sleep_until(due) => {}
+                _ = edits.changed() => continue,
+            }
             let guard = self.project_gate.clone().lock_owned().await;
             // Re-read under the gate. New keystrokes may shift the quiet
             // interval but cannot postpone this check beyond its time limit.

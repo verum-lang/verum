@@ -99,6 +99,13 @@ enum ProjectRead {
     RefreshDisk,
 }
 
+/// Only an explicit navigation request should interrupt the typing window.
+/// Clients issue completion, hover and diagnostic pulls while typing.
+enum ReadIntent {
+    Automatic,
+    Navigation,
+}
+
 mod checks;
 use checks::Checks;
 
@@ -632,17 +639,22 @@ impl Backend {
     /// that need them may join a scheduled check, but must not keep the
     /// project locked or return positions from a later revision while waiting.
     async fn analysed_revision(&self, uri: &Url) -> Result<tokio::sync::MutexGuard<'_, ()>> {
-        self.read_revision(uri, ProjectRead::OpenDocuments).await
+        self.read_revision(uri, ProjectRead::OpenDocuments, ReadIntent::Automatic)
+            .await
     }
 
     async fn read_revision(
         &self,
         uri: &Url,
         mode: ProjectRead,
+        intent: ReadIntent,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>> {
         let mut guard = self.project_gate.lock().await;
         if uri.scheme() == crate::library_source::SCHEME {
             return Ok(guard);
+        }
+        if matches!(intent, ReadIntent::Navigation) {
+            self.checks.expedite_edit(&guard);
         }
         let mut wave = self.checks.diagnostic_generation.subscribe();
         if wave.borrow_and_update().is_none() {
@@ -1168,7 +1180,9 @@ impl LanguageServer for Backend {
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
         let uri = params.text_document_position.text_document.uri;
-        let _guard = self.read_revision(&uri, ProjectRead::RefreshDisk).await?;
+        let _guard = self
+            .read_revision(&uri, ProjectRead::RefreshDisk, ReadIntent::Automatic)
+            .await?;
         let position = params.text_document_position.position;
 
         tracing::debug!("Completion requested at {}:{}", uri, position.line);
@@ -1205,7 +1219,9 @@ impl LanguageServer for Backend {
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
         let uri = params.text_document_position_params.text_document.uri;
-        let _guard = self.read_revision(&uri, ProjectRead::RefreshDisk).await?;
+        let _guard = self
+            .read_revision(&uri, ProjectRead::RefreshDisk, ReadIntent::Automatic)
+            .await?;
         let position = params.text_document_position_params.position;
 
         tracing::debug!("Hover requested at {}:{}", uri, position.line);
@@ -1224,10 +1240,7 @@ impl LanguageServer for Backend {
                     let compatible = doc
                         .word_at_position(position)
                         .and_then(|name| doc.get_symbol(&name))
-                        .is_none_or(|symbol| {
-                            crate::position_utils::ast_span_to_range(&symbol.def_span, &doc.text)
-                                == target.range
-                        });
+                        .is_none_or(|symbol| hover::describes_target(doc, symbol, target.range));
                     let context = if compatible { ordinary.clone() } else { None };
                     return hover::documented(context, doc.api_docs(), &doc.text, target.range)
                         .or(ordinary);
@@ -1273,7 +1286,9 @@ impl LanguageServer for Backend {
         params: GotoDefinitionParams,
     ) -> Result<Option<GotoDefinitionResponse>> {
         let uri = params.text_document_position_params.text_document.uri;
-        let _guard = self.read_revision(&uri, ProjectRead::RefreshDisk).await?;
+        let _guard = self
+            .read_revision(&uri, ProjectRead::RefreshDisk, ReadIntent::Navigation)
+            .await?;
         let position = params.text_document_position_params.position;
 
         tracing::debug!("Go to definition requested at {}:{}", uri, position.line);
@@ -1285,7 +1300,9 @@ impl LanguageServer for Backend {
 
     async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
         let uri = params.text_document_position.text_document.uri;
-        let _guard = self.read_revision(&uri, ProjectRead::RefreshDisk).await?;
+        let _guard = self
+            .read_revision(&uri, ProjectRead::RefreshDisk, ReadIntent::Navigation)
+            .await?;
         let position = params.text_document_position.position;
         let include_declaration = params.context.include_declaration;
 
@@ -1330,7 +1347,9 @@ impl LanguageServer for Backend {
         if uri.scheme() == crate::library_source::SCHEME {
             return Ok(None);
         }
-        let _guard = self.read_revision(&uri, ProjectRead::RefreshDisk).await?;
+        let _guard = self
+            .read_revision(&uri, ProjectRead::RefreshDisk, ReadIntent::Navigation)
+            .await?;
         let position = params.text_document_position.position;
         let new_name = params.new_name;
 
@@ -2002,7 +2021,9 @@ impl LanguageServer for Backend {
         let position = params.text_document_position_params.position;
 
         tracing::debug!("Go to type definition at {}:{}", uri, position.line);
-        let _project = self.analysed_revision(&uri).await?;
+        let _guard = self
+            .read_revision(&uri, ProjectRead::OpenDocuments, ReadIntent::Navigation)
+            .await?;
 
         Ok(self
             .documents
@@ -2533,7 +2554,9 @@ impl LanguageServer for Backend {
         params: DocumentDiagnosticParams,
     ) -> Result<DocumentDiagnosticReportResult> {
         let uri = params.text_document.uri;
-        let _guard = self.read_revision(&uri, ProjectRead::RefreshDisk).await?;
+        let _guard = self
+            .read_revision(&uri, ProjectRead::RefreshDisk, ReadIntent::Automatic)
+            .await?;
         tracing::debug!("Diagnostic pull requested for: {}", uri);
 
         let mut related = List::new();

@@ -149,6 +149,108 @@ async fn typing_exposes_current_tokens_before_one_project_check_of_the_last_revi
 }
 
 #[tokio::test(start_paused = true)]
+async fn navigation_promotes_one_shared_edit_check_before_or_during_sleep() {
+    for worker_asleep in [false, true] {
+        let project = Project::new();
+        let server = project.service.inner();
+        let dependency = project.file("dependency.vr", DEP);
+        let main = project.open("main.vr", "");
+        server
+            .did_change(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier::new(main.clone(), 2),
+                content_changes: vec![TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text: MAIN.to_owned(),
+                }],
+            })
+            .await;
+        let params = json!({"textDocument":{"uri":main},"position":{"line":1,"character":44}});
+        let mut hover = server.hover(serde_json::from_value(params.clone()).unwrap());
+        assert!(poll_once(hover.as_mut()).is_pending());
+        if worker_asleep {
+            tokio::task::yield_now().await;
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+        }
+        let now = tokio::time::Instant::now();
+        assert!(matches!(
+            *server.checks.diagnostic_generation.borrow(),
+            Some(checks::EditWindow::Waiting { due, .. }) if due > now
+        ));
+        let request = || server.goto_definition(serde_json::from_value(params.clone()).unwrap());
+        let mut cancelled = request();
+        assert!(poll_once(cancelled.as_mut()).is_pending());
+        let mut wave = server.checks.diagnostic_generation.subscribe();
+        let mut current = request();
+        assert!(poll_once(current.as_mut()).is_pending());
+        assert!(!wave.has_changed().unwrap(), "promoted the same edit twice");
+        drop(cancelled);
+        wait_for_check(server).await;
+        assert_eq!(
+            tokio::time::Instant::now(),
+            now,
+            "waited out the typing timer"
+        );
+        let target = current.await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(target).unwrap()["uri"],
+            dependency.as_str()
+        );
+        assert!(hover.await.unwrap().is_some());
+        assert!(wave.borrow_and_update().is_none());
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(server.project_refresh_count(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn superseding_an_urgent_edit_retires_the_reader_and_restores_the_typing_window() {
+    let project = Project::new();
+    let server = project.service.inner();
+    let uri = project.open("main.vr", "");
+    let change = |version| {
+        server.did_change(DidChangeTextDocumentParams {
+            text_document: VersionedTextDocumentIdentifier::new(uri.clone(), version),
+            content_changes: vec![TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: MAIN.to_owned(),
+            }],
+        })
+    };
+    change(2).await;
+    let mut stale = server.goto_definition(
+        serde_json::from_value(
+            json!({"textDocument":{"uri":uri},"position":{"line":1,"character":44}}),
+        )
+        .unwrap(),
+    );
+    assert!(poll_once(stale.as_mut()).is_pending());
+    let now = tokio::time::Instant::now();
+    assert!(matches!(
+        *server.checks.diagnostic_generation.borrow(),
+        Some(checks::EditWindow::Waiting { due, .. }) if due <= now
+    ));
+    change(3).await;
+    assert_eq!(
+        stale.await.unwrap_err().code,
+        tower_lsp::jsonrpc::Error::content_modified().code
+    );
+    assert!(matches!(
+        *server.checks.diagnostic_generation.borrow(),
+        Some(checks::EditWindow::Waiting { due, .. }) if due > now
+    ));
+    wait_for_check(server).await;
+    assert_eq!(server.project_refresh_count(), 1);
+    assert_eq!(
+        server.documents.diagnostic_snapshot(&uri).unwrap().version,
+        3
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn typing_at_the_deadline_checks_even_if_the_timer_has_not_been_polled() {
     let project = Project::new();
     let uri = project.open("main.vr", "");
@@ -2039,4 +2141,27 @@ async fn an_inferred_external_owner_must_not_select_a_same_named_local_record() 
     let offset = dependency.find("value").unwrap() as u32;
     assert_eq!(target.uri, other);
     assert_eq!(target.range, Range::new(Position::new(0, offset), Position::new(0, offset + 5)));
+}
+
+#[tokio::test]
+async fn local_record_hover_keeps_the_fields_of_the_exact_definition() {
+    let project = Project::new();
+    let uri = project.open(
+        "hover.vr",
+        "/// Source record.\ntype Source is { value: Int };\nfn read(item: Source) -> Int { item.value }",
+    );
+    let backend = project.service.inner();
+    for (line, character) in [(1, 5), (2, 14)] {
+        let params = json!({"textDocument":{"uri":uri},"position":{"line":line,"character":character}});
+        let result = backend
+            .hover(serde_json::from_value(params).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let rendered = serde_json::to_value(result).unwrap();
+        let markdown = rendered["contents"]["value"].as_str().unwrap();
+        assert!(markdown.contains("value: Int"), "{markdown}");
+        assert!(markdown.contains("Source record."), "{markdown}");
+        assert_eq!(markdown.matches("Source record.").count(), 1, "{markdown}");
+    }
 }
