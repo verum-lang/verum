@@ -197,26 +197,79 @@ fn callable_constraints_cannot_be_erased_by_local_aliases() {
     assert!(!complaints(invalid).is_empty());
 }
 
+const APPLY: &str = "fn apply<universe u, F: fn() -> Type(u)>(f: F) -> Type(u) { f() }";
+
+#[derive(Clone, Copy)]
+enum Coercion {
+    Alias,
+    Argument,
+    Shorthand,
+}
+
+fn coercion_source(form: Coercion, level: u8, outer: &str) -> Text {
+    let callback = format!("fn() -> Type({level})");
+    let target = format!("{outer}fn({callback}) -> Type(1)");
+    let caller = format!("fn use_it(f: {callback}) -> Type(1)");
+    match form {
+        Coercion::Alias => format!("{APPLY} {caller} {{ let alias: {target} = apply; alias(f) }}"),
+        Coercion::Argument => format!(
+            "{APPLY} {caller} {{ fn invoke(g: {target}, h: {callback}) -> Type(1) {{ g(h) }} invoke(apply, f) }}"
+        ),
+        Coercion::Shorthand => format!(
+            "{APPLY} type Holder is {{ apply: {target} }};
+             {caller} {{ let holder = Holder {{ apply }}; (holder.apply)(f) }}"
+        ),
+    }
+    .into()
+}
+
+#[test]
+fn synchronous_callback_invocation_does_not_bound_cleanup_of_its_last_owner() {
+    // Releasing the owned F can run a captured destructor even when f() is synchronous.
+    for level in [1, 2] {
+        for form in [Coercion::Alias, Coercion::Argument, Coercion::Shorthand] {
+            let source = coercion_source(form, level, "");
+            let errors = complaints(&source);
+            let [error] = errors.as_slice() else {
+                panic!("{source}: {errors:?}");
+            };
+            assert!(
+                error.contains("Type mismatch")
+                    && error.contains("bound: excludes {Async}")
+                    && error.contains("bound: unrestricted"),
+                "{source}: {error}"
+            );
+            // Argument checking returns the mismatch directly. The alias and
+            // record positions report it through the diagnostic sink.
+            match form {
+                Coercion::Argument => assert!(error.starts_with("Type mismatch"), "{error}"),
+                _ => assert!(error.contains("E400"), "{error}"),
+            }
+        }
+    }
+}
+
+fn check_level(source: &str, level: u8) {
+    let errors = complaints(source);
+    if level == 1 {
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    } else {
+        assert!(
+            matches!(errors.as_slice(), [error] if error.contains("universe equality is not established")),
+            "{source}: {errors:?}"
+        );
+    }
+}
+
 #[test]
 fn callable_constraints_survive_value_position_coercions() {
-    let declaration = "fn apply<universe u, F: fn() -> Type(u)>(f: F) -> Type(u) { f() }";
     for level in [1, 2] {
-        for expression in [
-            format!("let alias: fn(fn() -> Type({level})) -> Type(1) = apply; alias(f)"),
-            "(apply)(f)".into(),
-            format!(
-                "fn invoke(g: fn(fn() -> Type({level})) -> Type(1), h: fn() -> Type({level})) -> Type(1) {{ g(h) }} invoke(apply, f)"
-            ),
-        ] {
-            let source = format!(
-                "{declaration} fn use_it(f: fn() -> Type({level})) -> Type(1) {{ {expression} }}"
-            );
-            let errors = complaints(&source);
-            if level == 1 {
-                assert!(errors.is_empty(), "{source}: {errors:?}");
-            } else {
-                assert!(!errors.is_empty(), "bound lost: {source}");
-            }
+        let direct =
+            format!("{APPLY} fn use_it(f: fn() -> Type({level})) -> Type(1) {{ (apply)(f) }}");
+        check_level(&direct, level);
+        // Only the outer callable may suspend. The callback still returns Type(u).
+        for form in [Coercion::Alias, Coercion::Argument] {
+            check_level(&coercion_source(form, level, "async "), level);
         }
     }
 }
@@ -235,11 +288,9 @@ fn callable_bounds_do_not_hide_free_level_names() {
 #[test]
 fn callable_constraints_survive_record_shorthand() {
     for level in [1, 2] {
-        let source = format!("fn apply<universe u, F: fn() -> Type(u)>(f: F) -> Type(u) {{ f() }}
-            type Holder is {{ apply: fn(fn() -> Type({level})) -> Type(1) }};
-            fn use_it(f: fn() -> Type({level})) -> Type(1) {{ let holder = Holder {{ apply }}; (holder.apply)(f) }}");
-        let errors = complaints(&source);
-        if level == 1 { assert!(errors.is_empty(), "{errors:?}"); }
-        else { assert!(!errors.is_empty(), "record shorthand erased the callable bound"); }
+        check_level(
+            &coercion_source(Coercion::Shorthand, level, "async "),
+            level,
+        );
     }
 }
