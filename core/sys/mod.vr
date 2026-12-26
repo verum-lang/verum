@@ -286,8 +286,6 @@ public mount .linux.syscall.{
     exit_group,
     nanosleep,
     getrandom,
-    futex_wait,
-    futex_wake,
     clock_gettime,
     Timespec,
 };
@@ -325,6 +323,8 @@ public mount .linux.io.{
 public mount .linux.thread.{
     Thread,
     spawn as spawn_thread,
+    futex_wait,
+    futex_wake,
     LinuxMutex,
     LinuxCondvar,
     LinuxSpinLock,
