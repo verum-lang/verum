@@ -37,9 +37,14 @@ ROUTE = re.compile(rb"Run route (\w+) \((project|script) preparation through VM 
                    rb"([0-9]+(?:\.[0-9]+)?) ms")
 
 
-def calibration(channels, stages, samples, project, edited=False):
+def calibration(channels, stages, samples, project, edited=False, modules=None):
     """Each sensor has its own transfer curve. The edit changes one leaf function."""
+    if modules is None:
+        modules = channels
+    if not 1 <= modules <= channels:
+        raise ValueError("modules must be between 1 and the channel count")
     files = {}
+    partitions = {}
     imports, calls, body = [], [], []
     total = 0
     for channel in range(channels):
@@ -66,12 +71,15 @@ def calibration(channels, stages, samples, project, edited=False):
                          + "\n".join(chain) + f"\n    x{stages}\n}}")
         source = "\n\n".join(functions) + "\n"
         if project:
-            files[f"src/sensor{channel}.vr"] = source
-            imports.append(f"mount calibration.sensor{channel}.{{{read}}};")
+            owner = channel * modules // channels
+            partitions.setdefault(owner, []).append(source)
+            imports.append(f"mount calibration.sensor{owner}.{{{read}}};")
         else:
             body.append(source)
         calls.append(f"        total = (total + {read}(stamp)) % 1000003;")
     if project:
+        for owner, sources in partitions.items():
+            files[f"src/sensor{owner}.vr"] = "".join(sources)
         files["verum.toml"] = MANIFEST
     files["src/main.vr" if project else "main.vr"] = "\n".join([
         *imports, *body, "fn main() {", "    let mut stamp = 0;", "    let mut total = 0;",
@@ -200,7 +208,8 @@ def workload(exe, args, project):
                 shutil.copyfile(args.input, cwd / script)
             expected = args.stdout.read_bytes()
         else:
-            files, expected = calibration(args.channels, args.stages, args.samples, project)
+            files, expected = calibration(args.channels, args.stages, args.samples, project,
+                                          modules=getattr(args, "modules", None))
             for relative, source in files.items():
                 path = cwd / relative
                 path.parent.mkdir(exist_ok=True)
@@ -214,7 +223,8 @@ def workload(exe, args, project):
             phases.extend(["edit", "repeat-edit"])
         for phase in phases:
             if phase == "edit":
-                edited, expected = calibration(args.channels, args.stages, args.samples, project, True)
+                edited, expected = calibration(args.channels, args.stages, args.samples, project, True,
+                                               modules=getattr(args, "modules", None))
                 changed, = [k for k in files if files[k] != edited[k]]
                 (cwd / changed).write_bytes(edited[changed].encode())
                 result["edit"] = {changed: digest(cwd / changed)}
@@ -243,6 +253,8 @@ def main():
     p.add_argument("--project-cache", action="store_true",
                    help="require ProjectCachedVbc on each unchanged project repeat")
     p.add_argument("--channels", type=int, default=32)
+    p.add_argument("--modules", type=int,
+                   help="number of sibling modules, excluding main (default: one per channel)")
     p.add_argument("--stages", type=int, default=12)
     p.add_argument("--samples", type=int, default=1024)
     p.add_argument("--repeats", type=int, default=2)
@@ -252,6 +264,8 @@ def main():
         p.error("existing workloads require --input and --stdout together")
     if min(args.channels, args.stages, args.samples, args.repeats, args.timeout) < 1:
         p.error("sizes, repeats and timeout must be positive")
+    if args.modules is not None and (args.input or not 1 <= args.modules <= args.channels):
+        p.error("--modules requires generated inputs and a value between 1 and --channels")
     exe = args.verum.resolve(strict=True)
     kinds = [args.input.is_dir()] if args.input else [False, True]
     report = dict(schema="verum.interpreter-workloads/1", host=platform.platform(),
@@ -259,7 +273,7 @@ def main():
                   input=str(args.input) if args.input else None,
                   require_project_cache=args.project_cache,
                   calibration=None if args.input else dict(channels=args.channels,
-                      stages=args.stages, samples=args.samples),
+                      stages=args.stages, samples=args.samples, modules=args.modules or args.channels),
                   workloads=[workload(exe, args, kind) for kind in kinds])
     print(json.dumps(report, indent=2))
     return int(any(not sample["ok"] for w in report["workloads"] for sample in w["samples"]))

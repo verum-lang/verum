@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -36,7 +36,8 @@ files = {p.as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
          for p in Path(".").rglob("*") if p.is_file()}
 with (root / "events").open("a") as out:
     print(json.dumps([str(home), files, os.getpid()]), file=out)
-leaf = "src/sensor1.vr" if project else entry
+leaf = next(path for path in files if path.startswith("src/sensor")
+            and "public fn reading1(" in Path(path).read_text()) if project else entry
 edited = "if x > 338 { x - 10 } else { x + 8 }" in Path(leaf).read_text()
 payload = home / ".verum/script-cache" / files[leaf] / "cog.vbc"
 route = "ProjectInterpreter" if project else ("CachedVbc" if payload.exists() else "Interpreter")
@@ -95,6 +96,58 @@ if fault == "exit":
 '''
 
 
+class CalibrationPartitionTests(unittest.TestCase):
+    def test_default_and_one_module_per_channel_match_the_original_bytes(self):
+        # Baseline from the generator before module partitioning, including
+        # every filename, import, blank line and final newline.
+        original = []
+        for project in (True, False):
+            for edited in (False, True):
+                args = (7, 3, 23, project, edited)
+                files, expected = bench.calibration(*args)
+                original.append(files)
+                self.assertEqual(expected, b"60682\n" if edited else b"60659\n")
+                for modules in (None, 7):
+                    self.assertEqual(bench.calibration(*args, modules=modules), (files, expected))
+        packed = json.dumps(original, sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(hashlib.sha256(packed).hexdigest(),
+                         "3f397adebab65cd2038f4ab549ba515a8fbd122dbee20b1e2c5e5cbc40d30606")
+
+    def test_every_partition_preserves_functions_import_count_and_work(self):
+        for modules in range(1, 8):
+            with self.subTest(modules=modules):
+                owners = [i * modules // 7 for i in range(7)]
+                for edited in (False, True):
+                    script = bench.calibration(7, 3, 23, False, edited)
+                    self.assertEqual(bench.calibration(7, 3, 23, False, edited, modules=modules), script)
+                    original, checksum = bench.calibration(7, 3, 23, True, edited)
+                    files, expected = bench.calibration(7, 3, 23, True, edited, modules=modules)
+                    self.assertEqual(expected, checksum)
+                    self.assertEqual(checksum, script[1])
+                    self.assertEqual(files["verum.toml"], original["verum.toml"])
+                    self.assertEqual(len(files), modules + 2)
+                    for owner in range(modules):
+                        contents = "".join(original[f"src/sensor{i}.vr"]
+                                           for i in range(7) if owners[i] == owner)
+                        self.assertEqual(files[f"src/sensor{owner}.vr"], contents)
+                    imports = [f"mount calibration.sensor{owner}.{{reading{i}}};\n"
+                               for i, owner in enumerate(owners)]
+                    main = original["src/main.vr"].splitlines(keepends=True)
+                    self.assertEqual(files["src/main.vr"], "".join(imports + main[7:]))
+                    self.assertEqual(sum(len(s.splitlines()) for k, s in files.items()
+                                         if k.endswith(".vr")), 155)
+                    if not edited:
+                        clean = files
+                    else:
+                        self.assertEqual([k for k in clean if clean[k] != files[k]],
+                                         [f"src/sensor{modules - 1}.vr"])
+
+    def test_direct_calls_reject_empty_or_excess_modules(self):
+        for count in (-1, 0, 8):
+            with self.subTest(modules=count), self.assertRaises(ValueError):
+                bench.calibration(7, 3, 23, True, modules=count)
+
+
 class InterpreterWorkloadTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -103,7 +156,7 @@ class InterpreterWorkloadTests(unittest.TestCase):
         self.exe = self.root / "test runtime.py"
         self.exe.write_text(CHILD, encoding="utf-8")
         self.args = SimpleNamespace(work_dir=self.root, input=None, stdout=None,
-                                    channels=2, stages=2, samples=20, repeats=2, timeout=10)
+                                    channels=2, stages=2, samples=20, repeats=2, timeout=10, modules=None)
         # The only adapter is a portable Python launcher. Keep the driver's
         # observe(), Popen, wait4, route parsing and timeout handling intact.
         observe = bench.observe
@@ -122,6 +175,39 @@ class InterpreterWorkloadTests(unittest.TestCase):
 
     def events(self):
         return [json.loads(row) for row in (self.root / "events").read_text().splitlines()]
+
+    def test_modules_cli_groups_both_channels_and_edits_only_the_shared_leaf(self):
+        (self.root / "fault").write_text("project-cache")
+        argv = ["measure", "--verum", str(self.exe), "--work-dir", str(self.root),
+                "--channels", "2", "--modules", "1", "--stages", "2", "--samples", "20",
+                "--repeats", "1", "--project-cache"]
+        out = io.StringIO()
+        with patch.object(sys, "argv", argv), redirect_stdout(out):
+            self.assertEqual(bench.main(), 0)
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["calibration"]["modules"], 1)
+        script, project = report["workloads"]
+        self.assertEqual(set(script["edit"]), {"main.vr"})
+        self.assertEqual(set(project["edit"]), {"src/sensor0.vr"})
+        self.assertEqual({Path(k).as_posix() for k in project["inputs"]},
+                         {"verum.toml", "src/main.vr", "src/sensor0.vr"})
+        self.assertEqual([row["route"] for row in project["samples"]],
+                         ["ProjectInterpreter", "ProjectCachedVbc"] * 2)
+        self.assertEqual([row["stdout_sha256"] for row in project["samples"]],
+                         [row["stdout_sha256"] for row in script["samples"]])
+
+    def test_modules_cli_rejects_invalid_count_and_existing_inputs_before_execution(self):
+        argv = ["measure", "--verum", str(self.exe), "--work-dir", str(self.root), "--channels", "2"]
+        for options in [["--modules", str(n)] for n in (-1, 0, 3)] + [
+                ["--modules", "1", "--input", str(path), "--stdout", str(self.exe)]
+                for path in (self.exe, self.root)]:
+            with self.subTest(options=options), patch.object(sys, "argv", argv + options):
+                err = io.StringIO()
+                with redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
+                    bench.main()
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIn("--modules", err.getvalue())
+        self.assertFalse((self.root / "events").exists())
 
     def test_clean_repeats_and_edit_observe_the_actual_leaf_in_one_home(self):
         with patch.dict(os.environ, VERUM_STDLIB_PATH="host-only"):
