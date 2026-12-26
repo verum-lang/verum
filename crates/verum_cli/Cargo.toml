@@ -43,7 +43,6 @@ crossbeam-channel = "0.5.17"
 rayon = { workspace = true }
 num_cpus = "1.17.0"
 is-terminal = "0.4.17"
-ctrlc = "3.5.4"
 
 # Package management
 reqwest = { version = "0.13.5", features = ["blocking", "json", "multipart", "stream"] }

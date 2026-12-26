@@ -4620,7 +4620,6 @@ dependencies = [
  "comrak",
  "criterion 0.8.2",
  "crossbeam-channel",
- "ctrlc",
  "dirs",
  "ed25519-dalek",
  "flate2",

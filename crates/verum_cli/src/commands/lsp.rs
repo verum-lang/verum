@@ -5,6 +5,8 @@
 
 // This module is a thin CLI wrapper that delegates to the verum_lsp crate for all LSP functionality.
 
+mod endpoints;
+
 use crate::error::{CliError, Result};
 use crate::ui;
 
@@ -127,11 +129,11 @@ pub(super) fn serve(transport: Transport, executable: Option<PinnedRuntime>) -> 
         }
         Transport::Socket(port) => {
             ui::debug(&format!("Using TCP socket on port {}", port));
-            runtime.block_on(run_lsp_server_socket(port, executable));
+            runtime.block_on(run_lsp_server_socket(port, executable))?;
         }
         Transport::Pipe => {
             ui::debug("Using named pipe transport");
-            runtime.block_on(run_lsp_server_pipe(executable));
+            runtime.block_on(run_lsp_server_pipe(executable))?;
         }
     }
     ui::info("Verum Language Server stopped");
@@ -172,49 +174,48 @@ async fn run_lsp_server(executable: Option<PinnedRuntime>) -> Result<()> {
     Ok(())
 }
 
-/// Run the LSP server asynchronously with TCP socket transport
-async fn run_lsp_server_socket(port: u16, executable: Option<PinnedRuntime>) {
-    tracing::info!("Starting Verum Language Server on TCP port {}", port);
+fn endpoint_error(operation: &str, address: &str, error: std::io::Error) -> CliError {
+    let message = format!("Failed to {operation} LSP endpoint {address}: {error}");
+    tracing::error!("{message}");
+    CliError::Io(std::io::Error::new(error.kind(), message))
+}
 
-    // Bind to localhost
-    let listener = match TcpListener::bind(("127.0.0.1", port)).await {
-        Ok(listener) => {
-            tracing::info!("LSP server listening on 127.0.0.1:{}", port);
-            ui::info(&format!("LSP server listening on 127.0.0.1:{}", port));
-            listener
-        }
-        Err(e) => {
-            tracing::error!("Failed to bind to port {}: {}", port, e);
-            eprintln!("Error: Failed to bind to port {}: {}", port, e);
-            return;
-        }
-    };
+fn retry_accept(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::Interrupted | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
+    )
+}
 
+async fn run_lsp_server_socket(port: u16, executable: Option<PinnedRuntime>) -> Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .await
+        .map_err(|error| endpoint_error("bind", &format!("127.0.0.1:{port}"), error))?;
+    let address = listener.local_addr()?.to_string();
+    tracing::info!("LSP server listening on {address}");
+    ui::info(&format!("LSP server listening on {address}"));
     loop {
-        // Accept incoming connections
-        let (stream, addr) = match listener.accept().await {
+        match listener.accept().await {
             Ok((stream, addr)) => {
-                tracing::info!("Accepted connection from {}", addr);
-                (stream, addr)
+                tracing::info!("Accepted connection from {addr}");
+                serve_connection(stream, executable.clone());
             }
-            Err(e) => {
-                tracing::error!("Failed to accept connection: {}", e);
-                continue;
-            }
-        };
-
-        // Handle each connection in a separate task
-        let host = executable.clone();
-        tokio::spawn(async move {
-            tracing::info!("Handling LSP client from {}", addr);
-
-            if let Err(e) = handle_lsp_connection(stream, host).await {
-                tracing::error!("Error handling connection from {}: {}", addr, e);
-            }
-
-            tracing::info!("Client {} disconnected", addr);
-        });
+            Err(error) if retry_accept(&error) => continue,
+            Err(error) => return Err(endpoint_error("accept on", &address, error)),
+        }
     }
+}
+
+fn serve_connection<S>(stream: S, executable: Option<PinnedRuntime>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        if let Err(error) = handle_lsp_connection(stream, executable).await {
+            tracing::error!("Error handling LSP connection: {error}");
+        }
+    });
 }
 
 /// Handle a single LSP connection over a stream
@@ -234,121 +235,48 @@ where
     Ok(())
 }
 
-/// Run the LSP server asynchronously with Unix domain socket (named pipe) transport
 #[cfg(unix)]
-async fn run_lsp_server_pipe(executable: Option<PinnedRuntime>) {
-    use std::fs;
-    use tokio::net::UnixListener;
+async fn run_lsp_server_pipe(executable: Option<PinnedRuntime>) -> Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    const ADDRESS: &str = "/tmp/verum-lsp.sock";
 
-    let socket_path = "/tmp/verum-lsp.sock";
+    // Install the shutdown channels before publishing a socket in the filesystem.
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let listener = endpoints::UnixEndpoint::bind(std::path::Path::new(ADDRESS))
+        .map_err(|error| endpoint_error("bind", ADDRESS, error))?;
+    tracing::info!("LSP server listening on {ADDRESS}");
+    ui::info(&format!("LSP server listening on {ADDRESS}"));
 
-    tracing::info!(
-        "Starting Verum Language Server on Unix socket {}",
-        socket_path
-    );
-
-    // Remove old socket file if it exists
-    let _ = fs::remove_file(socket_path);
-
-    // Bind to Unix domain socket
-    let listener = match UnixListener::bind(socket_path) {
-        Ok(listener) => {
-            tracing::info!("LSP server listening on {}", socket_path);
-            ui::info(&format!("LSP server listening on {}", socket_path));
-            listener
-        }
-        Err(e) => {
-            tracing::error!("Failed to bind to {}: {}", socket_path, e);
-            eprintln!("Error: Failed to bind to {}: {}", socket_path, e);
-            return;
+    let result = loop {
+        tokio::select! {
+            _ = interrupt.recv() => break Ok(()),
+            _ = terminate.recv() => break Ok(()),
+            accepted = listener.accept() => match accepted {
+                Ok(stream) => serve_connection(stream, executable.clone()),
+                Err(error) if retry_accept(&error) => continue,
+                Err(error) => break Err(endpoint_error("accept on", ADDRESS, error)),
+            }
         }
     };
-
-    // Ensure socket is cleaned up on exit
-    let socket_path_cleanup = socket_path.to_string();
-    let cleanup = move || {
-        let _ = fs::remove_file(&socket_path_cleanup);
-    };
-
-    // Register cleanup handler
-    let cleanup_clone = cleanup.clone();
-    if let Err(e) = ctrlc::set_handler(move || {
-        cleanup_clone();
-        std::process::exit(0);
-    }) {
-        tracing::warn!("Failed to set Ctrl-C handler: {}", e);
-    }
-
-    loop {
-        // Accept incoming connections
-        let (stream, addr) = match listener.accept().await {
-            Ok((stream, addr)) => {
-                tracing::info!("Accepted connection from {:?}", addr);
-                (stream, addr)
-            }
-            Err(e) => {
-                tracing::error!("Failed to accept connection: {}", e);
-                continue;
-            }
-        };
-
-        // Handle each connection in a separate task
-        let host = executable.clone();
-        tokio::spawn(async move {
-            tracing::info!("Handling LSP client from {:?}", addr);
-
-            if let Err(e) = handle_lsp_connection(stream, host).await {
-                tracing::error!("Error handling connection from {:?}: {}", addr, e);
-            }
-
-            tracing::info!("Client {:?} disconnected", addr);
-        });
-    }
+    let cleanup = listener
+        .close()
+        .map_err(|error| endpoint_error("remove", ADDRESS, error));
+    result.and(cleanup)
 }
 
-/// Run the LSP server asynchronously with Windows named pipe transport
 #[cfg(windows)]
-async fn run_lsp_server_pipe(executable: Option<PinnedRuntime>) {
-    use tokio::net::windows::named_pipe::ServerOptions;
-
-    let pipe_name = r"\\.\pipe\verum-lsp";
-
-    tracing::info!("Starting Verum Language Server on named pipe {}", pipe_name);
-    ui::info(&format!("LSP server listening on {}", pipe_name));
-
+async fn run_lsp_server_pipe(executable: Option<PinnedRuntime>) -> Result<()> {
+    const ADDRESS: &str = r"\\.\pipe\verum-lsp";
+    let mut listener = endpoints::WindowsEndpoint::bind(ADDRESS)
+        .map_err(|error| endpoint_error("create", ADDRESS, error))?;
+    tracing::info!("LSP server listening on {ADDRESS}");
+    ui::info(&format!("LSP server listening on {ADDRESS}"));
     loop {
-        // Create named pipe server
-        let server = match ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(pipe_name)
-        {
-            Ok(server) => {
-                tracing::info!("Created named pipe instance");
-                server
-            }
-            Err(e) => {
-                tracing::error!("Failed to create named pipe: {}", e);
-                eprintln!("Error: Failed to create named pipe: {}", e);
-                return;
-            }
-        };
-
-        // Wait for client connection
-        if let Err(e) = server.connect().await {
-            tracing::error!("Failed to connect to client: {}", e);
-            continue;
-        }
-
-        tracing::info!("Client connected to named pipe");
-
-        // Handle the connection in a separate task
-        let host = executable.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle_lsp_connection(server, host).await {
-                tracing::error!("Error handling named pipe connection: {}", e);
-            }
-
-            tracing::info!("Named pipe client disconnected");
-        });
+        let stream = listener
+            .accept()
+            .await
+            .map_err(|error| endpoint_error("accept on", ADDRESS, error))?;
+        serve_connection(stream, executable.clone());
     }
 }
