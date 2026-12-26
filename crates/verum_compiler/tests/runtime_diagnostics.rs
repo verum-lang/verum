@@ -198,6 +198,30 @@ fn cached_program_reads_the_invocation_from_its_zero_argument_entry() {
 }
 
 #[test]
+fn replay_binds_relative_library_resolution_to_the_invocation() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("src");
+    std::fs::create_dir(&source).unwrap();
+    let input = source.join("main.vr");
+    std::fs::write(&input, "").unwrap();
+    let mut original = module(false);
+    Arc::make_mut(&mut original).source_dir = Some("previous-import-root".into());
+    let bytes = verum_vbc::serialize::serialize_module(&original).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    assert!(wire.source_dir.is_none());
+    for image in [Arc::new(wire), original.clone()] {
+        let mut session = Session::new(CompilerOptions {
+            input: input.clone(),
+            ..Default::default()
+        });
+        session.run_compiled_vbc(image, List::new(), None).unwrap();
+        let loaded = session.take_compiled_vbc().unwrap();
+        assert_eq!(loaded.source_dir.as_deref(), source.to_str());
+    }
+    assert_eq!(original.source_dir.as_deref(), Some("previous-import-root"));
+}
+
+#[test]
 fn compiled_replay_uses_the_requested_snapshot_and_preserves_anonymous_ambiguity() {
     let mut module = VbcModule::new("project".into());
     for (name, value) in [("app.first.main", 17), ("app.second.main", 42)] {

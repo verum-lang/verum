@@ -78,6 +78,7 @@ pub struct MetaContext {
     /// Source code map: file_id -> source text
     pub source_map: Map<u32, Text>,
     pub(crate) syntax_sources: Option<super::SyntaxSources>,
+    pub(crate) replay_inputs: Option<crate::session::ReplayInputs>,
     /// Source file path for parsing
     pub source_file: Option<Text>,
     /// Input token stream to the current macro
@@ -278,6 +279,7 @@ impl MetaContext {
             def_site_span: Span::dummy(),
             source_map: Map::new(),
             syntax_sources: None,
+            replay_inputs: None,
             diagnostics: List::new(),
             error_count: 0,
             warning_count: 0,
@@ -338,6 +340,7 @@ impl MetaContext {
 
     /// Bind platform queries to the same target as the session's cfg evaluator.
     pub fn set_session_target(&mut self, session: &crate::Session) {
+        self.replay_inputs = Some(session.replay_inputs());
         let options = session.options();
         self.target_config = session.target_config().clone();
         self.runtime_info.is_debug = self.target_config.debug_assertions;

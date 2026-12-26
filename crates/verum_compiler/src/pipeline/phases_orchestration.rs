@@ -618,6 +618,9 @@ impl<'s> CompilationPipeline<'s> {
             &src_root,
             &mut loaded_paths,
         ) {
+            // The registry may suffice for recovery. The missing tail of
+            // the import search rules out replay on a later invocation.
+            self.session.replay_inputs().mark_incomplete();
             warn!("Error loading imported modules: {}", e);
         }
         debug!(

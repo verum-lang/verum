@@ -10,6 +10,17 @@ use verum_vbc::interpreter::{Interpreter as VbcInterpreter, InterpreterConfig};
 use verum_vbc::module::{FunctionId as VbcFunctionId, VbcModule};
 
 impl Session {
+    /// Relative native-library references follow the invocation's input.
+    /// Its location is deliberately absent from the portable VBC wire format.
+    pub(super) fn execution_source_dir(&self) -> &std::path::Path {
+        let input = self.options().input.as_path();
+        if input.is_file() {
+            input.parent().unwrap_or(input)
+        } else {
+            input
+        }
+    }
+
     /// Execute a pre-compiled VBC module. The caller must validate untrusted
     /// wire data and install any script permission policy for this invocation.
     ///
@@ -18,7 +29,7 @@ impl Session {
     /// selects that identity. Standalone bytecode keeps ordinary discovery.
     pub fn run_compiled_vbc(
         &mut self,
-        vbc_module: std::sync::Arc<VbcModule>,
+        mut vbc_module: std::sync::Arc<VbcModule>,
         args: List<Text>,
         project_file: Option<verum_ast::FileId>,
     ) -> Result<()> {
@@ -35,6 +46,9 @@ impl Session {
                 "cached program does not belong to the requested source"
             );
             let entry = pipeline.phase_parse(file)?;
+            // Entry parsing can itself emit filesystem-dependent diagnostics.
+            // Keep these visible even if the filesystem changed during admission.
+            pipeline.diagnostic_gate()?;
             let name = pipeline.project_main_name(&entry)?;
             anyhow::ensure!(
                 name.is_some() || entry.is_script(),
@@ -44,6 +58,12 @@ impl Session {
         } else {
             None
         };
+        // Restore this before constructors can resolve any relative libraries.
+        // An in-memory image may still carry another caller's source path.
+        let origin = self.execution_source_dir().to_string_lossy();
+        if vbc_module.source_dir.as_deref() != Some(origin.as_ref()) {
+            std::sync::Arc::make_mut(&mut vbc_module).source_dir = Some(origin.into_owned());
+        }
         self.record_compiled_vbc(vbc_module.clone());
         self.interpret_vbc(vbc_module, args, entry_name.as_deref())
     }

@@ -982,12 +982,15 @@ jobs:
         timeout-minutes: 10
         run: |
           python3 -B scripts/ci/tests/test_measure_script_runtime.py
+          python3 -B scripts/ci/tests/test_measure_interpreter_workloads.py
+          python3 -B scripts/ci/tests/test_measure_interpreter_examples.py
           python3 -B scripts/ci/tests/test_compare_script_hosts.py
           python3 -B scripts/ci/tests/test_qualify_macos_runtime.py
           cargo test --locked --release -p verum_cli --lib -- \
             script::cache:: script::script_selection:: script_dependency_tests --test-threads=1
           cargo test --locked --release -p verum_cli \
             --test script_cache_closure --test script_cache_cli --test tier_observation \
+            --test project_interpreter_cache \
             --test script_manifest_snapshot --test archived_context_execution \
             --test script_e2e --test stdin_source_mode \
             -- --test-threads=1

@@ -24,6 +24,26 @@ fn with_arg(ctx: &mut MetaContext, name: &str, arg: &str) -> Result<MetaValue, M
 }
 
 #[test]
+fn external_meta_inputs_exclude_only_the_observing_session_from_replay() {
+    for name in ["is_ci", "asset_exists", "version_stamp"] {
+        let session = Session::new(CompilerOptions::default());
+        let other = Session::new(CompilerOptions::default());
+        let mut ctx = MetaContext::with_all_contexts();
+        ctx.set_session_target(&session);
+        with_arg(&mut ctx, "text_len", "pure").unwrap();
+        assert!(session.script_path_observations().is_some());
+        let mut nested = ctx.clone();
+        if name == "asset_exists" {
+            with_arg(&mut nested, name, "optional.txt").unwrap();
+        } else {
+            query(&mut nested, name).unwrap();
+        }
+        assert!(session.script_path_observations().is_none(), "{name}");
+        assert!(other.script_path_observations().is_some());
+    }
+}
+
+#[test]
 fn platform_queries_preserve_triples_and_use_normalized_session_axes() {
     for (triple, arch, os, bits, endian) in [
         ("avr-unknown-none", "avr", "none", 16, "little"),

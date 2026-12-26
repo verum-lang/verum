@@ -173,6 +173,46 @@ struct SessionSources {
     // them. Virtual editor buffers and compiler expansions are not disk reads.
     disk_inputs: List<FileId>,
     project_membership: Option<blake3::Hash>,
+    path_observations: List<(PathBuf, ScriptPathState)>,
+    incomplete_cache_inputs: bool,
+}
+
+/// An evaluator can invalidate publication without keeping a session or its
+/// source text alive. Clones of a meta context report to the same invocation.
+#[derive(Clone, Debug)]
+pub(crate) struct ReplayInputs(verum_common::Weak<RwLock<SessionSources>>);
+
+impl ReplayInputs {
+    pub(crate) fn mark_incomplete(&self) {
+        if let Some(sources) = self.0.upgrade() {
+            sources.write().incomplete_cache_inputs = true;
+        }
+    }
+}
+
+/// A resolver decision which cannot be reconstructed from source hashes.
+/// Only snapshot-backed runs record these, while the compiler still knows
+/// which fallback candidates it visited and which aliases it resolved.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+pub enum ScriptPathState {
+    Exists(bool),
+    IsDir(bool),
+    DirectSource,
+}
+
+impl ScriptPathState {
+    pub fn matches_disk(&self, path: &Path) -> bool {
+        match self {
+            Self::DirectSource => path.canonicalize().is_ok_and(|now| now == path),
+            Self::Exists(expected) => match path.try_exists() {
+                Ok(exists) => exists == *expected,
+                Err(error) => !expected && matches!(
+                    error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ),
+            },
+            Self::IsDir(expected) => path.metadata().is_ok_and(|m| m.is_dir() == *expected),
+        }
+    }
 }
 
 /// A read-only view of the inputs retained by this compiler session.
@@ -1883,6 +1923,66 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
 
     pub(crate) fn record_project_membership(&self, membership: Option<blake3::Hash>) {
         self.source_files.write().project_membership = membership;
+    }
+
+    fn record_path_state(&self, path: &Path, state: Option<ScriptPathState>) {
+        if self.entry_snapshot.is_none() {
+            return;
+        }
+        let mut sources = self.source_files.write();
+        match state {
+            Some(state) if path.is_absolute() && path.to_str().is_some() => {
+                sources.path_observations.push((path.to_owned(), state));
+            }
+            _ => sources.incomplete_cache_inputs = true,
+        }
+    }
+
+    pub(crate) fn module_header_warnings(
+        &self, path: &Path, module: &Module,
+    ) -> List<verum_modules::loader::ModuleHeaderWarning> {
+        use verum_modules::loader::{HeaderProbe, validate_module_headers_observed};
+        validate_module_headers_observed(path, module, |path, probe| {
+            self.record_path_state(path, match probe {
+                HeaderProbe::Exists(value) => Some(ScriptPathState::Exists(value)),
+                HeaderProbe::IsDir(value) => Some(ScriptPathState::IsDir(value)),
+                HeaderProbe::Unknown => None,
+            });
+        }).into()
+    }
+
+    /// Preserve the first existing candidate rule, including negative probes.
+    /// An unreadable path still behaves as absent for this invocation but
+    /// cannot support reuse of the result on a later launch.
+    pub(crate) fn resolve_import_candidate(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        match path.try_exists() {
+            Ok(true) => {
+                let resolved = path.canonicalize()?;
+                if self.entry_snapshot.is_some() {
+                    // An alias can also change the owner used for mount
+                    // diagnostics. Do not publish it as a direct import.
+                    self.record_path_state(path, (path == resolved).then_some(ScriptPathState::DirectSource));
+                }
+                Ok(Some(resolved))
+            }
+            result => {
+                let absent = match result {
+                    Ok(_) => true,
+                    Err(e) => matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory),
+                };
+                self.record_path_state(path, absent.then_some(ScriptPathState::Exists(false)));
+                Ok(None)
+            }
+        }
+    }
+
+    pub(crate) fn replay_inputs(&self) -> ReplayInputs {
+        ReplayInputs(Shared::downgrade(&self.source_files))
+    }
+
+    pub fn script_path_observations(&self) -> Option<List<(PathBuf, ScriptPathState)>> {
+        let sources = self.source_files.read();
+        (!sources.incomplete_cache_inputs).then(|| sources.path_observations.clone())
     }
 
     /// Disk-backed dependencies retained at admission. Do not publish under

@@ -43,7 +43,7 @@ fn published_dependencies_require_the_observed_files_and_the_original_discovery(
         .unwrap();
     let deps = script_cache_deps(&session, selected).unwrap();
     assert_eq!(deps.len(), 1);
-    assert_eq!(Path::new(&deps[0].path), helper.canonicalize().unwrap());
+    assert_eq!(Path::new(deps[0].path()), helper.canonicalize().unwrap());
     // Deletion after compilation must cancel publication, not drop a dep.
     fs::remove_file(helper).unwrap();
     assert!(script_cache_deps(&session, selected).is_none());

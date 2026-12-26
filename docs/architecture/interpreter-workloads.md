@@ -34,6 +34,20 @@ module. Increasing the channel count increases the number of modules and
 declarations. Increasing the sample count changes runtime work while keeping
 the number of functions fixed.
 
+To isolate per-module work, hold the program constant and vary the number
+of siblings. The generator groups adjacent channels, retains one import per
+channel and edits the same function in each layout.
+
+```sh
+for modules in 1 8 32 96
+do
+  python3 -B scripts/ci/measure_interpreter_workloads.py \
+    --work-dir "$work" --verum "$exe" --project-cache \
+    --channels 96 --modules "$modules" --stages 24 --samples 1024 \
+    --repeats 1 > "$work/partition-$modules.json"
+done
+```
+
 Each layout gets a clean run, unchanged repeats, one modification to the last
 stage of the last channel and one repeat of that edit. A hit is counted only
 when the timed route confirms it. Remove `--project-cache` to measure older
@@ -67,6 +81,116 @@ still leaves per-checker registration of imported declarations and protocol
 implementations. The cost of that loop remains relevant on a clean start and
 on edits even when whole-program bytecode can be reused.
 
+An intermediate build with project replay (build 78, 148,058,608 bytes)
+ran the partition experiment on the same architecture. Each layout had
+12,104 lines, 96 imports and identical output digests before and after the
+same leaf edit across layouts. The table uses child CPU seconds from the
+first invocation of each phase. Other builds were running on the machine.
+
+| Siblings besides main | First start | First unchanged repeat | One edit |
+| ---: | ---: | ---: | ---: |
+| 1 | 4.32 | 0.84 | 4.46 |
+| 8 | 5.77 | 0.85 | 5.60 |
+| 32 | 10.98 | 0.94 | 10.65 |
+| 96 | 22.60 | 0.82 | 23.75 |
+
+With 96 siblings, the first unchanged process took 846 ms of wall time and
+peaked at 282 MB. Build 77, which recompiled on every project invocation,
+took 23,544 ms and peaked at 1,484 MB for that repeat. The 78 experiment
+also uncovered invalidation gaps involving redirected mounts and empty
+directories. Include those controls when qualifying subsequent builds.
+
 Keep compilation failures separate from performance results. Preserve the
 failing source identity, diagnostic codes and exit status. Use the same
 inputs again once the underlying failure has a regression test.
+
+## Project admission and replay
+
+The unit of reuse is a previously checked executable VBC image. The runtime
+selects the entry and resolves installed sources before looking up the image.
+It isolates project invocation from explicit file execution. The project key
+includes the logical and physical entry identities, entry bytes, actual
+manifest bytes, ordered source membership, tool and standard library identity,
+effective features, optimization settings and verification policy. Command-line
+arguments belong to the current execution and can change between hits.
+
+Source hashes alone cannot decide whether a previous compilation still applies.
+For example, a mount that found `sensor/mod.vr` previously tested `sensor.vr`
+first. Adding a symlink at the first path can change the binding while every
+old source still has the same bytes. An empty directory can also cause a
+warning for an inline module. The compiler records the observations made by
+the real lookup and header validation loops, including negative probes. An
+unknown result, redirected import, incomplete source discovery or a compiler
+diagnostic prevents publication. A mismatched observation rejects a hit before
+the payload is admitted. The descriptor and payload checks detect accidental
+corruption. They provide no authentication against a malicious cache writer.
+
+If an import search fails partway through, the checker may continue with
+declarations already in its registry. That invocation cannot populate the
+cache. The same rule applies when a compile-time builtin observes a capability
+outside the recorded inputs, such as environment variables, version stamps
+or build assets. The evaluator marks its originating session ineligible even
+when the query happens inside a nested call. No environment values are saved.
+
+The runtime checks the decoded image, selects the project entry from the
+current source snapshot and passes current arguments through the normal VM.
+It restores the source directory from the current input before constructors
+run so relative FFI library references have the same search order on a hit.
+A failure after starting execution is final. Retrying the compiler at that
+point could duplicate writes or other user-visible actions. The route timer
+ends at VM completion. External process timing also includes cache publication.
+
+## Boundaries for sharing library state
+
+Project checking first registers declarations from each sibling, then processes
+its ordered mounts. Each file owns its constraints, overloads and diagnostics.
+Inherent methods are shared across siblings and can change during this pass.
+Reusing a completed type checker by module name alone could replay another
+owner's visibility, evidence or substitutions. A reusable library interface
+must separate immutable inputs from checker-local state.
+
+* Query the versioned archive's public name directory by owner. An absent
+  qualified name can still have a valid spelling without the root prefix.
+  Resolve candidates by the same ordered rules as a source import.
+* Bind a checked implementation header to the declaring source and lexical
+  environment, the active target and features, and the exact metadata
+  generation. Keep generic binders, receiver and protocol arguments, bounds,
+  associated families, visibility, method contracts and spans.
+* Instantiate fresh local variables. Repeat coherence checks and produce
+  diagnostics in source order. Compare accepted and rejected cases against
+  ordinary checking, including shadowing and changed method sets.
+
+The first rule is implemented by the archive directory. The following
+semantic representation remains a design for the next stage.
+
+### Where to put checked headers
+
+A 404-sample main-thread profile of the 33-file project on build 76
+contained 337 stacks in import processing. Of those, 247 reached
+`register_stdlib_impls_for_target`, 225 reached `register_impl_block_expected`
+and only four included `implementations_for_owner`. These counts overlap.
+Caching a list of candidate addresses alone leaves method elaboration,
+associated bounds and declaring-scope type resolution on the hot path.
+
+| Data | Lifetime | Identity and invalidation |
+| --- | --- | --- |
+| Owner directory | One immutable metadata generation | Canonical declaring key to an ordered slice of implementation IDs. Keep distinct raw evidence even when registration coalesces equal declarations. |
+| Checked header | One validated declaration and lexical environment | Store source position, declaration identity, target, protocol arguments, binder slots, obligations, associated assignments and member signatures. Bind to source digests, imported interfaces, target and feature settings. |
+| Instantiation | One checker | Resolve binder slots to fresh variables. Check visibility, coherence, substitutions and deferred obligations under the importing scope. A failed or cancelled registration publishes no local receipt. |
+| Execution body | One linked program | Select from the validated archive using the chosen declaration and its call dependencies. Keep runtime dispatch, constructors and implicit calls in the closure. |
+
+An offset into a checked header can replace repeated syntax traversal only
+when the archive validates that offset and its owner. Preserve the original
+source spans and the order in which obligations become visible. A source
+edit must invalidate dependents when its public contract or available
+implementations change, including a newly ambiguous resolution. A body-only
+edit still invalidates the affected executable closure.
+
+Measure each compiler against the same clean and edited partition series.
+Count shard reads, header instantiations, source-body decodes, obligation
+checks and VBC bodies retained. Compare selected declaration identities,
+diagnostics in order and executable output against full source checking.
+Corrupt, incomplete, stale and cross-target records must be rejected before
+any receipt becomes visible. This work and incremental checking after a
+leaf edit remain open. The [VBC dispatch analysis](archive-dispatch-coverage.md)
+describes the separate cost of retaining executable bodies after type checking.

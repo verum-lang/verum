@@ -18,6 +18,8 @@ use crate::error::{CliError, Result};
 use crate::tier::{RunClock, RunObservation, RunRoute};
 use crate::ui;
 
+mod project_cache;
+
 /// Execute the `verum run` command
 pub fn execute(
     tier: Option<u8>,
@@ -41,7 +43,9 @@ pub fn execute(
     // `--tier`, `-Z codegen.tier=...`, etc. are respected here as well.
     let manifest_dir = Manifest::find_manifest_dir()?;
     let manifest_path = Manifest::manifest_path(&manifest_dir);
-    let mut manifest = Manifest::from_file(&manifest_path)?;
+    let manifest_source = std::fs::read_to_string(&manifest_path)
+        .map_err(|_| CliError::ProjectNotFound(manifest_path.clone()))?;
+    let mut manifest = Manifest::from_content(&manifest_source)?;
     crate::feature_overrides::apply_global(&mut manifest)?;
 
     // Tier resolution priority:
@@ -98,7 +102,9 @@ pub fn execute(
     // Tier 1 (AOT) builds first then exec's the binary.
     match compilation_tier {
         CompilationTier::Interpreter => {
-            run_vbc_interpreted(&manifest_dir, &manifest, mode, &bin_name, &args, clock)
+            run_vbc_interpreted(
+                &manifest_dir, &manifest_path, &manifest, &manifest_source, &args, clock,
+            )
         }
         CompilationTier::Aot => {
             // Build first (only the AOT path needs a binary on disk).
@@ -149,9 +155,9 @@ pub fn execute(
 /// path — fixes in the pipeline reach every consumer immediately.
 fn run_vbc_interpreted(
     manifest_dir: &PathBuf,
+    manifest_path: &std::path::Path,
     manifest: &Manifest,
-    _mode: &str,
-    _bin_name: &Text,
+    manifest_source: &str,
     args: &[Text],
     clock: RunClock<'_>,
 ) -> Result<()> {
@@ -201,10 +207,31 @@ fn run_vbc_interpreted(
     // main() takes 0 parameters.
     let args_list: List<Text> = args.iter().cloned().collect();
 
-    let result = CompilationPipeline::new_interpreter(&mut session).run_interpreter(args_list);
-    result.map_err(|error| CliError::interpreter_failure(&session, error))?;
-
-    clock.finish(RunRoute::ProjectInterpreter)?;
+    let cache = if installed_sources.is_none() {
+        project_cache::ProjectCache::prepare(
+            &session, manifest_path, manifest_source, manifest,
+        )
+    } else {
+        None
+    };
+    let cached = cache.as_ref().map(|cache| cache.load(&mut session)).transpose()?.flatten();
+    let exit = if let Some((file, module)) = cached {
+        // Never retry after admission to the VM. User code may have run.
+        let exit = super::file::execute_cached_vbc(
+            session, args_list, module, Some(file), false, None,
+        )?;
+        clock.finish(RunRoute::ProjectCachedVbc)?;
+        exit
+    } else {
+        CompilationPipeline::new_interpreter(&mut session)
+            .run_interpreter(args_list)
+            .map_err(|error| CliError::interpreter_failure(&session, error))?;
+        clock.finish(RunRoute::ProjectInterpreter)?;
+        if let Some(cache) = cache {
+            cache.publish(&session);
+        }
+        session.take_exit_code()
+    };
     let elapsed = start.elapsed();
     ui::note(&format!("executed in {}", ui::format_duration(elapsed)));
 
@@ -215,7 +242,7 @@ fn run_vbc_interpreted(
     // means the program returned `()` or a non-numeric value — exit
     // 0 by convention, which the CLI's normal Ok-path delivers.
     drop(installed_sources);
-    if let Some(code) = session.take_exit_code() {
+    if let Some(code) = exit {
         std::process::exit(code);
     }
 

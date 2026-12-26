@@ -985,7 +985,7 @@ impl<'s> CompilationPipeline<'s> {
                     // see header inconsistencies without breaking
                     // the build.
                     let header_warnings =
-                        verum_modules::loader::validate_module_headers_against_filesystem(
+                        self.session.module_header_warnings(
                             file_path, &module,
                         );
                     for warning in &header_warnings {
@@ -995,7 +995,7 @@ impl<'s> CompilationPipeline<'s> {
                             .build();
                         self.session.emit_diagnostic(diag);
                     }
-                    module_info.header_warnings = header_warnings;
+                    module_info.header_warnings = header_warnings.into();
 
                     module_registry.write().register(module_info);
                     self.register_inline_modules(&module, &module_path)?;

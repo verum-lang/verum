@@ -129,16 +129,54 @@ impl ModuleHeaderWarning {
     }
 }
 
-/// MOD-MED-1 — validate module-decl headers in a parsed
-/// AST against the filesystem. Returns one warning per header
-/// inconsistency found; an empty Vec means the file is clean.
-///
-/// This is a pure function so it can be unit-tested independently;
-/// the loader calls it at parse time and the pipeline drains the
-/// list as diagnostics.
+/// A filesystem observation used to decide a module header warning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeaderProbe {
+    /// Whether a forward declaration candidate or inline path existed.
+    Exists(bool),
+    /// Whether an existing inline path was a directory.
+    IsDir(bool),
+    /// An I/O failure prevented a reliable observation. Do not cache this result.
+    Unknown,
+}
+
+fn record_header_probe(
+    path: &Path,
+    result: std::io::Result<bool>,
+    kind: fn(bool) -> HeaderProbe,
+    observe: &mut impl FnMut(&Path, HeaderProbe),
+) -> bool {
+    use std::io::ErrorKind;
+    let value = match result {
+        Ok(value) => value,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            false
+        }
+        Err(_) => {
+            observe(path, HeaderProbe::Unknown);
+            // Preserve the warning behaviour of Path::exists and Path::is_dir.
+            return false;
+        }
+    };
+    observe(path, kind(value));
+    value
+}
+
+/// Validate the module headers of a parsed source file against the filesystem.
 pub fn validate_module_headers_against_filesystem(
     file_path: &Path,
     ast: &AstModule,
+) -> Vec<ModuleHeaderWarning> {
+    validate_module_headers_observed(file_path, ast, |_, _| {})
+}
+
+/// Report the exact candidate probes made while checking module headers.
+/// A successful lookup short-circuits the remaining alternatives. The source
+/// file itself belongs to the caller's input snapshot.
+pub fn validate_module_headers_observed(
+    file_path: &Path,
+    ast: &AstModule,
+    mut observe: impl FnMut(&Path, HeaderProbe),
 ) -> Vec<ModuleHeaderWarning> {
     let mut warnings = Vec::new();
 
@@ -274,7 +312,14 @@ pub fn validate_module_headers_against_filesystem(
                         candidates.push(secondary_file);
                         candidates.push(secondary_mod);
                     }
-                    let any_exists = candidates.iter().any(|p| p.exists());
+                    let any_exists = candidates.iter().any(|path| {
+                        record_header_probe(
+                            path,
+                            path.try_exists(),
+                            HeaderProbe::Exists,
+                            &mut observe,
+                        )
+                    });
                     if !any_exists {
                         warnings.push(ModuleHeaderWarning::ForwardDeclNoSource {
                             file: file_path.to_path_buf(),
@@ -292,10 +337,23 @@ pub fn validate_module_headers_against_filesystem(
                     let secondary_dir_opt = secondary_dir
                         .as_ref()
                         .map(|s| s.join(submodule_name.as_str()));
-                    let overlapping = if primary_dir.exists() && primary_dir.is_dir() {
+                    let mut overlaps = |path: &Path| {
+                        record_header_probe(
+                            path,
+                            path.try_exists(),
+                            HeaderProbe::Exists,
+                            &mut observe,
+                        ) && record_header_probe(
+                            path,
+                            path.metadata().map(|metadata| metadata.is_dir()),
+                            HeaderProbe::IsDir,
+                            &mut observe,
+                        )
+                    };
+                    let overlapping = if overlaps(&primary_dir) {
                         Some(primary_dir)
                     } else {
-                        secondary_dir_opt.filter(|sec| sec.exists() && sec.is_dir())
+                        secondary_dir_opt.filter(|sec| overlaps(sec))
                     };
                     if let Some(conflicting_dir) = overlapping {
                         warnings.push(ModuleHeaderWarning::InlineFilesystemOverlap {

@@ -47,13 +47,14 @@ pub enum RunRoute {
     CachedAot,
     FastCachedAot,
     ProjectInterpreter,
+    ProjectCachedVbc,
     ProjectAot,
 }
 
 impl RunRoute {
     pub fn tier(self) -> Tier {
         match self {
-            Self::Interpreter | Self::CachedVbc | Self::ProjectInterpreter => Tier::Interpret,
+            Self::Interpreter | Self::CachedVbc | Self::ProjectInterpreter | Self::ProjectCachedVbc => Tier::Interpret,
             Self::CompiledAot | Self::CachedAot | Self::FastCachedAot | Self::ProjectAot => {
                 Tier::Aot
             }
@@ -66,7 +67,7 @@ impl RunRoute {
             Self::CompiledAot | Self::CachedAot => "file preparation to native handoff",
             Self::ProjectAot => "project preparation to native handoff",
             Self::Interpreter | Self::CachedVbc => "script preparation through VM execution",
-            Self::ProjectInterpreter => "project preparation through VM execution",
+            Self::ProjectInterpreter | Self::ProjectCachedVbc => "project preparation through VM execution",
         }
     }
 }

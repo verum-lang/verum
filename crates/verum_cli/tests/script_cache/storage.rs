@@ -3,6 +3,44 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static SUFFIX: AtomicU64 = AtomicU64::new(0);
 
+#[test]
+fn descriptor_binds_both_successful_and_negative_resolution_probes() {
+    use verum_compiler::session::ScriptPathState;
+
+    let root = tempfile::tempdir().unwrap();
+    let cache = ScriptCache::at(root.path().join("cache")).unwrap();
+    let key = key_for(b"entry", "0.1", &[]).unwrap();
+    let parent = root.path().canonicalize().unwrap();
+    let source = parent.join("helper.vr");
+    fs::write(&source, "abc").unwrap();
+    let lookup = |path: &Path, state| CacheDep::Lookup {
+        path: path.to_str().unwrap().into(),
+        state,
+    };
+    let preferred = parent.join("alternative.vr");
+    let deps = vec![
+        lookup(&preferred, ScriptPathState::Exists(false)),
+        lookup(&source, ScriptPathState::DirectSource),
+        lookup(&parent, ScriptPathState::IsDir(true)),
+        CacheDep::Source {
+            path: source.to_str().unwrap().to_owned(),
+            len: 3,
+            hash: dep_hash(b"abc"),
+        },
+    ];
+    cache.store(key, b"vbc", "a", 5, "0.1", deps.clone()).unwrap();
+    let hit = || cache.lookup_if(key, |m| m.deps.iter().all(CacheDep::matches_disk)).unwrap();
+    let mut meta = hit().expect("validated lookup").meta;
+    assert_eq!(meta.deps, deps);
+    fs::create_dir(&preferred).unwrap();
+    assert!(hit().is_none());
+    meta.deps[0] = lookup(&preferred, ScriptPathState::Exists(true));
+    assert!(meta.deps.iter().all(CacheDep::matches_disk));
+    assert_ne!(meta.digest(key), meta.descriptor_digest);
+    fs::write(cache.entry_dir(key).join("meta.toml"), toml::to_string(&meta).unwrap()).unwrap();
+    assert!(hit().is_none());
+}
+
 fn temp_root(label: &str) -> PathBuf {
     let n = SUFFIX.fetch_add(1, Ordering::SeqCst);
     std::env::temp_dir().join(format!(
@@ -260,7 +298,7 @@ fn lookup_rejects_unpaired_fifos_without_waiting_for_a_writer() {
     let key = key_for(b"source", "0.6", &[]).unwrap();
     let input = root.path().join("helper.vr");
     fs::write(&input, b"helper").unwrap();
-    let dep = CacheDep {
+    let dep = CacheDep::Source {
         path: input.to_str().unwrap().to_owned(),
         len: 6,
         hash: dep_hash(b"helper"),

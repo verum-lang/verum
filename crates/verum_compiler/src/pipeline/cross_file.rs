@@ -290,13 +290,12 @@ impl<'s> CompilationPipeline<'s> {
 
                     let mut loaded = false;
                     for candidate in candidates {
-                        if candidate.exists() {
+                        if let Some(file) = self.session.resolve_import_candidate(&candidate)? {
                             debug!(
                                 "Loading imported module: {} from {:?}",
                                 resolved_path, candidate
                             );
 
-                            let file = candidate.canonicalize()?;
                             let owner = if !is_stdlib_import
                                 && let Some((root, prefix)) = &project
                                 && file.starts_with(root)
@@ -373,7 +372,7 @@ impl<'s> CompilationPipeline<'s> {
                             // pointing to nothing surface as
                             // warnings here too.
                             let header_warnings =
-                                verum_modules::loader::validate_module_headers_against_filesystem(
+                                self.session.module_header_warnings(
                                     &candidate,
                                     &imported_module,
                                 );
@@ -399,7 +398,7 @@ impl<'s> CompilationPipeline<'s> {
                                 file_id,
                                 source_text.clone(),
                             );
-                            module_info.header_warnings = header_warnings;
+                            module_info.header_warnings = header_warnings.into();
 
                             // Extract exports from the module's AST
                             match extract_exports_from_module(
@@ -1417,7 +1416,7 @@ impl<'s> CompilationPipeline<'s> {
         // existing `foo/` directory). Non-blocking warnings — the
         // user fixes the dangling decl and re-runs.
         if let Some(ref file_path) = source.path {
-            let warnings = verum_modules::loader::validate_module_headers_against_filesystem(
+            let warnings = self.session.module_header_warnings(
                 file_path, &module,
             );
             for warning in warnings {

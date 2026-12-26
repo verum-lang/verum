@@ -848,12 +848,16 @@ fn check_frontmatter_version(fm: &crate::script::frontmatter::Frontmatter) -> Re
 /// Bind to the compiler's actual disk reads, excluding the independently
 /// supplied entry snapshot and virtual sources. A physical source that has
 /// disappeared cannot be downgraded to a virtual source at publication.
-fn script_cache_deps(
+pub(super) fn script_cache_deps(
     session: &Session,
     membership: blake3::Hash,
 ) -> Option<List<crate::script::cache::CacheDep>> {
     use crate::script::cache::{CacheDep, dep_hash};
 
+    // No bytecode path can faithfully replay compile-time diagnostics.
+    if session.has_errors() || !session.diagnostics().is_empty() {
+        return None;
+    }
     let mut deps = List::new();
     for src in session.script_dependencies(membership)? {
         let path = src.path.as_ref()?;
@@ -863,16 +867,21 @@ fn script_cache_deps(
             return None;
         }
         let bytes = src.source.as_bytes();
-        deps.push(CacheDep {
+        deps.push(CacheDep::Source {
             path: path.to_str()?.to_owned(),
             len: bytes.len() as u64,
             hash: dep_hash(bytes),
         });
     }
 
+    for (path, state) in session.script_path_observations()? {
+        deps.push(CacheDep::Lookup { path: path.to_str()?.into(), state });
+    }
+
     // Stable order — `meta.toml` is read by humans and compared as text
     // by the cache tests.
-    deps.sort_by(|a, b| a.path.cmp(&b.path));
+    deps.sort();
+    deps.dedup();
 
     if std::env::var_os("VERUM_TRACE_SCRIPT_DEPS").is_some() {
         eprintln!(
@@ -881,7 +890,7 @@ fn script_cache_deps(
             session.options().input.display()
         );
         for d in &deps {
-            eprintln!("[script-deps]   {} ({} bytes)", d.path, d.len);
+            eprintln!("[script-deps]   {}", d.path());
         }
     }
 
@@ -966,37 +975,7 @@ fn run_script_interpreted(
         ScriptCache::at_default().ok()
     };
 
-    // Disk entries are not in-process compiler output. Validate hashes,
-    // instruction revisions and references before skipping dependency
-    // resolution. No execution error can turn into a second invocation.
-    let cached = cache.as_ref().and_then(|cache| match ctx.cache_lookup(cache) {
-        Ok(Some(entry)) => match verum_vbc::deserialize::deserialize_module_validated(&entry.vbc) {
-            Ok(module) if module.header.flags.is_interpretable() => Some(module),
-            Ok(_) => {
-                ui::warn("cached VBC is not interpretable; recompiling");
-                None
-            }
-            Err(error) => {
-                // A single outdated cache writer can omit evidence from
-                // thousands of declarations. Report the count and first cause.
-                match &error {
-                    verum_vbc::VbcError::MultipleErrors(errors) if !errors.is_empty() => {
-                        ui::warn(&format!(
-                            "cached VBC validation failed; recompiling ({} errors, first: {})",
-                            errors.len(), errors[0]
-                        ));
-                    }
-                    _ => ui::warn(&format!("cached VBC validation failed; recompiling: {error}")),
-                }
-                None
-            }
-        },
-        Ok(None) => None,
-        Err(error) => {
-            ui::warn(&format!("script cache lookup failed: {error}"));
-            None
-        }
-    });
+    let cached = cache.as_ref().and_then(|cache| validated_cached_image(ctx.cache_lookup(cache)));
 
     // Only resolve frontmatter dependencies on a cache MISS.
     let mut script_cog_resolver: Option<verum_modules::cog_resolver::CogResolver> = None;
@@ -1106,7 +1085,43 @@ fn run_script_interpreted(
 }
 
 /// Run validated bytecode without creating a compilation pipeline for standalone scripts.
-fn execute_cached_vbc(
+pub(super) fn validated_cached_image(
+    entry: crate::script::cache::CacheResult<Option<crate::script::cache::CacheEntry>>,
+) -> Option<verum_vbc::VbcModule> {
+    // Disk entries are not in-process compiler output. Validate hashes,
+    // instruction revisions and references before skipping dependency
+    // resolution. No execution error can turn into a second invocation.
+    match entry {
+        Ok(Some(entry)) => match verum_vbc::deserialize::deserialize_module_validated(&entry.vbc) {
+            Ok(module) if module.header.flags.is_interpretable() => Some(module),
+            Ok(_) => {
+                ui::warn("cached VBC is not interpretable; recompiling");
+                None
+            }
+            Err(error) => {
+                // A single outdated cache writer can omit evidence from
+                // thousands of declarations. Report the count and first cause.
+                match &error {
+                    verum_vbc::VbcError::MultipleErrors(errors) if !errors.is_empty() => {
+                        ui::warn(&format!(
+                            "cached VBC validation failed; recompiling ({} errors, first: {})",
+                            errors.len(), errors[0]
+                        ));
+                    }
+                    _ => ui::warn(&format!("cached VBC validation failed; recompiling: {error}")),
+                }
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(error) => {
+            ui::warn(&format!("script cache lookup failed: {error}"));
+            None
+        }
+    }
+}
+
+pub(super) fn execute_cached_vbc(
     mut session: Session,
     args: List<Text>,
     mut vbc_module: verum_vbc::VbcModule,
@@ -1922,7 +1937,7 @@ fn iterate_grants<'a>(
     .flat_map(move |k| set.grants_of(k))
 }
 
-const AOT_CACHE_SCHEMA_VERSION: u32 = 1;
+const AOT_CACHE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct AotCacheMeta {

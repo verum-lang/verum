@@ -33,7 +33,7 @@ const DEP_SRC: &str = "module helper;\n\npublic fn answer() -> Int {\n    1\n}\n
 /// path, byte length, blake3 of the bytes.
 fn dep_of(path: &Path) -> CacheDep {
     let bytes = fs::read(path).expect("read dependency");
-    CacheDep {
+    CacheDep::Source {
         path: fs::canonicalize(path)
             .expect("canonicalise dependency")
             .display()

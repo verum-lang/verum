@@ -685,17 +685,7 @@ impl<'s> CompilationPipeline<'s> {
             );
         }
 
-        // Set source directory for FFI library path resolution
-        // Use the parent directory of the input file, or current directory if none
-        let input_path = &self.session.options().input;
-        let source_dir = if input_path.is_file() {
-            input_path
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-        } else {
-            Some(input_path.to_string_lossy().into_owned())
-        };
-        vbc_module.source_dir = source_dir;
+        vbc_module.source_dir = Some(self.session.execution_source_dir().to_string_lossy().into_owned());
 
         // T0103 LEG-2b: this is an EXECUTION assembly (the module the
         // interpreter runs and the AOT pipeline lowers) — materialize

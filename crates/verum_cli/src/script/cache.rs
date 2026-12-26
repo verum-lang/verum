@@ -182,7 +182,7 @@ mod identity_tests;
 
 /// Schema version for `meta.toml`. Bumped on incompatible layout changes
 /// so older cache entries are evicted automatically (see `lookup`).
-const META_SCHEMA_VERSION: u32 = 3;
+const META_SCHEMA_VERSION: u32 = 4;
 const MAX_CACHE_BLOB: u64 = 1 << 30;
 const MAX_CACHE_META: u64 = 8 << 20;
 
@@ -213,32 +213,60 @@ fn read_cache_meta(path: &Path) -> io::Result<Text> {
     Text::from_utf8(bytes.into()).map_err(|_| invalid())
 }
 
-/// One source file the compile read besides the entry itself. `hash` is
-/// the blake3 digest of the bytes that were COMPILED; `lookup` re-reads
-/// `path` and compares, so a changed — or deleted — dependency reads as
-/// a miss rather than as a hit on bytecode built from other text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CacheDep {
-    /// Absolute, canonicalised path. Re-read verbatim on lookup.
-    pub path: String,
-    /// Byte length at compile time. Cheap pre-check before hashing.
-    pub len: u64,
-    /// blake3 of the compile-time bytes, hex.
-    pub hash: String,
+/// Recorded compiler inputs. A directory or a missing preferred candidate
+/// can change resolution without changing any previously loaded source.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CacheDep {
+    Source { path: String, len: u64, hash: String },
+    Lookup { path: Text, state: verum_compiler::session::ScriptPathState },
 }
 
 impl CacheDep {
+    pub(crate) fn path(&self) -> &str {
+        match self {
+            Self::Source { path, .. } => path.as_str(),
+            Self::Lookup { path, .. } => path.as_str(),
+        }
+    }
+
+    fn fingerprint(&self, digest: &mut blake3::Hasher) {
+        use verum_compiler::session::ScriptPathState;
+        let path = self.path().as_bytes();
+        digest.update(&(path.len() as u64).to_le_bytes());
+        digest.update(path);
+        match self {
+            Self::Source { len, hash, .. } => {
+                digest.update(&[0]);
+                digest.update(&len.to_le_bytes());
+                digest.update(&(hash.len() as u64).to_le_bytes());
+                digest.update(hash.as_bytes());
+            }
+            Self::Lookup { state, .. } => {
+                digest.update(&match state {
+                    ScriptPathState::Exists(value) => [1, u8::from(*value)],
+                    ScriptPathState::IsDir(value) => [2, u8::from(*value)],
+                    ScriptPathState::DirectSource => [3, 0],
+                });
+            }
+        }
+    }
+
     /// Re-read mounted inputs without allocating their entire contents.
     pub(crate) fn matches_disk(&self) -> bool {
-        let Ok(file) = open_cache_input(Path::new(&self.path)) else {
+        let (path, len, hash) = match self {
+            Self::Lookup { path, state } => return state.matches_disk(Path::new(path.as_str())),
+            Self::Source { path, len, hash } => (path, *len, hash),
+        };
+        let Ok(file) = open_cache_input(Path::new(path)) else {
             return false;
         };
-        if !file.metadata().is_ok_and(|m| m.is_file() && m.len() == self.len) {
+        if !file.metadata().is_ok_and(|m| m.is_file() && m.len() == len) {
             return false;
         }
-        let mut hash = blake3::Hasher::new();
-        matches!(io::copy(&mut file.take(self.len.saturating_add(1)), &mut hash),
-            Ok(len) if len == self.len && hash.finalize().to_hex().as_str() == self.hash)
+        let mut digest = blake3::Hasher::new();
+        matches!(io::copy(&mut file.take(len.saturating_add(1)), &mut digest),
+            Ok(n) if n == len && digest.finalize().to_hex().as_str() == hash.as_str())
     }
 }
 
@@ -280,7 +308,7 @@ pub struct CacheMeta {
     pub payload_digest: [u8; 32],
     #[serde(default)]
     pub descriptor_digest: [u8; 32],
-    /// Source files the compile read BEYOND the entry — the transitive
+    /// Source files and filesystem lookups beyond the entry — the transitive
     /// mount closure. Empty for a single-file script.
     ///
     /// The cache key digests the ENTRY BYTES ALONE, so a script that
@@ -303,20 +331,20 @@ impl CacheMeta {
     /// and hashes so distinct descriptor boundaries cannot alias.
     fn digest(&self, key: CacheKey) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
-        hash.update(b"verum-script-descriptor-v3");
+        hash.update(b"verum-script-descriptor-v4");
         hash.update(&key.0);
         hash.update(&self.schema_version.to_le_bytes());
+        for field in [&self.source_path, &self.compiler_version] {
+            hash.update(&(field.len() as u64).to_le_bytes());
+            hash.update(field.as_bytes());
+        }
         hash.update(&self.source_len.to_le_bytes());
         hash.update(&self.vbc_len.to_le_bytes());
         hash.update(&self.decoded_len.to_le_bytes());
         hash.update(&self.payload_digest);
         hash.update(&(self.deps.len() as u64).to_le_bytes());
         for dep in &self.deps {
-            hash.update(&dep.len.to_le_bytes());
-            for field in [&dep.path, &dep.hash] {
-                hash.update(&(field.len() as u64).to_le_bytes());
-                hash.update(field.as_bytes());
-            }
+            dep.fingerprint(&mut hash);
         }
         *hash.finalize().as_bytes()
     }
@@ -502,7 +530,7 @@ impl ScriptCache {
     }
 
     /// Stale dependencies count as misses before payload I/O and LRU updates.
-    pub(super) fn lookup_if(
+    pub(crate) fn lookup_if(
         &self,
         key: CacheKey,
         admit: impl FnOnce(&CacheMeta) -> bool,

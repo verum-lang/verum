@@ -1091,7 +1091,17 @@ impl MetaContext {
                 }
                 match self.get_builtin(func_name) {
                     Ok(builtin_info) => {
-                        // Call the builtin function
+                        // The source snapshot covers pure values and type
+                        // reflection. It cannot replay external assets, the
+                        // environment, build stamps or diagnostic operations.
+                        // Record the capability actually used, never its data.
+                        use super::builtins::RequiredContext;
+                        if !matches!(builtin_info.required_context,
+                            RequiredContext::None | RequiredContext::MetaTypes)
+                            && let Some(inputs) = &self.replay_inputs
+                        {
+                            inputs.mark_incomplete();
+                        }
                         (builtin_info.function)(self, arg_values)
                     }
                     Err(MetaError::MetaFunctionNotFound(_)) => {

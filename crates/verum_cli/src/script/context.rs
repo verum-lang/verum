@@ -330,7 +330,7 @@ impl ScriptContext {
                 if !current {
                     tracing::debug!(
                         "script cache: dependency {} of {} changed since compilation",
-                        dep.path,
+                        dep.path(),
                         self.source_path.display(),
                     );
                 }
