@@ -68,7 +68,7 @@ fn fixture(reference: &str, destination: Reg) -> VbcModule {
         panic!("expected a function")
     };
     let source_name = module.intern_string(decl.name.name.as_str());
-    module.functions[1].source_signature = Some(capture_source_signature(&decl, false).unwrap());
+    module.functions[1].source_signature = Some(capture_source_signature(&decl, false).unwrap().into());
     module.functions[1].declaration_identity = Some(CallableDeclarationIdentity {
         source_name,
         lexical_parent: None,

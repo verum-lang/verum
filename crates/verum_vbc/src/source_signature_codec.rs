@@ -1,5 +1,7 @@
 //! Bounded declaration-only AST carriers for VBC 2.30 and 2.31.
 
+pub(crate) mod table;
+
 use crate::error::{VbcError, VbcResult};
 use serde::{Serialize, de::DeserializeOwned};
 use verum_ast::{FunctionDecl, TypeDecl};
@@ -50,14 +52,53 @@ pub(crate) fn encode(signature: &FunctionDecl, is_method: bool) -> VbcResult<Vec
     })
 }
 
+/// Check the declared feature level of an in-memory module in descriptor
+/// order. Byte readers accept only the current format, so they never need
+/// a second traversal of the source declarations.
+#[cold]
+pub(crate) fn check_declaration_versions(module: &crate::module::VbcModule) -> VbcResult<()> {
+    use verum_ast::source_signature::{
+        implementation_constraint_features, signature_constraint_features,
+        type_declaration_constraint_features,
+    };
+    let minor = module.header.version_minor;
+    let check_impl = |source: &verum_ast::source_implementation::AssociatedImplementationSource| {
+        check_constraint_version(
+            minor,
+            source.declaration_ref().and_then(implementation_constraint_features),
+        )
+    };
+    for ty in &module.types {
+        for row in ty.protocols.iter().chain(&ty.blanket_implementations) {
+            if let Some(source) = &row.source_implementation {
+                check_impl(source)?;
+            }
+        }
+        if let Some(decl) = &ty.source_declaration {
+            check_constraint_version(minor, type_declaration_constraint_features(decl))?;
+        }
+        for source in &ty.source_inherent_implementations {
+            check_impl(source)?;
+        }
+        if let Some(methods) = &ty.structural_context_methods {
+            for method in methods {
+                check_constraint_version(minor, signature_constraint_features(method))?;
+            }
+        }
+    }
+    for function in &module.functions {
+        if let Some(signature) = &function.source_signature {
+            check_constraint_version(minor, signature_constraint_features(signature))?;
+        }
+    }
+    Ok(())
+}
+
 fn check_constraint_version(
     minor: u16,
-    features: impl FnOnce() -> Result<verum_ast::source_signature::SourceConstraintFeatures, Text>,
+    features: Result<verum_ast::source_signature::SourceConstraintFeatures, Text>,
 ) -> VbcResult<()> {
-    if minor >= crate::format::SHARED_RECEIVER_MAPPERS_VERSION {
-        return Ok(());
-    }
-    let features = features().map_err(|error| VbcError::Deserialization(error.to_string()))?;
+    let features = features.map_err(|error| VbcError::Deserialization(error.to_string()))?;
     if features.shared_receiver_mappers || features.payload_only_inputs {
         return Err(VbcError::Deserialization(
             "shared receiver mapper and payload-only input contracts require VBC 2.150; rebuild from source".into(),
@@ -218,18 +259,13 @@ fn check_constraint_version(
     Ok(())
 }
 
-pub(crate) fn decode(bytes: &[u8], is_method: bool, minor: u16) -> VbcResult<FunctionDecl> {
+pub(crate) fn decode(bytes: &[u8], is_method: bool) -> VbcResult<FunctionDecl> {
     let signature = decode_payload(bytes, |signature| {
         verum_ast::source_signature::validate_source_signature(signature, is_method)
     })?;
     verum_ast::source_signature::check_pure_write_evidence(&signature, is_method)
         .map_err(|reason| VbcError::Deserialization(reason.to_string()))?;
     if verum_ast::source_signature::needs_pure_callable_results(&signature) {
-        if minor < crate::format::PURE_CALLABLE_RESULTS_VERSION {
-            return Err(VbcError::Deserialization(
-                "pure callable result requirements require VBC 2.134; rebuild from source".into(),
-            ));
-        }
         if verum_ast::source_signature::checked_callable_results(&signature).is_none()
             && !verum_ast::source_signature::has_protocol_pure_callable_results(&signature)
         {
@@ -238,9 +274,6 @@ pub(crate) fn decode(bytes: &[u8], is_method: bool, minor: u16) -> VbcResult<Fun
             ));
         }
     }
-    check_constraint_version(minor, || {
-        verum_ast::source_signature::signature_constraint_features(&signature)
-    })?;
     Ok(signature)
 }
 
@@ -251,16 +284,11 @@ pub(crate) fn encode_type(declaration: &TypeDecl) -> VbcResult<Vec<u8>> {
     )
 }
 
-pub(crate) fn decode_type(bytes: &[u8], minor: u16) -> VbcResult<TypeDecl> {
+pub(crate) fn decode_type(bytes: &[u8]) -> VbcResult<TypeDecl> {
     let declaration = decode_payload(
         bytes,
         verum_ast::source_signature::validate_source_type_declaration,
     )?;
-    check_constraint_version(minor, || {
-        verum_ast::source_signature::type_declaration_constraint_features(
-            &declaration,
-        )
-    })?;
     verum_ast::source_signature::validate_protocol_pure_callable_results(&declaration)
         .map_err(|error| VbcError::Deserialization(error.to_string()))?;
     Ok(declaration)
@@ -274,7 +302,6 @@ pub(crate) fn encode_implementation(
 }
 pub(crate) fn decode_implementation(
     bytes: &[u8],
-    minor: u16,
 ) -> VbcResult<verum_ast::source_implementation::AssociatedImplementationSource> {
     let source = decode_payload(
         bytes,
@@ -289,10 +316,5 @@ pub(crate) fn decode_implementation(
                 .map_err(|reason| VbcError::Deserialization(reason.to_string()))?;
         }
     }
-    check_constraint_version(minor, || {
-        verum_ast::source_signature::implementation_constraint_features(
-            implementation,
-        )
-    })?;
     Ok(source)
 }

@@ -1274,7 +1274,7 @@ impl CoreMetadataIndex {
                 .as_ref()
                 .unwrap_or(&descriptor.module_path)
                 == origin
-            && descriptor.source_signature.as_ref() == Some(method)
+            && descriptor.source_signature.as_deref() == Some(method)
             && descriptor.params.is_empty()
             && descriptor.contexts.is_empty()
             && !descriptor.is_async

@@ -87,19 +87,18 @@ fn generic_accumulator_checks_the_selected_mutator_after_archiving() {
         .unwrap();
         let metadata = publish(&module).unwrap();
         let prior = before_consuming_receiver_borrows(&module);
-        for mut bytes in [
+        for bytes in [
             verum_vbc::serialize::serialize_module(&prior).unwrap(),
             verum_vbc::serialize::serialize_archive_member(&prior).unwrap(),
         ] {
-            bytes[6..8].copy_from_slice(&113u16.to_le_bytes());
-            let error = verum_vbc::deserialize::deserialize_module(&bytes).unwrap_err();
+            let error = crate::wire_version::probe_floor(&bytes, 113u16).unwrap_err();
             assert!(error.to_string().contains("2.114"), "{error}");
         }
         let mut missing = module.clone();
         let header = missing
             .functions
             .iter_mut()
-            .filter_map(|row| row.source_signature.as_mut())
+            .filter_map(|row| row.source_signature.as_mut().map(std::sync::Arc::make_mut))
             .find(|f| f.name.as_str() == "pack")
             .unwrap();
         header

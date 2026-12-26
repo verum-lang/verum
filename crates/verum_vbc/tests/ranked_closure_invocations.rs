@@ -303,12 +303,10 @@ fn formation_and_invocation_cannot_exchange_binders_or_relabel_an_older_image() 
     relabelled.invocation_type_params = 0;
     let hash = verum_vbc::value_use::ValueUsePlan::signature_hash;
     assert_ne!(hash(desc, &[]).unwrap(), hash(&relabelled, &[]).unwrap());
-    let mut bytes = serialize_module(&module).unwrap();
-    bytes[6..8].copy_from_slice(&127u16.to_le_bytes());
-    assert!(
-        deserialize_module_validated(&bytes)
-            .unwrap_err()
-            .to_string()
-            .contains("locally quantified closure requires VBC minor 128")
-    );
+    let bytes = serialize_module(&module).unwrap();
+    let error = wire_version::probe_floor(&bytes, 127).unwrap_err();
+    assert!(error.to_string().contains("locally quantified closure requires VBC minor 128"), "{error}");
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

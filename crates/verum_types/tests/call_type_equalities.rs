@@ -135,7 +135,7 @@ fn metadata(declaration: &str) -> CoreMetadata {
             name: "choose".into(),
             module_path: OWNER.into(),
             origin_module_path: None,
-            source_signature: Some(signature),
+            source_signature: Some(signature.into()),
             generic_params: List::new(),
             params: List::from_single(ParamDescriptor {
                 name: "item".into(),
@@ -590,7 +590,7 @@ fn unchecked_projected_signature_without_consumed_result_evidence_is_rejected() 
         .functions
         .get_mut(&format!("{OWNER}.choose").into())
         .unwrap()
-        .source_signature = Some(raw_sig);
+        .source_signature = Some(raw_sig.into());
     let error = encode_metadata(&unchecked)
         .expect_err("unchecked consumed-parameter signature must fail metadata encoding");
     assert!(

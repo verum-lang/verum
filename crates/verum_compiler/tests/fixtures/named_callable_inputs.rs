@@ -15,7 +15,7 @@ fn named_callable_inputs_have_a_retained_archive_identity() {
             .get(&Text::from("archive.equalities.apply"))
             .unwrap()
             .source_signature
-            .as_ref()
+            .as_deref()
             .unwrap();
         let verum_ast::decl::FunctionParamKind::Regular { ty, .. } = &sig.params[0].kind else {
             panic!()
@@ -56,7 +56,7 @@ fn named_callable_inputs_have_a_retained_archive_identity() {
                 .get(&Text::from("archive.equalities.apply"))
                 .unwrap()
                 .source_signature
-                .as_ref(),
+                .as_deref(),
             Some(sig)
         );
         let mut stale = encoded;
@@ -78,10 +78,9 @@ fn named_callable_inputs_have_a_retained_archive_identity() {
             }
         }
         for minor in [127u16, 128] {
-            let mut forged = bytes.clone();
-            forged[6..8].copy_from_slice(&minor.to_le_bytes());
+            let forged = bytes.clone();
             assert!(
-                verum_vbc::deserialize::deserialize_module_validated(&forged)
+                crate::wire_version::probe_floor(&forged, minor)
                     .unwrap_err()
                     .to_string()
                     .contains("named callable inputs require VBC 2.129")

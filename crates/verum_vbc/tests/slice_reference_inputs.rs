@@ -266,6 +266,7 @@ fn list_length_requires_evidence_for_its_own_pure_body() {
             .unwrap()
             .source_signature
             .as_mut()
+            .map(std::sync::Arc::make_mut)
             .unwrap();
         assert_eq!(
             pure_write_evidence(signature),

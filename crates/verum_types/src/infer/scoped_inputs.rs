@@ -40,7 +40,7 @@ impl TypeChecker {
         let decl = meta.get_function(name.as_str())?;
         if meta.version() != crate::core_metadata::CORE_METADATA_VERSION
             || decl.name != name || decl.parent_type.as_ref() != Some(&parent)
-            || decl.source_signature.as_ref() != Some(method)
+            || decl.source_signature.as_deref() != Some(method)
             || decl.origin_module_path.as_ref().unwrap_or(&decl.module_path) != owner
         {
             return None;

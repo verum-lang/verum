@@ -65,13 +65,7 @@ fn source_body_presence_survives_wire_without_conflating_forward_stubs() {
 #[test]
 fn legacy_reserved_flag_cannot_authorize_a_source_body() {
     let bytes = legacy::module_bytes();
-    let module = deserialize_module(&bytes).expect("v2.23 descriptor remains readable");
-    assert_eq!(module.header.version_minor, 23);
-    assert_eq!(module.functions.len(), 4);
-    for function in &module.functions {
-        assert!(function.bytecode_length > 0);
-        assert!(!function.has_source_body);
-    }
+    wire_version::assert_retired(&bytes);
 }
 
 #[test]
@@ -86,3 +80,6 @@ fn unknown_and_synthetic_defaults_have_no_body_provenance() {
         "bytecode length is not AST evidence"
     );
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

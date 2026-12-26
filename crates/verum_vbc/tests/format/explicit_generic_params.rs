@@ -3,7 +3,7 @@ use super::*;
 // Frozen rows exercise the wire cursor independently of a surrounding table.
 // The full table and its reuse index are covered by decoded_signature_identity.
 fn read_descriptor(reader: &mut Deserializer<'_>) -> VbcResult<FunctionDescriptor> {
-    reader.parse_function_descriptor(&[], &mut SignatureIndex::new())
+    reader.parse_function_descriptor(&mut crate::source_signature_codec::table::Reader::default())
 }
 
 // Frozen v2.15 wire layout, independent of both the current serializer and

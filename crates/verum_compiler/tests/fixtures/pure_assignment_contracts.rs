@@ -41,9 +41,8 @@ fn a_published_pure_function_keeps_its_checked_write_contract() {
             );
             assert!(failures.is_empty(), "{failures:?}");
         }
-        let mut old = bytes;
-        old[6..8].copy_from_slice(&134_u16.to_le_bytes());
-        let error = verum_vbc::deserialize::deserialize_module_validated(&old).unwrap_err();
+        let old = bytes;
+        let error = crate::wire_version::probe_floor(&old, 134_u16).unwrap_err();
         assert!(error.to_string().contains("2.135"), "{error}");
     }
 }
@@ -73,7 +72,7 @@ fn a_declaration_cannot_certify_itself_or_use_a_protocol_requirement_as_a_body()
                     .is_some_and(|s| s.name.as_str() == "read")
             })
             .unwrap();
-        let signature = method.source_signature.as_mut().unwrap();
+        let signature = std::sync::Arc::make_mut(method.source_signature.as_mut().unwrap());
         let clause = signature.generic_where_clause.as_mut().unwrap();
         let proof = clause
             .predicates
@@ -122,7 +121,7 @@ fn a_pure_result_in_a_nominal_field_requires_the_value_producer() {
             .get_mut(&Text::from("archive.equalities.from_record"))
             .unwrap()
             .source_signature
-            .as_mut()
+            .as_mut().map(std::sync::Arc::make_mut)
             .unwrap();
         assert_eq!(
             pure_write_evidence(signature),
@@ -160,7 +159,7 @@ fn a_mutable_field_and_a_callback_argument_can_deliver_pure_values() {
                 .get_mut(&key)
                 .unwrap()
                 .source_signature
-                .as_mut()
+                .as_mut().map(std::sync::Arc::make_mut)
                 .unwrap();
             assert_eq!(
                 pure_write_evidence(signature),
@@ -235,7 +234,7 @@ fn returned_sums_and_generic_callback_fields_keep_their_declaring_storage() {
                 .get_mut(&key)
                 .unwrap()
                 .source_signature
-                .as_mut()
+                .as_mut().map(std::sync::Arc::make_mut)
                 .unwrap();
             assert_eq!(
                 pure_write_evidence(signature),
@@ -269,7 +268,7 @@ fn an_inherent_method_cannot_claim_an_abstract_purity_requirement() {
                     .is_some_and(|s| s.name.as_str() == "get")
             })
             .unwrap();
-        let signature = descriptor.source_signature.as_mut().unwrap();
+        let signature = std::sync::Arc::make_mut(descriptor.source_signature.as_mut().unwrap());
         let predicate = signature
             .generic_where_clause
             .as_mut()

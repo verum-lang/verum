@@ -77,11 +77,9 @@ fn a_wholly_checked_await_requires_the_selected_poll_after_import() {
         let prior = super::before_consuming_receiver_borrows(&module);
         wire = verum_vbc::serialize::serialize_module(&prior).unwrap();
         let previous_factory = verum_vbc::format::AWAITED_FACTORY_RESULTS_VERSION - 1;
-        wire[6..8].copy_from_slice(&previous_factory.to_le_bytes());
-        assert!(verum_vbc::deserialize::deserialize_module(&wire).unwrap_err().to_string().contains("awaited factory"));
+        assert!(crate::wire_version::probe_floor(&wire, previous_factory).unwrap_err().to_string().contains("awaited factory"));
         let previous = verum_vbc::format::AWAITED_PARAMETER_RESULTS_VERSION - 1;
-        wire[6..8].copy_from_slice(&previous.to_le_bytes());
-        assert!(verum_vbc::deserialize::deserialize_module(&wire).unwrap_err().to_string().contains("awaited"));
+        assert!(crate::wire_version::probe_floor(&wire, previous).unwrap_err().to_string().contains("awaited"));
         for eager in [false, true] {
             for (output, ready, caller, fallback, external) in [
                 ("Int", "self.number", "x: &Int", "11", true),
@@ -234,11 +232,10 @@ fn polling_a_future_from_an_owned_record_preserves_its_obligation_after_import()
     for interface in [true, false] {
         let mut codegen = VbcCodegen::with_config(CodegenConfig::new(FUTURES));
         let module = if interface { codegen.collect_declaration_interface(&[&ast]) } else { codegen.compile_module(&ast) }.unwrap();
-        let mut wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
         let reopened = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
         let metadata = publish_in(FUTURES, &reopened).unwrap();
-        wire[6..8].copy_from_slice(&(verum_vbc::format::NOMINAL_AWAITED_RESULTS_VERSION - 1).to_le_bytes());
-        assert!(verum_vbc::deserialize::deserialize_module(&wire).unwrap_err().to_string().contains("owned nominal inputs"));
+        assert!(crate::wire_version::probe_floor(&wire, verum_vbc::format::NOMINAL_AWAITED_RESULTS_VERSION - 1).unwrap_err().to_string().contains("owned nominal inputs"));
         for eager in [false, true] {
             for (expression, allowed) in [("self.external", true), ("&self.inline", false), ("&cx.number", false)] {
                 let program = format!(r#"
@@ -326,11 +323,10 @@ fn primitive_arguments_of_an_awaited_receiver_survive_a_body_free_import() {
     for interface in [true, false] {
         let mut codegen = VbcCodegen::with_config(CodegenConfig::new(FUTURES));
         let module = if interface { codegen.collect_declaration_interface(&[&ast]) } else { codegen.compile_module(&ast) }.unwrap();
-        let mut wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
         let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
         let metadata = publish_in(FUTURES, &decoded).unwrap();
-        wire[6..8].copy_from_slice(&(verum_vbc::format::BUILTIN_RECEIVER_ARGUMENTS_VERSION - 1).to_le_bytes());
-        assert!(verum_vbc::deserialize::deserialize_module(&wire).unwrap_err().to_string().contains("builtin receiver arguments require VBC"));
+        assert!(crate::wire_version::probe_floor(&wire, verum_vbc::format::BUILTIN_RECEIVER_ARGUMENTS_VERSION - 1).unwrap_err().to_string().contains("builtin receiver arguments require VBC"));
         for eager in [false, true] {
             for (result, permitted) in [("self.prior", true), ("&self.inline", false)] {
                 let client = format!(r#"

@@ -397,11 +397,11 @@ impl TypeChecker {
                 let primary = metadata.get_function(qualified.as_str()).or_else(|| metadata.get_function(unqualified.as_str()))
                     .filter(|method| owned(method))
                     .ok_or_else(|| TypeError::Other(format!("inherent declaration has no owned method descriptor: {qualified}").into()))?;
-                if let Some(signature) = &primary.source_signature && signature != function {
+                if let Some(signature) = primary.source_signature.as_deref() && signature != function {
                     // The single lookup slot can represent a sibling. Replay
                     // the current header only with its own retained declaration.
                     let matches = metadata.has_other_function_matching(source.origin_module(), |_, method| {
-                        method.source_signature.as_ref() == Some(function) && owned(method)
+                        method.source_signature.as_deref() == Some(function) && owned(method)
                             && method.origin_module_path.as_ref().unwrap_or(&method.module_path).as_str() == source.origin_module()
                     });
                     if !matches {

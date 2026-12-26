@@ -144,10 +144,8 @@ fn noncanonical_registers_version_and_bounds_are_rejected() {
                 verum_vbc::validate::validate_module(&m).is_err(),
                 "{bytes:?} {minor}"
             );
-            let mut wire = verum_vbc::serialize::serialize_module(&m).unwrap();
-            // The writer always emits its current minor. Exercise the actual reader gate.
-            wire[6..8].copy_from_slice(&minor.to_le_bytes());
-            let error = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap_err();
+            let wire = verum_vbc::serialize::serialize_module(&m).unwrap();
+            let error = wire_version::probe_floor(&wire, minor).unwrap_err();
             if minor < verum_vbc::format::IO_READINESS_VERSION {
                 assert!(
                     error.to_string().contains("descriptor waits require VBC"),
@@ -163,3 +161,6 @@ fn noncanonical_registers_version_and_bounds_are_rejected() {
         }
     }
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

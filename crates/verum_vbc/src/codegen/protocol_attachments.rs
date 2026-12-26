@@ -496,7 +496,7 @@ impl VbcCodegen {
                     return false;
                 };
                 let function = &body.descriptor;
-                let Some(signature) = &function.source_signature else { return false; };
+                let Some(signature) = function.source_signature.as_deref() else { return false; };
                 let ImplKind::Protocol { for_type, .. } = &implementation.kind else { return false; };
                 !body.instructions.is_empty()
                     && function.has_source_body

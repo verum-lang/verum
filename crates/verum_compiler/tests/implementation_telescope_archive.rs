@@ -555,7 +555,7 @@ fn materialized_blanket_impl_on_concrete_receiver_publishes_and_rejects_forged_s
         .iter_mut()
         .find(|f| f.id.0 == other_method)
         .unwrap();
-    f.source_signature.as_mut().unwrap().name.name = "to_string".into();
+    std::sync::Arc::make_mut(f.source_signature.as_mut().unwrap()).name.name = "to_string".into();
     f.declaration_identity.as_mut().unwrap().source_name = decoded
         .functions
         .iter()
@@ -2568,7 +2568,7 @@ fn archived_array_extent_checks_arithmetic_and_rejects_shadowed_counts() {
             .get_mut(&key)
             .unwrap()
             .source_signature
-            .as_mut()
+            .as_mut().map(std::sync::Arc::make_mut)
             .unwrap();
         signature.return_type = Some(
             verum_fast_parser::FastParser::new()
@@ -2602,7 +2602,7 @@ fn archived_array_extent_checks_arithmetic_and_rejects_shadowed_counts() {
             .get_mut(&key)
             .unwrap()
             .source_signature
-            .as_mut()
+            .as_mut().map(std::sync::Arc::make_mut)
             .unwrap();
         let ast = Parser::new(shadow).parse_module().unwrap();
         let verum_ast::ItemKind::Function(indexed) = &ast.items[0].kind else {

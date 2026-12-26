@@ -113,7 +113,7 @@ fn first_wins_cannot_mask_a_carrier_owned_by_another_declaration() {
     scan(POLYMORPHIC, &mut metadata).unwrap();
     scan(POLYMORPHIC, &mut metadata).expect("the same declaration is idempotent");
     for function in metadata.functions.values_mut() {
-        function.source_signature.as_mut().unwrap().name.name = "different".into();
+        std::sync::Arc::make_mut(function.source_signature.as_mut().unwrap()).name.name = "different".into();
     }
     assert!(scan(POLYMORPHIC, &mut metadata).is_err());
 }
@@ -203,7 +203,7 @@ fn archive_publication_rejects_a_carrier_attached_to_another_declaration() {
         .iter_mut()
         .find(|function| function.source_signature.is_some())
         .unwrap();
-    function.source_signature.as_mut().unwrap().name.name = "other".into();
+    std::sync::Arc::make_mut(function.source_signature.as_mut().unwrap()).name.name = "other".into();
     // The archive writer may refuse the forged identity before publication;
     // either refusal keeps the carrier off another declaration.
     let mut builder = ArchiveBuilder::new();
@@ -469,7 +469,7 @@ fn source_scan_preserves_all_checked_evidence_predicates_in_producer_order() {
     metadata.functions.insert(
         key.clone(),
         verum_types::core_metadata::FunctionDescriptor {
-            source_signature: Some(sig),
+            source_signature: Some(sig.into()),
             is_public: true,
             name: "checked_probe".into(),
             module_path: "core.universe_fixture".into(),

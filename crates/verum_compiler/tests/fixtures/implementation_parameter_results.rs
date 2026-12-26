@@ -76,9 +76,8 @@ fn static_protocol_implementations_publish_and_discharge_their_own_input_conditi
                 }
             }
         }
-        let mut previous = bytes;
-        previous[6..8].copy_from_slice(&103u16.to_le_bytes());
-        let error = verum_vbc::deserialize::deserialize_module_validated(&previous).unwrap_err();
+        let previous = bytes;
+        let error = crate::wire_version::probe_floor(&previous, 103u16).unwrap_err();
         assert!(error.to_string().contains("2.104"), "{error}");
     }
 }

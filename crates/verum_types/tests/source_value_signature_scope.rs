@@ -79,7 +79,7 @@ fn metadata(function: &str) -> CoreMetadata {
         name: source.name.name.clone(),
         module_path: OWNER.into(),
         origin_module_path: None,
-        source_signature: Some(source),
+        source_signature: Some(source.into()),
         generic_params: List::new(),
         params: List::from_single(ParamDescriptor {
             name: "cell".into(),

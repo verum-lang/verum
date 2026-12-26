@@ -42,7 +42,7 @@ pub(super) fn check_clients(metadata: &CoreMetadata, associated: bool) {
             .get(&format!("{OWNER}.{name}").as_str().into())
             .unwrap()
             .source_signature
-            .as_ref()
+            .as_deref()
             .unwrap()
     };
     let condition = checked_consumed_applications(header("consume")).unwrap();

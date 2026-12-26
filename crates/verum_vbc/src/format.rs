@@ -249,7 +249,14 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.153 adds checked module disassembly and borrowed CPU tensor addresses.
 /// VBC 2.154 gives reference counters a dedicated three-word snapshot operation.
 /// VBC 2.155 carries the exclusive GPU partition on each function descriptor.
-pub const VERSION_MINOR: u16 = 155;
+/// VBC 2.156 defines the shared function signature table. Earlier descriptors
+/// have a different layout and must be rebuilt before any table is read.
+pub const VERSION_MINOR: u16 = 156;
+
+pub(crate) const fn is_current_version(major: u16, minor: u16) -> bool {
+    major == VERSION_MAJOR && minor == VERSION_MINOR
+}
+
 /// First version that assigns the high function flag to `@device(gpu)`.
 pub const GPU_ONLY_FUNCTION_VERSION: u16 = 155;
 pub(crate) const FUNCTION_GPU_ONLY: u8 = 0x80;
@@ -683,13 +690,9 @@ impl VbcHeader {
         self.magic == MAGIC
     }
 
-    /// Checks if the version is compatible.
-    ///
-    /// A VBC file is compatible if it has the same major version and
-    /// a minor version less than or equal to the current minor version.
-    #[allow(clippy::absurd_extreme_comparisons)]
+    /// Serialized tables must use the current layout on both sides.
     pub fn is_version_compatible(&self) -> bool {
-        self.version_major == VERSION_MAJOR && self.version_minor <= VERSION_MINOR
+        is_current_version(self.version_major, self.version_minor)
     }
 
     /// Returns the total file size based on section offsets and sizes.
@@ -886,26 +889,12 @@ mod tests {
         }
     }
 
-    /// Pins the additive-minor compatibility contract — per the
-    /// migration policy, "Minor version bump = additive. Old
-    /// archives readable; archives with new opcodes can't be
-    /// executed by old runtimes." So a header at the same major and
-    /// a strictly lower minor MUST be readable.
     #[test]
-    fn test_accepts_lower_minor_version() {
-        // The lower-minor branch is statically dead while
-        // VERSION_MINOR == 0 — kept intentionally so the assertion
-        // wakes back up the moment we cut a 0.1 release.
-        #[allow(clippy::absurd_extreme_comparisons)]
-        let has_lower_minor = VERSION_MINOR > 0;
-        if has_lower_minor {
-            let mut header = VbcHeader::new();
-            header.version_minor = VERSION_MINOR - 1;
-            assert!(header.is_version_compatible());
-        }
-        // Same minor — the canonical-current case — also reads.
-        let header = VbcHeader::new();
+    fn test_rejects_earlier_minor_version() {
+        let mut header = VbcHeader::new();
         assert!(header.is_version_compatible());
+        header.version_minor = VERSION_MINOR - 1;
+        assert!(!header.is_version_compatible());
     }
 
     /// And a header advertising a HIGHER minor than the consumer

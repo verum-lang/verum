@@ -161,14 +161,16 @@ impl Serializer {
         let function_table_offset = self.output.len() as u32;
         let function_table_count = module.functions.len() as u32;
         let mut module_flags = module.header.flags;
+        let mut signatures = crate::source_signature_codec::table::Writer::default();
         for func_desc in &module.functions {
             if func_desc.is_gpu_only {
                 crate::format::check_gpu_only_version(module.header.version_minor, true)
                     .map_err(|message| VbcError::Serialization(message.into_string()))?;
                 module_flags.insert(VbcFlags::HAS_GPU);
             }
-            self.serialize_function_descriptor(func_desc)?;
+            self.serialize_function_descriptor(func_desc, &mut signatures)?;
         }
+        drop(signatures);
 
         // 4. Serialize constant pool
         let constant_pool_offset = self.output.len() as u32;
@@ -795,7 +797,11 @@ impl Serializer {
     }
 
     /// Serializes a function descriptor.
-    fn serialize_function_descriptor(&mut self, desc: &FunctionDescriptor) -> VbcResult<()> {
+    fn serialize_function_descriptor(
+        &mut self,
+        desc: &FunctionDescriptor,
+        signatures: &mut crate::source_signature_codec::table::Writer,
+    ) -> VbcResult<()> {
         crate::parameter_convention::validate_body(desc)
             .map_err(|message| VbcError::Serialization(message.into_string()))?;
         encode_u32(desc.id.0, &mut self.output);
@@ -987,16 +993,12 @@ impl Serializer {
         // v2.27: semantic results are independent of the erased ABI result.
         self.output.push(desc.semantic_return.is_some() as u8);
         if let Some(ty) = &desc.semantic_return { self.serialize_type_ref(ty)?; }
-        // v2.30: declaration syntax is independent of the erased ABI.
-        self.output.push(desc.source_signature.is_some() as u8);
-        if let Some(signature) = &desc.source_signature {
-            if signature.params.len() != desc.params.len() {
-                return Err(crate::error::VbcError::Serialization("source signature parameter arity mismatch".into()));
-            }
-            let bytes = crate::source_signature_codec::encode(signature, desc.parent_type.is_some())?;
-            encode_varint(bytes.len() as u64, &mut self.output);
-            self.output.extend_from_slice(&bytes);
-        }
+        signatures.write(
+            &mut self.output,
+            desc.source_signature.as_deref(),
+            desc.parent_type.is_some(),
+            desc.params.len(),
+        )?;
         self.output.push(desc.declaration_identity.is_some() as u8);
         if let Some(identity) = &desc.declaration_identity {
             encode_u32(identity.source_name.0, &mut self.output);

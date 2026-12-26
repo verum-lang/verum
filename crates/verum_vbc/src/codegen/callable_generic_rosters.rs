@@ -110,10 +110,10 @@ impl VbcCodegen {
     pub(super) fn retain_callable_owner_signature(
         &self, source: &FunctionDecl, signature: Option<FunctionDecl>,
         parent: Option<&str>, _dense: &std::collections::HashMap<String, u16>,
-    ) -> CodegenResult<Option<FunctionDecl>> {
-        if let Some(signature) = signature { return Ok(Some(signature)); }
+    ) -> CodegenResult<Option<std::sync::Arc<FunctionDecl>>> {
+        if let Some(signature) = signature { return Ok(Some(signature.into())); }
         verum_ast::source_signature::capture_source_signature(source, parent.is_some())
-            .map(Some)
+            .map(|signature| Some(signature.into()))
             .map_err(|message| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.into_string())))
     }
 

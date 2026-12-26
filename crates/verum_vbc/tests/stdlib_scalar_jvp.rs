@@ -135,10 +135,9 @@ fn forward_result_validates_its_envelope_registers_and_minimum_reader() {
         }
     "#).parse_module().unwrap();
     let source = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
-    let mut bytes = serialize_module(&source).unwrap();
+    let bytes = serialize_module(&source).unwrap();
     deserialize_module_validated(&bytes).expect("the current reader accepts the seeded JVP");
-    bytes[6..8].copy_from_slice(&(verum_vbc::format::FORWARD_TANGENT_VERSION - 1).to_le_bytes());
-    let error = deserialize_module_validated(&bytes).unwrap_err();
+    let error = wire_version::probe_floor(&bytes, verum_vbc::format::FORWARD_TANGENT_VERSION - 1).unwrap_err();
     assert!(
         error
             .to_string()
@@ -193,12 +192,14 @@ fn legacy_unseeded_scope_keeps_its_meaning_after_reserialization() {
     entry.bytecode_offset = source.append_bytecode(&code);
     entry.bytecode_length = code.len() as u32;
     let id = source.add_function(entry);
-    let mut bytes = serialize_module(&source).unwrap();
-    bytes[6..8].copy_from_slice(&106u16.to_le_bytes());
-    let old = deserialize_module_validated(&bytes).unwrap();
+    let bytes = serialize_module(&source).unwrap();
+    let old = wire_version::probe_floor(&bytes, 106u16).unwrap();
     let current = deserialize_module_validated(&serialize_module(&old).unwrap()).unwrap();
     for module in [old, current] {
         let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
         assert_eq!(vm.execute_function(id).unwrap().try_as_i64(), Some(0));
     }
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

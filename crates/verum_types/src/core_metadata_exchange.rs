@@ -49,7 +49,7 @@ struct Definition {
     name: Text,
     owner: Text,
     #[serde(with = "super::source_signature_wire")]
-    signature: Option<FunctionDecl>,
+    signature: Option<std::sync::Arc<FunctionDecl>>,
 }
 
 impl Definition {
@@ -209,7 +209,7 @@ fn checked_receiver_exchange_impl<'a, M: crate::core_metadata_index::MetadataLoo
     if &row.receiver != parent
         || &row.slot != slot
         || &row.method.owner != owner
-        || row.method.signature.as_ref() != Some(method)
+        || row.method.signature.as_deref() != Some(method)
         || !row.matches(meta)
     {
         return None;

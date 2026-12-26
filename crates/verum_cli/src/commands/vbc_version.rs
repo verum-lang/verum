@@ -179,10 +179,9 @@ pub fn execute(archive: &Path, raw: bool) -> Result<()> {
         format!("{} ({})", ver_str, "compatible".green())
     } else {
         format!(
-            "{} ({} — consumer supports {}.0-{}.{})",
+            "{} ({} — consumer requires {}.{})",
             ver_str,
             "incompatible".red(),
-            VERSION_MAJOR,
             VERSION_MAJOR,
             VERSION_MINOR,
         )
@@ -243,10 +242,9 @@ pub fn execute(archive: &Path, raw: bool) -> Result<()> {
         println!(
             "{}",
             format!(
-                "FAIL: archive is v{}.{}, consumer supports v{}.0-{}.{}",
+                "FAIL: archive is v{}.{}, consumer requires v{}.{}",
                 header.version_major,
                 header.version_minor,
-                VERSION_MAJOR,
                 VERSION_MAJOR,
                 VERSION_MINOR
             )

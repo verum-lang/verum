@@ -231,7 +231,7 @@ pub fn validate_source_callable_owners(metadata: &CoreMetadata) -> Result<(), Te
             verum_ast::source_signature::check_pure_write_evidence(signature, abstract_requirement)?;
             pure_outputs.check(scope, signature, descriptor.parent_type.as_ref().map(Text::as_str), abstract_requirement)?;
         }
-        let (Some(signature), Some(parent)) = (&descriptor.source_signature, &descriptor.parent_type) else { continue };
+        let (Some(signature), Some(parent)) = (descriptor.source_signature.as_deref(), &descriptor.parent_type) else { continue };
         let target = metadata.types.get(parent).ok_or_else(|| Text::from("source method has no declared parent type"))?;
         if matches!(target.kind, TypeDescriptorKind::Protocol { .. })
             && protocol_declares_signature(metadata, &[parent], signature, false)
@@ -1232,7 +1232,9 @@ pub struct FunctionDescriptor {
     /// represented by ABI descriptors. Bound names are lexical AST binders;
     /// checker-local universe IDs and inferred metas are never serialized.
     #[serde(default, with = "source_signature_wire")]
-    pub source_signature: Maybe<verum_ast::FunctionDecl>,
+    // Keep the validated header shared across the VBC projection, aliases
+    // and body evidence. The wire adapter serializes only the declaration.
+    pub source_signature: Maybe<std::sync::Arc<verum_ast::FunctionDecl>>,
 
     /// Generic parameters
     pub generic_params: List<GenericParam>,
@@ -1641,7 +1643,7 @@ impl CoreMetadata {
             && !method.is_unsafe && !method.is_variadic && method.extern_abi.is_none()
             && descriptor.parent_type.as_ref() == Some(target)
             && descriptor.origin_module_path.as_ref().unwrap_or(&descriptor.module_path) == origin
-            && descriptor.source_signature.as_ref() == Some(method)
+            && descriptor.source_signature.as_deref() == Some(method)
             && descriptor.params.is_empty() && descriptor.contexts.is_empty()
             && !descriptor.is_async && !descriptor.is_unsafe && descriptor.intrinsic_id.is_none()
             && (descriptor.return_type == *target || descriptor.return_type.as_str() == name)

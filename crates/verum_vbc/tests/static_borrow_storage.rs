@@ -200,9 +200,8 @@ fn persistent_borrows_validate_their_wire_revision_and_permissions() {
         ("static N: Int = 13; fn read() -> &Int { &N }", true),
         ("@thread_local static N: Int = 13; fn read() -> Int { N }", false),
     ] {
-        let mut bytes = serialize_module(&compile(source)).unwrap();
-        bytes[6..8].copy_from_slice(&previous.to_le_bytes());
-        let image = deserialize_module_validated(&bytes);
+        let bytes = serialize_module(&compile(source)).unwrap();
+        let image = wire_version::probe_floor(&bytes, previous);
         if uses_borrow {
             assert!(image.is_err(), "an old archive cannot contain persistent storage instructions");
         } else {
@@ -404,3 +403,6 @@ fn legacy_scalar_mirrors_require_the_publication_on_every_entry_path() {
     body[0] = Instruction::Jmp { offset: 3 };
     assert_eq!(scalar_initializer_mirror(&body, 67), None);
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

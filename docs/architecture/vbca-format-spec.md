@@ -6,24 +6,20 @@ Independent members use version 1.0. Shared pages use version 1.1 or 1.2.
 
 ## Purpose
 
-The Verum Bytecode Compiled Archive (`.vbca`) is the single
-distribution format for compiled Verum modules. One format serves
-three channels:
+The Verum Bytecode Compiled Archive (`.vbca`) packages compiled modules
+for distribution.
 
 1. **Embedded stdlib** in the compiler binary — compiled once per
    compiler release, included via `include_bytes!`. Source:
    `target/precompiled-stdlib/runtime.vbca` (Phase 4).
-2. **Per-script VBC cache** in `~/.verum/script-cache/<hash>/main.vbca` —
-   produced after the first successful run of an unchanged user
-   script. Subsequent runs hit cache and skip every front-end phase.
-3. **Registry-distributed cog artefacts** — `<name>-<version>-verum-
+2. **Registry-distributed cog artefacts** — `<name>-<version>-verum-
    <compiler-version>.vbca` next to the source tarball on the
    verum-lang/registry server. Clients fetch the archive instead of
    recompiling cog source on every install.
 
-The same magic header, version tag, and section layout cover all
-three. The same `crates/verum_vbc/src/archive.rs` reader / writer
-parses every channel.
+The script cache stores a single executable image in `cog.vbc`.
+After cache decompression the image starts with the `VBC1` module header.
+It has no `VBCA` index.
 
 ## Top-level layout
 
@@ -77,8 +73,12 @@ A reader requires the exact major version and accepts a minor version up
 to its own. Versions 1.1 and 1.2 require both `SHARED_BASE` and `COMPRESSED`.
 Readers without compression support reject both. Older readers reject
 newer minor versions before interpreting any payload. A 1.2 reader
-accepts existing 1.0 and 1.1 archives without conversion. Each enclosed VBC
-stream has its own version check.
+can open 1.0 and 1.1 containers. Each selected member must independently
+pass the [VBC version check](#vbc-2156-source-signatures).
+The stdlib metadata sidecar has its own `VRMETA2\0` magic and little-endian
+`u32` schema number at offset 8 (`CORE_METADATA_VERSION`, currently 51).
+Opening the container or its sidecar grants no authority to decode a member
+of another VBC version.
 
 ### Flags
 
@@ -114,6 +114,62 @@ Each module uses the `VBC1` stream written by `serialize_archive_member` in
 that belong to the linked unit. Individual sections can use bincode.
 Applying bincode directly to the entire member bypasses the VBC header
 and section layout.
+
+#### VBC 2.156 source signatures
+
+Every module reader requires the 96-byte `VBC1` header with little-endian
+`u16` major 2 at offset 4 and minor 156 at offset 6. Reject any other
+pair with `UnsupportedVersion` before reading tables. Rebuild older modules
+from source. Rewriting the minor alone leaves incompatible descriptors.
+The diagnostic command `verum vbc-version --raw` can report
+`compatible=false` from a header alone. It does not validate the payload.
+
+Start an empty signature table per module. Walk the function descriptors
+in physical order. The `source_signature` field follows `semantic_return`
+and precedes `declaration_identity`. Its first byte selects the entire
+field. All integers below are fixed-width little-endian.
+
+| Tag | Following bytes | Meaning |
+| --- | --- | --- |
+| `0x00` | none | Absent, no index allocated |
+| `0x02` | `u32 n`, then `n` bytes | Define a free function signature |
+| `0x03` | `u32 n`, then `n` bytes | Define a method signature, including static methods |
+| `0x04` | `u32 index`, then 32 bytes | Reference a completed definition by index and BLAKE3 digest |
+
+Reject all other tags, including the retired `0x01`. Definitions alone
+receive consecutive zero-based indices. There is no separate directory.
+The payload is the UTF-8 JSON encoding of a declaration-only `FunctionDecl`.
+Hash exactly those `n` bytes, excluding the tag and length. Store the full
+digest in a reference. Never hash a parsed and re-encoded declaration.
+
+The first occurrence defines the pair of role and digest. Reject duplicate
+definitions. Writers compare the actual payload bytes before reusing an
+index and fail on a collision. Readers reject undefined indices, forward
+references, truncation and digest mismatches. A reference allocates no
+index, so it cannot form a chain or cross a module boundary. Each use must
+match the descriptor's method role (`parent_type` present) and parameter
+count. Share the checked immutable declaration only. The owner, declaration
+identity and calling convention remain subject to their own checks.
+
+Check each length against the remaining bytes and the 1 MiB payload limit
+before parsing. Keep the JSON recursion guard and the declaration budgets
+in `crates/verum_ast/src/source_signature.rs` (depth 128, 65,536 nodes,
+1 MiB of text). Add the full payload length for every definition **and every
+reference** using checked arithmetic. Reject a sum above 1 GiB per function
+table. This bounds repeated declaration processing
+even when a large declaration occupies only 37 bytes per repeated use.
+
+Strict byte readers also verify the module hashes, instruction stream
+and applicable call targets. For an already assembled module,
+`validate_module` can check an earlier feature level in memory. Below
+minor 150 it checks source constraints on types, implementations,
+context methods and functions. This check cannot admit old wire bytes.
+
+The codec lives in `crates/verum_vbc/src/source_signature_codec/table.rs`.
+Under `crates/verum_vbc/tests/`, `bytecode_format_compatibility.rs` pins
+header rejection, `decoded_signature_identity.rs` exercises sharing and
+corruption, `format/signature_table_budget.rs` checks the expansion boundary
+and `source_callable_schema.rs` checks the separate declaration feature gate.
 
 #### Independent members in 1.0
 

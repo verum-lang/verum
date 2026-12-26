@@ -3031,7 +3031,7 @@ fn inject_declared_module_bindings_from_parsed(
                     })
                     .collect();
                 let descriptor = FunctionDescriptor {
-                        source_signature: Some(source_signature),
+                        source_signature: Some(source_signature.into()),
                     // Unconditional: the `Visibility::Public` guard
                     // above is what lets this loop reach a descriptor
                     // at all.

@@ -261,7 +261,7 @@ fn altered_selected_signature_refuses() {
         |m| {
             for f in &mut m.functions {
                 if let Some(source) = &mut f.source_signature {
-                    source.name.name = "different".into();
+                    std::sync::Arc::make_mut(source).name.name = "different".into();
                 }
             }
         },
@@ -320,7 +320,7 @@ fn receiver_removed_from_selected_signature_refuses() {
                     let verum_ast::ItemKind::Function(replacement) = &donor.items[0].kind else {
                         panic!("function source");
                     };
-                    source.params[0] = replacement.params[0].clone();
+                    std::sync::Arc::make_mut(source).params[0] = replacement.params[0].clone();
                 }
             }
         },

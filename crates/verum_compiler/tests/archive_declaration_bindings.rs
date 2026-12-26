@@ -162,7 +162,7 @@ fn archived_runtime_refusals_are_selected_by_declaration_not_by_name_or_message(
         .values_mut()
         .find(|f| f.name == "render")
         .unwrap();
-    let signature = descriptor.source_signature.as_mut().unwrap();
+    let signature = std::sync::Arc::make_mut(descriptor.source_signature.as_mut().unwrap());
     assert_eq!(
         verum_ast::source_signature::runtime_stub_operation(signature)
             .unwrap()
@@ -234,7 +234,7 @@ fn archived_unsafe_calls_and_function_values_keep_their_declaration_scope() {
     assert!(descriptor.is_unsafe);
     let mut conflicting = metadata.clone();
     let function = conflicting.functions.values_mut().find(|fd| fd.name == "raw").unwrap();
-    function.source_signature.as_mut().unwrap().is_unsafe = false;
+    std::sync::Arc::make_mut(function.source_signature.as_mut().unwrap()).is_unsafe = false;
     assert!(verum_types::core_metadata::encode_metadata(&conflicting).is_err());
     for eager in [false, true] {
         for expression in ["raw(73)", "let f = raw; f(73)", "Handle.build(73).value"] {

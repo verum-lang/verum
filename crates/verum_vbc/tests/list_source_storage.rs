@@ -608,7 +608,7 @@ fn stripping_checked_pure_writes_from_list_len_is_rejected_at_serialization() {
         })
         .expect("List.len descriptor with source_signature");
     let func = &mut module.functions[index];
-    if let Some(sig) = func.source_signature.as_mut() {
+    if let Some(sig) = func.source_signature.as_mut().map(std::sync::Arc::make_mut) {
         if let Some(where_clause) = sig.generic_where_clause.as_mut() {
             where_clause.predicates.retain(|predicate| {
                 !matches!(predicate.kind, verum_ast::WherePredicateKind::CheckedPureWrites)

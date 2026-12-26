@@ -41,7 +41,7 @@ type Site = (Text, u32, u32, u32);
 pub struct SynchronousBody {
     name: Text,
     #[serde(with = "super::source_signature_wire")]
-    signature: Option<FunctionDecl>,
+    signature: Option<std::sync::Arc<FunctionDecl>>,
 }
 
 fn site(owner: &Text, span: Span) -> Site {
@@ -121,7 +121,7 @@ pub(super) fn checked_synchronous_lookup<M: crate::core_metadata_index::Metadata
     let Some(body) = meta.md_synchronous_body(&key) else {
         return false;
     };
-    body.signature.as_ref() == Some(source)
+    body.signature.as_deref() == Some(source)
         && synchronous_definition_lookup(meta, &body.name).is_some_and(|f| {
             f.name == body.name
                 && f.source_signature == body.signature
@@ -193,7 +193,7 @@ fn direct_target<'a>(
 fn executable_body<'a>(
     module: &VbcModule,
     f: &'a verum_vbc::FunctionDescriptor,
-) -> Option<(&'a FunctionDecl, List<Instruction>)> {
+) -> Option<(&'a std::sync::Arc<FunctionDecl>, List<Instruction>)> {
     if !f.has_source_body || !f.has_definition() {
         return None;
     }
@@ -248,7 +248,7 @@ fn unproved_callback_path_impl<M: crate::core_metadata_index::MetadataLookup>(
     let loader = meta.md_runtime_archive()?;
     let name = verum_common::qualified_name::qualify_module_name(owner, &signature.name.name);
     let selected = synchronous_definition_lookup(meta, &name)?;
-    if selected.source_signature.as_ref() != Some(signature)
+    if selected.source_signature.as_deref() != Some(signature)
         || selected
             .origin_module_path
             .as_ref()
@@ -388,7 +388,7 @@ pub struct ArchiveSynchrony {
 }
 
 struct Observed {
-    source: FunctionDecl,
+    source: std::sync::Arc<FunctionDecl>,
     calls: List<(Text, usize)>,
     storage: List<storage::Owner>,
     projection: Option<verum_common::Heap<slice::Projection>>,

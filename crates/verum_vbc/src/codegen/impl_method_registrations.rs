@@ -84,7 +84,7 @@ impl VbcCodegen {
                 .filter(|info| info.has_source_body)
                 .ok_or_else(invalid)?;
             let descriptor = self.declared_callable_descriptors.get(&id).ok_or_else(invalid)?;
-            let signature = descriptor.source_signature.as_ref().ok_or_else(invalid)?;
+            let signature = descriptor.source_signature.as_deref().ok_or_else(invalid)?;
             if signature.name.name != name.name || signature.is_method() {
                 return Err(invalid());
             }
@@ -348,7 +348,7 @@ impl VbcCodegen {
             let mut exact = methods.iter().filter(|method| {
                 method.declaration == source.span && method.receiver.as_ref() == receiver
                     && self.declared_callable_descriptors.get(&method.id).is_some_and(|descriptor|
-                        descriptor.source_signature.as_ref() == Some(&signature) &&
+                        descriptor.source_signature.as_deref() == Some(&signature) &&
                         scope.is_none_or(|scope| descriptor.source_definition.and_then(|d| d.implementation_scope) == Some(scope)))
             });
             let method = exact.next().ok_or_else(invalid)?;

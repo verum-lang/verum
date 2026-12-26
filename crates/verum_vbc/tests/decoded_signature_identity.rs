@@ -1,4 +1,5 @@
 //! Repeated source bytes share decoding, never the surrounding descriptor.
+use std::sync::Arc;
 use verum_ast::{
     FunctionDecl, ItemKind,
     source_signature::{capture_source_signature, set_checked_static_borrowed_parameter_results},
@@ -11,7 +12,7 @@ use verum_vbc::{
     instruction::{Instruction, Reg},
     interpreter::InterpreterImage,
     module::{FunctionDescriptor, FunctionId, ParamDescriptor, VbcModule},
-    serialize::serialize_module,
+    serialize::{serialize_archive_member, serialize_module},
     types::{StringId, TypeId, TypeRef},
 };
 
@@ -38,7 +39,7 @@ fn fixture(rows: &[(&FunctionDecl, bool)]) -> VbcModule {
                 type_name: StringId::EMPTY,
             });
         }
-        f.source_signature = Some(signature.clone());
+        f.source_signature = Some(signature.clone().into());
         f.return_type = TypeRef::Concrete(TypeId::INT);
         f.has_source_body = true;
         f.register_count = 2;
@@ -71,20 +72,147 @@ fn interleaved_signatures_preserve_exact_source_and_mutate_independently() {
     let bytes = serialize_module(&fixture(&rows)).unwrap();
     let mut decoded = deserialize_module_validated(&bytes).unwrap();
     for (f, (expected, _)) in decoded.functions.iter().zip(rows) {
-        assert_eq!(f.source_signature.as_ref(), Some(expected));
+        assert_eq!(f.source_signature.as_deref(), Some(expected));
     }
+    let source = |i: usize| decoded.functions[i].source_signature.as_ref().unwrap();
+    assert!(Arc::ptr_eq(source(0), source(2)));
+    assert!(Arc::ptr_eq(source(1), source(3)));
+    assert!(!Arc::ptr_eq(source(0), source(1)));
     assert_eq!(serialize_module(&decoded).unwrap(), bytes);
-    decoded.functions[0]
-        .source_signature
-        .as_mut()
-        .unwrap()
+    Arc::make_mut(decoded.functions[0].source_signature.as_mut().unwrap())
         .params
         .clear();
-    assert_eq!(decoded.functions[2].source_signature.as_ref(), Some(&first));
+    assert_eq!(
+        decoded.functions[2].source_signature.as_deref(),
+        Some(&first)
+    );
+}
+
+#[test]
+fn independent_rows_pay_for_one_payload_per_table() {
+    let decl = signature("fn retain(value: Int) -> Int { value }");
+    let payload = serde_json::to_vec(&decl).unwrap();
+    let rows = [(&decl, false); 256];
+    let module = fixture(&rows);
+    let mut bare = module.clone();
+    for f in &mut bare.functions {
+        f.source_signature = None;
+    }
+    let program = serialize_module(&module).unwrap();
+    let archive = serialize_archive_member(&module).unwrap();
+    // Every bare row already occupies one byte for the absence tag.
+    let delta = 4 + payload.len() + (rows.len() - 1) * (4 + blake3::OUT_LEN);
+    assert_eq!(
+        program.len(),
+        serialize_module(&bare).unwrap().len() + delta
+    );
+    assert_eq!(
+        archive.len(),
+        serialize_archive_member(&bare).unwrap().len() + delta
+    );
+    for decoded in [
+        deserialize_module_validated(&program).unwrap(),
+        deserialize_archive_member_validated(&archive).unwrap(),
+    ] {
+        let shared = decoded.functions[0].source_signature.as_ref().unwrap();
+        assert_eq!(shared.as_ref(), &decl);
+        assert_eq!(decoded.functions.len(), rows.len());
+        for f in &decoded.functions {
+            assert!(Arc::ptr_eq(shared, f.source_signature.as_ref().unwrap()));
+        }
+        assert_eq!(serialize_archive_member(&decoded).unwrap(), archive);
+    }
+}
+
+// Repair the outer checksum after every mutation. The table itself must
+// reject the change, including in a module with a valid content hash.
+fn reject(mut wire: Vec<u8>, expected: &str) {
+    let hash = blake3::hash(&wire[verum_vbc::format::HEADER_SIZE..]);
+    wire[72..80].copy_from_slice(&hash.as_bytes()[..8]);
+    for result in [
+        deserialize_module_validated(&wire).map(|_| ()),
+        deserialize_archive_member_validated(&wire).map(|_| ()),
+        InterpreterImage::decode(&wire).map(|_| ()),
+    ] {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, VbcError::Deserialization(message) if message == expected),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn back_references_require_a_defined_index_exact_identity_and_matching_role() {
+    let decl = signature("fn retain(value: Int) -> Int { value }");
+    let mut other = decl.clone();
+    other.span.start += 1;
+    let bytes = serialize_module(&fixture(&[
+        (&decl, false),
+        (&other, false),
+        (&decl, true),
+        (&decl, false),
+    ]))
+    .unwrap();
+    let decoded = deserialize_module_validated(&bytes).unwrap();
+    let source = |i: usize| decoded.functions[i].source_signature.as_ref().unwrap();
+    assert!(!Arc::ptr_eq(source(0), source(2)));
+    assert!(Arc::ptr_eq(source(0), source(3)));
+    let hash = blake3::hash(&serde_json::to_vec(&decl).unwrap());
+    let pos = bytes
+        .windows(blake3::OUT_LEN)
+        .position(|w| w == hash.as_bytes())
+        .unwrap();
+    assert_eq!(&bytes[pos - 5..pos], &[4, 0, 0, 0, 0]);
+    for (index, error) in [
+        (1_u32, "source signature reference identity mismatch"),
+        (2, "source signature reference role mismatch"),
+        (3, "undefined source signature index"),
+        (u32::MAX, "undefined source signature index"),
+    ] {
+        let mut altered = bytes.clone();
+        altered[pos - 4..pos].copy_from_slice(&index.to_le_bytes());
+        reject(altered, error);
+    }
+    let mut altered = bytes;
+    altered[pos + blake3::OUT_LEN - 1] ^= 1;
+    reject(altered, "source signature reference identity mismatch");
+}
+
+#[test]
+fn a_definition_has_a_unique_index_role_and_bounded_length() {
+    let first = signature("fn retain(value: Int) -> Int { value }");
+    let mut other = first.clone();
+    other.span.start += 1;
+    let bytes = serialize_module(&fixture(&[(&first, false), (&other, false)])).unwrap();
+    let payload = serde_json::to_vec(&first).unwrap();
+    let pos = bytes
+        .windows(payload.len())
+        .position(|w| w == payload)
+        .unwrap();
+    assert_eq!(bytes[pos - 5], 2);
+    for (tag, error) in [
+        (1, "invalid source signature table tag"),
+        (3, "source signature definition role mismatch"),
+        (4, "undefined source signature index"),
+    ] {
+        let mut altered = bytes.clone();
+        altered[pos - 5] = tag;
+        reject(altered, error);
+    }
+    let mut altered = bytes;
+    altered[pos - 4..pos].copy_from_slice(&1_048_577_u32.to_le_bytes());
+    reject(altered, "source signature exceeds byte budget");
+    reject_second(
+        &first,
+        false,
+        other,
+        "duplicate source signature definition",
+    );
 }
 
 // Produce an otherwise valid second row with the same payload size. Replace
-// only its source bytes. The specific refusal must precede the stale hash.
+// only its source bytes and repair the hash.
 fn reject_second(first: &FunctionDecl, method: bool, mut second: FunctionDecl, expected: &str) {
     let payload = serde_json::to_vec(first).unwrap();
     let padding = payload.len() - serde_json::to_vec(&second).unwrap().len();
@@ -98,16 +226,7 @@ fn reject_second(first: &FunctionDecl, method: bool, mut second: FunctionDecl, e
         .rposition(|w| w == placeholder)
         .unwrap();
     bytes[start..start + payload.len()].copy_from_slice(&payload);
-    for result in [
-        deserialize_module_validated(&bytes),
-        deserialize_archive_member_validated(&bytes),
-    ] {
-        let error = result.unwrap_err();
-        assert!(
-            matches!(&error, VbcError::Deserialization(message) if message == expected),
-            "{error}"
-        );
-    }
+    reject(bytes, expected);
 }
 
 #[test]

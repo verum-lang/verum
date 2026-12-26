@@ -591,7 +591,7 @@ fn protocol_factory() -> CoreMetadata {
     let mut descriptor = method("core.alpha", "new", true);
     descriptor.name = "core.alpha.Builder.new".into();
     descriptor.return_type = ALPHA.into();
-    descriptor.source_signature = Some(function.clone());
+    descriptor.source_signature = Some(function.clone().into());
     metadata.implementations.push(ImplementationDescriptor {
         source_implementation: Some(implementation),
         protocol: "core.alpha.Factory".into(),
@@ -631,7 +631,7 @@ fn archived_static_protocol_factory_rejects_an_unrelated_header() {
         .functions
         .get_mut(&Text::from("core.alpha.Builder.new"))
         .unwrap();
-    let signature = descriptor.source_signature.as_mut().unwrap();
+    let signature = std::sync::Arc::make_mut(descriptor.source_signature.as_mut().unwrap());
     signature.span.file_id = FileId::new(74);
     let error = encode_metadata(&forged).unwrap_err();
     assert!(

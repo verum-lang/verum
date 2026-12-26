@@ -1256,7 +1256,7 @@ impl TypeChecker {
         let (parent, args) = self.conversion_nominal_head(return_type)?;
         if !scheme.declared_inherent || scheme.returned_value.is_some() || signature.body.is_some()
             || decl.name != *name || decl.origin_module_path.as_ref().unwrap_or(&decl.module_path) != owner
-            || decl.source_signature.as_ref() != Some(&**signature)
+            || decl.source_signature.as_deref() != Some(&**signature)
             || !matches!(params.len(), 1 | 2) || params.len() != decl.params.len()
             || contexts.as_ref().is_some_and(|c| !c.is_empty())
             || args.len() != 1 || decl.parent_type.as_ref() != Some(&parent)
@@ -1904,7 +1904,7 @@ impl TypeChecker {
             let name = verum_common::qualified_name::qualify_module_name(owner, &function.name.name);
             let decl = meta.get_function(name.as_str())?;
             if decl.name != name || decl.origin_module_path.as_ref().unwrap_or(&decl.module_path) != owner
-                || decl.source_signature.as_ref() != Some(function) {
+                || decl.source_signature.as_deref() != Some(function) {
                 return None;
             }
             // Only executable evidence is cached. Recheck the selected

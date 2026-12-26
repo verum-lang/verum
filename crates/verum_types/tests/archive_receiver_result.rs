@@ -68,7 +68,7 @@ fn descriptor(source: FunctionDecl) -> FunctionDescriptor {
         name: "make".into(),
         module_path: "test.plan".into(),
         origin_module_path: None,
-        source_signature: Some(source),
+        source_signature: Some(source.into()),
         generic_params: List::new(),
         params: List::from_single(ParamDescriptor {
             name: "value".into(),

@@ -510,7 +510,7 @@ impl VbcCodegen {
                         .find(|body| body.descriptor.id == id)
                         .map(|body| &body.descriptor)
                 })
-                .and_then(|desc| desc.source_signature.as_ref())
+                .and_then(|desc| desc.source_signature.as_deref())
         };
         if let Some(id) = self.ctx.current_function_id
             && let Some(sig) = lookup(id)

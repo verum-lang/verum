@@ -4544,8 +4544,10 @@ pub struct FunctionDescriptor {
     pub source_receiver: Option<TypeRef>,
     /// Complete body-free source signature (v2.30). This is declaration
     /// evidence, independent of runtime ABI types and linkage names.
+    /// Identical rows can share their immutable AST after wire admission.
+    /// A descriptor edit must first detach it with `Arc::make_mut`.
     #[serde(default)]
-    pub source_signature: Option<verum_ast::FunctionDecl>,
+    pub source_signature: Option<std::sync::Arc<verum_ast::FunctionDecl>>,
     /// Complete source input identity (v2.58), distinct from a body-free header.
     #[serde(default)]
     pub source_definition: Option<SourceDefinitionIdentity>,

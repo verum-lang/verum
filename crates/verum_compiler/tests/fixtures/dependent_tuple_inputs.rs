@@ -68,9 +68,8 @@ fn tuple_inputs_survive_publication_and_refuse_retagged_bytecode() {
             }
         }
         for floor in [129u16, 130, 131, 132] {
-            let mut lowered = wire.clone();
-            lowered[6..8].copy_from_slice(&floor.to_le_bytes());
-            let error = verum_vbc::deserialize::deserialize_module_validated(&lowered).unwrap_err();
+            let lowered = wire.clone();
+            let error = crate::wire_version::probe_floor(&lowered, floor).unwrap_err();
             assert!(
                 error
                     .to_string()
@@ -99,10 +98,9 @@ fn each_distinct_tuple_declaration_site_requires_the_reader_floor() {
             let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
             publish(&decoded).unwrap();
             for minor in [128u16, 129, 130, 131, 132] {
-                let mut retagged = wire.clone();
-                retagged[6..8].copy_from_slice(&minor.to_le_bytes());
+                let retagged = wire.clone();
                 let error =
-                    verum_vbc::deserialize::deserialize_module_validated(&retagged).unwrap_err();
+                    crate::wire_version::probe_floor(&retagged, minor).unwrap_err();
                 assert!(
                     error
                         .to_string()

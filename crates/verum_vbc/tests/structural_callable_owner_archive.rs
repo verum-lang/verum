@@ -162,10 +162,7 @@ fn function_catalogue_requires_a_supporting_wire_version() {
     let mut bytes = verum_vbc::serialize::serialize_module(&compile(FUNCTION_RECEIVER)).unwrap();
     let prior = verum_vbc::format::FUNCTION_RECEIVER_VERSION - 1;
     bytes[6..8].copy_from_slice(&prior.to_le_bytes());
-    assert!(matches!(
-        verum_vbc::deserialize::deserialize_module(&bytes),
-        Err(verum_vbc::error::VbcError::InvalidTypeKind(11))
-    ));
+    wire_version::assert_retired(&bytes);
 }
 
 #[test]
@@ -731,3 +728,6 @@ fn materialized_code_controls_archive_handler_destinations_even_with_a_cached_bo
     let error = import(&source).expect_err("cache cannot legitimize malformed bytecode");
     assert!(error.to_string().contains("invalid control target"), "{error}");
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

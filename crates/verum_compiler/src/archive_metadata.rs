@@ -96,7 +96,7 @@ fn validate_implementation_method_ids(module: &VbcModule) -> Result<verum_common
             let materialized_blanket = !is_open_blanket && source.blanket_receiver().is_some();
             for id in &implementation.methods {
                 let Some(function) = functions.get(id) else { continue };
-                let Some(signature) = &function.source_signature else { continue };
+                let Some(signature) = function.source_signature.as_deref() else { continue };
                 // A default supplied by the protocol has its own declaration.
                 let Some(member) = members.get(&signature.name.name) else {
                     if materialized_blanket
@@ -2820,7 +2820,7 @@ fn register_module_metadata(
             if stored_under_declared && fn_desc.params.is_empty()
                 && fn_desc.has_source_body && fn_desc.has_definition()
                 && fn_desc.intrinsic_name.is_none() && !fn_desc.is_generator
-                && let (Some(parent), Some(source)) = (receiver, &fn_desc.source_signature)
+                && let (Some(parent), Some(source)) = (receiver, fn_desc.source_signature.as_deref())
                 && parent.kind == TypeKind::Record && parent.type_params.is_empty()
                 && fn_desc.semantic_return.as_ref().unwrap_or(&fn_desc.return_type)
                     == &TypeRef::Concrete(parent.id)

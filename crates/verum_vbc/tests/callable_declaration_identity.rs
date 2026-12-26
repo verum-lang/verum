@@ -67,7 +67,7 @@ fn method_local_identity_retains_nominal_and_lexical_boundaries() {
 fn source_location_is_not_lexical_ownership_authority() {
     let mut module = compile(GENERIC);
     let index = child_index(&module);
-    module.functions[index].source_signature.as_mut().unwrap().span.file_id = verum_ast::FileId::new(991);
+    std::sync::Arc::make_mut(module.functions[index].source_signature.as_mut().unwrap()).span.file_id = verum_ast::FileId::new(991);
     assert_source_and_wire(module);
 }
 fn reject(mutator: impl FnOnce(&mut VbcModule, usize)) {

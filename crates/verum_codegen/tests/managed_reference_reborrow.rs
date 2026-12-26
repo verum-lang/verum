@@ -2,6 +2,8 @@
 #![cfg(target_os = "macos")]
 #[path = "support/source_image.rs"]
 mod source_image;
+#[path = "../../verum_vbc/tests/support/wire_version.rs"]
+mod wire_version;
 
 #[test]
 fn exchanging_projected_values_preserves_the_field_cells_and_their_neighbors() {
@@ -158,10 +160,10 @@ fn mutable_checked_and_unsafe_borrows_keep_their_wire_permissions() {
         let entry = module.find_function_by_name("main").unwrap();
         let mut vm = verum_vbc::interpreter::Interpreter::new(module.clone().into());
         assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
-        let mut old_wire = verum_vbc::serialize::serialize_module(&module).unwrap();
-        old_wire[6..8].copy_from_slice(&73u16.to_le_bytes());
-        let error = verum_vbc::deserialize::deserialize_module_validated(&old_wire)
-            .expect_err("an older archive cannot attest a mutable checked or unsafe borrow");
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let old = verum_vbc::format::MUTABLE_REFERENCE_TIER_VERSION - 1;
+        let error = wire_version::probe_floor(&bytes, old)
+            .expect_err("an earlier instruction set cannot attest a mutable checked or unsafe borrow");
         assert!(error.to_string().contains("mutable checked or unsafe borrow"), "{error}");
         source_image::run_module(module, |_| {});
 

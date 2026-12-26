@@ -255,13 +255,12 @@ fn indexed_mapper_and_callback_origins_survive_archived_declaration_reader() {
         let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
 
         // Version gating: older readers (< 2.150) reject the new predicates.
-        for mut bytes in [
+        for bytes in [
             wire,
             verum_vbc::serialize::serialize_archive_member(&mesh_image).unwrap(),
         ] {
             let previous = verum_vbc::format::SHARED_RECEIVER_MAPPERS_VERSION - 1;
-            bytes[6..8].copy_from_slice(&previous.to_le_bytes());
-            let error = verum_vbc::deserialize::deserialize_module(&bytes).unwrap_err();
+            let error = crate::wire_version::probe_floor(&bytes, previous).unwrap_err();
             assert!(
                 error.to_string().contains("2.150"),
                 "expected 2.150 version rejection, got: {error}"

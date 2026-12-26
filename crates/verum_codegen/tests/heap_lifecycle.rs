@@ -2,6 +2,8 @@
 #![cfg(target_os = "macos")]
 #[path = "support/source_image.rs"]
 mod source_image;
+#[path = "../../verum_vbc/tests/support/wire_version.rs"]
+mod wire_version;
 
 use verum_ast::{FileId, ItemKind, decl::ImplItemKind};
 use verum_common::List;
@@ -570,11 +572,10 @@ fn native_heap_access_checks_the_issuing_type_extent_and_liveness() {
 #[test]
 fn shared_last_release_dispatches_the_concrete_destructor_after_erasure() {
     let source = ownership_program(include_str!("fixtures/erased_shared_destruction.vr"), true);
-    let mut bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
     let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
     let old = verum_vbc::format::SHARED_SLOT_VERSION - 1;
-    bytes[6..8].copy_from_slice(&old.to_le_bytes());
-    let err = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap_err();
+    let err = wire_version::probe_floor(&bytes, old).unwrap_err();
     assert!(
         err.to_string().contains("Shared allocation ownership"),
         "{err}"

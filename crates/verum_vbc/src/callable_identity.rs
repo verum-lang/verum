@@ -75,7 +75,7 @@ pub fn validate_module(module: &VbcModule) -> Result<(), Text> {
                 == Some(verum_ast::source_signature::PureWriteEvidence::Body)) {
             return Err("a pure optimization hint lacks checked pure write evidence; rebuild from source".into());
         }
-        if let Some(signature) = &function.source_signature {
+        if let Some(signature) = function.source_signature.as_deref() {
             let abstract_requirement = function.parent_type.and_then(|id| module.get_type(id))
                 .and_then(|ty| ty.source_declaration.as_ref())
                 .is_some_and(|ty| {

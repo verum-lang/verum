@@ -1,6 +1,6 @@
 //! Type-only imports following the 2.74 writer at d0e71af53^ and its 2.75
-//! successor. Keep executable code in the caller's format. Only the imported
-//! implementation rows cross this wire, with method slots linked by the caller.
+//! successor. Both formats require rebuilding. Test the missing nullary
+//! scope separately by deleting it from a current validated declaration.
 use verum_common::List;
 use verum_vbc::{
     VbcError, VbcModule,
@@ -115,33 +115,18 @@ pub fn with_legacy_rows(mut caller: VbcModule, names: &[&str]) -> VbcModule {
                 .id
         })
         .collect();
-    let old = deserialize_module_validated(&image(&caller, &owners, 74, false)).unwrap();
-    let scoped = deserialize_module_validated(&image(&caller, &owners, 75, true)).unwrap();
-    let error = deserialize_module_validated(&image(&caller, &owners, 74, true)).unwrap_err();
-    assert!(
-        matches!(&error, VbcError::Deserialization(reason)
-        if reason == "invalid applied protocol type argument count"),
-        "{error}"
-    );
-
+    for (minor, include_nullary) in [(74, false), (75, true), (74, true)] {
+        let bytes = image(&caller, &owners, minor, include_nullary);
+        assert!(matches!(deserialize_module_validated(&bytes),
+            Err(VbcError::UnsupportedVersion { minor: found, .. }) if found == minor));
+    }
     for id in owners {
         let ty = caller.types.iter_mut().find(|ty| ty.id == id).unwrap();
-        let old_rows = &old.get_type(id).unwrap().protocols;
-        let scoped_rows = &scoped.get_type(id).unwrap().protocols;
         assert!(!ty.protocols.is_empty());
-        assert_eq!(ty.protocols.len(), old_rows.len());
-        assert_eq!(ty.protocols.len(), scoped_rows.len());
-        for (i, row) in ty.protocols.iter_mut().enumerate() {
-            let mut expected = row.clone();
-            expected.methods.clear();
-            assert_eq!(scoped_rows[i], expected);
+        for row in &mut ty.protocols {
             if row.application.as_ref().unwrap().arguments.is_empty() {
-                expected.application = None;
+                row.application = None;
             }
-            assert_eq!(old_rows[i], expected);
-            let methods = std::mem::take(&mut row.methods);
-            *row = old_rows[i].clone();
-            row.methods = methods;
         }
     }
     caller

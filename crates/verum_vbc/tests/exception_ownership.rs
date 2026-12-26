@@ -105,15 +105,14 @@ fn nursery_unwind_preserves_the_original_panic_ticket_and_scope() {
         I::NurseryExit { nursery: Reg(0) },
         I::RethrowException,
     ];
-    let mut bytes = wire_body(&body);
+    let bytes = wire_body(&body);
     let image = deserialize_module_validated(&bytes).unwrap();
     let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
     let error = vm.execute_function(FunctionId(0)).unwrap_err();
     assert!(matches!(error, InterpreterError::Unreachable { pc: 9 }), "{error}");
     let stats = vm.state.heap.stats();
     assert_eq!((stats.total_allocs, stats.total_frees), (2, 2));
-    bytes.as_mut_slice()[6..8].copy_from_slice(&111_u16.to_le_bytes());
-    let error = deserialize_module_validated(&bytes).unwrap_err();
+    let error = wire_version::probe_floor(&bytes, 111_u16).unwrap_err();
     assert!(error.to_string().contains("nursery unwind cleanup requires VBC minor 112"), "{error}");
 
     let mut mismatched = body.clone();
@@ -155,10 +154,9 @@ fn cleanup_before_rethrow_allows_only_its_original_exceptional_entry() {
     let drop = I::DropTyped { src: Reg(0), type_ref: TypeRef::Concrete(TypeId::TEXT) };
     let body = [I::TryBegin { handler_offset: 3 }, I::Unreachable, I::RetV,
         drop.clone(), drop, I::RethrowException];
-    let mut prior = wire_body(&body);
+    let prior = wire_body(&body);
     deserialize_module_validated(&prior).expect("typed cleanup from its handler");
-    prior.as_mut_slice()[6..8].copy_from_slice(&80u16.to_le_bytes());
-    let error = deserialize_module_validated(&prior).unwrap_err();
+    let error = wire_version::probe_floor(&prior, 80u16).unwrap_err();
     assert!(error.to_string().contains("typed unwind cleanup requires VBC minor 81"), "{error}");
     for offset in [2, 3, 4] {
         let mut forged = body.clone();
@@ -182,11 +180,9 @@ fn dispositions_require_the_new_wire_version_a_handler_edge_and_valid_registers(
             I::RetV,
         ]);
         deserialize_module_validated(&valid).expect("dedicated handler entry");
-        let mut old = valid;
-        old.as_mut_slice()[6..8].copy_from_slice(&80u16.to_le_bytes());
-        deserialize_module_validated(&old).expect("bare handler from before typed cleanup");
-        old.as_mut_slice()[6..8].copy_from_slice(&64u16.to_le_bytes());
-        let error = deserialize_module_validated(&old).unwrap_err().to_string();
+        let old = valid;
+        wire_version::probe_floor(&old, 80u16).expect("bare handler at its original instruction floor");
+        let error = wire_version::probe_floor(&old, 64u16).unwrap_err().to_string();
         assert!(error.contains("requires VBC minor 65"), "{error}");
         for (body, wanted) in [
             (
@@ -224,7 +220,7 @@ fn dispositions_require_the_new_wire_version_a_handler_edge_and_valid_registers(
         .to_string();
     assert!(error.contains("register r2 out of bounds"), "{error}");
 
-    let mut legacy = wire_body(&[
+    let legacy = wire_body(&[
         I::LoadI {
             dst: Reg(0),
             value: 73,
@@ -234,8 +230,7 @@ fn dispositions_require_the_new_wire_version_a_handler_edge_and_valid_registers(
         I::GetException { dst: Reg(1) },
         I::Ret { value: Reg(1) },
     ]);
-    legacy.as_mut_slice()[6..8].copy_from_slice(&64u16.to_le_bytes());
-    let decoded = deserialize_module_validated(&legacy).unwrap();
+    let decoded = wire_version::probe_floor(&legacy, 64u16).unwrap();
     let mut vm = Interpreter::try_new_validated(decoded.into()).unwrap();
     assert_eq!(
         vm.execute_function(verum_vbc::FunctionId(0))
@@ -407,3 +402,6 @@ fn unhandled_recovery_formats_a_record_message_and_a_real_variant_by_layout() {
         }
     }
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

@@ -87,17 +87,14 @@ fn retained_callback_keys_survive_separate_archive_publication() {
             producer.compile_module(&ast)
         }
         .unwrap();
-        for mut bytes in [
+        for bytes in [
             verum_vbc::serialize::serialize_module(&product).unwrap(),
             verum_vbc::serialize::serialize_archive_member(&product).unwrap(),
         ] {
             let decoded = verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
             verum_vbc::validate::validate_module(&decoded).unwrap();
-            bytes[6..8].copy_from_slice(
-                &(verum_vbc::format::RETAINED_CALLBACK_RESULTS_VERSION - 1).to_le_bytes(),
-            );
             assert!(
-                verum_vbc::deserialize::deserialize_module(&bytes)
+                crate::wire_version::probe_floor(&bytes, verum_vbc::format::RETAINED_CALLBACK_RESULTS_VERSION - 1)
                     .unwrap_err()
                     .to_string()
                     .contains("retained callback input")

@@ -26,7 +26,7 @@ fn descriptor(source: FunctionDecl) -> FunctionDescriptor {
         name: "retain".into(),
         module_path: "test.provider".into(),
         origin_module_path: None,
-        source_signature: Some(source),
+        source_signature: Some(source.into()),
         generic_params: List::new(),
         params: List::from_single(ParamDescriptor {
             name: "x".into(),

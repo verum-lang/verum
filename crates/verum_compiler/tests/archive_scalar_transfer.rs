@@ -279,7 +279,7 @@ fn check(metadata: &mut Arc<CoreMetadata>) {
     // A declaration at precisely the same span cannot borrow the body
     // selected for a different header.
     let mut substituted = original.clone();
-    substituted.is_async = true;
+    Arc::make_mut(&mut substituted).is_async = true;
     Arc::make_mut(metadata)
         .functions
         .get_mut(&target)

@@ -33,7 +33,7 @@ fn module(signature: FunctionDecl) -> VbcModule {
             type_name: StringId::EMPTY,
         });
     }
-    descriptor.source_signature = Some(signature);
+    descriptor.source_signature = Some(signature.into());
     module.functions.push(descriptor);
     module
 }
@@ -51,7 +51,7 @@ fn typed_carrier_roundtrips_without_codegen_feature() {
         assert!(signature.body.is_none());
         let module = module(signature.clone());
         let decoded = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
-        assert_eq!(decoded.functions[0].source_signature, Some(signature));
+        assert_eq!(decoded.functions[0].source_signature.as_deref(), Some(&signature));
         assert_eq!(
             decoded.functions[0].params[0].type_ref,
             TypeRef::Concrete(TypeId::UNIT)
@@ -126,24 +126,31 @@ fn source_producer_keeps_free_functions_and_refuses_unsupported_declarations() {
     use verum_vbc::codegen::{SkipClass, VbcCodegen};
     let ast = Parser::new("fn retain<universe u>(value: Type(u)) -> Type(u) { value } fn ordinary(value: Int) -> Int { value }").parse_module().unwrap();
     let compiled = VbcCodegen::new().compile_module(&ast).unwrap();
-    let retained = compiled
-        .functions
-        .iter()
-        .find(|f| compiled.get_string(f.name) == Some("retain"))
-        .unwrap();
-    assert!(retained.source_signature.is_some());
-    let ordinary = compiled
-        .functions
-        .iter()
-        .find(|f| compiled.get_string(f.name) == Some("ordinary"))
-        .unwrap();
-    assert!(ordinary.source_signature.is_none());
+    let decoded = deserialize_module(&serialize_module(&compiled).unwrap()).unwrap();
+    // Callable ownership retains the complete body-free header even when the
+    // declaration has no universe binders. Compare against the original AST.
+    assert_eq!(ast.items.len(), 2);
+    for item in &ast.items {
+        let ItemKind::Function(source) = &item.kind else {
+            panic!("expected a free function")
+        };
+        let mut expected = source.clone();
+        assert!(expected.body.take().is_some());
+        for image in [&compiled, &decoded] {
+            let descriptor = image
+                .functions
+                .iter()
+                .find(|f| image.get_string(f.name) == Some(expected.name.name.as_str()))
+                .unwrap();
+            assert!(descriptor.parent_type.is_none());
+            assert_eq!(descriptor.source_signature.as_deref(), Some(&expected));
+        }
+    }
     for source in [
         "fn bad(value: Type(missing)) { }",
         "fn bad<universe u, A: Type(u)>(value: A) -> A { value }",
         "fn bad<A: Type(1)>(value: A) -> A { value }",
         "fn bad(value: fn<universe u>(Type(u)) -> Type(u)) { }",
-        "implement Int { fn bad<universe u>(value: Type(u)) { } }",
         "type Holder<universe u> is { value: Type(u) };",
         "public const VALUE: Type(1) = 1;",
         "public static VALUE: Type(1) = 1;",
@@ -152,4 +159,37 @@ fn source_producer_keeps_free_functions_and_refuses_unsupported_declarations() {
         let error = VbcCodegen::new().compile_module(&ast).expect_err(source);
         assert_eq!(error.skip_class(), SkipClass::Fatal, "{error}");
     }
+}
+
+#[test]
+#[cfg(feature = "codegen")]
+fn static_method_keeps_its_local_universe_and_rejects_an_unbound_level() {
+    use verum_ast::decl::ImplItemKind;
+    use verum_vbc::codegen::{CodegenErrorKind, SkipClass, VbcCodegen};
+
+    let source = "implement Int { fn retain<universe u>(value: Type(u)) { } }";
+    let ast = Parser::new(source).parse_module().unwrap();
+    let ItemKind::Impl(owner) = &ast.items[0].kind else {
+        panic!("expected an implementation")
+    };
+    let ImplItemKind::Function(method) = &owner.items[0].kind else {
+        panic!("expected a static method")
+    };
+    let mut expected = method.clone();
+    assert!(expected.body.take().is_some());
+    let compiled = VbcCodegen::new().compile_module(&ast).unwrap();
+    let decoded = deserialize_module(&serialize_module(&compiled).unwrap()).unwrap();
+    for image in [&compiled, &decoded] {
+        let descriptor = image.get_function(image.find_function_by_name("Int.retain").unwrap()).unwrap();
+        assert_eq!(descriptor.parent_type, Some(TypeId::INT));
+        assert_eq!(descriptor.source_receiver, Some(TypeRef::Concrete(TypeId::INT)));
+        assert_eq!(descriptor.source_signature.as_deref(), Some(&expected));
+    }
+
+    let unbound = source.replace("Type(u)", "Type(missing)");
+    let ast = Parser::new(&unbound).parse_module().unwrap();
+    let error = VbcCodegen::new().compile_module(&ast).unwrap_err();
+    assert_eq!(error.skip_class(), SkipClass::Fatal, "{error}");
+    assert!(matches!(&error.kind, CodegenErrorKind::InvalidSourceSignature(reason)
+        if reason.contains("unbound or wrong-kind universe binder `missing`")), "{error}");
 }

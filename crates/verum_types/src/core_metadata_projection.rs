@@ -257,7 +257,7 @@ fn checked_receiver_projection_impl<'a, M: crate::core_metadata_index::MetadataL
 ) -> Option<&'a List<(Text, FieldAccess)>> {
     let row = meta.md_receiver_projection(&site(owner, method))?;
     (&row.method.owner == owner
-        && row.method.signature.as_ref() == Some(method)
+        && row.method.signature.as_deref() == Some(method)
         && &row.receiver == parent
         && &row.input == input
         && row.matches(meta)

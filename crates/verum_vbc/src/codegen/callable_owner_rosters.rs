@@ -99,7 +99,7 @@ impl VbcCodegen {
         if owner.is_empty() {
             return Ok(());
         }
-        let selected_source = descriptor.source_signature.as_ref().ok_or_else(|| {
+        let selected_source = descriptor.source_signature.as_deref().ok_or_else(|| {
             CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
                 "owner slots lack the selected source signature".into(),
             ))
@@ -238,7 +238,7 @@ impl VbcCodegen {
         let invalid = |message: &str| {
             CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.into()))
         };
-        let source = descriptor.source_signature.as_ref()
+        let source = descriptor.source_signature.as_deref()
             .ok_or_else(|| invalid("missing selected source signature"))?;
         let implementation = self.selected_method_declaration(
             module, descriptor, remap, owner, source, declarations, &invalid,
@@ -561,7 +561,7 @@ impl VbcCodegen {
         declaration: &ImplDecl,
     ) -> Option<TypeRef> {
         use crate::types::TypeId;
-        let method = descriptor.source_signature.as_ref()?;
+        let method = descriptor.source_signature.as_deref()?;
         if declaration.items.iter().any(|item| matches!(
             &item.kind,
             verum_ast::decl::ImplItemKind::Function(implementation)

@@ -20,7 +20,7 @@ fn retained_pure_callbacks_keep_their_contract_across_both_import_paths() {
             .get(&Text::from("archive.equalities.apply"))
             .unwrap()
             .source_signature
-            .as_ref()
+            .as_deref()
             .unwrap();
         let FunctionParamKind::Regular { ty, .. } = &sig.params[0].kind else {
             panic!("callback input")
@@ -87,9 +87,8 @@ fn retained_pure_callbacks_keep_their_contract_across_both_import_paths() {
                 .contains("unsupported metadata schema")
         );
         for minor in [128u16, 129] {
-            let mut lowered = bytes.clone();
-            lowered[6..8].copy_from_slice(&minor.to_le_bytes());
-            let err = verum_vbc::deserialize::deserialize_module_validated(&lowered).unwrap_err();
+            let lowered = bytes.clone();
+            let err = crate::wire_version::probe_floor(&lowered, minor).unwrap_err();
             assert!(
                 err.to_string()
                     .contains("pure callable types require VBC 2.130"),
@@ -146,7 +145,7 @@ fn pure_callback_result_storage_is_checked_at_every_import() {
             restored
                 .functions
                 .iter()
-                .filter_map(|f| f.source_signature.as_ref())
+                .filter_map(|f| f.source_signature.as_deref())
                 .find(|f| f.name.as_str() == name)
                 .unwrap()
         };
@@ -199,9 +198,8 @@ fn pure_callback_result_storage_is_checked_at_every_import() {
                 "{case}"
             );
         }
-        let mut lowered = bytes;
-        lowered[6..8].copy_from_slice(&133u16.to_le_bytes());
-        let failure = verum_vbc::deserialize::deserialize_module_validated(&lowered).unwrap_err();
+        let lowered = bytes;
+        let failure = crate::wire_version::probe_floor(&lowered, 133u16).unwrap_err();
         assert!(
             failure.to_string().contains("require VBC 2.134"),
             "{failure}"

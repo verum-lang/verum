@@ -20978,7 +20978,7 @@ impl VbcCodegen {
             source_name: StringId(self.intern_string(decl_ident.name.as_str())),
             lexical_parent: self.current_source_callable_parent,
         });
-        descriptor.source_signature = Some(proof_signature);
+        descriptor.source_signature = Some(proof_signature.into());
         self.declared_callable_descriptors.insert(id, descriptor.clone());
         if let Some(source_span) = [decl_ident.span, span]
             .into_iter()

@@ -62,7 +62,7 @@ fn universe_metadata() -> (CoreMetadata, verum_ast::FunctionDecl) {
     metadata.functions.insert(
         "test.retain".into(),
         FunctionDescriptor {
-            source_signature: Some(signature.clone()),
+            source_signature: Some(signature.clone().into()),
             name: "retain".into(),
             module_path: "test".into(),
             origin_module_path: None,
@@ -195,7 +195,7 @@ fn sidecar_deduplicates_repeated_function_descriptors_and_rejects_bad_indices() 
         single_encoded.len(),
         multi_encoded.len()
     );
-    let decoded = decode_metadata(&multi_encoded).unwrap();
+    let mut decoded = decode_metadata(&multi_encoded).unwrap();
     assert_eq!(decoded.functions.len(), 4);
     assert_eq!(
         decoded.functions.get(&verum_common::Text::from("test.retain")),
@@ -205,6 +205,21 @@ fn sidecar_deduplicates_repeated_function_descriptors_and_rejects_bad_indices() 
         decoded.functions.get(&verum_common::Text::from("test.retain")),
         decoded.functions.get(&verum_common::Text::from("pkg.alias.retain"))
     );
+
+    // Every index projects the same immutable header. Editing one alias
+    // must detach its header without affecting the declaration or siblings.
+    let original = decoded.functions.get(&"test.retain".into()).unwrap()
+        .source_signature.clone().unwrap();
+    let alias = decoded.functions.get_mut(&"alias.retain".into()).unwrap()
+        .source_signature.as_mut().unwrap();
+    assert!(std::sync::Arc::ptr_eq(alias, &original));
+    std::sync::Arc::make_mut(alias).name.name = "other".into();
+    assert!(!std::sync::Arc::ptr_eq(alias, &original));
+    assert_eq!(original.name.name.as_str(), "retain");
+    assert!(std::sync::Arc::ptr_eq(
+        decoded.functions.get(&"retain".into()).unwrap().source_signature.as_ref().unwrap(),
+        &original,
+    ));
 
     // Negative control: corrupting a deduplicated descriptor index out of bounds fails closed.
     let needle = b"pkg.alias.retain";

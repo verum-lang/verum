@@ -255,7 +255,7 @@ fn synchronous_scalar_sum_impl<M: crate::core_metadata_index::MetadataLookup>(
     let selected = meta.md_function(name.as_str())?;
     let declared = meta.md_type(result.as_str())?;
     if selected.name != name
-        || selected.source_signature.as_ref() != Some(source)
+        || selected.source_signature.as_deref() != Some(source)
         || selected
             .origin_module_path
             .as_ref()

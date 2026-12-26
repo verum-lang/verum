@@ -119,9 +119,8 @@ fn scoped_borrows_survive_compiled_and_interface_only_publication() {
             }
         "#;
         let scoped_only_bytes = verum_vbc::serialize::serialize_module(&produce(scoped_only_api, interface)).unwrap();
-        let mut named_only = scoped_only_bytes.clone();
-        named_only[6..8].copy_from_slice(&verum_vbc::format::SCOPED_BORROWS_VERSION.to_le_bytes());
-        assert!(verum_vbc::deserialize::deserialize_module_validated(&named_only).is_ok());
+        let named_only = scoped_only_bytes.clone();
+        assert!(crate::wire_version::probe_floor(&named_only, verum_vbc::format::SCOPED_BORROWS_VERSION).is_ok());
         for eager in [false, true] {
             for (ok, source) in [
                 (true, "fn go<W:archive.equalities.Writer>(s:&mut W)->Int{let a=[17_u8;2];s.send(&a[..])}"),
@@ -149,13 +148,11 @@ fn scoped_borrows_survive_compiled_and_interface_only_publication() {
                 }
             }
         }
-        let mut previous = scoped_only_bytes.clone();
-        previous[6..8].copy_from_slice(&130u16.to_le_bytes());
-        let error = verum_vbc::deserialize::deserialize_module_validated(&previous).unwrap_err();
+        let previous = scoped_only_bytes.clone();
+        let error = crate::wire_version::probe_floor(&previous, 130u16).unwrap_err();
         assert!(error.to_string().contains("scoped parameter borrows require VBC 2.131"), "{error}");
-        let mut pre_payload = bytes.clone();
-        pre_payload[6..8].copy_from_slice(&verum_vbc::format::SCOPED_BORROWS_VERSION.to_le_bytes());
-        assert!(verum_vbc::deserialize::deserialize_module_validated(&pre_payload).is_err());
+        let pre_payload = bytes.clone();
+        assert!(crate::wire_version::probe_floor(&pre_payload, verum_vbc::format::SCOPED_BORROWS_VERSION).is_err());
         let mut previous = verum_types::core_metadata::encode_metadata(&metadata).unwrap();
         previous[8..12].copy_from_slice(&38u32.to_le_bytes());
         assert!(verum_types::core_metadata::decode_metadata(&previous).unwrap_err().contains("unsupported metadata schema"));
@@ -218,9 +215,8 @@ fn scoped_receiver_checks_survive_archive_dispatch_and_writes() {
         let bytes = verum_vbc::serialize::serialize_module(&produce(api, interface)).unwrap();
         let module = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
         let metadata = publish(&module).unwrap();
-        let mut older = bytes.clone();
-        older[6..8].copy_from_slice(&131u16.to_le_bytes());
-        let error = verum_vbc::deserialize::deserialize_module_validated(&older).unwrap_err();
+        let older = bytes.clone();
+        let error = crate::wire_version::probe_floor(&older, 131u16).unwrap_err();
         assert!(error.to_string().contains("scoped receiver borrows require VBC 2.132"), "{error}");
         let mut older = verum_types::core_metadata::encode_metadata(&metadata).unwrap();
         older[8..12].copy_from_slice(&39u32.to_le_bytes());

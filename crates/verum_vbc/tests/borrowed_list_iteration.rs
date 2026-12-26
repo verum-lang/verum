@@ -40,11 +40,8 @@ fn wire_keeps_legacy_element_access_and_requires_the_mutable_version() {
         module
     }
     fn load(access: &[u8], minor: u16) -> verum_vbc::error::VbcResult<VbcModule> {
-        let mut bytes = verum_vbc::serialize::serialize_module(&projection(access, minor)).unwrap();
-        // The serializer always emits its own current minor. Change the
-        // encoded header to exercise the same reader as an old image.
-        bytes[6..8].copy_from_slice(&minor.to_le_bytes());
-        verum_vbc::deserialize::deserialize_module_validated(&bytes)
+        let bytes = verum_vbc::serialize::serialize_module(&projection(access, minor)).unwrap();
+        wire_version::probe_floor(&bytes, minor)
     }
     let introduced = verum_vbc::format::MUTABLE_ELEMENT_PROJECTION_VERSION;
     for access in [&[][..], &[1][..]] {
@@ -59,7 +56,7 @@ fn wire_keeps_legacy_element_access_and_requires_the_mutable_version() {
 }
 
 #[test]
-fn both_legacy_element_encodings_execute_from_vbc_2_69() {
+fn both_indexed_element_encodings_execute_after_a_current_round_trip() {
     for annotated in [false, true] {
         let module = fixture::legacy_read(annotated);
         let entry = module.find_function_by_name("main").unwrap();
@@ -69,9 +66,28 @@ fn both_legacy_element_encodings_execute_from_vbc_2_69() {
 }
 
 #[test]
+fn shared_loop_arguments_fail_before_emission() {
+    use verum_vbc::codegen::CodegenErrorKind;
+    for body in [
+        "let values: List<Int> = [42]; for slot in &values { write(slot); }",
+        "let values: List<(Int, Int)> = [(42, 9)]; for (left, _) in &values { write(left); }",
+    ] {
+        let source = format!("fn write(slot: &mut Int) {{ *slot = 17; }} fn probe() {{ {body} }}");
+        let error = fixture::try_module_with_client(&source)
+            .err()
+            .expect("shared argument was accepted for a mutable parameter");
+        assert!(matches!(&error.kind, CodegenErrorKind::InvalidSourceSignature(reason)
+            if reason.contains("mutable reference parameter requires a mutable source borrow")),
+            "{error:?}");
+    }
+}
+
+#[test]
 fn a_shared_loop_cannot_write_its_element_or_tuple_field_through_an_unchecked_caller() {
+    // The parameter now matches the shared caller. Bypass source checking
+    // only in the client to exercise a write inside the untrusted callee.
     let module = fixture::module_with_client(r#"
-        fn write(slot: &mut Int) { *slot = 17; }
+        fn write(slot: &Int) { *slot = 17; }
         fn scalar() {
             let values: List<Int> = [42];
             for slot in &values { write(slot); }
@@ -92,3 +108,6 @@ fn a_shared_loop_cannot_write_its_element_or_tuple_field_through_an_unchecked_ca
         }
     }
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

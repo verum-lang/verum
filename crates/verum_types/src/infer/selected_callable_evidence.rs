@@ -2825,7 +2825,7 @@ impl TypeChecker {
             if metadata.version() != crate::core_metadata::CORE_METADATA_VERSION
                 || descriptor.name.as_str().rsplit('.').next() != Some(method.as_str())
                 || descriptor.intrinsic_id.is_some() || descriptor.is_const
-                || descriptor.source_signature.as_ref() != Some(&**function)
+                || descriptor.source_signature.as_deref() != Some(&**function)
                 || descriptor.origin_module_path.as_ref().unwrap_or(&descriptor.module_path) != module
                 || Self::metadata_declaring_key(Self::metadata_function_owner(descriptor, metadata)?) != owner
             {

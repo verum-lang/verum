@@ -55,7 +55,7 @@ fn qualified_projection_is_refused_until_metadata_carries_its_exact_application(
 fn source_carrier_cannot_hide_a_qualifier_behind_an_unqualified_wire_type() {
     let mut module = source();
     let function = module.functions.iter_mut().find(|function| function.source_signature.is_some()).unwrap();
-    let signature = function.source_signature.as_mut().unwrap();
+    let signature = std::sync::Arc::make_mut(function.source_signature.as_mut().unwrap());
     let return_type = signature.return_type.as_mut().unwrap();
     let verum_ast::TypeKind::Generic { base, .. } = &mut return_type.kind else { panic!("family application") };
     let verum_ast::TypeKind::Qualified { trait_ref, .. } = &mut base.kind else { panic!("associated projection") };

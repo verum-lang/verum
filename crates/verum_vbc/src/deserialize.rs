@@ -325,15 +325,6 @@ const MAX_FUNCTION_TABLE_ENTRIES: u32 = 1 << 20;
 const MAX_CONSTANT_POOL_ENTRIES: u32 = 1 << 20;
 const MAX_SPECIALIZATION_TABLE_ENTRIES: u32 = 1 << 20;
 
-// Specializations often carry byte-identical source signatures. Only index
-// completed rows of the current function table, where the format version is
-// fixed. The method flag is the other input to source_signature_codec::decode.
-// Borrow the exact bytes (not just their hash), never an unchecked row or an
-// externally supplied function ID. Cap temporary space independently of the
-// wire count; uncached signatures still go through the same decoder.
-type SignatureIndex<'a> = verum_common::Map<(&'a [u8], bool), usize>;
-const MAX_INDEXED_SIGNATURES: usize = 4096;
-
 /// Descriptor-level architectural upper bounds.
 ///
 /// Within a type / function descriptor, varint-encoded counts
@@ -470,9 +461,9 @@ impl<'a> Deserializer<'a> {
  // 4. Parse function table
  self.offset = header.function_table_offset as usize;
  let mut functions = Vec::with_capacity(header.function_table_count as usize);
- let mut signatures = SignatureIndex::new();
+ let mut signatures = crate::source_signature_codec::table::Reader::default();
  for _ in 0..header.function_table_count {
- let function = self.parse_function_descriptor(&functions, &mut signatures)?;
+ let function = self.parse_function_descriptor(&mut signatures)?;
  functions.push(function);
  }
  drop(signatures);
@@ -590,7 +581,7 @@ impl<'a> Deserializer<'a> {
  // Version
  let version_major = decode_u16(self.data, &mut self.offset)?;
  let version_minor = decode_u16(self.data, &mut self.offset)?;
- if version_major != VERSION_MAJOR || version_minor > VERSION_MINOR {
+ if !crate::format::is_current_version(version_major, version_minor) {
  return Err(VbcError::UnsupportedVersion {
  major: version_major,
  minor: version_minor,
@@ -1039,7 +1030,7 @@ impl<'a> Deserializer<'a> {
              let end = self.offset.checked_add(length as usize)
                  .filter(|end| *end <= self.data.len())
                  .ok_or_else(|| VbcError::Deserialization("truncated source type declaration".into()))?;
-             let declaration = crate::source_signature_codec::decode_type(&self.data[self.offset..end], self.header.as_ref().map_or(0, |header| header.version_minor))?;
+             let declaration = crate::source_signature_codec::decode_type(&self.data[self.offset..end])?;
              self.offset = end;
              Some(declaration)
          }
@@ -1077,7 +1068,7 @@ impl<'a> Deserializer<'a> {
                  }
                  let data = self.data.get(self.offset..).and_then(|tail| tail.get(..bytes as usize))
                      .ok_or_else(|| VbcError::Deserialization("truncated structural context signature".into()))?;
-                 methods.push(crate::source_signature_codec::decode(data, true, self.header.as_ref().unwrap().version_minor)?);
+                 methods.push(crate::source_signature_codec::decode(data, true)?);
                  self.offset += bytes as usize;
              }
              Some(methods)
@@ -1258,7 +1249,7 @@ impl<'a> Deserializer<'a> {
      }
      let end = self.offset.checked_add(length as usize).filter(|end| *end <= self.data.len())
          .ok_or_else(|| VbcError::Deserialization("truncated source implementation".into()))?;
-     let source = crate::source_signature_codec::decode_implementation(&self.data[self.offset..end], self.header.as_ref().map_or(0, |header| header.version_minor))?;
+     let source = crate::source_signature_codec::decode_implementation(&self.data[self.offset..end])?;
      self.offset = end;
      Ok(source)
  }
@@ -1704,8 +1695,7 @@ impl<'a> Deserializer<'a> {
  /// Parses a function descriptor.
  fn parse_function_descriptor(
      &mut self,
-     earlier: &[FunctionDescriptor],
-     signatures: &mut SignatureIndex<'a>,
+     signatures: &mut crate::source_signature_codec::table::Reader,
  ) -> VbcResult<FunctionDescriptor> {
  let id = FunctionId(decode_u32(self.data, &mut self.offset)?);
  let name = StringId(decode_u32(self.data, &mut self.offset)?);
@@ -2073,45 +2063,7 @@ impl<'a> Deserializer<'a> {
      }
  } else { None };
  let source_signature = if fmt_minor >= 30 {
-     match decode_u8(self.data, &mut self.offset)? {
-         0 => None,
-         1 => {
-             let length = decode_varint(self.data, &mut self.offset)?;
-             if length > crate::source_signature_codec::MAX_SOURCE_SIGNATURE_BYTES as u64 {
-                 return Err(VbcError::Deserialization("source signature exceeds byte budget".into()));
-             }
-             let length = length as usize;
-             let end = self.offset.checked_add(length)
-                 .filter(|end| *end <= self.data.len())
-                 .ok_or_else(|| VbcError::Deserialization("truncated source signature".into()))?;
-             let key = (&self.data[self.offset..end], parent_type.is_some());
-             let signature = if let Some(checked) = signatures.get(&key)
-                 .and_then(|&row| earlier.get(row))
-                 .and_then(|previous| previous.source_signature.as_ref())
-             {
-                 // Descriptors are independently mutable after decoding.
-                 checked.clone()
-             } else {
-                 let signature = crate::source_signature_codec::decode(key.0, key.1, fmt_minor)?;
-                 // The last row cannot be reused. In particular, a single
-                 // function never needs to allocate an index.
-                 if signatures.len() < MAX_INDEXED_SIGNATURES
-                     && self.header.as_ref().is_some_and(|h| earlier.len() + 1 < h.function_table_count as usize)
-                 {
-                     signatures.insert(key, earlier.len());
-                 }
-                 signature
-             };
-             // Arity, ABI, identity and containing-module checks are always
-             // specific to this descriptor, even on a signature hit.
-             if signature.params.len() != params.len() {
-                 return Err(VbcError::Deserialization("source signature parameter arity mismatch".into()));
-             }
-             self.offset = end;
-             Some(signature)
-         }
-         _ => return Err(VbcError::Deserialization("invalid source signature presence".into())),
-     }
+     signatures.read(self.data, &mut self.offset, parent_type.is_some(), params.len())?
  } else { None };
  let declaration_identity = if fmt_minor >= 43 {
      match decode_u8(self.data, &mut self.offset)? {
@@ -2656,11 +2608,9 @@ mod tests {
  assert_eq!(loaded.get_string(hints[0].type_name), Some("Chars"));
  }
 
- // FUNC-REGISTRY-QUALIFICATION-1: a minor<=1 archive (old-data / new-reader)
- // yields EMPTY hints — the version gate skips the trailing bytes rather than
- // mis-parsing. Synthesized by patching the header's version_minor to 1.
+ // A downgraded header must fail before a current descriptor can lose hints.
  #[test]
- fn test_register_type_hints_minor_gate_defaults_empty() {
+ fn test_register_type_hints_reject_downgraded_wire_version() {
  let mut module = VbcModule::new("test_hints_gate".to_string());
  let fn_name = module.intern_string("myfn");
  let ty_name = module.intern_string("Chars");
@@ -2672,19 +2622,23 @@ mod tests {
  module.functions.push(desc);
 
  let mut bytes = serialize_module(&module).unwrap();
- // Header layout: magic(4) + version_major u16(2) + version_minor u16(2) ...
- // Patch version_minor (LE u16 at offset 6) down to 1.
-    // Writer must include the hints section (present since minor 2); that
-    // precondition is pinned at the constant itself in `format.rs`, so the
-    // gate under test here is only "patched minor<=1 skips the section".
- bytes[6] = 1;
- bytes[7] = 0;
  let loaded = deserialize_module(&bytes).unwrap();
- assert_eq!(loaded.functions.len(), 1);
- assert!(
- loaded.functions[0].register_type_hints.is_empty(),
- "minor<=1 must default hints to empty (gate skips the trailing bytes)"
- );
+ let hints = &loaded.functions[0].register_type_hints;
+ assert_eq!(hints.len(), 1);
+ assert_eq!(hints[0].register, 3);
+ assert_eq!(loaded.get_string(hints[0].type_name), Some("Chars"));
+
+ // Minor 1 predates hints, minor 2 introduced them, and the immediate
+ // predecessor lacks the current source-signature table.
+ for minor in [1, 2, VERSION_MINOR - 1] {
+ bytes[6..8].copy_from_slice(&minor.to_le_bytes());
+ for read in [deserialize_module, deserialize_module_validated, deserialize_archive_member_validated] {
+ assert!(matches!(read(&bytes), Err(VbcError::UnsupportedVersion {
+ major: VERSION_MAJOR, minor: found,
+ supported_major: VERSION_MAJOR, supported_minor: VERSION_MINOR,
+ }) if found == minor), "minor {minor}");
+ }
+ }
  }
 
  #[test]

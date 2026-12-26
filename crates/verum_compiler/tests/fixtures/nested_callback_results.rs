@@ -152,7 +152,7 @@ fn nested_callback_headers_require_the_matching_result_argument_and_version() {
         let header = module
             .functions
             .iter()
-            .filter_map(|f| f.source_signature.as_ref())
+            .filter_map(|f| f.source_signature.as_deref())
             .find(|f| f.name.as_str() == "examine")
             .unwrap();
         let expected = BorrowedCallbackResult {
@@ -206,9 +206,8 @@ fn nested_callback_headers_require_the_matching_result_argument_and_version() {
             .predicates
             .remove(index);
         assert!(validate_published_source_signature(&missing, false).is_err());
-        let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
-        bytes[6..8].copy_from_slice(&118u16.to_le_bytes());
-        let error = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap_err();
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let error = crate::wire_version::probe_floor(&bytes, 118u16).unwrap_err();
         assert!(error.to_string().contains("require VBC 2.119"), "{error}");
     }
 }

@@ -185,10 +185,9 @@ fn ring_resize_checks_its_wire_version_and_three_registers() {
     assert!(validate_module(&image(M::DequeStorageResize, &registers, minor - 1)).is_err());
     validate_module(&image(M::DequeStorageTake, &registers, minor - 1)).unwrap();
     for (operation, readable) in [(M::DequeStorageResize, false), (M::DequeStorageTake, true)] {
-        let mut wire = serialize_module(&image(operation, &registers, minor)).unwrap();
-        wire[6..8].copy_from_slice(&(minor - 1).to_le_bytes());
+        let wire = serialize_module(&image(operation, &registers, minor)).unwrap();
         assert_eq!(
-            verum_vbc::deserialize::deserialize_module_validated(&wire).is_ok(),
+            wire_version::probe_floor(&wire, minor - 1).is_ok(),
             readable
         );
     }
@@ -199,3 +198,6 @@ fn ring_resize_checks_its_wire_version_and_three_registers() {
         );
     }
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

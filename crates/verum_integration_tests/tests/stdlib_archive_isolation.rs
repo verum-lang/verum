@@ -342,7 +342,7 @@ fn primitive_factory_lookup_checks_the_source_slot_including_its_parent() {
             "name" => changed.name = "core.text.text.Other.new".into(),
             "parent" => changed.parent_type = Some("core.collections.list.List".into()),
             "declaration" => {
-                changed.source_signature.as_mut().unwrap().name.name = "with_capacity".into();
+                std::sync::Arc::make_mut(changed.source_signature.as_mut().unwrap()).name.name = "with_capacity".into();
             }
             _ => unreachable!(),
         }

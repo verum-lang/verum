@@ -47,11 +47,10 @@ fn a_shared_methods_checked_result_survives_an_independent_import() {
     let historical = VbcCodegen::with_config(CodegenConfig::new(OWNER))
         .collect_declaration_interface(&[&source])
         .unwrap();
-    let mut previous = verum_vbc::serialize::serialize_module(&historical).unwrap();
+    let previous = verum_vbc::serialize::serialize_module(&historical).unwrap();
     let previous_minor = verum_vbc::format::SHARED_RECEIVER_ORIGIN_VERSION - 1;
-    previous[6..8].copy_from_slice(&previous_minor.to_le_bytes());
     let legacy =
-        publish(&verum_vbc::deserialize::deserialize_module_validated(&previous).unwrap()).unwrap();
+        publish(&crate::wire_version::probe_floor(&previous, previous_minor).unwrap()).unwrap();
     let old_caller =
         format!("{PREFIX} fn keep() -> Job {{ let model=Owned {{ n: 73 }}; model.command() }}");
     for eager in [false, true] {
@@ -130,13 +129,12 @@ fn a_shared_methods_checked_result_survives_an_independent_import() {
         let wire = verum_vbc::serialize::serialize_module(&image).unwrap();
         let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
         let metadata = publish(&decoded).unwrap();
-        for mut bytes in [
+        for bytes in [
             wire,
             verum_vbc::serialize::serialize_archive_member(&image).unwrap(),
         ] {
             let previous = verum_vbc::format::SHARED_RECEIVER_ORIGIN_VERSION - 1;
-            bytes[6..8].copy_from_slice(&previous.to_le_bytes());
-            let error = verum_vbc::deserialize::deserialize_module(&bytes).unwrap_err();
+            let error = crate::wire_version::probe_floor(&bytes, previous).unwrap_err();
             assert!(error.to_string().contains("2.115"), "{error}");
         }
         for eager in [false, true] {

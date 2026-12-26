@@ -293,8 +293,7 @@ fn large_shared_preludes_keep_distinct_source_environments() {
         assert_eq!(serialize_module(&decoded).unwrap(), bytes);
         let mut earlier = bytes;
         earlier[6..8].copy_from_slice(&143_u16.to_le_bytes());
-        let error = deserialize_module(&earlier).unwrap_err().to_string();
-        assert!(error.contains("indexed bindings require VBC"), "{error}");
+        wire_version::assert_retired(&earlier);
     }
 }
 
@@ -309,13 +308,14 @@ fn small_and_unshared_tables_preserve_the_original_wire() {
         );
         let mut bytes = serialize_module(&module).unwrap();
         assert!(bytes.ends_with(format!(r#"[["api",[["Name","{value}"]]]]"#).as_bytes()));
-        bytes[6..8].copy_from_slice(&143_u16.to_le_bytes());
         assert_eq!(
             deserialize_module(&bytes)
                 .unwrap()
                 .declaration_type_bindings,
             module.declaration_type_bindings
         );
+        bytes[6..8].copy_from_slice(&143_u16.to_le_bytes());
+        wire_version::assert_retired(&bytes);
     }
 }
 
@@ -422,3 +422,6 @@ fn small_indexed_records_cannot_expand_past_the_replay_budget() {
     assert!(many.len() < 4 * 1024 * 1024);
     assert!(forged_binding_error(&many).contains("expansion budget exceeded"));
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

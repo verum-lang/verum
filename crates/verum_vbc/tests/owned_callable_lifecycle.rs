@@ -246,9 +246,7 @@ fn owned_capture_instructions_require_their_declared_wire_version() {
             let mut direct = module.clone();
             direct.header.version_minor = minor;
             let direct_result = verum_vbc::validate::validate_module(&direct);
-            let mut wire = current.clone();
-            wire[6..8].copy_from_slice(&minor.to_le_bytes());
-            let wire_result = deserialize_module_validated(&wire);
+            let wire_result = wire_version::probe_floor(&current, minor);
             if minor < floor {
                 for error in [direct_result.unwrap_err(), wire_result.unwrap_err()] {
                     assert!(error.to_string().contains("owned closure environments require VBC minor 63"), "{error}");
@@ -312,3 +310,6 @@ fn callable_field_retains_its_declared_refined_result() {
         }
     "#);
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

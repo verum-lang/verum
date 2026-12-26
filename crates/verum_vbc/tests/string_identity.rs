@@ -156,7 +156,11 @@ fn wire_rejects_missing_sentinel_in_current_and_old_archives() {
         bytes[0x28..0x2c].copy_from_slice(&(start + 4).to_le_bytes());
         bytes[0x2c..0x30].copy_from_slice(&(size - 4).to_le_bytes());
         bytes[0x0c..0x10].copy_from_slice(&0u32.to_le_bytes());
-        reject_table(&bytes);
+        if minor == verum_vbc::format::VERSION_MINOR {
+            reject_table(&bytes);
+        } else {
+            wire_version::assert_retired(&bytes);
+        }
     }
     let mut empty = original;
     empty[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
@@ -186,3 +190,6 @@ fn serde_rejects_ambiguous_ids_and_inconsistent_extents() {
         assert!(error.to_string().contains("string table"), "{error}");
     }
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

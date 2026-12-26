@@ -20,7 +20,7 @@ fn archived_scalar_transfer_impl<M: MetadataLookup>(
             .as_ref()
             .unwrap_or(&selected.module_path)
             != owner
-        || selected.source_signature.as_ref() != Some(source)
+        || selected.source_signature.as_deref() != Some(source)
     {
         return None;
     }
@@ -41,7 +41,7 @@ fn archived_scalar_transfer_impl<M: MetadataLookup>(
         || f.id.0 as usize != slot
         || f.parent_type.is_some()
         || !f.has_source_body
-        || f.source_signature.as_ref() != Some(source)
+        || f.source_signature.as_deref() != Some(source)
         || !f.contexts.is_empty()
         || module
             .function_variants

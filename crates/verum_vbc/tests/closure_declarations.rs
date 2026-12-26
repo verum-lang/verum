@@ -66,9 +66,8 @@ fn malformed_environment_layout_and_old_wire_markers_are_refused() {
         let error = serialize_module(&changed).unwrap_err();
         assert!(error.to_string().contains("requires its parameter and register layout"), "{error}");
     }
-    let mut bytes = serialize_module(&module).unwrap();
-    bytes[6..8].copy_from_slice(&60u16.to_le_bytes());
-    let error = deserialize_module(&bytes).unwrap_err();
+    let bytes = serialize_module(&module).unwrap();
+    let error = wire_version::probe_floor(&bytes, 60).unwrap_err();
     assert!(error.to_string().contains("closure environment convention requires VBC minor 61"), "{error}");
 }
 
@@ -271,3 +270,6 @@ fn generic_dependent_return_call_instantiates_carrier_for_outer_generic_callee()
         "refined callee must not silently instantiate generic caller, got: {err}"
     );
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

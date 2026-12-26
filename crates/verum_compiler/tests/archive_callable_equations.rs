@@ -1,4 +1,6 @@
 //! A current sidecar must not turn absent archive call obligations into none.
+#[path = "../../verum_vbc/tests/support/wire_version.rs"]
+mod wire_version;
 #[path = "fixtures/pure_assignment_contracts.rs"]
 mod pure_assignment_contracts;
 #[path = "fixtures/dependent_tuple_inputs.rs"]
@@ -172,11 +174,10 @@ fn generic_callables_publish_their_selected_input_and_preserve_its_storage() {
     for interface in [true,false] {
         let mut producer=VbcCodegen::with_config(CodegenConfig::new(OWNER));
         let module=if interface {producer.collect_declaration_interface(&[&ast])} else {producer.compile_module(&ast)}.unwrap();
-        for mut wire in [verum_vbc::serialize::serialize_module(&module).unwrap(),verum_vbc::serialize::serialize_archive_member(&module).unwrap()] {
+        for wire in [verum_vbc::serialize::serialize_module(&module).unwrap(),verum_vbc::serialize::serialize_archive_member(&module).unwrap()] {
             verum_vbc::deserialize::deserialize_module(&wire).expect("current checked wire");
             let old=verum_vbc::format::SOURCE_CALLABLE_RESULTS_VERSION-1;
-            wire[6..8].copy_from_slice(&old.to_le_bytes());
-            assert!(verum_vbc::deserialize::deserialize_module(&wire).unwrap_err().to_string().contains("callable-result"));
+            assert!(crate::wire_version::probe_floor(&wire, old).unwrap_err().to_string().contains("callable-result"));
         }
         let metadata=publish(&module).expect("checked sidecar from independently reopened archive");
         for eager in [false,true] {
@@ -222,11 +223,10 @@ fn generic_receivers_publish_only_the_conditions_from_a_checked_body() {
     let unchecked = VbcCodegen::with_config(CodegenConfig::new(OWNER))
         .collect_declaration_interface(&[&ast])
         .expect("unelaborated declarations");
-    let mut old = verum_vbc::serialize::serialize_module(&unchecked).unwrap();
+    let old = verum_vbc::serialize::serialize_module(&unchecked).unwrap();
     let previous = verum_vbc::format::SOURCE_RECEIVER_RESULTS_VERSION - 1;
-    old[6..8].copy_from_slice(&previous.to_le_bytes());
-    let legacy = verum_vbc::deserialize::deserialize_module(&old)
-        .expect("an earlier executable without a receiver-result marker remains readable");
+    let legacy = crate::wire_version::probe_floor(&old, previous)
+        .expect("the earlier declaration requirements do not demand a receiver-result marker");
     assert_eq!(legacy.header.version_minor, previous);
     for declarations in [&unchecked, &legacy] {
         assert!(
@@ -250,13 +250,12 @@ fn generic_receivers_publish_only_the_conditions_from_a_checked_body() {
             producer.compile_module(&ast)
         }
         .expect("checked declaration producer");
-        for mut wire in [
+        for wire in [
             verum_vbc::serialize::serialize_module(&module).unwrap(),
             verum_vbc::serialize::serialize_archive_member(&module).unwrap(),
         ] {
             verum_vbc::deserialize::deserialize_module(&wire).expect("checked wire");
-            wire[6..8].copy_from_slice(&previous.to_le_bytes());
-            let error = verum_vbc::deserialize::deserialize_module(&wire)
+            let error = crate::wire_version::probe_floor(&wire, previous)
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -662,12 +661,11 @@ fn borrowed_mapper_arguments_survive_independent_publication_and_forwarding() {
         } else {
             producer.compile_module(&ast)
         }.unwrap();
-        for mut bytes in [verum_vbc::serialize::serialize_module(&module).unwrap(),
+        for bytes in [verum_vbc::serialize::serialize_module(&module).unwrap(),
             verum_vbc::serialize::serialize_archive_member(&module).unwrap()] {
             verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
             let old = verum_vbc::format::SOURCE_BORROWED_CALLBACK_RESULTS_VERSION - 1;
-            bytes[6..8].copy_from_slice(&old.to_le_bytes());
-            assert!(verum_vbc::deserialize::deserialize_module(&bytes).unwrap_err().to_string().contains("borrowed callback input"));
+            assert!(crate::wire_version::probe_floor(&bytes, old).unwrap_err().to_string().contains("borrowed callback input"));
         }
         let metadata = publish(&module).expect("reopen the archive and decode its checked sidecar");
         for eager in [false, true] {
@@ -747,27 +745,25 @@ fn selected_borrowed_results_of_owned_parameters_reach_independent_importers() {
         let reopened = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
         let metadata = publish(&reopened).expect("independent archive and sidecar");
         for name in ["pull", "relay", "keep"] {
-            let header = metadata.functions.get(&format!("{OWNER}.{name}").into()).and_then(|entry| entry.source_signature.as_ref()).unwrap();
+            let header = metadata.functions.get(&format!("{OWNER}.{name}").into()).and_then(|entry| entry.source_signature.as_deref()).unwrap();
             let expected = if name == "keep" { &[][..] } else { std::slice::from_ref(&condition) };
             assert_eq!(checked_borrowed_parameter_results(header), Some(expected), "{name}");
             let mut invalid = header.clone();
             set_checked_borrowed_parameter_results(&mut invalid, &[ReceiverResultCondition { parameter: 1, ..condition.clone() }]);
             assert!(validate_published_source_signature(&invalid, false).is_err());
         }
-        let mut wrong_minor = wire;
-        wrong_minor[6..8].copy_from_slice(&100u16.to_le_bytes());
-        assert!(verum_vbc::deserialize::deserialize_module_validated(&wrong_minor).unwrap_err().to_string().contains("2.101"));
+        let wrong_minor = wire;
+        assert!(crate::wire_version::probe_floor(&wrong_minor, 100u16).unwrap_err().to_string().contains("2.101"));
 
         let mut prior = before_consuming_receiver_borrows(&reopened);
         for function in &mut prior.functions {
-            if let Some(clause) = function.source_signature.as_mut().and_then(|header| header.generic_where_clause.as_mut()) {
+            if let Some(clause) = function.source_signature.as_mut().map(std::sync::Arc::make_mut).and_then(|header| header.generic_where_clause.as_mut()) {
                 // A real 2.100 executable predates both kinds of evidence.
                 clause.predicates.retain(|predicate| !matches!(predicate.kind, WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::ReceiverWrites(_)));
             }
         }
-        let mut legacy = verum_vbc::serialize::serialize_module(&prior).unwrap();
-        legacy[6..8].copy_from_slice(&100u16.to_le_bytes());
-        let executable = verum_vbc::deserialize::deserialize_module_validated(&legacy).unwrap();
+        let legacy = verum_vbc::serialize::serialize_module(&prior).unwrap();
+        let executable = crate::wire_version::probe_floor(&legacy, 100u16).unwrap();
         assert!(publish(&executable).unwrap_err().contains("borrowed parameter-result"));
 
         let clients = r#"
@@ -783,7 +779,7 @@ fn selected_borrowed_results_of_owned_parameters_reach_independent_importers() {
         "#;
         let mut wrong_member = metadata.clone();
         let wrong_header = wrong_member.functions.get_mut(&Text::from("archive.equalities.pull"))
-            .and_then(|entry| entry.source_signature.as_mut()).unwrap();
+            .and_then(|entry| entry.source_signature.as_mut().map(std::sync::Arc::make_mut)).unwrap();
         set_checked_borrowed_parameter_results(wrong_header, &[ReceiverResultCondition {
             protocol: "archive.equalities.Other".into(), ..condition.clone()
         }]);
@@ -939,10 +935,9 @@ fn a_consuming_default_checks_its_own_associated_items_borrowed_member() {
         assert!(conditions.iter().any(|entry| matches!(&entry.subject, ConsumedResultSubject::ReceiverProjection { owner, member }
             if owner.as_str() == "archive.equalities.Source" && member.as_str() == "Element")
             && entry.protocol.as_str() == "archive.equalities.Duplicate" && entry.method.as_str() == "duplicate"));
-        let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
         let metadata = publish(&verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap()).unwrap();
-        bytes[6..8].copy_from_slice(&101u16.to_le_bytes());
-        assert!(verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap_err().to_string().contains("2.102"));
+        assert!(crate::wire_version::probe_floor(&bytes, 101u16).unwrap_err().to_string().contains("2.102"));
 
         // A 2.101 executable may carry the former method evidence, which
         // covered the receiver itself but could not describe its projections.
@@ -958,12 +953,11 @@ fn a_consuming_default_checks_its_own_associated_items_borrowed_member() {
         };
         let mut previous = before_consuming_receiver_borrows(&module);
         legacy_header(pair(&mut previous));
-        for header in previous.functions.iter_mut().filter_map(|entry| entry.source_signature.as_mut()) {
+        for header in previous.functions.iter_mut().filter_map(|entry| entry.source_signature.as_mut().map(std::sync::Arc::make_mut)) {
             legacy_header(header);
         }
-        let mut old_bytes = verum_vbc::serialize::serialize_module(&previous).unwrap();
-        old_bytes[6..8].copy_from_slice(&101u16.to_le_bytes());
-        let previous = verum_vbc::deserialize::deserialize_module_validated(&old_bytes).unwrap();
+        let old_bytes = verum_vbc::serialize::serialize_module(&previous).unwrap();
+        let previous = crate::wire_version::probe_floor(&old_bytes, 101u16).unwrap();
         assert!(publish(&previous).unwrap_err().contains("projected receiver-result"));
         for eager in [true, false] {
             for (valid, implementation, invocation) in [
@@ -1055,7 +1049,7 @@ fn before_consuming_receiver_borrows(module: &VbcModule) -> VbcModule {
     let mut previous = module.clone();
     for function in &mut previous.functions {
         if let Some(signature) = &mut function.source_signature {
-            clear(signature);
+            clear(std::sync::Arc::make_mut(signature));
         }
     }
     for ty in &mut previous.types {
@@ -1106,7 +1100,7 @@ fn before_applied_consumption(module: &VbcModule) -> (VbcModule, List<Text>, Lis
     let mut functions = List::new();
     let mut methods = List::new();
     for function in &mut previous.functions {
-        if let Some(header) = function.source_signature.as_mut()
+        if let Some(header) = function.source_signature.as_mut().map(std::sync::Arc::make_mut)
             && clear(header)
         {
             functions.push(header.name.name.clone());
@@ -1233,22 +1227,19 @@ fn an_imported_consuming_default_checks_the_actual_borrowed_member() {
                 "{name}"
             );
         }
-        let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
         verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
-        bytes[6..8].copy_from_slice(&96u16.to_le_bytes());
-        assert!(verum_vbc::deserialize::deserialize_module(&bytes).unwrap_err().to_string().contains("2.97"));
+        assert!(crate::wire_version::probe_floor(&bytes, 96u16).unwrap_err().to_string().contains("2.97"));
 
         let (previous, wrappers, defaults) = before_applied_consumption(&module);
         assert!(["finish_feed", "relay"].iter().all(|name| wrappers.iter().any(|entry| entry.as_str() == *name)));
         assert_eq!(defaults.as_slice(), &[Text::from("finish")]);
-        let mut bytes = verum_vbc::serialize::serialize_module(&previous).unwrap();
-        bytes[6..8].copy_from_slice(&95u16.to_le_bytes());
-        let legacy = verum_vbc::deserialize::deserialize_module_validated(&bytes)
+        let bytes = verum_vbc::serialize::serialize_module(&previous).unwrap();
+        let legacy = crate::wire_version::probe_floor(&bytes, 95u16)
             .expect("an ordinary zero-argument consuming default remains a 2.95 header");
         assert!(publish(&legacy).unwrap_err().contains("rebuild"));
-        bytes[6..8].copy_from_slice(&94u16.to_le_bytes());
         assert!(
-            verum_vbc::deserialize::deserialize_module(&bytes)
+            crate::wire_version::probe_floor(&bytes, 94u16)
                 .unwrap_err()
                 .to_string()
                 .contains("2.95")
@@ -1400,10 +1391,8 @@ fn consuming_methods_with_value_arguments_keep_the_loans_of_the_item_accumulator
         let (previous, _, defaults) = before_applied_consumption(&module);
         assert!(!defaults.is_empty());
         bytes = verum_vbc::serialize::serialize_module(&previous).unwrap();
-        bytes[6..8].copy_from_slice(&96u16.to_le_bytes());
-        verum_vbc::deserialize::deserialize_module_validated(&bytes).expect("genuine 2.96 method arguments");
-        bytes[6..8].copy_from_slice(&95u16.to_le_bytes());
-        assert!(verum_vbc::deserialize::deserialize_module(&bytes).unwrap_err().to_string().contains("2.96"));
+        crate::wire_version::probe_floor(&bytes, 96u16).expect("genuine 2.96 method arguments");
+        assert!(crate::wire_version::probe_floor(&bytes, 95u16).unwrap_err().to_string().contains("2.96"));
         let metadata = publish(&module).expect("independently reopened producer and sidecar");
         let wanted = ConsumedResultCondition {
             subject: ConsumedResultSubject::ParameterCall {parameter:0, arguments:2},
@@ -1412,7 +1401,7 @@ fn consuming_methods_with_value_arguments_keep_the_loans_of_the_item_accumulator
         };
         for name in ["consume", "relay"] {
             let header = metadata.functions.get(&format!("{OWNER}.{name}").into())
-                .and_then(|entry| entry.source_signature.as_ref()).unwrap();
+                .and_then(|entry| entry.source_signature.as_deref()).unwrap();
             assert_eq!(checked_consumed_results(header), Some(std::slice::from_ref(&wanted)), "{name}");
             let mut malformed = header.clone();
             let mut invalid = wanted.clone();
@@ -1422,7 +1411,7 @@ fn consuming_methods_with_value_arguments_keep_the_loans_of_the_item_accumulator
         }
         let mut wrong_arity = metadata.clone();
         let signature = wrong_arity.functions.get_mut(&Text::from("archive.equalities.consume")).unwrap()
-            .source_signature.as_mut().unwrap();
+            .source_signature.as_mut().map(std::sync::Arc::make_mut).unwrap();
         let mut wrong = wanted.clone();
         wrong.subject = ConsumedResultSubject::ParameterCall {parameter:0, arguments:1};
         verum_ast::source_signature::set_checked_consumed_results(signature, &[wrong]);
@@ -2254,11 +2243,10 @@ fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
             producer.compile_module(&legacy_ast)
         }.unwrap();
         let historical = before_consuming_receiver_borrows(&historical);
-        let mut previous = verum_vbc::serialize::serialize_module(&historical).unwrap();
+        let previous = verum_vbc::serialize::serialize_module(&historical).unwrap();
         let previous_minor = verum_vbc::format::FORWARDED_BORROWED_CALL_VERSION - 1;
-        previous[6..8].copy_from_slice(&previous_minor.to_le_bytes());
         assert!(
-            verum_vbc::deserialize::deserialize_module_validated(&previous)
+            crate::wire_version::probe_floor(&previous, previous_minor)
                 .unwrap_err()
                 .to_string()
                 .contains("2.105"),
@@ -2356,7 +2344,7 @@ fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
                 .and_then(|id| body.get_type(id))
                 .and_then(|owner| body.get_string(owner.name))
                 .is_some_and(|name| name.rsplit('.').next() == Some("Both"))
-                && method.source_signature.as_ref() == Some(&*finish)
+                && method.source_signature.as_deref() == Some(&*finish)
         }).expect("Both.finish must retain the declaration of Driver.finish");
         assert_eq!(inherited.bytecode_length == 0, interface);
         finish
@@ -2515,7 +2503,7 @@ fn a_consuming_application_checks_an_associated_output_across_a_declaration_inte
             Some(std::slice::from_ref(&condition))
         );
         let owned = metadata.functions.get(&"archive.equalities.with_driver".into()).unwrap()
-            .source_signature.as_ref().unwrap();
+            .source_signature.as_deref().unwrap();
         assert!(owned.body.is_none());
         assert_eq!(checked_consumed_applications(owned), Some(std::slice::from_ref(&condition)));
         let mut incomplete = owned.clone();

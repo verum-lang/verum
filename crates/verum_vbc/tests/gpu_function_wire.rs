@@ -31,7 +31,7 @@ fn only_the_reserved_function_bit_changes_and_capability_alone_is_not_ownership(
     let gpu = serialize_module(&declaration(true)).unwrap();
     let mut ordinary = declaration(false);
     ordinary.header.flags.insert(VbcFlags::HAS_GPU);
-    let mut cpu = serialize_module(&ordinary).unwrap();
+    let cpu = serialize_module(&ordinary).unwrap();
     assert_eq!(gpu.len(), cpu.len());
     let mut changes = gpu[HEADER_SIZE..]
         .iter()
@@ -46,8 +46,7 @@ fn only_the_reserved_function_bit_changes_and_capability_alone_is_not_ownership(
     assert!(image.header.flags.contains(VbcFlags::HAS_GPU));
     assert!(image.functions[0].is_gpu_only);
     for minor in [GPU_ONLY_FUNCTION_VERSION, GPU_ONLY_FUNCTION_VERSION - 1] {
-        cpu[6..8].copy_from_slice(&minor.to_le_bytes());
-        let image = deserialize_module_validated(&cpu).unwrap();
+        let image = wire_version::probe_floor(&cpu, minor).unwrap();
         assert!(image.header.flags.contains(VbcFlags::HAS_GPU));
         assert!(!image.functions[0].is_gpu_only);
     }
@@ -69,6 +68,11 @@ fn earlier_minor_rejects_gpu_flag_before_interpretation_or_relabelling() {
         deserialize_module(&data).map(|_| ()),
         deserialize_module_validated(&data).map(|_| ()),
         builder.finish().load_module("partition").map(|_| ()),
+    ] {
+        assert!(matches!(result, Err(verum_vbc::VbcError::UnsupportedVersion { minor, .. })
+            if minor == module.header.version_minor));
+    }
+    for result in [
         validate_module(&module),
         serialize_module(&module).map(|_| ()),
     ] {
@@ -147,3 +151,6 @@ fn mixed_source_keeps_the_device_and_ordinary_calls_through_every_writer() {
     let script = serialize_module_compressed(&module, CompressionOptions::lz4()).unwrap();
     check(deserialize_module_validated(&script).unwrap());
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

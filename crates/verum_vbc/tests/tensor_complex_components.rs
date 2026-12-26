@@ -87,9 +87,8 @@ fn signed_components_and_rejections_survive_the_wire() {
 
 #[test]
 fn older_header_cannot_authorize_either_component_operation() {
-    let mut bytes = serialize_module(&image()).unwrap();
-    bytes[6..8].copy_from_slice(&(COMPLEX128_COMPONENTS_VERSION - 1).to_le_bytes());
-    let diagnostic = deserialize_module_validated(&bytes)
+    let bytes = serialize_module(&image()).unwrap();
+    let diagnostic = wire_version::probe_floor(&bytes, COMPLEX128_COMPONENTS_VERSION - 1)
         .unwrap_err()
         .to_string();
     assert!(
@@ -149,3 +148,6 @@ fn each_component_operation_requires_two_valid_registers() {
         }
     }
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

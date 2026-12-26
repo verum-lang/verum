@@ -29,7 +29,7 @@ fn fixture() -> VbcModule {
         let mut desc = FunctionDescriptor::new(module.intern_string(name));
         desc.id = FunctionId(module.functions.len() as u32);
         desc.origin_module = Some(owner);
-        desc.source_signature = Some(capture_source_signature(&decl, false).unwrap());
+        desc.source_signature = Some(capture_source_signature(&decl, false).unwrap().into());
         module.add_function(desc);
     }
     module

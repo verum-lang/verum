@@ -91,7 +91,7 @@ fn metadata() -> CoreMetadata {
             name: "invoke".into(),
             module_path: OWNER.into(),
             origin_module_path: None,
-            source_signature: Some(signature),
+            source_signature: Some(signature.into()),
             generic_params: List::new(),
             params: List::from_single(ParamDescriptor {
                 name: "callback".into(),

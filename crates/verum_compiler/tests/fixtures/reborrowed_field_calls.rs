@@ -146,14 +146,11 @@ fn reborrowed_field_calls_follow_the_selected_receiver_after_independent_import(
         let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
         let metadata = publish(&decoded).unwrap();
         let prior = before_consuming_receiver_borrows(&image);
-        for mut bytes in [
+        for bytes in [
             verum_vbc::serialize::serialize_module(&prior).unwrap(),
             verum_vbc::serialize::serialize_archive_member(&prior).unwrap(),
         ] {
-            bytes[6..8].copy_from_slice(
-                &(verum_vbc::format::REBORROWED_FIELD_CALL_VERSION - 1).to_le_bytes(),
-            );
-            let err = verum_vbc::deserialize::deserialize_module(&bytes).unwrap_err();
+            let err = crate::wire_version::probe_floor(&bytes, verum_vbc::format::REBORROWED_FIELD_CALL_VERSION - 1).unwrap_err();
             assert!(err.to_string().contains("2.116"), "{err}");
         }
         let short = format!("{EXTERNAL} {SHORT}");
@@ -294,11 +291,8 @@ fn a_forwarded_owned_number_checks_writes_to_the_external_receiver() {
         }
         .unwrap();
         let wire = verum_vbc::serialize::serialize_module(&image).unwrap();
-        let mut previous_minor = wire.clone();
-        previous_minor[6..8].copy_from_slice(
-            &(verum_vbc::format::CONSUMED_RECEIVER_BORROWS_VERSION - 1).to_le_bytes(),
-        );
-        let error = verum_vbc::deserialize::deserialize_module_validated(&previous_minor).unwrap_err();
+        let previous_minor = wire.clone();
+        let error = crate::wire_version::probe_floor(&previous_minor, verum_vbc::format::CONSUMED_RECEIVER_BORROWS_VERSION - 1).unwrap_err();
         assert!(error.to_string().contains("2.117"), "{error}");
         let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
         let metadata = publish(&decoded).unwrap();

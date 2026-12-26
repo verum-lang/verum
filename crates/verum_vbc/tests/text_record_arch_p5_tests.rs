@@ -477,9 +477,8 @@ fn erasure_as_a_function_value_keeps_its_exclusive_abi_on_the_wire() {
     "#).parse_module().unwrap();
     let source = VbcCodegen::new().compile_module(&ast).unwrap();
     let decoded = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
-    let mut previous_minor = serialize_module(&source).unwrap();
-    previous_minor[6..8].copy_from_slice(&84u16.to_le_bytes());
-    let error = deserialize_module_validated(&previous_minor).unwrap_err();
+    let previous_minor = serialize_module(&source).unwrap();
+    let error = wire_version::probe_floor(&previous_minor, 84u16).unwrap_err();
     assert!(error.to_string().contains("requires VBC minor 85"), "{error}");
     for module in [source, decoded] {
         let invoke = module.find_function_by_name("erasure.indirect").unwrap();
@@ -506,7 +505,7 @@ fn erasure_as_a_function_value_keeps_its_exclusive_abi_on_the_wire() {
 
 #[test]
 fn erasure_wire_checks_the_version_and_both_registers_before_execution() {
-    use verum_vbc::{deserialize::deserialize_module_validated, serialize::serialize_module};
+    use verum_vbc::serialize::serialize_module;
 
     let load = |operands: &[u8], minor: u16| {
         let body = encode(&[
@@ -518,9 +517,8 @@ fn erasure_wire_checks_the_version_and_both_registers_before_execution() {
         ]);
         let (mut module, _) = create_module(body, &[]);
         Arc::make_mut(&mut module).functions[0].register_count = 300;
-        let mut bytes = serialize_module(&module).unwrap();
-        bytes[6..8].copy_from_slice(&minor.to_le_bytes());
-        deserialize_module_validated(&bytes)
+        let bytes = serialize_module(&module).unwrap();
+        wire_version::probe_floor(&bytes, minor)
     };
     let version = verum_vbc::format::VERSION_MINOR;
     let wide_registers = [0x81, 0x00, 0x81, 0x01];
@@ -725,3 +723,6 @@ fn text_record_stamp_pinned() {
     let header = unsafe { &*(base as *const ObjectHeader) };
     assert_eq!(header.size as usize, TEXT_RECORD_SIZE + HEAP_STR.len());
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

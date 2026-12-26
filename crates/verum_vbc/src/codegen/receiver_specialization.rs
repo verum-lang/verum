@@ -18,7 +18,7 @@ impl VbcCodegen {
     pub(super) fn declared_receiver_kind(&self, function: &FunctionInfo) -> Option<verum_ast::method_dispatch::ReceiverKind> {
         self.declared_callable_descriptors
             .get(&function.id)
-            .and_then(|descriptor| descriptor.source_signature.as_ref())
+            .and_then(|descriptor| descriptor.source_signature.as_deref())
             .map(verum_ast::method_dispatch::ReceiverKind::from_declaration)
     }
 
@@ -307,7 +307,7 @@ impl VbcCodegen {
                 };
                 let origin = descriptor.origin_module.and_then(|id| self.ctx.strings.get(id.0 as usize));
                 candidate.param_count == arity && origin.is_some_and(|name| name.as_str() == owner.as_str())
-                    && descriptor.source_signature.as_ref().is_some_and(|signature|
+                    && descriptor.source_signature.as_deref().is_some_and(|signature|
                         signature.is_method() && signature.name.as_str() == member
                         && signature.span.start == site.start && signature.span.end == site.end)
             });

@@ -159,10 +159,9 @@ fn every_guard_checks_its_own_floor_and_exact_operand_list() {
     ] {
         let minor = GRAD_RECORDING_GUARD_VERSION;
         validate_module(&wire_operation(op, regs, minor)).unwrap();
-        let mut old = serialize_module(&wire_operation(op, regs, minor)).unwrap();
-        old[6..8].copy_from_slice(&(minor - 1).to_le_bytes());
+        let old = serialize_module(&wire_operation(op, regs, minor)).unwrap();
         assert!(
-            deserialize_module_validated(&old)
+            wire_version::probe_floor(&old, minor - 1)
                 .unwrap_err()
                 .to_string()
                 .contains("2.123")
@@ -224,3 +223,6 @@ fn a_custom_registration_consumes_exactly_its_two_arguments() {
         assert!(validate_module(&module(regs)).is_err(), "{regs:?}");
     }
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

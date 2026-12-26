@@ -336,7 +336,7 @@ fn primitive_catalogue() -> CoreMetadata {
     method.origin_module_path = Some("math.scalars".into());
     method.module_path = "math".into();
     method.params.clear();
-    method.source_signature = Some(function.clone());
+    method.source_signature = Some(function.clone().into());
     let mut limit = method.clone();
     limit.name = "math.scalars.Int.LIMIT".into();
     limit.source_signature = None;
@@ -399,7 +399,7 @@ fn global_primitive_members_reject_substituted_declarations() {
                 0 => member.name = format!("unrelated.{}", member.name).into(),
                 1 => member.origin_module_path = Some("unrelated".into()),
                 _ if member.is_const => member.return_type = "Bool".into(),
-                _ => member.source_signature.as_mut().unwrap().name.name = "other".into(),
+                _ => std::sync::Arc::make_mut(member.source_signature.as_mut().unwrap()).name.name = "other".into(),
             }
             let errors = catalogue_client(meta, source, false);
             assert!(!errors.is_empty(), "{key} mutation {tamper} was accepted");

@@ -1825,7 +1825,7 @@ impl VbcCodegen {
         member: &crate::types::VariantDescriptor, declaration: &verum_ast::decl::ImplDecl,
         function: &FunctionDescriptor, protocol_desc: Option<&TypeDescriptor>,
     ) -> bool {
-        let Some(signature) = &function.source_signature else { return false };
+        let Some(signature) = function.source_signature.as_deref() else { return false };
         let Some(identity) = &function.declaration_identity else { return false };
         let Some(source) = &row.source_implementation else { return false };
         let name = &signature.name.name;

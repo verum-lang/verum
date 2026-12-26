@@ -565,7 +565,7 @@ pub(super) fn function(
     descriptor: &FunctionDescriptor,
     metadata: &CoreMetadata,
 ) -> Result<(), Text> {
-    let Some(source) = &descriptor.source_signature else {
+    let Some(source) = descriptor.source_signature.as_deref() else {
         return Ok(());
     };
     verum_ast::source_signature::validate_source_signature(

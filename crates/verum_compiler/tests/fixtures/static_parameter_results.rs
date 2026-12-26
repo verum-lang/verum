@@ -131,9 +131,8 @@ fn selected_and_forwarded_static_parameters_reach_independent_importers() {
             let failures = consumer_errors(&imported, &format!("{CLIENT}{ignored}"), eager);
             assert!(failures.is_empty(), "{failures:?}");
         }
-        let mut downgraded = bytes;
-        downgraded[6..8].copy_from_slice(&102u16.to_le_bytes());
-        let error = verum_vbc::deserialize::deserialize_module_validated(&downgraded).unwrap_err();
+        let downgraded = bytes;
+        let error = crate::wire_version::probe_floor(&downgraded, 102u16).unwrap_err();
         assert!(error.to_string().contains("2.103"), "{error}");
     }
 }
@@ -166,9 +165,8 @@ fn an_older_static_interface_cannot_supply_a_checked_empty_requirement() {
         .collect_declaration_interface(&[&ast])
         .unwrap();
     let prior = super::before_consuming_receiver_borrows(&module);
-    let mut bytes = verum_vbc::serialize::serialize_module(&prior).unwrap();
-    bytes[6..8].copy_from_slice(&102u16.to_le_bytes());
-    let previous = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&prior).unwrap();
+    let previous = crate::wire_version::probe_floor(&bytes, 102u16).unwrap();
     let error = publish(&previous).unwrap_err();
     assert!(
         error.contains("lacks checked static borrowed parameter-result"),

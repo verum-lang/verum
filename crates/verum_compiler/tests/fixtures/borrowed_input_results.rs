@@ -195,9 +195,8 @@ fn check_borrowed_input(implementation: &str) {
         let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
         let metadata = publish(&decoded).unwrap();
         check_declared_slots(&decoded, &metadata);
-        let mut mislabeled = wire.clone();
-        mislabeled[6..8].copy_from_slice(&123u16.to_le_bytes());
-        let why = verum_vbc::deserialize::deserialize_module_validated(&mislabeled)
+        let mislabeled = wire.clone();
+        let why = crate::wire_version::probe_floor(&mislabeled, 123u16)
             .unwrap_err()
             .to_string();
         assert!(why.contains("2.124"), "{why}");

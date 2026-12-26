@@ -1,11 +1,19 @@
 #[path = "../support/selected_stdlib.rs"]
 mod selected_stdlib;
+#[path = "../support/checked_stdlib.rs"]
+mod checked_stdlib;
 
 pub fn module() -> verum_vbc::VbcModule {
     module_with_client(include_str!("borrowed_list_iteration.vr"))
 }
 
 pub fn module_with_client(source: &str) -> verum_vbc::VbcModule {
+    try_module_with_client(source).unwrap()
+}
+
+pub fn try_module_with_client(
+    source: &str,
+) -> verum_vbc::codegen::CodegenResult<verum_vbc::VbcModule> {
     use verum_ast::FileId;
     use verum_fast_parser::FastParser;
     use verum_vbc::codegen::{ItemFailurePolicy, VbcCodegen};
@@ -34,6 +42,9 @@ pub fn module_with_client(source: &str) -> verum_vbc::VbcModule {
         .enumerate()
         .map(|(index, (path, symbols))| selected_stdlib::source_unit(path, symbols, index))
         .collect();
+    // Check only the suppliers. The client deliberately bypasses source
+    // checking to exercise the runtime capability boundary.
+    checked_stdlib::check_pure_declarations(&mut units);
     let client = FastParser::new()
         .parse_module_str(source, FileId::new(100))
         .unwrap();
@@ -43,15 +54,13 @@ pub fn module_with_client(source: &str) -> verum_vbc::VbcModule {
     generator.initialize();
     generator.collect_unit_declarations(&inputs).unwrap();
     generator.resolve_pending_imports();
-    generator
-        .compile_unit_items(&inputs, ItemFailurePolicy::Strict)
-        .unwrap();
-    let mut module = generator.finalize_module().unwrap();
+    generator.compile_unit_items(&inputs, ItemFailurePolicy::Strict)?;
+    let mut module = generator.finalize_module()?;
     module.resolve_protocol_dispatch();
-    module
+    Ok(module)
 }
 
-/// An executable VBC 2.69 body with the original indexed-element ABI.
+/// An executable current image with the original indexed-element ABI.
 pub fn legacy_read(annotated: bool) -> verum_vbc::VbcModule {
     use verum_vbc::{
         Instruction as I, Reg, VbcModule, bytecode::encode_instructions,
@@ -76,7 +85,6 @@ pub fn legacy_read(annotated: bool) -> verum_vbc::VbcModule {
     ];
     main.bytecode_length = encode_instructions(&instructions, &mut module.bytecode) as u32;
     module.add_function(main);
-    let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
-    bytes[6..8].copy_from_slice(&69u16.to_le_bytes());
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
     verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap()
 }

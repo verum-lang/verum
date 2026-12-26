@@ -118,16 +118,13 @@ fn selected_static_factory_keeps_the_implementation_and_the_consumed_input() {
             codegen.compile_module(&ast)
         }
         .unwrap();
-        for mut bytes in [
+        for bytes in [
             verum_vbc::serialize::serialize_module(&producer).unwrap(),
             verum_vbc::serialize::serialize_archive_member(&producer).unwrap(),
         ] {
             verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
-            bytes[6..8].copy_from_slice(
-                &(verum_vbc::format::CONSUMED_FACTORY_RESULT_VERSION - 1).to_le_bytes(),
-            );
             assert!(
-                verum_vbc::deserialize::deserialize_module(&bytes)
+                crate::wire_version::probe_floor(&bytes, verum_vbc::format::CONSUMED_FACTORY_RESULT_VERSION - 1)
                     .unwrap_err()
                     .to_string()
                     .contains("static result factory")

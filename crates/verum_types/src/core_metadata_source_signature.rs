@@ -14,7 +14,7 @@ const MAX_SIGNATURE_DEPTH: usize = 128;
 pub(super) trait Declaration: serde::Serialize + serde::de::DeserializeOwned {
     fn validate(&self) -> Result<(), Text>;
 }
-impl Declaration for FunctionDecl {
+impl Declaration for std::sync::Arc<FunctionDecl> {
     fn validate(&self) -> Result<(), Text> {
         // This field is decoded before its containing descriptor is available.
         // Descriptor admission checks the actual parent after structural validation.

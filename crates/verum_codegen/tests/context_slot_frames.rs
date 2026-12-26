@@ -5,6 +5,8 @@ mod native_symbols;
 
 #[path = "../../verum_vbc/tests/fixtures/context_slots.rs"]
 mod fixture;
+#[path = "../../verum_vbc/tests/support/wire_version.rs"]
+mod wire_version;
 #[path = "support/source_image.rs"]
 pub mod source_image;
 
@@ -72,21 +74,17 @@ fn forked_context_restores_the_native_parent_after_return_panic_and_overflow() {
 }
 
 #[test]
-fn existing_named_handler_images_keep_native_scope_order() {
-    let mut bytes = verum_vbc::serialize::serialize_module(&fixture::legacy_module()).unwrap();
-    bytes[6..8].copy_from_slice(&70u16.to_le_bytes());
-    source_image::run_module(
-        verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap(),
-        |_| {},
-    );
+fn named_handlers_keep_native_scope_order_at_their_instruction_floor() {
+    let bytes = verum_vbc::serialize::serialize_module(&fixture::legacy_module()).unwrap();
+    let module = wire_version::probe_floor(&bytes, 70).unwrap();
+    source_image::run_module(module, |_| {});
 }
 
 #[test]
-fn existing_numeric_slot_images_keep_their_native_calling_convention() {
-    let mut bytes = verum_vbc::serialize::serialize_module(&fixture::numeric_module()).unwrap();
-    bytes[6..8].copy_from_slice(&71u16.to_le_bytes());
-    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
-    source_image::run_module(wire, |_| {});
+fn numeric_slots_keep_their_native_calling_convention_at_their_instruction_floor() {
+    let bytes = verum_vbc::serialize::serialize_module(&fixture::numeric_module()).unwrap();
+    let module = wire_version::probe_floor(&bytes, verum_vbc::format::CONTEXT_SLOT_VERSION).unwrap();
+    source_image::run_module(module, |_| {});
 }
 
 #[test]

@@ -369,7 +369,7 @@ fn a_sibling_member_with_a_forged_signature_cannot_publish() {
             })
         })
         .unwrap();
-    let signature = method.source_signature.as_mut().unwrap();
+    let signature = std::sync::Arc::make_mut(method.source_signature.as_mut().unwrap());
     signature.return_type = None;
     let error = publish(&module).unwrap_err();
     assert!(

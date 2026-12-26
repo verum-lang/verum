@@ -224,9 +224,8 @@ fn bounded_nominal_inputs_require_the_delegated_result_version() {
         let attests =
             verum_ast::source_signature::has_checked_consumed_receiver_borrows(declaration);
         assert!(attests);
-        let mut earlier = bytes;
-        earlier[6..8].copy_from_slice(&117u16.to_le_bytes());
-        let error = verum_vbc::deserialize::deserialize_module_validated(&earlier).unwrap_err();
+        let earlier = bytes;
+        let error = crate::wire_version::probe_floor(&earlier, 117u16).unwrap_err();
         assert!(error.to_string().contains("require VBC 2.118"), "{error}");
         assert!(publish(&decoded).is_ok());
     }

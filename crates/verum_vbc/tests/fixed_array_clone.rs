@@ -136,9 +136,25 @@ fn a_packed_format_query_requires_its_wire_revision() {
     const ORDINARY: &[u8] = &[0x08, 0, 73, 0x59, 0];
     const BITS: &[u8] = &[0x1f, 5, 0, 4, 0, 6, 0x59, 0];
     const PACKED: &[u8] = &[0x1f, 5, 0, 5, 0, 6, 0x59, 0];
+    let at_floor = |minor, code: &[u8]| {
+        wire_version::assert_retired(&historical_main(minor, code));
+        // Validate the same exact instruction stream as an assembled module.
+        let mut module = VbcModule::new("old".into());
+        let name = module.intern_string("old.main");
+        module.bytecode.extend_from_slice(code);
+        module.add_function(verum_vbc::FunctionDescriptor {
+            name,
+            register_count: 1,
+            has_source_body: true,
+            bytecode_length: code.len() as u32,
+            return_type: verum_vbc::TypeRef::Concrete(verum_vbc::TypeId::INT),
+            ..Default::default()
+        });
+        wire_version::probe_floor(&serialize_module(&module).unwrap(), minor)
+    };
     assert_eq!(PACKED_ARRAY_FORMAT_VERSION, 79);
     for (minor, code, expected) in [(78, ORDINARY, 73), (78, BITS, 8), (79, PACKED, 1)] {
-        let image = deserialize_module_validated(&historical_main(minor, code)).unwrap();
+        let image = at_floor(minor, code).unwrap();
         assert_eq!(image.header.version_minor, minor);
         let entry = image.find_function_by_name("old.main").unwrap();
         let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
@@ -148,10 +164,13 @@ fn a_packed_format_query_requires_its_wire_revision() {
         );
     }
 
-    let error = deserialize_module_validated(&historical_main(78, PACKED)).unwrap_err();
+    let error = at_floor(78, PACKED).unwrap_err();
     assert!(
         matches!(&error, verum_vbc::VbcError::InvalidInstructionEncoding { offset: 0, reason }
             if reason == "packed array format requires VBC 2.79"),
         "{error}"
     );
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

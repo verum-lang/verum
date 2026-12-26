@@ -42,9 +42,7 @@ fn archive(damage: Option<Damage>, compressed: bool, broken_first: bool) -> VbcA
     broken.add_function(callable);
     let mut bytes = serialize_module(&broken).unwrap();
     if let Some(damage) = damage {
-        // The outer container and older module header remain readable; the
-        // semantic payload is either ambiguous or incomplete.
-        bytes[6..8].copy_from_slice(&34u16.to_le_bytes());
+        // Keep a current header so the reader reaches the damaged payload.
         match damage {
             Damage::LegacyRank2 => {
                 let prefix = [0x0c, 1, 0, 1, 0x02, 0, 0];
@@ -84,14 +82,14 @@ fn check_error(error: CtxLoadError, damage: Damage) {
     };
     assert_eq!(module, "broken");
     assert_eq!(archive_schema, (1, 0));
-    assert_eq!(module_schema, Some((2, 34)));
+    assert_eq!(module_schema, Some((verum_vbc::format::VERSION_MAJOR, verum_vbc::format::VERSION_MINOR)));
     if matches!(damage, Damage::LegacyRank2) {
         assert!(matches!(source.as_ref(), VbcError::InvalidTypeRefTag(0x09)));
     }
     let diagnostic = error.to_string();
     assert!(diagnostic.contains("broken"));
     assert!(diagnostic.contains("VBCA 1.0"));
-    assert!(diagnostic.contains("VBC 2.34"));
+    assert!(diagnostic.contains(&format!("VBC {}.{}", verum_vbc::format::VERSION_MAJOR, verum_vbc::format::VERSION_MINOR)));
     assert!(std::error::Error::source(&error).is_some());
 }
 

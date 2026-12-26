@@ -19,27 +19,21 @@ fn interface(source: &str) -> VbcModule {
 }
 
 fn current_and_old(module: &VbcModule, requires_distinction: bool) {
-    for mut bytes in [
+    for bytes in [
         serialize_module(module).unwrap(),
         serialize_archive_member(module).unwrap(),
     ] {
         let current = deserialize_module(&bytes).expect("current source schema");
-        assert_eq!(
-            current.header.version_minor,
-            SOURCE_CONSTRAINT_CLASSIFICATION_VERSION
-        );
-        // 2.63 and 2.64 have the same physical layout. This intentionally
-        // removes only the producer's claim about the source AST's meaning.
-        bytes[6..8].copy_from_slice(&(SOURCE_CONSTRAINT_CLASSIFICATION_VERSION - 1).to_le_bytes());
-        let old = deserialize_module(&bytes);
+        assert_eq!(current.header.version_minor, verum_vbc::VERSION_MINOR);
+        let previous = wire_version::probe_floor(&bytes, SOURCE_CONSTRAINT_CLASSIFICATION_VERSION - 1);
         if requires_distinction {
-            let error = old.unwrap_err().to_string();
-            assert!(
-                error.contains("constraint classification") && error.contains("rebuild"),
-                "{error}"
-            );
+            assert!(matches!(
+                previous,
+                Err(verum_vbc::VbcError::Deserialization(reason))
+                    if reason == "source constraint classification is ambiguous before VBC 2.64; rebuild from source"
+            ));
         } else {
-            old.expect("unambiguous source carriers remain readable");
+            previous.expect("unambiguous declarations need no classification feature");
         }
     }
 }
@@ -101,7 +95,7 @@ fn inherent_and_protocol_implementation_headers_cannot_bypass_the_schema() {
 }
 
 #[test]
-fn old_unambiguous_source_declarations_are_not_rejected_by_a_blanket_floor() {
+fn unambiguous_source_declarations_remain_distinguishable_in_the_current_format() {
     let module = interface(
         "public type Slot<T> is {value:T}; public type Marker is protocol {}; \
          implement<T> Marker for Slot<T> {} \
@@ -137,3 +131,6 @@ fn generic_value_predicates_require_the_classified_source_schema() {
         false,
     );
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

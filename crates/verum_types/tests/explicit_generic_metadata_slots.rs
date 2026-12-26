@@ -45,7 +45,7 @@ fn typed_value_descriptor(owner: &str) -> FunctionDescriptor {
         panic!("function declaration")
     };
     let mut fd = descriptor(owner, 7, None);
-    fd.source_signature = verum_ast::source_signature::source_signature(function, false).unwrap();
+    fd.source_signature = verum_ast::source_signature::source_signature(function, false).unwrap().map(Into::into);
     fd
 }
 
@@ -492,7 +492,7 @@ fn scoped_free_function_uses_the_declaring_file_not_the_archive_directory() {
     descriptor.is_public = false;
     descriptor.origin_module_path = Some("core.alpha.ops".into());
     descriptor.source_signature =
-        Some(verum_ast::source_signature::capture_source_signature(function, false).unwrap());
+        Some(verum_ast::source_signature::capture_source_signature(function, false).unwrap().into());
     let mut metadata = CoreMetadata::default();
     metadata.functions.insert("core.alpha.ops.choose".into(), descriptor.clone());
     metadata.functions.insert("core.choose".into(), descriptor);

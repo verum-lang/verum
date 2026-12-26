@@ -1,4 +1,6 @@
 //! Exercise the persisted interpreter path, including recovery before execution.
+#[path = "../../verum_vbc/tests/support/wire_version.rs"]
+mod wire_version;
 use std::process::Command;
 use verum_cli::script::cache::ScriptCache;
 use verum_vbc::{
@@ -75,8 +77,8 @@ fn interpreter_cache_separates_effective_language_features() {
     rejected();
 }
 
-// A well-formed current module with a new operation. Rewriting only the
-// minor revision leaves both hashes valid, isolating instruction validation.
+// Test the instruction floor on an assembled module, then feed a retired
+// header to the persisted cache. Both paths must reject before execution.
 fn previous_revision_with_new_operation() -> verum_common::List<u8> {
     let mut module = VbcModule::new("graph".into());
     encode_instructions(
@@ -105,10 +107,11 @@ fn previous_revision_with_new_operation() -> verum_common::List<u8> {
     module.add_function(main);
     let mut bytes = serialize_module(&module).unwrap();
     deserialize_module_validated(&bytes).unwrap();
-    bytes[6..8].copy_from_slice(&(CUBICAL_GLUE_VERSION - 1).to_le_bytes());
-    deserialize_module(&bytes).unwrap();
-    let error = deserialize_module_validated(&bytes).unwrap_err();
+    let floor = CUBICAL_GLUE_VERSION - 1;
+    let error = wire_version::probe_floor(&bytes, floor).unwrap_err();
     assert!(error.to_string().contains("VBC 2.151"), "{error}");
+    bytes[6..8].copy_from_slice(&floor.to_le_bytes());
+    wire_version::assert_retired(&bytes);
     bytes.into()
 }
 

@@ -190,14 +190,9 @@ fn bodyless_declarations_cannot_certify_cleanup_and_old_versions_cannot_carry_th
             .contains("emitted eager source body")
     );
     let module = compile("fn probe(value: Int) -> Int { value }");
-    let mut bytes = serialize_module(&module).unwrap();
-    bytes[6..8].copy_from_slice(&59u16.to_le_bytes());
-    assert!(
-        deserialize_module(&bytes)
-            .unwrap_err()
-            .to_string()
-            .contains("requires VBC minor 60")
-    );
+    let bytes = serialize_module(&module).unwrap();
+    let error = wire_version::probe_floor(&bytes, 59).unwrap_err();
+    assert!(error.to_string().contains("owned parameter convention requires VBC minor 60"), "{error}");
     let mut unsupported = module.clone();
     unsupported.header.version_minor = verum_vbc::VERSION_MINOR + 1;
     assert!(matches!(
@@ -209,10 +204,9 @@ fn bodyless_declarations_cannot_certify_cleanup_and_old_versions_cannot_carry_th
         function.owned_value_parameters = false;
         function.value_uses = None;
     }
-    let mut bytes = serialize_module(&legacy).unwrap();
-    bytes[6..8].copy_from_slice(&59u16.to_le_bytes());
+    let bytes = serialize_module(&legacy).unwrap();
     assert!(
-        deserialize_module(&bytes)
+        wire_version::probe_floor(&bytes, 59)
             .unwrap()
             .functions
             .iter()
@@ -392,3 +386,6 @@ fn a_callers_raw_alias_cannot_exclude_a_foreign_value_parameter() {
         }
     }
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

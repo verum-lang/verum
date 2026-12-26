@@ -69,6 +69,7 @@ fn context_image_requires_the_checked_maybe_body() {
     let signature = module.functions.iter_mut()
         .filter_map(|function| function.source_signature.as_mut())
         .find(|signature| signature.name.as_str() == "is_some")
+        .map(std::sync::Arc::make_mut)
         .expect("the context facade must retain the selected Maybe method");
     assert_eq!(pure_write_evidence(signature), Some(PureWriteEvidence::Body));
     signature.generic_where_clause.as_mut().unwrap().predicates.retain(|p| {
@@ -92,15 +93,13 @@ fn forked_context_restores_the_parent_after_return_panic_and_overflow() {
 }
 
 #[test]
-fn numeric_slots_execute_on_2_71_and_require_their_original_minor() {
-    let mut bytes = verum_vbc::serialize::serialize_module(&fixture::numeric_module()).unwrap();
-    bytes[6..8].copy_from_slice(&71u16.to_le_bytes());
-    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+fn numeric_slots_execute_and_require_their_original_instruction_floor() {
+    let bytes = verum_vbc::serialize::serialize_module(&fixture::numeric_module()).unwrap();
+    let wire = wire_version::probe_floor(&bytes, 71u16).unwrap();
     let entry = wire.find_function_by_name("main").unwrap();
     let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(wire.into()).unwrap();
     assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
-    bytes[6..8].copy_from_slice(&70u16.to_le_bytes());
-    let error = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap_err();
+    let error = wire_version::probe_floor(&bytes, 70u16).unwrap_err();
     assert!(error.to_string().contains("context slots require VBC minor 71"), "{error}");
 }
 
@@ -117,10 +116,9 @@ fn scalar_bind_and_presence_require_the_new_wire_minor_independently() {
         }
         module.bytecode.clear();
         verum_vbc::bytecode::encode_instructions(instructions, &mut module.bytecode);
-        let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
         verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
-        bytes[6..8].copy_from_slice(&(CONTEXT_VALUE_SLOT_VERSION - 1).to_le_bytes());
-        let error = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap_err();
+        let error = wire_version::probe_floor(&bytes, CONTEXT_VALUE_SLOT_VERSION - 1).unwrap_err();
         assert!(error.to_string().contains("context slots require VBC minor 148"), "{error}");
     }
 }
@@ -137,9 +135,8 @@ fn pointer_operations_each_require_2_72_on_the_wire() {
         }
         module.bytecode.clear();
         verum_vbc::bytecode::encode_instructions(instructions, &mut module.bytecode);
-        let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
-        bytes[6..8].copy_from_slice(&71u16.to_le_bytes());
-        let error = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap_err();
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let error = wire_version::probe_floor(&bytes, 71u16).unwrap_err();
         assert!(error.to_string().contains("context slots require VBC minor 72"), "{error}");
     }
 }
@@ -201,9 +198,8 @@ fn pointer_slot_declarations_require_the_selected_unsafe_byte_pointer() {
 #[test]
 fn older_named_contexts_respect_slot_identity_and_scope_order() {
     let module = fixture::legacy_module();
-    let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
-    bytes[6..8].copy_from_slice(&70u16.to_le_bytes());
-    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = wire_version::probe_floor(&bytes, 70u16).unwrap();
     for module in [module, wire] {
         let slots = module.ctx_dense_slot_map();
         for (key, slot) in slots {
@@ -271,3 +267,6 @@ fn replacing_a_visible_context_pointer_cannot_transfer_its_methods() {
         assert!(error.to_string().contains("lacks its checked method table"), "{error}");
     }
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

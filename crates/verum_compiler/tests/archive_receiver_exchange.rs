@@ -188,7 +188,7 @@ fn verify_archive_mutations(archive: &verum_vbc::archive::VbcArchive, metadata: 
                 candidate.params.truncate(1);
                 candidate
                     .source_signature
-                    .as_mut()
+                    .as_mut().map(std::sync::Arc::make_mut)
                     .unwrap()
                     .params
                     .truncate(1);

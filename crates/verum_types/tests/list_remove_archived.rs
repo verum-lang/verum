@@ -121,7 +121,7 @@ fn published(owner: &str, signature: bool, duplicate: bool) -> Arc<CoreMetadataI
         name: member.clone(),
         module_path: owner.into(),
         origin_module_path: None,
-        source_signature: signature.then(|| function.clone()),
+        source_signature: signature.then(|| function.clone().into()),
         generic_params: List::new(),
         parent_type: Some(key.clone()),
         impl_generic_names: List::from_single("T".into()),

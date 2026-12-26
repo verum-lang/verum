@@ -277,17 +277,35 @@ fn historical_owner(discipline: Option<u8>) -> verum_common::List<u8> {
 }
 
 #[test]
-fn legacy_descriptor_without_resource_byte_remains_unknown() {
-    let legacy = deserialize_module(&historical_owner(None)).unwrap();
-    assert_eq!(declared(&legacy, "Owned").resource_discipline, D::Unknown);
-    assert_eq!(effective(&legacy, "Owned"), D::Unknown);
-    let explicit = deserialize_module(&historical_owner(Some(D::Affine as u8))).unwrap();
-    assert_eq!(effective(&explicit, "Owned"), D::Affine);
+fn previous_owner_formats_are_rejected_and_unknown_stays_distinct_from_affine() {
+    for (old, discipline) in [(None, D::Unknown), (Some(D::Affine as u8), D::Affine)] {
+        wire_version::assert_retired(&historical_owner(old));
+        let current = roundtrip(&owner(discipline));
+        assert_eq!(declared(&current, "Owned").resource_discipline, discipline);
+        assert_eq!(effective(&current, "Owned"), discipline);
+    }
+}
+
+fn owner(resource_discipline: D) -> VbcModule {
+    let mut module = VbcModule::new("owner".into());
+    let name = module.intern_string("Owned");
+    module.add_type(TypeDescriptor {
+        id: TypeId(3000), name, resource_discipline, ..Default::default()
+    });
+    module
 }
 
 #[test]
 fn invalid_resource_wire_value_is_rejected() {
-    let error = deserialize_module(&historical_owner(Some(255))).unwrap_err();
+    wire_version::assert_retired(&historical_owner(Some(255)));
+    let mut wire = serialize_module(&owner(D::Affine)).unwrap();
+    let other = serialize_module(&owner(D::Linear)).unwrap();
+    let changed: verum_common::List<_> = (verum_vbc::format::HEADER_SIZE..wire.len())
+        .filter(|&index| wire[index] != other[index]).collect();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(wire[changed[0]], D::Affine as u8);
+    wire[changed[0]] = 255;
+    let error = deserialize_module(&wire).unwrap_err();
     assert!(matches!(error, verum_vbc::VbcError::InvalidHeader { field: "resource_discipline", .. }), "{error}");
 }
 
@@ -461,3 +479,6 @@ fn builtin_method_descriptors_do_not_erase_intrinsic_primitive_discipline() {
         }), D::Unknown, "a primitive cannot acquire generic arguments");
     }
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

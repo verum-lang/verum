@@ -341,7 +341,7 @@ fn specialization_or_linker_never_reseals_an_unmapped_plan() {
 }
 
 #[test]
-fn pre_receipt_function_wire_reads_as_unknown() {
+fn absent_receipts_are_unknown_and_pre_receipt_images_require_rebuilding() {
     let mut original = compile("fn fixed() -> Int { 7 }");
     let fixed = fid(&original, "fixed");
     // Synthetic intrinsic wrappers are unrelated to this legacy function fixture.
@@ -350,6 +350,9 @@ fn pre_receipt_function_wire_reads_as_unknown() {
     assert!(original.functions[0].value_uses.is_none());
     let mut bytes = verum_vbc::serialize::serialize_module(&original).unwrap();
     let read = |bytes: &[u8], at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let current = verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
+    assert!(current.functions[0].value_uses.is_none());
+    assert!(current.value_use_cfg(current.functions[0].id).is_none());
     let tail = read(&bytes, 32) as usize - 1;
     assert_eq!(bytes[tail], 0, "empty receipt tail");
     bytes.remove(tail);
@@ -362,9 +365,7 @@ fn pre_receipt_function_wire_reads_as_unknown() {
     }
     let hash = blake3::hash(&bytes[verum_vbc::format::HEADER_SIZE..]);
     bytes[72..80].copy_from_slice(&hash.as_bytes()[..8]);
-    let legacy = verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
-    assert!(legacy.functions[0].value_uses.is_none());
-    assert!(legacy.value_use_cfg(legacy.functions[0].id).is_none());
+    wire_version::assert_retired(&bytes);
 }
 
 #[test]
@@ -459,3 +460,6 @@ fn archive_equal_numeric_type_ids_keep_exact_owner_and_discipline_in_both_orders
         }
     }
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

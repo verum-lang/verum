@@ -237,6 +237,11 @@ impl<'a> Validator<'a> {
     fn validate(&mut self) -> VbcResult<()> {
         // 1. Header validation
         self.validate_header()?;
+        // Only an assembled module can request a retired feature level.
+        // Current wire images have already passed the exact format gate.
+        if self.module.header.version_minor < crate::format::SHARED_RECEIVER_MAPPERS_VERSION {
+            crate::source_signature_codec::check_declaration_versions(self.module)?;
+        }
 
         // 2. String table validation
         self.validate_string_table();
@@ -316,7 +321,8 @@ impl<'a> Validator<'a> {
             return Err(VbcError::InvalidMagic(header.magic));
         }
 
-        // Version
+        // Byte readers require the exact current layout. An assembled module
+        // has no serialized tables and can still request instruction floors.
         if header.version_major != VERSION_MAJOR || header.version_minor > VERSION_MINOR {
             return Err(VbcError::UnsupportedVersion {
                 major: header.version_major,
@@ -2441,7 +2447,7 @@ pub fn validate_header_only(data: &[u8]) -> VbcResult<VbcHeader> {
     // Version
     let version_major = u16::from_le_bytes([data[4], data[5]]);
     let version_minor = u16::from_le_bytes([data[6], data[7]]);
-    if version_major != VERSION_MAJOR || version_minor > VERSION_MINOR {
+    if !crate::format::is_current_version(version_major, version_minor) {
         return Err(VbcError::UnsupportedVersion {
             major: version_major,
             minor: version_minor,

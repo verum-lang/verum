@@ -77,18 +77,16 @@ fn the_new_release_is_rejected_by_a_legacy_header() {
     image.header.version_minor = verum_vbc::format::HEAP_SLOT_CALLABLE_RELEASE_VERSION - 1;
     let error = verum_vbc::validate::validate_module(&image).unwrap_err();
     assert!(error.to_string().contains("requires VBC 2.94"), "{error}");
-    let mut legacy_bytes = serialize_module(&image).unwrap();
-    legacy_bytes[6..8].copy_from_slice(&image.header.version_minor.to_le_bytes());
-    let error = deserialize_module_validated(&legacy_bytes).unwrap_err();
+    let legacy_bytes = serialize_module(&image).unwrap();
+    let error = wire_version::probe_floor(&legacy_bytes, image.header.version_minor).unwrap_err();
     assert!(error.to_string().contains("requires VBC 2.94"), "{error}");
 
     let source = r#"fn take(slot: &unsafe mut Int) -> Int { unsafe { @intrinsic("heap_slot_take", slot) } }"#;
     let parsed = verum_fast_parser::Parser::new(source).parse_module().unwrap();
     let mut previous = verum_vbc::codegen::VbcCodegen::new().compile_module(&parsed).unwrap();
     previous.header.version_minor = image.header.version_minor;
-    let mut previous_bytes = serialize_module(&previous).unwrap();
-    previous_bytes[6..8].copy_from_slice(&previous.header.version_minor.to_le_bytes());
-    deserialize_module_validated(&previous_bytes).unwrap();
+    let previous_bytes = serialize_module(&previous).unwrap();
+    wire_version::probe_floor(&previous_bytes, previous.header.version_minor).unwrap();
 }
 
 #[test]
@@ -96,13 +94,15 @@ fn destroying_the_allocating_element_requires_its_wire_version() {
     let source = r#"fn clear(slot: &unsafe mut Int) { unsafe { @intrinsic("heap_slot_drop", slot); } }"#;
     let ast = verum_fast_parser::Parser::new(source).parse_module().unwrap();
     let mut image = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
-    let mut bytes = serialize_module(&image).unwrap();
+    let bytes = serialize_module(&image).unwrap();
     deserialize_module_validated(&bytes).unwrap();
     image.header.version_minor = verum_vbc::format::HEAP_SLOT_DROP_VERSION - 1;
     let reason = "allocated Heap destruction requires VBC 2.113";
     let error = verum_vbc::validate::validate_module(&image).unwrap_err();
     assert!(error.to_string().contains(reason), "{error}");
-    bytes[6..8].copy_from_slice(&image.header.version_minor.to_le_bytes());
-    let error = deserialize_module_validated(&bytes).unwrap_err();
+    let error = wire_version::probe_floor(&bytes, image.header.version_minor).unwrap_err();
     assert!(error.to_string().contains(reason), "{error}");
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

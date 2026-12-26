@@ -156,9 +156,8 @@ fn addressable_scalars_require_their_wire_revision() {
     let previous = verum_vbc::format::RAW_SCALAR_PLACE_VERSION - 1;
     let load_previous = |source| {
         let module = compile(source, true);
-        let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
-        bytes[6..8].copy_from_slice(&previous.to_le_bytes());
-        verum_vbc::deserialize::deserialize_module_validated(&bytes)
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        wire_version::probe_floor(&bytes, previous)
     };
     let borrowed = "
         fn read(value: &Int16) -> Int16 { *value }
@@ -448,3 +447,6 @@ fn volatile_blocks_reject_incompatible_declarations_before_execution() {
         assert!(err.to_string().contains(reason), "{source}: {err:?}");
     }
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

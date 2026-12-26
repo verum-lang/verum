@@ -46,7 +46,7 @@ fn a_retained_callback_checks_its_environment_and_the_actual_borrowed_argument()
             let header = restored
                 .functions
                 .iter()
-                .filter_map(|f| f.source_signature.as_ref())
+                .filter_map(|f| f.source_signature.as_deref())
                 .find(|f| f.name.as_str() == maker)
                 .unwrap();
             let row = BorrowedCallbackResult {
@@ -110,9 +110,8 @@ fn a_retained_callback_checks_its_environment_and_the_actual_borrowed_argument()
                 assert!(validate_published_source_signature(&forged, false).is_err());
             }
         }
-        let mut older = bytes;
-        older[6..8].copy_from_slice(&126u16.to_le_bytes());
-        let rejected = verum_vbc::deserialize::deserialize_module_validated(&older).unwrap_err();
+        let older = bytes;
+        let rejected = crate::wire_version::probe_floor(&older, 126u16).unwrap_err();
         assert!(
             rejected
                 .to_string()
@@ -155,7 +154,7 @@ fn a_composed_mapper_checks_the_actual_capture_at_an_independent_import() {
             let header = restored
                 .functions
                 .iter()
-                .filter_map(|f| f.source_signature.as_ref())
+                .filter_map(|f| f.source_signature.as_deref())
                 .find(|f| f.name.as_str() == name)
                 .unwrap();
             assert!(header.body.is_none());

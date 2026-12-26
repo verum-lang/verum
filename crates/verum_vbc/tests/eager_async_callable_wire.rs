@@ -84,12 +84,24 @@ fn older_headers_cannot_reinterpret_yielding_as_sync_and_reserved_bits_refuse() 
     for ranked in [false, true] {
         let ty = callable(true, ranked, TypeRef::Concrete(TypeId::INT));
         let mut bytes = serialize_module(&module(ty.clone())).unwrap();
-        bytes[6..8].copy_from_slice(&38u16.to_le_bytes());
+        let sync = serialize_module(&module(callable(false, ranked, TypeRef::Concrete(TypeId::INT)))).unwrap();
+        let changes: verum_common::List<_> = (verum_vbc::format::HEADER_SIZE..bytes.len())
+            .filter(|&i| bytes[i] != sync[i]).collect();
+        assert_eq!(changes.len(), 1);
+        let tag = changes[0];
         let expected = if ranked { 0x1C } else { 0x14 };
-        assert!(matches!(deserialize_module(&bytes), Err(VbcError::InvalidTypeRefTag(tag)) if tag == expected));
+        assert_eq!(bytes[tag], expected);
+        bytes[tag] |= 0x20;
+        assert!(matches!(deserialize_module(&bytes), Err(VbcError::InvalidTypeRefTag(b)) if b == expected | 0x20));
+        bytes[tag] = expected;
+        bytes[6..8].copy_from_slice(&38u16.to_le_bytes());
+        wire_version::assert_retired(&bytes);
         let mut code = Vec::new();
         encode_instruction(&Instruction::LoadT { dst: Reg(0), type_ref: ty }, &mut code);
         code[2] |= 0x20;
         assert!(decode_instructions(&code).is_err());
     }
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

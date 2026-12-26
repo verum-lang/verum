@@ -113,20 +113,20 @@ fn legacy_module_rank2_is_rejected_even_inside_an_archive_or_new_header() {
         deserialize_module(&noncanonical),
         Err(VbcError::InvalidTypeRefTag(0x2C))
     ));
-    for minor in [34u16, 35] {
+    for minor in [34u16, 35, verum_vbc::VERSION_MINOR] {
         let mut legacy = bytes.clone();
         legacy[6..8].copy_from_slice(&minor.to_le_bytes());
         legacy[offsets[0]] = 0x09;
-        assert!(matches!(
-            deserialize_module(&legacy),
-            Err(VbcError::InvalidTypeRefTag(0x09))
-        ));
+        let standalone = deserialize_module(&legacy);
         let mut builder = ArchiveBuilder::new();
         builder.add_module_data("legacy", legacy, &[]).unwrap();
-        assert!(matches!(
-            builder.finish().load_module("legacy"),
-            Err(VbcError::InvalidTypeRefTag(0x09))
-        ));
+        for result in [standalone, builder.finish().load_module("legacy")] {
+            if minor == verum_vbc::VERSION_MINOR {
+                assert!(matches!(result, Err(VbcError::InvalidTypeRefTag(0x09))));
+            } else {
+                assert!(matches!(result, Err(VbcError::UnsupportedVersion { minor: m, .. }) if m == minor));
+            }
+        }
     }
 }
 
@@ -264,14 +264,18 @@ fn non_rank2_legacy_carriers_keep_their_meaning_and_wire_tags() {
             matches!(&decode_instructions(&code).unwrap()[0], Instruction::LoadT { type_ref, .. } if type_ref == &ty)
         );
         let mut bytes = serialize_module(&module(ty.clone())).unwrap();
-        bytes[6..8].copy_from_slice(&34u16.to_le_bytes());
         assert_eq!(
             deserialize_module(&bytes).unwrap().functions[0].return_type,
             ty
         );
+        bytes[6..8].copy_from_slice(&34u16.to_le_bytes());
+        wire_version::assert_retired(&bytes);
         let encoded = bincode::serialize(&ty).unwrap();
         assert_eq!(bincode::deserialize::<TypeRef>(&encoded).unwrap(), ty);
         let json = serde_json::to_string(&ty).unwrap();
         assert_eq!(serde_json::from_str::<TypeRef>(&json).unwrap(), ty);
     }
 }
+
+#[path = "support/wire_version.rs"]
+mod wire_version;

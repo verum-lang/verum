@@ -461,10 +461,11 @@ fn glue_instructions_require_their_wire_revision() {
     use verum_vbc::archive::{ArchiveBuilder, read_archive, write_archive};
 
     let previous = verum_vbc::format::CUBICAL_GLUE_VERSION - 1;
-    let check_loaders = |image: &VbcModule, allowed: bool| {
+    let check_loaders = |image: &VbcModule| {
         // The serializer always writes the current minor. Change only the
         // header, then create an archive with a valid member checksum.
         let mut wire = serialize_module(image).unwrap();
+        deserialize_module_validated(&wire).unwrap();
         wire[6..8].copy_from_slice(&previous.to_le_bytes());
         let standalone = deserialize_module_validated(&wire);
         let mut builder = ArchiveBuilder::new();
@@ -473,16 +474,12 @@ fn glue_instructions_require_their_wire_revision() {
         write_archive(&builder.finish(), &mut bytes).unwrap();
         let archive = read_archive(std::io::Cursor::new(bytes)).unwrap();
         for result in [standalone, archive.load_module("interval_input")] {
-            if allowed {
-                assert_eq!(result.unwrap().header.version_minor, previous);
-            } else {
-                let error = result.unwrap_err();
-                assert!(error.to_string().contains("VBC 2.151"), "{error}");
-            }
+            assert!(matches!(result, Err(verum_vbc::VbcError::UnsupportedVersion { minor, .. })
+                if minor == previous));
         }
     };
     let mut old = operation_image(CubicalSubOpcode::IntervalI0.to_byte(), &[], &[]);
-    check_loaders(&old, true);
+    check_loaders(&old);
     old.header.version_minor = previous;
     verum_vbc::validate::validate_module(&old).unwrap();
     for (op, regs) in [
@@ -491,7 +488,7 @@ fn glue_instructions_require_their_wire_revision() {
     ] {
         let mut image = operation_image(op.to_byte(), &[], regs);
         verum_vbc::validate::validate_module(&image).unwrap();
-        check_loaders(&image, false);
+        check_loaders(&image);
         image.header.version_minor = previous;
         let error = verum_vbc::validate::validate_module(&image).unwrap_err();
         assert!(error.to_string().contains("VBC 2.151"), "{error}");

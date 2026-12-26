@@ -17,9 +17,7 @@
 //!  archives can't be read by new consumers either.
 //!  * tampered_higher_minor_rejected — same-major but higher-minor
 //!  must be rejected; the consumer doesn't know the new opcodes.
-//!  * tampered_same_or_lower_minor_round_trips — same-major +
-//!  equal-or-lower minor must remain readable (additive minor
-//!  contract).
+//!  * a previous minor must be rebuilt before any table is read.
 //!
 //! These complement the unit-level rejection guardrails in
 //! `format::tests::test_rejects_*` (commit 34de051f) by exercising the
@@ -53,7 +51,10 @@ fn validated_readers_require_a_registered_memory_operation() {
         let name = module.intern_string("memory_registration.run");
         encode_instructions(
             &[
-                Instruction::MemExtended { sub_op, operands: vec![0, 1] },
+                Instruction::MemExtended {
+                    sub_op,
+                    operands: vec![0, 1],
+                },
                 Instruction::Ret { value: Reg(0) },
             ],
             &mut module.bytecode,
@@ -67,11 +68,19 @@ fn validated_readers_require_a_registered_memory_operation() {
         module.header.function_table_count = module.functions.len() as u32;
         module.header.version_minor = verum_vbc::format::LIST_STORAGE_EMPTY_LIKE_VERSION;
         let bytes = serialize_module(&module).expect("well-formed container");
-        for result in [validate_module(&module), deserialize_module_validated(&bytes).map(|_| ())] {
+        for result in [
+            validate_module(&module),
+            deserialize_module_validated(&bytes).map(|_| ()),
+        ] {
             if sub_op == known {
                 result.expect("registered operation at its original format version");
             } else {
-                assert!(result.unwrap_err().to_string().contains("unknown memory sub-opcode"));
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("unknown memory sub-opcode")
+                );
             }
         }
     }
@@ -193,38 +202,30 @@ fn tampered_higher_minor_rejected() {
 }
 
 #[test]
-fn tampered_same_or_lower_minor_round_trips() {
-    // Same minor — canonical round-trip case.
-    let bytes = empty_archive_bytes();
-    deserialize_module(&bytes).expect("same-minor must round-trip");
-
-    // Lower minor — the consumer claims to support older minors as
-    // additive backwards-compatibility. Skip if minor is already 0.
-    if VERSION_MINOR == 0 {
-        return;
-    }
-    let mut bytes = empty_archive_bytes();
-    let lower = VERSION_MINOR - 1;
-    bytes[6..8].copy_from_slice(&lower.to_le_bytes());
-    // Note: tampering the minor without re-computing the body invalidates
-    // the content_hash, but deserialize_module doesn't verify the hash
-    // (it's an integrity field, not enforced here). The version check
-    // is what we're pinning.
-    match deserialize_module(&bytes) {
-        Ok(module) => {
-            assert_eq!(module.header.version_minor, lower);
-        }
-        // Acceptable: deserialization may reject mid-pipeline for an
-        // unrelated reason since we tampered raw bytes. Specifically
-        // accept the case but not a version-class rejection.
-        Err(VbcError::UnsupportedVersion { .. }) => {
-            panic!("lower-minor must NOT be rejected as UnsupportedVersion");
-        }
-        Err(_) => {
-            // Tolerable — body parsing may fail because we changed
-            // bytes that participate in section-size invariants. The
-            // contract we care about (version is not the rejection
-            // reason) is still upheld.
+fn exact_minor_required_before_table_processing() {
+    use verum_vbc::{
+        deserialize::{deserialize_archive_member_validated, deserialize_module_validated},
+        interpreter::InterpreterImage,
+        validate::validate_header_only,
+    };
+    let mut wire = empty_archive_bytes();
+    deserialize_module(&wire).expect("same-minor must round-trip");
+    for prior in [0, 30, VERSION_MINOR - 1] {
+        wire[6..8].copy_from_slice(&prior.to_le_bytes());
+        for result in [
+            validate_header_only(&wire).map(|_| ()),
+            deserialize_module(&wire).map(|_| ()),
+            deserialize_module_validated(&wire).map(|_| ()),
+            deserialize_archive_member_validated(&wire).map(|_| ()),
+            InterpreterImage::decode(&wire).map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(VbcError::UnsupportedVersion {
+                major: VERSION_MAJOR, minor, supported_major: VERSION_MAJOR,
+                supported_minor: VERSION_MINOR,
+            }) if minor == prior),
+                "{result:?}"
+            );
         }
     }
 }

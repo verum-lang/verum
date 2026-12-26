@@ -837,7 +837,7 @@ impl TypeChecker {
                 let methods = self.inherent_methods.read();
                 return methods.get(&key).and_then(|methods| methods.get(&slot))
                     .filter(|scheme| scheme.callable_source.as_ref().is_some_and(|(_, declaration)|
-                        Some(&**declaration) == fd.source_signature.as_ref()))
+                        Some(&**declaration) == fd.source_signature.as_deref()))
                     .cloned();
             }
             if metadata.has_inherent_implementations(key.as_str()) {
@@ -845,7 +845,7 @@ impl TypeChecker {
                 // The header belongs to the qualified source declaration.
                 // Primitive methods are registered on the language type itself.
                 // Use that slot only if the replayed owner and declaration match.
-                if let Some(source) = fd.source_signature.as_ref().filter(|source| !source.is_method())
+                if let Some(source) = fd.source_signature.as_deref().filter(|source| !source.is_method())
                     && let Some(primitive) = Self::metadata_implementation_target(owner).primitive_name()
                 {
                     let origin = fd.origin_module_path.as_ref().filter(|path| !path.is_empty())
@@ -880,7 +880,7 @@ impl TypeChecker {
             // descriptor. Replay its implementation telescope even when there
             // are no borrowed parameter results. A matching leaf cannot prove
             // the declaring module, receiver or selected source signature.
-            if let Some(source) = fd.source_signature.as_ref()
+            if let Some(source) = fd.source_signature.as_deref()
                 && !source.is_method() && !fd.is_const
                 && fd.name == verum_common::qualified_name::qualify_module_name(&key, &source.name.name)
             {
