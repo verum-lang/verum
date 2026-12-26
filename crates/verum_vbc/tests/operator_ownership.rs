@@ -59,9 +59,9 @@ fn run(source: &str) {
             let entry = module
                 .find_function_by_name("operator_ownership.probe")
                 .unwrap();
-            let result = Interpreter::try_new_validated(module.into())
-                .unwrap()
-                .execute_function(entry);
+            let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+            vm.run_global_ctors().expect("initialize operator statics");
+            let result = vm.execute_function(entry);
             assert_eq!(
                 result.unwrap().try_as_i64(),
                 Some(73),
