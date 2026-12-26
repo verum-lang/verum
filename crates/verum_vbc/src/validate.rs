@@ -1984,12 +1984,11 @@ impl<'a> Validator<'a> {
                 self.check_reg(*receiver, max_reg, &func_name);
                 self.check_reg_range(*args, max_reg, &func_name);
             }
-            // CallR: indirect call via register; `argc` is just a count
-            // (no register range to validate in-place — args are
-            // implicitly the registers immediately after `func`).
-            Instruction::CallR { dst, func, argc: _ } => {
+            Instruction::CallR { dst, func, argc } => {
                 self.check_reg(*dst, max_reg, &func_name);
-                self.check_reg(*func, max_reg, &func_name);
+                if let Err(reg) = RegRange::for_call_r(*func, *argc, max_reg) {
+                    self.check_reg(reg, max_reg, &func_name);
+                }
             }
             Instruction::CallClosure { dst, closure, args } | Instruction::CallClosureTyped { dst, closure, args, .. } => {
                 if let Instruction::CallClosureTyped { type_ref, .. } = instr {

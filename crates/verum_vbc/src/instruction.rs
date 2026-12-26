@@ -153,6 +153,23 @@ impl RegRange {
         Self { start, count }
     }
 
+    /// CallR encodes only a count. Its arguments immediately follow the
+    /// function register, which must itself be live even for a nullary call.
+    pub(crate) fn for_call_r(func: Reg, argc: u8, frame_size: u16) -> Result<Self, Reg> {
+        if func.0 >= frame_size {
+            return Err(func);
+        }
+        if argc == 0 {
+            return Ok(Self::new(Reg(0), 0));
+        }
+        // An overflowing end saturates to an index outside any u16-sized frame.
+        let last = func.0.saturating_add(u16::from(argc));
+        if last >= frame_size {
+            return Err(Reg(last));
+        }
+        Ok(Self::new(Reg(func.0 + 1), argc))
+    }
+
     /// Returns an iterator over the registers in this range.
     pub fn iter(&self) -> impl Iterator<Item = Reg> {
         let start = self.start.0;
@@ -12480,9 +12497,9 @@ pub enum Instruction {    // ===================================================
     CallR {
         /// Destination register for return value.
         dst: Reg,
-        /// Function/closure register.
+        /// Bare function reference. Closures use CallClosure or CallClosureTyped.
         func: Reg,
-        /// Number of arguments.
+        /// Number of consecutive arguments starting immediately after `func`.
         argc: u8,
     },
 

@@ -9,7 +9,7 @@ use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
 use super::bytecode_io::*;
 use super::ctx_runtime::EXPLICIT_LIFETIME_DEPTH;
-use crate::instruction::Reg;
+use crate::instruction::{Reg, RegRange};
 use crate::module::FunctionId;
 use crate::types::TypeId;
 use crate::value::Value;
@@ -580,8 +580,21 @@ pub(in super::super) fn handle_call(
         .call_stack
         .push_frame(func_id, reg_count, return_pc, dst)?;
 
-    // The ordinary frame constructor already starts at PC zero. Recording
-    // needs the original per-argument tape propagation, including empty slots.
+    push_function_arguments(state, caller_base, new_base, reg_count, args);
+    state.record_call();
+    Ok(DispatchResult::Continue)
+}
+
+/// Call and CallR have the same contiguous argument layout. Recording
+/// needs per-argument tape propagation, including clearing untracked origins.
+#[inline]
+fn push_function_arguments(
+    state: &mut InterpreterState,
+    caller_base: u32,
+    new_base: u32,
+    reg_count: u16,
+    args: RegRange,
+) {
     if args.count == 0
         || state.grad_recording
         || !state.registers.try_push_plain_call(caller_base, new_base, reg_count, args)
@@ -595,9 +608,6 @@ pub(in super::super) fn handle_call(
             propagate_arg(state, caller_base, src, new_base, dst_reg);
         }
     }
-
-    state.record_call();
-    Ok(DispatchResult::Continue)
 }
 
 /// CallR (0x5F) - Indirect call via register.
@@ -606,9 +616,19 @@ pub(in super::super) fn handle_call(
 pub(in super::super) fn handle_call_indirect(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
+    // A CallM witness cannot cross another call boundary.
+    state.pending_call_witness = None;
+    let call_pc = state.pc().saturating_sub(1) as usize;
     let dst = read_reg(state)?;
     let fn_reg = read_reg(state)?;
-    let args = read_reg_range(state)?;
+    let argc = read_u8(state)?;
+    let frame = state.call_stack.current().ok_or(InterpreterError::StackUnderflow)?;
+    let frame_size = frame.reg_count;
+    if dst.0 >= frame_size {
+        return Err(InterpreterError::InvalidRegister { reg: dst, frame_size });
+    }
+    let args = RegRange::for_call_r(fn_reg, argc, frame_size)
+        .map_err(|reg| InterpreterError::InvalidRegister { reg, frame_size })?;
 
     // Get function reference from register
     let fn_val = state.get_reg(fn_reg);
@@ -624,6 +644,30 @@ pub(in super::super) fn handle_call_indirect(
             .ok_or(InterpreterError::FunctionNotFound(func_id))?;
 
         let reg_count = func.register_count;
+        if func.closure_capture_count.is_some()
+            || func.arity() != usize::from(argc)
+            || u16::from(argc) > reg_count
+        {
+            return Err(InterpreterError::InvalidOperand {
+                message: format!(
+                    "CallR cannot pass {argc} arguments to {func_id:?} (arity {}, registers {reg_count}, closure captures {:?})",
+                    func.arity(), func.closure_capture_count
+                ),
+            });
+        }
+        // A raw function register carries no type witnesses or closure environment.
+        if !func.type_params.is_empty() {
+            return Err(InterpreterError::InvalidBytecode {
+                pc: call_pc,
+                message: "generic CallR requires explicit type witnesses".into(),
+            });
+        }
+        let caller = state.module.get_function(frame.function)
+            .ok_or(InterpreterError::FunctionNotFound(frame.function))?;
+        state.module.validate_parameter_call(caller, func)
+            .map_err(|message| InterpreterError::InvalidBytecode {
+                pc: call_pc, message: message.into_string(),
+            })?;
         let return_pc = state.pc();
         let caller_base = state.reg_base();
 
@@ -632,21 +676,7 @@ pub(in super::super) fn handle_call_indirect(
             .call_stack
             .push_frame(func_id, reg_count, return_pc, dst)?;
 
-        // Allocate registers for new frame
-        state.registers.push_frame(reg_count);
-
-        // Copy arguments from caller to callee
-        for i in 0..args.count {
-            let src = Reg(args.start.0 + i as u16);
-            let dst_reg = Reg(i as u16);
-            let arg_value = state.registers.get(caller_base, src);
-            state.registers.set(new_base, dst_reg, arg_value);
-            propagate_arg(state, caller_base, src, new_base, dst_reg);
-        }
-
-        // Reset PC to start of function
-        state.set_pc(0);
-
+        push_function_arguments(state, caller_base, new_base, reg_count, args);
         state.record_call();
         Ok(DispatchResult::Continue)
     } else {
