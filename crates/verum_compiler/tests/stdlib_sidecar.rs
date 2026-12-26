@@ -42,6 +42,28 @@ fn admitted_bytes_are_stable_after_replacement() {
 }
 
 #[test]
+fn admission_hashes_full_blocks_and_the_partial_tail() {
+    let root = fixture();
+    let exe = root.path().join("verum");
+    let path = root.path().join("stdlib/runtime.vbca");
+    const BOUNDARY: usize = 4 * 1024 * 1024;
+    let mut bytes = verum_common::List::from_elem(0xa5u8, BOUNDARY + 17);
+    let archive = expected(bytes.as_slice());
+    let read = || Pack::open(&exe, archive, expected(METADATA));
+    fs::write(&path, bytes.as_slice()).unwrap();
+    assert_eq!(read().unwrap().archive.as_slice(), bytes.as_slice());
+
+    for offset in [BOUNDARY - 1, BOUNDARY, bytes.len() - 1] {
+        bytes[offset] ^= 1;
+        fs::write(&path, bytes.as_slice()).unwrap();
+        let error = read().err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("runtime.vbca"));
+        bytes[offset] ^= 1;
+    }
+}
+
+#[test]
 fn either_missing_truncated_extended_or_mixed_file_rejects_the_pair() {
     for (name, bytes, other) in [
         ("runtime.vbca", VBC, METADATA),

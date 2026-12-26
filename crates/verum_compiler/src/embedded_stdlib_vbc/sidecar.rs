@@ -105,7 +105,9 @@ fn read_verified(path: &Path, expected: Expected) -> io::Result<List<u8>> {
     // mapping, post-verification copy or allocation sized by untrusted input.
     let mut bytes = List::from_elem(0u8, expected.len);
     let mut hash = blake3::Hasher::new();
-    for chunk in bytes.as_mut_slice().chunks_mut(256 * 1024) {
+    // Batch reads into the final allocation. A larger block reduces I/O
+    // calls without a scratch buffer or a separate pass over the payload.
+    for chunk in bytes.as_mut_slice().chunks_mut(4 * 1024 * 1024) {
         file.read_exact(chunk)?;
         hash.update(chunk);
     }
