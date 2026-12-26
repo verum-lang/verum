@@ -3182,10 +3182,11 @@ impl Type {
 
     /// Get the base type (unwrap refinement if present)
     pub fn base(&self) -> &Type {
-        match self {
-            Type::Refined { base, .. } => base.base(),
-            ty => ty,
+        let mut current = self;
+        while let Type::Refined { base, .. } = current {
+            current = base;
         }
+        current
     }
 
     /// Check if type is a function

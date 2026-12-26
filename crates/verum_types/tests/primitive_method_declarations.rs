@@ -152,6 +152,85 @@ fn metadata_supplies_the_method_signature_in_both_loading_modes() {
     }
 }
 
+fn float_method_metadata(receiver: &str, result: &str) -> Arc<CoreMetadata> {
+    let mut meta = CoreMetadata::default();
+    declare_metadata_method(&mut meta, "Float", "exp", result);
+    let method = meta.functions.get_mut(&Text::from("Float.exp")).unwrap();
+    // Preserve the declared permission separately from its lowered type.
+    method.params[0].declared_ty = receiver.into();
+    method.params[0].ty = receiver.replace("Self", "Float").into();
+    Arc::new(meta)
+}
+
+#[test]
+fn refined_scalar_loads_its_method_even_before_the_first_plain_call() {
+    for receiver in ["Self", "&Self"] {
+        let meta = float_method_metadata(receiver, "Float");
+        for source in [
+            "fn narrowed(x: Float) -> Float { if x > 20.0 { x } else { x.exp() } }",
+            "fn explicit(x: Float{it <= 20.0}) -> Float { x.exp() }",
+            "fn plain(x: Float) -> Float { x.exp() }
+             fn after(x: Float) -> Float { if x > 20.0 { x } else { x.exp() } }",
+        ] {
+            for mut checker in [
+                TypeChecker::new_with_core(meta.clone()),
+                TypeChecker::new_with_core_eager(meta.clone()),
+            ] {
+                checker.register_primitives();
+                let errors = check(&mut checker, source);
+                assert!(errors.is_empty(), "{receiver} {source}: {errors:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn refined_scalar_still_requires_applicable_receiver_and_declared_result() {
+    for (receiver, source, expected) in [
+        (
+            "Self",
+            "fn good(x: Float{it > 0.0}) -> Bool { x.exp() }",
+            None,
+        ),
+        (
+            "Self",
+            "fn wrong(x: Float{it > 0.0}) -> Float { x.exp() }",
+            Some("Bool"),
+        ),
+        (
+            "Self",
+            "fn absent(x: Float{it > 0.0}) -> Bool { x.other() }",
+            Some("method `other`"),
+        ),
+        (
+            "Self",
+            "fn wrong(x: Int{it > 0}) -> Bool { x.exp() }",
+            Some("method `exp`"),
+        ),
+        (
+            "&mut Self",
+            "fn good(mut x: Float) -> Bool { x.exp() }",
+            None,
+        ),
+        (
+            "&mut Self",
+            "fn bad(mut x: Float{it > 0.0}) -> Bool { x.exp() }",
+            Some("method `exp`"),
+        ),
+    ] {
+        let mut checker = TypeChecker::new_with_core(float_method_metadata(receiver, "Bool"));
+        checker.register_primitives();
+        let errors = check(&mut checker, source);
+        match expected {
+            None => assert!(errors.is_empty(), "{source}: {errors:?}"),
+            Some(name) => assert!(
+                errors.iter().any(|e| e.contains(name)),
+                "{source}: {errors:?}"
+            ),
+        }
+    }
+}
+
 #[test]
 fn absent_scalar_methods_fail_in_source_and_both_metadata_modes() {
     let meta = Arc::new(CoreMetadata::default());

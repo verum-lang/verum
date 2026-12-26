@@ -17801,6 +17801,11 @@ impl TypeChecker {
         // This reduces hardcoded stdlib knowledge in the compiler.
         // ============================================================
         {
+            // A refinement has no method catalogue of its own. Demand the
+            // carrier's declarations even on the first call in a narrowed
+            // branch. Keep recv_ty intact for applicability and unification,
+            // in particular for mutable and refinement-specific receivers.
+            let lookup_ty = recv_ty.base();
             // Skip the early-inherent lookup when the receiver's head is a
             // bounded type parameter (HKT or otherwise) — inherent methods
             // don't make sense on an abstract type variable, and querying by
@@ -17809,7 +17814,7 @@ impl TypeChecker {
             // fall through to the bound-first dispatch below, which consults
             // the variable's protocol bounds and returns the correct method.
             let is_type_param = {
-                let head_name: Option<verum_common::Text> = match &recv_ty {
+                let head_name: Option<verum_common::Text> = match lookup_ty {
                     Type::Var(_) => None, // handled below
                     Type::TypeApp { constructor, .. } => match &**constructor {
                         Type::Var(_) => None, // handled below
@@ -17847,7 +17852,7 @@ impl TypeChecker {
                         )
                     })
                     .unwrap_or(false);
-                match &recv_ty {
+                match lookup_ty {
                     Type::Var(_) => true,
                     Type::TypeApp { constructor, .. } => {
                         matches!(&**constructor, Type::Var(_))
@@ -17859,14 +17864,14 @@ impl TypeChecker {
             let early_type_name: Option<verum_common::Text> = if is_type_param {
                 None
             } else {
-                match &recv_ty {
+                match lookup_ty {
                     // A builtin value has no TypeDecl, but its declared inherent
                     // methods have the same priority over protocol defaults.
                     Type::Int | Type::Float | Type::Bool | Type::Char | Type::Text =>
-                        self.get_type_name(recv_ty),
+                        self.get_type_name(lookup_ty),
                     // A slice has a structural method catalogue. Its own
                     // declaration takes precedence over a protocol member.
-                    Type::Slice { .. } => self.get_exact_type_name(recv_ty),
+                    Type::Slice { .. } => self.get_exact_type_name(lookup_ty),
                     Type::Generic { name, .. } => Some(name.clone()),
                     Type::Named { path, .. } => Some(self.path_to_string(path)),
                     // A STRUCTURAL variant still has a nominal name, and
@@ -17896,10 +17901,10 @@ impl TypeChecker {
                     // already uses for the same purpose — signature to
                     // nominal name, with the relaxed spelling as the
                     // fallback for payload drift.
-                    Type::Variant(_) => Self::variant_type_signature(&recv_ty)
+                    Type::Variant(_) => Self::variant_type_signature(lookup_ty)
                         .and_then(|sig| self.variant_type_names.get(&sig).cloned())
                         .or_else(|| {
-                            Self::variant_type_signature_relaxed(&recv_ty)
+                            Self::variant_type_signature_relaxed(lookup_ty)
                                 .and_then(|sig| self.variant_type_names.get(&sig).cloned())
                         }),
                     _ => None,
@@ -17958,7 +17963,7 @@ impl TypeChecker {
                     scheme_opt.map(|scheme| -> Result<Option<_>> {
                         // The same cache also holds protocol-only candidates.
                         // Leave these to protocol selection and its obligations.
-                        if matches!(recv_ty, Type::Slice { .. })
+                        if matches!(lookup_ty, Type::Slice { .. })
                             && !(scheme.declared_inherent && scheme.callable_source.as_ref()
                                 .is_some_and(|(_, declaration)| declaration.is_method() && !declaration.span.is_empty()))
                         {
@@ -18080,7 +18085,7 @@ impl TypeChecker {
                     {
                         if args.len() == params.len() {
                             // Extract receiver type args for binding
-                            let receiver_type_args: List<Type> = match &recv_ty {
+                            let receiver_type_args: List<Type> = match lookup_ty {
                                 Type::Named { args, .. } | Type::Generic { args, .. } => {
                                     args.clone()
                                 }
