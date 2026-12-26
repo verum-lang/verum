@@ -1561,6 +1561,11 @@ fn dispatch_until_return_inner(
             // Checking the actual frame avoids guessing an owner from a call name.
             if !checked {
                 validate_frame_parameter_convention(state)?;
+                // Only a freshly validated frame can enter a prepared region.
+                // A guard failure leaves its first opcode charged and pending.
+                if pc == 0 && scalar_runs && handlers::iteration::run(state, func_id) {
+                    continue;
+                }
             }
 
             // Refresh cached function bytecode slice only when the active function changes.

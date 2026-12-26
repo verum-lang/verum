@@ -200,6 +200,37 @@ bytecode, compiled trace, speculative branch or cache of raw pointers here.
 Relevant controls cover [fallthrough and traps](../../crates/verum_vbc/tests/scalar_run.rs)
 and [outer dispatch and cancellation](../../crates/verum_vbc/tests/scalar_entry.rs).
 
+### What can be prepared once for a verified body?
+
+The [entry planner](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/iteration.rs)
+looks at the selected function after parameter validation. It recognizes two
+fields of the same receiver, an ordered integer comparison and a conditional
+branch. On fallthrough it can forward up to six additional reads, copies,
+moves or literals. Preparation stops at the first unsupported boundary.
+Call target selection and every subsequent write to a field remain with
+the ordinary handlers. There is no dependency on a type or method name.
+
+The plan stores register numbers, field indices, immediate values and wire
+offsets. It belongs to one immutable module and one verified function ID.
+The lazy table has 64 slots. A collision can forgo preparation. It cannot
+select another function's plan. Admission of a different image clears the
+table. The plan confers no authority to read memory.
+
+Each execution borrows the live record and checks the two field slots again
+before writing any destination. A register reference must point into an
+earlier frame and have a live generation. A mutable interior, bridge, exported
+backing slot or nested reference needs normal resolution. Aliasing the owner,
+encountering a non-inline integer, entering a limited operand envelope or
+approaching an observable boundary also keeps the original path. No borrowed
+address outlives the reads. Successful execution charges the selected path,
+writes all observable registers and resumes at the original successor PC.
+
+The [receiver tests](../../crates/verum_vbc/tests/direct_field_access.rs)
+change carriers at the same read site. The [region tests](../../crates/verum_vbc/tests/iteration_region.rs)
+compare both branch directions with counted execution. The
+[entry tests](../../crates/verum_vbc/tests/interpreter/iteration.rs)
+also require successful entry and rejection after a change of authority.
+
 ## What can sibling modules share?
 
 The interpreter's [project pipeline](../../crates/verum_compiler/src/pipeline/compile_orchestration.rs)

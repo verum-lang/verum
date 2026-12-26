@@ -60,10 +60,12 @@ pub(super) struct Sites {
     active: bool,
     cache: List<Maybe<(Site, Maybe<Plan>)>>,
     pending: Maybe<Ticket>,
+    pub(super) iterations: super::dispatch_table::handlers::iteration::Cache,
 }
 
 impl Sites {
     pub(super) fn admit(&mut self, module: &Arc<VbcModule>, verified: usize) {
+        self.iterations = Default::default();
         self.module = Arc::downgrade(module);
         self.verified = verified;
     }
@@ -115,6 +117,10 @@ impl Sites {
         }
         None
     }
+}
+
+pub(super) fn verified_entry(state: &InterpreterState, function: FunctionId) -> bool {
+    (function.0 as usize) < state.transient.verified && eligible(state)
 }
 
 fn eligible(state: &InterpreterState) -> bool {
