@@ -58,7 +58,8 @@ fn tq_law_into_option_iff_success() {
 @test
 fn tq_law_into_option_roundtrip_int() {
     let values = [0, 1, -5, 999, 1_000_000];
-    for &v in values.iter() {
+    for i in 0..values.len() {
+        let v = values[i];
         let s: StealResult<Int> = StealResult.Success(v);
         match s.into_option() {
             Maybe.Some(got) => assert_eq(got, v),

@@ -64,7 +64,7 @@ fn tq_it_count_successful_steals() {
 
     // sum the stolen values via into_option (consume copies)
     let values = [10, 0, 20, 0, 30];
-    for &v in values.iter() { sum = sum + v; }
+    for i in 0..values.len() { sum = sum + values[i]; }
     assert_eq(sum, 60);
 }
 
