@@ -1,0 +1,59 @@
+// =============================================================================
+// core-tests/term/app/command/unit_test.vr
+// =============================================================================
+//
+// `core/term/app/command.vr` and its top-level re-exports in `core/term/mod.vr`
+// (T0930): `Command`, `AppFuture`, `none`, `perform`, `task`, `batch`,
+// `sequence`, `tick`, `quit`.
+// =============================================================================
+
+mount core.term.{
+    Command, AppFuture,
+    none, perform, task, batch, sequence, tick, quit,
+};
+mount core.time.Duration;
+
+type TestMsg is
+    | Ping
+    | Pong;
+
+fn make_ping() -> TestMsg { TestMsg.Ping }
+fn make_pong() -> TestMsg { TestMsg.Pong }
+
+@test
+fn test_command_none_is_noop() {
+    let cmd: Command<TestMsg> = none();
+    assert(cmd.is_noop());
+    assert(cmd is Command.Noop);
+}
+
+@test
+fn test_command_quit_variant() {
+    let cmd: Command<TestMsg> = quit();
+    assert(!cmd.is_noop());
+    assert(cmd is Command.Quit);
+}
+
+@test
+fn test_command_perform_and_tick_variants() {
+    let p: Command<TestMsg> = perform(make_ping);
+    assert(p is Command.Perform(_));
+
+    let t: Command<TestMsg> = tick(Duration.from_millis(50), make_pong);
+    assert(t is Command.Tick(_, _));
+}
+
+@test
+fn test_command_batch_and_sequence_combinators() {
+    let b: Command<TestMsg> = batch([none(), quit()]);
+    assert(b is Command.Batch(_));
+
+    let s: Command<TestMsg> = sequence([perform(make_ping), quit()]);
+    assert(s is Command.Sequence(_));
+
+    let absorbed = none<TestMsg>().and(quit());
+    assert(absorbed is Command.Quit);
+
+    let chained = quit<TestMsg>().then(none());
+    assert(chained is Command.Quit);
+}

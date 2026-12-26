@@ -159,7 +159,8 @@ public mount .widget.{
 
 // Layer 6: App
 public mount .app.{
-    Model, Command, AppMessage, Subscription, run, run_async,
+    Model, AppFuture, Command, AppMessage, Subscription, run, run_async,
+    none, perform, task, batch, sequence, tick, quit,
     confirm, select, input, multi_select, password,
     SemanticZone, write_semantic_zone,
 };

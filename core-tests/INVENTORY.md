@@ -1222,6 +1222,7 @@ unexpected HEAD move.
 | `term/render/viewport` | 104 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
 | `term/widget/canvas` | 117 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
 | `term/widget/dialog` | 58 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
+| `term/app/command` | 59 | 0 | 0 | 0 | **stable** — T0930 pins top-level `core.term.{Command, AppFuture, none, perform, task, batch, sequence, tick, quit}` re-exports and combinator behavior. |
 | `term/widget/list` | 112 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
 | `term/widget/notification` | 69 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
 | `term/widget/split` | 37 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
