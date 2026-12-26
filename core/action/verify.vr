@@ -79,10 +79,10 @@ public fn verify_epsilon(declared: Primitive, observed: Enactment) -> AuditVerdi
 }
 
 public type ConsistencyReport is {
-    epsilon: Text,
-    declared_count: Int,
-    consistent_count: Int,
-    divergent_count: Int,
+    public epsilon: Text,
+    public declared_count: Int,
+    public consistent_count: Int,
+    public divergent_count: Int,
 };
 
 public fn gauge_consistency(
