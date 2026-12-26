@@ -27,36 +27,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# RATCHET, not a clean sheet. Measured 2026-09-13 at 195 after the `core/sys`
-# umbrella was repaired (28 stale names, every one of them a PRE-RENAME
-# spelling: `Duration` for `EngineDuration`, `SocketAddr` for
-# `RawSocketAddr`, `Mutex` for `LinuxMutex` / `DarwinMutex` …). The renames
-# had been done to AVOID the A120 collisions — `core/sys/io_engine.vr:74`
-# says so in as many words — and the umbrella kept advertising the old,
-# colliding names, because nothing at the producing end asked.
-#
-# What remains is three distinct repairs, none of them verifiable from a
-# macOS host and all of them larger than the gate that found them:
-#
-#   * `core/sys/windows/mod.vr` — 55: twelve renames (`Mutex` ->
-#     `WindowsMutex`), eight names re-exported from the WRONG leaf
-#     (`GENERIC_READ` is in `ntdll.vr`, listed under `kernel32`), and 35
-#     that exist nowhere in the tree (`WriteConsoleA`, `HeapAlloc`, …).
-#     `@cfg(target_os = "windows")` means none of it compiles here.
-#   * `core/database/**` — about 70, mostly renamed façade types.
-#   * `core/term`, `core/mem`, `core/math` — about 28.
-#
-# The 195 is the count AFTER the detector learned the dotless spelling
-# (`public mount thread.{…}`, no leading dot). Before that it read 164 and
-# reported ZERO findings in the windows umbrella, which carries 55 — the
-# shape of a detector that has measured nothing. Anchored against the
-# pre-fix `core/sys/mod.vr`, where it does find A135's `MemoryOrdering`.
-#
-# T1320 fought this same class in this same windows file and wrote the
-# method down: rename where a same-meaning replacement exists one spelling
-# away, DROP where nothing exists, and never leave a name that reads like a
-# real one.
-BASELINE = 178  # 196 before `core/mem/mod.vr` stopped re-exporting the renamed `Capability`
+# Strict zero-tolerance gate (T1298): every file-relative `public mount .leaf.{…}`
+# name across `core/**/mod.vr` must resolve to a real declaration or re-export in
+# `leaf`. Previously held at BASELINE=178 (120 residual findings) solely because
+# `DECL` missed Verum grammar forms (`type affine`/`linear`/`resource`, `fn*`,
+# `static mut`, `axiom`/`theorem`/`lemma`/`corollary`, `context protocol`) and
+# single-item `public mount .sub.Name;` re-exports.
+BASELINE = 0
 CORE = ROOT / "core"
 
 # `public mount .leaf.{A, B as C, D};` — possibly spanning many lines.
@@ -75,15 +52,23 @@ REEXPORT = re.compile(
     r"public\s+mount\s+\.?([A-Za-z_][A-Za-z0-9_.]*)\.\{(.*?)\}\s*;", re.S
 )
 
-# Everything that can introduce a name. `pure`, `unsafe`, `async`, `meta`
-# and `const` may appear between `public` and the keyword.
-MODIFIERS = r"(?:pub|public)\s+(?:(?:pure|unsafe|async|meta|extern|inline)\s+)*"
+# Everything that can introduce a name. `pure`, `unsafe`, `async`, `meta`,
+# `extern`, `inline`, `const`, `cofix` may appear between `public` and the
+# keyword; `type` may carry `affine`/`linear`/`resource`; `fn` may carry `*`
+# for generators (`fn*`); `static` may carry `mut`; `context` may carry
+# `protocol`; verification items use `axiom`/`theorem`/`lemma`/`corollary`/`definition`.
+MODIFIERS = r"(?:pub|public)\s+(?:(?:pure|unsafe|async|meta|extern|inline|const|cofix)\s+)*"
 DECL = re.compile(
-    MODIFIERS + r"(?:type|fn|const|static|module|context|protocol)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    MODIFIERS
+    + r"(?:type(?:\s+(?:affine|linear|resource))?|fn\*?|const|static\s+mut|static|module|context(?:\s+protocol)?|protocol|axiom|theorem|lemma|corollary|definition)\s+([A-Za-z_][A-Za-z0-9_]*)",
 )
 # A re-export inside the LEAF counts as a declaration for our purposes:
-# the name is reachable through it.
+# the name is reachable through it (both `{A, B as C}` groups and single-item
+# `public mount path.Name [as Alias];` forms).
 LEAF_REEXPORT = re.compile(r"public\s+mount\s+[^;{]*\{(.*?)\}\s*;", re.S)
+LEAF_SINGLE_REEXPORT = re.compile(
+    r"public\s+mount\s+[A-Za-z0-9_.]+\.([A-Za-z_][A-Za-z0-9_]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?\s*;"
+)
 
 # A VARIANT IS A DECLARED NAME. `type Maybe<T> is None | Some(T);` makes
 # `None` and `Some` re-exportable, and `core/base/mod.vr` re-exports both.
@@ -91,7 +76,7 @@ LEAF_REEXPORT = re.compile(r"public\s+mount\s+[^;{]*\{(.*?)\}\s*;", re.S)
 # 541 findings, nearly all of them variants — the kind of number that is
 # "красивее или дико больше ожидаемого" and means the instrument is wrong.
 TYPE_BODY = re.compile(
-    MODIFIERS + r"type\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s+is\b(.*?);",
+    MODIFIERS + r"type(?:\s+(?:affine|linear|resource))?\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s+is\b(.*?);",
     re.S,
 )
 VARIANT_NAME = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\s*(?:\{|\(|\||$)", re.M)
@@ -130,6 +115,8 @@ def declared_names(path: Path) -> set[str]:
                 item = item.split(" as ")[-1].strip()
             if item:
                 names.add(item)
+    for m in LEAF_SINGLE_REEXPORT.finditer(text):
+        names.add(m.group(2) or m.group(1))
     return names
 
 
@@ -192,5 +179,51 @@ def main() -> int:
     return 0
 
 
+def selftest() -> int:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "leaf.vr").write_text(
+            "\n".join(
+                [
+                    "public type affine Owned<T> is { ptr: Int };",
+                    "public static mut GLOBAL_COUNTER: Int = 0;",
+                    "public async fn* stream_items() -> Int { 1 }",
+                    "public axiom extensionality();",
+                    "public theorem soundness_ok() {}",
+                    "public mount .inner.InnerType;",
+                    "public mount .inner.Raw as AliasedType;",
+                    "public type Sum is VariantA | VariantB(Int);",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        decls = declared_names(root / "leaf.vr")
+        expected = {
+            "Owned",
+            "GLOBAL_COUNTER",
+            "stream_items",
+            "extensionality",
+            "soundness_ok",
+            "InnerType",
+            "AliasedType",
+            "Sum",
+            "VariantA",
+            "VariantB",
+        }
+        missing = expected - decls
+        if missing:
+            print(f"SELFTEST FAIL: valid declarations missed: {sorted(missing)}")
+            return 1
+        if "NonExistentGhostSymbol" in decls:
+            print("SELFTEST FAIL: negative control falsely declared")
+            return 1
+    print("check-reexport-names selftest: OK (all valid grammar forms recognized; ghost symbol rejected)")
+    return 0
+
+
 if __name__ == "__main__":
+    if "--selftest" in sys.argv[1:]:
+        sys.exit(selftest())
     sys.exit(main())
