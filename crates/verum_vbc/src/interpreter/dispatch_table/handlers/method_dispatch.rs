@@ -12,6 +12,7 @@ use super::super::DispatchResult;
 use crate::instruction::{Reg, RegRange};
 use crate::interpreter::error::{InterpreterError, InterpreterResult};
 use crate::interpreter::heap;
+use crate::interpreter::stack::WitnessTable;
 use crate::interpreter::state::GeneratorId;
 use crate::interpreter::state::InterpreterState;
 use crate::module::FunctionId;
@@ -21,7 +22,8 @@ use crate::value::{Capabilities, ThinRef};
 use verum_common::well_known_types::WellKnownType as WKT;
 
 // Re-import bytecode I/O functions
-use super::bytecode_io::{read_operand, read_reg, read_reg_range};
+use super::bytecode_io::{read_operand_group, read_type_ref, read_u8};
+use crate::interpreter::bound_cache::prefix::{Plan, Site};
 
 // Re-import string helper functions
 use super::string_helpers::{
@@ -445,45 +447,16 @@ struct DeclaredNumericMethod {
     float_self: bool,
 }
 
-fn declared_instance_method<'a>(
-    state: &'a InterpreterState,
-    method: &str,
-    argument_count: u8,
-) -> Option<(FunctionId, &'a crate::module::FunctionDescriptor)> {
-    // Source modules can retain the local name on disk and its owner in a
-    // separate field. Both forms must identify the same declaration exactly.
-    let (type_name, member) = method.rsplit_once('.')?;
-    let local_name = type_name.rsplit_once('.').map(|(_, leaf)| format!("{leaf}.{member}"));
-    let mut candidates = state.module.functions_named(method)
-        .chain(local_name.as_deref().into_iter().flat_map(|key| state.module.functions_named(key)))
-        .filter(|(_, function)| {
-            let Some(stored) = state.module.get_string(function.name) else { return false };
-            let origin = function.origin_module.and_then(|id| state.module.get_string(id))
-                .unwrap_or(&state.module.name);
-            stored == method || verum_common::qualified_name::is_qualified_module_name(origin, stored, method)
-        }).filter(|(_, function)| function.has_source_body && function.bytecode_length > 0
-            && function.params.len() == usize::from(argument_count) + 1);
-    let (fid, function) = candidates.next()?;
-    if candidates.any(|(other, _)| other != fid) {
-        return None;
-    }
-    let parameter = function.params.first()?;
-    if state.module.get_string(parameter.name) != Some("self") {
-        return None;
-    }
-    Some((fid, function))
-}
-
 fn declared_numeric_method(
-    state: &InterpreterState,
+    state: &mut InterpreterState,
     receiver: &Value,
-    method: &str,
+    selector: StringId,
     argument_count: u8,
 ) -> Option<DeclaredNumericMethod> {
     if !(receiver.is_int() || receiver.is_float() || is_cbgr_ref(receiver)) {
         return None;
     }
-    let (fid, function) = declared_instance_method(state, method, argument_count)?;
+    let (fid, function) = state.bound_cache.declared_instance(&state.module, selector, argument_count)?;
     let parameter = function.params.first()?;
     let (receiver_type, borrows_self) = match &parameter.type_ref {
         crate::types::TypeRef::Reference { inner, .. } => (inner.as_ref(), true),
@@ -747,13 +720,54 @@ fn checked_set_operand_ptr(other_val: Value, op: &'static str) -> InterpreterRes
 pub(in super::super) fn handle_call_method(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    handle_bound_method(state, None, None)
+    read_method_call(state, None, None, None)
 }
 
+/// Decode the binding and its adjacent CallM as one dispatch. A cached plan
+/// resumes at the same PC as a complete decode, even on a later frame error.
 pub(super) fn handle_bound_method(
+    state: &mut InterpreterState,
+    protocol_binding: bool,
+) -> InterpreterResult<DispatchResult> {
+    let mut site = Site::current(state, protocol_binding);
+    if let Some(key) = site
+        && let Some(plan) = state.bound_cache.prefix(&state.module, key)
+    {
+        state.set_pc(plan.resume);
+        let receiver = state.get_reg(plan.receiver);
+        return enter_planned_method(state, receiver, plan);
+    }
+    let ty = read_type_ref(state)?;
+    site = site.filter(|_| Site::accepts(&ty));
+    let receiver = state.resolve_generic_witness(&ty)?;
+    let protocol = if protocol_binding {
+        let application = read_type_ref(state)?;
+        site = site.filter(|_| Site::accepts(&application));
+        Some(state.resolve_generic_witness(&application)?)
+    } else {
+        None
+    };
+    if read_u8(state)? != crate::instruction::Opcode::CallM.to_byte() {
+        return Err(InterpreterError::Panic {
+            message: "receiver declaration must immediately precede a method call".into(),
+        });
+    }
+    read_method_call(state, Some(receiver), protocol, site)
+}
+
+struct MethodOperands {
+    instruction_pc: u32,
+    dst: Reg,
+    receiver_reg: Reg,
+    method_id: u32,
+    args: RegRange,
+}
+
+fn read_method_call(
     state: &mut InterpreterState,
     declared_receiver: Option<crate::types::TypeRef>,
     declared_protocol: Option<crate::types::TypeRef>,
+    site: Option<Site>,
 ) -> InterpreterResult<DispatchResult> {
     // Where this INSTRUCTION begins — one byte back, because the
     // dispatch loop has already consumed the opcode byte. The Deref
@@ -765,16 +779,22 @@ pub(super) fn handle_bound_method(
     // an operand as an opcode; that mistake announces itself as an
     // unimplemented sub-opcode from an unrelated family.
     let instruction_pc = state.pc().saturating_sub(1);
-    let dst = read_reg(state)?;
-    let receiver_reg = read_reg(state)?;
-    let method_id = read_operand(state, crate::bytecode::decode_call_target)?;
-    let args = read_reg_range(state)?;
+    let call = read_operand_group(state, |bytes, next, operand| {
+        let dst = crate::encoding::decode_reg(bytes, next)?;
+        *operand = *next;
+        let receiver_reg = crate::encoding::decode_reg(bytes, next)?;
+        *operand = *next;
+        let method_id = crate::bytecode::decode_call_target(bytes, next)?;
+        *operand = *next;
+        let args = crate::encoding::decode_reg_range(bytes, next)?;
+        Ok(MethodOperands { instruction_pc, dst, receiver_reg, method_id, args })
+    })?;
     if state.method_profile.is_some() {
-        return state.profile_method_dispatch(instruction_pc, StringId(method_id), |state| {
-            execute_method_call(state, declared_receiver, declared_protocol, instruction_pc, dst, receiver_reg, method_id, args)
+        return state.profile_method_dispatch(instruction_pc, StringId(call.method_id), |state| {
+            execute_method_call(state, declared_receiver, declared_protocol, call, None)
         });
     }
-    execute_method_call(state, declared_receiver, declared_protocol, instruction_pc, dst, receiver_reg, method_id, args)
+    execute_method_call(state, declared_receiver, declared_protocol, call, site)
 }
 
 /// Pass an existing place through, or borrow the actual caller slot holding
@@ -809,6 +829,32 @@ pub(super) fn enter_resolved_method(
     dst: Reg,
     witnesses: Option<Box<[crate::types::TypeRef]>>,
 ) -> InterpreterResult<DispatchResult> {
+    enter_method_frame(
+        state, target, receiver, receiver_reg, args, dst, witnesses.map(WitnessTable::Owned),
+    )
+}
+
+fn enter_planned_method(
+    state: &mut InterpreterState,
+    receiver: Value,
+    plan: Plan,
+) -> InterpreterResult<DispatchResult> {
+    enter_method_frame(
+        state, plan.target, receiver, plan.receiver, plan.args, plan.dst,
+        plan.witnesses.map(WitnessTable::Shared),
+    )
+}
+
+/// Recheck the live receiver and install a fresh frame on every path.
+fn enter_method_frame(
+    state: &mut InterpreterState,
+    target: FunctionId,
+    receiver: Value,
+    receiver_reg: Reg,
+    args: RegRange,
+    dst: Reg,
+    witnesses: Option<WitnessTable>,
+) -> InterpreterResult<DispatchResult> {
     let function = state.module.get_function(target)
         .ok_or(InterpreterError::FunctionNotFound(target))?;
     let reg_count = function.register_count;
@@ -825,7 +871,7 @@ pub(super) fn enter_resolved_method(
     let base = state.call_stack.push_frame(target, reg_count, state.pc(), dst)?;
     state.registers.push_frame(reg_count);
     if let Some(witnesses) = witnesses {
-        state.call_stack.set_generic_witnesses(witnesses);
+        state.call_stack.attach_witnesses(witnesses);
     }
     if takes_self {
         state.registers.set(base, Reg(0), self_value);
@@ -843,12 +889,10 @@ fn execute_method_call(
     state: &mut InterpreterState,
     declared_receiver: Option<crate::types::TypeRef>,
     declared_protocol: Option<crate::types::TypeRef>,
-    instruction_pc: u32,
-    dst: Reg,
-    receiver_reg: Reg,
-    method_id: u32,
-    args: RegRange,
+    call: MethodOperands,
+    mut site: Option<Site>,
 ) -> InterpreterResult<DispatchResult> {
+    let MethodOperands { instruction_pc, dst, receiver_reg, method_id, args } = call;
     // T1183: a Deref hop at the foot of this function rewound here after
     // staging the unwrapped value. Take it INSTEAD of reading the
     // register — the register belongs to the caller's variable, and
@@ -880,6 +924,8 @@ fn execute_method_call(
     }
     let (declared_receiver, declared_protocol) =
         if let Some(object) = declared_receiver.as_ref().and_then(|ty| state.module.object_method_receiver(ty, StringId(method_id))) {
+            // The same site can open a different runtime object next time.
+            site = None;
             let invalid = |message| InterpreterError::InvalidBytecode { pc: instruction_pc as usize, message };
             let protocol = state.module.object_member_application(object, StringId(method_id), declared_protocol.as_ref())
                 .map_err(invalid)?;
@@ -901,6 +947,21 @@ fn execute_method_call(
         if let Some((target, arguments)) = state.bound_cache.dispatch(
             &state.module, application, method, args.count, declared_protocol.as_ref(), witnesses,
         ).map_err(|message| InterpreterError::InvalidBytecode { pc: instruction_pc as usize, message })? {
+            if let Some(key) = site
+                && Plan::accepts(&arguments)
+            {
+                let plan = Plan {
+                    target,
+                    resume: state.pc(),
+                    receiver: receiver_reg,
+                    args,
+                    dst,
+                    witnesses: (!arguments.is_empty()).then(|| arguments.into()),
+                };
+                let result = enter_planned_method(state, receiver, plan.clone())?;
+                state.bound_cache.record_prefix(&state.module, key, plan);
+                return Ok(result);
+            }
             return enter_resolved_method(state, target, receiver, receiver_reg, args, dst,
                 (!arguments.is_empty()).then(|| arguments.into_boxed_slice()));
         }
@@ -1010,7 +1071,7 @@ fn execute_method_call(
     // probe and its exclusive projection must inspect the same key/value pair.
     if matches!(bare_method_name.as_str(), "is_occupied_at" | "occupied_pair_at_mut")
         && args.count == 1
-        && let Some((_, method)) = declared_instance_method(state, &method_name, args.count)
+        && let Some((_, method)) = state.bound_cache.declared_instance(&state.module, StringId(method_id), args.count)
         && method.parent_type.is_some_and(|id| state.module.declared_runtime_carrier(id) == Some(WKT::Map))
         && let place = resolve_receiver_place(state, receiver)?.into_record(state)?
         && super::flat_map::FlatMap::is_carrier(state, place.value)
@@ -1255,7 +1316,7 @@ fn execute_method_call(
         }
     }
 
-    let declared_numeric = declared_numeric_method(state, &receiver, &method_name, args.count);
+    let declared_numeric = declared_numeric_method(state, &receiver, StringId(method_id), args.count);
     if let Some(target) = declared_numeric
         && (target.borrows_self || !is_cbgr_ref(&receiver))
     {
@@ -1426,7 +1487,7 @@ fn execute_method_call(
     // after the established unwrap has exposed an actual numeric value, so a
     // returned ThinRef or tracked interior pointer cannot bypass its body.
     let declared_numeric = declared_numeric.or_else(|| {
-        declared_numeric_method(state, &dispatch_receiver, &method_name, args.count)
+        declared_numeric_method(state, &dispatch_receiver, StringId(method_id), args.count)
     });
     if let Some(target) = declared_numeric
         && (dispatch_receiver.is_int() || dispatch_receiver.is_float())
@@ -1451,7 +1512,7 @@ fn execute_method_call(
             && state.heap.contains(dispatch_receiver.as_ptr())
             && is_heap_string(&dispatch_receiver));
     if text_receiver
-        && let Some((target, function)) = declared_instance_method(state, &method_name, args.count)
+        && let Some((target, function)) = state.bound_cache.declared_instance(&state.module, StringId(method_id), args.count)
         && function.source_mutates(&state.module, TypeId::TEXT)
     {
         let witness = take_witness(&state.module, target)?;
@@ -2089,7 +2150,7 @@ fn execute_method_call(
     // A raw array operation has only the storage and cannot implement those
     // semantics (for example, a user-defined additive identity or formatter).
     if dispatch_receiver.is_regular_ptr()
-        && let Some((target, function)) = declared_instance_method(state, &method_name, args.count)
+        && let Some((target, function)) = state.bound_cache.declared_instance(&state.module, StringId(method_id), args.count)
         && function.has_definition()
         && function.parent_type.and_then(|id| state.module.declared_runtime_carrier(id))
             == Some(WKT::List)

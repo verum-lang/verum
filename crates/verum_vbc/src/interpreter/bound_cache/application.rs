@@ -3,38 +3,20 @@
 //! a miss, never a change in the selected implementation. No recursive type
 //! comparison, hashing or cloning is performed on unbounded user input.
 use super::{FunctionId, Maybe, StringId, TypeId, TypeRef};
+use crate::interpreter::stack::ConcreteArguments;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Arguments {
-    Empty,
-    One(TypeId),
-    Two([TypeId; 2]),
-}
-
-impl Arguments {
-    fn concrete(args: &[TypeRef]) -> Maybe<Self> {
-        use TypeRef::Concrete;
-        match args {
-            [] => Some(Self::Empty),
-            [Concrete(a)] => Some(Self::One(*a)),
-            [Concrete(a), Concrete(b)] => Some(Self::Two([*a, *b])),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Nominal {
+pub(super) enum Nominal {
     Concrete(TypeId),
-    Applied(TypeId, Arguments),
+    Applied(TypeId, ConcreteArguments),
 }
 
 impl Nominal {
-    fn closed(ty: &TypeRef) -> Maybe<Self> {
+    pub(super) fn closed(ty: &TypeRef) -> Maybe<Self> {
         match ty {
             TypeRef::Concrete(id) => Some(Self::Concrete(*id)),
             TypeRef::Instantiated { base, args } => {
-                Some(Self::Applied(*base, Arguments::concrete(args)?))
+                Some(Self::Applied(*base, ConcreteArguments::from_witnesses(args)?))
             }
             _ => None,
         }
@@ -47,7 +29,7 @@ pub(super) struct Application {
     selector: StringId,
     arity: u8,
     protocol: Maybe<Nominal>,
-    witnesses: Arguments,
+    witnesses: ConcreteArguments,
 }
 
 impl Application {
@@ -66,7 +48,7 @@ impl Application {
                 Some(ty) => Some(Nominal::closed(ty)?),
                 None => None,
             },
-            witnesses: Arguments::concrete(witnesses)?,
+            witnesses: ConcreteArguments::from_witnesses(witnesses)?,
         })
     }
 
@@ -84,7 +66,7 @@ pub(super) struct Specialization {
     pub(super) target: FunctionId,
     // These are the resolver's *output* arguments in declaration order.
     // They need not be the inputs or even have the same arity.
-    arguments: Arguments,
+    arguments: ConcreteArguments,
 }
 
 impl Specialization {
@@ -92,15 +74,15 @@ impl Specialization {
         Some(Self {
             key,
             target,
-            arguments: Arguments::concrete(args)?,
+            arguments: ConcreteArguments::from_witnesses(args)?,
         })
     }
 
     pub(super) fn arguments(&self) -> impl ExactSizeIterator<Item = TypeRef> {
         let ids: &[TypeId] = match &self.arguments {
-            Arguments::Empty => &[],
-            Arguments::One(a) => std::slice::from_ref(a),
-            Arguments::Two(ids) => ids,
+            ConcreteArguments::Empty => &[],
+            ConcreteArguments::One(a) => std::slice::from_ref(a),
+            ConcreteArguments::Two(ids) => ids,
         };
         ids.iter().copied().map(TypeRef::Concrete)
     }

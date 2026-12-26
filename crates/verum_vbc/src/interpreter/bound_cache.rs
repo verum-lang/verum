@@ -1,5 +1,7 @@
 //! Per-VM protocol declarations and resolved calls for closed type applications.
 mod application;
+mod instance;
+pub(super) mod prefix;
 
 use crate::module::BoundMethodResult;
 use crate::types::{ProtocolId, StringId, TypeId, TypeRef};
@@ -69,6 +71,8 @@ pub(super) struct BoundCache {
     slots: List<Maybe<(Key, FunctionId)>>,
     members: List<Maybe<Member>>,
     applications: List<Maybe<Specialization>>,
+    instances: List<Maybe<instance::Instance>>,
+    prefixes: List<Maybe<(prefix::Site, prefix::Plan)>>,
     #[cfg(test)]
     application_hits: usize,
     #[cfg(test)]
@@ -92,6 +96,8 @@ impl BoundCache {
             self.slots.clear();
             self.members.clear();
             self.applications.clear();
+            self.instances.clear();
+            self.prefixes.clear();
             self.owner = Arc::downgrade(module);
         }
     }

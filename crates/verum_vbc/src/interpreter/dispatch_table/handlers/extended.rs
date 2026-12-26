@@ -645,16 +645,7 @@ pub(in super::super) fn handle_extended(
             Ok(DispatchResult::Continue)
         }
         Some(binding @ (ExtendedSubOpcode::BindMethodReceiver | ExtendedSubOpcode::BindProtocolReceiver)) => {
-            let ty = super::bytecode_io::read_type_ref(state)?;
-            let receiver = state.resolve_generic_witness(&ty)?;
-            let protocol = if binding == ExtendedSubOpcode::BindProtocolReceiver {
-                let application = super::bytecode_io::read_type_ref(state)?;
-                Some(state.resolve_generic_witness(&application)?)
-            } else { None };
-            if read_u8(state)? != Opcode::CallM.to_byte() {
-                return Err(InterpreterError::Panic { message: "receiver declaration must immediately precede a method call".into() });
-            }
-            super::method_dispatch::handle_bound_method(state, Some(receiver), protocol)
+            super::method_dispatch::handle_bound_method(state, binding == ExtendedSubOpcode::BindProtocolReceiver)
         }
         Some(ExtendedSubOpcode::ProvideContextMethods) => super::context::provide_methods(state),
         Some(ExtendedSubOpcode::CallContextMethod) => super::context::call_method(state),

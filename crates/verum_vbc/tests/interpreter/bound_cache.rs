@@ -341,3 +341,82 @@ mod applied {
         assert_eq!(cache.lookup(&image, ordinary), None);
     }
 }
+
+mod instances {
+    use super::*;
+    use crate::module::{FunctionDescriptor, ParamDescriptor};
+
+    fn add(m: &mut VbcModule, owner: &str, name: &str, arity: u8) -> FunctionId {
+        let mut f = FunctionDescriptor::new(m.intern_string(name));
+        f.origin_module = Some(m.intern_string(owner));
+        f.id = FunctionId(m.functions.len() as u32);
+        f.has_source_body = true;
+        for i in 0..=arity {
+            f.params.push(ParamDescriptor {
+                name: m.intern_string(if i == 0 { "self" } else { "value" }),
+                type_ref: TypeRef::Concrete(TypeId::INT),
+                ..Default::default()
+            });
+        }
+        f.bytecode_offset = m.bytecode.len() as u32;
+        crate::bytecode::encode_instruction(&crate::Instruction::RetV, &mut m.bytecode);
+        f.bytecode_length = m.bytecode.len() as u32 - f.bytecode_offset;
+        m.add_function(f)
+    }
+
+    #[test]
+    fn exact_origin_and_arity_survive_positive_and_negative_hits() {
+        let mut m = VbcModule::new("library".into());
+        let first = add(&mut m, "a", "X.n", 0);
+        let second = add(&mut m, "a", "X.n", 1);
+        let third = add(&mut m, "b", "X.n", 1);
+        let a = m.intern_string("a.X.n");
+        let b = m.intern_string("b.X.n");
+        let absent = m.intern_string("other.X.n");
+        let mut m = Arc::new(m);
+        let mut cache = BoundCache::default();
+        for (selector, arity, expected) in [
+            (a, 0, Some(first)),
+            (a, 1, Some(second)),
+            (b, 0, None),
+            (b, 1, Some(third)),
+            (absent, 1, None),
+        ] {
+            for _ in 0..2 {
+                assert_eq!(
+                    cache.declared_instance(&m, selector, arity).map(|r| r.0),
+                    expected
+                );
+            }
+        }
+        let added = add(Arc::make_mut(&mut m), "other", "X.n", 1);
+        assert_eq!(cache.declared_instance(&m, absent, 1).unwrap().0, added);
+        // A full spelling competing with the exact originating module makes
+        // the old answer ambiguous. Do not resurrect it on a second lookup.
+        add(Arc::make_mut(&mut m), "other", "other.X.n", 1);
+        for _ in 0..2 {
+            assert!(cache.declared_instance(&m, absent, 1).is_none());
+        }
+        assert_eq!(cache.instances.iter().flatten().count(), 1);
+    }
+
+    #[test]
+    fn colliding_selectors_never_inherit_a_foreign_declaration() {
+        let mut m = VbcModule::new("library".into());
+        let mut keys = List::new();
+        for i in 0..=SLOTS {
+            let spelling = format!("X.m{i}");
+            let id = add(&mut m, "library", &spelling, 0);
+            keys.push((m.intern_string(&spelling), id));
+        }
+        let m = Arc::new(m);
+        let mut cache = BoundCache::default();
+        for &(selector, id) in keys.iter().chain(keys.iter().rev()) {
+            assert_eq!(cache.declared_instance(&m, selector, 0).unwrap().0, id);
+        }
+        assert_eq!(cache.instances.len(), SLOTS);
+    }
+}
+
+#[path = "method_prefix.rs"]
+mod method_prefix;

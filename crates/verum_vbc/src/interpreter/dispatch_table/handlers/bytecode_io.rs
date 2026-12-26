@@ -28,7 +28,7 @@ pub(super) fn read_operand<T>(
 /// tracks the beginning of the current operand, so a partial decode leaves
 /// the frame and the diagnostic at the same PC as individual reads.
 #[inline(always)]
-fn read_operand_group<T>(
+pub(super) fn read_operand_group<T>(
     state: &mut InterpreterState,
     decode: impl FnOnce(&[u8], &mut usize, &mut usize) -> VbcResult<T>,
 ) -> InterpreterResult<T> {

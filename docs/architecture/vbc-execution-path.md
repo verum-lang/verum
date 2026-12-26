@@ -56,6 +56,20 @@ frame's parameter convention before its first instruction. The instruction
 counter advances in the dispatcher. [Regression tests](../../crates/verum_vbc/tests/interpreter/direct_calls.rs)
 exercise recursion, changing operands, collisions, limits and module edits.
 
+### Which type arguments can a generic call reuse?
+
+At the same byte position, `CallG` can instantiate a different body signature
+on each visit. Its separate 256-slot table compares the ordinary site key
+and the caller's entire ordered list of concrete type IDs. An absent table
+and an empty table are distinct. The fast path accepts at most two input
+IDs and one or two concrete outputs. Other calls still resolve each
+argument before frame entry, including all structured types.
+
+A successful plan stores immutable output witnesses. Each activation owns
+a share until it unwinds. Evicting a plan cannot invalidate a suspended
+frame. Reset also releases witnesses held by interrupted frames and clears
+any method arguments or receiver waiting for the next instruction.
+
 ## What belongs in the compiler?
 
 [Register placement](../../crates/verum_vbc/src/codegen/direct_registers.rs)
@@ -107,8 +121,23 @@ selection is only a hint. Equality compares the whole stored key. The
 accepts concrete IDs and one level of nominal instantiation with up to two
 concrete arguments. An absent protocol, a concrete protocol and an empty
 instantiation are distinct. Nested, open or wider applications and output
-witnesses outside this representation use the normal resolver. Cache
-neither absence nor failure. See [collision and replacement tests](../../crates/verum_vbc/tests/interpreter/bound_cache.rs).
+witnesses outside this representation use the normal resolver. Only
+successful applications enter these tables. See [collision and replacement tests](../../crates/verum_vbc/tests/interpreter/bound_cache.rs).
+
+Two other lookups have narrower contracts.
+
+- The [instance declaration lookup](../../crates/verum_vbc/src/interpreter/bound_cache/instance.rs)
+  remembers whether the original selector and arity identify exactly one
+  declaration in this image. A missing or ambiguous declaration keeps all
+  other dispatch routes available. Numeric receiver checks run on each call.
+- A [bound method prefix](../../crates/verum_vbc/src/interpreter/bound_cache/prefix.rs)
+  can reuse a successful resolution of an adjacent `CallM` when its encoded
+  receiver and optional protocol are closed. The lookup checks the caller,
+  byte position, operand boundary and prefix kind. The current receiver
+  still comes from its register. Dynamic objects, additional method
+  witnesses, dereference retries and method profiling use the resolver.
+  [Prefix tests](../../crates/verum_vbc/tests/interpreter/method_prefix.rs)
+  check changing receivers, operand limits and open substitutions.
 
 ### What must be repeated for each witness?
 
@@ -119,6 +148,13 @@ item against the frontier budget before visiting any child. Otherwise a
 malformed child can change the first error for an already oversized type.
 The [frontier tests](../../crates/verum_vbc/tests/substitution_frontier.rs)
 exercise this ordering, the shared output budget and simultaneous binding.
+
+The runtime borrows the caller's witness table. A root lookup or a compact
+list of up to eight arguments uses declaration order directly. Wider
+composite substitutions index references to the arguments for the duration
+of the operation. [Frame tests](../../crates/verum_vbc/tests/substitution_frame.rs)
+compare these paths with owned substitutions, including sparse binder IDs,
+partial applications, invalid extents and capture under nested binders.
 
 The separate [free-parameter query](../../crates/verum_vbc/src/types.rs)
 follows references, arrays, slices and single arguments directly. Wide
