@@ -49,9 +49,15 @@ fn test_log_record_new() {
 fn test_log_record_builder_chain() {
     let r = LogRecord.new(LogLevel.Warn, "msg".to_text(), [])
         .with_module_path("foo.bar".to_text())
-        .with_file("src/lib.rs".to_text())
-        .with_line(42);
+        .with_file("src/lib.vr".to_text())
+        .with_line(42)
+        .with_field("k".to_text(), "v".to_text());
+    assert_eq(r.level.severity(), LogLevel.Warn.severity());
     assert_eq(r.message, "msg");
+    assert_eq(r.module_path, Maybe.Some("foo.bar".to_text()));
+    assert_eq(r.file, Maybe.Some("src/lib.vr".to_text()));
+    assert_eq(r.line, Maybe.Some(42));
+    assert_eq(r.fields.len(), 1);
 }
 
 fn main() {}

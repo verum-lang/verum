@@ -226,18 +226,18 @@ public fn level_error() -> LogLevel { Error }
 /// timestamps, or structured fields.
 public type LogRecord is {
     /// The severity level.
-    level: LogLevel,
+    public level: LogLevel,
     /// The log message.
-    message: Text,
+    public message: Text,
     /// Structured key/value fields attached to this record.
     /// Empty list when the call site only supplies a level + message.
-    fields: List<(Text, Text)>,
+    public fields: List<(Text, Text)>,
     /// The module path where the log was emitted.
-    module_path: Maybe<Text>,
+    public module_path: Maybe<Text>,
     /// The source file where the log was emitted.
-    file: Maybe<Text>,
+    public file: Maybe<Text>,
     /// The line number where the log was emitted.
-    line: Maybe<Int>,
+    public line: Maybe<Int>,
 };
 
 implement LogRecord {
