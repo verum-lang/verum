@@ -156,7 +156,6 @@ fn sub_helper(a: Int, b: Int) -> Int { a - b }
 // is_power_of_two driving a capacity-rounding pattern
 // -----------------------------------------------------------------------------
 
-@ignore("INTRINSIC-GENERIC-WRAPPER-ARCHIVE-1 — stdlib generic intrinsic free-fn wrapper unreliable via precompiled archive; direct @intrinsic + fresh user-defined generic wrapper both work. See audit.md §0/§3, task #4.")  // T5268
 @test
 fn integration_power_of_two_capacities() {
     let caps: List<Int> = [1, 2, 4, 8, 16, 32, 64];

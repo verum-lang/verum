@@ -12,7 +12,7 @@ mount core.prelude.*;
 mount core.intrinsics.arithmetic.{
     add, sub, mul, neg, abs, signum,
     checked_add, checked_mul,
-    wrapping_add, wrapping_sub, wrapping_mul,
+    wrapping_add, wrapping_sub, wrapping_mul, wrapping_shl,
     saturating_add, saturating_sub,
     eq, lt, le, min, max, clamp,
     is_power_of_two, ilog2,
@@ -76,7 +76,7 @@ fn law_mul_identity_one() {
     }
 }
 
-@ignore("INTRINSIC-NESTED-CALL-DISPATCH-1 — nested intrinsic free-fn call mis-dispatch: mul(*a, add(*b,*c)) with iterator-derefed args returns a+b+c (outer `mul` computed as `add`). Single-literal mul(1000,add(1000,1000)) folds correctly; only the runtime-dispatched deref path fails. See audit.md §2.6, task #5.")  // T5268
+@ignore("AOT whole-file lowering blocked on Unproven owned destruction (T6333); passes under --interp (31.5s, T5268).")  // T6333
 @test
 fn law_mul_distributes_over_add() {
     for a in small().iter() {
