@@ -70,19 +70,19 @@ tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors", "trace"] }
 
 # For compilation
-verum_compiler = { workspace = true }
-verum_workbench = { path = "../verum_workbench" }
+verum_compiler = { path = "../verum_compiler", default-features = false, features = ["embed-stdlib-source", "smt-verification"] }
+verum_workbench = { path = "../verum_workbench", default-features = false, optional = true }
 verum_modules = { workspace = true }
 # Direct dep on verum_llvm_sys ensures LLVM link directives reach the binary
 # (MSVC linker needs libraries visible at the final link step)
-verum_llvm_sys = { workspace = true }
+verum_llvm_sys = { workspace = true, optional = true }
 # Needed so main() can eagerly initialise the LLVM native target + pass
 # registry on the main thread before any worker (rayon/Z3) spawns. See
 # the fix for the `phase_generate_native` SIGSEGV race on arm64 macOS.
-verum_llvm = { workspace = true }
+verum_llvm = { workspace = true, optional = true }
 verum_fast_parser = { workspace = true }
 verum_types = { workspace = true }
-verum_codegen = { workspace = true }
+verum_codegen = { workspace = true, optional = true }
 verum_cbgr = { workspace = true }
 verum_smt = { workspace = true }
 verum_verification = { workspace = true }
@@ -93,7 +93,7 @@ verum_common = { workspace = true, features = ["lsp"] }
 verum_lsp = { workspace = true }
 verum_diagnostics = { workspace = true }
 verum_dap = { workspace = true }
-verum_vbc = { workspace = true }
+verum_vbc = { path = "../verum_vbc", default-features = false, features = ["compression", "table_dispatch"] }
 verum_error = { workspace = true }
 
 # LSP support
@@ -130,7 +130,13 @@ harness = false
 # All capability features are ON by default. `cargo install --path crates/verum_cli`
 # must produce a fully-featured binary — no opt-in for verification, distributed
 # cache, profiling, or any user-visible functionality.
-default = [
+default = ["runtime", "embedded-aot", "embedded-studio"]
+# Keep all verification and script services in both products. A host without
+# native codegen must not re-enable MLIR through DAP or the editor.
+embedded-aot = ["verum_compiler/aot", "dep:verum_codegen", "dep:verum_llvm", "dep:verum_llvm_sys", "verum_workbench?/mlir-jit"]
+embedded-studio = ["dep:verum_workbench"]
+stdlib-sidecar = ["verum_compiler/stdlib-sidecar"]
+runtime = [
     "parallel-compilation",
     "incremental",
     "profiling",

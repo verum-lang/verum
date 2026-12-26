@@ -5336,6 +5336,7 @@ dependencies = [
  "uuid",
  "verum_ast",
  "verum_common",
+ "verum_compiler",
  "verum_diagnostics",
  "verum_error",
  "verum_fast_parser",

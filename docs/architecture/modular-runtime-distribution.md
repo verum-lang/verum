@@ -1,14 +1,76 @@
 # A script-first Verum distribution
 
-**T6111 · Proposed design.** The production entry point stays `verum`. A developer
+**T6111 · Design and opt-in build.** The production entry point stays `verum`. A developer
 can install one host runtime, execute a source script offline and add native
-compilation or an IDE later. The component names and layout below are proposals.
-The current release workflow still ships a monolithic executable.
+compilation or an IDE later. The current release workflow still ships a monolithic executable.
+The local build below tests the process and data boundaries independently.
 
 The [VBC execution design](vbc-execution-and-startup.md) specifies the
 execution plan, cache admission, interpreter optimizations, reporting and
 performance tests. The split should remove work from the common case before
 adding any new indirection.
+
+## Local modular build
+
+Build each executable in its own Cargo invocation. Building the workspace
+together can unify features and silently link the native backend into the
+host. The normal CLI build retains both bundled components. Use a dedicated
+target directory and an empty installation path. On a Unix host configured
+for a full Verum build, run these commands from the repository root.
+
+```sh
+set -eu
+work=$(mktemp -d)
+export CARGO_TARGET_DIR="$work/target"
+python3 -B scripts/ci/check_runtime_graph.py
+cargo build --locked --release -p verum_cli --bin verum \
+  --no-default-features --features runtime,stdlib-sidecar
+cp "$CARGO_TARGET_DIR/release/verum" "$work/verum"
+cargo build --locked --release -p verum_cli --bin verum \
+  --no-default-features --features runtime,embedded-aot,stdlib-sidecar
+cp "$CARGO_TARGET_DIR/release/verum" "$work/verum-aot"
+cargo build --locked --release -p verum_workbench --bin verum-studio \
+  --no-default-features --features stdlib-sidecar
+data="$CARGO_TARGET_DIR/precompiled-stdlib"
+python3 -B scripts/ci/stage_runtime_components.py stage --output "$work/install" \
+  --verum "$work/verum" --aot "$work/verum-aot" \
+  --studio "$CARGO_TARGET_DIR/release/verum-studio" \
+  --vbca "$data/runtime.vbca" --metadata "$data/runtime.core_metadata" > "$work/stage.json"
+digest=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["manifest_sha256"])' < "$work/stage.json")
+python3 -B scripts/ci/check_modular_runtime.py "$work/install" --manifest-sha256 "$digest"
+```
+
+For a script-only installation, omit both optional builds and their
+`--aot` and `--studio` staging arguments. The runtime keeps SMT verification,
+the ordinary frontend, the VBC interpreter and CPU execution. Explicit target
+selection still requires a verified machine layout. MLIR acceleration and
+native target support belong to the native build. The split retains some
+duplicated code, including frontend code and parts of the SDK.
+
+The staging tool creates a new directory and preserves the existing
+installation. Run the executable checks only on trusted builds. The local
+manifest checks byte identity. Distribution signing and atomic installation
+are separate release requirements.
+
+* The launcher finds optional executables beside its resolved path. Missing
+  or incompatible components stop the command. No automatic download or PATH
+  lookup is involved. On Unix a native handoff replaces the launcher so the
+  caller retains the same PID, streams and exit status.
+* The native process rechecks the tool version, host target, bake receipt
+  and execution route. Disk scripts bind the canonical path, source bytes,
+  policy and project inputs before native cache reuse. The native cache keeps
+  its own executable identity. A launcher fingerprint cannot authorize a
+  worker cache hit. A project resolves its current manifest in each process.
+* The adjacent `stdlib/` contains `runtime.vbca` and `runtime.core_metadata`.
+  The executable pins the expected lengths and digests. The loader verifies
+  both private byte buffers before publication, even on a script cache hit.
+  This intentionally charges integrity checking to startup. The symbol graph
+  and compressed sources remain embedded. Omitting `stdlib-sidecar` embeds
+  the other two files as well.
+* Studio checks the SDK before starting the server and receives an explicit
+  session token on a private input stream. Standalone `--verum` resolves
+  relative to the launch directory. Without that option Studio selects the
+  sibling runtime. Navigation and diagnostics share the LSP metadata reader.
 
 ## Developer contract
 

@@ -87,11 +87,7 @@ fn bad_pipeline_is_a_build_error_and_a_corrected_build_succeeds() {
 
 #[test]
 fn cross_target_objects_must_not_count_as_a_linked_executable() {
-    use verum_compiler::{
-        options::{CompilerOptions, EmitMode},
-        pipeline::CompilationPipeline,
-        session::Session,
-    };
+    use verum_compiler::options::EmitMode;
 
     let (project, input) = probe();
     // On Linux exercise a different architecture on the same OS. Elsewhere
@@ -107,17 +103,21 @@ fn cross_target_objects_must_not_count_as_a_linked_executable() {
 
     // Use the real command and an empty tool search path. A probe before
     // the cross-link gate would return "No C compiler found" instead.
-    let output = Command::new(env!("CARGO_BIN_EXE_verum"))
-        .current_dir(project.path())
-        .args(["build", "--target", target])
-        .arg(&input)
-        .env("NO_COLOR", "1")
-        .env("PATH", project.path())
-        .env("VERUM_USE_SYSTEM_LINKER", "1")
-        .env("VERUM_NO_RUNTIME_ARCHIVE", "1")
-        .env_remove("VERUM_PASSES_OVERRIDE")
-        .output()
-        .unwrap();
+    let build = |emit: Option<&str>| {
+        Command::new(env!("CARGO_BIN_EXE_verum"))
+            .current_dir(project.path())
+            .args(["build", "--target", target])
+            .args(emit)
+            .arg(&input)
+            .env("NO_COLOR", "1")
+            .env("PATH", project.path())
+            .env("VERUM_USE_SYSTEM_LINKER", "1")
+            .env("VERUM_NO_RUNTIME_ARCHIVE", "1")
+            .env_remove("VERUM_PASSES_OVERRIDE")
+            .output()
+            .unwrap()
+    };
+    let output = build(None);
     let message = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stderr),
@@ -137,26 +137,42 @@ fn cross_target_objects_must_not_count_as_a_linked_executable() {
     }
     assert_eq!(fs::read(&executable).unwrap(), b"previous build");
 
-    // Request the terminal artifacts directly through the public compiler.
-    // There is no system link step for either mode.
+    // The embedded compiler reads the linker configuration in-process.
+    // The standalone worker inherits VERUM_USE_SYSTEM_LINKER from the CLI.
+    #[cfg(feature = "embedded-aot")]
     fs::write(
         project.path().join("Verum.toml"),
         "[linker]\nuse_lld = false\n",
     )
     .unwrap();
     for mode in [EmitMode::Object, EmitMode::Assembly] {
-        let options = CompilerOptions {
-            input: input.clone(),
-            output: executable.clone(),
-            target_triple: Some(target.into()),
-            emit_mode: mode,
-            ..CompilerOptions::default()
-        };
-        let mut session = Session::new(options);
-        let path = CompilationPipeline::new(&mut session)
-            .run_native_compilation()
-            .unwrap();
-        assert_eq!(path, input.with_extension(mode.meta().extension));
+        let path = input.with_extension(mode.meta().extension);
+        // A leftover object from the failed link cannot satisfy this check.
+        fs::write(&path, b"").unwrap();
+        #[cfg(feature = "embedded-aot")]
+        {
+            use verum_compiler::{
+                options::CompilerOptions, pipeline::CompilationPipeline, session::Session,
+            };
+            let options = CompilerOptions {
+                input: input.clone(),
+                output: executable.clone(),
+                target_triple: Some(target.into()),
+                emit_mode: mode,
+                ..CompilerOptions::default()
+            };
+            let mut session = Session::new(options);
+            let emitted = CompilationPipeline::new(&mut session)
+                .run_native_compilation()
+                .unwrap();
+            assert_eq!(emitted, path);
+        }
+        #[cfg(not(feature = "embedded-aot"))]
+        {
+            let flag = format!("--emit-{}", mode.meta().name);
+            let output = build(Some(&flag));
+            assert!(output.status.success(), "{flag}: {output:?}");
+        }
         assert!(path.metadata().unwrap().len() > 0);
         assert_eq!(fs::read(&executable).unwrap(), b"previous build");
     }

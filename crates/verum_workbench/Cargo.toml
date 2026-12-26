@@ -11,10 +11,15 @@ description = "Local graphical workspace for Verum programs and proof evidence"
 # Normal CLI and Studio builds retain the accelerated tensor backend.
 default = ["mlir-jit"]
 mlir-jit = ["verum_vbc/mlir-jit"]
+# A separately packaged Studio uses the same SDK reader as the CLI. The
+# standalone CPU debugger still builds without a compiler dependency.
+release-sdk = ["dep:verum_compiler"]
+stdlib-sidecar = ["release-sdk", "verum_compiler/stdlib-sidecar"]
 
 [dependencies]
 verum_ast.workspace = true
 verum_common = { workspace = true, features = ["lsp"] }
+verum_compiler = { path = "../verum_compiler", default-features = false, features = ["embed-stdlib-source"], optional = true }
 verum_diagnostics.workspace = true
 verum_error.workspace = true
 verum_fast_parser.workspace = true

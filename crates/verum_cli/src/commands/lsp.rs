@@ -38,26 +38,13 @@ pub(crate) fn release_library()
     > = std::sync::OnceLock::new();
     LIBRARY
         .get_or_init(|| {
-            let bytes = verum_compiler::embedded_stdlib_metadata::runtime_metadata_bytes();
-            if bytes.is_empty() {
-                return Ok(None);
-            }
-            verum_lsp::library_metadata::LibraryMetadata::decode_static_with_archive(
-                bytes,
-                Some(verum_compiler::embedded_stdlib_vbc::get_runtime_archive),
+            use verum_compiler::embedded_stdlib::{get_embedded_stdlib, source_archive_bytes};
+            verum_lsp::library_metadata::LibraryMetadata::from_release(
+                verum_compiler::embedded_stdlib_metadata::runtime_metadata_bytes(),
+                verum_compiler::embedded_stdlib_vbc::get_runtime_archive,
+                source_archive_bytes(),
+                |path| get_embedded_stdlib()?.get_file(path),
             )
-            .and_then(|library| {
-                use verum_compiler::embedded_stdlib::{get_embedded_stdlib, source_archive_bytes};
-                let bytes = source_archive_bytes();
-                if bytes.is_empty() {
-                    return Ok(library);
-                }
-                library.with_sources(verum_lsp::library_source::LibrarySources::new(
-                    bytes,
-                    |path| get_embedded_stdlib()?.get_file(path),
-                ))
-            })
-            .map(Some)
             .map_err(|error| error.to_string())
         })
         .clone()

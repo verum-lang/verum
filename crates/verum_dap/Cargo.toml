@@ -13,9 +13,9 @@ workspace = true
 
 [dependencies]
 # Internal crates
-verum_vbc = { workspace = true }
+verum_vbc = { path = "../verum_vbc", default-features = false, features = ["compression", "table_dispatch"] }
 verum_common = { workspace = true }
-verum_compiler = { workspace = true }
+verum_compiler = { path = "../verum_compiler", default-features = false, features = ["embed-stdlib-source", "smt-verification"] }
 
 # Serialization (DAP is JSON-based)
 serde = { workspace = true }

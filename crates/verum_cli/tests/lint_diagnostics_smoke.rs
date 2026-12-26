@@ -13,6 +13,7 @@ fn binary_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_verum"))
 }
 
+#[cfg(feature = "embedded-studio")]
 #[tokio::test]
 async fn studio_and_cli_inspect_the_same_saved_sources_and_machine_edits() {
     use verum_workbench::{Config, Studio};

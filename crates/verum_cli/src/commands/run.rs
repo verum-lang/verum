@@ -27,6 +27,7 @@ pub fn execute(
     bin: Option<Text>,
     args: List<Text>,
     observation: &RunObservation,
+    on_tier: impl FnOnce(bool) -> Result<()>,
 ) -> Result<()> {
     let clock = observation.start();
     // Install the embedded scripting-engine compiler hook up front — on the
@@ -69,6 +70,7 @@ pub fn execute(
         }
     };
 
+    on_tier(matches!(compilation_tier, CompilationTier::Aot))?;
     verum_error::crash::set_tier(compilation_tier.name());
 
     let mode = if release { "release" } else { "debug" };

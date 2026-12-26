@@ -72,7 +72,7 @@ fn watch_script(script_path: &Path, clear: bool, aot: bool, args: List<Text>) ->
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("verum"));
+    let exe = std::env::current_exe()?;
     let script_str = canonical.to_string_lossy().into_owned();
 
     ui::step(&format!(
@@ -204,15 +204,20 @@ fn watch_project(command: &str, clear: bool) -> Result<()> {
                 false,
             ),
             "test" => crate::commands::test::execute(crate::commands::test::TestOptions::default()),
-            "run" => crate::commands::run::execute(
-                None,
-                None,
-                false,
-                None,
-                None,
-                List::new(),
-                &crate::tier::RunObservation::default(),
-            ),
+            // Re-read project policy on every run. A manifest may switch
+            // tiers while the watcher is alive. Never replace the watcher
+            // itself with a native worker or the resulting program.
+            "run" => std::process::Command::new(std::env::current_exe()?)
+                .arg("run")
+                .status()
+                .map_err(crate::error::CliError::from)
+                .and_then(|status| {
+                    if status.success() {
+                        Ok(())
+                    } else {
+                        Err(crate::error::CliError::Custom(format!("verum run exited with {status}")))
+                    }
+                }),
             _ => {
                 ui::warn(&format!("Unknown command: {}", command));
                 continue;

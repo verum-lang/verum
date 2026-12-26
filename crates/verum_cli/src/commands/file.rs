@@ -110,6 +110,7 @@ pub fn build(
     // bake the resolved permission policy into the native executable — exact
     // parity with `verum run --aot` and Tier 0.
     let mut script_cog_resolver: Option<verum_modules::cog_resolver::CogResolver> = None;
+    #[cfg(feature = "embedded-aot")]
     let mut aot_permission_policy = None;
     let mut _source_snapshots = Vec::new();
     if is_script_shaped(&input) {
@@ -132,10 +133,14 @@ pub fn build(
                 _source_snapshots = resolved.sources;
             }
         }
-        aot_permission_policy = build_aot_permission_policy(&ctx);
+        #[cfg(feature = "embedded-aot")]
+        {
+            aot_permission_policy = build_aot_permission_policy(&ctx);
+        }
     }
 
     let mut session = Session::new(options);
+    #[cfg(feature = "embedded-aot")]
     if let Some(policy) = aot_permission_policy {
         session.set_aot_permission_policy(policy);
     }
@@ -345,6 +350,7 @@ pub(crate) struct FileRun {
     ctx: ScriptContext,
     project: ScriptProjectInputs,
     in_memory: bool,
+    native_admission: Option<blake3::Hash>,
     cached_native: Option<PathBuf>,
     started_at: Option<Instant>,
 }
@@ -500,7 +506,8 @@ impl FileRun {
                 options.input.display()
             )));
         }
-        let cached_native = if tier == Tier::Aot
+        let native_admission = (tier == Tier::Aot).then(|| ctx.native_admission(&context));
+        let cached_native = if cfg!(feature = "embedded-aot") && tier == Tier::Aot
             && script_header(&ctx)
             && !is_ephemeral_temp_script(&options.input)
         {
@@ -514,9 +521,14 @@ impl FileRun {
             ctx,
             project,
             in_memory,
+            native_admission,
             cached_native,
             started_at,
         })
+    }
+
+    pub(crate) fn native_admission(&self) -> Option<blake3::Hash> {
+        self.native_admission
     }
 
     pub(crate) fn source(&self) -> &[u8] {
@@ -549,7 +561,7 @@ pub(crate) fn try_fast_exec_cached_aot(
         return Ok(false);
     };
     let script_ctx = &run.ctx;
-    if build_aot_permission_policy(script_ctx).is_some()
+    if script_ctx.enforced_permissions().is_some()
         && (!permission_flags.allow.is_empty()
             || permission_flags.allow_all
             || permission_flags.deny_all
@@ -608,6 +620,11 @@ pub(crate) fn run_prepared(
         Tier::Interpret => {
             run_script_interpreted(run, args, observation, permission_flags, runtime_report)?;
         }
+        #[cfg(not(feature = "embedded-aot"))]
+        Tier::Aot => return Err(CliError::CompilationFailed(
+            "native execution requires the matching verum-aot component".into(),
+        )),
+        #[cfg(feature = "embedded-aot")]
         Tier::Aot => {
             let FileRun {
                 options,
@@ -1748,6 +1765,7 @@ fn parse_net_endpoint(endpoint: &str) -> (&str, Option<u16>) {
 /// * Specific-target grants populate `specific` with the same
 ///  `(scope_tag, target_id)` pairs — `target_id` hashed via
 ///  `hash_grant_target` to match the runtime gate's input shape.
+#[cfg(feature = "embedded-aot")]
 fn build_aot_permission_policy(
     ctx: &crate::script::context::ScriptContext,
 ) -> Option<verum_codegen::llvm::AotPermissionPolicy> {
@@ -2236,15 +2254,14 @@ pub fn info(features: bool, llvm: bool, all: bool) -> Result<(), CliError> {
 
     if llvm || all {
         println!("{}", "LLVM Backend:".bold());
-        // `verum_cli` depends on verum_llvm / verum_llvm_sys unconditionally,
-        // so LLVM is ALWAYS linked.  This used to be gated on a `llvm` feature
-        // that no Cargo.toml declares, which made the gate permanently false —
-        // so `verum info --llvm` reported "Not built with LLVM support" on
-        // every build, including ones that do AOT.  The version is queried
-        // from LLVM itself rather than hardcoded, so it cannot drift.
-        let (major, minor, patch) = verum_llvm::support::get_llvm_version();
-        println!("  Version: {}.{}.{}", major, minor, patch);
-        println!("  Bindings: {}", "verum_llvm (in-tree fork)");
+        #[cfg(feature = "embedded-aot")]
+        {
+            let (major, minor, patch) = verum_llvm::support::get_llvm_version();
+            println!("  Version: {major}.{minor}.{patch}");
+            println!("  Bindings: verum_llvm (in-tree fork)");
+        }
+        #[cfg(not(feature = "embedded-aot"))]
+        println!("  External component: verum-aot");
         println!();
     }
 

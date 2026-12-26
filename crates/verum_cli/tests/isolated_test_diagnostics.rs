@@ -97,8 +97,13 @@ fn native_failure_retains_the_test_status_and_both_diagnostic_streams() {
     }
 }
 
-#[test]
-fn ordinary_aot_json_retains_the_compiler_refusal_from_its_worker() {
+fn failed_native_pair(
+    name: &str,
+    source: &str,
+    tier_args: &[&str],
+    expected_tier: &str,
+    passes: Option<&str>,
+) -> [Value; 2] {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("Verum.toml"),
@@ -106,40 +111,73 @@ fn ordinary_aot_json_retains_the_compiler_refusal_from_its_worker() {
     )
     .unwrap();
     std::fs::create_dir(dir.path().join("tests")).unwrap();
-    std::fs::write(
-        dir.path().join("tests/report.vr"),
-        "@test\nfn test_bad_call() { let result: Int = missing_diagnostic_function(); }\n",
-    )
-    .unwrap();
-    let name = "report::test_bad_call";
+    std::fs::write(dir.path().join("tests/report.vr"), source).unwrap();
     let run = |direct: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_verum"));
-        command.current_dir(dir.path()).args([
-            "test",
-            "--aot",
-            "--format",
-            "json",
-            "--test-threads",
-            "1",
-            "--exact",
-            "--filter",
-            name,
-        ]);
-        command.env_remove("VERUM_TEST_AOT_CHILD");
+        command
+            .current_dir(dir.path())
+            .arg("test")
+            .args(tier_args)
+            .args([
+                "--format",
+                "json",
+                "--test-threads",
+                "1",
+                "--exact",
+                "--filter",
+                name,
+            ])
+            .env_remove("VERUM_TEST_AOT_CHILD")
+            .env_remove("VERUM_TEST_INTERP_CHILD")
+            .env_remove("VERUM_TEST_CHILD_FILE")
+            .env_remove("VERUM_TEST_CHILD_VERIFY")
+            .env_remove("VERUM_PASSES_OVERRIDE");
+        if let Some(passes) = passes {
+            command.env("VERUM_PASSES_OVERRIDE", passes);
+        }
         if direct {
             command.env("VERUM_TEST_AOT_CHILD", "1");
         }
         let out = command.output().unwrap();
-        assert!(!out.status.success());
-        let events: Vec<_> = std::str::from_utf8(&out.stdout)
+        assert!(
+            out.status.code().is_some() && !out.status.success(),
+            "{out:?}"
+        );
+        let mut events = std::str::from_utf8(&out.stdout)
             .unwrap()
             .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|entry| entry["event"] == "test")
-            .collect();
-        assert_eq!(events.len(), 1);
-        let event = events.into_iter().next().unwrap();
+            .map(|line| serde_json::from_str::<Value>(line).unwrap());
+        let suite = events
+            .next()
+            .unwrap_or_else(|| panic!("No suite event: {out:?}"));
+        assert_eq!(suite["event"], "suite", "{out:?}");
+        assert_eq!(suite["tier"], expected_tier, "{suite}");
+        assert_eq!(suite["selected"], 1, "{suite}");
+        let mut events = events.filter(|entry| entry["event"] == "test");
+        let event = events
+            .next()
+            .unwrap_or_else(|| panic!("No test event: {out:?}"));
+        assert!(events.next().is_none(), "Duplicate test event: {out:?}");
         assert_eq!(event["name"], name);
+        (out.status, event)
+    };
+    let (direct_status, direct) = run(true);
+    let (_, isolated) = run(false);
+    assert_eq!(isolated["error"], direct["error"]);
+    assert_eq!(isolated["exit_code"], json!(direct_status.code()));
+    [direct, isolated]
+}
+
+#[test]
+#[serial_test::serial]
+fn ordinary_aot_json_retains_the_compiler_refusal_from_its_worker() {
+    for event in failed_native_pair(
+        "report::test_bad_call",
+        "@test\nfn test_bad_call() { let result: Int = missing_diagnostic_function(); }\n",
+        &["--aot"],
+        "aot",
+        None,
+    ) {
         assert_eq!(event["outcome"], "compile-error");
         assert!(
             event["error"]
@@ -159,10 +197,31 @@ fn ordinary_aot_json_retains_the_compiler_refusal_from_its_worker() {
             stderr.contains("E100") && stderr.contains("missing_diagnostic_function"),
             "{event}"
         );
-        (out.status, event)
-    };
-    let (direct_status, direct) = run(true);
-    let (_, isolated) = run(false);
-    assert_eq!(isolated["error"], direct["error"]);
-    assert_eq!(isolated["exit_code"], json!(direct_status.code()));
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn differential_interp_reports_the_native_pass_refusal_from_its_worker() {
+    // An ill-typed test would stop at T0 and never exercise native dispatch.
+    let passes = "globaldce,verum-missing-pass";
+    for event in failed_native_pair(
+        "report::test_passes",
+        "@test\nfn test_passes() {}\n",
+        &["--interp", "-Z", "test.differential=true"],
+        "interpret",
+        Some(passes),
+    ) {
+        assert_eq!(event["outcome"], "failed", "{event}");
+        let error = event["error"].as_str().unwrap();
+        for fragment in [
+            "cross-tier disagreement: T0 PASS / T1 FAIL",
+            "[T1 aot]",
+            "COMPILE-ERROR",
+            "LLVM optimization failed",
+            passes,
+        ] {
+            assert!(error.contains(fragment), "missing {fragment}: {event}");
+        }
+    }
 }

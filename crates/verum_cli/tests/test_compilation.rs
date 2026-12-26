@@ -181,28 +181,38 @@ fn main() -> Int {
     add(10, 20)
 }
 "#;
-        fs::write(project_path.join("src").join("main.vr"), source).unwrap();
+        let input = project_path.join("src/main.vr");
+        fs::write(&input, source).unwrap();
 
-        // Create compiler session with AOT mode
-        let mut options = CompilerOptions::default();
-        options.input = project_path.join("src").join("main.vr");
-        options.optimization_level = 2;
+        #[cfg(feature = "embedded-aot")]
+        let output_path = {
+            let mut options = CompilerOptions::default();
+            options.input = input;
+            options.optimization_level = 2;
+            let mut session = Session::new(options);
+            CompilationPipeline::new(&mut session)
+                .run_native_compilation()
+                .expect("Native compilation failed")
+        };
 
-        let mut session = Session::new(options);
-        let mut pipeline = CompilationPipeline::new(&mut session);
-
-        // Native compilation
-        let result = pipeline.run_native_compilation();
-        assert!(
-            result.is_ok(),
-            "Native compilation failed: {:?}",
-            result.err()
-        );
+        // In the modular distribution only the sibling owns the native pipeline.
+        #[cfg(not(feature = "embedded-aot"))]
+        let output_path = {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_verum"))
+                .current_dir(&project_path)
+                .arg("build")
+                .arg(&input)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "Native build failed: {output:?}");
+            project_path
+                .join("target/release")
+                .join(format!("main{}", std::env::consts::EXE_SUFFIX))
+        };
 
         // Check that executable was created
-        let output_path = result.unwrap();
         assert!(
-            output_path.exists(),
+            output_path.is_file() && output_path.metadata().unwrap().len() > 0,
             "Executable was not created at {:?}",
             output_path
         );

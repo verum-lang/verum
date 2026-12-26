@@ -99,6 +99,7 @@ fn lift_expr_to_core_handles_path_var_proof_body() {
     }
 }
 
+#[cfg(feature = "embedded-aot")]
 #[test]
 fn proof_export_lowers_lifted_var_per_format() {
     use verum_codegen::proof_export::{agda, coq, dedukti, lean, metamath};
@@ -115,6 +116,7 @@ fn proof_export_lowers_lifted_var_per_format() {
     assert_eq!(metamath::lower_term(&core), "trivial_lemma");
 }
 
+#[cfg(feature = "embedded-aot")]
 #[test]
 fn end_to_end_parse_lift_lower_chain() {
     // Full parser → lift → lower chain on a richer term. This is

@@ -1,23 +1,47 @@
-use anyhow::{Context, Result, bail};
+mod launch;
+
+use anyhow::{Context, Result, bail, ensure};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use verum_common::Text;
 use verum_workbench::{Config, server::ServeOptions};
+
+fn text(value: OsString) -> Result<Text> {
+    value
+        .into_string()
+        .map(Text::from)
+        .map_err(|_| anyhow::anyhow!("Expected UTF-8 option value"))
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut config = Config {
         workspace: std::env::current_dir()?,
-        verum: PathBuf::from("verum"),
+        verum: PathBuf::new(),
         proof: PathBuf::from("verum-source-replay"),
         codex: PathBuf::from("codex"),
         port: 0,
     };
-    let mut options = ServeOptions::default();
-    let mut args = std::env::args().skip(1);
-    let mut library = None;
+    let mut args = std::env::args_os().skip(1).peekable();
+    let host = if args.next_if(|arg| arg == "--from-verum-v1").is_some() {
+        Some(launch::Host::parse(&mut args)?)
+    } else {
+        None
+    };
+    let mut options = if let Some(host) = &host {
+        ServeOptions {
+            host: "127.0.0.1".into(),
+            public_origins: Default::default(),
+            token: host.token()?,
+        }
+    } else {
+        ServeOptions::default()
+    };
+    let mut metadata = None;
     let mut agy = PathBuf::from("agy");
     while let Some(arg) = args.next() {
-        if matches!(arg.as_str(), "--help" | "-h") {
+        let arg = arg.to_str().context("Expected UTF-8 option name")?;
+        if host.is_none() && matches!(arg, "--help" | "-h") {
             println!(
                 "Verum Studio\n\
                  verum-studio [--workspace DIR] [--host IP_OR_HOST] [--port PORT] [--public-origin ORIGIN]... [--token TOKEN] [--verum EXE] [--proof EXE] [--codex EXE] [--agy EXE] [--stdlib-metadata FILE]\n\
@@ -28,23 +52,33 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         let value = args.next().context("Option requires a value")?;
-        match arg.as_str() {
+        match arg {
             "--workspace" => config.workspace = value.into(),
-            "--verum" => config.verum = value.into(),
+            "--verum" => {
+                ensure!(!value.is_empty(), "Missing Verum executable");
+                config.verum = value.into();
+            }
             "--proof" => config.proof = value.into(),
             "--codex" => config.codex = value.into(),
             "--agy" => agy = value.into(),
-            "--host" => options.host = Text::from(value),
-            "--port" => config.port = value.parse()?,
-            "--public-origin" => options.public_origins.push(Text::from(value)),
-            "--token" => options.token = Some(Text::from(value)),
-            "--stdlib-metadata" => {
-                library = Some(verum_lsp::library_metadata::LibraryMetadata::load(
-                    std::path::Path::new(&value),
-                )?)
-            }
+            "--host" => options.host = text(value)?,
+            "--port" => config.port = text(value)?.parse()?,
+            "--public-origin" => options.public_origins.push(text(value)?),
+            "--token" if host.is_none() => options.token = Some(text(value)?),
+            "--stdlib-metadata" if host.is_none() => metadata = Some(PathBuf::from(value)),
             _ => bail!("Unknown option {arg}"),
         }
     }
+    config.verum = if let Some(host) = host {
+        host.runtime(&config.verum)?
+    } else if config.verum.as_os_str().is_empty() {
+        launch::default_runtime()?
+    } else {
+        std::path::absolute(&config.verum)?
+    };
+    let library = match metadata {
+        Some(path) => Some(verum_lsp::library_metadata::LibraryMetadata::load(&path)?),
+        None => launch::library()?,
+    };
     verum_workbench::server::serve_with_options(config, library, agy, options).await
 }

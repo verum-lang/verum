@@ -784,6 +784,7 @@ fn lean_body_for_decl(d: &Declaration, emitted: &std::collections::HashSet<Strin
     if let Some(body) = lean_body_from_simple(&d.proof_body, emitted) {
         return body;
     }
+    #[cfg(feature = "embedded-aot")]
     if let Some(t) = &d.core_proof {
         let lowered = verum_codegen::proof_export::lean::lower_term(t);
         // CoreTerm lifter returns `<unsupported-expr>` / `<lit>` /
@@ -800,6 +801,7 @@ fn coq_body_for_decl(d: &Declaration, emitted: &std::collections::HashSet<String
     if let Some(body) = coq_body_from_simple(&d.proof_body, emitted) {
         return body;
     }
+    #[cfg(feature = "embedded-aot")]
     if let Some(t) = &d.core_proof {
         let lowered = verum_codegen::proof_export::coq::lower_term(t);
         if !is_lifter_placeholder(&lowered) {
@@ -814,6 +816,7 @@ fn agda_body_for_decl(d: &Declaration) -> String {
     if let Some(body) = agda_body_from_simple(&d.proof_body) {
         return body;
     }
+    #[cfg(feature = "embedded-aot")]
     if let Some(t) = &d.core_proof {
         let lowered = verum_codegen::proof_export::agda::lower_term(t);
         if !is_lifter_placeholder(&lowered) {
@@ -827,6 +830,7 @@ fn dedukti_body_for_decl(d: &Declaration, emitted: &std::collections::HashSet<St
     if let Some(body) = dedukti_body_from_simple(&d.proof_body, emitted) {
         return body;
     }
+    #[cfg(feature = "embedded-aot")]
     if let Some(t) = &d.core_proof {
         let lowered = verum_codegen::proof_export::dedukti::lower_term(t);
         if !is_lifter_placeholder(&lowered) {
@@ -842,6 +846,7 @@ fn metamath_body_for_decl(d: &Declaration) -> String {
     if let Some(body) = metamath_body_from_simple(&d.proof_body) {
         return body;
     }
+    #[cfg(feature = "embedded-aot")]
     if let Some(t) = &d.core_proof {
         let lowered = verum_codegen::proof_export::metamath::lower_term(t);
         if !is_lifter_placeholder(&lowered) {
@@ -2307,6 +2312,7 @@ mod format_tests {
         }
     }
 
+    #[cfg(feature = "embedded-aot")]
     #[test]
     fn lean_body_for_decl_uses_core_proof_when_simple_apply_absent() {
         let d = decl_with_core_proof();
@@ -2319,6 +2325,7 @@ mod format_tests {
         assert!(body.starts_with(":= "));
     }
 
+    #[cfg(feature = "embedded-aot")]
     #[test]
     fn coq_body_for_decl_uses_core_proof_when_simple_apply_absent() {
         let d = decl_with_core_proof();
@@ -2331,6 +2338,7 @@ mod format_tests {
         assert!(body.ends_with(". Qed."));
     }
 
+    #[cfg(feature = "embedded-aot")]
     #[test]
     fn agda_body_for_decl_uses_core_proof_when_simple_apply_absent() {
         let d = decl_with_core_proof();
@@ -2343,6 +2351,7 @@ mod format_tests {
         assert!(body.starts_with("= "));
     }
 
+    #[cfg(feature = "embedded-aot")]
     #[test]
     fn dedukti_body_for_decl_uses_core_proof_when_simple_apply_absent() {
         let d = decl_with_core_proof();
@@ -2354,6 +2363,7 @@ mod format_tests {
         assert!(body.starts_with(":= "));
     }
 
+    #[cfg(feature = "embedded-aot")]
     #[test]
     fn metamath_body_for_decl_uses_core_proof_when_simple_apply_absent() {
         let d = decl_with_core_proof();

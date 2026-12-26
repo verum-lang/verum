@@ -7,6 +7,7 @@
 // Force LLVM static libraries to be available at link time.
 // On MSVC, transitive static lib dependencies are resolved in single-pass
 // order — this direct reference ensures symbols remain available.
+#[cfg(feature = "embedded-aot")]
 extern crate verum_llvm_sys;
 
 // Main entry point for the Verum language compiler
@@ -34,6 +35,7 @@ mod commands;
 mod config;
 mod error;
 mod feature_overrides;
+mod native_worker;
 pub mod registry;
 mod runtime_diagnostics;
 mod script;
@@ -54,7 +56,8 @@ use error::{CliError, Result};
 
 /// Only the public launcher can identify the current process as the runtime.
 fn current_runtime() -> Result<PinnedRuntime> {
-    let path = std::env::current_exe().map_err(|e| CliError::Custom(e.to_string()))?;
+    // A launcher symlink may be retargeted during a long Studio session.
+    let path = std::env::current_exe()?.canonicalize()?;
     Ok(PinnedRuntime::from_absolute(path)?)
 }
 
@@ -2853,6 +2856,7 @@ fn main() {
 fn prepare_file_run(
     command: Option<&Commands>,
     invocation: script::Invocation,
+    worker: &native_worker::Request,
 ) -> Result<Option<commands::file::FileRun>> {
     let Some(Commands::Run {
         file: Some(path),
@@ -2868,9 +2872,11 @@ fn prepare_file_run(
         ..
     }) = command
     else {
+        worker.dispatch(command, None)?;
         return Ok(None);
     };
     if path.as_str() == "-" || invocation.is_project_directory(path.as_str().as_ref()) {
+        worker.dispatch(command, None)?;
         return Ok(None);
     }
     let started_at = observation.start_instant();
@@ -2893,6 +2899,7 @@ fn prepare_file_run(
         permission_flags,
         started_at,
     )?;
+    worker.dispatch(command, Some(&run))?;
     if runtime_report.runtime_report.is_none()
         && commands::file::try_fast_exec_cached_aot(&run, args, permission_flags, observation)?
     {
@@ -2917,9 +2924,10 @@ fn command_may_use_llvm(
     }
     match command {
         None => false,
+        Some(Commands::Test { .. }) if native_worker::native_test_child() => true,
         Some(Commands::Build { .. })
         | Some(Commands::Test { interp: false, .. })
-        | Some(Commands::Watch { aot: true, .. })
+        | Some(Commands::Watch { .. })
         | Some(Commands::Bench { .. })
         | Some(Commands::Benchmark { .. })
         | Some(Commands::Export { .. })
@@ -3015,22 +3023,26 @@ fn prepare_eval_source(code: &str) -> String {
 fn main_inner() {
     // Use the same command tree for script detection and parsing. Drop
     // argument storage before loading the compiler or the interpreter.
-    let (cli, invocation) = {
+    let (cli, invocation, worker) = {
         let command = Cli::command();
-        let (argv, invocation) = {
+        let (argv, invocation, worker) = {
             let names: List<&str> = command.get_subcommands().map(|s| s.get_name()).collect();
-            let argv: List<_> = std::env::args_os().collect();
+            let mut argv: List<_> = std::env::args_os().collect();
+            let worker = native_worker::Request::take(&mut argv).unwrap_or_else(|error| {
+                eprintln!("error: {error}");
+                process::exit(error.exit_code());
+            });
             let invocation = script::Invocation::classify(&argv, &names);
             if let Some(msg) = invocation.advisory(&argv) {
                 eprintln!("error: {msg}");
                 process::exit(2);
             }
-            (invocation.rewrite(argv.into()), invocation)
+            (invocation.rewrite(argv.into()), invocation, worker)
         };
         let mut matches = command.get_matches_from(argv);
         let cli = <Cli as clap::FromArgMatches>::from_arg_matches_mut(&mut matches)
             .unwrap_or_else(|err| err.format(&mut Cli::command()).exit());
-        (cli, invocation)
+        (cli, invocation, worker)
     };
 
     if cli.vva_version {
@@ -3055,7 +3067,19 @@ fn main_inner() {
         std::env::set_var("VERUM_VERBOSE", verbose_level.to_string());
     }
 
-    let prepared = match prepare_file_run(cli.command.as_ref(), invocation) {
+    // A separate Studio admits the same SDK before opening its server.
+    // Informational commands must work even when repairing a missing pack.
+    let needs_runtime = match &cli.command {
+        None | Some(Commands::Info { .. } | Commands::LocalVerbose(LocalVerboseCommands::Version { .. })) => false,
+        Some(Commands::Studio { .. }) => cfg!(feature = "embedded-studio"),
+        _ => true,
+    };
+    if needs_runtime && let Err(error) = verum_compiler::embedded_stdlib_vbc::prepare_runtime() {
+        ui::error(&format!("Cannot load the Verum standard library: {error}"));
+        process::exit(74);
+    }
+
+    let prepared = match prepare_file_run(cli.command.as_ref(), invocation, &worker) {
         Ok(prepared) => prepared,
         Err(error) => {
             ui::error(&error.to_string());
@@ -3068,6 +3092,7 @@ fn main_inner() {
 
     // Initialize LLVM native targets strictly on the main thread before any
     // worker/rayon/verification thread exists, ONLY for commands that use LLVM.
+    #[cfg(feature = "embedded-aot")]
     if command_may_use_llvm(cli.command.as_ref(), prepared.as_ref()) {
         let _ = verum_llvm::targets::Target::initialize_native(
             &verum_llvm::targets::InitializationConfig::default(),
@@ -3081,7 +3106,7 @@ fn main_inner() {
  // conceal a recursion defect in either path.
     let spawned = match std::thread::Builder::new()
         .name("verum-main".into())
-        .spawn(move || run_command(cli, prepared))
+        .spawn(move || run_command(cli, prepared, worker))
     {
         Ok(handle) => handle,
         Err(e) => {
@@ -3191,7 +3216,11 @@ fn resolve_path(path: Option<&Text>) -> Result<PathTarget> {
     }
 }
 
-fn run_command(cli: Cli, prepared: Option<commands::file::FileRun>) -> Result<()> {
+fn run_command(
+    cli: Cli,
+    prepared: Option<commands::file::FileRun>,
+    worker: native_worker::Request,
+) -> Result<()> {
  // No subcommand → print top-level help and exit cleanly. Matches the
  // historical behaviour and avoids surfacing a confusing error for the
  // bare `verum` invocation.
@@ -3524,6 +3553,7 @@ fn run_command(cli: Cli, prepared: Option<commands::file::FileRun>) -> Result<()
                 return result;
             }
 
+            let original_dir = std::env::current_dir()?;
             match resolve_path(file.as_ref())? {
                 PathTarget::SingleFile(_) => Err(CliError::InvalidArgument(
                     "Run target changed from a directory to a file during startup".into(),
@@ -3534,7 +3564,10 @@ fn run_command(cli: Cli, prepared: Option<commands::file::FileRun>) -> Result<()
                             "Runtime diagnostics currently require a source file, stdin or expression".into(),
                         ));
                     }
-                    commands::run::execute(tier_num, None, release, None, None, args_list, &observation)
+                    commands::run::execute(
+                        tier_num, None, release, None, None, args_list, &observation,
+                        |native| worker.project(native, &original_dir),
+                    )
                 }
             }
         }

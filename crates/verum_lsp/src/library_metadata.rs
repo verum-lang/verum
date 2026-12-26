@@ -22,6 +22,25 @@ pub struct LibraryMetadata {
 }
 
 impl LibraryMetadata {
+    /// Build a single language-service view of a matched SDK. The callback
+    /// must read the exact immutable source archive supplied here. A bootstrap
+    /// compiler with no metadata provides no library, as in the CLI.
+    pub fn from_release(
+        metadata: &'static [u8],
+        archive: verum_types::core_metadata::ProjectionArchive,
+        sources: &'static [u8],
+        read: fn(&str) -> Option<&'static str>,
+    ) -> Result<Option<Arc<Self>>> {
+        if metadata.is_empty() {
+            return Ok(None);
+        }
+        let mut library = Self::decode_static_with_archive(metadata, Some(archive))?;
+        if !sources.is_empty() {
+            library = library.with_sources(crate::library_source::LibrarySources::new(sources, read))?;
+        }
+        Ok(Some(library))
+    }
+
     /// Decode the same sidecar embedded in release compilers. Invalid or
     /// incompatible artifacts are errors, never a source-fallback trigger.
     pub fn decode(bytes: &[u8]) -> Result<Arc<Self>> {

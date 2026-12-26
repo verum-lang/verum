@@ -1117,10 +1117,9 @@ struct TestFailure {
 /// streams separately from its own compiler diagnostics.
 fn run_single_subprocess(test: &Test, workers: &worker::Workers<'_>) -> TestResult {
     let start = Instant::now();
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("verum"));
-    let out = workers
-        .command(&exe, &test.file, Some(test.name.as_str()))
-        .output();
+    let out = std::env::current_exe().and_then(|exe| {
+        workers.command(&exe, &test.file, Some(test.name.as_str())).output()
+    });
     match out {
         Ok(output) => single_worker_result(test.name.as_str(), output, start.elapsed()),
         Err(e) => TestResult::CompileError {
@@ -1162,8 +1161,8 @@ fn run_interp_file_subprocess(
     workers: &worker::Workers<'_>,
 ) -> Vec<(Text, TestResult)> {
     let start = Instant::now();
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("verum"));
-    let out = workers.command(&exe, &expected[0].file, None).output();
+    let out = std::env::current_exe()
+        .and_then(|exe| workers.command(&exe, &expected[0].file, None).output());
     let out = match out {
         Ok(o) => o,
         Err(e) => {
@@ -2116,13 +2115,13 @@ type CasePlan = Map<ModuleKey, CaseSelection>;
 #[derive(Clone, Debug)]
 pub struct TestProgram {
     pub module: Arc<VbcModule>,
-    pub target: Arc<verum_vbc::target::TargetCapabilities>,
+    pub target: verum_common::Maybe<Arc<verum_vbc::target::TargetCapabilities>>,
 }
 
 impl TestProgram {
     pub(super) fn interpreter(&self) -> verum_vbc::interpreter::Interpreter {
         let mut interp = verum_vbc::interpreter::Interpreter::new(Arc::clone(&self.module));
-        interp.state.config.target_capabilities = Some(Arc::clone(&self.target));
+        interp.state.config.target_capabilities = self.target.clone();
         interp
     }
 }
@@ -2412,7 +2411,7 @@ fn build_test_module(
                 entries.rejected = rejected;
                 // Match run --interp. Resolve once, on the successful compiler
                 // session, before any constructor or test body can run.
-                let target = Arc::new(session.target_settings()?.capabilities()?);
+                let target = session.execution_target()?;
                 return Ok((TestProgram { module, target }, id, Arc::new(entries)));
             }
             Err(err) => anyhow::anyhow!("{err:#}\n{}", session.format_diagnostics()),

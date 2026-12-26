@@ -16,6 +16,7 @@ use std::path::PathBuf;
 // Linked LLVM and the SDK selected by the host build must agree.
 // ============================================================================
 
+#[cfg(feature = "embedded-aot")]
 #[test]
 fn compiler_bindings_match_native_llvm() {
     let (major, minor, patch) = verum_llvm::support::get_llvm_version();

@@ -243,19 +243,7 @@ impl ScriptContext {
                         run.default_permissions.is_some()
                     })
             });
-        // Native caches contain baked permissions. Even an explicit empty policy
-        // must have a different identity from the legacy unrestricted execution.
-        let mut cache_flags = opts.extra_cache_flags.clone();
-        cache_flags.push(format!("permission-policy-v1={permission_policy_requested}"));
-        cache_flags.push(format!(
-            "allow-all={};deny-all={}",
-            opts.flags.allow_all, opts.flags.deny_all
-        ));
-        let mut grants = opts.flags.allow.clone();
-        grants.sort();
-        for grant in grants {
-            cache_flags.push(format!("allow={grant}"));
-        }
+        let cache_flags = Self::cache_flags(opts, permission_policy_requested);
         let extra_refs: Vec<&str> = cache_flags.iter().map(|s| s.as_str()).collect();
         let cache_key = key_for(&source, &opts.compiler_version, &extra_refs)
             .map_err(ScriptContextError::CompilerIdentity)?;
@@ -269,6 +257,40 @@ impl ScriptContext {
             cache_key,
             compiler_version: opts.compiler_version.clone(),
         })
+    }
+
+    fn cache_flags(opts: &ScriptContextOptions, permission_policy_requested: bool) -> Vec<String> {
+        // Native caches contain baked permissions. Even an explicit empty policy
+        // must have a different identity from the legacy unrestricted execution.
+        let mut cache_flags = opts.extra_cache_flags.clone();
+        cache_flags.push(format!("permission-policy-v1={permission_policy_requested}"));
+        cache_flags.push(format!(
+            "allow-all={};deny-all={}",
+            opts.flags.allow_all, opts.flags.deny_all
+        ));
+        let mut grants = opts.flags.allow.clone();
+        grants.sort();
+        for grant in grants {
+            cache_flags.push(format!("allow={grant}"));
+        }
+        cache_flags
+    }
+
+    /// Compare effective script inputs across two *different* executables.
+    /// This is not a cache key. Disk caches also require the exact executable
+    /// fingerprint, so only the worker can look up native artifacts.
+    pub(crate) fn native_admission(&self, opts: &ScriptContextOptions) -> blake3::Hash {
+        let mut state = blake3::Hasher::new_derive_key("verum native script admission v1");
+        let mut add = |bytes: &[u8]| {
+            state.update(&(bytes.len() as u64).to_le_bytes());
+            state.update(bytes);
+        };
+        add(self.source_path.as_os_str().as_encoded_bytes());
+        add(&self.source);
+        for flag in Self::cache_flags(opts, self.permission_policy_requested) {
+            add(flag.as_bytes());
+        }
+        state.finalize()
     }
 
     /// A retargeted alias no longer names the project used to build this entry.
