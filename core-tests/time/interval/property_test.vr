@@ -72,7 +72,8 @@ fn law_interval_factory_period_ns() {
 fn law_interval_ms_period_ns_eq_n_times_million() {
     let ns_per_ms = 1_000_000;
     let cases: List<Int> = [0, 1, 100, 1000, 60000];
-    for &n in cases.iter() {
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
         let ai = interval_ms(n);
         assert_eq(ai.period().as_nanos(), n * ns_per_ms);
     }

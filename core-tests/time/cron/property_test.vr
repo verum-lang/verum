@@ -23,9 +23,10 @@ fn law_next_always_strictly_greater() {
         "0 8-18 * * MON-FRI".to_text(),
     ];
     let points: List<Int> = [0, 60, 3600, 86400, 1_000_000_000];
-    for spec in schedules.iter() {
-        let c = CronExpr.parse(spec).unwrap();
-        for &t in points.iter() {
+    for sidx in 0..schedules.len() {
+        let c = CronExpr.parse(&schedules[sidx]).unwrap();
+        for pidx in 0..points.len() {
+            let t: Int = points[pidx];
             let next = c.next_after_unix(t);
             assert(next.is_ok());
             assert(next.unwrap() > t);

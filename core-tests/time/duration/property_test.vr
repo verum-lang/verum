@@ -16,7 +16,8 @@ mount core.collections.list.List;
 @test
 fn law_nanos_round_trip() {
     let cases: List<Int> = [0, 1, 999, 1_000, 1_000_000, 1_000_000_000];
-    for &n in cases.iter() {
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
         assert_eq(Duration.nanos(n).as_nanos(), n);
     }
 }
@@ -24,7 +25,8 @@ fn law_nanos_round_trip() {
 @test
 fn law_millis_round_trip() {
     let cases: List<Int> = [0, 1, 100, 1000, 60000];
-    for &n in cases.iter() {
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
         assert_eq(Duration.millis(n).as_millis(), n);
     }
 }
@@ -32,7 +34,8 @@ fn law_millis_round_trip() {
 @test
 fn law_secs_round_trip() {
     let cases: List<Int> = [0, 1, 60, 3600, 86400];
-    for &n in cases.iter() {
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
         assert_eq(Duration.secs(n).as_secs(), n);
     }
 }
@@ -44,7 +47,8 @@ fn law_secs_round_trip() {
 @test
 fn law_minutes_round_trip() {
     let cases: List<Int> = [0, 1, 59, 60, 1440];
-    for &n in cases.iter() {
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
         assert_eq(Duration.from_minutes(n).as_minutes(), n);
     }
 }
@@ -52,7 +56,8 @@ fn law_minutes_round_trip() {
 @test
 fn law_hours_round_trip() {
     let cases: List<Int> = [0, 1, 23, 24, 168];
-    for &n in cases.iter() {
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
         assert_eq(Duration.from_hours(n).as_hours(), n);
     }
 }
@@ -60,7 +65,8 @@ fn law_hours_round_trip() {
 @test
 fn law_days_round_trip() {
     let cases: List<Int> = [0, 1, 6, 7, 365];
-    for &n in cases.iter() {
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
         assert_eq(Duration.from_days(n).as_days(), n);
     }
 }
@@ -68,7 +74,8 @@ fn law_days_round_trip() {
 @test
 fn law_weeks_round_trip() {
     let cases: List<Int> = [0, 1, 2, 52];
-    for &n in cases.iter() {
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
         assert_eq(Duration.from_weeks(n).as_weeks(), n);
     }
 }
@@ -150,7 +157,8 @@ fn law_add_zero_is_identity() {
 @test
 fn law_subsec_decomposition() {
     let cases: List<Int> = [0, 1, 999_999_999, 1_000_000_000, 2_500_000_000];
-    for &n in cases.iter() {
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
         let d = Duration.nanos(n);
         let reconstructed = d.as_secs() * 1_000_000_000 + d.subsec_nanos();
         assert_eq(reconstructed, n);

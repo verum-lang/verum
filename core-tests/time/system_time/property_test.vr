@@ -17,7 +17,8 @@ mount core.collections.list.List;
 @test
 fn law_from_timestamp_round_trip() {
     let cases: List<Int> = [0, 1, 1_000_000, 1_700_000_000];
-    for &ts in cases.iter() {
+    for idx in 0..cases.len() {
+        let ts: Int = cases[idx];
         assert_eq(SystemTime.from_timestamp(ts).timestamp(), ts);
     }
 }
@@ -25,7 +26,8 @@ fn law_from_timestamp_round_trip() {
 @test
 fn law_from_timestamp_millis_round_trip() {
     let cases: List<Int> = [0, 1000, 1_500, 1_700_000_000_000];
-    for &ms in cases.iter() {
+    for idx in 0..cases.len() {
+        let ms: Int = cases[idx];
         assert_eq(SystemTime.from_timestamp_millis(ms).timestamp_millis(), ms);
     }
 }
@@ -39,7 +41,8 @@ fn law_duration_since_antisymmetric() {
     let cases: List<(Int, Int)> = [
         (0, 0), (100, 200), (1_000_000, 2_000_000),
     ];
-    for &(a_ts, b_ts) in cases.iter() {
+    for idx in 0..cases.len() {
+        let (a_ts, b_ts): (Int, Int) = cases[idx];
         let a = SystemTime.from_timestamp(a_ts);
         let b = SystemTime.from_timestamp(b_ts);
         if a_ts <= b_ts {

@@ -24,7 +24,8 @@ mount core.collections.list.List;
 @test
 fn law_unix_ms_round_trip() {
     let cases: List<Int64> = [0, 86400000, 1_000_000_000_000, 1_700_000_000_000];
-    for &ms in cases.iter() {
+    for idx in 0..cases.len() {
+        let ms: Int64 = cases[idx];
         let jd = julian_from_unix_ms(ms);
         let recovered = unix_ms_from_julian(jd);
         assert((recovered - ms).abs() <= 1,
@@ -39,7 +40,8 @@ fn law_unix_ms_round_trip() {
 @test
 fn law_unix_secs_round_trip() {
     let cases: List<Int64> = [0, 86400, 1_000_000_000, 1_700_000_000];
-    for &s in cases.iter() {
+    for idx in 0..cases.len() {
+        let s: Int64 = cases[idx];
         let jd = julian_from_unix_secs(s);
         let recovered = unix_secs_from_julian(jd);
         assert((recovered - s).abs() <= 1);
@@ -59,7 +61,8 @@ fn law_ymd_round_trip() {
         (2026, 5, 9),
         (2100, 12, 31),
     ];
-    for &(y, m, d) in cases.iter() {
+    for idx in 0..cases.len() {
+        let (y, m, d): (Int, Int, Int) = cases[idx];
         let jd = julian_from_ymd(y, m, d);
         let (y2, m2, d2) = ymd_from_julian(jd);
         assert_eq(y2, y, f"year mismatch for {y}-{m}-{d}");
@@ -79,7 +82,8 @@ fn law_gregorian_round_trip() {
         (2026, 6, 15, 12, 30, 0),
         (1970, 1, 1, 0, 0, 0),
     ];
-    for &(y, mo, d, h, mi, s) in cases.iter() {
+    for idx in 0..cases.len() {
+        let (y, mo, d, h, mi, s): (Int, Int, Int, Int, Int, Int) = cases[idx];
         let jd = julian_from_gregorian(y, mo, d, h, mi, s, 0);
         let (y2, mo2, d2, h2, mi2, s2, _) = gregorian_from_julian(jd);
         assert_eq(y2, y);
@@ -101,7 +105,8 @@ fn law_mjd_round_trip() {
         JD_UNIX_EPOCH, 2451545.0, 2400000.5, 2440000.0,
     ];
     let eps: Float64 = 1e-9;
-    for &jd in jd_values.iter() {
+    for idx in 0..jd_values.len() {
+        let jd: Float64 = jd_values[idx];
         let mjd = mjd_from_julian(jd);
         let recovered = julian_from_mjd(mjd);
         assert((recovered - jd).abs() < eps);
@@ -118,7 +123,8 @@ fn law_consecutive_days_differ_by_one() {
         (2000, 1, 1), (2026, 2, 28), (2000, 2, 28), // day before or after Feb 29
     ];
     let eps: Float64 = 1e-9;
-    for &(y, m, d) in cases.iter() {
+    for idx in 0..cases.len() {
+        let (y, m, d): (Int, Int, Int) = cases[idx];
         let jd1 = julian_from_ymd(y, m, d);
         let jd2 = julian_from_ymd(y, m, d + 1);
         assert((jd2 - jd1 - 1.0).abs() < eps);
