@@ -16,7 +16,12 @@ mount core.base.protocols.Clone;
 mount core.io.process.ExitStatus;
 mount core.time.instant.Instant;
 mount core.time.duration.Duration;
-mount core.shell.exec.sh_check;
+mount core.async.cancellation.CancellationToken;
+mount core.shell.context.{ShellContext, current_shell_context};
+mount core.shell.exec.{
+    sh_check_in, sh_with_cancel_in,
+    sh_check_with_input_in, sh_with_cancel_and_input_in,
+};
 mount core.shell.result.{ShellResult, ShellError};
 mount core.base.iterator.Transducer;
 mount core.shell.transducer.{
@@ -52,6 +57,43 @@ implement Clone for PipelineStage {
             Drop(n)       => Drop(*n),
             Transduce(t)  => Transduce(*t),
         }
+    }
+}
+
+fn apply_line_stage(lines: List<Text>, stage: &PipelineStage) -> List<Text> {
+    match stage {
+        PipelineStage.Command(_) => lines,
+        PipelineStage.Map(f) => {
+            let mut out: List<Text> = List.with_capacity(lines.len());
+            let mut i = 0;
+            while i < lines.len() {
+                out.push((*f)(lines[i].clone()));
+                i += 1;
+            }
+            out
+        }
+        PipelineStage.Filter(f) => transduce_list(lines, filtering(*f)),
+        PipelineStage.Take(n) => {
+            let limit = if *n < 0 { 0 } else { *n };
+            let mut out: List<Text> = [];
+            let mut i = 0;
+            while i < lines.len() && i < limit {
+                out.push(lines[i].clone());
+                i += 1;
+            }
+            out
+        }
+        PipelineStage.Drop(n) => {
+            let skip = if *n < 0 { 0 } else { *n };
+            let mut out: List<Text> = [];
+            let mut i = skip;
+            while i < lines.len() {
+                out.push(lines[i].clone());
+                i += 1;
+            }
+            out
+        }
+        PipelineStage.Transduce(t) => transduce_list(lines, *t),
     }
 }
 
@@ -121,17 +163,49 @@ implement<A, B> Pipeline<A, B> {
         let mut idx = 0;
         let n = self.stages.len();
         while idx < n {
-            if let Maybe.Some(stage) = self.stages[idx].clone().into_line_transform() {
-                current = transduce_list(current, stage);
+            if !(self.stages[idx] is PipelineStage.Command(_)) {
+                current = apply_line_stage(current, &self.stages[idx]);
             }
             idx += 1;
         }
         current
     }
 
-    /// Connect the commands with shell pipes, then apply the line stages to
-    /// their stdout. Command-only pipelines preserve the original bytes.
+    /// Execute every stage in declared order under the active `ShellContext`.
+    /// Contiguous commands form a shell pipe; line transforms run at their exact
+    /// position in the pipeline and feed transformed bytes into any subsequent
+    /// command's stdin. Command-only pipelines preserve status, stderr, and raw bytes.
     public async fn run(&self) -> Result<ShellResult, ShellError> {
+        let ctx = current_shell_context();
+        self.run_in(&ctx).await
+    }
+
+    /// Like `run()`, executing explicitly under `ctx`.
+    public async fn run_in(&self, ctx: &ShellContext) -> Result<ShellResult, ShellError> {
+        self.run_impl(ctx, Maybe.None, Duration.zero()).await
+    }
+
+    /// Execute the pipeline with cancellation support across every command stage.
+    public async fn run_with_cancel(
+        &self, token: &CancellationToken, grace: Duration,
+    ) -> Result<ShellResult, ShellError> {
+        let ctx = current_shell_context();
+        self.run_with_cancel_in(&ctx, token, grace).await
+    }
+
+    /// Like `run_with_cancel()`, executing explicitly under `ctx`.
+    public async fn run_with_cancel_in(
+        &self, ctx: &ShellContext, token: &CancellationToken, grace: Duration,
+    ) -> Result<ShellResult, ShellError> {
+        self.run_impl(ctx, Maybe.Some(token.clone()), grace).await
+    }
+
+    async fn run_impl(
+        &self,
+        ctx: &ShellContext,
+        cancel: Maybe<CancellationToken>,
+        grace: Duration,
+    ) -> Result<ShellResult, ShellError> {
         if self.stages.is_empty() {
             return Result.Err(ShellError.SpawnFailed {
                 command: "<empty pipeline>",
@@ -140,39 +214,115 @@ implement<A, B> Pipeline<A, B> {
         }
         let start = Instant.now();
 
-        let mut composite = Text.new();
-        let mut had_cmd = false;
         let mut has_line_stage = false;
+        let mut command_only = Text.new();
+        let mut had_cmd = false;
         for stage in self.stages.iter() {
             if let PipelineStage.Command(c) = stage {
-                if had_cmd { composite.push_str(" | "); }
-                composite.push_str(c);
+                if had_cmd { command_only.push_str(" | "); }
+                command_only.push_str(c);
                 had_cmd = true;
             } else {
                 has_line_stage = true;
             }
         }
 
-        let raw: ShellResult = if had_cmd {
-            sh_check(&composite).await?
-        } else {
-            ShellResult.new(
-                ExitStatus.from_exit_code(0),
-                [], [],
-                "<no command stage>",
-                Duration.from_millis(0),
-            )
-        };
-
-        if !has_line_stage { return Result.Ok(raw); }
-        let transformed = self.transform_lines(raw.lines());
-        let mut bytes: List<Byte> = [];
-        for (i, line) in transformed.iter().enumerate() {
-            if i > 0 { bytes.push('\n' as Byte); }
-            for b in line.clone().into_bytes().iter() { bytes.push(*b); }
+        // Fast path: command-only pipelines run directly as one shell pipeline,
+        // preserving exit status, stderr, and raw stdout bytes verbatim.
+        if !has_line_stage {
+            return match &cancel {
+                Maybe.Some(token) => sh_with_cancel_in(ctx, &command_only, token, grace).await,
+                Maybe.None => sh_check_in(ctx, &command_only).await,
+            };
         }
 
-        Result.Ok(raw.with_pipeline_output(bytes, composite, start.elapsed()))
+        // Interleaved execution in exact declaration order.
+        let n = self.stages.len();
+        let mut idx = 0;
+        let mut current_bytes: List<Byte> = [];
+        let mut stderr_bytes: List<Byte> = [];
+        let mut has_input = false;
+        let mut last_status = ExitStatus.from_exit_code(0);
+        let mut composite = Text.new();
+        let mut had_any_cmd = false;
+
+        while idx < n {
+            if let Maybe.Some(token) = &cancel {
+                if let Maybe.Some(reason) = token.reason() {
+                    let cmd_label = if had_any_cmd { composite } else { "<pipeline>".to_text() };
+                    return Result.Err(ShellError.Cancelled {
+                        command: cmd_label,
+                        reason: reason.message(),
+                    });
+                }
+            }
+
+            if self.stages[idx] is PipelineStage.Command(_) {
+                let mut cmd_run = Text.new();
+                let mut first_in_run = true;
+                while idx < n {
+                    if let PipelineStage.Command(c) = &self.stages[idx] {
+                        if !first_in_run { cmd_run.push_str(" | "); }
+                        cmd_run.push_str(c);
+                        first_in_run = false;
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if had_any_cmd { composite.push_str(" | "); }
+                composite.push_str(&cmd_run);
+                had_any_cmd = true;
+
+                let stdin_arg = if has_input { Maybe.Some(current_bytes) } else { Maybe.None };
+                let res = match &cancel {
+                    Maybe.Some(token) => sh_with_cancel_and_input_in(ctx, &cmd_run, stdin_arg, token, grace).await?,
+                    Maybe.None => sh_check_with_input_in(ctx, &cmd_run, stdin_arg).await?,
+                };
+                last_status = res.exit_status();
+                let err_slice = res.stderr_bytes_slice();
+                let mut ei = 0;
+                while ei < err_slice.len() {
+                    stderr_bytes.push(err_slice[ei]);
+                    ei += 1;
+                }
+                let out_slice = res.bytes();
+                let mut next_bytes: List<Byte> = List.with_capacity(out_slice.len());
+                let mut oi = 0;
+                while oi < out_slice.len() {
+                    next_bytes.push(out_slice[oi]);
+                    oi += 1;
+                }
+                current_bytes = next_bytes;
+                has_input = true;
+            } else {
+                let had_trailing_nl = !current_bytes.is_empty()
+                    && current_bytes[current_bytes.len() - 1] == ('\n' as Byte);
+                let text = Text.from_utf8_lossy(current_bytes.as_slice());
+                let mut lines: List<Text> = [];
+                for line in text.lines() { lines.push(line); }
+                while idx < n {
+                    if self.stages[idx] is PipelineStage.Command(_) {
+                        break;
+                    }
+                    lines = apply_line_stage(lines, &self.stages[idx]);
+                    idx += 1;
+                }
+                let mut out_bytes: List<Byte> = [];
+                for (i, line) in lines.iter().enumerate() {
+                    if i > 0 { out_bytes.push('\n' as Byte); }
+                    for b in line.clone().into_bytes().iter() { out_bytes.push(*b); }
+                }
+                if had_trailing_nl && !lines.is_empty() && idx < n {
+                    out_bytes.push('\n' as Byte);
+                }
+                current_bytes = out_bytes;
+                has_input = true;
+            }
+        }
+
+        let display_cmd = if had_any_cmd { composite } else { "<no command stage>".to_text() };
+        Result.Ok(ShellResult.new(last_status, current_bytes, stderr_bytes, display_cmd, start.elapsed()))
     }
 }
 

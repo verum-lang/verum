@@ -1,0 +1,122 @@
+// =============================================================================
+// core-tests/shell/pipeline/unit_test.vr
+// =============================================================================
+//
+// Live execution tests for `core.shell.pipeline` (T4126):
+//   - Interleaved commands + line transforms execute in declaration order
+//   - Command-only pipelines preserve status, stderr, and raw bytes
+//   - Pipe backpressure (payload >> OS pipe buffer -> cat) completes without deadlock
+//   - Early child exit (large stdin -> head -n 1 / true) handles broken pipe cleanly
+//   - Cancellation while a child stalls reading stdin reaps the child and returns Cancelled
+//   - ShellContext permission boundaries apply to every command stage
+// =============================================================================
+
+mount core.async.cancellation.CancellationToken;
+mount core.shell.context.{ShellContext, PermissionSet};
+mount core.shell.pipeline.{pipeline};
+mount core.shell.result.{ShellError};
+mount core.time.duration.Duration;
+
+fn replace_abc_with_xyz(line: Text) -> Text {
+    if line == "abc" { "xyz" } else { line }
+}
+
+fn expand_to_large_chunk(_line: Text) -> Text {
+    // Emit a 1024-byte line; repeated 192 times -> ~192 KiB (> 64 KiB OS pipe buffer).
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+async fn test_interleaved_command_map_command_produces_qyz() {
+    let res = pipeline()
+        .with_command("printf abc".to_text())
+        .with_map(replace_abc_with_xyz)
+        .with_command("tr x Q".to_text())
+        .run()
+        .await
+        .unwrap();
+    assert(res.success());
+    assert_eq(res.stdout(), "Qyz");
+}
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+async fn test_command_only_preserves_status_stderr_and_raw_bytes() {
+    let res = pipeline()
+        .with_command("printf '\\000\\377A'; printf 'err-note' >&2; exit 17".to_text())
+        .run()
+        .await
+        .unwrap();
+    assert_eq(res.code(), 17);
+    assert_eq(res.stderr(), "err-note");
+    let raw = res.bytes();
+    assert_eq(raw.len(), 3);
+    assert_eq(raw[0], 0_u8);
+    assert_eq(raw[1], 255_u8);
+    assert_eq(raw[2], 65_u8);
+}
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+async fn test_mixed_pipeline_handles_large_stdin_backpressure() {
+    // 192 lines * 1024 bytes (~196 KiB) exceeds the 64 KiB kernel pipe buffer.
+    // Must stream stdin while draining stdout without deadlocking.
+    let res = pipeline()
+        .with_command("seq 1 192".to_text())
+        .with_map(expand_to_large_chunk)
+        .with_command("cat".to_text())
+        .run()
+        .await
+        .unwrap();
+    assert(res.success());
+    let lines = res.lines();
+    assert_eq(lines.len(), 192);
+    assert_eq(lines[0].len(), 1024);
+    assert_eq(lines[191].len(), 1024);
+}
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+async fn test_mixed_pipeline_handles_early_child_exit_without_sigpipe() {
+    // Child exits after reading 1 line while ~196 KiB remains queued for stdin.
+    let res = pipeline()
+        .with_command("seq 1 192".to_text())
+        .with_map(expand_to_large_chunk)
+        .with_command("head -n 1".to_text())
+        .run()
+        .await
+        .unwrap();
+    assert(res.success());
+    let lines = res.lines();
+    assert_eq(lines.len(), 1);
+    assert_eq(lines[0].len(), 1024);
+}
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+async fn test_mixed_pipeline_cancels_child_stalled_reading_stdin() {
+    // Child sleeps instead of reading a large stdin payload; cancellation must
+    // interrupt even when the stdin pipe buffer is full under backpressure.
+    let token = CancellationToken.with_timeout(Duration.from_millis(350));
+    let outcome = pipeline()
+        .with_command("seq 1 192".to_text())
+        .with_map(expand_to_large_chunk)
+        .with_command("sleep 15".to_text())
+        .run_with_cancel(&token, Duration.from_millis(80))
+        .await;
+    assert(outcome is Result.Err(ShellError.Cancelled { .. }));
+}
+
+@test
+@cfg(any(target_os = "linux", target_os = "macos"))
+async fn test_mixed_pipeline_respects_shell_context_permissions() {
+    let ctx = ShellContext.default().with_permissions(PermissionSet.deny_all());
+    let outcome = pipeline()
+        .with_command("printf abc".to_text())
+        .with_map(replace_abc_with_xyz)
+        .with_command("tr x Q".to_text())
+        .run_in(&ctx)
+        .await;
+    assert(outcome is Result.Err(ShellError.PermissionDenied { .. }));
+}

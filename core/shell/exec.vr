@@ -163,6 +163,24 @@ public async fn sh_with_cancel_in(
     ProcessFuture.new_with_context(request, ctx.clone(), token.clone(), grace).await
 }
 
+/// Like `sh_check_in()`, feeding `stdin_input` to the child's piped stdin
+/// interleaved with stdout/stderr draining to avoid pipe backpressure deadlocks.
+public(in super) async fn sh_check_with_input_in(
+    ctx: &ShellContext, cmd_text: &Text, stdin_input: Maybe<List<Byte>>,
+) -> Result<ShellResult, ShellError> {
+    let request = ProcessRequest.Script(cmd_text.clone());
+    ProcessFuture.new_with_input(request, ctx.clone(), stdin_input, JobCancellation.new(), Duration.zero()).await
+}
+
+/// Like `sh_with_cancel_in()`, feeding `stdin_input` to the child's piped stdin
+/// with non-blocking chunked writes and cancellation support.
+public(in super) async fn sh_with_cancel_and_input_in(
+    ctx: &ShellContext, cmd_text: &Text, stdin_input: Maybe<List<Byte>>, token: &CancellationToken, grace: Duration,
+) -> Result<ShellResult, ShellError> {
+    let request = ProcessRequest.CancellableScript(cmd_text.clone());
+    ProcessFuture.new_with_input(request, ctx.clone(), stdin_input, token.clone(), grace).await
+}
+
 type ProcessRequest is Program(Text, List<Text>, Bool) | Script(Text) | CancellableScript(Text);
 type ProcessStep is Progress | Waiting | Exited(ExitStatus) | Failed(ShellError);
 
@@ -208,6 +226,9 @@ type affine RunningProcess is {
     child: Child,
     command: Text,
     start: Instant,
+    stdin_bytes: List<Byte>,
+    stdin_offset: Int,
+    stdin_open: Bool,
     stdout: List<Byte>,
     stderr: List<Byte>,
     status: Maybe<ExitStatus>,
@@ -218,7 +239,11 @@ type affine RunningProcess is {
 
 implement RunningProcess {
     fn start(
-        request: ProcessRequest, ctx: &ShellContext, cancellation: Maybe<Text>, active: &mut Maybe<RunningProcess>,
+        request: ProcessRequest,
+        ctx: &ShellContext,
+        stdin_input: Maybe<List<Byte>>,
+        cancellation: Maybe<Text>,
+        active: &mut Maybe<RunningProcess>,
     ) -> Result<Maybe<ShellResult>, ShellError> {
         let (program, args, display_cmd, verbose_dispatch): (Text, List<Text>, Text, Bool) = match request {
             ProcessRequest.Program(program, args, verbose) => {
@@ -256,17 +281,38 @@ implement RunningProcess {
             return Result.Err(ShellError.Cancelled { command: display_cmd, reason });
         }
 
+        let pipe_stdin = stdin_input.is_some();
         let start = Instant.now();
         let mut command = Command.new(program);
         command.args(args.as_slice());
         ctx.configure_command(&mut command);
+        if pipe_stdin { command.stdin(Stdio.Piped); }
         command.stdout(Stdio.Piped);
         command.stderr(Stdio.Piped);
         match command.spawn() {
             Result.Err(reason) => Result.Err(ShellError.SpawnFailed { command: display_cmd, reason }),
-            Result.Ok(child) => {
+            Result.Ok(mut child) => {
+                let mut stdin_bytes: List<Byte> = [];
+                let mut stdin_open = false;
+                if let Maybe.Some(bytes) = stdin_input {
+                    if bytes.is_empty() {
+                        child.close_stdin();
+                    } else {
+                        if let Result.Err(reason) = child.prepare_async_stdin() {
+                            child.close_stdin();
+                            child.close_output();
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Result.Err(ShellError.SpawnFailed { command: display_cmd, reason });
+                        }
+                        stdin_bytes = bytes;
+                        stdin_open = true;
+                    }
+                }
                 *active = Maybe.Some(RunningProcess {
-                    child, command: display_cmd, start, stdout: [], stderr: [],
+                    child, command: display_cmd, start,
+                    stdin_bytes, stdin_offset: 0, stdin_open,
+                    stdout: [], stderr: [],
                     status: Maybe.None, owns_pid: true, cancellation: Maybe.None, terminate_at: Maybe.None,
                 });
                 Result.Ok(Maybe.None)
@@ -275,6 +321,8 @@ implement RunningProcess {
     }
 
     fn stop(&mut self) {
+        self.child.close_stdin();
+        self.stdin_open = false;
         self.child.close_output();
         if self.owns_pid {
             let _ = self.child.kill();
@@ -301,6 +349,10 @@ implement RunningProcess {
         if self.cancellation.is_none() {
             if let Maybe.Some(reason) = cancellation {
                 self.cancellation = Maybe.Some(reason);
+                if self.stdin_open {
+                    self.child.close_stdin();
+                    self.stdin_open = false;
+                }
                 if self.owns_pid {
                     let _ = self.child.terminate();
                     self.terminate_at = Maybe.Some(Instant.now());
@@ -316,6 +368,10 @@ implement RunningProcess {
             self.terminate_at = Maybe.None;
         }
         if !self.owns_pid {
+            if self.stdin_open {
+                self.child.close_stdin();
+                self.stdin_open = false;
+            }
             let empty: Maybe<Text> = Maybe.None;
             if let Maybe.Some(reason) = replace(&mut self.cancellation, empty) {
                 return ProcessStep.Failed(ShellError.Cancelled { command: self.command.clone(), reason });
@@ -323,6 +379,26 @@ implement RunningProcess {
         }
 
         let mut progress = false;
+        if self.stdin_open {
+            let remaining = &self.stdin_bytes.as_slice()[self.stdin_offset..];
+            match self.child.write_stdin_ready(remaining) {
+                Result.Ok(Maybe.Some(0)) => {
+                    // Child closed stdin early (broken pipe); finish draining output.
+                    self.stdin_open = false;
+                    progress = true;
+                },
+                Result.Ok(Maybe.Some(n)) => {
+                    self.stdin_offset += n;
+                    progress = true;
+                    if self.stdin_offset >= self.stdin_bytes.len() {
+                        self.child.close_stdin();
+                        self.stdin_open = false;
+                    }
+                },
+                Result.Ok(Maybe.None) => {},
+                Result.Err(reason) => return ProcessStep.Failed(ShellError.SpawnFailed { command: self.command.clone(), reason }),
+            }
+        }
         match self.child.read_stdout_ready(65536) {
             Result.Ok(Maybe.Some(bytes)) => { for b in bytes { self.stdout.push(b); } progress = true; },
             Result.Err(reason) => return ProcessStep.Failed(ShellError.SpawnFailed { command: self.command.clone(), reason }),
@@ -353,7 +429,12 @@ implement Drop for RunningProcess {
 }
 
 public(in super) type ProcessFuture<C> is {
-    request: Maybe<ProcessRequest>, context: ShellContext, active: Maybe<RunningProcess>, cancel: C, grace: Duration,
+    request: Maybe<ProcessRequest>,
+    stdin_input: Maybe<List<Byte>>,
+    context: ShellContext,
+    active: Maybe<RunningProcess>,
+    cancel: C,
+    grace: Duration,
 };
 
 // A live process transfers its sole OS handle, the owned descriptors and buffers
@@ -362,12 +443,22 @@ implement<C: Send> Send for ProcessFuture<C> {}
 
 implement<C> ProcessFuture<C> {
     fn new(request: ProcessRequest, cancel: C, grace: Duration) -> ProcessFuture<C> {
-        ProcessFuture.new_with_context(request, current_shell_context(), cancel, grace)
+        ProcessFuture.new_with_input(request, current_shell_context(), Maybe.None, cancel, grace)
     }
 
     fn new_with_context(request: ProcessRequest, context: ShellContext, cancel: C, grace: Duration) -> ProcessFuture<C> {
+        ProcessFuture.new_with_input(request, context, Maybe.None, cancel, grace)
+    }
+
+    fn new_with_input(
+        request: ProcessRequest,
+        context: ShellContext,
+        stdin_input: Maybe<List<Byte>>,
+        cancel: C,
+        grace: Duration,
+    ) -> ProcessFuture<C> {
         let grace = if grace.as_millis() == 0 { Duration.from_millis(5000) } else { grace };
-        ProcessFuture { request: Maybe.Some(request), context, active: Maybe.None, cancel, grace }
+        ProcessFuture { request: Maybe.Some(request), stdin_input, context, active: Maybe.None, cancel, grace }
     }
 }
 
@@ -375,9 +466,11 @@ implement<C: ProcessCancellation> Future for ProcessFuture<C> {
     type Output = Result<ShellResult, ShellError>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<ShellResult, ShellError>> {
-        let empty: Maybe<ProcessRequest> = Maybe.None;
-        if let Maybe.Some(request) = replace(&mut self.request, empty) {
-            match RunningProcess.start(request, &self.context, self.cancel.cancellation_message(), &mut self.active) {
+        let empty_req: Maybe<ProcessRequest> = Maybe.None;
+        if let Maybe.Some(request) = replace(&mut self.request, empty_req) {
+            let empty_in: Maybe<List<Byte>> = Maybe.None;
+            let stdin_input = replace(&mut self.stdin_input, empty_in);
+            match RunningProcess.start(request, &self.context, stdin_input, self.cancel.cancellation_message(), &mut self.active) {
                 Result.Ok(Maybe.None) => {},
                 Result.Ok(Maybe.Some(result)) => return Poll.Ready(Result.Ok(result)),
                 Result.Err(error) => return Poll.Ready(Result.Err(error)),

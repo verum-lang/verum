@@ -372,6 +372,34 @@ implement Child {
         }
     }
 
+    /// Configure piped stdin for non-blocking chunked writes in async poll loops.
+    public fn prepare_async_stdin(&mut self) -> Result<(), Text> {
+        match self.stdin_fd {
+            Maybe.Some(fd) => prepare_async_stdin_fd(fd),
+            Maybe.None => Result.Ok(()),
+        }
+    }
+
+    /// Write one ready chunk to the child's stdin without blocking on backpressure.
+    /// Returns `Ok(None)` when the pipe buffer is full, `Ok(Some(0))` when stdin
+    /// is closed or the child closed its read end early (closing the local fd),
+    /// or `Ok(Some(n))` with `n > 0` bytes written.
+    public fn write_stdin_ready(&mut self, data: &[Byte]) -> Result<Maybe<Int>, Text> {
+        let fd = match self.stdin_fd {
+            Maybe.Some(fd) => fd,
+            Maybe.None => return Result.Ok(Maybe.Some(0)),
+        };
+        if data.len() == 0 {
+            self.close_stdin();
+            return Result.Ok(Maybe.Some(0));
+        }
+        let outcome = write_ready_chunk(fd, data)?;
+        if let Maybe.Some(0) = outcome {
+            self.close_stdin();
+        }
+        Result.Ok(outcome)
+    }
+
     /// Closes the child's stdin pipe. Required to signal EOF to programs
     /// that read until EOF (cat, sort, jq, …).
     public fn close_stdin(&mut self) {
@@ -460,6 +488,8 @@ implement Child {
 mount core.sys.process_native.{
     native_spawn,
     native_kill,
+    native_fd_prepare_async_write,
+    native_fd_write_nonblocking_chunk,
     native_fd_write_all,
     native_fd_read_chunk,
     SpawnResult,
@@ -496,6 +526,45 @@ fn spawn_child(cmd: &Command) -> Result<Child, Text> {
         stdout_fd: if r.stdout_fd >= 0 { Maybe.Some(r.stdout_fd) } else { Maybe.None },
         stderr_fd: if r.stderr_fd >= 0 { Maybe.Some(r.stderr_fd) } else { Maybe.None },
     })
+}
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn prepare_async_stdin_fd(fd: Int) -> Result<(), Text> {
+    native_fd_prepare_async_write(fd)
+}
+
+@cfg(target_os = "windows")
+fn prepare_async_stdin_fd(_handle_raw: Int) -> Result<(), Text> {
+    Result.Ok(())
+}
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn write_ready_chunk(fd: Int, data: &[Byte]) -> Result<Maybe<Int>, Text> {
+    native_fd_write_nonblocking_chunk(fd, data)
+}
+
+@cfg(target_os = "windows")
+fn write_ready_chunk(handle_raw: Int, data: &[Byte]) -> Result<Maybe<Int>, Text> {
+    let handle = Handle(handle_raw);
+    let chunk_len = if data.len() > PIPE_CHUNK_SIZE { PIPE_CHUNK_SIZE } else { data.len() };
+    let mut chunk: List<Byte> = List.with_capacity(chunk_len);
+    let mut j = 0;
+    while j < chunk_len { chunk.push(data[j]); j = j + 1; }
+    let mut bytes_written: UInt32 = 0;
+    let ok = WriteFile(
+        handle,
+        chunk.as_ptr() as &unsafe Byte,
+        chunk_len as UInt32,
+        &mut bytes_written,
+        0 as &unsafe mut core.sys.windows.kernel32.Overlapped,
+    );
+    if ok == 0 {
+        let err = GetLastError();
+        // ERROR_BROKEN_PIPE (109) or ERROR_NO_DATA (232): child closed stdin early.
+        if err == ERROR_BROKEN_PIPE || err == 232 { return Result.Ok(Maybe.Some(0)); }
+        return Result.Err(f"WriteFile failed (error {err})");
+    }
+    Result.Ok(Maybe.Some(bytes_written as Int))
 }
 
 @cfg(any(target_os = "linux", target_os = "macos"))
@@ -702,18 +771,35 @@ fn close_fd(fd: Int) {
 fn spawn_child(cmd: &Command) -> Result<Child, Text> {
     let cmd_line = build_command_line(cmd);
     let cmd_bytes = cmd_line.as_null_terminated_bytes();
+    let cwd_bytes: Maybe<List<Byte>> = match &cmd.working_dir {
+        Maybe.Some(dir) => Maybe.Some(dir.as_null_terminated_bytes()),
+        Maybe.None => Maybe.None,
+    };
 
+    let pipe_stdin = cmd.stdin_cfg is Piped;
     let capture_stdout = cmd.stdout_cfg is Piped;
     let capture_stderr = cmd.stderr_cfg is Piped;
 
     // Inheritable security attributes for pipe ends passed to child
     let sa = SecurityAttributes.with_inheritance(true);
 
+    // Create stdin pipe if needed
+    let mut stdin_read = Handle.NULL;
+    let mut stdin_write = Handle.NULL;
+    if pipe_stdin {
+        if CreatePipe(&mut stdin_read, &mut stdin_write, &sa, 0) == 0 {
+            return Result.Err(f"CreatePipe for stdin failed (error {GetLastError()})");
+        }
+        // Ensure the write end is NOT inherited by child
+        SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT, 0);
+    }
+
     // Create stdout pipe if needed
     let mut stdout_read = Handle.NULL;
     let mut stdout_write = Handle.NULL;
     if capture_stdout {
         if CreatePipe(&mut stdout_read, &mut stdout_write, &sa, 0) == 0 {
+            if pipe_stdin { CloseHandle(stdin_read); CloseHandle(stdin_write); }
             return Result.Err(f"CreatePipe for stdout failed (error {GetLastError()})");
         }
         // Ensure the read end is NOT inherited by child
@@ -725,6 +811,7 @@ fn spawn_child(cmd: &Command) -> Result<Child, Text> {
     let mut stderr_write = Handle.NULL;
     if capture_stderr {
         if CreatePipe(&mut stderr_read, &mut stderr_write, &sa, 0) == 0 {
+            if pipe_stdin { CloseHandle(stdin_read); CloseHandle(stdin_write); }
             if capture_stdout { CloseHandle(stdout_read); CloseHandle(stdout_write); }
             return Result.Err(f"CreatePipe for stderr failed (error {GetLastError()})");
         }
@@ -733,9 +820,9 @@ fn spawn_child(cmd: &Command) -> Result<Child, Text> {
 
     // Configure startup info with redirected handles
     let mut si = StartupInfoA.new();
-    if capture_stdout || capture_stderr {
+    if pipe_stdin || capture_stdout || capture_stderr {
         si.flags = STARTF_USESTDHANDLES;
-        si.std_input = Handle.NULL;
+        si.std_input = if pipe_stdin { stdin_read } else { Handle.NULL };
         si.std_output = if capture_stdout { stdout_write } else { Handle.NULL };
         si.std_error = if capture_stderr { stderr_write } else { Handle.NULL };
     }
@@ -747,6 +834,11 @@ fn spawn_child(cmd: &Command) -> Result<Child, Text> {
         thread_id: 0,
     };
 
+    let cwd_ptr = match &cwd_bytes {
+        Maybe.Some(bytes) => bytes.as_ptr() as &unsafe Byte,
+        Maybe.None => 0 as &unsafe Byte,
+    };
+
     let success = CreateProcessA(
         0 as &unsafe Byte,                    // Use command line for program name
         cmd_bytes.as_ptr() as &unsafe Byte,   // Command line
@@ -755,19 +847,18 @@ fn spawn_child(cmd: &Command) -> Result<Child, Text> {
         1,                                     // Inherit handles (for pipes)
         CREATE_NO_WINDOW,                      // Don't create console window
         0 as &unsafe Byte,                    // Inherit environment
-        match &cmd.working_dir {               // Working directory
-            Maybe.Some(dir) => dir.as_null_terminated_bytes().as_ptr() as &unsafe Byte,
-            Maybe.None => 0 as &unsafe Byte,
-        },
+        cwd_ptr,                               // Working directory (backed by live cwd_bytes)
         &si,
         &mut pi,
     );
 
-    // Close the write ends of pipes (now owned by child process)
+    // Close the child-owned pipe ends in the parent process
+    if pipe_stdin { CloseHandle(stdin_read); }
     if capture_stdout { CloseHandle(stdout_write); }
     if capture_stderr { CloseHandle(stderr_write); }
 
     if success == 0 {
+        if pipe_stdin { CloseHandle(stdin_write); }
         if capture_stdout { CloseHandle(stdout_read); }
         if capture_stderr { CloseHandle(stderr_read); }
         return Result.Err(f"CreateProcessA failed (error {GetLastError()})");
@@ -780,7 +871,7 @@ fn spawn_child(cmd: &Command) -> Result<Child, Text> {
         pid: pi.process.raw(),
         stdout_fd: if capture_stdout { Maybe.Some(stdout_read.raw()) } else { Maybe.None },
         stderr_fd: if capture_stderr { Maybe.Some(stderr_read.raw()) } else { Maybe.None },
-        stdin_fd: Maybe.None,
+        stdin_fd: if pipe_stdin { Maybe.Some(stdin_write.raw()) } else { Maybe.None },
     })
 }
 

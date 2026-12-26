@@ -123,6 +123,10 @@ implement ShellResult {
     /// Underlying command string as dispatched. Intended for diagnostics.
     public fn command_text(&self) -> &Text { &self.command }
 
+    pub(in core.shell) fn exit_status(&self) -> ExitStatus { self.status }
+
+    pub(in core.shell) fn stderr_bytes_slice(&self) -> &[Byte] { self.stderr_bytes.as_slice() }
+
     pub(in core.shell) fn with_pipeline_output(
         mut self, stdout: List<Byte>, command: Text, duration: Duration,
     ) -> Self {

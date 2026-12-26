@@ -209,6 +209,26 @@ public fn poll_readable_now(fd: Int) -> Result<Bool, OSError> {
     poll_readable(fd, 0)
 }
 
+/// A single zero-time write readiness probe on a pipe/socket descriptor.
+/// Returns `Ok(1)` if writable, `Ok(0)` if the buffer is full (would block),
+/// or `Ok(-1)` if the peer closed the read end (`POLLERR | POLLHUP`).
+@cfg(any(target_os = "linux", target_os = "macos"))
+public fn poll_writable_now(fd: Int) -> Result<Int, OSError> {
+    if fd < 0 || fd > 2147483647 { return Result.Err(OSError.from_code(9)); }
+    loop {
+        match poll_flags_events(fd, 4_u8, 0) {
+            Result.Err(e) => if !e.interrupted() { return Result.Err(e); },
+            Result.Ok(flags) => {
+                if (flags & 32) != 0 { return Result.Err(OSError.from_code(9)); }
+                // POLLERR (8) | POLLHUP (16) -> peer closed read end.
+                if (flags & 24) != 0 { return Result.Ok(-1); }
+                // POLLOUT (4) -> ready for non-blocking write.
+                return Result.Ok(if (flags & 4) != 0 { 1 } else { 0 });
+            },
+        }
+    }
+}
+
 /// Wait for data, EOF or a read error. A negative timeout waits indefinitely.
 /// Interrupted waits consume the original timeout budget.
 @cfg(any(target_os = "linux", target_os = "macos"))
@@ -217,7 +237,7 @@ public(in core) fn poll_readable(fd: Int, timeout_ms: Int32) -> Result<Bool, OSE
     let started = if timeout_ms > 0 { core.intrinsics.runtime.time.monotonic_nanos() } else { 0_u64 };
     let mut remaining_ms = timeout_ms;
     loop {
-        match poll_flags(fd, remaining_ms) {
+        match poll_flags_events(fd, 1_u8, remaining_ms) {
             Result.Err(e) => {
                 if !e.interrupted() { return Result.Err(e); }
                 if timeout_ms > 0 {
@@ -237,14 +257,14 @@ public(in core) fn poll_readable(fd: Int, timeout_ms: Int32) -> Result<Bool, OSE
 
 /// Store the pollfd in its eight-byte OS layout and retain its pointer across polling.
 @cfg(any(target_os = "linux", target_os = "macos"))
-fn poll_flags(fd: Int, timeout_ms: Int32) -> Result<Int, OSError> {
+fn poll_flags_events(fd: Int, events: Byte, timeout_ms: Int32) -> Result<Int, OSError> {
     // POSIX pollfd is an i32 fd and two i16 flag fields. Hand the kernel packed bytes.
     let mut descriptor: [Byte; 8] = [0_u8; 8];
     let pointer = (&mut descriptor[..]).as_mut_ptr();
     let address = pointer as Int;
     let _ = @intrinsic("store_i32", address, fd);
     let low_byte = low_flag_byte();
-    let _ = @intrinsic("store_byte", address + 4 + low_byte, 1_u8);
+    let _ = @intrinsic("store_byte", address + 4 + low_byte, events);
     let status = probe_descriptor(pointer, timeout_ms);
     let flags = @intrinsic("load_byte", address + 6 + low_byte) as Int;
     match status { Result.Ok(_) => Result.Ok(flags), Result.Err(error) => Result.Err(error) }
@@ -319,6 +339,28 @@ implement FileDesc {
             if wanted != flags {
                 core.sys.darwin.libsystem.safe_fcntl(*self, core.sys.darwin.libsystem.F_SETFD, wanted)?;
             }
+        }
+        Result.Ok(())
+    }
+
+    /// Enable non-blocking I/O on a pipe write end (and disable SIGPIPE on Darwin).
+    @cfg(any(target_os = "linux", target_os = "macos"))
+    public(in core) fn enable_nonblocking_pipe_write(&self) -> Result<(), OSError> {
+        if self.0 < 0 || self.0 > 2147483647 { return Result.Err(OSError.from_code(9)); }
+        @cfg(target_os = "linux") {
+            let flags = core.sys.linux.syscall.fcntl(*self, core.sys.linux.syscall.F_GETFL, 0)?;
+            let wanted = flags | core.sys.linux.syscall.O_NONBLOCK;
+            if wanted != flags {
+                core.sys.linux.syscall.fcntl(*self, core.sys.linux.syscall.F_SETFL, wanted)?;
+            }
+        }
+        @cfg(target_os = "macos") {
+            let flags = core.sys.darwin.libsystem.safe_fcntl(*self, core.sys.darwin.libsystem.F_GETFL, 0)?;
+            let wanted = flags | core.sys.darwin.libsystem.O_NONBLOCK;
+            if wanted != flags {
+                core.sys.darwin.libsystem.safe_fcntl(*self, core.sys.darwin.libsystem.F_SETFL, wanted)?;
+            }
+            let _ = core.sys.darwin.libsystem.safe_fcntl(*self, core.sys.darwin.libsystem.F_SETNOSIGPIPE, 1);
         }
         Result.Ok(())
     }

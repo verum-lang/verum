@@ -73,7 +73,7 @@ mount core.sys.common.{OSError, FileDesc};
 @cfg(target_os = "linux")
 mount core.sys.linux.syscall as platform_syscall;
 @cfg(target_os = "linux")
-mount core.sys.linux.errno.EINTR;
+mount core.sys.linux.errno.{EINTR, EAGAIN, EWOULDBLOCK, EPIPE};
 
 @cfg(target_os = "linux")
 mount core.sys.linux.syscall.{close as close_descriptor, read as read_descriptor, write as write_descriptor};
@@ -81,7 +81,7 @@ mount core.sys.linux.syscall.{close as close_descriptor, read as read_descriptor
 @cfg(target_os = "macos")
 mount core.sys.darwin.libsystem as platform_syscall;
 @cfg(target_os = "macos")
-mount core.sys.darwin.errno.EINTR;
+mount core.sys.darwin.errno.{EINTR, EAGAIN, EWOULDBLOCK, EPIPE};
 @cfg(target_os = "macos")
 mount core.sys.darwin.libsystem.{safe_close as close_descriptor, safe_read as read_descriptor, safe_write as write_descriptor};
 
@@ -386,6 +386,63 @@ public fn native_kill(pid: Int, sig: Int) -> Result<(), Text> {
     @cfg(target_os = "windows")
     {
         return Result.Err("native_kill not implemented for Windows");
+    }
+}
+
+/// Configure a child stdin pipe for non-blocking writes without SIGPIPE termination.
+public fn native_fd_prepare_async_write(fd: Int) -> Result<(), Text> {
+    @cfg(any(target_os = "linux", target_os = "macos"))
+    {
+        if (fd as Int32) as Int != fd { return Result.Err("file descriptor does not fit a POSIX C int"); }
+        return FileDesc.from_raw(fd).enable_nonblocking_pipe_write()
+            .map_err(|e| f"failed to configure non-blocking stdin pipe: {e}");
+    }
+    @cfg(target_os = "windows")
+    {
+        return Result.Ok(());
+    }
+}
+
+/// Write at most one ready chunk to a non-blocking pipe fd.
+/// Returns `Ok(None)` if the pipe buffer is currently full (backpressure),
+/// `Ok(Some(0))` if the reader closed the pipe (broken pipe / early exit),
+/// or `Ok(Some(n))` for `n > 0` bytes written.
+public fn native_fd_write_nonblocking_chunk(fd: Int, data: &[Byte]) -> Result<Maybe<Int>, Text> {
+    @cfg(any(target_os = "linux", target_os = "macos"))
+    {
+        if (fd as Int32) as Int != fd { return Result.Err("file descriptor does not fit a POSIX C int"); }
+        if data.len() == 0 { return Result.Ok(Maybe.Some(0)); }
+        let ready = core.sys.common.poll_writable_now(fd)
+            .map_err(|e| f"pipe write readiness probe failed: {e}")?;
+        if ready < 0 { return Result.Ok(Maybe.Some(0)); }
+        if ready == 0 { return Result.Ok(Maybe.None); }
+        let size: Int = data.len().min(PIPE_CHUNK_SIZE);
+        let mut storage: [Byte; 4096] = [0; 4096];
+        let buffer = &mut storage[..size];
+        let mut i = 0;
+        while i < size {
+            buffer[i] = data[i];
+            i += 1;
+        }
+        loop {
+            match write_descriptor(FileDesc.from_raw(fd), &buffer[..size]) {
+                Result.Ok(count) => return Result.Ok(Maybe.Some(count)),
+                Result.Err(error) => {
+                    if error.interrupted() { continue; }
+                    if error.code == EAGAIN || error.code == EWOULDBLOCK {
+                        return Result.Ok(Maybe.None);
+                    }
+                    if error.code == EPIPE {
+                        return Result.Ok(Maybe.Some(0));
+                    }
+                    return Result.Err(f"write failed (errno {error.code})");
+                },
+            }
+        }
+    }
+    @cfg(target_os = "windows")
+    {
+        return Result.Err("native_fd_write_nonblocking_chunk not implemented for Windows");
     }
 }
 

@@ -111,6 +111,43 @@ pub(in super::super) fn try_intercept_process_runtime(
             };
             wrap_poll_result(state, result)
         }
+        "prepare_async_stdin_fd"
+            if func_name == "core.io.process.prepare_async_stdin_fd" && arg_count == 1 =>
+        {
+            let Some(fd) = unwrap_ref(state, args_start_reg, caller_base)?.try_as_i64() else {
+                let msg = alloc_string_value(
+                    state,
+                    "prepare_async_stdin_fd: expected an integer pipe id",
+                )?;
+                return Ok(Some(wrap_in_variant(state, "Result", 1, &[msg])?));
+            };
+            let value = match host_prepare_async_stdin(state, fd) {
+                Ok(()) => wrap_in_variant(state, "Result", 0, &[Value::unit()])?,
+                Err(error) => {
+                    let msg = alloc_string_value(state, &error)?;
+                    wrap_in_variant(state, "Result", 1, &[msg])?
+                }
+            };
+            Ok(Some(value))
+        }
+        "write_ready_chunk"
+            if func_name == "core.io.process.write_ready_chunk" && arg_count == 2 =>
+        {
+            let Some(fd) = unwrap_ref(state, args_start_reg, caller_base)?.try_as_i64() else {
+                return wrap_poll_result(
+                    state,
+                    Err("write_ready_chunk: expected an integer pipe id".into()),
+                );
+            };
+            let data =
+                super::heap_helpers::extract_byte_slice(state, args_start_reg + 1, caller_base)?;
+            let result = match host_write_ready_chunk(state, fd, &data) {
+                Ok(Some(n)) => Ok(Some(Value::from_i64(n))),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
+            wrap_poll_result(state, result)
+        }
         "wait_for_child" if arg_count == 1 => {
             intercept_wait_for_child(state, args_start_reg, caller_base)
         }
@@ -955,6 +992,138 @@ fn host_read_ready_chunk(
     return Err("child pipe polling unavailable".into());
     #[cfg(any(unix, windows))]
     host_fd_read_chunk(state, fd, size).map(Some)
+}
+
+fn host_prepare_async_stdin(state: &mut InterpreterState, fd: i64) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let raw_fd: libc::c_int = if let Some(file) = state.open_files.get(&fd) {
+            file.as_raw_fd()
+        } else if (0..=i64::from(libc::c_int::MAX)).contains(&fd) {
+            fd as libc::c_int
+        } else {
+            return Err(format!("failed to configure non-blocking stdin pipe: invalid fd {fd}"));
+        };
+        // SAFETY: fcntl on a live descriptor only queries/updates its status flags.
+        let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL, 0) };
+        if flags < 0 {
+            return Err(format!(
+                "failed to configure non-blocking stdin pipe: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let wanted = flags | libc::O_NONBLOCK;
+        if wanted != flags {
+            // SAFETY: setting O_NONBLOCK on an open pipe descriptor is safe.
+            if unsafe { libc::fcntl(raw_fd, libc::F_SETFL, wanted) } < 0 {
+                return Err(format!(
+                    "failed to configure non-blocking stdin pipe: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: F_SETNOSIGPIPE prevents SIGPIPE when a child exits early.
+            unsafe {
+                let _ = libc::fcntl(raw_fd, libc::F_SETNOSIGPIPE, 1);
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, fd);
+        Ok(())
+    }
+}
+
+fn host_write_ready_chunk(
+    state: &mut InterpreterState,
+    fd: i64,
+    data: &[u8],
+) -> Result<Option<i64>, String> {
+    if data.is_empty() {
+        return Ok(Some(0));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let raw_fd: libc::c_int = if let Some(file) = state.open_files.get(&fd) {
+            file.as_raw_fd()
+        } else if (0..=i64::from(libc::c_int::MAX)).contains(&fd) {
+            fd as libc::c_int
+        } else {
+            return Err(format!("pipe write readiness probe failed on invalid fd {fd}"));
+        };
+        let mut pfd = libc::pollfd {
+            fd: raw_fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: pfd points to a single valid pollfd struct for the duration of poll(2).
+            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("pipe write readiness probe failed: {err}"));
+            }
+            break;
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return Err(format!("pipe write readiness probe failed: EBADF on fd {fd}"));
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+            return Ok(Some(0));
+        }
+        if (pfd.revents & libc::POLLOUT) == 0 {
+            return Ok(None);
+        }
+        let chunk_len = data.len().min(4096);
+        loop {
+            // SAFETY: data[..chunk_len] is a valid readable slice; raw_fd is open and non-blocking.
+            let n = unsafe {
+                libc::write(
+                    raw_fd,
+                    data.as_ptr() as *const libc::c_void,
+                    chunk_len,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    return Ok(None);
+                }
+                if err.kind() == std::io::ErrorKind::BrokenPipe {
+                    return Ok(Some(0));
+                }
+                return Err(format!("write failed: {err}"));
+            }
+            return Ok(Some(n as i64));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(file) = state.open_files.get_mut(&fd) {
+            use std::io::Write as _;
+            let chunk_len = data.len().min(4096);
+            match file.write(&data[..chunk_len]) {
+                Ok(n) => Ok(Some(n as i64)),
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(Some(0)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) => Err(format!("write failed: {e}")),
+            }
+        } else {
+            Err(format!("unknown child pipe {fd}"))
+        }
+    }
 }
 
 /// Read up to `max` bytes from `fd`.  Blocking + EINTR-safe.

@@ -1,5 +1,9 @@
 # VBC register placement, call resolution and scalar execution
 
+See [what scales with a VBC program](vbc-execution-scaling.md) for
+controlled measurements of archive selection, strict image admission,
+call targets and repeated execution.
+
 The [initial measurements](vbc-execution-costs.md) separate repeated protocol
 resolution from the cost of small calls. Each change below has a different
 lifetime. The byte stream remains portable. Prepared state contains no
