@@ -156,7 +156,7 @@ public type EscapeVerdict is
     | Ok
     /// A region in the returned type is missing from the caller's
     /// environment — value would dangle if the call returned.
-    | Escape { region: Lifetime, returned_type: Text };
+    | Escape { public region: Lifetime, public returned_type: Text };
 
 /// Soundness gate: a returned type's regions must all be in the
 /// caller's environment.
