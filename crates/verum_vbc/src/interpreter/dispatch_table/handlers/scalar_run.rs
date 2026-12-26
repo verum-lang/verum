@@ -12,6 +12,19 @@ use crate::types::{TypeId, TypeRef};
 use crate::value::Value;
 use verum_common::Maybe;
 
+mod indexed_reads;
+pub(in crate::interpreter) use indexed_reads::Cache as ReadCache;
+
+#[inline(always)]
+fn arithmetic(op: Opcode, a: i64, b: i64) -> Maybe<i64> {
+    Some(match op {
+        Opcode::AddI => a.wrapping_add(b),
+        Opcode::SubI => a.wrapping_sub(b),
+        Opcode::MulI => a.wrapping_mul(b),
+        _ => return None,
+    })
+}
+
 /// Keep the semantics of the table path and of a scalar run together.
 /// Boxed integers, references and erased operands need the full handler.
 #[inline(always)]
@@ -22,14 +35,11 @@ pub(super) fn binary(op: Opcode, a: Value, b: Value) -> Maybe<Value> {
     let a = inline_int_i64(a);
     let b = inline_int_i64(b);
     Some(match op {
-        Opcode::AddI => Value::from_i64(a.wrapping_add(b)),
-        Opcode::SubI => Value::from_i64(a.wrapping_sub(b)),
-        Opcode::MulI => Value::from_i64(a.wrapping_mul(b)),
         Opcode::LtI => Value::from_bool(a < b),
         Opcode::LeI => Value::from_bool(a <= b),
         Opcode::GtI => Value::from_bool(a > b),
         Opcode::GeI => Value::from_bool(a >= b),
-        _ => return None,
+        _ => Value::from_i64(arithmetic(op, a, b)?),
     })
 }
 
@@ -77,6 +87,13 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
                 next += 2;
             }
             Opcode::LoadI => {
+                // A read region may extend the current straight-line prefix.
+                // Its budget includes the prefix already executed below.
+                if code.get(next + 2) == Some(&(Opcode::MulI as u8))
+                    && indexed_reads::run(state, code, cursor, completed)
+                {
+                    return true;
+                }
                 let Some(&dst) = code.get(next) else { break };
                 if dst >= 128 || u16::from(dst) >= slots {
                     break;

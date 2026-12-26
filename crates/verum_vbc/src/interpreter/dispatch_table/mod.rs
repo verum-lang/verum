@@ -1563,7 +1563,10 @@ fn dispatch_until_return_inner(
                 validate_frame_parameter_convention(state)?;
                 // Only a freshly validated frame can enter a prepared region.
                 // A guard failure leaves its first opcode charged and pending.
-                if pc == 0 && scalar_runs && handlers::iteration::run(state, func_id) {
+                if pc == 0 && scalar_runs
+                    && (handlers::iteration::run(state, func_id)
+                        || handlers::scalar_leaf::run(state, func_id))
+                {
                     continue;
                 }
             }

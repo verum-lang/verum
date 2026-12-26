@@ -1479,8 +1479,14 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
 }
 
 pub(super) fn retire_typed_slot(state: &mut InterpreterState, src: Reg) {
-    state.set_reg(src, Value::unit());
-    state.registers.bump_generation(state.registers.physical_slot(state.reg_base() + u32::from(src.0)));
+    let base = state.reg_base();
+    retire_register(&mut state.registers, base, src);
+}
+
+#[inline]
+pub(super) fn retire_register(registers: &mut crate::interpreter::RegisterFile, base: u32, src: Reg) {
+    registers.set(base, src, Value::unit());
+    registers.bump_generation(registers.physical_slot(base + u32::from(src.0)));
 }
 
 #[inline]

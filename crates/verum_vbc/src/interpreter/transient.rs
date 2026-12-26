@@ -62,12 +62,16 @@ pub(super) struct Sites {
     active: bool,
     cache: List<Maybe<(Site, Maybe<Plan>)>>,
     pending: Maybe<Ticket>,
+    pub(super) leaves: super::dispatch_table::handlers::scalar_leaf::Cache,
     pub(super) iterations: super::dispatch_table::handlers::iteration::Cache,
+    pub(super) indexed_reads: super::dispatch_table::handlers::scalar_run::ReadCache,
 }
 
 impl Sites {
     pub(super) fn admit(&mut self, module: &Arc<VbcModule>, verified: usize) {
+        self.leaves = Default::default();
         self.iterations = Default::default();
+        self.indexed_reads = Default::default();
         self.module = Arc::downgrade(module);
         self.verified = verified;
     }

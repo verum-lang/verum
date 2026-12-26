@@ -36,6 +36,7 @@ fn exact_int(value: Value) -> Option<i64> {
 enum Extent {
     Physical,
     LiveRead,
+    ManagedRead,
 }
 
 struct Storage {
@@ -63,6 +64,12 @@ impl Storage {
         }
         // SAFETY: exact membership proves the live object header.
         let header = unsafe { &*owner };
+        if matches!(extent, Extent::ManagedRead)
+            && (header.type_id != crate::TypeId::LIST || !header.is_valid()
+                || header.flags.contains(heap::ObjectFlags::VARIANT))
+        {
+            return Err(invalid("expected a live direct List"));
+        }
         let width =
             header.type_id.list_storage_stride().ok_or_else(|| {
                 invalid(format!("unknown List storage type: {:?}", header.type_id))
@@ -80,6 +87,9 @@ impl Storage {
             .filter(|&n| n <= capacity)
             .ok_or_else(|| invalid("List storage length exceeds capacity"))?;
         let backing_value = unsafe { fields.add(2).read_unaligned() };
+        if matches!(extent, Extent::ManagedRead) && !backing_value.is_regular_ptr() {
+            return Err(invalid("expected a managed List backing"));
+        }
         let data = if backing_value.is_int() {
             backing_value.try_as_u128_bits()
                 .and_then(|bits| usize::try_from(bits).ok())
@@ -103,6 +113,7 @@ impl Storage {
         }
         let extent = match (backing.payload_size, extent) {
             (Some(bytes), _) => Some(bytes),
+            (None, Extent::ManagedRead) => None,
             (None, Extent::Physical) => super::cbgr::bridge_extent_room(state, data as usize),
             // An invalidated bridge can remain allocated until its last guard
             // drains. A new read needs a live generation at the allocation base.
@@ -389,6 +400,34 @@ pub(super) fn take_owned_elements(
         super::ffi_extended::cbgr_user_deallocate(state, backing as i64);
     }
     Ok(Some((element, elements)))
+}
+
+/// Only a managed, direct List can be borrowed over several scalar reads.
+/// No reference resolution, bridge lookup, or address survives a state write.
+pub(super) struct DirectList<'a> {
+    storage: Storage,
+    _state: std::marker::PhantomData<&'a InterpreterState>,
+}
+
+impl<'a> DirectList<'a> {
+    pub(super) fn borrow(state: &'a InterpreterState, owner: Value) -> Option<Self> {
+        // Same direct case as resolve_receiver_place. Any other representation
+        // must use GetE, including Shared, projections and mutable interiors.
+        if !owner.is_regular_ptr()
+            || state.cbgr_mutable_ptrs.contains(&(owner.as_ptr::<u8>() as usize))
+        {
+            return None;
+        }
+        let storage = Storage::from_owner(state, owner, Extent::ManagedRead).ok()?;
+        Some(Self { storage, _state: std::marker::PhantomData })
+    }
+
+    pub(super) fn get(&self, index: i64) -> Option<Value> {
+        if usize::try_from(index).ok()? >= self.storage.len {
+            return None;
+        }
+        self.storage.read(index).ok()
+    }
 }
 
 /// GetE reads the initialized prefix. The storage intrinsic below may also
