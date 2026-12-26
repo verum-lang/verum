@@ -420,10 +420,10 @@ public fn gt<T>(a: T, b: T) -> Bool { @intrinsic("gt", a, b) }
 public fn ge<T>(a: T, b: T) -> Bool { @intrinsic("ge", a, b) }
 
 /// Minimum of two values
-public fn min<T>(a: T, b: T) -> T { @intrinsic("minnum", a, b) }
+public fn min<T>(a: T, b: T) -> T { if @intrinsic("le", a, b) { a } else { b } }
 
 /// Maximum of two values
-public fn max<T>(a: T, b: T) -> T { @intrinsic("maxnum", a, b) }
+public fn max<T>(a: T, b: T) -> T { if @intrinsic("ge", a, b) { a } else { b } }
 
 /// Clamp value between min and max
 public fn clamp<T>(x: T, min_val: T, max_val: T) -> T {
