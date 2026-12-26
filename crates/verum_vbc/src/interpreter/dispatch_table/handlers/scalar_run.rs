@@ -2,7 +2,8 @@
 //!
 //! There are no relocated branch targets or cached register addresses.
 //! A failed guard leaves the first unconsumed opcode to normal dispatch.
-//! Never enter a call, jump, destructor or other reentrant operation here.
+//! A branch may end a window. Its successor always re-enters dispatch.
+//! Never enter a call, destructor or other reentrant operation here.
 use super::super::{InterpreterState, POLL_MASK};
 use super::{arith_helpers::inline_int_i64, cbgr, data_movement};
 use crate::encoding;
@@ -129,6 +130,39 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
                 cbgr::retire_typed_slot(state, Reg(src.into()));
                 next += 4;
             }
+            Opcode::Jmp | Opcode::JmpIf | Opcode::JmpNot if completed != 0 => {
+                // Offsets are relative to the end of the actual wire operands.
+                // Leave a bad register, truncated offset or out-of-window
+                // destination to the handler with the branch PC still intact.
+                let condition = if op == Opcode::Jmp {
+                    None
+                } else {
+                    let Ok(reg) = encoding::decode_reg(code, &mut next) else {
+                        break;
+                    };
+                    if reg.0 >= slots {
+                        break;
+                    }
+                    Some(reg)
+                };
+                let Ok(offset) = encoding::decode_signed_varint(code, &mut next) else {
+                    break;
+                };
+                let Ok(delta) = i32::try_from(offset) else {
+                    break;
+                };
+                let Some(target) = next.checked_add_signed(delta as isize) else {
+                    break;
+                };
+                if target > code.len() {
+                    break;
+                }
+                let taken = condition
+                    .is_none_or(|reg| state.get_reg(reg).is_truthy() == (op == Opcode::JmpIf));
+                cursor = if taken { target } else { next };
+                completed += 1;
+                break;
+            }
             _ => break,
         }
         cursor = next;
@@ -141,3 +175,7 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
     state.global_instruction_count += completed - 1;
     true
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/interpreter/scalar_run.rs"]
+mod tests;
