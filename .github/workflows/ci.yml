@@ -523,6 +523,11 @@ jobs:
         timeout-minutes: 15
         run: cargo test --locked -p verum_vbc --features tokenizers --test tokenizer_models
 
+      # The ordinary --tests run does not enable the source code generator.
+      - name: Check register placement and validated project image replay
+        timeout-minutes: 10
+        run: cargo test --locked -p verum_vbc --features codegen --test direct_registers --example measure_project_image
+
       # These source-to-bytecode tests require the optional codegen feature.
       - name: Declaration and target query execution
         timeout-minutes: 10
