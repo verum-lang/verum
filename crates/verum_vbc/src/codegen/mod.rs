@@ -27587,7 +27587,9 @@ impl VbcCodegen {
                     hint.type_name = StringId(sid);
                 }
             }
-            new_desc.instructions = Some(instructions.clone());
+            // VbcFunction owns the working body. Only build_module publishes a
+            // decoded descriptor, after the final function and string relocation.
+            new_desc.instructions = None;
             self.functions
                 .push(crate::module::VbcFunction::new(new_desc, instructions));
             copied += 1;
