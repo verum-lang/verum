@@ -185,12 +185,15 @@ pub struct MetadataDirectory {
 mod shard;
 
 /// One module's owned declarations. See also the borrowed per-key index queries.
-pub type ModuleMetadataShard = shard::ModuleMetadataShard<OrderedMap<Text, FunctionDescriptor>>;
+pub type ModuleMetadataShard = shard::ModuleMetadataShard<
+    OrderedMap<Text, TypeDescriptor>, OrderedMap<Text, FunctionDescriptor>,
+>;
 
 /// Precomputed in-memory hash indexes derived once from `MetadataDirectory`.
 struct DirectoryLookup {
     module_to_shard: Map<Text, u16>,
     type_key_to_idx: Map<Text, usize>,
+    listed_types: List<usize>,
     variant_by_type_idx: List<Option<usize>>,
     type_leaf_to_idxs: Map<Text, List<usize>>,
     protocol_to_shard: Map<Text, u16>,
@@ -201,7 +204,7 @@ struct DirectoryLookup {
 }
 
 impl DirectoryLookup {
-    fn build(dir: &MetadataDirectory) -> Self {
+    fn build(dir: &MetadataDirectory) -> Result<Self, Text> {
         let mut module_to_shard = Map::with_capacity(dir.shards.len());
         let mut module_ancestors = Set::new();
         for (idx, shard) in dir.shards.iter().enumerate() {
@@ -214,8 +217,18 @@ impl DirectoryLookup {
 
         let mut type_key_to_idx = Map::with_capacity(dir.type_directory.len());
         let mut type_leaf_to_idxs: Map<Text, List<usize>> = Map::new();
+        if dir.type_directory.len() != dir.total_types as usize {
+            return Err("VRMETA2 type directory count mismatch".into());
+        }
+        let mut listed_types = List::with_capacity(dir.shards.len());
+        listed_types.resize(dir.shards.len(), 0usize);
         for (idx, entry) in dir.type_directory.iter().enumerate() {
-            type_key_to_idx.insert(entry.key.clone(), idx);
+            let count = listed_types.get_mut(entry.shard_id as usize)
+                .ok_or_else(|| Text::from("VRMETA2 type directory shard out of bounds"))?;
+            *count += 1;
+            if type_key_to_idx.insert(entry.key.clone(), idx).is_some() {
+                return Err("VRMETA2 duplicate type directory key".into());
+            }
             if let Some((_, leaf)) = entry.key.as_str().rsplit_once('.') {
                 type_leaf_to_idxs
                     .entry(Text::from(leaf))
@@ -259,7 +272,8 @@ impl DirectoryLookup {
             }
         }
 
-        Self {
+        Ok(Self {
+            listed_types,
             listed_functions,
             module_to_shard,
             type_key_to_idx,
@@ -269,7 +283,7 @@ impl DirectoryLookup {
             bare_fn_to_shard,
             extra_fn_to_shard,
             module_ancestors,
-        }
+        })
     }
 
     /// Deterministic default router for qualified function keys. Must match
@@ -501,7 +515,7 @@ impl CoreMetadataIndex {
         if bytes.len() >= 8 && &bytes[..8] == CORE_METADATA_V2_MAGIC {
             let dir = parse_v2_directory(bytes)?;
             let shard_count = dir.shards.len();
-            let lookup = Arc::new(DirectoryLookup::build(&dir));
+            let lookup = Arc::new(DirectoryLookup::build(&dir)?);
             let mut shards = Vec::with_capacity(shard_count);
             for _ in 0..shard_count {
                 shards.push(OnceLock::new());
@@ -526,7 +540,7 @@ impl CoreMetadataIndex {
         if bytes.len() >= 8 && &bytes[..8] == CORE_METADATA_V2_MAGIC {
             let dir = parse_v2_directory(&bytes)?;
             let shard_count = dir.shards.len();
-            let lookup = Arc::new(DirectoryLookup::build(&dir));
+            let lookup = Arc::new(DirectoryLookup::build(&dir)?);
             let mut shards = Vec::with_capacity(shard_count);
             for _ in 0..shard_count {
                 shards.push(OnceLock::new());
@@ -704,7 +718,34 @@ impl CoreMetadataIndex {
                 .into());
             }
         }
-        for td in shard.types.values() {
+        // The directory enumerates every type key. The table has strictly
+        // increasing keys, so equal cardinality plus per-key agreement also
+        // rules out a dropped alias even if its descriptor is still in use.
+        if shard.types.len() != lookup.listed_types[shard_id as usize] {
+            return Err(format!("VRMETA2 shard '{}' type alias count mismatch", toc.module_path).into());
+        }
+        for (key, td) in shard.types.iter() {
+            let entry = self.type_dir_entry(key.as_str())
+                .ok_or_else(|| Text::from("VRMETA2 unlisted type alias"))?;
+            let alias = match &td.kind {
+                TypeDescriptorKind::Alias { target } => Some(target),
+                _ => None,
+            };
+            if entry.shard_id != shard_id
+                || entry.module_path != toc.module_path
+                || entry.module_path.as_str() != item_owner_module(&td.module_path, &td.origin_module_path)
+                || entry.name != td.name
+                || entry.declaring_key != nominal_declaring_key(td)
+                || entry.generic_arity as usize != td.generic_params.len()
+                || entry.is_public != (td.declared_visibility() == Visibility::Public)
+                || entry.has_source_decl != td.source_declaration.is_some()
+                || entry.is_alias != alias.is_some()
+                || entry.alias_target.as_ref() != alias
+            {
+                return Err(format!("VRMETA2 type alias '{key}' disagrees with its directory entry").into());
+            }
+        }
+        for td in shard.types.unique() {
             if let Some(decl) = &td.source_declaration {
                 verum_ast::source_signature::validate_published_source_type_declaration(decl)?;
             }
@@ -1326,7 +1367,7 @@ impl CoreMetadataIndex {
         let shard = self.compact_shard(entry.shard_id).ok()?;
         // decode_shard_uncached validates every published source declaration
         // before OnceLock can expose any member of this shard.
-        let descriptor = shard.types.get(&entry.key)?;
+        let descriptor = shard.types.get(entry.key.as_str())?;
         Some(TypeDescriptorRef { descriptor, checked_in: Some(self) })
     }
 
@@ -1509,7 +1550,7 @@ impl CoreMetadataIndex {
 
         for sid in 0..dir.shards.len() {
             let shard = self.compact_shard(sid as u16)?;
-            for (k, v) in &shard.types {
+            for (k, v) in shard.types.iter() {
                 types.insert(k.clone(), v.clone());
             }
             for (k, v) in &shard.protocols {

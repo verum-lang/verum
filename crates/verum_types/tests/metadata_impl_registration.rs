@@ -41,13 +41,20 @@ fn protocol_source(metadata: &mut CoreMetadata, name: &str, member: &str) {
     let verum_ast::ItemKind::Type(declaration) = &ast.items[0].kind else {
         panic!("protocol")
     };
-    let mut descriptor = metadata.types.get(&Text::from("owner.Container")).unwrap().clone();
+    let mut descriptor = metadata
+        .types
+        .get(&Text::from("owner.Container"))
+        .unwrap()
+        .clone();
     descriptor.name = name.into();
     descriptor.generic_params = List::new();
     descriptor.source_declaration = Some(declaration.clone());
     descriptor.kind = TypeDescriptorKind::Protocol {
         super_protocols: List::new(),
-        associated_types: metadata.protocols.get(&Text::from(name)).unwrap()
+        associated_types: metadata
+            .protocols
+            .get(&Text::from(name))
+            .unwrap()
             .associated_types
             .clone(),
         required_methods: List::new(),
@@ -385,4 +392,30 @@ fn prepared_snapshot_reuses_index_without_sharing_checker_admissions() {
     let cancelled = AnalysisControl::default();
     cancelled.cancel();
     assert!(CoreMetadataSnapshot::prepare(snapshot.metadata().clone(), &cancelled).is_err());
+}
+
+#[test]
+fn borrowing_checked_impl_declarations_keeps_checker_admission_local() {
+    use verum_types::{CoreMetadataIndex, core_metadata_index::encode_metadata_v2};
+    let mut metadata = metadata(List::from_single(descriptor()));
+    metadata.version = CORE_METADATA_VERSION;
+    let index = Arc::new(
+        CoreMetadataIndex::open_owned(encode_metadata_v2(&metadata).unwrap().into()).unwrap(),
+    );
+    let entries = index.implementations_for_owner("owner.Container");
+    assert_eq!(entries.len(), 1);
+    let source = entries[0].1.source_implementation.as_ref().unwrap();
+    let tree = source.declaration_arc().unwrap();
+    for first in ["Container", "exports.First"] {
+        let mut checker = TypeChecker::new_with_core_index(index.clone());
+        load(&mut checker, first);
+        load(&mut checker, "owner.Container");
+        assert_eq!(item(&mut checker, "owner.Container"), Some(Type::Int));
+        assert_eq!(item(&mut checker, "foreign.Container"), None);
+        assert!(checker.take_deferred_errors().is_empty());
+        assert!(std::ptr::eq(
+            tree.as_ref(),
+            source.declaration_ref().unwrap()
+        ));
+    }
 }

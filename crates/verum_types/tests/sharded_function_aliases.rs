@@ -1,9 +1,12 @@
-//! VRMETA2 aliases share one checked function while the owned map remains editable.
+//! VRMETA2 type and function aliases share checked descriptors while owned maps remain editable.
 use std::ptr;
-use verum_common::{List, OrderedMap, Text};
+use verum_common::{List, OrderedMap, ResourceDiscipline, Text};
 use verum_types::{
     CoreMetadataIndex,
-    core_metadata::{CORE_METADATA_VERSION, CoreMetadata, FunctionDescriptor, ParamDescriptor},
+    core_metadata::{
+        CORE_METADATA_VERSION, CoreMetadata, FieldDescriptor, FunctionDescriptor, ParamDescriptor,
+        TypeDescriptor, TypeDescriptorKind,
+    },
     core_metadata_index::{
         CORE_METADATA_V2_HEADER_LEN, MetadataDirectory, ModuleMetadataShard, encode_metadata_v2,
     },
@@ -37,11 +40,51 @@ fn function(owner: &str, output: &str) -> FunctionDescriptor {
     }
 }
 
+fn record(name: &str) -> TypeDescriptor {
+    let source = format!("public type {name} is {{ public count: Int }};");
+    let module = verum_fast_parser::Parser::new(&source)
+        .parse_module()
+        .unwrap();
+    let verum_ast::ItemKind::Type(declaration) = &module.items[0].kind else {
+        panic!("expected a record")
+    };
+    TypeDescriptor {
+        name: name.into(),
+        module_path: "core".into(),
+        origin_module_path: Some("core.worker".into()),
+        source_declaration: Some(declaration.clone()),
+        generic_params: List::new(),
+        kind: TypeDescriptorKind::Record {
+            fields: List::from_single(FieldDescriptor {
+                name: "count".into(),
+                ty: "Int".into(),
+                is_public: true,
+                declared_visibility: Some(verum_ast::Visibility::Public),
+            }),
+        },
+        size: None,
+        alignment: None,
+        methods: List::new(),
+        implements: List::new(),
+        decl_span: None,
+        is_public: true,
+        is_transparent_wrapper: false,
+        resource_discipline: ResourceDiscipline::Unrestricted,
+    }
+}
+
 fn fixture() -> CoreMetadata {
     let mut metadata = CoreMetadata {
         version: CORE_METADATA_VERSION,
         ..Default::default()
     };
+    let packet = record("Packet");
+    for key in ["Packet", "core.worker.Packet", "core.facade.Packet"] {
+        metadata.types.insert(key.into(), packet.clone());
+    }
+    metadata
+        .types
+        .insert("core.worker.Socket".into(), record("Socket"));
     for key in ["act", "core.worker.act", "core.facade.act"] {
         metadata
             .functions
@@ -170,6 +213,7 @@ fn rejected(edit: impl FnOnce(&mut [u8]), expected: &str) {
     let index = corrupt_last(edit);
     assert_eq!(index.loaded_shard_count(), 0);
     assert!(index.get_function("act").is_none());
+    assert!(index.get_type("Packet").is_none());
     let err = index.load_shard(2).unwrap_err();
     assert!(err.contains(expected), "{err}");
     assert!(index.module_functions("core.worker").is_none());
@@ -219,5 +263,93 @@ fn unrelated_invalid_descriptor_blocks_all_aliases_in_its_shard() {
             raw[pos + 7] = b'q';
         },
         "archive array extent",
+    );
+}
+
+#[test]
+fn checked_type_aliases_share_a_source_tree_within_one_index_only() {
+    let metadata = fixture();
+    let wire: std::sync::Arc<[u8]> = encode_metadata_v2(&metadata).unwrap().into();
+    let index = CoreMetadataIndex::open_owned(wire.clone()).unwrap();
+    let other = CoreMetadataIndex::open_owned(wire.clone()).unwrap();
+    assert!(index.get_type("core.worker.Unknown").is_none());
+    assert_eq!(index.loaded_shard_count(), 0);
+    let first = index.get_type("core.facade.Packet").unwrap();
+    assert!(first.source_declaration.is_some());
+    for key in ["Packet", "core.worker.Packet", "core.facade.Packet"] {
+        let alias = index.get_type(key).unwrap();
+        assert!(ptr::eq(first, alias));
+        assert_eq!(alias, metadata.types.get(&Text::from(key)).unwrap());
+        assert_eq!(
+            index.type_dir_entry(key).unwrap().declaring_key.as_str(),
+            "core.worker.Packet"
+        );
+    }
+    assert!(!ptr::eq(
+        first,
+        index.get_type("core.worker.Socket").unwrap()
+    ));
+    assert_eq!(index.loaded_shard_count(), 1);
+    assert_eq!(other.loaded_shard_count(), 0);
+    assert!(!ptr::eq(first, other.get_type("Packet").unwrap()));
+    let mut copy = index.load_shard(2).unwrap().clone();
+    copy.types
+        .get_mut(&Text::from("Packet"))
+        .unwrap()
+        .source_declaration = None;
+    assert_eq!(
+        copy.types.get(&Text::from("core.worker.Packet")).unwrap(),
+        first
+    );
+    assert!(
+        index
+            .get_type("Packet")
+            .unwrap()
+            .source_declaration
+            .is_some()
+    );
+    let full = index.materialize_full().unwrap();
+    assert_eq!(full.types, metadata.types);
+    assert_eq!(encode_metadata_v2(&full).unwrap().as_slice(), wire.as_ref());
+}
+
+#[test]
+fn invalid_type_alias_never_publishes_a_partial_shard() {
+    let key = b"core.facade.Packet";
+    rejected(
+        |raw| {
+            let slot = location(raw, key) + key.len();
+            raw[slot..slot + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        },
+        "metadata descriptor index out of bounds",
+    );
+    rejected(
+        |raw| {
+            let slot = location(raw, key) + key.len();
+            // In bounds, still referenced, but now points to Socket.
+            raw[slot..slot + 4].copy_from_slice(&1u32.to_le_bytes());
+        },
+        "disagrees with its directory entry",
+    );
+    rejected(
+        |raw| {
+            let start = location(raw, key);
+            raw[start..start + key.len()].copy_from_slice(b"core.worker.Packet");
+        },
+        "duplicate or unordered type alias",
+    );
+    rejected(
+        |raw| {
+            let start = location(raw, key);
+            raw[start..start + key.len()].copy_from_slice(b"core.facade.Absent");
+        },
+        "unlisted type alias",
+    );
+    rejected(
+        |raw| {
+            let slot = location(raw, b"core.worker.Socket") + b"core.worker.Socket".len();
+            raw[slot..slot + 4].copy_from_slice(&0u32.to_le_bytes());
+        },
+        "unreferenced type descriptor",
     );
 }

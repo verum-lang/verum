@@ -386,7 +386,7 @@ impl TypeChecker {
             let key = (owner.clone(), position);
             if self.metadata_inherent_receipts.contains(&key) || !self.metadata_inherent_loading.insert(key.clone()) { continue; }
             let result = (|| {
-            let declaration = source.declaration().map_err(TypeError::Other)?;
+            let declaration = source.declaration_ref().map_err(TypeError::Other)?;
             for item in &declaration.items {
                 let verum_ast::decl::ImplItemKind::Function(function) = &item.kind else { continue; };
                 let qualified: Text = format!("{}.{}", owner, function.name.name).into();
@@ -410,7 +410,7 @@ impl TypeChecker {
                 }
             }
             self.with_metadata_implementation_source(source, |checker|
-                checker.register_owned_inherent_impl_block(&declaration, &target))
+                checker.register_owned_inherent_impl_block(declaration, &target))
             })();
             self.metadata_inherent_loading.remove(&key);
             result?;
