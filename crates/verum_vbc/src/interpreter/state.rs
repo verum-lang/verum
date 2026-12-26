@@ -3406,6 +3406,14 @@ impl InterpreterState {
     /// The descriptor owns parameter IDs; frame vectors carry only arguments.
     /// Shared substitution also carries arguments nested inside other types.
     pub(crate) fn resolve_generic_witness(&self, ty: &crate::types::TypeRef) -> InterpreterResult<crate::types::TypeRef> {
+        use crate::types::TypeRef;
+        // A scalar leaf cannot contain a binder, payload or projection.
+        // ConstSequence and even closed array shapes still need validation.
+        match ty {
+            TypeRef::Concrete(id) => return Ok(TypeRef::Concrete(*id)),
+            TypeRef::ConstValue(value) => return Ok(TypeRef::ConstValue(*value)),
+            _ => {}
+        }
         let require_runtime_witness = |ty: &crate::types::TypeRef| {
             if ty.contains_record_field_projection() {
                 Err(InterpreterError::InvalidBytecode {
@@ -3417,18 +3425,22 @@ impl InterpreterState {
             }
         };
         require_runtime_witness(ty)?;
-        let substitution = if ty.is_generic()
-            && let Some(args) = self.call_stack.current_generic_witnesses()
+        let frame = if let Some(args) = self.call_stack.current_generic_witnesses()
+            && ty.is_generic()
             && let Some(function) = self.call_stack.current().and_then(|frame| self.get_function(frame.function))
         {
-            crate::mono::TypeSubstitution::from_function(function, args)
-                .map_err(|error| InterpreterError::InvalidBytecode {
-                    pc: self.pc() as usize,
-                    message: error.to_string(),
-                })?
-        } else { crate::mono::TypeSubstitution::empty() };
-        let resolved = crate::associated_types::instantiate_witness(self.module.as_ref(), &substitution, ty)
-            .map_err(|error| InterpreterError::InvalidBytecode { pc: self.pc() as usize, message: error.to_string() })?;
+            Some((function, args))
+        } else { None };
+        let invalid = |error: crate::VbcError| InterpreterError::InvalidBytecode {
+            pc: self.pc() as usize, message: error.to_string(),
+        };
+        let mut resolved = crate::mono::TypeSubstitution::apply_in_frame(ty, frame)
+            .map_err(|error| invalid(error.into()))?;
+        if matches!(resolved, TypeRef::Concrete(_) | TypeRef::ConstValue(_) | TypeRef::Generic(_)) {
+            return Ok(resolved);
+        }
+        crate::associated_types::normalize_projections(self.module.as_ref(), &mut resolved)
+            .map_err(invalid)?;
         require_runtime_witness(&resolved)?;
         Ok(resolved)
     }
@@ -3609,6 +3621,9 @@ impl InterpreterState {
         self.conventions = Default::default();
         self.typed_call = None;
         self.direct_calls = Default::default();
+        // An interrupted prefix or Deref retry belongs to the old frame.
+        self.pending_call_witness = None;
+        self.pending_deref_receiver = None;
         self.intercept_verdicts.clear();
         self.cbgr_diagnostics = None;
         self.method_profile = None;

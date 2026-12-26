@@ -15,6 +15,48 @@
 use super::error::{InterpreterError, InterpreterResult};
 use crate::instruction::Reg;
 use crate::module::FunctionId;
+use crate::types::{TypeId, TypeRef};
+use verum_common::Maybe;
+use std::sync::Arc;
+
+/// Exact small argument keys for both method and generic call sites.
+/// The outer Option distinguishes an absent frame from an empty table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConcreteArguments {
+    Empty,
+    One(TypeId),
+    Two([TypeId; 2]),
+}
+
+impl ConcreteArguments {
+    pub(super) fn from_witnesses(args: &[TypeRef]) -> Maybe<Self> {
+        use TypeRef::Concrete;
+        match args {
+            [] => Some(Self::Empty),
+            [Concrete(a)] => Some(Self::One(*a)),
+            [Concrete(a), Concrete(b)] => Some(Self::Two([*a, *b])),
+            _ => None,
+        }
+    }
+}
+
+/// One-off bindings stay owned by the frame. A plan can instead lend its
+/// immutable arguments across calls, including recursive uses of that plan.
+/// Neither representation borrows a live caller or a cache slot.
+#[derive(Debug)]
+pub(super) enum WitnessTable {
+    Owned(Box<[TypeRef]>),
+    Shared(Arc<[TypeRef]>),
+}
+
+impl WitnessTable {
+    fn as_slice(&self) -> &[TypeRef] {
+        match self {
+            Self::Owned(args) => args,
+            Self::Shared(args) => args,
+        }
+    }
+}
 
 /// Default maximum call stack depth.
 pub const DEFAULT_MAX_DEPTH: usize = 1024;
@@ -100,7 +142,7 @@ pub struct CallStack {
     /// overwhelming majority of frames carry no witnesses. `pop_frame`
     /// drops entries above the new depth, so lookups never see a stale
     /// table from a dead frame.
-    generic_witnesses: Vec<(usize, Box<[crate::types::TypeRef]>)>,
+    generic_witnesses: verum_common::List<(usize, WitnessTable)>,
     /// Nursery scopes travel with this task's call frames across scheduler turns.
     nursery_scopes: verum_common::List<(usize, u64)>,
 }
@@ -122,7 +164,7 @@ impl CallStack {
         Self {
             frames: Vec::with_capacity(32),
             max_depth,
-            generic_witnesses: Vec::new(),
+            generic_witnesses: verum_common::List::new(),
             nursery_scopes: Default::default(),
         }
     }
@@ -211,7 +253,11 @@ impl CallStack {
     /// Attach a `CallG`-delivered generic-witness table to the CURRENT
     /// (just-pushed) frame (#44-B). Consumed by `LoadT` on a
     /// `TypeRef::Generic` payload via [`Self::current_generic_witnesses`].
-    pub fn set_generic_witnesses(&mut self, args: Box<[crate::types::TypeRef]>) {
+    pub fn set_generic_witnesses(&mut self, args: Box<[TypeRef]>) {
+        self.attach_witnesses(WitnessTable::Owned(args));
+    }
+
+    pub(super) fn attach_witnesses(&mut self, args: WitnessTable) {
         self.generic_witnesses.push((self.frames.len(), args));
     }
 
@@ -229,7 +275,7 @@ impl CallStack {
         self.generic_witnesses
             .last()
             .filter(|(d, _)| *d == self.frames.len())
-            .map(|(_, ta)| ta.as_ref())
+            .map(|(_, table)| table.as_slice())
     }
 
     /// Returns the current (topmost) frame.
@@ -308,6 +354,7 @@ impl CallStack {
     /// Clears all frames.
     pub fn clear(&mut self) {
         self.frames.clear();
+        self.generic_witnesses.clear();
         self.nursery_scopes.clear();
     }
 

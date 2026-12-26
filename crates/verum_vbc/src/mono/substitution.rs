@@ -92,25 +92,30 @@ impl TypeSubstitution {
         ty: &TypeRef,
         members: Option<(TypeParamId, &std::collections::BTreeMap<String, TypeRef>)>,
     ) -> Result<TypeRef, SubstitutionError> {
-        let mapping = ParameterMapping::Substitute { parameters: self, members };
-        // At the root no binder intervenes. Resolve the slot once for both
-        // passes. A replacement belongs to the caller, so even its nested
-        // parameters must remain free of this substitution.
-        let (ty, mapping) = match mapping.replacement(ty, 0) {
-            Some(argument) => (argument, ParameterMapping::Lift(0)),
-            None => (ty, mapping),
+        ParameterMapping::Substitute { parameters: self, members }.apply(ty)
+    }
+
+    /// Resolve one operand without copying the current frame's witnesses.
+    /// Compact vectors bind only the supplied prefix of the declaration.
+    /// A legacy vector longer than the roster is already indexed by slot.
+    pub(crate) fn apply_in_frame(
+        ty: &TypeRef,
+        frame: Option<(&FunctionDescriptor, &[TypeRef])>,
+    ) -> Result<TypeRef, SubstitutionError> {
+        let Some((function, args)) = frame else {
+            return ParameterMapping::Lift(0).apply(ty);
         };
-        // These results occupy exactly one node at depth zero. A remaining
-        // generic is either unbound or already in caller coordinates.
-        const _: () = assert!(MAX_TYPE_REF_DEPTH > 0 && MAX_TYPE_REF_NODES > 0);
-        match ty {
-            TypeRef::Concrete(id) => return Ok(TypeRef::Concrete(*id)),
-            TypeRef::Generic(id) => return Ok(TypeRef::Generic(*id)),
-            TypeRef::ConstValue(value) => return Ok(TypeRef::ConstValue(*value)),
-            _ => {}
+        checked_witness_count(args.len() as u64)?;
+        if args.len() > function.type_params.len() {
+            return ParameterMapping::Positional(args).apply(ty);
         }
-        validate_mapped_shape(ty, mapping)?;
-        map_free_parameters(ty, 0, mapping)
+        // One root lookup never benefits from building an index. For a
+        // composite operand bound the cost per node even on a wide roster.
+        if args.len() <= 8 || matches!(ty, TypeRef::Generic(_)) {
+            return ParameterMapping::Compact(function, args).apply(ty);
+        }
+        let index: Map<_, _> = function.type_params.iter().zip(args).map(|(p, arg)| (p.id, arg)).collect();
+        ParameterMapping::Indexed(&index).apply(ty)
     }
 
     /// Returns the number of bindings.
@@ -207,17 +212,53 @@ enum ParameterMapping<'a> {
         parameters: &'a TypeSubstitution,
         members: Option<(TypeParamId, &'a std::collections::BTreeMap<String, TypeRef>)>,
     },
+    Positional(&'a [TypeRef]),
+    Compact(&'a FunctionDescriptor, &'a [TypeRef]),
+    Indexed(&'a Map<TypeParamId, &'a TypeRef>),
     Lift(u32),
 }
 
 impl<'a> ParameterMapping<'a> {
+    fn apply(self, ty: &TypeRef) -> Result<TypeRef, SubstitutionError> {
+        // At the root no binder intervenes. Resolve the slot once for both
+        // passes. A replacement belongs to the caller, so even its nested
+        // parameters must remain free of this substitution.
+        let (ty, mapping) = match self.replacement(ty, 0) {
+            Some(argument) => (argument, ParameterMapping::Lift(0)),
+            None => (ty, self),
+        };
+        // These results occupy exactly one node at depth zero. A remaining
+        // generic is either unbound or already in caller coordinates.
+        const _: () = assert!(MAX_TYPE_REF_DEPTH > 0 && MAX_TYPE_REF_NODES > 0);
+        match ty {
+            TypeRef::Concrete(id) => return Ok(TypeRef::Concrete(*id)),
+            TypeRef::Generic(id) => return Ok(TypeRef::Generic(*id)),
+            TypeRef::ConstValue(value) => return Ok(TypeRef::ConstValue(*value)),
+            _ => {}
+        }
+        validate_mapped_shape(ty, mapping)?;
+        map_free_parameters(ty, 0, mapping)
+    }
+
     fn replacement(self, ty: &TypeRef, scope: u32) -> Option<&'a TypeRef> {
-        let Self::Substitute { parameters, members } = self else { return None; };
         let free = |id: TypeParamId| u32::from(id.0).checked_sub(scope)
             .and_then(|index| u16::try_from(index).ok()).map(TypeParamId);
         match ty {
-            TypeRef::Generic(id) => parameters.get(free(*id)?),
+            TypeRef::Generic(id) => {
+                let slot = free(*id)?;
+                match self {
+                    Self::Substitute { parameters, .. } => parameters.get(slot),
+                    Self::Positional(args) => args.get(usize::from(slot.0)),
+                    // Match the last write of TypeSubstitution::new, even
+                    // for a hand-assembled descriptor with duplicate IDs.
+                    Self::Compact(function, args) => function.type_params.iter().zip(args).rev()
+                        .find_map(|(p, arg)| (p.id == slot).then_some(arg)),
+                    Self::Indexed(index) => index.get(&slot).copied(),
+                    Self::Lift(_) => None,
+                }
+            }
             TypeRef::AssociatedProjection { base, qualifier: None, assoc, args } if args.is_empty() => {
+                let Self::Substitute { members, .. } = self else { return None; };
                 let (subject, bindings) = members?;
                 let TypeRef::Generic(id) = base.as_ref() else { return None; };
                 (free(*id)? == subject).then(|| bindings.get(assoc.as_str())).flatten()
@@ -313,7 +354,7 @@ fn map_free_parameters(
     Ok(match ty {
         TypeRef::Generic(id) if u32::from(id.0) >= depth => match map {
             ParameterMapping::Lift(amount) => lifted_parameter(*id, amount)?,
-            ParameterMapping::Substitute { .. } => ty.clone(),
+            _ => ty.clone(),
         },
         TypeRef::Concrete(_)
         | TypeRef::Generic(_)

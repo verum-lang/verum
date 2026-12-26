@@ -6,10 +6,11 @@
 use super::super::super::autodiff_record::{propagate_arg, propagate_tail_args};
 use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::state::InterpreterState;
+use crate::interpreter::stack::{ConcreteArguments, WitnessTable};
 use super::super::DispatchResult;
 use super::bytecode_io::*;
 use super::ctx_runtime::EXPLICIT_LIFETIME_DEPTH;
-use super::direct_calls::{Body, Site, Sites};
+use super::direct_calls::{Body, GenericSite, Site, Sites};
 use crate::instruction::{Reg, RegRange};
 use crate::module::FunctionId;
 use crate::types::TypeId;
@@ -728,6 +729,20 @@ pub(in super::super) fn handle_call_generic(
 ) -> InterpreterResult<DispatchResult> {
     // CallG supplies its own witnesses; never leak a method sidecar onward.
     state.pending_call_witness = None;
+    let trace = crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceCalls);
+    let key = if trace { None } else { GenericSite::current(state) };
+    if let Some((body, witnesses)) = key.and_then(|key| key.lookup(&state.direct_calls)) {
+        state.set_pc(body.resume);
+        return enter_generic_body(state, body, WitnessTable::Shared(witnesses));
+    }
+    resolve_generic_call(state, key, trace)
+}
+
+fn resolve_generic_call(
+    state: &mut InterpreterState,
+    key: verum_common::Maybe<GenericSite>,
+    trace: bool,
+) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
     let func_id = FunctionId(read_operand(state, crate::bytecode::decode_call_target)?);
     // Read type_args as a TypeRef vector: varint(count) + TypeRef * count.
@@ -738,8 +753,7 @@ pub(in super::super) fn handle_call_generic(
     // own CallG chain) is resolved against the CALLER frame's table
     // here, so witnesses propagate through nested generic calls.
     let type_args_count = read_witness_count(state)?;
-    let mut type_args: Vec<crate::types::TypeRef> =
-        Vec::with_capacity(type_args_count);
+    let mut type_args = verum_common::List::with_capacity(type_args_count);
     for _ in 0..type_args_count {
         let tr = super::bytecode_io::read_type_ref(state)?;
         type_args.push(state.resolve_generic_witness(&tr)?);
@@ -844,7 +858,7 @@ pub(in super::super) fn handle_call_generic(
     let has_intrinsic_marker = func.intrinsic_name.is_some();
     let declared_intrinsic = func.requires_intrinsic_implementation();
 
-    if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceCalls) {
+    if trace {
         let func_name: String = state
             .module
             .strings
@@ -882,25 +896,33 @@ pub(in super::super) fn handle_call_generic(
         }
     }
 
-    let return_pc = state.pc();
-    let caller_base = state.reg_base();
-
-    // Push new frame
-    let new_base = state
-        .call_stack
-        .push_frame(func_id, reg_count, return_pc, dst)?;
-
-    // #44-B: deliver the generic witnesses to the callee frame.
-    if !type_args.is_empty() {
-        state
-            .call_stack
-            .set_generic_witnesses(type_args.into_boxed_slice());
+    let body = Body { target: func_id, resume: state.pc(), dst, registers: reg_count, args };
+    if let Some(key) = key
+        && !declared_intrinsic && !has_intrinsic_marker
+        && wrapper.is_none() && bytecode_length != 0
+        && !type_args.is_empty()
+        && ConcreteArguments::from_witnesses(&type_args).is_some()
+    {
+        let shared: std::sync::Arc<[crate::TypeRef]> = type_args.into_boxed_slice().into();
+        let result = enter_generic_body(state, body, WitnessTable::Shared(shared.clone()))?;
+        key.remember(&mut state.direct_calls, body, shared);
+        return Ok(result);
     }
+    enter_generic_body(state, body, WitnessTable::Owned(type_args.into_boxed_slice()))
+}
 
-    // Allocate registers for new frame
-    state.registers.push_frame(reg_count);
-
-    // Copy arguments from caller to callee
+fn enter_generic_body(
+    state: &mut InterpreterState,
+    body: Body,
+    witnesses: WitnessTable,
+) -> InterpreterResult<DispatchResult> {
+    let caller_base = state.reg_base();
+    let new_base = state.call_stack.push_frame(body.target, body.registers, body.resume, body.dst)?;
+    if !matches!(&witnesses, WitnessTable::Owned(args) if args.is_empty()) {
+        state.call_stack.attach_witnesses(witnesses);
+    }
+    state.registers.push_frame(body.registers);
+    let args = body.args;
     for i in 0..args.count {
         let src = Reg(args.start.0 + i as u16);
         let dst_reg = Reg(i as u16);

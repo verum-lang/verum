@@ -416,3 +416,217 @@ fn stack_and_instruction_limits_still_intercept_a_cached_call() {
     assert_eq!(frame.function, FunctionId(1));
     assert_eq!(frame.pc, 0);
 }
+
+mod generic {
+    use super::super::super::calls::handle_call_generic;
+    use super::*;
+    use crate::types::{TypeParamDescriptor, TypeParamId};
+
+    fn machine() -> InterpreterState {
+        let mut m = VbcModule::new("generic".into());
+        let mut caller = FunctionDescriptor::new(m.intern_string("caller"));
+        caller.id = FunctionId(0);
+        caller.register_count = 2;
+        for id in [7, 3] {
+            caller.type_params.push(TypeParamDescriptor {
+                id: TypeParamId(id),
+                ..Default::default()
+            });
+        }
+        encode_instruction(
+            &Instruction::CallG {
+                dst: Reg(0),
+                func_id: 1,
+                args: RegRange::new(Reg(1), 1),
+                type_args: vec![
+                    TypeRef::Generic(TypeParamId(3)),
+                    TypeRef::Generic(TypeParamId(7)),
+                ],
+            },
+            &mut m.bytecode,
+        );
+        encode_instruction(&Instruction::RetV, &mut m.bytecode);
+        caller.bytecode_length = m.bytecode.len() as u32;
+        m.add_function(caller);
+        let mut callee = FunctionDescriptor::new(m.intern_string("callee"));
+        callee.id = FunctionId(1);
+        callee.register_count = 2;
+        callee.bytecode_offset = m.bytecode.len() as u32;
+        encode_instruction(&Instruction::RetV, &mut m.bytecode);
+        callee.bytecode_length = m.bytecode.len() as u32 - callee.bytecode_offset;
+        m.add_function(callee);
+        let mut state = InterpreterState::new(Arc::new(m));
+        state
+            .call_stack
+            .push_frame(FunctionId(0), 2, 0, Reg(0))
+            .unwrap();
+        state.registers.push_frame(2);
+        state.set_pc(1);
+        state
+    }
+
+    fn bind(s: &mut InterpreterState, args: [TypeRef; 2]) {
+        s.call_stack.clear_current_generic_witnesses();
+        s.call_stack.set_generic_witnesses(Box::new(args));
+    }
+
+    #[test]
+    fn warm_frame_preserves_binder_order_and_reads_live_inputs() {
+        let mut s = machine();
+        let a = TypeRef::Concrete(TypeId::INT);
+        let b = TypeRef::Concrete(TypeId::BOOL);
+        for (i, values) in [
+            [a.clone(), b.clone()],
+            [b.clone(), a.clone()],
+            [
+                a.clone(),
+                TypeRef::Instantiated {
+                    base: TypeId::LIST,
+                    args: vec![b.clone()],
+                },
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bind(&mut s, values.clone());
+            let mut previous = None;
+            for n in [25., 47.] {
+                s.set_reg(Reg(1), Value::from_f64(n));
+                let key = GenericSite::current(&mut s);
+                assert_eq!(key.is_some(), i < 2);
+                handle_call_generic(&mut s).unwrap();
+                assert_eq!(s.get_reg(Reg(0)).try_as_f64(), Some(n));
+                assert!(!s.call_stack.current().unwrap().parameter_convention_checked);
+                let active = s.call_stack.current_generic_witnesses().unwrap();
+                assert_eq!(active, [values[1].clone(), values[0].clone()]);
+                if let Some(key) = key {
+                    let (_, plan) = key.lookup(&s.direct_calls).unwrap();
+                    assert!(std::ptr::eq(active, plan.as_ref()));
+                    if let Some(old) = previous {
+                        assert!(Arc::ptr_eq(&plan, &old));
+                    }
+                    previous = Some(plan);
+                }
+                leave(&mut s);
+                assert_eq!(s.call_stack.current_generic_witnesses().unwrap(), values);
+            }
+        }
+    }
+
+    #[test]
+    fn a_warm_site_cannot_bypass_bounds_errors_or_a_changed_image() {
+        let prepare = || {
+            let mut s = machine();
+            bind(
+                &mut s,
+                [
+                    TypeRef::Concrete(TypeId::INT),
+                    TypeRef::Concrete(TypeId::BOOL),
+                ],
+            );
+            s
+        };
+        let mut hot = prepare();
+        handle_call_generic(&mut hot).unwrap();
+        let resume = leave(&mut hot);
+        for limit in 1..resume {
+            let fail = |s: &mut InterpreterState| {
+                s.set_pc(1);
+                s.call_stack.current_mut().unwrap().operand_end = limit;
+                let err = handle_call_generic(s).unwrap_err();
+                assert_eq!(s.call_stack.depth(), 1);
+                (err.to_string(), s.pc())
+            };
+            assert_eq!(fail(&mut hot), fail(&mut prepare()));
+        }
+        let mut hot = prepare();
+        handle_call_generic(&mut hot).unwrap();
+        leave(&mut hot);
+        Arc::make_mut(&mut hot.module).bytecode[2] = 5;
+        assert!(matches!(
+            handle_call_generic(&mut hot),
+            Err(InterpreterError::FunctionNotFound(FunctionId(5)))
+        ));
+        assert_eq!(hot.call_stack.depth(), 1);
+        assert_eq!(hot.pc(), resume);
+        assert!(hot.direct_calls.generics.is_empty());
+    }
+
+    #[test]
+    fn reset_discards_interrupted_caller_callee_and_pending_method_arguments() {
+        let mut s = machine();
+        bind(
+            &mut s,
+            [
+                TypeRef::Concrete(TypeId::INT),
+                TypeRef::Concrete(TypeId::BOOL),
+            ],
+        );
+        handle_call_generic(&mut s).unwrap();
+        let old = Arc::downgrade(
+            &s.direct_calls
+                .generics
+                .iter()
+                .flatten()
+                .next()
+                .unwrap()
+                .witnesses,
+        );
+        s.pending_call_witness = Some(Box::new([TypeRef::Concrete(TypeId::INT)]));
+        s.pending_deref_receiver = Some(Value::from_f64(9.));
+        s.reset();
+        assert!(s.pending_call_witness.is_none());
+        assert!(s.pending_deref_receiver.is_none());
+        assert!(old.upgrade().is_none());
+        for depth in 1..=2 {
+            s.call_stack
+                .push_frame(FunctionId(0), 2, 0, Reg(0))
+                .unwrap();
+            assert_eq!(s.call_stack.depth(), depth);
+            assert!(s.call_stack.current_generic_witnesses().is_none());
+        }
+        s.call_stack.pop_frame().unwrap();
+        assert!(s.call_stack.current_generic_witnesses().is_none());
+    }
+
+    #[test]
+    fn a_warm_plan_cannot_supply_missing_or_invalid_caller_evidence() {
+        let mut s = machine();
+        bind(
+            &mut s,
+            [
+                TypeRef::Concrete(TypeId::INT),
+                TypeRef::Concrete(TypeId::BOOL),
+            ],
+        );
+        handle_call_generic(&mut s).unwrap();
+        leave(&mut s);
+        s.call_stack.clear_current_generic_witnesses();
+        handle_call_generic(&mut s).unwrap();
+        let unresolved = s.call_stack.current_generic_witnesses().unwrap();
+        assert_eq!(
+            unresolved,
+            [
+                TypeRef::Generic(TypeParamId(3)),
+                TypeRef::Generic(TypeParamId(7))
+            ]
+        );
+        leave(&mut s);
+        bind(
+            &mut s,
+            [
+                TypeRef::Concrete(TypeId::INT),
+                TypeRef::RecordFieldProjection {
+                    owner: TypeId(2048),
+                    ordinal: 0,
+                },
+            ],
+        );
+        assert!(matches!(
+            handle_call_generic(&mut s),
+            Err(InterpreterError::InvalidBytecode { .. })
+        ));
+        assert_eq!(s.call_stack.depth(), 1);
+    }
+}

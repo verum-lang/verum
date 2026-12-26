@@ -1,8 +1,9 @@
-//! Exact, immutable ordinary Call operands. Never store a register address,
+//! Exact, immutable direct Call and CallG operands. Never store a register address,
 //! caller base, argument value, or proof about an active frame.
 use crate::instruction::{Reg, RegRange};
 use crate::interpreter::InterpreterState;
-use crate::{FunctionId, VbcModule};
+use crate::interpreter::stack::ConcreteArguments;
+use crate::{FunctionId, TypeRef, VbcModule};
 use std::sync::{Arc, Weak};
 use verum_common::{List, Maybe};
 
@@ -49,6 +50,7 @@ pub(in crate::interpreter) struct Sites {
     callers: List<u16>,
     slots: List<u16>,
     bodies: List<(Site, Body)>,
+    generics: List<Maybe<GenericBody>>,
 }
 
 impl Sites {
@@ -59,6 +61,7 @@ impl Sites {
             state.direct_calls.callers.clear();
             state.direct_calls.slots.clear();
             state.direct_calls.bodies.clear();
+            state.direct_calls.generics.clear();
             // A different image may give this same FunctionId a wrapper name.
             state.intercept_verdicts.clear();
         }
@@ -108,6 +111,62 @@ impl Sites {
             self.bodies.push((site, body));
             self.slots[index] = self.bodies.len() as u16;
         }
+    }
+}
+
+// CallG can forward a caller's binders. A PC alone would silently carry
+// arguments between instantiations. Compare the entire ordered environment,
+// distinguishing no binding from an explicitly empty frame. Large and
+// structured inputs always use the substituter, without hashing type trees.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct GenericSite {
+    site: Site,
+    bindings: Maybe<ConcreteArguments>,
+}
+
+struct GenericBody {
+    key: GenericSite,
+    body: Body,
+    witnesses: Arc<[TypeRef]>,
+}
+
+// Bound both the number of sites and the size of each admitted table.
+// No plan retains a recursive type or borrows a caller's storage.
+const GENERIC_SLOTS: usize = 256;
+
+impl GenericSite {
+    #[inline]
+    pub(super) fn current(state: &mut InterpreterState) -> Maybe<Self> {
+        let site = Sites::current(state)?;
+        let bindings = match state.call_stack.current_generic_witnesses() {
+            None => None,
+            Some(args) => Some(ConcreteArguments::from_witnesses(args)?),
+        };
+        Some(Self { site, bindings })
+    }
+
+    #[inline]
+    fn slot(self) -> usize {
+        let pc = self.site.pc ^ self.site.caller.0.wrapping_mul(0x9e37_79b9);
+        (pc ^ (pc >> 16)) as usize & (GENERIC_SLOTS - 1)
+    }
+
+    #[inline]
+    pub(super) fn lookup(self, sites: &Sites) -> Maybe<(Body, Arc<[TypeRef]>)> {
+        let cached = sites.generics.get(self.slot())?.as_ref()?;
+        (cached.key == self).then(|| (cached.body, Arc::clone(&cached.witnesses)))
+    }
+
+    pub(super) fn remember(
+        self,
+        sites: &mut Sites,
+        body: Body,
+        witnesses: Arc<[TypeRef]>,
+    ) {
+        if sites.generics.is_empty() {
+            sites.generics.resize_with(GENERIC_SLOTS, || None);
+        }
+        sites.generics[self.slot()] = Some(GenericBody { key: self, body, witnesses });
     }
 }
 
