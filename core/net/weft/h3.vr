@@ -19,68 +19,68 @@ mount core.net.weft.error.{IntoResponse, WeftError};
 mount core.net.weft.h3_conversion.{h3_to_weft_request, weft_to_h3_response, error_to_h3_response};
 
 // =============================================================================
-// WarpQuicConfig
+// WeftH3Config
 // =============================================================================
 
-public type WarpQuicConfig is {
-    /// Underlying warp `core.net.h3.server.ServerOptions`.
+public type WeftH3Config is {
+    /// Underlying `core.net.h3.server.ServerOptions`.
     inner: ServerOptions,
     /// Maximum concurrent calls across this application. Excess requests receive HTTP 503.
     max_concurrent_requests: Int,
 };
 
-implement WarpQuicConfig {
+implement WeftH3Config {
     /// Move the certificate chain and its signer into the standard H3 server options.
     public fn server(
         cert_chain: List<List<Byte>>,
         signer: Heap<dyn CertSigner>,
-    ) -> WarpQuicConfig {
+    ) -> WeftH3Config {
         let inner = ServerOptions.from_cert(cert_chain, signer);
-        WarpQuicConfig {
+        WeftH3Config {
             inner: inner,
             max_concurrent_requests: 10_000,
         }
     }
 
-    public fn with_max_concurrent_requests(mut self, n: Int) -> WarpQuicConfig {
+    public fn with_max_concurrent_requests(mut self, n: Int) -> WeftH3Config {
         self.max_concurrent_requests = n;
         self
     }
 
-    public fn with_alpn(mut self, alpn: List<List<Byte>>) -> WarpQuicConfig {
+    public fn with_alpn(mut self, alpn: List<List<Byte>>) -> WeftH3Config {
         self.inner.set_alpn(alpn);
         self
     }
 
-    public fn with_idle_timeout(mut self, d: core.time.Duration) -> WarpQuicConfig {
+    public fn with_idle_timeout(mut self, d: core.time.Duration) -> WeftH3Config {
         self.inner.set_idle_timeout(d);
         self
     }
 }
 
 // =============================================================================
-// WarpH3Server<H> — accept loop driving the Weft handler stack
+// WeftH3Server<H> — accept loop driving the Weft handler stack
 // =============================================================================
 
-public type WarpH3Server<H> is {
+public type WeftH3Server<H> is {
     inner: H3Server,
-    handler: WarpRequestHandler<H>,
+    handler: WeftH3RequestHandler<H>,
 };
 
-implement<H: Handler + Send + Sync + 'static> WarpH3Server<H> {
+implement<H: Handler + Send + Sync + 'static> WeftH3Server<H> {
     /// Prepare the HTTP/3 server and application for the supplied address.
     pub async fn bind(
         addr: &Text,
         app: H,
-        config: WarpQuicConfig,
-    ) -> Result<WarpH3Server<H>, Text> {
-        let WarpQuicConfig { inner, max_concurrent_requests } = config;
+        config: WeftH3Config,
+    ) -> Result<WeftH3Server<H>, Text> {
+        let WeftH3Config { inner, max_concurrent_requests } = config;
         let server = match H3Server.bind(addr, inner).await {
             Result.Ok(s) => s,
-            Result.Err(e) => return Result.Err(f"warp h3 bind: {e}"),
+            Result.Err(e) => return Result.Err(f"weft h3 bind: {e}"),
         };
-        let handler = WarpRequestHandler.new(app, max_concurrent_requests, CancellationToken.new());
-        Result.Ok(WarpH3Server { inner: server, handler: handler })
+        let handler = WeftH3RequestHandler.new(app, max_concurrent_requests, CancellationToken.new());
+        Result.Ok(WeftH3Server { inner: server, handler: handler })
     }
 
     /// Snapshot the cancellation token so callers can wire it into a
@@ -96,7 +96,7 @@ implement<H: Handler + Send + Sync + 'static> WarpH3Server<H> {
 
     /// Run the transport, then wait up to 30 seconds for admitted requests to finish.
     pub async fn serve(self) -> Result<(), Text> {
-        let WarpH3Server { inner, handler } = self;
+        let WeftH3Server { inner, handler } = self;
         let in_flight = handler.in_flight.clone();
         let mut server = inner;
         let serve_result = server.run_with(box_handler(handler)).await;
@@ -110,24 +110,24 @@ implement<H: Handler + Send + Sync + 'static> WarpH3Server<H> {
 
         match serve_result {
             Result.Ok(_)  => Result.Ok(()),
-            Result.Err(e) => Result.Err(f"warp h3 serve: {e}"),
+            Result.Err(e) => Result.Err(f"weft h3 serve: {e}"),
         }
     }
 }
 
 /// Adapts a Weft application to an HTTP/3 request stream. One instance
 /// shares its application, cancellation token and limit across all calls.
-public type WarpRequestHandler<H> is {
+public type WeftH3RequestHandler<H> is {
     app: H,
     token: CancellationToken,
     in_flight: Shared<AtomicInt>,
     max: Int,
 };
 
-implement<H: Handler> WarpRequestHandler<H> {
+implement<H: Handler> WeftH3RequestHandler<H> {
     /// A nonpositive limit refuses all requests. Cancellation prevents new dispatches.
-    public fn new(app: H, max: Int, token: CancellationToken) -> WarpRequestHandler<H> {
-        WarpRequestHandler {
+    public fn new(app: H, max: Int, token: CancellationToken) -> WeftH3RequestHandler<H> {
+        WeftH3RequestHandler {
             app: app,
             token: token,
             in_flight: Shared.new(AtomicInt.new(0)),
@@ -148,7 +148,7 @@ implement Drop for ActiveH3Request {
     }
 }
 
-implement<H: Handler> H3Handler for WarpRequestHandler<H> {
+implement<H: Handler> H3Handler for WeftH3RequestHandler<H> {
     async fn serve(&self, req: H3Request) -> H3Response {
         let active = self.in_flight.fetch_add(1, MemoryOrdering.AcqRel) + 1;
         let _lease = ActiveH3Request { count: self.in_flight.clone() };

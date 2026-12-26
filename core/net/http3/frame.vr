@@ -14,6 +14,13 @@
 module core.net.http3.frame;
 
 mount core.encoding.varint.{quic_encode_into, quic_decode, VarintError, VarintErrorKind};
+mount core.net.h3.frame.{
+    FT_DATA, FT_HEADERS, FT_CANCEL_PUSH, FT_SETTINGS,
+    FT_PUSH_PROMISE, FT_GOAWAY, FT_MAX_PUSH_ID,
+    SETTING_QPACK_MAX_TABLE_CAPACITY,
+    SETTING_MAX_FIELD_SECTION_SIZE,
+    SETTING_QPACK_BLOCKED_STREAMS,
+};
 mount core.net.http3.error.{Http3Error, Http3ErrorCode};
 
 public type H3FrameType is
@@ -29,13 +36,13 @@ public type H3FrameType is
 implement H3FrameType {
     public fn to_u64(&self) -> UInt64 {
         match self {
-            H3FrameType.Data         => 0x0,
-            H3FrameType.Headers      => 0x1,
-            H3FrameType.CancelPush   => 0x3,
-            H3FrameType.Settings     => 0x4,
-            H3FrameType.PushPromise  => 0x5,
-            H3FrameType.GoAway       => 0x7,
-            H3FrameType.MaxPushId    => 0xD,
+            H3FrameType.Data         => FT_DATA,
+            H3FrameType.Headers      => FT_HEADERS,
+            H3FrameType.CancelPush   => FT_CANCEL_PUSH,
+            H3FrameType.Settings     => FT_SETTINGS,
+            H3FrameType.PushPromise  => FT_PUSH_PROMISE,
+            H3FrameType.GoAway       => FT_GOAWAY,
+            H3FrameType.MaxPushId    => FT_MAX_PUSH_ID,
             H3FrameType.Reserved(v)  => *v,
         }
     }
@@ -54,10 +61,10 @@ implement H3FrameType {
     }
 }
 
-// SETTINGS identifiers (RFC 9114 §7.2.4.1)
-public const H3_SETTINGS_QPACK_MAX_TABLE_CAPACITY: UInt64 = 0x01;
-public const H3_SETTINGS_MAX_FIELD_SECTION_SIZE: UInt64   = 0x06;
-public const H3_SETTINGS_QPACK_BLOCKED_STREAMS: UInt64    = 0x07;
+// SETTINGS identifiers (RFC 9114 §7.2.4.1) — sourced from core.net.h3.frame.
+public const H3_SETTINGS_QPACK_MAX_TABLE_CAPACITY: UInt64 = SETTING_QPACK_MAX_TABLE_CAPACITY;
+public const H3_SETTINGS_MAX_FIELD_SECTION_SIZE: UInt64   = SETTING_MAX_FIELD_SECTION_SIZE;
+public const H3_SETTINGS_QPACK_BLOCKED_STREAMS: UInt64    = SETTING_QPACK_BLOCKED_STREAMS;
 
 public type Http3Frame is
     | DataFrame { stream_id: UInt64, data: List<Byte> }

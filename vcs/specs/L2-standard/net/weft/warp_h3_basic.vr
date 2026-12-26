@@ -8,7 +8,7 @@ mount core.base.result.Result;
 mount core.base.protocols.{Send, Sync};
 mount core.collections.list.List;
 mount core.net.tls13.handshake.server_sm.CertSigner;
-mount core.net.weft.h3.{WarpQuicConfig, WarpH3Server};
+mount core.net.weft.h3.{WeftH3Config, WeftH3Server};
 mount core.net.weft.handler.{Handler, WeftRequest};
 mount core.net.weft.error.WeftError;
 mount core.net.http.{Response, StatusCode};
@@ -26,11 +26,11 @@ implement Handler for Echo {
 
 // The caller supplies and transfers a single owning handle to its credential provider.
 async fn prepare(chain: List<List<Byte>>, signer: Heap<dyn CertSigner>, address: &Text) -> Result<Bool, Text> {
-    let config = WarpQuicConfig.server(chain, signer)
+    let config = WeftH3Config.server(chain, signer)
         .with_alpn([[104_u8, 51_u8]])
         .with_idle_timeout(Duration.from_secs(10))
         .with_max_concurrent_requests(2);
-    let server = match WarpH3Server.bind(address, Echo {}, config).await {
+    let server = match WeftH3Server.bind(address, Echo {}, config).await {
         Result.Ok(value) => value,
         Result.Err(reason) => return Result.Err(reason),
     };

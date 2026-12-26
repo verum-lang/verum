@@ -10,7 +10,7 @@ mount core.async.cancellation.{CancellationToken, CancellationTokenSource};
 mount core.net.h3.request.{H3Request, H3Response, parse_request_from_fields};
 mount core.net.h3.qpack.decoder.QpackHeaderField;
 mount core.net.h3.server.H3Handler;
-mount core.net.weft.h3.WarpRequestHandler;
+mount core.net.weft.h3.WeftH3RequestHandler;
 mount core.net.weft.handler.{Handler, WeftRequest};
 mount core.net.weft.error.IntoResponse;
 mount core.net.http.{Method, Response, StatusCode};
@@ -52,7 +52,7 @@ async fn request<H: H3Handler>(handler: &H, req: H3Request) -> H3Response {
 
 async fn probe_application() -> Int {
     let calls: Shared<AtomicInt> = Shared.new(AtomicInt.new(0));
-    let handler = WarpRequestHandler.new(App { calls: calls.clone() }, 1, CancellationToken.new());
+    let handler = WeftH3RequestHandler.new(App { calls: calls.clone() }, 1, CancellationToken.new());
     let rejected = request(&handler, H3Request.get("example.test", "/missing")).await;
     if rejected.status != 418_u16 || rejected.headers.len() != 1 || rejected.headers[0].name != "x-kind"
         || rejected.headers[0].value != "application" || rejected.body.len() != 1 || rejected.body[0] != 91_u8 { return 11; }
@@ -64,7 +64,7 @@ async fn probe_application() -> Int {
 
 async fn probe_method() -> Int {
     let calls: Shared<AtomicInt> = Shared.new(AtomicInt.new(0));
-    let handler = WarpRequestHandler.new(App { calls: calls.clone() }, 1, CancellationToken.new());
+    let handler = WeftH3RequestHandler.new(App { calls: calls.clone() }, 1, CancellationToken.new());
     let mut fields = H3Request.get("example.test", "/").to_field_list();
     fields[0] = QpackHeaderField { name: ":method", value: "BREW" };
     let invalid = match parse_request_from_fields(&fields, []) {
@@ -79,10 +79,10 @@ async fn probe_method() -> Int {
 
 async fn probe_admission() -> Int {
     let calls: Shared<AtomicInt> = Shared.new(AtomicInt.new(0));
-    let disabled = WarpRequestHandler.new(App { calls: calls.clone() }, 0, CancellationToken.new());
+    let disabled = WeftH3RequestHandler.new(App { calls: calls.clone() }, 0, CancellationToken.new());
     if request(&disabled, H3Request.get("example.test", "/missing")).await.status != 503_u16 { return 31; }
     let source = CancellationTokenSource.new();
-    let live = WarpRequestHandler.new(App { calls: calls.clone() }, 1, source.token());
+    let live = WeftH3RequestHandler.new(App { calls: calls.clone() }, 1, source.token());
     source.cancel();
     if request(&live, H3Request.get("example.test", "/missing")).await.status != 503_u16 { return 32; }
     if calls.load(MemoryOrdering.Acquire) == 0 { 1 } else { 33 }
