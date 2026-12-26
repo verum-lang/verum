@@ -1,0 +1,45 @@
+// Same hypotheses as no_joint. One phase for every ordered pair supplies
+// both AB and AC at that phase, so the two readings agree despite C.
+public theorem no_uniform_pairs(
+    phase: Type, value: Type, left: value, now: fn(phase)->value, later: fn(phase)->value,
+    D: Type, a: D, b: D, c: D, member: fn(phase,D)->Type,
+    read_a: fn<i:meta phase>(member(i,a))->Path<value>(now(i),left),
+    read_b: fn<i:meta phase>(member(i,b))->Path<value>(later(i),left),
+    r: Type,
+    changed: fn<i:meta phase>(member(i,c),Path<value>(now(i),later(i)))->r
+): (exists i:phase. forall x:D. forall y:D. exists hx:member(i,x). member(i,y)) implies r
+proof {
+    intro(q);
+    obtain (i,all) from q;
+    have ab: exists ha:member(i,a). member(i,b) by exact(all(a,b));
+    have ac: exists ha:member(i,a). member(i,c) by exact(all(a,c));
+    obtain (ha,hb) from ab;
+    obtain (also_a,hc) from ac;
+    have same: now(i) == later(i)
+        by rewrite(read_a(i,ha)), rewrite(read_b(i,hb)), reflexivity;
+    exact(changed(i,hc,same));
+}
+
+// Even choosing a phase after seeing x would force AB and AC to share
+// that phase for x = A. The phase must be allowed to depend on y as well.
+public theorem no_uniform_row(
+    phase: Type, value: Type, left: value, now: fn(phase)->value, later: fn(phase)->value,
+    D: Type, a: D, b: D, c: D, member: fn(phase,D)->Type,
+    read_a: fn<i:meta phase>(member(i,a))->Path<value>(now(i),left),
+    read_b: fn<i:meta phase>(member(i,b))->Path<value>(later(i),left),
+    r: Type,
+    changed: fn<i:meta phase>(member(i,c),Path<value>(now(i),later(i)))->r
+): (forall x:D. exists i:phase. forall y:D. exists hx:member(i,x). member(i,y)) implies r
+proof {
+    intro(q);
+    have at_a: exists idx:phase. forall y:D. exists ha:member(idx,a). member(idx,y)
+        by exact(q(a));
+    obtain (j,all) from at_a;
+    have ab: exists ha:member(j,a). member(j,b) by exact(all(b));
+    have ac: exists ha:member(j,a). member(j,c) by exact(all(c));
+    obtain (ha,hb) from ab;
+    obtain (also_a,hc) from ac;
+    have same: now(j) == later(j)
+        by rewrite(read_a(j,ha)), rewrite(read_b(j,hb)), reflexivity;
+    exact(changed(j,hc,same));
+}

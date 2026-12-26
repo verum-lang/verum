@@ -13,6 +13,7 @@ use verum_source_proof::{
 
 const PERIOD: &str = include_str!("gst_port/period.vr");
 const WINDOWS: &str = include_str!("gst_port/witnesses.vr");
+const QUANTIFIERS: &str = include_str!("gst_port/quantifiers.vr");
 const INCIDENCE: &str = include_str!("gst_port/incidence.vr");
 const RESIDUES: &str = include_str!("gst_port/residues.vr");
 
@@ -151,12 +152,16 @@ fn each_pair_gets_its_own_phase_and_a_joint_phase_entails_a_contradiction() {
             )
         ))
     );
-    verify(PROFILE, "no_joint", WINDOWS);
     for (name, old, new) in [
         (
             "three_windows",
             "forall x:D. forall y:D. exists i:phase.",
             "exists i:phase. forall x:D. forall y:D.",
+        ),
+        (
+            "three_windows",
+            "forall x:D. forall y:D. exists i:phase.",
+            "forall x:D. exists i:phase. forall y:D.",
         ),
         ("three_windows", "(k,(uk,ck))", "(j,(uk,ck))"),
         ("three_windows", "row(a,ll,ll,lr,", "row(a,ll,ll,ll,"),
@@ -164,6 +169,59 @@ fn each_pair_gets_its_own_phase_and_a_joint_phase_entails_a_contradiction() {
         ("no_joint", "q.1(b)", "q.1(c)"),
     ] {
         reject(PROFILE, name, WINDOWS, old, new);
+    }
+}
+
+#[test]
+fn choosing_a_phase_before_the_second_demand_already_forces_incompatibility() {
+    let reference = verify(PROFILE, "no_joint", WINDOWS);
+    assert_eq!(reference.telescope.len(), 14);
+    // Under the no_joint telescope, phase, D, member and r have indices
+    // 13, 8, 4 and 1. Both membership proofs must use the very same phase.
+    let v = Term::var;
+    let member = |m, i, x| Term::app(Term::app(v(m), v(i)), v(x));
+    let both = |i, x| Term::sigma(member(7, i, x), member(8, i + 1, 1));
+    let uniform = Term::sigma(v(13), Term::pi(v(9), Term::pi(v(10), both(2, 1))));
+    let row = Term::pi(v(8), Term::sigma(v(14), Term::pi(v(10), both(1, 2))));
+    let global = verify(PROFILE, "no_uniform_pairs", QUANTIFIERS);
+    let per_row = verify(PROFILE, "no_uniform_row", QUANTIFIERS);
+    for (report, premise) in [(&global, uniform), (&per_row, row)] {
+        assert_eq!(
+            serde_json::to_value(&report.telescope).unwrap(),
+            serde_json::to_value(&reference.telescope).unwrap()
+        );
+        assert_eq!(report.conclusion, Some(Term::pi(premise, v(2))));
+    }
+    // Even changing both advertised types together cannot transplant the
+    // proof to the other quantifier order.
+    let mut forged = global.judgment.unwrap();
+    forged.statement = per_row.judgment.unwrap().statement;
+    forged.certificate.claimed_type = forged.statement.clone();
+    let replay = admission::replay(&serde_json::to_vec(&forged).unwrap());
+    assert_eq!(replay.outcome, ReplayOutcome::Rejected);
+    assert_eq!(replay.diagnostic.unwrap().code, "type_mismatch");
+
+    let pointwise = "forall x:D. forall y:D. exists i:phase.";
+    for (name, old, new) in [
+        (
+            "no_uniform_pairs",
+            "exists i:phase. forall x:D. forall y:D.",
+            pointwise,
+        ),
+        (
+            "no_uniform_row",
+            "forall x:D. exists i:phase. forall y:D.",
+            pointwise,
+        ),
+        (
+            "no_uniform_pairs",
+            "changed(i,hc,same)",
+            "changed(i,hb,same)",
+        ),
+        ("no_uniform_row", "changed(j,hc,same)", "changed(j,hb,same)"),
+        ("no_uniform_row", "q(a)", "q(c)"),
+    ] {
+        reject(PROFILE, name, QUANTIFIERS, old, new);
     }
 }
 

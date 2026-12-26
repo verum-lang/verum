@@ -9,6 +9,7 @@ import subprocess
 GOALS = {
     "period": ("period", "pair_delays"),
     "witnesses": ("three_windows", "no_joint"),
+    "quantifiers": ("no_uniform_pairs", "no_uniform_row"),
     "incidence": ("incidence_factor", "pair_witness"),
     "residues": ("residues", "zero_lag"),
 }
