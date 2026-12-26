@@ -4,59 +4,18 @@
 //! N + 1 labels. These tests cover injectivity and concrete models only.
 //! They neither derive the general cardinality bounds nor invoke T-224's
 //! code-equivalence hypothesis or establish the broader T-349 claim.
-use std::path::Path;
+mod gst_support;
+use gst_support::{check, reject_pi};
 use verum_common::Text;
 use verum_proof::{
     admission::{self, ReplayOutcome},
-    process,
     proof_checker::Term,
 };
-use verum_source_proof::{
-    PROFILE, SourceOutcome, SourceReport, SourceRequest, WORKER_LIMITS, finite,
-};
+use verum_source_proof::{PROFILE, SourceOutcome, finite};
 
 const INJECTIVE: &str = include_str!("gst_address/injective.vr");
 const LABELS: &str = include_str!("gst_address/labels.vr");
 const SIGNS: &str = include_str!("gst_address/signs.vr");
-
-fn check(profile: &str, name: &str, source: &str, expected: SourceOutcome) -> SourceReport {
-    let request = SourceRequest {
-        profile: profile.into(),
-        declaration: name.into(),
-        source: source.into(),
-    };
-    let witness = profile == finite::PROFILE && expected == SourceOutcome::Rejected;
-    let wire = process::run_worker_with_limits(
-        Path::new(env!("CARGO_BIN_EXE_verum-source-replay")),
-        if witness {
-            "--check-requires"
-        } else {
-            "--worker"
-        },
-        &serde_json::to_vec(&request).unwrap(),
-        WORKER_LIMITS,
-    )
-    .expect("bounded source replay");
-    let (report, status) = SourceReport::decode_for_mode(&wire, &request, witness).unwrap();
-    assert_eq!(status, expected, "{name}: {:?}", report.diagnostic);
-    if status == SourceOutcome::Verified {
-        let judgment = report.judgment.as_ref().unwrap();
-        let closed = report
-            .telescope
-            .iter()
-            .rev()
-            .fold(report.conclusion.clone().unwrap(), |body, binder| {
-                Term::pi(binder.domain.clone(), body)
-            });
-        assert_eq!(judgment.statement, closed);
-        let replay = admission::replay(&serde_json::to_vec(judgment).unwrap());
-        assert_eq!(replay.outcome, ReplayOutcome::Accepted);
-        assert_eq!(report.native.as_ref(), Some(&replay));
-    } else {
-        assert!(report.judgment.is_none());
-    }
-    report
-}
 
 #[test]
 fn a_shared_left_inverse_separates_labels_on_arbitrary_carriers() {
@@ -66,10 +25,7 @@ fn a_shared_left_inverse_separates_labels_on_arbitrary_carriers() {
     // Under the final collision hypothesis, y and x are variables 1 and 2.
     assert!(matches!(report.conclusion, Some(Term::Id { ty, lhs, rhs })
         if *ty == Term::var(7) && *lhs == Term::var(2) && *rhs == Term::var(1)));
-    let broken = INJECTIVE.replace("rewrite(collision); ", "");
-    let failed = check(PROFILE, name, &broken, SourceOutcome::Rejected);
-    assert_eq!(failed.diagnostic.unwrap().code, "ill_typed_source");
-    assert!(failed.native.is_none());
+    reject_pi(name, INJECTIVE, "rewrite(collision); ", "");
 }
 
 fn finite_contract(name: &str, source: &str, cases: usize) {

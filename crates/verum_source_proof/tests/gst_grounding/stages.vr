@@ -1,0 +1,88 @@
+// Elements of G carry some stage. Each list of premises admits a common
+// upper stage by list induction. The bound may depend on the whole list.
+public theorem common_stage(
+    V:Type, L:Type, nil:L, cons:fn(V,L)->L, mem:fn(L,V)->Type,
+    N:Type, z:N, join:fn(N,N)->N, at:fn(N,V)->Type, G:fn(V)->Type,
+    empty:fn<x:meta V,T:meta Type>(mem(nil,x))->T,
+    head:fn<x:meta V,p:meta L>()->mem(cons(x,p),x),
+    tail:fn<x:meta V,p:meta L,y:meta V>(mem(p,y))->mem(cons(x,p),y),
+    split:fn<P:meta fn(V)->Type,x:meta V,p:meta L>(
+        P(x),fn<y:meta V>(mem(p,y))->P(y)
+    )->fn<y:meta V>(mem(cons(x,p),y))->P(y),
+    lists:fn<P:meta fn(L)->Type>(
+        P(nil),fn<x:meta V,p:meta L>(P(p))->P(cons(x,p))
+    )->fn<p:meta L>()->P(p),
+    left:fn<i:meta N,j:meta N,x:meta V>(at(i,x))->at(join(i,j),x),
+    right:fn<i:meta N,j:meta N,x:meta V>(at(j,x))->at(join(i,j),x)
+): (forall x:V. G(x) implies (exists i:N. at(i,x))) implies
+    forall p:L. (forall y:V. mem(p,y) implies G(y)) implies
+        (exists n:N. forall y:V. mem(p,y) implies at(n,y))
+proof {
+    intro(reach);
+    have base: (forall y:V. mem(nil,y) implies G(y)) implies
+        (exists n:N. forall y:V. mem(nil,y) implies at(n,y))
+        by intro(all), exact((z,|y:V| |m:mem(nil,y)| empty(y,at(z,y),m)));
+    have combine: forall x:V. forall p:L.
+        (exists i:N. at(i,x)) implies
+        (exists j:N. forall y:V. mem(p,y) implies at(j,y)) implies
+        (exists n:N. forall y:V. mem(cons(x,p),y) implies at(n,y))
+        by intro(x,p,a,b), exact((join(a.0,b.0),split(at(join(a.0,b.0)),x,p,
+            left(a.0,b.0,x,a.1),|y:V| |m:mem(p,y)| right(a.0,b.0,y,b.1(y,m)))));
+    have step: forall x:V. forall p:L.
+        ((forall y:V. mem(p,y) implies G(y)) implies
+            (exists j:N. forall y:V. mem(p,y) implies at(j,y))) implies
+        (forall y:V. mem(cons(x,p),y) implies G(y)) implies
+            (exists n:N. forall y:V. mem(cons(x,p),y) implies at(n,y))
+        by intro(x,p,ih,all), exact(combine(x,p,reach(x,all(x,head(x,p))),
+            ih(|y:V| |m:mem(p,y)| all(y,tail(x,p,y,m)))));
+    exact(lists(|p:L| (forall y:V. mem(p,y) implies G(y)) implies
+        (exists n:N. forall y:V. mem(p,y) implies at(n,y)),base,step));
+}
+
+// Introduction and elimination for stage zero and a successor are
+// separate hypotheses. The conclusion provides all three closure laws.
+public theorem least_closure(
+    V:Type, L:Type, mem:fn(L,V)->Type, root:fn(V)->Type, rule:fn(V,L)->Type,
+    N:Type, z:N, s:fn(N)->N, at:fn(N,V)->Type, G:fn(V)->Type,
+    steps:fn<P:meta fn(N)->Type>(P(z),fn<i:meta N>(P(i))->P(s(i)))->fn<i:meta N>()->P(i),
+    start:fn<x:meta V>(root(x))->at(z,x),
+    zero:fn<x:meta V>(at(z,x))->root(x),
+    add:fn<i:meta N,x:meta V,p:meta L>(
+        rule(x,p),fn<y:meta V>(mem(p,y))->at(i,y)
+    )->at(s(i),x),
+    cases_at:fn<i:meta N,x:meta V,T:meta Type>(
+        at(s(i),x),fn(at(i,x))->T,
+        fn<p:meta L>(rule(x,p),fn<y:meta V>(mem(p,y))->at(i,y))->T
+    )->T,
+    reached:fn<i:meta N,x:meta V>(at(i,x))->G(x)
+): (forall x:V. G(x) implies (exists i:N. at(i,x))) implies
+    (forall p:L. (forall y:V. mem(p,y) implies G(y)) implies
+        (exists n:N. forall y:V. mem(p,y) implies at(n,y))) implies
+    exists initial:fn<x:meta V>(root(x))->G(x).
+    exists close:fn<x:meta V,p:meta L>(rule(x,p),fn<y:meta V>(mem(p,y))->G(y))->G(x).
+    forall pred:fn(V)->Type. (forall x:V. root(x) implies pred(x)) implies
+    (forall x:V. forall p:L. rule(x,p) implies
+        (forall y:V. mem(p,y) implies pred(y)) implies pred(x)) implies
+    forall x:V. G(x) implies pred(x)
+proof {
+    intro(reach,common);
+    have close_rule: forall x:V. forall p:L. rule(x,p) implies
+        (exists n:N. forall y:V. mem(p,y) implies at(n,y)) implies G(x)
+        by intro(x,p,a,b), exact(reached(s(b.0),x,add(b.0,x,p,a,b.1)));
+    have minimal: forall pred:fn(V)->Type. (forall x:V. root(x) implies pred(x)) implies
+        (forall x:V. forall p:L. rule(x,p) implies
+            (forall y:V. mem(p,y) implies pred(y)) implies pred(x)) implies
+        forall i:N. forall x:V. at(i,x) implies pred(x)
+        by intro(pred,roots,closed), exact(steps(|i:N| forall x:V. at(i,x) implies pred(x),
+            |x:V| |h:at(z,x)| roots(x,zero(x,h)),
+            |i:N| |ih:fn<x:meta V>(at(i,x))->pred(x)|
+                |x:V| |h:at(s(i),x)| cases_at(i,x,pred(x),h,ih(x),
+                    |p:L| |a:rule(x,p)| |all:fn<y:meta V>(mem(p,y))->at(i,y)|
+                        closed(x,p,a,|y:V| |m:mem(p,y)| ih(y,all(y,m))))));
+    exact((|x:V| |r:root(x)| reached(z,x,start(x,r)),(
+        |x:V| |p:L| |a:rule(x,p)| |all:fn<y:meta V>(mem(p,y))->G(y)|
+            close_rule(x,p,a,common(p,all)),
+        |pred:fn(V)->Type| |roots:fn<x:meta V>(root(x))->pred(x)|
+        |closed:fn<x:meta V,p:meta L>(rule(x,p),fn<y:meta V>(mem(p,y))->pred(y))->pred(x)|
+        |x:V| |h:G(x)| minimal(pred,roots,closed,reach(x,h).0,x,reach(x,h).1))));
+}

@@ -19,8 +19,8 @@ def run(data, *command):
                           timeout=30, check=True).stdout
 
 
-def check(source_worker, checker, stem, name):
-    data = Path(__file__).with_name(stem + ".vr").read_bytes()
+def check(source_worker, checker, stem, name, directory=Path(__file__).parent):
+    data = (directory / (stem + ".vr")).read_bytes()
     finite = stem == "residues"
     profile = "verum-source-finite/1" if finite else "verum-source-pi-id/1"
     request = dict(profile=profile, declaration=name, source=data.decode())
@@ -65,7 +65,17 @@ def check(source_worker, checker, stem, name):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bin_dir", type=Path)
-    binaries = parser.parse_args().bin_dir.resolve()
+    parser.add_argument("--grounding", action="store_true",
+                        help="Replay the six grounding theorems on the same toolchain instead")
+    args = parser.parse_args()
+    binaries = args.bin_dir.resolve()
+    directory = Path(__file__).parent
+    if args.grounding:
+        directory = directory.parent / "gst_grounding"
+        GOALS = {
+            "stages": ("common_stage", "least_closure"),
+            "grounding": ("certificate", "no_roots", "obstruction", "no_bootstrap"),
+        }
     for stem, names in GOALS.items():
         for name in names:
-            check(binaries / "verum-source-replay", binaries / "verum-proof", stem, name)
+            check(binaries / "verum-source-replay", binaries / "verum-proof", stem, name, directory)

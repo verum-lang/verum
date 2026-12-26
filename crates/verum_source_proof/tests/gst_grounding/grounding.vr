@@ -1,0 +1,135 @@
+// A rule has a finite list of joint premises. Neither the set of objects
+// nor the family of alternative rules for an object has a size bound.
+public theorem obstruction(
+    V:Type, L:Type, nil:L, cons:fn(V,L)->L, mem:fn(L,V)->Type,
+    root:fn(V)->Type, rule:fn(V,L)->Type, G:fn(V)->Type,
+    void:Type, absurd:fn<T:meta Type>(void)->T,
+    empty:fn<x:meta V>(mem(nil,x))->void,
+    head:fn<x:meta V,p:meta L>()->mem(cons(x,p),x),
+    tail:fn<x:meta V,p:meta L,y:meta V>(mem(p,y))->mem(cons(x,p),y),
+    split:fn<P:meta fn(V)->Type,x:meta V,p:meta L>(
+        P(x),fn<y:meta V>(mem(p,y))->P(y)
+    )->fn<y:meta V>(mem(cons(x,p),y))->P(y),
+    lists:fn<P:meta fn(L)->Type>(
+        P(nil),fn<x:meta V,p:meta L>(P(p))->P(cons(x,p))
+    )->fn<p:meta L>()->P(p),
+    initial:fn<x:meta V>(root(x))->G(x),
+    close:fn<x:meta V,p:meta L>(rule(x,p),fn<y:meta V>(mem(p,y))->G(y))->G(x),
+    decide:fn<x:meta V,R:meta Type>(fn(G(x))->R,fn(fn(G(x))->void)->R)->R
+): forall v:V. (G(v) implies void) implies
+    exists blocked:fn(V)->Type. exists hv:blocked(v). forall x:V. blocked(x) implies
+    (exists outside:fn(root(x))->void. forall p:L. rule(x,p) implies
+        (exists y:V. exists m:mem(p,y). blocked(y)))
+proof {
+    intro(v,h);
+    have base: ((forall y:V. mem(nil,y) implies G(y)) implies void) implies
+        (exists y:V. exists m:mem(nil,y). G(y) implies void)
+        by intro(bad), exact(absurd((exists y:V. exists m:mem(nil,y). G(y) implies void),
+            bad(|y:V| |m:mem(nil,y)| absurd(G(y),empty(y,m)))));
+    have extend: forall x:V. forall p:L.
+        (exists y:V. exists m:mem(p,y). G(y) implies void) implies
+        (exists y:V. exists m:mem(cons(x,p),y). G(y) implies void)
+        by intro(x,p,q), exact((q.0,(tail(x,p,q.0,q.1.0),q.1.1)));
+    have indstep: forall x:V. forall p:L.
+        (((forall y:V. mem(p,y) implies G(y)) implies void) implies
+            (exists y:V. exists m:mem(p,y). G(y) implies void)) implies
+        ((forall y:V. mem(cons(x,p),y) implies G(y)) implies void) implies
+            (exists y:V. exists m:mem(cons(x,p),y). G(y) implies void)
+        by intro(x,p,ih,bad), exact(decide(x,
+            (exists y:V. exists m:mem(cons(x,p),y). G(y) implies void),
+            |yes:G(x)| extend(x,p,ih(
+                |rest:fn<y:meta V>(mem(p,y))->G(y)| bad(split(G,x,p,yes,rest)))),
+            |miss:fn(G(x))->void| (x,(head(x,p),miss))));
+    have missing: forall p:L. ((forall y:V. mem(p,y) implies G(y)) implies void) implies
+        (exists y:V. exists m:mem(p,y). G(y) implies void)
+        by exact(lists(
+            |p:L| ((forall y:V. mem(p,y) implies G(y)) implies void) implies
+                (exists y:V. exists m:mem(p,y). G(y) implies void),base,indstep));
+    exact((|x:V| G(x) implies void,(h,
+        |x:V| |hx:fn(G(x))->void| (
+            |r:root(x)| hx(initial(x,r)),
+            |p:L| |a:rule(x,p)| missing(p,
+                |all:fn<y:meta V>(mem(p,y))->G(y)| hx(close(x,p,a,all)))))));
+}
+
+// Conversely, no member of a blocked family belongs to the least closure.
+// This direction does not require deciding membership or enumerating rules.
+public theorem no_bootstrap(
+    V:Type, L:Type, mem:fn(L,V)->Type,
+    root:fn(V)->Type, rule:fn(V,L)->Type, G:fn(V)->Type, void:Type,
+    least:fn<P:meta fn(V)->Type>(
+        fn<x:meta V>(root(x))->P(x),
+        fn<x:meta V,p:meta L>(rule(x,p),fn<y:meta V>(mem(p,y))->P(y))->P(x)
+    )->fn<x:meta V>(G(x))->P(x)
+): forall v:V.
+    (exists blocked:fn(V)->Type. exists hv:blocked(v). forall x:V. blocked(x) implies
+    (exists outside:fn(root(x))->void. forall p:L. rule(x,p) implies
+        (exists y:V. exists m:mem(p,y). blocked(y)))) implies (G(v) implies void)
+proof {
+    intro(v,q,h);
+    have reduce: forall c:fn(V)->Type. forall p:L.
+        (forall y:V. mem(p,y) implies c(y) implies void) implies
+        (exists y:V. exists m:mem(p,y). c(y)) implies void
+        by intro(c,p,ih,w), exact(ih(w.0,w.1.0,w.1.1));
+    have exclude: forall c:fn(V)->Type.
+        (forall x:V. c(x) implies (exists outside:fn(root(x))->void.
+            forall p:L. rule(x,p) implies (exists y:V. exists m:mem(p,y). c(y))))
+        implies forall x:V. G(x) implies c(x) implies void
+        by intro(c,blocked), exact(least(|x:V| c(x) implies void,
+            |x:V| |r:root(x)| |b:c(x)| blocked(x,b).0(r),
+            |x:V| |p:L| |a:rule(x,p)| |ih:fn<y:meta V>(mem(p,y),c(y))->void|
+                |b:c(x)| reduce(c,p,ih,blocked(x,b).1(p,a))));
+    exact(exclude(q.0,q.1.1,v,h,q.1.0));
+}
+
+// A derivation without a root needs at least one premise. A rule with an
+// empty premise list would be an additional independent starting point.
+public theorem no_roots(
+    V:Type, L:Type, mem:fn(L,V)->Type,
+    root:fn(V)->Type, rule:fn(V,L)->Type, G:fn(V)->Type, void:Type,
+    least:fn<P:meta fn(V)->Type>(
+        fn<x:meta V>(root(x))->P(x),
+        fn<x:meta V,p:meta L>(rule(x,p),fn<y:meta V>(mem(p,y))->P(y))->P(x)
+    )->fn<x:meta V>(G(x))->P(x)
+): (forall x:V. forall p:L. rule(x,p) implies (exists y:V. mem(p,y))) implies
+    (forall x:V. root(x) implies void) implies forall v:V. G(v) implies void
+proof {
+    intro(member,none);
+    exact(least(|x:V| void,none,
+        |x:V| |p:L| |a:rule(x,p)| |ih:fn<y:meta V>(mem(p,y))->void|
+            ih(member(x,p,a).0,member(x,p,a).1)));
+}
+
+// The witness for a marked vertex chooses a single alternative with
+// strictly smaller ranks. Closure of the marking covers every alternative.
+public theorem certificate(
+    V:Type, L:Type, mem:fn(L,V)->Type, root:fn(V)->Type, rule:fn(V,L)->Type,
+    G:fn(V)->Type, mark:fn(V)->Type, N:Type, rank:fn(V)->N, lt:fn(N,N)->Type,
+    smaller:fn<P:meta fn(V)->Type>(
+        fn<x:meta V>(fn<y:meta V>(lt(rank(y),rank(x)))->P(y))->P(x)
+    )->fn<x:meta V>()->P(x),
+    initial:fn<x:meta V>(root(x))->G(x),
+    close:fn<x:meta V,p:meta L>(rule(x,p),fn<y:meta V>(mem(p,y))->G(y))->G(x),
+    least:fn<P:meta fn(V)->Type>(
+        fn<x:meta V>(root(x))->P(x),
+        fn<x:meta V,p:meta L>(rule(x,p),fn<y:meta V>(mem(p,y))->P(y))->P(x)
+    )->fn<x:meta V>(G(x))->P(x),
+    justify:fn<x:meta V,R:meta Type>(
+        mark(x),fn(root(x))->R,
+        fn<p:meta L>(rule(x,p),fn<y:meta V>(mem(p,y))->mark(y),
+            fn<y:meta V>(mem(p,y))->lt(rank(y),rank(x)))->R
+    )->R,
+    roots:fn<x:meta V>(root(x))->mark(x),
+    complete:fn<x:meta V,p:meta L>(rule(x,p),fn<y:meta V>(mem(p,y))->mark(y))->mark(x)
+): forall v:V. exists forward:fn(mark(v))->G(v). G(v) implies mark(v)
+proof {
+    intro(v);
+    have sound: forall x:V. mark(x) implies G(x)
+        by exact(smaller(|x:V| mark(x) implies G(x),
+            |x:V| |ih:fn<y:meta V>(lt(rank(y),rank(x)),mark(y))->G(y)|
+                |m:mark(x)| justify(x,G(x),m,initial(x),
+                    |p:L| |a:rule(x,p)| |yes:fn<y:meta V>(mem(p,y))->mark(y)|
+                        |lower:fn<y:meta V>(mem(p,y))->lt(rank(y),rank(x))|
+                            close(x,p,a,|y:V| |hy:mem(p,y)| ih(y,lower(y,hy),yes(y,hy))))));
+    exact((sound(v),least(mark,roots,complete,v)));
+}
