@@ -93,6 +93,22 @@ impl TypeSubstitution {
         members: Option<(TypeParamId, &std::collections::BTreeMap<String, TypeRef>)>,
     ) -> Result<TypeRef, SubstitutionError> {
         let mapping = ParameterMapping::Substitute { parameters: self, members };
+        // At the root no binder intervenes. Resolve the slot once for both
+        // passes. A replacement belongs to the caller, so even its nested
+        // parameters must remain free of this substitution.
+        let (ty, mapping) = match mapping.replacement(ty, 0) {
+            Some(argument) => (argument, ParameterMapping::Lift(0)),
+            None => (ty, mapping),
+        };
+        // These results occupy exactly one node at depth zero. A remaining
+        // generic is either unbound or already in caller coordinates.
+        const _: () = assert!(MAX_TYPE_REF_DEPTH > 0 && MAX_TYPE_REF_NODES > 0);
+        match ty {
+            TypeRef::Concrete(id) => return Ok(TypeRef::Concrete(*id)),
+            TypeRef::Generic(id) => return Ok(TypeRef::Generic(*id)),
+            TypeRef::ConstValue(value) => return Ok(TypeRef::ConstValue(*value)),
+            _ => {}
+        }
         validate_mapped_shape(ty, mapping)?;
         map_free_parameters(ty, 0, mapping)
     }
