@@ -12,27 +12,50 @@ use verum_vbc::{
 const SOURCE: &str = r#"
 type Left is { value: Int, padding: Int };
 type Right is { padding: Int, value: Int };
+type Factory<Item> is { value: Item };
+type FromFactory<F> is protocol { fn from_factory(source: F) -> Self; };
+implement FromFactory<Factory<Int>> for Left {
+    fn from_factory(source: Factory<Int>) -> Self { Left { value: source.value, padding: 99 } }
+}
+implement FromFactory<Factory<Int>> for Right {
+    fn from_factory(source: Factory<Int>) -> Self { Right { padding: 99, value: source.value } }
+}
 implement Left {
-    fn from_value(value: Int) -> Left { Left { value, padding: 99 } }
     fn answer(&self) -> Int { self.value }
 }
 implement Right {
-    fn from_value(value: Int) -> Right { Right { padding: 99, value } }
     fn answer(&self) -> Int { self.value }
 }
-type Factory<Item> is { value: Item };
 implement<Item> Factory<Item> {
-    fn build<Output>(self) -> Output { Output.from_value(self.value) }
-    fn shadow<Item>(self) -> Item { Item.from_value(self.value) }
+    fn build<Output: FromFactory<Self>>(self) -> Output { Output.from_factory(self) }
+    fn shadow<Item: FromFactory<Self>>(self) -> Item { Item.from_factory(self) }
 }
 "#;
 
+fn compile_source(source: &str) -> verum_vbc::codegen::CodegenResult<VbcModule> {
+    let ast = Parser::new(source).parse_module().expect("parse");
+    VbcCodegen::with_config(CodegenConfig::new("explicit_result")).compile_module(&ast)
+}
+
 fn compile(body: &str) -> VbcModule {
-    let source = format!("{SOURCE}\nfn probe() -> Int {{ {body} }}");
-    let ast = Parser::new(&source).parse_module().expect("parse");
-    VbcCodegen::with_config(CodegenConfig::new("explicit_result"))
-        .compile_module(&ast)
-        .expect("compile")
+    compile_source(&format!("{SOURCE}\nfn probe() -> Int {{ {body} }}")).expect("compile")
+}
+
+// The method parameter can hide the name of the factory parameter. Self
+// denotes the complete input in both declarations, including under shadowing.
+fn assert_missing_bound(parameter: &str) {
+    let source = SOURCE.replace(&format!("{parameter}: FromFactory<Self>"), parameter);
+    let error = compile_source(&source).expect_err("static argument lacks a declaration");
+    assert!(
+        matches!(&error.kind, verum_vbc::codegen::CodegenErrorKind::UnsupportedExpr(message)
+            if message == "owned parameter requires a complete declaration and binding inventory"),
+        "{error}"
+    );
+    let span = error.span.expect("static application span");
+    assert_eq!(
+        &source[span.start as usize..span.end as usize],
+        format!("{parameter}.from_factory(self)")
+    );
 }
 
 fn assert_layout(body: &str, index: u32) {
@@ -66,6 +89,7 @@ fn assert_layout(body: &str, index: u32) {
 
 #[test]
 fn explicit_result_selects_each_declared_field_layout() {
+    assert_missing_bound("Output");
     for (name, index) in [("Left", 0), ("Right", 1)] {
         assert_layout(
             &format!("let f: Factory<Int> = Factory {{ value: 7 }}; f.build<{name}>().value"),
@@ -76,6 +100,7 @@ fn explicit_result_selects_each_declared_field_layout() {
 
 #[test]
 fn shadowed_method_parameter_selects_each_declared_field_layout() {
+    assert_missing_bound("Item");
     for (name, index) in [("Left", 0), ("Right", 1)] {
         assert_layout(
             &format!("let f: Factory<Int> = Factory {{ value: 7 }}; f.shadow<{name}>().value"),
@@ -135,6 +160,11 @@ fn explicit_result_selects_the_following_method_owner() {
                     .any(|callee| callee.ends_with(&format!("{name}.answer"))),
                 "{method}<{name}>: {called:?}"
             );
+            let entry = function.id;
+            let value = verum_vbc::interpreter::Interpreter::new(std::sync::Arc::new(module))
+                .execute_function(entry)
+                .expect("execute selected answer method");
+            assert_eq!(value.as_i64(), 7, "{method}<{name}>");
         }
     }
 }
