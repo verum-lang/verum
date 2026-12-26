@@ -290,3 +290,126 @@ from 2.63 to 4.51 ms and size from 465,176 to 30,907,464 bytes.
 This experiment gives no size or latency guarantee for the full CLI.
 A component split must preserve verification, include the solver in the
 appropriate component and check the final runtime's actual link map.
+
+## Archive admission and script execution on the internal SSD
+
+These stage numbers identify local arm64 builds with LLVM 23.1.8. Each
+row compares two executables in the same run. The process benchmark
+alternated their order for 10 empty-home launches, 100 verified hits and
+20 timed loops per executable. The table gives medians. Compilation and
+symbol generation overlapped some measurements. In particular, the same
+stage 67 took 625 and 877 ms in two runs. Compare within a row.
+
+| Builds | Empty cache, ms | Child CPU on miss, ms | Cache hit, ms | Loop, ns/step |
+|---|---:|---:|---:|---:|
+| 66 → 67 | 725.00 → 624.69 | 697.42 → 591.80 | 30.84 → 30.02 | 256.89 → 266.43 |
+| 67 → 68 | 877.13 → 670.53 | 640.83 → 548.78 | 34.88 → 33.69 | 257.34 → 218.47 |
+| 68 → 69 | 577.00 → 533.66 | 546.93 → 513.38 | 29.14 → 29.88 | 214.59 → 213.27 |
+| 69 → 70 | 495.06 → 455.23 | 485.37 → 438.88 | 26.31 → 26.39 | 209.24 → 207.68 |
+| 70 → 71 | 458.54 → 441.00 | 437.09 → 427.87 | 25.89 → 26.41 | 210.60 → 209.92 |
+
+| Build | Executable bytes | SHA-256 |
+|---|---:|---|
+| 66 | 428,815,448 | `64b42a078e398349b2bcf2235ace7e1cf6cda39007db7613927a027aee43a394` |
+| 67 | 428,804,648 | `7bc42942ffeb908e9a7de5df5972ab96e74b9153ee6ba79553237fb384a13a04` |
+| 68 | 428,872,072 | `d55d504fe9fc322f6ba310e5c441301cfe29f94664f758b503aff6f3b5918e8b` |
+| 69 | 428,856,184 | `99993f33c973b02eccc2db6c25a9489a0d2b6fb4649002b799a47c5ddea6dfa7` |
+| 70 | 428,852,232 | `2f5db27afcb27909f0445168f5bf9c13121a50eadd47836b8483705b25e8d228` |
+| 71 | 428,859,848 | `61de0c07f55e76b1084146f4053badcea3746b2178240a12a58da07c1925972c` |
+
+The traced hello program produced a 603-byte cached VBC payload in every
+pair. Two separate fresh traces of stage 70 spent 277 and 312 ms preparing
+imports. The second trace took 488 ms from spawn through exit, including
+0.67 ms to prepare, publish and prune the script cache after execution.
+This points to the cost of checking declarations on a miss. A fresh
+process with a cache hit already skips that work.
+
+Archive names, declarations and checker admissions have different
+lifetimes. Stage 70 shares decoded function descriptors between aliases
+within one immutable index. A scan of 2,049 shards found 75,168 function
+keys for 48,630 distinct slots. A checker's decision to admit a declaration
+still depends on its owner, imports and lexical scope. In particular,
+declaration lookup must preserve the difference between an unmounted
+context (`E605`) and a mounted context without a provider (`E613`).
+The release checks use the actual archive for both cases. A compiler
+built with automatic precompilation disabled and no matching SDK cannot
+qualify archive-dependent project and import tests.
+
+Stage 71 uses the same layout for type aliases. On this archive, 20,136
+type keys select 7,459 slots. Re-encoding all 2,049 decoded shards produced
+the same 81,767,892 uncompressed bytes as the previous reader. The wire
+format was already deduplicated. The change saves allocations when opening
+shards. It cannot reduce the size of the embedded archive. The count over
+all shards is an upper bound on the opportunities in a single process.
+
+The stage 71 inputs were checked against `8eaf11bc4`. For a focused
+regression check use the full release CLI and a fresh home. Compare
+`run --interp` on the same source twice, checking the first execution,
+the cached route, stdout and diagnostics. These cases distinguish the
+source and execution constraints.
+
+| Input change | Required result |
+|---|---|
+| Use `Config.has("key")` with no import of the standard context | Reject during type checking with `E605` |
+| Mount `core.context.standard.{Config}` without a provider | Reject the method call with `E613` |
+| Keep the mount, add `using [Config as settings]` and call `settings.has("key")` | Keep the declared context owner through lowering and avoid a spurious unused-context warning |
+| Use a real filename shaped like a virtual input label | Enforce normal path and policy checks |
+| Run anonymous stdin with dangling symlinks named after the virtual labels | Produce the program output without a filesystem warning |
+
+See the [archive closure tests](../../crates/verum_compiler/tests/archive_closure_budget.rs)
+for checks on the emitted context operands and the [manifest snapshot
+tests](../../crates/verum_cli/tests/script_manifest_snapshot.rs) for
+filesystem and unsaved-buffer cases. A successful compilation of an
+uncalled function alone gives no evidence that a provider ran.
+The [CLI dispatch test](../../crates/verum_cli/tests/archived_context_execution.rs)
+installs a provider, replaces it in a nested scope and reads it again
+after that scope ends. All three spellings must print `true`, `false`,
+`true` on separate lines on both routes. An invalid edit to that same
+file must fail before printing anything.
+
+### Matched comparison after the builds finished
+
+The process benchmark accepts repeated `--verum` arguments. Supply the stage
+66 executable, the stage 71 executable and its compact copy together with
+`--cold 16 --warm 100 --loops 30 --trace-startup`. The results below
+show median and p95 on macOS arm64. With just 16 misses, the upper
+percentile is sensitive to a single observation.
+
+| Image | Empty cache, ms | Cache hit, ms | Loop, ns/step |
+|---|---:|---:|---:|
+| 66 | 648.04 / 702.33 | 24.45 / 26.41 | 254.48 / 262.73 |
+| 71 | 424.20 / 450.84 | 24.13 / 26.17 | 209.22 / 217.81 |
+| 71 compact | 424.23 / 433.10 | 23.54 / 26.09 | 209.30 / 215.45 |
+
+The full executables differ by 44,400 bytes. The reduction in median
+elapsed time on a miss was 34.5%, with child CPU time falling from 632.66
+to 412.35 ms. The loop cost dropped 17.8%. A cache hit changed by 0.33 ms,
+small relative to the sample spread. The separate stage 71 trace spent
+264.5 ms preparing imports on a miss. On a hit the measured interval from
+script preparation through VM return was 0.847 ms in a 24.09 ms process.
+Measure the work before that interval and the time to exit separately.
+
+The 352,747,664-byte compact copy has SHA-256
+`173133aacc928ddf0088495f1dd20049581c55ce64f3cca91531289c9f880b46`.
+The matching UUID `8629B717-E319-3C76-B1AF-5300FF2EAE03` resolved a
+frame in `run_prepared` to `file.rs:595`. Both executables still contain
+the native backend, Studio and the standard library. The 30,370,712-byte
+VBC archive has SHA-256
+`6b7830769333d10004539637314033504f49196e745a3588f57dec1a5b7b850f`.
+The producer and runtime marker checks reported zero unavailable
+operations. Six other strings remain for manual review, including notices
+for scrypt, BLAKE3 extended output and file descriptor passing. Archive
+coverage alone cannot certify the behavior of every operation.
+
+An independent run of the host comparison used the compact image with
+`--cold 10 --warm 100 --loops 20`. The four executables and their script
+homes were on one volume. Each column gives the median for the same
+workload. A fresh home exercises each host's normal first invocation.
+The JavaScript engines can optimize the loop during execution.
+
+| Host | Fresh hello, ms | Repeated hello, ms | Loop, ns/step |
+|---|---:|---:|---:|
+| Verum 0.1.0, stage 71 | 429.35 | 23.65 | 207.53 |
+| Python 3.12.8 | 15.13 | 14.04 | 81.96 |
+| Node 24.13.0 | 27.59 | 26.57 | 5.43 |
+| Bun 1.4.4 | 10.38 | 9.83 | 6.60 |
