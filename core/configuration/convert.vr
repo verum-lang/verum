@@ -302,7 +302,7 @@ fn coerce_for_capabilities(
                 let mut out: List<ConfigValue> = List.new();
                 let mut i = 0;
                 while i < items.len() {
-                    out.push(ConfigValue.ConfigString(configuration.value.type_name(&items[i])));
+                    out.push(ConfigValue.ConfigString(stringify_config_value(&items[i])));
                     i = i + 1;
                 }
                 Result.Ok(ConfigValue.ConfigArray(out))
@@ -367,6 +367,49 @@ fn require_lossy_ok(
 // =============================================================================
 // Helper coercions (delegated to format-specific stdlib facilities)
 // =============================================================================
+
+fn stringify_config_value(v: &ConfigValue) -> Text {
+    match v {
+        ConfigValue.ConfigNull => "".to_text(),
+        ConfigValue.ConfigBool(b) => if *b { "true".to_text() } else { "false".to_text() },
+        ConfigValue.ConfigInt(n) => f"{*n}",
+        ConfigValue.ConfigFloat(x) => f"{*x}",
+        ConfigValue.ConfigString(s) => s.clone(),
+        ConfigValue.ConfigBytes(b) => core.encoding.base64.encode(b.as_slice()),
+        ConfigValue.ConfigOffsetDateTime(t)
+        | ConfigValue.ConfigLocalDateTime(t)
+        | ConfigValue.ConfigLocalDate(t)
+        | ConfigValue.ConfigLocalTime(t) => rfc3339_to_text(t),
+        ConfigValue.ConfigDuration(d) => duration_to_text(d),
+        ConfigValue.ConfigTagged(_, payload) => stringify_config_value(&**payload),
+        ConfigValue.ConfigArray(items) => {
+            let mut out = "[".to_text();
+            let mut i = 0;
+            while i < items.len() {
+                if i > 0 { out.push_str(&", ".to_text()); }
+                out.push_str(&stringify_config_value(&items[i]));
+                i = i + 1;
+            }
+            out.push_str(&"]".to_text());
+            out
+        }
+        ConfigValue.ConfigTable(t) => {
+            let mut out = "{".to_text();
+            let keys = t.keys_list();
+            let mut i = 0;
+            while i < keys.len() {
+                if i > 0 { out.push_str(&", ".to_text()); }
+                let k = keys.get(i).unwrap();
+                out.push_str(k);
+                out.push_str(&"=".to_text());
+                out.push_str(&stringify_config_value(t.get(k).unwrap()));
+                i = i + 1;
+            }
+            out.push_str(&"}".to_text());
+            out
+        }
+    }
+}
 
 fn rfc3339_to_text(t: &Rfc3339Time) -> Text {
     time.rfc3339.format_with_offset(t.unix_seconds, t.nanos, t.offset_minutes)
