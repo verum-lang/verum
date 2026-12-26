@@ -62,8 +62,8 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def exchange(root, source, cli, candidate=None):
-    pinned = gate.decode(gate.read(root, "canon/verum-toolchain.json"))
+def exchange(root, source, cli, candidate=None, revision=gate.GST):
+    pinned = gate.decode(gate.read(root, "canon/verum-toolchain.json", revision))
     policy = gate.toolchain(pinned, candidate)
     gate.verify_pair(source, policy)
     cli_sha = digest(cli)
@@ -91,7 +91,7 @@ def exchange(root, source, cli, candidate=None):
         subprocess.run([*command, policy_file, "init"], cwd=work,
                        stdout=subprocess.DEVNULL, timeout=60, check=True)
         head = call(dict(type="create_corpus", title="Verum replay", domain="mathematics"))["head"]
-        for query, fixture, positive in gate.vectors(root, pinned):
+        for query, fixture, positive in gate.vectors(root, pinned, revision):
             expected = gate.expected_report(fixture, pinned, candidate)
             obj = "proofs/" + query["declaration"] + (".original" if positive else ".mutant")
             operation = dict(type="check_draft", object=obj, kind="support",
@@ -107,7 +107,7 @@ def exchange(root, source, cli, candidate=None):
                 policy_file.write_bytes(gate.encode(policy))
     gate.require(digest(cli) == cli_sha, "Noesis binary changed during replay")
     gate.verify_pair(source, policy)
-    return dict(schema="verum-gst-noesis-drafts/1", gst_commit=gate.GST, noesis_sha256=cli_sha,
+    return dict(schema="verum-gst-noesis-drafts/1", gst_commit=revision, noesis_sha256=cli_sha,
                 toolchain=policy, matches_gst_pin=policy == pinned, candidate=candidate,
                 source_mode="direct", incompatible_pair_refused=True, cases=cases)
 
@@ -118,10 +118,11 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("noesis", type=Path, help="trusted local Noesis executable")
     parser.add_argument("--candidate", choices=gate.CANDIDATES)
+    parser.add_argument("--gst-revision", choices=gate.CORPORA, default=gate.GST)
     args = parser.parse_args()
     try:
         result = exchange(args.gst, args.source.resolve(strict=True), args.noesis.resolve(strict=True),
-                          args.candidate)
+                          args.candidate, args.gst_revision)
     except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError) as error:
         sys.exit(f"Noesis draft exchange failed: {error}")
     print(json.dumps(result, indent=2, allow_nan=False))

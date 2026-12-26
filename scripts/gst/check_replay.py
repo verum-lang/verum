@@ -11,10 +11,11 @@ import sys
 import tempfile
 
 
-# This revision binds the policy, request sources, mutation sites and answers.
-GST = "7b1d5d703d13322bfe841c62e3631bea93633962c463b0802e957314442b6ffb"
+# Each reviewed revision binds the policy, request sources, mutation sites and answers.
+PREVIOUS_GST = "7b1d5d703d13322bfe841c62e3631bea93633962c463b0802e957314442b6ffb"
+GST = "c55806a38a073e6891494a1657d79ddbe65b0baf681ed721a4ea6f4defcf69bc"
 # The mutation sites are data. Do not import or execute a corpus checkout.
-MUTATIONS = {
+COMMON_MUTATIONS = {
     "factor_through_observed_class": ("rewrite(left_unit); exact(functorial);", "exact(functorial);"),
     "common_arrow_identifies_atom_paths": ("rewrite(factor_j); reflexivity;", "reflexivity;"),
     "comparison_transports_entire_face": ("select(i, h),", "send_arrow(p(i), witness, face(i, h)),"),
@@ -49,6 +50,10 @@ MUTATIONS = {
     "split_iff_em": ("apart(na, nb)", "apart(na, na)"),
     "dialogue_transport": ("mono(rank(x), b, ih)", "mono(rank(y), b, ih)"),
 }
+CORPORA = {
+    PREVIOUS_GST: COMMON_MUTATIONS,
+    GST: {**COMMON_MUTATIONS, "missing_predicate": ("(h: entry(j, j)). out", "(h: entry(j, j)). entry(j, j)")},
+}
 PI = "verum-source-pi-id/1"
 FINITE = "verum-source-finite/1"
 NATIVE = "verum-native/1"
@@ -77,6 +82,12 @@ CANDIDATES = {
         native_sha256="faa4aa7f202a7ba65bf00f0abdddd95ba1830ea695125318871ed7116f47937b",
         checker="53c3974f777420cffe589713fac26db4bf989c2329253b9a49088117f33d3869",
         elaborator="6b992c43bd9b81d6138c047823337101405317edc7db9b9bdf9e181685e0611c",
+    ),
+    "T6302": dict(
+        source_sha256="129342bcf47cba2553f7894632889b13ea233b48e06bdab92e230e52f74c1340",
+        native_sha256="faa4aa7f202a7ba65bf00f0abdddd95ba1830ea695125318871ed7116f47937b",
+        checker="53c3974f777420cffe589713fac26db4bf989c2329253b9a49088117f33d3869",
+        elaborator="451c30c26491addda392eea5c197fc69a2521a83129c6922de6cd979d8eaa2c7",
     ),
 }
 
@@ -108,9 +119,10 @@ def decode(data):
     return json.loads(data.decode("utf-8"), object_pairs_hook=unique)
 
 
-def read(root, path):
+def read(root, path, revision=GST):
+    require(revision in CORPORA, "unreviewed GST revision")
     data = subprocess.check_output(
-        ["git", "--no-replace-objects", "-C", root, "cat-file", "blob", f"{GST}:{path}"],
+        ["git", "--no-replace-objects", "-C", root, "cat-file", "blob", f"{revision}:{path}"],
         timeout=10,
     )
     require(len(data) <= ADMISSION["max_bytes"], f"input too large: {path}")
@@ -159,21 +171,22 @@ def expected_report(fixture, pinned, candidate):
     return expected
 
 
-def vectors(root, policy):
-    lock = decode(read(root, "canon/replay-lock.json"))
+def vectors(root, policy, revision=GST):
+    lock = decode(read(root, "canon/replay-lock.json", revision))
+    mutations = CORPORA[revision]
     job = lock["jobs"]["verum"]
     require(lock["schema"] == "gst-replay-lock/1" and job["checker"] == policy["source_sha256"]
             and job["binding"]["profile"] == PI
-            and job["observed"] == {k: ["accepted", "ill_typed_source"] for k in MUTATIONS},
+            and job["observed"] == {k: ["accepted", "ill_typed_source"] for k in mutations},
             "job/toolchain mismatch")
     targets = [name for names in job["binding"]["targets"].values() for name in names]
-    require(sorted(targets) == sorted(MUTATIONS), "missing or duplicate replay target")
+    require(sorted(targets) == sorted(mutations), "missing or duplicate replay target")
     inputs = {}
     for path, digest in job["binding"]["inputs"].items():
-        inputs[path] = read(root, path)
+        inputs[path] = read(root, path, revision)
         require(sha(inputs[path]) == digest, f"replay input mismatch: {path}")
     sources = {sha(data): data.decode() for name, data in inputs.items() if name.endswith(".vr")}
-    for name, (old, new) in MUTATIONS.items():
+    for name, (old, new) in mutations.items():
         prefix = f"tests/fixtures/verum/{name}."
         original = decode(inputs[prefix + "original.json"])
         body = sources[original["source"]["sha256"]]
@@ -185,7 +198,7 @@ def vectors(root, policy):
     for body in ("x", "false"):
         path = f"noesis/crates/noesis-core/tests/fixtures/finite-{body}.json"
         code = "fn bounded(x: Bool) -> Bool requires x ensures result { " + body + " }"
-        yield dict(profile=FINITE, declaration="bounded", source=code), decode(read(root, path)), body == "x"
+        yield dict(profile=FINITE, declaration="bounded", source=code), decode(read(root, path, revision)), body == "x"
 
 
 def invoke(command, request, max_output):
@@ -328,14 +341,14 @@ def check_source_receipt(status, envelope, query, direct, candidate):
     same(envelope, expected, "supervised source receipt")
 
 
-def qualify(root, source, candidate=None):
-    pinned = decode(read(root, "canon/verum-toolchain.json"))
+def qualify(root, source, candidate=None, revision=GST):
+    pinned = decode(read(root, "canon/verum-toolchain.json", revision))
     policy = toolchain(pinned, candidate)
     native = verify_pair(source, policy)
     checker = policy["checker"]
     cases = []
     sample = None
-    for query, fixture, positive in vectors(root, pinned):
+    for query, fixture, positive in vectors(root, pinned, revision):
         expected = expected_report(fixture, pinned, candidate)
         mode = "--worker" if query["profile"] == PI else "--check-requires"
         status, report, digest = invoke([source, mode], query, 4 * ADMISSION["max_bytes"])
@@ -372,7 +385,7 @@ def qualify(root, source, candidate=None):
         replay(native, checker, sample, "resource_exhausted", "wall_limit", wall=0),
     ]
     source_control = {"request_sha256": sha(encode(unknown)), "report_sha256": digest, "report": unsupported}
-    result = {"schema": "verum-gst-qualification/1", "toolchain": policy, "gst_commit": GST,
+    result = {"schema": "verum-gst-qualification/1", "toolchain": policy, "gst_commit": revision,
               "source_mode": "direct", "cases": cases, "source_control": source_control, "native_controls": controls}
     if candidate:
         source_control["supervised_source"] = supervise_source(source, unknown, unsupported, candidate)
@@ -387,9 +400,10 @@ if __name__ == "__main__":
     cli.add_argument("gst", type=Path, help="read-only GST checkout")
     cli.add_argument("source", type=Path, help="reviewed verum-source-replay beside verum-proof")
     cli.add_argument("--candidate", choices=CANDIDATES, help="explicitly check a reviewed, unpinned pair")
+    cli.add_argument("--gst-revision", choices=CORPORA, default=GST)
     args = cli.parse_args()
     try:
-        result = qualify(args.gst, args.source.resolve(strict=True), args.candidate)
+        result = qualify(args.gst, args.source.resolve(strict=True), args.candidate, args.gst_revision)
     except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError) as error:
         sys.exit(f"GST replay qualification failed: {error}")
     print(json.dumps(result, indent=None if args.candidate else 2, allow_nan=False))

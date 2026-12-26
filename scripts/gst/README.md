@@ -10,9 +10,13 @@ python3 -B scripts/ci/tests/test_check_gst_replay.py
 python3 -B scripts/gst/check_replay.py "$GST" "$BIN/verum-source-replay"
 ```
 
-The command reads blobs at GST
-`7b1d5d703d13322bfe841c62e3631bea93633962c463b0802e957314442b6ffb`.
-It ignores working tree edits and Git replacement objects. The Verum job
+Both scripts read the 70 reviewed cases at GST
+`c55806a38a073e6891494a1657d79ddbe65b0baf681ed721a4ea6f4defcf69bc`
+by default. To repeat the earlier 68 cases, add
+`--gst-revision 7b1d5d703d13322bfe841c62e3631bea93633962c463b0802e957314442b6ffb`
+to both commands. Use the same revision and toolchain for both reports.
+The revision selects the inputs, the pair policy and the list of mutations.
+The scripts ignore working tree edits and Git replacement objects. The Verum job
 in `canon/replay-lock.json` binds the Pi/Id sources and expected answers.
 The finite fixtures come from the same revision of
 `noesis/crates/noesis-core/tests/fixtures`. A revision upgrade requires
@@ -40,11 +44,11 @@ on stderr, a nonzero exit and no successful qualification.
 
 Set `CANDIDATE` to a directory containing both reviewed candidate binaries.
 Select the corresponding label explicitly. The installed GST policy remains
-the default. Each binary must match the selected digest. T6295 and T6297
+the default. Each binary must match the selected digest. T6295, T6297 and T6302
 share a native binary and require different source executables.
 
 ```sh
-python3 -B scripts/gst/check_replay.py "$GST" "$CANDIDATE/verum-source-replay" --candidate T6297
+python3 -B scripts/gst/check_replay.py "$GST" "$CANDIDATE/verum-source-replay" --candidate T6302
 ```
 
 | Candidate | Artifact | SHA-256 |
@@ -55,6 +59,8 @@ python3 -B scripts/gst/check_replay.py "$GST" "$CANDIDATE/verum-source-replay" -
 | T6295 | verum-proof | `faa4aa7f202a7ba65bf00f0abdddd95ba1830ea695125318871ed7116f47937b` |
 | T6297 | verum-source-replay | `004eb439129fddd8f87369dc25baee559d5d0ec325f72745701195a746d0fc49` |
 | T6297 | verum-proof | `faa4aa7f202a7ba65bf00f0abdddd95ba1830ea695125318871ed7116f47937b` |
+| T6302 | verum-source-replay | `129342bcf47cba2553f7894632889b13ea233b48e06bdab92e230e52f74c1340` |
+| T6302 | verum-proof | `faa4aa7f202a7ba65bf00f0abdddd95ba1830ea695125318871ed7116f47937b` |
 
 T6278 uses Verum `525be1b24ae0ee01680b28545d41c13ed08ef249`.
 T6295 was built from `14c895bcdcb8e5022434ec0ec063fff7979e676c` with
@@ -100,21 +106,53 @@ exact request hash, mode, identities, installed and requested limits,
 outcome, diagnostic and full direct report. An unknown profile must be
 refused before launch, with no child output or installed limits.
 
+## Rechecking a retained source report
+
+T6302 has source elaborator identity
+`451c30c26491addda392eea5c197fc69a2521a83129c6922de6cd979d8eaa2c7`.
+Of the 152 identity inputs from Verum
+`8ac2ab0de4dda6cb70251e712182fa72324e8a1c`, only
+`crates/verum_source_proof/src/profile.rs` changes, to SHA-256
+`170b48dbd81231679dfd8ca8cc6025018e67a30233dfccdff82257790e541402`.
+Check the executable digests separately from these source identities.
+
+Call `SourceReport::recheck_retained(executable, request_bytes, retained, check_requires)`
+with an independently trusted worker path, the original request bytes,
+the stored direct report bytes and the original evidence mode. Keep the
+expected source, declaration, profile and mode outside the stored report.
+The method replays the request in a bounded worker, which selects the
+declaration with the production parser, elaborates it and checks its native
+judgments. The comparison covers the complete typed result, including
+source ranges, binder names, certificates, dependencies and optional evidence.
+JSON whitespace and object key order may differ.
+
+On success inspect the **fresh** outcome. A correctly reproduced refusal
+also returns `Ok`. Treat an error as a failure to establish correspondence.
+Keep the original report and its pin intact across upgrades. Reissue
+reports under the reviewed new pair. This call cannot authenticate an
+earlier process, an enclosing supervisor receipt or an independent
+mathematical interpretation of the source.
+
+```sh
+cargo test --locked -p verum_source_proof --test retained_report
+```
+
 ## Reading the result
 
 The pinned check prints one `verum-gst-qualification/1` JSON object. A refused
 control is expected. Any disagreement, timeout, signal or incomplete reply
 fails the command without emitting a successful qualification.
 
-* All 68 direct source reports must match the reviewed JSON fixtures,
-  including byte spans, context and expected elaborator. Thirty-three Pi/Id
-  proofs pass and 33 mutations fail with `ill_typed_source`. These include
+* All 70 direct source reports must match the reviewed JSON fixtures,
+  including byte spans, context and expected elaborator. Thirty-four Pi/Id
+  proofs pass and 34 mutations fail with `ill_typed_source`. These include
   `exact_profile`, `matrix_obstruction`, `point_diagonal` and
-  `dialogue_transport`. The two finite requests use
+  `dialogue_transport`. The extended set adds `missing_predicate` from
+  `tests/Power.vr` and its mutation. The two finite requests use
   `--check-requires`. The first verifies and the second fails with
   `type_mismatch`.
 * Each verified conclusion and telescope must reconstruct the exact closed
-  statement. The ordinary `verum-proof` command then replays 34 primary
+  statement. The ordinary `verum-proof` command then replays 35 primary
   judgments, one precondition witness and one counterexample. Accepting
   that counterexample leaves its source contract rejected.
 * The validator compares each native receipt with the requested policy
@@ -138,7 +176,7 @@ replace the GST policy, publish data or contact a remote service.
 
 ```sh
 python3 -B scripts/gst/check_noesis.py "$GST" "$BIN/verum-source-replay" "$NOESIS"
-python3 -B scripts/gst/check_noesis.py "$GST" "$CANDIDATE/verum-source-replay" "$NOESIS" --candidate T6297
+python3 -B scripts/gst/check_noesis.py "$GST" "$CANDIDATE/verum-source-replay" "$NOESIS" --candidate T6302
 ```
 
 The exchange checks a mismatched policy before interpreting any success
@@ -154,11 +192,13 @@ Compare each case's `subject.blob`, `status` and `roles` with
 `request_sha256`, `status` and the keys of `supervised_native` in the
 qualification for the same pair. The local reference Noesis CLI had SHA-256
 `06c1c6e68960903532c94998a1bb09b2319fa30c0bbf9d62743d72b837c75d1d`.
-All 68 draft bindings matched for the installed pair and for T6295 and
-T6297 under their separate temporary policies. The original policy
-refused both candidates.
+On the earlier corpus all 68 draft bindings matched for the installed
+pair and for T6295 and T6297 under their separate temporary policies.
+On the extended corpus all 70 matched for T6302, including 37 separate
+native judgments. The original policy refused each candidate.
 
 Noesis uses direct source replay and the installed native supervisor.
+The consumer must opt into retained-report rechecking separately.
 Its embedded process adapter at `4e9f7c3f` has a 64 KiB response ceiling.
 The candidate source supervisor requests 4 MiB. This exchange tests
 only the reviewed drafts, not adoption of the new envelope, durable

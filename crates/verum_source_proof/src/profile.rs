@@ -304,6 +304,15 @@ impl SourceReport {
                 limits,
             )?;
         }
+        if let Some(implementation) = &self.implementation {
+            check_terms_logical_limits(
+                vec![
+                    (&implementation.function, 0),
+                    (&implementation.function_type, 0),
+                ],
+                limits,
+            )?;
+        }
         if let Some(evidence) = self
             .implementation
             .as_ref()
@@ -333,7 +342,8 @@ impl SourceReport {
         Ok(report)
     }
 
-    /// Decode and protocol-validate a serialized `SourceReport` for `request`.
+    /// Decode and protocol-validate a configured worker's live response.
+    /// For a report loaded from untrusted storage, use [`Self::recheck_retained`].
     pub fn decode_for(
         bytes: &[u8],
         request: &SourceRequest,
@@ -351,6 +361,86 @@ impl SourceReport {
         let report = Self::decode_bounded(bytes)?;
         let outcome = report.validate_for_mode(request, check_requires)?;
         Ok((report, outcome))
+    }
+
+    /// Reconstruct a retained direct report from the caller's original request.
+    ///
+    /// The caller supplies the trusted, pinned source executable and proof mode
+    /// independently of the artifact. Only the isolated worker parses Verum,
+    /// elaborates the selected declaration and admits the native judgments.
+    /// A successful comparison returns the *fresh* report and its outcome,
+    /// which may itself be a refusal. This does not authenticate an old run,
+    /// its resource usage or an enclosing supervisor receipt.
+    pub fn recheck_retained(
+        executable: &std::path::Path,
+        request_bytes: &[u8],
+        retained: &[u8],
+        check_requires: bool,
+    ) -> Result<(Self, SourceOutcome), admission::Diagnostic> {
+        let error = |code: &str, message: &str| admission::Diagnostic {
+            stage: "protocol".into(),
+            code: code.into(),
+            message: message.into(),
+        };
+        if request_bytes.len() > WORKER_LIMITS.admission.max_bytes {
+            return Err(error(
+                "byte_limit",
+                "Source request exceeds its byte budget.",
+            ));
+        }
+        let request: SourceRequest = serde_json::from_slice(request_bytes).map_err(|_| {
+            error(
+                "invalid_source_request",
+                "Expected one strict source request.",
+            )
+        })?;
+        let (stored, _) = Self::decode_for_mode(retained, &request, check_requires)
+            .map_err(|message| error("invalid_retained_report", message))?;
+        let arg = if check_requires {
+            "--check-requires"
+        } else {
+            "--worker"
+        };
+        let bytes = verum_proof::process::run_worker_with_limits(
+            executable,
+            arg,
+            request_bytes,
+            WORKER_LIMITS,
+        )?;
+        let (fresh, outcome) = Self::decode_for_mode(&bytes, &request, check_requires)
+            .map_err(|message| error("worker_protocol", message))?;
+        if matches!(
+            outcome,
+            SourceOutcome::Unavailable | SourceOutcome::Inconclusive
+        ) {
+            return Err(fresh.diagnostic.unwrap_or_else(|| {
+                error(
+                    "worker_protocol",
+                    "Missing diagnostic for interrupted source replay.",
+                )
+            }));
+        }
+        if let Some(crate::finite::reachability::Outcome::Inconclusive { diagnostic }) = fresh
+            .implementation
+            .as_ref()
+            .and_then(|i| i.requires_evidence.as_ref())
+        {
+            return Err(diagnostic.clone());
+        }
+        // Compare the entire typed result under the pinned schema, including
+        // AST spans, binder names, proof terms, dependencies and witnesses.
+        // Re-encoding both typed reports normalizes JSON layout and map order.
+        let encode = |report: &Self| {
+            serde_json::to_vec(report)
+                .map_err(|_| error("worker_protocol", "Cannot encode the source proof report."))
+        };
+        if encode(&stored)? != encode(&fresh)? {
+            return Err(error(
+                "source_report_mismatch",
+                "The retained report differs from fresh replay of the selected source declaration.",
+            ));
+        }
+        Ok((fresh, outcome))
     }
 
     /// Validate an isolated, configured worker's response for this request.
