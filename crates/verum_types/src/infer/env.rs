@@ -7238,15 +7238,14 @@ impl TypeChecker {
     pub(crate) fn ensure_using_types_registered(
         &mut self,
         contexts: &[verum_ast::context::ContextRequirement],
-    ) {
+    ) -> Result<()> {
         for ctx in contexts {
-            if ctx.is_negative {
-                continue;
-            }
             let Some(name) = ctx.path.as_ident().map(|i| i.name.clone()) else {
                 continue;
             };
-            if self.context_resolver.is_defined_context(name.as_str())
+            self.check_archive_context_scope(&name, ctx.path.span)?;
+            if ctx.is_negative
+                || self.context_resolver.is_defined_context(name.as_str())
                 || self.context_resolver.is_group(name.as_str())
                 || self.context_resolver.is_constraint_protocol(&name)
             {
@@ -7281,6 +7280,7 @@ impl TypeChecker {
                     .register_context_type(name.clone(), ty);
             }
         }
+        Ok(())
     }
 
     /// Register true compiler intrinsics that cannot be defined in stdlib.
@@ -10847,6 +10847,7 @@ impl TypeChecker {
                 _ => break,
             }
         }
+        self.check_archive_context_scope(context, span)?;
         self.check_context_provider(context, provider, span)?;
         self.context_checker.provide_context(context.clone(), span)?;
         self.materialize_context_value(context);

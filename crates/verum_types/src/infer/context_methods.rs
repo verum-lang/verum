@@ -23,6 +23,39 @@ impl TypeChecker {
             .unwrap_or_else(|| self.context_checker.context_identity(name).into()))
     }
 
+    /// A preloaded declaration supplies the library contract, not permission
+    /// to use its bare name in a source file. Compare the declaring module and
+    /// original name, including when an import selected a different spelling.
+    pub(super) fn archive_context_origin(&self, binding: &Text) -> Option<(&str, &str)> {
+        let owner = &self.context_method_signatures.get(binding)?.source;
+        let leaf = &self.context_declarations.get(binding)?.name.name;
+        (self.core_metadata.as_ref()?.context_declaring_modules().get(leaf)? == owner)
+            .then_some((owner.as_str(), leaf.as_str()))
+    }
+
+    pub(super) fn check_archive_context_scope(&self, name: &Text, span: Span) -> Result<()> {
+        if self.archive_context_origin(name).is_none()
+            || self.context_resolver.is_lenient_contexts()
+            || self.context_resolver.is_group(name)
+        {
+            return Ok(());
+        }
+        // Replaying an imported signature must keep the producer's own
+        // bindings. Only source consumers have a lexical mount requirement.
+        let has_source = self.source_type_registration.local_declarations.iter()
+            .any(|(path, _)| path == &self.current_module_path)
+            || self.context_source_module(&self.module_registry.read()).is_some();
+        // A real source type or type parameter can be a value-typed
+        // dependency. A homonymous local value cannot authorize a contract.
+        if has_source && self.source_context_identity(name)?.is_none()
+            && !self.ctx.env.is_type_parameter_mirror(name)
+            && self.declaring_source_type_declaration(name).is_none()
+        {
+            return Err(TypeError::UndefinedContext { name: name.clone(), span });
+        }
+        Ok(())
+    }
+
     // A projected SDK module supplies exports, but has no source mount tree.
     // Its callable signatures still belong to the archived declaration scope.
     // A real source file, even an empty one, keeps its own lexical scope.
@@ -47,11 +80,12 @@ impl TypeChecker {
         // Standalone declaration preparation can run before a registry
         // entry exists. Its headers and bodies must agree on the owner of
         // a lexical context, including one declared after the implementation.
-        let ast = module.as_ref().map(|info| &info.ast).or_else(|| {
-            self.source_type_registration.local_declarations.iter().rev()
-                .find(|(path, _)| path == owner)
-                .map(|(_, source)| &**source)
-        });
+        // A pending editor buffer owns its import list, including a removed
+        // mount which may still be present in the registered module.
+        let ast = self.source_type_registration.local_declarations.iter().rev()
+            .find(|(path, _)| path == owner)
+            .map(|(_, source)| &**source)
+            .or_else(|| module.as_ref().map(|info| &info.ast));
         let Some(ast) = ast else {
             drop(registry);
             return Ok(self.metadata_context_identity(name));
@@ -179,7 +213,7 @@ impl TypeChecker {
         span: Span,
     ) -> Result<crate::di::requirement::ContextRequirement> {
         use crate::di::requirement::ContextRequirement;
-        self.ensure_using_types_registered(contexts);
+        self.ensure_using_types_registered(contexts)?;
         let mut written = contexts.to_vec();
         for requirement in &mut written {
             if let Some(name) = requirement.path.as_ident() {
@@ -397,6 +431,7 @@ impl TypeChecker {
         if !self.context_checker.is_available(&context_name)
             && !self.context_resolver.is_lenient_contexts()
         {
+            self.check_archive_context_scope(&context_name, receiver.span)?;
             return Err(TypeError::MissingContext {
                 context: context_name,
                 span,

@@ -10259,7 +10259,7 @@ impl TypeChecker {
             let contexts_list: List<_> = func.contexts.iter().cloned().collect();
 
             // T0660: value-typed contexts — learn plain types first.
-            self.ensure_using_types_registered(&contexts_list);
+            self.ensure_using_types_registered(&contexts_list)?;
             // Expand context groups and validate all contexts
             Some(
                 self.context_resolver
@@ -16538,13 +16538,36 @@ impl TypeChecker {
     /// has a concrete shape for the name and expects `X.method(...)` to
     /// dispatch on it, not on a context record.
     pub(super) fn user_type_shadows_context(&self, context_name: &str) -> bool {
-        if self.context_protocol_binding(context_name).is_some() {
+        let binding = Text::from(context_name);
+        if !self.context_declarations.contains_key(&binding)
+            || self.context_protocol_binding(context_name).is_some()
+        {
             return false;
+        }
+        if let Some(origin) = self.archive_context_origin(&binding) {
+            // Receiver synthesis can load a descriptor into BOTH the type
+            // table and a nested value environment before dispatch. Its
+            // canonical identity still names this same service. An ordinary
+            // lexical value or type parameter retains priority.
+            let is_projection = |ty: &Type| match ty {
+                Type::Named { path, .. } => self.path_to_string(path).rsplit_once('.') == Some(origin),
+                Type::Generic { name, .. } => name.rsplit_once('.') == Some(origin),
+                _ => false,
+            };
+            if !self.context_checker.is_available(context_name)
+                && self.ctx.env.is_locally_bound(context_name)
+                && self.ctx.env.lookup(context_name).is_some_and(|scheme| !is_projection(&scheme.ty))
+            {
+                return true;
+            }
+            if self.ctx.lookup_type(context_name).is_some_and(is_projection) {
+                return false;
+            }
         }
         let has_inherent = self
             .inherent_methods
             .read()
-            .get(&Text::from(context_name))
+            .get(&binding)
             .map(|m| !m.is_empty())
             .unwrap_or(false);
         let has_type_params = matches!(

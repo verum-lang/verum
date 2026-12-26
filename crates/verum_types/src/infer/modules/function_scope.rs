@@ -483,6 +483,11 @@ impl TypeChecker {
         // e.g., `fn greet() using Logger { Logger.log("hi"); }`
         if let Some(req) = context_requirement {
             for context_ref in req.iter() {
+                // An exclusion is recorded in the requirement set below. It
+                // must not introduce a local value or materialize a provider.
+                if context_ref.is_negative {
+                    continue;
+                }
                 let context_name = &context_ref.name;
                 // NAME-COLLISION GUARD (mirrors the one in
                 // infer_method_call_inner_impl): if the user defined

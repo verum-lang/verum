@@ -151,3 +151,199 @@ fn importing_a_homonym_as_an_alias_preserves_both_signature_owners() {
         }
     }
 }
+
+// The producer also publishes a nominal protocol descriptor for each archived
+// service. Loading that descriptor must not implicitly mount the service or
+// make its own qualified name look like a competing user type.
+fn projected_service_errors(source: &str) -> List<Text> {
+    projected_service_snapshot(source, source)
+}
+
+fn projected_service_snapshot(source: &str, registered: &str) -> List<Text> {
+    use verum_common::ResourceDiscipline;
+    use verum_types::{
+        core_metadata::{CORE_METADATA_VERSION, TypeDescriptor, TypeDescriptorKind},
+        core_metadata_index::{CoreMetadataIndex, encode_metadata_v2},
+        module_projection::project_modules_from_index,
+    };
+    let provider =
+        Parser::new("public context Device { fn read(n:Int)->Bool; fn echo<T>(n:T)->T; }")
+            .parse_module()
+            .unwrap();
+    let ItemKind::Context(decl) = &provider.items[0].kind else {
+        panic!("missing context")
+    };
+    let mut metadata = CoreMetadata {
+        version: CORE_METADATA_VERSION,
+        ..Default::default()
+    };
+    metadata.context_declarations.push("Device".into());
+    metadata
+        .context_declaring_modules
+        .insert("Device".into(), "core.provider".into());
+    metadata
+        .context_decl_nodes
+        .insert("Device".into(), decl.clone());
+    metadata
+        .declared_context_owners
+        .insert("core.provider.Device".into());
+    metadata.module_reexports.insert(
+        "core.api".into(),
+        List::from_iter([("Peripheral".into(), "Device".into(), "core.provider".into())]),
+    );
+    let descriptor = TypeDescriptor {
+        name: "Device".into(),
+        module_path: "core.provider".into(),
+        origin_module_path: None,
+        source_declaration: None,
+        generic_params: List::new(),
+        kind: TypeDescriptorKind::Protocol {
+            super_protocols: List::new(),
+            associated_types: List::new(),
+            required_methods: List::new(),
+            default_methods: List::new(),
+        },
+        size: None,
+        alignment: None,
+        methods: List::new(),
+        implements: List::new(),
+        decl_span: None,
+        is_public: true,
+        is_transparent_wrapper: false,
+        resource_discipline: ResourceDiscipline::Unrestricted,
+    };
+    for key in ["Device", "core.provider.Device"] {
+        metadata.types.insert(key.into(), descriptor.clone());
+    }
+    let index = std::sync::Arc::new(
+        CoreMetadataIndex::open_owned(encode_metadata_v2(&metadata).unwrap().into()).unwrap(),
+    );
+    let mut registry = ModuleRegistry::new();
+    for info in project_modules_from_index(&index, None, |_| registry.allocate_id()).unwrap() {
+        registry.register(info);
+    }
+    let mut checker = TypeChecker::new_with_core_index(index);
+    checker.register_primitives();
+    register(&mut registry, "demo.client", registered);
+    let client = registry.get_by_path("demo.client").unwrap();
+    let module = FastParser::new()
+        .parse_module_str(source, client.file_id)
+        .unwrap();
+    checker.set_module_registry_direct(registry);
+    checker.register_stdlib_types_for_module(&module);
+    checker.register_archived_context("Device".into(), decl.clone());
+    checker.set_current_cog("demo");
+    checker.set_current_module_path("demo.client");
+    let declarations = checker.prepare_module_declarations(&module);
+    let mut errors = List::new();
+    checker.with_module_declarations(&module, |checker| {
+        for item in &module.items {
+            if let Some(error) = checker.body_diagnostic(item, &declarations) {
+                errors.push(error);
+            }
+        }
+    });
+    errors.extend(checker.take_deferred_errors());
+    declarations
+        .iter()
+        .chain(&errors)
+        .chain(checker.diagnostic_sources())
+        .map(|error| format!("{error:?}").into())
+        .collect()
+}
+
+#[test]
+fn archived_names_do_not_authorize_source_requirements_or_calls() {
+    for source in [
+        "fn read() using [Device] {}",
+        "fn read() using [!Device] {}",
+        "fn read()->Bool using [Device] { Device.read(1) }",
+        "fn read()->Bool { Device.read(1) }",
+        "fn read()->fn(Int)->Bool { Device.read }",
+        "mount core.api.{Peripheral as Sensor}; fn read() using [Device] {}",
+    ] {
+        let errors = projected_service_errors(source);
+        assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+        assert!(
+            errors[0].contains("UndefinedContext"),
+            "{source}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn an_import_is_not_a_runtime_provider() {
+    for source in [
+        "mount core.provider.Device; fn read()->Bool { Device.read(1) }",
+        "mount core.provider.Device; fn read()->Bool using [!Device] { Device.read(1) }",
+        "mount core.provider.*; fn read()->Bool { Device.read(1) }",
+        "mount core.api.{Peripheral as Sensor}; fn read()->Bool { Sensor.read(1) }",
+        "mount core.provider.Device; fn read()->fn(Int)->Bool { Device.read }",
+    ] {
+        let errors = projected_service_errors(source);
+        assert!(
+            errors.iter().any(|e| e.contains("MissingContext")),
+            "{source}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn lexical_contexts_and_real_shadows_keep_their_signatures() {
+    for source in [
+        "mount core.provider.Device; fn read()->Bool using [Device] { Device.read(1) }",
+        "mount core.provider.*; fn read()->Bool using [Device] { Device.echo(true) }",
+        "mount core.provider.Device; fn read()->Bool using [sensor:Device] { sensor.read(1) }",
+        "mount core.api.{Peripheral as Sensor}; fn read()->Bool using [Sensor] { Sensor.read(1) }",
+        "mount core.provider.Device; fn read()->Bool using [Device as sensor] { sensor.read(1) }",
+        "context Device { fn local()->Bool; } fn read()->Bool using [Device] { Device.local() }",
+        "type Device is { value:Int }; implement Device { fn read()->Int { 7 } } fn local()->Int { Device.read() }",
+        "type Sensor is { value:Int }; implement Sensor { fn read(&self)->Int { self.value } } fn local(Device:Sensor)->Int { Device.read() }",
+    ] {
+        let errors = projected_service_errors(source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+}
+
+#[test]
+fn a_local_provider_requires_a_visible_contract() {
+    let body = "
+        type Reader is { flag:Bool };
+        implement Reader {
+            fn read(&self, n:Int)->Bool { self.flag }
+            fn echo<T>(&self, n:T)->T { n }
+        }
+        fn read(provider:Reader) { provide Device = provider in { Device.read(1); } }";
+    let errors = projected_service_errors(body);
+    assert!(
+        errors.iter().any(|e| e.contains("UndefinedContext")),
+        "{errors:?}"
+    );
+    let errors = projected_service_errors(&format!("mount core.provider.Device; {body}"));
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn a_visible_method_is_still_checked_against_its_contract() {
+    for (call, diagnostic) in [
+        ("Device.read(true)", "Mismatch"),
+        ("Device.missing(1)", "UndefinedContextMethod"),
+    ] {
+        let source =
+            format!("mount core.provider.Device; fn read()->Bool using [Device] {{ {call} }}");
+        let errors = projected_service_errors(&source);
+        assert!(
+            errors.iter().any(|e| e.contains(diagnostic)),
+            "{source}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn unsaved_removal_cannot_authorize_an_archived_context() {
+    let source = "fn read()->Bool using [Device] { Device.read(1) }";
+    let errors =
+        projected_service_snapshot(source, &format!("mount core.provider.Device; {source}"));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("UndefinedContext"), "{errors:?}");
+}

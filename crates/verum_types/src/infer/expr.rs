@@ -11495,7 +11495,7 @@ impl TypeChecker {
         // Validate contexts exist in scope and expand groups
         // T0660: value-typed contexts — learn plain types first.
         if !contexts.is_empty() {
-            self.ensure_using_types_registered(contexts);
+            self.ensure_using_types_registered(contexts)?;
         }
         if !contexts.is_empty()
             && let Err(err) = self
