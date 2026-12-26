@@ -1,39 +1,93 @@
-//! Embedded precompiled stdlib VBC archive.
-//!
-//! Phase 5 of the precompiled-stdlib archive epic. Embeds the
-//! `.vbca` artefact produced by Phase 4 (`verum stdlib precompile`)
-//! into the compiler binary at build time. Phase 6 consumes this
-//! through [`get_runtime_archive`] in `compile_ast_to_vbc` to skip
-//! source-driven stdlib codegen.
-//!
-//! When the embedded bytes are empty (build script reports archive
-//! missing), [`get_runtime_archive`] returns `None` and callers fall
-//! back to the legacy source-archive path.
+//! Single process-wide runtime archive. A sidecar build admits the exact
+//! byte pair attested during compilation before exposing either reader.
+//! Only an embedded source bootstrap can have no precompiled runtime.
 
 use std::sync::OnceLock;
 
 use verum_vbc::archive::{VbcArchive, read_archive_from_file};
 use verum_vbc::error::VbcResult;
 
-/// Compressed archive bytes embedded at build time. Sourced from
-/// `target/precompiled-stdlib/runtime.vbca`. Empty when no archive
-/// was available at build time.
-static EMBEDDED_RUNTIME_VBC: &[u8] = include_bytes!(env!("STDLIB_RUNTIME_VBC_PATH"));
+#[cfg(feature = "stdlib-sidecar")]
+mod sidecar;
 
-/// Parse the embedded index once. Compressed payloads stay in the
-/// executable's read-only mapping until the loader selects a member.
+/// The verified bake identity covers producer, target, source, SDK, archive,
+/// metadata and symbol graph. This query does no I/O and does not admit data.
+pub fn runtime_bake_identity() -> Option<&'static str> {
+    option_env!("STDLIB_RUNTIME_RECEIPT_BLAKE3").filter(|value| !value.is_empty())
+}
+
+#[cfg(feature = "stdlib-sidecar")]
+fn installed() -> std::io::Result<&'static sidecar::Pack> {
+    use sidecar::{Expected, Pack};
+    use std::io;
+    static PACK: OnceLock<io::Result<Pack>> = OnceLock::new();
+    PACK.get_or_init(|| {
+        let exe = std::env::current_exe()?;
+        if !exe.is_absolute() {
+            return Err(io::Error::other("expected an absolute executable path"));
+        }
+        let expected = |len: &str, hash: &str| Expected {
+            len: len.parse().expect("build-time runtime length"),
+            digest: blake3::Hash::from_hex(hash).expect("build-time runtime digest"),
+        };
+        Pack::open(
+            &exe.canonicalize()?,
+            expected(env!("STDLIB_RUNTIME_VBC_LEN"), env!("STDLIB_RUNTIME_VBC_BLAKE3")),
+            expected(env!("STDLIB_RUNTIME_METADATA_LEN"), env!("STDLIB_RUNTIME_METADATA_BLAKE3")),
+        )
+    })
+    .as_ref()
+    .map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "cannot load Verum stdlib for {} (bake {}): {e}. Reinstall the matching runtime package beside the executable.",
+                env!("VERUM_BAKE_TARGET"),
+                env!("STDLIB_RUNTIME_RECEIPT_BLAKE3"),
+            ),
+        )
+    })
+}
+
+/// Admit the local runtime before any script execution, including cache hits.
+/// Embedded releases and source bootstraps require no filesystem lookup.
+/// Queries such as version and help need not prepare the runtime.
+pub fn prepare_runtime() -> std::io::Result<()> {
+    #[cfg(feature = "stdlib-sidecar")]
+    installed()?;
+    Ok(())
+}
+
+#[cfg(feature = "stdlib-sidecar")]
+pub(crate) fn installed_metadata() -> &'static [u8] {
+    installed()
+        .unwrap_or_else(|e| panic!("{e}"))
+        .metadata
+        .as_slice()
+}
+
+#[cfg(feature = "stdlib-sidecar")]
+fn runtime_bytes() -> &'static [u8] {
+    installed()
+        .unwrap_or_else(|e| panic!("{e}"))
+        .archive
+        .as_slice()
+}
+
+#[cfg(not(feature = "stdlib-sidecar"))]
+fn runtime_bytes() -> &'static [u8] {
+    include_bytes!(env!("STDLIB_RUNTIME_VBC_PATH"))
+}
+
+/// Parse the index once. The archive borrows immutable process storage
+/// until the loader selects a member.
 static RUNTIME_ARCHIVE: OnceLock<Option<VbcArchive>> = OnceLock::new();
 
-/// The archive bytes are immutable for the lifetime of this executable.
-/// Both script and native caches use this digest on the embedded path.
-///
-/// Prefers the build-time constant `STDLIB_RUNTIME_VBC_BLAKE3` emitted by
-/// `build.rs` (0.00ms at process startup) instead of re-hashing ~30 MB of
-/// embedded `.rodata` on every CLI invocation; falls back to runtime hashing
-/// only if the build-time env var is absent or empty.
+/// Both cache tiers use the build-time digest. A sidecar installation
+/// admits its bytes first, without repeating the hash when parsing.
 pub(crate) fn embedded_archive_digest() -> Option<&'static blake3::Hash> {
     static DIGEST: OnceLock<blake3::Hash> = OnceLock::new();
-    has_runtime_archive().then(|| {
+    (!runtime_bytes().is_empty()).then(|| {
         DIGEST.get_or_init(|| {
             if let Some(hex) = option_env!("STDLIB_RUNTIME_VBC_BLAKE3")
                 && !hex.is_empty()
@@ -41,7 +95,7 @@ pub(crate) fn embedded_archive_digest() -> Option<&'static blake3::Hash> {
             {
                 return parsed;
             }
-            blake3::hash(EMBEDDED_RUNTIME_VBC)
+            blake3::hash(runtime_bytes())
         })
     })
 }
@@ -107,7 +161,7 @@ fn walkdir_vr(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// Returns the embedded runtime VBC archive, or `None` when the
+/// Returns the admitted runtime VBC archive, or `None` when the
 /// compiler binary was built without one (`target/precompiled-stdlib/
 /// runtime.vbca` missing at build time).
 ///
@@ -116,7 +170,8 @@ fn walkdir_vr(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 pub fn get_runtime_archive() -> Option<&'static VbcArchive> {
     RUNTIME_ARCHIVE
         .get_or_init(|| {
-            if EMBEDDED_RUNTIME_VBC.is_empty() {
+            let bytes = runtime_bytes();
+            if bytes.is_empty() {
                 tracing::debug!(
                     target: "embedded_stdlib_vbc",
                     "no precompiled stdlib archive embedded — falling back to source compile"
@@ -124,7 +179,7 @@ pub fn get_runtime_archive() -> Option<&'static VbcArchive> {
                 return None;
             }
             let t0 = std::time::Instant::now();
-            match decode_archive(EMBEDDED_RUNTIME_VBC) {
+            match decode_archive(bytes) {
                 Ok(archive) => {
                     let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
                     if std::env::var("VERUM_TRACE_CODEGEN_PATH").is_ok() {
@@ -132,14 +187,14 @@ pub fn get_runtime_archive() -> Option<&'static VbcArchive> {
                             "[embedded_stdlib_vbc] decode_archive: {:.2}ms ({} modules, {} KB compressed)",
                             elapsed,
                             archive.module_count(),
-                            EMBEDDED_RUNTIME_VBC.len() / 1024,
+                            bytes.len() / 1024,
                         );
                     }
                     tracing::info!(
                         target: "embedded_stdlib_vbc",
                         "loaded precompiled stdlib archive ({} modules, {:.1} KB compressed) in {:.2}ms",
                         archive.module_count(),
-                        EMBEDDED_RUNTIME_VBC.len() as f64 / 1024.0,
+                        bytes.len() as f64 / 1024.0,
                         elapsed,
                     );
                     Some(archive)
@@ -153,6 +208,9 @@ pub fn get_runtime_archive() -> Option<&'static VbcArchive> {
                     // directive is ONE stdlib source — the embedded archive
                     // — so this must be loud and actionable, not a silent
                     // fallback that masks the format drift.
+                    if cfg!(feature = "stdlib-sidecar") {
+                        panic!("invalid verified Verum stdlib runtime.vbca: {e}");
+                    }
                     if std::env::var("VERUM_ALLOW_STDLIB_SOURCE_FALLBACK").is_ok() {
                         tracing::warn!(
                             target: "embedded_stdlib_vbc",
@@ -172,7 +230,7 @@ pub fn get_runtime_archive() -> Option<&'static VbcArchive> {
                              \x20   touch crates/verum_compiler/build.rs && cargo build -p verum_cli\n\
                              Escape hatch (slow, compiles stdlib from source): \
                              VERUM_ALLOW_STDLIB_SOURCE_FALLBACK=1",
-                            EMBEDDED_RUNTIME_VBC.len() / 1024,
+                            bytes.len() / 1024,
                             e,
                         );
                     }
@@ -185,7 +243,9 @@ pub fn get_runtime_archive() -> Option<&'static VbcArchive> {
 /// Only this archive may use the symbol graph, metadata and import edges
 /// embedded beside it. Checking an independent archive needs no decoder I/O.
 pub(crate) fn is_embedded_runtime_archive(archive: &VbcArchive) -> bool {
-    RUNTIME_ARCHIVE.get().and_then(Option::as_ref)
+    RUNTIME_ARCHIVE
+        .get()
+        .and_then(Option::as_ref)
         .is_some_and(|embedded| std::ptr::eq(embedded, archive))
 }
 
@@ -194,14 +254,19 @@ pub(crate) fn is_embedded_runtime_archive(archive: &VbcArchive) -> bool {
 /// (load embedded VBC) and slow-path (re-compile sources) at
 /// process startup.
 pub fn has_runtime_archive() -> bool {
-    !EMBEDDED_RUNTIME_VBC.is_empty()
+    embedded_size_bytes() != 0
 }
 
-/// Returns the size in bytes of the embedded archive (compressed,
+/// Returns the expected size in bytes of the archive (compressed,
 /// pre-decode). Useful for telemetry / `verum --version`-style
 /// output without paying the deserialise cost.
 pub fn embedded_size_bytes() -> usize {
-    EMBEDDED_RUNTIME_VBC.len()
+    #[cfg(feature = "stdlib-sidecar")]
+    return env!("STDLIB_RUNTIME_VBC_LEN")
+        .parse()
+        .expect("build-time runtime length");
+    #[cfg(not(feature = "stdlib-sidecar"))]
+    runtime_bytes().len()
 }
 
 fn decode_archive(bytes: &'static [u8]) -> VbcResult<VbcArchive> {
@@ -215,11 +280,7 @@ fn decode_archive(bytes: &'static [u8]) -> VbcResult<VbcArchive> {
 #[doc(hidden)]
 pub fn read_archive_from_path(path: &std::path::Path) -> VbcResult<VbcArchive> {
     read_archive_from_file(path).map_err(|e| {
-        verum_vbc::error::VbcError::ArchiveError(format!(
-            "read archive {}: {}",
-            path.display(),
-            e
-        ))
+        verum_vbc::error::VbcError::ArchiveError(format!("read archive {}: {}", path.display(), e))
     })
 }
 
@@ -257,7 +318,10 @@ mod tests {
 
         let mut linker = VbcLinker::new("aarch64-apple-darwin");
         let added = linker.add_archive(archive).expect("add_archive");
-        assert!(added > 0, "expected at least one module merged from archive");
+        assert!(
+            added > 0,
+            "expected at least one module merged from archive"
+        );
 
         let merged = linker.finalize();
         // Merged module should carry the union of every contained

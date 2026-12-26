@@ -84,6 +84,9 @@ blake3 = { workspace = true }
 
 [features]
 default = ["embed-stdlib-source", "aot", "smt-verification"]
+# Distribute a verified runtime.vbca and runtime.core_metadata in stdlib/
+# beside the executable instead of embedding those two payloads.
+stdlib-sidecar = []
 aot = ["dep:same-file", "dep:verum_codegen", "dep:verum_llvm_sys", "verum_vbc/mlir-jit"]
 smt-verification = [
     "dep:verum_smt",

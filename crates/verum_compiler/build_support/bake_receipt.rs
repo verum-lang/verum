@@ -37,6 +37,7 @@ fn differing_field(expected: &str, observed: &str) -> &'static str {
 #[allow(dead_code)] // Consumed by the Cargo build script only.
 pub(crate) struct VerifiedCopy {
     pub archive: blake3::Hash,
+    pub metadata: blake3::Hash,
     pub receipt: blake3::Hash,
 }
 
@@ -216,6 +217,7 @@ impl Inputs<'_> {
         // Do not reopen the shared receipt after checking the copied bytes.
         Ok(VerifiedCopy {
             archive: digest,
+            metadata: recorded.metadata,
             receipt: blake3::hash(self.encode(digest, &recorded).as_bytes()),
         })
     }

@@ -302,6 +302,7 @@ pub(crate) fn main() {
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     let out_dir = env::var("OUT_DIR").unwrap();
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
+    let sidecar = env::var_os("CARGO_FEATURE_STDLIB_SIDECAR").is_some();
 
     // Locate core/ directory (two levels up from crates/verum_compiler/)
     let project_root = Path::new(&manifest_dir).parent().unwrap().parent().unwrap();
@@ -322,6 +323,7 @@ pub(crate) fn main() {
     let source_paths = Path::new(&out_dir).join("stdlib_source_paths.nul");
     let protocol_frame = Path::new(&out_dir).join("stdlib_protocol_frame.rs");
     if !core_dir.exists() {
+        assert!(!sidecar, "stdlib-sidecar requires the source tree for bake verification");
         // No core/ directory — skip embedding (for CI or minimal builds)
         let archive_path = Path::new(&out_dir).join("stdlib_archive.bin");
         fs::write(&archive_path, &[] as &[u8]).unwrap();
@@ -752,6 +754,10 @@ pub(crate) fn main() {
         (&precompile_symbol_graph, &runtime_symbol_graph_path, "STDLIB_SYMBOL_GRAPH_PATH"),
     ];
     if auto_precompile_disabled && !cache_matches() {
+        assert!(
+            !sidecar,
+            "stdlib-sidecar requires a matching verified bake. Build with automatic precompilation enabled."
+        );
         // A bootstrap build must be able to produce the next archive even if
         // its target directory still contains a previous compiler's files.
         fs::write(&runtime_metadata_zst_path, []).expect("clear stale compressed stdlib metadata");
@@ -760,10 +766,15 @@ pub(crate) fn main() {
             println!("cargo:rustc-env={variable}={}", destination.display());
         }
         println!("cargo:rustc-env=STDLIB_RUNTIME_VBC_BLAKE3=");
+        println!("cargo:rustc-env=STDLIB_RUNTIME_RECEIPT_BLAKE3=");
         println!("cargo:warning=Source-only stdlib bootstrap: automatic refresh disabled and no matching stdlib receipt and checksum");
         return;
     }
-    // Verify the exact private OUT_DIR copy consumed by include_bytes!.
+    assert!(
+        !sidecar || !previous_bake,
+        "stdlib-sidecar cannot ship a stale precompiled stdlib"
+    );
+    // Verify the exact private OUT_DIR copy used for embedding or packaging.
     // A concurrent cache replacement cannot substitute an index after this check.
     for (source, destination, _) in artifacts {
         fs::copy(source, destination).unwrap_or_else(|e| panic!("copy {}: {e}", source.display()));
@@ -783,6 +794,10 @@ pub(crate) fn main() {
             Some(&magic == b"VRMETA2\0")
         })
         .unwrap_or(false);
+    assert!(
+        !sidecar || is_sharded_v2,
+        "stdlib-sidecar requires sharded VRMETA2 metadata"
+    );
     let (embed_meta_path, embed_meta_len, meta_desc) = if is_sharded_v2 {
         // VRMETA2\0 is already per-shard zstd-compressed; embed directly so
         // consumers mmap/slice `.rodata` zero-copy without whole-file zstd.
@@ -813,10 +828,19 @@ pub(crate) fn main() {
     println!("{}", availability_warning(&precompile_archive, &verified, summary_published));
     println!("cargo:rustc-env=STDLIB_RUNTIME_VBC_PATH={}", runtime_vbc_path.display());
     println!("cargo:rustc-env=STDLIB_RUNTIME_VBC_BLAKE3={}", verified.archive.to_hex());
+    println!("cargo:rustc-env=STDLIB_RUNTIME_RECEIPT_BLAKE3={}", verified.receipt.to_hex());
+    if sidecar {
+        // These digests come from the same verification as the embedded
+        // symbol graph. A runtime file can never supply its own trust anchor.
+        println!("cargo:rustc-env=STDLIB_RUNTIME_METADATA_BLAKE3={}", verified.metadata.to_hex());
+        println!("cargo:rustc-env=STDLIB_RUNTIME_VBC_LEN={vbc_len}");
+        println!("cargo:rustc-env=STDLIB_RUNTIME_METADATA_LEN={embed_meta_len}");
+    }
     println!("cargo:rustc-env=STDLIB_RUNTIME_CORE_METADATA_PATH={}", embed_meta_path.display());
     println!("cargo:rustc-env=STDLIB_SYMBOL_GRAPH_PATH={}", runtime_symbol_graph_path.display());
     println!(
-        "cargo:warning=Embedded precompiled stdlib: vbca={:.1} MiB, core_metadata={}, symbol_graph={:.1} MiB",
+        "cargo:warning={} precompiled stdlib: vbca={:.1} MiB, core_metadata={}, symbol_graph={:.1} MiB",
+        if sidecar { "Sidecar" } else { "Embedded" },
         vbc_len as f64 / (1024.0 * 1024.0),
         meta_desc,
         sym_len as f64 / (1024.0 * 1024.0),

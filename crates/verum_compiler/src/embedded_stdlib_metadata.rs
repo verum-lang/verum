@@ -1,6 +1,6 @@
-//! The compiler embeds the verified metadata sidecar (`VRMETA2\0` sharded,
-//! per-shard zstd-compressed, zero-copy in `.rodata`; legacy v1 zstd-wrapped
-//! blobs remain supported for compatibility).
+//! The sharded metadata index borrows a process-stable byte slice from
+//! either the executable or the verified runtime pack. Only the embedded
+//! bootstrap also supports the original compressed format.
 
 use std::io::Read;
 use std::sync::{Arc, OnceLock};
@@ -10,7 +10,13 @@ use verum_types::core_metadata_index::{
     CORE_METADATA_V2_MAGIC, CoreMetadataIndex, read_v2_content_hash,
 };
 
-static EMBEDDED_RUNTIME_METADATA: &[u8] = include_bytes!(env!("STDLIB_RUNTIME_CORE_METADATA_PATH"));
+#[cfg(feature = "stdlib-sidecar")]
+use crate::embedded_stdlib_vbc::installed_metadata as stored_bytes;
+
+#[cfg(not(feature = "stdlib-sidecar"))]
+fn stored_bytes() -> &'static [u8] {
+    include_bytes!(env!("STDLIB_RUNTIME_CORE_METADATA_PATH"))
+}
 static DECOMPRESSED_RUNTIME_METADATA: OnceLock<List<u8>> = OnceLock::new();
 
 /// Lazily opened demand-loaded metadata index. Opening `VRMETA2\0` decodes
@@ -21,7 +27,7 @@ fn decompress_metadata() -> List<u8> {
     // The wire envelope adds eight magic bytes and a four-byte version.
     const MAX_WIRE_BYTES: u64 = MAX_CORE_METADATA_BYTES as u64 + 12;
     let mut bytes = Default::default();
-    zstd::Decoder::with_buffer(EMBEDDED_RUNTIME_METADATA)
+    zstd::Decoder::with_buffer(stored_bytes())
         .and_then(|decoder| decoder.take(MAX_WIRE_BYTES + 1).read_to_end(&mut bytes))
         .unwrap_or_else(|error| panic!("failed to decompress embedded stdlib metadata: {error}"));
     assert!(
@@ -35,11 +41,9 @@ fn decompress_metadata() -> List<u8> {
 /// Original versioned sidecar bytes. Zero-copy for `VRMETA2\0` sidecars.
 /// Bootstrap compilers have no sidecar.
 pub fn runtime_metadata_bytes() -> &'static [u8] {
-    if EMBEDDED_RUNTIME_METADATA.is_empty() {
-        return &[];
-    }
-    if EMBEDDED_RUNTIME_METADATA.starts_with(CORE_METADATA_V2_MAGIC) {
-        return EMBEDDED_RUNTIME_METADATA;
+    let bytes = stored_bytes();
+    if bytes.is_empty() || bytes.starts_with(CORE_METADATA_V2_MAGIC) {
+        return bytes;
     }
     DECOMPRESSED_RUNTIME_METADATA
         .get_or_init(decompress_metadata)
@@ -51,10 +55,11 @@ pub use verum_types::core_metadata_index::encode_metadata_v2;
 
 /// Read the 32-byte embedded `content_hash` in O(1) without decoding anything.
 pub fn embedded_content_hash() -> Option<[u8; 32]> {
-    if EMBEDDED_RUNTIME_METADATA.is_empty() {
+    let bytes = stored_bytes();
+    if bytes.is_empty() {
         return None;
     }
-    if let Some(hash) = read_v2_content_hash(EMBEDDED_RUNTIME_METADATA) {
+    if let Some(hash) = read_v2_content_hash(bytes) {
         return Some(hash);
     }
     get_runtime_metadata_index().map(|idx| idx.content_hash())
@@ -66,14 +71,14 @@ pub fn embedded_content_hash() -> Option<[u8; 32]> {
 pub fn get_runtime_metadata_index() -> Option<Arc<CoreMetadataIndex>> {
     RUNTIME_METADATA_INDEX
         .get_or_init(|| {
-            if EMBEDDED_RUNTIME_METADATA.is_empty() {
+            let wire_bytes = runtime_metadata_bytes();
+            if wire_bytes.is_empty() {
                 tracing::debug!(
                     target: "embedded_stdlib_metadata",
                     "no precompiled stdlib metadata embedded — typecheck falls back to source"
                 );
                 return None;
             }
-            let wire_bytes = runtime_metadata_bytes();
             match CoreMetadataIndex::open_static(wire_bytes) {
                 Ok(index) => {
                     index.bind_runtime_archive(crate::embedded_stdlib_vbc::get_runtime_archive);
@@ -85,11 +90,14 @@ pub fn get_runtime_metadata_index() -> Option<Arc<CoreMetadataIndex>> {
                         index.protocol_count(),
                         index.is_sharded(),
                         index.loaded_shard_count(),
-                        EMBEDDED_RUNTIME_METADATA.len() as f64 / 1024.0,
+                        stored_bytes().len() as f64 / 1024.0,
                     );
                     Some(Arc::new(index))
                 }
                 Err(e) => {
+                    if cfg!(feature = "stdlib-sidecar") {
+                        panic!("invalid verified Verum stdlib runtime.core_metadata: {e}");
+                    }
                     if std::env::var("VERUM_ALLOW_STDLIB_SOURCE_FALLBACK").is_ok() {
                         tracing::warn!(
                             target: "embedded_stdlib_metadata",
@@ -107,7 +115,7 @@ pub fn get_runtime_metadata_index() -> Option<Arc<CoreMetadataIndex>> {
                              \x20   touch crates/verum_compiler/build.rs && cargo build -p verum_cli\n\
                              Escape hatch (slow, typechecks stdlib from source): \
                              VERUM_ALLOW_STDLIB_SOURCE_FALLBACK=1",
-                            EMBEDDED_RUNTIME_METADATA.len() / 1024,
+                            stored_bytes().len() / 1024,
                             e,
                         );
                     }
@@ -132,10 +140,15 @@ pub fn get_runtime_metadata() -> Option<Arc<CoreMetadata>> {
 /// archive-driven typecheck on its availability before paying the
 /// decode cost.
 pub fn has_runtime_metadata() -> bool {
-    !EMBEDDED_RUNTIME_METADATA.is_empty()
+    embedded_metadata_size_bytes() != 0
 }
 
-/// Stored size in the executable, without decompressing the sidecar.
+/// Expected stored size, without loading or decompressing the metadata.
 pub fn embedded_metadata_size_bytes() -> usize {
-    EMBEDDED_RUNTIME_METADATA.len()
+    #[cfg(feature = "stdlib-sidecar")]
+    return env!("STDLIB_RUNTIME_METADATA_LEN")
+        .parse()
+        .expect("build-time metadata length");
+    #[cfg(not(feature = "stdlib-sidecar"))]
+    stored_bytes().len()
 }
