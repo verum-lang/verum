@@ -797,8 +797,10 @@ refinement_method = inline_refinement
                   | predicate_name
                   | bare_expr ;
 
-lambda_expr = '|' , param_list_lambda , '|' , expression ;
-param_list_lambda = [ identifier , { ',' , identifier } ] ;
+lambda_expr = closure_params , expression ;
+(* Each named parameter may carry its own type annotation. *)
+param_list_lambda = lambda_param , { ',' , lambda_param } ;
+lambda_param = identifier , [ ':' , type_expr ] ;
 
 predicate_name = identifier ;
 bare_expr = expression ;
