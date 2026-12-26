@@ -7,6 +7,7 @@ For an existing project supply Verum.toml (or verum.toml), a self-contained src 
 Do not run untrusted inputs here. Copying the source is not a security sandbox.
 """
 import argparse
+from collections import Counter
 import concurrent.futures
 import hashlib
 import json
@@ -193,7 +194,72 @@ def confirm(sample, stdout, stderr, expected, project, phase, project_cache=Fals
                       stderr=stderr[:4000].decode(errors="replace"))
 
 
+def trace_environment(home):
+    # Trace variables opt out of project cache admission. Never feed these
+    # processes into startup statistics or treat them as normal cache misses.
+    return dict(child_environment(home), VERUM_TRACE_PHASES="1", VERUM_TRACE_LOADCOST="1",
+                VERUM_TRACE_REGIMPL="1", VERUM_TRACE_CODEGEN_PATH="1")
+
+
+def stdlib_work(stderr):
+    """Count work observed on generated inputs, which declare no implementations."""
+    sites = Counter()
+    closure = None
+    graph = []
+    pruning = []
+    extra = []
+    passes = []
+    stages = (b"register_filtered", b"keep_set_fixpoint", b"decode_extra_owners")
+    for line in stderr.splitlines():
+        if line.startswith(b"[regimpl]"):
+            match = re.fullmatch(rb"\[regimpl\] proto=.+ for=.+ from=(.+\.rs:\d+:\d+)", line)
+            if not match:
+                raise ValueError("malformed implementation registration")
+            site = match[1].decode().replace("\\", "/").split("/crates/")[-1]
+            sites[site.removeprefix("crates/")] += 1
+        elif line.startswith(b"[stdlib-registry]"):
+            match = re.fullmatch(rb"\[stdlib-registry\] scoped closure=(\d+) modules, "
+                                 rb"built=(\d+) in [0-9]+(?:\.[0-9]+)?ms", line)
+            if not match or closure is not None:
+                raise ValueError("expected one scoped standard library registry")
+            closure = dict(modules=int(match[1]), built=int(match[2]))
+        elif line.startswith(b"[reachable]"):
+            match = re.fullmatch(rb"\[reachable\] wanted=(\d+) reached_qualified=(\d+) "
+                                 rb"reached_modules=(\d+)", line)
+            if not match:
+                raise ValueError("malformed graph traversal")
+            graph.append(dict(seeds=int(match[1]), qualified=int(match[2]), modules=int(match[3])))
+        elif line.startswith(b"[mount-prune]"):
+            if match := re.fullmatch(rb"\[mount-prune\] pass-2 supplemental merged_fns=(\d+)", line):
+                extra.append(int(match[1]))
+                continue
+            match = re.fullmatch(rb"\[mount-prune\] entries=(\d+) total_fns=(\d+) "
+                                 rb"kept_fns=(\d+) disabled=false", line)
+            if not match or int(match[3]) > int(match[2]):
+                raise ValueError("missing or inconsistent archive pruning")
+            pruning.append(dict(entries=int(match[1]), total=int(match[2]), kept=int(match[3])))
+        elif line.startswith(b"[loadcost]"):
+            fields = line.split()
+            if len(fields) < 2 or fields[1] not in stages:
+                continue
+            if not re.fullmatch(rb"\[loadcost\]\s+\w+\s+\d+\.\d+ ms", line):
+                raise ValueError("malformed primary closure pass")
+            passes.append(fields[1])
+    # Each generated calibration links once. The last pass has no further
+    # owners to decode. A dropped event cannot count as a saved pass.
+    if not (sites and closure and len(graph) == len(pruning) == 1 and passes
+            and len(passes) % 3 == 2
+            and all(stage == stages[i % 3] for i, stage in enumerate(passes))):
+        raise ValueError("incomplete standard library trace")
+    if extra and (len(extra) != 1 or not 0 < extra[0] <= pruning[0]["total"] - pruning[0]["kept"]):
+        raise ValueError("inconsistent supplemental merge")
+    return dict(registrations=sum(sites.values()), registration_sites=dict(sorted(sites.items())),
+                registry=closure, reachability=graph, primary_pruning=pruning,
+                primary_closure_passes=passes.count(b"keep_set_fixpoint"), supplemental_merges=extra)
+
+
 def workload(exe, args, project):
+    tracing = getattr(args, "trace_stdlib_work", False)
     with tempfile.TemporaryDirectory(prefix="verum-scale-", dir=args.work_dir) as name:
         root = Path(name).resolve()
         cwd, home = root / "input", root / "home"
@@ -223,8 +289,8 @@ def workload(exe, args, project):
         result = dict(kind="project" if project else "script", samples=[],
                       inputs={str(p.relative_to(cwd)): digest(p) for p in sources},
                       lines=sum(len(p.read_bytes().splitlines()) for p in sources if p.suffix == ".vr"))
-        phases = ["clean"] + ["repeat"] * args.repeats
-        if not args.input:
+        phases = ["clean", "edit"] if tracing else ["clean"] + ["repeat"] * args.repeats
+        if not tracing and not args.input:
             phases.extend(["edit", "repeat-edit"])
         for phase in phases:
             if phase == "edit":
@@ -235,14 +301,29 @@ def workload(exe, args, project):
                 result["edit"] = {changed: digest(cwd / changed)}
             cmd = [str(exe), "run", "--interp", "--timings", "." if project else script]
             try:
-                sample, stdout, stderr = observe(cmd, cwd, home, args.timeout)
+                if tracing:
+                    # No previous image in either case, even for script runs.
+                    phase_home = root / phase
+                    phase_home.mkdir()
+                    sample, stdout, stderr = observe(cmd, cwd, phase_home, args.timeout,
+                                                     environment=trace_environment)
+                else:
+                    sample, stdout, stderr = observe(cmd, cwd, home, args.timeout)
             except concurrent.futures.TimeoutError:
                 sample = dict(ok=False, timeout_s=args.timeout)
             else:
                 confirm(sample, stdout, stderr, expected, project, phase, args.project_cache)
+                if tracing:
+                    sample = {k: v for k, v in sample.items() if not k.endswith(("_ms", "_bytes"))}
+                    if sample["ok"]:
+                        try:
+                            sample["stdlib_work"] = stdlib_work(stderr)
+                        except ValueError as error:
+                            sample.update(ok=False, trace_error=str(error))
             sample["phase"] = phase
-            sample["cached_payload_bytes"] = sorted(
-                p.stat().st_size for p in (home / ".verum/script-cache").glob("*/cog.vbc"))
+            if not tracing:
+                sample["cached_payload_bytes"] = sorted(
+                    p.stat().st_size for p in (home / ".verum/script-cache").glob("*/cog.vbc"))
             result["samples"].append(sample)
             if not sample["ok"]:
                 break
@@ -257,6 +338,9 @@ def main():
     p.add_argument("--stdout", type=Path)
     p.add_argument("--project-cache", action="store_true",
                    help="require ProjectCachedVbc on each unchanged project repeat")
+    p.add_argument("--trace-stdlib-work", action="store_true",
+                   help="count library work on generated clean and edited inputs in fresh homes "
+                        "instead of timing runs or testing cache hits")
     p.add_argument("--channels", type=int, default=32)
     p.add_argument("--modules", type=int,
                    help="number of sibling modules, excluding main (default: one per channel)")
@@ -265,6 +349,8 @@ def main():
     p.add_argument("--repeats", type=int, default=2)
     p.add_argument("--timeout", type=int, default=180)
     args = p.parse_args()
+    if args.trace_stdlib_work and (args.project_cache or args.input):
+        p.error("--trace-stdlib-work requires generated inputs and no --project-cache")
     if bool(args.input) != bool(args.stdout):
         p.error("existing workloads require --input and --stdout together")
     if min(args.channels, args.stages, args.samples, args.repeats, args.timeout) < 1:
@@ -273,13 +359,16 @@ def main():
         p.error("--modules requires generated inputs and a value between 1 and --channels")
     exe = args.verum.resolve(strict=True)
     kinds = [args.input.is_dir()] if args.input else [False, True]
-    report = dict(schema="verum.interpreter-workloads/1", host=platform.platform(),
+    schema = "verum.stdlib-work/1" if args.trace_stdlib_work else "verum.interpreter-workloads/1"
+    report = dict(schema=schema, host=platform.platform(),
                   executable=str(exe), bytes=exe.stat().st_size, sha256=digest(exe),
                   input=str(args.input) if args.input else None,
                   require_project_cache=args.project_cache,
                   calibration=None if args.input else dict(channels=args.channels,
                       stages=args.stages, samples=args.samples, modules=args.modules or args.channels),
                   workloads=[workload(exe, args, kind) for kind in kinds])
+    if digest(exe) != report["sha256"]:
+        raise RuntimeError("executable changed during the measurement")
     print(json.dumps(report, indent=2))
     return int(any(not sample["ok"] for w in report["workloads"] for sample in w["samples"]))
 

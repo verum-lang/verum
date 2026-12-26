@@ -152,6 +152,63 @@ Keep compilation failures separate from performance results. Preserve the
 failing source identity, diagnostic codes and exit status. Use the same
 inputs again once the underlying failure has a regression test.
 
+## Counting repeated work on a release host
+
+The following diagnostic run separates per-file work from executable size.
+It uses the same generator as the timing experiment. Run the timing
+experiment separately with `--project-cache`. Enabling trace environment
+variables makes a project ineligible for replay.
+
+```sh
+for n in 1 8 32 96
+do
+  python3 -B scripts/ci/measure_interpreter_workloads.py \
+    --verum "$exe" --work-dir "$work" --trace-stdlib-work \
+    --channels 96 --modules "$n" --stages 24 --samples 1024 \
+    --timeout 600 > "$work/stdlib-work-$n.json" || exit 1
+done
+```
+
+The `verum.stdlib-work/1` report requires successful interpreter routes and
+the exact expected output. It uses a fresh home for both the original and
+the edited program. It omits timings because printing every registration
+changes the cost of the run. Match the executable and input digests against
+the regular run. The generated sources declare no protocol implementations.
+
+On build 80, each layout had 12,104 lines. The following counts were identical
+before and after a single function edit. Every one of the 25 call sites
+scaled in proportion to the number of source files.
+
+| Layout | Source files | Registration events | From `register_source_impl` | Functions retained in primary maps |
+| --- | ---: | ---: | ---: | ---: |
+| Script | 1 | 720 | 642 | 9,801 |
+| Project, 1 sibling | 2 | 1,440 | 1,284 | 9,801 |
+| Project, 8 siblings | 9 | 6,480 | 5,778 | 9,801 |
+| Project, 32 siblings | 33 | 23,760 | 21,186 | 9,801 |
+| Project, 96 siblings | 97 | 69,840 | 62,274 | 9,801 |
+
+The registration trace records calls that reach the indexing step in
+[`register_impl`](../../crates/verum_types/src/protocol.rs), after coherence
+checks and before final deduplication. The source column selects its caller
+in `register_source_impl` (line 5864 in this build). Inspect the matching
+source revision when interpreting caller locations. Multiple events may
+refer to the same declaration. The trace does not quantify the number of
+unique declarations, work rejected earlier or the time spent in each call.
+
+All cases had seven graph seeds and reached 56 qualified names in eight
+modules. The primary closure took two passes and retained 9,801 of 18,511
+function mappings from 11 archive entries. The pass count includes only
+the primary keep-set loop. The report records additional first-group
+mappings selected by the second pass separately. It does not count complete
+second-pass module merges, later supplemental lookups or instructions run.
+
+This separates two optimization targets. Reducing the number of linked
+bodies can reduce the cost common to both layouts. To eliminate the
+per-file slope, check the library's own contracts once and measure how
+much work remains for bindings specific to each consumer. Track both
+counts along with ordered diagnostics and program results. Fewer trace
+events alone cannot establish correctness or a speedup.
+
 ## Project admission and replay
 
 The unit of reuse is a previously checked executable VBC image. The runtime

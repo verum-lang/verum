@@ -70,6 +70,20 @@ if fault == "broken-second":
     print("  Run route CachedAot (truncated", file=sys.stderr)
 if fault == "large-stderr":
     print("x" * 200000, file=sys.stderr)
+if fault == "trace":
+    for name in ("PHASES", "REGIMPL", "CODEGEN_PATH", "LOADCOST"):
+        assert os.environ["VERUM_TRACE_" + name] == "1"
+    print("[stdlib-registry] scoped closure=8 modules, built=5 in 1.25ms", file=sys.stderr)
+    for _ in range(2):
+        print("[regimpl] proto=Eq for=Z from=crates/types/src/protocol.rs:20:4", file=sys.stderr)
+    print("[reachable] wanted=2 reached_qualified=4 reached_modules=1", file=sys.stderr)
+    print("[mount-prune] entries=2 total_fns=33 kept_fns=12 disabled=false", file=sys.stderr)
+    print("[mount-prune] pass-2 supplemental merged_fns=3", file=sys.stderr)
+    print("[loadcost]   register_filtered  2.0 ms", file=sys.stderr)
+    print("[loadcost]   keep_set_fixpoint  13.0 ms", file=sys.stderr)
+    print("[loadcost]   decode_extra_owners   3.0 ms", file=sys.stderr)
+    print("[loadcost]   register_filtered  1.0 ms", file=sys.stderr)
+    print("[loadcost]   keep_set_fixpoint  17.0 ms", file=sys.stderr)
 sys.stdout.buffer.write(b"7678\n" if edited and fault != "stale" else b"7658\n")
 sys.stdout.buffer.flush()
 if fault == "closed-pipes":
@@ -175,6 +189,63 @@ class InterpreterWorkloadTests(unittest.TestCase):
 
     def events(self):
         return [json.loads(row) for row in (self.root / "events").read_text().splitlines()]
+
+    def test_structural_traces_are_explicitly_separate_from_cache_and_timing_runs(self):
+        (self.root / "fault").write_text("trace")
+        argv = ["measure", "--verum", str(self.exe), "--work-dir", str(self.root),
+                "--channels", "2", "--stages", "2", "--samples", "20", "--trace-stdlib-work"]
+        out = io.StringIO()
+        with patch.object(sys, "argv", argv), redirect_stdout(out):
+            self.assertEqual(bench.main(), 0)
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["schema"], "verum.stdlib-work/1")
+        self.assertEqual(len(set(row[0] for row in self.events())), 4)
+        for workload in report["workloads"]:
+            first, edited = workload["samples"]
+            self.assertEqual([first["phase"], edited["phase"]], ["clean", "edit"])
+            self.assertNotEqual(first["stdout_sha256"], edited["stdout_sha256"])
+            for row in first, edited:
+                self.assertTrue(row["ok"])
+                self.assertFalse(any(k.endswith(("_ms", "_bytes")) for k in row))
+                work = row["stdlib_work"]
+                self.assertEqual(work["registrations"], 2)
+                self.assertEqual(work["registration_sites"], {"types/src/protocol.rs:20:4": 2})
+                self.assertEqual(work["primary_closure_passes"], 2)
+                self.assertEqual(work["primary_pruning"], [{"entries": 2, "total": 33, "kept": 12}])
+                self.assertEqual(work["supplemental_merges"], [3])
+        for extra in (["--input", "x", "--stdout", "y"], ["--project-cache"]):
+            with patch.object(sys, "argv", argv + extra), redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                bench.main()
+
+    def test_missing_or_inconsistent_trace_never_counts_as_reduced_work(self):
+        self.args.trace_stdlib_work = True
+        failed, = self.run_workload()["samples"]
+        self.assertFalse(failed["ok"])
+        self.assertIn("incomplete", failed["trace_error"])
+        trace = (b"[stdlib-registry] scoped closure=7 modules, built=3 in 1.25ms\n"
+                 b"[regimpl] proto=Eq for=A from=C:\\build\\crates\\types\\src\\a.rs:1:4\n"
+                 b"[reachable] wanted=2 reached_qualified=4 reached_modules=1\n"
+                 b"[mount-prune] entries=1 total_fns=20 kept_fns=5 disabled=false\n"
+                 b"[loadcost] register_filtered 3.0 ms\n"
+                 b"[loadcost] keep_set_fixpoint 1.0 ms\n"
+                 b"[loadcost] decode_extra_owners 2.0 ms\n"
+                 b"[loadcost] register_filtered 1.1 ms\n"
+                 b"[loadcost] keep_set_fixpoint 0.5 ms\n")
+        self.assertEqual(bench.stdlib_work(trace)["registration_sites"], {"types/src/a.rs:1:4": 1})
+        for before, after in [(b"from=", b"x="), (b"wanted=", b"broken="),
+                              (b"disabled=false", b"disabled=true"), (b"kept_fns=5", b"kept_fns=25"),
+                              (b"[regimpl]", b""), (b"[reachable]", b""), (b"1.0 ms", b"-1.0 ms")]:
+            with self.subTest(before=before), self.assertRaises(ValueError):
+                bench.stdlib_work(trace.replace(before, after))
+        for row in trace.splitlines(keepends=True)[4:]:
+            for count in (0, 2):
+                with self.subTest(row=row, copies=count), self.assertRaises(ValueError):
+                    bench.stdlib_work(trace.replace(row, row * count))
+        for count, copies in ((0, 1), (16, 1), (2, 2)):
+            with self.assertRaises(ValueError):
+                bench.stdlib_work(trace + (b"[mount-prune] pass-2 supplemental merged_fns=%d\n"
+                                           % count) * copies)
 
     def test_modules_cli_groups_both_channels_and_edits_only_the_shared_leaf(self):
         (self.root / "fault").write_text("project-cache")
