@@ -1,0 +1,179 @@
+// Each count below starts at zero and records at most seven marks.
+// Overflow is absorbing and does not satisfy any of the exact counts.
+type Count is C0 | C1 | C2 | C3 | C4 | C5 | C6 | C7 | TooMany;
+
+fn mark(n: Count, hit: Bool) -> Count {
+    if hit {
+        match n {
+            Count.C0 => Count.C1, Count.C1 => Count.C2, Count.C2 => Count.C3,
+            Count.C3 => Count.C4, Count.C4 => Count.C5, Count.C5 => Count.C6,
+            Count.C6 => Count.C7, Count.C7 => Count.TooMany, Count.TooMany => Count.TooMany,
+        }
+    } else { n }
+}
+
+fn count7(a: Bool, b: Bool, c: Bool, d: Bool, e: Bool, f: Bool, g: Bool) -> Count {
+    let x = mark(mark(mark(Count.C0,a),b),c);
+    let y = mark(mark(mark(x,d),e),f);
+    mark(y,g)
+}
+
+// Independent two-stage binary adder on all 128 inputs of the counter.
+fn carry(a: Bool, b: Bool, c: Bool) -> Bool {
+    (a && b) || ((a || b) && c)
+}
+
+fn count_bits(a: Bool, b: Bool, c: Bool, d: Bool, e: Bool, f: Bool, g: Bool) -> Bool ensures result {
+    let x = (a != b) != c;
+    let y = (d != e) != f;
+    let u = carry(a,b,c);
+    let v = carry(d,e,f);
+    let w = carry(x,y,g);
+    let l = (x != y) != g;
+    let m = (u != v) != w;
+    let h = carry(u,v,w);
+    let n = count7(a,b,c,d,e,f,g);
+    match n {
+        Count.C0 => !h && !m && !l, Count.C1 => !h && !m && l,
+        Count.C2 => !h && m && !l, Count.C3 => !h && m && l,
+        Count.C4 => h && !m && !l, Count.C5 => h && !m && l,
+        Count.C6 => h && m && !l, Count.C7 => h && m && l,
+        Count.TooMany => false,
+    }
+}
+
+fn singleton(n: Count) -> Bool { match n { Count.C1 => true, _ => false } }
+
+fn unique_join(i: Ix, j: Ix) -> Bool ensures result {
+    let n = count7(row0(i) && row0(j), row1(i) && row1(j), row2(i) && row2(j),
+        row3(i) && row3(j), row4(i) && row4(j), row5(i) && row5(j), row6(i) && row6(j));
+    same(i,j) || singleton(n)
+}
+
+fn crosses(s: Ix, t: Ix, i: Ix) -> Bool {
+    member(i,s) && member(i,t)
+}
+
+fn unique_intersection(s: Ix, t: Ix) -> Bool ensures result {
+    let n = count7(crosses(s,t,Ix.I0), crosses(s,t,Ix.I1), crosses(s,t,Ix.I2),
+        crosses(s,t,Ix.I3), crosses(s,t,Ix.I4), crosses(s,t,Ix.I5), crosses(s,t,Ix.I6));
+    same(s,t) || singleton(n)
+}
+
+fn four_separators(i: Ix, j: Ix) -> Bool ensures result {
+    // Position p uses row p-1, in the order 6,0,1,2,3,4,5.
+    let n = count7(row6(i) != row6(j), row0(i) != row0(j), row1(i) != row1(j),
+        row2(i) != row2(j), row3(i) != row3(j), row4(i) != row4(j), row5(i) != row5(j));
+    same(i,j) || match n { Count.C4 => true, _ => false }
+}
+
+fn pole_bit(i: Ix, j: Ix, k: Place) -> Bool {
+    coordinate(i,k) != coordinate(j,k)
+}
+
+fn pole_symmetric(i: Ix, j: Ix, k: Place) -> Bool ensures result {
+    pole_bit(i,j,k) == pole_bit(j,i,k)
+}
+
+fn pole_label(i: Ix, j: Ix) -> Ix {
+    decode(high(i) != high(j), middle(i) != middle(j), low(i) != low(j))
+}
+
+fn pole_third(i: Ix, j: Ix) -> Bool ensures result {
+    let k = pole_label(i,j);
+    same(i,j) || (!same(k,i) && !same(k,j) && collinear(i,j,k)
+        && ((high(i) != high(j)) == high(k)) && ((middle(i) != middle(j)) == middle(k))
+        && ((low(i) != low(j)) == low(k)))
+}
+
+fn incident(i: Ix, p: Ix) -> Bool {
+    let t = step(step(step(step(step(step(p))))));
+    member(i,t)
+}
+
+// The seven predicate columns used by the comparison and count above
+// enumerate exactly the shifted membership masks, without a column swap.
+fn position_order(i: Ix, p: Ix) -> Bool ensures result {
+    let hit = match p {
+        Ix.I0 => row6(i), Ix.I1 => row0(i), Ix.I2 => row1(i), Ix.I3 => row2(i),
+        Ix.I4 => row3(i), Ix.I5 => row4(i), Ix.I6 => row5(i),
+    };
+    incident(i,p) == hit
+}
+
+fn separation_by_pole(i: Ix, j: Ix, p: Ix) -> Bool ensures result {
+    let k = pole_label(i,j);
+    let cuts = incident(i,p) != incident(j,p);
+    same(i,j) || (cuts == !incident(k,p))
+}
+
+fn distinguish_points(i: Ix, j: Ix) -> Bool ensures result {
+    same(i,j) || (row0(i) != row0(j)) || (row1(i) != row1(j)) || (row2(i) != row2(j))
+        || (row3(i) != row3(j)) || (row4(i) != row4(j)) || (row5(i) != row5(j))
+        || (row6(i) != row6(j))
+}
+
+// Represent unordered pairs by (start, short forward distance). No loops.
+// Of the six oriented choices for two distinct points, exactly one must match.
+fn partner(i: Ix, d: Place) -> Ix {
+    let a = step(i);
+    let b = step(a);
+    match d { Place.First => a, Place.Second => b, Place.Third => step(b) }
+}
+
+fn edges(i: Ix, j: Ix) -> Bool ensures result {
+    let n = count7(
+        same(j,partner(i,Place.First)), same(j,partner(i,Place.Second)), same(j,partner(i,Place.Third)),
+        same(i,partner(j,Place.First)), same(i,partner(j,Place.Second)), same(i,partner(j,Place.Third)),
+        false);
+    if same(i,j) { match n { Count.C0 => true, _ => false } } else { singleton(n) }
+}
+
+fn pole_in_slot(t: Ix, d: Place, k: Ix) -> Bool {
+    let j = partner(t,d);
+    same(pole_label(t,j),k)
+}
+
+fn one_per_distance(k: Ix, d: Place) -> Bool ensures result {
+    singleton(count7(
+        pole_in_slot(Ix.I0,d,k), pole_in_slot(Ix.I1,d,k), pole_in_slot(Ix.I2,d,k),
+        pole_in_slot(Ix.I3,d,k), pole_in_slot(Ix.I4,d,k), pole_in_slot(Ix.I5,d,k),
+        pole_in_slot(Ix.I6,d,k)))
+}
+
+fn same_parity(a: Bool, b: Bool, c: Bool, d: Bool) -> Bool {
+    (a != b) == (c != d)
+}
+
+fn same_separators(i: Ix, j: Ix, u: Ix, v: Ix) -> Bool {
+    same_parity(row6(i), row6(j), row6(u), row6(v))
+        && same_parity(row0(i), row0(j), row0(u), row0(v))
+        && same_parity(row1(i), row1(j), row1(u), row1(v))
+        && same_parity(row2(i), row2(j), row2(u), row2(v))
+        && same_parity(row3(i), row3(j), row3(u), row3(v))
+        && same_parity(row4(i), row4(j), row4(u), row4(v))
+        && same_parity(row5(i), row5(j), row5(u), row5(v))
+}
+
+fn separators_iff_pole(i: Ix, u: Ix, d: Place, e: Place) -> Bool {
+    let j = partner(i,d);
+    let v = partner(u,e);
+    let equal_poles = ((high(i) != high(j)) == (high(u) != high(v)))
+        && ((middle(i) != middle(j)) == (middle(u) != middle(v)))
+        && ((low(i) != low(j)) == (low(u) != low(v)));
+    let equal_cuts = same_separators(i,j,u,v);
+    equal_cuts == equal_poles
+}
+
+// Three disjoint first-distance cases. Each proof checks 7 * 7 * 3 inputs.
+fn compare_one(i: Ix, u: Ix, e: Place) -> Bool ensures result {
+    separators_iff_pole(i,u,Place.First,e)
+}
+
+fn compare_two(i: Ix, u: Ix, e: Place) -> Bool ensures result {
+    separators_iff_pole(i,u,Place.Second,e)
+}
+
+fn compare_three(i: Ix, u: Ix, e: Place) -> Bool ensures result {
+    separators_iff_pole(i,u,Place.Third,e)
+}

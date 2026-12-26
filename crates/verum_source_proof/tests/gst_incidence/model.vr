@@ -1,0 +1,145 @@
+// GSTIncidence.I, ordered triples and the coordinates of V.17 section 17.3.1.
+// Both tables are literal. The successor is used only by the cyclic laws.
+type Ix is I0 | I1 | I2 | I3 | I4 | I5 | I6;
+type Place is First | Second | Third;
+
+fn bit(k: Place, high: Bool, middle: Bool, low: Bool) -> Bool {
+    match k { Place.First => high, Place.Second => middle, Place.Third => low }
+}
+
+// Coordinate columns in most-significant-bit order.
+fn high(i: Ix) -> Bool {
+    match i { Ix.I2 => true, Ix.I4 => true, Ix.I5 => true, Ix.I6 => true, _ => false }
+}
+fn middle(i: Ix) -> Bool {
+    match i { Ix.I1 => true, Ix.I3 => true, Ix.I4 => true, Ix.I5 => true, _ => false }
+}
+fn low(i: Ix) -> Bool {
+    match i { Ix.I0 => true, Ix.I3 => true, Ix.I5 => true, Ix.I6 => true, _ => false }
+}
+
+fn coordinate(i: Ix, k: Place) -> Bool {
+    bit(k, high(i), middle(i), low(i))
+}
+
+fn point(k: Place, a: Ix, b: Ix, c: Ix) -> Ix {
+    match k { Place.First => a, Place.Second => b, Place.Third => c }
+}
+
+fn line(t: Ix, k: Place) -> Ix {
+    match t {
+        Ix.I0 => point(k, Ix.I1, Ix.I2, Ix.I4),
+        Ix.I1 => point(k, Ix.I2, Ix.I3, Ix.I5),
+        Ix.I2 => point(k, Ix.I3, Ix.I4, Ix.I6),
+        Ix.I3 => point(k, Ix.I4, Ix.I5, Ix.I0),
+        Ix.I4 => point(k, Ix.I5, Ix.I6, Ix.I1),
+        Ix.I5 => point(k, Ix.I6, Ix.I0, Ix.I2),
+        Ix.I6 => point(k, Ix.I0, Ix.I1, Ix.I3),
+    }
+}
+
+fn step(i: Ix) -> Ix {
+    match i {
+        Ix.I0 => Ix.I1, Ix.I1 => Ix.I2, Ix.I2 => Ix.I3, Ix.I3 => Ix.I4,
+        Ix.I4 => Ix.I5, Ix.I5 => Ix.I6, Ix.I6 => Ix.I0,
+    }
+}
+
+fn same(i: Ix, j: Ix) -> Bool {
+    match i {
+        Ix.I0 => match j { Ix.I0 => true, _ => false },
+        Ix.I1 => match j { Ix.I1 => true, _ => false },
+        Ix.I2 => match j { Ix.I2 => true, _ => false },
+        Ix.I3 => match j { Ix.I3 => true, _ => false },
+        Ix.I4 => match j { Ix.I4 => true, _ => false },
+        Ix.I5 => match j { Ix.I5 => true, _ => false },
+        Ix.I6 => match j { Ix.I6 => true, _ => false },
+    }
+}
+
+fn cyclic_shifts(t: Ix, k: Place) -> Bool ensures result {
+    let a = step(t);
+    let b = step(a);
+    same(line(t,k), point(k,a,b,step(step(b))))
+}
+
+fn line_xor(t: Ix, k: Place) -> Bool ensures result {
+    let a = line(t,Place.First);
+    let b = line(t,Place.Second);
+    let c = line(t,Place.Third);
+    (coordinate(a,k) != coordinate(b,k)) == coordinate(c,k)
+}
+
+// Decode a nonzero word. The unused all-zero branch is never a witness.
+fn decode(a: Bool, b: Bool, c: Bool) -> Ix {
+    if a {
+        if b { if c { Ix.I5 } else { Ix.I4 } }
+        else { if c { Ix.I6 } else { Ix.I2 } }
+    } else {
+        if b { if c { Ix.I3 } else { Ix.I1 } } else { Ix.I0 }
+    }
+}
+
+fn recover_index(i: Ix) -> Bool ensures result {
+    let a = coordinate(i,Place.First);
+    let b = coordinate(i,Place.Second);
+    let c = coordinate(i,Place.Third);
+    (a || b || c) && same(decode(a,b,c),i)
+}
+
+fn recover_nonzero(a: Bool, b: Bool, c: Bool) -> Bool ensures result {
+    let i = decode(a,b,c);
+    !(a || b || c) || ((coordinate(i,Place.First) == a)
+        && (coordinate(i,Place.Second) == b) && (coordinate(i,Place.Third) == c))
+}
+
+
+// The seven independent characteristic functions below are tied to all
+// 49 point/row combinations by membership. Keeping the existential as a
+// disjunction avoids expanding the full row table at every alternative.
+fn row0(i: Ix) -> Bool { match i { Ix.I1 => true, Ix.I2 => true, Ix.I4 => true, _ => false } }
+fn row1(i: Ix) -> Bool { match i { Ix.I2 => true, Ix.I3 => true, Ix.I5 => true, _ => false } }
+fn row2(i: Ix) -> Bool { match i { Ix.I3 => true, Ix.I4 => true, Ix.I6 => true, _ => false } }
+fn row3(i: Ix) -> Bool { match i { Ix.I4 => true, Ix.I5 => true, Ix.I0 => true, _ => false } }
+fn row4(i: Ix) -> Bool { match i { Ix.I5 => true, Ix.I6 => true, Ix.I1 => true, _ => false } }
+fn row5(i: Ix) -> Bool { match i { Ix.I6 => true, Ix.I0 => true, Ix.I2 => true, _ => false } }
+fn row6(i: Ix) -> Bool { match i { Ix.I0 => true, Ix.I1 => true, Ix.I3 => true, _ => false } }
+
+// A characteristic function must first agree with the ordered rows.
+fn member(i: Ix, t: Ix) -> Bool {
+    match t {
+        Ix.I0 => row0(i),
+        Ix.I1 => row1(i),
+        Ix.I2 => row2(i),
+        Ix.I3 => row3(i),
+        Ix.I4 => row4(i),
+        Ix.I5 => row5(i),
+        Ix.I6 => row6(i),
+    }
+}
+
+fn membership(i: Ix, t: Ix) -> Bool ensures result {
+    let present = same(i,line(t,Place.First)) || same(i,line(t,Place.Second))
+        || same(i,line(t,Place.Third));
+    member(i,t) == present
+}
+
+fn collinear(i: Ix, j: Ix, k: Ix) -> Bool {
+    (row0(i) && row0(j) && row0(k))
+        || (row1(i) && row1(j) && row1(k))
+        || (row2(i) && row2(j) && row2(k))
+
+        || (row3(i) && row3(j) && row3(k))
+        || (row4(i) && row4(j) && row4(k))
+        || (row5(i) && row5(j) && row5(k))
+
+        || (row6(i) && row6(j) && row6(k))
+}
+
+fn xor_iff_collinear(i: Ix, j: Ix, k: Ix) -> Bool ensures result {
+    let zero = ((high(i) != high(j)) == high(k))
+        && ((middle(i) != middle(j)) == middle(k))
+        && ((low(i) != low(j)) == low(k));
+    let found = collinear(i,j,k);
+    same(i,j) || same(i,k) || same(j,k) || (zero == found)
+}
