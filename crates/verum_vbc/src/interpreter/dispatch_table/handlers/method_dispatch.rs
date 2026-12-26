@@ -907,8 +907,8 @@ fn execute_method_call(
         {
             return enter_resolved_method(state, target, receiver, receiver_reg, args, dst, None);
         }
-        if let Some((target, arguments)) = state.module.bound_protocol_method(
-            application, method, args.count, declared_protocol.as_ref(), witnesses,
+        if let Some((target, arguments)) = state.bound_cache.resolve(
+            &state.module, application, method, args.count, declared_protocol.as_ref(), witnesses,
         ).map_err(|message| InterpreterError::InvalidBytecode { pc: instruction_pc as usize, message })? {
             if let Some(key) = key && arguments.is_empty() {
                 state.bound_cache.record(&state.module, key, target);

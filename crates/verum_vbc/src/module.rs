@@ -312,6 +312,10 @@ pub struct TypeTable {
 
 type ImplementationSyntax = Result<verum_common::Shared<verum_ast::decl::ImplDecl>, Text>;
 
+pub(crate) type BoundMethodResult = Result<Option<(FunctionId, Vec<TypeRef>)>, String>;
+pub(crate) type ProtocolOwnerResult = Result<Option<(ProtocolId, bool)>, String>;
+type ProtocolOwnerLookup<'a> = dyn FnMut(TypeId, Option<&str>, &str, bool) -> ProtocolOwnerResult + 'a;
+
 #[derive(Debug, Clone, Default)]
 struct TypePositions {
     by_id: Map<TypeId, usize>,
@@ -2419,15 +2423,13 @@ impl VbcModule {
         &self,
         head: TypeId,
         receiver: &TypeRef,
-        qualifier: &str,
-        member: &str,
+        (qualifier, member): (&str, &str),
         argc: u8,
         applied: Option<&TypeRef>,
         method_arguments: &[TypeRef],
-    ) -> Result<Option<(FunctionId, Vec<TypeRef>)>, String> {
-        let Some((protocol, parameterized)) =
-            self.protocol_member_owner(head, Some(qualifier), member, false)?
-        else {
+        owner: &mut ProtocolOwnerLookup<'_>,
+    ) -> BoundMethodResult {
+        let Some((protocol, parameterized)) = owner(head, Some(qualifier), member, false)? else {
             return Ok(None);
         };
         let numeric = Self::word_self(receiver);
@@ -2531,11 +2533,11 @@ impl VbcModule {
             if let Some((body, arguments)) = self.bound_protocol_candidate(
                 owner.id,
                 &TypeRef::Concrete(owner.id),
-                qualifier,
-                member,
+                (qualifier, member),
                 argc,
                 applied,
                 method_arguments,
+                &mut |head, q, name, mode| self.protocol_member_owner(head, q, name, mode),
             )? {
                 candidates.push((owner.id, body, arguments));
             }
@@ -2545,10 +2547,13 @@ impl VbcModule {
 
     /// Resolve a qualified protocol selector against the caller's actual type
     /// argument. Interpreted and specialized calls use the same declaration slot.
+    /// Only the declaration lookup can be memoized. Each alias or structural
+    /// head still needs independent selection, unification and ambiguity checks.
     pub(crate) fn bound_protocol_method(
         &self, receiver: &TypeRef, method: StringId, argc: u8,
         applied: Option<&TypeRef>, method_arguments: &[TypeRef],
-    ) -> Result<Option<(FunctionId, Vec<TypeRef>)>, String> {
+        owner: &mut ProtocolOwnerLookup<'_>,
+    ) -> BoundMethodResult {
         if let Some(selector) = self.get_string(method)
             && let Some(qualified) = selector.strip_prefix(crate::receiver_methods::STATIC_PROTOCOL_PREFIX)
         {
@@ -2557,9 +2562,7 @@ impl VbcModule {
                     .and_then(|selected| selected.map(Some)
                         .ok_or_else(|| format!("no static implementation of `{selector}` for {receiver:?} and {application:?}")));
             }
-            if let Some(selected) = self.bound_static_protocol_method(receiver, method, argc, method_arguments)? {
-                return Ok(Some(selected));
-            }
+            return self.bound_static_protocol_method(receiver, selector, argc, method_arguments, owner);
         }
         // A source protocol owns its member even if another protocol on the
         // receiver has the same name. Legacy dyn:<type parameter> selectors
@@ -2587,7 +2590,7 @@ impl VbcModule {
                     let mut selected = None;
                     for &head in self.types.lookup_index().structural.get(&kind).into_iter().flatten() {
                         if let Some(candidate) = self.bound_protocol_candidate(
-                            head, &current, qualifier, member, argc, applied, method_arguments,
+                            head, &current, (qualifier, member), argc, applied, method_arguments, owner,
                         )? {
                             let function = self.get_function(candidate.0).ok_or_else(missing)?;
                             if function.parent_type != Some(head)
@@ -2604,7 +2607,7 @@ impl VbcModule {
                     selected
                 } else if let Some(head) = current.base_type_id() {
                     self.bound_protocol_candidate(
-                        head, &current, qualifier, member, argc, applied, method_arguments,
+                        head, &current, (qualifier, member), argc, applied, method_arguments, owner,
                     )?
                 } else {
                     None
@@ -2665,7 +2668,10 @@ impl VbcModule {
             self.object_member_application(object, method, application)?;
             return Ok(None);
         }
-        if let Some(selected) = self.bound_protocol_method(receiver, method, argc, application, method_arguments)? {
+        if let Some(selected) = self.bound_protocol_method(
+            receiver, method, argc, application, method_arguments,
+            &mut |head, qualifier, member, static_only| self.protocol_member_owner(head, qualifier, member, static_only),
+        )? {
             return Ok(Some(selected));
         }
         let specialized = self.receiver_specialization(receiver, method, argc)?;
@@ -2682,21 +2688,21 @@ impl VbcModule {
 
     /// Static members have no self parameter. Only the selected implementation's
     /// source receiver can bind its type parameters from a type application.
-    pub(crate) fn bound_static_protocol_method(
-        &self, receiver: &TypeRef, method: StringId, argc: u8, method_arguments: &[TypeRef],
-    ) -> Result<Option<(FunctionId, Vec<TypeRef>)>, String> {
-        let Some(selector) = self.get_string(method) else { return Ok(None) };
-        if !selector.starts_with(crate::receiver_methods::STATIC_PROTOCOL_PREFIX) { return Ok(None); }
+    fn bound_static_protocol_method(
+        &self, receiver: &TypeRef, selector: &str, argc: u8, method_arguments: &[TypeRef],
+        owner: &mut ProtocolOwnerLookup<'_>,
+    ) -> BoundMethodResult {
         let head = receiver.base_type_id().ok_or_else(||
             format!("static method `{selector}` requires a nominal receiver, found {receiver:?}"))?;
-        if self.header.version_minor >= crate::format::OPEN_PROTOCOL_IMPLEMENTATIONS_VERSION
-            && let Some((qualifier, name)) = selector.strip_prefix(crate::receiver_methods::STATIC_PROTOCOL_PREFIX)
-                .and_then(|member| member.rsplit_once('.'))
-            && self.protocol_member_owner(head, Some(qualifier), name, true)?.is_some_and(|(_, parameterized)| parameterized)
-        {
-            return Err(format!("static method `{selector}` requires its declared protocol application"));
-        }
-        let id = self.static_protocol_method(head, selector, argc)?
+        let id = self.static_protocol_method_with_owner(head, selector, argc, |qualifier, name| {
+            let selected = owner(head, qualifier, name, true)?;
+            if self.header.version_minor >= crate::format::OPEN_PROTOCOL_IMPLEMENTATIONS_VERSION
+                && selected.is_some_and(|(_, parameterized)| parameterized)
+            {
+                return Err(format!("static method `{selector}` requires its declared protocol application"));
+            }
+            Ok(selected)
+        })?
             .ok_or_else(|| format!("missing static method `{selector}` for {receiver:?}"))?;
         let function = self.get_function(id).ok_or_else(|| format!("missing static method {id:?}"))?;
         if function.explicit_type_param_ids.len() != method_arguments.len() {
@@ -2830,7 +2836,7 @@ impl VbcModule {
     /// implementations. A bare selector in an older image must be unambiguous.
     pub(crate) fn protocol_member_owner(
         &self, receiver: TypeId, qualifiers: Option<&str>, method: &str, static_only: bool,
-    ) -> Result<Option<(ProtocolId, bool)>, String> {
+    ) -> ProtocolOwnerResult {
         let rows = self.protocol_rows(receiver).ok_or_else(|| {
             let selector = qualifiers.map_or_else(|| method.to_owned(), |q| format!("{q}.{method}"));
             format!("protocol call has unknown receiver {receiver:?} for `{selector}`")
@@ -2869,6 +2875,15 @@ impl VbcModule {
     pub(crate) fn static_protocol_method(
         &self, receiver: TypeId, selector: &str, argc: u8,
     ) -> Result<Option<FunctionId>, String> {
+        self.static_protocol_method_with_owner(receiver, selector, argc, |qualifier, member| {
+            self.protocol_member_owner(receiver, qualifier, member, true)
+        })
+    }
+
+    fn static_protocol_method_with_owner(
+        &self, receiver: TypeId, selector: &str, argc: u8,
+        owner: impl FnOnce(Option<&str>, &str) -> ProtocolOwnerResult,
+    ) -> Result<Option<FunctionId>, String> {
         let (qualifier, member) = if let Some(token) = selector.strip_prefix(crate::receiver_methods::STATIC_PROTOCOL_PREFIX)
             .or_else(|| selector.strip_prefix("dyn:"))
         {
@@ -2884,7 +2899,7 @@ impl VbcModule {
             return Ok(None);
         }
         let missing = || format!("no static implementation of `{selector}` for {receiver:?}");
-        let Some((protocol, _)) = self.protocol_member_owner(receiver, qualifier, member, true)? else {
+        let Some((protocol, _)) = owner(qualifier, member)? else {
             return if qualifier.is_some() { Err(missing()) } else { Ok(None) };
         };
         let id = self.implementation_method(receiver, protocol, member, None)?.ok_or_else(missing)?;
