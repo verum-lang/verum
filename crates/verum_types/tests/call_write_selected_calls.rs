@@ -2,9 +2,13 @@
 use verum_ast::FileId;
 use verum_common::{List, Text};
 use verum_fast_parser::FastParser;
-use verum_types::TypeChecker;
+use verum_types::{TypeChecker, TypeError};
 
-fn errors(declarations: &str, caller: &str) -> List<Text> {
+fn inspect<T>(
+    declarations: &str,
+    caller: &str,
+    report: impl FnOnce(&str, &[&TypeError]) -> T,
+) -> T {
     let source = format!(
         "type Cell is {{ public pointer:&Int, public value:Int }}; {declarations} {caller}"
     );
@@ -23,11 +27,34 @@ fn errors(declarations: &str, caller: &str) -> List<Text> {
         }
     });
     errors.extend(checker.take_deferred_errors());
-    errors
-        .iter()
-        .chain(checker.diagnostic_sources())
-        .map(|e| e.to_string().into())
-        .collect()
+    let found: List<_> = errors.iter().chain(checker.diagnostic_sources()).collect();
+    report(&source, found.as_slice())
+}
+
+fn errors(declarations: &str, caller: &str) -> List<Text> {
+    inspect(declarations, caller, |_, found| {
+        found.iter().map(|e| e.to_string().into()).collect()
+    })
+}
+
+fn assert_opaque_write(declarations: &str, local: &str, incoming: &str) {
+    // The possible store of a local fails at the call, before the later read.
+    inspect(declarations, local, |source, found| {
+        assert!(found.iter().any(|error| matches!(error,
+            TypeError::DanglingReference { var, ref_span, .. }
+                if var == "local"
+                    && &source[ref_span.start as usize..ref_span.end as usize] == "&mut cell"
+        )), "{source}: {found:?}");
+    });
+    // An incoming loan lives long enough, but the write still lacks provenance.
+    inspect(declarations, incoming, |source, found| {
+        assert!(found.iter().any(|error| matches!(error,
+            TypeError::UnverifiedPayloadLoan { place, read_span, write_span }
+                if place == "cell"
+                    && &source[write_span.start as usize..write_span.end as usize] == "&mut cell"
+                    && &source[read_span.start as usize..read_span.end as usize] == "cell"
+        )), "{source}: {found:?}");
+    });
 }
 
 #[test]
@@ -93,20 +120,20 @@ fn a_selected_readonly_method_keeps_its_declared_receiver() {
 
 #[test]
 fn a_bodyless_function_is_not_a_source_result_contract() {
-    let found = errors(
+    assert_opaque_write(
         "fn selected(value:&Int)->Int; fn update(cell:&mut Cell, value:&Int) {cell.value=selected(value);}",
         "fn preserve(mut cell:Cell)->Cell {let local=4;update(&mut cell,&local);cell}",
+        "fn preserve(mut cell:Cell, input:&Int)->Cell {update(&mut cell,input);cell}",
     );
-    assert!(found.iter().any(|e| e.contains("cannot establish the lifetime")), "{found:?}");
 }
 
 #[test]
 fn a_callback_parameter_cannot_inherit_a_same_named_functions_body() {
-    let found = errors(
+    assert_opaque_write(
         "fn selected(value:&Int)->Int {73} fn update(cell:&mut Cell, value:&Int, selected:fn(&Int)->Int) {cell.value=selected(value);}",
         "fn preserve(mut cell:Cell, action:fn(&Int)->Int)->Cell {let local=4;update(&mut cell,&local,action);cell}",
+        "fn preserve(mut cell:Cell, input:&Int, action:fn(&Int)->Int)->Cell {update(&mut cell,input,action);cell}",
     );
-    assert!(found.iter().any(|e| e.contains("cannot establish the lifetime")), "{found:?}");
 }
 
 #[test]
@@ -129,11 +156,11 @@ fn a_selected_scalar_result_does_not_hide_owned_local_cleanup() {
 
 #[test]
 fn recursive_calls_do_not_create_an_unbounded_provenance_proof() {
-    let found = errors(
+    assert_opaque_write(
         "fn selected(value:&Int)->Int {selected(value)} fn update(cell:&mut Cell,value:&Int) {cell.value=selected(value);}",
         "fn preserve(mut cell:Cell)->Cell {let local=4;update(&mut cell,&local);cell}",
+        "fn preserve(mut cell:Cell, input:&Int)->Cell {update(&mut cell,input);cell}",
     );
-    assert!(found.iter().any(|e| e.contains("cannot establish the lifetime")), "{found:?}");
 }
 
 #[test]
