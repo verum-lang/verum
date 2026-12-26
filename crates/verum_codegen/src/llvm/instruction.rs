@@ -2793,13 +2793,14 @@ pub fn lower_instruction<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     instr: &Instruction,
 ) -> Result<()> {
-    lower_instruction_with_producers(ctx, instr, &[])
+    lower_instruction_with_producers(ctx, instr, &[], None)
 }
 
 pub(super) fn lower_instruction_with_producers<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     instr: &Instruction,
     reaching_callables: &[FunctionId],
+    bare_target: Option<FunctionId>,
 ) -> Result<()> {
     ctx.increment_instruction_count();
 
@@ -2812,7 +2813,17 @@ pub(super) fn lower_instruction_with_producers<'ctx>(
     } else {
         super::forward_tangents::Transfer::None
     };
-    if ctx.conditional_integer_inputs == [None; 2] {
+    if let Some(id) = bare_target {
+        // Keep all ordinary per-instruction bookkeeping. Only the dispatch
+        // decision differs: the constant already chose one declaration.
+        let Instruction::Call { dst, args, .. } = instr else {
+            return Err(LlvmLoweringError::internal("lost proven CallR site"));
+        };
+        let _ = ctx.take_pending_call_witness();
+        let target = ctx.vbc_module().and_then(|m| m.get_function(id))
+            .or_internal("lost proven CallR declaration")?;
+        emit_declared_call(ctx, *dst, args, target, None)?;
+    } else if ctx.conditional_integer_inputs == [None; 2] {
         lower_instruction_impl(ctx, instr, reaching_callables)?;
     } else {
         integer_width::lower(ctx, instr, reaching_callables)?;
@@ -10884,29 +10895,24 @@ fn load_returned_slot_address<'ctx>(
     callee_name: &str,
     dst: u16,
     value: BasicValueEnum<'ctx>,
+    selected: Option<&verum_vbc::module::FunctionDescriptor>,
 ) -> Result<(BasicValueEnum<'ctx>, ReturnedReference)> {
-    let kind = ctx
-        .vbc_module()
-        .and_then(|vbc| {
-            ctx.func_name_index()
-                .and_then(|ix| ix.find_by_name(callee_name))
-                .and_then(|entry| vbc.functions.get(entry.index))
-                .filter(|fd| !matches!(fd.return_type,
-                    TypeRef::Reference { tier: verum_vbc::types::CbgrTier::Tier2, .. }))
-                .and_then(|fd| fd.instructions.as_ref())
+    let kind = selected.or_else(|| {
+            let entry = ctx.func_name_index()?.find_by_name(callee_name)?;
+            ctx.vbc_module()?.functions.get(entry.index)
         })
+        .filter(|fd| !matches!(fd.return_type,
+            TypeRef::Reference { tier: verum_vbc::types::CbgrTier::Tier2, .. }))
+        .and_then(|fd| fd.instructions.as_ref())
         .map(|callee| returned_reference_kind(callee))
         .unwrap_or(ReturnedReference::None);
     let callee_hands_back_address = kind == ReturnedReference::SlotAddress;
     // A caller whose own body cannot be read keeps today's behaviour.
-    let wanted_here = ctx
-        .vbc_module()
-        .and_then(|vbc| {
-            ctx.func_name_index()
-                .and_then(|ix| ix.find_by_name(ctx.function_name().as_str()))
-                .and_then(|entry| vbc.functions.get(entry.index))
-                .and_then(|fd| fd.instructions.as_ref())
+    let wanted_here = ctx.vbc_body().or_else(|| {
+            let entry = ctx.func_name_index()?.find_by_name(ctx.function_name().as_str())?;
+            ctx.vbc_module()?.functions.get(entry.index)
         })
+        .and_then(|fd| fd.instructions.as_ref())
         .map(|here| {
             super::vbc_lowering::caller_slot_address_fate(
                 here,
@@ -14609,13 +14615,25 @@ fn lower_call<'ctx>(
     // A direct Call already selects a declaration by FunctionId. Its spelling
     // and receiver role do not authorize replacing the body with a hash helper.
     // Use the selected descriptor, including archive/band resolution above.
-    let llvm_fn = ctx.resolve_declared_function(func_desc)?;
+    emit_declared_call(ctx, dst, args, func_desc, Some(func_name))
+}
 
+/// Finish a selected call through the declaration ABI. Only a symbolic direct
+/// call can request legacy name hints; a proven register reference cannot.
+fn emit_declared_call<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    dst: Reg,
+    args: &verum_vbc::instruction::RegRange,
+    func_desc: &verum_vbc::module::FunctionDescriptor,
+    symbolic_name: Option<&str>,
+) -> Result<()> {
+    let llvm_fn = ctx.resolve_declared_function(func_desc)?;
     let (llvm_fn, arg_vals, native_arguments) = declared_call_arguments(ctx, llvm_fn, func_desc, args)?;
     let call_site = ctx
         .builder()
         .build_call(llvm_fn, &arg_vals, "call_result")
         .or_llvm_err()?;
+    call_site.set_call_convention(llvm_fn.get_call_conventions());
     let native_receipt = ctx.record_native_call(dst.0, call_site, native_arguments);
     if call_site.try_as_basic_value().basic().is_none() {
         ctx.finish_native_call(native_receipt, None, super::native_call::ResultView::Word);
@@ -14633,7 +14651,8 @@ fn lower_call<'ctx>(
         // of the same shape (`key_id_to_text(k) -> &Text { &k.0 }`).
         let raw_return = ret_val;
         let (ret_val, ret_ref_kind) =
-            load_returned_slot_address(ctx, &func_name, dst.0, ret_val)?;
+            load_returned_slot_address(ctx, symbolic_name.unwrap_or("<CallR>"), dst.0, ret_val,
+                Some(func_desc))?;
         ctx.finish_native_call(native_receipt, Some(ret_val),
             if ret_val == raw_return { super::native_call::ResultView::Word }
             else { super::native_call::ResultView::LoadedSlot });
@@ -14665,54 +14684,10 @@ fn lower_call<'ctx>(
                 }
             }
         }
-        // Name-based fallback: VBC may assign non-semantic TypeIds to
-        // compiled stdlib types, so mark_register_from_return_type misses
-        // them. Detect from function name prefix as fallback.
-        //
-
-        // Only apply when the return type is actually the container itself.
-        // Methods like `Set.iter -> SetIter<T>` or `List.to_set -> Set<T>` have
-        // a DIFFERENT nominal return type already tracked by
-        // mark_register_from_return_type; overwriting breaks downstream dispatch.
-        let ret_type_name = ctx.get_obj_register_type(dst.0).map(|s| s.to_string());
-        let fallback_ok = |container: &str| -> bool {
-            match ret_type_name.as_deref() {
-                None => true,
-                Some(n) => n == container,
-            }
-        };
-        for wkt in [WKT::Deque, WKT::Map, WKT::Set] {
-            let prefix = wkt.as_str();
-            if (func_name.starts_with(&format!("{}.", prefix))
-                || func_name.starts_with(&format!("{}<", prefix)))
-                && fallback_ok(prefix)
-            {
-                wkt.mark_register(ctx, dst.0);
-                ctx.set_obj_register_type(dst.0, prefix.to_string());
-                break;
-            }
+        if let Some(func_name) = symbolic_name {
+            mark_legacy_container_result(ctx, dst, func_name);
         }
-        if func_name.starts_with("BTreeMap.") || func_name.starts_with("BTreeMap<") {
-            if fallback_ok("BTreeMap") && !ctx.is_btreemap_register(dst.0) {
-                ctx.mark_btreemap_register(dst.0);
-                ctx.set_obj_register_type(dst.0, "BTreeMap".to_string());
-            }
-        }
-        if func_name.starts_with("BTreeSet.") || func_name.starts_with("BTreeSet<") {
-            if fallback_ok("BTreeSet") && !ctx.is_btreeset_register(dst.0) {
-                ctx.mark_btreeset_register(dst.0);
-                ctx.set_obj_register_type(dst.0, "BTreeSet".to_string());
-            }
-        }
-        if func_name.starts_with("BinaryHeap.") || func_name.starts_with("BinaryHeap<") {
-            if fallback_ok("BinaryHeap") && !ctx.is_binaryheap_register(dst.0) {
-                ctx.mark_binaryheap_register(dst.0);
-                ctx.set_obj_register_type(dst.0, "BinaryHeap".to_string());
-            }
-        }
-        // Last resort: carried RETNAME → obj-type (user records/variants
-        // whose structural return type degraded to the PTR carrier).
-        mark_call_result_from_retname(ctx, dst.0, func_name);
+        mark_call_result_from_retname(ctx, dst.0, symbolic_name.unwrap_or("<CallR>"), Some(func_desc));
     } else {
         // Void return — store unit
         let unit_type = ctx.types().context().struct_type(&[], false);
@@ -14750,6 +14725,54 @@ fn lower_call<'ctx>(
         }
     }
     Ok(())
+}
+
+fn mark_legacy_container_result(ctx: &mut FunctionContext<'_, '_>, dst: Reg, func_name: &str) {
+    // Name-based fallback: VBC may assign non-semantic TypeIds to
+    // compiled stdlib types, so mark_register_from_return_type misses
+    // them. Detect from function name prefix as fallback.
+    //
+
+    // Only apply when the return type is actually the container itself.
+    // Methods like `Set.iter -> SetIter<T>` or `List.to_set -> Set<T>` have
+    // a DIFFERENT nominal return type already tracked by
+    // mark_register_from_return_type; overwriting breaks downstream dispatch.
+    let ret_type_name = ctx.get_obj_register_type(dst.0).map(|s| s.to_string());
+    let fallback_ok = |container: &str| -> bool {
+        match ret_type_name.as_deref() {
+            None => true,
+            Some(n) => n == container,
+        }
+    };
+    for wkt in [WKT::Deque, WKT::Map, WKT::Set] {
+        let prefix = wkt.as_str();
+        if (func_name.starts_with(&format!("{}.", prefix))
+            || func_name.starts_with(&format!("{}<", prefix)))
+            && fallback_ok(prefix)
+        {
+            wkt.mark_register(ctx, dst.0);
+            ctx.set_obj_register_type(dst.0, prefix.to_string());
+            break;
+        }
+    }
+    if func_name.starts_with("BTreeMap.") || func_name.starts_with("BTreeMap<") {
+        if fallback_ok("BTreeMap") && !ctx.is_btreemap_register(dst.0) {
+            ctx.mark_btreemap_register(dst.0);
+            ctx.set_obj_register_type(dst.0, "BTreeMap".to_string());
+        }
+    }
+    if func_name.starts_with("BTreeSet.") || func_name.starts_with("BTreeSet<") {
+        if fallback_ok("BTreeSet") && !ctx.is_btreeset_register(dst.0) {
+            ctx.mark_btreeset_register(dst.0);
+            ctx.set_obj_register_type(dst.0, "BTreeSet".to_string());
+        }
+    }
+    if func_name.starts_with("BinaryHeap.") || func_name.starts_with("BinaryHeap<") {
+        if fallback_ok("BinaryHeap") && !ctx.is_binaryheap_register(dst.0) {
+            ctx.mark_binaryheap_register(dst.0);
+            ctx.set_obj_register_type(dst.0, "BinaryHeap".to_string());
+        }
+    }
 }
 
 /// ITER-ADAPTER-EAGER-AOT-1 / COLLECT-DRAIN-AOT-1 — resolve a register's
@@ -21288,7 +21311,7 @@ fn lower_selected_method<'ctx>(
                 .flatten();
             let raw_normalized = normalized;
             let (normalized, ret_ref_kind) =
-                load_returned_slot_address(ctx, &func_name, dst.0, normalized)?;
+                load_returned_slot_address(ctx, &func_name, dst.0, normalized, None)?;
             ctx.finish_native_call(native_receipt, Some(normalized),
                 if normalized == raw_normalized { super::native_call::ResultView::Word }
                 else { super::native_call::ResultView::LoadedSlot });
@@ -21493,7 +21516,7 @@ fn lower_selected_method<'ctx>(
             }
             // Last resort: carried RETNAME → obj-type (user records/variants
             // whose structural return type degraded to the PTR carrier).
-            mark_call_result_from_retname(ctx, dst.0, &func_name);
+            mark_call_result_from_retname(ctx, dst.0, &func_name, None);
         }
         // as_bytes() returns a slice {ptr, len} — mark for GetE/Len
         if bare_method == "as_bytes" {
@@ -38710,6 +38733,7 @@ fn mark_call_result_from_retname<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     dst: u16,
     resolved_fn_name: &str,
+    selected: Option<&verum_vbc::module::FunctionDescriptor>,
 ) {
     // THE GUARD REPORTS ITSELF. This early return used to be silent and
     // sat BEFORE the trace below, so "already marked, nothing to do" and
@@ -38750,17 +38774,10 @@ fn mark_call_result_from_retname<'ctx>(
         return;
     }
     let found = ctx.vbc_module().and_then(|m| {
-        m.functions
-            .iter()
-            .find(|f| {
-                m.get_string(f.name)
-                    .map(|n| n == resolved_fn_name)
-                    .unwrap_or(false)
-            })
-            .map(|f| {
-                f.return_type_name
-                    .and_then(|sid| m.strings.get(sid).map(|s| s.to_string()))
-            })
+        let declaration = selected.or_else(|| m.functions.iter()
+            .find(|f| m.get_string(f.name) == Some(resolved_fn_name)))?;
+        Some(declaration.return_type_name
+            .and_then(|sid| m.strings.get(sid).map(|s| s.to_string())))
     });
     if std::env::var("VERUM_TRACE_RETMARK").is_ok() {
         eprintln!(

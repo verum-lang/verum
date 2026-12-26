@@ -743,6 +743,13 @@ fn initialize_parameter_register<'ctx>(
     Ok(())
 }
 
+/// The native coroutine adapter replaces these forward declarations. They
+/// cannot also serve as independently selected bare function bodies.
+fn generator_forward(name: &str, instructions: usize, parameters: u32) -> bool {
+    instructions <= 1 && parameters == 1 && matches!(name,
+        "Generator.next" | "Generator.has_next" | "Generator.close" | "Generator.collect")
+}
+
 /// Map VBC CallingConvention to LLVM calling convention ID.
 fn to_llvm_calling_convention(cc: &CallingConvention) -> u32 {
     use llvm_calling_conventions::*;
@@ -2881,16 +2888,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 .strings
                 .get(vbc_func.descriptor.name)
                 .unwrap_or("");
-            if vbc_func.instructions.len() <= 1
-                && matches!(
-                    fname,
-                    "Generator.next"
-                        | "Generator.has_next"
-                        | "Generator.close"
-                        | "Generator.collect"
-                )
-                && llvm_fn.count_params() == 1
-            {
+            if generator_forward(fname, vbc_func.instructions.len(), llvm_fn.count_params()) {
                 self.emit_builtin_generator_method_body(llvm_fn, fname)?;
                 return Ok(());
             }
@@ -4385,7 +4383,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                         }
                         Instruction::Call { dst, func_id, .. } => {
                             // Track function return types so AsVar can propagate inner types
-                            if let Some(func) = vbc_module.functions.get(*func_id as usize) {
+                            if let Ok(func) = ctx.resolve_call_declaration(*func_id) {
                                 let ret = &func.return_type;
                                 if !matches!(ret, TypeRef::Concrete(tid) if *tid == TypeId::UNIT || *tid == TypeId::INT || *tid == TypeId::FLOAT || *tid == TypeId::BOOL)
                                 {
@@ -4569,9 +4567,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                             }
                         }
                         Instruction::Call { dst, func_id, .. } => {
-                            if let Some(func) =
-                                vbc_module.get_function(verum_vbc::module::FunctionId(*func_id))
-                            {
+                            if let Ok(func) = ctx.resolve_call_declaration(*func_id) {
                                 let ret = func.return_type.clone();
                                 let is_list = matches!(&ret,
                                     TypeRef::Concrete(tid) if *tid == TypeId::LIST)
@@ -4945,10 +4941,6 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             // Branches, cleanup and TryBegin bypass the ordinary instruction
             // lowerer. Count once here after dead-block filtering, before any
             // implementation can call another VBC function or transfer control.
-            if !bare_sites.is_empty() && bare_sites.contains(&instr_idx) {
-                // A raw call consumes a pending witness without applying it.
-                let _ = ctx.take_pending_call_witness();
-            }
             ctx.execution_counters.tick(&ctx, instr)?;
             ctx.scalar_input = scalar_inputs.get(&instr_idx).copied();
             let integer_inputs = integer_word_inputs.get(&instr_idx).copied().unwrap_or_default();
@@ -5190,7 +5182,8 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                         type_tests.emit_throw_type(instr_idx, &ctx, *error)?;
                     }
                     ctx.emitting_unwind_cleanup = pending_cleanup.map(|_| ctx.llvm_context().bool_type().const_int(1, false));
-                    lower_instruction_with_producers(&mut ctx, instr, &reaching_callables)?;
+                    let bare_target = bare_sites.get(&instr_idx).copied();
+                    lower_instruction_with_producers(&mut ctx, instr, &reaching_callables, bare_target)?;
                     ctx.emitting_unwind_cleanup = None;
                     type_tests.record(instr_idx, &ctx)?;
 

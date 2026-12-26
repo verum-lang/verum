@@ -4,7 +4,9 @@ use super::InstructionFlow;
 use crate::llvm::{LlvmLoweringError, Result, context::FunctionContext};
 use verum_common::{Map, Set};
 use verum_vbc::{
-    ConstId, FunctionId, Instruction as I, Reg, instruction::RegRange, module::Constant,
+    ConstId, FunctionId, Instruction as I, Reg,
+    instruction::RegRange,
+    module::{CallingConvention, Constant},
 };
 
 impl InstructionFlow {
@@ -12,10 +14,10 @@ impl InstructionFlow {
         &self,
         ctx: &FunctionContext<'_, '_>,
         body: &mut [I],
-    ) -> Result<Set<usize>> {
-        let mut sites = Set::new();
+    ) -> Result<Map<usize, FunctionId>> {
+        let mut targets = Map::new();
         if !body.iter().any(|op| matches!(op, I::CallR { .. })) {
-            return Ok(sites);
+            return Ok(targets);
         }
         let module = ctx
             .vbc_module()
@@ -25,7 +27,6 @@ impl InstructionFlow {
             .iter()
             .filter_map(super::callable::borrowed_slot)
             .collect();
-        let mut targets = Map::new();
         type Facts = Map<Reg, FunctionId>;
         self.propagate(
             body,
@@ -132,6 +133,12 @@ impl InstructionFlow {
             {
                 return Err(refuse("target requires a bare monomorphic body"));
             }
+            if matches!(
+                target.calling_convention,
+                CallingConvention::Interrupt | CallingConvention::Naked
+            ) {
+                return Err(refuse("target has no ordinary calling convention"));
+            }
             if target.arity() != usize::from(argc) || target.register_count < u16::from(argc) {
                 return Err(refuse("argument count or frame differs from the target"));
             }
@@ -150,14 +157,20 @@ impl InstructionFlow {
             if native.count_params() != u32::from(argc) {
                 return Err(refuse("argument count differs from the native declaration"));
             }
+            if super::super::generator_forward(
+                module.get_string(target.name).unwrap_or_default(),
+                target.instructions.as_ref().map_or(0, |ops| ops.len()),
+                native.count_params(),
+            ) {
+                return Err(refuse("generator forward has no independent bare body"));
+            }
             let start = if argc == 0 { Reg(0) } else { Reg(func.0 + 1) };
             *op = I::Call {
                 dst,
                 func_id,
                 args: RegRange::new(start, argc),
             };
-            sites.insert(pc);
         }
-        Ok(sites)
+        Ok(targets)
     }
 }

@@ -6,7 +6,7 @@ use verum_vbc::{
     FunctionDescriptor, FunctionId, Instruction as I, Reg, TypeId, TypeRef, VbcModule,
     bytecode::encode_instruction,
     instruction::RegRange,
-    module::{Constant, ParamDescriptor},
+    module::{CallingConvention, Constant, ParamDescriptor},
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -101,6 +101,11 @@ fn moved_bare_reference_calls_the_declared_body_with_the_adjacent_argument() {
             value: 0,
         },
     ]);
+    assert_probe(module);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_probe(module: VbcModule) {
     let mut vm =
         verum_vbc::interpreter::Interpreter::try_new_validated(module.clone().into()).unwrap();
     assert_eq!(
@@ -115,6 +120,85 @@ fn moved_bare_reference_calls_the_declared_body_with_the_adjacent_argument() {
         };
         assert_eq!(result, 73);
     });
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn an_ordinary_function_constant_cannot_become_a_math_intrinsic_by_name() {
+    let mut module = image([load(0)]);
+    module.functions[0].name = module.intern_string("ilog2");
+    assert_probe(module);
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn an_ordinary_function_constant_cannot_become_a_pointer_builtin_by_name() {
+    let mut module = image([load(0)]);
+    module.functions[0].name = module.intern_string("null_ptr");
+    assert_probe(module);
+}
+
+#[test]
+fn a_bare_call_preserves_the_selected_native_convention() {
+    let mut module = image([load(0)]);
+    module.functions[0].calling_convention = CallingConvention::Win64;
+    let context = Context::create();
+    let mut native = VbcToLlvmLowering::new(&context, LoweringConfig::debug("callr"));
+    native.lower_module(&module).unwrap();
+    let ir = native
+        .module()
+        .get_function("probe")
+        .unwrap()
+        .print_to_string()
+        .to_string();
+    assert!(ir.contains("call win64cc i64 @identity("), "{ir}");
+    for convention in [CallingConvention::Naked, CallingConvention::Interrupt] {
+        module.functions[0].calling_convention = convention;
+        reject(module.clone(), "ordinary calling convention");
+    }
+}
+
+#[test]
+fn a_generated_runtime_body_cannot_replace_a_bare_reference() {
+    let mut module = image([load(0)]);
+    module.functions[0].name = module.intern_string("Generator.next");
+    reject(module, "generator forward");
+}
+
+#[test]
+fn a_same_named_sibling_cannot_supply_a_slot_address_for_an_integer_return() {
+    // Check the decoded lowering input only. Never run a speculative load.
+    let mut module = image([load(1)]);
+    module.functions[1].name = module.functions[0].name;
+    module.functions[0].register_count = 2;
+    module.functions[0].instructions = Some(vec![
+        I::CbgrExtended {
+            sub_op: verum_vbc::instruction::CbgrSubOpcode::RefField.to_byte(),
+            operands: vec![1, 0, 0],
+        },
+        I::Ret { value: Reg(1) },
+    ]);
+    let caller = module.functions[2].instructions.as_mut().unwrap();
+    caller.insert(
+        caller.len() - 1,
+        I::LoadI {
+            dst: Reg(0),
+            value: 0,
+        },
+    );
+    let context = Context::create();
+    let mut native = VbcToLlvmLowering::new(&context, LoweringConfig::debug("callr"));
+    native.lower_module(&module).unwrap();
+    let ir = native
+        .module()
+        .get_function("probe")
+        .unwrap()
+        .print_to_string()
+        .to_string();
+    assert!(
+        !ir.contains("ret_slot_load") && ir.contains("call i64 @identity"),
+        "{ir}"
+    );
 }
 
 fn diamond(right: I) -> VbcModule {
