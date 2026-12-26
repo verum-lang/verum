@@ -7,7 +7,7 @@ use verum_vbc::{
     instruction::{BinaryIntOp, Reg, RegRange},
     interpreter::{
         DebugControl, DebugRunOutcome, Interpreter, InterpreterError, autodiff::TensorId,
-        dispatch_loop_debug,
+        dispatch_loop_debug, dispatch_loop_table,
     },
     module::{FunctionDescriptor, ParamDescriptor},
     types::{StringId, TypeId, TypeRef},
@@ -111,6 +111,36 @@ fn compact_wide_and_growing_frames_match_recording_and_preserve_accounting() {
             assert_eq!((stats.instructions, stats.calls, stats.returns), (9, 2, 3));
             assert_eq!(vm.state.global_instruction_count, 9);
             assert_eq!(vm.state.registers.top(), 0);
+        }
+    }
+}
+
+#[test]
+fn frame_validation_identifies_the_missing_callee_before_its_caller() {
+    for debug in [false, true] {
+        for (callee, expected) in [(99, 99), (1, 98)] {
+            let mut vm = Interpreter::try_new_validated(program(Reg(1), 1, 3).into()).unwrap();
+            let state = &mut vm.state;
+            for id in [98, callee] {
+                state
+                    .call_stack
+                    .push_frame(FunctionId(id), 3, 0, Reg(0))
+                    .unwrap();
+                state.registers.push_frame(3);
+            }
+            let result = if debug {
+                dispatch_loop_debug(state, |_, _, _| panic!("executed an invalid frame"))
+                    .map(|_| ())
+            } else {
+                dispatch_loop_table(state).map(|_| ())
+            };
+            assert!(matches!(
+                result,
+                Err(InterpreterError::FunctionNotFound(FunctionId(id))) if id == expected
+            ));
+            // The normal loop charges a dispatch attempt before validating
+            // the frame. Neither loop may fetch or advance the first opcode.
+            assert_eq!(state.call_stack.current().unwrap().pc, 0);
         }
     }
 }

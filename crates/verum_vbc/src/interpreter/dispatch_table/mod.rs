@@ -1326,12 +1326,12 @@ fn validate_frame_parameter_convention(state: &mut InterpreterState) -> Interpre
         let callee = state
             .module
             .get_function(frame.function)
-            .ok_or(InterpreterError::FunctionNotFound(frame.function))?;
+            .ok_or_else(|| InterpreterError::FunctionNotFound(frame.function))?;
         let validity = if let Some(parent) = state.call_stack.parent() {
             let caller = state
                 .module
                 .get_function(parent.function)
-                .ok_or(InterpreterError::FunctionNotFound(parent.function))?;
+                .ok_or_else(|| InterpreterError::FunctionNotFound(parent.function))?;
             state.module.validate_parameter_call(caller, callee)
         } else {
             crate::parameter_convention::validate_body(callee)
