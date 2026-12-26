@@ -1659,19 +1659,12 @@ enum Commands {
         #[clap(long)]
         epsilon: bool,
 
- /// Project the @framework markers to their MSFS coordinate
- /// (Framework, ν, τ). Reads the same source as
- /// `--framework-axioms` and additionally annotates each
- /// framework with its Diakrisis ν-rank and intensional flag.
- ///
- /// the per-theorem coord audit is
- /// **default-on**; the behaviour is stated in full below rather than
- /// cited, because the document that citation named is not in this
- /// repository.
- /// Bare `verum audit` runs dependency-audit + coord-audit
- /// together; pass `--no-coord` to skip the coord pass.
- /// `--coord` (this flag) keeps its legacy meaning of
- /// "coord-only" mode (skips dependency audit).
+        /// Report framework labels, their maximum, and the contribution of
+        /// @verify. Unknown frameworks and meta-classifiers have no numeric
+        /// label. A label does not prove the minimum depth of a judgment.
+        ///
+        /// Bare `verum audit` includes this report unless --no-coord is set.
+        /// Use --coord alone to skip the dependency audit. JSON schema 3.
         #[clap(long)]
         coord: bool,
 
@@ -1768,15 +1761,10 @@ enum Commands {
         #[clap(long)]
         coherent: bool,
 
- /// Coord-consistency audit (M4.B): walks every public
- /// theorem / axiom and validates the (Fw, ν, τ) supremum
- /// invariant — every theorem's inferred coordinate must
- /// be ≥ max(cited frameworks' coordinates). Flags
- /// `missing-framework` violations (theorem has `@verify(...)`
- /// but no `@framework(...)` citation). Mirrors V8.1 #232's
- /// kernel-side `check_coord_cite` at corpus-audit time.
- /// Schema_v=1 JSON to `audit-reports/coord-consistency.json`;
- /// non-zero exit on any missing-framework violation.
+        /// Classify declared framework labels and verification annotations.
+        /// Unclassified citations are counted separately. A declaration
+        /// with @verify but no @framework citation fails the audit.
+        /// This is a metadata check. JSON schema 2.
         #[clap(long)]
         coord_consistency: bool,
 

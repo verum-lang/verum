@@ -578,7 +578,7 @@ pub fn audit_framework_axioms_with_format(format: AuditFormat) -> Result<()> {
         return Ok(());
     }
 
-    let mut by_framework: BTreeMap<Text, Vec<FrameworkUsage>> = BTreeMap::new();
+    let mut by_framework: BTreeMap<Text, List<FrameworkUsage>> = BTreeMap::new();
     let mut malformed: Vec<(PathBuf, Text)> = Vec::new();
     let mut parsed_files = 0usize;
     let mut skipped_files = 0usize;
@@ -690,7 +690,7 @@ pub fn audit_framework_conflicts_with_format(format: AuditFormat) -> Result<()> 
  // Collect distinct corpora from every @framework(corpus, "...")
  // marker in the project. We reuse the framework-axioms walker
  // here (its by_framework BTreeMap key IS the corpus name).
-    let mut by_framework: BTreeMap<Text, Vec<FrameworkUsage>> = BTreeMap::new();
+    let mut by_framework: BTreeMap<Text, List<FrameworkUsage>> = BTreeMap::new();
     let mut malformed: Vec<(PathBuf, Text)> = Vec::new();
     let mut parsed_files = 0usize;
     let mut skipped_files = 0usize;
@@ -1495,7 +1495,7 @@ pub fn audit_kernel_rules(format: AuditFormat) -> Result<()> {
 fn print_framework_report_json(
     parsed_files: usize,
     skipped_files: usize,
-    by_framework: &BTreeMap<Text, Vec<FrameworkUsage>>,
+    by_framework: &BTreeMap<Text, List<FrameworkUsage>>,
     malformed: &[(PathBuf, Text)],
 ) {
     let mut out = String::from("{\n");
@@ -1827,7 +1827,7 @@ fn collect_framework_markers_from(
     kind_label: &'static str,
     item_name: &Text,
     rel_path: &Path,
-    by_framework: &mut BTreeMap<Text, Vec<FrameworkUsage>>,
+    by_framework: &mut BTreeMap<Text, List<FrameworkUsage>>,
     malformed: &mut Vec<(PathBuf, Text)>,
 ) {
     for attr in attrs.iter() {
@@ -1856,7 +1856,7 @@ fn collect_framework_markers_from(
 fn print_framework_report(
     parsed_files: usize,
     skipped_files: usize,
-    by_framework: &BTreeMap<Text, Vec<FrameworkUsage>>,
+    by_framework: &BTreeMap<Text, List<FrameworkUsage>>,
     malformed: &[(PathBuf, Text)],
 ) {
     println!();
@@ -4890,7 +4890,7 @@ pub fn audit_ladder_monotonicity_with_format(format: AuditFormat) -> Result<()> 
                     _ => continue,
                 };
 
-            let Some(strategy_label) = strictest_verify_strategy(&item.attributes, decl_attrs)
+            let Some(strategy_label) = strictest_verify_strategy(&item.attributes, decl_attrs, abs_path)?
             else {
                 continue;
             };
@@ -5121,7 +5121,7 @@ fn audit_cross_format_roundtrip_inner(
                     _ => continue,
                 };
             let has_proof = proof_body.is_some();
-            let declared_strategy = strictest_verify_strategy(&item.attributes, decl_attrs)
+            let declared_strategy = strictest_verify_strategy(&item.attributes, decl_attrs, abs_path)?
                 .map(|t| t.as_str().to_string());
  // Render the proposition's source text via the AST
  // pretty-printer so the foreign-tool comment carries
@@ -5844,7 +5844,7 @@ pub fn audit_signatures_with_format(format: AuditFormat) -> Result<()> {
                     _ => continue,
                 };
             let has_proof = proof_body.is_some();
-            let declared_strategy = strictest_verify_strategy(&item.attributes, decl_attrs)
+            let declared_strategy = strictest_verify_strategy(&item.attributes, decl_attrs, abs_path)?
                 .map(|t| t.as_str().to_string());
             let proposition_text = verum_ast::pretty::format_expr(proposition_expr).to_string();
  // **Bug fix**: the signatures gate must construct
@@ -7723,21 +7723,8 @@ fn print_epsilon_report_json(
 // MSFS-coord audit — `verum audit --coord` (Phase 5 E4)
 //
 
-// Walks the same `@framework(name, "citation")` markers that `--framework-
-// axioms` enumerates, and projects each unique framework to its MSFS
-// coordinate (Framework, ν, τ). The (ν, τ) lookup mirrors
-// `core.theory_interop.coord::coord_of` for the standard six-pack — when
-// they drift, this is the canonical source for the CLI surface.
-// =============================================================================
-
-/// (ordinal, tau) for a known framework name. Mirrors
-/// `core/theory_interop/coord.vr::known_ordinal` + `known_tau`. Unknown
-/// frameworks get (0, true) — the same fall-through the stdlib uses.
-/// Cantor-normal-form prefix below ε_0: every ordinal we emit lives in
-/// the (omega_coefficient, finite_offset) shape — same encoding as
-/// `core.theory_interop.coord::Ordinal` (single source of truth between
-/// stdlib + CLI). Comparison is lex on the pair; rendering uses Unicode
-/// `ω` so reports match the spec verbatim.
+// These are labels on declarations. They do not measure a minimal derivation.
+// The catalogue is generated from core.theory_interop.coord at build time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CliOrdinal {
     omega_coeff: u32,
@@ -7745,25 +7732,6 @@ pub(crate) struct CliOrdinal {
 }
 
 impl CliOrdinal {
-    const fn finite(n: u32) -> Self {
-        Self {
-            omega_coeff: 0,
-            finite_offset: n,
-        }
-    }
-    const fn omega() -> Self {
-        Self {
-            omega_coeff: 1,
-            finite_offset: 0,
-        }
-    }
-    const fn omega_plus(k: u32) -> Self {
-        Self {
-            omega_coeff: 1,
-            finite_offset: k,
-        }
-    }
-
     fn render(&self) -> String {
         if self.omega_coeff == 0 {
             return self.finite_offset.to_string();
@@ -7780,10 +7748,10 @@ impl CliOrdinal {
         }
     }
 
- /// lex ordering on (omega_coeff, finite_offset).
- /// Mirrors `verum_kernel::OrdinalDepth::lt` exactly so the
- /// CLI side produces identical results to the kernel for any
- /// shared ordinal pair.
+    /// lex ordering on (omega_coeff, finite_offset).
+    /// Mirrors `verum_kernel::OrdinalDepth::lt` exactly so the
+    /// CLI side produces identical results to the kernel for any
+    /// shared ordinal pair.
     fn lt(&self, other: &Self) -> bool {
         if self.omega_coeff < other.omega_coeff {
             return true;
@@ -7795,24 +7763,32 @@ impl CliOrdinal {
     }
 }
 
-/// (ν, τ) lookup for the standard six-pack + neutral Actic. Mirrors
-/// `core/theory_interop/coord.vr::known_ordinal` + `known_tau` — when
-/// the two drift, the .vr table is the authoritative source. ν-values
-/// are transfinite ordinals below ε_0 (lex-encoded); the previous
-/// flat-Int collapse silently dropped the ω-stratum used by lurie_htt
-/// / schreiber_dcct / baez_dolan.
-fn msfs_lookup(framework_name: &str) -> (CliOrdinal, bool) {
-    match framework_name {
-        "actic.raw" => (CliOrdinal::finite(0), false),
-        "lurie_htt" => (CliOrdinal::omega(), true),
-        "schreiber_dcct" => (CliOrdinal::omega_plus(2), true),
-        "connes_reconstruction" => (CliOrdinal::omega(), false),
-        "petz_classification" => (CliOrdinal::finite(2), false),
-        "arnold_catastrophe" => (CliOrdinal::finite(2), true),
-        "baez_dolan" => (CliOrdinal::omega_plus(1), true),
-        "owl2_fs" => (CliOrdinal::finite(1), true),
-        _ => (CliOrdinal::finite(0), true),
+#[derive(Debug, Clone, Copy)]
+enum Coordinate {
+    Catalogue(CliOrdinal, bool),
+    MetaClassifier,
+    Unregistered,
+}
+
+impl Coordinate {
+    fn label(self) -> verum_common::Maybe<(CliOrdinal, bool)> {
+        match self {
+            Self::Catalogue(ord, tau) => Some((ord, tau)),
+            Self::MetaClassifier | Self::Unregistered => None,
+        }
     }
+
+    fn origin(self) -> &'static str {
+        match self {
+            Self::Catalogue(..) => "catalogue",
+            Self::MetaClassifier => "meta_classifier",
+            Self::Unregistered => "unregistered",
+        }
+    }
+}
+
+fn msfs_lookup(framework_name: &str) -> Coordinate {
+    include!(concat!(env!("OUT_DIR"), "/coordinates.rs"))
 }
 
 /// Legacy entry — defaults to plain output.
@@ -7823,31 +7799,34 @@ pub fn audit_coord() -> Result<()> {
 /// Entry-point for `verum audit --coord [--format FORMAT]`.
 pub fn audit_coord_with_format(format: AuditFormat) -> Result<()> {
     if matches!(format, AuditFormat::Plain) {
-        ui::step("Computing MSFS coordinate (Framework, ν, τ) per theorem");
+        ui::step("Reading framework declarations and dependency labels");
     }
 
+    let report = collect_coordinates()?;
+    match format {
+        AuditFormat::Plain => print_coord_report(&report),
+        AuditFormat::Json => print_coord_report_json(&report),
+    }
+    Ok(())
+}
+
+type DeclarationKey = (PathBuf, Text, &'static str);
+
+#[derive(Default)]
+struct CoordinateAudit {
+    parsed_files: usize,
+    skipped_files: usize,
+    by_framework: BTreeMap<Text, List<FrameworkUsage>>,
+    per_theorem: List<PerTheoremCoord>,
+    missing: List<DeclarationKey>,
+    invalid_verify: List<InvalidVerification>,
+    malformed: List<(PathBuf, Text)>,
+}
+
+fn collect_coordinates() -> Result<CoordinateAudit> {
     let manifest_dir = Manifest::find_manifest_dir()?;
     let vr_files = discover_vr_files(&manifest_dir);
-
-    if vr_files.is_empty() {
-        ui::warn("No .vr files found under the current project.");
-        return Ok(());
-    }
-
- // Re-use the framework collector so OC and coord audits read from one
- // ground truth.
-    let mut by_framework: BTreeMap<Text, Vec<FrameworkUsage>> = BTreeMap::new();
-    let mut malformed: Vec<(PathBuf, Text)> = Vec::new();
- // Per-item @verify(...) strategy. The strategy lifts the framework's
- // ν-coordinate per VVA §2.3 (`runtime` ↦ 0 / `static` ↦ 1 / `fast` ↦ 2 /
- // `formal` ↦ ω / `proof` ↦ ω+1 / `thorough` ↦ ω·2 / `reliable` ↦ ω·2+1 /
- // `certified` ↦ ω·2+2 / `synthesize` ↦ ≤ω·3+1). Theorem-level ν is
- // max(framework_nu, verify_nu); without `@verify(...)` we project to
- // the framework's bare ν (axiom-postulated case).
-    let mut verify_by_item: BTreeMap<(PathBuf, Text, &'static str), Text> = BTreeMap::new();
-    let mut parsed_files = 0usize;
-    let mut skipped_files = 0usize;
-
+    let mut report = CoordinateAudit::default();
     for abs_path in &vr_files {
         let rel_path = abs_path
             .strip_prefix(&manifest_dir)
@@ -7856,11 +7835,11 @@ pub fn audit_coord_with_format(format: AuditFormat) -> Result<()> {
         let module = match parse_file_for_audit(abs_path) {
             Ok(m) => m,
             Err(_) => {
-                skipped_files += 1;
+                report.skipped_files += 1;
                 continue;
             }
         };
-        parsed_files += 1;
+        report.parsed_files += 1;
 
         for item in &module.items {
             let (kind_label, item_name, decl_attrs): (
@@ -7876,129 +7855,169 @@ pub fn audit_coord_with_format(format: AuditFormat) -> Result<()> {
                 ItemKind::Axiom(decl) => ("axiom", decl.name.name.clone(), &decl.attributes),
                 _ => continue,
             };
-            collect_framework_markers_from(
-                &item.attributes,
-                kind_label,
-                &item_name,
-                &rel_path,
-                &mut by_framework,
-                &mut malformed,
-            );
-            collect_framework_markers_from(
-                decl_attrs,
-                kind_label,
-                &item_name,
-                &rel_path,
-                &mut by_framework,
-                &mut malformed,
-            );
- // Capture `@verify(...)` strategy per item — strictest mode
- // wins when multiple are declared (e.g. `@verify(formal +
- // proof)` lifts to `proof`).
-            if let Some(strategy) = strictest_verify_strategy(&item.attributes, decl_attrs) {
-                verify_by_item.insert((rel_path.clone(), item_name.clone(), kind_label), strategy);
-            }
-        }
-    }
-
-    match format {
-        AuditFormat::Plain => print_coord_report(
-            parsed_files,
-            skipped_files,
-            &by_framework,
-            &verify_by_item,
-            &malformed,
-        ),
-        AuditFormat::Json => print_coord_report_json(
-            parsed_files,
-            skipped_files,
-            &by_framework,
-            &verify_by_item,
-            &malformed,
-        ),
-    }
-    Ok(())
-}
-
-/// Map `@verify(<strategy>)` to its ν-ordinal per VVA §2.3.
-/// Returns `CliOrdinal::finite(0)` for unknown / `runtime`.
-fn verify_strategy_ordinal(strategy: &str) -> CliOrdinal {
-    match strategy {
-        "runtime" => CliOrdinal::finite(0),
-        "static" => CliOrdinal::finite(1),
-        "fast" => CliOrdinal::finite(2),
-        "complexity_typed" => CliOrdinal::finite(2),
-        "formal" => CliOrdinal::omega(),
-        "proof" => CliOrdinal::omega_plus(1),
-        "thorough" => CliOrdinal {
-            omega_coeff: 2,
-            finite_offset: 0,
-        },
-        "reliable" => CliOrdinal {
-            omega_coeff: 2,
-            finite_offset: 1,
-        },
-        "certified" => CliOrdinal {
-            omega_coeff: 2,
-            finite_offset: 2,
-        },
-        "coherent_static" => CliOrdinal::omega(),
-        "coherent_runtime" => CliOrdinal::finite(0),
-        "coherent" => CliOrdinal::omega_plus(1),
-        "synthesize" => CliOrdinal {
-            omega_coeff: 3,
-            finite_offset: 1,
-        },
-        "assume" => CliOrdinal::finite(0),
-        _ => CliOrdinal::finite(0),
-    }
-}
-
-/// Pick the strictest (lex-maximum) `@verify(...)` strategy from the
-/// item's attribute lists. Returns `None` if no `@verify(...)` is
-/// declared. Strictness is the same lex ordering used for the
-/// per-theorem ν projection (`verify_strategy_ordinal`).
-pub(crate) fn strictest_verify_strategy(
-    item_attrs: &verum_common::List<verum_ast::attr::Attribute>,
-    decl_attrs: &verum_common::List<verum_ast::attr::Attribute>,
-) -> Option<Text> {
-    use verum_ast::attr::{FromAttribute, VerifyAttr};
-    let mut best: Option<(CliOrdinal, Text)> = None;
-    for attrs in [item_attrs, decl_attrs] {
-        for attr in attrs.iter() {
-            if !attr.is_named("verify") {
-                continue;
-            }
-            let Ok(verify) = VerifyAttr::from_attribute(attr) else {
-                continue;
+            let verification = strictest_verify_strategy(&item.attributes, decl_attrs, &rel_path);
+            let invalid_verify = verification.is_err();
+            let verify_strategy = match verification {
+                Ok(strategy) => strategy,
+                Err(error) => {
+                    report.invalid_verify.push(error);
+                    None
+                }
             };
-            for mode in verify.modes.iter() {
-                let label = mode.as_str();
-                let ord = verify_strategy_ordinal(label);
-                let label_text = Text::from(label);
-                match &best {
-                    Some((best_ord, _)) => {
-                        if best_ord.lt(&ord) {
-                            best = Some((ord, label_text));
-                        }
-                    }
-                    None => best = Some((ord, label_text)),
+            let mut frameworks_cited = List::new();
+            let mut incomplete = invalid_verify;
+            for attr in item
+                .attributes
+                .iter()
+                .chain(decl_attrs.iter())
+                .filter(|a| a.is_named("framework"))
+            {
+                let Some(fw) = FrameworkAttr::from_attribute(attr) else {
+                    report.malformed.push((rel_path.clone(), item_name.clone()));
+                    incomplete = true;
+                    continue;
+                };
+                frameworks_cited.push(fw.name.clone());
+                report
+                    .by_framework
+                    .entry(fw.name)
+                    .or_default()
+                    .push(FrameworkUsage {
+                        item_name: item_name.clone(),
+                        item_kind: kind_label,
+                        file: rel_path.clone(),
+                        citation: fw.citation,
+                    });
+            }
+            if frameworks_cited.is_empty() {
+                if verify_strategy.is_some() || invalid_verify {
+                    report
+                        .missing
+                        .push((rel_path.clone(), item_name, kind_label));
+                    continue;
+                }
+                if !incomplete {
+                    continue;
                 }
             }
+            // Sorting also makes the representative of a tie deterministic.
+            frameworks_cited.sort();
+            let label = if incomplete {
+                None
+            } else {
+                DependencyLabel::join(&frameworks_cited, verify_strategy.as_ref())
+            };
+            report.per_theorem.push(PerTheoremCoord {
+                file: rel_path.clone(),
+                item_name,
+                item_kind: kind_label,
+                label,
+                frameworks_cited,
+                verify_strategy,
+            });
         }
     }
-    best.map(|(_, label)| label)
+    report.per_theorem.sort_by(|a, b| {
+        (&a.file, &a.item_name, a.item_kind).cmp(&(&b.file, &b.item_name, b.item_kind))
+    });
+    report.missing.sort();
+    Ok(report)
 }
 
-fn print_coord_report(
-    parsed_files: usize,
-    skipped_files: usize,
-    by_framework: &BTreeMap<Text, Vec<FrameworkUsage>>,
-    verify_by_item: &BTreeMap<(PathBuf, Text, &'static str), Text>,
-    malformed: &[(PathBuf, Text)],
-) {
+/// Policy ordinals on the verification ladder. Synthesis is an upper
+/// bound; assume skips verification and contributes no positive rank.
+fn verify_strategy_ordinal(strategy: &str) -> CliOrdinal {
+    use verum_verification::ladder_dispatch::LadderStrategy as Step;
+    let (omega_coeff, finite_offset) = match Step::from_name(strategy) {
+        Some(Step::Runtime) | None => (0, 0),
+        Some(Step::Static) => (0, 1),
+        Some(Step::Fast) => (0, 2),
+        Some(Step::ComplexityTyped) => (0, 3),
+        Some(Step::Formal) => (1, 0),
+        Some(Step::Proof) => (1, 1),
+        Some(Step::Thorough) => (2, 0),
+        Some(Step::Reliable) => (2, 1),
+        Some(Step::Certified) => (2, 2),
+        Some(Step::CoherentStatic) => (2, 3),
+        Some(Step::CoherentRuntime) => (2, 4),
+        Some(Step::Coherent) => (2, 5),
+        Some(Step::Synthesize) => (3, 1),
+    };
+    CliOrdinal {
+        omega_coeff,
+        finite_offset,
+    }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct InvalidVerification {
+    file: Text,
+    byte_start: u32,
+    byte_end: u32,
+    message: Text,
+}
+
+impl std::fmt::Display for InvalidVerification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} bytes {}..{} invalid @verify argument: {}",
+            self.file, self.byte_start, self.byte_end, self.message
+        )
+    }
+}
+
+impl From<InvalidVerification> for crate::error::CliError {
+    fn from(issue: InvalidVerification) -> Self {
+        Self::Custom(issue.to_string())
+    }
+}
+
+/// A malformed policy cannot be treated as a missing policy. Exporters
+/// propagate the diagnostic; coordinate audits can report all declarations.
+pub(crate) fn strictest_verify_strategy(
+    item_attrs: &[verum_ast::attr::Attribute],
+    decl_attrs: &[verum_ast::attr::Attribute],
+    path: &Path,
+) -> std::result::Result<verum_common::Maybe<Text>, InvalidVerification> {
+    use verum_ast::attr::{FromAttribute, VerifyAttr};
+    let mut best: verum_common::Maybe<(CliOrdinal, Text)> = None;
+    for attr in item_attrs
+        .iter()
+        .chain(decl_attrs)
+        .filter(|a| a.is_named("verify"))
+    {
+        let verify = VerifyAttr::from_attribute(attr).map_err(|error| InvalidVerification {
+            file: Text::from(path.display().to_string()),
+            byte_start: error.span.start,
+            byte_end: error.span.end,
+            message: error.message,
+        })?;
+        for mode in &verify.modes {
+            let label = mode.as_str();
+            let ord = verify_strategy_ordinal(label);
+            if best.as_ref().is_none_or(|(old, _)| old.lt(&ord)) {
+                best = Some((ord, Text::from(label)));
+            }
+        }
+    }
+    Ok(best.map(|(_, label)| label))
+}
+
+fn print_coord_report(report: &CoordinateAudit) {
+    let CoordinateAudit {
+        parsed_files,
+        skipped_files,
+        by_framework,
+        per_theorem,
+        malformed,
+        ..
+    } = report;
     println!();
-    println!("{}", "MSFS coordinate (Framework, ν, τ) per theorem".bold());
+    println!(
+        "{}",
+        "Declared MSFS framework labels (Framework, ν, τ)".bold()
+    );
     println!("{}", "─".repeat(50).dimmed());
     println!(
         "  Parsed {} .vr file(s), skipped {} unparseable file(s).",
@@ -8006,15 +8025,12 @@ fn print_coord_report(
     );
     println!();
 
-    if by_framework.is_empty() {
+    for issue in &report.invalid_verify {
+        println!("  {issue}");
+    }
+    if by_framework.is_empty() && malformed.is_empty() {
         println!("  {} no @framework(...) markers found.", "·".dimmed());
-        println!(
-            "  {} the corpus declares no Rich-foundation footprint;",
-            "·".dimmed()
-        );
-        println!("    every theorem is rigorous in the bare kernel.");
-        println!();
-        return;
+        println!("    No proof or minimum depth has been established.");
     }
 
     let total_markers: usize = by_framework.values().map(|v| v.len()).sum();
@@ -8026,18 +8042,20 @@ fn print_coord_report(
     println!();
 
     for (framework, uses) in by_framework {
-        let (ordinal, tau) = msfs_lookup(framework.as_str());
-        let tau_str = if tau {
-            "τ=intensional"
-        } else {
-            "τ=extensional"
+        let coordinate = msfs_lookup(framework.as_str());
+        let label = match coordinate.label() {
+            Some((ordinal, tau)) => format!(
+                "ν={}  τ={}",
+                ordinal.render(),
+                if tau { "intensional" } else { "extensional" }
+            ),
+            None => format!("unclassified ({})", coordinate.origin()),
         };
         println!(
-            "  {} {}  ν={}  {}  ({} marker{})",
+            "  {} {}  {}  ({} marker{})",
             "▸".magenta(),
             framework.as_str().bold(),
-            ordinal.render(),
-            tau_str.dimmed(),
+            label,
             uses.len(),
             if uses.len() == 1 { "" } else { "s" }
         );
@@ -8054,40 +8072,46 @@ fn print_coord_report(
         println!();
     }
 
- // per-theorem inferred-coordinate section.
- // For each theorem/lemma/corollary, the inferred (Fw, ν, τ)
- // is the **max-of-cited-coords + lifted by @verify**:
- // * framework_nu = max over all `@framework(name, ...)` markers
- // * verify_nu = ν of the strictest `@verify(strategy)` (VVA §2.3)
- // * theorem_nu = max(framework_nu, verify_nu)
- // `@verify(formal)` is precisely what lifts an axiom-postulated
- // theorem from ν=0 (paper-cited) to ν=ω (machine-checked SMT).
-    let per_theorem = invert_to_per_theorem(by_framework, verify_by_item);
+    // A declared verification strategy describes a policy. It gives no
+    // evidence that any proof step actually ran or was necessary.
     if !per_theorem.is_empty() {
         println!();
         println!(
-            "  {} Per-theorem inferred coordinates (max of cited frameworks ⊔ @verify):",
+            "  {} Per-theorem dependency labels and verification strategies (minimum depth unproven)",
             "▸".green().bold()
         );
         println!();
-        for entry in &per_theorem {
+        for entry in per_theorem {
             let verify_label: &str = entry
                 .verify_strategy
                 .as_ref()
                 .map(|s| s.as_str())
                 .unwrap_or("—");
+            let summary = match &entry.label {
+                Some(label) => format!(
+                    "dependency_max={} ({}), ν{}{}, τ={}",
+                    label.dependency_max.render(),
+                    label.framework,
+                    if verify_label == "synthesize" {
+                        "≤"
+                    } else {
+                        "="
+                    },
+                    label.inferred_nu.render(),
+                    if label.tau {
+                        "intensional"
+                    } else {
+                        "extensional"
+                    },
+                ),
+                None => "unclassified".to_owned(),
+            };
             println!(
-                "    {} {} {}  →  ({}, ν={}, {}τ)  [verify={}]  [{} cit{}]  {}",
+                "    {} {} {}  →  {}  [verify={}]  [{} cit{}]  {}",
                 "·".dimmed(),
                 entry.item_kind,
                 entry.item_name.as_str().cyan(),
-                entry.inferred_fw.as_str().bold(),
-                entry.inferred_nu.render(),
-                if entry.inferred_tau {
-                    "intensional-"
-                } else {
-                    "extensional-"
-                },
+                summary,
                 verify_label,
                 entry.frameworks_cited.len(),
                 if entry.frameworks_cited.len() == 1 {
@@ -8110,254 +8134,119 @@ fn print_coord_report(
     }
 }
 
-/// invert the per-framework view to a per-theorem
-/// view, computing the max-of-cited-coords inference for each
-/// theorem/lemma/corollary/axiom.
-///
-/// Per defect 2: every theorem in the project
-/// gets a (Fw, ν, τ) coordinate inferred from the maximum
-/// (lex on OrdinalDepth) of the framework coordinates cited
-/// via @framework markers on that item. Returns a sorted
-/// list (by item_name) of inferred coordinates.
-pub(crate) fn invert_to_per_theorem(
-    by_framework: &BTreeMap<Text, Vec<FrameworkUsage>>,
-    verify_by_item: &BTreeMap<(PathBuf, Text, &'static str), Text>,
-) -> Vec<PerTheoremCoord> {
-    use std::collections::BTreeMap as Map;
- // Group cited frameworks by (file, item_name, item_kind).
-    let mut per_theorem: Map<(PathBuf, Text, &'static str), Vec<Text>> = Map::new();
-    for (fw_name, uses) in by_framework {
-        for u in uses {
-            let key = (u.file.clone(), u.item_name.clone(), u.item_kind);
-            per_theorem
-                .entry(key)
-                .or_insert_with(Vec::new)
-                .push(fw_name.clone());
-        }
-    }
-    let mut result: Vec<PerTheoremCoord> = per_theorem
-        .into_iter()
-        .map(|((file, item_name, item_kind), frameworks_cited)| {
- // Compute max-of-cited-coords. Fw with maximum ν
- // wins; ties broken by lex on framework name.
-            let mut best: Option<(Text, CliOrdinal, bool)> = None;
-            for fw in &frameworks_cited {
-                let (ord, tau) = msfs_lookup(fw.as_str());
-                match &best {
-                    Some((_, best_ord, _)) => {
- // Lex: ord > best_ord OR equal and fw < best name.
-                        if best_ord.lt(&ord) {
-                            best = Some((fw.clone(), ord, tau));
-                        }
-                    }
-                    None => {
-                        best = Some((fw.clone(), ord, tau));
-                    }
-                }
-            }
-            let (inferred_fw, framework_nu, inferred_tau) = best.unwrap();
- // Lift the framework ν by `@verify(...)` strategy if any —
- // `@verify(formal)` raises an axiom-postulated theorem to
- // ν=ω even though its frameworks may carry no ν of their
- // own. The lift is monotone: theorem_nu = max(framework_nu,
- // verify_nu).
-            let key = (file.clone(), item_name.clone(), item_kind);
-            let verify_strategy = verify_by_item.get(&key).cloned();
-            let inferred_nu = match &verify_strategy {
-                Some(strategy) => {
-                    let verify_nu = verify_strategy_ordinal(strategy.as_str());
-                    if framework_nu.lt(&verify_nu) {
-                        verify_nu
-                    } else {
-                        framework_nu
-                    }
-                }
-                None => framework_nu,
-            };
-            PerTheoremCoord {
-                file,
-                item_name,
-                item_kind,
-                inferred_fw,
-                inferred_nu,
-                inferred_tau,
-                frameworks_cited,
-                verify_strategy,
-            }
-        })
-        .collect();
- // Stable sort: by file then item_name for deterministic
- // CI-friendly output.
-    result.sort_by(|a, b| {
-        a.file
-            .cmp(&b.file)
-            .then(a.item_name.as_str().cmp(b.item_name.as_str()))
-    });
-    result
+#[derive(Debug, Clone)]
+struct DependencyLabel {
+    framework: Text,
+    dependency_max: CliOrdinal,
+    inferred_nu: CliOrdinal,
+    tau: bool,
 }
 
-/// per-theorem inferred coordinate row.
+impl DependencyLabel {
+    fn join(cited: &[Text], strategy: verum_common::Maybe<&Text>) -> verum_common::Maybe<Self> {
+        let (first, rest) = cited.split_first()?;
+        let (mut dependency_max, mut tau) = msfs_lookup(first.as_str()).label()?;
+        let mut framework = first;
+        for name in rest {
+            let (ordinal, intensional) = msfs_lookup(name.as_str()).label()?;
+            tau &= intensional;
+            if dependency_max.lt(&ordinal) {
+                dependency_max = ordinal;
+                framework = name;
+            }
+        }
+        let inferred_nu = strategy
+            .map(|s| verify_strategy_ordinal(s.as_str()))
+            .filter(|ord| dependency_max.lt(ord))
+            .unwrap_or(dependency_max);
+        Some(Self {
+            framework: framework.clone(),
+            dependency_max,
+            inferred_nu,
+            tau,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PerTheoremCoord {
-    pub(crate) file: PathBuf,
-    pub(crate) item_name: Text,
-    pub(crate) item_kind: &'static str,
-    pub(crate) inferred_fw: Text,
-    pub(crate) inferred_nu: CliOrdinal,
-    pub(crate) inferred_tau: bool,
-    pub(crate) frameworks_cited: Vec<Text>,
- /// Strictest `@verify(...)` strategy declared on the item,
- /// `None` if the item has no `@verify` annotation. The strategy
- /// lifts `inferred_nu` via VVA §2.3 (per `verify_strategy_ordinal`).
-    pub(crate) verify_strategy: Option<Text>,
+    file: PathBuf,
+    item_name: Text,
+    item_kind: &'static str,
+    label: verum_common::Maybe<DependencyLabel>,
+    frameworks_cited: List<Text>,
+    verify_strategy: verum_common::Maybe<Text>,
 }
 
-fn print_coord_report_json(
-    parsed_files: usize,
-    skipped_files: usize,
-    by_framework: &BTreeMap<Text, Vec<FrameworkUsage>>,
-    verify_by_item: &BTreeMap<(PathBuf, Text, &'static str), Text>,
-    malformed: &[(PathBuf, Text)],
-) {
-    let mut out = String::new();
-    out.push_str("{\n");
-    out.push_str("  \"schema_version\": 2,\n");
-    out.push_str(&format!("  \"parsed_files\": {},\n", parsed_files));
-    out.push_str(&format!("  \"skipped_files\": {},\n", skipped_files));
-    out.push_str("  \"frameworks\": [\n");
-    let total_fw = by_framework.len();
-    for (i, (framework, uses)) in by_framework.iter().enumerate() {
-        let (ordinal, tau) = msfs_lookup(framework.as_str());
-        out.push_str("    {\n");
-        out.push_str(&format!(
-            "      \"framework\": \"{}\",\n",
-            json_escape(framework.as_str())
-        ));
- // Structured ν: emit both the human-readable string ("ω", "ω+2",
- // …) and the (omega_coefficient, finite_offset) pair so JSON
- // consumers can sort lexicographically without re-parsing.
-        out.push_str(&format!(
-            "      \"ordinal\": \"{}\",\n",
-            json_escape(&ordinal.render())
-        ));
-        out.push_str(&format!(
-            "      \"ordinal_omega_coefficient\": {},\n",
-            ordinal.omega_coeff
-        ));
-        out.push_str(&format!(
-            "      \"ordinal_finite_offset\": {},\n",
-            ordinal.finite_offset
-        ));
-        out.push_str(&format!("      \"tau\": {},\n", tau));
-        out.push_str("      \"usages\": [\n");
-        let total_u = uses.len();
-        for (j, u) in uses.iter().enumerate() {
-            out.push_str("        {\n");
-            out.push_str(&format!("          \"item_kind\": \"{}\",\n", u.item_kind));
-            out.push_str(&format!(
-                "          \"item_name\": \"{}\",\n",
-                json_escape(u.item_name.as_str())
-            ));
-            out.push_str(&format!(
-                "          \"citation\": \"{}\",\n",
-                json_escape(u.citation.as_str())
-            ));
-            out.push_str(&format!(
-                "          \"file\": \"{}\"\n",
-                json_escape(&u.file.display().to_string())
-            ));
-            out.push_str(if j + 1 == total_u {
-                "        }\n"
-            } else {
-                "        },\n"
-            });
-        }
-        out.push_str("      ]\n");
-        out.push_str(if i + 1 == total_fw {
-            "    }\n"
-        } else {
-            "    },\n"
-        });
-    }
-    out.push_str("  ],\n");
- // Per-theorem inferred coordinates (schema_version 2 — adds the
- // `verify_strategy` field and the lifted `inferred_nu` from VVA §2.3).
-    let per_theorem = invert_to_per_theorem(by_framework, verify_by_item);
-    out.push_str("  \"per_theorem\": [\n");
-    let total_pt = per_theorem.len();
-    for (i, entry) in per_theorem.iter().enumerate() {
-        out.push_str("    {\n");
-        out.push_str(&format!("      \"item_kind\": \"{}\",\n", entry.item_kind));
-        out.push_str(&format!(
-            "      \"item_name\": \"{}\",\n",
-            json_escape(entry.item_name.as_str())
-        ));
-        out.push_str(&format!(
-            "      \"file\": \"{}\",\n",
-            json_escape(&entry.file.display().to_string())
-        ));
-        out.push_str(&format!(
-            "      \"inferred_framework\": \"{}\",\n",
-            json_escape(entry.inferred_fw.as_str())
-        ));
-        out.push_str(&format!(
-            "      \"inferred_nu\": \"{}\",\n",
-            json_escape(&entry.inferred_nu.render())
-        ));
-        out.push_str(&format!(
-            "      \"inferred_nu_omega_coefficient\": {},\n",
-            entry.inferred_nu.omega_coeff
-        ));
-        out.push_str(&format!(
-            "      \"inferred_nu_finite_offset\": {},\n",
-            entry.inferred_nu.finite_offset
-        ));
-        out.push_str(&format!(
-            "      \"inferred_tau\": {},\n",
-            entry.inferred_tau
-        ));
-        match &entry.verify_strategy {
-            Some(strategy) => out.push_str(&format!(
-                "      \"verify_strategy\": \"{}\",\n",
-                json_escape(strategy.as_str())
-            )),
-            None => out.push_str("      \"verify_strategy\": null,\n"),
-        }
-        out.push_str("      \"frameworks_cited\": [");
-        for (j, fw) in entry.frameworks_cited.iter().enumerate() {
-            if j > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&format!("\"{}\"", json_escape(fw.as_str())));
-        }
-        out.push_str("]\n");
-        out.push_str(if i + 1 == total_pt {
-            "    }\n"
-        } else {
-            "    },\n"
-        });
-    }
-    out.push_str("  ],\n");
-    out.push_str("  \"malformed\": [\n");
-    for (i, (file, item_name)) in malformed.iter().enumerate() {
-        out.push_str("    {\n");
-        out.push_str(&format!(
-            "      \"file\": \"{}\",\n",
-            json_escape(&file.display().to_string())
-        ));
-        out.push_str(&format!(
-            "      \"item_name\": \"{}\"\n",
-            json_escape(item_name.as_str())
-        ));
-        out.push_str(if i + 1 == malformed.len() {
-            "    }\n"
-        } else {
-            "    },\n"
-        });
-    }
-    out.push_str("  ]\n");
-    out.push_str("}\n");
-    print!("{}", out);
+fn print_coord_report_json(report: &CoordinateAudit) {
+    let CoordinateAudit {
+        parsed_files,
+        skipped_files,
+        by_framework,
+        per_theorem,
+        malformed,
+        ..
+    } = report;
+    use serde_json::json;
+    let frameworks: List<_> = by_framework
+        .iter()
+        .map(|(framework, uses)| {
+            let coordinate = msfs_lookup(framework.as_str());
+            let label = coordinate.label();
+            let usages: List<_> = uses
+                .iter()
+                .map(|u| {
+                    json!({
+                        "item_kind": u.item_kind, "item_name": u.item_name.as_str(),
+                        "citation": u.citation.as_str(), "file": u.file.display().to_string(),
+                    })
+                })
+                .collect();
+            json!({
+                "framework": framework.as_str(),
+                "origin": coordinate.origin(),
+                "ordinal": label.map(|(o,_)| o.render()),
+                "ordinal_omega_coefficient": label.map(|(o,_)| o.omega_coeff),
+                "ordinal_finite_offset": label.map(|(o,_)| o.finite_offset),
+                "tau": label.map(|(_,tau)| tau),
+                "usages": usages,
+            })
+        })
+        .collect();
+    let per_theorem: List<_> = per_theorem
+        .iter()
+        .map(|entry| {
+            let label = entry.label.as_ref();
+            let frameworks: List<_> = entry.frameworks_cited.iter().map(Text::as_str).collect();
+            json!({
+                "item_kind": entry.item_kind, "item_name": entry.item_name.as_str(),
+                "file": entry.file.display().to_string(),
+                "frameworks_cited": frameworks,
+                "verify_strategy": entry.verify_strategy.as_ref().map(Text::as_str),
+                "inferred_framework": label.map(|l| l.framework.as_str()),
+                "dependency_max": label.map(|l| l.dependency_max.render()),
+                "inferred_nu": label.map(|l| l.inferred_nu.render()),
+                "inferred_nu_kind": label.map(|_| match entry.verify_strategy.as_deref() {
+                    Some("synthesize") => "policy_upper_bound",
+                    _ => "policy_label",
+                }),
+                "inferred_nu_omega_coefficient": label.map(|l| l.inferred_nu.omega_coeff),
+                "inferred_nu_finite_offset": label.map(|l| l.inferred_nu.finite_offset),
+                "inferred_tau": label.map(|l| l.tau),
+                "minimum_depth": null, "minimum_status": "unproven",
+            })
+        })
+        .collect();
+    let malformed: List<_> = malformed
+        .iter()
+        .map(|(file, name)| json!({"file": file.display().to_string(), "item_name": name.as_str()}))
+        .collect();
+    let report = json!({
+        "schema_version": 3, "parsed_files": parsed_files, "skipped_files": skipped_files,
+        "frameworks": frameworks, "per_theorem": per_theorem, "malformed": malformed,
+        "invalid_verify": report.invalid_verify,
+    });
+    println!("{report:#}");
 }
 
 // =============================================================================
@@ -9814,177 +9703,54 @@ pub use proof_honesty::audit_proof_honesty_with_format;
 use proof_honesty::{ProofHonestyKind, count_tactic_applies, scan_proof_honesty_dir};
 
 // =============================================================================
-// audit_coord_consistency — M4.B (corpus-side coord-supremum gate)
-// =============================================================================
-//
-
-// Spec §A.Z.5 item 2: V8.1 #232 typing-judgment integration auto-fires
-// `check_coord_cite` at every CoreTerm::Axiom reference site. But
-// corpus-side, no walker validates the (Fw, ν, τ) supremum invariant
-// AT AUDIT TIME (vs runtime kernel-recheck): every theorem's coord
-// must be ≥ max(cited axioms' coords).
-//
-
-// This walker reuses the `invert_to_per_theorem` collector from the
-// existing coord audit, but adds a NEW classification step that
-// flags violations:
-//
-
-// * `Consistent` — `inferred_nu` ≥ each cited framework's bare ν.
-// * `VerifyLift` — `inferred_nu` exceeds max(cited fw ν) only because
-// of `@verify(<strict>)` lift; the framework citations alone wouldn't
-// reach that ν. Informational, not a violation.
-// * `MissingFramework` — theorem has no `@framework(...)` citation
-// at all but does have a `@verify(...)` strategy. Defect: the
-// theorem's claim has no recorded framework lineage.
-//
-
-// Output: `audit-reports/coord-consistency.json` (schema_v=1) +
-// non-zero exit if any MissingFramework rows surface.
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CoordConsistencyKind {
-    Consistent,
-    VerifyLift,
-    MissingFramework,
-}
-
-impl CoordConsistencyKind {
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::Consistent => "consistent",
-            Self::VerifyLift => "verify-lift",
-            Self::MissingFramework => "missing-framework",
-        }
-    }
-}
-
+// Classify complete citation sets by whether the verification policy
+// raises the dependency maximum. A missing citation remains a violation.
 pub fn audit_coord_consistency_with_format(format: AuditFormat) -> Result<()> {
-    use verum_ast::decl::ItemKind;
-
     if matches!(format, AuditFormat::Plain) {
-        ui::step("Coord-consistency audit (corpus-side supremum-of-cited-coords gate)");
+        ui::step("Framework citations and verification labels");
     }
-
-    let manifest_dir = Manifest::find_manifest_dir()?;
-    let vr_files = discover_vr_files(&manifest_dir);
-
-    if vr_files.is_empty() {
-        ui::warn("No .vr files found under the current project.");
-        return Ok(());
-    }
-
-    let mut by_framework: BTreeMap<Text, Vec<FrameworkUsage>> = BTreeMap::new();
-    let mut malformed: Vec<(PathBuf, Text)> = Vec::new();
-    let mut verify_by_item: BTreeMap<(PathBuf, Text, &'static str), Text> = BTreeMap::new();
-    let mut all_items: Vec<(PathBuf, Text, &'static str, bool)> = Vec::new(); // (path, name, kind, has_verify)
-
-    for abs_path in &vr_files {
-        let rel_path = abs_path
-            .strip_prefix(&manifest_dir)
-            .unwrap_or(abs_path)
-            .to_path_buf();
-        let module = match parse_file_for_audit(abs_path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-
-        for item in &module.items {
-            let (kind_label, item_name, decl_attrs): (
-                &'static str,
-                Text,
-                &verum_common::List<verum_ast::attr::Attribute>,
-            ) = match &item.kind {
-                ItemKind::Theorem(decl) => ("theorem", decl.name.name.clone(), &decl.attributes),
-                ItemKind::Lemma(decl) => ("lemma", decl.name.name.clone(), &decl.attributes),
-                ItemKind::Corollary(decl) => {
-                    ("corollary", decl.name.name.clone(), &decl.attributes)
-                }
-                ItemKind::Axiom(decl) => ("axiom", decl.name.name.clone(), &decl.attributes),
-                _ => continue,
-            };
-            collect_framework_markers_from(
-                &item.attributes,
-                kind_label,
-                &item_name,
-                &rel_path,
-                &mut by_framework,
-                &mut malformed,
-            );
-            collect_framework_markers_from(
-                decl_attrs,
-                kind_label,
-                &item_name,
-                &rel_path,
-                &mut by_framework,
-                &mut malformed,
-            );
-            let has_verify = strictest_verify_strategy(&item.attributes, decl_attrs).is_some();
-            if let Some(strategy) = strictest_verify_strategy(&item.attributes, decl_attrs) {
-                verify_by_item.insert((rel_path.clone(), item_name.clone(), kind_label), strategy);
-            }
-            all_items.push((rel_path.clone(), item_name, kind_label, has_verify));
-        }
-    }
-
-    let per_theorem = invert_to_per_theorem(&by_framework, &verify_by_item);
-
- // Build a quick lookup-by-key for items with framework citations.
-    let mut citation_by_key: std::collections::HashSet<(PathBuf, Text, &'static str)> =
-        std::collections::HashSet::new();
-    for row in &per_theorem {
-        citation_by_key.insert((row.file.clone(), row.item_name.clone(), row.item_kind));
-    }
-
- // Classify every item:
- // * In per_theorem AND verify_strategy lifts ν beyond cited fw → VerifyLift.
- // * In per_theorem AND no verify-driven lift → Consistent.
- // * NOT in per_theorem (no fw citations) AND has_verify → MissingFramework.
- // * NOT in per_theorem AND no verify → silent (axiom-anchor placeholder; outside this audit's scope).
+    let report = collect_coordinates()?;
+    let per_theorem = &report.per_theorem;
+    let violations = &report.missing;
+    let skipped_files = report.skipped_files;
+    let parsed_files = report.parsed_files;
+    let missing_fw = violations.len();
     let mut consistent = 0usize;
     let mut verify_lift = 0usize;
-    let mut missing_fw = 0usize;
-    let mut violations: Vec<(PathBuf, Text, &'static str)> = Vec::new();
-
-    for row in &per_theorem {
- // VerifyLift iff inferred_nu strictly exceeds the framework's bare nu
- // (i.e., verify_strategy lifted it). We approximate by comparing
- // inferred_fw's bare nu (msfs_lookup) against inferred_nu.
-        let (fw_bare_ord, _) = msfs_lookup(row.inferred_fw.as_str());
-        let lift = row.inferred_nu.ne(&fw_bare_ord);
-        if lift {
-            verify_lift += 1;
-        } else {
-            consistent += 1;
+    let mut unclassified = 0usize;
+    for row in per_theorem {
+        match &row.label {
+            None => unclassified += 1,
+            Some(label) if label.dependency_max.lt(&label.inferred_nu) => verify_lift += 1,
+            Some(_) => consistent += 1,
         }
     }
-
- // Items NOT covered by per_theorem but HAS @verify — missing framework citation.
-    for (path, name, kind, has_verify) in &all_items {
-        let key = (path.clone(), name.clone(), *kind);
-        if !citation_by_key.contains(&key) && *has_verify {
-            missing_fw += 1;
-            violations.push(key);
-        }
-    }
-
     match format {
         AuditFormat::Plain => {
             ui::output(&format!(
                 "scanned {} files, {} per-theorem-coord rows + {} no-citation @verify items",
-                vr_files.len(),
+                parsed_files + skipped_files,
                 per_theorem.len(),
                 missing_fw
             ));
+            ui::output(&format!("  skipped_files        {}", skipped_files));
+            ui::output(&format!(
+                "  malformed_markers    {}",
+                report.malformed.len()
+            ));
+            for issue in &report.invalid_verify {
+                ui::output(&format!("  {issue}"));
+            }
             ui::output(&format!("  consistent           {}", consistent));
             ui::output(&format!("  verify_lift          {}", verify_lift));
+            ui::output(&format!("  unclassified         {}", unclassified));
             ui::output(&format!("  missing_framework    {}", missing_fw));
             if missing_fw > 0 {
                 ui::output("");
                 ui::output(
                     "missing-framework violations (theorems with @verify but NO @framework citation):",
                 );
-                for (path, name, kind) in &violations {
+                for (path, name, kind) in violations {
                     ui::output(&format!(
                         "  {} {} in {}",
                         kind,
@@ -9995,39 +9761,31 @@ pub fn audit_coord_consistency_with_format(format: AuditFormat) -> Result<()> {
             }
         }
         AuditFormat::Json => {
-            let mut out = String::new();
-            out.push_str("{\n");
-            out.push_str("  \"schema_version\": 1,\n");
-            out.push_str(&format!("  \"scanned_files\": {},\n", vr_files.len()));
-            out.push_str("  \"totals\": {\n");
-            out.push_str(&format!("    \"consistent\":        {},\n", consistent));
-            out.push_str(&format!("    \"verify_lift\":       {},\n", verify_lift));
-            out.push_str(&format!("    \"missing_framework\": {}\n", missing_fw));
-            out.push_str("  },\n");
-            out.push_str("  \"violations\": [\n");
-            for (i, (path, name, kind)) in violations.iter().enumerate() {
-                out.push_str("    {\n");
-                out.push_str(&format!("      \"kind\": \"{}\",\n", kind));
-                out.push_str(&format!(
-                    "      \"name\": \"{}\",\n",
-                    json_escape(name.as_str())
-                ));
-                out.push_str(&format!(
-                    "      \"violation_kind\": \"{}\",\n",
-                    CoordConsistencyKind::MissingFramework.as_str()
-                ));
-                out.push_str(&format!(
-                    "      \"file\": \"{}\"\n    }}",
-                    json_escape(&path.display().to_string())
-                ));
-                out.push_str(if i + 1 < violations.len() {
-                    ",\n"
-                } else {
-                    "\n"
-                });
-            }
-            out.push_str("  ]\n}\n");
-            print!("{}", out);
+            use serde_json::json;
+            let violations: List<_> = violations
+                .iter()
+                .map(|(path, name, kind)| {
+                    json!({
+                        "kind": kind,
+                        "name": name.as_str(),
+                        "violation_kind": "missing-framework",
+                        "file": path.display().to_string(),
+                    })
+                })
+                .collect();
+            let summary = json!({
+                "schema_version": 2,
+                "scanned_files": parsed_files + skipped_files,
+                "skipped_files": skipped_files,
+                "malformed_markers": report.malformed.len(),
+                "invalid_verify": report.invalid_verify,
+                "totals": {
+                    "consistent": consistent, "verify_lift": verify_lift,
+                    "unclassified": unclassified, "missing_framework": missing_fw,
+                },
+                "violations": violations,
+            });
+            println!("{summary:#}");
         }
     }
 
@@ -10041,6 +9799,12 @@ pub fn audit_coord_consistency_with_format(format: AuditFormat) -> Result<()> {
         ));
     }
 
+    if !report.invalid_verify.is_empty() {
+        return Err(crate::error::CliError::Custom(format!(
+            "{} invalid @verify declaration(s)",
+            report.invalid_verify.len()
+        )));
+    }
     Ok(())
 }
 
@@ -10588,7 +10352,7 @@ pub fn audit_verify_ladder(format: AuditFormat) -> Result<()> {
                 }
                 _ => continue,
             };
-            if let Some(strategy) = strictest_verify_strategy(&item.attributes, decl_attrs) {
+            if let Some(strategy) = strictest_verify_strategy(&item.attributes, decl_attrs, abs_path)? {
  // Project to the typed LadderStrategy + ask the
  // dispatcher (single source of truth) for impl status.
                 let typed_strategy = LadderStrategy::from_name(strategy.as_str());

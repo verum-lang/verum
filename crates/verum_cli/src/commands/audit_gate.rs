@@ -315,7 +315,7 @@ impl AuditGate for CoordGate {
         "coord"
     }
     fn description(&self) -> &'static str {
-        "Coordinate-system audit: verify diakrisis / cohesive-triple / framework consistency."
+        "Report declared framework labels and verification strategies."
     }
     fn run(&self, format: AuditFormat) -> Result<()> {
         super::audit::audit_coord_with_format(format)
@@ -329,7 +329,7 @@ impl AuditGate for CoordConsistencyGate {
         "coord-consistency"
     }
     fn description(&self) -> &'static str {
-        "Coordinate-consistency audit: cross-coordinate-system invariants."
+        "Classify label coverage and identify missing framework citations."
     }
     fn run(&self, format: AuditFormat) -> Result<()> {
         super::audit::audit_coord_consistency_with_format(format)

@@ -10,7 +10,12 @@ use std::{
     process::Command,
 };
 
+#[path = "build/coordinates.rs"]
+mod coordinates;
+
 fn main() {
+    println!("cargo:rerun-if-changed=build/coordinates.rs");
+    coordinates::emit();
     emit_build_identity();
     // Export TARGET for runtime detection
     let target = env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());

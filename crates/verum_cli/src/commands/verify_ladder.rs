@@ -218,7 +218,7 @@ pub fn run_verify_ladder(format: &str) -> Result<()> {
                 _ => continue,
             };
 
-            let Some(strategy_label) = strictest_verify_strategy(&item.attributes, decl_attrs)
+            let Some(strategy_label) = strictest_verify_strategy(&item.attributes, decl_attrs, abs_path)?
             else {
                 continue;
             };
