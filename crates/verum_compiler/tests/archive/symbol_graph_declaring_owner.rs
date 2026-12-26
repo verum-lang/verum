@@ -786,3 +786,143 @@ fn same_width_scalar_alias_requires_the_actual_implementation_scope() {
         .implementation_scope = None;
     assert_eq!(builtin_method_spelling(&module, &wrong), None);
 }
+
+#[test]
+fn owner_waves_reuse_local_edges_but_resolve_against_the_current_owners() {
+    let mut decoded = List::from_single((
+        "caller".to_owned(),
+        module("caller", "run", None, Some("support.supply")),
+    ));
+    let mut facts = Bodies::new((1, 0));
+    let mut roots = HashSet::from(["run".to_owned()]);
+    for wave in 0..3 {
+        if wave == 1 {
+            decoded.push((
+                "support".to_owned(),
+                module("support", "supply", None, None),
+            ));
+        }
+        if wave == 2 {
+            // A supplemental seed need not have the same closure as the
+            // original root. Both descriptors have archive-local id zero.
+            roots = HashSet::from(["support.supply".to_owned()]);
+        }
+        let mut owners = RequiredArchiveOwners::default();
+        let kept = compute_merge_keep_sets_with_graph(
+            &decoded,
+            &HashMap::new(),
+            &roots,
+            &HashSet::new(),
+            &mut owners,
+            1,
+            false,
+            None,
+            &mut facts,
+        )
+        .unwrap();
+        let rebuilt = compute_merge_keep_sets(
+            &decoded,
+            &HashMap::new(),
+            &roots,
+            &HashSet::new(),
+            &mut RequiredArchiveOwners::default(),
+            1,
+            false,
+        );
+        assert_eq!(kept, rebuilt);
+        assert_eq!(kept["caller"].contains(&0), wave != 2);
+        if wave == 0 {
+            assert!(!owners.calls.is_empty());
+        } else {
+            assert!(kept["support"].contains(&0));
+            assert!(owners.calls.is_empty());
+        }
+    }
+    assert_eq!(facts.counts(), (4, 2, 0));
+}
+
+#[test]
+fn only_immediately_adjacent_instructions_bind_a_method_receiver() {
+    let bind = Instruction::BindProtocolReceiver {
+        receiver: TypeRef::Concrete(TypeId(7)),
+        application: TypeRef::Concrete(TypeId(8)),
+    };
+    let call = Instruction::CallM {
+        dst: Reg(0),
+        receiver: Reg(1),
+        method_id: 3,
+        args: RegRange::new(Reg(0), 0),
+    };
+    let facts =
+        retention::Body::extract(&[bind.clone(), call.clone(), bind, Instruction::Nop, call]);
+    assert_eq!(facts.methods.len(), 2);
+    assert_eq!(facts.methods[0].head, Some(TypeId(7)));
+    assert_eq!(facts.methods[0].protocol, Some((TypeId(8), 0)));
+    assert!(!facts.methods[0].open);
+    assert_eq!(facts.methods[1].head, None);
+    assert_eq!(facts.methods[1].protocol, None);
+    assert!(facts.methods[1].open);
+}
+
+#[test]
+fn invalid_ranges_and_truncated_instructions_are_never_cached_as_empty_bodies() {
+    let mut module = module("broken", "f", None, Some("elsewhere.f"));
+    let mut desc = module.functions[0].clone();
+    let mut facts = Bodies::new((1, 0));
+    desc.bytecode_offset = u32::MAX;
+    assert!(facts.get(0, "broken", &module, &desc).is_err());
+    desc.bytecode_offset = 0;
+    desc.bytecode_length = 1;
+    assert!(facts.get(0, "broken", &module, &desc).is_err());
+    assert_eq!(facts.counts(), (2, 0, 0));
+    module.bytecode.clear();
+    verum_vbc::bytecode::encode_instructions(&[Instruction::RetV], &mut module.bytecode);
+    let valid = Bodies::new((1, 0)).get(0, "broken", &module, &desc).is_ok();
+    assert!(valid);
+}
+
+#[test]
+fn distinct_descriptors_share_encoded_ranges_without_crossing_owner_boundaries() {
+    let first = module("first", "a", None, Some("left.run"));
+    let mut second = module("second", "b", None, Some("right.run"));
+    let mut alias = first.functions[0].clone();
+    alias.id = FunctionId(42);
+    let mut facts = Bodies::new((1, 0));
+    let original = facts.get(0, "first", &first, &first.functions[0]).unwrap();
+    assert!(matches!(
+        original.edges.as_slice(),
+        [Edge::Direct(XMOD_CALL_ID_BAND_BASE)]
+    ));
+    let shared = facts.get(0, "first", &first, &alias).unwrap();
+    assert!(matches!(
+        shared.edges.as_slice(),
+        [Edge::Direct(XMOD_CALL_ID_BAND_BASE)]
+    ));
+    // Equal ranges in a different member have a different string/id space.
+    facts
+        .get(1, "second", &second, &second.functions[0])
+        .unwrap();
+    assert_eq!(facts.counts(), (3, 2, 0));
+    second.functions[0].instructions = Some(vec![Instruction::RetV]);
+    let mut in_memory = Bodies::new((1, 0));
+    let empty = in_memory
+        .get(0, "second", &second, &second.functions[0])
+        .unwrap();
+    assert!(empty.edges.is_empty());
+}
+
+#[test]
+fn exhausting_retention_memory_cannot_drop_or_change_an_edge() {
+    let caller = module("first", "a", None, Some("left.run"));
+    let mut facts = Bodies::with_capacity((1, 0), 0);
+    for _ in 0..2 {
+        let body = facts
+            .get(0, "first", &caller, &caller.functions[0])
+            .unwrap();
+        assert!(matches!(
+            body.edges.as_slice(),
+            [Edge::Direct(XMOD_CALL_ID_BAND_BASE)]
+        ));
+    }
+    assert_eq!(facts.counts(), (2, 0, 2));
+}

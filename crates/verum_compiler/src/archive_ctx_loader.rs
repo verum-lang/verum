@@ -50,6 +50,9 @@ use verum_vbc::instruction::Instruction;
 use verum_vbc::module::VbcModule;
 use verum_vbc::types::{StringId, TypeId, TypeRef, VariantKind};
 
+mod retention;
+use retention::{Bodies, Edge};
+
 /// Per-phase accounting for the archive→ctx load (T0753).
 ///
 /// The load has five distinct phases and one wall-clock number, so a
@@ -3558,6 +3561,7 @@ impl<'a> ArchiveCtxCache<'a> {
         // Extra groups are dependencies of retained calls, not new mounts.
         // Each nonempty wave adds a previously undecoded archive entry.
         let primary = decoded.len();
+        let mut bodies = Bodies::new((archive.header.version_major, archive.header.version_minor));
         let mut registered = 0;
         let dependency_only = HashSet::new();
         let keep_by_entry = loop {
@@ -3600,8 +3604,9 @@ impl<'a> ArchiveCtxCache<'a> {
                     primary,
                     prune_disabled,
                     Some(graph),
+                    &mut bodies,
                 )
-            });
+            })?;
             let needed = owners.entries(graph);
             let extra: List<_> = archive.index.iter().enumerate()
                 .filter(|(index, entry)| needed.contains(&(*index as u32))
@@ -3947,7 +3952,8 @@ impl<'a> ArchiveCtxCache<'a> {
                     primary,
                     prune_disabled,
                     Some(graph),
-                );
+                    &mut bodies,
+                )?;
                 for (entry_name, total) in &per_archive_remaps {
                     let k1 = keep1.get(entry_name);
                     let Some(k2) = keep2.get(entry_name) else {
@@ -4348,7 +4354,11 @@ fn is_local_type_descriptor(
 }
 
 fn collect_type_ref_nominal_ids(root: &TypeRef, out: &mut Vec<u32>) {
-    let mut stack: Vec<&TypeRef> = vec![root];
+    visit_nominal_ids(root, |id| out.push(id));
+}
+
+fn visit_nominal_ids(root: &TypeRef, mut visit: impl FnMut(u32)) {
+    let mut stack = List::from_single(root);
     let mut budget = verum_vbc::types::MAX_TYPE_REF_NODES;
     while let Some(ty) = stack.pop() {
         if budget == 0 {
@@ -4356,13 +4366,13 @@ fn collect_type_ref_nominal_ids(root: &TypeRef, out: &mut Vec<u32>) {
         }
         budget -= 1;
         if let Some(tid) = ty.base_type_id() {
-            out.push(tid.0);
+            visit(tid.0);
         }
         ty.for_each_child(|child| stack.push(child));
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn compute_merge_keep_sets(
     decoded: &[(String, VbcModule)],
     registered_by_entry: &HashMap<String, HashSet<u32>>,
@@ -4381,7 +4391,8 @@ fn compute_merge_keep_sets(
         primary,
         keep_all,
         None,
-    )
+        &mut Bodies::new((0, 0)),
+    ).expect("valid in-memory archive fixture")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4394,7 +4405,8 @@ fn compute_merge_keep_sets_with_graph(
     primary: usize,
     keep_all: bool,
     graph: Option<&SymbolGraph>,
-) -> HashMap<String, HashSet<u32>> {
+    bodies: &mut Bodies,
+) -> Result<HashMap<String, HashSet<u32>>, CtxLoadError> {
     use verum_vbc::module::FunctionDescriptor;
     use verum_vbc::types::TypeDescriptor;
 
@@ -5000,26 +5012,8 @@ fn compute_merge_keep_sets_with_graph(
                 decoded[idx].0, fid, nm, desc.bytecode_length,
             );
         }
-        let decoded_instrs: Vec<Instruction>;
-        let instrs: &[Instruction] = if let Some(ref v) = desc.instructions {
-            v
-        } else {
-            let off = desc.bytecode_offset as usize;
-            let len = desc.bytecode_length as usize;
-            if len == 0 || off + len > aux[idx].module.bytecode.len() {
-                continue;
-            }
-            match verum_vbc::bytecode::decode_instructions(
-                &aux[idx].module.bytecode[off..off + len],
-            ) {
-                Ok(v) => {
-                    decoded_instrs = v;
-                    &decoded_instrs
-                }
-                Err(_) => continue,
-            }
-        };
-        visit_witness_owners(idx, aux[idx].module, instrs, &mut static_requests, |origin, scope, member| {
+        let body = bodies.get(idx, &decoded[idx].0, aux[idx].module, desc)?;
+        visit_witness_owners(idx, aux[idx].module, &body.methods, &mut static_requests, |origin, scope, member| {
             owners.witnesses.insert(Text::from(origin));
             if let Some(candidates) = witnesses.get(&(scope, Text::from(member))) {
                 for &(target, id) in candidates {
@@ -5032,16 +5026,9 @@ fn compute_merge_keep_sets_with_graph(
         // dyn: selector. Its default bodies are materialized on each owner,
         // so looking up the literal suffix P.method would lose them.
         // A bound concrete receiver still uses its own implementation scope.
-        for (pc, instruction) in instrs.iter().enumerate() {
-            let Instruction::CallM { method_id, .. } = instruction else { continue };
-            let open = match pc.checked_sub(1).map(|previous| &instrs[previous]) {
-                Some(Instruction::BindMethodReceiver { type_ref: receiver }
-                    | Instruction::BindProtocolReceiver { receiver, .. }) =>
-                    receiver.is_generic() || matches!(receiver, TypeRef::Dynamic(_)),
-                _ => true,
-            };
-            if open
-                && let Some(selector) = aux[idx].module.get_string(StringId(*method_id))
+        for method in &body.methods {
+            if method.open
+                && let Some(selector) = aux[idx].module.get_string(method.selector)
                     .and_then(|name| name.strip_prefix("dyn:"))
                 && let Some(candidates) = open_members.get_borrowed(selector)
                 && requested_members.insert(Text::from(selector))
@@ -5051,89 +5038,65 @@ fn compute_merge_keep_sets_with_graph(
                 }
             }
         }
-        for (pc, ins) in instrs.iter().enumerate() {
-            if let Instruction::DropTyped { type_ref: drop_ty, .. }
-            | Instruction::HeapSlot {
-                action:
-                    verum_vbc::instruction::HeapSlotAction::Init(_)
-                    | verum_vbc::instruction::HeapSlotAction::Drop
-                    | verum_vbc::instruction::HeapSlotAction::SharedInit(_)
-                    | verum_vbc::instruction::HeapSlotAction::SharedDrop,
-                type_ref: drop_ty,
-                ..
-            } = ins
-            {
-                let mut drop_tids = Vec::new();
-                collect_type_ref_nominal_ids(drop_ty, &mut drop_tids);
-                for tid in drop_tids {
-                    keep_type_lifecycle!(idx, tid);
-                }
-            }
-            for func_id in ins.direct_callable_operands() {
-                if let Some(needle) = trace_needle.as_deref() {
-                    let callee_desc = aux[idx]
-                        .fn_name_by_id
-                        .get(func_id)
-                        .copied()
-                        .or_else(|| aux[idx].external_name_by_id.get(func_id).copied())
-                        .unwrap_or("<unknown>");
-                    if callee_desc.contains(needle) {
-                        eprintln!(
-                            "[mount-prune-trace] edge entry={} caller_fid={} -> callee_id={} callee='{}' local={} ext_resolved={}",
-                            decoded[idx].0,
-                            fid,
-                            func_id,
-                            callee_desc,
-                            aux[idx].desc_by_id.contains_key(func_id),
-                            aux[idx]
-                                .external_name_by_id
-                                .get(func_id)
-                                .map(|n| name_to_loc.contains_key(*n))
-                                .unwrap_or(false),
-                        );
+        for edge in &body.edges {
+            match edge {
+                Edge::Direct(func_id) => {
+                    if let Some(needle) = trace_needle.as_deref() {
+                        let callee_desc = aux[idx]
+                            .fn_name_by_id
+                            .get(func_id)
+                            .copied()
+                            .or_else(|| aux[idx].external_name_by_id.get(func_id).copied())
+                            .unwrap_or("<unknown>");
+                        if callee_desc.contains(needle) {
+                            eprintln!(
+                                "[mount-prune-trace] edge entry={} caller_fid={} -> callee_id={} callee='{}' local={} ext_resolved={}",
+                                decoded[idx].0,
+                                fid,
+                                func_id,
+                                callee_desc,
+                                aux[idx].desc_by_id.contains_key(func_id),
+                                aux[idx]
+                                    .external_name_by_id
+                                    .get(func_id)
+                                    .map(|n| name_to_loc.contains_key(*n))
+                                    .unwrap_or(false),
+                            );
+                        }
+                    }
+                    if aux[idx].desc_by_id.contains_key(func_id) {
+                        push_fn!(idx, *func_id);
+                    } else if let Some(name) =
+                        aux[idx].external_name_by_id.get(func_id).copied()
+                    {
+                        // Exact spelling first; then the query's own
+                        // 2-segment suffix (rooted caller spelling vs
+                        // short descriptor spelling — the mirror image
+                        // of the index-side suffix key).  First-wins
+                        // homonym resolution over-keeps at worst — the
+                        // merge remap still picks the real dispatch
+                        // target; the keep set only guarantees the
+                        // body is PRESENT.
+                        let loc = name_to_loc.get(name).copied().or_else(|| {
+                            // A suffix match may keep a homonym alive but cannot
+                            // satisfy the external declaration's qualified edge.
+                            owners.require_call(name);
+                            let (suffix, _) = method_keys(name)?;
+                            name_to_loc.get(suffix).copied()
+                        });
+                        if let Some((eidx, efid)) = loc {
+                            push_fn!(eidx, efid);
+                        }
                     }
                 }
-                if aux[idx].desc_by_id.contains_key(func_id) {
-                    push_fn!(idx, *func_id);
-                } else if let Some(name) =
-                    aux[idx].external_name_by_id.get(func_id).copied()
-                {
-                    // Exact spelling first; then the query's own
-                    // 2-segment suffix (rooted caller spelling vs
-                    // short descriptor spelling — the mirror image
-                    // of the index-side suffix key).  First-wins
-                    // homonym resolution over-keeps at worst — the
-                    // merge remap still picks the real dispatch
-                    // target; the keep set only guarantees the
-                    // body is PRESENT.
-                    let loc = name_to_loc.get(name).copied().or_else(|| {
-                        // A suffix match may keep a homonym alive but cannot
-                        // satisfy the external declaration's qualified edge.
-                        owners.require_call(name);
-                        let (suffix, _) = method_keys(name)?;
-                        name_to_loc.get(suffix).copied()
-                    });
-                    if let Some((eidx, efid)) = loc {
-                        push_fn!(eidx, efid);
-                    }
-                }
-            }
-            match ins {
-                Instruction::New { type_id, .. }
-                | Instruction::NewG { type_id, .. }
-                | Instruction::MakeVariantTyped { type_id, .. } => {
+                Edge::Construct(type_id) => {
                     keep_type_surface!(idx, *type_id);
                     keep_type_lifecycle!(idx, *type_id);
                 }
-                Instruction::RetainCopy { type_ref, .. }
-                | Instruction::CloneTyped { type_ref, .. } => {
-                    let mut copy_tids = Vec::new();
-                    collect_type_ref_nominal_ids(type_ref, &mut copy_tids);
-                    for tid in copy_tids {
-                        keep_type_lifecycle!(idx, tid);
-                    }
+                Edge::Lifecycle(tid) => {
+                    keep_type_lifecycle!(idx, *tid);
                 }
-                Instruction::TlsGet { .. } | Instruction::TlsSet { .. } => {
+                Edge::Tls => {
                     if !tls_seeded[idx] {
                         tls_seeded[idx] = true;
                         let init_fids: Vec<u32> = aux[idx]
@@ -5155,29 +5118,16 @@ fn compute_merge_keep_sets_with_graph(
                 // (`BindMethodReceiver`/`BindProtocolReceiver`) to narrow to
                 // the receiver's type surface instead of fanning every
                 // same-named method in the archive.
-                Instruction::CallM { method_id, .. } => {
-                    if let Some(raw) =
-                        aux[idx].module.get_string(StringId(*method_id))
-                    {
+                Edge::Method(index) => {
+                    let method = &body.methods[*index];
+                    if let Some(raw) = aux[idx].module.get_string(method.selector) {
                         if let Some(targets) = auxiliary_methods.get_borrowed(raw) {
                             for &(entry, id) in targets {
                                 push_fn!(entry, id);
                             }
                         }
-                        let concrete_receiver =
-                            match pc.checked_sub(1).map(|prev| &instrs[prev]) {
-                                Some(
-                                    Instruction::BindMethodReceiver { type_ref: receiver }
-                                    | Instruction::BindProtocolReceiver { receiver, .. },
-                                ) if !receiver.is_generic()
-                                    && !matches!(receiver, TypeRef::Dynamic(_)) =>
-                                {
-                                    Some(receiver)
-                                }
-                                _ => None,
-                            };
-                        if let Some(receiver) = concrete_receiver {
-                            if let Some(tid) = receiver.base_type_id() {
+                        if !method.open {
+                            if let Some(tid) = method.head {
                                 keep_type_surface!(idx, tid.0);
                                 keep_type_lifecycle!(idx, tid.0);
                                 // Narrow only bare method calls on concrete, non-wrapper,
@@ -5261,9 +5211,13 @@ fn compute_merge_keep_sets_with_graph(
                         }
                     }
                 }
-                _ => {}
             }
         }
+    }
+    if loadcost::enabled() {
+        let (visits, cached, uncached) = bodies.counts();
+        let reused = visits - cached - uncached;
+        eprintln!("[retention] visits={visits} cached={cached} uncached={uncached} reused={reused}");
     }
 
     if callm_census {
@@ -5342,13 +5296,13 @@ fn compute_merge_keep_sets_with_graph(
             );
         }
     }
-    decoded
+    Ok(decoded
         .iter()
         .enumerate()
         .map(|(idx, (entry_name, _))| {
             (entry_name.clone(), std::mem::take(&mut keep[idx]))
         })
-        .collect()
+        .collect())
 }
 
 /// A retained protocol call can cross archive groups even when the
@@ -5358,24 +5312,16 @@ fn compute_merge_keep_sets_with_graph(
 fn visit_witness_owners(
     entry: usize,
     module: &VbcModule,
-    instructions: &[Instruction],
+    methods: &[retention::Method],
     static_requests: &mut verum_common::Set<(usize, TypeId, StringId, Option<TypeId>)>,
     mut require: impl FnMut(&str, [u8; 32], &str),
 ) {
-    for pair in instructions.windows(2) {
-        let [witness, Instruction::CallM { method_id, .. }] = pair else {
-            continue;
-        };
-        if let Instruction::BindProtocolReceiver { receiver, application } = witness
-            && let Some(selector) = module.get_string(StringId(*method_id))
-                .and_then(|name| name.strip_prefix("static:"))
+    for method in methods {
+        let head = method.head;
+        let Some(name) = module.get_string(method.selector) else { continue };
+        if let Some((base, arity)) = method.protocol
+            && let Some(selector) = name.strip_prefix("static:")
         {
-            let (base, arity) = match application {
-                TypeRef::Instantiated { base, args } => (*base, args.len()),
-                TypeRef::Concrete(base) => (*base, 0),
-                _ => continue,
-            };
-            let head = receiver.base_type_id();
             let Some((qualifier, member)) = selector.rsplit_once('.') else { continue };
             let Some(protocol) = module.get_type(base).filter(|ty|
                 ty.kind == verum_vbc::types::TypeKind::Protocol && ty.type_params.len() == arity)
@@ -5388,7 +5334,7 @@ fn visit_witness_owners(
                 || !protocol.variants.iter().any(|slot| module.get_string(slot.name) == Some(member)
                     && slot.method_dispatch.is_some_and(|dispatch|
                         dispatch.receiver == verum_ast::method_dispatch::ReceiverKind::None))
-                || !static_requests.insert((entry, base, StringId(*method_id), head))
+                || !static_requests.insert((entry, base, method.selector, head))
             {
                 continue;
             }
@@ -5408,19 +5354,12 @@ fn visit_witness_owners(
             }
             continue;
         }
-        let receiver = match witness {
-            Instruction::BindMethodReceiver { type_ref } => type_ref,
-            Instruction::BindProtocolReceiver { receiver, .. } => receiver,
-            _ => continue,
-        };
-        let Some((qualifier, member)) = module
-            .get_string(StringId(*method_id))
-            .and_then(|name| name.strip_prefix("dyn:"))
+        let Some((qualifier, member)) = name.strip_prefix("dyn:")
             .and_then(|name| name.rsplit_once('.'))
         else {
             continue;
         };
-        let Some(head) = receiver.base_type_id().and_then(|id| module.get_type(id)) else {
+        let Some(head) = head.and_then(|id| module.get_type(id)) else {
             continue;
         };
         for row in &head.protocols {
