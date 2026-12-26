@@ -108,23 +108,32 @@ fn test_mutex_poison_clear_cycle_preserves_terminal_state() {
 // It wraps the guard-or-data value so the recovering caller can still
 // reach the protected state.
 
+fn poisoned_value(value: Int) -> PoisonError<Int> {
+    let lock = Mutex.new(value);
+    lock.poison();
+    match lock.into_inner() {
+        Result.Err(error) => error,
+        Result.Ok(_) => panic("poisoned mutex unexpectedly returned Ok"),
+    }
+}
+
 @test
 fn test_poison_error_constructs_with_int_payload() {
-    let e: PoisonError<Int> = PoisonError { guard: 99 };
+    let e: PoisonError<Int> = poisoned_value(99);
     // The payload is the public face — accessor returns a reference.
     assert_eq(*e.get_ref(), 99);
 }
 
 @test
 fn test_poison_error_into_inner_returns_payload() {
-    let e: PoisonError<Int> = PoisonError { guard: 7 };
+    let e: PoisonError<Int> = poisoned_value(7);
     assert_eq(e.into_inner(), 7);
 }
 
 @test
 fn test_poison_error_get_ref_distinct_payloads() {
-    let a: PoisonError<Int> = PoisonError { guard: 1 };
-    let b: PoisonError<Int> = PoisonError { guard: 2 };
+    let a: PoisonError<Int> = poisoned_value(1);
+    let b: PoisonError<Int> = poisoned_value(2);
     assert_eq(*a.get_ref(), 1);
     assert_eq(*b.get_ref(), 2);
 }
@@ -143,14 +152,14 @@ fn test_try_lock_error_would_block_constructs() {
 
 @test
 fn test_try_lock_error_poisoned_constructs() {
-    let pe: PoisonError<Int> = PoisonError { guard: 0 };
+    let pe: PoisonError<Int> = poisoned_value(0);
     let e: TryLockError<Int> = TryLockError.Poisoned(pe);
     assert(e is TryLockError.Poisoned);
 }
 
 @test
 fn test_try_lock_error_variants_disjoint() {
-    let pe: PoisonError<Int> = PoisonError { guard: 0 };
+    let pe: PoisonError<Int> = poisoned_value(0);
     let wb: TryLockError<Int> = TryLockError.WouldBlock;
     let po: TryLockError<Int> = TryLockError.Poisoned(pe);
 
@@ -177,7 +186,7 @@ fn test_lock_result_ok_constructs() {
 
 @test
 fn test_lock_result_err_constructs() {
-    let pe: PoisonError<Int> = PoisonError { guard: 99 };
+    let pe: PoisonError<Int> = poisoned_value(99);
     let r: LockResult<Int> = Result.Err(pe);
     assert(r is Err);
 }
@@ -196,7 +205,7 @@ fn test_try_lock_result_err_would_block_constructs() {
 
 @test
 fn test_try_lock_result_err_poisoned_constructs() {
-    let pe: PoisonError<Int> = PoisonError { guard: 0 };
+    let pe: PoisonError<Int> = poisoned_value(0);
     let r: TryLockResult<Int> = Result.Err(TryLockError.Poisoned(pe));
     assert(r is Err);
 }

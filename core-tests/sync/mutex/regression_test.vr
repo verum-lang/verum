@@ -48,9 +48,18 @@ fn regression_try_lock_error_would_block_tag_distinct() {
     assert(!(wb is TryLockError.Poisoned));
 }
 
+fn poisoned_value(value: Int) -> PoisonError<Int> {
+    let lock = Mutex.new(value);
+    lock.poison();
+    match lock.into_inner() {
+        Result.Err(error) => error,
+        Result.Ok(_) => panic("poisoned mutex unexpectedly returned Ok"),
+    }
+}
+
 @test
 fn regression_try_lock_error_poisoned_tag_distinct() {
-    let pe: PoisonError<Int> = PoisonError { guard: 7 };
+    let pe: PoisonError<Int> = poisoned_value(7);
     let po: TryLockError<Int> = TryLockError.Poisoned(pe);
     assert(po is TryLockError.Poisoned);
     assert(!(po is TryLockError.WouldBlock));
@@ -58,7 +67,7 @@ fn regression_try_lock_error_poisoned_tag_distinct() {
 
 @test
 fn regression_try_lock_error_poisoned_payload_round_trip() {
-    let pe: PoisonError<Int> = PoisonError { guard: 999 };
+    let pe: PoisonError<Int> = poisoned_value(999);
     let po: TryLockError<Int> = TryLockError.Poisoned(pe);
     // Destructure the payload and confirm the inner PoisonError's
     // value field survived the variant boxing intact.  This pins the
@@ -66,7 +75,8 @@ fn regression_try_lock_error_poisoned_payload_round_trip() {
     // construction.
     match po {
         TryLockError.Poisoned(p) => {
-            assert_eq(p.into_inner(), 999);
+            let p_err: PoisonError<Int> = p;
+            assert_eq(p_err.into_inner(), 999);
         }
         TryLockError.WouldBlock => {
             panic("regression: TryLockError.Poisoned(p) matched WouldBlock branch");

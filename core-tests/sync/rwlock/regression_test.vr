@@ -29,13 +29,23 @@ fn regression_rwlock_default_constructs_via_literal_zero_workaround() {
 // at construction.  These pins confirm both ends agree on the variant
 // shape under match.
 
+fn poisoned_value(value: Int) -> PoisonError<Int> {
+    let lock = RwLock.new(value);
+    lock.poison();
+    match lock.into_inner() {
+        Result.Err(error) => error,
+        Result.Ok(_) => panic("poisoned lock unexpectedly returned Ok"),
+    }
+}
+
 @test
 fn regression_rwlock_re_export_poison_error_destructures() {
-    let pe: PoisonError<Int> = PoisonError { guard: 1234 };
+    let pe: PoisonError<Int> = poisoned_value(1234);
     let po: TryLockError<Int> = TryLockError.Poisoned(pe);
     match po {
         TryLockError.Poisoned(p) => {
-            assert_eq(p.into_inner(), 1234);
+            let p_err: PoisonError<Int> = p;
+            assert_eq(p_err.into_inner(), 1234);
         }
         TryLockError.WouldBlock => {
             panic("regression: TryLockError.Poisoned destructured as WouldBlock");

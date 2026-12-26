@@ -24,10 +24,20 @@ mount core.collections.list.List;
 // §A  Fresh-mutex invariant
 // =============================================================================
 
+fn poisoned_value(value: Int) -> PoisonError<Int> {
+    let lock = Mutex.new(value);
+    lock.poison();
+    match lock.into_inner() {
+        Result.Err(error) => error,
+        Result.Ok(_) => panic("poisoned mutex unexpectedly returned Ok"),
+    }
+}
+
 @test
 fn law_fresh_mutex_int_unpoisoned() {
     let cases: List<Int> = [0, 1, -1, 42, 1_000_000, -1_000_000];
-    for &n in cases.iter() {
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
         let m = Mutex.new(n);
         assert(!m.is_poisoned());
     }
@@ -36,7 +46,8 @@ fn law_fresh_mutex_int_unpoisoned() {
 @test
 fn law_fresh_mutex_int_unlocked() {
     let cases: List<Int> = [0, 7, -3];
-    for &n in cases.iter() {
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
         let m = Mutex.new(n);
         assert(!m.is_locked());
     }
@@ -122,8 +133,9 @@ fn law_try_lock_error_would_block_never_matches_poisoned() {
 @test
 fn law_try_lock_error_poisoned_with_any_payload_disjoint_from_would_block() {
     let cases: List<Int> = [0, 1, -1, 42];
-    for &n in cases.iter() {
-        let pe: PoisonError<Int> = PoisonError { guard: n };
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
+        let pe: PoisonError<Int> = poisoned_value(n);
         let po: TryLockError<Int> = TryLockError.Poisoned(pe);
         assert(po is TryLockError.Poisoned);
         assert(!(po is TryLockError.WouldBlock));
@@ -137,8 +149,9 @@ fn law_try_lock_error_poisoned_with_any_payload_disjoint_from_would_block() {
 @test
 fn law_poison_error_payload_round_trip_int() {
     let cases: List<Int> = [0, 1, -1, 100, -100, 999_999];
-    for &n in cases.iter() {
-        let pe: PoisonError<Int> = PoisonError { guard: n };
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
+        let pe: PoisonError<Int> = poisoned_value(n);
         assert_eq(pe.into_inner(), n);
     }
 }
@@ -146,8 +159,9 @@ fn law_poison_error_payload_round_trip_int() {
 @test
 fn law_poison_error_get_ref_matches_into_inner() {
     let cases: List<Int> = [0, 1, -1, 100];
-    for &n in cases.iter() {
-        let pe: PoisonError<Int> = PoisonError { guard: n };
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
+        let pe: PoisonError<Int> = poisoned_value(n);
         let r = *pe.get_ref();
         let inner = pe.into_inner();
         assert_eq(r, inner);

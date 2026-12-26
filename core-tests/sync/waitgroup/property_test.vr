@@ -52,7 +52,8 @@ fn law_waitgroup_drain_one() {
 fn law_waitgroup_drain_n_for_small_n() {
     // For N = 1..5: add(N) + done() x N drains.
     let ns: List<Int> = [1, 2, 3, 4, 5];
-    for &n in ns.iter() {
+    for idx in 0..ns.len() {
+        let n: Int = ns[idx];
         let wg = WaitGroup.new();
         wg.add(n);
         assert(!wg.try_wait());

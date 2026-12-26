@@ -19,10 +19,20 @@ mount core.collections.list.List;
 // §A  Fresh-rwlock invariant
 // =============================================================================
 
+fn poisoned_value(value: Int) -> PoisonError<Int> {
+    let lock = RwLock.new(value);
+    lock.poison();
+    match lock.into_inner() {
+        Result.Err(error) => error,
+        Result.Ok(_) => panic("poisoned lock unexpectedly returned Ok"),
+    }
+}
+
 @test
 fn law_fresh_rwlock_int_unpoisoned() {
     let cases: List<Int> = [0, 1, -1, 42, 1_000_000, -1_000_000];
-    for &n in cases.iter() {
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
         let l = RwLock.new(n);
         assert(!l.is_poisoned());
     }
@@ -132,8 +142,9 @@ fn law_rwlock_independence_three_way() {
 @test
 fn law_rwlock_poison_error_payload_round_trip() {
     let cases: List<Int> = [0, 1, -1, 100, 999];
-    for &n in cases.iter() {
-        let pe: PoisonError<Int> = PoisonError { guard: n };
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
+        let pe: PoisonError<Int> = poisoned_value(n);
         assert_eq(pe.into_inner(), n);
     }
 }
@@ -141,8 +152,9 @@ fn law_rwlock_poison_error_payload_round_trip() {
 @test
 fn law_rwlock_try_lock_error_disjointness_under_any_payload() {
     let cases: List<Int> = [0, 1, -1, 42];
-    for &n in cases.iter() {
-        let pe: PoisonError<Int> = PoisonError { guard: n };
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
+        let pe: PoisonError<Int> = poisoned_value(n);
         let po: TryLockError<Int> = TryLockError.Poisoned(pe);
         assert(po is TryLockError.Poisoned);
         assert(!(po is TryLockError.WouldBlock));
