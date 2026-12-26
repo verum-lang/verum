@@ -141,7 +141,7 @@ impl TerminalArtifact {
         // A project input is a directory. Use the parser's actual entry
         // and check file identity as canonical paths miss hard links.
         let entry = pipeline.source_entry_path()?;
-        if CompilationPipeline::is_virtual_inline_path(&entry) {
+        if pipeline.session.script_project().is_some_and(|project| project.is_virtual()) {
             return Ok(());
         }
         if entry.try_exists()? && same_file::is_same_file(&entry, destination)? {
@@ -1170,6 +1170,12 @@ impl<'s> CompilationPipeline<'s> {
     /// and walking up the directory tree. Falls back to input file's parent
     /// or current working directory if no Verum.toml is found.
     pub(super) fn get_project_root(&self, input_path: &PathBuf) -> PathBuf {
+        if let Some(project) = self.session.script_project()
+            && let Some(root) = project.location.manifest.as_deref().and_then(Path::parent)
+                .or(project.location.directory.as_deref())
+        {
+            return root.to_owned();
+        }
         // Canonicalize the input path to get absolute path
         let abs_path = if input_path.is_absolute() {
             input_path.clone()
@@ -1386,13 +1392,28 @@ impl<'s> CompilationPipeline<'s> {
         project_root: &Path,
         profile: &str,
     ) -> Result<LinkingConfig> {
-        if let Some(verum_toml) = ["Verum.toml", "verum.toml"].iter()
+        let loaded;
+        let project_config = if let Some(project) = self.session.script_project() {
+            match project.invocation.as_deref() {
+                Some(pkg) => Some(pkg.config.as_ref().map_err(|error| {
+                    anyhow::anyhow!("Failed to parse {}: {error}", pkg.path.display())
+                })?),
+                None if project.location.manifest.is_some() => {
+                    anyhow::bail!("Could not read project manifest at {}", project_root.display());
+                }
+                None => None,
+            }
+        } else if let Some(verum_toml) = ["Verum.toml", "verum.toml"].iter()
             .map(|name| project_root.join(name)).find(|path| path.exists())
         {
             // Load full project configuration
-            let project_config = ProjectConfig::load_from_file(&verum_toml)
+            loaded = ProjectConfig::load_from_file(&verum_toml)
                 .with_context(|| format!("Failed to load {}", verum_toml.display()))?;
-
+            Some(&loaded)
+        } else {
+            None
+        };
+        if let Some(project_config) = project_config {
             let mut config = project_config.linker_for_codegen(
                 profile,
                 self.session

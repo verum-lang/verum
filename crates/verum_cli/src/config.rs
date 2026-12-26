@@ -1637,7 +1637,11 @@ impl Manifest {
         let content = std::fs::read_to_string(path)
             .map_err(|_| CliError::ProjectNotFound(path.to_path_buf()))?;
 
-        let manifest: Self = toml::from_str(&content).map_err(CliError::from)?;
+        Self::from_content(&content)
+    }
+
+    pub(crate) fn from_content(content: &str) -> Result<Self> {
+        let manifest: Self = toml::from_str(content).map_err(CliError::from)?;
 
         // T1233: hand `[verify.solver.*]` to the solver layer HERE, at
         // the one place a manifest is parsed, rather than at each

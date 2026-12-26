@@ -210,26 +210,61 @@ impl SessionSources {
     }
 }
 
-/// Result of the existing project discovery walk. A directory module can
-/// contribute competing declarations even when it has no package manifest.
+/// The invocation directory is physical, but the last component of a file
+/// alias must not change which project supplies the invocation policy.
+#[derive(Debug, Clone)]
+pub struct ProjectLocation {
+    pub(crate) directory: Option<PathBuf>,
+    pub(crate) manifest: Option<PathBuf>,
+    pub(crate) identity: PathBuf,
+    /// Nearest physical manifest, including a package that only bounds lookup.
+    pub(crate) boundary: Option<PathBuf>,
+}
+
 #[derive(Debug)]
+pub(crate) struct ScriptManifest {
+    pub(crate) path: PathBuf,
+    pub(crate) digest: blake3::Hash,
+    pub(crate) prefix: Text,
+    pub(crate) config: Result<crate::linker_config::ProjectConfig, Text>,
+}
+
+/// Selection made before cache lookup. A missing manifest is also a decision:
+/// a later file creation cannot give the prepared entry a new owner.
+#[derive(Debug, Clone)]
 pub struct ScriptProjectInputs {
-    pub manifest: Option<PathBuf>,
     pub membership: blake3::Hash,
     pub has_siblings: bool,
+    pub(crate) location: ProjectLocation,
+    pub(crate) invocation: Option<std::sync::Arc<ScriptManifest>>,
+    pub(crate) owner: Option<std::sync::Arc<ScriptManifest>>,
 }
 
 impl ScriptProjectInputs {
+    pub fn is_virtual(&self) -> bool {
+        self.location.directory.is_none()
+    }
+
     pub fn requires_entry_check(&self) -> bool {
-        self.manifest.is_some() || self.has_siblings
+        self.owner.is_some() || self.has_siblings
+    }
+
+    /// Include both owners for a file alias. An outer workspace can also
+    /// control the sibling walk and the native linker without owning the file.
+    pub fn manifest_identities(&self) -> impl Iterator<Item = (&'static str, &Path, blake3::Hash)> {
+        let owner = self.owner.as_deref();
+        self.invocation.as_deref()
+            .filter(move |pkg| !owner.is_some_and(|o| o.path == pkg.path))
+            .map(|pkg| ("policy", pkg.path.as_path(), pkg.digest))
+            .into_iter()
+            .chain(owner.map(|pkg| ("project", pkg.path.as_path(), pkg.digest)))
     }
 }
 
 #[derive(Debug)]
 struct EntrySnapshot {
-    identity: PathBuf,
     file: FileId,
-    loose_project: bool,
+    project: ScriptProjectInputs,
 }
 
 /// Module structure: modules organize code into hierarchical namespaces,
@@ -1403,7 +1438,34 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
     /// Buffers may name a file which does not exist yet. Use the same
     /// absolute spelling at admission, project lookup and cache publication.
     pub fn entry_path_identity(input: &Path) -> io::Result<PathBuf> {
-        input.canonicalize().or_else(|_| std::path::absolute(input))
+        let absolute = std::path::absolute(input)?;
+        let mut existing = absolute.as_path();
+        // Named buffers can be several new directories below a symlink.
+        // Only append ordinary missing components to a resolved ancestor.
+        // An inaccessible path, dangling link or unresolved '..' has no
+        // unambiguous owner and must not acquire the caller's policy.
+        loop {
+            match existing.canonicalize() {
+                Ok(mut physical) => {
+                    if existing != absolute {
+                        physical.push(absolute.strip_prefix(existing).map_err(io::Error::other)?);
+                    }
+                    return Ok(physical);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if existing.file_name().is_none() {
+                        return Err(error);
+                    }
+                    match existing.symlink_metadata() {
+                        Err(missing) if missing.kind() == io::ErrorKind::NotFound => {}
+                        Err(other) => return Err(other),
+                        Ok(_) => return Err(error),
+                    }
+                    existing = existing.parent().ok_or(error)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Bind the primary source exactly once, keeping the original spelling for
@@ -1415,17 +1477,18 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
         project: &ScriptProjectInputs,
     ) -> Result<FileId> {
         anyhow::ensure!(self.entry_snapshot.is_none(), "entry snapshot already registered");
+        anyhow::ensure!(project.location.identity == identity, "project snapshot belongs to a different entry");
         let file = self.register_source_string(source_code, &self.options.input, identity.to_owned());
-        self.entry_snapshot = Some(EntrySnapshot {
-            identity: identity.to_owned(),
-            file,
-            loose_project: project.manifest.is_none() && project.has_siblings,
-        });
+        self.entry_snapshot = Some(EntrySnapshot { file, project: project.clone() });
         Ok(file)
     }
 
-    pub(crate) fn is_loose_project_entry(&self, file: FileId) -> bool {
-        self.entry_snapshot.as_ref().is_some_and(|entry| entry.file == file && entry.loose_project)
+    pub(crate) fn script_project(&self) -> Option<&ScriptProjectInputs> {
+        self.entry_snapshot.as_ref().map(|entry| &entry.project)
+    }
+
+    pub(crate) fn script_project_for(&self, file: FileId) -> Option<&ScriptProjectInputs> {
+        self.entry_snapshot.as_ref().filter(|entry| entry.file == file).map(|entry| &entry.project)
     }
 
     pub(crate) fn entry_snapshot(&self) -> Result<Option<FileId>> {
@@ -1433,8 +1496,13 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
             return Ok(None);
         };
         let input = &self.options.input;
+        let unchanged = if entry.project.is_virtual() {
+            input == &entry.project.location.identity
+        } else {
+            Self::entry_path_identity(input)? == entry.project.location.identity
+        };
         anyhow::ensure!(
-            Self::entry_path_identity(input)? == entry.identity,
+            unchanged,
             "source entry target changed during preparation: {}",
             input.display()
         );

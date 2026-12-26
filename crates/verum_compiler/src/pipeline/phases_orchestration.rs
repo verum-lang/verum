@@ -465,8 +465,12 @@ impl<'s> CompilationPipeline<'s> {
         } else {
             configured_input.as_path()
         };
-        let project_root = input.canonicalize().or_else(|_| std::path::absolute(input))?;
-        let src_root = if project_root.is_dir() {
+        let prepared = self.session.script_project_for(module.file_id);
+        let project_root = match prepared {
+            Some(project) => project.location.identity.clone(),
+            None => input.canonicalize().or_else(|_| std::path::absolute(input))?,
+        };
+        let src_root = if prepared.is_none() && project_root.is_dir() {
             let src_dir = project_root.join("src");
             if src_dir.exists() && src_dir.is_dir() {
                 src_dir
@@ -488,7 +492,11 @@ impl<'s> CompilationPipeline<'s> {
                 }
                 // Check if parent has a Verum.toml (meaning this is inside a project)
                 if let Some(parent) = dir.parent() {
-                    if Self::project_manifest_path(parent).is_some() {
+                    let is_package = match prepared {
+                        Some(project) => project.location.lookup_boundary() == Some(parent),
+                        None => Self::project_manifest_path(parent).is_some(),
+                    };
+                    if is_package {
                         // Special case: if the parent directory is named "core", this
                         // is a stdlib file. Use core/'s parent as the src_root so that
                         // file_path_to_module_path produces paths like "core.async".
@@ -537,7 +545,10 @@ impl<'s> CompilationPipeline<'s> {
         if let Some(source) = source
             && let Some(file_path) = &source.path
         {
-            let entry = file_path.canonicalize().or_else(|_| std::path::absolute(file_path))?;
+            let entry = match prepared {
+                Some(project) => project.location.identity.clone(),
+                None => file_path.canonicalize().or_else(|_| std::path::absolute(file_path))?,
+            };
             current_module_path_str = if let Some(owner) = self.entry_owner_for_path(module, &entry) {
                 owner.to_string()
             } else if let Some(explicit) = verum_vbc::codegen::VbcCodegen::resolve_full_module_path(module, "") {

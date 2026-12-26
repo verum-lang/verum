@@ -40,6 +40,7 @@ use verum_modules::{
     ModuleId, ModuleInfo, ModulePath, extract_exports_from_module, resolve_glob_reexports,
     resolve_specific_reexport_kinds,
 };
+use crate::session::{ProjectLocation, ScriptManifest, ScriptProjectInputs};
 
 
 use super::{
@@ -51,8 +52,93 @@ use super::{
 #[derive(Default)]
 struct ProjectInputs {
     root: PathBuf,
-    manifest: Option<PathBuf>,
     files: List<PathBuf>,
+}
+
+impl ScriptManifest {
+    fn capture(path: &Path, observed: Option<&str>) -> Result<Arc<Self>> {
+        let read;
+        let bytes = if let Some(text) = observed {
+            text.as_bytes()
+        } else {
+            read = std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+            &read
+        };
+        // The CLI has already parsed its policy with the feature overrides.
+        // The linker uses a different schema. Keep its error for native mode.
+        let config: Result<crate::linker_config::ProjectConfig, Text> = std::str::from_utf8(bytes)
+            .map_err(|error| Text::from(error.to_string()))
+            .and_then(|text| toml::from_str(text).map_err(|error| Text::from(error.to_string())));
+        let root = path.parent().context("missing project manifest directory")?;
+        Ok(Arc::new(Self {
+            path: path.to_owned(),
+            digest: blake3::hash(bytes),
+            prefix: CompilationPipeline::project_prefix(root, config.as_ref().ok()).into(),
+            config,
+        }))
+    }
+
+    pub(super) fn root(&self) -> &Path {
+        self.path.parent().expect("project manifest has a directory")
+    }
+}
+
+impl ProjectLocation {
+    /// Only the caller knows whether this is an anonymous source buffer.
+    pub fn anonymous(identity: &Path) -> Self {
+        Self { directory: None, manifest: None, boundary: None, identity: identity.to_owned() }
+    }
+
+    /// Manifest owning the invocation path, before following the entry symlink.
+    pub fn policy_manifest(&self) -> Option<&Path> {
+        let path = self.manifest.as_deref()?;
+        CompilationPipeline::owns_source_dir(path.parent()?, self.directory.as_deref()?)
+            .then_some(path)
+    }
+
+    /// The declaration owner was selected alongside the invocation policy,
+    /// before either manifest was read.
+    pub fn declaration_manifest(&self) -> Option<&Path> {
+        let path = self.boundary.as_deref()?;
+        CompilationPipeline::owns_source_dir(path.parent()?, self.identity.parent()?)
+            .then_some(path)
+    }
+
+    /// A nested example may be outside the package's source tree. The package
+    /// still bounds relative import lookup even when it contributes no policy.
+    pub fn lookup_boundary(&self) -> Option<&Path> {
+        self.boundary.as_deref()?.parent()
+    }
+
+    /// Use the exact entry identity and policy text observed by the CLI.
+    /// Compilation repeats sibling enumeration but must retain this selection,
+    /// including a missing manifest or a distinct physical declaration owner.
+    pub fn script_inputs(
+        self,
+        policy: Option<&str>,
+    ) -> Result<ScriptProjectInputs> {
+        let invocation = match self.manifest.as_deref() {
+            Some(path) if self.policy_manifest().is_some() => Some(ScriptManifest::capture(path, policy)?),
+            // An unreadable distant workspace did not apply a language policy.
+            Some(path) => ScriptManifest::capture(path, None).ok(),
+            None => None,
+        };
+        let owner = match self.declaration_manifest() {
+            Some(path) if invocation.as_deref().is_some_and(|pkg| pkg.path == path) => invocation.clone(),
+            Some(path) => Some(ScriptManifest::capture(path, None)?),
+            None => None,
+        };
+        let inputs = CompilationPipeline::project_inputs(
+            &self, true, false, Some(&self.identity), invocation.as_deref(),
+        )?;
+        Ok(ScriptProjectInputs {
+            membership: inputs.membership(),
+            has_siblings: !inputs.files.is_empty(),
+            location: self,
+            invocation,
+            owner,
+        })
+    }
 }
 
 impl ProjectInputs {
@@ -569,36 +655,56 @@ impl<'s> CompilationPipeline<'s> {
     /// Determine script project membership without constructing a pipeline,
     /// loading sibling file bodies, or parsing any user source. A standalone
     /// file has no project directory walk.
-    pub fn script_project_inputs(input: &Path) -> Result<crate::session::ScriptProjectInputs> {
-        let inputs = Self::project_inputs(input, true, false)?;
-        Ok(crate::session::ScriptProjectInputs {
-            membership: inputs.membership(),
-            has_siblings: !inputs.files.is_empty(),
-            manifest: inputs.manifest,
-        })
+    pub fn script_project_inputs(input: &Path) -> Result<ScriptProjectInputs> {
+        let identity = crate::session::Session::entry_path_identity(input)?;
+        Self::project_location(input, &identity)?.script_inputs(None)
     }
 
-    fn project_inputs(input_path: &Path, normal: bool, trace_load: bool) -> Result<ProjectInputs> {
-        if Self::is_virtual_inline_path(input_path) {
-            return Ok(ProjectInputs::default());
-        }
-        let immediate_dir = match input_path.parent() {
+    /// Locate once, before reading the owning policy or walking siblings.
+    pub fn project_location(entry: &Path, identity: &Path) -> Result<ProjectLocation> {
+        let directory = match entry.parent() {
             Some(dir) if dir.as_os_str().is_empty() => std::env::current_dir()?,
-            Some(dir) => dir.to_path_buf(),
-            None => return Ok(ProjectInputs::default()),
+            Some(dir) => crate::session::Session::entry_path_identity(dir)?,
+            None => anyhow::bail!("source entry has no parent directory"),
         };
+        let manifest = directory.ancestors().find_map(Self::project_manifest_path);
+        // For a file alias, visit only the physical ancestors not already
+        // covered by the invocation walk. Reuse both hits and misses at the
+        // shared prefix. A nearer target package remains authoritative.
+        let boundary = identity.parent().and_then(|target| {
+            for dir in target.ancestors() {
+                if directory.starts_with(dir)
+                    && manifest.as_deref().and_then(Path::parent).is_none_or(|root| dir.starts_with(root))
+                {
+                    return manifest.clone();
+                }
+                if let Some(path) = Self::project_manifest_path(dir) {
+                    return Some(path);
+                }
+            }
+            None
+        });
+        Ok(ProjectLocation { directory: Some(directory), manifest, identity: identity.to_owned(), boundary })
+    }
 
-        // Canonicalize for reliable path comparison
-        let immediate_dir = immediate_dir.canonicalize().unwrap_or(immediate_dir);
-
-        let manifest_root = Self::nearest_manifest_root(&immediate_dir);
-        let manifest_found =
-            manifest_root.is_some_and(|root| Self::owns_source_dir(root, &immediate_dir));
-        let input_dir = manifest_root.unwrap_or(&immediate_dir).to_path_buf();
-        let manifest = manifest_root.and_then(Self::project_manifest_path);
+    fn project_inputs(
+        location: &ProjectLocation,
+        normal: bool,
+        trace_load: bool,
+        canonical_entry: Option<&Path>,
+        package: Option<&ScriptManifest>,
+    ) -> Result<ProjectInputs> {
+        let manifest_found = location.policy_manifest().is_some();
+        let Some(immediate_dir) = location.directory.as_deref() else {
+            return Ok(ProjectInputs::default());
+        };
+        let input_dir = location.manifest
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or(immediate_dir)
+            .to_path_buf();
         let mut inputs = ProjectInputs {
             root: input_dir.clone(),
-            manifest: manifest.as_ref().filter(|_| manifest_found).cloned(),
             files: List::new(),
         };
 
@@ -619,17 +725,12 @@ impl<'s> CompilationPipeline<'s> {
         // on a file OUTSIDE the cog.  `StdlibBootstrap` (which PRODUCES the
         // archive from core's source) does not take this path, so it is
         // unaffected.
-        if normal {
-            if let Some(manifest) = &manifest
-                && let Ok(cfg) = crate::linker_config::ProjectConfig::load_from_file(manifest)
-                && cfg.cog.name == "core"
-            {
-                info!(
-                    "Skipping eager project-load of the stdlib `core` cog at {} — served from the precompiled archive",
-                    input_dir.display()
-                );
-                return Ok(inputs);
-            }
+        if normal && package.and_then(|p| p.config.as_ref().ok()).is_some_and(|cfg| cfg.cog.name == "core") {
+            info!(
+                "Skipping eager project-load of the stdlib `core` cog at {} — served from the precompiled archive",
+                input_dir.display()
+            );
+            return Ok(inputs);
         }
 
         let mod_file = input_dir.join("mod.vr");
@@ -688,7 +789,7 @@ impl<'s> CompilationPipeline<'s> {
         } else if has_root_module {
             input_dir.clone()
         } else {
-            immediate_dir.clone()
+            immediate_dir.to_path_buf()
         };
         if trace_load {
             eprintln!(
@@ -698,12 +799,11 @@ impl<'s> CompilationPipeline<'s> {
         }
 
         // Discover all .vr files in the project directory (recursive)
-        let canonical_input = input_path.canonicalize().ok();
         let project_files = &mut inputs.files;
         Self::discover_source_files(
-            &enumerate_from, &input_dir, canonical_input.as_deref(), project_files,
+            &enumerate_from, &input_dir, canonical_entry, project_files,
         )?;
-        if uses_source_tree && has_root_module {
+        if uses_source_tree && has_root_module && canonical_entry != Some(mod_file.as_path()) {
             // Retain declarations in the cog root without walking its siblings.
             project_files.push(mod_file);
             project_files.sort();
@@ -725,13 +825,29 @@ impl<'s> CompilationPipeline<'s> {
     pub(super) fn load_project_modules(&mut self) -> Result<()> {
         let trace_load = std::env::var_os("VERUM_TRACE_PROJECT_LOAD").is_some();
         self.session.record_project_membership(None);
-        let inputs = Self::project_inputs(
-            &self.source_entry_path()?,
-            matches!(self.build_mode, BuildMode::Normal),
-            trace_load,
-        )?;
+        let entry = self.source_entry_path()?;
+        let normal = matches!(self.build_mode, BuildMode::Normal);
+        let (inputs, package) = if let Some(project) = self.session.script_project() {
+            let package = project.invocation.as_deref();
+            let inputs = Self::project_inputs(
+                &project.location, normal, trace_load, Some(&project.location.identity), package,
+            )?;
+            (inputs, project.invocation.clone())
+        } else {
+            let location = if Self::is_virtual_inline_path(&entry) {
+                ProjectLocation::anonymous(&entry)
+            } else {
+                Self::project_location(&entry, &crate::session::Session::entry_path_identity(&entry)?)?
+            };
+            let package = location.manifest.as_deref()
+                .and_then(|path| ScriptManifest::capture(path, None).ok());
+            let inputs = Self::project_inputs(
+                &location, normal, trace_load, Some(&location.identity), package.as_deref(),
+            )?;
+            (inputs, package)
+        };
         let membership = inputs.membership();
-        let ProjectInputs { root: input_dir, files: project_files, .. } = inputs;
+        let ProjectInputs { root: input_dir, files: project_files } = inputs;
         if project_files.is_empty() {
             self.session.record_project_membership(Some(membership));
             if trace_load {
@@ -758,7 +874,8 @@ impl<'s> CompilationPipeline<'s> {
         // Manifest names carry hyphens (`verum-registry`); module paths
         // are dotted identifiers, so the conversion is the same one the
         // rest of the toolchain makes.
-        let project_prefix = Self::project_prefix_for(&input_dir);
+        let project_prefix = package.as_deref().map(|pkg| pkg.prefix.to_string())
+            .unwrap_or_else(|| Self::project_prefix(&input_dir, None));
 
         info!(
             "Detected multi-file project '{}' in {}",
@@ -983,10 +1100,12 @@ impl<'s> CompilationPipeline<'s> {
     pub fn source_project_manifest(input: &Path) -> Option<PathBuf> {
         let directory = input.parent()?;
         let directory = directory.canonicalize().unwrap_or_else(|_| directory.to_path_buf());
-        let root = Self::nearest_manifest_root(&directory)?;
-        Self::owns_source_dir(root, &directory)
-            .then(|| Self::project_manifest_path(root))
-            .flatten()
+        Self::owning_manifest(&directory)
+    }
+
+    fn owning_manifest(directory: &Path) -> Option<PathBuf> {
+        let path = directory.ancestors().find_map(Self::project_manifest_path)?;
+        Self::owns_source_dir(path.parent()?, directory).then_some(path)
     }
 
     pub(super) fn project_manifest_path(dir: &Path) -> Option<PathBuf> {
@@ -997,8 +1116,13 @@ impl<'s> CompilationPipeline<'s> {
     }
 
     pub(crate) fn project_prefix_for(input_dir: &std::path::Path) -> String {
-        Self::project_manifest_path(input_dir)
-            .and_then(|manifest| crate::linker_config::ProjectConfig::load_from_file(manifest).ok())
+        let config = Self::project_manifest_path(input_dir)
+            .and_then(|manifest| crate::linker_config::ProjectConfig::load_from_file(manifest).ok());
+        Self::project_prefix(input_dir, config.as_ref())
+    }
+
+    fn project_prefix(input_dir: &Path, config: Option<&crate::linker_config::ProjectConfig>) -> String {
+        config
             // A linker-only manifest declares no cog prefix. The source root
             // still applies, so src/probe.vr owns "probe" in every checkout.
             .map(|cfg| cfg.cog.name.replace('-', "_"))

@@ -62,17 +62,28 @@ impl<'s> CompilationPipeline<'s> {
             return Ok(None);
         };
         let Some(path) = &source.path else { return Ok(None); };
-        let absolute = path.canonicalize().or_else(|_| std::path::absolute(path))?;
+        let absolute = match self.session.script_project_for(entry.file_id) {
+            Some(project) => project.location.identity.clone(),
+            None => path.canonicalize().or_else(|_| std::path::absolute(path))?,
+        };
         Ok(self.entry_owner_for_path(entry, &absolute)
             .or_else(|| VbcCodegen::resolve_full_module_path(entry, "").map(Text::from)))
     }
 
     pub(super) fn entry_owner_for_path(&self, entry: &Module, path: &std::path::Path) -> Maybe<Text> {
+        let Some(project) = self.session.script_project_for(entry.file_id) else {
+            return Self::source_owner_for_path(entry, path);
+        };
+        let path = &project.location.identity;
+        if let Some(owner) = &project.owner {
+            let fallback = Self::project_module_path_for(owner.root(), owner.prefix.as_str(), path);
+            return Some(crate::owned_source_semantics::declared_owner(entry, &fallback));
+        }
         // A loose mod.vr project has no manifest prefix. Resolve its primary
         // source the same way for type checking, runtime-only compilation
         // and replay. Only walk path components here, never scan the tree.
-        if entry.is_script() || !self.session.is_loose_project_entry(entry.file_id) {
-            return Self::source_owner_for_path(entry, path);
+        if entry.is_script() || !project.has_siblings {
+            return None;
         }
         let dir = path.parent()?;
         let root = dir.ancestors()

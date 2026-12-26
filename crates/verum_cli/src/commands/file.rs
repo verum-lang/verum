@@ -22,7 +22,7 @@ use verum_compiler::{
     options::{CompilerOptions, OutputFormat, VerifyMode, VerifyStrategy},
     pipeline::CompilationPipeline,
     repl::Repl,
-    session::{ScriptProjectInputs, Session},
+    session::{ProjectLocation, ScriptProjectInputs, Session},
     verify_cmd::VerifyCommand,
 };
 
@@ -291,10 +291,15 @@ pub fn run_inline_script(
     let options = CompilerOptions {
         input: virtual_path,
         script_mode: true,
-        language_features: crate::feature_overrides::scratch_features()?,
         ..Default::default()
     };
-    let run = FileRun::from_buffer(source, options, &permission_flags, started_at)?;
+    let run = FileRun::bind(
+        ScriptEntry::Anonymous(source.into_bytes().into()),
+        options,
+        Tier::Interpret,
+        &permission_flags,
+        started_at,
+    )?;
     run_script_interpreted(run, args, observation, permission_flags, runtime_report)
 }
 
@@ -317,12 +322,17 @@ pub fn run_stdin_at(
         ));
     }
     let options = CompilerOptions {
-        language_features: crate::feature_overrides::source_features(&input)?,
         input,
         script_mode: source_mode == verum_common::source_mode::SourceMode::Script,
         ..Default::default()
     };
-    let run = FileRun::from_buffer(source, options, &permission_flags, started_at)?;
+    let run = FileRun::bind(
+        ScriptEntry::NamedBuffer(source.into_bytes().into()),
+        options,
+        Tier::Interpret,
+        &permission_flags,
+        started_at,
+    )?;
     run_script_interpreted(run, args, observation, permission_flags, runtime_report)
 }
 
@@ -336,6 +346,12 @@ pub(crate) struct FileRun {
     in_memory: bool,
     cached_native: Option<PathBuf>,
     started_at: Option<Instant>,
+}
+
+enum ScriptEntry {
+    File(ScriptSnapshot),
+    NamedBuffer(List<u8>),
+    Anonymous(List<u8>),
 }
 
 impl FileRun {
@@ -373,7 +389,6 @@ impl FileRun {
             (VerifyMode::Auto, VerifyStrategy::default())
         };
         let mut options = CompilerOptions {
-            language_features: crate::feature_overrides::source_features(&input)?,
             input,
             verify_mode,
             verify_strategy,
@@ -383,30 +398,40 @@ impl FileRun {
         if tier == Tier::Aot {
             options.optimization_level = profile.and_then(|p| p.opt_level).unwrap_or(2).min(3);
         }
-        Self::bind(snapshot, options, tier, permissions, false, started_at)
-    }
-
-    fn from_buffer(
-        source: String,
-        options: CompilerOptions,
-        permissions: &PermissionFlags,
-        started_at: Option<Instant>,
-    ) -> Result<Self, CliError> {
-        // Named stdin and eval already have an explicit parsing mode. They
-        // never inherit native execution from a file at their logical path.
-        let snapshot = ScriptSnapshot::from_buffer(&options.input, source.into_bytes().into())
-            .map_err(|error| CliError::Custom(format!("script context: {error}")))?;
-        Self::bind(snapshot, options, Tier::Interpret, permissions, true, started_at)
+        Self::bind(ScriptEntry::File(snapshot), options, tier, permissions, started_at)
     }
 
     fn bind(
-        snapshot: ScriptSnapshot,
-        options: CompilerOptions,
+        entry: ScriptEntry,
+        mut options: CompilerOptions,
         tier: Tier,
         permissions: &PermissionFlags,
-        in_memory: bool,
         started_at: Option<Instant>,
     ) -> Result<Self, CliError> {
+        let discovery_error = |error: anyhow::Error| {
+            CliError::Custom(format!("discover project sources: {error:#}"))
+        };
+        let anonymous = matches!(&entry, ScriptEntry::Anonymous(_));
+        let logical = if anonymous {
+            options.input.clone()
+        } else {
+            std::path::absolute(&options.input)?
+        };
+        // A named stdin buffer uses its project's policy but never the
+        // contents or execution profile of a file at the logical path.
+        let (snapshot, in_memory) = match entry {
+            ScriptEntry::File(snapshot) => (snapshot, false),
+            ScriptEntry::Anonymous(source) => (
+                ScriptSnapshot::anonymous(&logical, source)
+                    .map_err(|error| CliError::Custom(format!("script context: {error}")))?,
+                true,
+            ),
+            ScriptEntry::NamedBuffer(source) => (
+                ScriptSnapshot::from_buffer(&options.input, source)
+                    .map_err(|error| CliError::Custom(format!("script context: {error}")))?,
+                true,
+            ),
+        };
         let kind = match tier {
             Tier::Aot => ScriptCacheInput::Native,
             Tier::Interpret => ScriptCacheInput::Interpreted {
@@ -414,22 +439,53 @@ impl FileRun {
                 script_mode: options.script_mode,
             },
         };
-        let (context, project) = script_context_options(
-            &options.input,
-            snapshot.source_path(),
-            permissions,
-            kind,
-            options.verify_mode,
-            options.verify_strategy,
-            options.optimization_level,
-            &options.language_features,
-        )?;
+        let canonical = snapshot.source_path();
+        let location = if anonymous {
+            ProjectLocation::anonymous(canonical)
+        } else {
+            CompilationPipeline::project_location(&logical, canonical).map_err(discovery_error)?
+        };
+        let (features, policy) = crate::feature_overrides::source_policy(location.policy_manifest())?;
+        options.language_features = features;
+        let mut context = script_context_options(&options, canonical, permissions, kind)?;
+        if location.declaration_manifest().is_none()
+            && let Some(boundary) = location.lookup_boundary()
+        {
+            context.extra_cache_flags.push(format!(
+                "lookup-boundary={}",
+                hex::encode(boundary.as_os_str().as_encoded_bytes())
+            ));
+        }
+        let project = location
+            .script_inputs(policy.as_ref().map(Text::as_str))
+            .map_err(discovery_error)?;
+        let flags = &mut context.extra_cache_flags;
+        flags.push(format!("project-membership={}", project.membership));
+        if logical != canonical {
+            flags.push(format!(
+                "logical-entry={}",
+                hex::encode(logical.as_os_str().as_encoded_bytes())
+            ));
+        }
+        // A symlink may select different invocation and declaration
+        // manifests. Hash each once, in the original cache-key order.
+        for (role, path, digest) in project.manifest_identities() {
+            flags.push(format!(
+                "{role}-manifest={}:{}",
+                hex::encode(path.as_os_str().as_encoded_bytes()),
+                digest,
+            ));
+        }
+        flags.push(format!(
+            "stdlib={}",
+            verum_compiler::embedded_stdlib_vbc::resolved_stdlib_identity()
+        ));
         let ctx = ScriptContext::from_snapshot(snapshot, &context)
             .map_err(|e| CliError::Custom(format!("script context: {e}")))?;
         if let Some(fm) = ctx.frontmatter.as_ref() {
             check_frontmatter_version(fm)?;
         }
-        if !ctx.matches_entry(&options.input) {
+        if !project.is_virtual() && !ctx.matches_entry(&options.input) {
             return Err(CliError::Custom(format!(
                 "source entry target changed during preparation: {}",
                 options.input.display()
@@ -881,12 +937,7 @@ fn run_script_interpreted(
     //    skip registry HTTP / git checkout and lockfile writes completely.
     //    Ephemeral `-e` / stdin temp files bypass the on-disk cache so they
     //    never pollute `~/.verum/script-cache/` with single-use entries.
-    let is_temp_script = is_ephemeral_temp_script(input)
-        || (in_memory
-            && input
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with('<') && n.ends_with('>')));
+    let is_temp_script = project.is_virtual() || is_ephemeral_temp_script(input);
     let cache: Option<ScriptCache> = if is_temp_script {
         None
     } else {
@@ -1873,27 +1924,22 @@ enum ScriptCacheInput {
 
 /// AOT preflight, native compilation and interpretation must bind the same
 /// effective settings. ScriptContext adds the source, toolchain and grants.
-/// Retain source membership as well as the manifest for entry selection.
 fn script_context_options(
-    input: &std::path::Path,
+    options: &CompilerOptions,
     canonical: &std::path::Path,
     permissions: &crate::script::permission_flags::PermissionFlags,
     kind: ScriptCacheInput,
-    verify_mode: VerifyMode,
-    verify_strategy: VerifyStrategy,
-    opt_level: u8,
-    features: &verum_compiler::language_features::LanguageFeatures,
-) -> Result<(crate::script::context::ScriptContextOptions, ScriptProjectInputs), CliError> {
-    let strategy = match verify_strategy {
+) -> Result<crate::script::context::ScriptContextOptions, CliError> {
+    let strategy = match options.verify_strategy {
         VerifyStrategy::Proof => "proof",
         VerifyStrategy::Thorough => "thorough",
         VerifyStrategy::Certified => "certified",
     };
     let mut extra_cache_flags = vec![
-        format!("verify={}", verify_mode.as_str()),
+        format!("verify={}", options.verify_mode.as_str()),
         format!("strategy={strategy}"),
-        format!("opt={opt_level}"),
-        format!("features={}", features.cache_digest()?),
+        format!("opt={}", options.optimization_level),
+        format!("features={}", options.language_features.cache_digest()?),
         format!("target={}", std::env::consts::ARCH),
         format!("os={}", std::env::consts::OS),
     ];
@@ -1914,50 +1960,11 @@ fn script_context_options(
         "{origin}-entry={}",
         hex::encode(canonical.as_os_str().as_encoded_bytes())
     ));
-    // Declaration ownership follows the canonical file, just as in
-    // project_source_owner. A symlink can select a different invocation
-    // policy in source_features. Keep both inputs in the key.
-    let logical = std::path::absolute(input)?;
-    // Match sibling discovery on the invocation path. This captures additions
-    // and package-boundary changes, which cannot be learned from old hashes.
-    let mut project = CompilationPipeline::script_project_inputs(&logical)
-        .map_err(|error| CliError::Custom(format!("discover project sources: {error:#}")))?;
-    extra_cache_flags.push(format!("project-membership={}", project.membership));
-    if logical != canonical {
-        let manifest = CompilationPipeline::source_project_manifest(canonical);
-        extra_cache_flags.push(format!(
-            "logical-entry={}",
-            hex::encode(logical.as_os_str().as_encoded_bytes())
-        ));
-        if let Some(policy) = &project.manifest
-            && Some(policy) != manifest.as_ref()
-        {
-            extra_cache_flags.push(format!(
-                "policy-manifest={}:{}",
-                hex::encode(policy.as_os_str().as_encoded_bytes()),
-                crate::script::cache::dep_hash(&std::fs::read(policy)?),
-            ));
-        }
-        project.manifest = manifest;
-    }
-    if let Some(path) = &project.manifest {
-        extra_cache_flags.push(format!(
-            "project-manifest={}:{}",
-            hex::encode(path.as_os_str().as_encoded_bytes()),
-            crate::script::cache::dep_hash(&std::fs::read(path)?),
-        ));
-    }
-    // T0523: a script cached against a different stdlib must miss.
-    extra_cache_flags.push(format!(
-        "stdlib={}",
-        verum_compiler::embedded_stdlib_vbc::resolved_stdlib_identity()
-    ));
-    let options = crate::script::context::ScriptContextOptions {
+    Ok(crate::script::context::ScriptContextOptions {
         flags: permissions.clone(),
         compiler_version: env!("CARGO_PKG_VERSION").to_owned(),
         extra_cache_flags,
-    };
-    Ok((options, project))
+    })
 }
 
 /// Resolve the AOT script-binary cache root: `~/.verum/script-aot-cache/`.

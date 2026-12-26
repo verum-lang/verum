@@ -147,9 +147,14 @@ impl<'s> CompilationPipeline<'s> {
         // Each item is (module, current_module_path)
         let mut work_queue = vec![(Arc::new(module.clone()), current_module_path.to_owned())];
         let src_root = src_root.canonicalize()?;
-        let project = Self::nearest_manifest_root(&src_root)
-            .filter(|root| Self::owns_source_dir(root, &src_root))
-            .map(|root| (root, Self::project_prefix_for(root)));
+        let project = match self.session.script_project_for(module.file_id) {
+            Some(prepared) => prepared.owner.as_deref()
+                .filter(|pkg| Self::owns_source_dir(pkg.root(), &src_root))
+                .map(|pkg| (pkg.root().to_owned(), pkg.prefix.to_string())),
+            None => Self::nearest_manifest_root(&src_root)
+                .filter(|root| Self::owns_source_dir(root, &src_root))
+                .map(|root| (root.to_owned(), Self::project_prefix_for(root))),
+        };
 
         // A metadata-backed checker already observed its projected registry,
         // including missing modules. An adjacent SDK must not replace those

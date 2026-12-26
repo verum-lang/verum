@@ -83,12 +83,23 @@ pub fn scratch_features() -> Result<verum_compiler::language_features::LanguageF
 /// overrides. A file outside a project retains standalone defaults.
 pub fn source_features(input: &std::path::Path) -> Result<verum_compiler::language_features::LanguageFeatures> {
     let input = std::path::absolute(input)?;
-    let Some(path) = verum_compiler::pipeline::CompilationPipeline::source_project_manifest(&input) else {
-        return scratch_features();
+    let manifest = verum_compiler::pipeline::CompilationPipeline::source_project_manifest(&input);
+    Ok(source_policy(manifest.as_deref())?.0)
+}
+
+/// Keep the exact TOML for project discovery and cache identity. Overrides
+/// affect the parsed manifest only, never the observed bytes.
+pub(crate) fn source_policy(
+    path: Option<&std::path::Path>,
+) -> Result<(verum_compiler::language_features::LanguageFeatures, Option<Text>)> {
+    let Some(path) = path else {
+        return Ok((scratch_features()?, None));
     };
-    let mut manifest = Manifest::from_file(&path)?;
+    let content = std::fs::read_to_string(path)
+        .map_err(|_| CliError::ProjectNotFound(path.to_path_buf()))?;
+    let mut manifest = Manifest::from_content(&content)?;
     apply_global(&mut manifest)?;
-    manifest_to_features(&manifest)
+    Ok((manifest_to_features(&manifest)?, Some(content.into())))
 }
 
 /// Translate a fully-merged manifest into the compiler-facing

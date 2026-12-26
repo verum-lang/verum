@@ -161,6 +161,14 @@ impl ScriptSnapshot {
         Self::parse(source_path, source.into())
     }
 
+    /// The label of anonymous stdin or eval is never a filesystem alias.
+    pub(crate) fn anonymous(
+        label: &Path,
+        source: verum_common::List<u8>,
+    ) -> Result<Self, ScriptContextError> {
+        Self::parse(label.to_owned(), source)
+    }
+
     pub(crate) fn from_buffer(
         path: &Path,
         source: verum_common::List<u8>,

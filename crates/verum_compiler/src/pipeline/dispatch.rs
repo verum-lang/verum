@@ -151,6 +151,9 @@ impl<'s> CompilationPipeline<'s> {
     }
 
     pub(super) fn input_belongs_to_a_cog(&self) -> bool {
+        if let Some(project) = self.session.script_project() {
+            return project.location.policy_manifest().is_some();
+        }
         let input = &self.session.options().input;
         if Self::is_virtual_inline_path(input) {
             return false;
