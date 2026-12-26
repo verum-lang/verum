@@ -1,0 +1,27 @@
+// The difference of traces is a C value. Construct a positive R witness
+// from the embedded balance, without assuming that the difference is real.
+public theorem overlap_excess(
+    R: Type, C: Type, mul: fn(R,R)->R, times: fn(C,C)->C,
+    embed: fn(R)->C, inv: fn(R)->R, pos: fn(R)->Type, one: R,
+    assoc: fn<x:meta R,y:meta R,z:meta R>()->Path<R>(mul(x,mul(y,z)),mul(mul(x,y),z)),
+    comm: fn<x:meta R,y:meta R>()->Path<R>(mul(x,y),mul(y,x)),
+    neutral: fn<x:meta R>()->Path<R>(mul(one,x),x),
+    inverse: fn<x:meta R>(pos(x))->Path<R>(mul(inv(x),x),one),
+    pos_inv: fn<x:meta R>(pos(x))->pos(inv(x)),
+    pos_mul: fn<x:meta R,y:meta R>(pos(x),pos(y))->pos(mul(x,y)),
+    product: fn<x:meta R,y:meta R>()->Path<C>(times(embed(x),embed(y)),embed(mul(x,y))),
+    cancel: fn<x:meta R,y:meta C,z:meta C>(
+        pos(x),Path<C>(times(embed(x),y),times(embed(x),z)))->Path<C>(y,z),
+    alpha: R, a: R, coh: R, gap: C,
+    dephasing: pos(alpha), coherence: pos(coh), active: pos(a),
+    balance: Path<C>(embed(mul(alpha,coh)),times(embed(a),gap))
+): exists e:R. exists h:pos(e). gap == embed(e)
+proof {
+    have law: times(embed(a),gap) == times(embed(a),embed(mul(inv(a),mul(alpha,coh))))
+        by rewrite < (balance), rewrite(product(a,mul(inv(a),mul(alpha,coh)))),
+           rewrite(assoc(a,inv(a),mul(alpha,coh))), rewrite(comm(a,inv(a))),
+           rewrite(inverse(a,active)), rewrite(neutral(mul(alpha,coh))), reflexivity;
+    exact((mul(inv(a),mul(alpha,coh)),(
+        pos_mul(inv(a),mul(alpha,coh),pos_inv(a,active),pos_mul(alpha,coh,dephasing,coherence)),
+        cancel(a,gap,embed(mul(inv(a),mul(alpha,coh))),active,law))));
+}

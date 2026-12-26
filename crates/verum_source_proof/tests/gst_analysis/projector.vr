@@ -1,0 +1,34 @@
+// Support of the projector |0><0|, with indices 0 through 6.
+type Axis is I0 | I1 | I2 | I3 | I4 | I5 | I6;
+
+fn first(i: Axis) -> Bool {
+    match i { Axis.I0 => true, _ => false }
+}
+
+fn same(i: Axis, j: Axis) -> Bool {
+    match i {
+        Axis.I0 => first(j),
+        Axis.I1 => match j { Axis.I1 => true, _ => false },
+        Axis.I2 => match j { Axis.I2 => true, _ => false },
+        Axis.I3 => match j { Axis.I3 => true, _ => false },
+        Axis.I4 => match j { Axis.I4 => true, _ => false },
+        Axis.I5 => match j { Axis.I5 => true, _ => false },
+        Axis.I6 => match j { Axis.I6 => true, _ => false },
+    }
+}
+
+fn projector(i: Axis, j: Axis) -> Bool { first(i) && first(j) }
+
+fn hamiltonian(i: Axis, j: Axis) -> Bool { false }
+
+fn model(i: Axis, j: Axis) -> Bool { projector(i,j) }
+
+// Each product with this projector has at most one nonzero summand.
+// All entries of H, A, Y, HA and AH in this fixture are zero or one.
+fn projector_balance(i: Axis, j: Axis) -> Bool ensures result {
+    let ha = hamiltonian(i,Axis.I0) && first(j);
+    let ah = first(i) && hamiltonian(Axis.I0,j);
+    let off = !same(i,j) && projector(i,j);
+    let fixed = model(i,j) == projector(i,j);
+    (ha == ah) && !off && fixed
+}

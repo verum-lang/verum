@@ -1,0 +1,34 @@
+// L is the baseline field at A. Only its zero at A needs to imply A = U.
+// Rate splits into a zero branch and a positive branch.
+public theorem stationary_feedback(
+    I: Type, M: Type, C: Type, R: Type, bottom: Type,
+    cell: fn(M,I,I)->C,
+    add: fn(C,C)->C, sub: fn(C,C)->C, mul: fn(C,C)->C,
+    embed: fn(R)->C, positive: fn(R)->Type, zero: C, origin: R,
+    add_zero: fn<x:meta C>()->Path<C>(add(x,zero),x),
+    self_sub: fn<x:meta C>()->Path<C>(sub(x,x),zero),
+    zero_mul: fn<x:meta C>()->Path<C>(mul(zero,x),zero),
+    mul_zero: fn<x:meta C>()->Path<C>(mul(x,zero),zero),
+    embed_zero: Path<C>(embed(origin),zero),
+    a: R, A: M, Y: M, U: M, L: M,
+    unique: fn(fn<i:meta I,j:meta I>()->Path<C>(cell(L,i,j),zero))->Path<M>(A,U),
+    stat: fn<i:meta I,j:meta I>()->Path<C>(
+        add(cell(L,i,j),mul(embed(a),sub(cell(Y,i,j),cell(A,i,j)))),zero),
+    nonuniform: fn(Path<M>(A,U))->bottom,
+    rate: fn<r:meta Type>(fn(Path<R>(a,origin))->r,fn(positive(a))->r)->r,
+    absurd: fn<r:meta Type>(bottom)->r
+): exists hp:positive(a). (Y == A) implies bottom
+proof {
+    have if_fixed: (Y == A) implies forall i:I. forall j:I. cell(L,i,j) == zero
+        by intro(eq,i,j), rewrite < (stat(i,j)), rewrite(eq),
+           rewrite(self_sub(cell(A,i,j))), rewrite(mul_zero(embed(a))),
+           rewrite(add_zero(cell(L,i,j))), reflexivity;
+    have if_inactive: (a == origin) implies forall i:I. forall j:I. cell(L,i,j) == zero
+        by intro(eq,i,j), rewrite < (stat(i,j)), rewrite(eq), rewrite(embed_zero),
+           rewrite(zero_mul(sub(cell(Y,i,j),cell(A,i,j)))), rewrite(add_zero(cell(L,i,j))),
+           reflexivity;
+    exact((rate(positive(a),
+        |z:Path<R>(a,origin)| absurd(positive(a),nonuniform(unique(if_inactive(z)))),
+        |p:positive(a)| p),
+        |e:Path<M>(Y,A)| nonuniform(unique(if_fixed(e)))));
+}
