@@ -29,13 +29,12 @@
 //!   header (see HEADER_LEN)
 //!   str_off    u32[n_strings + 1]   offsets into str_blob
 //!   str_blob   bytes                concatenated UTF-8, no separators
-//!   func_name  u32[n_funcs]         string idx, SORTED by string bytes
-//!   func_mod   u32[n_funcs]         archive entry index, parallel to func_name
-//!   edge_off   u32[n_funcs + 1]     CSR range into edge_tgt
-//!   edge_tgt   u32[n_edges]         callee string idx
+//!   func_mod   u32[n_funcs]         defining entry for string IDs 0..n_funcs
+//!   edge_row   u32[n_funcs]         word offset into edge_data
+//!   edge_data  u32[...]             shared rows [length, callee IDs...]
 //!   leaf_key   u32[n_leaf]          string idx, SORTED
 //!   leaf_off   u32[n_leaf + 1]      CSR range into leaf_val
-//!   leaf_val   u32[...]             function index (into func_name)
+//!   leaf_val   u32[...]             function index
 //!   pref_key   u32[n_pref]          string idx, SORTED
 //!   pref_off   u32[n_pref + 1]
 //!   pref_val   u32[...]
@@ -43,11 +42,11 @@
 //!   entry_sort u32[n_entries]       entry indices, SORTED by name
 //! ```
 //!
-//! Lookups are binary searches over a sorted index array, comparing
-//! the strings they address: O(log n) with n ≈ 44 000, against the
-//! `HashMap`'s O(1) — sixteen string compares per lookup, on a path
-//! that performs a few tens of thousands of them, against a build
-//! step that cost hundreds of milliseconds.
+//! The sorted function table is the prefix of the string pool. A target
+//! below n_funcs is already a resolved function ID. Other strings retain
+//! their spelling for marker, leaf and module resolution. Descriptors and
+//! aliases share a row only when the ordered lists (including repeats)
+//! are equal. Names, modules and scanner-provided indexes remain distinct.
 //!
 //! # One representation, two sources
 //!
@@ -63,10 +62,8 @@ use std::borrow::Cow;
 /// Section offsets and counts, in `u32` slots.
 const MAGIC: &[u8; 4] = b"VSG1";
 
-/// Identifies the graph layout and its reachability semantics. Version 5
-/// preserves receiver-qualified methods for builtin nominal types without
-/// duplicating their bare leaves. Readers rebuild older graphs.
-pub const FORMAT_VERSION: u32 = 5;
+/// Layout and reachability contract. Older graphs must be rebuilt.
+pub const FORMAT_VERSION: u32 = 6;
 
 const H_MAGIC: usize = 0;
 const H_VERSION: usize = 1;
@@ -77,10 +74,10 @@ const H_N_LEAF: usize = 5;
 const H_N_PREF: usize = 6;
 const H_OFF_STR_OFF: usize = 7;
 const H_OFF_STR_BLOB: usize = 8;
-const H_OFF_FUNC_NAME: usize = 9;
+const H_N_EDGE_WORDS: usize = 9;
 const H_OFF_FUNC_MOD: usize = 10;
-const H_OFF_EDGE_OFF: usize = 11;
-const H_OFF_EDGE_TGT: usize = 12;
+const H_OFF_EDGE_ROW: usize = 11;
+const H_OFF_EDGE_DATA: usize = 12;
 const H_OFF_LEAF_KEY: usize = 13;
 const H_OFF_LEAF_OFF: usize = 14;
 const H_OFF_LEAF_VAL: usize = 15;
@@ -143,7 +140,6 @@ pub fn encode<'a>(
             id
         })
     };
-    let entry_name_idx: List<u32> = entries.iter().map(|s| intern(s)).collect();
 
     // Stable sort preserves the first owner at duplicate declarations.
     // Discarded declarations do not contribute even unused callee strings.
@@ -151,14 +147,27 @@ pub fn encode<'a>(
     declarations.sort_by(|a, b| a.name.cmp(&b.name));
     declarations.dedup_by(|a, b| a.name == b.name);
     let mut pos_by_name = Map::with_capacity(declarations.len());
-    let mut func_rows = List::with_capacity(declarations.len());
-    for (pos, f) in declarations.iter().enumerate() {
-        pos_by_name.insert(f.name.as_str(), pos as u32);
-        func_rows.push((intern(&f.name), f.module, f.callees.as_slice()));
+    // No other strings may precede these. Even a module and a function
+    // with the same spelling must share the function ID.
+    for f in &declarations {
+        pos_by_name.insert(f.name.as_str(), intern(&f.name));
     }
-    for f in declarations {
-        for callee in &f.callees {
-            intern(callee);
+    let entry_name_idx: List<u32> = entries.iter().map(|s| intern(s)).collect();
+    let mut edge_rows = List::with_capacity(declarations.len());
+    let mut edge_data = List::new();
+    {
+        // Assign row offsets by first occurrence, never by hash iteration.
+        let mut offsets = Map::new();
+        for f in &declarations {
+            let row = offsets.get_or_insert_with(f.callees.as_slice(), || {
+                let position = edge_data.len() as u32;
+                edge_data.push(f.callees.len() as u32);
+                for name in &f.callees {
+                    edge_data.push(intern(name));
+                }
+                position
+            });
+            edge_rows.push(*row);
         }
     }
 
@@ -187,14 +196,24 @@ pub fn encode<'a>(
 
     // ── layout ──────────────────────────────────────────────────────
     let n_strings = strings.len();
-    let n_funcs = func_rows.len();
+    let n_funcs = declarations.len();
     let n_entries = entries.len();
     let n_leaf = leaf.len();
     let n_pref = prefix.len();
-    let n_edges: usize = func_rows.iter().map(|r| r.2.len()).sum();
     let blob_len: usize = strings.iter().map(|s| s.len()).sum();
 
-    let mut out: Vec<u8> = Vec::with_capacity(HEADER_LEN + blob_len + (n_edges + n_funcs) * 8);
+    let index_words = |rows: &[(u32, List<u32>)]| {
+        2 * rows.len() + 1 + rows.iter().map(|(_, targets)| targets.len()).sum::<usize>()
+    };
+    let words = n_strings
+        + 1
+        + 2 * n_funcs
+        + edge_data.len()
+        + index_words(&leaf)
+        + index_words(&prefix)
+        + 2 * n_entries;
+    let mut out: Vec<u8> =
+        Vec::with_capacity(HEADER_LEN + blob_len.next_multiple_of(4) + 4 * words);
     out.resize(HEADER_LEN, 0);
 
     let mut header = [0u32; HEADER_SLOTS];
@@ -231,23 +250,10 @@ pub fn encode<'a>(
         out.push(0);
     }
 
-    header[H_OFF_FUNC_NAME] = push_u32s(&mut out, func_rows.iter().map(|r| r.0));
-    header[H_OFF_FUNC_MOD] = push_u32s(&mut out, func_rows.iter().map(|r| r.1));
-
-    let mut edge_off: Vec<u32> = Vec::with_capacity(n_funcs + 1);
-    let mut acc: u32 = 0;
-    for row in &func_rows {
-        edge_off.push(acc);
-        acc += row.2.len() as u32;
-    }
-    edge_off.push(acc);
-    header[H_OFF_EDGE_OFF] = push_u32s(&mut out, edge_off.into_iter());
-    let edge_targets: Vec<u32> = func_rows
-        .iter()
-        .flat_map(|r| r.2.iter())
-        .map(|c| *string_idx.get(&c.as_str()).expect("interned callee"))
-        .collect();
-    header[H_OFF_EDGE_TGT] = push_u32s(&mut out, edge_targets.into_iter());
+    header[H_N_EDGE_WORDS] = edge_data.len() as u32;
+    header[H_OFF_FUNC_MOD] = push_u32s(&mut out, declarations.iter().map(|f| f.module));
+    header[H_OFF_EDGE_ROW] = push_u32s(&mut out, edge_rows.into_iter());
+    header[H_OFF_EDGE_DATA] = push_u32s(&mut out, edge_data.into_iter());
 
     let write_index = |index: &[(u32, List<u32>)], out: &mut Vec<u8>| {
         let keys = push_u32s(out, index.iter().map(|(key, _)| *key));
@@ -259,7 +265,12 @@ pub fn encode<'a>(
                 start
             })),
         );
-        let values = push_u32s(out, index.iter().flat_map(|(_, targets)| targets.iter().copied()));
+        let values = push_u32s(
+            out,
+            index
+                .iter()
+                .flat_map(|(_, targets)| targets.iter().copied()),
+        );
         (keys, offsets, values)
     };
     let (lk, lo, lv) = write_index(&leaf, &mut out);
@@ -289,7 +300,8 @@ pub struct BakedSymbolGraph {
 }
 
 impl BakedSymbolGraph {
-    /// Wrap already-encoded bytes.  Returns `None` when they are not a
+    /// Wrap trusted embedded bytes. The header checks section bounds,
+    /// not individual record contents.  Returns `None` when they are not a
     /// graph this build can read — a missing sidecar, a truncated file,
     /// or one written by a different format version.  Every caller has
     /// a working fallback, so a rejected sidecar costs time, never
@@ -302,10 +314,36 @@ impl BakedSymbolGraph {
         if g.slot(H_MAGIC) != u32::from_le_bytes(*MAGIC)
             || g.slot(H_VERSION) != FORMAT_VERSION
             || g.slot(H_TOTAL_LEN) as usize != g.bytes.len()
+            || !g.valid_layout()
         {
             return None;
         }
         Some(g)
+    }
+
+    // Only inspect the header. Do not page in the entire graph on startup.
+    fn valid_layout(&self) -> bool {
+        let h = |key| u64::from(self.slot(key));
+        let n = h(H_N_FUNCS);
+        let rows = h(H_N_EDGE_WORDS);
+        let index = |key, count, end| {
+            h(key) + 4 * h(count) == h(key + 1)
+                && h(key + 1) + 4 * (1 + h(count)) == h(key + 2)
+                && h(key + 2) <= h(end)
+        };
+        n <= h(H_N_STRINGS)
+            && (n == 0) == (rows == 0)
+            && h(H_OFF_STR_OFF) == HEADER_LEN as u64
+            && h(H_OFF_STR_OFF) + 4 * (h(H_N_STRINGS) + 1) == h(H_OFF_STR_BLOB)
+            && h(H_OFF_STR_BLOB) <= h(H_OFF_FUNC_MOD)
+            && h(H_OFF_FUNC_MOD) + 4 * n == h(H_OFF_EDGE_ROW)
+            && h(H_OFF_EDGE_ROW) + 4 * n == h(H_OFF_EDGE_DATA)
+            && h(H_OFF_EDGE_DATA) + 4 * rows == h(H_OFF_LEAF_KEY)
+            && index(H_OFF_LEAF_KEY, H_N_LEAF, H_OFF_PREF_KEY)
+            && index(H_OFF_PREF_KEY, H_N_PREF, H_OFF_ENTRY_NAME)
+            && h(H_OFF_ENTRY_NAME) + 4 * h(H_N_ENTRIES) == h(H_OFF_ENTRY_SORT)
+            && h(H_OFF_ENTRY_SORT) + 4 * h(H_N_ENTRIES) == h(H_TOTAL_LEN)
+            && (H_OFF_FUNC_MOD..=H_TOTAL_LEN).all(|i| h(i) % 4 == 0)
     }
 
     /// Encode and wrap in one step — the fallback path's constructor.
@@ -350,11 +388,6 @@ impl BakedSymbolGraph {
         let blob = self.slot(H_OFF_STR_BLOB) as usize;
         let start = blob + self.u32_at(off_tab, i) as usize;
         let end = blob + self.u32_at(off_tab, i + 1) as usize;
-        // The encoder only ever writes valid UTF-8 here, and the
-        // header check rejects a file whose length disagrees with its
-        // own table, so a corrupt blob cannot reach this point with a
-        // plausible length.  Still not `unchecked`: a wrong answer
-        // here is a silently wrong compile.
         std::str::from_utf8(&self.bytes[start..end]).unwrap_or("")
     }
 
@@ -366,12 +399,15 @@ impl BakedSymbolGraph {
         self.slot(H_N_ENTRIES) as usize
     }
 
-    /// Binary-search a sorted array of string indices for `needle`.
     fn find_sorted(&self, keys_off: u32, n: u32, needle: &str) -> Option<u32> {
+        self.find_by(n, needle, |i| self.u32_at(keys_off, i))
+    }
+
+    fn find_by(&self, n: u32, needle: &str, key: impl Fn(u32) -> u32) -> Option<u32> {
         let (mut lo, mut hi) = (0u32, n);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let s = self.s(self.u32_at(keys_off, mid));
+            let s = self.s(key(mid));
             match s.cmp(needle) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
@@ -383,11 +419,12 @@ impl BakedSymbolGraph {
 
     /// Position of `name` in the sorted function table.
     pub fn function_index(&self, name: &str) -> Option<u32> {
-        self.find_sorted(self.slot(H_OFF_FUNC_NAME), self.slot(H_N_FUNCS), name)
+        self.find_by(self.slot(H_N_FUNCS), name, |i| i)
     }
 
     pub fn function_name(&self, idx: u32) -> &str {
-        self.s(self.u32_at(self.slot(H_OFF_FUNC_NAME), idx))
+        assert!(idx < self.slot(H_N_FUNCS));
+        self.s(idx)
     }
 
     /// Archive entry index that defines `name`, first-wins.
@@ -402,11 +439,20 @@ impl BakedSymbolGraph {
 
     /// Callee names emitted by the body of function `idx`.
     pub fn callees(&self, idx: u32) -> impl Iterator<Item = &str> + '_ {
-        let off = self.slot(H_OFF_EDGE_OFF);
-        let start = self.u32_at(off, idx);
-        let end = self.u32_at(off, idx + 1);
-        let tgt = self.slot(H_OFF_EDGE_TGT);
-        (start..end).map(move |i| self.s(self.u32_at(tgt, i)))
+        self.callee_targets(idx).map(|(name, _)| name)
+    }
+
+    /// The same ordered edges as `callees`, with bake-time exact resolution.
+    /// The caller still handles markers before considering exact matches.
+    pub fn callee_targets(&self, idx: u32) -> impl Iterator<Item = (&str, Option<u32>)> + '_ {
+        let row = self.u32_at(self.slot(H_OFF_EDGE_ROW), idx);
+        let data = self.slot(H_OFF_EDGE_DATA);
+        let count = self.u32_at(data, row);
+        let n = self.slot(H_N_FUNCS);
+        (0..count).map(move |i| {
+            let target = self.u32_at(data, row + 1 + i);
+            (self.s(target), (target < n).then_some(target))
+        })
     }
 
     fn index_lookup(

@@ -78,3 +78,66 @@ fn changed_callee_key_and_target_order_remain_observable() {
     assert_eq!(order.leaf_matches("call").unwrap().last(), Some(z));
     assert_eq!(order.prefix_matches("combined").unwrap().last(), Some(z));
 }
+
+#[test]
+fn shared_rows_preserve_exact_ids_markers_and_unresolved_names() {
+    let mut source = List::new();
+    for name in ["z.fn", "entry", "a.fn"] {
+        source.push(EncodedFunction {
+            name: name.into(),
+            module: if name == "z.fn" { 1 } else { 0 },
+            callees: ["entry", "a.fn", "type:T", "unknown.fn", "entry", "z.fn"]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        });
+    }
+    source.push(EncodedFunction {
+        name: "z.empty".into(),
+        module: 0,
+        callees: Default::default(),
+    });
+    let entries = ["entry".into(), "other".into()];
+    let graph = BakedSymbolGraph::from_parts(&entries, &source, &[], &[]);
+    assert_eq!(graph.function_index("entry"), Some(1));
+    assert_eq!(graph.entry_index("entry"), Some(0));
+    assert_eq!(graph.function_index("other"), None);
+    assert_eq!(graph.function_name(3), "z.fn");
+    assert_eq!(graph.module_of_index(3), 1);
+    assert_eq!(graph.callee_targets(2).count(), 0);
+    for idx in [0, 1, 3] {
+        assert!(graph.callee_targets(idx).eq([
+            ("entry", Some(1)),
+            ("a.fn", Some(0)),
+            ("type:T", None),
+            ("unknown.fn", None),
+            ("entry", Some(1)),
+            ("z.fn", Some(3)),
+        ]));
+    }
+    let original_len = graph.as_bytes().len();
+    source[0].callees.reverse();
+    let different = BakedSymbolGraph::from_parts(&entries, &source, &[], &[]);
+    assert_eq!(different.as_bytes().len() - original_len, 7 * 4);
+    assert_eq!(different.callee_targets(3).next(), Some(("z.fn", Some(3))));
+}
+
+#[test]
+fn graph_header_rejects_old_versions_impossible_counts_and_offsets() {
+    use std::borrow::Cow;
+    for g in [
+        graph(false, "aux", "a.call", false),
+        BakedSymbolGraph::from_parts(&[], &[], &[], &[]),
+    ] {
+        let read = |bytes: &[u8]| BakedSymbolGraph::from_bytes(Cow::Owned(bytes.to_owned()));
+        let bytes = g.as_bytes();
+        assert!(read(bytes).is_some());
+        assert!(read(&bytes[..bytes.len() - 1]).is_none());
+        for slot in 0..22 {
+            let mut bad = bytes.to_owned();
+            let value: u32 = if slot == 1 { 5 } else { u32::MAX };
+            bad[slot * 4..slot * 4 + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(read(&bad).is_none(), "header slot {slot}");
+        }
+    }
+}

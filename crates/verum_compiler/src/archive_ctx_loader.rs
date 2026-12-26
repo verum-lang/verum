@@ -1928,8 +1928,7 @@ impl SymbolGraph {
 
         while let Some(fidx) = queue.pop_front() {
             modules.insert(self.baked.module_of_index(fidx));
-            let callees: Vec<&str> = self.baked.callees(fidx).collect();
-            for callee in callees {
+            for (callee, exact) in self.baked.callee_targets(fidx) {
                 // T0701: `type:T` marker edge (see scan_module_symbols)
                 // — the function RETURNS a T; pair the newly-live type
                 // against every capped bare leaf seen so far (and
@@ -1972,7 +1971,7 @@ impl SymbolGraph {
                 // and exit status, and the field-guess candidate sets
                 // shrink with the closure (T0723's worst site, `name`,
                 // 489 -> 314 position-disagreeing candidates).
-                if let Some(cidx) = self.baked.function_index(callee) {
+                if let Some(cidx) = exact {
                     enqueue!(cidx, Some(fidx));
                     if !no_exact_shortcut {
                         continue;
@@ -9312,14 +9311,11 @@ mod tests {
                     scanned.entry_name(scanned.module_of_index(i)),
                 ));
             }
-            let a: Vec<&str> = baked.callees(i).collect();
-            let b: Vec<&str> = scanned.callees(i).collect();
-            if a != b {
-                mismatches.push(format!(
-                    "{name}: {} baked callees vs {} scanned",
-                    a.len(),
-                    b.len()
-                ));
+            // Cross-check numeric targets against a name lookup in the
+            // independent scan, including markers and unresolved calls.
+            let expected = scanned.callees(i).map(|s| (s, scanned.function_index(s)));
+            if !baked.callee_targets(i).eq(expected) {
+                mismatches.push(format!("{name}: different ordered callees or target IDs"));
             }
             if mismatches.len() > 8 {
                 break;
