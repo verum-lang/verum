@@ -6628,6 +6628,36 @@ pub(crate) fn decode_type_ref(data: &[u8], offset: &mut usize) -> VbcResult<Type
     decode_type_ref_scoped(data, offset, 0, &mut remaining)
 }
 
+#[inline]
+fn decode_type_id(data: &[u8], offset: &mut usize) -> VbcResult<TypeId> {
+    u32::try_from(decode_varint(data, offset)?)
+        .map(TypeId)
+        .map_err(|_| VbcError::Deserialization("type identity exceeds its wire bound".into()))
+}
+
+/// Each child, context key or name byte consumes at least one byte. Bound
+/// the count before a host-size conversion, reservation or slice addition.
+#[inline]
+fn decode_type_count(data: &[u8], offset: &mut usize) -> VbcResult<usize> {
+    let count = decode_varint(data, offset)?;
+    if count > (data.len() - *offset) as u64 {
+        return Err(VbcError::Deserialization("type operand count exceeds available bytes".into()));
+    }
+    Ok(count as usize)
+}
+
+fn decode_type_contexts(
+    data: &[u8],
+    offset: &mut usize,
+) -> VbcResult<smallvec::SmallVec<[ContextRef; 2]>> {
+    let count = decode_type_count(data, offset)?;
+    let mut contexts = smallvec::SmallVec::with_capacity(count.min(16));
+    for _ in 0..count {
+        contexts.push(ContextRef(decode_context_key(data, offset)?));
+    }
+    Ok(contexts)
+}
+
 fn decode_type_ref_scoped(
     data: &[u8],
     offset: &mut usize,
@@ -6640,16 +6670,10 @@ fn decode_type_ref_scoped(
         ));
     }
     *remaining -= 1;
-    use smallvec::SmallVec;
-
     let discriminant = decode_u8(data, offset)?;
 
     match discriminant {
-        CONCRETE_TYPE_TAG => {
-            // Concrete(TypeId)
-            let id = decode_varint(data, offset)? as u32;
-            Ok(TypeRef::Concrete(TypeId(id)))
-        }
+        CONCRETE_TYPE_TAG => Ok(TypeRef::Concrete(decode_type_id(data, offset)?)),
         0x01 => {
             // Generic(TypeParamId)
             let id = u16::try_from(decode_varint(data, offset)?).map_err(|_| VbcError::InvalidTypeRef {
@@ -6659,30 +6683,23 @@ fn decode_type_ref_scoped(
         }
         0x02 => {
             // Instantiated { base, args }
-            let base_id = decode_varint(data, offset)? as u32;
-            let arg_count = decode_varint(data, offset)? as usize;
-            let mut args = decode_vec_with_capacity(arg_count, data, *offset);
+            let base = decode_type_id(data, offset)?;
+            let arg_count = decode_type_count(data, offset)?;
+            let mut args = decode_vec_with_capacity(arg_count.min(*remaining), data, *offset);
             for _ in 0..arg_count {
                 args.push(decode_type_ref_scoped(data, offset, depth + 1, remaining)?);
             }
-            Ok(TypeRef::Instantiated {
-                base: TypeId(base_id),
-                args,
-            })
+            Ok(TypeRef::Instantiated { base, args })
         }
         0x03 | 0x13 => {
             // Function { params, return_type, contexts }
-            let param_count = decode_varint(data, offset)? as usize;
-            let mut params = decode_vec_with_capacity(param_count, data, *offset);
+            let param_count = decode_type_count(data, offset)?;
+            let mut params = decode_vec_with_capacity(param_count.min(*remaining), data, *offset);
             for _ in 0..param_count {
                 params.push(decode_type_ref_scoped(data, offset, depth + 1, remaining)?);
             }
             let return_type = Box::new(decode_type_ref_scoped(data, offset, depth + 1, remaining)?);
-            let ctx_count = decode_varint(data, offset)? as usize;
-            let mut contexts = SmallVec::with_capacity(ctx_count);
-            for _ in 0..ctx_count {
-                contexts.push(ContextRef(decode_varint(data, offset)? as u32));
-            }
+            let contexts = decode_type_contexts(data, offset)?;
             Ok(TypeRef::Function {
                 is_async: discriminant & 0x10 != 0,
                 params,
@@ -6697,12 +6714,14 @@ fn decode_type_ref_scoped(
             let tier_byte = decode_u8(data, offset)?;
             let mutability = match mutability_byte {
                 0 => Mutability::Immutable,
-                _ => Mutability::Mutable,
+                1 => Mutability::Mutable,
+                _ => return Err(VbcError::Deserialization("invalid reference mutability in type operand".into())),
             };
             let tier = match tier_byte {
                 0 => CbgrTier::Tier0,
                 1 => CbgrTier::Tier1,
-                _ => CbgrTier::Tier2,
+                2 => CbgrTier::Tier2,
+                _ => return Err(VbcError::Deserialization("invalid reference tier in type operand".into())),
             };
             Ok(TypeRef::Reference {
                 inner,
@@ -6712,8 +6731,8 @@ fn decode_type_ref_scoped(
         }
         0x05 => {
             // Tuple(elems)
-            let elem_count = decode_varint(data, offset)? as usize;
-            let mut elems = decode_vec_with_capacity(elem_count, data, *offset);
+            let elem_count = decode_type_count(data, offset)?;
+            let mut elems = decode_vec_with_capacity(elem_count.min(*remaining), data, *offset);
             for _ in 0..elem_count {
                 elems.push(decode_type_ref_scoped(data, offset, depth + 1, remaining)?);
             }
@@ -6735,17 +6754,13 @@ fn decode_type_ref_scoped(
             let type_param_count = u16::try_from(decode_varint(data, offset)?).map_err(|_| VbcError::InvalidTypeRef {
                 offset: (*offset - 1) as u32, discriminant,
             })?;
-            let param_count = decode_varint(data, offset)? as usize;
-            let mut params = decode_vec_with_capacity(param_count, data, *offset);
+            let param_count = decode_type_count(data, offset)?;
+            let mut params = decode_vec_with_capacity(param_count.min(*remaining), data, *offset);
             for _ in 0..param_count {
                 params.push(decode_type_ref_scoped(data, offset, depth + 1, remaining)?);
             }
             let return_type = Box::new(decode_type_ref_scoped(data, offset, depth + 1, remaining)?);
-            let ctx_count = decode_varint(data, offset)? as usize;
-            let mut contexts = SmallVec::new();
-            for _ in 0..ctx_count {
-                contexts.push(ContextRef(decode_varint(data, offset)? as u32));
-            }
+            let contexts = decode_type_contexts(data, offset)?;
             Ok(TypeRef::Rank2Function {
                 is_async: discriminant & 0x10 != 0,
                 type_param_count,
@@ -6757,13 +6772,7 @@ fn decode_type_ref_scoped(
         0x09 => {
             // AssociatedProjection { base, assoc }
             let base = Box::new(decode_type_ref_scoped(data, offset, depth + 1, remaining)?);
-            let len = decode_varint(data, offset)? as usize;
-            if *offset + len > data.len() {
-                return Err(VbcError::InvalidTypeRef {
-                    offset: *offset as u32,
-                    discriminant,
-                });
-            }
+            let len = decode_type_count(data, offset)?;
             let assoc = String::from_utf8_lossy(&data[*offset..*offset + len]).into_owned();
             *offset += len;
             Ok(TypeRef::AssociatedProjection { base, assoc, qualifier: None, args: Vec::new() })

@@ -1488,14 +1488,7 @@ impl<'a> Deserializer<'a> {
  }
  0x03 => {
  let base = TypeId(decode_u32(self.data, &mut self.offset)?);
- let count = decode_varint(self.data, &mut self.offset)? as usize;
- if count > MAX_TYPE_REF_INSTANTIATION_ARGS {
- return Err(VbcError::TableTooLarge {
- field: "type_ref_instantiation_args",
- count: count.min(u32::MAX as usize) as u32,
- max: MAX_TYPE_REF_INSTANTIATION_ARGS as u32,
- });
- }
+ let count = self.parse_type_count("type_ref_instantiation_args", MAX_TYPE_REF_INSTANTIATION_ARGS)?;
  let mut args = Vec::with_capacity(count);
  for _ in 0..count {
  args.push(self.parse_type_ref()?);
@@ -1503,27 +1496,13 @@ impl<'a> Deserializer<'a> {
  Ok(TypeRef::Instantiated { base, args })
  }
  0x04 if tag == 0x04 || (tag == 0x14 && self.header.as_ref().is_some_and(|header| header.version_minor >= 39)) => {
- let params_count = decode_varint(self.data, &mut self.offset)? as usize;
- if params_count > MAX_FN_TYPE_REF_PARAMS {
- return Err(VbcError::TableTooLarge {
- field: "fn_type_ref_params",
- count: params_count.min(u32::MAX as usize) as u32,
- max: MAX_FN_TYPE_REF_PARAMS as u32,
- });
- }
+ let params_count = self.parse_type_count("fn_type_ref_params", MAX_FN_TYPE_REF_PARAMS)?;
  let mut params = Vec::with_capacity(params_count);
  for _ in 0..params_count {
  params.push(self.parse_type_ref()?);
  }
  let return_type = Box::new(self.parse_type_ref()?);
- let ctx_count = decode_varint(self.data, &mut self.offset)? as usize;
- if ctx_count > MAX_FN_TYPE_REF_CONTEXTS {
- return Err(VbcError::TableTooLarge {
- field: "fn_type_ref_contexts",
- count: ctx_count.min(u32::MAX as usize) as u32,
- max: MAX_FN_TYPE_REF_CONTEXTS as u32,
- });
- }
+ let ctx_count = self.parse_type_count("fn_type_ref_contexts", MAX_FN_TYPE_REF_CONTEXTS)?;
  let mut contexts = SmallVec::with_capacity(ctx_count);
  for _ in 0..ctx_count {
  contexts.push(ContextRef(decode_u32(self.data, &mut self.offset)?));
@@ -1535,7 +1514,9 @@ impl<'a> Deserializer<'a> {
  contexts,
  })
  }
- 0x05 => {
+ // The encoder uses bit 4 for mutability and bits 6..7 for CBGR tier.
+ // Bit 5 and tier 3 have no meaning in a reference descriptor.
+ 0x05 if tag & 0x20 == 0 => {
  let mutability = if (tag >> 4) & 0x01 != 0 {
  Mutability::Mutable
  } else {
@@ -1545,7 +1526,7 @@ impl<'a> Deserializer<'a> {
  0 => CbgrTier::Tier0,
  1 => CbgrTier::Tier1,
  2 => CbgrTier::Tier2,
- _ => CbgrTier::Tier0,
+ _ => return Err(VbcError::InvalidTypeRefTag(tag)),
  };
  let inner = Box::new(self.parse_type_ref()?);
  Ok(TypeRef::Reference {
@@ -1555,8 +1536,16 @@ impl<'a> Deserializer<'a> {
  })
  }
  0x06 => {
- let count = decode_varint(self.data, &mut self.offset)? as usize;
- let mut elems = Vec::with_capacity(count);
+ let count = decode_varint(self.data, &mut self.offset)?;
+ // Every element requires both a tag byte and a node in this same tree.
+ // parse_type_ref charges the actual nodes, including all descendants.
+ if count > self.type_nodes_remaining as u64 {
+     return Err(VbcError::Deserialization("type reference exceeds structural resource limit".into()));
+ }
+ if count > (self.data.len() - self.offset) as u64 {
+     return Err(VbcError::Deserialization("tuple count exceeds available bytes".into()));
+ }
+ let mut elems = Vec::with_capacity(count as usize);
  for _ in 0..count {
  elems.push(self.parse_type_ref()?);
  }
@@ -1575,27 +1564,13 @@ impl<'a> Deserializer<'a> {
  // acquire the new meaning merely because a newer reader loads the file.
  0x0C if tag == 0x0C || (tag == 0x1C && self.header.as_ref().is_some_and(|header| header.version_minor >= 39)) => {
  let type_param_count = decode_u16(self.data, &mut self.offset)?;
- let params_count = decode_varint(self.data, &mut self.offset)? as usize;
- if params_count > MAX_FN_TYPE_REF_PARAMS {
- return Err(VbcError::TableTooLarge {
- field: "rank2_type_ref_params",
- count: params_count.min(u32::MAX as usize) as u32,
- max: MAX_FN_TYPE_REF_PARAMS as u32,
- });
- }
+ let params_count = self.parse_type_count("rank2_type_ref_params", MAX_FN_TYPE_REF_PARAMS)?;
  let mut params = Vec::with_capacity(params_count);
  for _ in 0..params_count {
  params.push(self.parse_type_ref()?);
  }
  let return_type = Box::new(self.parse_type_ref()?);
- let ctx_count = decode_varint(self.data, &mut self.offset)? as usize;
- if ctx_count > MAX_FN_TYPE_REF_CONTEXTS {
- return Err(VbcError::TableTooLarge {
- field: "rank2_type_ref_contexts",
- count: ctx_count.min(u32::MAX as usize) as u32,
- max: MAX_FN_TYPE_REF_CONTEXTS as u32,
- });
- }
+ let ctx_count = self.parse_type_count("rank2_type_ref_contexts", MAX_FN_TYPE_REF_CONTEXTS)?;
  let mut contexts = SmallVec::with_capacity(ctx_count);
  for _ in 0..ctx_count {
  contexts.push(ContextRef(decode_u32(self.data, &mut self.offset)?));
@@ -1610,12 +1585,13 @@ impl<'a> Deserializer<'a> {
  }
  0x0A => {
      let base = Box::new(self.parse_type_ref()?);
-     let len = decode_varint(self.data, &mut self.offset)? as usize;
-     if self.offset + len > self.data.len() {
+     let len = decode_varint(self.data, &mut self.offset)?;
+     if len > (self.data.len() - self.offset) as u64 {
          return Err(VbcError::InvalidTypeRefTag(tag));
      }
-     let assoc = String::from_utf8_lossy(&self.data[self.offset..self.offset + len]).into_owned();
-     self.offset += len;
+     let end = self.offset + len as usize;
+     let assoc = String::from_utf8_lossy(&self.data[self.offset..end]).into_owned();
+     self.offset = end;
      Ok(TypeRef::AssociatedProjection { base, assoc, qualifier: None, args: Vec::new() })
  }
  0x0E if self.header.as_ref().is_some_and(|header| header.version_minor >= 38) => {
@@ -1672,6 +1648,18 @@ impl<'a> Deserializer<'a> {
  _ => Err(VbcError::InvalidTypeRefTag(tag)),
  }
  }
+
+    fn parse_type_count(&mut self, field: &'static str, limit: usize) -> VbcResult<usize> {
+        let count = decode_varint(self.data, &mut self.offset)?;
+        if count > limit as u64 {
+            return Err(VbcError::TableTooLarge {
+                field,
+                count: count.min(u64::from(u32::MAX)) as u32,
+                max: limit as u32,
+            });
+        }
+        Ok(count as usize)
+    }
 
     fn parse_dynamic_count(&mut self) -> VbcResult<usize> {
         let count = decode_varint(self.data, &mut self.offset)?;
