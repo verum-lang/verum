@@ -1296,8 +1296,24 @@ impl ContextUsageValidator {
         body: &FunctionBody,
         forwarded: &verum_common::Map<Text, Set<Text>>,
     ) -> HashSet<String> {
+        // A scoped name is local to this function. Count its uses against
+        // the declared contract, including lower-case aliases and both
+        // `using [Service as svc]` and `using [svc: Service]`.
+        let mut aliases = verum_common::Map::new();
+        for context in &caller.contexts {
+            if !context.is_negative
+                && let Some(alias) = context.alias.as_ref().or(context.name.as_ref())
+                && let Some(verum_ast::PathSegment::Name(owner)) = context.path.segments.last()
+                && self.declared_contexts.contains(owner.name.as_str())
+                && !context.condition.as_ref().is_some_and(|c| !evaluate_compile_time_condition(c))
+            {
+                aliases.insert(alias.name.clone(), owner.name.clone());
+            }
+        }
         let mut finder = ContextUsageFinder {
             caller,
+            aliases,
+            declared: &self.declared_contexts,
             forwarded,
             used_contexts: HashSet::new(),
             function_contexts: self.function_contexts.as_ref(),
@@ -1538,6 +1554,8 @@ impl Visitor for ContextUsageValidator {
 /// that requires it — context *forwarding*, where a `using [Ctx]` function
 /// passes `Ctx` on to a callee without ever spelling `Ctx` itself (T0239).
 struct ContextUsageFinder<'a> {
+    aliases: verum_common::Map<Text, Text>,
+    declared: &'a HashSet<String>,
     caller: &'a FunctionDecl,
     forwarded: &'a verum_common::Map<Text, Set<Text>>,
     used_contexts: HashSet<String>,
@@ -1548,48 +1566,13 @@ struct ContextUsageFinder<'a> {
 impl Visitor for ContextUsageFinder<'_> {
     fn visit_expr(&mut self, expr: &Expr) {
         match &expr.kind {
-            ExprKind::Field { expr: object, .. } => {
-                if let ExprKind::Path(path) = &object.kind {
-                    if let Some(ident) = path.as_ident() {
-                        let name = ident.name.as_str();
-                        if name
-                            .chars()
-                            .next()
-                            .map(|c| c.is_uppercase())
-                            .unwrap_or(false)
-                        {
-                            self.used_contexts.insert(name.to_string());
-                        }
-                    }
-                }
-                walk_expr(self, expr);
-            }
-            ExprKind::MethodCall { receiver, .. } => {
-                if let ExprKind::Path(path) = &receiver.kind {
-                    if let Some(ident) = path.as_ident() {
-                        let name = ident.name.as_str();
-                        if name
-                            .chars()
-                            .next()
-                            .map(|c| c.is_uppercase())
-                            .unwrap_or(false)
-                        {
-                            self.used_contexts.insert(name.to_string());
-                        }
-                    }
-                }
-                walk_expr(self, expr);
-            }
+            // The ordinary visitor also walks the receiver of a method
+            // call and the base of a field. Resolve each path only once.
             ExprKind::Path(path) => {
                 if let Some(ident) = path.as_ident() {
-                    let name = ident.name.as_str();
-                    if name
-                        .chars()
-                        .next()
-                        .map(|c| c.is_uppercase())
-                        .unwrap_or(false)
-                    {
-                        self.used_contexts.insert(name.to_string());
+                    let binding = self.aliases.get(&ident.name).unwrap_or(&ident.name);
+                    if self.declared.contains(binding.as_str()) {
+                        self.used_contexts.insert(binding.to_string());
                     }
                 }
             }

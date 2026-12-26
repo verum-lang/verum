@@ -99,3 +99,26 @@ fn alias_of_a_forwarding_call_counts_as_use_only_for_the_declared_context() {
     let shadow = source.replace("tick()", "42");
     assert!(warnings(&service, &shadow).iter().any(|w| w.contains("never used")));
 }
+
+#[test]
+fn scoped_aliases_count_for_their_own_context_only() {
+    for binding in ["Clock as timer", "timer: Clock", "Clock as Timer"] {
+        let alias = if binding.ends_with("Timer") {
+            "Timer"
+        } else {
+            "timer"
+        };
+        let source = format!(
+            "mount app.services.Clock; fn stamp()->Int using [{binding}] {{ {alias}.now() }}"
+        );
+        let active = warnings(CLOCK, &source);
+        assert!(active.is_empty(), "{source}: {active:?}");
+        let unused = warnings(CLOCK, &source.replace(&format!("{alias}.now()"), "42"));
+        assert!(
+            unused.iter().any(
+                |message| message.contains("Context 'Clock'") && message.contains("never used")
+            ),
+            "{source}: {unused:?}"
+        );
+    }
+}

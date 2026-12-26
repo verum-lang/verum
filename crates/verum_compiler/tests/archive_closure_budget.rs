@@ -303,3 +303,84 @@ fn numeric_fields_do_not_seed_unrelated_archive_initializers() {
         assert_ne!(demand(source), (0, 0), "{source}");
     }
 }
+
+#[test]
+fn a_context_signature_retains_its_mounted_owner_before_body_codegen() {
+    let mut builder = ArchiveBuilder::new();
+    let provider = VbcCodegen::with_config(CodegenConfig::new("library.services"))
+        .compile_module(&parse_module("public context Meter { fn sample()->Int; }"))
+        .unwrap();
+    builder
+        .add_module("library.services", &provider, &[])
+        .unwrap();
+    let archive = builder.finish();
+    let cache = ArchiveCtxCache::new(&archive);
+    assert_no_imports(&cache, "mount library.services.Meter; fn main() {}");
+    for source in [
+        "mount library.services.Meter; fn read()->Int using [Meter as sensor] { sensor.sample() }",
+        "mount library.services.Meter; fn read()->Int using [sensor:Meter] { sensor.sample() }",
+        "mount library.services.{Meter as Source}; fn read()->Int using [Source as sensor] { sensor.sample() }",
+        "mount library.services.Meter; fn read()->Int using [Meter] { 0 }",
+        "mount library.services.*; fn read()->Int using [Meter as sensor] { sensor.sample() }",
+        "mount library.services.Meter; fn read()->Int using [!Meter] { 0 }",
+        "mount library.services.Meter; fn read()->Int using [Meter as sensor] { let Meter = 1; sensor.sample() + Meter }",
+    ] {
+        let app = parse_module(source);
+        let mut cg = VbcCodegen::with_config(CodegenConfig::new("app"));
+        cache.apply_lazy_with_types(&mut cg, &app, &[]).unwrap();
+        cg.collect_unit_declarations(&[&app])
+            .unwrap_or_else(|e| panic!("{source}: {e}"));
+        cg.resolve_pending_imports();
+        cg.compile_module_items(&app)
+            .unwrap_or_else(|e| panic!("{source}: {e}"));
+        let image = cg.finalize_module().unwrap();
+        let read = image
+            .get_function(image.find_function_by_name("app.read").unwrap())
+            .unwrap();
+        let start = read.bytecode_offset as usize;
+        let bytes = &image.bytecode[start..start + read.bytecode_length as usize];
+        let instructions = verum_vbc::bytecode::decode_instructions(bytes).unwrap();
+        if source.contains("[!Meter]") {
+            assert!(read.contexts.is_empty(), "{source}");
+            assert!(instructions.iter().any(|op| matches!(
+                op,
+                verum_vbc::Instruction::CtxCheckNegative { ctx_type, .. }
+                    if image.strings.get(verum_vbc::StringId(*ctx_type)) == Some("library.services.Meter")
+            )), "{source}");
+            continue;
+        }
+        if source.contains("sensor.sample()") {
+            assert!(instructions.iter().any(|op| matches!(
+                op,
+                verum_vbc::Instruction::CtxGet { ctx_type, .. }
+                    if image.strings.get(verum_vbc::StringId(*ctx_type)) == Some("library.services.Meter")
+            )), "{source}");
+        }
+        assert_eq!(read.contexts.len(), 1, "{source}");
+        let key = image.context_names[read.contexts[0].0 as usize];
+        assert_eq!(
+            image.strings.get(key),
+            Some("library.services.Meter"),
+            "{source}"
+        );
+    }
+
+    // A same-named context in another module cannot satisfy this signature.
+    for source in [
+        "fn read()->Int using [Meter as sensor] { sensor.sample() }",
+        "mount library.other.Meter; fn read()->Int using [Meter as sensor] { sensor.sample() }",
+        "mount library.services.{Meter as Source}; fn read()->Int using [Meter as sensor] { sensor.sample() }",
+    ] {
+        let app = parse_module(source);
+        let mut cg = VbcCodegen::with_config(CodegenConfig::new("app"));
+        cache.apply_lazy_with_types(&mut cg, &app, &[]).unwrap();
+        let err = cg
+            .collect_unit_declarations(&[&app])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no declaration for context binding `Meter`"),
+            "{source}: {err}"
+        );
+    }
+}

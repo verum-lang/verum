@@ -5641,9 +5641,9 @@ pub(crate) struct Harvest {
     /// Explicit mounts can give a numeric spelling a different meaning.
     /// Keep these references separate until all mounts are known.
     numeric_uses: verum_common::Set<(verum_common::Text, Option<verum_common::Text>)>,
-    /// A bare call to a VBC output builtin needs a body only if a mount
-    /// binds the spelling. Keep this use distinct from first-class values.
-    output_calls: verum_common::Set<verum_common::Text>,
+    /// References which need archive entries only through a mount. Bare
+    /// output builtins and locally declared contexts require no archive.
+    mount_uses: verum_common::Set<verum_common::Text>,
     /// Unqualified references and explicitly qualified paths.
     names: HashSet<String>,
     /// A binding shadows a value but never a selector on a receiver.
@@ -5691,7 +5691,7 @@ impl Harvest {
     ) -> (HashSet<String>, HashSet<String>) {
         // Resolve after collecting every source unit, including later aliases.
         // Imported default bodies without source scope remain conservative.
-        for name in &self.output_calls {
+        for name in &self.mount_uses {
             if archive.is_none() || self.deferred_mounts.iter().any(|(local, _)| local == name) {
                 self.names.insert(name.to_string());
             }
@@ -5743,7 +5743,7 @@ impl Harvest {
         self.names.extend(self.selectors.iter().cloned());
         if let Some(archive) = archive {
             expand_glob_mounts_on_demand(
-                &self.glob_modules, archive, &mut self.names, &self.output_calls,
+                &self.glob_modules, archive, &mut self.names, &self.mount_uses,
             );
         }
         (self.names, self.selectors)
@@ -5885,6 +5885,24 @@ fn harvest_names_in_function(
     };
     let mut bound: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+    // Context slots are resolved at declaration time, before any call.
+    // A named receiver, forwarding-only use or negative requirement may
+    // leave no reference to the owner in the body. Local values in that
+    // body cannot shadow the signature's import.
+    for context in &func.contexts {
+        if let Some(binding) = context.path.as_ident() {
+            out.mount_uses.insert(binding.name.clone());
+        } else {
+            harvest_names_in_path(&context.path, out);
+        }
+        for arg in &context.args {
+            harvest_names_in_type(arg, out);
+        }
+        if let Some(alias) = context.alias.as_ref().or(context.name.as_ref()) {
+            bound.insert(alias.name.to_string());
+        }
+    }
+
     for param in func.params.iter() {
         if let FunctionParamKind::Regular { ty, pattern, .. } = &param.kind {
             harvest_names_in_type(ty, &mut local);
@@ -5907,7 +5925,7 @@ fn harvest_names_in_function(
         }
     }
     out.names.extend(local.names.into_iter().filter(|name| !bound.contains(name)));
-    out.output_calls.extend(local.output_calls);
+    out.mount_uses.extend(local.mount_uses);
     out.selectors.extend(local.selectors);
     out.numeric_uses.extend(local.numeric_uses);
     out.deferred_mounts.extend(local.deferred_mounts);
@@ -6368,8 +6386,12 @@ fn harvest_names_in_stmt(
         StmtKind::Expr { expr, .. } => harvest_names_in_expr(expr, out),
         StmtKind::Item(item) => collect_referenced_function_names(item, out),
         StmtKind::Defer(e) | StmtKind::Errdefer(e) => harvest_names_in_expr(e, out),
-        StmtKind::Provide { value, .. } => harvest_names_in_expr(value, out),
-        StmtKind::ProvideScope { value, block, .. } => {
+        StmtKind::Provide { context, value, .. } => {
+            out.mount_uses.insert(context.clone());
+            harvest_names_in_expr(value, out);
+        }
+        StmtKind::ProvideScope { context, value, block, .. } => {
+            out.mount_uses.insert(context.clone());
             harvest_names_in_expr(value, out);
             harvest_names_in_expr(block, out);
         }
@@ -6472,7 +6494,7 @@ fn harvest_names_in_expr(
             {
                 if !functions.contains(&name.name) {
                     if verum_vbc::codegen::VbcCodegen::is_direct_output_builtin(name.name.as_str()) {
-                        out.output_calls.insert(name.name.clone());
+                        out.mount_uses.insert(name.name.clone());
                     } else {
                         harvest_names_in_expr(func, out);
                     }
@@ -6929,9 +6951,9 @@ fn expand_glob_mounts_on_demand(
     glob_modules: &verum_common::Set<verum_common::Text>,
     archive: &VbcArchive,
     wanted: &mut HashSet<String>,
-    output_calls: &verum_common::Set<verum_common::Text>,
+    mount_uses: &verum_common::Set<verum_common::Text>,
 ) {
-    if glob_modules.is_empty() || (wanted.is_empty() && output_calls.is_empty()) {
+    if glob_modules.is_empty() || (wanted.is_empty() && mount_uses.is_empty()) {
         return;
     }
 
@@ -6956,7 +6978,7 @@ fn expand_glob_mounts_on_demand(
             let first = name.split('.').next().unwrap_or(name.as_str());
             [name.clone(), first.to_string()]
         })
-        .chain(output_calls.iter().map(|name| name.to_string()))
+        .chain(mount_uses.iter().map(|name| name.to_string()))
         .collect();
     let dotted_refs: Vec<String> = wanted
         .iter()
@@ -6977,7 +6999,7 @@ fn expand_glob_mounts_on_demand(
                 resolved_via_index = true;
                 for (exported_name, owner_module, original_name) in reexports.iter() {
                     if used_roots.contains(exported_name.as_str()) {
-                        if output_calls.contains(exported_name) {
+                        if mount_uses.contains(exported_name) {
                             additions.push(exported_name.to_string());
                         }
                         additions.push(original_name.as_str().to_string());
@@ -7000,7 +7022,7 @@ fn expand_glob_mounts_on_demand(
                 resolved_via_index = true;
                 for sym in mod_syms.public() {
                     if used_roots.contains(sym.name.as_str()) {
-                        if output_calls.contains_borrowed(sym.name.as_str()) {
+                        if mount_uses.contains_borrowed(sym.name.as_str()) {
                             additions.push(sym.name.to_string());
                         }
                         additions.push(format!("{glob_str}.{}", sym.name));
@@ -7045,7 +7067,7 @@ fn expand_glob_mounts_on_demand(
         //    bare `"core"`.
         if !resolved_via_index {
             // No export table to disprove a binding in a custom archive.
-            additions.extend(output_calls.iter().map(|name| name.to_string()));
+            additions.extend(mount_uses.iter().map(|name| name.to_string()));
         }
         if !resolved_via_index && glob_str != "core" {
             additions.push(glob_str.to_string());
