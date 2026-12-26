@@ -136,6 +136,11 @@ tokenizers = ["dep:tokenizers"] # HuggingFace tokenizers for BPE/SentencePiece
 mlir-jit = ["dep:verum_mlir", "dep:dashmap", "dep:parking_lot", "dep:tempfile"] # MLIR JIT compute backend for Tier 0 interpreter
 # Note: cbgr-integration feature removed - verum_cbgr is now always included for industrial quality
 
+[[example]]
+name = "measure_project_image"
+required-features = ["compression"]
+test = true
+
 [[bench]]
 name = "tensor_benchmarks"
 harness = false

@@ -1,0 +1,91 @@
+use super::*;
+use verum_vbc::{Instruction, bytecode::encode_instruction, module::FunctionDescriptor};
+
+fn payload(bytes: &[u8], decoded: u32) -> Payload {
+    Payload {
+        digest: blake3::hash(bytes),
+        stored: bytes.len() as u32,
+        decoded,
+    }
+}
+
+fn add_entry(image: &mut VbcModule, name: &str) {
+    let mut entry = FunctionDescriptor::new(image.intern_string(name));
+    entry.id = FunctionId(image.functions.len() as u32);
+    entry.bytecode_offset = image.bytecode.len() as u32;
+    encode_instruction(&Instruction::RetV, &mut image.bytecode);
+    entry.bytecode_length = image.bytecode.len() as u32 - entry.bytecode_offset;
+    image.add_function(entry);
+    image.header.function_table_count = image.functions.len() as u32;
+}
+
+#[test]
+fn only_the_unique_qualified_main_may_be_selected() {
+    let mut module = VbcModule::new("probe".into());
+    add_entry(&mut module, "probe.helper");
+    add_entry(&mut module, "probe.main");
+    assert_eq!(entry_point(&module, "probe.main").unwrap(), FunctionId(1));
+    for name in ["main", ".main", "probe.helper", "missing.main"] {
+        assert!(entry_point(&module, name).is_err(), "{name}");
+    }
+    add_entry(&mut module, "probe.main");
+    assert!(entry_point(&module, "probe.main").is_err());
+}
+
+#[test]
+fn size_digest_and_allocation_prefix_fail_closed_before_decompression() {
+    // These are invalid compressed bytes. Assert the failing stage so a decoder
+    // rejecting them later cannot mask the absence of one of the checks.
+    let bytes = [0xff, 0xff, 0xff, 0xff, 1];
+    let case = payload(&bytes, 1024);
+    let reject = |payload: &Payload, input: &[u8], expected: &str| {
+        let error = payload.read(input).err().expect("unexpectedly accepted");
+        assert!(error.to_string().contains(expected), "{error}");
+    };
+    reject(&case, &bytes[..4], "reading image");
+    reject(&case, &[0; 6], "longer than");
+    reject(&case, &[0; 5], "digest mismatch");
+    reject(&case, &bytes, "LZ4 prefix");
+    for (stored, decoded) in [(4, 1), (5, 0), (MAX_BYTES + 1, 1), (5, MAX_BYTES + 1)] {
+        reject(
+            &Payload {
+                stored,
+                decoded,
+                ..case
+            },
+            &bytes,
+            "allowed range",
+        );
+    }
+}
+
+#[test]
+fn only_unit_and_an_exact_integer_zero_are_successful() {
+    assert!(successful(Value::unit()));
+    assert!(successful(Value::from_i64(0)));
+    assert!(successful(Value::from_u128(0)));
+    assert!(!successful(Value::from_i64(-1)));
+    assert!(!successful(Value::from_bool(false)));
+    assert!(!successful(Value::from_u128(1 << 64)));
+}
+
+#[test]
+fn correct_lz4_metadata_cannot_authorize_invalid_bytecode() {
+    use verum_vbc::{compression::CompressionOptions, serialize::serialize_module};
+    let mut image = VbcModule::new("probe".into());
+    add_entry(&mut image, "probe.main");
+    let bytes = serialize_module(&image).unwrap();
+    let load = |data: &[u8]| {
+        let options = CompressionOptions {
+            min_size: 0,
+            ..CompressionOptions::lz4()
+        };
+        let (packed, _) = compression::compress(data, &options).unwrap().unwrap();
+        payload(&packed, data.len() as u32).read(&packed[..])
+    };
+    let loaded = load(&bytes).unwrap();
+    let entry = entry_point(&loaded, "probe.main").unwrap();
+    let mut vm = Interpreter::try_new_validated(loaded.into()).unwrap();
+    assert!(vm.execute_function(entry).unwrap().is_unit());
+    assert!(load(&[0; 1024]).is_err());
+}

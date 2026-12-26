@@ -1,0 +1,164 @@
+//! Replay one trusted local project cache image in a fresh interpreter.
+//!
+//! `cargo run --release -p verum_vbc --no-default-features --features compression,table_dispatch --example measure_project_image -- COG.vbc BLAKE3_HEX VBC_LEN DECODED_LEN QUALIFIED_MAIN`
+//!
+//! Pin the payload digest and lengths from the original cache metadata.
+//! Run in the project's working directory and compare stdout byte for byte
+//! with a reference run. The last stderr line on success is a JSON record.
+//! Loading includes validation and VM setup. Constructor and entry timings
+//! are separate. Neither compiler work nor the process lifecycle is timed.
+//!
+//! This is a measurement tool, not a sandbox. VM deadlines are cooperative
+//! per invocation. Use an external process timeout, including for host I/O.
+
+use std::fs::File;
+use std::io::Read;
+use std::process::ExitCode;
+use std::time::Instant;
+use verum_common::List;
+use verum_vbc::{
+    Value, VbcModule, compression,
+    deserialize::deserialize_module_validated,
+    format::CompressionAlgorithm,
+    interpreter::{Interpreter, InterpreterConfig},
+    module::{EntryMain, FunctionId},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const USAGE: &str =
+    "usage: measure_project_image COG.vbc BLAKE3_HEX VBC_LEN DECODED_LEN QUALIFIED_MAIN";
+const MAX_BYTES: u32 = 64 * 1024 * 1024;
+const MAX_INSTRUCTIONS: u64 = 1_000_000_000;
+const TIMEOUT_MS: u64 = 300_000;
+
+struct Payload {
+    digest: blake3::Hash,
+    stored: u32,
+    decoded: u32,
+}
+
+impl Payload {
+    fn read(&self, mut input: impl Read) -> Result<VbcModule> {
+        if !(5..=MAX_BYTES).contains(&self.stored) || !(1..=MAX_BYTES).contains(&self.decoded) {
+            return Err("image lengths outside the allowed range (64 MiB maximum)".into());
+        }
+        let mut bytes = List::from_elem(0_u8, self.stored as usize);
+        input
+            .read_exact(bytes.as_mut_slice())
+            .map_err(|e| format!("reading image: {e}"))?;
+        if input.read(&mut [0])? != 0 {
+            return Err("image is longer than vbc_len".into());
+        }
+        if blake3::hash(bytes.as_slice()) != self.digest {
+            return Err("image BLAKE3 digest mismatch".into());
+        }
+        // LZ4 allocates from its own prefix before checking the decoded size.
+        if !bytes.starts_with(&self.decoded.to_le_bytes()) {
+            return Err("LZ4 prefix does not match decoded_len".into());
+        }
+        let data =
+            compression::decompress(bytes.as_slice(), CompressionAlgorithm::Lz4, self.decoded)?;
+        Ok(deserialize_module_validated(&data)?)
+    }
+}
+
+fn entry_point(image: &VbcModule, name: &str) -> Result<FunctionId> {
+    // An explicit selector also permits ordinary callables in the library.
+    // This experiment is confined to the project's named application main.
+    if !name.ends_with(".main") || name.split('.').any(str::is_empty) {
+        return Err("expected a fully qualified name ending in .main".into());
+    }
+    let EntryMain::Unique { index } = image.entry_main_for(Some(name)) else {
+        return Err(format!("missing or ambiguous entry {name:?}").into());
+    };
+    let id = FunctionId(u32::try_from(index)?);
+    let entry = &image.functions[index];
+    if entry.id != id || entry.arity() != 0 {
+        return Err(format!("expected a zero-argument entry at function #{index}").into());
+    }
+    Ok(id)
+}
+
+fn successful(value: Value) -> bool {
+    // try_as_i64 checks that the slot exists but narrows boxed wide integers.
+    // Use the full register bits to distinguish zero from e.g. 2^64.
+    value.is_unit() || (value.try_as_i64().is_some() && value.as_i128_raw() == 0)
+}
+
+fn measure() -> Result<()> {
+    let args: List<_> = std::env::args_os().skip(1).collect();
+    let [path, digest, stored, decoded, name] = args.as_slice() else {
+        return Err(USAGE.into());
+    };
+    let payload = Payload {
+        digest: blake3::Hash::from_hex(digest.to_str().ok_or(USAGE)?)?,
+        stored: stored.to_str().ok_or(USAGE)?.parse()?,
+        decoded: decoded.to_str().ok_or(USAGE)?.parse()?,
+    };
+    let name = name.to_str().ok_or(USAGE)?;
+    let begin = Instant::now();
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != u64::from(payload.stored) {
+        return Err("expected a regular file of exactly vbc_len bytes".into());
+    }
+    let image = payload.read(file)?;
+    let entry = entry_point(&image, name)?;
+    let mut vm = Interpreter::try_new_with_config(
+        image.into(),
+        InterpreterConfig {
+            max_instructions: MAX_INSTRUCTIONS,
+            timeout_ms: TIMEOUT_MS,
+            ..InterpreterConfig::default()
+        },
+    )?;
+    let loaded = Instant::now();
+    vm.run_global_ctors()
+        .map_err(|e| format!("global initialization failed: {e}"))?;
+    let ctor_steps = vm.state.global_instruction_count;
+    let ready = Instant::now();
+    let value = vm
+        .execute_function(entry)
+        .map_err(|e| format!("entry {name:?} failed: {e}"))?;
+    let elapsed = ready.elapsed();
+    if !successful(value) {
+        return Err("application must return unit or integer zero".into());
+    }
+    let steps = vm
+        .state
+        .global_instruction_count
+        .checked_sub(ctor_steps)
+        .ok_or("instruction counter reset during execution")?;
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "payload_blake3": payload.digest.to_hex().as_str(),
+            "vbc_len": payload.stored,
+            "decoded_len": payload.decoded,
+            "entry": name,
+            "entry_index": entry.0,
+            "max_instructions": MAX_INSTRUCTIONS,
+            "timeout_ms_per_invocation": TIMEOUT_MS,
+            "load_ns": loaded.duration_since(begin).as_nanos(),
+            "ctors_ns": ready.duration_since(loaded).as_nanos(),
+            "execution_ns": elapsed.as_nanos(),
+            "ctor_instructions": ctor_steps,
+            "entry_instructions": steps,
+        })
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match measure() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("measure_project_image: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/examples/measure_project_image.rs"]
+mod tests;
