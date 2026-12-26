@@ -2,7 +2,7 @@
 use super::{produce, publish};
 use verum_types::core_metadata::ArchiveSynchrony;
 use verum_vbc::{
-    Instruction, TypeId, TypeRef, VbcModule,
+    Instruction, Reg, TypeId, TypeRef, VbcModule,
     bytecode::{
         decode_instructions, encode_instructions_with_fixup, jump_offsets_to_instr_indices,
     },
@@ -77,19 +77,23 @@ fn check_retirement(source: &str, located: bool) {
     .into_iter()
     .find(|op| matches!(op, CallClosureTyped { .. }))
     .unwrap();
+    let text_drop = |src| DropTyped {
+        src,
+        type_ref: TypeRef::Concrete(TypeId::TEXT),
+    };
     let shape = if located {
         matches!(
             ops.as_slice(),
             [
                 TryBegin { .. },
                 PanicAt { .. },
-                ..,
+                file, message,
                 TryEnd,
                 RetV,
-                DropTyped { .. },
-                DropTyped { .. },
+                unwind_file, unwind_message,
                 RethrowException
-            ]
+            ] if *file == text_drop(Reg(1)) && *message == text_drop(Reg(0))
+                && unwind_file == file && unwind_message == message
         )
     } else {
         matches!(
@@ -97,12 +101,12 @@ fn check_retirement(source: &str, located: bool) {
             [
                 TryBegin { .. },
                 PanicValue { .. },
-                DropTyped { .. },
+                message,
                 TryEnd,
                 RetV,
-                DropTyped { .. },
+                unwind_message,
                 RethrowException
-            ]
+            ] if *message == text_drop(Reg(0)) && unwind_message == message
         )
     };
     assert!(shape, "{ops:?}");
@@ -119,6 +123,10 @@ fn check_retirement(source: &str, located: bool) {
         "call",
         "normal-drop",
         "unwind-drop",
+        "normal-wrong-owner",
+        "unwind-wrong-owner",
+        "normal-wrong-type",
+        "unwind-wrong-type",
         "semantic",
         "abi",
     ] {
@@ -161,6 +169,26 @@ fn check_retirement(source: &str, located: bool) {
             "call" => changed[ret + 1] = callback.clone(),
             "normal-drop" => changed[2] = Nop,
             "unwind-drop" => changed[ret + 1] = Nop,
+            "normal-wrong-owner" | "unwind-wrong-owner" => {
+                // For PanicAt, retire the message twice and leave the file live.
+                let pc = if mutation == "normal-wrong-owner" {
+                    2
+                } else {
+                    ret + 1
+                };
+                changed[pc] = text_drop(if located { Reg(0) } else { Reg(1) });
+            }
+            "normal-wrong-type" | "unwind-wrong-type" => {
+                let pc = if mutation == "normal-wrong-type" {
+                    2
+                } else {
+                    ret + 1
+                };
+                let DropTyped { type_ref, .. } = &mut changed[pc] else {
+                    unreachable!()
+                };
+                *type_ref = TypeRef::Concrete(TypeId::INT);
+            }
             "semantic" => altered.get_function_mut(id).unwrap().semantic_return = None,
             "abi" => {
                 altered.get_function_mut(id).unwrap().return_type = TypeRef::Concrete(TypeId::UNIT)

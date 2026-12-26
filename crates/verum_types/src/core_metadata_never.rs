@@ -55,19 +55,24 @@ pub(super) fn dead_unit_return(
         }
     }
 
-    // The producer owns each input exactly once. The normal path emits all
-    // parameter drops. Only Text has nontrivial cleanup on the unwind path.
-    let is_drop = |pc: usize, index: usize| {
-        matches!(body.get(pc), Some(DropTyped {src, type_ref})
-        if usize::from(src.0) == index && Some(type_ref) == params[index].as_ref())
-    };
-    let mut pc = 2;
-    for index in (0..params.len()).rev() {
-        if !is_drop(pc, index) {
-            return None;
+    // Both exits retire the same owned inputs in reverse order. The checked
+    // PanicAt operands include two scalar coordinates with no drop obligation.
+    let cleanup_end = |mut pc: usize| {
+        for index in (0..params.len()).rev() {
+            let ty = params[index].as_ref()?;
+            if verum_vbc::drop_plan::has_trivial_cleanup(ty) {
+                continue;
+            }
+            if !matches!(body.get(pc), Some(DropTyped {src, type_ref})
+                if usize::from(src.0) == index && type_ref == ty)
+            {
+                return None;
+            }
+            pc += 1;
         }
-        pc += 1;
-    }
+        Some(pc)
+    };
+    let mut pc = cleanup_end(2)?;
     if !matches!(body.get(pc..), Some([TryEnd, RetV, ..])) {
         return None;
     }
@@ -84,14 +89,6 @@ pub(super) fn dead_unit_return(
     if handler != offset {
         return None;
     }
-    for index in (0..params.len()).rev() {
-        if params[index] != Some(TypeRef::Concrete(TypeId::TEXT)) {
-            continue;
-        }
-        if !is_drop(pc, index) {
-            return None;
-        }
-        pc += 1;
-    }
+    let pc = cleanup_end(pc)?;
     matches!(body.get(pc..), Some([RethrowException])).then_some(dead_return)
 }

@@ -67,7 +67,7 @@ fn archived_scalar_sum_checks_both_short_circuit_paths() {
     use std::sync::OnceLock;
     use verum_types::core_metadata::{ProjectionArchive, TypeDescriptorKind};
     use verum_vbc::{
-        Instruction::*,
+        Instruction::*, Reg,
         archive::{ArchiveBuilder, VbcArchive},
         bytecode,
         value_use::ValueUsePlan,
@@ -95,7 +95,7 @@ fn archived_scalar_sum_checks_both_short_circuit_paths() {
     "#;
 
     fn loader<const N: usize>() -> Option<&'static VbcArchive> {
-        static FIXTURES: [OnceLock<VbcArchive>; 4] = [const { OnceLock::new() }; 4];
+        static FIXTURES: [OnceLock<VbcArchive>; 5] = [const { OnceLock::new() }; 5];
         Some(FIXTURES[N].get_or_init(|| {
             let mut module = produce(SOURCE, false);
             let id = module
@@ -122,22 +122,37 @@ fn archived_scalar_sum_checks_both_short_circuit_paths() {
             let test = (left + 1..right)
                 .find(|&i| matches!(ops[i], Call { .. }))
                 .unwrap();
-            let Call { args, .. } = ops[test] else {
-                unreachable!()
-            };
+            let mut inserted = None;
             match N {
                 0 => {}
-                1 => {
-                    // The predicate argument is initialized only when the
-                    // right operand executes. Its register is in range.
+                1 | 4 => {
+                    // The predicate can read the always-live parameter directly.
+                    // Use a fresh scalar instead. Its sole definition either
+                    // dominates the split or is skipped by the left operand.
+                    let fresh = Reg(f.register_count);
+                    assert!(fresh.0 < 64);
                     let cast = ops
                         .iter()
                         .position(|op| matches!(op, CallG { .. }))
                         .unwrap();
-                    let Mov { src, .. } = &mut ops[cast - 1] else {
+                    assert!(right < cast - 1);
+                    let (Mov { dst, src }, CallG { args, .. }) = (&ops[cast - 1], &ops[cast]) else {
                         unreachable!()
                     };
-                    *src = args.start;
+                    assert_eq!((*dst, args.count), (args.start, 1));
+                    let copy = Mov { dst: fresh, src: *src };
+                    ops[cast - 1] = Mov { dst: *dst, src: fresh };
+                    let position = if N == 1 {
+                        let JmpNot { offset, .. } = &mut ops[left] else {
+                            unreachable!()
+                        };
+                        *offset += 1;
+                        left + 1
+                    } else {
+                        left
+                    };
+                    ops.insert(position, copy);
+                    inserted = Some(position);
                 }
                 2 => {
                     // An earlier comparison retired this temporary.
@@ -163,48 +178,58 @@ fn archived_scalar_sum_checks_both_short_circuit_paths() {
                 }
                 _ => unreachable!(),
             }
+            let mut bytes = Default::default();
+            bytecode::encode_instructions_with_fixup(&ops, &mut bytes);
+            let offset = module.append_bytecode(&bytes);
             let f = module.get_function_mut(id).unwrap();
             f.instructions = None;
+            f.bytecode_offset = offset;
+            f.bytecode_length = bytes.len() as u32;
+            if let Some(position) = inserted {
+                f.register_count += 1;
+                if let Some(plan) = &mut f.value_uses {
+                    for receipt in &mut plan.uses {
+                        if receipt.instruction as usize >= position {
+                            receipt.instruction += 1;
+                        }
+                    }
+                }
+            }
             if let Some(plan) = f.value_uses.take() {
                 f.value_uses = Some(ValueUsePlan::new(&ops, plan.uses, f).unwrap());
             }
-            let mut bytes = Default::default();
-            bytecode::encode_instructions_with_fixup(&ops, &mut bytes);
-            module.bytecode[start..end].copy_from_slice(&bytes);
             let mut builder = ArchiveBuilder::new();
             builder.add_module(super::OWNER, &module, &[]).unwrap();
             builder.finish()
         }))
     }
 
-    let check = |metadata: &super::CoreMetadata, accept: bool| {
+    let check = |metadata: &super::CoreMetadata, accept: bool, case: &str| {
         for eager in [false, true] {
             let errors = consumer_errors(metadata, CLIENT, eager);
             if accept {
-                assert!(errors.is_empty(), "eager={eager} {errors:?}");
+                assert!(errors.is_empty(), "{case} eager={eager} {errors:?}");
             } else {
                 assert!(
                     errors.iter().any(|e| e.starts_with("E400 ")),
-                    "eager={eager} {errors:?}"
+                    "{case} eager={eager} {errors:?}"
                 );
             }
         }
     };
-    for (index, load) in [
-        loader::<0> as ProjectionArchive,
-        loader::<1>,
-        loader::<2>,
-        loader::<3>,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (case, load, accept) in [
+        ("original", loader::<0> as ProjectionArchive, true),
+        ("dominating-input", loader::<4>, true),
+        ("conditional-input", loader::<1>, false),
+        ("retired-input", loader::<2>, false),
+        ("jump-past-join", loader::<3>, false),
+    ] {
         let archive = load().unwrap();
         archive.load_module(super::OWNER).expect("loadable member");
         let mut metadata = super::archive_to_core_metadata(archive).unwrap();
         metadata.bind_runtime_archive(load);
-        check(&metadata, index == 0);
-        if index != 0 {
+        check(&metadata, accept, case);
+        if case != "original" {
             continue;
         }
         let target = super::Text::from("archive.equalities.occupied");
@@ -214,20 +239,20 @@ fn archived_scalar_sum_checks_both_short_circuit_paths() {
         let site = (owner.clone(), span.file_id.raw(), span.start, span.end);
         let mut unproved = metadata.clone();
         unproved.synchronous_bodies.remove(&site).unwrap();
-        check(&unproved, false);
+        check(&unproved, false, "unproved-predicate");
         let mut method = metadata.clone();
         method.functions.get_mut(&target).unwrap().parent_type = Some("Choice".into());
-        check(&method, false);
+        check(&method, false, "predicate-as-method");
         let mut moved = metadata.clone();
         moved.functions.get_mut(&target).unwrap().origin_module_path = Some("archive.other".into());
-        check(&moved, false);
+        check(&moved, false, "moved-predicate");
         let mut opaque = metadata.clone();
         opaque
             .types
             .get_mut(&"archive.equalities.Choice".into())
             .unwrap()
             .kind = TypeDescriptorKind::Opaque;
-        check(&opaque, false);
+        check(&opaque, false, "opaque-sum");
     }
 }
 
