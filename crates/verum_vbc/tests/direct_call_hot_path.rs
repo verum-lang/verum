@@ -1,7 +1,8 @@
 //! Direct calls must preserve the frame boundary, instruction accounting and fault PC.
 use std::sync::atomic::AtomicBool;
+use verum_common::List;
 use verum_vbc::{
-    FunctionId, Instruction, VbcModule,
+    FunctionId, Instruction, Value, VbcModule,
     bytecode::encode_instruction,
     encoding::{decode_reg, decode_reg_range, decode_varint},
     instruction::{BinaryIntOp, Reg, RegRange},
@@ -180,6 +181,99 @@ fn debugger_sees_fresh_arguments_generations_and_empty_locals_at_each_entry() {
 }
 
 #[test]
+fn reused_windows_preserve_each_argument_and_renew_every_slot() {
+    // Exercise every partition of a short window, both sides of its
+    // boundary and a wide full argument range.
+    for width in 1..=10u8 {
+        for supplied in 0..=width {
+            check_reused_window(width, supplied);
+        }
+    }
+    for supplied in [0, 1, 128, 254, 255] {
+        check_reused_window(255, supplied);
+    }
+}
+
+fn check_reused_window(width: u8, supplied: u8) {
+    let mut m = VbcModule::new("reuse".into());
+    let dst = Reg(u16::from(supplied));
+    let caller_size = dst.0 + 1;
+    let width = u16::from(width);
+    function(
+        &mut m,
+        "caller",
+        caller_size,
+        0,
+        &[
+            Instruction::Call {
+                dst,
+                func_id: 1,
+                args: RegRange::new(Reg(0), supplied),
+            },
+            Instruction::Ret { value: dst },
+        ],
+    );
+    function(
+        &mut m,
+        "callee",
+        width,
+        supplied,
+        &[
+            Instruction::LoadSmallI {
+                dst: Reg(0),
+                value: 17,
+            },
+            Instruction::Ret { value: Reg(0) },
+        ],
+    );
+    let mut vm = Interpreter::try_new_validated(m.into()).unwrap();
+    let state = &mut vm.state;
+    state
+        .call_stack
+        .push_frame(FunctionId(0), caller_size, 0, Reg(0))
+        .unwrap();
+    state.registers.push_frame(caller_size);
+    let input = |i: u16| Value::from_i64(-1 - i64::from(i));
+    for i in 0..dst.0 {
+        state.registers.set(0, Reg(i), input(i));
+    }
+    // Seed stale non-Unit bits and unequal generations in the entire
+    // retired window, including the argument slots.
+    let base = state.registers.push_frame(width);
+    let mut previous = List::new();
+    for i in 0..width {
+        state.registers.set(base, Reg(i), Value::from_i64(42));
+        let slot = base + u32::from(i);
+        if i % 2 == 1 {
+            state.registers.bump_generation(slot);
+        }
+        previous.push(state.registers.get_generation_epoch(slot));
+    }
+    state.registers.pop_frame(base);
+    let mut visited = false;
+    let outcome = dispatch_loop_debug(state, |state, id, pc| {
+        if id == FunctionId(1) && pc == 0 {
+            visited = true;
+            assert_eq!(state.reg_base(), base);
+            for i in 0..width {
+                let expected = if i < dst.0 { input(i) } else { Value::unit() };
+                assert_eq!(state.get_reg(Reg(i)).to_bits(), expected.to_bits());
+                let (generation, epoch) = previous[usize::from(i)];
+                assert_eq!(
+                    state.registers.get_generation_epoch(base + u32::from(i)),
+                    (generation + 2, epoch)
+                );
+            }
+        }
+        DebugControl::Continue
+    })
+    .unwrap();
+    assert!(visited);
+    assert!(matches!(outcome, DebugRunOutcome::Terminated(v) if v.try_as_i64() == Some(17)));
+    assert_eq!(state.registers.top(), 0);
+}
+
+#[test]
 fn a_direct_call_cannot_skip_the_next_budget_or_cancellation_poll() {
     for cancel in [false, true] {
         let mut vm = Interpreter::try_new_validated(program(Reg(0), 1, 2).into()).unwrap();
@@ -264,7 +358,7 @@ fn stale_argument_still_reports_the_callee_and_original_caller_slot() {
 
 #[test]
 fn recursive_call_hits_depth_limit_before_allocating_an_extra_frame() {
-    use verum_vbc::{Value, interpreter::InterpreterConfig};
+    use verum_vbc::interpreter::InterpreterConfig;
     let mut m = VbcModule::new("recursion".into());
     function(
         &mut m,

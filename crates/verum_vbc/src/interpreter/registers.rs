@@ -214,8 +214,21 @@ impl RegisterFile {
         // A Call transfers the register bits, including any CBGR reference.
         // The arguments cannot overlap the callee's fresh slots.
         let (live, fresh) = self.registers.split_at_mut(self.top);
-        fresh[..supplied].copy_from_slice(&live[start..start + supplied]);
-        self.initialize_flat_frame(new_top, supplied);
+        // Fuse seeding, clearing and generation updates for short frames
+        // with locals. Keep bulk transfers for full or wider windows.
+        const INLINE_SLOTS: usize = 64 / size_of::<Value>();
+        if usize::from(count) <= INLINE_SLOTS && supplied < usize::from(count) {
+            let frame = &mut fresh[..usize::from(count)];
+            let generations = &mut self.slot_generations[self.top..new_top];
+            let mut values = live[start..start + supplied].iter().copied();
+            for (slot, generation) in frame.iter_mut().zip(generations) {
+                *slot = values.next().unwrap_or_else(Value::unit);
+                *generation = generation.wrapping_add(1);
+            }
+        } else {
+            fresh[..supplied].copy_from_slice(&live[start..start + supplied]);
+            self.initialize_flat_frame(new_top, supplied);
+        }
         self.top = new_top;
         true
     }
