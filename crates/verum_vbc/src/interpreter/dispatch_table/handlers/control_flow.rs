@@ -95,7 +95,7 @@ pub(in super::super) fn handle_lxor(
 pub(in super::super) fn handle_jump(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let offset = read_signed_varint(state)? as i32;
+    let offset = read_branch_offset(state)?;
     let new_pc = (state.pc() as i64 + offset as i64) as u32;
     state.set_pc(new_pc);
     Ok(DispatchResult::Continue)
@@ -105,7 +105,7 @@ pub(in super::super) fn handle_jump_if(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let cond = read_reg(state)?;
-    let offset = read_signed_varint(state)? as i32;
+    let offset = read_branch_offset(state)?;
     if state.get_reg(cond).is_truthy() {
         let new_pc = (state.pc() as i64 + offset as i64) as u32;
         state.set_pc(new_pc);
@@ -117,7 +117,7 @@ pub(in super::super) fn handle_jump_if_not(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let cond = read_reg(state)?;
-    let offset = read_signed_varint(state)? as i32;
+    let offset = read_branch_offset(state)?;
     let cond_val = state.get_reg(cond);
     if !cond_val.is_truthy() {
         let new_pc = (state.pc() as i64 + offset as i64) as u32;
@@ -131,7 +131,7 @@ pub(in super::super) fn handle_jump_eq(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let (a, b) = read_reg2(state)?;
-    let offset = read_signed_varint(state)? as i32;
+    let offset = read_branch_offset(state)?;
     let va = state.get_reg(a);
     let vb = state.get_reg(b);
     let is_eq = if va.is_inline_int() && vb.is_inline_int() {
@@ -151,7 +151,7 @@ pub(in super::super) fn handle_jump_ne(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let (a, b) = read_reg2(state)?;
-    let offset = read_signed_varint(state)? as i32;
+    let offset = read_branch_offset(state)?;
     let va = state.get_reg(a);
     let vb = state.get_reg(b);
     let is_ne = if va.is_inline_int() && vb.is_inline_int() {
@@ -171,7 +171,7 @@ pub(in super::super) fn handle_jump_lt(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let (a, b) = read_reg2(state)?;
-    let offset = read_signed_varint(state)? as i32;
+    let offset = read_branch_offset(state)?;
     let va = state.get_reg(a);
     let vb = state.get_reg(b);
     let cond = if va.is_inline_int() && vb.is_inline_int() {
@@ -191,7 +191,7 @@ pub(in super::super) fn handle_jump_le(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let (a, b) = read_reg2(state)?;
-    let offset = read_signed_varint(state)? as i32;
+    let offset = read_branch_offset(state)?;
     let va = state.get_reg(a);
     let vb = state.get_reg(b);
     let cond = if va.is_inline_int() && vb.is_inline_int() {
@@ -211,7 +211,7 @@ pub(in super::super) fn handle_jump_gt(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let (a, b) = read_reg2(state)?;
-    let offset = read_signed_varint(state)? as i32;
+    let offset = read_branch_offset(state)?;
     let va = state.get_reg(a);
     let vb = state.get_reg(b);
     let cond = if va.is_inline_int() && vb.is_inline_int() {
@@ -231,7 +231,7 @@ pub(in super::super) fn handle_jump_ge(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let (a, b) = read_reg2(state)?;
-    let offset = read_signed_varint(state)? as i32;
+    let offset = read_branch_offset(state)?;
     let va = state.get_reg(a);
     let vb = state.get_reg(b);
     let cond = if va.is_inline_int() && vb.is_inline_int() {

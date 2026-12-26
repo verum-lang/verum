@@ -788,7 +788,7 @@ pub(in super::super) fn handle_guard(
 ) -> InterpreterResult<DispatchResult> {
     let reg = read_reg(state)?;
     let _expected_type = read_varint(state)?;
-    let _deopt_offset = read_signed_varint(state)?;
+    let _deopt_offset = read_branch_offset(state)?;
     // In interpreter, we just validate the value exists and continue
     let _value = state.get_reg(reg);
     Ok(DispatchResult::Continue)

@@ -168,10 +168,7 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
                     }
                     Some(reg)
                 };
-                let Ok(offset) = encoding::decode_signed_varint(code, &mut next) else {
-                    break;
-                };
-                let Ok(delta) = i32::try_from(offset) else {
+                let Ok(delta) = crate::bytecode::decode_branch_offset(code, &mut next) else {
                     break;
                 };
                 let Some(target) = next.checked_add_signed(delta as isize) else {

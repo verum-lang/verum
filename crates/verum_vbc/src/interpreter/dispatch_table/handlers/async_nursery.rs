@@ -246,7 +246,7 @@ pub(in super::super) fn handle_select(
     // length.
     let handler_count = read_varint(state)? as usize;
     for _ in 0..handler_count {
-        let _offset = read_signed_varint(state)?;
+        let _offset = read_branch_offset(state)?;
     }
 
     if future_regs.is_empty() {

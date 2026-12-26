@@ -184,6 +184,12 @@ pub(super) fn read_witness_count(state: &mut InterpreterState) -> InterpreterRes
     })
 }
 
+/// Publish the end of a branch operand only after checking its signed width.
+#[inline(always)]
+pub(super) fn read_branch_offset(state: &mut InterpreterState) -> InterpreterResult<i32> {
+    read_operand(state, crate::bytecode::decode_branch_offset)
+}
+
 /// Reads a variable-length signed integer (signed varint) from bytecode.
 #[inline(always)]
 pub(super) fn read_signed_varint(state: &mut InterpreterState) -> InterpreterResult<i64> {

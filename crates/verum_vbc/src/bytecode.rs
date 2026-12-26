@@ -3694,6 +3694,53 @@ pub(crate) fn decode_field_index(data: &[u8], offset: &mut usize) -> VbcResult<u
         .map_err(|_| VbcError::Deserialization("field index exceeds its wire bound".into()))
 }
 
+/// A wire delta is a signed i32, even if its low bits would name a valid
+/// target. Share the width check across admission, scalar and table dispatch.
+#[inline]
+pub(crate) fn decode_branch_offset(data: &[u8], offset: &mut usize) -> VbcResult<i32> {
+    i32::try_from(decode_signed_varint(data, offset)?)
+        .map_err(|_| VbcError::Deserialization("branch offset exceeds its wire bound".into()))
+}
+
+/// Consume all arms before applying any delta. The wire carries explicit u32
+/// keys, not positional indices. A duplicate has no unique native switch target.
+/// Track the current operand for the VM's error PC, including unselected arms.
+pub(crate) fn decode_switch_table(
+    data: &[u8],
+    offset: &mut usize,
+    operand_pc: &mut usize,
+    mut visit: impl FnMut(u32, i32),
+) -> VbcResult<i32> {
+    *operand_pc = *offset;
+    let default_offset = decode_branch_offset(data, offset)?;
+    *operand_pc = *offset;
+    let count = decode_varint(data, offset)?;
+    // Small switches are common in loops. Keep their keys inline. For larger
+    // tables grow only for the entries read, never for the claimed count.
+    let mut inline = [0_u32; 8];
+    let mut seen = (count > inline.len() as u64).then(verum_common::Set::new);
+    for index in 0..count {
+        *operand_pc = *offset;
+        let key = u32::try_from(decode_varint(data, offset)?)
+            .map_err(|_| VbcError::Deserialization("switch key exceeds its wire bound".into()))?;
+        let unique = if let Some(keys) = &mut seen {
+            keys.insert(key)
+        } else {
+            let slot = index as usize;
+            let fresh = !inline[..slot].contains(&key);
+            inline[slot] = key;
+            fresh
+        };
+        if !unique {
+            return Err(VbcError::Deserialization("duplicate switch key".into()));
+        }
+        *operand_pc = *offset;
+        let delta = decode_branch_offset(data, offset)?;
+        visit(key, delta);
+    }
+    Ok(default_offset)
+}
+
 /// A wider key must never select an existing lexical or named slot by its
 /// low bits. Raw VM dispatch uses these same decoders before slot lookup.
 #[inline]
@@ -4004,13 +4051,13 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
         // Control Flow
         // ====================================================================
         Opcode::Jmp => {
-            let offset_val = decode_signed_varint(data, offset)? as i32;
+            let offset_val = decode_branch_offset(data, offset)?;
             Ok(Instruction::Jmp { offset: offset_val })
         }
 
         Opcode::JmpIf => {
             let cond = decode_reg(data, offset)?;
-            let offset_val = decode_signed_varint(data, offset)? as i32;
+            let offset_val = decode_branch_offset(data, offset)?;
             Ok(Instruction::JmpIf {
                 cond,
                 offset: offset_val,
@@ -4019,7 +4066,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
 
         Opcode::JmpNot => {
             let cond = decode_reg(data, offset)?;
-            let offset_val = decode_signed_varint(data, offset)? as i32;
+            let offset_val = decode_branch_offset(data, offset)?;
             Ok(Instruction::JmpNot {
                 cond,
                 offset: offset_val,
@@ -4394,14 +4441,10 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
 
         Opcode::Switch => {
             let value = decode_reg(data, offset)?;
-            let default_offset = decode_signed_varint(data, offset)? as i32;
-            let case_count = decode_varint(data, offset)? as usize;
-            let mut cases = decode_vec_with_capacity(case_count, data, *offset);
-            for _ in 0..case_count {
-                let case_val = decode_varint(data, offset)? as u32;
-                let case_offset = decode_signed_varint(data, offset)? as i32;
-                cases.push((case_val, case_offset));
-            }
+            let mut cases = vec![];
+            let default_offset = decode_switch_table(data, offset, &mut 0, |key, delta| {
+                cases.push((key, delta));
+            })?;
             Ok(Instruction::Switch {
                 value,
                 default_offset,
@@ -4465,7 +4508,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
             let handler_count = decode_varint(data, offset)? as usize;
             let mut handlers = decode_vec_with_capacity(handler_count, data, *offset);
             for _ in 0..handler_count {
-                handlers.push(decode_signed_varint(data, offset)? as i32);
+                handlers.push(decode_branch_offset(data, offset)?);
             }
             Ok(Instruction::Select {
                 dst,
@@ -4566,7 +4609,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
         Opcode::Guard => {
             let reg = decode_reg(data, offset)?;
             let expected_type = decode_varint(data, offset)? as u32;
-            let deopt_offset = decode_signed_varint(data, offset)? as i32;
+            let deopt_offset = decode_branch_offset(data, offset)?;
             Ok(Instruction::Guard {
                 reg,
                 expected_type,
@@ -6291,7 +6334,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
             Ok(Instruction::Throw { error })
         }
         Opcode::TryBegin => {
-            let handler_offset = decode_signed_varint(data, offset)? as i32;
+            let handler_offset = decode_branch_offset(data, offset)?;
             Ok(Instruction::TryBegin { handler_offset })
         }
         Opcode::TryEnd => Ok(Instruction::TryEnd),
@@ -6971,7 +7014,7 @@ fn decode_cmp_f(data: &[u8], offset: &mut usize, op: CompareOp) -> VbcResult<Ins
 fn decode_jmp_cmp(data: &[u8], offset: &mut usize, op: CompareOp) -> VbcResult<Instruction> {
     let a = decode_reg(data, offset)?;
     let b = decode_reg(data, offset)?;
-    let offset_val = decode_signed_varint(data, offset)? as i32;
+    let offset_val = decode_branch_offset(data, offset)?;
     Ok(Instruction::JmpCmp {
         op,
         a,

@@ -1,6 +1,6 @@
 //! Pattern matching and variant instruction handlers for VBC interpreter.
 
-use super::super::super::error::InterpreterResult;
+use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::heap;
 use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
@@ -71,24 +71,21 @@ pub(in super::super) fn handle_switch(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let selector = read_reg(state)?;
-    let case_count = read_u8(state)? as usize;
-    let default_offset = read_signed_varint(state)? as i32;
-
-    let selector_val = state.get_reg(selector).as_i64() as usize;
-
-    // Read all case offsets
-    let mut case_offsets = Vec::with_capacity(case_count);
-    for _ in 0..case_count {
-        case_offsets.push(read_signed_varint(state)? as i32);
+    let value = state.get_reg(selector).try_as_i64();
+    let mut selected = None;
+    let default_offset = read_operand_group(state, |bytes, next, operand_pc| {
+        crate::bytecode::decode_switch_table(bytes, next, operand_pc, |key, delta| {
+            if value == Some(i64::from(key)) {
+                selected = Some(delta);
+            }
+        })
+    })?;
+    if value.is_none() {
+        return Err(InterpreterError::InvalidOperand {
+            message: "switch requires an integer selector".into(),
+        });
     }
-
-    // Jump to appropriate case or default
-    let offset = if selector_val < case_count {
-        case_offsets[selector_val]
-    } else {
-        default_offset
-    };
-
+    let offset = selected.unwrap_or(default_offset);
     let new_pc = (state.pc() as i64 + offset as i64) as u32;
     state.set_pc(new_pc);
     Ok(DispatchResult::Continue)
@@ -99,7 +96,7 @@ pub(in super::super) fn handle_match_guard(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let cond = read_reg(state)?;
-    let fail_offset = read_signed_varint(state)? as i32;
+    let fail_offset = read_branch_offset(state)?;
 
     if !state.get_reg(cond).is_truthy() {
         let new_pc = (state.pc() as i64 + fail_offset as i64) as u32;

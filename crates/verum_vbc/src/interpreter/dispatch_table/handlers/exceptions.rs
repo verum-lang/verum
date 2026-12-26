@@ -229,7 +229,7 @@ pub(in super::super) fn handle_try_begin(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     // Read the handler offset (signed 32-bit varint)
-    let offset = read_signed_varint(state)?;
+    let offset = read_branch_offset(state)?;
 
     // Calculate handler PC relative to current instruction
     let handler_pc = (state.pc() as i64 + offset as i64) as usize;
