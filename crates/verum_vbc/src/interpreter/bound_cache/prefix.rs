@@ -1,6 +1,5 @@
-//! A Bind* instruction consumes its own CallM. Only the positive result of
-//! matching a closed receiver declaration is independent of the caller's
-//! frame. Plain CallM and redispatch at the embedded opcode cannot use it.
+//! A Bind* instruction consumes its own CallM. Keep that proof distinct
+//! from an ordinary CallM whose receiver must still pass its live guard.
 use super::application::Nominal;
 use crate::interpreter::stack::ConcreteArguments;
 use super::{Arc, BoundCache, FunctionId, Maybe, SLOTS, TypeRef, VbcModule};
@@ -8,17 +7,37 @@ use crate::instruction::{Reg, RegRange};
 use crate::interpreter::InterpreterState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    BindMethod,
+    BindProtocol,
+    PlainInteger,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::interpreter) struct Site {
     caller: FunctionId,
     pc: u32,
     limit: u32,
-    protocol: bool,
+    origin: Origin,
 }
 
 impl Site {
     /// PC is the start of the first encoded type after the sub-opcode.
     #[inline]
     pub(in crate::interpreter) fn current(state: &InterpreterState, protocol: bool) -> Maybe<Self> {
+        Self::at(state, if protocol { Origin::BindProtocol } else { Origin::BindMethod })
+    }
+
+    /// PC is the first register operand of an unprefixed CallM.
+    #[inline]
+    pub(in crate::interpreter) fn integer(state: &InterpreterState) -> Maybe<Self> {
+        let site = Self::at(state, Origin::PlainInteger)?;
+        (site.limit == u32::MAX && !state.grad_recording && state.scalar_recording.is_none())
+            .then_some(site)
+    }
+
+    #[inline]
+    fn at(state: &InterpreterState, origin: Origin) -> Maybe<Self> {
         if state.pending_call_witness.is_some()
             || state.pending_deref_receiver.is_some()
             || state.method_profile.is_some()
@@ -30,7 +49,7 @@ impl Site {
             caller: frame.function,
             pc: frame.pc,
             limit: frame.operand_end,
-            protocol,
+            origin,
         })
     }
 

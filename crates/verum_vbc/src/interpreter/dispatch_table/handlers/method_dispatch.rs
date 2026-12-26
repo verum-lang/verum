@@ -445,6 +445,7 @@ struct DeclaredNumericMethod {
     borrows_self: bool,
     mutable_self: bool,
     float_self: bool,
+    plain_integer: bool,
 }
 
 fn declared_numeric_method(
@@ -457,6 +458,14 @@ fn declared_numeric_method(
         return None;
     }
     let (fid, function) = state.bound_cache.declared_instance(&state.module, selector, argument_count)?;
+    numeric_target(fid, function)
+}
+
+#[inline]
+fn numeric_target(
+    fid: FunctionId,
+    function: &crate::module::FunctionDescriptor,
+) -> Option<DeclaredNumericMethod> {
     let parameter = function.params.first()?;
     let (receiver_type, borrows_self) = match &parameter.type_ref {
         crate::types::TypeRef::Reference { inner, .. } => (inner.as_ref(), true),
@@ -474,6 +483,8 @@ fn declared_numeric_method(
                 mutability: crate::types::Mutability::Mutable, ..
             }),
             float_self: matches!(receiver_type, crate::types::TypeRef::Concrete(id) if id.is_float()),
+            plain_integer: !borrows_self && function.type_params.is_empty()
+                && matches!(receiver_type, crate::types::TypeRef::Concrete(id) if id.is_integer()),
         })
 }
 
@@ -720,8 +731,46 @@ fn checked_set_operand_ptr(other_val: Value, op: &'static str) -> InterpreterRes
 pub(in super::super) fn handle_call_method(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    read_method_call(state, None, None, None)
+    let site = Site::integer(state);
+    if let Some(key) = site
+        && let Some((plan, target, receiver)) = prepared_integer_call(state, key)
+    {
+        state.set_pc(plan.resume);
+        let slot = state.registers.physical_slot(state.reg_base() + u32::from(plan.receiver.0));
+        return enter_declared_numeric_method(
+            state, target, receiver, Some(slot), &plan.args, plan.dst, None,
+        );
+    }
+    read_method_call(state, None, None, site)
 }
+
+/// The image and PC establish the decoded operands and the exact declaration.
+/// The caller can still supply a reference, a token or a different carrier.
+/// Leave the PC untouched on every miss so all intercepts run in normal order.
+#[inline]
+fn prepared_integer_call(
+    state: &InterpreterState,
+    site: Site,
+) -> Option<(Plan, DeclaredNumericMethod, Value)> {
+    let plan = state.bound_cache.prefix(&state.module, site)?;
+    let count = state.call_stack.current()?.reg_count;
+    if plan.receiver.0 >= count || plan.dst.0 >= count
+        || (plan.args.count != 0
+            && u32::from(plan.args.start.0) + u32::from(plan.args.count) > u32::from(count))
+    {
+        return None;
+    }
+    let receiver = state.get_reg(plan.receiver);
+    if !receiver.is_inline_int() {
+        return None;
+    }
+    let target = numeric_target(plan.target, state.module.get_function(plan.target)?)?;
+    target.plain_integer.then_some((plan, target, receiver))
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/interpreter/numeric_method_plan.rs"]
+mod numeric_method_plan;
 
 /// Decode the binding and its adjacent CallM as one dispatch. A cached plan
 /// resumes at the same PC as a complete decode, even on a later frame error.
@@ -1327,9 +1376,25 @@ fn execute_method_call(
         } else {
             receiver
         };
-        return enter_declared_numeric_method(
+        // A binding that fell through to numeric dispatch still needs its
+        // declaration and witnesses next time. Only a plain, unobserved CallM
+        // can reuse this selection. Trace flags are fixed at process startup.
+        use crate::interpreter::env_flags::{Flag, is_set};
+        let record = site.filter(|_| {
+            declared_receiver.is_none() && target.plain_integer && receiver.is_inline_int()
+                && target.register_count > u16::from(args.count)
+                && !is_set(Flag::TraceCallmEq) && !is_set(Flag::TraceTcp)
+        });
+        let resume = state.pc();
+        let result = enter_declared_numeric_method(
             state, target, receiver, receiver_slot, &args, dst, take_witness(&state.module, target.function)?,
-        );
+        )?;
+        if let Some(key) = record {
+            state.bound_cache.record_prefix(&state.module, key, Plan {
+                target: target.function, resume, receiver: receiver_reg, args, dst, witnesses: None,
+            });
+        }
+        return Ok(result);
     }
 
     // Handle CBGR ref-specific methods BEFORE unwrapping. Methods like
