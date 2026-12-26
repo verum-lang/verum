@@ -93,8 +93,8 @@ public fn verdict_admits(v: TranslationVerdict) -> Bool {
 // Encoding: every ordinal we need to express is below ε_0; concretely
 // the standard six-pack lives below ω·3+1. We use a flat
 // (omega_coefficient, finite_offset) pair which is the canonical Cantor-
-// normal-form prefix at this depth. Comparison is lexicographic; addition
-// works pointwise; sup is the lex max.
+// normal-form prefix at this depth. Comparison is lexicographic and
+// the maximum of two labels is their lexicographic maximum.
 //
 
 //  ord_zero() = 0
@@ -177,53 +177,78 @@ public fn ord_as_text(o: Ordinal) -> Text {
 }
 
 fn int_to_text(n: Int) -> Text {
-    if n == 0 { return Text.from("0"); }
-    if n == 1 { return Text.from("1"); }
-    if n == 2 { return Text.from("2"); }
-    if n == 3 { return Text.from("3"); }
-    if n == 4 { return Text.from("4"); }
-    if n == 5 { return Text.from("5"); }
-    if n == 6 { return Text.from("6"); }
-    if n == 7 { return Text.from("7"); }
-    if n == 8 { return Text.from("8"); }
-    if n == 9 { return Text.from("9"); }
-    Text.from("n")
+    f"{n}"
 }
 
 // -----------------------------------------------------------------------------
 // §10.4 — MSFS coordinate (per articulation)
 // -----------------------------------------------------------------------------
 
+/// A framework declaration labels dependencies. A minimal judgment depth
+/// requires a common witness and a matching lower bound for that judgment.
+@derive(Clone)
+public type MsfsLabel is {
+    public ordinal: Ordinal,
+    public tau: Bool,  // true = intensional, false = extensional
+};
+
+/// Only declarations carry values. An unregistered framework has no known
+/// label. The meta-classifier defines the space and has no label of its own.
+@derive(Clone)
+public type MsfsCoordOrigin is
+    Catalogue(Ordinal, Bool)
+  | Supplied(Ordinal, Bool)
+  | Unregistered
+  | MetaClassifier;
+
 @derive(Clone)
 public type MsfsCoord is {
     framework: Text,
-    ordinal:   Ordinal,   // ν — Diakrisis depth-stratification rank
-    tau:       Bool,      // τ — intensional flag (true = intensional, false = extensional)
+    origin: MsfsCoordOrigin,
 };
 
 public fn msfs_coord(framework: Text, ordinal: Ordinal, tau: Bool) -> MsfsCoord {
     MsfsCoord {
         framework: framework,
-        ordinal:   ordinal,
-        tau:       tau,
+        origin: MsfsCoordOrigin.Supplied(ordinal, tau),
     }
 }
 
-/// Assign the standard coordinates for a framework. User-defined frameworks
-/// start at finite depth zero with an intensional interpretation.
+/// Shared by the framework registry and articulation projection.
 public(in core) fn coord_for_framework(framework: Text) -> MsfsCoord {
-    let (ordinal, tau) = match &framework {
-        "actic.raw" => (ord_zero(), false),
-        "petz_classification" => (ord_finite(2), false),
-        "arnold_catastrophe" => (ord_finite(2), true),
-        "owl2_fs" => (ord_finite(1), true),
-        "lurie_htt" => (ord_omega(), true),
-        "connes_reconstruction" => (ord_omega(), false),
-        "baez_dolan" => (ord_omega_plus(1), true),
-        "schreiber_dcct" => (ord_omega_plus(2), true),
-        _ => (ord_zero(), true),
+    let origin: MsfsCoordOrigin = match &framework {
+        "diakrisis" => MetaClassifier,
+        "actic.raw" => Catalogue(ord_zero(), false),
+        "petz_classification" => Catalogue(ord_finite(2), false),
+        "arnold_catastrophe" => Catalogue(ord_finite(2), true),
+        "owl2_fs" => Catalogue(ord_finite(1), true),
+        "lurie_htt" => Catalogue(ord_omega(), true),
+        "connes_reconstruction" => Catalogue(ord_omega(), false),
+        "baez_dolan" => Catalogue(ord_omega_plus(1), true),
+        "schreiber_dcct" => Catalogue(ord_omega_plus(2), true),
+        "zfc_two_inacc" => Catalogue(ord_zero(), false),
+        "hott" => Catalogue(ord_zero(), false),
+        "cubical" => Catalogue(ord_zero(), false),
+        "mltt" => Catalogue(ord_zero(), false),
+        "cic" => Catalogue(ord_zero(), false),
+        "eff" => Catalogue(ord_zero(), false),
+        "diakrisis_biadjunction" => Catalogue(ord_zero(), false),
+        "diakrisis_stack_model" => Catalogue(ord_zero(), false),
+        "diakrisis_extensions" => Catalogue(ord_zero(), false),
+        "diakrisis_acts" => Catalogue(ord_zero(), false),
+        "msfs_baseline" => Catalogue(ord_zero(), false),
+        "msfs_key_symbols" => Catalogue(ord_zero(), false),
+        "msfs_self_containment" => Catalogue(ord_zero(), false),
+        "msfs_strcat" => Catalogue(ord_zero(), false),
+        "bounded_arithmetic_v_0" => Catalogue(ord_finite(0), false),
+        "bounded_arithmetic_v_1" => Catalogue(ord_finite(1), false),
+        "bounded_arithmetic_s_2_1" => Catalogue(ord_finite(2), false),
+        "bounded_arithmetic_v_np" => Catalogue(ord_finite(3), false),
+        "bounded_arithmetic_v_ph" => Catalogue(ord_finite(4), false),
+        "bounded_arithmetic_i_delta_0" => Catalogue(ord_finite(5), false),
+        _ => Unregistered,
     };
-    msfs_coord(framework, ordinal, tau)
+    MsfsCoord { framework, origin }
 }
 
 /// MSFS coordinate of an articulation (VVA §10.4).
@@ -231,24 +256,52 @@ public fn coord_of(alpha: Articulation) -> MsfsCoord {
     coord_for_framework(alpha.into_framework())
 }
 
-public fn coord_as_text(c: MsfsCoord) -> Text {
-    let tau_str: Text = if c.tau {
-        Text.from("τ=intensional")
-    } else {
-        Text.from("τ=extensional")
-    };
+public fn coord_framework(c: MsfsCoord) -> Text {
     c.framework
-      .clone()
-      .concat(", ν=")
-      .concat(ord_as_text(c.ordinal.clone()))
-      .concat(", ")
-      .concat(tau_str)
 }
 
+public fn coord_origin(c: MsfsCoord) -> MsfsCoordOrigin {
+    c.origin
+}
+
+/// Inspect coord_origin when a missing label needs an explanation.
+public fn coord_label(c: MsfsCoord) -> Maybe<MsfsLabel> {
+    match c.origin {
+        Catalogue(o, t) => Maybe.Some(MsfsLabel { ordinal: o, tau: t }),
+        MsfsCoordOrigin.Supplied(o, t) => Maybe.Some(MsfsLabel { ordinal: o, tau: t }),
+        Unregistered => Maybe.None,
+        MetaClassifier => Maybe.None,
+    }
+}
+
+fn label_text(o: Ordinal, tau: Bool) -> Text {
+    Text.from("ν=").concat(ord_as_text(o))
+        .concat(if tau { ", τ=intensional" } else { ", τ=extensional" })
+}
+
+public fn coord_as_text(c: MsfsCoord) -> Text {
+    let description: Text = match c.origin {
+        Catalogue(o, t) => Text.from("catalogue, ").concat(label_text(o, t)),
+        MsfsCoordOrigin.Supplied(o, t) => Text.from("supplied, ").concat(label_text(o, t)),
+        Unregistered => Text.from("unregistered, label=unknown"),
+        MetaClassifier => Text.from("meta_classifier, label=not-applicable"),
+    };
+    c.framework.concat(", source=").concat(description)
+}
+
+/// Compare framework and label values. Catalogue and caller declarations
+/// can have equal values. Missing labels compare by the reason for absence.
 public fn coord_eq(a: MsfsCoord, b: MsfsCoord) -> Bool {
-    a.framework.eq(b.framework)
-      && ord_eq(a.ordinal.clone(), b.ordinal.clone())
-      && a.tau == b.tau
+    if !a.framework.eq(b.framework) { return false; }
+    match (coord_label(a.clone()), coord_label(b.clone())) {
+        (Maybe.Some(x), Maybe.Some(y)) => ord_eq(x.ordinal, y.ordinal) && x.tau == y.tau,
+        (Maybe.None, Maybe.None) => match (a.origin, b.origin) {
+            (Unregistered, Unregistered) => true,
+            (MetaClassifier, MetaClassifier) => true,
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -284,11 +337,7 @@ public fn coord_eq(a: MsfsCoord, b: MsfsCoord) -> Bool {
 /// construction — the dual is for cross-framework translation, the
 /// auto-induced ε(α) is the same-framework syntactic self-enactment.
 public fn auto_induced_epsilon_coord(c: MsfsCoord) -> MsfsCoord {
-    MsfsCoord {
-        framework: c.framework.clone(),
-        ordinal:   c.ordinal.clone(),
-        tau:       c.tau,
-    }
+    c
 }
 
 /// V8 (#234) — coord-equality witness for the auto-induced ε(α)
@@ -300,75 +349,77 @@ public fn auto_induced_epsilon_coord_preserves(c: MsfsCoord) -> Bool {
 }
 
 // -----------------------------------------------------------------------------
-// §10.4 — Theorem coordinate (per theorem; multi-framework dependencies)
+// §10.4 — Dependency labels of a theorem
 // -----------------------------------------------------------------------------
-//
 
-// A theorem may invoke several @framework axioms. Its MSFS coordinate is the
-// upper bound in the (Set<Framework>, Ordinal, TauFlag) lattice:
-//  - frameworks: union of the per-axiom framework names
-//  - ordinal: sup (lex on (omega_coefficient, finite_offset))
-//  - tau: ∧ (intensional iff all dependencies intensional)
-//
-
-// Empty-dependency theorems land at (∅, 0, intensional) — the kernel-only
-// baseline. The lattice has an honest least element so the sup is total.
-
+/// Keep the inputs in order, including repetitions and their sources.
+/// A maximum exists for nonempty inputs where every dependency has a label.
+/// Even two zero labels can require arbitrarily deep joint witnesses.
 @derive(Clone)
 public type MsfsTheoremCoord is {
-    frameworks: List<Text>,    // sorted, deduplicated
-    ordinal:    Ordinal,
-    tau:        Bool,
+    dependencies: List<MsfsCoord>,
+    dependency_max: Maybe<MsfsLabel>,
 };
 
+public fn dependency_coords(t: MsfsTheoremCoord) -> List<MsfsCoord> {
+    t.dependencies
+}
+
+public fn dependency_label(t: MsfsTheoremCoord) -> Maybe<MsfsLabel> {
+    t.dependency_max
+}
+
+/// Fold ordinal maximum and tau conjunction. The neutral label (0, true)
+/// initializes the fold. Empty inputs have no maximum. This function never
+/// establishes a judgment minimum.
 public fn theorem_coord(coords: List<MsfsCoord>) -> MsfsTheoremCoord {
-    let mut names: List<Text>  = List.new();
     let mut sup_ord: Ordinal   = ord_zero();
     let mut all_intensional: Bool = true;
+    let mut complete: Bool = true;
     let mut i: Int = 0;
     while i < coords.len() as Int {
-        let c = &coords[i];
-        // Append framework name (caller may dedup downstream; we keep
-        // insertion order so reports are reproducible).
-        names.push(c.framework.clone());
-        sup_ord = ord_max(sup_ord, c.ordinal.clone());
-        if !c.tau {
-            all_intensional = false;
+        match coord_label(coords[i].clone()) {
+            Maybe.Some(label) => {
+                sup_ord = ord_max(sup_ord, label.ordinal);
+                all_intensional = all_intensional && label.tau;
+            },
+            Maybe.None => { complete = false; },
         }
         i = i + 1;
     }
+    let dependency_max: Maybe<MsfsLabel> = if complete && i > 0 {
+        Maybe.Some(MsfsLabel { ordinal: sup_ord, tau: all_intensional })
+    } else {
+        Maybe.None
+    };
     MsfsTheoremCoord {
-        frameworks: names,
-        ordinal:    sup_ord,
-        tau:        all_intensional,
+        dependencies: coords,
+        dependency_max,
     }
 }
 
 public fn theorem_coord_as_text(t: MsfsTheoremCoord) -> Text {
-    let tau_str: Text = if t.tau {
-        Text.from("τ=intensional")
-    } else {
-        Text.from("τ=extensional")
-    };
-    // O(n) string-build via push_str (vs prior `fw_block = fw_block.concat(...)`
-    // re-assignment loop, which copied the full prefix on every step
-    // — quadratic).
     let mut fw_block: Text = Text.with_capacity(64);
     fw_block.push_str("{");
     let mut i: Int = 0;
-    while i < t.frameworks.len() as Int {
+    while i < t.dependencies.len() as Int {
         if i > 0 {
-            fw_block.push_str(", ");
+            fw_block.push_str(" | ");
         }
-        fw_block.push_str(&t.frameworks[i]);
+        let entry = coord_as_text(t.dependencies[i].clone());
+        fw_block.push_str(&entry);
         i = i + 1;
     }
-    fw_block.push_str("}");
-    fw_block
-      .concat(", ν=")
-      .concat(ord_as_text(t.ordinal.clone()))
-      .concat(", ")
-      .concat(tau_str)
+    let summary: Text = match t.dependency_max {
+        Maybe.Some(m) => label_text(m.ordinal, m.tau),
+        Maybe.None => if i == 0 {
+            Text.from("empty, identity=").concat(label_text(ord_zero(), true))
+        } else {
+            Text.from("unknown")
+        },
+    };
+    fw_block.concat("}, dependency_max=").concat(summary)
+        .concat(", minimum_status=unproven")
 }
 
 // =============================================================================

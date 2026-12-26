@@ -12,7 +12,7 @@
 // Moderate / Weak / Untranslatable), the §10.4 MSFS coord projection
 // over the standard six-pack frameworks plus the neutral Actic
 // articulation, the structured Ordinal type used for the ν-coordinate,
-// and the multi-framework `theorem_coord` upper-bound projection.
+// and the maximum of dependency labels, including missing labels.
 
 module theory_coordinate_client;
 
@@ -21,7 +21,9 @@ mount core.theory_interop.coord.{
     TranslationVerdict, verdict_of, verdict_as_text, verdict_admits,
     ord_zero, ord_finite, ord_omega, ord_omega_plus, ord_omega_times, ord_omega_times_plus,
     ord_eq, ord_lt, ord_max, ord_is_finite, ord_is_transfinite, ord_as_text,
-    MsfsCoord, msfs_coord, coord_of, coord_eq, MsfsTheoremCoord, theorem_coord, theorem_coord_as_text,
+    MsfsCoord, MsfsCoordOrigin, msfs_coord, coord_of, coord_origin, coord_label, coord_as_text, coord_eq,
+    MsfsTheoremCoord, theorem_coord, theorem_coord_as_text, auto_induced_epsilon_coord,
+    coord_framework, dependency_coords, dependency_label,
 };
 mount core.collections.list.List;
 
@@ -79,6 +81,7 @@ fn main() -> Int {
     assert(ord_is_transfinite(ord_omega()));
     assert(ord_as_text(ord_zero()) == "0");
     assert(ord_as_text(ord_omega()) == "ω");
+    assert_eq(ord_as_text(ord_omega_times_plus(13, 25)), "ω·13+25");
 
     // --- §10.4 MSFS coordinate per articulation -------------------
     let lurie: Articulation = articulation_new(
@@ -87,7 +90,9 @@ fn main() -> Int {
         "infinity_topos",
     );
     let lurie_c: MsfsCoord = coord_of(lurie);
-    assert(coord_eq(lurie_c, msfs_coord("lurie_htt", ord_omega(), true)));
+    assert(coord_origin(lurie_c.clone()) is MsfsCoordOrigin.Catalogue(_, _));
+    assert(coord_eq(lurie_c.clone(), msfs_coord("lurie_htt", ord_omega(), true)));
+    assert_eq(coord_as_text(lurie_c), "lurie_htt, source=catalogue, ν=ω, τ=intensional");
 
     let dcct: Articulation = articulation_new(
         "schreiber_dcct",
@@ -114,7 +119,15 @@ fn main() -> Int {
         "schreiber_dcct",
     );
     let custom_c: MsfsCoord = coord_of(custom);
-    assert(coord_eq(custom_c, msfs_coord("user_lab.local", ord_zero(), true)));
+    assert(coord_origin(custom_c.clone()) is MsfsCoordOrigin.Unregistered);
+    assert(coord_label(custom_c.clone()).is_none());
+    assert(!coord_eq(custom_c.clone(), msfs_coord("user_lab.local", ord_zero(), true)));
+    let induced = auto_induced_epsilon_coord(custom_c.clone());
+    assert(coord_eq(custom_c.clone(), induced.clone()));
+    assert_eq(coord_as_text(induced), "user_lab.local, source=unregistered, label=unknown");
+    let supplied = msfs_coord("user_lab.local", ord_zero(), true);
+    assert(coord_origin(supplied.clone()) is MsfsCoordOrigin.Supplied(_, _));
+    assert_eq(coord_as_text(supplied.clone()), "user_lab.local, source=supplied, ν=0, τ=intensional");
 
     let lurie2: Articulation = articulation_new(
         "lurie_htt",
@@ -123,7 +136,7 @@ fn main() -> Int {
     );
     assert(coord_eq(coord_of(lurie2.clone()), coord_of(lurie2)));
 
-    // --- §10.4 theorem_coord — multi-framework upper bound -------
+    // --- §10.4 theorem_coord — maximum of dependency labels -------
     let mut coords: List<MsfsCoord> = List.new();
     coords.push(coord_of(articulation_new(
         "lurie_htt", "Lurie 2009", "infinity_topos",
@@ -135,13 +148,42 @@ fn main() -> Int {
         "petz_classification", "Petz 1996", "monotone_metric",
     )));
     let agg: MsfsTheoremCoord = theorem_coord(coords);
+    let declared = dependency_label(agg.clone()).unwrap();
+    assert(ord_eq(declared.ordinal, ord_omega_plus(2)));
+    assert(!declared.tau);
     assert_eq(theorem_coord_as_text(agg),
-              "{lurie_htt, schreiber_dcct, petz_classification}, ν=ω+2, τ=extensional");
+              "{lurie_htt, source=catalogue, ν=ω, τ=intensional | schreiber_dcct, source=catalogue, ν=ω+2, τ=intensional | petz_classification, source=catalogue, ν=2, τ=extensional}, dependency_max=ν=ω+2, τ=extensional, minimum_status=unproven");
 
-    // empty-dependency theorem ⇒ (∅, 0, intensional)
+    // A later declaration of the same name cannot erase the unknown input.
+    let mut partial: List<MsfsCoord> = List.new();
+    partial.push(custom_c);
+    partial.push(supplied);
+    let unresolved = theorem_coord(partial);
+    assert(dependency_label(unresolved.clone()).is_none());
+    let retained = dependency_coords(unresolved.clone());
+    assert_eq(coord_framework(retained[0].clone()), "user_lab.local");
+    assert(coord_origin(retained[1].clone()) is MsfsCoordOrigin.Supplied(_, _));
+    assert_eq(theorem_coord_as_text(unresolved),
+              "{user_lab.local, source=unregistered, label=unknown | user_lab.local, source=supplied, ν=0, τ=intensional}, dependency_max=unknown, minimum_status=unproven");
+
+    let mut classified: List<MsfsCoord> = List.new();
+    classified.push(coord_of(raw_actic_articulation()));
+    classified.push(coord_of(articulation_new("diakrisis", "", "")));
+    assert(dependency_label(theorem_coord(classified)).is_none());
+
+    // Two individually zero labels say nothing about a shared witness.
+    let mut zeroes: List<MsfsCoord> = List.new();
+    zeroes.push(msfs_coord("x", ord_zero(), true));
+    zeroes.push(msfs_coord("y", ord_zero(), true));
+    assert_eq(theorem_coord_as_text(theorem_coord(zeroes)),
+              "{x, source=supplied, ν=0, τ=intensional | y, source=supplied, ν=0, τ=intensional}, dependency_max=ν=0, τ=intensional, minimum_status=unproven");
+
+    // Empty-fold identity is independent of judgment depth.
     let empty_coords: List<MsfsCoord> = List.new();
     let empty_agg: MsfsTheoremCoord = theorem_coord(empty_coords);
-    assert_eq(theorem_coord_as_text(empty_agg), "{}, ν=0, τ=intensional");
+    assert(dependency_label(empty_agg.clone()).is_none());
+    assert_eq(theorem_coord_as_text(empty_agg),
+              "{}, dependency_max=empty, identity=ν=0, τ=intensional, minimum_status=unproven");
 
     print("theory_interop.coord ok");
     0

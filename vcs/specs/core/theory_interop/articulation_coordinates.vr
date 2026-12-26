@@ -7,7 +7,7 @@
 
 module coordinate_projection_client;
 mount core.action.articulation.articulation_new;
-mount core.theory_interop.coord.{coord_of, coord_eq, msfs_coord, ord_finite, ord_zero, ord_omega, ord_omega_plus};
+mount core.theory_interop.coord.{coord_of, coord_eq, coord_label, coord_as_text, msfs_coord, ord_finite, ord_zero, ord_omega, ord_omega_plus};
 
 fn main() -> Int {
     assert(coord_eq(coord_of(articulation_new("actic.raw", "arnold_catastrophe", "schreiber_dcct")), msfs_coord("actic.raw", ord_zero(), false)));
@@ -18,6 +18,14 @@ fn main() -> Int {
     assert(coord_eq(coord_of(articulation_new("connes_reconstruction", "schreiber_dcct", "schreiber_dcct")), msfs_coord("connes_reconstruction", ord_omega(), false)));
     assert(coord_eq(coord_of(articulation_new("baez_dolan", "user_lab.local", "schreiber_dcct")), msfs_coord("baez_dolan", ord_omega_plus(1), true)));
     assert(coord_eq(coord_of(articulation_new("schreiber_dcct", "actic.raw", "schreiber_dcct")), msfs_coord("schreiber_dcct", ord_omega_plus(2), true)));
-    assert(coord_eq(coord_of(articulation_new("user_lab.local", "petz_classification", "schreiber_dcct")), msfs_coord("user_lab.local", ord_zero(), true)));
+    assert(coord_eq(coord_of(articulation_new("hott", "", "")), msfs_coord("hott", ord_zero(), false)));
+    assert(coord_eq(coord_of(articulation_new("bounded_arithmetic_i_delta_0", "", "")), msfs_coord("bounded_arithmetic_i_delta_0", ord_finite(5), false)));
+    let custom = coord_of(articulation_new("user_lab.local", "petz_classification", "schreiber_dcct"));
+    assert(!coord_eq(custom.clone(), msfs_coord("user_lab.local", ord_zero(), true)));
+    assert(coord_label(custom.clone()).is_none());
+    assert_eq(coord_as_text(custom), "user_lab.local, source=unregistered, label=unknown");
+    let meta_c = coord_of(articulation_new("diakrisis", "", ""));
+    assert(coord_label(meta_c.clone()).is_none());
+    assert_eq(coord_as_text(meta_c), "diakrisis, source=meta_classifier, label=not-applicable");
     0
 }

@@ -16,8 +16,8 @@
 
 mount core.theory_interop.{
     TranslationVerdict, verdict_of, verdict_as_text, verdict_admits,
-    MsfsCoord, msfs_coord, coord_as_text, coord_eq,
-    MsfsTheoremCoord, theorem_coord, theorem_coord_as_text,
+    MsfsCoord, MsfsLabel, MsfsCoordOrigin, msfs_coord, coord_origin, coord_label, coord_as_text, coord_eq,
+    MsfsTheoremCoord, theorem_coord, dependency_label, theorem_coord_as_text,
     Ordinal, ord_zero, ord_finite, ord_omega, ord_max, ord_lt, ord_eq,
 };
 
@@ -45,6 +45,8 @@ fn exercise_msfs_coord() {
     // Construct two coordinate-points, take their theorem_coord sup.
     let alpha = msfs_coord(Text.from("lurie_htt"), ord_omega(), true);
     let beta  = msfs_coord(Text.from("schreiber_dcct"), ord_finite(2), false);
+    let _: MsfsCoordOrigin = coord_origin(alpha.clone());
+    let _: Maybe<MsfsLabel> = coord_label(beta.clone());
     assert(!coord_eq(alpha.clone(), beta.clone()));
 
     let mut coords: List<MsfsCoord> = List.new();
@@ -53,7 +55,7 @@ fn exercise_msfs_coord() {
     let t: MsfsTheoremCoord = theorem_coord(coords);
 
     // Tau is conjunctive: false ∧ true == false.
-    assert(!t.tau);
+    assert(!dependency_label(t.clone()).unwrap().tau);
     let _: Text = theorem_coord_as_text(t);
 }
 

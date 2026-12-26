@@ -83,7 +83,7 @@
 )
 module core.math.frameworks.registry;
 
-mount core.theory_interop.coord.{MsfsCoord, ord_zero, ord_finite, msfs_coord, coord_for_framework};
+mount core.theory_interop.coord.{MsfsCoord, coord_for_framework};
 
 // =============================================================================
 // Framework classification — standard / verified / experimental
@@ -116,9 +116,8 @@ public type FrameworkRecord is {
     name: Text,
     /// One-line human-readable description.
     description: Text,
-    /// (Framework, ν, τ) MSFS coordinate. Pulled from the canonical
-    /// prescriptive table at registration time; CLI `verum audit
-    /// --coord` validates against it.
+    /// Framework label and its origin. The meta-classifier has no own
+    /// coordinate. Registration never proves a minimum for a judgment.
     coord: MsfsCoord,
     /// Classification tier (Standard / VerifiedExtension / Experimental).
     class: FrameworkClass,
@@ -199,13 +198,10 @@ public fn registry_meta_classifier_unique(r: FrameworkRegistry) -> Bool {
 /// in ν-ascending order so audit reports read top-down naturally.
 public fn populate_canonical_standard(r: &mut FrameworkRegistry) {
     // Meta-classifier — defines the coordinate space (no own coord).
-    // We use ord_zero as a sentinel here per VVA §10.4.1 ("category
-    // mistake to ask for coord(meta-classifier)"); CLI surfaces this
-    // as "—" rather than the literal "0" for the meta-classifier row.
     registry_register(r, framework_record_new(
         Text.from("diakrisis"),
         Text.from("L5+ canonical-primitive metaclassification (Fw, ν, τ) coordinate space"),
-        msfs_coord(Text.from("diakrisis"), ord_zero(), false),
+        coord_for_framework(Text.from("diakrisis")),
         Standard,
         true,
     ));
@@ -276,47 +272,47 @@ public fn populate_canonical_standard(r: &mut FrameworkRegistry) {
     //       sibling) and is the cog tagged when a downstream cog
     //       declares `@arch_module(foundation: Foundation.<Tag>)`.
     //       ν = 0 because foundation-implementations are L_Fnd
-    //       primitives; τ-tag is `false` (intensional content).
+    //       primitives; the τ label is `false` (extensional).
 
     registry_register(r, framework_record_new(
         Text.from("zfc_two_inacc"),
         Text.from("ZFC + 2 strongly inaccessibles — Verum's standard meta-theory"),
-        msfs_coord(Text.from("zfc_two_inacc"), ord_zero(), false),
+        coord_for_framework(Text.from("zfc_two_inacc")),
         Standard,
         false,
     ));
     registry_register(r, framework_record_new(
         Text.from("hott"),
         Text.from("Homotopy Type Theory primitives — implementation at core/math/hott.vr"),
-        msfs_coord(Text.from("hott"), ord_zero(), false),
+        coord_for_framework(Text.from("hott")),
         Standard,
         false,
     ));
     registry_register(r, framework_record_new(
         Text.from("cubical"),
         Text.from("CCHM Cubical Type Theory primitives — implementation at core/math/cubical.vr"),
-        msfs_coord(Text.from("cubical"), ord_zero(), false),
+        coord_for_framework(Text.from("cubical")),
         Standard,
         false,
     ));
     registry_register(r, framework_record_new(
         Text.from("mltt"),
         Text.from("Martin-Löf Type Theory — subsumed by CIC (canonical inclusion)"),
-        msfs_coord(Text.from("mltt"), ord_zero(), false),
+        coord_for_framework(Text.from("mltt")),
         Standard,
         false,
     ));
     registry_register(r, framework_record_new(
         Text.from("cic"),
         Text.from("Calculus of Inductive Constructions — extends MLTT with inductive families"),
-        msfs_coord(Text.from("cic"), ord_zero(), false),
+        coord_for_framework(Text.from("cic")),
         Standard,
         false,
     ));
     registry_register(r, framework_record_new(
         Text.from("eff"),
         Text.from("Effective topos — realizability foundation"),
-        msfs_coord(Text.from("eff"), ord_zero(), false),
+        coord_for_framework(Text.from("eff")),
         Standard,
         false,
     ));
@@ -339,28 +335,28 @@ public fn populate_diakrisis_extensions(r: &mut FrameworkRegistry) {
     registry_register(r, framework_record_new(
         Text.from("diakrisis_biadjunction"),
         Text.from("M ⊣ A biadjunction — articulation/enactment Morita duality"),
-        msfs_coord(Text.from("diakrisis_biadjunction"), ord_zero(), false),
+        coord_for_framework(Text.from("diakrisis_biadjunction")),
         VerifiedExtension,
         false,
     ));
     registry_register(r, framework_record_new(
         Text.from("diakrisis_stack_model"),
         Text.from("Stack-model semantics for canonical-primitive metaclassification"),
-        msfs_coord(Text.from("diakrisis_stack_model"), ord_zero(), false),
+        coord_for_framework(Text.from("diakrisis_stack_model")),
         VerifiedExtension,
         false,
     ));
     registry_register(r, framework_record_new(
         Text.from("diakrisis_extensions"),
         Text.from("Further extension theorems atop the canonical-primitive five"),
-        msfs_coord(Text.from("diakrisis_extensions"), ord_zero(), false),
+        coord_for_framework(Text.from("diakrisis_extensions")),
         VerifiedExtension,
         false,
     ));
     registry_register(r, framework_record_new(
         Text.from("diakrisis_acts"),
         Text.from("Articulation acts — the categorical action surface"),
-        msfs_coord(Text.from("diakrisis_acts"), ord_zero(), false),
+        coord_for_framework(Text.from("diakrisis_acts")),
         VerifiedExtension,
         false,
     ));
@@ -376,28 +372,28 @@ public fn populate_msfs_catalogue(r: &mut FrameworkRegistry) {
     registry_register(r, framework_record_new(
         Text.from("msfs_baseline"),
         Text.from("MSFS Convention 1.0 baseline axiom catalogue"),
-        msfs_coord(Text.from("msfs_baseline"), ord_zero(), false),
+        coord_for_framework(Text.from("msfs_baseline")),
         VerifiedExtension,
         false,
     ));
     registry_register(r, framework_record_new(
         Text.from("msfs_key_symbols"),
         Text.from("MSFS Convention 1.1 key-symbol catalogue"),
-        msfs_coord(Text.from("msfs_key_symbols"), ord_zero(), false),
+        coord_for_framework(Text.from("msfs_key_symbols")),
         VerifiedExtension,
         false,
     ));
     registry_register(r, framework_record_new(
         Text.from("msfs_self_containment"),
         Text.from("MSFS Convention 1.2 self-containment axioms"),
-        msfs_coord(Text.from("msfs_self_containment"), ord_zero(), false),
+        coord_for_framework(Text.from("msfs_self_containment")),
         VerifiedExtension,
         false,
     ));
     registry_register(r, framework_record_new(
         Text.from("msfs_strcat"),
         Text.from("MSFS Convention 1.3 stratified-category axioms"),
-        msfs_coord(Text.from("msfs_strcat"), ord_zero(), false),
+        coord_for_framework(Text.from("msfs_strcat")),
         VerifiedExtension,
         false,
     ));
@@ -410,42 +406,42 @@ public fn populate_bounded_arithmetic_family(r: &mut FrameworkRegistry) {
     registry_register(r, framework_record_new(
         Text.from("bounded_arithmetic_v_0"),
         Text.from("Cook-Reckhow V_0 (LOGSPACE)"),
-        msfs_coord(Text.from("bounded_arithmetic_v_0"), ord_finite(0), false),
+        coord_for_framework(Text.from("bounded_arithmetic_v_0")),
         VerifiedExtension,
         false,
     ));
     registry_register(r, framework_record_new(
         Text.from("bounded_arithmetic_v_1"),
         Text.from("Cook-Nguyen V_1 (P)"),
-        msfs_coord(Text.from("bounded_arithmetic_v_1"), ord_finite(1), false),
+        coord_for_framework(Text.from("bounded_arithmetic_v_1")),
         VerifiedExtension,
         false,
     ));
     registry_register(r, framework_record_new(
         Text.from("bounded_arithmetic_s_2_1"),
         Text.from("Buss S^1_2 (P via PIND)"),
-        msfs_coord(Text.from("bounded_arithmetic_s_2_1"), ord_finite(2), false),
+        coord_for_framework(Text.from("bounded_arithmetic_s_2_1")),
         VerifiedExtension,
         false,
     ));
     registry_register(r, framework_record_new(
         Text.from("bounded_arithmetic_v_np"),
         Text.from("Cook-Nguyen V_NP (NP-search)"),
-        msfs_coord(Text.from("bounded_arithmetic_v_np"), ord_finite(3), false),
+        coord_for_framework(Text.from("bounded_arithmetic_v_np")),
         VerifiedExtension,
         false,
     ));
     registry_register(r, framework_record_new(
         Text.from("bounded_arithmetic_v_ph"),
         Text.from("Cook-Nguyen V_PH (polynomial hierarchy)"),
-        msfs_coord(Text.from("bounded_arithmetic_v_ph"), ord_finite(4), false),
+        coord_for_framework(Text.from("bounded_arithmetic_v_ph")),
         VerifiedExtension,
         false,
     ));
     registry_register(r, framework_record_new(
         Text.from("bounded_arithmetic_i_delta_0"),
         Text.from("Buss-Krajicek IΔ_0 (full bounded; ν^weak = ω-1)"),
-        msfs_coord(Text.from("bounded_arithmetic_i_delta_0"), ord_finite(5), false),
+        coord_for_framework(Text.from("bounded_arithmetic_i_delta_0")),
         VerifiedExtension,
         false,
     ));
