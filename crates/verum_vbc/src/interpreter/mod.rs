@@ -59,6 +59,8 @@ pub(crate) mod env_flags;
 mod error;
 pub mod gpu_simulator;
 mod heap;
+mod image;
+pub use image::InterpreterImage;
 /// Numeric coercions for the enveloped handlers — and the count of how
 /// often the interpreter answers with a zero it invented.
 pub mod lenient;
@@ -391,13 +393,14 @@ impl Interpreter {
         // module even if the flag would have rejected it for a
         // different reason. In practice both surfaces are early-
         // exit; ordering here is only relevant when both apply.
-        if let Err(err) = crate::validate::validate_module(&module) {
+        let mut contexts = crate::module::ContextIds::default();
+        if let Err(err) = crate::validate::validate_for_interpreter(&module, &mut contexts) {
             return Err(InterpreterError::ValidationFailed {
                 module_name: module.name.clone(),
                 reason: err.to_string(),
             });
         }
-        Self::try_new(module)
+        InterpreterImage::validated(module, contexts).instantiate(InterpreterConfig::default())
     }
 
     /// Executes a function by ID and returns the result.

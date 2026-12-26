@@ -107,7 +107,7 @@ impl ProjectCache {
     pub(super) fn load(
         &self,
         session: &mut Session,
-    ) -> Result<Option<(verum_ast::FileId, verum_vbc::VbcModule)>> {
+    ) -> Result<Option<(verum_ast::FileId, verum_vbc::interpreter::InterpreterImage)>> {
         let file = session
             .load_entry_snapshot(
                 self.source.as_str(),

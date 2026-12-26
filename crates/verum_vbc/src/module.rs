@@ -270,16 +270,60 @@ pub const CTX_SLOT_COUNT: u32 = 256;
 /// Limit for one declaration-ordered structural context table in a wire image.
 pub const MAX_CONTEXT_METHODS: usize = 4096;
 
-/// Keep ordinary provide/get slot numbering stable when a named handler is also present.
-fn push_ctx_type_id(instr: &Instruction, lexical: &mut Vec<u32>, named: &mut Vec<u32>) {
-    match instr {
-        Instruction::CtxGet { ctx_type, .. }
-        | Instruction::ProvideContextMethods { ctx_type, .. }
-        | Instruction::CallContextMethod { ctx_type, .. }
-        | Instruction::CtxProvide { ctx_type, .. }
-        | Instruction::CtxCheckNegative { ctx_type, .. } => lexical.push(*ctx_type),
-        Instruction::PushContext { name, .. } | Instruction::PopContext { name } => named.push(*name),
-        _ => {}
+/// Both the strict instruction walk and the compiler's in-memory projection
+/// use this order. Only the first LIMIT distinct ids in either group can ever
+/// receive a slot, even after removing names that are also lexical ids.
+#[derive(Default)]
+pub(crate) struct ContextIds {
+    lexical: List<u32>,
+    named: List<u32>,
+}
+
+impl ContextIds {
+    const LIMIT: usize = (CTX_SLOT_COUNT - CTX_DYNAMIC_SLOT_BASE) as usize;
+
+    fn compact(ids: &mut List<u32>) {
+        ids.sort_unstable();
+        ids.dedup();
+        ids.truncate(Self::LIMIT);
+    }
+
+    #[inline]
+    pub(crate) fn observe(&mut self, instruction: &Instruction) {
+        let (ids, id) = match instruction {
+            Instruction::CtxGet { ctx_type, .. }
+            | Instruction::ProvideContextMethods { ctx_type, .. }
+            | Instruction::CallContextMethod { ctx_type, .. }
+            | Instruction::CtxProvide { ctx_type, .. }
+            | Instruction::CtxCheckNegative { ctx_type, .. } => (&mut self.lexical, *ctx_type),
+            Instruction::PushContext { name, .. } | Instruction::PopContext { name } => (&mut self.named, *name),
+            _ => return,
+        };
+        ids.push(id);
+        if ids.len() == 2 * Self::LIMIT {
+            Self::compact(ids);
+        }
+    }
+
+    pub(crate) fn append(&mut self, instructions: &[Instruction]) {
+        for op in instructions {
+            self.observe(op);
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lexical.is_empty() && self.named.is_empty()
+    }
+
+    pub(crate) fn slots(mut self) -> HashMap<u32, u32> {
+        Self::compact(&mut self.lexical);
+        Self::compact(&mut self.named);
+        self.named.retain(|name| self.lexical.binary_search(name).is_err());
+        self.lexical.into_iter().chain(self.named)
+            .take(Self::LIMIT)
+            .enumerate()
+            .map(|(rank, id)| (id, CTX_DYNAMIC_SLOT_BASE + rank as u32))
+            .collect()
     }
 }
 
@@ -856,8 +900,8 @@ impl VbcModule {
     ///
     /// VBC `ctx_type` operands are raw string-table ids (empirically
     /// ≥ 256 under the baked stdlib), while the TLS / bindings slot table
-    /// only holds `0..CTX_SLOT_COUNT`. Distinct ids are numbered in
-    /// ascending order from [`CTX_DYNAMIC_SLOT_BASE`], keeping
+    /// only holds `0..CTX_SLOT_COUNT`. Lexical ids, then distinct remaining handler names,
+    /// are numbered in ascending order within each group from [`CTX_DYNAMIC_SLOT_BASE`], keeping
     /// compiler-assigned dynamic slots above the statically-allocated
     /// stdlib region.
     ///
@@ -871,33 +915,23 @@ impl VbcModule {
     /// turns an out-of-range lookup into a loud error, never a silent
     /// wrap).
     pub fn ctx_dense_slot_map(&self) -> HashMap<u32, u32> {
-        let mut ids = Vec::new();
-        let mut named = Vec::new();
+        let mut ids = ContextIds::default();
         for function in &self.functions {
             if let Some(body) = &function.instructions {
-                for instruction in body { push_ctx_type_id(instruction, &mut ids, &mut named); }
+                ids.append(body);
             } else if let Some(bytes) = self.bytecode.get(function.bytecode_offset as usize..)
                 .and_then(|bytes| bytes.get(..function.bytecode_length as usize))
                 && let Ok(body) = crate::bytecode::decode_instructions(bytes)
             {
-                for instruction in &body { push_ctx_type_id(instruction, &mut ids, &mut named); }
+                ids.append(&body);
             }
         }
         if self.functions.is_empty()
             && let Ok(body) = crate::bytecode::decode_instructions(&self.bytecode)
         {
-            for instruction in &body { push_ctx_type_id(instruction, &mut ids, &mut named); }
+            ids.append(&body);
         }
-        ids.sort_unstable();
-        ids.dedup();
-        named.sort_unstable();
-        named.dedup();
-        named.retain(|name| ids.binary_search(name).is_err());
-        ids.into_iter().chain(named)
-            .take((CTX_SLOT_COUNT - CTX_DYNAMIC_SLOT_BASE) as usize)
-            .enumerate()
-            .map(|(rank, id)| (id, CTX_DYNAMIC_SLOT_BASE + rank as u32))
-            .collect()
+        ids.slots()
     }
 
     /// Creates a new empty module.
@@ -1668,10 +1702,12 @@ impl VbcModule {
     /// A conflicting carried name or more than one definition leaves the operand unresolved.
     pub(crate) fn external_declaration_targets(&self) -> Map<u32, ExternalTarget> {
         if self.external_function_names.is_empty() { return Map::new(); }
-        let mut declarations: HashMap<&str, Vec<u32>> = self
+        // A symbol has only three useful states. Further definitions
+        // cannot repair ambiguity and need no per-name candidate list.
+        let declarations: Map<&str, std::cell::Cell<ExternalTarget>> = self
             .external_function_names
             .iter()
-            .filter_map(|(_, name)| self.get_string(*name).map(|name| (name, Vec::new())))
+            .filter_map(|(_, name)| self.get_string(*name).map(|name| (name, std::cell::Cell::new(ExternalTarget::Imported))))
             .collect();
         for (slot, function) in self.functions.iter().enumerate() {
             if !function.has_definition() {
@@ -1680,16 +1716,20 @@ impl VbcModule {
             let Some(name) = self.get_string(function.name) else {
                 continue;
             };
-            if let Some(candidates) = declarations.get_mut(name) {
-                candidates.push(slot as u32);
-            }
-            if let Some(owner) = function.origin_module.and_then(|id| self.get_string(id)) {
-                let qualified = crate::module::qualify_module_name(owner, name);
-                if qualified != name
-                    && let Some(candidates) = declarations.get_mut(qualified.as_str())
-                {
-                    candidates.push(slot as u32);
+            let record = |key: &str| {
+                if let Some(target) = declarations.get_borrowed(key) {
+                    target.set(match target.get() {
+                        ExternalTarget::Imported => ExternalTarget::Defined(slot as u32),
+                        _ => ExternalTarget::Invalid,
+                    });
                 }
+            };
+            record(name);
+            if let Some(owner) = function.origin_module.and_then(|id| self.get_string(id))
+                && !verum_common::qualified_name::is_qualified_module_name(owner, name, name)
+            {
+                let qualified = verum_common::qualified_name::qualify_module_name(owner, name);
+                record(qualified.as_str());
             }
         }
         let mut targets = Map::with_capacity(self.external_function_names.len());
@@ -1701,11 +1741,7 @@ impl VbcModule {
                 Some(name) if symbolic && !crate::stub_ranges::is_remap_poison(id)
                     && !name.is_empty() && name.trim() == name && !name.contains('\0') =>
                 {
-                    match declarations.get(name).map(|slots| slots.as_slice()) {
-                        Some([slot]) => ExternalTarget::Defined(*slot),
-                        Some([]) => ExternalTarget::Imported,
-                        _ => ExternalTarget::Invalid,
-                    }
+                    declarations.get_borrowed(name).map(std::cell::Cell::get).unwrap_or(ExternalTarget::Invalid)
                 }
                 _ => ExternalTarget::Invalid,
             };
@@ -1718,21 +1754,31 @@ impl VbcModule {
 
     /// Bind each carried symbol to the unique definition in the completed module.
     pub fn resolve_external_bands(&mut self) -> Vec<(u32, String)> {
-        let targets = self.external_declaration_targets();
         let mut unresolved = Vec::new();
+        self.bind_external_bands(|module, id, name| {
+            let name = module.get_string(name).map(str::to_owned)
+                .unwrap_or_else(|| format!("<invalid string {}>", name.0));
+            unresolved.push((id, name));
+        });
+        unresolved
+    }
+
+    /// Keep the declaration evidence for the strict reader. Callers that
+    /// discard diagnostics need not allocate names for unbound imports.
+    pub(crate) fn bind_external_bands(
+        &mut self,
+        mut missing: impl FnMut(&Self, u32, StringId),
+    ) -> Map<u32, ExternalTarget> {
+        let targets = self.external_declaration_targets();
         let mut resolved = HashMap::with_capacity(targets.len());
         for &(id, name) in &self.external_function_names {
             match targets.get(&id.0) {
                 Some(ExternalTarget::Defined(slot)) => { resolved.insert(id.0, FunctionId(*slot)); }
-                _ => {
-                    let name = self.get_string(name).map(str::to_owned)
-                        .unwrap_or_else(|| format!("<invalid string {}>", name.0));
-                    unresolved.push((id.0, name));
-                }
+                _ => missing(self, id.0, name),
             }
         }
         self.resolved_band_map = resolved;
-        unresolved
+        targets
     }
 
     /// **T0144** — consult the carried-fact band resolution. Returns
@@ -3404,7 +3450,25 @@ impl VbcModule {
     /// Kill switch: `VERUM_DISABLE_INTRINSIC_WRAPPERS=1`.
     /// Trace: `VERUM_TRACE_BAND_WRAPPER=1`.
     pub fn synthesize_intrinsic_band_wrappers(&mut self) -> usize {
-        if std::env::var_os("VERUM_DISABLE_INTRINSIC_WRAPPERS").is_some() {
+        if self.external_function_names.is_empty() {
+            return 0;
+        }
+        // This public module can have changed since band resolution. A
+        // duplicate, ambiguous or local id is never an unbound import.
+        let declarations = self.external_declaration_targets();
+        self.synthesize_import_wrappers(Some(&declarations))
+    }
+
+    /// Only a freshly decoded executable may omit the declaration table.
+    /// Strict admission has then rejected every invalid record and bound
+    /// every definition, so all remaining references are imports.
+    pub(crate) fn synthesize_import_wrappers(
+        &mut self,
+        declarations: Option<&Map<u32, ExternalTarget>>,
+    ) -> usize {
+        if self.external_function_names.is_empty()
+            || std::env::var_os("VERUM_DISABLE_INTRINSIC_WRAPPERS").is_some()
+        {
             return 0;
         }
         // Snapshot unresolved (band_id, name) pairs; sort by (name, id)
@@ -3414,8 +3478,14 @@ impl VbcModule {
             .external_function_names
             .iter()
             .filter(|(fid, _)| !self.resolved_band_map.contains_key(&fid.0))
+            .filter(|(fid, _)| declarations.is_none_or(|table| {
+                matches!(table.get(&fid.0), Some(ExternalTarget::Imported))
+            }))
             .filter_map(|(fid, sid)| self.get_string(*sid).map(|n| (fid.0, n.to_string())))
             .collect();
+        if pending.is_empty() {
+            return 0;
+        }
         pending.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
 
         let trace = std::env::var_os("VERUM_TRACE_BAND_WRAPPER").is_some();

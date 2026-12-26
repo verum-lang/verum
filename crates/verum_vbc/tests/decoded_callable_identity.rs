@@ -10,11 +10,13 @@ use verum_vbc::{
         deserialize_module_validated_with_options,
     },
     instruction::{Instruction, Reg, RegRange},
+    interpreter::InterpreterImage,
     module::{
         CallableDeclarationIdentity, FunctionDescriptor, FunctionId, VbcModule,
         XMOD_CALL_ID_BAND_BASE as BAND,
     },
     serialize::serialize_module,
+    stub_ranges::{REMAP_POISON_ID, STAGE1_BASE, STAGE5_BASE, XMOD_FRESH_BAND_BASE},
     types::{TypeDescriptor, TypeId, TypeKind, TypeRef},
     validate::{ValidationOptions, validate_module, validate_module_with_options},
 };
@@ -135,6 +137,74 @@ fn symbolic_calls_still_require_the_declared_slot() {
         deserialize_module_validated(&imported),
         Err(VbcError::InvalidFunctionId(BAND))
     ));
+}
+
+#[test]
+fn a_wrapper_cannot_shadow_a_local_slot_or_repair_an_invalid_import() {
+    let mut module = fixture("callee", Reg(0));
+    let eq = module.intern_string("core.base.primitives.eq");
+    let extra = BAND + 1;
+    for id in [0, 1, 17, REMAP_POISON_ID, u32::MAX] {
+        let mut bad = module.clone();
+        bad.external_function_names.push((FunctionId(id), eq));
+        let bytes = serialize_module(&bad).unwrap();
+        assert!(matches!(
+            InterpreterImage::decode(&bytes),
+            Err(VbcError::InvalidFunctionId(key)) if key == id
+        ));
+        let mut live = deserialize_module(&bytes).unwrap();
+        assert!(matches!(
+            validate_module(&live),
+            Err(VbcError::InvalidFunctionId(key)) if key == id
+        ));
+        assert_eq!(live.synthesize_intrinsic_band_wrappers(), 0);
+        assert_eq!(live.resolve_band_id(id), None);
+    }
+    let mut live = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+    live.resolved_band_map.insert(1, FunctionId(0));
+    assert!(matches!(
+        validate_module(&live),
+        Err(VbcError::InvalidFunctionId(1))
+    ));
+
+    module.external_function_names.push((FunctionId(extra), eq));
+    for other in [eq, module.functions[0].name] {
+        let mut duplicate = module.clone();
+        duplicate
+            .external_function_names
+            .push((FunctionId(extra), other));
+        let bytes = serialize_module(&duplicate).unwrap();
+        assert!(InterpreterImage::decode(&bytes).is_err());
+        assert!(deserialize_archive_member_validated(&bytes).is_err());
+        let mut live = deserialize_module(&bytes).unwrap();
+        assert_eq!(live.synthesize_intrinsic_band_wrappers(), 0);
+        assert_eq!(live.resolve_band_id(extra), None);
+    }
+}
+
+#[test]
+fn admitted_stage_and_cross_module_imports_bind_only_once() {
+    let mut module = fixture("callee", Reg(0));
+    let eq = module.intern_string("core.base.primitives.eq");
+    let imports = [BAND + 1, XMOD_FRESH_BAND_BASE, STAGE1_BASE, STAGE5_BASE];
+    for id in imports {
+        module.external_function_names.push((FunctionId(id), eq));
+    }
+    let bytes = serialize_module(&module).unwrap();
+    let mut image = InterpreterImage::decode(&bytes).unwrap();
+    let mut live = deserialize_module_validated(&bytes).unwrap();
+    assert_eq!(live.synthesize_intrinsic_band_wrappers(), imports.len());
+    image.prepare_dispatch();
+    let prepared = image.module().clone();
+    assert_eq!(prepared.functions.len(), module.functions.len() + 1);
+    assert_eq!(prepared.resolve_band_id(BAND), Some(FunctionId(1)));
+    let wrapper = FunctionId(module.functions.len() as u32);
+    for id in imports {
+        assert_eq!(prepared.resolve_band_id(id), Some(wrapper));
+    }
+    assert_eq!(prepared.resolved_band_map, live.resolved_band_map);
+    image.prepare_dispatch();
+    assert!(std::sync::Arc::ptr_eq(&prepared, image.module()));
 }
 
 #[test]

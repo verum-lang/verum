@@ -99,7 +99,10 @@ pub fn deserialize_module(data: &[u8]) -> VbcResult<VbcModule> {
 /// The private constructor binds callable and source type declaration
 /// checks to this exact module and its string table.
 /// No mutable access or reusable validity flag escapes to a caller.
-pub(crate) struct DecodedModule(VbcModule);
+pub(crate) struct DecodedModule(
+    VbcModule,
+    verum_common::Map<u32, crate::module::ExternalTarget>,
+);
 
 /// Only the descriptor parser constructs this after the source codec has
 /// checked every retained type declaration and structural method. Descriptor
@@ -115,6 +118,10 @@ impl DecodedTypeDescriptor {
 impl DecodedModule {
  pub(crate) fn module(&self) -> &VbcModule {
   &self.0
+ }
+
+ pub(crate) fn into_parts(self) -> (VbcModule, verum_common::Map<u32, crate::module::ExternalTarget>) {
+  (self.0, self.1)
  }
 }
 
@@ -133,8 +140,8 @@ fn decode(data: &[u8]) -> VbcResult<DecodedModule> {
  // stay band-encoded and surface through the existing loud paths.
  // Only resolved_band_map changes here. Neither declaration check reads it.
  // The validator independently verifies that map against declarations.
- let _unresolved = module.resolve_external_bands();
- Ok(DecodedModule(module))
+ let targets = module.bind_external_bands(|_, _, _| {});
+ Ok(DecodedModule(module, targets))
 }
 
 /// Deserializes a VBC module from binary data **and** runs the
@@ -174,9 +181,7 @@ pub fn deserialize_module_validated(data: &[u8]) -> VbcResult<VbcModule> {
 /// bytecode invariants under `Unit::ArchiveMember` (which permits unresolved
 /// `ExternalTarget::Imported` cross-module references; T5581).
 pub fn deserialize_archive_member_validated(data: &[u8]) -> VbcResult<VbcModule> {
- let decoded = decode_verified(data)?;
- crate::validate::validate_archive_member(&decoded)?;
- Ok(decoded.0)
+ crate::validate::validate_archive_member(decode_verified(data)?)
 }
 
 /// Structural decode and both inner fingerprints, shared by diagnostic
@@ -185,7 +190,7 @@ pub(crate) fn deserialize_with_verified_hashes(data: &[u8]) -> VbcResult<VbcModu
  Ok(decode_verified(data)?.0)
 }
 
-fn decode_verified(data: &[u8]) -> VbcResult<DecodedModule> {
+pub(crate) fn decode_verified(data: &[u8]) -> VbcResult<DecodedModule> {
  let decoded = decode(data)?;
  verify_content_hash(data, decoded.module().header.content_hash)?;
  verify_dependency_hash(decoded.module())?;
@@ -219,10 +224,10 @@ pub fn deserialize_module_validated_with_options(
  } else {
   decode_verified(data)?
  };
- if !options.skip_bytecode_validation {
-  crate::validate::validate_decoded_module(&decoded, options)?;
+ if options.skip_bytecode_validation {
+  return Ok(decoded.0);
  }
- Ok(decoded.0)
+ crate::validate::validate_decoded_module(decoded, options, None)
 }
 
 /// Verifies the content hash carried by the VBC header against a

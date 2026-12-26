@@ -580,15 +580,9 @@ pub struct InterpreterState {
     /// Context stack for scoped context values.
     pub context_stack: ContextStack,
 
-    /// Cached raw-`ctx_type` → dense-slot map for the executing module
-    /// (CTX-STORE-AUTHORITY-1). Built lazily on the first context op from
-    /// the ONE authority `VbcModule::ctx_dense_slot_map` — the SAME
-    /// numbering the Tier-1 lowering uses — so the interpreter's
-    /// `ContextStack` keys by the dense slot, unifying the `provide`/`get`
-    /// opcode store with the user-callable `ctx_get(slot)` surface exactly
-    /// as Tier-1 does. `None` until the first `CtxProvide`/`CtxGet`, so
-    /// context-free programs pay nothing.
-    pub ctx_dense_slot_map: Option<HashMap<u32, u32>>,
+    /// A weak owner prevents address reuse and invalidates the projection
+    /// on module replacement, including Arc::make_mut.
+    ctx_dense_slot_map: Option<(std::sync::Weak<VbcModule>, HashMap<u32, u32>)>,
 
     /// V-LLSI defer stack — pairs of (cleanup_fn_id, arg) registered
     /// via `core.sys.context_ops.defer_register`. The interpreter
@@ -2881,26 +2875,32 @@ impl InterpreterState {
         Self::with_config(module, InterpreterConfig::default())
     }
 
-    /// Map a raw VBC `ctx_type` (context-type string-table id) to its
-    /// dense context slot via the module-level ONE authority
-    /// (`VbcModule::ctx_dense_slot_map`, CTX-STORE-AUTHORITY-1).
-    ///
-    /// Built lazily on first use and cached. Keying the interpreter's
-    /// `ContextStack` by this slot — rather than the raw string-id — is
-    /// what unifies the Tier-0 opcode store with the user-callable
-    /// `ctx_get(slot)` / `ctx_set(slot)` surface (which keys the same
-    /// `ContextStack` by small slot ids) and matches the Tier-1 dense
-    /// numbering. Ids not covered by the module scan fall through to the
-    /// raw id unchanged, so `provide`/`get` of the same context stay
-    /// paired regardless of map coverage.
-    pub fn ctx_dense_slot(&mut self, ctx_type: u32) -> u32 {
-        if self.ctx_dense_slot_map.is_none() {
-            self.ctx_dense_slot_map = Some(self.module.ctx_dense_slot_map());
+    pub(super) fn install_context_slots(&mut self, slots: HashMap<u32, u32>) {
+        self.ctx_dense_slot_map = Some((Arc::downgrade(&self.module), slots));
+    }
+
+    /// Raw modules project on demand. Validated execution images supply the
+    /// same lexical-first projection collected during the instruction walk.
+    pub fn ctx_dense_slot(&mut self, ctx_type: u32) -> InterpreterResult<u32> {
+        if !self.ctx_dense_slot_map.as_ref().is_some_and(|(owner, _)| {
+            owner.as_ptr() == Arc::as_ptr(&self.module)
+        }) {
+            self.install_context_slots(self.module.ctx_dense_slot_map());
         }
-        self.ctx_dense_slot_map
-            .as_ref()
-            .and_then(|m| m.get(&ctx_type).copied())
-            .unwrap_or(ctx_type)
+        let (_, slots) = self.ctx_dense_slot_map.as_mut().expect("installed context slots");
+        if let Some(slot) = slots.get(&ctx_type) {
+            return Ok(*slot);
+        }
+        // Match LLVM even for a synthetic operand absent from the image.
+        // Falling back to the raw string id can alias a reserved slot.
+        let next = crate::module::CTX_DYNAMIC_SLOT_BASE + slots.len() as u32;
+        if next >= crate::module::CTX_SLOT_COUNT {
+            return Err(InterpreterError::InvalidOperand {
+                message: format!("context slot capacity exceeded for context {ctx_type}").into(),
+            });
+        }
+        slots.insert(ctx_type, next);
+        Ok(next)
     }
 
     /// Creates a new interpreter state with custom configuration.
@@ -4820,3 +4820,7 @@ mod tests {
         assert_eq!(q.next_ready(), None);
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/image.rs"]
+mod image_tests;

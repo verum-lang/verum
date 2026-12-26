@@ -12,6 +12,32 @@ addresses into register storage or into a particular process's code.
 | Activation | Assign arguments and witnesses, validate access to packed elements | On return, throw, cancellation or unwinding |
 | Dispatch | Consume a bounded run of scalar instructions | At its first guard failure or observable boundary |
 
+## What survives strict image loading?
+
+[InterpreterImage](../../crates/verum_vbc/src/interpreter/image.rs) keeps
+the module private through admission. The reader resolves external
+declarations once. The validator compares those declarations with the
+selected slots, checks both fingerprints and walks the encoded bodies,
+including bodies that the entry point never reaches. An unused import may
+later receive an intrinsic wrapper. A duplicate or local id cannot become
+an import through wrapper synthesis. Archive members can carry unresolved
+imports to their linker. A subsequent validation of a public module
+derives its own evidence from the current declarations.
+
+During the instruction walk the interpreter collects lexical context ids
+and named handlers separately. Each collection retains at most twice the
+dynamic capacity before compaction. Sort and deduplicate each group,
+allocate lexical slots first and assign the remaining names in ascending
+order. Slots 0–31 belong to the runtime. A request beyond slot 255 fails.
+Both tiers use the same module projection. An interpreter executing an
+assembled module without a projection derives it on first use. Replacing
+the module or editing it through copy-on-write invalidates the projection.
+
+The [image tests](../../crates/verum_vbc/tests/interpreter/image.rs) cover
+empty images, duplicate ids, wrapper preparation, capacity and edits.
+The [binding tests](../../crates/verum_vbc/tests/decoded_callable_identity.rs)
+check ambiguous names, mutated mappings and malformed unused functions.
+
 ## What belongs in the compiler?
 
 [Register placement](../../crates/verum_vbc/src/codegen/direct_registers.rs)

@@ -1087,13 +1087,13 @@ fn run_script_interpreted(
 /// Run validated bytecode without creating a compilation pipeline for standalone scripts.
 pub(super) fn validated_cached_image(
     entry: crate::script::cache::CacheResult<Option<crate::script::cache::CacheEntry>>,
-) -> Option<verum_vbc::VbcModule> {
+) -> Option<verum_vbc::interpreter::InterpreterImage> {
     // Disk entries are not in-process compiler output. Validate hashes,
     // instruction revisions and references before skipping dependency
     // resolution. No execution error can turn into a second invocation.
     match entry {
-        Ok(Some(entry)) => match verum_vbc::deserialize::deserialize_module_validated(&entry.vbc) {
-            Ok(module) if module.header.flags.is_interpretable() => Some(module),
+        Ok(Some(entry)) => match verum_vbc::interpreter::InterpreterImage::decode(&entry.vbc) {
+            Ok(image) if image.module().header.flags.is_interpretable() => Some(image),
             Ok(_) => {
                 ui::warn("cached VBC is not interpretable; recompiling");
                 None
@@ -1124,16 +1124,15 @@ pub(super) fn validated_cached_image(
 pub(super) fn execute_cached_vbc(
     mut session: Session,
     args: List<Text>,
-    mut vbc_module: verum_vbc::VbcModule,
+    mut image: verum_vbc::interpreter::InterpreterImage,
     project_file: Option<verum_ast::FileId>,
     timings: bool,
     mut runtime_report: Option<crate::runtime_diagnostics::ReportFile>,
 ) -> Result<Option<i32>, CliError> {
     // Deserialization already resolves external bands. Recreate the
     // remaining derived dispatch tables only after validation (T0737).
-    let _ = vbc_module.synthesize_intrinsic_band_wrappers();
-    let _ = vbc_module.resolve_protocol_dispatch();
-    let result = session.run_compiled_vbc(std::sync::Arc::new(vbc_module), args, project_file);
+    image.prepare_dispatch();
+    let result = session.run_compiled_vbc(image, args, project_file);
     let reported = runtime_report
         .as_mut()
         .map(|report| report.finish(&session))

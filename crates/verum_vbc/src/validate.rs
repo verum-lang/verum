@@ -68,27 +68,40 @@ pub fn validate_module_with_options(
     module: &VbcModule,
     options: &ValidationOptions,
 ) -> VbcResult<()> {
-    Validator::new(Input::Existing(module), options, Unit::Executable).validate()
+    Validator::new(Input::Existing(module), options, Unit::Executable, None).validate()
 }
 
-/// Only the decoder can supply this immutable, identity-checked input.
-pub(crate) fn validate_decoded_module(
-    decoded: &crate::deserialize::DecodedModule,
-    options: &ValidationOptions,
+pub(crate) fn validate_for_interpreter(
+    module: &VbcModule,
+    contexts: &mut crate::module::ContextIds,
 ) -> VbcResult<()> {
-    Validator::new(Input::Decoded(decoded), options, Unit::Executable).validate()
+    Validator::new(Input::Existing(module), &ValidationOptions::strict(), Unit::Executable, Some(contexts)).validate()
+}
+
+/// Only the decoder can supply this immutable, identity-checked input. Consume
+/// its facts before exposing a mutable module, including on archive loads.
+pub(crate) fn validate_decoded_module(
+    decoded: crate::deserialize::DecodedModule,
+    options: &ValidationOptions,
+    contexts: Option<&mut crate::module::ContextIds>,
+) -> VbcResult<VbcModule> {
+    let (module, targets) = decoded.into_parts();
+    Validator::new(Input::Decoded(&module, targets), options, Unit::Executable, contexts).validate()?;
+    Ok(module)
 }
 
 /// Reuse declaration checks only while the decoder still owns the exact
 /// module. Imports still require one valid relocation record and every
 /// instruction is validated, including in bodies the linker may discard.
-pub(crate) fn validate_archive_member(decoded: &crate::deserialize::DecodedModule) -> VbcResult<()> {
-    Validator::new(Input::Decoded(decoded), &ValidationOptions::strict(), Unit::ArchiveMember).validate()
+pub(crate) fn validate_archive_member(decoded: crate::deserialize::DecodedModule) -> VbcResult<VbcModule> {
+    let (module, targets) = decoded.into_parts();
+    Validator::new(Input::Decoded(&module, targets), &ValidationOptions::strict(), Unit::ArchiveMember, None).validate()?;
+    Ok(module)
 }
 
 enum Input<'a> {
     Existing(&'a VbcModule),
-    Decoded(&'a crate::deserialize::DecodedModule),
+    Decoded(&'a VbcModule, Map<u32, ExternalTarget>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,9 +113,12 @@ enum Unit {
 /// A symbolic operand is executable only when its carried name has one exact
 /// declaration and the loader selected that same slot. The loader's cache is
 /// derived state; it cannot establish a declaration on its own.
-fn verified_call_targets(module: &VbcModule, unit: Unit) -> Map<u32, ExternalTarget> {
+fn verified_call_targets(
+    module: &VbcModule,
+    unit: Unit,
+    mut targets: Map<u32, ExternalTarget>,
+) -> Map<u32, ExternalTarget> {
     if unit == Unit::Executable && module.resolved_band_map.is_empty() { return Map::new(); }
-    let mut targets = module.external_declaration_targets();
     for (&reference, target) in targets.iter_mut() {
         let resolved = module.resolve_band_id(reference);
         match *target {
@@ -116,6 +132,7 @@ fn verified_call_targets(module: &VbcModule, unit: Unit) -> Map<u32, ExternalTar
 
 /// VBC module validator.
 struct Validator<'a> {
+    contexts: Option<&'a mut crate::module::ContextIds>,
     unit: Unit,
     needs_declaration_checks: bool,
     call_targets: Map<u32, ExternalTarget>,
@@ -157,19 +174,61 @@ impl<'a> WitnessScope<'a> {
     }
 }
 
+/// Validate the scalar register window at admission, including the source
+/// operands of an in-place operation. Return the first invalid operand in
+/// wire order. This runs once per image, never in the dispatch loop.
+#[inline]
+fn invalid_scalar_register(instruction: &Instruction, limit: u16) -> Option<Reg> {
+    use Instruction::*;
+    match *instruction {
+        LoadI { dst, .. }
+        | LoadF { dst, .. }
+        | LoadSmallI { dst, .. }
+        | LoadTrue { dst }
+        | LoadFalse { dst }
+        | LoadUnit { dst }
+        | LoadNil { dst }
+        | CtxGet { dst, .. }
+        | CtxProvide { value: dst, .. }
+        | PushContext { handler: dst, .. } => (dst.0 >= limit).then_some(dst),
+        Mov { dst, src }
+        | CvtIF { dst, src }
+        | CvtFI { dst, src, .. }
+        | CvtIC { dst, src }
+        | CvtCI { dst, src }
+        | CvtBI { dst, src }
+        | CvtToI { dst, src }
+        | CvtToF { dst, src }
+        | UnaryI { dst, src, .. }
+        | UnaryF { dst, src, .. }
+        | Not { dst, src } => [dst, src].into_iter().find(|r| r.0 >= limit),
+        BinaryI { dst, a, b, .. }
+        | BinaryF { dst, a, b, .. }
+        | BinaryG { dst, a, b, .. }
+        | Bitwise { dst, a, b, .. }
+        | CmpI { dst, a, b, .. }
+        | CmpF { dst, a, b, .. }
+        | CmpG { dst, a, b, .. }
+        | CmpU { dst, a, b, .. } => [dst, a, b].into_iter().find(|r| r.0 >= limit),
+        _ => None,
+    }
+}
+
 impl<'a> Validator<'a> {
     /// Creates a new validator.
-    fn new(input: Input<'a>, options: &'a ValidationOptions, unit: Unit) -> Self {
-        let (module, needs_declaration_checks) = match input {
-            Input::Existing(module) => (module, true),
-            Input::Decoded(decoded) => (decoded.module(), false),
+    fn new(input: Input<'a>, options: &'a ValidationOptions, unit: Unit,
+           contexts: Option<&'a mut crate::module::ContextIds>) -> Self {
+        let (module, needs_declaration_checks, call_targets) = match input {
+            Input::Existing(module) => (module, true, Map::new()),
+            Input::Decoded(module, targets) => (module, false, targets),
         };
         Self {
+            contexts,
             module,
             needs_declaration_checks,
             options,
             unit,
-            call_targets: Map::new(),
+            call_targets,
             errors: Vec::new(),
         }
     }
@@ -185,7 +244,32 @@ impl<'a> Validator<'a> {
         // Initialize verified external call targets BEFORE validating type
         // descriptors so `drop_fn`, `clone_fn`, and protocol method slots are
         // checked against the same declared binding authority (T2405).
-        self.call_targets = verified_call_targets(self.module, self.unit);
+        let targets = if self.needs_declaration_checks && !self.module.external_function_names.is_empty() {
+            self.module.external_declaration_targets()
+        } else {
+            std::mem::take(&mut self.call_targets)
+        };
+        if self.unit == Unit::Executable {
+            // Even unused imports can acquire a wrapper during dispatch setup.
+            // Check the original declaration verdict before unbound imports
+            // become invalid *call operands* in an executable.
+            for (id, _) in &self.module.external_function_names {
+                if !matches!(targets.get(&id.0), Some(ExternalTarget::Defined(_) | ExternalTarget::Imported)) {
+                    self.errors.push(VbcError::InvalidFunctionId(id.0));
+                }
+            }
+            // A mutable caller can add map keys with no declaration at all.
+            // In particular a local slot is checked as a direct call, but
+            // dispatch consults this map before reading that slot.
+            if self.needs_declaration_checks
+                && let Some(&key) = self.module.resolved_band_map.keys()
+                    .filter(|key| !targets.contains_key(*key))
+                    .min()
+            {
+                self.errors.push(VbcError::InvalidFunctionId(key));
+            }
+        }
+        self.call_targets = verified_call_targets(self.module, self.unit, targets);
 
         // 3. Type table validation
         self.validate_types();
@@ -789,6 +873,7 @@ impl<'a> Validator<'a> {
         let mut instr_starts = List::new();
         let mut pending_jumps = List::new();
         for func_desc in &self.module.functions {
+            let before = self.errors.len();
             instr_starts.clear();
             pending_jumps.clear();
             self.validate_function_bytecode(
@@ -799,6 +884,23 @@ impl<'a> Validator<'a> {
                 &mut instr_starts,
                 &mut pending_jumps,
             );
+            // The wire body is always checked first. Compiler modules may
+            // also have a structured projection used by both backends.
+            if self.errors.len() == before && let Some(body) = &func_desc.instructions {
+                for (index, op) in body.iter().enumerate() {
+                    if let Some(reg) = invalid_scalar_register(op, func_desc.register_count)
+                    {
+                        self.errors.push(VbcError::RegisterOutOfBounds {
+                            reg: reg.0,
+                            max: func_desc.register_count,
+                            context: format!("fn#{} instruction #{index}", func_desc.id.0),
+                        });
+                    }
+                    if let Some(ids) = &mut self.contexts {
+                        ids.observe(op);
+                    }
+                }
+            }
         }
     }
 
@@ -876,6 +978,12 @@ impl<'a> Validator<'a> {
                     ),
                 });
                 return;
+            }
+
+            if let Some(ids) = &mut self.contexts
+                && func.instructions.is_none()
+            {
+                ids.observe(&instr);
             }
 
             if let Instruction::CallM { method_id, .. } = &instr
@@ -2188,14 +2296,13 @@ impl<'a> Validator<'a> {
             }
 
             // -----------------------------------------------------------
-            // All remaining instructions — register-only validation.
-            // We don't enumerate every variant (the Instruction enum
-            // is huge); the call-site cross-references and branch
-            // targets above cover the high-value attack surface. Reg
-            // out-of-bounds in the residual variants is caught by the
-            // interpreter's `state.get_reg` panic-free read paths.
-            // -----------------------------------------------------------
-            _ => {}
+            // Scalar and basic context operands. Other residual
+            // opcodes still rely on their individual interpreter checks.
+            _ => {
+                if let Some(reg) = invalid_scalar_register(instr, max_reg) {
+                    self.check_reg(reg, max_reg, &func_name);
+                }
+            }
         }
     }
 

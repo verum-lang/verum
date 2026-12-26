@@ -43,7 +43,7 @@ pub(in super::super) fn handle_ctx_get(
     // the module-level ONE authority — the SAME slot the CtxProvide path
     // and the user-callable `ctx_get(slot)` surface use — so the raw
     // string-id namespace no longer forks from Tier-1 / the slot surface.
-    let slot = state.ctx_dense_slot(ctx_type);
+    let slot = state.ctx_dense_slot(ctx_type)?;
 
     // Look up the context value from the stack
     match state.context_stack.get(slot) {
@@ -76,7 +76,7 @@ pub(in super::super) fn handle_ctx_provide(
     let _body_offset = read_signed_varint(state)?; // Reserved for future use
 
     // CTX-STORE-AUTHORITY-1: install under the dense slot (see handle_ctx_get).
-    let slot = state.ctx_dense_slot(ctx_type);
+    let slot = state.ctx_dense_slot(ctx_type)?;
     let value = state.get_reg(value_reg);
     let stack_depth = state.call_stack.depth();
     state.context_stack.provide(slot, value, stack_depth);
@@ -99,7 +99,7 @@ pub(super) fn provide_methods(state: &mut InterpreterState) -> InterpreterResult
         targets.push(crate::module::FunctionId(id));
     }
     state.module.validate_context_methods(context, &receiver, &targets).map_err(|message| invalid(&message))?;
-    let slot = state.ctx_dense_slot(context);
+    let slot = state.ctx_dense_slot(context)?;
     let table = crate::interpreter::state::ContextMethodTable { receiver, targets };
     state.context_stack.provide_lexical(slot, state.get_reg(value), state.call_stack.depth(), Some(table));
     Ok(DispatchResult::Continue)
@@ -112,7 +112,7 @@ pub(super) fn call_method(state: &mut InterpreterState) -> InterpreterResult<Dis
     let context = u32::try_from(read_varint(state)?).map_err(|_| invalid("invalid context slot"))?;
     let member = usize::try_from(read_varint(state)?).map_err(|_| invalid("invalid context method"))?;
     let args = read_reg_range(state)?;
-    let slot = state.ctx_dense_slot(context);
+    let slot = state.ctx_dense_slot(context)?;
     let value = state.get_reg(receiver);
     let table = state.context_stack.context_methods(slot, value)
         .ok_or_else(|| invalid("active structural context lacks its checked method table"))?;
@@ -131,7 +131,7 @@ pub(super) fn call_method(state: &mut InterpreterState) -> InterpreterResult<Dis
 pub(super) fn check_negative(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
     let ctx_type = read_varint(state)? as u32;
     let func_name_id = read_varint(state)? as u32;
-    let slot = state.ctx_dense_slot(ctx_type);
+    let slot = state.ctx_dense_slot(ctx_type)?;
     if state.context_stack.get(slot).is_some() {
         let ctx_name = state
             .module
@@ -167,7 +167,7 @@ pub(in super::super) fn handle_ctx_push(
 ) -> InterpreterResult<DispatchResult> {
     let name = read_varint(state)? as u32;
     let handler = read_reg(state)?;
-    let slot = state.ctx_dense_slot(name);
+    let slot = state.ctx_dense_slot(name)?;
     state.context_stack.provide(slot, state.get_reg(handler), state.call_stack.depth());
     Ok(DispatchResult::Continue)
 }
@@ -176,7 +176,7 @@ pub(in super::super) fn handle_ctx_pop_named(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let name = read_varint(state)? as u32;
-    let slot = state.ctx_dense_slot(name);
+    let slot = state.ctx_dense_slot(name)?;
     state.context_stack.end_lexical_by_type(slot);
     Ok(DispatchResult::Continue)
 }

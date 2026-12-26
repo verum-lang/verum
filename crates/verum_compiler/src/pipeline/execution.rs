@@ -6,7 +6,7 @@ use super::CompilationPipeline;
 use crate::session::Session;
 use anyhow::Result;
 use verum_common::{List, Text};
-use verum_vbc::interpreter::{Interpreter as VbcInterpreter, InterpreterConfig};
+use verum_vbc::interpreter::{Interpreter as VbcInterpreter, InterpreterConfig, InterpreterImage};
 use verum_vbc::module::{FunctionId as VbcFunctionId, VbcModule};
 
 impl Session {
@@ -29,14 +29,15 @@ impl Session {
     /// selects that identity. Standalone bytecode keeps ordinary discovery.
     pub fn run_compiled_vbc(
         &mut self,
-        mut vbc_module: std::sync::Arc<VbcModule>,
+        image: impl Into<InterpreterImage>,
         args: List<Text>,
         project_file: Option<verum_ast::FileId>,
     ) -> Result<()> {
         self.begin_execution();
+        let mut image = image.into();
         // Fingerprint the module as it arrives from the cache, so it can
         // be compared against the one printed at compile time (T0737).
-        super::vbc_codegen::trace_module_fingerprint(&vbc_module, "from-cache");
+        super::vbc_codegen::trace_module_fingerprint(image.module(), "from-cache");
 
         let entry_name = if let Some(file) = project_file {
             // Only project entry resolution requires the source front end.
@@ -61,11 +62,9 @@ impl Session {
         // Restore this before constructors can resolve any relative libraries.
         // An in-memory image may still carry another caller's source path.
         let origin = self.execution_source_dir().to_string_lossy();
-        if vbc_module.source_dir.as_deref() != Some(origin.as_ref()) {
-            std::sync::Arc::make_mut(&mut vbc_module).source_dir = Some(origin.into_owned());
-        }
-        self.record_compiled_vbc(vbc_module.clone());
-        self.interpret_vbc(vbc_module, args, entry_name.as_deref())
+        image.set_source_dir(&origin);
+        self.record_compiled_vbc(image.module().clone());
+        self.interpret_vbc(image, args, entry_name.as_deref())
     }
 
     pub(super) fn program_arguments(&self, arguments: List<Text>) -> std::sync::Arc<[Text]> {
@@ -78,7 +77,7 @@ impl Session {
     /// same lifecycle, including failures before the entry body returns.
     pub(super) fn interpret_vbc(
         &self,
-        module: std::sync::Arc<VbcModule>,
+        image: InterpreterImage,
         args: List<Text>,
         entry_name: Option<&str>,
     ) -> Result<()> {
@@ -86,7 +85,7 @@ impl Session {
         let rt = &self.language_features().runtime;
         // Always admit an explicit target before constructors. A cached
         // standalone program without machine queries needs no backend.
-        let needs_machine = self.explicit_machine() || verum_vbc::target::may_query_machine(&module);
+        let needs_machine = self.explicit_machine() || verum_vbc::target::may_query_machine(image.module());
         let target_capabilities = if needs_machine { self.execution_target()? } else { None };
         if std::env::var_os("VERUM_TRACE_PHASES").is_some() {
             eprintln!("[vm] execution target requested={needs_machine}");
@@ -106,7 +105,7 @@ impl Session {
             max_instructions: 0,
             ..InterpreterConfig::default()
         };
-        let mut interpreter = VbcInterpreter::try_new_with_config(module, config)?;
+        let mut interpreter = image.instantiate(config)?;
         if let Some(policy) = self.take_script_permission_policy() {
             interpreter.state.permission_router.set_policy(policy.0);
             if let Some(target_policy) = policy.1 {

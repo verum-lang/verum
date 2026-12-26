@@ -117,8 +117,8 @@ fn correct_lz4_metadata_cannot_authorize_invalid_bytecode() {
         payload(&packed, data.len() as u32).read(&packed[..])
     };
     let loaded = load(&bytes).unwrap().image;
-    let entry = entry_point(&loaded, "probe.main").unwrap();
-    let mut vm = Interpreter::try_new_validated(loaded.into()).unwrap();
+    let entry = entry_point(loaded.module(), "probe.main").unwrap();
+    let mut vm = loaded.instantiate(InterpreterConfig::default()).unwrap();
     assert!(vm.execute_function(entry).unwrap().is_unit());
     assert!(load(&[0; 1024]).is_err());
 }

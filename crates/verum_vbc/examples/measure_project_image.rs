@@ -20,9 +20,8 @@ use std::time::{Duration, Instant};
 use verum_common::List;
 use verum_vbc::{
     Value, VbcModule, compression,
-    deserialize::deserialize_module_validated,
     format::CompressionAlgorithm,
-    interpreter::{Interpreter, InterpreterConfig},
+    interpreter::{InterpreterConfig, InterpreterImage},
     module::{EntryMain, FunctionId},
 };
 
@@ -115,7 +114,7 @@ impl Mark {
 }
 
 struct DecodedPayload {
-    image: VbcModule,
+    image: InterpreterImage,
     verified: Mark,
     unpacked: Mark,
 }
@@ -150,7 +149,7 @@ impl Payload {
             compression::decompress(bytes.as_slice(), CompressionAlgorithm::Lz4, self.decoded)?;
         let unpacked = Mark::now();
         Ok(DecodedPayload {
-            image: deserialize_module_validated(&data)?,
+            image: InterpreterImage::decode(&data)?,
             verified,
             unpacked,
         })
@@ -203,15 +202,12 @@ fn measure() -> Result<()> {
         unpacked,
     } = payload.read(file)?;
     let decoded = Mark::now();
-    let entry = entry_point(&image, name)?;
-    let mut vm = Interpreter::try_new_with_config(
-        image.into(),
-        InterpreterConfig {
-            max_instructions: MAX_INSTRUCTIONS,
-            timeout_ms: TIMEOUT_MS,
-            ..InterpreterConfig::default()
-        },
-    )?;
+    let entry = entry_point(image.module(), name)?;
+    let mut vm = image.instantiate(InterpreterConfig {
+        max_instructions: MAX_INSTRUCTIONS,
+        timeout_ms: TIMEOUT_MS,
+        ..InterpreterConfig::default()
+    })?;
     let loaded = Mark::now();
     vm.run_global_ctors()
         .map_err(|e| format!("global initialization failed: {e}"))?;

@@ -122,7 +122,7 @@ impl<'s> CompilationPipeline<'s> {
             }
         }
 
-        self.session.interpret_vbc(vbc_module, args, entry_name.as_deref())
+        self.session.interpret_vbc(vbc_module.into(), args, entry_name.as_deref())
     }
 
     /// The application entry belongs to the project input AST; dependency bodies
