@@ -1694,11 +1694,17 @@ impl super::VbcCodegen {
                 .and_then(|fact| fact.ownership_storage().cloned());
             self.emit_local_drop(binding.reg, declared.as_ref());
         }
-        if let Some(fact) = returned_fact {
-            self.ctx.registers.value_uses.forward_result(returned, fact);
-        }
         self.exit_joined_nurseries(joined);
         self.ctx.emit(Instruction::Ret { value: returned });
+        // The result is a fresh, unbound slot. Clearing its source has already
+        // ended Mov forwarding. Attach the selected local's observation to the
+        // actual Ret after any NurseryExit and synthetic TryEnd instructions,
+        // without carrying binding facts through arbitrary cleanup code.
+        if let Some(fact) = returned_fact {
+            self.ctx.registers.value_uses.record(
+                self.ctx.instructions.len() - 1, returned, fact, None, ValueUseSite::Return, false,
+            );
+        }
         Ok(true)
     }
 

@@ -281,6 +281,11 @@ impl ValueUseReceipt {
         };
         let actual_site = match (self.event.site, instruction) {
             (Site::Local, I::Mov { src, .. } | I::Clone { src, .. }) => *src == self.operand,
+            // A typed copy carries its own witness. A matching source register
+            // alone cannot justify a different (even unrestricted) declaration.
+            (Site::Local, I::CloneTyped { src, type_ref, .. }) => {
+                *src == self.operand && self.declaration_type.as_ref() == Some(type_ref)
+            }
             (Site::Argument(index), I::Call { args, .. } | I::CallG { args, .. }) => {
                 self.event.destination.is_none()
                     && index < u16::from(args.count)
@@ -294,7 +299,9 @@ impl ValueUseReceipt {
         actual_site
             && match self.event.operation {
                 Op::Unknown | Op::Borrow => true,
-                Op::Copy(DuplicationOperation::ValueCopy) => matches!(instruction, I::Clone { .. }),
+                Op::Copy(DuplicationOperation::ValueCopy) => {
+                    matches!(instruction, I::Clone { .. } | I::CloneTyped { .. })
+                }
                 Op::Copy(DuplicationOperation::Carrier) | Op::Transfer => false,
             }
     }
