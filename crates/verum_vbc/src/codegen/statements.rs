@@ -1635,6 +1635,16 @@ impl VbcCodegen {
             self.binding_irrefutable_let = matches!(pattern.kind, verum_ast::PatternKind::Ident { .. });
             let bind_result = if let Some(declaration) = &pattern_declaration {
                 self.bind_typed_pattern(pattern, bound, declaration, None)
+            } else if ty.is_none() && bound == reg && !transfer
+                && self.ctx.instructions.len() == copy_start + 1
+                && matches!(self.ctx.instructions.last(), Some(Instruction::Call { .. }))
+                && matches!(inferred_copy_type, Some(crate::TypeRef::Concrete(crate::types::TypeId::INT)))
+                && value.is_some_and(|expr| matches!(expr.kind, verum_ast::ExprKind::Call { .. }))
+                && matches!(pattern.kind, verum_ast::PatternKind::Ident {
+                    mutable: false, by_ref: false, subpattern: None, ..
+                })
+            {
+                self.bind_integer_call_result(pattern, reg)
             } else {
                 self.compile_pattern_bind(pattern, bound)
             };

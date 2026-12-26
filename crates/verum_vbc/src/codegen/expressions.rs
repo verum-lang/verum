@@ -8652,7 +8652,7 @@ impl VbcCodegen {
         }
         // Compile arguments into consecutive registers
         // IMPORTANT: First compile ALL argument expressions and collect their result registers.
-        // Then allocate FRESH consecutive registers for the Call instruction arguments.
+        // Stage in fresh slots unless a complete plain range is already available.
         // This prevents register recycling from causing arguments to overwrite each other
         // when nested function calls are present.
         //
@@ -8741,6 +8741,7 @@ impl VbcCodegen {
         // The final selected FunctionId binds these facts; the snapshot guesses no callee.
         let mut generic_operand_declarations = (!func_info.type_param_ids.is_empty()).then(||
             args.iter().map(|argument| self.declared_expression_result(argument, None, 0, 0)).collect::<Vec<_>>());
+        let operands_start = self.ctx.instructions.len();
         let args_start = if !args.is_empty() || func_info.param_count > 0 {
             // Phase 1: Compile all argument expressions
             // For array element references, compile specially using ArrayToC marshalling
@@ -8987,21 +8988,24 @@ impl VbcCodegen {
                 }
             }
 
-            // Phase 2: Allocate consecutive FRESH registers for the call
-            let first = self.ctx.registers.alloc_fresh();
-            for _ in 1..actual_arg_count {
-                self.ctx.registers.alloc_fresh();
-            }
-
-            // Phase 3: Move results into consecutive registers
-            for (i, &src) in arg_results.iter().enumerate() {
-                let dst = Reg(first.0 + i as u16);
-                if src != dst {
-                    self.ctx.emit(Instruction::Mov { dst, src });
-                    self.ctx.free_temp(src);
+            if !is_ffi_call && type_args.is_empty()
+                && let Some(first) = self.direct_integer_arguments(func_info, args, &arg_results, operands_start)
+            {
+                first
+            } else {
+                let first = self.ctx.registers.alloc_fresh();
+                for _ in 1..actual_arg_count {
+                    self.ctx.registers.alloc_fresh();
                 }
+                for (i, &src) in arg_results.iter().enumerate() {
+                    let dst = Reg(first.0 + i as u16);
+                    if src != dst {
+                        self.ctx.emit(Instruction::Mov { dst, src });
+                        self.ctx.free_temp(src);
+                    }
+                }
+                first
             }
-            first
         } else {
             Reg(0)
         };
@@ -19742,10 +19746,7 @@ impl VbcCodegen {
         let then_result = self.with_forwarded_result(span, then_branch.span, |cg|
             cg.compile_block_with_demand(then_branch, demand.for_branch()))?;
         if let Some(reg) = then_result {
-            self.ctx.emit(Instruction::Mov {
-                dst: result,
-                src: reg,
-            });
+            self.assign_branch_result(Some(then_branch), reg, result);
         } else {
             self.ctx.emit(Instruction::LoadUnit { dst: result });
         }
@@ -19770,10 +19771,11 @@ impl VbcCodegen {
             let else_result = self.with_forwarded_result(span, Self::normalized_place(else_expr).span, |cg|
                 cg.compile_expr_with_demand(else_expr, demand.for_branch()))?;
             if let Some(reg) = else_result {
-                self.ctx.emit(Instruction::Mov {
-                    dst: result,
-                    src: reg,
-                });
+                let block = match &else_expr.kind {
+                    ExprKind::Block(block) => Some(block),
+                    _ => None,
+                };
+                self.assign_branch_result(block, reg, result);
             } else {
                 self.ctx.emit(Instruction::LoadUnit { dst: result });
             }
@@ -23359,7 +23361,7 @@ impl VbcCodegen {
         use verum_ast::PatternKind;
 
         if !matches!(pattern.kind, PatternKind::Variant { .. } | PatternKind::Record { .. } | PatternKind::Tuple(_)) {
-            return self.bind_pattern_contents(pattern, scrutinee, mode, declaration);
+            return self.bind_pattern_contents(pattern, scrutinee, mode, declaration, false);
         }
 
         // A borrowed field is a reference to the slot containing its payload.
@@ -23384,12 +23386,18 @@ impl VbcCodegen {
             declaration = Some(inner);
         }
         let result = self.bind_pattern_contents(
-            pattern, register, projected_mode.as_ref().unwrap_or(mode), declaration,
+            pattern, register, projected_mode.as_ref().unwrap_or(mode), declaration, false,
         );
         if let Some(slot) = slot {
             self.ctx.free_temp(slot);
         }
         result
+    }
+
+    pub(super) fn bind_integer_call_result(
+        &mut self, pattern: &verum_ast::Pattern, reg: Reg,
+    ) -> CodegenResult<()> {
+        self.bind_pattern_contents(pattern, reg, &PatternBindingMode::Value, None, true)
     }
 
     fn bind_pattern_contents(
@@ -23398,6 +23406,7 @@ impl VbcCodegen {
         scrutinee: Reg,
         mode: &PatternBindingMode,
         declaration: Option<&crate::types::TypeRef>,
+        direct_integer_call: bool,
     ) -> CodegenResult<()> {
         use verum_ast::PatternKind;
 
@@ -23457,10 +23466,9 @@ impl VbcCodegen {
                 self.ctx.forget_fixed_array_count(&name.name);
                 // A matched payload stays in its scrutinee until an owning
                 // use receives it. Explicit references carry the slot address.
-                self.ctx.emit(Instruction::Mov {
-                    dst: var_reg,
-                    src: scrutinee,
-                });
+                if !direct_integer_call || !self.place_integer_result(scrutinee, var_reg, true) {
+                    self.ctx.emit(Instruction::Mov { dst: var_reg, src: scrutinee });
+                }
                 // Propagate raw pointer status from source to destination.
                 // NOTE: We do NOT mark by_ref bindings as raw pointers because they point
                 // to Value data in variant payloads, not raw FFI memory. Using the regular

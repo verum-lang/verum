@@ -167,6 +167,7 @@ mod declaration_interface;
 mod function_values;
 mod forward_declarations;
 mod default_arguments;
+mod direct_registers;
 mod callable_generic_rosters;
 mod const_arguments;
 mod callable_owner_rosters;
@@ -21382,7 +21383,12 @@ impl VbcCodegen {
         // would be overwritten when the register is reused later.
         // By copying to a fresh temp register, we ensure the result survives.
         let result_fact = result.and_then(|reg| self.ctx.registers.value_uses.fact(reg));
-        let final_result = if let Some(result_reg) = result {
+        let final_result = if let Some(reg) = result
+            && nursery_join.is_none() && local_unwind.is_none()
+            && self.keeps_integer_result(block, reg, demand)
+        {
+            Some(reg)
+        } else if let Some(result_reg) = result {
             let safe_reg = self.ctx.alloc_temp();
             self.ctx.emit(Instruction::Mov {
                 dst: safe_reg,
