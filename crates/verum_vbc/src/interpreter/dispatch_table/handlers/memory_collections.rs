@@ -859,11 +859,11 @@ fn shared_carrier_inner(
 /// Peel `Shared<T>` carriers from a VALUE, returning the value the
 /// outermost carrier ultimately holds.
 ///
-/// The ONE value-level peel authority, next to the pointer-level
+/// The legacy value-level peel for Len, next to the pointer-level
 /// [`shared_carrier_inner`] used by GetF/SetF. Both exist because the
 /// two kinds of site ask different questions: a field read already
 /// holds a pointer and needs the inner POINTER, while an opcode that
-/// dispatches on the value's SHAPE — `Len`, `GetE` — must peel before
+/// dispatches on the value's SHAPE — `Len` — must peel before
 /// it can ask what shape it has.
 ///
 /// That distinction is what the pointer-only peel got wrong: it fired
@@ -1142,6 +1142,94 @@ pub(in super::super) fn fat_ref_write_element(
     }
 }
 
+/// GetE may encounter references on either side of a Shared carrier.
+/// Re-resolve each exposed value with the ordinary read authority. Do not
+/// re-read a register after checking it or reuse a borrow across instructions.
+fn index_receiver(state: &InterpreterState, mut value: Value) -> InterpreterResult<Value> {
+    for depth in 0..=16 {
+        value = super::cbgr_helpers::resolve_receiver_place(state, value)?.value;
+        if !value.is_regular_ptr() {
+            return Ok(value);
+        }
+        let owner = value.as_ptr::<heap::ObjectHeader>();
+        if !state.heap.contains(owner) {
+            return Err(InterpreterError::InvalidOperand {
+                message: "GetE requires a live collection owner".into(),
+            });
+        }
+        // SAFETY: exact membership establishes the aligned live header.
+        let header = unsafe { &*owner };
+        if header.type_id != TypeId::SHARED {
+            return Ok(value);
+        }
+        if depth == 16 {
+            break;
+        }
+        value = shared_index_value(state, owner.cast(), header)?;
+    }
+    Err(InterpreterError::InvalidOperand {
+        message: "GetE Shared chain is cyclic or exceeds its depth limit".into(),
+    })
+}
+
+/// A two-slot VM carrier has an inline payload. A source Shared instead
+/// carries the allocation address and its generation/epoch snapshot.
+fn shared_index_value(
+    state: &InterpreterState,
+    owner: *mut u8,
+    header: &heap::ObjectHeader,
+) -> InterpreterResult<Value> {
+    use crate::interpreter::state::SourceHeapSlot;
+    use crate::value::{Capabilities, ThinRef};
+    use std::mem::size_of;
+
+    let invalid = || InterpreterError::InvalidOperand {
+        message: "GetE requires an initialized Shared payload".into(),
+    };
+    if !header.is_valid() || header.flags.contains(heap::ObjectFlags::VARIANT) {
+        return Err(invalid());
+    }
+    if header.size as usize == 2 * size_of::<Value>() {
+        // SAFETY: exact managed two-slot carrier checked by index_receiver.
+        return Ok(unsafe { shared_cell_inner_value(owner) });
+    }
+    if header.size as usize != 3 * size_of::<Value>() {
+        return Err(invalid());
+    }
+    let payload = super::cbgr::shared_inner_cell_result(state, owner).map_err(|_| invalid())?;
+    let base = payload.wrapping_sub(crate::shared_payload::VALUE_SLOT) as usize;
+    // SAFETY: exact managed membership and three complete carrier slots.
+    let [address, generation, epoch] = unsafe {
+        owner.add(heap::OBJECT_HEADER_SIZE).cast::<[Value; 3]>().read()
+    };
+    let exact_address = if address.is_regular_ptr() {
+        Some(address.as_ptr::<u8>() as usize)
+    } else {
+        address.try_as_u128_bits().and_then(|n| usize::try_from(n).ok())
+    };
+    if exact_address != Some(base)
+        || !matches!(state.source_heap_slots.get(&base), Some(SourceHeapSlot::Shared(Some(_))))
+    {
+        return Err(invalid());
+    }
+    let snapshot = ThinRef::new(
+        base as *mut u8,
+        generation.try_as_u128_bits().and_then(|n| u32::try_from(n).ok()).ok_or_else(invalid)?,
+        epoch.try_as_u128_bits().and_then(|n| u16::try_from(n).ok()).ok_or_else(invalid)?,
+        Capabilities::READ_ONLY,
+    );
+    let caps = super::cbgr_helpers::bridge_reference_capabilities(state, snapshot)?;
+    if !caps.has(Capabilities::READ) {
+        return Err(InterpreterError::CapabilityDenied {
+            required: u64::from(Capabilities::READ),
+            actual: u64::from(caps.0),
+        });
+    }
+    // SAFETY: the bridge resolver bounded this aligned slot, its snapshot
+    // is live and the owning family still records an initialized payload.
+    Ok(unsafe { payload.read() })
+}
+
 /// GetE (0x64) - Get element: dst = arr[idx]
 pub(in super::super) fn handle_get_index(
     state: &mut InterpreterState,
@@ -1150,56 +1238,14 @@ pub(in super::super) fn handle_get_index(
     let arr = read_reg(state)?;
     let idx = read_reg(state)?;
 
-    let place = super::cbgr_helpers::resolve_receiver_place(state, state.get_reg(arr))?;
-    if state.heap.projection_len(place.value)?.is_some() {
+    let arr_val = index_receiver(state, state.get_reg(arr))?;
+    if state.heap.projection_len(arr_val)?.is_some() {
         let value = state
             .heap
-            .read_projected_index(place.value, state.get_reg(idx).as_i64() as usize)?;
+            .read_projected_index(arr_val, state.get_reg(idx).as_i64() as usize)?;
         state.set_reg(dst, value);
         return Ok(DispatchResult::Continue);
     }
-
-    // Same value-level peel as `Len`: every branch below dispatches on
-    // the value's SHAPE, so a `Shared<T>` carrier has to be gone before
-    // the first question is asked. Without it `Shared.new([10,20,30])[1]`
-    // read the carrier and returned the whole list instead of `20`.
-    let arr_val = peel_shared_value(state.get_reg(arr));
-
-    // T1615: resolve the receiver before choosing its representation. A
-    // mutable Slice method receives a register reference to its FatRef;
-    // classifying that reference first would read the FatRef as an object.
-    // Auto-dereference CBGR register-based references (&T / &mut T).
-    // When a function receives `&mut List<Int>`, the register holds a
-    // CBGR ref (encoded negative i64 with register index + generation).
-    // We transparently read through the reference to get the underlying
-    // collection value so indexing works correctly.
-    use super::super::handlers::cbgr_helpers::{decode_cbgr_ref, is_cbgr_ref};
-    let arr_val = if is_cbgr_ref(&arr_val) {
-        let (abs_index, _gen) = decode_cbgr_ref(arr_val);
-        state.registers.get_absolute(abs_index)
-    } else if arr_val.is_thin_ref() {
-        let thin_ref = state.heap.thin_ref(arr_val)?;
-        if thin_ref.ptr.is_null() {
-            return Err(InterpreterError::NullPointer);
-        }
-        unsafe { *(thin_ref.ptr as *const Value) }
-    } else if arr_val.is_ptr()
-        && !arr_val.is_nil()
-        && state
-            .cbgr_mutable_ptrs
-            .contains(&(arr_val.as_ptr::<u8>() as usize))
-    {
-        // **Task #24 — interior-field-ref auto-deref for indexing**.
-        // Mirrors the deref in `dispatch_method_call`:
-        // `&record.field` lowers to `Value::from_ptr(field_ptr)` tracked
-        // in `cbgr_mutable_ptrs`. Without this deref, `src[i]` reads
-        // ObjectHeader from the interior pointer (parent record) instead
-        // of the actual List, surfacing as `IndexOutOfBounds(0, 0)` on
-        // every `&self.list_field[i]` access through a function boundary.
-        unsafe { *(arr_val.as_ptr::<Value>()) }
-    } else {
-        arr_val
-    };
 
     // Handle FatRef (slice) indexing first - FatRef also passes is_ptr() so check this before
     if arr_val.is_fat_ref() {
@@ -1512,6 +1558,8 @@ pub(in super::super) fn handle_get_index(
                 }
                 state.set_reg(dst, Value::from_ptr(new_obj.as_ptr() as *mut u8));
             }
+        } else if header.type_id.is_list_like() {
+            super::list_storage::get_index(state, dst, arr_val, idx_val)?;
         } else {
             // Non-range: index must be an integer
             let index = idx_val.as_i64();
@@ -1539,44 +1587,6 @@ pub(in super::super) fn handle_get_index(
                 }
                 .expect("spec matched above");
                 state.set_reg(dst, element);
-            } else if header.type_id == TypeId::LIST {
-                // List layout: [len: Value, cap: Value, backing_ptr: Value]
-                let data_ptr = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
-                let len = unsafe { (*data_ptr).as_i64() } as usize;
-                let backing = state
-                    .heap
-                    .backing_view(value_as_addr(unsafe { *data_ptr.add(2) }) as *mut u8)
-                    .data; // backing_ptr is at index 2
-
-                if index < 0 || index as usize >= len {
-                    return Err(InterpreterError::IndexOutOfBounds { index, length: len });
-                }
-
-                let elem_offset = index as usize * std::mem::size_of::<Value>();
-                let data_ptr = unsafe { backing.add(elem_offset) };
-                let value = unsafe { *(data_ptr as *const Value) };
-                state.set_reg(dst, value);
-                if state.hessian_input.is_some() {
-                    super::list_storage::bind_hessian_address(state,dst,data_ptr,value)?;
-                }
-            } else if header.type_id == TypeId::BYTE_LIST {
-                // BYTE_LIST layout: same 3-Value header but the backing
-                // is packed `[u8; cap]` — read 1 byte and zero-extend
-                // into a NaN-boxed Value.
-                let data_ptr = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
-                let len = unsafe { (*data_ptr).as_i64() } as usize;
-                let backing = state
-                    .heap
-                    .backing_view(value_as_addr(unsafe { *data_ptr.add(2) }) as *mut u8)
-                    .data;
-
-                if index < 0 || index as usize >= len {
-                    return Err(InterpreterError::IndexOutOfBounds { index, length: len });
-                }
-
-                let elem_ptr =
-                    unsafe { backing.add(index as usize) };
-                state.set_reg(dst, Value::from_i64(unsafe { *elem_ptr } as i64));
             } else {
                 // Array/Tuple - elements are stored directly in the object data
                 let element_count = header_size / std::mem::size_of::<Value>();

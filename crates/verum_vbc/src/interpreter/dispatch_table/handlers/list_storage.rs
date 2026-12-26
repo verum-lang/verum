@@ -5,14 +5,37 @@ use super::super::super::{
     state::InterpreterState,
 };
 use super::super::DispatchResult;
-use super::{bytecode_io::read_reg, cbgr_helpers::resolve_receiver, ffi_extended::value_as_addr};
+use super::{bytecode_io::read_reg, cbgr_helpers::resolve_receiver};
 use crate::value::{Capabilities, Value};
 use super::cbgr_helpers::ReceiverPlace;
+
+#[cfg(test)]
+#[path = "../../../../tests/interpreter/gete_extent.rs"]
+mod gete_extent;
 
 fn invalid(message: impl Into<verum_common::Text>) -> InterpreterError {
     InterpreterError::Panic {
         message: message.into().into_string(),
     }
+}
+
+/// A wider register must not alias a small index, length or capacity by
+/// truncation. Keep representable values, including signed negative indices.
+fn exact_int(value: Value) -> Option<i64> {
+    if !value.is_boxed_i128() {
+        return value.try_as_i64();
+    }
+    let bits = value.try_as_u128_bits()?;
+    if value.boxed_i128_is_signed() {
+        i64::try_from(bits as i128).ok()
+    } else {
+        i64::try_from(bits).ok()
+    }
+}
+
+enum Extent {
+    Physical,
+    LiveRead,
 }
 
 struct Storage {
@@ -26,7 +49,11 @@ struct Storage {
 }
 impl Storage {
     fn resolve(state: &InterpreterState, value: Value) -> InterpreterResult<Self> {
-        let value = resolve_receiver(state, value)?;
+        Self::from_owner(state, resolve_receiver(state, value)?, Extent::Physical)
+    }
+
+    /// GetE has already peeled its receiver. Do not dereference it again.
+    fn from_owner(state: &InterpreterState, value: Value, extent: Extent) -> InterpreterResult<Self> {
         if !value.is_regular_ptr() {
             return Err(invalid("List storage requires a live List object"));
         }
@@ -45,17 +72,23 @@ impl Storage {
         }
         // SAFETY: the declared List header contains these three Value fields.
         let fields = unsafe { (owner as *const u8).add(heap::OBJECT_HEADER_SIZE) as *const Value };
-        let capacity = unsafe { fields.add(1).read_unaligned() }
-            .try_as_i64()
+        let capacity = exact_int(unsafe { fields.add(1).read_unaligned() })
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| invalid("List storage capacity is not a nonnegative Int"))?;
-        let len = unsafe { fields.read_unaligned() }
-            .try_as_i64()
+        let len = exact_int(unsafe { fields.read_unaligned() })
             .and_then(|n| usize::try_from(n).ok())
             .filter(|&n| n <= capacity)
             .ok_or_else(|| invalid("List storage length exceeds capacity"))?;
         let backing_value = unsafe { fields.add(2).read_unaligned() };
-        let data = value_as_addr(backing_value) as *mut u8;
+        let data = if backing_value.is_int() {
+            backing_value.try_as_u128_bits()
+                .and_then(|bits| usize::try_from(bits).ok())
+                .ok_or_else(|| invalid("List storage backing address exceeds pointer width"))? as *mut u8
+        } else if backing_value.is_regular_ptr() {
+            backing_value.as_ptr::<u8>()
+        } else {
+            std::ptr::null_mut()
+        };
         let backing = state.heap.backing_view(data);
         if capacity == 0 && data.is_null() {
             return Ok(Self {
@@ -68,10 +101,14 @@ impl Storage {
                 len,
             });
         }
-        let extent = backing
-            .payload_size
-            .or_else(|| super::cbgr::bridge_extent_room(state, data as usize))
-            .ok_or_else(|| invalid("List storage backing has no live allocation extent"))?;
+        let extent = match (backing.payload_size, extent) {
+            (Some(bytes), _) => Some(bytes),
+            (None, Extent::Physical) => super::cbgr::bridge_extent_room(state, data as usize),
+            // An invalidated bridge can remain allocated until its last guard
+            // drains. A new read needs a live generation at the allocation base.
+            (None, Extent::LiveRead) => super::cbgr::bridge_projection_extent(state, data as usize)?
+                .map(|(base, bytes)| bytes - (data as usize - base)),
+        }.ok_or_else(|| invalid("List storage backing has no live allocation extent"))?;
         let required = capacity
             .checked_mul(width)
             .ok_or_else(|| invalid("List storage capacity byte extent overflow"))?;
@@ -111,15 +148,20 @@ impl Storage {
     /// The caller supplies an initialized index. The physical range and stride
     /// are checked against the same allocation for raw and managed backing.
     fn read(&self, index: i64) -> InterpreterResult<Value> {
+        self.read_at(index).map(|(value, _)| value)
+    }
+
+    fn read_at(&self, index: i64) -> InterpreterResult<(Value, *mut u8)> {
         let (address, _) = self.range(index, 1)?;
         // SAFETY: range checked the allocation extent for one storage element.
-        Ok(unsafe {
+        let value = unsafe {
             if self.width == 1 {
                 Value::from_i64(i64::from(address.read()))
             } else {
                 address.cast::<Value>().read_unaligned()
             }
-        })
+        };
+        Ok((value, address))
     }
 
     fn project(&self, state: &mut InterpreterState, capabilities: Capabilities) -> InterpreterResult<Value> {
@@ -349,6 +391,27 @@ pub(super) fn take_owned_elements(
     Ok(Some((element, elements)))
 }
 
+/// GetE reads the initialized prefix. The storage intrinsic below may also
+/// read a slot initialized by its caller above the owner's current length.
+pub(super) fn get_index(
+    state: &mut InterpreterState,
+    dst: crate::instruction::Reg,
+    owner: Value,
+    index: Value,
+) -> InterpreterResult<()> {
+    let storage = Storage::from_owner(state, owner, Extent::LiveRead)?;
+    let index = exact_int(index).ok_or_else(|| invalid("List index is not a representable Int"))?;
+    if !usize::try_from(index).is_ok_and(|n| n < storage.len) {
+        return Err(InterpreterError::IndexOutOfBounds { index, length: storage.len });
+    }
+    let (value, address) = storage.read_at(index)?;
+    state.set_reg(dst, value);
+    if state.hessian_input.is_some() && storage.encoding == crate::TypeId::LIST {
+        bind_hessian_address(state, dst, address, value)?;
+    }
+    Ok(())
+}
+
 /// Re-resolve the live List each step so growth can replace its backing.
 pub(super) fn iteration_element(
     state: &InterpreterState, owner: Value, index: usize,
@@ -504,17 +567,20 @@ pub(super) fn access(
     let dst = read_reg(state)?;
     let owner = read_reg(state)?;
     let first = read_reg(state)?;
-    let storage = Storage::resolve(state, state.get_reg(owner))?;
-    let index = state
-        .get_reg(first)
-        .try_as_i64()
+    let owner = state.get_reg(owner);
+    let storage = if opcode == 0x08 {
+        let place = super::cbgr_helpers::resolve_receiver_place(state, owner)?;
+        Storage::from_owner(state, place.value, Extent::LiveRead)?
+    } else {
+        Storage::resolve(state, owner)?
+    };
+    let index = exact_int(state.get_reg(first))
         .ok_or_else(|| invalid("List storage range index is not Int"))?;
     match opcode {
         0x08 => {
-            let value = storage.read(index)?;
+            let (value, address) = storage.read_at(index)?;
             state.set_reg(dst, value);
             if state.hessian_input.is_some() {
-                let (address, _) = storage.range(index, 1)?;
                 bind_hessian_address(state, dst, address, value)?;
             }
         }
