@@ -1,4 +1,4 @@
-"""Run the same partitioned application through five local CLI entry points."""
+"""Run one application on five hosts with an optional Node interpreter control."""
 import argparse
 import concurrent.futures
 from functools import partial
@@ -91,20 +91,25 @@ def run(args):
         vr, expected[edit] = bench.calibration(*spec, True, edited=edit, modules=modules)
         files[edit] = {"verum": vr, **{lang: sources(lang, *spec, modules, edit)
                                       for lang in ("python", "js")}}
+    if expected[False] == expected[True]:
+        raise ValueError("the reference result must change after the edit")
     commands = {"verum": ["run", "--interp", "--timings", "."], "python": ["main.py"],
                 "node": ["main.mjs"], "bun": ["main.mjs"],
                 "deno": [*hosts.RUN_FLAGS["deno"], "main.mjs"]}
+    if getattr(args, "include_node_jitless", False):
+        commands["node_jitless"] = ["--jitless", "main.mjs"]
     report = dict(schema="verum.project-hosts/1", host=platform.platform(), channels=spec[0],
                   stages=spec[1], samples=spec[2], modules=modules, hosts={}, order=[])
     with tempfile.TemporaryDirectory(dir=args.work_dir) as base:
         for host, argv in commands.items():
-            exe = getattr(args, host).resolve(strict=True)
+            engine = "node" if host == "node_jitless" else host
+            exe = getattr(args, engine).resolve(strict=True)
             root = Path(base).resolve() / host
             (root / "home").mkdir(parents=True)
             (root / "app").mkdir()
             lang = host if host in ("python", "verum") else "js"
             report["hosts"][host] = dict(
-                version=hosts.version(host, exe, root / "home", args.timeout),
+                version=hosts.version(engine, exe, root / "home", args.timeout),
                 command=[str(exe), *argv], sha256=bench.digest(exe), samples=[],
                 inputs=stage(root / "app", {}, files[False][lang]))
         for i, phase in enumerate(["clean", *(["repeat"] * args.repeats), "edit", "repeat-edit"]):
@@ -152,6 +157,8 @@ if __name__ == "__main__":
     parser.add_argument("--stages", type=int, default=24)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--include-node-jitless", action="store_true",
+                        help="Also run the same Node executable with --jitless in its own home")
     results, ok = run(parser.parse_args())
     print(json.dumps(results, indent=2))
     raise SystemExit(0 if ok else 1)

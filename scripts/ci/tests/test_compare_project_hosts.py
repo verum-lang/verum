@@ -12,6 +12,13 @@ import compare_project_hosts as app
 
 
 class ProjectHosts(unittest.TestCase):
+    def test_edit_must_be_observable_before_launching_hosts(self):
+        args = SimpleNamespace(channels=2, modules=None, stages=2,
+                               samples=1_000_003, repeats=1, timeout=60)
+        with patch.object(app.bench, "calibration", return_value=({}, b"0\n")), \
+                self.assertRaisesRegex(ValueError, "reference result must change"):
+            app.run(args)
+
     def test_partition_and_edit_match_the_reference_in_a_real_python_process(self):
         for modules in (1, 2, 3):
             with self.subTest(modules=modules), tempfile.TemporaryDirectory() as temp:
@@ -77,6 +84,18 @@ class ProjectHosts(unittest.TestCase):
             for host in ("bun", "deno"):
                 for field in ("inputs", "edit"):
                     self.assertEqual(report["hosts"][host][field], report["hosts"]["node"][field])
+            homes.clear()
+            counts.clear()
+            args.include_node_jitless = True
+            report, ok = app.run(args)
+            self.assertTrue(ok, report)
+            self.assertEqual(len(set(homes.values())), 6)
+            default = report["hosts"]["node"]
+            control = report["hosts"]["node_jitless"]
+            for field in ("sha256", "version", "inputs", "edit"):
+                self.assertEqual(control[field], default[field])
+            self.assertEqual(control["command"], [default["command"][0], "--jitless", "main.mjs"])
+            self.assertNotIn("--jitless", default["command"])
             with patch.object(app.bench, "observe", return_value=({"rc": 0}, b"7658\n", b"")):
                 self.assertFalse(app.run(args)[1])
 

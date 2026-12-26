@@ -3,40 +3,19 @@
 //! or a drop. Criterion's time is for STEPS iterations of the VM loop.
 //! Divide it by STEPS for ns/step when the input is in ns.
 
+use super::branch_program::append;
 use criterion::{BenchmarkId, Criterion, Throughput};
 use std::time::{Duration, Instant};
 use verum_common::List;
 use verum_vbc::{
     FunctionId, Instruction, VbcModule,
-    bytecode::encode_instructions_with_fixup,
     instruction::{BinaryIntOp, CompareOp, Reg, RegRange, UnaryIntOp},
     interpreter::Interpreter,
-    module::{FunctionDescriptor, ParamDescriptor},
-    types::{StringId, TypeId, TypeRef},
+    types::{TypeId, TypeRef},
 };
 
 const STEPS: u64 = 200_000;
 const ENTRY: FunctionId = FunctionId(0);
-
-fn append(module: &mut VbcModule, name: &str, registers: u16, params: u8, code: &[Instruction]) {
-    let mut f = FunctionDescriptor::new(module.intern_string(name));
-    f.id = FunctionId(module.functions.len() as u32);
-    f.register_count = registers;
-    f.return_type = TypeRef::Concrete(TypeId::INT);
-    for _ in 0..params {
-        f.params.push(ParamDescriptor {
-            name: StringId::EMPTY,
-            type_ref: TypeRef::Concrete(TypeId::INT),
-            is_mut: false,
-            default: None,
-            type_name: StringId::EMPTY,
-        });
-    }
-    f.bytecode_offset = module.bytecode.len() as u32;
-    f.bytecode_length = encode_instructions_with_fixup(code, &mut module.bytecode) as u32;
-    module.add_function(f);
-    module.header.function_table_count = module.functions.len() as u32;
-}
 
 fn program(direct: bool, drop_int: bool) -> VbcModule {
     use Instruction::{

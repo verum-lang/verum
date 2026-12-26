@@ -7,7 +7,9 @@ introduce new public runtime APIs.
 
 See the [startup investigation](script-startup-analysis.md) for measured
 costs, the distinction between archive and script caches, and the order
-in which to remove repeated work.
+in which to remove repeated work. The [VBC execution measurements](vbc-execution-costs.md)
+contrast two cache-hit profiles and isolate register traffic in five
+equivalent computations.
 
 Optimize for two users. A short script should reach its first useful
 operation with minimal setup. A long-running service should amortize

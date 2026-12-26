@@ -40,6 +40,8 @@
 //! cargo bench --locked -p verum_vbc --bench dispatch_microbench -- script_loop
 //! ```
 
+#[path = "dispatch_microbench/branch_program.rs"]
+mod branch_program;
 #[path = "dispatch_microbench/script_loop.rs"]
 mod script_loop;
 
@@ -524,6 +526,29 @@ fn bench_jmp_dispatch(c: &mut Criterion) {
 //  cycles. The current straight-line model would also need to
 //  manage register reuse to avoid heap blowup.
 
+fn bench_branch_calls(c: &mut Criterion) {
+    use branch_program::{SHAPES, STEPS, checked_vm, execute_checked};
+    let mut group = c.benchmark_group("branch_calls");
+    group.throughput(Throughput::Elements(STEPS));
+    for shape in SHAPES {
+        let mut vm = None;
+        group.bench_function(format!("{shape:?}"), |b| {
+            let vm = vm.get_or_insert_with(|| checked_vm(shape));
+            b.iter_custom(|count| {
+                let mut elapsed = Duration::ZERO;
+                for _ in 0..count {
+                    vm.reset();
+                    let start = std::time::Instant::now();
+                    execute_checked(vm);
+                    elapsed += start.elapsed();
+                }
+                elapsed
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     dispatch_microbench,
     bench_load_immediate,
@@ -533,5 +558,6 @@ criterion_group!(
     bench_unary,
     bench_jmp_dispatch,
     bench_script_loop,
+    bench_branch_calls,
 );
 criterion_main!(dispatch_microbench);
