@@ -27,7 +27,8 @@ mount core.collections.list.List;
 @test
 fn law_semaphore_fresh_permits_matches_constructor_arg() {
     let cases: List<Int> = [0, 1, 2, 5, 10, 100, 1000];
-    for &n in cases.iter() {
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
         let s = Semaphore.new(n);
         assert_eq(s.available_permits(), n);
         assert_eq(s.max_permits(), n);
@@ -91,7 +92,8 @@ fn law_semaphore_try_acquire_exact_under_quiescence() {
     // For a semaphore at N permits, exactly N try_acquires succeed
     // and the (N+1)-th fails.
     let cases: List<Int> = [1, 2, 3, 5];
-    for &n in cases.iter() {
+    for idx in 0..cases.len() {
+        let n: Int = cases[idx];
         let s = Semaphore.new(n);
         for _ in 0..n {
             assert(s.try_acquire());
