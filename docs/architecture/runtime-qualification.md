@@ -256,3 +256,37 @@ on the same SSD measured median wall times of 29.81 → 29.18 ms for
 33.32 → 32.55 ms for `run hello.vr`. The two script commands used
 verified VBC hits. These small differences do not establish a meaningful
 end-to-end latency win from argument handling.
+
+### Cost paid before a cached script runs
+
+On the Apple Silicon host, the unstripped release executable measured in
+stage 66 occupied 428,815,448 bytes. Its SHA-256 was
+`64b42a078e398349b2bcf2235ace7e1cf6cda39007db7613927a027aee43a394`.
+Ten alternating pairs of fresh processes used an isolated home with a
+verified script-cache hit. Median child CPU time was 19.419 ms for
+`--version` and 20.562 ms for a cached hello. The median of the paired
+differences was 0.994 ms. Both commands pay for the loader, global
+initializers and common CLI setup. This comparison cannot isolate the
+cost of parsing CLI arguments or executing bytecode.
+
+Two separate launches with `DYLD_PRINT_INITIALIZERS=1` visited the same
+11,972 initializer addresses in the executable, in the same order after
+adjusting for the image slide. To reproduce the attribution, keep the
+unstripped host, its matching archives and the linker's debug map.
+Correlate the addresses with Mach-O function and object records
+(`N_FUN` and `N_OSO`). Of these slots, 11,238 mapped to Z3 objects
+selected through the SDK by `verum_mlir_sys`. The identified wrappers
+include 11,035 guard checks for 262 distinct registration symbols.
+The guards can suppress duplicate registrations. Counting slots alone
+does not measure CPU time. Another 731 slots had no object attribution.
+The workspace solver archive had the same ordered initializer list.
+Replacing one archive with the other would still leave these guards.
+
+A separate small Rust host compared the same entry point with and without
+the static solver linked. The linked variant passed satisfiable and
+unsatisfiable controls before timing. Across 80 alternating pairs after
+five warmups, median wall time moved from 5.67 to 7.84 ms, child CPU
+from 2.63 to 4.51 ms and size from 465,176 to 30,907,464 bytes.
+This experiment gives no size or latency guarantee for the full CLI.
+A component split must preserve verification, include the solver in the
+appropriate component and check the final runtime's actual link map.
