@@ -9,6 +9,7 @@ use super::ffi_extended::value_as_addr;
 use super::cbgr_helpers::{decode_cbgr_ref, is_cbgr_ref, peel_heap_cell};
 use crate::types::TypeId;
 use crate::value::Value;
+use verum_common::Maybe;
 use verum_common::well_known_types::WellKnownType;
 
 // ============================================================================
@@ -149,6 +150,80 @@ fn container_backing_out(
     }
 }
 
+/// One GetF receiver proof, borrowed only until the next state mutation.
+/// There is no cached address or permission to carry across instructions.
+pub(in crate::interpreter) struct DirectRecord<'a> {
+    header: &'a heap::ObjectHeader,
+    data: *const Value,
+}
+
+impl DirectRecord<'_> {
+    #[inline]
+    pub(in crate::interpreter) fn field(&self, index: usize) -> Maybe<Value> {
+        if index >= self.header.size as usize / std::mem::size_of::<Value>()
+            || is_container_backing_slot(self.header.type_id, index)
+        {
+            // Backing addresses may need conversion and an export receipt.
+            return None;
+        }
+        // SAFETY: direct_record establishes a live, aligned allocation. The
+        // quotient above bounds the whole initialized slot without multiplying
+        // an untrusted field number. The VM is borrowed until the last read.
+        Some(unsafe { self.data.add(index).read() })
+    }
+}
+
+/// Speculative, read-only subset of GetF. A miss, even a rejected register
+/// reference, leaves the original instruction responsible for diagnostics.
+#[inline]
+pub(in crate::interpreter) fn direct_record(
+    state: &InterpreterState,
+    receiver: Value,
+) -> Maybe<DirectRecord<'_>> {
+    use crate::interpreter::env_flags::{Flag, is_set};
+    use heap::ObjectFlags;
+    use verum_common::layout::ALLOCATION_HEADER_SIZE;
+
+    // Like the individual flags, this union is fixed for the process.
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE.get_or_init(|| {
+        is_set(Flag::TraceDeref) || is_set(Flag::TraceGetf) || is_set(Flag::TraceListrepr)
+    }) {
+        return None;
+    }
+
+    // Both register reference kinds grant READ. Validate the issuing frame
+    // and generation before following one hop. No thin/fat, nested or
+    // projected reference can pass the regular-pointer gate below.
+    let value = if is_cbgr_ref(&receiver) {
+        super::cbgr_helpers::read_live_reference(state, receiver).ok()?
+    } else {
+        receiver
+    };
+    let header = managed_object_header(value, state)?;
+    let ptr = value.as_ptr::<u8>();
+    let addr = ptr as usize;
+    if state.cbgr_mutable_ptrs.contains(&addr)
+        || (!state.cbgr_bridge_extents.is_empty()
+            && super::cbgr::bridge_extent_room(state, addr).is_some())
+        || (!state.cbgr_allocations.is_empty()
+            && (state.cbgr_allocations.contains(&addr)
+                || state.cbgr_allocations.contains(&addr.wrapping_sub(ALLOCATION_HEADER_SIZE as usize))))
+        || header.type_id == TypeId::SHARED
+        || header.flags.intersects(
+            ObjectFlags::FREED | ObjectFlags::VARIANT | ObjectFlags::TENSOR_PAYLOAD
+                | ObjectFlags::NATIVE_ITERATOR | ObjectFlags::HASH_BUCKETS,
+        )
+    {
+        return None;
+    }
+
+    // SAFETY: exact heap membership proves an aligned allocation containing
+    // the full header, even when the declared payload is empty.
+    let data = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE).cast::<Value>() };
+    Some(DirectRecord { header, data })
+}
+
 /// GetF (0x62) - Get field: dst = obj.field
 pub(in super::super) fn handle_get_field(
     state: &mut InterpreterState,
@@ -157,10 +232,16 @@ pub(in super::super) fn handle_get_field(
     let obj = read_reg(state)?;
     let field_idx = read_varint(state)? as usize;
 
+    let receiver = state.get_reg(obj);
+    if let Some(value) = direct_record(state, receiver).and_then(|record| record.field(field_idx)) {
+        state.set_reg(dst, value);
+        return Ok(DispatchResult::Continue);
+    }
+
     // Field reads and writes use the same checked receiver path. In particular,
     // a reference stored in a heap slot retains its generation and capabilities
     // until the exact record carrier has been validated.
-    let obj_val = super::cbgr_helpers::resolve_receiver_place(state, state.get_reg(obj))?
+    let obj_val = super::cbgr_helpers::resolve_receiver_place(state, receiver)?
         .into_record(state)?.value;
 
     let field_offset = field_idx.checked_mul(std::mem::size_of::<Value>())
@@ -2207,10 +2288,10 @@ pub(in super::super) fn handle_list_pop(
     Ok(DispatchResult::Continue)
 }
 
-/// Header access for collection keys requires an allocator-owned object.
+/// Header access for keys and field reads requires an allocator-owned object.
 /// A pointer field can instead be a raw buffer or a reference; its payload
 /// bytes never establish a heap-object representation.
-fn key_object_header(v: Value, state: &InterpreterState) -> Option<&heap::ObjectHeader> {
+fn managed_object_header(v: Value, state: &InterpreterState) -> Option<&heap::ObjectHeader> {
     if !v.is_regular_ptr() {
         return None;
     }
@@ -2223,7 +2304,7 @@ fn key_object_header(v: Value, state: &InterpreterState) -> Option<&heap::Object
 }
 
 fn key_is_heap_text(v: Value, state: &InterpreterState) -> bool {
-    key_object_header(v, state).is_some()
+    managed_object_header(v, state).is_some()
         && super::string_helpers::is_heap_string(&v)
 }
 
@@ -2240,7 +2321,7 @@ fn key_is_heap_text(v: Value, state: &InterpreterState) -> bool {
 /// to tag+payload-recursive hashing/equality.
 #[inline]
 fn variant_layout(v: &Value, state: &InterpreterState) -> Option<(*const u8, u32, u32)> {
-    let header = key_object_header(*v, state)?;
+    let header = managed_object_header(*v, state)?;
     let ptr = v.as_ptr::<u8>();
     let type_id = header.type_id.0;
     let is_well_known = type_id == crate::types::TypeId::MAYBE.0
@@ -2269,7 +2350,7 @@ fn variant_layout(v: &Value, state: &InterpreterState) -> Option<(*const u8, u32
 /// TypeKind, never by the numeric shape of an address or a type-id range.
 /// General equality shares the semantic field-count authority with this path.
 fn record_layout(v: Value, state: &InterpreterState) -> Option<(*const u8, u32, usize, u32)> {
-    let header = key_object_header(v, state)?;
+    let header = managed_object_header(v, state)?;
     // These canonical runtime bands carry native representations. A stdlib
     // declaration may describe the same type without describing that storage
     // (for example Shared's native [refcount, value] carrier). The same band
