@@ -9,6 +9,14 @@
 //! are separate. Each phase reports elapsed time and, when available, CPU
 //! time used by all threads in this process. Neither compiler work nor the
 //! process lifecycle is timed.
+//!
+//! For a separate diagnostic run prepend `--profile-sites NEW_FILE` to the
+//! five arguments. Each JSONL row is [function index, name, register count,
+//! local byte PC, hits, wire opcode, decoded instruction]. The debug hook
+//! observes entry execution only. Nested ordinary dispatch can add logical
+//! steps without hooks. The summary reports the gap and **no timings**.
+//! Compare stdout and entry/constructor counts with the normal replay before
+//! using a profile. The file may contain names and operands from the project.
 //! `vm_heap` records the interpreter heap after constructors and after entry,
 //! before teardown. `allocated` counts live object headers and payload bytes.
 //! Counters and peak bytes are cumulative. CBGR counts cover validations
@@ -19,6 +27,7 @@
 
 use std::fs::File;
 use std::io::Read;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use verum_common::List;
@@ -29,9 +38,11 @@ use verum_vbc::{
     module::{EntryMain, FunctionId},
 };
 
+#[path = "measure_project_image/profile.rs"]
+mod profile;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str =
-    "usage: measure_project_image COG.vbc BLAKE3_HEX VBC_LEN DECODED_LEN QUALIFIED_MAIN";
+const USAGE: &str = "usage: measure_project_image [--profile-sites NEW_FILE] COG.vbc BLAKE3_HEX VBC_LEN DECODED_LEN QUALIFIED_MAIN";
 const MAX_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_INSTRUCTIONS: u64 = 1_000_000_000;
 const TIMEOUT_MS: u64 = 300_000;
@@ -216,11 +227,29 @@ fn successful(value: Value) -> bool {
     value.is_unit() || (value.try_as_i64().is_some() && value.as_i128_raw() == 0)
 }
 
+fn arguments(args: &[std::ffi::OsString]) -> Result<(Option<&Path>, &[std::ffi::OsString])> {
+    match args {
+        [flag, file, rest @ ..]
+            if flag == "--profile-sites" && !file.is_empty() && rest.len() == 5 =>
+        {
+            Ok((Some(Path::new(file)), rest))
+        }
+        [first, ..] if first != "--profile-sites" && args.len() == 5 => Ok((None, args)),
+        _ => Err(USAGE.into()),
+    }
+}
+
 fn measure() -> Result<()> {
     let args: List<_> = std::env::args_os().skip(1).collect();
-    let [path, digest, stored, decoded, name] = args.as_slice() else {
+    let (profile, args) = arguments(&args)?;
+    let [path, digest, stored, decoded, name] = args else {
         return Err(USAGE.into());
     };
+    if let Some(file) = profile
+        && file.try_exists()?
+    {
+        return Err("profile output already exists".into());
+    }
     let payload = Payload {
         digest: blake3::Hash::from_hex(digest.to_str().ok_or(USAGE)?)?,
         stored: stored.to_str().ok_or(USAGE)?.parse()?,
@@ -246,10 +275,16 @@ fn measure() -> Result<()> {
         ..InterpreterConfig::default()
     })?;
     let loaded = Mark::now();
+    let profile = profile.map(|file| (file, vm.state.module.clone()));
     vm.run_global_ctors()
         .map_err(|e| format!("global initialization failed: {e}"))?;
     let ctor_steps = vm.state.global_instruction_count;
     let ctor_heap = HeapSnapshot::capture(&vm.state.heap);
+    if let Some((file, image)) = profile {
+        let summary = profile::record(&mut vm.state, &image, name, &payload, &ctor_heap, file)?;
+        eprintln!("{summary}");
+        return Ok(());
+    }
     let ready = Mark::now();
     let value = vm
         .execute_function(entry)
