@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Verum · стоимость вызовов</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f6fa;color:#17253c;font:16px/1.55 system-ui,sans-serif}
+main{max-width:1020px;padding:32px 20px 80px;margin:auto}
+h1,h2{line-height:1.15;letter-spacing:-.035em}
+h1{font-size:clamp(28px,5vw,50px);margin:24px 0 12px}
+h2{margin:32px 0 14px;font-size:26px}
+p{max-width:83ch}
+small,footer{color:#556680}
+section{background:white;padding:clamp(12px,3vw,28px);border:1px solid #dce2eb;border-radius:18px;margin:21px 0}
+section h2{margin-top:0}
+label{display:grid;min-width:0;font-weight:650;font-size:14px;gap:5px}
+select{font:inherit;padding:9px;background:white;color:inherit;border:1px solid #b7c4d5;border-radius:9px}
+form,.legend{display:flex;flex-wrap:wrap;gap:14px}
+.item{display:grid;grid-template-columns:145px 1fr 88px;align-items:center;gap:10px;border-bottom:1px solid #edf0f5;padding:10px 0}
+.bar{background:#e7edfa;height:11px;border-radius:4px}
+.bar+.bar{margin-top:9px}
+.bar i{display:block;height:100%;border-radius:4px;background:#205bc0}
+.bar+.bar i{background:#087660}
+.legend{margin:18px 0 5px;font-size:14px;color:#205bc0}
+.legend b:last-child{color:#087660}
+.n{font-variant-numeric:tabular-nums;text-align:right;font-size:14px;line-height:20px}
+.box{overflow:auto}
+table{width:100%;font-variant-numeric:tabular-nums;border-collapse:collapse;font-size:14px}
+td,th{padding:9px 7px;text-align:right;border-bottom:1px solid #dce2eb;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+.tag{font-size:12px;font-weight:700;letter-spacing:.07em;color:#205bc0}
+code,#stamp{overflow-wrap:anywhere}
+summary{cursor:pointer}
+details{margin-top:14px}
+@media(max-width:560px){
+ .item{grid-template-columns:minmax(86px,30%) 1fr 73px;gap:6px;font-size:13px}
+ main{padding:20px 12px}.n{font-size:12px}form label{flex:1 1 214px}
+}
+</style>
+<main>
+<div class="tag">VERUM / VBC &nbsp; · &nbsp; 96 МОДУЛЕЙ &nbsp; · &nbsp; <span id="count"></span></div>
+<h1>Сколько стоит вызов в приложении</h1>
+<small id="stamp"></small>
+<p>Проект калибрует 96 каналов за 24 ступени. В одном варианте каждая ступень вызывает функцию.
+Во втором та же формула подставлена на месте. Объявления, импорты и входы сохранены.
+Вывод проверен до и после правки одного файла.</p>
+<section>
+<h2>Сравнение на одной машине</h2>
+<form>
+<label>Нагрузка<select id="size"><option value="4096">4 096 входов</option><option value="16">16 входов</option></select></label>
+<label>Режим<select id="phase"><option value="repeat">Прогретый кэш</option><option value="clean">Пустой кэш</option>
+<option value="edit">Правка одного модуля</option><option value="repeat-edit">После правки с кэшем</option></select></label>
+<label>Показатель<select id="stat"><option value="cpu_ms">CPU процесса, мс</option><option value="process_ms">По часам, мс</option>
+<option value="first_stdout_ms">Первый вывод, мс</option><option value="peak_rss_bytes">Пик RSS, МиБ</option></select></label>
+</form>
+<div class="legend"><b>● С вызовами</b><b>● Формулы на месте</b></div>
+<div id="bars"></div>
+<p id="caption" aria-live="polite"></p>
+<small>Каждый замер запускает новый процесс. Время CPU суммирует потоки.
+Параллельная нагрузка влияет на время по часам. Меньше — лучше.</small>
+<details><summary>Отдельные запуски</summary><div class="box" id="raw"></div></details>
+</section>
+<section>
+<h2>Прирост затрат на ступень</h2>
+<p>Для прогретого кэша из CPU при 4 096 входах вычитаем CPU при 16 входах на том же графе.
+Делим разность на 9 400 320 дополнительных вычислений.
+Оценка включает циклы, переходы и решения оптимизатора. При смене порога JIT линейность не гарантирована.</p>
+<div class="box">
+<table><thead><tr><th>Среда</th><th>С вызовами, нс</th><th>На месте, нс</th><th>Разница, нс</th></tr></thead>
+<tbody id="slope"></tbody></table>
+</div>
+</section>
+<h2>Как читать результаты</h2>
+<p>Это синтетическая калибровка. Выводы об УГМ требуют отдельного запуска на его данных.
+Обычные режимы JavaScript могут использовать JIT. Для контроля запущен тот же Node с <code>--jitless</code>.
+В Verum проверены маршруты подготовки проекта и повторного чтения VBC.</p>
+<details><summary>Версии и SHA-256 исполняемых файлов</summary><div class="box">
+<table><thead><tr><th>Среда</th><th>Версия</th><th>SHA-256</th></tr></thead><tbody id="versions"></tbody></table></div></details>
+<p><small>Локальный снимок. После успешного полного прогона <code>scripts/ci/report_project_hosts.py</code>
+откройте файл заново. Предыдущие снимки сохраняются в каталоге истории. Фонового сбора данных нет.</small></p>
+</main>
+<script>
+"use strict";
+const report = /*RESULTS*/;
+const labels = {verum:"Verum", python:"Python", node_jitless:"Node без JIT", node:"Node", bun:"Bun", deno:"Deno"};
+const el = id => document.getElementById(id);
+const fmt = n => n.toLocaleString("ru-RU", {maximumFractionDigits:2});
+const rows = Object.entries(labels).map(([id, name]) => [name, report.hosts[id]]);
+function column(host, key, phase, metric) {
+  return host[key].filter(r => r.phase === phase).map(r => r[metric] / (metric === "peak_rss_bytes" ? 1048576 : 1));
+}
+function median(values) {
+  const sorted = [...values].sort((a,b) => a-b), m = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[m] : (sorted[m-1]+sorted[m])/2;
+}
+function update() {
+  const size = el("size").value, phase = el("phase").value, metric = el("stat").value;
+  const vals = rows.map(([name,h]) => [name, column(h,size+"call",phase,metric), column(h,size+"inline",phase,metric)]);
+  const max = Math.max(Number.EPSILON, ...vals.flatMap(([_,a,b]) => [median(a),median(b)]));
+  // Only fixed labels and validated numbers enter these tables.
+  el("bars").innerHTML = vals.map(([name,a,b]) => '<div class="item"><b>'+name+'</b><div>'+
+    [a,b].map(v => '<div class="bar"><i style="width:'+100*median(v)/max+'%"></i></div>').join("")+
+    '</div><div class="n">'+[a,b].map(v => fmt(median(v))).join("<br>")+'</div></div>').join("");
+  const [,a,b] = vals[0];
+  const change = median(a) > 0 ? " Изменение у Verum при подстановке формул "+fmt(100*(median(b)/median(a)-1))+"%." : "";
+  el("caption").textContent = (a.length === 1 ? "Один замер на вариант." : "Медиана по "+a.length+" запускам на вариант.")+change;
+  el("raw").innerHTML = "<table><tr><th>Среда</th><th>С вызовами</th><th>На месте</th></tr>"+
+    vals.map(([n,a,b]) => "<tr><td>"+n+"</td><td>"+a.map(fmt).join(" / ")+"</td><td>"+b.map(fmt).join(" / ")+"</td></tr>").join("")+"</table>";
+}
+el("count").textContent = "ЗАПУСКОВ "+report.count;
+el("stamp").textContent = new Date(report.measured).toLocaleString("ru-RU", {timeZoneName:"short"})+" · "+report.platform+
+  " · Verum "+report.hosts.verum.version+" · SHA-256 "+report.hosts.verum.sha256.slice(0,12)+" · повторов с кэшем "+report.repeats;
+for (const [name,host] of rows) {
+  const tr = el("versions").insertRow();
+  for (const v of [name,host.version,host.sha256]) tr.insertCell().textContent = v;
+  const cost = mode => (median(column(host,"4096"+mode,"repeat","cpu_ms")) -
+                         median(column(host,"16"+mode,"repeat","cpu_ms")))*1e6/9400320;
+  const a = cost("call"), b = cost("inline"), line = el("slope").insertRow();
+  for (const v of [name,fmt(a),fmt(b),fmt(a-b)]) line.insertCell().textContent = v;
+}
+document.querySelector("form").onchange = update;
+update();
+</script>
+</html>

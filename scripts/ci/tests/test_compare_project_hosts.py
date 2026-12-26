@@ -1,4 +1,5 @@
 """Check the application used to separate front-end work from VM costs."""
+import hashlib
 from pathlib import Path
 import subprocess
 import sys
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import compare_project_hosts as app
+import report_project_hosts as dashboard
 
 
 class ProjectHosts(unittest.TestCase):
@@ -125,6 +127,72 @@ class ProjectHosts(unittest.TestCase):
             self.assertNotIn("--jitless", default["command"])
             with patch.object(app.bench, "observe", return_value=({"rc": 0}, b"7658\n", b"")):
                 self.assertFalse(app.run(args)[1])
+
+
+class ProjectReport(unittest.TestCase):
+    def comparison(self):
+        reports = {}
+        for size, inline in dashboard.MATRIX:
+            engines = {}
+            for name in dashboard.ENGINES:
+                samples = []
+                for phase in ("clean", "repeat", "edit", "repeat-edit"):
+                    expected = "2" if phase in ("edit", "repeat-edit") else "1"
+                    row = dict(phase=phase, rc=0, ok=True, cpu_ms=3, process_ms=5,
+                               first_stdout_ms=4, peak_rss_bytes=56)
+                    if name == "verum":
+                        row["route"] = ("ProjectCachedVbc" if phase.startswith("repeat")
+                                        else "ProjectInterpreter")
+                        row["stdout_sha256"] = hashlib.sha256(expected.encode()).hexdigest()
+                    else:
+                        row["stdout"] = expected
+                    samples.append(row)
+                flags = ["--jitless"] if name == "node_jitless" else []
+                engines[name] = dict(version="1", sha256="b" * 64, samples=samples,
+                                     inputs={}, edit={}, command=["exe", *flags, "main.mjs"])
+            reports[size, inline] = dict(schema="verum.project-hosts/1", host="test",
+                                         channels=96, modules=96, stages=24, samples=size,
+                                         stage_evaluations=96 * 24 * size, inline_stages=inline,
+                                         expected_stdout=["1", "2"], hosts=engines)
+        return reports
+
+    def test_snapshot_rejects_mismatched_or_incomplete_measurements(self):
+        for key, value in (("cpu_ms", float("nan")), ("process_ms", -1), ("ok", False),
+                           ("route", "ProjectCachedVbc"), ("stdout_sha256", "-"), ("phase", "edit")):
+            with self.subTest(field=key):
+                matrix = self.comparison()
+                matrix[16, False]["hosts"]["verum"]["samples"][0][key] = value
+                with self.assertRaises(ValueError):
+                    dashboard.snapshot(matrix, "now")
+        matrix = self.comparison()
+        matrix[4096, True]["hosts"]["node_jitless"]["command"].pop(1)
+        with self.assertRaisesRegex(ValueError, "Node"):
+            dashboard.snapshot(matrix, "now")
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            dashboard.snapshot({}, "now")
+
+    def test_refresh_retains_the_previous_snapshot_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "report.html"
+            matrix = self.comparison()
+            when = "2026-12-27T01:00:00+03:00"
+            for case in matrix.values():
+                case["hosts"]["python"]["version"] = "</script><script>bad()"
+            archive = dashboard.publish(target, matrix, when)
+            old = target.read_bytes()
+            self.assertEqual(len(list(archive.glob("*.json"))), 4)
+            self.assertNotIn(b"<script>bad()", old)
+            self.assertNotIn(b"/*RESULTS*/", old)
+            matrix[4096, True]["hosts"]["python"]["sha256"] = "a" * 64
+            with self.assertRaisesRegex(ValueError, "executable"):
+                dashboard.publish(target, matrix, when)
+            self.assertEqual(target.read_bytes(), old)
+            matrix[4096, True]["hosts"]["python"]["sha256"] = "b" * 64
+            matrix[4096, True]["hosts"]["python"]["samples"][0]["cpu_ms"] = 7
+            other = dashboard.publish(target, matrix, when)
+            self.assertNotEqual(archive, other)
+            self.assertEqual((archive / "report.html").read_bytes(), old)
+            self.assertNotEqual(target.read_bytes(), old)
 
 
 if __name__ == "__main__":
