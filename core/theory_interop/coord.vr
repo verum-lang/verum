@@ -93,8 +93,9 @@ public fn verdict_admits(v: TranslationVerdict) -> Bool {
 // Encoding: every ordinal we need to express is below ε_0; concretely
 // the standard six-pack lives below ω·3+1. We use a flat
 // (omega_coefficient, finite_offset) pair which is the canonical Cantor-
-// normal-form prefix at this depth. Comparison is lexicographic and
-// the maximum of two labels is their lexicographic maximum.
+// normal-form prefix at this depth. Both components must be nonnegative.
+// Constructors keep the caller's raw Int values for diagnostics. Invalid
+// pairs have no ordinal order or usable dependency label.
 //
 
 //  ord_zero() = 0
@@ -134,33 +135,51 @@ public fn ord_omega_times_plus(n: Int, k: Int) -> Ordinal {
     Ordinal { omega_coefficient: n, finite_offset: k }
 }
 
-public fn ord_lt(a: Ordinal, b: Ordinal) -> Bool {
+fn valid_ordinal(o: Ordinal) -> Bool {
+    o.omega_coefficient >= 0 && o.finite_offset >= 0
+}
+
+fn pair_lt(a: Ordinal, b: Ordinal) -> Bool {
     if a.omega_coefficient < b.omega_coefficient { return true; }
     if a.omega_coefficient > b.omega_coefficient { return false; }
     a.finite_offset < b.finite_offset
 }
 
+public fn ord_lt(a: Ordinal, b: Ordinal) -> Bool {
+    valid_ordinal(a.clone()) && valid_ordinal(b.clone()) && pair_lt(a, b)
+}
+
+/// Structural equality preserves raw inputs even for invalid pairs.
 public fn ord_eq(a: Ordinal, b: Ordinal) -> Bool {
     a.omega_coefficient == b.omega_coefficient
       && a.finite_offset == b.finite_offset
 }
 
+/// Propagate invalid input even when callers combine ordinals before
+/// constructing a coordinate. Break ties between invalid pairs structurally.
 public fn ord_max(a: Ordinal, b: Ordinal) -> Ordinal {
-    if ord_lt(a.clone(), b.clone()) {
+    let valid_a = valid_ordinal(a.clone());
+    let valid_b = valid_ordinal(b.clone());
+    if valid_a != valid_b {
+        if valid_a { return b; }
+        return a;
+    }
+    if pair_lt(a.clone(), b.clone()) {
         return b;
     }
     a
 }
 
 public fn ord_is_finite(o: Ordinal) -> Bool {
-    o.omega_coefficient == 0
+    valid_ordinal(o.clone()) && o.omega_coefficient == 0
 }
 
 public fn ord_is_transfinite(o: Ordinal) -> Bool {
-    o.omega_coefficient > 0
+    valid_ordinal(o.clone()) && o.omega_coefficient > 0
 }
 
 public fn ord_as_text(o: Ordinal) -> Text {
+    if !valid_ordinal(o.clone()) { return Text.from("invalid"); }
     if o.omega_coefficient == 0 {
         return int_to_text(o.finite_offset);
     }
@@ -264,8 +283,7 @@ public fn coord_origin(c: MsfsCoord) -> MsfsCoordOrigin {
     c.origin
 }
 
-/// Inspect coord_origin when a missing label needs an explanation.
-public fn coord_label(c: MsfsCoord) -> Maybe<MsfsLabel> {
+fn declared_label(c: MsfsCoord) -> Maybe<MsfsLabel> {
     match c.origin {
         Catalogue(o, t) => Maybe.Some(MsfsLabel { ordinal: o, tau: t }),
         MsfsCoordOrigin.Supplied(o, t) => Maybe.Some(MsfsLabel { ordinal: o, tau: t }),
@@ -274,7 +292,20 @@ public fn coord_label(c: MsfsCoord) -> Maybe<MsfsLabel> {
     }
 }
 
+/// Inspect coord_origin when a missing label needs an explanation. A
+/// supplied negative component invalidates the entire (ordinal, tau) label.
+public fn coord_label(c: MsfsCoord) -> Maybe<MsfsLabel> {
+    match declared_label(c) {
+        Maybe.Some(label) => {
+            if !valid_ordinal(label.ordinal.clone()) { return Maybe.None; }
+            Maybe.Some(label)
+        },
+        Maybe.None => Maybe.None,
+    }
+}
+
 fn label_text(o: Ordinal, tau: Bool) -> Text {
+    if !valid_ordinal(o.clone()) { return Text.from("label=invalid"); }
     Text.from("ν=").concat(ord_as_text(o))
         .concat(if tau { ", τ=intensional" } else { ", τ=extensional" })
 }
@@ -289,11 +320,11 @@ public fn coord_as_text(c: MsfsCoord) -> Text {
     c.framework.concat(", source=").concat(description)
 }
 
-/// Compare framework and label values. Catalogue and caller declarations
+/// Compare framework and raw label values. Catalogue and caller declarations
 /// can have equal values. Missing labels compare by the reason for absence.
 public fn coord_eq(a: MsfsCoord, b: MsfsCoord) -> Bool {
     if !a.framework.eq(b.framework) { return false; }
-    match (coord_label(a.clone()), coord_label(b.clone())) {
+    match (declared_label(a.clone()), declared_label(b.clone())) {
         (Maybe.Some(x), Maybe.Some(y)) => ord_eq(x.ordinal, y.ordinal) && x.tau == y.tau,
         (Maybe.None, Maybe.None) => match (a.origin, b.origin) {
             (Unregistered, Unregistered) => true,

@@ -19,13 +19,42 @@ module theory_coordinate_client;
 mount core.action.articulation.{Articulation, articulation_new, raw_actic_articulation};
 mount core.theory_interop.coord.{
     TranslationVerdict, verdict_of, verdict_as_text, verdict_admits,
-    ord_zero, ord_finite, ord_omega, ord_omega_plus, ord_omega_times, ord_omega_times_plus,
+    Ordinal, ord_zero, ord_finite, ord_omega, ord_omega_plus, ord_omega_times, ord_omega_times_plus,
     ord_eq, ord_lt, ord_max, ord_is_finite, ord_is_transfinite, ord_as_text,
     MsfsCoord, MsfsCoordOrigin, msfs_coord, coord_of, coord_origin, coord_label, coord_as_text, coord_eq,
     MsfsTheoremCoord, theorem_coord, theorem_coord_as_text, auto_induced_epsilon_coord,
     coord_framework, dependency_coords, dependency_label,
 };
 mount core.collections.list.List;
+
+fn check_invalid_ordinal(o: Ordinal) {
+    let bad = msfs_coord("x", o.clone(), false);
+    let mut single: List<MsfsCoord> = List.new();
+    single.push(bad.clone());
+    let result = theorem_coord(single);
+    assert(dependency_label(result.clone()).is_none());
+    assert_eq(theorem_coord_as_text(result),
+              "{x, source=supplied, label=invalid}, dependency_max=unknown, minimum_status=unproven");
+    assert(coord_origin(bad.clone()) is MsfsCoordOrigin.Supplied(_, _));
+    assert(coord_label(bad.clone()).is_none());
+    assert(coord_eq(bad.clone(), auto_induced_epsilon_coord(bad.clone())));
+    assert(!coord_eq(bad.clone(), msfs_coord("x", o.clone(), true)));
+    assert(!coord_eq(bad.clone(), msfs_coord("x", ord_zero(), false)));
+
+    // Neither an explicit maximum nor a later declaration can hide bad input.
+    assert(!ord_is_finite(o.clone()));
+    assert(!ord_is_transfinite(o.clone()));
+    assert(!ord_lt(o.clone(), ord_omega_times(9)));
+    assert(!ord_lt(ord_zero(), o.clone()));
+    assert_eq(ord_as_text(o.clone()), "invalid");
+    assert(ord_eq(ord_max(ord_zero(), o.clone()), o.clone()));
+    assert(ord_eq(ord_max(o.clone(), ord_omega_times(9)), o));
+    let mut mixed: List<MsfsCoord> = List.new();
+    mixed.push(msfs_coord("y", ord_omega(), true));
+    mixed.push(bad);
+    mixed.push(msfs_coord("x", ord_zero(), false));
+    assert(dependency_label(theorem_coord(mixed)).is_none());
+}
 
 fn main() -> Int {
     // --- §10.2 verdict thresholds ---------------------------------
@@ -82,6 +111,14 @@ fn main() -> Int {
     assert(ord_as_text(ord_zero()) == "0");
     assert(ord_as_text(ord_omega()) == "ω");
     assert_eq(ord_as_text(ord_omega_times_plus(13, 25)), "ω·13+25");
+    check_invalid_ordinal(ord_finite(-1));
+    check_invalid_ordinal(ord_omega_plus(-1));
+    check_invalid_ordinal(ord_omega_times(-1));
+    check_invalid_ordinal(ord_omega_times_plus(-1, 2));
+    check_invalid_ordinal(ord_omega_times_plus(2, -1));
+    let both = ord_max(ord_finite(-1), ord_omega_times(-1));
+    assert(ord_eq(both.clone(), ord_max(ord_omega_times(-1), ord_finite(-1))));
+    assert(coord_label(msfs_coord("x", both, true)).is_none());
 
     // --- §10.4 MSFS coordinate per articulation -------------------
     let lurie: Articulation = articulation_new(
