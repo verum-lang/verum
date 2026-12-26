@@ -313,6 +313,12 @@ jobs:
         timeout-minutes: 5
         run: cargo test --locked -p verum_source_proof
 
+      - name: Proof replay identity and finite support diagnostics
+        timeout-minutes: 2
+        run: |
+          python3 -B scripts/ci/tests/test_check_gst_replay.py
+          python3 -B scripts/ci/tests/test_check_gst_grounding.py
+
       # verum_codegen + verum_integration_tests tier: measured green
       # locally 2026-08-07 (85 tests across 7 targets, 12.5s wall).
       #
