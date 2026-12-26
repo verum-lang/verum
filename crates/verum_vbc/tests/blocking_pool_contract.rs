@@ -375,3 +375,39 @@ fn pool_dispatch_validates_the_async_entry_signature_and_rejects_borrowed_captur
     assert!(matches!(execute(compiled(&[&protocols, &pool, &app])),
         Err(InterpreterError::Panic { message }) if message == verum_vbc::intrinsics::registry::PoolOperation::CAPTURE_REFUSAL));
 }
+
+#[test]
+fn global_dispatch_checks_the_actual_entry_before_scheduling() {
+    use verum_vbc::Value;
+    for (intrinsic, mode) in [
+        ("pool_global_dispatch", ""),
+        ("pool_global_dispatch_async", "async "),
+    ] {
+        let app = parse(&format!(
+            r#"
+            module app;
+            @intrinsic("{intrinsic}") fn dispatch(entry: {mode}fn(Int), packet: Int);
+            {mode}fn valid(n: Int) {{ }}
+            {mode}fn invalid(a: Int, b: Int) {{ }}
+            fn probe(entry: {mode}fn(Int)) -> Int {{ dispatch(entry, 37); 73 }}
+        "#
+        ));
+        for callee in ["app.valid", "app.invalid"] {
+            let module = compiled(&[&app]);
+            let probe = module.find_function_by_name("app.probe").unwrap();
+            let entry = module.find_function_by_name(callee).unwrap();
+            let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+            vm.state.tasks.enable_diagnostics(4).unwrap();
+            let result = vm.execute_function_with_args(probe, &[Value::from_function(entry)]);
+            if callee == "app.valid" {
+                assert_eq!(result.unwrap().as_i64(), 73);
+            } else {
+                assert!(
+                    matches!(&result,Err(InterpreterError::InvalidOperand {message}) if message.starts_with("CallClosure argument count mismatch")),
+                    "{intrinsic}: {result:?}"
+                );
+                assert!(vm.state.tasks.diagnostics_report().unwrap().rows.is_empty());
+            }
+        }
+    }
+}

@@ -907,6 +907,34 @@ pub(crate) fn synchronous_callable(state: &InterpreterState, value: Value) -> In
     Ok((FunctionId(function), count as usize))
 }
 
+/// The descriptor counts a hidden environment parameter. The VM materializes
+/// its captures in the prefix instead, even when that prefix is empty.
+fn check_closure_frame(
+    function: &crate::module::FunctionDescriptor,
+    captures: usize,
+    supplied: usize,
+) -> InterpreterResult<()> {
+    function.validate_closure_environment(captures)
+        .map_err(|message| InterpreterError::InvalidOperand { message: message.into_string() })?;
+    if function.callable_parameter_count() != Some(supplied) {
+        return Err(InterpreterError::InvalidOperand {
+            message: format!(
+                "CallClosure argument count mismatch for {:?}: {} declared parameters, environment slot {}, {supplied} supplied",
+                function.id, function.params.len(), function.closure_capture_count.is_some()
+            ),
+        });
+    }
+    if captures.saturating_add(supplied) > usize::from(function.register_count) {
+        return Err(InterpreterError::InvalidOperand {
+            message: format!(
+                "CallClosure frame for {:?} has {} registers for {captures} captures and {supplied} arguments",
+                function.id, function.register_count
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Call a closure synchronously, returning its result.
 /// Sets up a call frame for the closure and runs a nested dispatch loop.
 pub(crate) fn call_closure_sync(
@@ -915,18 +943,17 @@ pub(crate) fn call_closure_sync(
     args: &[Value],
 ) -> InterpreterResult<Value> {
     let (func_id, capture_count) = synchronous_callable(state, closure_val)?;
-    if closure_val.is_func_ref() {
-        state.closure_generic_witnesses(closure_val, func_id)?;
-        return call_function_sync(state, func_id, args);
-    }
-    let base_ptr = closure_val.as_ptr::<u8>();
     let func = state
         .module
         .get_function(func_id)
         .ok_or(InterpreterError::FunctionNotFound(func_id))?;
-
+    check_closure_frame(func, capture_count, args.len())?;
     let reg_count = func.register_count;
     let witnesses = state.closure_generic_witnesses(closure_val, func_id)?;
+    if closure_val.is_func_ref() {
+        return call_function_sync(state, func_id, args);
+    }
+    let base_ptr = closure_val.as_ptr::<u8>();
     run_sync_frame(state, func_id, reg_count, |state, base| {
         if !witnesses.is_empty() { state.call_stack.set_generic_witnesses(witnesses); }
         // The common callable validator checked the capture prefix bounds.

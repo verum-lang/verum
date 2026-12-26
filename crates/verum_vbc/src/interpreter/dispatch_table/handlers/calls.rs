@@ -1041,13 +1041,36 @@ pub(in super::super) fn handle_call_closure(
     let closure_reg = read_reg(state)?;
     let args_start = read_reg(state)?;
     let arg_count = read_u8(state)?;
-    call_closure(state, dst, closure_reg, args_start, arg_count, &[])
+    call_closure(state, dst, closure_reg, args_start, arg_count, None)
 }
 
-pub(super) fn call_closure(state: &mut InterpreterState, dst: Reg, closure_reg: Reg, args_start: Reg, arg_count: u8, invocation: &[crate::TypeRef])
+pub(super) fn call_closure(state: &mut InterpreterState, dst: Reg, closure_reg: Reg, args_start: Reg, arg_count: u8, signature: Option<&crate::TypeRef>)
     -> InterpreterResult<DispatchResult>
 {
+    let frame = state.call_stack.current().ok_or(InterpreterError::StackUnderflow)?;
+    let frame_size = frame.reg_count;
+    for reg in [dst, closure_reg] {
+        if reg.0 >= frame_size {
+            return Err(InterpreterError::InvalidRegister { reg, frame_size });
+        }
+    }
+    if arg_count != 0 {
+        let last = args_start.0.saturating_add(u16::from(arg_count) - 1);
+        if last >= frame_size {
+            return Err(InterpreterError::InvalidRegister { reg: Reg(last), frame_size });
+        }
+    }
+    let caller_base = frame.reg_base;
+    if caller_base as usize + usize::from(frame_size) != state.registers.top() {
+        return Err(InterpreterError::InvalidOperand {
+            message: "CallClosure caller frame does not match the active register window".into(),
+        });
+    }
     let closure_val = state.get_reg(closure_reg);
+    let invocation = match signature {
+        Some(ty) => state.heap.validate_callable_call(&state.module, closure_val, ty)?,
+        None => verum_common::List::new(),
+    };
 
     // Extract function ID and captures from closure object.
     // Closure layout: [ObjectHeader][func_id:u32][capture_count:u32][captures:Value...]
@@ -1102,72 +1125,61 @@ pub(super) fn call_closure(state: &mut InterpreterState, dst: Reg, closure_reg: 
         .get_function(func_id)
         .ok_or(InterpreterError::FunctionNotFound(func_id))?;
 
-    let reg_count = func.register_count;
-    let intrinsic_stub = func.requires_intrinsic_implementation();
-    func.validate_closure_environment(capture_count)
-        .map_err(|message| InterpreterError::InvalidOperand { message: message.into_string() })?;
-    if intrinsic_stub {
+    let func = if func.requires_intrinsic_implementation() {
+        func.validate_closure_environment(capture_count)
+            .map_err(|message| InterpreterError::InvalidOperand { message: message.into_string() })?;
         if capture_count != 0 {
             return Err(InterpreterError::InvalidBytecode {
                 pc: state.pc() as usize,
                 message: "an intrinsic declaration cannot receive a captured environment".into(),
             });
         }
-        let caller_base = state.reg_base();
         if let Some(result) = try_dispatch_intrinsic_function(
             state, func_id, dst, args_start, arg_count, caller_base,
         )? {
             state.set_reg(dst, result);
             return Ok(DispatchResult::Continue);
         }
-    }
-    let witnesses = state.closure_invocation_witnesses(closure_val, func_id, invocation)?;
+        state.module.get_function(func_id)
+            .ok_or(InterpreterError::FunctionNotFound(func_id))?
+    } else {
+        func
+    };
+    // Intrinsics do not enter a bytecode frame. Any remaining target must
+    // fit both its declared parameter list and the actual VM slot layout.
+    super::super::check_closure_frame(func, capture_count, usize::from(arg_count))?;
+    let reg_count = func.register_count;
+    let witnesses = state.closure_invocation_witnesses(closure_val, func_id, &invocation)?;
     let return_pc = state.pc();
-    let caller_base = state.reg_base();
 
-    // Collect argument values before pushing frame
-    let mut arg_values = Vec::with_capacity(arg_count as usize);
-    for i in 0..arg_count as u16 {
-        arg_values.push(state.registers.get(caller_base, Reg(args_start.0 + i)));
-    }
-
-    // Collect captured values via the canonical helper.  The
-    // FuncRef fallback path has zero captures by construction, so
-    // skip when `base_ptr_opt` is `None`.
-    let mut capture_values = Vec::with_capacity(capture_count);
-    if let Some(base_ptr) = base_ptr_opt {
-        unsafe {
-            for i in 0..capture_count {
-                capture_values.push(std::ptr::read(
-                    super::super::super::heap::closure_captures_ptr(base_ptr, i),
-                ));
-            }
-        }
-    }
-
-    // Push new frame
     let new_base = state
         .call_stack
         .push_frame(func_id, reg_count, return_pc, dst)?;
-    state.registers.push_frame(reg_count);
+    if let Err(new_top) = state.registers.try_push_frame(reg_count) {
+        state.call_stack.pop_frame()?;
+        return Err(InterpreterError::StackOverflow {
+            depth: new_top, max_depth: crate::interpreter::registers::MAX_SIZE,
+        });
+    }
     if !witnesses.is_empty() { state.call_stack.set_generic_witnesses(witnesses); }
 
-    // Copy captured values first (they go before parameters in the closure's register layout)
-    for (i, val) in capture_values.into_iter().enumerate() {
-        state.registers.set(new_base, Reg(i as u16), val);
+    if let Some(base_ptr) = base_ptr_opt {
+        for i in 0..capture_count {
+            // SAFETY: closure_invocation_witnesses checked the complete capture
+            // prefix. Frame growth moves registers only, never the heap object.
+            let value = unsafe { super::super::super::heap::closure_captures_ptr(base_ptr, i).read() };
+            state.registers.set(new_base, Reg(i as u16), value);
+        }
     }
 
-    // Copy arguments after captures
-    for (i, val) in arg_values.into_iter().enumerate() {
-        let dst_reg = Reg((capture_count + i) as u16);
+    // Caller slots precede the new frame. Read by index after growth so no
+    // borrow or pointer into a potentially relocated register file survives.
+    for i in 0..u16::from(arg_count) {
+        let src = Reg(args_start.0 + i);
+        let dst_reg = Reg(capture_count as u16 + i);
+        let val = state.registers.get(caller_base, src);
         state.registers.set(new_base, dst_reg, val);
-        propagate_arg(
-            state,
-            caller_base,
-            Reg(args_start.0 + i as u16),
-            new_base,
-            dst_reg,
-        );
+        propagate_arg(state, caller_base, src, new_base, dst_reg);
     }
 
     // Jump to function start
@@ -1632,6 +1644,11 @@ fn execute_pool_operation(
             let argument = operand(state, index + 1);
             integer(argument)?;
             if matches!(op, PoolOperation::GlobalDispatch | PoolOperation::GlobalDispatchAsync) {
+                // The queue stores a function id and loses the callable carrier.
+                // Check the exact closure contract before publishing the task.
+                let descriptor = state.module.get_function(entry)
+                    .ok_or(InterpreterError::FunctionNotFound(entry))?;
+                super::super::check_closure_frame(descriptor, captures, 1)?;
                 let witnesses = state.closure_generic_witnesses(function, entry)?;
                 let call = crate::interpreter::state::SpawnCall { witnesses, ..Default::default() };
                 let task = state.tasks.spawn_function(entry, vec![argument], Vec::new(), call);

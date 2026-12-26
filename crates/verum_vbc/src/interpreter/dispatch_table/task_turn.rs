@@ -81,12 +81,14 @@ fn begin_task(
     } else {
         (function, 0, call.witnesses)
     };
-    let register_count = state
+    let descriptor = state
         .module
         .get_function(function)
-        .ok_or(InterpreterError::FunctionNotFound(function))?
-        .register_count;
-    if captures + args.len() > usize::from(register_count) {
+        .ok_or(InterpreterError::FunctionNotFound(function))?;
+    let register_count = descriptor.register_count;
+    if closure.is_some() {
+        super::check_closure_frame(descriptor, captures, args.len())?;
+    } else if args.len() > usize::from(register_count) {
         return Err(InterpreterError::InvalidBytecode {
             pc: 0,
             message: "spawned arguments exceed the task frame".into(),
@@ -115,7 +117,8 @@ fn begin_task(
     }
     if let Some(value) = closure {
         for i in 0..captures {
-            // SAFETY: synchronous_callable validated the allocation and capture prefix.
+            // SAFETY: synchronous_callable verified the live allocation and
+            // closure_generic_witnesses checked the bounds of its capture prefix.
             let capture = unsafe {
                 std::ptr::read(super::super::heap::closure_captures_ptr(value.as_ptr(), i))
             };

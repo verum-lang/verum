@@ -202,3 +202,66 @@ fn nested_task_awaits_use_a_work_queue_on_an_ordinary_thread_stack() {
     }
     check_both(module, entry, 73);
 }
+
+#[test]
+fn deferred_closure_arity_is_checked_before_the_child_enters() {
+    use verum_common::runtime_diagnostics::AsyncTaskStatus;
+    use verum_vbc::Value;
+
+    for required in [0, 1] {
+        let mut module = VbcModule::new("deferred-arity".into());
+        let driver = add(
+            &mut module,
+            "driver",
+            &[],
+            1,
+            &[
+                I::AsyncYield,
+                I::LoadI {
+                    dst: Reg(0),
+                    value: 11,
+                },
+                I::Ret { value: Reg(0) },
+            ],
+        );
+        let entry = add(
+            &mut module,
+            "entry",
+            &[int()][..required],
+            1,
+            &[
+                I::LoadI {
+                    dst: Reg(0),
+                    value: 73,
+                },
+                I::Ret { value: Reg(0) },
+            ],
+        );
+        module.header.function_table_count = module.functions.len() as u32;
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.state.tasks.enable_diagnostics(4).unwrap();
+        let id = vm
+            .state
+            .tasks
+            .spawn_closure_deferred(Value::from_function(entry));
+        // A detached failure belongs to the child. Yield returns to the parent.
+        assert_eq!(vm.execute_function(driver).unwrap().as_i64(), 11);
+        let report = vm.state.tasks.diagnostics_report().unwrap();
+        assert!(report.validate());
+        let row = &report.rows[0];
+        assert_eq!(row.task_id, id.0);
+        if required == 0 {
+            assert!(row.entered);
+            assert_eq!(vm.state.tasks.get(id).unwrap().result.unwrap().as_i64(), 73);
+        } else {
+            assert_eq!(row.status, AsyncTaskStatus::Failed);
+            assert!(!row.entered);
+            assert!(
+                row.error
+                    .as_deref()
+                    .unwrap()
+                    .contains("CallClosure argument count mismatch")
+            );
+        }
+    }
+}
