@@ -25,6 +25,7 @@ use task_pages::RegisterPages;
 
 use crate::instruction::{Reg, RegRange};
 use crate::value::Value;
+use super::env_flags::{self, Flag};
 
 /// Default initial capacity for register file.
 const INITIAL_CAPACITY: usize = 1024;
@@ -98,6 +99,12 @@ pub struct RegisterFile {
     /// physical slot while each runnable has its own logical call stack.
     pages: Option<RegisterPages>,
 
+    /// A successful ordinary write or call can establish that logical slots
+    /// are physical slots, no native cell shadows a value, and the process
+    /// write trap is off. Revoke before adding a cell or switching tasks.
+    /// False is conservative, including before the first lazy flag lookup.
+    direct_access: bool,
+
     /// Global epoch counter for this register file.
     /// Incremented when any slot's generation overflows.
     global_epoch: u64,
@@ -128,6 +135,7 @@ impl RegisterFile {
             slot_epochs: vec![0u16; capacity],
             top: 0,
             pages: None,
+            direct_access: false,
             global_epoch: 0,
         }
     }
@@ -185,6 +193,17 @@ impl RegisterFile {
         }
     }
 
+    #[inline]
+    fn flat_slots(&self) -> bool {
+        self.pages.is_none() && self.native_scalars.is_empty()
+    }
+
+    #[inline(always)]
+    fn direct_access(&self) -> bool {
+        debug_assert!(!self.direct_access || self.flat_slots());
+        self.direct_access
+    }
+
     /// Seed a direct call in already allocated, contiguous storage. Return
     /// false without changing the file if ordinary per-slot access is needed.
     #[inline]
@@ -197,13 +216,12 @@ impl RegisterFile {
     ) -> bool {
         let supplied = usize::from(args.count);
         let new_top = self.top + usize::from(count);
-        if self.pages.is_some()
-            || !self.native_scalars.is_empty()
-            || callee as usize != self.top
+        if callee as usize != self.top
             || caller > callee
             || supplied > usize::from(count)
             || new_top > self.registers.len().min(MAX_SIZE)
-            || crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TrapSelfref)
+            || (!self.direct_access()
+                && (!self.flat_slots() || env_flags::is_set(Flag::TrapSelfref)))
         {
             return false;
         }
@@ -230,6 +248,7 @@ impl RegisterFile {
             self.initialize_flat_frame(new_top, supplied);
         }
         self.top = new_top;
+        self.direct_access = true;
         true
     }
 
@@ -307,6 +326,7 @@ impl RegisterFile {
     }
 
     pub(super) fn switch_task(&mut self, next: &mut TaskRegisters) {
+        self.direct_access = false;
         let pages = self.pages.get_or_insert_with(|| RegisterPages::from_root(self.top));
         std::mem::swap(&mut pages.active, &mut next.pages);
         std::mem::swap(&mut self.top, &mut next.top);
@@ -336,6 +356,16 @@ impl RegisterFile {
     #[inline(always)]
     pub fn get(&self, base: u32, reg: Reg) -> Value {
         let logical = base + u32::from(reg.0);
+        if self.direct_access() {
+            return self.registers.get(logical as usize)
+                .copied()
+                .unwrap_or_else(Value::unit);
+        }
+        self.get_mapped(logical)
+    }
+
+    #[inline(never)]
+    fn get_mapped(&self, logical: u32) -> Value {
         if self.pages.is_some() && logical as usize >= self.top { return Value::unit(); }
         let idx = self.physical_slot(logical) as usize;
         if idx >= self.registers.len() {
@@ -350,6 +380,17 @@ impl RegisterFile {
     #[inline(always)]
     pub fn set(&mut self, base: u32, reg: Reg, value: Value) {
         let logical = base + u32::from(reg.0);
+        if self.direct_access() {
+            if let Some(slot) = self.registers.get_mut(logical as usize) {
+                *slot = value;
+            }
+            return;
+        }
+        self.set_mapped(logical, base, reg, value);
+    }
+
+    #[inline(never)]
+    fn set_mapped(&mut self, logical: u32, base: u32, reg: Reg, value: Value) {
         if self.pages.is_some() && logical as usize >= self.top { return; }
         let idx = self.physical_slot(logical) as usize;
         if idx >= self.registers.len() {
@@ -361,9 +402,8 @@ impl RegisterFile {
         // corruption that (pre-guard) recursed primitive dispatch to a
         // process-killing SIGBUS. `VERUM_TRAP_SELFREF=1` prints the
         // write site with a native backtrace and keeps running.
-        if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TrapSelfref)
-            && value.is_int()
-        {
+        let trace = env_flags::is_set(Flag::TrapSelfref);
+        if trace && value.is_int() {
             let encoded = value.as_i64();
             if encoded < -1 {
                 let raw = -(encoded + 1);
@@ -384,6 +424,8 @@ impl RegisterFile {
         }
         self.scalar_write(idx, value);
         self.registers[idx] = value;
+        // An incompatible write can retire the last native scalar.
+        self.direct_access = !trace && self.flat_slots();
     }
 
     /// Gets a register value without bounds checking.
@@ -519,6 +561,7 @@ impl RegisterFile {
         if !self.native_scalars.contains_key(&index) {
             let cell = native_scalar::NativeScalarCell::new(kind, width, self.registers[index as usize])?;
             let addr = cell.address() as usize;
+            self.direct_access = false;
             self.native_scalars.insert(index, cell);
             self.record_live_scalar_address(addr, kind, width);
         }
@@ -676,6 +719,7 @@ impl RegisterFile {
             }
         }
         self.pages = None;
+        self.direct_access = false;
     }
 
     /// Copies registers from one range to another.

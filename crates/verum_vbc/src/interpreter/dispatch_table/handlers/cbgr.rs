@@ -1460,6 +1460,13 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
         }
     })?;
     let value = state.get_reg(src);
+    // Both walks charge their own root, then immediately skip it in this
+    // case. Keep witness/plan errors even on a vacant slot and preserve the
+    // zero-budget refusal. No callback can replace a pending exception.
+    if state.config.typed_copy_limits.max_work != 0 && empty_drop(value, &plan) {
+        retire_typed_slot(state, src);
+        return Ok(DispatchResult::Continue);
+    }
     validate_typed_drop(state, value, &plan)?;
     // Consume the owner before a destructor can reenter the interpreter.
     retire_typed_slot(state, src);
@@ -1476,11 +1483,16 @@ pub(super) fn retire_typed_slot(state: &mut InterpreterState, src: Reg) {
     state.registers.bump_generation(state.registers.physical_slot(state.reg_base() + u32::from(src.0)));
 }
 
+#[inline]
+fn empty_drop(value: Value, plan: &crate::drop_plan::DropPlan) -> bool {
+    value.is_unit() || matches!(plan, crate::drop_plan::DropPlan::Ignore)
+}
+
 fn typed_drop_fields<'a>(state: &InterpreterState, value: Value, plan: &'a crate::drop_plan::DropPlan)
     -> InterpreterResult<Option<(*mut Value, &'a [crate::drop_plan::DropPlan])>>
 {
     use crate::drop_plan::DropPlan;
-    if value.is_unit() || matches!(plan, DropPlan::Ignore) { return Ok(None); }
+    if empty_drop(value, plan) { return Ok(None); }
     if matches!(plan, DropPlan::Glue { .. })
         && super::list_storage::OwnedElements::resolve(state, value, plan)?.is_some()
     {
@@ -1628,7 +1640,7 @@ pub(super) fn validate_typed_drop(state: &InterpreterState, value: Value, plan: 
     let mut callables = verum_common::Set::new();
     push_drop_work(&mut work, DropWork::Value(value, plan.clone()), &mut budget)?;
     while let Some(DropWork::Value(value, plan)) = work.pop() {
-        if value.is_unit() || matches!(plan, DropPlan::Ignore) { continue; }
+        if empty_drop(value, &plan) { continue; }
         if let DropPlan::Callable { signature } = &plan {
             if let Some(owner) = state.heap.validate_callable(&state.module, value, signature)? {
                 // Multiple handles share one environment. Its capture storage
@@ -1779,7 +1791,7 @@ fn execute_drop_plan(
                 continue;
             }
         };
-        if value.is_unit() || matches!(plan, DropPlan::Ignore) { continue; }
+        if empty_drop(value, &plan) { continue; }
         if matches!(plan, DropPlan::TensorStorage) {
             let owner = state.heap.tensor_owner(value)?;
             // SAFETY: this slot transfers the validated tensor lease to its destructor.

@@ -5,9 +5,12 @@
 use super::cbgr::{handle_drop_ref, handle_drop_typed};
 use super::cbgr_helpers::encode_cbgr_ref;
 use super::ffi_extended::{cbgr_user_allocate, cbgr_user_deallocate};
-use crate::interpreter::{heap, state::InterpreterState};
+use crate::interpreter::{
+    InterpreterError, heap,
+    state::{InterpreterState, PendingException},
+};
 use crate::module::{FunctionDescriptor, VbcModule};
-use crate::types::TypeId;
+use crate::types::{CbgrTier, Mutability, TypeId, TypeParamDescriptor, TypeParamId, TypeRef};
 use crate::{FunctionId, Reg, Value};
 use std::sync::Arc;
 use verum_common::List;
@@ -106,18 +109,13 @@ impl Fixture {
         handle_drop_ref(&mut self.state).expect("DropRef");
     }
 
-    fn drop_typed_reference(&mut self, value: Value) {
-        use crate::types::{CbgrTier, Mutability, TypeRef};
+    fn prepare_typed_drop(&mut self, value: Value, type_ref: TypeRef) {
         let module = Arc::make_mut(&mut self.state.module);
         module.bytecode.clear();
         crate::bytecode::encode_instruction(
             &crate::instruction::Instruction::DropTyped {
                 src: Reg(0),
-                type_ref: TypeRef::Reference {
-                    inner: Box::new(TypeRef::Concrete(TypeId::INT)),
-                    mutability: Mutability::Immutable,
-                    tier: CbgrTier::Tier0,
-                },
+                type_ref,
             },
             &mut module.bytecode,
         );
@@ -125,6 +123,10 @@ impl Fixture {
         self.state.set_reg(Reg(0), value);
         // The dispatcher has consumed Extended + DropTyped before this handler.
         self.state.set_pc(2);
+    }
+
+    fn drop_typed_reference(&mut self, value: Value) {
+        self.prepare_typed_drop(value, reference_type());
         handle_drop_typed(&mut self.state).expect("declared reference cleanup");
     }
 
@@ -133,6 +135,106 @@ impl Fixture {
             self.state.get_reg(Reg(0)).is_unit(),
             self.state.registers.get_generation(0),
         )
+    }
+}
+
+fn reference_type() -> TypeRef {
+    TypeRef::reference(TypeRef::Concrete(TypeId::INT), Mutability::Immutable, CbgrTier::Tier0)
+}
+
+fn prepare_generic_drop(value: Value, witness: Option<TypeRef>, work: usize) -> Fixture {
+    let mut fixture = Fixture::new();
+    let id = TypeParamId(7);
+    fixture.prepare_typed_drop(value, TypeRef::Generic(id));
+    let state = &mut fixture.state;
+    let function = &mut Arc::make_mut(&mut state.module).functions[0];
+    function.is_generic = true;
+    function.type_params.push(TypeParamDescriptor { id, ..Default::default() });
+    if let Some(ty) = witness {
+        state.call_stack.set_generic_witnesses(Box::new([ty]));
+    }
+    state.config.typed_copy_limits.max_work = work;
+    state.current_exception = Some(PendingException::Thrown(Value::from_i64(73)));
+    fixture
+}
+
+#[test]
+fn resolved_ignore_and_vacant_owner_charge_one_root_and_preserve_the_outer_throw() {
+    for (witness, value) in [
+        (TypeRef::Concrete(TypeId::INT), Value::from_i64(41)),
+        (reference_type(), Value::cbgr_regref(1, 2, false)),
+        (TypeRef::Concrete(TypeId::TEXT), Value::unit()),
+    ] {
+        for work in [0, 1] {
+            let mut fixture = prepare_generic_drop(value, Some(witness.clone()), work);
+            let state = &mut fixture.state;
+            let generation = state.registers.get_generation(0);
+            let sibling = state.registers.get_generation(1);
+            let result = handle_drop_typed(state);
+            assert_eq!(state.pc() as usize, state.module.bytecode.len());
+            assert!(matches!(&state.current_exception, Some(PendingException::Thrown(v))
+                if v.try_as_i64() == Some(73)));
+            assert_eq!(state.registers.get_generation(1), sibling);
+            if work == 0 {
+                assert!(matches!(result, Err(InterpreterError::InvalidOperand { message })
+                    if message == "typed destruction exceeds its runtime work budget"));
+                assert_eq!(state.get_reg(Reg(0)).to_bits(), value.to_bits());
+                assert_eq!(state.registers.get_generation(0), generation);
+            } else {
+                assert!(matches!(result.unwrap(), super::super::DispatchResult::Continue));
+                assert_eq!(fixture.cleanup_state(), (true, generation + 1));
+            }
+        }
+    }
+    // A lexical reference has never needed a walk or its root budget.
+    let mut fixture = Fixture::new();
+    fixture.state.config.typed_copy_limits.max_work = 0;
+    let generation = fixture.state.registers.get_generation(0);
+    fixture.drop_typed_reference(Value::cbgr_regref(1, 2, false));
+    assert_eq!(fixture.cleanup_state(), (true, generation + 1));
+}
+
+#[test]
+fn a_vacant_slot_still_needs_a_witness_and_a_register_borrow_is_not_vacant() {
+    for (value, witness, cause) in [
+        (Value::unit(), None, "unresolved declaration witnesses"),
+        (Value::cbgr_regref(1, 2, true), Some(TypeRef::Concrete(TypeId::TEXT)),
+            "Text requires a live record allocation"),
+    ] {
+        let mut fixture = prepare_generic_drop(value, witness, 1);
+        let state = &mut fixture.state;
+        let generation = state.registers.get_generation(0);
+        let result = handle_drop_typed(state);
+        assert!(matches!(result, Err(InterpreterError::InvalidOperand { ref message })
+            if message.contains(cause)), "{result:?}");
+        assert_eq!(state.pc() as usize, state.module.bytecode.len());
+        assert_eq!(state.registers.get_generation(0), generation);
+        assert_eq!(state.get_reg(Reg(0)).to_bits(), value.to_bits());
+    }
+}
+
+#[test]
+fn an_owned_tuple_of_immediates_still_charges_its_field_and_releases_the_owner() {
+    for work in [2, 3] {
+        let mut fixture = Fixture::new();
+        let object = fixture.object(TypeId::TUPLE, &[Value::from_i64(42)]);
+        let value = Value::from_ptr(object.as_ptr());
+        fixture.prepare_typed_drop(value, TypeRef::Tuple(vec![TypeRef::Concrete(TypeId::INT)]));
+        let state = &mut fixture.state;
+        state.config.typed_copy_limits.max_work = work;
+        let generation = state.registers.get_generation(0);
+        let result = handle_drop_typed(state);
+        if work == 2 {
+            assert!(matches!(result, Err(InterpreterError::InvalidOperand { message })
+                if message == "typed destruction exceeds its runtime work budget"));
+            assert_eq!(state.get_reg(Reg(0)).to_bits(), value.to_bits());
+            assert_eq!(state.registers.get_generation(0), generation);
+            assert!(state.heap.contains(object.as_ptr()));
+        } else {
+            result.expect("root, release and field");
+            assert!(!state.heap.contains(object.as_ptr()));
+            assert_eq!(fixture.cleanup_state(), (true, generation + 1));
+        }
     }
 }
 
