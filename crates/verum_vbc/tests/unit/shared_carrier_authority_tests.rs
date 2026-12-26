@@ -265,11 +265,13 @@ fn short_shared_carrier_is_refused_before_reading_its_pointer_field() {
     for size in 0..VALUE_BYTES {
         let (mut padded, _) = fixture.shared(Value::from_i64(77));
         let allocated_size = padded.header().size;
-        padded.header_mut().size = size as u32;
+        // SAFETY: exclusive fixture access only narrows the declared extent.
+        unsafe { padded.header_mut() }.size = size as u32;
         // The physical allocation remains padded, so old code can read slot0
         // safely. Restore allocation geometry before any assertion or drop.
         let result = shared_inner_cell_result(&fixture.state, padded.as_ptr().cast());
-        padded.header_mut().size = allocated_size;
+        // SAFETY: the read has ended and the full allocation remains initialized.
+        unsafe { padded.header_mut() }.size = allocated_size;
         assert!(
             result.is_err(),
             "declared carrier payload is only {size} bytes"
@@ -290,9 +292,11 @@ fn invalid_shared_header_cannot_authorize_a_live_inner_extent() {
     let mut fixture = Fixture::new();
     let (mut carrier, _) = fixture.shared(Value::from_i64(77));
     let flags = carrier.header().flags;
-    carrier.header_mut().flags.insert(heap::ObjectFlags::FREED);
+    // SAFETY: exclusively mark the live fixture unavailable without retiring it.
+    unsafe { carrier.header_mut() }.flags.insert(heap::ObjectFlags::FREED);
     let result = shared_inner_cell_result(&fixture.state, carrier.as_ptr().cast());
-    carrier.header_mut().flags = flags;
+    // SAFETY: the lookup retained no header borrow and the carrier is still live.
+    unsafe { carrier.header_mut() }.flags = flags;
     assert!(
         result.is_err(),
         "invalid carrier must not authorize its pointer field"

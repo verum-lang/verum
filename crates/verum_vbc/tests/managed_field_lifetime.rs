@@ -628,18 +628,22 @@ fn fat_record_snapshots_are_validated_before_projection_or_field_access() {
             call(&mut vm, "read", reference).unwrap().try_as_i64(),
             Some(99)
         );
-        object.header_mut().set_capabilities(Capabilities::READ_ONLY.0);
+        // SAFETY: the VM is idle. Its live owner exclusively revokes writes.
+        unsafe { object.header_mut() }.set_capabilities(Capabilities::READ_ONLY.0);
         let error = call(&mut vm, "update", reference)
             .expect_err("a live owner can revoke write authority from an older snapshot");
         assert!(matches!(error, InterpreterError::CapabilityDenied { .. }), "{error}");
         assert_eq!(call(&mut vm, "read", reference).unwrap().try_as_i64(), Some(99));
-        object.header_mut().set_capabilities(0);
+        // SAFETY: no header borrow survives the call. Revoke all access.
+        unsafe { object.header_mut() }.set_capabilities(0);
         for operation in ["field", "read", "update"] {
             let error = call(&mut vm, operation, reference)
                 .expect_err("current owner capability revocation is not a fresh ticket");
             assert!(matches!(error, InterpreterError::CapabilityDenied { .. }), "{error}");
         }
-        object.header_mut().set_capabilities(Capabilities::FULL.0);
+        // SAFETY: exclusive access to the same live allocation immediately
+        // before retirement. No snapshot is used until the owner is gone.
+        unsafe { object.header_mut() }.set_capabilities(Capabilities::FULL.0);
         // SAFETY: retire the allocation; subsequent probes must use membership
         // authority and must not inspect this released header.
         unsafe {

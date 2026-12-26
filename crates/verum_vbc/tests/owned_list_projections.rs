@@ -623,10 +623,13 @@ fn owner_snapshot_drift_is_refused_while_the_allocation_remains_live() {
         let mut vm = fixture();
         let (mut owner, _) = list(&mut vm, false);
         let span = full(&mut vm, &owner, true);
+        // SAFETY: exclusive access to the live owner's header between calls.
+        // Advancing either component invalidates the only issued snapshot.
+        let header = unsafe { owner.header_mut() };
         if change_epoch {
-            owner.header_mut().epoch += 1;
+            header.epoch += 1;
         } else {
-            owner.header_mut().generation += 1;
+            header.generation += 1;
         }
         stale(call(&mut vm, "get", &[span, Value::from_i64(0)]).unwrap_err());
     }

@@ -405,7 +405,8 @@ fn copies_keep_only_representation_and_work_through_register_references() {
         } else {
             interpreter.state.heap.alloc(TypeId(HIGH), 16).unwrap()
         };
-        original.header_mut().flags |= ObjectFlags::BORROWED | ObjectFlags::MARKED;
+        // SAFETY: fresh exclusive owner. These state bits leave the layout intact.
+        unsafe { original.header_mut() }.flags |= ObjectFlags::BORROWED | ObjectFlags::MARKED;
         let value = Value::from_ptr(original.as_ptr().cast::<u8>());
         let cloned = interpreter
             .execute_function_with_args(FunctionId(0), &[value])
@@ -515,7 +516,9 @@ fn malformed_variant_prefix_and_payload_are_rejected_by_all_field_doors() {
                 .alloc_variant(TypeId(HIGH), 0, 0)
                 .unwrap();
             if short_prefix {
-                object.header_mut().size = 4;
+                // SAFETY: exclusively narrow the declared extent of a fresh
+                // allocation with a full eight-byte initialized prefix.
+                unsafe { object.header_mut() }.size = 4;
             } else {
                 unsafe {
                     *object.data_ptr().cast::<u32>().add(1) = 2;
@@ -535,8 +538,9 @@ fn malformed_variant_prefix_and_payload_are_rejected_by_all_field_doors() {
                 }),
                 "{error}"
             );
-            // Restore the allocation's real extent before Heap deallocation.
-            object.header_mut().size = 8;
+            // SAFETY: the rejected access retained no header borrow. Restore
+            // the full initialized extent before heap deallocation.
+            unsafe { object.header_mut() }.size = 8;
         }
     }
 }

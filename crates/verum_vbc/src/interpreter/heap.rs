@@ -4,7 +4,7 @@
 //! - Object headers for type info and GC
 //! - Generation counters for CBGR memory safety
 //! - Epoch tracking for cross-allocator validation
-//! - Simple bump allocation
+//! - Fixed-stride pages and individually owned allocations
 //!
 //! # CBGR Integration
 //!
@@ -39,16 +39,16 @@
 //! └─────────────────────────────────────────────────────────────────┘
 //! ```
 
-use std::alloc::{Layout, alloc, dealloc};
+use std::alloc::Layout;
 use std::ptr::NonNull;
 
 use bitflags::bitflags;
-use verum_common::Set;
 
 use super::error::{CbgrViolationKind, InterpreterError, InterpreterResult};
 use crate::types::TypeId;
 use crate::value::Value;
 
+mod pages;
 mod projections;
 mod callables;
 mod owned_packets;
@@ -816,9 +816,10 @@ impl ObjectHeader {
             });
         }
 
-        // Epoch validation with window check
-        let epoch_diff = self.epoch.wrapping_sub(expected_epoch);
-        if epoch_diff > 0x7FFF && epoch_diff != 0 {
+        // Both operands are snapshots of the allocation, not a comparison
+        // against the current heap clock. A nearby epoch may already own
+        // the same slot and generation after a generation rollover.
+        if self.epoch != expected_epoch {
             return Err(InterpreterError::CbgrViolation {
                 kind: CbgrViolationKind::EpochExpired,
                 ptr: 0,
@@ -989,8 +990,24 @@ impl Object {
         unsafe { self.ptr.as_ref() }
     }
 
-    /// Returns a mutable pointer to the header.
-    pub fn header_mut(&mut self) -> &mut ObjectHeader {
+    /// Borrows the allocation header exclusively.
+    ///
+    /// # Safety
+    ///
+    /// The object must be live and the caller must have exclusive access to
+    /// its header for the entire borrow, including through other handles.
+    /// The declared size must never exceed the initialized payload. Preserve
+    /// the allocation's actual layout and destruction requirements. Changes
+    /// to type, flags, identity or permissions must not authorize access to
+    /// invalid storage or revive stale references.
+    ///
+    /// ```compile_fail,E0133
+    /// fn inflate(object: &mut verum_vbc::interpreter::Object) {
+    ///     object.header_mut().size = u32::MAX;
+    /// }
+    /// ```
+    pub unsafe fn header_mut(&mut self) -> &mut ObjectHeader {
+        // SAFETY: the caller guarantees liveness and exclusive header access.
         unsafe { self.ptr.as_mut() }
     }
 
@@ -1095,8 +1112,8 @@ impl BackingView {
 
 /// Heap allocator for interpreter objects.
 ///
-/// Uses simple bump allocation for fast allocation.
-/// Collection is mark-sweep when threshold is reached.
+/// Object lifetime is independent of storage. The threshold and statistics
+/// count logical object bytes, excluding slack and allocator metadata.
 pub struct Heap {
     /// Clock shared by allocations and reference operations in this interpreter.
     epoch: u64,
@@ -1104,9 +1121,8 @@ pub struct Heap {
     /// Current generation counter.
     generation: u32,
 
-    /// Exact live allocations. One set retains pointer provenance, supplies
-    /// membership checks and retires an owner without scanning other objects.
-    objects: Set<NonNull<ObjectHeader>>,
+    /// Exact live allocations, including the original allocator pointers.
+    objects: pages::Objects,
     /// Issued by the closure producer only; object tags cannot create evidence.
     callables: verum_common::Map<usize, callables::CallableReceipt>,
     /// Opaque runtime owners keep the exact declaration issued by formation.
@@ -1173,7 +1189,7 @@ impl Heap {
         Self {
             epoch: 1,
             generation: 1,
-            objects: Set::with_capacity(1024),
+            objects: pages::Objects::default(),
             callables: Default::default(),
             owned_packets: Default::default(),
             projections: Default::default(),
@@ -1252,20 +1268,17 @@ impl Heap {
             self.threshold = (self.threshold * 2).max(self.allocated + total_size);
         }
 
-        // Allocate memory
-        let ptr = unsafe { alloc(layout) };
-        if ptr.is_null() {
-            return Err(InterpreterError::OutOfMemory {
-                requested: total_size,
-                available: 0,
-            });
-        }
+        let vacancy = self.objects.reserve(layout).ok_or(InterpreterError::OutOfMemory {
+            requested: total_size,
+            available: 0,
+        })?;
+        let nn_ptr = vacancy.ptr;
 
         // Get next generation
         let generation = self.next_generation();
 
         // Initialize header
-        let header_ptr = ptr as *mut ObjectHeader;
+        let header_ptr = nn_ptr.as_ptr();
         // SAFETY: this live allocation has a complete, aligned ObjectHeader prefix.
         unsafe {
             header_ptr.write(ObjectHeader::with_epoch(
@@ -1273,19 +1286,16 @@ impl Heap {
             ));
         }
 
-        // Initialize data
-        let data_ptr = unsafe { ptr.add(OBJECT_HEADER_SIZE) };
-        unsafe {
-            std::ptr::write_bytes(data_ptr, 0, size);
-        }
-        init(unsafe { std::slice::from_raw_parts_mut(data_ptr, size) });
-
-        // Track object
-        let nn_ptr = NonNull::new(header_ptr).ok_or(InterpreterError::OutOfMemory {
-            requested: total_size,
-            available: 0,
-        })?;
-        self.objects.insert(nn_ptr);
+        // SAFETY: this unpublished slot is exclusive and covers both header and
+        // payload. Reused slots receive the same zeroed bytes as fresh storage.
+        let data = unsafe {
+            let ptr = header_ptr.cast::<u8>().add(OBJECT_HEADER_SIZE);
+            ptr.write_bytes(0, size);
+            std::slice::from_raw_parts_mut(ptr, size)
+        };
+        init(data);
+        // SAFETY: complete initialization, with exclusive heap access throughout.
+        unsafe { self.objects.publish(vacancy) };
 
         // Update stats
         self.allocated += total_size;
@@ -1322,7 +1332,8 @@ impl Heap {
 
     pub(crate) fn alloc_native_iterator<const SLOTS: usize>(&mut self) -> InterpreterResult<Object> {
         let mut object = self.alloc(TypeId::UNIT, SLOTS * std::mem::size_of::<Value>())?;
-        object.header_mut().flags.insert(ObjectFlags::NATIVE_ITERATOR);
+        // SAFETY: sole fresh owner, with exactly SLOTS zeroed Value slots.
+        unsafe { object.header_mut() }.flags.insert(ObjectFlags::NATIVE_ITERATOR);
         Ok(object)
     }
 
@@ -1336,7 +1347,8 @@ impl Heap {
             let buckets = unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<[Value; 2]>(), capacity) };
             buckets.fill([Value::VACANT_HASH_KEY, Value::unit()]);
         })?;
-        object.header_mut().flags.insert(ObjectFlags::HASH_BUCKETS);
+        // SAFETY: sole fresh owner of the initialized bucket array above.
+        unsafe { object.header_mut() }.flags.insert(ObjectFlags::HASH_BUCKETS);
         Ok(object)
     }
 
@@ -1470,22 +1482,10 @@ impl Heap {
     /// accessed after freeing.
     pub unsafe fn free(&mut self, obj: Object) {
         let address = obj.ptr.as_ptr() as usize;
-        assert!(self.objects.remove(&obj.ptr), "free requires a live object from this heap");
-        let header = obj.header();
-        let total_size = OBJECT_HEADER_SIZE + header.size as usize;
-
-        // SAFETY: The caller guarantees the object was allocated by this heap
-        // with the same alignment.
-        unsafe {
-            let layout = Layout::from_size_align_unchecked(total_size, MIN_ALIGNMENT);
-
-            obj.retire_tensor();
-            // Mark as freed
-            (*obj.ptr.as_ptr()).flags |= ObjectFlags::FREED;
-
-            // Deallocate
-            dealloc(obj.ptr.as_ptr() as *mut u8, layout);
-        }
+        // SAFETY: the caller transfers the live object exclusively. Retirement
+        // checks exact membership before reading any header or dropping payloads.
+        let total_size = unsafe { self.objects.retire(obj.ptr) }
+            .expect("free requires a live object from this heap");
 
         // Update stats
         self.allocated = self.allocated.saturating_sub(total_size);
@@ -1542,7 +1542,7 @@ impl Heap {
     /// inspect headers safely — most importantly `handle_clone` — must
     /// consult this method first.
     pub fn contains(&self, ptr: *const ObjectHeader) -> bool {
-        NonNull::new(ptr.cast_mut()).is_some_and(|pointer| self.objects.contains(&pointer))
+        self.objects.get(ptr).is_some()
     }
 
     /// Validates a CBGR reference against an object.
@@ -1557,7 +1557,14 @@ impl Heap {
     ) -> InterpreterResult<()> {
         self.stats.cbgr_validations += 1;
 
-        match obj.validate(expected_gen, expected_epoch) {
+        let Some(ptr) = self.objects.get(obj.as_ptr()) else {
+            self.stats.cbgr_failures += 1;
+            return Err(InterpreterError::CbgrViolation {
+                kind: CbgrViolationKind::UseAfterFree,
+                ptr: obj.as_ptr().addr(),
+            });
+        };
+        match (Object { ptr }).validate(expected_gen, expected_epoch) {
             Ok(()) => Ok(()),
             Err(InterpreterError::CbgrViolation { kind, .. }) => {
                 self.stats.cbgr_failures += 1;
@@ -1601,16 +1608,8 @@ impl Heap {
     ///
     /// All references to heap objects become invalid.
     pub unsafe fn clear(&mut self) {
-        for obj_ptr in self.objects.drain() {
-            // SAFETY: All objects were allocated by this heap with MIN_ALIGNMENT.
-            unsafe {
-                let total_size = OBJECT_HEADER_SIZE + obj_ptr.as_ref().size as usize;
-                // Every live kernel payload must release its backing before its header is freed.
-                Object { ptr: obj_ptr }.retire_tensor();
-                let layout = Layout::from_size_align_unchecked(total_size, MIN_ALIGNMENT);
-                dealloc(obj_ptr.as_ptr() as *mut u8, layout);
-            }
-        }
+        // SAFETY: the caller has invalidated every external reference.
+        unsafe { self.objects.clear() };
         self.callables.clear();
         self.owned_packets.clear();
         self.projections = Default::default();
@@ -1622,8 +1621,8 @@ impl Heap {
     /// Resolve an owned allocation base or its exact data address. An empty
     /// address and an untracked raw allocation remain unchanged.
     pub(crate) fn backing_view(&self, address: *mut u8) -> BackingView {
-        let owner = if self.contains(address as *const ObjectHeader) {
-            Some(address)
+        let owner = if let Some(base) = self.objects.get(address.cast()) {
+            Some(base.as_ptr().cast::<u8>())
         } else {
             self.get_object(address)
                 .map(|object| object.as_ptr() as *mut u8)
@@ -1678,13 +1677,9 @@ impl Heap {
         }
 
         // Exact membership proves the candidate is a live allocation base.
-        if !self.contains(header_ptr) {
-            return None;
-        }
-
-        // SAFETY: Pointer is in our object list, so header is valid to read.
-        // Validate type tag to prevent object forgery via pointer reconstruction.
-        let header = unsafe { &*header_ptr };
+        let ptr = self.objects.get(header_ptr)?;
+        // SAFETY: read from the allocator's original pointer for the live slot.
+        let header = unsafe { ptr.as_ref() };
 
         // Reject freed objects - prevents type confusion via dangling pointers
         if header.flags.contains(ObjectFlags::FREED) {
@@ -1696,8 +1691,7 @@ impl Heap {
             return None;
         }
 
-        // SAFETY: All validation checks passed - object is genuine and alive
-        unsafe { Object::from_raw(header_ptr) }
+        Some(Object { ptr })
     }
 
     /// Creates a TokenStream heap object from serialized bytes.
@@ -2216,3 +2210,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/interpreter/heap_backing_view.rs"]
 mod backing_view_tests;
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/heap_pages.rs"]
+mod page_tests;

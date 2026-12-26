@@ -1,0 +1,266 @@
+//! Small, fixed-stride allocations. The address index selects a page;
+//! its occupancy bitmap alone grants access to an individual slot. All
+//! pointers come from the owning allocation, never from an integer key.
+use super::{MIN_ALIGNMENT, OBJECT_HEADER_SIZE, Object, ObjectFlags, ObjectHeader};
+use std::alloc::{Layout, alloc, dealloc};
+use std::ptr::NonNull;
+use verum_common::{List, Map};
+
+const PAGE_BYTES: usize = 16 * 1024;
+const CLASSES: usize = 9; // Exact payloads 0, 8, ..., 64.
+const WORDS: usize = (PAGE_BYTES / (OBJECT_HEADER_SIZE + MIN_ALIGNMENT)).div_ceil(64);
+const _: () = assert!(MIN_ALIGNMENT == 8 && OBJECT_HEADER_SIZE == 24);
+
+struct Storage {
+    base: NonNull<u8>,
+    layout: Layout,
+}
+
+impl Storage {
+    fn new(layout: Layout) -> Option<Self> {
+        // SAFETY: every allocation includes at least one complete header.
+        let base = NonNull::new(unsafe { alloc(layout) })?;
+        Some(Self { base, layout })
+    }
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        // SAFETY: Storage owns this unique allocation and its original layout.
+        unsafe { dealloc(self.base.as_ptr(), self.layout) }
+    }
+}
+
+struct Page {
+    storage: Storage,
+    class: usize,
+    count: usize,
+    live: [u64; WORDS],
+    first_free_word: usize,
+    // Index in the class's non-full list. Ignored for full pages.
+    position: usize,
+}
+
+impl Page {
+    fn stride(&self) -> usize {
+        // A zero-length payload must not alias the following header.
+        OBJECT_HEADER_SIZE + self.class.max(1) * MIN_ALIGNMENT
+    }
+
+    fn capacity(&self) -> usize {
+        PAGE_BYTES / self.stride()
+    }
+
+    fn pointer(&self, slot: usize) -> NonNull<ObjectHeader> {
+        debug_assert!(slot < self.capacity());
+        // SAFETY: the complete aligned slot lies in the original page.
+        unsafe { self.storage.base.add(slot * self.stride()).cast() }
+    }
+
+    fn locate(&self, address: usize) -> Option<usize> {
+        let offset = address % PAGE_BYTES;
+        let stride = self.stride();
+        let slot = offset / stride;
+        (offset.is_multiple_of(stride)
+            && slot < self.capacity()
+            && self.live[slot / 64] & (1 << (slot % 64)) != 0)
+            .then_some(slot)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = NonNull<ObjectHeader>> + '_ {
+        self.live.iter().enumerate().flat_map(move |(word, &mask)| {
+            let mut bits = mask;
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let bit = bits.trailing_zeros();
+                bits &= bits - 1;
+                Some(self.pointer(word * 64 + bit as usize))
+            })
+        })
+    }
+}
+
+/// Publish a slot only after its initializer returns. An unwinding initializer
+/// leaves the bit vacant or releases a standalone allocation via Storage.
+pub(super) struct Vacancy {
+    pub(super) ptr: NonNull<ObjectHeader>,
+    location: Location,
+}
+
+enum Location {
+    Paged { index: usize, slot: usize },
+    Standalone(Storage),
+}
+
+#[derive(Default)]
+pub(super) struct Objects {
+    pages: List<Page>,
+    index: Map<usize, usize>,
+    available: [List<usize>; CLASSES],
+    standalone: Map<usize, Storage>,
+    count: usize,
+}
+
+impl Objects {
+    #[cold]
+    fn add_page(&mut self, class: usize) -> Option<usize> {
+        let storage = Storage::new(Layout::from_size_align(PAGE_BYTES, PAGE_BYTES).ok()?)?;
+        let index = self.pages.len();
+        self.index
+            .insert(storage.base.as_ptr().addr() / PAGE_BYTES, index);
+        self.pages.push(Page {
+            storage,
+            class,
+            count: 0,
+            live: [0; WORDS],
+            first_free_word: 0,
+            position: self.available[class].len(),
+        });
+        self.available[class].push(index);
+        Some(index)
+    }
+
+    pub(super) fn reserve(&mut self, layout: Layout) -> Option<Vacancy> {
+        let size = layout.size() - OBJECT_HEADER_SIZE;
+        let class = size / MIN_ALIGNMENT;
+        if class >= CLASSES || !size.is_multiple_of(MIN_ALIGNMENT) {
+            let storage = Storage::new(layout)?;
+            return Some(Vacancy {
+                ptr: storage.base.cast(),
+                location: Location::Standalone(storage),
+            });
+        }
+        let index = match self.available[class].last() {
+            Some(&index) => index,
+            None => self.add_page(class)?,
+        };
+        let page = &mut self.pages[index];
+        // Only non-full pages can be selected, so the first free bit is
+        // below capacity even when the last word is partly padding.
+        while page.live[page.first_free_word] == u64::MAX {
+            page.first_free_word += 1;
+        }
+        let slot =
+            page.first_free_word * 64 + page.live[page.first_free_word].trailing_ones() as usize;
+        Some(Vacancy {
+            ptr: page.pointer(slot),
+            location: Location::Paged { index, slot },
+        })
+    }
+
+    /// SAFETY: the caller has exclusively initialized the reserved header and
+    /// payload, with no intervening reserve, retirement or heap replacement.
+    pub(super) unsafe fn publish(&mut self, vacancy: Vacancy) {
+        match vacancy.location {
+            Location::Paged { index, slot } => {
+                let page = &mut self.pages[index];
+                page.live[slot / 64] |= 1 << (slot % 64);
+                page.count += 1;
+                if page.count == page.capacity() {
+                    self.available[page.class].pop();
+                }
+            }
+            Location::Standalone(storage) => {
+                self.standalone.insert(vacancy.ptr.as_ptr().addr(), storage);
+            }
+        }
+        self.count += 1;
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(super) fn get(&self, ptr: *const ObjectHeader) -> Option<NonNull<ObjectHeader>> {
+        let address = ptr.addr();
+        if let Some(&index) = self.index.get(&(address / PAGE_BYTES)) {
+            let page = &self.pages[index];
+            return page.locate(address).map(|slot| page.pointer(slot));
+        }
+        self.standalone
+            .get(&address)
+            .map(|storage| storage.base.cast())
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = NonNull<ObjectHeader>> + '_ {
+        self.pages
+            .iter()
+            .flat_map(Page::iter)
+            .chain(self.standalone.values().map(|storage| storage.base.cast()))
+    }
+
+    /// SAFETY: the caller has exclusive ownership of the retiring object.
+    pub(super) unsafe fn retire(&mut self, ptr: NonNull<ObjectHeader>) -> Option<usize> {
+        let address = ptr.as_ptr().addr();
+        if let Some(&index) = self.index.get(&(address / PAGE_BYTES)) {
+            let page = &mut self.pages[index];
+            let slot = page.locate(address)?;
+            let object = Object {
+                ptr: page.pointer(slot),
+            };
+            // SAFETY: exact occupied slot, with no other live access.
+            unsafe {
+                object.retire_tensor();
+                (*object.as_ptr()).flags |= ObjectFlags::FREED;
+            }
+            let size = OBJECT_HEADER_SIZE + page.class * MIN_ALIGNMENT;
+            if page.count == page.capacity() {
+                page.position = self.available[page.class].len();
+                self.available[page.class].push(index);
+            }
+            page.live[slot / 64] &= !(1 << (slot % 64));
+            page.first_free_word = page.first_free_word.min(slot / 64);
+            page.count -= 1;
+            if page.count == 0 && self.available[page.class].len() > 1 {
+                self.remove_empty(index);
+            }
+            self.count -= 1;
+            Some(size)
+        } else {
+            let storage = self.standalone.remove(&address)?;
+            let object = Object {
+                ptr: storage.base.cast(),
+            };
+            // SAFETY: exact standalone owner, still held by storage.
+            unsafe {
+                object.retire_tensor();
+                (*object.as_ptr()).flags |= ObjectFlags::FREED;
+            }
+            self.count -= 1;
+            Some(storage.layout.size())
+        }
+    }
+
+    // Retain at most one empty page per class. Moving metadata does not move
+    // the allocations. Repair the two dense indices after their swap-removes.
+    fn remove_empty(&mut self, index: usize) {
+        let page = &self.pages[index];
+        let position = page.position;
+        self.index
+            .remove(&(page.storage.base.as_ptr().addr() / PAGE_BYTES));
+        let available = &mut self.available[page.class];
+        available.swap_remove(position);
+        if let Some(&moved) = available.get(position) {
+            self.pages[moved].position = position;
+        }
+        self.pages.swap_remove(index);
+        if let Some(moved) = self.pages.get(index) {
+            self.index
+                .insert(moved.storage.base.as_ptr().addr() / PAGE_BYTES, index);
+            if moved.count < moved.capacity() {
+                self.available[moved.class][moved.position] = index;
+            }
+        }
+    }
+
+    /// SAFETY: no heap references may survive this reset.
+    pub(super) unsafe fn clear(&mut self) {
+        for ptr in self.iter() {
+            // SAFETY: the iterator yields exactly the initialized slots once.
+            unsafe { Object { ptr }.retire_tensor() };
+        }
+        *self = Self::default();
+    }
+}

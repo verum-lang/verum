@@ -1,0 +1,196 @@
+//! Heap storage must preserve owner, payload and generation identity.
+use super::*;
+use verum_common::List;
+
+#[test]
+fn only_exact_live_slots_grant_access_including_empty_payloads() {
+    let mut heap = Heap::new();
+    let mut foreign = Heap::new();
+    for size in [0, 1, 7, 8, 16, 24, 32, 40, 48, 56, 64, 65, 72, 4097] {
+        let object = heap.alloc(TypeId::BYTE_LIST, size).unwrap();
+        let neighbor = heap.alloc(TypeId::BYTE_LIST, size).unwrap();
+        let ptr = object.as_ptr();
+        let data = object.data_ptr();
+        assert_eq!(ptr.addr() % MIN_ALIGNMENT, 0);
+        assert_eq!(data.addr(), ptr.addr() + OBJECT_HEADER_SIZE);
+        assert_ne!(data, neighbor.as_ptr().cast());
+        assert!(!heap.contains(data.cast()));
+        assert!(!heap.contains(ptr.cast::<u8>().wrapping_add(8).cast()));
+        assert!(heap.get_object(data.wrapping_add(1)).is_none());
+        assert_eq!(heap.get_object(data).unwrap().as_ptr(), ptr);
+        assert_eq!(heap.backing_view(data).payload_size, Some(size));
+        assert!(!foreign.contains(ptr));
+        assert!(foreign.get_object(data).is_none());
+        assert!(matches!(
+            foreign.validate_reference(&object, object.generation(), object.epoch()),
+            Err(InterpreterError::CbgrViolation {
+                kind: CbgrViolationKind::UseAfterFree,
+                ..
+            })
+        ));
+        // SAFETY: object is the unique live owner, and neither address is dereferenced.
+        unsafe { heap.free(object) };
+        assert!(!heap.contains(ptr));
+        assert!(heap.get_object(data).is_none());
+        assert!(heap.contains(neighbor.as_ptr()));
+    }
+}
+
+#[test]
+fn page_reuse_renews_cbgr_identity_flags_and_zeroes_payload() {
+    let mut heap = Heap::new();
+    let first = heap.alloc_variant(TypeId::MAYBE, 1, 1).unwrap();
+    let ptr = first.as_ptr();
+    let old = (first.generation(), first.epoch());
+    assert!(first.header().flags.contains(ObjectFlags::VARIANT));
+    // SAFETY: the sole live allocation is retired once.
+    unsafe { heap.free(first) };
+    assert!(!heap.contains(ptr));
+
+    let next = heap.alloc(TypeId::U64, 16).unwrap();
+    assert_eq!(ptr, next.as_ptr());
+    assert!(next.header().flags.is_empty());
+    assert_eq!(next.data_slice(), &[0; 16]);
+    assert_ne!(next.generation(), old.0);
+    assert!(heap.validate_reference(&next, old.0, old.1).is_err());
+    heap.validate_reference(&next, next.generation(), next.epoch())
+        .unwrap();
+    assert_eq!(heap.stats().generation_mismatches, 1);
+    assert_eq!(
+        heap.stats().total_bytes,
+        2 * (OBJECT_HEADER_SIZE + 16) as u64
+    );
+    assert_eq!(heap.stats().peak_bytes, OBJECT_HEADER_SIZE + 16);
+}
+
+#[test]
+fn page_retirement_and_relocation_preserve_other_classes() {
+    let mut heap = Heap::new();
+    let mut live = List::new();
+    let mut bytes = 0;
+    for i in 0..8192usize {
+        let size = [8, 16, 24, 64][i % 4];
+        bytes += OBJECT_HEADER_SIZE + size;
+        let object = heap
+            .alloc_with_init(TypeId::BYTE_LIST, size, |data| {
+                data.fill(i as u8);
+            })
+            .unwrap();
+        live.push(Some(object));
+    }
+    // Exact and partial bitmap tails. Empty pages of several sizes while
+    // keeping every other page's stable object addresses observable.
+    for index in (0..live.len()).step_by(3).chain(0..4096) {
+        if let Some(object) = live[index].take() {
+            bytes -= OBJECT_HEADER_SIZE + object.size() as usize;
+            // SAFETY: each owner is taken exactly once from the live list.
+            unsafe { heap.free(object) };
+        }
+    }
+    assert_eq!(heap.allocated(), bytes);
+    for (i, slot) in live.iter().enumerate() {
+        if let Some(object) = slot {
+            assert!(heap.contains(object.as_ptr()));
+            assert!(object.data_slice().iter().all(|&value| value == i as u8));
+        }
+    }
+    for i in 0..8192 {
+        let object = heap.alloc(TypeId::U64, [64, 16, 24, 8][i % 4]).unwrap();
+        assert!(object.data_slice().iter().all(|&value| value == 0));
+    }
+    let members: verum_common::Set<_> = heap.objects.iter().collect();
+    assert_eq!(members.len(), heap.object_count());
+    assert!(members.iter().all(|ptr| heap.contains(ptr.as_ptr())));
+    drop(live);
+    // SAFETY: no heap references are used after reset, only membership queries.
+    unsafe { heap.clear() };
+    assert_eq!(heap.object_count(), 0);
+    assert_eq!(heap.allocated(), 0);
+    assert!(members.iter().all(|ptr| !heap.contains(ptr.as_ptr())));
+}
+
+#[test]
+fn unwinding_initializer_never_publishes_a_partial_owner() {
+    let mut heap = Heap::new();
+    for size in [16, 79] {
+        let before = heap.object_count();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = heap.alloc_with_init(TypeId::BYTE_LIST, size, |data| {
+                data.fill(255);
+                panic!("aborted initialization");
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(heap.object_count(), before);
+        assert_eq!(heap.objects.iter().count(), before);
+        let object = heap.alloc(TypeId::BYTE_LIST, size).unwrap();
+        assert!(object.data_slice().iter().all(|&byte| byte == 0));
+    }
+}
+
+#[test]
+fn reused_slot_does_not_inherit_a_callable_receipt_or_projection() {
+    use crate::{FunctionId, value::Capabilities};
+
+    let mut heap = Heap::new();
+    let make = |heap: &mut Heap| {
+        heap.alloc_with_init(TypeId(0xc000), 8, |data| {
+            // SAFETY: an aligned, fresh eight-byte closure prefix with no captures.
+            unsafe { write_closure_data_header(data.as_mut_ptr(), 37, 0) };
+        })
+        .unwrap()
+    };
+    let first = make(&mut heap);
+    let ptr = first.as_ptr();
+    heap.record_callable(&first, FunctionId(37), List::new(), List::new(), false);
+    assert_eq!(
+        heap.monomorphic_call_target(Value::from_ptr(ptr)).unwrap(),
+        Some((FunctionId(37), 0))
+    );
+    let ticket = heap
+        .project_object_field(ptr as usize, 0, Capabilities::READ_ONLY)
+        .unwrap();
+    assert!(heap.thin_ref(ticket).is_ok());
+    // SAFETY: no captures or outstanding borrows. Retirement revokes the ticket.
+    unsafe { heap.free(first) };
+    assert!(heap.thin_ref(ticket).is_err());
+    let next = make(&mut heap);
+    assert_eq!(next.as_ptr(), ptr);
+    let replacement = Value::from_ptr(next.as_ptr());
+    assert!(heap.monomorphic_call_target(replacement).is_err());
+    let fresh = heap
+        .project_object_field(next.as_ptr() as usize, 0, Capabilities::READ_ONLY)
+        .unwrap();
+    assert_ne!(fresh, ticket);
+    assert!(heap.thin_ref(fresh).is_ok());
+    assert!(heap.thin_ref(ticket).is_err());
+}
+
+#[test]
+fn generation_rollover_at_the_same_address_requires_the_allocation_epoch() {
+    let mut heap = Heap::new();
+    let first = heap.alloc(TypeId::U64, 8).unwrap();
+    let ptr = first.as_ptr();
+    let (generation, epoch) = (first.generation(), first.epoch());
+    // SAFETY: no live references remain, only the captured identity bits.
+    unsafe { heap.free(first) };
+    heap.generation = verum_common::cbgr::GEN_MAX;
+    assert_eq!(heap.next_generation(), verum_common::cbgr::GEN_MAX);
+    let second = heap.alloc(TypeId::U64, 8).unwrap();
+    assert_eq!(second.as_ptr(), ptr);
+    assert_eq!(second.generation(), generation);
+    assert_ne!(second.epoch(), epoch);
+    assert!(matches!(
+        heap.validate_reference(&second, generation, epoch),
+        Err(InterpreterError::CbgrViolation {
+            kind: CbgrViolationKind::EpochExpired,
+            ..
+        })
+    ));
+    assert_eq!(heap.stats().epoch_violations, 1);
+
+    // Advancing the clock does not mutate a live allocation's identity.
+    heap.advance_epoch();
+    heap.validate_reference(&second, generation, second.epoch())
+        .unwrap();
+}

@@ -337,9 +337,13 @@ fn short_shared_drop_does_not_follow_an_absent_pointer_field() {
     for size in 0..VALUE_BYTES {
         let (mut padded, inner) = fixture.shared(3);
         let allocated_size = padded.header().size;
-        padded.header_mut().size = size as u32;
+        // SAFETY: the fixture exclusively shortens a live, padded carrier.
+        // Its initialized pointer slot remains physically present.
+        unsafe { padded.header_mut() }.size = size as u32;
         fixture.drop_value(Value::from_ptr(padded.as_ptr()));
-        padded.header_mut().size = allocated_size;
+        // SAFETY: dropping the value leaves the carrier allocated. Restore
+        // its exact extent with no outstanding header borrows.
+        unsafe { padded.header_mut() }.size = allocated_size;
         assert_eq!(
             unsafe { (*inner).as_i64() },
             2,
@@ -364,10 +368,12 @@ fn invalid_shared_drop_does_not_touch_the_inner_count() {
     let mut fixture = Fixture::new();
     let (mut carrier, inner) = fixture.shared(3);
     let flags = carrier.header().flags;
-    carrier.header_mut().flags.insert(heap::ObjectFlags::FREED);
+    // SAFETY: exclusively mark the live fixture unavailable without retiring it.
+    unsafe { carrier.header_mut() }.flags.insert(heap::ObjectFlags::FREED);
     let generation = fixture.state.registers.get_generation(0);
     fixture.drop_value(Value::from_ptr(carrier.as_ptr()));
-    carrier.header_mut().flags = flags;
+    // SAFETY: the fixture still owns the untouched allocation exclusively.
+    unsafe { carrier.header_mut() }.flags = flags;
     assert_eq!(
         (unsafe { (*inner).as_i64() }, fixture.cleanup_state()),
         (2, (true, generation + 1))
