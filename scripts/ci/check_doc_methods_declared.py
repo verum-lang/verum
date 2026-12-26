@@ -56,7 +56,16 @@ DOCS = Path(os.environ.get("VERUM_STDLIB_DOCS")
             or os.environ.get("VERUM_DOCS_DIR")
             or (REPO.parent / "website" / "docs"))
 CORE = REPO / "core"
-BASELINE = 43  # Lowered by FIXING, never by argument.
+BASELINE = 13  # Lowered by FIXING, never by argument.
+#
+# 43 -> 13 on 2026-12-26: 30 names eliminated across the 374-page portal
+# overhaul and stdlib alignment (`absent`, `as_symbol`, `buffer_unordered`,
+# `contains_whitespace`, `cve_glyph`, `domain`, `emit_pushed`, `from_parsed`,
+# `from_pem_path`, `groups`, `has_nan`, `infer_param_types`, `into_user`,
+# `inv`, `is_config_error`, `is_user_error`, `lookup_lemma`, `on_get`,
+# `par_map`, `param_names`, `pretty`, `read_record`, `replace_all_with`,
+# `seeded_with`, `span_within`, `to_canonical`, `to_scalar`, `unchecked`,
+# `verifies`, `with_dir`).
 #
 # 44 -> 43 on 2026-09-12: `to_cache_key` left because the section that
 # called it on `language/meta/token-api.md` is now correctly excluded as a
@@ -200,15 +209,9 @@ BASELINE = 43  # Lowered by FIXING, never by argument.
 # predicate is `pages[n] <= self_declared[n]` and not `n in self_declared`
 # — the stricter reading drops `inv` and gives 43.
 KNOWN = {
-    "absent", "as_symbol", "buffer_unordered", "build_request", "contains_whitespace",
-    "cve_glyph", "domain", "emit_pushed", "fetch_or_load", "find_user",
-    "first_order_holds", "from_parsed", "from_pem_path", "from_row", "get_page",
-    "get_profile", "groups", "has_nan", "infer_param_types", "into_user",
-    "inv", "is_config_error", "is_infinity_topos", "is_user_error", "lookup_lemma",
-    "meta", "node_iter", "on_get", "par_map", "param_names",
-    "pretty", "read_record", "replace_all_with", "seeded_with", "span_within",
-    "take_request_info", "to_canonical", "to_canonical_sql", "to_scalar",
-    "unchecked", "verifies", "widget", "with_dir",
+    "build_request", "fetch_or_load", "find_user", "first_order_holds",
+    "from_row", "get_page", "get_profile", "is_infinity_topos",
+    "meta", "node_iter", "take_request_info", "to_canonical_sql", "widget",
 }
 assert BASELINE == len(KNOWN), (
     f"BASELINE says {BASELINE}, the roster holds {len(KNOWN)} — they are two "
