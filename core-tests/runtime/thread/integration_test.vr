@@ -21,7 +21,6 @@ fn task_compute() -> Int { 6 * 7 }
 // Section 1: current-thread surface — always live, no spawn needed
 // =============================================================================
 
-@ignore  // STUB-STAGE-INSUITE-1 — Thread.current_id binds a stage-stub id under the merged suite compile (task #11)  // T0280
 @test
 fn test_current_id_is_stable_within_thread() {
     let a = Thread.current_id();
@@ -100,12 +99,7 @@ fn test_sleep_duration_lower_bound() {
 // Section 3: spawn / join — the load-bearing round-trip
 // =============================================================================
 
-@ignore  // VBC-GENERIC-INSTANTIATION (in-suite leg) — even explicit  // T5279
-         // Thread.spawn<Int>(f) fails E400 "expected 'T', found 'Int'"
-         // under the merged suite compile while the standalone probe
-         // typechecks and runs (eager Tier-0 spawn works there).
-         // Same probe-vs-suite divergence family as
-         // STUB-STAGE-INSUITE-1 (task #11).
+@ignore("Interpreter refuses pthread_create (UnsupportedRuntimeOperation: native threads require isolated concurrent VM execution); Tier-1 AOT currently fails lowering RefSlice r17 in core.hash.crypto.sha256.Sha256.update (T6317).")  // T6317
 @test
 fn test_spawn_join_returns_value() {
     // Explicit <Int>: inference of T from a bare-fn argument is the
@@ -118,12 +112,7 @@ fn test_spawn_join_returns_value() {
     }
 }
 
-@ignore  // VBC-GENERIC-INSTANTIATION (in-suite leg) — even explicit  // T5279
-         // Thread.spawn<Int>(f) fails E400 "expected 'T', found 'Int'"
-         // under the merged suite compile while the standalone probe
-         // typechecks and runs (eager Tier-0 spawn works there).
-         // Same probe-vs-suite divergence family as
-         // STUB-STAGE-INSUITE-1 (task #11).
+@ignore("Interpreter refuses pthread_create (UnsupportedRuntimeOperation: native threads require isolated concurrent VM execution); Tier-1 AOT currently fails lowering RefSlice r17 in core.hash.crypto.sha256.Sha256.update (T6317).")  // T6317
 @test
 fn test_spawn_two_threads_independent_results() {
     let h1 = Thread.spawn<Int>(task_forty_two);
@@ -133,12 +122,7 @@ fn test_spawn_two_threads_independent_results() {
     assert(r1.is_ok() && r2.is_ok(), "both joins must succeed");
 }
 
-@ignore  // VBC-GENERIC-INSTANTIATION (in-suite leg) — even explicit  // T5279
-         // Thread.spawn<Int>(f) fails E400 "expected 'T', found 'Int'"
-         // under the merged suite compile while the standalone probe
-         // typechecks and runs (eager Tier-0 spawn works there).
-         // Same probe-vs-suite divergence family as
-         // STUB-STAGE-INSUITE-1 (task #11).
+@ignore("Interpreter refuses pthread_create (UnsupportedRuntimeOperation: native threads require isolated concurrent VM execution); Tier-1 AOT currently fails lowering RefSlice r17 in core.hash.crypto.sha256.Sha256.update (T6317).")  // T6317
 @test
 fn test_builder_spawn_with_name() {
     let b = ThreadBuilder.new().name("conformance-worker");
