@@ -97,12 +97,14 @@ fn regression_map_contains_key_ref_text_literal() {
 //   Tracking task: "Audit: lenient-skip swallows Map.get_optional/get_key_value".
 // =============================================================================
 
-@ignore("T5274: Resolve typed destruction ownership mismatches in Set and UnionFind regressions")
+@ignore("T6335: AOT LLVM lowering Unproven owned destruction on collections/union_find/regression_test; passes under --interp (T5274)")
 @test
 fn regression_map_get_key_value_int_keyed() {
+    let empty: Map<Int, Int> = Map.new();
+    assert(empty.get_key_value(&7).is_none());
+
     let mut m: Map<Int, Int> = Map.new();
     m.insert(7, 70);
-    // Currently panics with "method not found".
     let v = m.get_key_value(&7);
     assert(v.is_some());
 }

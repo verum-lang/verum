@@ -169,10 +169,13 @@ fn regression_set_from_array_literal_undefined_function() {
 //   Pinned exemplars below; closed once option (1) or (2) lands.
 // =============================================================================
 
-@ignore("T5274: Resolve typed destruction ownership mismatches in Set and UnionFind regressions")
 @test
 fn regression_set_into_list_consumes_to_list() {
-    // Expected: into_list takes ownership and returns elements as List.
+    // Expected: into_list takes ownership and returns elements as List (empty and non-empty).
+    let empty: Set<Int> = Set.new();
+    let empty_xs = empty.into_list();
+    assert_eq(empty_xs.len(), 0);
+
     let mut s: Set<Int> = Set.new();
     let _ = s.insert(1);
     let _ = s.insert(2);
@@ -181,10 +184,15 @@ fn regression_set_into_list_consumes_to_list() {
     assert_eq(xs.len(), 3);
 }
 
-@ignore("T5274: Resolve typed destruction ownership mismatches in Set and UnionFind regressions")
+@ignore("T6334: AOT lowering unsupported native callable environment copy in Set.extract_if; passes under --interp (T5274)")
 @test
 fn regression_set_extract_if_returns_removed() {
-    // Expected: extract_if returns the removed elements as a List.
+    // Expected: extract_if returns the removed elements as a List (empty and non-empty).
+    let mut empty: Set<Int> = Set.new();
+    let empty_removed = empty.extract_if(|v| *v % 2 == 0);
+    assert_eq(empty_removed.len(), 0);
+    assert_eq(empty.len(), 0);
+
     let mut s: Set<Int> = Set.new();
     let _ = s.insert(1);
     let _ = s.insert(2);
