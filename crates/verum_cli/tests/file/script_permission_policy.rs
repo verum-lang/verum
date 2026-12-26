@@ -1,4 +1,6 @@
-use super::{build_aot_permission_policy, build_script_permission_policy, hash_grant_target};
+#[cfg(feature = "embedded-aot")]
+use super::build_aot_permission_policy;
+use super::{build_script_permission_policy, hash_grant_target};
 use crate::script::{
     context::{ScriptContext, ScriptContextOptions},
     frontmatter::Frontmatter,
@@ -36,12 +38,15 @@ fn assert_decision(ctx: &ScriptContext, scope: PermissionScope, target: u64, all
         (interpreter.0)(scope, target) == PermissionDecision::Allow,
         allowed
     );
-    let native = build_aot_permission_policy(ctx).expect("explicit AOT policy");
-    let tag = scope.to_wire_tag();
-    assert_eq!(
-        native.is_scope_unconditionally_allowed(tag) || native.specific.contains(&(tag, target)),
-        allowed
-    );
+    #[cfg(feature = "embedded-aot")]
+    {
+        let native = build_aot_permission_policy(ctx).expect("explicit AOT policy");
+        let tag = scope.to_wire_tag();
+        assert_eq!(
+            native.is_scope_unconditionally_allowed(tag) || native.specific.contains(&(tag, target)),
+            allowed
+        );
+    }
 }
 
 #[test]
@@ -51,6 +56,7 @@ fn absent_permission_declarations_preserve_legacy_mode() {
         assert!(ctx.permissions.is_empty());
         assert!(ctx.enforced_permissions().is_none());
         assert!(build_script_permission_policy(&ctx).is_none());
+        #[cfg(feature = "embedded-aot")]
         assert!(build_aot_permission_policy(&ctx).is_none());
     }
 }
