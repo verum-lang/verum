@@ -58,13 +58,13 @@ fn regression_condvar_notify_all_unconditional_on_no_waiters() {
 
 @test
 fn regression_wait_timeout_result_single_field_shape_true() {
-    let r: WaitTimeoutResult = WaitTimeoutResult { timed_out: true };
+    let r: WaitTimeoutResult = WaitTimeoutResult.new(true);
     assert(r.timed_out());
 }
 
 @test
 fn regression_wait_timeout_result_single_field_shape_false() {
-    let r: WaitTimeoutResult = WaitTimeoutResult { timed_out: false };
+    let r: WaitTimeoutResult = WaitTimeoutResult.new(false);
     assert(!r.timed_out());
 }
 

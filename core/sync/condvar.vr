@@ -237,6 +237,11 @@ public type WaitTimeoutResult is {
 };
 
 implement WaitTimeoutResult {
+    /// Construct a wait-timeout result.
+    public fn new(timed_out: Bool) -> WaitTimeoutResult {
+        WaitTimeoutResult { timed_out }
+    }
+
     /// Returns true if the wait timed out.
     public fn timed_out(&self) -> Bool {
         self.timed_out

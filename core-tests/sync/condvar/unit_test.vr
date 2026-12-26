@@ -91,20 +91,20 @@ fn test_condvar_repeated_notifications_safe() {
 
 @test
 fn test_wait_timeout_result_true_constructs() {
-    let r: WaitTimeoutResult = WaitTimeoutResult { timed_out: true };
+    let r: WaitTimeoutResult = WaitTimeoutResult.new(true);
     assert_eq(r.timed_out(), true);
 }
 
 @test
 fn test_wait_timeout_result_false_constructs() {
-    let r: WaitTimeoutResult = WaitTimeoutResult { timed_out: false };
+    let r: WaitTimeoutResult = WaitTimeoutResult.new(false);
     assert_eq(r.timed_out(), false);
 }
 
 @test
 fn test_wait_timeout_result_disjoint_values() {
-    let yes: WaitTimeoutResult = WaitTimeoutResult { timed_out: true };
-    let no: WaitTimeoutResult = WaitTimeoutResult { timed_out: false };
+    let yes: WaitTimeoutResult = WaitTimeoutResult.new(true);
+    let no: WaitTimeoutResult = WaitTimeoutResult.new(false);
     assert(yes.timed_out());
     assert(!no.timed_out());
 }

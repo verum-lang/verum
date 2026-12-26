@@ -78,15 +78,16 @@ fn law_condvar_mixed_notify_one_and_all_preserves_no_waiter_state() {
 @test
 fn law_wait_timeout_result_bool_round_trip() {
     let bs: List<Bool> = [true, false, true, false, true];
-    for &b in bs.iter() {
-        let r: WaitTimeoutResult = WaitTimeoutResult { timed_out: b };
+    for idx in 0..bs.len() {
+        let b: Bool = bs[idx];
+        let r: WaitTimeoutResult = WaitTimeoutResult.new(b);
         assert_eq(r.timed_out(), b);
     }
 }
 
 @test
 fn law_wait_timeout_result_distinct_values_disjoint() {
-    let yes: WaitTimeoutResult = WaitTimeoutResult { timed_out: true };
-    let no: WaitTimeoutResult = WaitTimeoutResult { timed_out: false };
+    let yes: WaitTimeoutResult = WaitTimeoutResult.new(true);
+    let no: WaitTimeoutResult = WaitTimeoutResult.new(false);
     assert(yes.timed_out() != no.timed_out());
 }
