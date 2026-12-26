@@ -58,6 +58,13 @@ struct Budget {
     bytes: usize,
 }
 impl Budget {
+    fn new(limits: CopyLimits) -> Self {
+        Self {
+            work: limits.max_work,
+            bytes: limits.max_allocation_bytes,
+        }
+    }
+
     fn allocation(&mut self, bytes: usize) -> InterpreterResult<()> {
         self.bytes = self
             .bytes
@@ -746,10 +753,7 @@ fn preflight_sources(
             contract.validate(&state.module).map_err(invalid)?;
         }
     }
-    let mut budget = Budget {
-        work: limits.max_work,
-        bytes: limits.max_allocation_bytes,
-    };
+    let mut budget = Budget::new(limits);
     let mut stack: List<Frame<'_>> = List::new();
     let mut active = Set::new();
     let mut schedule = Schedule {
@@ -1200,10 +1204,28 @@ pub(in super::super) fn handle(state: &mut InterpreterState) -> InterpreterResul
     Ok(DispatchResult::Continue)
 }
 
+/// A direct identity has no children, retained owners or mutable storage.
+/// Inspect the carrier only when the declaration already selected Text.
+#[inline]
+fn direct_identity(declared: &TypeRef, source: Value) -> bool {
+    match copy_plan::direct_node(declared) {
+        Some(CopyNode::Identity) => true,
+        Some(CopyNode::Text) => source.is_small_string(),
+        _ => false,
+    }
+}
+
 pub(super) fn copy_declared(state: &mut InterpreterState, source: Value, declared: &TypeRef)
     -> InterpreterResult<Value> {
+    let limits = state.config.typed_copy_limits;
+    if direct_identity(declared, source) {
+        // Charge the root exactly as preflight_sources does, without allocating
+        // a one-node plan, traversal stack, schedule and output buffers.
+        Budget::new(limits).step()?;
+        return Ok(source);
+    }
     let plan = copy_plan::build(&state.module, declared).map_err(invalid)?;
-    execute(state, source, &plan, state.config.typed_copy_limits)
+    execute(state, source, &plan, limits)
 }
 
 #[cfg(all(test, feature = "codegen"))]

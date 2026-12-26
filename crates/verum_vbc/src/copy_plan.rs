@@ -7,7 +7,7 @@ use crate::{
     types::{BuiltinValueStorage, FieldDescriptor, MAX_TYPE_REF_NODES, TypeId, TypeKind, TypeRef, VariantKind},
 };
 use verum_common::{
-    List, Map, ResourceDiscipline, Text,
+    List, Map, Maybe, ResourceDiscipline, Text,
     well_known_types::{RuntimeCopyStorage, WellKnownType},
 };
 
@@ -393,15 +393,20 @@ impl Builder<'_> {
     }
 }
 
-/// Build every owned component before touching runtime storage. Unresolved
-/// descriptors, affine owners and nonregular expanding types are refused.
-pub fn build(module: &VbcModule, ty: &TypeRef) -> Result<CopyPlan, Text> {
-    let direct = match ty {
+/// The complete root operation when the declaration needs no graph lookup.
+#[inline]
+pub(crate) fn direct_node(ty: &TypeRef) -> Maybe<CopyNode> {
+    match ty {
         TypeRef::Reference { .. } => Some(CopyNode::Identity),
         TypeRef::Concrete(id) => builtin_copy_node(*id),
         _ => None,
-    };
-    if let Some(node) = direct {
+    }
+}
+
+/// Build every owned component before touching runtime storage. Unresolved
+/// descriptors, affine owners and nonregular expanding types are refused.
+pub fn build(module: &VbcModule, ty: &TypeRef) -> Result<CopyPlan, Text> {
+    if let Some(node) = direct_node(ty) {
         return Ok(CopyPlan { nodes: List::from_single(node) });
     }
     let root = instantiate_storage(module, &TypeSubstitution::empty(), ty)

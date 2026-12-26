@@ -253,6 +253,80 @@ fn owned_fields_copy_independently_and_survive_original_storage_release() {
 }
 
 #[test]
+fn direct_identity_matches_the_full_schedule_and_charges_one_step() {
+    let mut vm = Interpreter::new(VbcModule::new("identities".into()).into());
+    for (owner, source) in [
+        (TypeId::INT, Value::from_i64(17)),
+        (TypeId::INT, Value::from_i64(i64::MAX)),
+        (TypeId::WORD_SIGNED, Value::from_i64(i64::MIN)),
+        (TypeId::FLOAT, Value::from_f64(-0.0)),
+        (TypeId::BOOL, Value::from_bool(true)),
+        (TypeId::TEXT, Value::from_small_string("λ").unwrap()),
+    ] {
+        let ty = TypeRef::Concrete(owner);
+        let plan = copy_plan::build(&vm.state.module, &ty).unwrap();
+        assert!(direct_identity(&ty, source));
+        let before = vm.state.heap.stats().total_allocs;
+        for max_work in [1, 0] {
+            let limits = CopyLimits { max_work, max_allocation_bytes: 0 };
+            vm.state.config.typed_copy_limits = limits;
+            let scheduled = execute(&mut vm.state, source, &plan, limits);
+            let actual = copy_declared(&mut vm.state, source, &ty);
+            if max_work == 0 {
+                let error = actual.unwrap_err().to_string();
+                assert!(error.contains(CopyFailure::WorkLimit.message()), "{error}");
+                assert_eq!(error, scheduled.unwrap_err().to_string());
+            } else {
+                assert_eq!(actual.unwrap().bits(), source.bits());
+                assert_eq!(scheduled.unwrap().bits(), source.bits());
+            }
+        }
+        assert_eq!(vm.state.heap.stats().total_allocs, before);
+    }
+}
+
+#[test]
+fn direct_identity_preserves_the_original_projection_and_its_revocation() {
+    let mut vm = fixture();
+    let leaf = named(&mut vm, "Leaf", &[Value::from_i64(73)]);
+    let reference = vm.state.heap.project_object_field(
+        leaf.as_ptr::<u8>() as usize,
+        0,
+        crate::value::Capabilities::READ_ONLY,
+    ).unwrap();
+    let ty = TypeRef::Reference {
+        inner: Box::new(TypeRef::Concrete(TypeId::INT)),
+        mutability: crate::types::Mutability::Immutable,
+        tier: CbgrTier::Tier0,
+    };
+    assert!(direct_identity(&ty, reference));
+    vm.state.config.typed_copy_limits = CopyLimits { max_work: 1, max_allocation_bytes: 0 };
+    let copy = copy_declared(&mut vm.state, reference, &ty).unwrap();
+    assert_eq!(copy.bits(), reference.bits());
+    assert!(cbgr_helpers::require_reference_write(&vm.state, copy).is_err());
+    assert_eq!(cbgr_helpers::read_live_reference(&vm.state, copy).unwrap().as_i64(), 73);
+    free(&mut vm, leaf);
+    assert!(cbgr_helpers::read_live_reference(&vm.state, copy).is_err());
+}
+
+#[test]
+fn direct_identity_cannot_admit_owned_storage_or_guess_from_the_carrier() {
+    let mut vm = fixture();
+    let text = TypeRef::Concrete(TypeId::TEXT);
+    let source = Value::from_ptr(vm.state.heap.alloc_text(b"payload").unwrap().as_ptr().cast::<u8>());
+    assert!(!direct_identity(&text, source));
+    vm.state.config.typed_copy_limits = CopyLimits { max_work: 1, max_allocation_bytes: 0 };
+    let error = copy_declared(&mut vm.state, source, &text).unwrap_err();
+    assert!(error.to_string().contains(CopyFailure::AllocationLimit.message()), "{error}");
+    let immediate = Value::from_small_string("abc").unwrap();
+    let affine = TypeRef::Concrete(owner(&vm.state.module, "Ticket"));
+    assert!(!direct_identity(&affine, immediate));
+    let expected = copy_plan::build(&vm.state.module, &affine).unwrap_err();
+    let error = copy_declared(&mut vm.state, immediate, &affine).unwrap_err();
+    assert_eq!(error.to_string(), invalid(expected).to_string());
+}
+
+#[test]
 fn borrowed_fields_keep_the_exact_original_reference() {
     let mut vm = fixture();
     let leaf = named(&mut vm, "Leaf", &[Value::from_i64(73)]);
