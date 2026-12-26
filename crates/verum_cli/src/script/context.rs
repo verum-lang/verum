@@ -199,6 +199,10 @@ impl ScriptSnapshot {
         })
     }
 
+    pub(crate) fn has_shebang(&self) -> bool {
+        super::starts_with_shebang(&self.source)
+    }
+
     pub(crate) fn profile(&self) -> Option<&frontmatter::ProfileOverrides> {
         self.frontmatter.as_ref()?.profile.as_ref()
     }

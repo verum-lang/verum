@@ -24,11 +24,11 @@
 //!
 //! # Invariants
 //!
-//! - The rewrite ONLY fires when argv[1] points at an existing file with a
-//!  `.vr` extension OR a `#!` shebang. Existing subcommands win
+//! - File shorthand requires an existing file with a `#!` shebang
+//!  (optional UTF-8 BOM). Existing subcommands win
 //!  unconditionally; if `argv[1]` matches a known clap subcommand name, no
 //!  rewrite happens.
-//! - If `argv[1]` is a flag (starts with `-`), no rewrite happens.
+//! - Only eval and stdin shorthands rewrite arguments beginning with `-`.
 //! - If the file does not exist, no rewrite happens — clap's normal "unknown
 //!  subcommand" error reaches the user.
 
@@ -154,114 +154,85 @@ pub fn rewrite_argv_for_script_mode_with_subcommands(
     argv: Vec<OsString>,
     subcommands: &[&str],
 ) -> Vec<OsString> {
-    if argv.len() < 2 {
-        return argv;
+    Invocation::classify(&argv, subcommands).rewrite(argv)
+}
+
+/// Classify once before clap. The file extension affects the advisory,
+/// never permission to run. Keep an explicit run distinct from shorthand
+/// until the compiler has an immutable source snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Invocation {
+    Command,
+    Eval,
+    Stdin,
+    Shebang,
+    MissingShebang,
+}
+
+impl Invocation {
+    pub(crate) fn classify(argv: &[OsString], subcommands: &[&str]) -> Self {
+        Self::classify_with(argv, subcommands, probe_shebang)
     }
-    if let Some(first) = argv[1].to_str() {
-        // Top-level inline eval: `verum -e <code_or_expr> ...` / `verum --eval ...`
-        if first == "-e" || first == "--eval" || first.starts_with("--eval=") {
-            let mut rewritten = Vec::with_capacity(argv.len() + 1);
-            let mut iter = argv.into_iter();
-            rewritten.push(iter.next().unwrap()); // argv[0]
-            rewritten.push(OsString::from("run"));
-            rewritten.extend(iter);
-            return rewritten;
-        }
-        // Top-level stdin script: `verum - [args...]`
-        if first == "-" {
-            let mut rewritten = Vec::with_capacity(argv.len() + 2);
-            let mut iter = argv.into_iter();
-            rewritten.push(iter.next().unwrap()); // argv[0]
-            rewritten.push(OsString::from("run"));
-            rewritten.push(iter.next().unwrap()); // "-"
-            let rest: Vec<_> = iter.collect();
-            let has_explicit_separator = rest.first().map(|s| s == "--").unwrap_or(false);
-            if !rest.is_empty() && !has_explicit_separator {
-                rewritten.push(OsString::from("--"));
+
+    fn classify_with(
+        argv: &[OsString],
+        subcommands: &[&str],
+        probe: impl FnOnce(&Path) -> bool,
+    ) -> Self {
+        let Some(arg) = argv.get(1) else {
+            return Self::Command;
+        };
+        if let Some(first) = arg.to_str() {
+            if first == "-e" || first == "--eval" || first.starts_with("--eval=") {
+                return Self::Eval;
             }
-            rewritten.extend(rest);
-            return rewritten;
+            if first == "-" {
+                return Self::Stdin;
+            }
+            if subcommands.contains(&first) {
+                return Self::Command;
+            }
         }
-    }
-    if !looks_like_script_invocation_with(&argv[1], subcommands) {
-        return argv;
-    }
-    // Build: [argv[0], "run", argv[1], "--", argv[2..]…]
-    let mut rewritten = Vec::with_capacity(argv.len() + 2);
-    let mut iter = argv.into_iter();
-    rewritten.push(iter.next().unwrap()); // argv[0]
-    rewritten.push(OsString::from("run"));
-    rewritten.push(iter.next().unwrap()); // argv[1] = script path
-    // Only insert `--` if there are remaining args AND they don't already
-    // start with `--`. Avoids `verum hello.vr -- foo` becoming
-    // `verum run hello.vr -- -- foo` (still parses but ugly).
-    let rest: Vec<_> = iter.collect();
-    let has_explicit_separator = rest.first().map(|s| s == "--").unwrap_or(false);
-    if !rest.is_empty() && !has_explicit_separator {
-        rewritten.push(OsString::from("--"));
-    }
-    rewritten.extend(rest);
-    rewritten
-}
-
-/// True iff `arg` should trigger a script-mode rewrite. The check is
-/// deliberately strict: false positives would shadow legitimate subcommands.
-///
-/// **Verum execution-mode contract.** The no-`run` shorthand
-/// (`verum ./script.vr`) is reserved for **scripts**, not arbitrary
-/// `.vr` files. A script is identified by a `#!` shebang line at byte 0
-/// (BOM-tolerant). Files that lack a shebang — even if they end in
-/// `.vr` — must be invoked through the explicit `verum run file.vr`
-/// form. Script parsing and backend selection are independent: the
-/// shorthand rewrites to `run file.vr` and keeps its interpreter default.
-/// Explicit `verum run --aot script.vr` selects native execution while the
-/// shebang still enables top-level statements. See `should_parse_as_script`
-/// in the compiler pipeline for entry-source detection.
-///
-/// Conditions, AND-joined:
-/// - Not a flag (does not start with `-`).
-/// - Not a known subcommand name (UTF-8 only — every Verum subcommand
-///  spells its name in ASCII, so a non-UTF-8 OsString cannot collide).
-/// - Names an existing file (regular file, accessible).
-/// - **Begins with `#!` shebang** (BOM-tolerant: `EF BB BF #!` accepted).
-///
-/// **Encoding contract:** flag detection and the file-existence /
-/// shebang checks all operate on the raw `OsStr` so non-UTF-8 paths
-/// (Windows legacy paths, macOS broken-encoding test fixtures,
-/// deliberate Unix paths with non-UTF-8 bytes) still trigger script-mode
-/// dispatch. Only the subcommand-name match requires UTF-8, and a
-/// non-UTF-8 string can't match an ASCII subcommand anyway, so we skip
-/// that arm when conversion fails.
-fn looks_like_script_invocation(arg: &OsString) -> bool {
-    looks_like_script_invocation_with(arg, KNOWN_SUBCOMMANDS)
-}
-
-fn looks_like_script_invocation_with(arg: &OsString, subcommands: &[&str]) -> bool {
-    // Flag check works on every encoding: `-` is a single ASCII byte and
-    // its byte representation is identical in WTF-8 / UTF-16 / Linux raw
-    // bytes at the start of an OsString.
-    if os_starts_with_dash(arg) {
-        return false;
-    }
-
-    // Subcommand-name match. Only meaningful when the OsString is valid
-    // UTF-8; otherwise it cannot collide with an ASCII subcommand name.
-    if let Some(s) = arg.to_str() {
-        if subcommands.contains(&s) {
-            return false;
+        // A non-UTF-8 name can still be a flag or a path, never a command.
+        let path = Path::new(arg);
+        if os_starts_with_dash(arg) || !path.is_file() {
+            Self::Command
+        } else if probe(path) {
+            Self::Shebang
+        } else if is_verum_path(path) {
+            Self::MissingShebang
+        } else {
+            Self::Command
         }
     }
 
-    // File checks operate directly on the OsStr — `Path::new` is
-    // encoding-agnostic.
-    let path = Path::new(arg);
-    if !path.is_file() {
-        return false;
+    /// Shorthand always names a file. A replacement directory must fail
+    /// during snapshot loading instead of selecting an unrelated project.
+    pub(crate) fn is_project_directory(self, path: &Path) -> bool {
+        self != Self::Shebang && path.is_dir()
     }
-    // Shebang is the sole script signal — the `.vr` extension is no
-    // longer sufficient. Without a shebang, the file is a library /
-    // binary source that must be run via `verum run file.vr`.
-    has_shebang(path)
+
+    pub(crate) fn rewrite(self, mut argv: Vec<OsString>) -> Vec<OsString> {
+        match self {
+            Self::Command | Self::MissingShebang => return argv,
+            Self::Eval => {}
+            Self::Stdin | Self::Shebang => {
+                if argv.get(2).is_some_and(|arg| arg != "--") {
+                    argv.insert(2, OsString::from("--"));
+                }
+            }
+        }
+        argv.insert(1, OsString::from("run"));
+        argv
+    }
+
+    pub(crate) fn advisory(self, argv: &[OsString]) -> Option<String> {
+        (self == Self::MissingShebang).then(|| missing_shebang_message(Path::new(&argv[1])))
+    }
+}
+
+fn is_verum_path(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vr"))
 }
 
 /// True iff the OsString begins with the ASCII byte `-`. Encoding-agnostic
@@ -272,34 +243,34 @@ fn os_starts_with_dash(s: &OsString) -> bool {
     s.as_encoded_bytes().first() == Some(&b'-')
 }
 
-/// Returns true iff the file begins with a `#!` shebang. A leading UTF-8
-/// BOM (`EF BB BF`) is tolerated — Windows / cross-platform editors
-/// frequently prepend one and the shebang line is still shell-significant
-/// at byte 3 in that case (the kernel ignores the BOM, treating the line
-/// as `#!...`). Reading at most 5 bytes is enough to cover both layouts.
-fn has_shebang(path: &Path) -> bool {
-    use std::fs::File;
+pub(crate) fn starts_with_shebang(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"#!") || bytes.starts_with(b"\xEF\xBB\xBF#!")
+}
+
+/// A fixed bound even for large, unrelated files passed as commands.
+fn probe_shebang(path: &Path) -> bool {
     use std::io::Read;
-    let mut f = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return false,
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
     };
-    let mut buf = [0u8; 5];
-    let n = match f.read(&mut buf) {
-        Ok(n) => n,
-        Err(_) => return false,
-    };
-    if n >= 5 && &buf[..3] == [0xEF, 0xBB, 0xBF] && &buf[3..5] == b"#!" {
-        return true;
+    let mut prefix = [0u8; 5];
+    let mut filled = 0;
+    while filled < prefix.len() {
+        match file.read(&mut prefix[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
     }
-    n >= 2 && &buf[..2] == b"#!"
+    starts_with_shebang(&prefix[..filled])
 }
 
 /// Returns true iff `argv[1]` (when present) is a script invocation — i.e. the
 /// rewrite would fire. Useful for diagnostics that want to know what mode is
 /// active without consuming argv.
 pub fn is_script_invocation(argv: &[OsString]) -> bool {
-    argv.len() >= 2 && looks_like_script_invocation(&argv[1])
+    Invocation::classify(argv, KNOWN_SUBCOMMANDS) == Invocation::Shebang
 }
 
 /// Productivity helper for the `verum file.vr` (no `run`) form. Returns a
@@ -323,34 +294,15 @@ pub fn missing_shebang_advisory_with_subcommands(
     argv: &[OsString],
     subcommands: &[&str],
 ) -> Option<String> {
-    if argv.len() < 2 {
+    if !is_verum_path(Path::new(argv.get(1)?)) {
         return None;
     }
-    let arg = &argv[1];
-    if os_starts_with_dash(arg) {
-        return None;
-    }
-    if let Some(s) = arg.to_str() {
-        if subcommands.contains(&s) {
-            return None;
-        }
-    }
-    let path = Path::new(arg);
-    if !path.is_file() {
-        return None;
-    }
-    let has_vr_ext = path
-        .extension()
-        .map(|e| e.eq_ignore_ascii_case("vr"))
-        .unwrap_or(false);
-    if !has_vr_ext {
-        return None;
-    }
-    if has_shebang(path) {
-        return None; // Properly shaped script — no advisory.
-    }
-    let display = arg.to_string_lossy();
-    Some(format!(
+    Invocation::classify(argv, subcommands).advisory(argv)
+}
+
+pub(crate) fn missing_shebang_message(path: &Path) -> String {
+    let display = path.display();
+    format!(
         "`{display}` looks like a Verum source file but is missing a `#!` shebang line.\n\
          \n\
          The bare `verum {display}` shorthand is reserved for **scripts**, which must \
@@ -358,8 +310,12 @@ pub fn missing_shebang_advisory_with_subcommands(
          \n  \
          • Run as a library/binary entry point:  verum run {display}\n  \
          • Convert to a script:                  add `#!/usr/bin/env verum` as the first line"
-    ))
+    )
 }
+
+#[cfg(test)]
+#[path = "../tests/fixtures/script_selection.rs"]
+mod script_selection;
 
 /// Validation invariant for `KNOWN_SUBCOMMANDS`: the array must be sorted.
 /// `binary_search` above relies on it.

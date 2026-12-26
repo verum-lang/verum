@@ -13,6 +13,7 @@ use std::time::Instant;
 use verum_common::{List, Text};
 
 use crate::error::CliError;
+use crate::script::Invocation;
 use crate::script::context::{ScriptContext, ScriptSnapshot};
 use crate::script::permission_flags::PermissionFlags;
 use crate::tier::{RunObservation, RunRoute, Tier};
@@ -357,6 +358,7 @@ enum ScriptEntry {
 impl FileRun {
     pub(crate) fn read(
         file: &str,
+        invocation: Invocation,
         skip_verify: bool,
         tier: Option<u8>,
         permissions: &PermissionFlags,
@@ -371,6 +373,13 @@ impl FileRun {
             }
             other => CliError::Custom(format!("script context: {other}")),
         })?;
+        // A prefix probe permits argv rewriting only. Authorize these exact
+        // bytes before tier selection, cache lookup or compilation.
+        if invocation == Invocation::Shebang && !snapshot.has_shebang() {
+            return Err(CliError::InvalidArgument(
+                crate::script::missing_shebang_message(&input),
+            ));
+        }
         let profile = snapshot.profile();
         let tier = match tier.or_else(|| profile.and_then(|p| p.tier)) {
             None | Some(0) => Tier::Interpret,
@@ -516,12 +525,7 @@ impl FileRun {
 }
 
 fn script_header(ctx: &ScriptContext) -> bool {
-    let bytes = ctx.source.as_slice();
-    ctx.frontmatter.is_some()
-        || bytes
-            .strip_prefix(b"\xef\xbb\xbf")
-            .unwrap_or(bytes)
-            .starts_with(b"#!")
+    ctx.frontmatter.is_some() || crate::script::starts_with_shebang(&ctx.source)
 }
 
 /// Fast-path pre-LLVM, pre-thread-spawn lookup for cached Tier-1 AOT scripts.
@@ -579,6 +583,7 @@ pub fn run_with_observation(
 ) -> Result<(), CliError> {
     let run = FileRun::read(
         file,
+        Invocation::Command,
         skip_verify,
         tier,
         &permission_flags,

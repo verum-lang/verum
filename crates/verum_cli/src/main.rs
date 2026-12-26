@@ -2850,7 +2850,10 @@ fn main() {
 
 /// Read a disk script once, before deciding whether LLVM is needed. The
 /// worker receives the same bytes, profile and cache identity on a miss.
-fn prepare_file_run(command: Option<&Commands>) -> Result<Option<commands::file::FileRun>> {
+fn prepare_file_run(
+    command: Option<&Commands>,
+    invocation: script::Invocation,
+) -> Result<Option<commands::file::FileRun>> {
     let Some(Commands::Run {
         file: Some(path),
         eval: None,
@@ -2867,7 +2870,7 @@ fn prepare_file_run(command: Option<&Commands>) -> Result<Option<commands::file:
     else {
         return Ok(None);
     };
-    if path.as_str() == "-" || std::path::Path::new(path.as_str()).is_dir() {
+    if path.as_str() == "-" || invocation.is_project_directory(path.as_str().as_ref()) {
         return Ok(None);
     }
     let started_at = observation.start_instant();
@@ -2884,6 +2887,7 @@ fn prepare_file_run(command: Option<&Commands>) -> Result<Option<commands::file:
     feature_overrides::install(feature_overrides.clone());
     let run = commands::file::FileRun::read(
         path.as_str(),
+        invocation,
         false,
         explicit,
         permission_flags,
@@ -3011,20 +3015,22 @@ fn prepare_eval_source(code: &str) -> String {
 fn main_inner() {
     // Use the same command tree for script detection and parsing. Drop
     // argument storage before loading the compiler or the interpreter.
-    let cli = {
+    let (cli, invocation) = {
         let command = Cli::command();
-        let argv = {
+        let (argv, invocation) = {
             let names: List<&str> = command.get_subcommands().map(|s| s.get_name()).collect();
             let argv: List<_> = std::env::args_os().collect();
-            if let Some(msg) = script::missing_shebang_advisory_with_subcommands(&argv, &names) {
+            let invocation = script::Invocation::classify(&argv, &names);
+            if let Some(msg) = invocation.advisory(&argv) {
                 eprintln!("error: {msg}");
                 process::exit(2);
             }
-            script::rewrite_argv_for_script_mode_with_subcommands(argv.into(), &names)
+            (invocation.rewrite(argv.into()), invocation)
         };
         let mut matches = command.get_matches_from(argv);
-        <Cli as clap::FromArgMatches>::from_arg_matches_mut(&mut matches)
-            .unwrap_or_else(|err| err.format(&mut Cli::command()).exit())
+        let cli = <Cli as clap::FromArgMatches>::from_arg_matches_mut(&mut matches)
+            .unwrap_or_else(|err| err.format(&mut Cli::command()).exit());
+        (cli, invocation)
     };
 
     if cli.vva_version {
@@ -3049,7 +3055,7 @@ fn main_inner() {
         std::env::set_var("VERUM_VERBOSE", verbose_level.to_string());
     }
 
-    let prepared = match prepare_file_run(cli.command.as_ref()) {
+    let prepared = match prepare_file_run(cli.command.as_ref(), invocation) {
         Ok(prepared) => prepared,
         Err(error) => {
             ui::error(&error.to_string());
