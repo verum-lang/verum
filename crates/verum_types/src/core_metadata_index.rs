@@ -203,6 +203,7 @@ pub struct ModuleMetadataShard {
 struct DirectoryLookup {
     module_to_shard: Map<Text, u16>,
     type_key_to_idx: Map<Text, usize>,
+    variant_by_type_idx: List<Option<usize>>,
     type_leaf_to_idxs: Map<Text, List<usize>>,
     protocol_to_shard: Map<Text, u16>,
     bare_fn_to_shard: Map<Text, u16>,
@@ -234,6 +235,16 @@ impl DirectoryLookup {
             }
         }
 
+        // Use the original key, including any qualification. A leaf can be
+        // shared by several different variants in the same archive.
+        let mut variant_by_type_idx = List::with_capacity(dir.type_directory.len());
+        variant_by_type_idx.resize(dir.type_directory.len(), None);
+        for (i, variant) in dir.variant_ctors.iter().enumerate() {
+            if let Some(&slot) = type_key_to_idx.get(&variant.type_name) {
+                variant_by_type_idx[slot] = Some(i);
+            }
+        }
+
         let mut protocol_to_shard = Map::with_capacity(dir.protocol_shards.len());
         for (key, sid) in &dir.protocol_shards {
             protocol_to_shard.insert(key.clone(), *sid);
@@ -252,6 +263,7 @@ impl DirectoryLookup {
         Self {
             module_to_shard,
             type_key_to_idx,
+            variant_by_type_idx,
             type_leaf_to_idxs,
             protocol_to_shard,
             bare_fn_to_shard,
@@ -826,6 +838,16 @@ impl CoreMetadataIndex {
         let dir = self.directory.as_deref()?;
         let &idx = self.lookup.as_ref()?.type_key_to_idx.get_borrowed(key)?;
         dir.type_directory.get(idx)
+    }
+
+    /// A constructor shadow can be ruled out by the archive namespace,
+    /// which differs from the source file used to route the type shard.
+    /// Only an exact ABI variant summary carries this information here.
+    pub(crate) fn variant_namespace_hint(&self, key: &str) -> Option<&str> {
+        let lookup = self.lookup.as_deref()?;
+        let &idx = lookup.type_key_to_idx.get_borrowed(key)?;
+        let summary = self.variant_ctors()?.get(lookup.variant_by_type_idx[idx]?)?;
+        Some(summary.module_path.as_str())
     }
 
     #[inline]

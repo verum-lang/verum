@@ -14695,18 +14695,16 @@ impl TypeChecker {
         if metadata.contains_type(qualified.as_str()) {
             return true;
         }
-        // Declared here under the SIMPLE key: the simple slot is
-        // first-wins archive-wide, so it only counts when the
-        // descriptor's own `module_path` names this module.
-        if let Some(td) = metadata.get_type(type_name) {
-            let owner = td
-                .module_path
-                .as_str()
-                .strip_prefix("cog.")
-                .unwrap_or(td.module_path.as_str());
-            if owner == canonical {
-                return true;
-            }
+        // A same-named constructor in a foreign variant is common during
+        // glob imports. Rule it out without decompressing its entire module.
+        // A matching hint never grants a binding. Keep the descriptor check
+        // for possible matches and the separate re-export check below.
+        let matches_owner = |path: &str| path.strip_prefix("cog.").unwrap_or(path) == canonical;
+        if metadata.variant_namespace_hint(type_name).is_none_or(matches_owner)
+            && let Some(td) = metadata.get_type(type_name)
+            && matches_owner(td.module_path.as_str())
+        {
+            return true;
         }
         // Re-export surface: `(local_name, true_name, source_module)`.
         if let Some(leaves) =
