@@ -230,7 +230,7 @@ pub(in super::super) fn handle_get_field(
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
     let obj = read_reg(state)?;
-    let field_idx = read_varint(state)? as usize;
+    let field_idx = read_operand(state, crate::bytecode::decode_field_index)? as usize;
 
     let receiver = state.get_reg(obj);
     if let Some(value) = direct_record(state, receiver).and_then(|record| record.field(field_idx)) {
@@ -925,7 +925,7 @@ pub(in super::super) fn handle_set_field(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let obj = read_reg(state)?;
-    let field_idx = read_varint(state)? as usize;
+    let field_idx = read_operand(state, crate::bytecode::decode_field_index)? as usize;
     let val = read_reg(state)?;
     super::super::super::autodiff_record::reject_hessian_store(state, val);
 

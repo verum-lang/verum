@@ -3686,6 +3686,14 @@ fn registry_driven_tensor_arity(sub_op: u8) -> Option<usize> {
     })
 }
 
+/// The instruction, planner and table handler must agree on the same slot,
+/// including when the host can address more than 32 bits.
+#[inline]
+pub(crate) fn decode_field_index(data: &[u8], offset: &mut usize) -> VbcResult<u32> {
+    u32::try_from(decode_varint(data, offset)?)
+        .map_err(|_| VbcError::Deserialization("field index exceeds its wire bound".into()))
+}
+
 /// A wider key must never select an existing lexical or named slot by its
 /// low bits. Raw VM dispatch uses these same decoders before slot lookup.
 #[inline]
@@ -4107,7 +4115,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
         Opcode::GetF => {
             let dst = decode_reg(data, offset)?;
             let obj = decode_reg(data, offset)?;
-            let field_idx = decode_varint(data, offset)? as u32;
+            let field_idx = decode_field_index(data, offset)?;
             Ok(Instruction::GetF {
                 dst,
                 obj,
@@ -4117,7 +4125,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
 
         Opcode::SetF => {
             let obj = decode_reg(data, offset)?;
-            let field_idx = decode_varint(data, offset)? as u32;
+            let field_idx = decode_field_index(data, offset)?;
             let value = decode_reg(data, offset)?;
             Ok(Instruction::SetF {
                 obj,

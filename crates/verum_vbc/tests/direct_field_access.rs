@@ -10,6 +10,65 @@ use verum_vbc::{
 
 const OWNER: TypeId = TypeId(36_161);
 
+#[test]
+fn field_index_width_is_shared_by_structured_and_table_decoding() {
+    use verum_vbc::{bytecode::decode_instruction, encoding::encode_varint, instruction::Opcode};
+    for get in [true, false] {
+        let mut module = VbcModule::new("field_operands".into());
+        if get {
+            module
+                .bytecode
+                .extend_from_slice(&[Opcode::GetF as u8, 1, 0]);
+        } else {
+            module.bytecode.extend_from_slice(&[Opcode::SetF as u8, 0]);
+        }
+        let start = module.bytecode.len();
+        for index in [
+            Some(u64::from(u32::MAX)),
+            Some(1u64 << 32),
+            Some(u64::MAX),
+            None,
+        ] {
+            module.bytecode.truncate(start);
+            if let Some(n) = index {
+                encode_varint(n, &mut module.bytecode);
+                if !get {
+                    module.bytecode.push(1);
+                }
+            } else {
+                module.bytecode.push(0x80);
+            }
+            let decoded = decode_instruction(&module.bytecode, &mut 0);
+            if index == Some(u64::from(u32::MAX)) {
+                assert!(matches!(
+                    decoded.unwrap(),
+                    Instruction::GetF {
+                        field_idx: u32::MAX,
+                        ..
+                    } | Instruction::SetF {
+                        field_idx: u32::MAX,
+                        ..
+                    }
+                ));
+                continue;
+            }
+            assert!(decoded.is_err());
+            let mut image = module.clone();
+            let mut f = FunctionDescriptor::new(image.intern_string("main"));
+            f.register_count = 2;
+            f.bytecode_length = image.bytecode.len() as u32;
+            image.add_function(f);
+            image.header.function_table_count = 1;
+            assert!(Interpreter::try_new_validated(image.clone().into()).is_err());
+            let mut vm = Interpreter::new(image.into());
+            assert!(matches!(
+                vm.execute_function(FunctionId(0)),
+                Err(InterpreterError::InvalidBytecode { pc, .. }) if pc == start
+            ));
+        }
+    }
+}
+
 fn reader(field_idx: u32, borrowed: bool) -> Interpreter {
     let mut module = VbcModule::new("field_access".into());
     let mut entry = FunctionDescriptor::new(module.intern_string("read"));
