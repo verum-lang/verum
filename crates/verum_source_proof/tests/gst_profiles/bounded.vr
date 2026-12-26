@@ -1,0 +1,84 @@
+// Two scheme rows, two atoms F (Finite) and L (Lower). A row may require
+// any subset of these atoms. Selection is per row, not per atom.
+fn realizes(f: Bool, l: Bool,
+            yf: Bool, yl: Bool, nf: Bool, nl: Bool,
+            af: Bool, al: Bool, bf: Bool, bl: Bool,
+            wa: Bool, wb: Bool) -> Bool {
+    let compatible = !(f && l) && !(nf && f) && !(nl && l);
+    let extendsYes = (!yf || f) && (!yl || l);
+    let coveredA = (!af || f) && (!al || l);
+    let coveredB = (!bf || f) && (!bl || l);
+    compatible && extendsYes && (wa == coveredA) && (wb == coveredB)
+}
+
+fn fits_pair(yf: Bool, yl: Bool, nf: Bool, nl: Bool,
+             af: Bool, al: Bool, bf: Bool, bl: Bool,
+             wa: Bool, wb: Bool) -> Bool {
+    let mf = yf || (wa && af) || (wb && bf);
+    let ml = yl || (wa && al) || (wb && bl);
+    let allowed = !(mf && ml) && (!nf || !mf) && (!nl || !ml);
+    let rowA = wa || (af && !mf) || (al && !ml);
+    let rowB = wb || (bf && !mf) || (bl && !ml);
+    allowed && rowA && rowB
+}
+
+fn agrees(yf: Bool, yl: Bool, nf: Bool, nl: Bool,
+             af: Bool, al: Bool, bf: Bool, bl: Bool,
+             wa: Bool, wb: Bool) -> Bool
+{
+    let found = realizes(false,false,yf,yl,nf,nl,af,al,bf,bl,wa,wb) ||
+                realizes(false,true,yf,yl,nf,nl,af,al,bf,bl,wa,wb) ||
+                realizes(true,false,yf,yl,nf,nl,af,al,bf,bl,wa,wb) ||
+                realizes(true,true,yf,yl,nf,nl,af,al,bf,bl,wa,wb);
+    fits_pair(yf,yl,nf,nl,af,al,bf,bl,wa,wb) == found
+}
+
+// Suffix in order: want A, want B, forbid Finite. The other seven bits are free.
+
+fn fits_000(yf: Bool, yl: Bool, nl: Bool, af: Bool, al: Bool, bf: Bool, bl: Bool) -> Bool
+    ensures result
+{
+    agrees(yf,yl,false,nl,af,al,bf,bl,false,false)
+}
+
+fn fits_001(yf: Bool, yl: Bool, nl: Bool, af: Bool, al: Bool, bf: Bool, bl: Bool) -> Bool
+    ensures result
+{
+    agrees(yf,yl,true,nl,af,al,bf,bl,false,false)
+}
+
+fn fits_010(yf: Bool, yl: Bool, nl: Bool, af: Bool, al: Bool, bf: Bool, bl: Bool) -> Bool
+    ensures result
+{
+    agrees(yf,yl,false,nl,af,al,bf,bl,false,true)
+}
+
+fn fits_011(yf: Bool, yl: Bool, nl: Bool, af: Bool, al: Bool, bf: Bool, bl: Bool) -> Bool
+    ensures result
+{
+    agrees(yf,yl,true,nl,af,al,bf,bl,false,true)
+}
+
+fn fits_100(yf: Bool, yl: Bool, nl: Bool, af: Bool, al: Bool, bf: Bool, bl: Bool) -> Bool
+    ensures result
+{
+    agrees(yf,yl,false,nl,af,al,bf,bl,true,false)
+}
+
+fn fits_101(yf: Bool, yl: Bool, nl: Bool, af: Bool, al: Bool, bf: Bool, bl: Bool) -> Bool
+    ensures result
+{
+    agrees(yf,yl,true,nl,af,al,bf,bl,true,false)
+}
+
+fn fits_110(yf: Bool, yl: Bool, nl: Bool, af: Bool, al: Bool, bf: Bool, bl: Bool) -> Bool
+    ensures result
+{
+    agrees(yf,yl,false,nl,af,al,bf,bl,true,true)
+}
+
+fn fits_111(yf: Bool, yl: Bool, nl: Bool, af: Bool, al: Bool, bf: Bool, bl: Bool) -> Bool
+    ensures result
+{
+    agrees(yf,yl,true,nl,af,al,bf,bl,true,true)
+}

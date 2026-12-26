@@ -1,0 +1,195 @@
+// Finite projections of GSTProfiles.fits. Inputs are role bits in the indicated order.
+
+// L1, L2, L3, L4, L5, Cls, Max, Abs
+fn roles_unbound(w0: Bool, w1: Bool, w2: Bool, w3: Bool, w4: Bool, w5: Bool, w6: Bool, w7: Bool) -> Bool
+    ensures result == (!(w0 && w1) && (!(w0 || w1) || w4) && (!w6 || w5))
+{
+    let mBlocks = w2;
+    let mClosure = w2;
+    let mExternal = w3;
+    let mF = w7;
+    let mFinite = w0;
+    let mGenerators = w2;
+    let mLimit = w1;
+    let mLower = w1;
+    let mM1 = w5 || w6;
+    let mM2 = w5 || w6;
+    let mM3 = w5 || w6;
+    let mM4 = w5 || w6;
+    let mM5 = w5 || w6;
+    let mMax1 = w6;
+    let mMax2 = w6;
+    let mMax3 = w6;
+    let mMax4 = w6;
+    let mPi3 = w7;
+    let mPi4 = w7;
+    let mR1 = w0 || w1 || w4;
+    let mR2 = w0 || w1 || w4;
+    let mR3 = w0 || w1 || w4;
+    let mR4 = w0 || w1 || w4;
+    let mR5 = w0 || w1 || w4;
+    let mSquare = w3;
+    let mTransfer = w3;
+    !(mFinite && mLower) &&
+    (w0 || !(mFinite && mR1 && mR2 && mR3 && mR4 && mR5)) &&
+    (w1 || !(mLimit && mLower && mR1 && mR2 && mR3 && mR4 && mR5)) &&
+    (w2 || !(mBlocks && mClosure && mGenerators)) &&
+    (w3 || !(mExternal && mSquare && mTransfer)) &&
+    (w4 || !(mR1 && mR2 && mR3 && mR4 && mR5)) &&
+    (w5 || !(mM1 && mM2 && mM3 && mM4 && mM5)) &&
+    (w6 || !(mM1 && mM2 && mM3 && mM4 && mM5 && mMax1 && mMax2 && mMax3 && mMax4)) &&
+    (w7 || !(mF && mPi3 && mPi4))
+}
+
+// L1, L2
+fn roles_inclusion(w0: Bool, w1: Bool) -> Bool
+    ensures result == (!w0 && w1)
+{
+    let mFinite = w0;
+    let mLimit = true || w1;
+    let mLower = true || w1;
+    let mR1 = true || w0 || w1;
+    let mR2 = true || w0 || w1;
+    let mR3 = true || w0 || w1;
+    let mR4 = true || w0 || w1;
+    let mR5 = true || w0 || w1;
+    !(mFinite && mLower) &&
+    !mFinite &&
+    (w0 || !(mFinite && mR1 && mR2 && mR3 && mR4 && mR5)) &&
+    (w1 || !(mLimit && mLower && mR1 && mR2 && mR3 && mR4 && mR5))
+}
+
+// L1, L2
+fn roles_functions(w0: Bool, w1: Bool) -> Bool
+    ensures result == (w0 && !w1)
+{
+    let mFinite = true || w0;
+    let mLimit = true || w1;
+    let mLower = w1;
+    let mR1 = true || w0 || w1;
+    let mR2 = true || w0 || w1;
+    let mR3 = true || w0 || w1;
+    let mR4 = true || w0 || w1;
+    let mR5 = true || w0 || w1;
+    !(mFinite && mLower) &&
+    !mLower &&
+    (w0 || !(mFinite && mR1 && mR2 && mR3 && mR4 && mR5)) &&
+    (w1 || !(mLimit && mLower && mR1 && mR2 && mR3 && mR4 && mR5))
+}
+
+// L5
+fn roles_tuples(w0: Bool) -> Bool
+    ensures result == (!w0)
+{
+    let mFinite = false;
+    let mLower = false;
+    let mR1 = w0;
+    let mR2 = w0;
+    let mR3 = w0;
+    let mR4 = w0;
+    let mR5 = w0;
+    !(mFinite && mLower) &&
+    !mR1 &&
+    (w0 || !(mR1 && mR2 && mR3 && mR4 && mR5))
+}
+
+// Max
+fn roles_maxconstant(w0: Bool) -> Bool
+    ensures result == (!w0)
+{
+    let mFinite = false;
+    let mLower = false;
+    let mM1 = w0;
+    let mM2 = w0;
+    let mM3 = w0;
+    let mM4 = w0;
+    let mM5 = w0;
+    let mMax1 = w0;
+    let mMax2 = w0;
+    let mMax3 = w0;
+    let mMax4 = w0;
+    !(mFinite && mLower) &&
+    !mMax1 &&
+    (w0 || !(mM1 && mM2 && mM3 && mM4 && mM5 && mMax1 && mMax2 && mMax3 && mMax4))
+}
+
+// Max
+fn roles_maxorder(w0: Bool) -> Bool
+    ensures result == (!w0)
+{
+    let mFinite = false;
+    let mLower = false;
+    let mM1 = w0;
+    let mM2 = w0;
+    let mM3 = w0;
+    let mM4 = w0;
+    let mM5 = w0;
+    let mMax1 = w0;
+    let mMax2 = w0;
+    let mMax3 = w0;
+    let mMax4 = w0;
+    !(mFinite && mLower) &&
+    !mMax2 &&
+    (w0 || !(mM1 && mM2 && mM3 && mM4 && mM5 && mMax1 && mMax2 && mMax3 && mMax4))
+}
+
+// Max
+fn roles_maxcycle(w0: Bool) -> Bool
+    ensures result == (!w0)
+{
+    let mFinite = false;
+    let mLower = false;
+    let mM1 = w0;
+    let mM2 = w0;
+    let mM3 = w0;
+    let mM4 = w0;
+    let mM5 = w0;
+    let mMax1 = w0;
+    let mMax2 = w0;
+    let mMax3 = w0;
+    let mMax4 = w0;
+    !(mFinite && mLower) &&
+    !mMax3 &&
+    (w0 || !(mM1 && mM2 && mM3 && mM4 && mM5 && mMax1 && mMax2 && mMax3 && mMax4))
+}
+
+// Max
+fn roles_maxsilent(w0: Bool) -> Bool
+    ensures result == (!w0)
+{
+    let mFinite = false;
+    let mLower = false;
+    let mM1 = w0;
+    let mM2 = w0;
+    let mM3 = w0;
+    let mM4 = w0;
+    let mM5 = w0;
+    let mMax1 = w0;
+    let mMax2 = w0;
+    let mMax3 = w0;
+    let mMax4 = w0;
+    !(mFinite && mLower) &&
+    !mMax4 &&
+    (w0 || !(mM1 && mM2 && mM3 && mM4 && mM5 && mMax1 && mMax2 && mMax3 && mMax4))
+}
+
+// Cls, Max
+fn roles_poweraccess(w0: Bool, w1: Bool) -> Bool
+    ensures result == (!w0 && !w1)
+{
+    let mFinite = false;
+    let mLower = false;
+    let mM1 = w0 || w1;
+    let mM2 = w0 || w1;
+    let mM3 = w0 || w1;
+    let mM4 = w0 || w1;
+    let mM5 = w0 || w1;
+    let mMax1 = w1;
+    let mMax2 = w1;
+    let mMax3 = w1;
+    let mMax4 = w1;
+    !(mFinite && mLower) &&
+    !mM3 &&
+    (w0 || !(mM1 && mM2 && mM3 && mM4 && mM5)) &&
+    (w1 || !(mM1 && mM2 && mM3 && mM4 && mM5 && mMax1 && mMax2 && mMax3 && mMax4))
+}
