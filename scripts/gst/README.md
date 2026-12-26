@@ -10,11 +10,16 @@ python3 -B scripts/ci/tests/test_check_gst_replay.py
 python3 -B scripts/gst/check_replay.py "$GST" "$BIN/verum-source-replay"
 ```
 
-Both scripts read the 70 reviewed cases at GST
-`c55806a38a073e6891494a1657d79ddbe65b0baf681ed721a4ea6f4defcf69bc`
-by default. To repeat the earlier 68 cases, add
-`--gst-revision 7b1d5d703d13322bfe841c62e3631bea93633962c463b0802e957314442b6ffb`
-to both commands. Use the same revision and toolchain for both reports.
+Both live scripts select the same 72 cases by default. To repeat an
+earlier set, pass `--gst-revision` with the full revision to both
+`check_replay.py` and `check_noesis.py`. Use the same toolchain for both reports.
+
+| Cases | GST revision | Last added proof and its mutation |
+| ---: | --- | --- |
+| 72 | `6f89c0518452e578f833fa2775d688179419d1e0d89c67c862283da17b3863d0` | `transport_reaches` |
+| 70 | `c55806a38a073e6891494a1657d79ddbe65b0baf681ed721a4ea6f4defcf69bc` | `missing_predicate` |
+| 68 | `7b1d5d703d13322bfe841c62e3631bea93633962c463b0802e957314442b6ffb` | `dialogue_transport` |
+
 The revision selects the inputs, the pair policy and the list of mutations.
 The scripts ignore working tree edits and Git replacement objects. The Verum job
 in `canon/replay-lock.json` binds the Pi/Id sources and expected answers.
@@ -143,16 +148,20 @@ The pinned check prints one `verum-gst-qualification/1` JSON object. A refused
 control is expected. Any disagreement, timeout, signal or incomplete reply
 fails the command without emitting a successful qualification.
 
-* All 70 direct source reports must match the reviewed JSON fixtures,
-  including byte spans, context and expected elaborator. Thirty-four Pi/Id
-  proofs pass and 34 mutations fail with `ill_typed_source`. These include
+* All 72 direct source reports must match the reviewed JSON fixtures,
+  including byte spans, context and expected elaborator. Thirty-five Pi/Id
+  proofs pass and 35 mutations fail with `ill_typed_source`. These include
   `exact_profile`, `matrix_obstruction`, `point_diagonal` and
-  `dialogue_transport`. The extended set adds `missing_predicate` from
-  `tests/Power.vr` and its mutation. The two finite requests use
+  `dialogue_transport`, `missing_predicate` and `transport_reaches`.
+  In `tests/Axes.vr`, the last proof applies universal transport to a
+  relation closed under a single step. Swapping `x` and `y` in
+  `extend(x, y, h, e)` must fail during elaboration. The witness covers
+  one implication. The equivalence with walks remains a separate goal.
+  The two finite requests use
   `--check-requires`. The first verifies and the second fails with
   `type_mismatch`.
 * Each verified conclusion and telescope must reconstruct the exact closed
-  statement. The ordinary `verum-proof` command then replays 35 primary
+  statement. The ordinary `verum-proof` command then replays 36 primary
   judgments, one precondition witness and one counterexample. Accepting
   that counterexample leaves its source contract rejected.
 * The validator compares each native receipt with the requested policy
@@ -170,9 +179,11 @@ supervisor receipt does not cover the separate native subprocess.
 
 ## Local Noesis exchange
 
-Set `NOESIS` to a trusted local CLI. The following commands use a fresh
-embedded store and a temporary five-field toolchain policy. They never
-replace the GST policy, publish data or contact a remote service.
+Set `NOESIS` to a trusted local CLI. Use a private copy with a verified
+digest if a concurrent build can replace the executable. The exchange
+invokes it once per draft and rejects a changed final digest. The
+following commands use a fresh embedded store and a temporary five-field
+toolchain policy. They leave the GST policy intact and work offline.
 
 ```sh
 python3 -B scripts/gst/check_noesis.py "$GST" "$BIN/verum-source-replay" "$NOESIS"
@@ -194,8 +205,12 @@ qualification for the same pair. The local reference Noesis CLI had SHA-256
 `06c1c6e68960903532c94998a1bb09b2319fa30c0bbf9d62743d72b837c75d1d`.
 On the earlier corpus all 68 draft bindings matched for the installed
 pair and for T6295 and T6297 under their separate temporary policies.
-On the extended corpus all 70 matched for T6302, including 37 separate
-native judgments. The original policy refused each candidate.
+On revision `c55806a38a07` all 70 matched for T6302, including 37 separate
+native judgments. On `6f89c0518452` all 72 matched for T6302, including 38
+native judgments. The 70 shared cases retained their full Verum reports.
+The installed pair also reproduced both `transport_reaches` outcomes and
+the same accepted judgment in a separate check of the two new cases.
+The original policy refused each candidate.
 
 Noesis uses direct source replay and the installed native supervisor.
 The consumer must opt into retained-report rechecking separately.

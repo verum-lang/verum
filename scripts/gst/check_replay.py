@@ -12,8 +12,9 @@ import tempfile
 
 
 # Each reviewed revision binds the policy, request sources, mutation sites and answers.
-PREVIOUS_GST = "7b1d5d703d13322bfe841c62e3631bea93633962c463b0802e957314442b6ffb"
-GST = "c55806a38a073e6891494a1657d79ddbe65b0baf681ed721a4ea6f4defcf69bc"
+BASE_GST = "7b1d5d703d13322bfe841c62e3631bea93633962c463b0802e957314442b6ffb"
+PREDICATE_GST = "c55806a38a073e6891494a1657d79ddbe65b0baf681ed721a4ea6f4defcf69bc"
+GST = "6f89c0518452e578f833fa2775d688179419d1e0d89c67c862283da17b3863d0"
 # The mutation sites are data. Do not import or execute a corpus checkout.
 COMMON_MUTATIONS = {
     "factor_through_observed_class": ("rewrite(left_unit); exact(functorial);", "exact(functorial);"),
@@ -50,9 +51,17 @@ COMMON_MUTATIONS = {
     "split_iff_em": ("apart(na, nb)", "apart(na, na)"),
     "dialogue_transport": ("mono(rank(x), b, ih)", "mono(rank(y), b, ih)"),
 }
+PREDICATE_MUTATIONS = {
+    **COMMON_MUTATIONS,
+    "missing_predicate": ("(h: entry(j, j)). out", "(h: entry(j, j)). entry(j, j)"),
+}
 CORPORA = {
-    PREVIOUS_GST: COMMON_MUTATIONS,
-    GST: {**COMMON_MUTATIONS, "missing_predicate": ("(h: entry(j, j)). out", "(h: entry(j, j)). entry(j, j)")},
+    BASE_GST: COMMON_MUTATIONS,
+    PREDICATE_GST: PREDICATE_MUTATIONS,
+    GST: {
+        **PREDICATE_MUTATIONS,
+        "transport_reaches": ("extend(x, y, h, e)", "extend(y, x, h, e)"),
+    },
 }
 PI = "verum-source-pi-id/1"
 FINITE = "verum-source-finite/1"
