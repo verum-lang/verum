@@ -44,8 +44,8 @@ fn test_two_hour_span() {
 @test
 fn test_sub_second_precision_in_duration_since() {
     // start has 250ms sub-second, end has 750ms sub-second
-    let start = SystemTime { secs: 0, nanos: 250_000_000 };
-    let end   = SystemTime { secs: 1, nanos: 750_000_000 };
+    let start = SystemTime.from_timestamp_millis(250);
+    let end   = SystemTime.from_timestamp_millis(1_750);
     let span  = end.duration_since(&start).unwrap();
     assert_eq(span.as_nanos(), 1_500_000_000);
 }
@@ -58,17 +58,17 @@ fn test_sub_second_precision_in_duration_since() {
 fn test_add_subtract_chain_returns_to_origin() {
     let origin = SystemTime.from_timestamp(86400);
     let offset = Duration.hours(12);
-    let advanced = origin + offset;
-    let returned = advanced - offset;
+    let advanced = origin.checked_add(offset).unwrap();
+    let returned = advanced.checked_sub(offset).unwrap();
     assert_eq(returned, origin);
 }
 
 @test
 fn test_add_sub_second_duration() {
     let t = SystemTime.from_timestamp(1000);
-    let t2 = t + Duration.millis(500);
-    assert_eq(t2.secs, 1000);
-    assert_eq(t2.nanos, 500_000_000);
+    let t2 = t.checked_add(Duration.millis(500)).unwrap();
+    assert_eq(t2.timestamp(), 1000);
+    assert_eq(t2.duration_since_epoch().subsec_nanos(), 500_000_000);
 }
 
 // =============================================================================
@@ -116,8 +116,8 @@ fn test_clone_equals_original() {
 
 @test
 fn test_eq_compares_nanos_too() {
-    let a = SystemTime { secs: 1, nanos: 0 };
-    let b = SystemTime { secs: 1, nanos: 1 };
+    let a = SystemTime.from_timestamp(1);
+    let b = SystemTime.from_timestamp(1).checked_add(Duration.nanos(1)).unwrap();
     assert(a != b);
 }
 
