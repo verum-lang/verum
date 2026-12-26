@@ -1,0 +1,21 @@
+// An obstruction can depend on the earlier depth j.
+// Exact depth consists of attainment and exclusion of every earlier hit.
+public theorem joint_minimum(
+    depth: Type, lt: fn(depth,depth)->Type, idx: Type,
+    reach: fn(idx,depth)->Type, joint: fn(depth)->Type,
+    project: fn<a:meta idx,i:meta depth>(joint(i))->reach(a,i), d: depth
+): (forall i:depth. lt(i,d) implies (exists a:idx. forall out:Type. reach(a,i) implies out)) implies
+    joint(d) implies (exists at_d:joint(d). forall i:depth. lt(i,d) implies forall out:Type. joint(i) implies out)
+proof {
+    intro(obstruct,hit);
+    have deny_joint: forall a:idx. forall j:depth. forall out:Type. (reach(a,j) implies out) implies joint(j) implies out
+        by intro(a,j,out,deny,w), exact(deny(project(a,j,w)));
+    have below: forall j:depth. lt(j,d) implies forall out:Type. joint(j) implies out
+        by intro(j,earlier,out,w), exact(deny_joint(obstruct(j,earlier).0,j,out,obstruct(j,earlier).1(out),w));
+    exact((hit,below));
+}
+
+public theorem joint_attained(
+    depth: Type, lt: fn(depth,depth)->Type, joint: fn(depth)->Type, d: depth
+): (exists at_d:joint(d). forall i:depth. lt(i,d) implies forall out:Type. joint(i) implies out) implies joint(d)
+proof by intro(h); exact(h.0);

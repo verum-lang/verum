@@ -1,0 +1,32 @@
+// N may be Nat, B may be Bool. Only the displayed order laws and
+// distinctness of f and t are used. P is the disjunction w=f or k<=n,
+// written by its two elimination branches. Q is the equation w=t.
+public theorem arbitrary_delay(
+    N: Type, z: N, lt: fn(N,N)->Type, le: fn(N,N)->Type,
+    B: Type, f: B, t: B,
+    distinct: fn<out:meta Type>(Path<B>(t,f))->out,
+    least: fn<i:meta N,out:meta Type>(lt(i,z))->out,
+    reflexive: fn<i:meta N>()->le(i,i),
+    exclude: fn<i:meta N,k:meta N,out:meta Type>(lt(i,k),le(k,i))->out
+): forall k:N.
+    exists u:B. exists p0:fn<r:meta Type>(fn(Path<B>(u,f))->r,fn(le(k,z))->r)->r.
+    exists v:B. exists q0:Path<B>(v,t).
+    exists no_earlier:fn<i:meta N,out:meta Type>(lt(i,z))->out.
+    exists x:B. exists pk:fn<r:meta Type>(fn(Path<B>(x,f))->r,fn(le(k,k))->r)->r.
+    exists qk:Path<B>(x,t).
+    forall i:N. lt(i,k) implies forall w:B. forall out:Type.
+    (forall r:Type. ((w == f) implies r) implies (le(k,i) implies r) implies r) implies
+    (w == t) implies out
+proof {
+    intro(k);
+    have incompatible: forall w:B. forall out:Type. (w == t) implies (w == f) implies out
+        by intro(w,out,right), rewrite(right), exact(distinct(out));
+    have lower: forall i:N. lt(i,k) implies forall w:B. forall out:Type.
+        (forall r:Type. ((w == f) implies r) implies (le(k,i) implies r) implies r) implies
+        (w == t) implies out
+        by intro(i,early,w,out,p,q), exact(p(out,incompatible(w,out,q),|h:le(k,i)| exclude(i,k,out,early,h)));
+    exact((f,(|r:Type| |left:fn(Path<B>(f,f))->r| |right:fn(le(k,z))->r| left(@builtin_refl(f)),
+        (t,(@builtin_refl(t),(least,
+        (t,(|r:Type| |left:fn(Path<B>(t,f))->r| |right:fn(le(k,k))->r| right(reflexive(k)),
+            (@builtin_refl(t),lower)))))))));
+}

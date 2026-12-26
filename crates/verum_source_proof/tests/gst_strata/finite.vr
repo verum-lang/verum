@@ -1,0 +1,32 @@
+// Four delays, four possible observation times, both Boolean witnesses.
+// The low/high comparator defines P. The table indexes the expected
+// common stages independently, by delay.
+type Depth is D0 | D1 | D2 | D3;
+
+fn low(d: Depth) -> Bool {
+    match d { Depth.D1 => true, Depth.D3 => true, _ => false }
+}
+fn high(d: Depth) -> Bool {
+    match d { Depth.D2 => true, Depth.D3 => true, _ => false }
+}
+fn p(k: Depth, n: Depth, w: Bool) -> Bool {
+    let le = (!high(k) && high(n)) || ((high(k)==high(n)) && (!low(k) || low(n)));
+    !w || le
+}
+fn q(w: Bool) -> Bool { w }
+
+fn delay_table(k: Depth, n: Depth) -> Bool ensures result {
+    let p0 = p(k,n,false);
+    let p1 = p(k,n,true);
+    let q0 = q(false);
+    let q1 = q(true);
+    let marginal = (p0 || p1) && (q0 || q1);
+    let joint = (p0 && q0) || (p1 && q1);
+    let expected = match k {
+        Depth.D0 => true,
+        Depth.D1 => match n { Depth.D0 => false, _ => true },
+        Depth.D2 => match n { Depth.D2 => true, Depth.D3 => true, _ => false },
+        Depth.D3 => match n { Depth.D3 => true, _ => false },
+    };
+    marginal && (joint == expected)
+}
