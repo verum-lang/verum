@@ -9,6 +9,10 @@
 //! are separate. Each phase reports elapsed time and, when available, CPU
 //! time used by all threads in this process. Neither compiler work nor the
 //! process lifecycle is timed.
+//! `vm_heap` records the interpreter heap after constructors and after entry,
+//! before teardown. `allocated` counts live object headers and payload bytes.
+//! Counters and peak bytes are cumulative. CBGR counts cover validations
+//! recorded by this heap. Host allocator overhead and VM tables are excluded.
 //!
 //! This is a measurement tool, not a sandbox. VM deadlines are cooperative
 //! per invocation. Use an external process timeout, including for host I/O.
@@ -21,7 +25,7 @@ use verum_common::List;
 use verum_vbc::{
     Value, VbcModule, compression,
     format::CompressionAlgorithm,
-    interpreter::{InterpreterConfig, InterpreterImage},
+    interpreter::{Heap, HeapStats, InterpreterConfig, InterpreterImage},
     module::{EntryMain, FunctionId},
 };
 
@@ -109,6 +113,39 @@ impl Mark {
         serde_json::json!({
             "elapsed_ns": end.wall.duration_since(self.wall).as_nanos(),
             "cpu_ns": cpu_ns(self.cpu, end.cpu),
+        })
+    }
+}
+
+// Copy only counters at the existing phase boundary. Allocate JSON after timing.
+struct HeapSnapshot {
+    allocated: usize,
+    object_count: usize,
+    stats: HeapStats,
+}
+
+impl HeapSnapshot {
+    fn capture(heap: &Heap) -> Self {
+        Self {
+            allocated: heap.allocated(),
+            object_count: heap.object_count(),
+            stats: heap.stats().clone(),
+        }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "allocated": self.allocated,
+            "object_count": self.object_count,
+            "total_allocs": self.stats.total_allocs,
+            "total_frees": self.stats.total_frees,
+            "total_bytes": self.stats.total_bytes,
+            "peak_bytes": self.stats.peak_bytes,
+            "collections": self.stats.collections,
+            "cbgr_validations": self.stats.cbgr_validations,
+            "cbgr_failures": self.stats.cbgr_failures,
+            "generation_mismatches": self.stats.generation_mismatches,
+            "epoch_violations": self.stats.epoch_violations,
         })
     }
 }
@@ -212,11 +249,13 @@ fn measure() -> Result<()> {
     vm.run_global_ctors()
         .map_err(|e| format!("global initialization failed: {e}"))?;
     let ctor_steps = vm.state.global_instruction_count;
+    let ctor_heap = HeapSnapshot::capture(&vm.state.heap);
     let ready = Mark::now();
     let value = vm
         .execute_function(entry)
         .map_err(|e| format!("entry {name:?} failed: {e}"))?;
     let finished = Mark::now();
+    let entry_heap = HeapSnapshot::capture(&vm.state.heap);
     if !successful(value) {
         return Err("application must return unit or integer zero".into());
     }
@@ -249,6 +288,10 @@ fn measure() -> Result<()> {
             "execution_cpu_ns": cpu_ns(ready.cpu, finished.cpu),
             "ctor_instructions": ctor_steps,
             "entry_instructions": steps,
+            "vm_heap": {
+                "after_ctors": ctor_heap.json(),
+                "after_entry": entry_heap.json(),
+            },
         })
     );
     Ok(())

@@ -2,6 +2,47 @@ use super::*;
 use verum_vbc::{Instruction, bytecode::encode_instruction, module::FunctionDescriptor};
 
 #[test]
+fn heap_snapshots_preserve_live_counts_and_cumulative_validation_errors() {
+    use verum_vbc::{TypeId, interpreter::OBJECT_HEADER_SIZE};
+
+    let mut heap = Heap::new();
+    let first = heap.alloc(TypeId::UNIT, 8).unwrap();
+    let before = HeapSnapshot::capture(&heap);
+    let second = heap.alloc(TypeId::UNIT, 16).unwrap();
+    let (generation, epoch) = (second.generation(), second.epoch());
+    heap.validate_reference(&second, generation, epoch).unwrap();
+    assert!(heap.validate_reference(&second, generation + 1, epoch).is_err());
+    assert!(heap.validate_reference(&second, generation, epoch + 1).is_err());
+    // SAFETY: first is a unique live allocation of this heap.
+    unsafe { heap.free(first) };
+    let after = HeapSnapshot::capture(&heap);
+    // SAFETY: second is still live and owned exclusively by this heap.
+    unsafe { heap.free(second) };
+
+    let initial = before.json();
+    assert_eq!(initial["object_count"], 1);
+    assert_eq!(initial["allocated"], OBJECT_HEADER_SIZE + 8);
+    assert_eq!(initial["total_frees"], 0);
+    assert_eq!(initial["cbgr_validations"], 0);
+    assert_eq!(
+        after.json(),
+        serde_json::json!({
+            "allocated": OBJECT_HEADER_SIZE + 16,
+            "object_count": 1,
+            "total_allocs": 2,
+            "total_frees": 1,
+            "total_bytes": 2 * OBJECT_HEADER_SIZE + 24,
+            "peak_bytes": 2 * OBJECT_HEADER_SIZE + 24,
+            "collections": 0,
+            "cbgr_validations": 3,
+            "cbgr_failures": 2,
+            "generation_mismatches": 1,
+            "epoch_violations": 1,
+        })
+    );
+}
+
+#[test]
 fn cpu_intervals_distinguish_missing_or_reversed_readings_from_idle() {
     let a = Some(Duration::new(1, 999_999_990));
     let b = Some(Duration::new(2, 10));
