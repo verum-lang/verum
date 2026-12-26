@@ -10,6 +10,27 @@ import measure_script_runtime as bench
 
 
 class RuntimeMeasurementTests(unittest.TestCase):
+    def test_import_profiles_require_one_valid_cold_measurement(self):
+        route = b"Running hello.vr (interpreter)\n"
+        marker = b"[loadcost]     prep_imports              163.4 ms (inputs=2)\n"
+
+        def profile(stderr, stdout=b"hello\n", status=0):
+            child = subprocess.CompletedProcess([], status, stdout, stderr)
+            with patch.object(bench.subprocess, "run", return_value=child) as run:
+                value = bench.measure_imports("verum", Path.cwd(), 10)
+                self.assertEqual(run.call_args.kwargs["env"]["VERUM_TRACE_LOADCOST"], "1")
+                return value
+
+        self.assertEqual(profile(route + marker), 163.4)
+        for bad in [route, route + marker * 2, route + marker.replace(b"163.4", b"-1.0"),
+                    route.replace(b"interpreter", b"cached VBC") + marker]:
+            with self.assertRaises(RuntimeError):
+                profile(bad)
+        with self.assertRaises(RuntimeError):
+            profile(route + marker, b"wrong\n")
+        with self.assertRaises(RuntimeError):
+            profile(route + marker, status=1)
+
     def sample(self, stdout, route=b"Running loop.vr (cached VBC)", status=0):
         child = subprocess.CompletedProcess([], status, stdout, route)
         with patch.object(bench.subprocess, "run", return_value=child):

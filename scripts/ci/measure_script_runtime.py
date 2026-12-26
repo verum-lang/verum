@@ -4,6 +4,7 @@
 A cold sample has an empty script cache. Filesystem page caches are not flushed.
 Use the same machine, storage volume and flags for compared artifacts. For an
 interleaved comparison pass --verum more than once. Capture stdout as JSON.
+Use --import-samples for a separate instrumented cold-start distribution.
 """
 import argparse
 import concurrent.futures
@@ -164,6 +165,24 @@ def trace_startup(exe, root, cached, timeout):
     }
 
 
+def measure_imports(exe, root, timeout):
+    """Measure only the entry module. Reject absent or ambiguous traces."""
+    env = child_environment(root)
+    env["VERUM_TRACE_LOADCOST"] = "1"
+    cmd = [str(exe), "run", "--interp", "hello.vr"]
+    p = subprocess.run(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=timeout)
+    validate_route(p, "hello", False)
+    parse_output(p.stdout, "hello", None)
+    lines = [line for line in p.stderr.splitlines() if b"prep_imports" in line]
+    if len(lines) == 1:
+        match = re.fullmatch(
+            rb"\[loadcost\]\s+prep_imports\s+(\d+\.\d+) ms \(inputs=\d+\)", lines[0])
+        if match and math.isfinite(value := float(match[1])):
+            return value
+    raise RuntimeError(f"{exe}: expected exactly one cold prep_imports timing, got {lines[:3]!r}")
+
+
 def digest(path):
     h = hashlib.sha256()
     with path.open("rb") as stream:
@@ -207,6 +226,17 @@ def run(args):
                 if i < args.loops:
                     results[p]["vm_ns_per_step"].append(
                         measure(p, roots[p], "loop", True, checksum, args.timeout))
+        # Enabled tracing changes the workload. Keep all its samples out of
+        # the uninstrumented cold, cached and VM distributions above.
+        if args.import_samples:
+            imports = {p: [] for p in paths}
+            for i in range(args.import_samples):
+                for p in paths if i % 2 == 0 else reversed(paths):
+                    wd = Path(tempfile.mkdtemp(dir=tmp))
+                    (wd / "hello.vr").write_bytes(HELLO.encode())
+                    imports[p].append(measure_imports(p, wd, args.timeout))
+            for p in paths:
+                results[p]["prep_imports_cold_ms"] = distribution(imports[p])
         for p in paths:
             if args.trace_startup:
                 wd = Path(tempfile.mkdtemp(dir=tmp))
@@ -233,9 +263,13 @@ if __name__ == "__main__":
     parser.add_argument("--cold", type=int, default=3)
     parser.add_argument("--loops", type=int, default=15)
     parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--import-samples", type=int, default=0,
+                        help="additional cold processes tracing only load costs")
     parser.add_argument("--trace-startup", action="store_true",
                         help="After sampling, trace a fresh and cached hello in a new home")
     options = parser.parse_args()
+    if options.import_samples < 0:
+        parser.error("import samples must be non-negative")
     if min(options.cold, options.warm, options.loops, options.timeout) < 1:
         parser.error("sample counts and timeout must be positive")
     print(json.dumps(run(options), indent=2))
