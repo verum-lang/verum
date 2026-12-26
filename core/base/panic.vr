@@ -371,15 +371,15 @@ public fn dbg<T: Debug>(value: T) -> T {
 
 /// Information about a panic.
 public type PanicInfo is {
-    message: Text,
-    location: Maybe<Location>,
+    public message: Text,
+    public location: Maybe<Location>,
 };
 
 /// Source code location.
 public type Location is {
-    file: Text,
-    line: Int,
-    column: Int,
+    public file: Text,
+    public line: Int,
+    public column: Int,
 };
 
 implement Location {
@@ -405,6 +405,10 @@ implement Display for Location {
 }
 
 implement PanicInfo {
+    public fn new(message: Text, location: Maybe<Location>) -> PanicInfo {
+        PanicInfo { message: message, location: location }
+    }
+
     public fn message(&self) -> &Text {
         &self.message
     }
