@@ -17,6 +17,23 @@ fn cpu_intervals_distinguish_missing_or_reversed_readings_from_idle() {
     }
 }
 
+#[test]
+fn adjacent_load_intervals_partition_both_clocks_without_inventing_cpu_time() {
+    let origin = Instant::now();
+    let mark = |wall, cpu| Mark {
+        wall: origin + Duration::from_nanos(wall),
+        cpu: Some(Duration::from_nanos(cpu)),
+    };
+    let (a, b, c) = (mark(0, 1), mark(18, 5), mark(23, 5));
+    for key in ["elapsed_ns", "cpu_ns"] {
+        let ticks = |lhs: Mark, rhs| lhs.interval(rhs)[key].as_u64().unwrap();
+        assert_eq!(ticks(a, b) + ticks(b, c), ticks(a, c));
+    }
+    assert_eq!(b.interval(c)["cpu_ns"], 0);
+    assert!(a.interval(Mark { cpu: None, ..b })["cpu_ns"].is_null());
+    assert!(b.interval(mark(30, 3))["cpu_ns"].is_null());
+}
+
 fn payload(bytes: &[u8], decoded: u32) -> Payload {
     Payload {
         digest: blake3::hash(bytes),
@@ -99,7 +116,7 @@ fn correct_lz4_metadata_cannot_authorize_invalid_bytecode() {
         let (packed, _) = compression::compress(data, &options).unwrap().unwrap();
         payload(&packed, data.len() as u32).read(&packed[..])
     };
-    let loaded = load(&bytes).unwrap();
+    let loaded = load(&bytes).unwrap().image;
     let entry = entry_point(&loaded, "probe.main").unwrap();
     let mut vm = Interpreter::try_new_validated(loaded.into()).unwrap();
     assert!(vm.execute_function(entry).unwrap().is_unit());

@@ -238,6 +238,15 @@ Use an independent scheduler trace or runnable-time counter to distinguish
 them. On a parallel workload, CPU times add across threads and can exceed
 elapsed time. Do not interpret their difference as a wait measurement.
 
+The four entries under `load_phases` partition the same load interval, each
+with `elapsed_ns` and `cpu_ns`. `read_and_verify` includes opening the image,
+the length checks, BLAKE3 and the LZ4 prefix check. `decompress` covers the
+LZ4 expansion. `decode_and_validate` includes strict deserialization and the
+release of the temporary buffers. `entry_and_vm` selects the entry point
+and constructs the interpreter. Compare sums within a single run before
+aggregating. Missing CPU measurements remain null. No reporting or
+serialization runs between these boundaries.
+
 ## Measurements on fixed images
 
 Apple Silicon, 2026-12-26. Each entry is the mean of two processes, run

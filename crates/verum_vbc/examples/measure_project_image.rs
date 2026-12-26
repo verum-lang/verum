@@ -92,6 +92,34 @@ fn cpu_ns(start: Option<Duration>, end: Option<Duration>) -> Option<u128> {
     Some(end?.checked_sub(start?)?.as_nanos())
 }
 
+#[derive(Clone, Copy)]
+struct Mark {
+    wall: Instant,
+    cpu: Option<Duration>,
+}
+
+impl Mark {
+    fn now() -> Self {
+        Self {
+            wall: Instant::now(),
+            cpu: process_cpu(),
+        }
+    }
+
+    fn interval(self, end: Self) -> serde_json::Value {
+        serde_json::json!({
+            "elapsed_ns": end.wall.duration_since(self.wall).as_nanos(),
+            "cpu_ns": cpu_ns(self.cpu, end.cpu),
+        })
+    }
+}
+
+struct DecodedPayload {
+    image: VbcModule,
+    verified: Mark,
+    unpacked: Mark,
+}
+
 struct Payload {
     digest: blake3::Hash,
     stored: u32,
@@ -99,7 +127,7 @@ struct Payload {
 }
 
 impl Payload {
-    fn read(&self, mut input: impl Read) -> Result<VbcModule> {
+    fn read(&self, mut input: impl Read) -> Result<DecodedPayload> {
         if !(5..=MAX_BYTES).contains(&self.stored) || !(1..=MAX_BYTES).contains(&self.decoded) {
             return Err("image lengths outside the allowed range (64 MiB maximum)".into());
         }
@@ -117,9 +145,15 @@ impl Payload {
         if !bytes.starts_with(&self.decoded.to_le_bytes()) {
             return Err("LZ4 prefix does not match decoded_len".into());
         }
+        let verified = Mark::now();
         let data =
             compression::decompress(bytes.as_slice(), CompressionAlgorithm::Lz4, self.decoded)?;
-        Ok(deserialize_module_validated(&data)?)
+        let unpacked = Mark::now();
+        Ok(DecodedPayload {
+            image: deserialize_module_validated(&data)?,
+            verified,
+            unpacked,
+        })
     }
 }
 
@@ -157,14 +191,18 @@ fn measure() -> Result<()> {
         decoded: decoded.to_str().ok_or(USAGE)?.parse()?,
     };
     let name = name.to_str().ok_or(USAGE)?;
-    let begin_cpu = process_cpu();
-    let begin = Instant::now();
+    let begin = Mark::now();
     let file = File::open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() != u64::from(payload.stored) {
         return Err("expected a regular file of exactly vbc_len bytes".into());
     }
-    let image = payload.read(file)?;
+    let DecodedPayload {
+        image,
+        verified,
+        unpacked,
+    } = payload.read(file)?;
+    let decoded = Mark::now();
     let entry = entry_point(&image, name)?;
     let mut vm = Interpreter::try_new_with_config(
         image.into(),
@@ -174,18 +212,15 @@ fn measure() -> Result<()> {
             ..InterpreterConfig::default()
         },
     )?;
-    let loaded = Instant::now();
-    let loaded_cpu = process_cpu();
+    let loaded = Mark::now();
     vm.run_global_ctors()
         .map_err(|e| format!("global initialization failed: {e}"))?;
     let ctor_steps = vm.state.global_instruction_count;
-    let ready = Instant::now();
-    let ready_cpu = process_cpu();
+    let ready = Mark::now();
     let value = vm
         .execute_function(entry)
         .map_err(|e| format!("entry {name:?} failed: {e}"))?;
-    let elapsed = ready.elapsed();
-    let finished_cpu = process_cpu();
+    let finished = Mark::now();
     if !successful(value) {
         return Err("application must return unit or integer zero".into());
     }
@@ -204,12 +239,18 @@ fn measure() -> Result<()> {
             "entry_index": entry.0,
             "max_instructions": MAX_INSTRUCTIONS,
             "timeout_ms_per_invocation": TIMEOUT_MS,
-            "load_ns": loaded.duration_since(begin).as_nanos(),
-            "ctors_ns": ready.duration_since(loaded).as_nanos(),
-            "execution_ns": elapsed.as_nanos(),
-            "load_cpu_ns": cpu_ns(begin_cpu, loaded_cpu),
-            "ctors_cpu_ns": cpu_ns(loaded_cpu, ready_cpu),
-            "execution_cpu_ns": cpu_ns(ready_cpu, finished_cpu),
+            "load_ns": loaded.wall.duration_since(begin.wall).as_nanos(),
+            "load_cpu_ns": cpu_ns(begin.cpu, loaded.cpu),
+            "load_phases": {
+                "read_and_verify": begin.interval(verified),
+                "decompress": verified.interval(unpacked),
+                "decode_and_validate": unpacked.interval(decoded),
+                "entry_and_vm": decoded.interval(loaded),
+            },
+            "ctors_ns": ready.wall.duration_since(loaded.wall).as_nanos(),
+            "execution_ns": finished.wall.duration_since(ready.wall).as_nanos(),
+            "ctors_cpu_ns": cpu_ns(loaded.cpu, ready.cpu),
+            "execution_cpu_ns": cpu_ns(ready.cpu, finished.cpu),
             "ctor_instructions": ctor_steps,
             "entry_instructions": steps,
         })
