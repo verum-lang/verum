@@ -989,3 +989,29 @@ fn regression_text_matches_and_match_indices_yield_all_occurrences() {
     assert_eq(indices[1], 4);
     assert_eq(indices[2], 7);
 }
+
+@test
+fn regression_as_null_terminated_bytes_empty_ascii_utf8() {
+    let empty: Text = "";
+    let empty_buf: List<Byte> = empty.as_null_terminated_bytes();
+    assert_eq(empty_buf.len(), 1);
+    assert_eq(empty_buf[0], 0_u8);
+
+    let cmd: Text = "cmd /c dir";
+    let cmd_buf: List<Byte> = cmd.as_null_terminated_bytes();
+    assert_eq(cmd_buf.len(), 11);
+    assert_eq(cmd_buf[0], 99_u8);   // 'c'
+    assert_eq(cmd_buf[9], 114_u8);  // 'r'
+    assert_eq(cmd_buf[10], 0_u8);   // NUL terminator
+
+    let utf8: Text = "café";
+    let raw = utf8.as_bytes();
+    let utf8_buf: List<Byte> = utf8.as_null_terminated_bytes();
+    assert_eq(utf8_buf.len(), raw.len() + 1);
+    let mut i = 0;
+    while i < raw.len() {
+        assert_eq(utf8_buf[i], raw[i]);
+        i = i + 1;
+    }
+    assert_eq(utf8_buf[raw.len()], 0_u8);
+}
