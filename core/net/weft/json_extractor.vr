@@ -53,18 +53,18 @@ mount core.net.weft.error.{WeftError};
 
 public type JsonExtractError is
       MissingContentType
-    | WrongContentType { actual: Text }
-    | PayloadTooLarge { len: Int, cap: Int }
-    | InvalidUtf8 { offset: Int }
-    | ParseError { json_err: JsonError }
+    | WrongContentType { public actual: Text }
+    | PayloadTooLarge { public len: Int, public cap: Int }
+    | InvalidUtf8 { public offset: Int }
+    | ParseError { public json_err: JsonError }
     /// Type-directed materialisation failed: structure didn't match
     /// the target shape (e.g. expected an object, got an array;
     /// missing required field).
-    | ShapeMismatch { reason: Text, path: Text }
+    | ShapeMismatch { public reason: Text, public path: Text }
     /// Refinement-type violation — value parsed but didn't satisfy
     /// the target's where-clause (e.g. Int between 1 and 100).
     /// Produces 422, not 400.
-    | RefinementViolation { reason: Text, path: Text };
+    | RefinementViolation { public reason: Text, public path: Text };
 
 implement Display for JsonExtractError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {

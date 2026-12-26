@@ -8,6 +8,7 @@ module public_weft_json;
 mount core.base.maybe.Maybe;
 mount core.base.result.Result;
 mount core.collections.list.List;
+mount core.encoding.json.JsonError;
 mount core.net.http.{Headers, Method};
 mount core.net.weft.handler.{FromRequest, WeftRequest};
 mount core.net.weft.json_extractor.{extract_json, Json, JsonExtractError, JsonExtractorConfig};
@@ -21,13 +22,25 @@ fn request(content_type: &Text, bytes: List<Byte>) -> WeftRequest {
 async fn probe_request() -> Int {
     let wrong_type = request(&"text/plain", [0x37_u8, 0x33_u8]);
     match extract_json<Int>(&wrong_type, JsonExtractorConfig.default()) {
-        Result.Err(JsonExtractError.WrongContentType { .. }) => {},
+        Result.Err(JsonExtractError.WrongContentType { actual }) => {
+            if actual != "text/plain" { return 11; }
+        }
         _ => return 1,
+    }
+
+    let bad_utf8 = request(&"application/json", [0x22_u8, 0xc3_u8, 0xa9_u8, 0xff_u8, 0x22_u8]);
+    match extract_json<Int>(&bad_utf8, JsonExtractorConfig.default()) {
+        Result.Err(JsonExtractError.InvalidUtf8 { offset }) => {
+            if offset != 3 { return 12; }
+        }
+        _ => return 13,
     }
 
     let malformed = request(&"application/json", [0x5b_u8, 0x2c_u8, 0x5d_u8]);
     match extract_json<Int>(&malformed, JsonExtractorConfig.default()) {
-        Result.Err(JsonExtractError.ParseError { .. }) => {},
+        Result.Err(JsonExtractError.ParseError { json_err }) => {
+            if json_err.line != 1 || json_err.column != 2 || json_err.byte_offset != 1 { return 14; }
+        }
         _ => return 2,
     }
 

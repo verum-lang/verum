@@ -1,6 +1,7 @@
 mount core.base.maybe.Maybe;
 mount core.base.result.Result;
 mount core.collections.map.Map;
+mount core.encoding.json.JsonError;
 mount core.net.http.{Headers, Method};
 mount core.net.weft.handler.WeftRequest;
 mount core.net.weft.json_extractor.{extract_json, JsonExtractError, JsonExtractorConfig};
@@ -28,4 +29,27 @@ fn test_one_configuration_can_decode_multiple_requests() {
     let cfg = JsonExtractorConfig.default().relaxed_content_type();
     assert(extract_json<Int>(&req, cfg) is Result.Ok(73));
     assert(extract_json<Float>(&req, cfg) is Result.Ok(73.0));
+}
+
+@test
+fn test_wrong_content_type_and_parse_error_expose_public_fields() {
+    let mut wrong_headers = Headers.new();
+    wrong_headers.append(&"Content-Type", &"text/plain");
+    let wrong_req = WeftRequest.new(Method.Post, "/events", Maybe.None, wrong_headers, [0x37_u8]);
+    match extract_json<Int>(&wrong_req, JsonExtractorConfig.default()) {
+        Result.Err(JsonExtractError.WrongContentType { actual }) => assert_eq(actual, "text/plain"),
+        _ => panic("expected WrongContentType with public actual field"),
+    }
+
+    let mut bad_json_headers = Headers.new();
+    bad_json_headers.append(&"Content-Type", &"application/json");
+    let bad_json_req = WeftRequest.new(Method.Post, "/events", Maybe.None, bad_json_headers, [0x5b_u8, 0x2c_u8, 0x5d_u8]);
+    match extract_json<Int>(&bad_json_req, JsonExtractorConfig.default()) {
+        Result.Err(JsonExtractError.ParseError { json_err }) => {
+            assert_eq(json_err.line, 1);
+            assert_eq(json_err.column, 2);
+            assert_eq(json_err.byte_offset, 1);
+        }
+        _ => panic("expected ParseError with public json_err field"),
+    }
 }
