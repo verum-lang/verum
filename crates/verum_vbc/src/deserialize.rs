@@ -174,9 +174,9 @@ pub fn deserialize_module_validated(data: &[u8]) -> VbcResult<VbcModule> {
 /// bytecode invariants under `Unit::ArchiveMember` (which permits unresolved
 /// `ExternalTarget::Imported` cross-module references; T5581).
 pub fn deserialize_archive_member_validated(data: &[u8]) -> VbcResult<VbcModule> {
- let module = deserialize_with_verified_hashes(data)?;
- crate::validate::validate_archive_member(&module)?;
- Ok(module)
+ let decoded = decode_verified(data)?;
+ crate::validate::validate_archive_member(&decoded)?;
+ Ok(decoded.0)
 }
 
 /// Structural decode and both inner fingerprints, shared by diagnostic

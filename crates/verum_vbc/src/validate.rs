@@ -79,10 +79,11 @@ pub(crate) fn validate_decoded_module(
     Validator::new(Input::Decoded(decoded), options, Unit::Executable).validate()
 }
 
-/// Imports must have exactly one valid relocation record. Only the linker
-/// can bind them. Executable validation still requires concrete definitions.
-pub(crate) fn validate_archive_member(module: &VbcModule) -> VbcResult<()> {
-    Validator::new(Input::Existing(module), &ValidationOptions::strict(), Unit::ArchiveMember).validate()
+/// Reuse declaration checks only while the decoder still owns the exact
+/// module. Imports still require one valid relocation record and every
+/// instruction is validated, including in bodies the linker may discard.
+pub(crate) fn validate_archive_member(decoded: &crate::deserialize::DecodedModule) -> VbcResult<()> {
+    Validator::new(Input::Decoded(decoded), &ValidationOptions::strict(), Unit::ArchiveMember).validate()
 }
 
 enum Input<'a> {

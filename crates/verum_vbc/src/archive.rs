@@ -45,7 +45,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use verum_common::List;
 
-use crate::deserialize::deserialize_with_verified_hashes;
+use crate::deserialize::{deserialize_archive_member_validated, deserialize_with_verified_hashes};
 use crate::error::{VbcError, VbcResult};
 use crate::module::VbcModule;
 use crate::serialize::serialize_archive_member;
@@ -585,9 +585,7 @@ impl VbcArchive {
     /// pays per call).  Used by callers that walk the archive index
     /// once and dispatch decoded modules in parallel.
     pub fn load_module_by_index(&self, entry_idx: usize) -> VbcResult<VbcModule> {
-        let module = self.inspect_module_by_index(entry_idx)?;
-        crate::validate::validate_archive_member(&module)?;
-        Ok(module)
+        deserialize_archive_member_validated(&self.member_bytes(entry_idx)?)
     }
 
     /// Decode tables and verify all three fingerprints for diagnostic tools.
