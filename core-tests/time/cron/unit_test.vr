@@ -73,8 +73,8 @@ fn test_parse_textual_dow_sun() {
 fn test_parse_too_few_fields_is_error() {
     let r = CronExpr.parse(&"* * *".to_text());
     assert(r.is_err());
-    match r.unwrap_err() {
-        CronError.WrongFieldCount(n) => assert_eq(n, 3),
+    match r {
+        Result.Err(CronError.WrongFieldCount(n)) => assert_eq(n, 3),
         _ => assert(false, "expected WrongFieldCount"),
     }
 }
@@ -167,10 +167,12 @@ fn test_next_always_strictly_after_input() {
         "0 0 * * *".to_text(),
         "*/15 * * * *".to_text(),
     ];
-    for spec in exprs.iter() {
+    for eidx in 0..exprs.len() {
+        let spec: &Text = &exprs[eidx];
         let c = CronExpr.parse(spec).unwrap();
         let inputs: List<Int> = [0, 3599, 86399, 1_000_000];
-        for &t in inputs.iter() {
+        for iidx in 0..inputs.len() {
+            let t: Int = inputs[iidx];
             let next = c.next_after_unix(t).unwrap();
             assert(next > t, f"next_after({t}) for '{spec}' must be > input, got {next}");
         }

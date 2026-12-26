@@ -77,6 +77,7 @@ mount core.time.duration.{Duration};
 // Parsed expression
 // =============================================================================
 
+@derive(Debug)
 public type CronExpr is {
     /// Bit set over minute positions 0..=59.
     minute_mask: UInt64,
@@ -90,8 +91,8 @@ public type CronExpr is {
     dow_mask:    UInt64,
     /// True when both DOM and DOW are explicitly constrained;
     /// vixie-cron's OR-semantics applies.
-    dom_constrained: Bool,
-    dow_constrained: Bool,
+    public dom_constrained: Bool,
+    public dow_constrained: Bool,
 };
 
 // =============================================================================
