@@ -113,9 +113,11 @@ for native execution must remain native even when the component is missing.
 
 ### Three dependencies to break before reducing the runtime
 
-1. **Machine facts.** The early CLI guard skips some LLVM initialization.
-   Both interpreter paths in `crates/verum_compiler/src/pipeline/interpreter.rs`
-   still call `Session::execution_target`. With AOT enabled,
+1. **Machine facts.** Fresh scripts and cache hits share
+   `Session::interpret_vbc` in `crates/verum_compiler/src/pipeline/execution.rs`.
+   They request a machine before constructors if the caller supplied a
+   target or the bytecode can inspect it. Tests and the REPL still call
+   `Session::execution_target` unconditionally. With AOT enabled,
    `crates/verum_codegen/src/llvm/target_settings.rs` constructs an LLVM
    target machine. Without AOT, the current compiler can return the generic
    VBC layout or no capabilities. Define one immutable machine description
@@ -220,6 +222,23 @@ indexed full source pack serving all three consumers. Extract physical
 files on demand for tools that need paths.
 
 ### Studio and language services
+
+Build and run the standalone CPU debugger from a workspace checkout with
+
+```sh
+cargo build --locked --release -p verum_workbench --no-default-features --bin verum-studio
+target/release/verum-studio --workspace "$PWD" --verum /absolute/path/to/verum
+```
+
+Use the configured Cargo target directory if it differs from `target`.
+This build retains VBC code generation, compressed archives, interpreter
+dispatch, language services and the solver. It excludes the MLIR JIT.
+The default build enables the accelerated tensor backend. Build the
+standalone package separately so Cargo does not unify its features with
+those of the full CLI. The editor still needs a matching CLI for external
+jobs such as formatting and linting. The hosted language service uses the
+runtime selected by Studio for both commands. Standalone LSP clients can
+configure their own executables.
 
 Route `verum studio`, `verum lsp` and `verum dap` to a host `verum-tools`
 component. Keep Studio's in-process language service and existing public

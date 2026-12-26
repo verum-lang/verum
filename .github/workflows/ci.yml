@@ -259,6 +259,9 @@ jobs:
           shared-key: integration-tests
           cache-on-failure: true
 
+      - name: Check standalone CPU and accelerated Studio dependency graphs
+        run: python3 -B scripts/ci/check_studio_dependencies.py
+
       - name: Run tests/ for the pure tier
         # One crate per --package; --tests selects ONLY integration targets
         # (unit surface already gated by Job 1). Timeout guards the
