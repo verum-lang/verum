@@ -2851,7 +2851,7 @@ mod borrowed_fields {
         incoming: Map<u32, List<Edge>>,
         budget: std::cell::Cell<usize>,
         stores: Set<(u32, usize)>,
-        inactive: Set<usize>,
+        inactive: &'a Set<usize>,
     }
 
     impl Proof<'_, '_> {
@@ -3108,7 +3108,9 @@ mod borrowed_fields {
         Result(u32, usize, Reg, Path),
     }
 
-    pub(super) fn resolve(analysis: &Analysis<'_, '_>) -> Set<(u32, usize)> {
+    pub(super) fn resolve<'a>(
+        analysis: &Analysis<'_, '_>, inactive: impl FnOnce() -> &'a Set<usize>,
+    ) -> Set<(u32, usize)> {
         let mut candidates = List::new();
         let mut ids: List<_> = analysis.sites.keys().copied().collect();
         ids.sort_unstable();
@@ -3129,7 +3131,7 @@ mod borrowed_fields {
         if candidates.is_empty() {
             return Set::new();
         }
-        let inactive = mixed_inputs::unreachable_calls(analysis.calls.values().flatten().map(|(_, r)| r.call));
+        let inactive = inactive();
         let mut proof =
             Proof { analysis, incoming: Map::new(), stores: Set::new(), inactive, budget: std::cell::Cell::new(1_000_000) };
         for (&caller, calls) in analysis.calls {
@@ -3167,6 +3169,7 @@ pub(super) fn apply<'ctx>(
     authority: &super::native_call::NativeCallAuthority<'ctx>,
     calls: &Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>,
     sites: &Map<u32, List<ReferenceSite<'ctx>>>,
+    closed_program: bool,
     record_loads: &mut RecordLoads<'ctx>,
 ) -> super::error::Result<()> {
     use super::error::{BuildExt, LlvmLoweringError};
@@ -3179,7 +3182,18 @@ pub(super) fn apply<'ctx>(
         return Ok(());
     }
     let mut analysis = Analysis::for_bodies(vbc, calls, sites, authority.declarations());
-    analysis.borrowed_fields = borrowed_fields::resolve(&analysis);
+    // A library export can be attached after lowering. An internal caller
+    // without users is then a possible root, even if it looks dead here.
+    // Both proofs must consider the same edges before any native rewrites.
+    let excluded = std::cell::OnceCell::new();
+    let inactive = || excluded.get_or_init(|| {
+        if closed_program {
+            mixed_inputs::unreachable_calls(calls.values().flatten().map(|(_, receipt)| receipt.call))
+        } else {
+            Set::new()
+        }
+    });
+    analysis.borrowed_fields = borrowed_fields::resolve(&analysis, inactive);
     let mut plans: List<(InstructionValue<'ctx>, Option<u32>, BasicValueEnum<'ctx>, bool)> = List::new();
     let mut scalar_reads = List::new();
     let mut spill_edits = List::new();
@@ -3204,7 +3218,7 @@ pub(super) fn apply<'ctx>(
     let foreign_operands = foreign_records::plan(sites, calls, &analysis.cache);
     let field_arguments = field_arguments::plan(context, &mut analysis, sites, calls);
     let mut refined = Map::new();
-    let incoming = mixed_inputs::resolve(calls, &analysis.cache);
+    let incoming = mixed_inputs::resolve(calls, &analysis.cache, inactive);
     let mut observation_budget = 1_000_000;
     for (&id, cells) in &incoming {
         if let Some(fd) = analysis.declaration(id)

@@ -102,9 +102,10 @@ pub(super) fn unreachable_calls<'ctx>(
     inactive
 }
 
-pub(super) fn resolve(
+pub(super) fn resolve<'a>(
     calls: &Map<u32, List<(u32, NativeCallReceipt<'_>)>>,
     summaries: &Map<u32, BodyFacts>,
+    inactive: impl FnOnce() -> &'a Set<usize>,
 ) -> Map<u32, Map<usize, bool>> {
     let mut edges = Map::<_, List<_>>::new();
     for (&caller, receipts) in calls {
@@ -120,7 +121,7 @@ pub(super) fn resolve(
     if edges.is_empty() {
         return Map::new();
     }
-    let inactive = unreachable_calls(calls.values().flatten().map(|(_, receipt)| receipt.call));
+    let inactive = inactive();
     let mut requirements = Map::new();
     let mut budget = 1_000_000;
     for (target, mut entries) in edges {

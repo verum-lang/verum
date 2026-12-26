@@ -1704,7 +1704,7 @@ fn record_load_is_bound_to_the_original_cell_register_and_final_operand() {
     let edge = &calls.values().flatten().next().unwrap().1;
     let mut loads = RecordLoads::default();
     assert!(!loads.matches(edge, Reg(3)));
-    return_representation::apply(&ctx, &module, &vbc, &authority, &calls, &sites, &mut loads)
+    return_representation::apply(&ctx, &module, &vbc, &authority, &calls, &sites, false, &mut loads)
         .unwrap();
     module.verify().unwrap();
     assert!(loads.matches(edge, Reg(3)));

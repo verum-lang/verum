@@ -1967,7 +1967,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         let mut record_loads = super::return_representation::RecordLoads::default();
         super::return_representation::apply(
             self.context, &self.module, vbc_module, &self.native_calls, &native_calls, &sites,
-            &mut record_loads,
+            entry_index.is_some(), &mut record_loads,
         )?;
         self.native_calls.verify_field_copies(
             vbc_module, &native_calls, &sites, &self.array_returns, &record_loads,
