@@ -182,22 +182,10 @@ pub struct MetadataDirectory {
     pub receiver_projection_members: List<(Text, u64)>,
 }
 
-/// One module's full declarations, individually zstd-compressed in `VRMETA2\0`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ModuleMetadataShard {
-    #[serde(with = "dedup_ordered_map")]
-    pub types: OrderedMap<Text, TypeDescriptor>,
-    pub protocols: OrderedMap<Text, ProtocolDescriptor>,
-    #[serde(with = "dedup_ordered_map")]
-    pub functions: OrderedMap<Text, FunctionDescriptor>,
-    pub implementations: List<(u32, ImplementationDescriptor)>,
-    pub inherent_implementations: OrderedMap<Text, List<AssociatedImplementationSource>>,
-    pub declaration_type_bindings: OrderedMap<Text, OrderedMap<Text, Option<Text>>>,
-    pub declaration_context_bindings: OrderedMap<Text, OrderedMap<Text, Option<Text>>>,
-    pub receiver_exchanges: OrderedMap<(Text, u32, u32, u32), ReceiverExchange>,
-    pub receiver_projections: OrderedMap<(Text, u32, u32, u32), ReceiverProjection>,
-    pub synchronous_bodies: OrderedMap<(Text, u32, u32, u32), SynchronousBody>,
-}
+mod shard;
+
+/// One module's owned declarations. See also the borrowed per-key index queries.
+pub type ModuleMetadataShard = shard::ModuleMetadataShard<OrderedMap<Text, FunctionDescriptor>>;
 
 /// Precomputed in-memory hash indexes derived once from `MetadataDirectory`.
 struct DirectoryLookup {
@@ -208,6 +196,7 @@ struct DirectoryLookup {
     protocol_to_shard: Map<Text, u16>,
     bare_fn_to_shard: Map<Text, u16>,
     extra_fn_to_shard: Map<Text, u16>,
+    listed_functions: List<usize>,
     module_ancestors: Set<Text>,
 }
 
@@ -260,7 +249,18 @@ impl DirectoryLookup {
             extra_fn_to_shard.insert(key.clone(), *sid);
         }
 
+        // Only bare and non-default qualified keys are listed separately
+        // in the directory. Count them once, without decoding any shard.
+        let mut listed_functions = List::with_capacity(dir.shards.len());
+        listed_functions.resize(dir.shards.len(), 0usize);
+        for (_, sid) in dir.bare_fn_shards.iter().chain(dir.extra_fn_shards.iter()) {
+            if let Some(count) = listed_functions.get_mut(*sid as usize) {
+                *count += 1;
+            }
+        }
+
         Self {
+            listed_functions,
             module_to_shard,
             type_key_to_idx,
             variant_by_type_idx,
@@ -335,7 +335,7 @@ pub struct CoreMetadataIndex {
     backing: MetadataBacking,
     directory: Option<Arc<MetadataDirectory>>,
     lookup: Option<Arc<DirectoryLookup>>,
-    shards: Box<[OnceLock<Result<Arc<ModuleMetadataShard>, Text>>]>,
+    shards: Box<[OnceLock<Result<Arc<shard::CachedShard>, Text>>]>,
     runtime_archive: OnceLock<ProjectionArchive>,
     projection_member_locks:
         Mutex<Map<Text, Arc<OnceLock<Option<List<ReceiverProjection>>>>>>,
@@ -619,8 +619,16 @@ impl CoreMetadataIndex {
         self.shards.iter().filter(|s| s.get().is_some()).count()
     }
 
-    /// Demand-load and cache one module shard by ID. Lock-free on hit.
+    /// Demand-load and cache a complete, owned module view. Lock-free on hit.
     pub fn load_shard(&self, shard_id: u16) -> Result<&ModuleMetadataShard, Text> {
+        Ok(self.cached_shard(shard_id)?.owned())
+    }
+
+    fn compact_shard(&self, shard_id: u16) -> Result<&shard::CompactShard, Text> {
+        Ok(&self.cached_shard(shard_id)?.data)
+    }
+
+    fn cached_shard(&self, shard_id: u16) -> Result<&shard::CachedShard, Text> {
         let cell = self
             .shards
             .get(shard_id as usize)
@@ -632,7 +640,7 @@ impl CoreMetadataIndex {
         }
     }
 
-    fn decode_shard_uncached(&self, shard_id: u16) -> Result<Arc<ModuleMetadataShard>, Text> {
+    fn decode_shard_uncached(&self, shard_id: u16) -> Result<Arc<shard::CachedShard>, Text> {
         let bytes = self
             .backing
             .bytes()
@@ -663,7 +671,7 @@ impl CoreMetadataIndex {
             MAX_SHARD_BYTES,
             &format!("VRMETA2 shard {}", toc.module_path),
         )?;
-        let mut shard: ModuleMetadataShard = bincode_options(MAX_SHARD_BYTES)
+        let mut shard: shard::CompactShard = bincode_options(MAX_SHARD_BYTES)
             .deserialize(&raw)
             .map_err(|e| {
                 Text::from(format!(
@@ -671,6 +679,21 @@ impl CoreMetadataIndex {
                     toc.module_path
                 ))
             })?;
+        // A missing alias must not be hidden by another key referencing
+        // the same valid slot. Default qualified names are routed by prefix.
+        let lookup = self.lookup.as_ref().ok_or_else(|| Text::from("missing shard lookup"))?;
+        let mut listed = 0;
+        for (key, _) in shard.functions.iter() {
+            if lookup.route_function_shard(dir, key.as_str()) != Some(shard_id) {
+                return Err(format!("VRMETA2 function alias '{key}' has no matching route").into());
+            }
+            if !key.as_str().contains('.') || lookup.extra_fn_to_shard.contains_key(key) {
+                listed += 1;
+            }
+        }
+        if listed != lookup.listed_functions[shard_id as usize] {
+            return Err(format!("VRMETA2 shard '{}' missing function alias", toc.module_path).into());
+        }
         // Per-shard descriptor validation (mirrors full validation on demand).
         for imp in &shard.implementations {
             if imp.1.source_implementation.is_none() {
@@ -690,7 +713,7 @@ impl CoreMetadataIndex {
                 validate_archive_callable_spelling(target.as_str(), td.source_declaration.is_some())?;
             }
         }
-        for fd in shard.functions.values() {
+        for fd in shard.functions.unique() {
             if let Some(sig) = &fd.source_signature {
                 verum_ast::source_signature::validate_published_source_signature(
                     sig,
@@ -717,7 +740,7 @@ impl CoreMetadataIndex {
                 }
             }
         }
-        Ok(Arc::new(shard))
+        Ok(Arc::new(shard::CachedShard::new(shard)))
     }
 
     // ------------------------------------------------------------------------
@@ -1139,7 +1162,7 @@ impl CoreMetadataIndex {
         if (dir.shards[sid as usize].flags & SHARD_FLAG_HAS_EXCHANGES) == 0 {
             return None;
         }
-        let shard = self.load_shard(sid).ok()?;
+        let shard = self.compact_shard(sid).ok()?;
         shard.receiver_exchanges.get(site)
     }
 
@@ -1164,7 +1187,7 @@ impl CoreMetadataIndex {
         if (dir.shards[sid as usize].flags & SHARD_FLAG_HAS_PROJECTIONS) == 0 {
             return None;
         }
-        let shard = self.load_shard(sid).ok()?;
+        let shard = self.compact_shard(sid).ok()?;
         shard.receiver_projections.get(site)
     }
 
@@ -1183,7 +1206,7 @@ impl CoreMetadataIndex {
         if (dir.shards[sid as usize].flags & SHARD_FLAG_HAS_SYNC) == 0 {
             return None;
         }
-        let shard = self.load_shard(sid).ok()?;
+        let shard = self.compact_shard(sid).ok()?;
         shard.synchronous_bodies.get(site)
     }
 
@@ -1281,7 +1304,7 @@ impl CoreMetadataIndex {
         let Some(&sid) = lookup.module_to_shard.get_borrowed(owner_module) else {
             return false;
         };
-        let Ok(shard) = self.load_shard(sid) else {
+        let Ok(shard) = self.compact_shard(sid) else {
             return false;
         };
         shard.functions.iter().any(|(k, d)| pred(k, d))
@@ -1300,7 +1323,7 @@ impl CoreMetadataIndex {
             return m.types.get(&Text::from(key)).map(TypeDescriptorRef::from);
         }
         let entry = self.type_dir_entry(key)?;
-        let shard = self.load_shard(entry.shard_id).ok()?;
+        let shard = self.compact_shard(entry.shard_id).ok()?;
         // decode_shard_uncached validates every published source declaration
         // before OnceLock can expose any member of this shard.
         let descriptor = shard.types.get(&entry.key)?;
@@ -1312,7 +1335,7 @@ impl CoreMetadataIndex {
             return m.protocols.get(&Text::from(key));
         }
         let &sid = self.lookup.as_ref()?.protocol_to_shard.get_borrowed(key)?;
-        let shard = self.load_shard(sid).ok()?;
+        let shard = self.compact_shard(sid).ok()?;
         shard.protocols.get(&Text::from(key))
     }
 
@@ -1323,8 +1346,8 @@ impl CoreMetadataIndex {
         let dir = self.directory.as_deref()?;
         let lookup = self.lookup.as_deref()?;
         let sid = lookup.route_function_shard(dir, key)?;
-        let shard = self.load_shard(sid).ok()?;
-        shard.functions.get(&Text::from(key))
+        let shard = self.compact_shard(sid).ok()?;
+        shard.functions.get(key)
     }
 
     pub fn get_inherent_implementations(
@@ -1336,7 +1359,7 @@ impl CoreMetadataIndex {
         }
         let dir = self.directory.as_deref()?;
         let &sid = dir.inherent_owner_shards.get(&Text::from(owner))?;
-        let shard = self.load_shard(sid).ok()?;
+        let shard = self.compact_shard(sid).ok()?;
         shard.inherent_implementations.get(&Text::from(owner))
     }
 
@@ -1363,7 +1386,7 @@ impl CoreMetadataIndex {
             .get_borrowed(owner)
             .copied()
             .or_else(|| dir.binding_owner_shards.get(&Text::from(owner)).copied())?;
-        let shard = self.load_shard(sid).ok()?;
+        let shard = self.compact_shard(sid).ok()?;
         shard.declaration_type_bindings.get(&Text::from(owner))
     }
 
@@ -1381,7 +1404,7 @@ impl CoreMetadataIndex {
             .get_borrowed(owner)
             .copied()
             .or_else(|| dir.binding_owner_shards.get(&Text::from(owner)).copied())?;
-        let shard = self.load_shard(sid).ok()?;
+        let shard = self.compact_shard(sid).ok()?;
         shard.declaration_context_bindings.get(&Text::from(owner))
     }
 
@@ -1410,7 +1433,7 @@ impl CoreMetadataIndex {
         };
         let mut out = Vec::new();
         for &sid in shard_ids {
-            if let Ok(shard) = self.load_shard(sid) {
+            if let Ok(shard) = self.compact_shard(sid) {
                 for (pos, imp) in &shard.implementations {
                     let imp_owner = self
                         .nominal_declaring_key_for(imp.attachment_owner().as_str())
@@ -1485,14 +1508,14 @@ impl CoreMetadataIndex {
         let mut synchronous_bodies = OrderedMap::new();
 
         for sid in 0..dir.shards.len() {
-            let shard = self.load_shard(sid as u16)?;
+            let shard = self.compact_shard(sid as u16)?;
             for (k, v) in &shard.types {
                 types.insert(k.clone(), v.clone());
             }
             for (k, v) in &shard.protocols {
                 protocols.insert(k.clone(), v.clone());
             }
-            for (k, v) in &shard.functions {
+            for (k, v) in shard.functions.iter() {
                 functions.insert(k.clone(), v.clone());
             }
             for (pos, imp) in &shard.implementations {

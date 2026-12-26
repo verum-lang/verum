@@ -400,10 +400,9 @@ impl TypeChecker {
                 if let Some(signature) = &primary.source_signature && signature != function {
                     // The single lookup slot can represent a sibling. Replay
                     // the current header only with its own retained declaration.
-                    let matches = metadata.module_functions(source.origin_module()).is_some_and(|fns| {
-                        fns.values().any(|method|
-                            method.source_signature.as_ref() == Some(function) && owned(method)
-                                && method.origin_module_path.as_ref().unwrap_or(&method.module_path).as_str() == source.origin_module())
+                    let matches = metadata.has_other_function_matching(source.origin_module(), |_, method| {
+                        method.source_signature.as_ref() == Some(function) && owned(method)
+                            && method.origin_module_path.as_ref().unwrap_or(&method.module_path).as_str() == source.origin_module()
                     });
                     if !matches {
                         return Err(TypeError::Other(format!("inherent method declaration disagrees with its signature: {qualified}").into()));
