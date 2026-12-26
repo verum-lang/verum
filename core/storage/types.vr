@@ -303,3 +303,24 @@ public type ObjectStore is protocol {
     /// readiness checks — surfaces auth + region errors at boot.
     async fn head_bucket(&self) -> Result<(), StorageError>;
 };
+
+implement PartialEq for StorageError {
+    fn eq(&self, other: &StorageError) -> Bool {
+        match (self, other) {
+            (StorageError.NotFound(a), StorageError.NotFound(b)) => a == b,
+            (StorageError.AccessDenied(a), StorageError.AccessDenied(b)) => a == b,
+            (StorageError.Network(a), StorageError.Network(b)) => a == b,
+            (StorageError.InvalidKey(a), StorageError.InvalidKey(b)) => a == b,
+            (StorageError.InvalidOptions(a), StorageError.InvalidOptions(b)) => a == b,
+            (StorageError.TooLarge { size: s1, limit: l1 },
+             StorageError.TooLarge { size: s2, limit: l2 }) => *s1 == *s2 && *l1 == *l2,
+            (StorageError.Conflict(a), StorageError.Conflict(b)) => a == b,
+            (StorageError.ChecksumMismatch { expected: e1, computed: c1 },
+             StorageError.ChecksumMismatch { expected: e2, computed: c2 }) => e1 == e2 && c1 == c2,
+            (StorageError.Backend(a), StorageError.Backend(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for StorageError {}

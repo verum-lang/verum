@@ -319,3 +319,26 @@ implement Clone for ShellError {
         }
     }
 }
+
+implement PartialEq for ShellError {
+    fn eq(&self, other: &ShellError) -> Bool {
+        match (self, other) {
+            (NonZeroExit { command: c1, status: s1, stderr: e1 },
+             NonZeroExit { command: c2, status: s2, stderr: e2 }) =>
+                c1 == c2 && s1.code() == s2.code() && e1 == e2,
+            (SpawnFailed { command: c1, reason: r1 },
+             SpawnFailed { command: c2, reason: r2 }) => c1 == c2 && r1 == r2,
+            (Timeout { command: c1, after_ms: a1 },
+             Timeout { command: c2, after_ms: a2 }) => c1 == c2 && *a1 == *a2,
+            (PermissionDenied { command: c1, kind: k1 },
+             PermissionDenied { command: c2, kind: k2 }) => c1 == c2 && k1 == k2,
+            (ParseError { command: c1, format: f1, cause: e1 },
+             ParseError { command: c2, format: f2, cause: e2 }) => c1 == c2 && f1 == f2 && e1 == e2,
+            (Cancelled { command: c1, reason: r1 },
+             Cancelled { command: c2, reason: r2 }) => c1 == c2 && r1 == r2,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for ShellError {}

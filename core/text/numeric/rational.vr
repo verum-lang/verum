@@ -467,3 +467,96 @@ fn map_bigdecimal_error(e: BigDecimalError) -> RationalError {
         BigDecimalError.DivByZero          => RationalError.DenominatorIsZero,
     }
 }
+
+// =============================================================================
+// Standard protocol implementations
+// =============================================================================
+
+implement Clone for Rational {
+    fn clone(&self) -> Rational {
+        Rational { numerator: self.numerator.clone(), denominator: self.denominator.clone() }
+    }
+}
+
+implement Display for Rational {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let s = self.to_text();
+        f.write_str(s.as_str())
+    }
+}
+
+implement Debug for Rational {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let s = self.to_text();
+        f.write_str(f"Rational({s})".as_str())
+    }
+}
+
+implement PartialEq for Rational {
+    fn eq(&self, other: &Rational) -> Bool {
+        self.compare(other) is Equal
+    }
+}
+
+implement Eq for Rational {}
+
+implement Ord for Rational {
+    fn cmp(&self, other: &Rational) -> Ordering {
+        self.compare(other)
+    }
+}
+
+implement Clone for RationalError {
+    fn clone(&self) -> RationalError {
+        match self {
+            RationalError.DenominatorIsZero => RationalError.DenominatorIsZero,
+            RationalError.ParseEmpty => RationalError.ParseEmpty,
+            RationalError.ParseInvalidShape { reason } =>
+                RationalError.ParseInvalidShape { reason: reason.clone() },
+            RationalError.ParseInvalidChar { byte_offset, byte } =>
+                RationalError.ParseInvalidChar { byte_offset: *byte_offset, byte: *byte },
+        }
+    }
+}
+
+implement Display for RationalError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            RationalError.DenominatorIsZero => f.write_str("rational: denominator is zero"),
+            RationalError.ParseEmpty => f.write_str("rational: empty input"),
+            RationalError.ParseInvalidShape { reason } =>
+                f.write_str(f"rational: invalid shape: {reason}".as_str()),
+            RationalError.ParseInvalidChar { byte_offset, byte } =>
+                f.write_str(f"rational: invalid byte {byte} at offset {byte_offset}".as_str()),
+        }
+    }
+}
+
+implement Debug for RationalError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            RationalError.DenominatorIsZero => f.write_str("RationalError.DenominatorIsZero"),
+            RationalError.ParseEmpty => f.write_str("RationalError.ParseEmpty"),
+            RationalError.ParseInvalidShape { reason } =>
+                f.write_str(f"RationalError.ParseInvalidShape {{ reason: {reason} }}".as_str()),
+            RationalError.ParseInvalidChar { byte_offset, byte } =>
+                f.write_str(f"RationalError.ParseInvalidChar {{ byte_offset: {byte_offset}, byte: {byte} }}".as_str()),
+        }
+    }
+}
+
+implement PartialEq for RationalError {
+    fn eq(&self, other: &RationalError) -> Bool {
+        match (self, other) {
+            (RationalError.DenominatorIsZero, RationalError.DenominatorIsZero) => true,
+            (RationalError.ParseEmpty, RationalError.ParseEmpty) => true,
+            (RationalError.ParseInvalidShape { reason: a },
+             RationalError.ParseInvalidShape { reason: b }) => a == b,
+            (RationalError.ParseInvalidChar { byte_offset: a1, byte: b1 },
+             RationalError.ParseInvalidChar { byte_offset: a2, byte: b2 }) => *a1 == *a2 && *b1 == *b2,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for RationalError {}

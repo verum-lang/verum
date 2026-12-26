@@ -499,3 +499,21 @@ fn parse_redis_url(url: &Text) -> Result<RedisConfig, RedisError> {
     }
     Result.Ok(cfg)
 }
+
+implement PartialEq for RedisError {
+    fn eq(&self, other: &RedisError) -> Bool {
+        match (self, other) {
+            (RedisError.NotFound(a), RedisError.NotFound(b)) => a == b,
+            (RedisError.Network(a), RedisError.Network(b)) => a == b,
+            (RedisError.Auth(a), RedisError.Auth(b)) => a == b,
+            (RedisError.InvalidReply(a), RedisError.InvalidReply(b)) => a == b,
+            (RedisError.TypeMismatch { expected: e1, found: f1 },
+             RedisError.TypeMismatch { expected: e2, found: f2 }) => e1 == e2 && f1 == f2,
+            (RedisError.RedirectLoop { hops: h1 }, RedisError.RedirectLoop { hops: h2 }) => *h1 == *h2,
+            (RedisError.Backend(a), RedisError.Backend(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for RedisError {}

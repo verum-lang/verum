@@ -208,6 +208,64 @@ implement Display for ExportError {
     }
 }
 
+implement Display for ExportErrorKind {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let s = match self {
+            ExportErrorKind.Timeout       => "timeout",
+            ExportErrorKind.Transport     => "transport",
+            ExportErrorKind.Serialization => "serialization",
+            ExportErrorKind.QueueFull     => "queue-full",
+            ExportErrorKind.ShutDown      => "shut-down",
+            ExportErrorKind.Internal      => "internal",
+        };
+        f.write_str(s)
+    }
+}
+
+implement Debug for ExportErrorKind {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let s = match self {
+            ExportErrorKind.Timeout       => "Timeout",
+            ExportErrorKind.Transport     => "Transport",
+            ExportErrorKind.Serialization => "Serialization",
+            ExportErrorKind.QueueFull     => "QueueFull",
+            ExportErrorKind.ShutDown      => "ShutDown",
+            ExportErrorKind.Internal      => "Internal",
+        };
+        f.write_str(s)
+    }
+}
+
+implement PartialEq for ExportErrorKind {
+    fn eq(&self, other: &ExportErrorKind) -> Bool {
+        match (self, other) {
+            (ExportErrorKind.Timeout,       ExportErrorKind.Timeout)       => true,
+            (ExportErrorKind.Transport,     ExportErrorKind.Transport)     => true,
+            (ExportErrorKind.Serialization, ExportErrorKind.Serialization) => true,
+            (ExportErrorKind.QueueFull,     ExportErrorKind.QueueFull)     => true,
+            (ExportErrorKind.ShutDown,      ExportErrorKind.ShutDown)      => true,
+            (ExportErrorKind.Internal,      ExportErrorKind.Internal)      => true,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for ExportErrorKind {}
+
+implement Debug for ExportError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
+    }
+}
+
+implement PartialEq for ExportError {
+    fn eq(&self, other: &ExportError) -> Bool {
+        self.kind == other.kind && self.message == other.message && self.retryable == other.retryable
+    }
+}
+
+implement Eq for ExportError {}
+
 public type TraceExportResult is
     | Success
     | Failure(ExportError);

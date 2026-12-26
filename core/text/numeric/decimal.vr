@@ -772,3 +772,150 @@ fn digits_of(n: Int) -> List<Byte> {
     }
     out
 }
+
+// =============================================================================
+// Standard protocol implementations
+// =============================================================================
+
+implement Clone for Decimal {
+    fn clone(&self) -> Decimal { *self }
+}
+
+implement Copy for Decimal {}
+
+implement Display for Decimal {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let s = self.to_text();
+        f.write_str(s.as_str())
+    }
+}
+
+implement Debug for Decimal {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let s = self.to_text();
+        f.write_str(f"Decimal({s})".as_str())
+    }
+}
+
+implement PartialEq for Decimal {
+    fn eq(&self, other: &Decimal) -> Bool {
+        self.compare(other) is Equal
+    }
+}
+
+implement Eq for Decimal {}
+
+implement Ord for Decimal {
+    fn cmp(&self, other: &Decimal) -> Ordering {
+        self.compare(other)
+    }
+}
+
+implement Clone for RoundingMode {
+    fn clone(&self) -> RoundingMode { *self }
+}
+
+implement Copy for RoundingMode {}
+
+implement Display for RoundingMode {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let s = match self {
+            RoundingMode.HalfEven => "HalfEven",
+            RoundingMode.HalfUp   => "HalfUp",
+            RoundingMode.HalfDown => "HalfDown",
+            RoundingMode.Truncate => "Truncate",
+        };
+        f.write_str(s)
+    }
+}
+
+implement Debug for RoundingMode {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
+    }
+}
+
+implement PartialEq for RoundingMode {
+    fn eq(&self, other: &RoundingMode) -> Bool {
+        match (self, other) {
+            (RoundingMode.HalfEven, RoundingMode.HalfEven) => true,
+            (RoundingMode.HalfUp,   RoundingMode.HalfUp)   => true,
+            (RoundingMode.HalfDown, RoundingMode.HalfDown) => true,
+            (RoundingMode.Truncate, RoundingMode.Truncate) => true,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for RoundingMode {}
+
+implement Clone for DecimalError {
+    fn clone(&self) -> DecimalError {
+        match self {
+            DecimalError.ParseEmpty => DecimalError.ParseEmpty,
+            DecimalError.ParseInvalidChar { byte_offset, byte } =>
+                DecimalError.ParseInvalidChar { byte_offset: *byte_offset, byte: *byte },
+            DecimalError.ParseInvalidShape { reason } =>
+                DecimalError.ParseInvalidShape { reason: reason.clone() },
+            DecimalError.ScaleOutOfRange { scale } =>
+                DecimalError.ScaleOutOfRange { scale: *scale },
+            DecimalError.Overflow { op } =>
+                DecimalError.Overflow { op: op.clone() },
+            DecimalError.DivByZero => DecimalError.DivByZero,
+        }
+    }
+}
+
+implement Display for DecimalError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            DecimalError.ParseEmpty => f.write_str("decimal: empty input"),
+            DecimalError.ParseInvalidChar { byte_offset, byte } =>
+                f.write_str(f"decimal: invalid byte {byte} at offset {byte_offset}".as_str()),
+            DecimalError.ParseInvalidShape { reason } =>
+                f.write_str(f"decimal: invalid shape: {reason}".as_str()),
+            DecimalError.ScaleOutOfRange { scale } =>
+                f.write_str(f"decimal: scale {scale} out of range [0, 18]".as_str()),
+            DecimalError.Overflow { op } =>
+                f.write_str(f"decimal: overflow in {op}".as_str()),
+            DecimalError.DivByZero => f.write_str("decimal: division by zero"),
+        }
+    }
+}
+
+implement Debug for DecimalError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            DecimalError.ParseEmpty => f.write_str("DecimalError.ParseEmpty"),
+            DecimalError.ParseInvalidChar { byte_offset, byte } =>
+                f.write_str(f"DecimalError.ParseInvalidChar {{ byte_offset: {byte_offset}, byte: {byte} }}".as_str()),
+            DecimalError.ParseInvalidShape { reason } =>
+                f.write_str(f"DecimalError.ParseInvalidShape {{ reason: {reason} }}".as_str()),
+            DecimalError.ScaleOutOfRange { scale } =>
+                f.write_str(f"DecimalError.ScaleOutOfRange {{ scale: {scale} }}".as_str()),
+            DecimalError.Overflow { op } =>
+                f.write_str(f"DecimalError.Overflow {{ op: {op} }}".as_str()),
+            DecimalError.DivByZero => f.write_str("DecimalError.DivByZero"),
+        }
+    }
+}
+
+implement PartialEq for DecimalError {
+    fn eq(&self, other: &DecimalError) -> Bool {
+        match (self, other) {
+            (DecimalError.ParseEmpty, DecimalError.ParseEmpty) => true,
+            (DecimalError.ParseInvalidChar { byte_offset: a1, byte: b1 },
+             DecimalError.ParseInvalidChar { byte_offset: a2, byte: b2 }) => *a1 == *a2 && *b1 == *b2,
+            (DecimalError.ParseInvalidShape { reason: a },
+             DecimalError.ParseInvalidShape { reason: b }) => a == b,
+            (DecimalError.ScaleOutOfRange { scale: a },
+             DecimalError.ScaleOutOfRange { scale: b }) => *a == *b,
+            (DecimalError.Overflow { op: a },
+             DecimalError.Overflow { op: b }) => a == b,
+            (DecimalError.DivByZero, DecimalError.DivByZero) => true,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for DecimalError {}

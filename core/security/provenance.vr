@@ -836,6 +836,20 @@ pub fn verify_attestation_for_cog(
     Result.Ok(statement.predicate)
 }
 
+implement PartialEq for DsseVerifyError {
+    fn eq(&self, other: &DsseVerifyError) -> Bool {
+        match (self, other) {
+            (DsseVerifyError.DecodeError(a), DsseVerifyError.DecodeError(b)) => a == b,
+            (DsseVerifyError.NoMatchingKey, DsseVerifyError.NoMatchingKey) => true,
+            (DsseVerifyError.InvalidSignature, DsseVerifyError.InvalidSignature) => true,
+            (DsseVerifyError.InvalidPayload(a), DsseVerifyError.InvalidPayload(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for DsseVerifyError {}
+
 // =============================================================================
 // Tests
 // =============================================================================

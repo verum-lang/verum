@@ -1234,3 +1234,90 @@ fn pad_chunk_to_9(v: Int) -> Text {
     }
     out
 }
+
+// =============================================================================
+// Standard protocol implementations
+// =============================================================================
+
+implement Display for BigInt {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let s = self.to_text();
+        f.write_str(s.as_str())
+    }
+}
+
+implement Debug for BigInt {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let s = self.to_text();
+        f.write_str(f"BigInt({s})".as_str())
+    }
+}
+
+implement PartialEq for BigInt {
+    fn eq(&self, other: &BigInt) -> Bool {
+        self.compare(other) is Equal
+    }
+}
+
+implement Eq for BigInt {}
+
+implement Ord for BigInt {
+    fn cmp(&self, other: &BigInt) -> Ordering {
+        self.compare(other)
+    }
+}
+
+implement Clone for BigIntError {
+    fn clone(&self) -> BigIntError {
+        match self {
+            BigIntError.ParseEmpty => BigIntError.ParseEmpty,
+            BigIntError.ParseInvalidChar { byte_offset, byte } =>
+                BigIntError.ParseInvalidChar { byte_offset: *byte_offset, byte: *byte },
+            BigIntError.ParseInvalidShape { reason } =>
+                BigIntError.ParseInvalidShape { reason: reason.clone() },
+            BigIntError.DivByZero => BigIntError.DivByZero,
+        }
+    }
+}
+
+implement Display for BigIntError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            BigIntError.ParseEmpty => f.write_str("bigint: empty input"),
+            BigIntError.ParseInvalidChar { byte_offset, byte } =>
+                f.write_str(f"bigint: invalid byte {byte} at offset {byte_offset}".as_str()),
+            BigIntError.ParseInvalidShape { reason } =>
+                f.write_str(f"bigint: invalid shape: {reason}".as_str()),
+            BigIntError.DivByZero => f.write_str("bigint: division by zero"),
+        }
+    }
+}
+
+implement Debug for BigIntError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            BigIntError.ParseEmpty => f.write_str("BigIntError.ParseEmpty"),
+            BigIntError.ParseInvalidChar { byte_offset, byte } =>
+                f.write_str(f"BigIntError.ParseInvalidChar {{ byte_offset: {byte_offset}, byte: {byte} }}".as_str()),
+            BigIntError.ParseInvalidShape { reason } =>
+                f.write_str(f"BigIntError.ParseInvalidShape {{ reason: {reason} }}".as_str()),
+            BigIntError.DivByZero => f.write_str("BigIntError.DivByZero"),
+        }
+    }
+}
+
+implement PartialEq for BigIntError {
+    fn eq(&self, other: &BigIntError) -> Bool {
+        match (self, other) {
+            (BigIntError.ParseEmpty, BigIntError.ParseEmpty) => true,
+            (BigIntError.ParseInvalidChar { byte_offset: a1, byte: b1 },
+             BigIntError.ParseInvalidChar { byte_offset: a2, byte: b2 }) => *a1 == *a2 && *b1 == *b2,
+            (BigIntError.ParseInvalidShape { reason: a },
+             BigIntError.ParseInvalidShape { reason: b }) => a == b,
+            (BigIntError.DivByZero, BigIntError.DivByZero) => true,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for BigIntError {}

@@ -527,3 +527,104 @@ fn bigint_pow10(k: Int) -> BigInt {
     }
     acc
 }
+
+// =============================================================================
+// Standard protocol implementations
+// =============================================================================
+
+implement Clone for BigDecimal {
+    fn clone(&self) -> BigDecimal {
+        BigDecimal { coefficient: self.coefficient.clone(), scale: self.scale }
+    }
+}
+
+implement Display for BigDecimal {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let s = self.to_text();
+        f.write_str(s.as_str())
+    }
+}
+
+implement Debug for BigDecimal {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let s = self.to_text();
+        f.write_str(f"BigDecimal({s})".as_str())
+    }
+}
+
+implement PartialEq for BigDecimal {
+    fn eq(&self, other: &BigDecimal) -> Bool {
+        self.compare(other) is Equal
+    }
+}
+
+implement Eq for BigDecimal {}
+
+implement Ord for BigDecimal {
+    fn cmp(&self, other: &BigDecimal) -> Ordering {
+        self.compare(other)
+    }
+}
+
+implement Clone for BigDecimalError {
+    fn clone(&self) -> BigDecimalError {
+        match self {
+            BigDecimalError.ParseEmpty => BigDecimalError.ParseEmpty,
+            BigDecimalError.ParseInvalidChar { byte_offset, byte } =>
+                BigDecimalError.ParseInvalidChar { byte_offset: *byte_offset, byte: *byte },
+            BigDecimalError.ParseInvalidShape { reason } =>
+                BigDecimalError.ParseInvalidShape { reason: reason.clone() },
+            BigDecimalError.ScaleOutOfRange { scale } =>
+                BigDecimalError.ScaleOutOfRange { scale: *scale },
+            BigDecimalError.DivByZero => BigDecimalError.DivByZero,
+        }
+    }
+}
+
+implement Display for BigDecimalError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            BigDecimalError.ParseEmpty => f.write_str("bigdecimal: empty input"),
+            BigDecimalError.ParseInvalidChar { byte_offset, byte } =>
+                f.write_str(f"bigdecimal: invalid byte {byte} at offset {byte_offset}".as_str()),
+            BigDecimalError.ParseInvalidShape { reason } =>
+                f.write_str(f"bigdecimal: invalid shape: {reason}".as_str()),
+            BigDecimalError.ScaleOutOfRange { scale } =>
+                f.write_str(f"bigdecimal: scale {scale} out of range".as_str()),
+            BigDecimalError.DivByZero => f.write_str("bigdecimal: division by zero"),
+        }
+    }
+}
+
+implement Debug for BigDecimalError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            BigDecimalError.ParseEmpty => f.write_str("BigDecimalError.ParseEmpty"),
+            BigDecimalError.ParseInvalidChar { byte_offset, byte } =>
+                f.write_str(f"BigDecimalError.ParseInvalidChar {{ byte_offset: {byte_offset}, byte: {byte} }}".as_str()),
+            BigDecimalError.ParseInvalidShape { reason } =>
+                f.write_str(f"BigDecimalError.ParseInvalidShape {{ reason: {reason} }}".as_str()),
+            BigDecimalError.ScaleOutOfRange { scale } =>
+                f.write_str(f"BigDecimalError.ScaleOutOfRange {{ scale: {scale} }}".as_str()),
+            BigDecimalError.DivByZero => f.write_str("BigDecimalError.DivByZero"),
+        }
+    }
+}
+
+implement PartialEq for BigDecimalError {
+    fn eq(&self, other: &BigDecimalError) -> Bool {
+        match (self, other) {
+            (BigDecimalError.ParseEmpty, BigDecimalError.ParseEmpty) => true,
+            (BigDecimalError.ParseInvalidChar { byte_offset: a1, byte: b1 },
+             BigDecimalError.ParseInvalidChar { byte_offset: a2, byte: b2 }) => *a1 == *a2 && *b1 == *b2,
+            (BigDecimalError.ParseInvalidShape { reason: a },
+             BigDecimalError.ParseInvalidShape { reason: b }) => a == b,
+            (BigDecimalError.ScaleOutOfRange { scale: a },
+             BigDecimalError.ScaleOutOfRange { scale: b }) => *a == *b,
+            (BigDecimalError.DivByZero, BigDecimalError.DivByZero) => true,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for BigDecimalError {}

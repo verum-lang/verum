@@ -602,3 +602,74 @@ fn clone_bigint(b: &BigInt) -> BigInt {
         Result.Err(_) => BigInt.zero(),
     }
 }
+
+// =============================================================================
+// Standard protocol implementations
+// =============================================================================
+
+implement Clone for ModularError {
+    fn clone(&self) -> ModularError {
+        match self {
+            ModularError.ZeroModulus => ModularError.ZeroModulus,
+            ModularError.NoInverse { reason } => ModularError.NoInverse { reason: reason.clone() },
+            ModularError.NegativeExponent { reason } => ModularError.NegativeExponent { reason: reason.clone() },
+            ModularError.LengthMismatch { residues_len, moduli_len } =>
+                ModularError.LengthMismatch { residues_len: *residues_len, moduli_len: *moduli_len },
+            ModularError.EmptyInput { what } => ModularError.EmptyInput { what: what.clone() },
+            ModularError.NotCoprime { reason } => ModularError.NotCoprime { reason: reason.clone() },
+            ModularError.NotQuadraticResidue { reason } => ModularError.NotQuadraticResidue { reason: reason.clone() },
+            ModularError.NotPrime { reason } => ModularError.NotPrime { reason: reason.clone() },
+        }
+    }
+}
+
+implement Display for ModularError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            ModularError.ZeroModulus => f.write_str("modular: zero modulus"),
+            ModularError.NoInverse { reason } => f.write_str(f"modular: no inverse: {reason}".as_str()),
+            ModularError.NegativeExponent { reason } => f.write_str(f"modular: negative exponent: {reason}".as_str()),
+            ModularError.LengthMismatch { residues_len, moduli_len } =>
+                f.write_str(f"modular: length mismatch ({residues_len} residues vs {moduli_len} moduli)".as_str()),
+            ModularError.EmptyInput { what } => f.write_str(f"modular: empty {what}".as_str()),
+            ModularError.NotCoprime { reason } => f.write_str(f"modular: not coprime: {reason}".as_str()),
+            ModularError.NotQuadraticResidue { reason } => f.write_str(f"modular: not quadratic residue: {reason}".as_str()),
+            ModularError.NotPrime { reason } => f.write_str(f"modular: not prime: {reason}".as_str()),
+        }
+    }
+}
+
+implement Debug for ModularError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            ModularError.ZeroModulus => f.write_str("ModularError.ZeroModulus"),
+            ModularError.NoInverse { reason } => f.write_str(f"ModularError.NoInverse {{ reason: {reason} }}".as_str()),
+            ModularError.NegativeExponent { reason } => f.write_str(f"ModularError.NegativeExponent {{ reason: {reason} }}".as_str()),
+            ModularError.LengthMismatch { residues_len, moduli_len } =>
+                f.write_str(f"ModularError.LengthMismatch {{ residues_len: {residues_len}, moduli_len: {moduli_len} }}".as_str()),
+            ModularError.EmptyInput { what } => f.write_str(f"ModularError.EmptyInput {{ what: {what} }}".as_str()),
+            ModularError.NotCoprime { reason } => f.write_str(f"ModularError.NotCoprime {{ reason: {reason} }}".as_str()),
+            ModularError.NotQuadraticResidue { reason } => f.write_str(f"ModularError.NotQuadraticResidue {{ reason: {reason} }}".as_str()),
+            ModularError.NotPrime { reason } => f.write_str(f"ModularError.NotPrime {{ reason: {reason} }}".as_str()),
+        }
+    }
+}
+
+implement PartialEq for ModularError {
+    fn eq(&self, other: &ModularError) -> Bool {
+        match (self, other) {
+            (ModularError.ZeroModulus, ModularError.ZeroModulus) => true,
+            (ModularError.NoInverse { reason: a }, ModularError.NoInverse { reason: b }) => a == b,
+            (ModularError.NegativeExponent { reason: a }, ModularError.NegativeExponent { reason: b }) => a == b,
+            (ModularError.LengthMismatch { residues_len: r1, moduli_len: m1 },
+             ModularError.LengthMismatch { residues_len: r2, moduli_len: m2 }) => *r1 == *r2 && *m1 == *m2,
+            (ModularError.EmptyInput { what: a }, ModularError.EmptyInput { what: b }) => a == b,
+            (ModularError.NotCoprime { reason: a }, ModularError.NotCoprime { reason: b }) => a == b,
+            (ModularError.NotQuadraticResidue { reason: a }, ModularError.NotQuadraticResidue { reason: b }) => a == b,
+            (ModularError.NotPrime { reason: a }, ModularError.NotPrime { reason: b }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for ModularError {}

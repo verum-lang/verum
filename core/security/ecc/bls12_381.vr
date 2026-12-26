@@ -3781,3 +3781,21 @@ public fn threshold_combine(
         },
     }
 }
+
+implement PartialEq for BlsError {
+    fn eq(&self, other: &BlsError) -> Bool {
+        match (self, other) {
+            (BlsError.InvalidPoint(a), BlsError.InvalidPoint(b)) => a == b,
+            (BlsError.InvalidScalar, BlsError.InvalidScalar) => true,
+            (BlsError.InvalidPublicKey, BlsError.InvalidPublicKey) => true,
+            (BlsError.InvalidSignature(a), BlsError.InvalidSignature(b)) => a == b,
+            (BlsError.VerificationFailed, BlsError.VerificationFailed) => true,
+            (BlsError.AggregateMismatch(a), BlsError.AggregateMismatch(b)) => a == b,
+            (BlsError.ThresholdRebuildFailed(a), BlsError.ThresholdRebuildFailed(b)) => a == b,
+            (BlsError.BackendNotReady, BlsError.BackendNotReady) => true,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for BlsError {}

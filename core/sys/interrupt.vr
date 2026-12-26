@@ -490,3 +490,33 @@ public fn in_interrupt_context() -> Bool;
 //  TIMER_STATUS.clear_bits(TIMER_PENDING);
 //  TIMER_COUNT.write(TIMER_RELOAD);
 // }
+
+implement Display for InterruptCellError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            InterruptCellError.Busy => f.write_str("interrupt cell is currently borrowed"),
+            InterruptCellError.Poisoned => f.write_str("interrupt cell is poisoned"),
+        }
+    }
+}
+
+implement Debug for InterruptCellError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            InterruptCellError.Busy => f.write_str("InterruptCellError.Busy"),
+            InterruptCellError.Poisoned => f.write_str("InterruptCellError.Poisoned"),
+        }
+    }
+}
+
+implement PartialEq for InterruptCellError {
+    fn eq(&self, other: &InterruptCellError) -> Bool {
+        match (self, other) {
+            (InterruptCellError.Busy, InterruptCellError.Busy) => true,
+            (InterruptCellError.Poisoned, InterruptCellError.Poisoned) => true,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for InterruptCellError {}

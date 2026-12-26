@@ -239,3 +239,22 @@ pub fn ttl_to_millis(t: &CacheTtl) -> Maybe<Int> {
         CacheTtl.Millis(ms) => Maybe.Some(*ms),
     }
 }
+
+implement PartialEq for CacheError {
+    fn eq(&self, other: &CacheError) -> Bool {
+        match (self, other) {
+            (CacheError.NotFound(a), CacheError.NotFound(b)) => a == b,
+            (CacheError.Network(a), CacheError.Network(b)) => a == b,
+            (CacheError.Encoding(a), CacheError.Encoding(b)) => a == b,
+            (CacheError.TypeMismatch { expected: e1, found: f1 },
+             CacheError.TypeMismatch { expected: e2, found: f2 }) => e1 == e2 && f1 == f2,
+            (CacheError.TooLarge { size: s1, limit: l1 },
+             CacheError.TooLarge { size: s2, limit: l2 }) => *s1 == *s2 && *l1 == *l2,
+            (CacheError.InvalidKey(a), CacheError.InvalidKey(b)) => a == b,
+            (CacheError.Backend(a), CacheError.Backend(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for CacheError {}

@@ -513,6 +513,26 @@ fn split_first_space(s: &Text) -> (Text, Text) {
     }
 }
 
+implement PartialEq for RespError {
+    fn eq(&self, other: &RespError) -> Bool {
+        match (self, other) {
+            (RespError.UnexpectedEof, RespError.UnexpectedEof) => true,
+            (RespError.InvalidPrefix(a), RespError.InvalidPrefix(b)) => *a == *b,
+            (RespError.InvalidUtf8(a), RespError.InvalidUtf8(b)) => a == b,
+            (RespError.InvalidInteger(a), RespError.InvalidInteger(b)) => a == b,
+            (RespError.InvalidBulkLength(a), RespError.InvalidBulkLength(b)) => *a == *b,
+            (RespError.InvalidArrayLength(a), RespError.InvalidArrayLength(b)) => *a == *b,
+            (RespError.TooDeep { depth: d1, limit: l1 },
+             RespError.TooDeep { depth: d2, limit: l2 }) => *d1 == *d2 && *l1 == *l2,
+            (RespError.TooLarge { size: s1, limit: l1 },
+             RespError.TooLarge { size: s2, limit: l2 }) => *s1 == *s2 && *l1 == *l2,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for RespError {}
+
 // =============================================================================
 // Tests
 // =============================================================================

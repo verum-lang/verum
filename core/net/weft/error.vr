@@ -258,3 +258,29 @@ implement Debug for ExtractRejection {
         f.write_str(self.public_message())
     }
 }
+
+implement Display for WeftErrorCategory {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let s = match self {
+            WeftErrorCategory.ErrTransient => "transient",
+            WeftErrorCategory.ErrPermanent => "permanent",
+            WeftErrorCategory.ErrSecurity  => "security",
+            WeftErrorCategory.ErrClient    => "client",
+            WeftErrorCategory.ErrUpstream  => "upstream",
+        };
+        f.write_str(s)
+    }
+}
+
+implement Debug for WeftErrorCategory {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let s = match self {
+            WeftErrorCategory.ErrTransient => "ErrTransient",
+            WeftErrorCategory.ErrPermanent => "ErrPermanent",
+            WeftErrorCategory.ErrSecurity  => "ErrSecurity",
+            WeftErrorCategory.ErrClient    => "ErrClient",
+            WeftErrorCategory.ErrUpstream  => "ErrUpstream",
+        };
+        f.write_str(s)
+    }
+}

@@ -33,7 +33,9 @@
 )
 module core.architecture.parse;
 
-mount core.prelude.{Maybe, Text};
+mount core.prelude.{Maybe, Text, Result};
+mount core.base.protocols.{Display, Debug, PartialEq, Eq, FormatError};
+mount core.text.format.{Formatter};
 
 // =============================================================================
 // ArchParseError — 5 canonical variants
@@ -115,3 +117,45 @@ mount core.prelude.{List};
 public fn arch_module_field_count_invariant() -> Bool {
     arch_module_canonical_fields().len() == 13
 }
+
+implement Display for ArchParseError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            UnknownField { name, suggestion } => match suggestion {
+                Maybe.Some(hint) => f.write_str(f"unknown @arch_module field '{name}' (did you mean '{hint}'?)".as_str()),
+                Maybe.None => f.write_str(f"unknown @arch_module field '{name}'".as_str()),
+            },
+            InvalidValue { field, expected } =>
+                f.write_str(f"invalid value for @arch_module field '{field}': expected {expected}".as_str()),
+            MissingRequired { field } =>
+                f.write_str(f"missing required @arch_module field '{field}'".as_str()),
+            UnknownVariant { kind, value } =>
+                f.write_str(f"unknown {kind} variant '{value}' in @arch_module".as_str()),
+            NotAnArchModuleAttribute => f.write_str("attribute is not @arch_module(...)"),
+        }
+    }
+}
+
+implement Debug for ArchParseError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
+    }
+}
+
+implement PartialEq for ArchParseError {
+    fn eq(&self, other: &ArchParseError) -> Bool {
+        match (self, other) {
+            (UnknownField { name: n1, suggestion: s1 }, UnknownField { name: n2, suggestion: s2 }) =>
+                n1 == n2 && s1 == s2,
+            (InvalidValue { field: f1, expected: e1 }, InvalidValue { field: f2, expected: e2 }) =>
+                f1 == f2 && e1 == e2,
+            (MissingRequired { field: f1 }, MissingRequired { field: f2 }) => f1 == f2,
+            (UnknownVariant { kind: k1, value: v1 }, UnknownVariant { kind: k2, value: v2 }) =>
+                k1 == k2 && v1 == v2,
+            (NotAnArchModuleAttribute, NotAnArchModuleAttribute) => true,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for ArchParseError {}

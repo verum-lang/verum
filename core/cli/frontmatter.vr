@@ -305,3 +305,36 @@ fn parse_string_array(s: &Text) -> Result<List<Text>, FrontmatterError> {
     }
     Result.Ok(out)
 }
+
+implement Display for FrontmatterError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            FrontmatterError.NoFrontmatter => f.write_str("frontmatter: missing header"),
+            FrontmatterError.MissingClosing => f.write_str("frontmatter: missing closing delimiter"),
+            FrontmatterError.InvalidLine(line, text) =>
+                f.write_str(f"frontmatter: invalid syntax at line {line}: {text}".as_str()),
+            FrontmatterError.DuplicateKey(key) =>
+                f.write_str(f"frontmatter: duplicate key '{key}'".as_str()),
+        }
+    }
+}
+
+implement Debug for FrontmatterError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
+    }
+}
+
+implement PartialEq for FrontmatterError {
+    fn eq(&self, other: &FrontmatterError) -> Bool {
+        match (self, other) {
+            (FrontmatterError.NoFrontmatter, FrontmatterError.NoFrontmatter) => true,
+            (FrontmatterError.MissingClosing, FrontmatterError.MissingClosing) => true,
+            (FrontmatterError.InvalidLine(l1, t1), FrontmatterError.InvalidLine(l2, t2)) => *l1 == *l2 && t1 == t2,
+            (FrontmatterError.DuplicateKey(k1), FrontmatterError.DuplicateKey(k2)) => k1 == k2,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for FrontmatterError {}
