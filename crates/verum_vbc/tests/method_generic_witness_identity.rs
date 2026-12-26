@@ -10,10 +10,10 @@ use verum_vbc::types::TypeRef;
 fn explicit_method_generic_argument_reaches_its_declared_slot() {
     let source = r#"
 type Answer is { value: Int };
-implement Answer { fn from_value(value: Int) -> Answer { Answer { value } } }
+implement FromValue<Int> for Answer { fn from_value(value: Int) -> Self { Answer { value } } }
 type Factory<Item> is { value: Item };
 implement<Item> Factory<Item> {
-    fn build<Output>(self) -> Output { Output.from_value(self.value) }
+    fn build<Output: FromValue<Item>>(self) -> Output { Output.from_value(self.value) }
 }
 fn probe() -> Int {
     let factory: Factory<Int> = Factory { value: 7 };
@@ -21,10 +21,7 @@ fn probe() -> Int {
     result.value
 }
 "#;
-    let ast = Parser::new(source).parse_module().expect("parse");
-    let module = VbcCodegen::with_config(CodegenConfig::new("method_witness_pins"))
-        .compile_module(&ast)
-        .expect("compile");
+    let module = compile_factory(source, ": FromValue<Item>", "Output.from_value(self.value)");
     let answer = module
         .types
         .iter()
@@ -73,11 +70,33 @@ fn probe() -> Int {
     assert_eq!(value.as_i64(), 7);
 }
 
-fn compile(source: &str) -> verum_vbc::module::VbcModule {
+fn compile_checked(source: &str) -> verum_vbc::codegen::CodegenResult<verum_vbc::VbcModule> {
     let ast = Parser::new(source).parse_module().expect("parse");
-    VbcCodegen::with_config(CodegenConfig::new("method_witness_pins"))
-        .compile_module(&ast)
-        .expect("compile")
+    VbcCodegen::with_config(CodegenConfig::new("method_witness_pins")).compile_module(&ast)
+}
+
+fn compile(source: &str) -> verum_vbc::VbcModule {
+    compile_checked(source).expect("compile")
+}
+
+// The output type names the producer, but only its bound declares ownership
+// of the input. Keep the concrete implementation in the negative control.
+fn compile_factory(source: &str, bound: &str, application: &str) -> verum_vbc::VbcModule {
+    let protocol = "type FromValue<T> is protocol { fn from_value(value: T) -> Self; };";
+    let source = format!("{protocol}\n{source}");
+    let unbound = source.replacen(bound, "", 1);
+    let error = compile_checked(&unbound).expect_err("missing static parameter declaration");
+    assert!(
+        matches!(&error.kind, verum_vbc::codegen::CodegenErrorKind::UnsupportedExpr(message)
+            if message == "owned parameter requires a complete declaration and binding inventory"),
+        "{error}"
+    );
+    let span = error.span.expect("static application span");
+    assert_eq!(
+        &unbound[span.start as usize..span.end as usize],
+        application
+    );
+    compile(&source)
 }
 
 fn call(module: &verum_vbc::module::VbcModule, suffix: &str) -> Vec<TypeRef> {
@@ -145,19 +164,21 @@ fn probe() -> Int {
 
 #[test]
 fn partial_explicit_arguments_leave_later_method_parameters_inferred() {
-    let module = compile(
+    let module = compile_factory(
         r#"
 type Answer is { value: Int };
-implement Answer { fn from_value(value: Int) -> Answer { Answer { value } } }
+implement FromValue<Int> for Answer { fn from_value(value: Int) -> Self { Answer { value } } }
 type Factory<Item> is { value: Item };
 implement<Item> Factory<Item> {
-    fn build<Output, Other>(self, other: Other) -> Output { Output.from_value(self.value) }
+    fn build<Output: FromValue<Item>, Other>(self, other: Other) -> Output { Output.from_value(self.value) }
 }
 fn probe() -> Int {
     let factory: Factory<Int> = Factory { value: 7 };
     factory.build<Answer>("unused").value
 }
 "#,
+        ": FromValue<Item>",
+        "Output.from_value(self.value)",
     );
     let args = call(&module, "Factory.build");
     assert_eq!(
@@ -220,18 +241,44 @@ fn probe() -> Int {
 
 #[test]
 fn method_shadow_slot_does_not_overwrite_parent_parameter() {
+    let module = compile_factory(
+        r#"
+type Answer is { value: Int };
+implement FromValue<Int> for Answer { fn from_value(value: Int) -> Self { Answer { value } } }
+type Factory<Item> is { value: Item };
+implement<Item> Factory<Item> { fn build<Item: FromValue<Int>>(self) -> Item { Item.from_value(7) } }
+fn probe() -> Int {
+    let factory: Factory<Int> = Factory { value: 7 };
+    factory.build<Answer>().value
+}
+"#,
+        ": FromValue<Int>",
+        "Item.from_value(7)",
+    );
+    let application = TypeRef::instantiated(
+        type_id(&module, "FromValue"),
+        [TypeRef::Concrete(verum_vbc::types::TypeId::INT)],
+    );
+    assert_shadow_witness(module, Some(application));
+
+    // A nullary producer has no owned argument. It still takes the unbound
+    // LoadT path, with the same method slot as the declared protocol call.
     let module = compile(
         r#"
 type Answer is { value: Int };
-implement Answer { fn from_value(value: Int) -> Answer { Answer { value } } }
+implement Answer { fn from_value() -> Answer { Answer { value: 7 } } }
 type Factory<Item> is { value: Item };
-implement<Item> Factory<Item> { fn build<Item>(self) -> Item { Item.from_value(7) } }
+implement<Item> Factory<Item> { fn build<Item>(self) -> Item { Item.from_value() } }
 fn probe() -> Int {
     let factory: Factory<Int> = Factory { value: 7 };
     factory.build<Answer>().value
 }
 "#,
     );
+    assert_shadow_witness(module, None);
+}
+
+fn assert_shadow_witness(module: verum_vbc::VbcModule, application: Option<TypeRef>) {
     let descriptor = module
         .functions
         .iter()
@@ -253,17 +300,26 @@ fn probe() -> Int {
 
     let mut pc = descriptor.bytecode_offset as usize;
     let end = pc + descriptor.bytecode_length as usize;
-    let mut loaded_params = Vec::new();
+    let mut loaded_params = vec![];
     while pc < end {
-        if let Instruction::LoadT {
-            type_ref: TypeRef::Generic(id),
-            ..
-        } = decode_instruction(&module.bytecode, &mut pc).unwrap()
-        {
-            loaded_params.push(id);
+        match decode_instruction(&module.bytecode, &mut pc).unwrap() {
+            Instruction::LoadT { type_ref, .. } => loaded_params.push((type_ref, None)),
+            Instruction::BindProtocolReceiver {
+                receiver,
+                application,
+            } => {
+                loaded_params.push((receiver, Some(application)));
+            }
+            _ => {}
         }
     }
-    assert_eq!(loaded_params, vec![verum_vbc::types::TypeParamId(0x8000)]);
+    assert_eq!(
+        loaded_params,
+        [(
+            TypeRef::Generic(verum_vbc::types::TypeParamId(0x8000)),
+            application
+        )]
+    );
     let entry = module
         .functions
         .iter()
@@ -278,7 +334,7 @@ fn probe() -> Int {
 
 #[test]
 fn forward_declared_method_carries_explicit_slot_before_body_compilation() {
-    let module = compile(
+    let module = compile_factory(
         r#"
 type Answer is { value: Int };
 type Factory<Item> is { value: Item };
@@ -286,9 +342,11 @@ fn probe() -> Int {
     let factory: Factory<Int> = Factory { value: 7 };
     factory.build<Answer>().value
 }
-implement Answer { fn from_value(value: Int) -> Answer { Answer { value } } }
-implement<Item> Factory<Item> { fn build<Output>(self) -> Output { Output.from_value(self.value) } }
+implement FromValue<Int> for Answer { fn from_value(value: Int) -> Self { Answer { value } } }
+implement<Item> Factory<Item> { fn build<Output: FromValue<Item>>(self) -> Output { Output.from_value(self.value) } }
 "#,
+        ": FromValue<Item>",
+        "Output.from_value(self.value)",
     );
     assert_eq!(
         call(&module, "Factory.build")[1],
@@ -348,19 +406,21 @@ implement<Item> Factory<Item> {
 
 #[test]
 fn implicit_method_parameter_is_not_an_explicit_slot() {
-    let module = compile(
+    let module = compile_factory(
         r#"
 type Answer is { value: Int };
-implement Answer { fn from_value(value: Int) -> Answer { Answer { value } } }
+implement FromValue<Int> for Answer { fn from_value(value: Int) -> Self { Answer { value } } }
 type Factory<Item> is { value: Item };
 implement<Item> Factory<Item> {
-    fn build<{Hidden}, Output>(self, hidden: Hidden) -> Output { Output.from_value(7) }
+    fn build<{Hidden}, Output: FromValue<Int>>(self, hidden: Hidden) -> Output { Output.from_value(7) }
 }
 fn probe() -> Int {
     let factory: Factory<Int> = Factory { value: 7 };
     factory.build<Answer>("unused").value
 }
 "#,
+        ": FromValue<Int>",
+        "Output.from_value(7)",
     );
     let args = call(&module, "Factory.build");
     assert_eq!(args[1], TypeRef::Concrete(verum_vbc::types::TypeId::TEXT));
@@ -459,14 +519,16 @@ implement<Zed, First> Factory<Zed, First> {
 
 #[test]
 fn static_method_keeps_receiver_and_explicit_method_arguments() {
-    let module = compile(
+    let module = compile_factory(
         r#"
 type Answer is { value: Int };
-implement Answer { fn from_value(value: Int) -> Answer { Answer { value } } }
+implement FromValue<Int> for Answer { fn from_value(value: Int) -> Self { Answer { value } } }
 type Factory<Item> is { value: Item };
-implement<Item> Factory<Item> { fn build<Output>() -> Output { Output.from_value(7) } }
+implement<Item> Factory<Item> { fn build<Output: FromValue<Int>>() -> Output { Output.from_value(7) } }
 fn probe() -> Int { Factory<Int>.build<Answer>().value }
 "#,
+        ": FromValue<Int>",
+        "Output.from_value(7)",
     );
     let args = call(&module, "Factory.build");
     assert_eq!(
