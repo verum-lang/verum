@@ -39,8 +39,19 @@ warm = payload.exists()
 payload.parent.mkdir(parents=True, exist_ok=True)
 payload.write_bytes(b"vbc")
 route = "CachedVbc" if warm else "Interpreter"
-answer = answers[source.name]
+answer = b"hello, script 6\n" if source.name == "main.vr" else answers[source.name]
 fault = (exe.parent / "fault").read_text()
+if source.name == "main.vr" and warm:
+    if fault == "resize":
+        payload.write_bytes(b"another image")
+    if fault == "extra":
+        other = payload.parent.parent / "extra" / "cog.vbc"
+        other.parent.mkdir()
+        other.write_bytes(b"vbc")
+    if fault == "missing":
+        payload.unlink()
+    if fault == "empty":
+        payload.write_bytes(b"")
 if source.name == "290_interp_interpreter.vr" and warm:
     if fault == "missing-newline":
         answer = answer.rstrip()
@@ -78,12 +89,13 @@ class InterpreterExampleTests(unittest.TestCase):
         launcher.start()
         self.addCleanup(launcher.stop)
 
-    def invoke(self, fault="", timeout=10):
+    def invoke(self, fault="", timeout=10, formatting=False):
         (self.root / "fault").write_text(fault)
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr), patch.dict(os.environ, VERUM_HOME="host"):
             status = examples.main(["--verum", str(self.exe), "--work-dir", str(self.work),
-                                    "--repeats", "1", "--timeout", str(timeout)])
+                                    "--repeats", "1", "--timeout", str(timeout)]
+                                   + (["--format-boundary"] if formatting else []))
         self.assertEqual(list(self.work.iterdir()), [])
         return status, json.loads(stdout.getvalue()) if stdout.getvalue() else None, stderr.getvalue()
 
@@ -112,6 +124,30 @@ class InterpreterExampleTests(unittest.TestCase):
             for sample in result["samples"]:
                 self.assertEqual(sample["stdout_sha256"], EXPECTED[source.name])
                 self.assertTrue(sample["ok"])
+
+    def test_format_boundary_preserves_one_character_control_and_measures_same_route(self):
+        status, report, stderr = self.invoke(formatting=True)
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual(report["schema"], "verum.interpreter-format/1")
+        cases = {case["source"]: case for case in report["workloads"]}
+        self.assertEqual(set(cases), {"literal", "variable", "typed", "text", "direct"})
+        literal = cases["literal"]["source_text"]
+        self.assertIn("{6}", literal)
+        self.assertEqual(cases["variable"]["source_text"], literal.replace("{6}", "{n}"))
+        events = [json.loads(line) for line in (self.root / "events").read_text().splitlines()]
+        self.assertEqual(len({event[2] for event in events}), 5)
+        for case in cases.values():
+            self.assertEqual(case["inputs"], {"main.vr": hashlib.sha256(case["source_text"].encode()).hexdigest()})
+            self.assertEqual(case["expected_sha256"], hashlib.sha256(b"hello, script 6\n").hexdigest())
+            self.assertEqual([(s["route"], s["cached_payload_bytes"]) for s in case["samples"]],
+                             [("Interpreter", [3]), ("CachedVbc", [3])])
+
+    def test_format_boundary_rejects_unusable_payload_measurements(self):
+        for fault in ("resize", "missing", "empty", "extra"):
+            with self.subTest(fault=fault):
+                status, report, stderr = self.invoke(fault, formatting=True)
+                self.assertEqual((status, report), (2, None))
+                self.assertIn("expected one stable, nonempty cached payload", stderr)
 
     def test_one_failed_example_fails_the_suite_and_preserves_diagnostics(self):
         for fault in ("exit", "missing-newline", "miss", "timeout"):
