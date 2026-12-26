@@ -50,3 +50,52 @@ fn missing_worker_and_exhausted_budget_do_not_become_proof_rejection() {
     assert_eq!(report.diagnostic.unwrap().code, "wall_limit");
     assert!(start.elapsed() < Duration::from_secs(2));
 }
+
+#[cfg(unix)]
+#[test]
+fn inherited_input_file_limit_applies_before_spawn_and_only_beyond_the_ceiling() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    use verum_proof::admission::{ReplayOutcome, Report};
+
+    let exe = env!("CARGO_BIN_EXE_verum-proof");
+    let restricted = |args: &[&str], bytes: &[u8], exit| {
+        // POSIX shells may use 512- or 1024-byte blocks. Read the installed
+        // value from the first worker before testing the byte boundary.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "ulimit -f 8 && exec \"$0\" \"$@\"", exe])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(result.status.code(), Some(exit), "{:?}", result.status);
+        serde_json::from_slice::<Report>(&result.stdout).unwrap()
+    };
+    let mut bytes = judgment();
+    let short = restricted(&[], &bytes, 0);
+    assert!(short.accepted);
+    let ceiling = short.worker.unwrap().installed.unwrap().output_bytes;
+    assert!(ceiling < process::OUTPUT_BYTES);
+    bytes.resize(ceiling as usize, b' ');
+    assert!(restricted(&[], &bytes, 0).accepted);
+    bytes.push(b' ');
+    let max = ceiling.to_string();
+    for (args, code) in [
+        (&[][..], "input_file_limit"),
+        (&["--max-bytes", max.as_str()][..], "byte_limit"),
+        (&["--wall-ms", "0"][..], "wall_limit"),
+    ] {
+        let report = restricted(args, &bytes, 3);
+        assert_eq!(report.outcome, ReplayOutcome::ResourceExhausted);
+        assert!(!report.accepted && report.worker.unwrap().installed.is_none());
+        assert_eq!(report.diagnostic.unwrap().code, code);
+    }
+    // The 64 KiB native stdout budget does not cap a normal 1 MiB input.
+    bytes.resize(process::OUTPUT_BYTES as usize + 1, b' ');
+    assert!(process::replay(Path::new(exe), &bytes).accepted);
+}

@@ -276,16 +276,6 @@ impl Receipt {
                 "Cannot determine inherited worker ceilings.",
             )
         })?;
-        // The transport stages stdin in a temporary file in this parent.
-        // RLIMIT_FSIZE can be smaller than the 1 MiB request budget, in
-        // which case writing it could signal this process before spawn.
-        if bytes.len() as u64 > expected.output_bytes {
-            return Err(diagnostic(
-                "process",
-                "input_file_limit",
-                "The inherited file ceiling prevents staging the source request.",
-            ));
-        }
         let executable = std::env::current_exe().map_err(|_| {
             diagnostic(
                 "process",

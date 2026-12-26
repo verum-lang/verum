@@ -167,13 +167,15 @@ fn inherited_output_limit_and_next_launch_with_source_budget() {
     );
     // Lower RLIMIT_FSIZE only for this invocation. The receipt goes to a pipe,
     // while the supervised worker writes to its bounded temporary file.
-    let restricted = |input: &[u8]| {
-        invoke(
-            Command::new("/bin/sh").args(["-c", "ulimit -f 8 && exec \"$0\" --supervised", CLI]),
-            input,
-        )
+    let restricted = |input: &[u8], requires: bool| {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "ulimit -f 8 && exec \"$0\" --supervised \"$@\"", CLI]);
+        if requires {
+            command.arg("--check-requires");
+        }
+        invoke(&mut command, input)
     };
-    let short = restricted(&input(PROFILE, ID));
+    let short = restricted(&input(PROFILE, ID), false);
     assert_eq!(short["outcome"], "accepted");
     let ceiling = short["worker"]["installed"]["output_bytes"]
         .as_u64()
@@ -181,16 +183,26 @@ fn inherited_output_limit_and_next_launch_with_source_budget() {
     assert!(ceiling < 65536);
     let mut padded = raw.clone();
     padded.extend(std::iter::repeat_n(b' ', ceiling as usize));
-    let not_staged = restricted(&padded);
-    assert_eq!(not_staged["outcome"], "resource_exhausted");
-    assert_eq!(not_staged["diagnostic"]["code"], "input_file_limit");
-    assert_eq!(not_staged["request_sha256"], sha256(&padded));
-    assert!(not_staged["worker"]["installed"].is_null());
-    let cutoff = restricted(&raw);
-    assert_eq!(cutoff["outcome"], "resource_exhausted");
-    assert_eq!(cutoff["diagnostic"]["code"], "output_limit");
-    assert_eq!(cutoff["worker"]["installed"]["output_bytes"], ceiling);
-    assert!(cutoff["report"].is_null());
+    let mut oversized = raw.clone();
+    oversized.extend(std::iter::repeat_n(
+        b' ',
+        WORKER_LIMITS.admission.max_bytes + 1 - raw.len(),
+    ));
+    for requires in [false, true] {
+        let refused = restricted(&oversized, requires);
+        assert_eq!(refused["diagnostic"]["code"], "byte_limit");
+        assert!(refused["request_sha256"].is_null());
+        let not_staged = restricted(&padded, requires);
+        assert_eq!(not_staged["outcome"], "resource_exhausted");
+        assert_eq!(not_staged["diagnostic"]["code"], "input_file_limit");
+        assert_eq!(not_staged["request_sha256"], sha256(&padded));
+        assert!(not_staged["worker"]["installed"].is_null());
+        let cutoff = restricted(&raw, requires);
+        assert_eq!(cutoff["outcome"], "resource_exhausted");
+        assert_eq!(cutoff["diagnostic"]["code"], "output_limit");
+        assert_eq!(cutoff["worker"]["installed"]["output_bytes"], ceiling);
+        assert!(cutoff["report"].is_null());
+    }
     let recovered = compare(&raw, false, "accepted");
     assert!(serde_json::to_vec(&recovered["report"]).unwrap().len() > 65536);
 }

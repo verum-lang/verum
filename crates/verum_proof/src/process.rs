@@ -66,15 +66,20 @@ fn report_failure(foundation: Foundation, limits: ReplayLimits, failure: WorkerF
     report
 }
 
+#[cfg(unix)]
+fn inherited_ceiling(resource: nix::sys::resource::Resource) -> std::io::Result<u64> {
+    let (soft, hard) = nix::sys::resource::getrlimit(resource).map_err(std::io::Error::from)?;
+    Ok(soft.min(hard))
+}
+
 /// Compute the actual inherited OS ceilings. The same calculation runs in the
 /// parent before launch and in the child before parsing; the receipt must match.
 /// This read-only prediction does not install limits or attest that a child ran.
 #[cfg(unix)]
 pub fn effective_limits(limits: ProcessLimits) -> std::io::Result<InstalledLimits> {
-    use nix::sys::resource::{Resource, getrlimit};
+    use nix::sys::resource::Resource;
     let bound = |resource: Resource, requested: u64| -> std::io::Result<u64> {
-        let (soft, hard) = getrlimit(resource).map_err(std::io::Error::from)?;
-        Ok(requested.min(hard).min(soft))
+        Ok(requested.min(inherited_ceiling(resource)?))
     };
     Ok(InstalledLimits {
         cpu_seconds: bound(Resource::RLIMIT_CPU, limits.cpu_seconds)?,
@@ -355,6 +360,25 @@ fn run_worker_command(
             "wall_limit",
             "The isolated checker exhausted its wall-clock budget.",
         ));
+    }
+    // The parent writes stdin to a file before the worker starts. Exceeding
+    // its inherited file ceiling can kill the parent with SIGXFSZ. This is
+    // independent of the child's (often much smaller) stdout budget.
+    #[cfg(unix)]
+    {
+        let ceiling =
+            inherited_ceiling(nix::sys::resource::Resource::RLIMIT_FSIZE).map_err(|_| {
+                inconclusive(
+                    "sandbox_unavailable",
+                    "Cannot determine the inherited file ceiling.",
+                )
+            })?;
+        if bytes.len() as u64 > ceiling {
+            return Err(exhausted(
+                "input_file_limit",
+                "The inherited file ceiling prevents staging the worker request.",
+            ));
+        }
     }
     let run = || -> std::io::Result<Result<Vec<u8>, WorkerFailure>> {
         let mut input = tempfile::tempfile()?;
