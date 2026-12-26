@@ -3,7 +3,7 @@ use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
 use verum_fast_parser::Parser;
 use verum_llvm::{context::Context, values::AnyValue};
 use verum_vbc::{
-    codegen::VbcCodegen, deserialize::deserialize_module, serialize::serialize_module,
+    Instruction, VbcModule, codegen::VbcCodegen, deserialize::deserialize_module, serialize::serialize_module,
 };
 #[path = "support/native_library.rs"]
 mod native_library;
@@ -125,71 +125,149 @@ fn native_callable_cleanup_has_an_explicit_executable_refusal() {
     assert!(body.contains("unreachable"), "{body}");
 }
 
-fn overwritten_callable() -> verum_vbc::VbcModule {
+const INVALID_FORMATION: &str = "stored callable has no compatible live formation";
+const UNPROVED_ENTRY: &str = "native indirect call requires a producer-issued parameter convention";
+
+/// The guard terminates the native process. A Rust panic, a signal, a missing
+/// --exact test or a diagnostic followed by a normal return must all fail.
+fn expect_refusal(test: &str, case: &str, diagnostic: &str, invoke: impl FnOnce()) {
+    const CHILD: &str = "VERUM_TEST_NATIVE_CALLBACK_REFUSAL";
+    if let Some(requested) = std::env::var_os(CHILD) {
+        if requested == case {
+            invoke();
+            panic!("invalid callback unexpectedly returned");
+        }
+        return;
+    }
+    let selected = match module_path!().split_once("::") {
+        Some((_, path)) => format!("{path}::{test}"),
+        None => test.to_owned(),
+    };
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    // Keep libtest from wrapping the child's native exit status in another subprocess.
+    #[cfg(panic = "abort")]
+    command.args(["-Z", "unstable-options", "--force-run-in-process"]);
+    let output = command
+        .args(["--exact", &selected, "--nocapture"])
+        .env(CHILD, case)
+        .output()
+        .unwrap();
+    let stderr = verum_common::Text::from_utf8_lossy(&output.stderr);
+    let stdout = verum_common::Text::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(134), "{case}: {stdout}\n{stderr}");
+    assert!(stderr.contains(&format!("PANIC: {diagnostic}")), "{case}: {stderr}");
+}
+
+fn native_result(module: &VbcModule, name: &str) -> i64 {
+    let mut result = None;
+    native_library::with_library(module, &[(name, "checked_probe")], |image| {
+        // SAFETY: only nullary Int functions are exported as checked_probe.
+        let probe = unsafe { image.get::<unsafe extern "C" fn() -> i64>(b"checked_probe").unwrap() };
+        result = Some(unsafe { probe() });
+    });
+    result.unwrap()
+}
+
+fn check_parameter(test: &str, module: &VbcModule, name: &str, entry: &str, expected: i64) {
+    expect_refusal(test, name, UNPROVED_ENTRY, || {
+        native_library::with_library(module, &[(name, "external_invoke")], |image| {
+            // SAFETY: the unproved external entry accepts a machine-word carrier
+            // and must reject it before inspecting any caller-owned memory.
+            let invoke = unsafe {
+                image.get::<unsafe extern "C" fn(usize) -> i64>(b"external_invoke").unwrap()
+            };
+            let _ = unsafe { invoke(1) };
+        });
+    });
+    assert_eq!(native_result(module, entry), expected);
+}
+
+fn typed_call(body: &[Instruction]) -> usize {
+    let mut sites = body.iter().enumerate().filter_map(|(pc, op)|
+        matches!(op, Instruction::CallClosureTyped { .. }).then_some(pc));
+    let pc = sites.next().expect("source issued a typed closure call");
+    assert_eq!(sites.next(), None, "ambiguous call to mutate");
+    pc
+}
+
+/// Only the protected call's recovery edge crosses these insertions.
+/// Both the source and the mutated cache use instruction-relative offsets.
+fn extend_protected_call(body: &mut [Instruction], extra: i32) -> usize {
+    let call = typed_call(body);
+    let [Instruction::NewClosure { .. }, Instruction::Mov { .. }, Instruction::TryBegin { handler_offset }]
+        = &mut body[..call] else { panic!("unexpected protected-call prelude") };
+    let target = call - 1 + usize::try_from(*handler_offset).unwrap();
+    *handler_offset += extra;
+    assert!(target > call && matches!(&body[target..],
+        [Instruction::DropTyped { .. }, Instruction::RethrowException, ..]));
+    call
+}
+
+fn erase_call_signature(body: &mut [Instruction]) -> usize {
+    let call = typed_call(body);
+    let Instruction::CallClosureTyped { dst, closure, args, .. } = body[call] else { unreachable!() };
+    body[call] = Instruction::CallClosure { dst, closure, args };
+    call
+}
+
+fn overwritten_callable() -> VbcModule {
     let mut module = compile(
         "fn known()->Int {73} fn probe()->Int {let callback:fn()->Int=known; callback()}",
     );
     let entry = module.find_function_by_name("probe").unwrap();
-    let function = module.functions.iter_mut().find(|function| function.id == entry).unwrap();
-    let instructions = function.instructions.as_mut().unwrap();
-    let (index, register) = instructions.iter().enumerate().find_map(|(index, instruction)| {
-        if let verum_vbc::Instruction::CallClosure { closure, .. } = instruction {
-            Some((index, *closure))
-        } else { None }
-    }).expect("ordinary source callable call");
-    instructions.insert(index, verum_vbc::Instruction::LoadUnit { dst: register });
+    let function = module.get_function_mut(entry).unwrap();
+    let body = function.instructions.as_mut().unwrap();
+    let call = extend_protected_call(body, 1);
+    let Instruction::CallClosureTyped { closure, .. } = body[call] else { unreachable!() };
+    body.insert(call, Instruction::LoadUnit { dst: closure });
     module
 }
 
 #[test]
 fn a_known_callable_producer_does_not_authorize_an_overwritten_register() {
-    let module = overwritten_callable();
-    let context = Context::create();
-    let mut lowering = VbcToLlvmLowering::new(
-        &context, LoweringConfig::debug("overwritten_callable").with_debug_info(false),
-    );
-    let error = lowering.lower_module(&module).unwrap_err();
-    assert!(error.to_string().contains("producer-issued parameter convention"), "{error}");
+    expect_refusal("a_known_callable_producer_does_not_authorize_an_overwritten_register",
+        "overwritten", INVALID_FORMATION, || {
+            native_result(&overwritten_callable(), "probe");
+        });
+}
 
-    let diagnostic = error.to_string();
-    assert!(diagnostic.contains("probe at VBC instruction ") && diagnostic.contains("(CallClosure, r"), "{diagnostic}");
+#[test]
+fn an_erased_call_in_an_owned_body_requires_proof_before_emission() {
+    let mut module = overwritten_callable();
+    let id = module.find_function_by_name("probe").unwrap();
+    let body = module.get_function_mut(id).unwrap().instructions.as_mut().unwrap();
+    let pc = erase_call_signature(body);
+    let Instruction::CallClosure { closure, .. } = body[pc] else { unreachable!() };
+    let context = Context::create();
+    let mut lower = VbcToLlvmLowering::new(
+        &context, LoweringConfig::debug("erased_callback").with_debug_info(false),
+    );
+    let error = lower.lower_module(&module).unwrap_err();
+    assert!(error.to_string().contains(&format!(
+        "{UNPROVED_ENTRY}: probe at VBC instruction {pc} (CallClosure, r{})", closure.0
+    )), "{error}");
 }
 
 #[test]
 fn a_null_legacy_closure_refuses_before_reading_its_environment() {
-    const CHILD: &str = "VERUM_TEST_NULL_LEGACY_CLOSURE";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "a_null_legacy_closure_refuses_before_reading_its_environment", "--nocapture"])
-            .env(CHILD, "1").output().unwrap();
-        assert!(!output.status.success());
-        let stderr = verum_common::Text::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("native closure call received a null carrier"), "{stderr}");
-        return;
-    }
-    let mut module = overwritten_callable();
-    for function in &mut module.functions {
-        function.owned_value_parameters = false;
-        function.value_uses = None;
-    }
-    native_library::with_library(&module, &[("probe", "invoke_probe")], |library| {
-        // SAFETY: the adapter exports the declared probe() -> Int ABI.
-        let probe = unsafe { library.get::<unsafe extern "C" fn() -> i64>(b"invoke_probe").unwrap() };
-        let returned = unsafe { probe() };
-        panic!("invalid callback unexpectedly returned {returned}");
-    });
+    expect_refusal("a_null_legacy_closure_refuses_before_reading_its_environment",
+        "legacy", "native closure call received a null carrier", || {
+            let mut module = overwritten_callable();
+            let id = module.find_function_by_name("probe").unwrap();
+            erase_call_signature(module.get_function_mut(id).unwrap().instructions.as_mut().unwrap());
+            for function in &mut module.functions {
+                function.owned_value_parameters = false;
+                function.value_uses = None;
+            }
+            native_result(&module, "probe");
+        });
 }
 
 #[test]
 fn callable_parameters_require_their_own_producer_proof() {
     let module = compile(
         "fn invoke(callback:fn()->Int)->Int {callback()} fn known()->Int {73} fn main()->Int {invoke(known)}");
-    let context = Context::create();
-    let mut lowering = VbcToLlvmLowering::new(
-        &context, LoweringConfig::debug("unproved_callable").with_debug_info(false),
-    );
-    let error = lowering.lower_module(&module).unwrap_err();
-    assert!(error.to_string().contains("producer-issued parameter convention"), "{error}");
+    check_parameter("callable_parameters_require_their_own_producer_proof", &module, "invoke", "main", 73);
 }
 
 #[test]
@@ -202,29 +280,7 @@ fn an_owned_callback_keeps_its_producer_at_a_private_call_entry() {
             first * 100 + second
         }
     "#);
-    const CHILD: &str = "VERUM_TEST_EXTERNAL_CALLBACK_INPUT";
-    if std::env::var_os(CHILD).is_some() {
-        native_library::with_library(&module, &[("invoke", "external_invoke")], |image| {
-            // SAFETY: the external entry accepts a machine-word carrier; it
-            // must reject it before inspecting any caller-owned memory.
-            let invoke = unsafe {
-                image.get::<unsafe extern "C" fn(usize) -> i64>(b"external_invoke").unwrap()
-            };
-            let _ = unsafe { invoke(1) };
-        });
-        panic!("the external entry returned");
-    }
-    native_library::with_library(&module, &[("probe", "checked_probe")], |image| {
-        // SAFETY: the generated adapter has the nullary Int result ABI.
-        let probe = unsafe { image.get::<unsafe extern "C" fn() -> i64>(b"checked_probe").unwrap() };
-        assert_eq!(unsafe { probe() }, 1973);
-    });
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "an_owned_callback_keeps_its_producer_at_a_private_call_entry", "--nocapture"])
-        .env(CHILD, "1").output().unwrap();
-    assert!(!output.status.success());
-    let error = verum_common::Text::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("producer-issued parameter convention"), "{error}");
+    check_parameter("an_owned_callback_keeps_its_producer_at_a_private_call_entry", &module, "invoke", "probe", 1973);
 }
 
 #[test]
@@ -261,27 +317,22 @@ fn a_capture_telescope_preserves_two_distinct_callbacks_and_a_scalar() {
 
 #[test]
 fn moving_a_callback_cannot_keep_a_consumed_owner_alive() {
-    use verum_vbc::{Instruction, Reg, TypeId, TypeRef};
-
-    let mut module = compile("fn probe()->Int { let callback = || 73; callback() }");
-    let probe = module.find_function_by_name("probe").unwrap();
-    let function = module.get_function_mut(probe).unwrap();
-    let alias = Reg(function.register_count);
-    function.register_count += 1;
-    let body = function.instructions.as_mut().unwrap();
-    let call = body.iter().position(|op| matches!(op, Instruction::CallClosure { .. })).unwrap();
-    let Instruction::CallClosure { closure, .. } = &mut body[call] else { unreachable!() };
-    let original = *closure;
-    *closure = alias;
-    body.insert(call, Instruction::Mov { dst: alias, src: original });
-    body.insert(call + 1, Instruction::DropTyped { src: original, type_ref: TypeRef::Function {
-        is_async: false, params: Default::default(), return_type: Box::new(TypeRef::Concrete(TypeId::INT)),
-        contexts: Default::default(),
-    } });
-    let context = Context::create();
-    let mut lower = VbcToLlvmLowering::new(&context, LoweringConfig::debug("consumed_callback"));
-    let error = lower.lower_module(&module).unwrap_err();
-    assert!(error.to_string().contains("producer-issued parameter convention"), "{error}");
+    expect_refusal("moving_a_callback_cannot_keep_a_consumed_owner_alive",
+        "consumed", INVALID_FORMATION, || {
+            let mut module = compile("fn probe()->Int { let callback = || 73; callback() }");
+            let probe = module.find_function_by_name("probe").unwrap();
+            let function = module.get_function_mut(probe).unwrap();
+            let alias = verum_vbc::Reg(function.register_count);
+            function.register_count += 1;
+            let body = function.instructions.as_mut().unwrap();
+            let call = extend_protected_call(body, 2);
+            let Instruction::CallClosureTyped { closure, type_ref, .. } = &mut body[call] else { unreachable!() };
+            let original = std::mem::replace(closure, alias);
+            let type_ref = type_ref.clone();
+            body.insert(call, Instruction::Mov { dst: alias, src: original });
+            body.insert(call + 1, Instruction::DropTyped { src: original, type_ref });
+            native_result(&module, "probe");
+        });
 }
 
 const JOINED: &str = r#"
@@ -299,6 +350,7 @@ const JOINED: &str = r#"
         while i < turns {callback = known; i += 1;}
         callback()
     }
+    fn alternate()->Int {choose(true)}
     fn probe()->Int {choose(false) * 1000000 + choose(true) * 10000 + after_loop(0) * 100 + after_loop(2)}
 "#;
 
@@ -334,13 +386,12 @@ fn a_join_rejects_an_unknown_or_incompatible_alternative() {
             }
         }
         assert_eq!(replaced, 1, "the alternate producer was present on its branch");
-        let context = Context::create();
-        let mut lowering = VbcToLlvmLowering::new(
-            &context, LoweringConfig::debug("invalid_join").with_debug_info(false),
-        );
-        let error = lowering.lower_module(&module).unwrap_err();
-        let cause = if incompatible { "incompatible signatures" } else { "producer-issued parameter convention" };
-        assert!(error.to_string().contains(cause), "{error}");
+        let case = if incompatible { "incompatible" } else { "unknown" };
+        expect_refusal("a_join_rejects_an_unknown_or_incompatible_alternative",
+            case, INVALID_FORMATION, || {
+                // Enter the altered edge directly, before any unrelated call.
+                native_result(&module, "alternate");
+            });
     }
 }
 
@@ -367,15 +418,27 @@ fn a_selected_callable_keeps_its_declared_argument_count() {
         "fn known(value:Int)->Int {value} fn main()->Int {let callback:fn(Int)->Int=known; callback(73)}",
     );
     let entry = module.find_function_by_name("main").unwrap();
-    let function = module.functions.iter_mut().find(|function| function.id == entry).unwrap();
-    for instruction in function.instructions.as_mut().unwrap() {
-        if let verum_vbc::Instruction::CallClosure { args, .. } = instruction {
-            args.count = 0;
-        }
-    }
+    let body = module.get_function_mut(entry).unwrap().instructions.as_mut().unwrap();
+    let pc = typed_call(body);
+    let Instruction::CallClosureTyped { args, closure, .. } = &mut body[pc] else { unreachable!() };
+    assert_eq!(args.count, 1);
+    args.count = 0;
+    let reg = closure.0;
     let context = Context::create();
     let mut lowering = VbcToLlvmLowering::new(
         &context, LoweringConfig::debug("callable_arity").with_debug_info(false),
+    );
+    let error = lowering.lower_module(&module).unwrap_err();
+    assert!(error.to_string().contains(&format!(
+        "main at VBC instruction {pc} (CallClosureTyped, r{reg}, producer known): typed closure call requires its closed parameter contract"
+    )), "{error}");
+
+    // Removing the typed contract must not erase the selected producer's own arity.
+    let body = module.get_function_mut(entry).unwrap().instructions.as_mut().unwrap();
+    assert_eq!(erase_call_signature(body), pc);
+    let context = Context::create();
+    let mut lowering = VbcToLlvmLowering::new(
+        &context, LoweringConfig::debug("legacy_arity").with_debug_info(false),
     );
     let error = lowering.lower_module(&module).unwrap_err();
     assert!(error.to_string().contains("argument count differs from its selected producer"), "{error}");
@@ -384,12 +447,12 @@ fn a_selected_callable_keeps_its_declared_argument_count() {
 #[test]
 fn an_erased_callable_signature_cannot_authorize_a_native_copy() {
     let module = compile("fn duplicate(selected:fn()->Int)->Int {let copied=selected;copied()} fn known()->Int {73} fn main()->Int {duplicate(known)}");
-    let context = Context::create();
-    let mut lowering = VbcToLlvmLowering::new(
-        &context, LoweringConfig::debug("erased_callable_copy").with_debug_info(false),
-    );
-    let error = lowering.lower_module(&module).unwrap_err();
-    assert!(error.to_string().contains("native callable copy requires its exact environment producer"), "{error}");
+    let id = module.find_function_by_name("duplicate").unwrap();
+    let body = module.get_function(id).unwrap().instructions.as_ref().unwrap();
+    assert!(body.iter().any(|op| matches!(op, Instruction::CloneTyped {
+        type_ref: verum_vbc::TypeRef::Function { .. }, ..
+    })), "source must actually copy the callback");
+    check_parameter("an_erased_callable_signature_cannot_authorize_a_native_copy", &module, "duplicate", "main", 73);
 }
 
 #[test]
