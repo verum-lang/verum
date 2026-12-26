@@ -325,6 +325,15 @@ const MAX_FUNCTION_TABLE_ENTRIES: u32 = 1 << 20;
 const MAX_CONSTANT_POOL_ENTRIES: u32 = 1 << 20;
 const MAX_SPECIALIZATION_TABLE_ENTRIES: u32 = 1 << 20;
 
+// Specializations often carry byte-identical source signatures. Only index
+// completed rows of the current function table, where the format version is
+// fixed. The method flag is the other input to source_signature_codec::decode.
+// Borrow the exact bytes (not just their hash), never an unchecked row or an
+// externally supplied function ID. Cap temporary space independently of the
+// wire count; uncached signatures still go through the same decoder.
+type SignatureIndex<'a> = verum_common::Map<(&'a [u8], bool), usize>;
+const MAX_INDEXED_SIGNATURES: usize = 4096;
+
 /// Descriptor-level architectural upper bounds.
 ///
 /// Within a type / function descriptor, varint-encoded counts
@@ -461,9 +470,12 @@ impl<'a> Deserializer<'a> {
  // 4. Parse function table
  self.offset = header.function_table_offset as usize;
  let mut functions = Vec::with_capacity(header.function_table_count as usize);
+ let mut signatures = SignatureIndex::new();
  for _ in 0..header.function_table_count {
- functions.push(self.parse_function_descriptor()?);
+ let function = self.parse_function_descriptor(&functions, &mut signatures)?;
+ functions.push(function);
  }
+ drop(signatures);
 
  // 5. Parse constant pool
  self.offset = header.constant_pool_offset as usize;
@@ -1690,7 +1702,11 @@ impl<'a> Deserializer<'a> {
  }
 
  /// Parses a function descriptor.
- fn parse_function_descriptor(&mut self) -> VbcResult<FunctionDescriptor> {
+ fn parse_function_descriptor(
+     &mut self,
+     earlier: &[FunctionDescriptor],
+     signatures: &mut SignatureIndex<'a>,
+ ) -> VbcResult<FunctionDescriptor> {
  let id = FunctionId(decode_u32(self.data, &mut self.offset)?);
  let name = StringId(decode_u32(self.data, &mut self.offset)?);
  let parent_type = self.parse_optional_u32()?.map(TypeId);
@@ -2068,7 +2084,26 @@ impl<'a> Deserializer<'a> {
              let end = self.offset.checked_add(length)
                  .filter(|end| *end <= self.data.len())
                  .ok_or_else(|| VbcError::Deserialization("truncated source signature".into()))?;
-             let signature = crate::source_signature_codec::decode(&self.data[self.offset..end], parent_type.is_some(), self.header.as_ref().map_or(0, |header| header.version_minor))?;
+             let key = (&self.data[self.offset..end], parent_type.is_some());
+             let signature = if let Some(checked) = signatures.get(&key)
+                 .and_then(|&row| earlier.get(row))
+                 .and_then(|previous| previous.source_signature.as_ref())
+             {
+                 // Descriptors are independently mutable after decoding.
+                 checked.clone()
+             } else {
+                 let signature = crate::source_signature_codec::decode(key.0, key.1, fmt_minor)?;
+                 // The last row cannot be reused. In particular, a single
+                 // function never needs to allocate an index.
+                 if signatures.len() < MAX_INDEXED_SIGNATURES
+                     && self.header.as_ref().is_some_and(|h| earlier.len() + 1 < h.function_table_count as usize)
+                 {
+                     signatures.insert(key, earlier.len());
+                 }
+                 signature
+             };
+             // Arity, ABI, identity and containing-module checks are always
+             // specific to this descriptor, even on a signature hit.
              if signature.params.len() != params.len() {
                  return Err(VbcError::Deserialization("source signature parameter arity mismatch".into()));
              }

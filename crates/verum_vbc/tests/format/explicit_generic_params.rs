@@ -1,5 +1,11 @@
 use super::*;
 
+// Frozen rows exercise the wire cursor independently of a surrounding table.
+// The full table and its reuse index are covered by decoded_signature_identity.
+fn read_descriptor(reader: &mut Deserializer<'_>) -> VbcResult<FunctionDescriptor> {
+    reader.parse_function_descriptor(&[], &mut SignatureIndex::new())
+}
+
 // Frozen v2.15 wire layout, independent of both the current serializer and
 // parser. Offsets: id 0, name 4, parent 8, visibility 9, flags 10,
 // properties 11, bytecode range 13/17, locals/registers/stack 21/23/25,
@@ -63,11 +69,11 @@ fn v215_function_table_does_not_consume_the_next_descriptor() {
     let mut header = VbcHeader::default();
     header.version_minor = 15;
     reader.header = Some(header);
-    let first = reader.parse_function_descriptor().unwrap();
+    let first = read_descriptor(&mut reader).unwrap();
     assert_eq!(first.id.0, FIRST_ID);
     assert!(first.explicit_type_param_ids.is_empty());
     assert_eq!(reader.offset, 41);
-    let second = reader.parse_function_descriptor().unwrap();
+    let second = read_descriptor(&mut reader).unwrap();
     assert_eq!(second.id.0, NEXT_ID);
     assert!(second.explicit_type_param_ids.is_empty());
     assert_eq!(reader.offset, 82);
@@ -82,14 +88,14 @@ fn v216_truncated_or_oversized_generic_tail_is_rejected() {
         malformed.extend(tail);
         let mut reader = Deserializer::new(&malformed);
         reader.header = Some(VbcHeader { version_minor: 16, ..VbcHeader::default() });
-        assert!(reader.parse_function_descriptor().is_err());
+        assert!(read_descriptor(&mut reader).is_err());
     }
     let mut malformed = bytes;
     crate::encoding::encode_varint((MAX_FN_TYPE_REF_PARAMS + 1) as u64, &mut malformed);
     let mut reader = Deserializer::new(&malformed);
     reader.header = Some(VbcHeader { version_minor: 16, ..VbcHeader::default() });
     assert!(matches!(
-        reader.parse_function_descriptor(),
+        read_descriptor(&mut reader),
         Err(VbcError::TableTooLarge {
             field: "fn_explicit_type_param_count",
             ..
@@ -116,7 +122,7 @@ fn versioned_function_tails_stop_at_their_own_descriptor_boundary() {
         let mut reader = Deserializer::new(&bytes);
         reader.header = Some(VbcHeader { version_minor: minor, ..VbcHeader::default() });
         for (expected, id) in [(one_len, FIRST_ID), (2 * one_len, NEXT_ID)] {
-            let descriptor = reader.parse_function_descriptor().unwrap();
+            let descriptor = read_descriptor(&mut reader).unwrap();
             assert_eq!(descriptor.id.0, id, "minor={minor}");
             assert_eq!(descriptor.name.0, 0x55667788);
             assert_eq!(descriptor.return_type, TypeRef::Concrete(TypeId::UNIT));
@@ -158,7 +164,7 @@ fn v258_source_contract_tail_preserves_fields_and_next_descriptor() {
         version_minor: 58,
         ..VbcHeader::default()
     });
-    let first = reader.parse_function_descriptor().unwrap();
+    let first = read_descriptor(&mut reader).unwrap();
     assert_eq!(first.id.0, FIRST_ID);
     assert_eq!(first.source_receiver, Some(TypeRef::Concrete(TypeId::INT)));
     assert!(first.has_source_body);
@@ -167,7 +173,7 @@ fn v258_source_contract_tail_preserves_fields_and_next_descriptor() {
     assert_eq!(identity.digest, [0x5a; 32]);
     assert_eq!(identity.implementation_scope, Some([0xa5; 32]));
     assert_eq!(reader.offset, 121);
-    let next = reader.parse_function_descriptor().unwrap();
+    let next = read_descriptor(&mut reader).unwrap();
     assert_eq!(next.id.0, NEXT_ID);
     assert!(next.source_receiver.is_none());
     assert!(next.source_definition.is_none());
@@ -184,7 +190,7 @@ fn v258_source_contract_tail_refuses_truncation_and_invalid_authority() {
             ..VbcHeader::default()
         });
         assert!(
-            reader.parse_function_descriptor().is_err(),
+            read_descriptor(&mut reader).is_err(),
             "truncated at {length}"
         );
     }
@@ -199,7 +205,7 @@ fn v258_source_contract_tail_refuses_truncation_and_invalid_authority() {
             ..VbcHeader::default()
         });
         assert!(
-            reader.parse_function_descriptor().is_err(),
+            read_descriptor(&mut reader).is_err(),
             "invalid byte at {offset}"
         );
     }
@@ -212,7 +218,7 @@ fn v230_source_signature_tail_rejects_missing_and_malformed_bytes() {
         let bytes = [prefix.as_slice(), tail].concat();
         let mut reader = Deserializer::new(&bytes);
         reader.header = Some(VbcHeader { version_minor: 30, ..VbcHeader::default() });
-        assert!(reader.parse_function_descriptor().is_err(), "tail={tail:?}");
+        assert!(read_descriptor(&mut reader).is_err(), "tail={tail:?}");
     }
 }
 
@@ -225,11 +231,11 @@ fn semantic_result_tail_preserves_the_source_type_and_descriptor_boundary() {
     append_next_descriptor(&mut bytes, 27);
     let mut reader = Deserializer::new(&bytes);
     reader.header = Some(VbcHeader { version_minor: 27, ..VbcHeader::default() });
-    let descriptor = reader.parse_function_descriptor().unwrap();
+    let descriptor = read_descriptor(&mut reader).unwrap();
     assert_eq!(descriptor.return_type, TypeRef::Concrete(TypeId::UNIT));
     assert_eq!(descriptor.semantic_return, Some(TypeRef::Concrete(TypeId::INT)));
     assert_eq!(reader.offset, boundary);
-    assert_eq!(reader.parse_function_descriptor().unwrap().id.0, NEXT_ID);
+    assert_eq!(read_descriptor(&mut reader).unwrap().id.0, NEXT_ID);
     assert_eq!(reader.offset, bytes.len());
 }
 
@@ -242,7 +248,7 @@ fn semantic_result_tail_refuses_malformed_evidence_instead_of_treating_it_as_abs
         bytes.extend(tail);
         let mut reader = Deserializer::new(&bytes);
         reader.header = Some(VbcHeader { version_minor: 27, ..VbcHeader::default() });
-        assert!(reader.parse_function_descriptor().is_err());
+        assert!(read_descriptor(&mut reader).is_err());
     }
 }
 
@@ -252,12 +258,12 @@ fn v220_receipt_tail_has_independent_truncation_and_count_bounds() {
     assert_eq!(prefix.pop(), Some(0));
     let mut truncated = Deserializer::new(&prefix);
     truncated.header = Some(VbcHeader { version_minor: 20, ..VbcHeader::default() });
-    assert!(truncated.parse_function_descriptor().is_err());
+    assert!(read_descriptor(&mut truncated).is_err());
 
     crate::encoding::encode_varint((crate::value_use::MAX_VALUE_USES + 1) as u64, &mut prefix);
     let mut oversized = Deserializer::new(&prefix);
     oversized.header = Some(VbcHeader { version_minor: 20, ..VbcHeader::default() });
-    assert!(matches!(oversized.parse_function_descriptor(), Err(VbcError::TableTooLarge {
+    assert!(matches!(read_descriptor(&mut oversized), Err(VbcError::TableTooLarge {
         field: "fn_value_uses", ..
     })));
 }
@@ -268,7 +274,7 @@ fn semantic_formal_tail_distinguishes_legacy_absent_and_proved_empty() {
         let bytes = function_bytes(minor);
         let mut reader = Deserializer::new(&bytes);
         reader.header = Some(VbcHeader { version_minor: minor, ..VbcHeader::default() });
-        assert!(reader.parse_function_descriptor().unwrap().semantic_params.is_none());
+        assert!(read_descriptor(&mut reader).unwrap().semantic_params.is_none());
     }
     let mut bytes = function_bytes(23);
     bytes.pop();
@@ -276,9 +282,9 @@ fn semantic_formal_tail_distinguishes_legacy_absent_and_proved_empty() {
     append_next_descriptor(&mut bytes, 23);
     let mut reader = Deserializer::new(&bytes);
     reader.header = Some(VbcHeader { version_minor: 23, ..VbcHeader::default() });
-    assert_eq!(reader.parse_function_descriptor().unwrap().semantic_parameter_types(), Some([].as_slice()));
+    assert_eq!(read_descriptor(&mut reader).unwrap().semantic_parameter_types(), Some([].as_slice()));
     assert_eq!(reader.offset, 45);
-    assert_eq!(reader.parse_function_descriptor().unwrap().id.0, NEXT_ID);
+    assert_eq!(read_descriptor(&mut reader).unwrap().id.0, NEXT_ID);
 }
 
 #[test]
@@ -290,13 +296,13 @@ fn semantic_formal_tail_rejects_invalid_presence_arity_and_bounds() {
         bytes.extend(tail);
         let mut reader = Deserializer::new(&bytes);
         reader.header = Some(VbcHeader { version_minor: 23, ..VbcHeader::default() });
-        assert!(reader.parse_function_descriptor().is_err());
+        assert!(read_descriptor(&mut reader).is_err());
     }
     prefix.push(1);
     crate::encoding::encode_varint((MAX_FN_TYPE_REF_PARAMS + 1) as u64, &mut prefix);
     let mut reader = Deserializer::new(&prefix);
     reader.header = Some(VbcHeader { version_minor: 23, ..VbcHeader::default() });
-    assert!(matches!(reader.parse_function_descriptor(), Err(VbcError::TableTooLarge { field: "fn_semantic_param_count", .. })));
+    assert!(matches!(read_descriptor(&mut reader), Err(VbcError::TableTooLarge { field: "fn_semantic_param_count", .. })));
 }
 
 #[test]
@@ -315,7 +321,7 @@ fn semantic_formal_slot_has_independent_presence_and_type_boundaries() {
         bytes.extend(tail);
         let mut reader = Deserializer::new(&bytes);
         reader.header = Some(VbcHeader { version_minor: 23, ..VbcHeader::default() });
-        assert!(reader.parse_function_descriptor().is_err());
+        assert!(read_descriptor(&mut reader).is_err());
     }
     for (tail, expected) in [(vec![1, 1, 0], None), (vec![1, 1, 1, 1, 2, 0, 0, 0], Some(TypeRef::Concrete(TypeId::INT)))] {
         let mut bytes = prefix.clone();
@@ -324,11 +330,11 @@ fn semantic_formal_slot_has_independent_presence_and_type_boundaries() {
         append_next_descriptor(&mut bytes, 23);
         let mut reader = Deserializer::new(&bytes);
         reader.header = Some(VbcHeader { version_minor: 23, ..VbcHeader::default() });
-        let first = reader.parse_function_descriptor().unwrap();
+        let first = read_descriptor(&mut reader).unwrap();
         assert_eq!(first.params[0].type_ref, TypeRef::Concrete(TypeId::UNIT));
         assert_eq!(first.semantic_parameter_types().unwrap(), &[expected]);
         assert_eq!(reader.offset, boundary);
-        assert_eq!(reader.parse_function_descriptor().unwrap().id.0, NEXT_ID);
+        assert_eq!(read_descriptor(&mut reader).unwrap().id.0, NEXT_ID);
     }
 }
 
@@ -346,13 +352,13 @@ fn v243_callable_identity_preserves_the_next_descriptor_boundary() {
         append_next_descriptor(&mut bytes, 43);
         let mut reader = Deserializer::new(&bytes);
         reader.header = Some(VbcHeader { version_minor: 43, ..VbcHeader::default() });
-        let first = reader.parse_function_descriptor().unwrap();
+        let first = read_descriptor(&mut reader).unwrap();
         assert_eq!(first.id.0, FIRST_ID);
         let identity = first.declaration_identity.expect("present identity");
         assert_eq!(identity.source_name, StringId(0x10203040));
         assert_eq!(identity.lexical_parent, parent);
         assert_eq!(reader.offset, boundary);
-        let second = reader.parse_function_descriptor().unwrap();
+        let second = read_descriptor(&mut reader).unwrap();
         assert_eq!(second.id.0, NEXT_ID);
         assert!(second.declaration_identity.is_none());
         assert_eq!(reader.offset, bytes.len());
@@ -369,6 +375,6 @@ fn v243_callable_identity_rejects_invalid_tags_and_truncation() {
         let bytes = [prefix.as_slice(), tail].concat();
         let mut reader = Deserializer::new(&bytes);
         reader.header = Some(VbcHeader { version_minor: 43, ..VbcHeader::default() });
-        assert!(reader.parse_function_descriptor().is_err(), "tail={tail:?}");
+        assert!(read_descriptor(&mut reader).is_err(), "tail={tail:?}");
     }
 }
