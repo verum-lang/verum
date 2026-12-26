@@ -41,9 +41,18 @@ impl SiblingPrelude {
         };
         path.contains('.')
             && !matches!(path.split('.').next(), Some("core" | "std"))
+            && module.attributes.is_empty()
             && verum_ast::prelude::is_injected_prelude_mount(first, module.file_id)
             && rest.iter().all(|item| {
-                item.attributes.is_empty() && matches!(&item.kind, ItemKind::Function(_))
+                // The fast parser attaches attributes to the declaration.
+                // The standard-library marker is stored separately.
+                let ItemKind::Function(function) = &item.kind else {
+                    return false;
+                };
+                item.attributes.is_empty()
+                    && function.attributes.is_empty()
+                    && function.std_attr.is_none()
+                    && function.params.iter().all(|p| p.attributes.is_empty())
             })
     }
 

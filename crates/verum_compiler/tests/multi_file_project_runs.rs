@@ -303,6 +303,42 @@ fn sibling_prelude_keeps_body_checks_and_diagnostic_ownership() {
 }
 
 #[test]
+fn sibling_attribute_targets_are_checked_with_or_without_a_shared_prelude() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
+
+    let entry = "mount sample.neighbor.left; mount sample.other.right; fn main() { print(left() + right()); }";
+    for neighbor in [
+        "public fn left() -> Int { 19 }",
+        "mount core.prelude.*; public fn left() -> Int { 19 }",
+    ] {
+        let (_dir, input) = checked_project(entry, Some(neighbor), false);
+        let other = input.with_file_name("other.vr");
+        for source in [
+            "\n@repr(C) public fn right() -> Int { 23 }",
+            "public fn right() -> Int { 23 } module nested {\n@repr(C) fn invalid() {} }",
+        ] {
+            write(&other, source);
+            let mut session = Session::new(CompilerOptions {
+                input: input.clone(),
+                ..Default::default()
+            });
+            let result = CompilationPipeline::new_interpreter(&mut session).run_for_test();
+            assert!(result.is_err(), "accepted {source}");
+            assert!(
+                session.diagnostics().iter().any(|diagnostic| {
+                    diagnostic.message().contains("@repr")
+                        && diagnostic.primary_span().is_some_and(|span| {
+                            span.file.ends_with("other.vr") && (span.line, span.column) == (2, 1)
+                        })
+                }),
+                "{}",
+                session.format_diagnostics()
+            );
+        }
+    }
+}
+
+#[test]
 fn headerless_entry_keeps_the_checked_owner_in_generic_calls() {
     use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
 

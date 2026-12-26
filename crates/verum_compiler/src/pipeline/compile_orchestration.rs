@@ -1693,6 +1693,12 @@ impl<'s> CompilationPipeline<'s> {
             {
                 first_err = Some(err);
             }
+            // Siblings do not pass through check_entry_types. Check the
+            // declaration itself before either import path can accept it.
+            if let Err(err) = self.phase_attribute_targets(module) {
+                first_err.get_or_insert(err);
+                continue;
+            }
             if let Err(err) = self.phase_safety_gate(module)
                 && first_err.is_none()
             {

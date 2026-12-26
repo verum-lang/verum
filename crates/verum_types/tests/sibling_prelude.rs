@@ -35,6 +35,8 @@ fn only_the_injected_mount_is_a_candidate() {
     for source in [
         "mount core.prelude.*; fn one() -> Int { 1 }",
         "mount other.answer; fn one() -> Int { answer() }",
+        "@repr(C) public fn one() -> Int { 1 }",
+        "@inline fn one() -> Int { 1 }",
         "type Local is { value: Int };",
     ] {
         assert!(!SiblingPrelude::eligible("app.one", &sibling(1, source)));

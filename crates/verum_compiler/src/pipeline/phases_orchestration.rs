@@ -127,61 +127,49 @@ impl<'s> CompilationPipeline<'s> {
         Ok(())
     }
 
-    /// Phase 2.9: Safety feature gates (unsafe blocks, unsafe fn,
-    /// `@ffi` / extern fn, per `[safety]` in verum.toml).
-    ///
-    /// **Runs independently of verify_mode** so `--verify runtime`
-    /// cannot silently bypass the gate. Invoked by BOTH the
-    /// interpreter and AOT paths before type-checking. Emits a
-    /// diagnostic for each rejected construct and returns Err if any
-    /// were rejected.
-    /// Attribute-target well-formedness (T0656).
-    ///
-    /// UNCONDITIONAL by design, and that is the whole point: this rule
-    /// went to two wrong homes before this one, each eliminated by
-    /// measurement rather than by argument.
-    ///
-    ///   * the FFI-boundary phase — `validate_module` has a single
-    ///     caller, on the INTERPRET path, so `verum run` rejected the
-    ///     program and `verum check` accepted it;
-    ///   * the safety gate — it opens with a fast path that returns
-    ///     immediately on the default permissive configuration
-    ///     ("zero cost on the default configuration"), so the walker
-    ///     never ran at all.
-    ///
-    /// A well-formedness rule is not a policy: it must hold on every
-    /// configuration and on every path. `@repr` controls the memory
-    /// layout of a TYPE; the attribute registry has always declared
-    /// exactly that (`AttributeMetadata::new("repr")
-    /// .targets(AttributeTarget::Type)`) while nothing in the compile
-    /// path called `AttributeRegistry::validate` — the declaration was
-    /// documentation, not enforcement.
-    ///
-    /// Census before enforcing: `@repr` appears 90 times in `core/` and
-    /// ZERO times on a function; `core-tests/` likewise ZERO.
+    /// Declaration well-formedness is independent of the verification mode
+    /// and safety policy. Validate entry and sibling modules before checking
+    /// their bodies. Inline modules do not get a separate pipeline invocation.
     pub(super) fn phase_attribute_targets(&self, module: &Module) -> Result<()> {
+        use verum_ast::ItemKind;
+
+        // Keep source order with one iterator per level of module nesting.
+        let mut parents = verum_common::List::new();
+        let mut items = module.items.iter();
         let mut rejected = 0usize;
-        for item in module.items.iter() {
-            // A FUNCTION's attributes live on its declaration, not on
-            // the Item: `parse_function` builds `Item::new(..)`, leaving
-            // `Item::attributes` empty. TYPE items carry theirs on the
-            // Item — which is why a sibling walk over `item.attributes`
-            // looks like a counterexample and is merely walking types.
-            if let verum_ast::decl::ItemKind::Function(func) = &item.kind {
-                for attr in func.attributes.iter() {
-                    if attr.name.as_str() == "repr" {
-                        rejected += 1;
-                        self.session.emit_diagnostic(
-                            verum_diagnostics::DiagnosticBuilder::error()
-                                .message(
-                                    "`@repr` controls the memory layout of a TYPE and \
-                                     cannot be applied to a function\n  help: move it to \
-                                     the type declaration, or drop it",
-                                )
-                                .build(),
-                        );
+        loop {
+            let Some(item) = items.next() else {
+                let Some(parent) = parents.pop() else { break };
+                items = parent;
+                continue;
+            };
+            let function = match &item.kind {
+                ItemKind::Module(child) => {
+                    if let Some(nested) = &child.items {
+                        parents.push(items);
+                        items = nested.iter();
                     }
+                    continue;
                 }
+                ItemKind::Function(function) => function,
+                _ => continue,
+            };
+            // The parser attaches function attributes to FunctionDecl.
+            for attr in &function.attributes {
+                if attr.name.as_str() != "repr" {
+                    continue;
+                }
+                rejected += 1;
+                self.session.emit_diagnostic(
+                    verum_diagnostics::DiagnosticBuilder::error()
+                        .message("`@repr` controls type layout and cannot be applied to a function")
+                        .span(crate::phases::ast_span_to_diagnostic_span(
+                            attr.span,
+                            Some(self.session),
+                        ))
+                        .help("Move `@repr` to the type declaration or remove it")
+                        .build(),
+                );
             }
         }
         if rejected > 0 {
