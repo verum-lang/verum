@@ -49,7 +49,7 @@ class PackagedScriptTests(unittest.TestCase):
         if "typo" not in lines[-1]:
             return subprocess.CompletedProcess(argv, 0, "hello, script 6\n", "")
         pos = f"{script}:{len(lines)}:{lines[-1].index('typo') + 1}"
-        return subprocess.CompletedProcess(argv, 1, "",
+        return subprocess.CompletedProcess(argv, 101, "",
             f"error<E100>: unbound variable: typo\n  --> {pos}\nerror: compilation failed with 1 error\n")
 
     def test_uses_only_the_root_payload_and_edits_one_script_outside_cwd(self):
@@ -79,7 +79,8 @@ class PackagedScriptTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_rejects_wrong_output_stale_success_crash_and_misreported_error(self):
-        for case in ("wrong answer", "stale", "crash", "extra", "wrong code", "wrong line", "wrong column"):
+        for case in ("wrong answer", "stale", "crash", "generic failure", "panic", "trailing failure",
+                     "extra", "wrong code", "wrong line", "wrong column"):
             def invoke(argv, **kwargs):
                 result = self.reply(argv)
                 if result.returncode == 0:
@@ -89,6 +90,12 @@ class PackagedScriptTests(unittest.TestCase):
                     result.returncode, result.stdout, result.stderr = 0, "hello, script 6\n", ""
                 elif case == "crash":
                     result.returncode = -11
+                elif case == "generic failure":
+                    result.returncode = 1
+                elif case == "panic":
+                    result.stderr = "thread 'main' panicked at src/main.rs:1:1\n" + result.stderr
+                elif case == "trailing failure":
+                    result.stderr += "fatal runtime error\n"
                 elif case == "extra":
                     result.stderr += "error<E200>: another error\n"
                 elif case == "wrong code":

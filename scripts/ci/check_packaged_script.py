@@ -68,7 +68,11 @@ def check_script(binary: Path, scratch: str, *, version: str | None = None):
     bad = run(SCRIPT.replace("{n}", "{typo}"))
     errors = re.findall(r"^error(?:<([^>]+)>)?: (.*)$", bad.stderr, re.MULTILINE)
     sites = re.findall(r"^[ \t]*--> (.+):(\d+):(\d+)$", bad.stderr, re.MULTILINE)
-    if (bad.returncode != 1 or bad.stdout
+    # CliError::CompilationFailed exits with 101. Panic exits can share
+    # that number, so require the diagnostic to finish normally as well.
+    if (bad.returncode != 101 or bad.stdout
+            or not bad.stderr.rstrip().endswith("error: compilation failed with 1 error")
+            or re.search(r"^thread .* panicked at", bad.stderr, re.MULTILINE)
             or errors != [("E100", "unbound variable: typo"), ("", "compilation failed with 1 error")]
             or len(sites) != 1 or sites[0][1:] != ("6", "23")
             or not Path(sites[0][0]).samefile(script)):
