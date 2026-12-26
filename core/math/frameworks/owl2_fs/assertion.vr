@@ -22,6 +22,13 @@
 // dispatch remains framework-agnostic.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.owl2_fs.assertion;
+
 mount core.math.frameworks.owl2_fs.types.{
     Individual,
     OwlLiteral,

@@ -15,6 +15,14 @@
 
 /// An ∞-topos carrying a cohesive structure. The three cohesive
 /// modalities Π, ♭, ♯ act on its objects.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.schreiber_dcct;
+
 public type CohesiveInfinityTopos is protocol {
     /// The shape (Π) modality — geometric realisation.
     fn shape(self) -> Self;

@@ -15,6 +15,14 @@
 // `Path<A>(a, a)` in cubical mode. Fails if the two sides differ
 // syntactically — `refl` does NOT call the simplifier; combine
 // with `simp; refl` when normalisation is required first.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.proof.tactics.basic;
+
 tactic refl() { refl }
 
 // Close the current goal by citing a hypothesis whose type

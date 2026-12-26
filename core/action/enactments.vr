@@ -10,6 +10,13 @@
 // `is_adjoint(α, epsilon(α))`.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.action.enactments;
+
 mount core.action.primitives.{Primitive, primitive_as_text, is_observational};
 mount core.action.articulation.{
     Articulation,

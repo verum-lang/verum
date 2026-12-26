@@ -23,6 +23,14 @@
 
 /// State<S, A> = S -> (A, S). The Kleisli embedding of read+write
 /// access to a mutable cell of type `S`.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.action.monads.state;
+
 @derive(Clone)
 public type State<S, A> is {
     run: async fn(S) -> (A, S),

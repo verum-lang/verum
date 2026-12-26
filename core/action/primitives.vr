@@ -20,6 +20,13 @@
 // reasoners.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.action.primitives;
+
 @derive(Clone)
 public type Primitive is
     EpsilonMath

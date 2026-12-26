@@ -12,6 +12,14 @@
 /// `Pure<A>` — the identity-monad container. The constructor is
 /// `Identity(A)` to avoid the variant-vs-type name clash that
 /// arises when a single-variant type re-uses its own type name.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.action.monads.pure;
+
 @derive(Clone)
 public type Pure<A> is Identity(A);
 

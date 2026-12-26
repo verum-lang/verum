@@ -28,4 +28,11 @@
 //  • universe_ascent — pending (#171 K-Universe-Ascent V1)
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.foundations;
+
 public mount core.math.foundations.self_recognition;

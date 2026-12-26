@@ -26,6 +26,13 @@
 // annotations carry the Diakrisis-side citation.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.diakrisis_extensions;
+
 mount core.action.articulation.{Articulation, articulation_eq};
 mount core.action.enactments.{Enactment, alpha_of, epsilon, is_adjoint};
 

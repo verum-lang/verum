@@ -18,6 +18,14 @@
 
 /// A tricategory — a 3-dimensional analogue of a category with
 /// coherent associators and interchangers.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.baez_dolan;
+
 public type Tricategory is protocol {
     fn is_cocomplete(self) -> Bool;
 };

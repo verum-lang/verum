@@ -11,6 +11,13 @@
 // operator now carries the verbatim §3.1 inverse-relation body.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.owl2_fs.object_property;
+
 mount core.math.frameworks.owl2_fs.types.{
     ObjectPropertyExpression,
     Interpretation,

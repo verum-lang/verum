@@ -16,6 +16,14 @@
 // =============================================================================
 
 /// A smooth real-valued function germ at the origin.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.arnold_catastrophe;
+
 public type FunctionGerm is protocol {
     fn codimension(self) -> Int;
     fn is_critical_at_origin(self) -> Bool;

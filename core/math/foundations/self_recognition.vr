@@ -37,6 +37,13 @@
 // verify the architectural theorems that justify its own kernel.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.foundations.self_recognition;
+
 mount core.action.articulation.{Articulation, articulation_eq};
 mount core.action.enactments.{Enactment, alpha_of, epsilon, is_adjoint};
 

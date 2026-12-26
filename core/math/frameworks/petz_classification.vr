@@ -19,6 +19,14 @@
 /// An operator-monotone function f : (0, ∞) → (0, ∞) in the sense of
 /// Löwner, normalised so that f(1) = 1 and satisfying the symmetry
 /// f(t) = t · f(1/t).
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.petz_classification;
+
 public type OperatorMonotoneFunction is protocol {
     fn evaluate(self, t: Float) -> Float;
     fn is_normalised(self) -> Bool;

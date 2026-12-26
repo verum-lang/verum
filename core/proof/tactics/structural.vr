@@ -21,6 +21,14 @@
 // Fails with a useful diagnostic if the type has no
 // `induction_principle` attached (typically a bug — the
 // pipeline finalises every inductive type by default).
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.proof.tactics.structural;
+
 tactic induction(var: Hypothesis) { induction(var) }
 
 // Destructure a variant into cases.

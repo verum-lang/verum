@@ -17,6 +17,14 @@
 //
 
 // Complexity: polynomial in the number of constraints.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.proof.tactics.arithmetic;
+
 tactic omega() { omega }
 
 // Linear arithmetic over rationals / reals.

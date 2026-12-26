@@ -64,6 +64,13 @@
 //  - W3C OWL 2 FS Rec — https://www.w3.org/TR/owl2-syntax/
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.owl2_fs;
+
 public mount core.math.frameworks.owl2_fs.types;
 public mount core.math.frameworks.owl2_fs.count;
 public mount core.math.frameworks.owl2_fs.object_property;

@@ -2,6 +2,13 @@
 // core.action.gauge — gauge freedom on enactments
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.action.gauge;
+
 mount core.action.primitives.primitive_eq;
 mount core.action.enactments.Enactment;
 

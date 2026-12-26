@@ -17,6 +17,14 @@
 /// Reader<R, A> = R -> A. The Kleisli embedding of the environment-
 /// reading effect. Wrapped as a record so we can attach `Clone`
 /// without imposing it on the function value directly.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.action.monads.reader;
+
 @derive(Clone)
 public type Reader<R, A> is {
     run: async fn(R) -> A,

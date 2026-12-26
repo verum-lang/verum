@@ -10,6 +10,13 @@
 // V2 status (#134, 2026-04-25): verbatim W3C OWL 2 DS §5.7 body.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.owl2_fs.datatype_definition;
+
 mount core.math.frameworks.owl2_fs.types.{
     DataRange,
     Interpretation,

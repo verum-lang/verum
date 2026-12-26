@@ -66,6 +66,13 @@
 // regular stdlib helpers callable from tactic scripts.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.meta.framework_hygiene;
+
 mount core.meta.attribute.{Attribute, AttributeArg};
 mount core.meta.span.{MetaSpan};
 

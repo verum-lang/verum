@@ -41,6 +41,14 @@
 /// values of type `A`. Backed by `List<A>`; the SEMANTICS are
 /// "any of these values is a possible outcome", not "this ordered
 /// sequence of values".
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.action.monads.nondeterm;
+
 @derive(Clone)
 public type Nondeterm<A> is {
     /// The possibility space: every element is a candidate outcome

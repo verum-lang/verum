@@ -27,6 +27,13 @@
 // ω-bounded forms (κ ≥ ω², ω ≤ κ ≤ ω·3) per the catalogue.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.diakrisis_acts;
+
 mount core.action.articulation.{Articulation, articulation_eq};
 mount core.action.enactments.{Enactment, alpha_of, epsilon, is_adjoint};
 

@@ -21,6 +21,13 @@
 // annotations cite the Diakrisis catalogue for trusted-boundary audit.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.diakrisis_stack_model;
+
 mount core.action.articulation.{Articulation, articulation_eq};
 mount core.action.enactments.{alpha_of, epsilon};
 

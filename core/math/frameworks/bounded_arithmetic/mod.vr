@@ -33,6 +33,13 @@
 // complexity class.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.bounded_arithmetic;
+
 public mount core.math.frameworks.bounded_arithmetic.v_0;
 public mount core.math.frameworks.bounded_arithmetic.v_1;
 public mount core.math.frameworks.bounded_arithmetic.s_2_1;

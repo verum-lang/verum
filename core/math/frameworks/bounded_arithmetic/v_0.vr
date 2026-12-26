@@ -10,6 +10,14 @@
 
 /// V3 form: parameterised over a complexity-class index naming the
 /// fragment claim (0 = LOGSPACE for V_0).
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.bounded_arithmetic.v_0;
+
 @framework(bounded_arithmetic_v_0, "V_0 (Cook-Reckhow 1979 / Cook-Nguyen 2010 §V): LOGSPACE")
 public axiom v_0_provability_logspace(complexity_class_index: Int) -> Bool
     requires complexity_class_index == 0   // 0 = LOGSPACE

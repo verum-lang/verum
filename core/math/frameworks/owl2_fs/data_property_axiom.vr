@@ -11,6 +11,13 @@
 // W3C OWL 2 DS §5.6 bodies.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.owl2_fs.data_property_axiom;
+
 mount core.math.frameworks.owl2_fs.types.{
     ClassExpression,
     DataPropertyExpression,

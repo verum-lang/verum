@@ -5,6 +5,14 @@
 /// V_1 — Cook-Nguyen's two-sorted theory whose provably total functions
 /// are exactly the polynomial-time computable functions. ν^weak = 1.
 /// V3: parameterised over a complexity-class index (1 = P-time).
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.bounded_arithmetic.v_1;
+
 @framework(bounded_arithmetic_v_1, "V_1 (Cook-Nguyen 2010 §V): P-time")
 public axiom v_1_provability_p_time(complexity_class_index: Int) -> Bool
     requires complexity_class_index == 1   // 1 = P-time

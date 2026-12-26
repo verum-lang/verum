@@ -21,6 +21,13 @@
 // records the trusted boundary against the Diakrisis catalogue.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.diakrisis_biadjunction;
+
 mount core.action.articulation.{Articulation};
 mount core.action.enactments.{Enactment, alpha_of, epsilon, is_adjoint};
 

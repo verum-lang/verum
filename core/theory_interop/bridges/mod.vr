@@ -28,6 +28,13 @@
 // `verum audit --bridge-discharge` walks the registry uniformly.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.theory_interop.bridges;
+
 mount core.theory_interop.coord.{TranslationVerdict, verdict_admits};
 
 public mount core.theory_interop.bridges.owl2_to_htt;

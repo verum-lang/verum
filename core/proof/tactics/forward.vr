@@ -29,6 +29,14 @@
 // Fails if `proof` does not discharge `ty` — the bound name
 // only enters scope on success. Catalogue id: `have`. See
 // `verum tactic explain have` for the full doc.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.proof.tactics.forward;
+
 tactic have(name: Text, ty: Type, proof: Tactic) {
     forward_have(name, ty, proof)
 }

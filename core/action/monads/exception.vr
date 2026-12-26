@@ -26,6 +26,14 @@
 /// or short-circuits with an `E`. Matches the `Result<A, E>` shape of
 /// the standard library but lives in the action layer with full
 /// monad-law theorems and a negative-commutativity witness.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.action.monads.exception;
+
 @derive(Clone)
 public type Exception<E, A> is Throw(E) | Done(A);
 

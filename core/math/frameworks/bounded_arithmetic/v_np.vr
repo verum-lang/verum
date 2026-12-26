@@ -4,6 +4,14 @@
 
 /// V_NP — Cook-Nguyen's theory of NP-search problems. ν^weak = 3.
 /// V3: parameterised over the complexity-class index (3 = NP-search).
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.bounded_arithmetic.v_np;
+
 @framework(bounded_arithmetic_v_np, "V_NP (Cook-Nguyen 2010 §V): NP-search")
 public axiom v_np_provability_np_search(complexity_class_index: Int) -> Bool
     requires complexity_class_index == 3   // 3 = NP-search

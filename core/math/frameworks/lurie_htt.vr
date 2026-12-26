@@ -20,6 +20,14 @@
 // =============================================================================
 
 /// An abstract ∞-site — the setting for HTT's descent / sheafification.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.lurie_htt;
+
 public type Site is protocol {
     /// Presentability is a size-smallness condition on the site.
     fn is_presentable(self) -> Bool;

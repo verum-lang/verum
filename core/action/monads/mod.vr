@@ -38,6 +38,13 @@
 //  associativity).
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.action.monads;
+
 public mount core.action.monads.pure;
 public mount core.action.monads.reader;
 public mount core.action.monads.writer;

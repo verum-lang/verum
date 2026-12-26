@@ -14,6 +14,13 @@
 // constructors ship verbatim W3C OWL 2 DS §3.2 / §3.3 bodies.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.owl2_fs.class_expr;
+
 mount core.math.frameworks.owl2_fs.types.{
     ClassExpression,
     ObjectPropertyExpression,

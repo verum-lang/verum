@@ -5,6 +5,14 @@
 /// V_PH — Cook-Nguyen's theory whose provably total functions span
 /// the entire polynomial hierarchy. ν^weak = 4.
 /// V3: parameterised over the complexity-class index (4 = PH).
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.bounded_arithmetic.v_ph;
+
 @framework(bounded_arithmetic_v_ph, "V_PH (Cook-Nguyen 2010 §V): polynomial hierarchy")
 public axiom v_ph_provability_polynomial_hierarchy(complexity_class_index: Int) -> Bool
     requires complexity_class_index == 4   // 4 = PH

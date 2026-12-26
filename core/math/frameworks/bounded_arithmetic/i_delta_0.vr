@@ -15,6 +15,14 @@
 /// V3: parameterised over a complexity-class index (the wire encoding
 /// of ω-1 as the integer 999_999 — placeholder for the V4 ordinal
 /// surface).
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.bounded_arithmetic.i_delta_0;
+
 @framework(bounded_arithmetic_i_delta_0, "IΔ_0 (Buss-Krajicek): full bounded-Δ_0 induction")
 public axiom i_delta_0_provability(omega_minus_1_marker: Int) -> Bool
     requires omega_minus_1_marker == 999_999   // V0 wire encoding for ω-1

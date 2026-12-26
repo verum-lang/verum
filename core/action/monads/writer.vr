@@ -18,6 +18,14 @@
 // =============================================================================
 
 /// Writer<W, A> = (A, W). Pair of a result and an output log.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.action.monads.writer;
+
 @derive(Clone)
 public type Writer<W, A> is {
     value: A,

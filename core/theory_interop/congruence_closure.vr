@@ -61,6 +61,13 @@
 // number of distinct ground sub-terms in the input.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.theory_interop.congruence_closure;
+
 mount core.collections.union_find.{UnionFindInt};
 mount core.collections.map.{Map};
 

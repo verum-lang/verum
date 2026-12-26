@@ -26,6 +26,13 @@
 // without runtime depth bounds.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.action.ludics_lazy;
+
 mount core.base.coinductive.{
     Observation,
     ObservationTrace,

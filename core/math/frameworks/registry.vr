@@ -76,6 +76,13 @@
 // + oc_dc_bridge are wired; full N×N catalog skeleton tracked here).
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.registry;
+
 mount core.theory_interop.coord.{MsfsCoord, ord_zero, ord_finite, msfs_coord, coord_for_framework};
 
 // =============================================================================

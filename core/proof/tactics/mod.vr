@@ -53,6 +53,14 @@
 // though the doc comment above advertises "a `mount core.proof.
 // tactics.*` gets the whole library". The intent was always public
 // re-export; the missing qualifier was a regression risk.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.proof.tactics;
+
 public mount core.proof.tactics.basic.*;
 public mount core.proof.tactics.arithmetic.*;
 public mount core.proof.tactics.logical.*;

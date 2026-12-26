@@ -28,6 +28,13 @@
 //  • Theorem 16.10 `[С]` — round-trip canonicalization invariant under `ε ⊣ α`.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.theory_interop.bridges.oc_dc_bridge;
+
 mount core.action.articulation.{Articulation, articulation_eq};
 mount core.action.enactments.{Enactment, alpha_of, epsilon, is_adjoint};
 

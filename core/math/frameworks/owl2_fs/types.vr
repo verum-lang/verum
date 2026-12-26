@@ -28,6 +28,14 @@
 /// The carrier sort `o` of the OWL 2 Direct Semantics universe ΔᴵO.
 /// Shkotin 2019 treats it as an opaque set; concrete OWL 2 reasoners
 /// instantiate `o` with IRIs (NamedIndividual) or anonymous IDs.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.owl2_fs.types;
+
 public type Individual is protocol {
     /// Discriminator — every OWL 2 individual is either named (an
     /// IRI) or anonymous (a local _:b identifier).

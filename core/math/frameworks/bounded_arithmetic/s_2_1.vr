@@ -13,6 +13,14 @@
 /// PIND instead of NIA). Verum exposes both as parallel packages so
 /// users familiar with either tradition can cite directly.
 /// V3: parameterised over the complexity-class index (2 = P-time).
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.bounded_arithmetic.s_2_1;
+
 @framework(bounded_arithmetic_s_2_1, "S^1_2 (Buss 1986 §6): P-time via PIND")
 public axiom s_2_1_provability_p_time(complexity_class_index: Int) -> Bool
     requires complexity_class_index == 2   // 2 = P-time

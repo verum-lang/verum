@@ -45,6 +45,13 @@
 // (functor instances + monad laws) per the Kleisli construction.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.action.effects;
+
 mount core.action.articulation.{Articulation};
 mount core.action.enactments.{Enactment};
 

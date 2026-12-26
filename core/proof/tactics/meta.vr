@@ -26,6 +26,14 @@
 
 // Surface syntax (planned parser extension): backtick-quote
 // `` `expr `` or block-form `quote { expr }`.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.proof.tactics.meta;
+
 tactic quote(body: Tactic) { quote { body } }
 
 // Invoke a quoted tactic — splice it into the current proof

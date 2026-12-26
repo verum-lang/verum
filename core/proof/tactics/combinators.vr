@@ -20,6 +20,14 @@
 // `skip` always succeeds without affecting the proof state.
 // Used as a placeholder in conditional constructs: `if cond
 // { smt } else { skip }` runs `smt` only when `cond` holds.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.proof.tactics.combinators;
+
 tactic skip() { skip }
 
 // Always-failing tactic. The identity element for OrElse.

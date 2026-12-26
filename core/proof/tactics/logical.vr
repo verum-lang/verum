@@ -15,6 +15,14 @@
 // into the context and leaves `P(x)` as the goal. Fails on
 // goals of other shapes — combine with `destruct` when you
 // need to introduce a sum-type binder.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.proof.tactics.logical;
+
 tactic intro() { intro }
 
 // Introduce the antecedent + name it.

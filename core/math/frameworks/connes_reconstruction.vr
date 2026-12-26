@@ -18,6 +18,14 @@
 
 /// A spectral triple (A, H, D) — the basic data of noncommutative
 /// geometry.
+
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
+module core.math.frameworks.connes_reconstruction;
+
 public type SpectralTriple is protocol {
     fn is_compact_resolvent(self) -> Bool;
     fn algebra_dimension(self) -> Int;
