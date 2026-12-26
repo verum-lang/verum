@@ -60,13 +60,14 @@ fn test_barrier_one_thread_initial_state_consistent() {
 
 @test
 fn test_barrier_wait_result_leader_true_constructs() {
-    let r: BarrierWaitResult = BarrierWaitResult { is_leader: true };
+    let b = Barrier.new(1);
+    let r: BarrierWaitResult = b.wait();
     assert(r.is_leader());
 }
 
 @test
 fn test_barrier_wait_result_leader_false_constructs() {
-    let r: BarrierWaitResult = BarrierWaitResult { is_leader: false };
+    let r: BarrierWaitResult = BarrierWaitResult.default();
     assert(!r.is_leader());
 }
 

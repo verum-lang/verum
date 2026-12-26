@@ -32,7 +32,8 @@ mount core.collections.list.List;
 fn law_barrier_fresh_invariant_num_threads() {
     // num_threads() reads the Int field directly — no mutex involved.
     let ns: List<Int> = [1, 2, 3, 4, 8, 16];
-    for &n in ns.iter() {
+    for idx in 0..ns.len() {
+        let n: Int = ns[idx];
         let b = Barrier.new(n);
         assert_eq(b.num_threads(), n);
     }
@@ -43,7 +44,8 @@ fn law_barrier_fresh_invariant() {
     // waiting_count() / generation() acquire state.lock() — live since
     // the futex routing landed 2026-07-12 (was audit § 3.1's FFI gap).
     let ns: List<Int> = [1, 2, 3, 4, 8, 16];
-    for &n in ns.iter() {
+    for idx in 0..ns.len() {
+        let n: Int = ns[idx];
         let b = Barrier.new(n);
         assert_eq(b.num_threads(), n);
         assert_eq(b.waiting_count(), 0);
@@ -58,7 +60,8 @@ fn law_barrier_fresh_invariant() {
 @test
 fn law_phaser_fresh_invariant() {
     let ps: List<Int> = [0, 1, 2, 4, 8];
-    for &p in ps.iter() {
+    for idx in 0..ps.len() {
+        let p: Int = ps[idx];
         let ph = Phaser.new(p);
         assert_eq(ph.get_registered_parties(), p);
         assert_eq(ph.get_arrived_parties(), 0);
@@ -110,7 +113,8 @@ fn law_phaser_register_does_not_change_phase() {
 @test
 fn law_count_down_latch_drain_by_k_steps() {
     let ns: List<Int> = [1, 2, 3, 5, 8];
-    for &n in ns.iter() {
+    for idx in 0..ns.len() {
+        let n: Int = ns[idx];
         let l = CountDownLatch.new(n);
         assert_eq(l.get_count(), n);
         for i in 0..n {
@@ -142,15 +146,18 @@ fn law_count_down_latch_drained_then_wait_immediate() {
 @test
 fn law_barrier_wait_result_bool_round_trip() {
     let bs: List<Bool> = [true, false, true, false];
-    for &b in bs.iter() {
-        let r: BarrierWaitResult = BarrierWaitResult { is_leader: b };
+    let b1 = Barrier.new(1);
+    for idx in 0..bs.len() {
+        let b: Bool = bs[idx];
+        let r: BarrierWaitResult = if b { b1.wait() } else { BarrierWaitResult.default() };
         assert_eq(r.is_leader(), b);
     }
 }
 
 @test
 fn law_barrier_wait_result_distinct_values_disjoint() {
-    let leader: BarrierWaitResult = BarrierWaitResult { is_leader: true };
-    let follower: BarrierWaitResult = BarrierWaitResult { is_leader: false };
+    let b1 = Barrier.new(1);
+    let leader: BarrierWaitResult = b1.wait();
+    let follower: BarrierWaitResult = BarrierWaitResult.default();
     assert(leader.is_leader() != follower.is_leader());
 }
