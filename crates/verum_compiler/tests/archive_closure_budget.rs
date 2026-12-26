@@ -199,6 +199,62 @@ fn checked_formatting_preserves_scalar_calls_shadowing_and_text_ownership() {
     );
 }
 
+// T6383: go through the checker and the implicit prelude, then require a real
+// executable body for the selected owner. No numeric-text peer is a root.
+fn assert_checked_integer_import(source: &str, expected: i64) {
+    use verum_compiler::api::compile_script_to_vbc;
+    use verum_vbc::interpreter::Interpreter;
+
+    let module = compile_script_to_vbc(source).expect("checked integer import");
+    let has_body = |name: &str| {
+        module.functions.iter().any(|function| {
+            module.get_string(function.name) == Some(name) && function.bytecode_length != 0
+        })
+    };
+    assert!(has_body("core.math.integers.gcd"));
+    assert!(!has_body("core.text.numeric.modular.gcd"));
+    assert!(!has_body("core.text.numeric.rational.gcd"));
+    let entry = module
+        .find_function_by_name("main")
+        .or_else(|| module.find_function_by_unique_bare_suffix("main"))
+        .unwrap();
+    let mut vm = Interpreter::new(module.into());
+    vm.run_global_ctors().unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(expected));
+}
+
+#[test]
+fn checked_private_function_import_does_not_admit_a_namesake_as_a_root() {
+    use verum_compiler::api::compile_script_to_vbc;
+
+    assert_checked_integer_import(
+        r#"
+        mount core.math.integers.{gcd};
+        fn main() -> Int { gcd(54, 24) }
+        "#,
+        6,
+    );
+
+    let wrong_owner = r#"
+        mount core.text.numeric.modular.{gcd};
+        fn main() -> Int { gcd(54, 24) }
+    "#;
+    assert!(compile_script_to_vbc(wrong_owner).is_err());
+}
+
+#[test]
+fn checked_private_alias_keeps_the_local_function_and_shadowing_parameter() {
+    assert_checked_integer_import(
+        r#"
+        mount core.math.integers.{gcd as greatest};
+        fn gcd(a: Int, b: Int) -> Int { a + b }
+        fn pick(greatest: Int) -> Int { greatest }
+        fn main() -> Int { greatest(54, 24) + gcd(1, 2) + pick(5) }
+        "#,
+        14,
+    );
+}
+
 #[test]
 fn output_call_pruning_keeps_selected_bindings_and_argument_dependencies() {
     let archive = output_archive();

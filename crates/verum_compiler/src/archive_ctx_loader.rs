@@ -52,6 +52,7 @@ use verum_vbc::types::{StringId, TypeId, TypeRef, VariantKind};
 
 mod formatting;
 pub(crate) use formatting::CheckedFormatting;
+mod mounted_calls;
 mod retention;
 use retention::{Bodies, Edge};
 
@@ -3152,13 +3153,21 @@ impl<'a> ArchiveCtxCache<'a> {
         // names. Seed before the empty-harvest return. Each pass walks
         // every nominal re-export and alias in the index, so the pipeline
         // leaves embedded seeding here and supplies only explicit overrides.
+        let mut harvest = Harvest::default();
+        harvest.collect_scope(&user_module.items);
         if crate::embedded_stdlib_vbc::is_embedded_runtime_archive(archive)
             && let Some(metadata) = crate::embedded_stdlib_metadata::get_runtime_metadata_index()
         {
             crate::pipeline::vbc_codegen::seed_reexport_type_aliases_from_index(codegen, &metadata);
+            // The carried bindings belong to the entry checker. Siblings and
+            // imported defaults must supply their own independent roots.
+            if !harvest.direct_calls.is_empty()
+                && !harvest.deferred_mounts.is_empty()
+                && !codegen.ctx_mut().carried_mount_bindings.is_empty()
+            {
+                harvest.qualify_mounted_calls(user_module, codegen.ctx_mut(), self.graph()?, &metadata);
+            }
         }
-        let mut harvest = Harvest::default();
-        harvest.collect_scope(&user_module.items);
         // T1126: the cog's sibling files, harvested into the SAME set.
         // A mount is a mount whichever file it sits in.
         for sib in sibling_modules {
@@ -5581,6 +5590,10 @@ pub(crate) struct Harvest {
     mount_uses: verum_common::Set<verum_common::Text>,
     /// Unqualified references and explicitly qualified paths.
     names: HashSet<String>,
+    /// Direct unqualified callees, distinct from first-class values and
+    /// receiver selectors that may independently require a bare-name root.
+    direct_calls: verum_common::Set<Text>,
+    nested_mount_scope: bool,
     /// A binding shadows a value but never a selector on a receiver.
     selectors: HashSet<String>,
     /// Private non-glob mounts `(local_binding, expanded_wanted_names)` that
@@ -5602,6 +5615,7 @@ impl Harvest {
             }
         }
         let previous = self.local_functions.replace(verum_common::Shared::new(defined));
+        self.nested_mount_scope |= previous.is_some();
         for item in items {
             collect_referenced_function_names(item, self);
         }
@@ -5624,6 +5638,7 @@ impl Harvest {
         mut self,
         archive: Option<&VbcArchive>,
     ) -> (HashSet<String>, HashSet<String>) {
+        self.names.extend(self.direct_calls.into_iter().map(Text::into_string));
         // Resolve after collecting every source unit, including later aliases.
         // Imported default bodies without source scope remain conservative.
         for name in &self.mount_uses {
@@ -5860,6 +5875,8 @@ fn harvest_names_in_function(
         }
     }
     out.names.extend(local.names.into_iter().filter(|name| !bound.contains(name)));
+    out.direct_calls.extend(local.direct_calls.into_iter().filter(|name| !bound.contains(name.as_str())));
+    out.nested_mount_scope |= local.nested_mount_scope;
     out.mount_uses.extend(local.mount_uses);
     out.selectors.extend(local.selectors);
     out.numeric_uses.extend(local.numeric_uses);
@@ -6319,7 +6336,12 @@ fn harvest_names_in_stmt(
             harvest_names_in_block(else_block, out);
         }
         StmtKind::Expr { expr, .. } => harvest_names_in_expr(expr, out),
-        StmtKind::Item(item) => collect_referenced_function_names(item, out),
+        StmtKind::Item(item) => {
+            if matches!(item.kind, verum_ast::ItemKind::Mount(_)) {
+                out.nested_mount_scope = true;
+            }
+            collect_referenced_function_names(item, out);
+        }
         StmtKind::Defer(e) | StmtKind::Errdefer(e) => harvest_names_in_expr(e, out),
         StmtKind::Provide { context, value, .. } => {
             out.mount_uses.insert(context.clone());
@@ -6431,7 +6453,7 @@ fn harvest_names_in_expr(
                     if verum_vbc::codegen::VbcCodegen::is_direct_output_builtin(name.name.as_str()) {
                         out.mount_uses.insert(name.name.clone());
                     } else {
-                        harvest_names_in_expr(func, out);
+                        out.direct_calls.insert(name.name.clone());
                     }
                 }
             } else {
