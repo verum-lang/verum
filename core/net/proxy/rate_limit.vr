@@ -56,7 +56,9 @@
 )
 module core.net.proxy.rate_limit;
 
+mount core.base.memory.{drop};
 mount core.collections.list.{List};
+mount core.collections.lru.{LruCache};
 mount core.collections.map.{Map};
 mount core.time.instant.{Instant};
 mount core.time.duration.{Duration};
@@ -283,40 +285,131 @@ implement RateLimiter for SlidingWindow {
 }
 
 // =============================================================================
-// KeyedRateLimiter — fan-out per key
+// KeyedRateLimiter — fan-out per key with bounded O(1) LRU eviction
 // =============================================================================
 //
-
-// Wraps any `Factory<K>` that builds a fresh limiter on first
-// touch. The map is lazily populated — a never-seen key is admitted
-// freely until its first admission starts the clock.
-//
-
-// The map can grow unboundedly if `K` space is unbounded. Callers
-// that need eviction should wrap this in an LRU policy — shipped
-// in a follow-up for the common per-IP-limit-with-eviction case.
-//
-
+// Lazily instantiates a limiter per key (per-IP, per-user, per-API-token)
+// on first admission and enforces a bounded `max_keys` cap via
+// `core.collections.lru.LruCache<K, L>` (O(1) touch and O(1) eviction).
 // =============================================================================
+
+/// Default key-cardinality cap for `KeyedRateLimiter.new`.
+public const DEFAULT_MAX_KEYS: Int = 65_536;
 
 public type LimiterFactory<L> is protocol {
     fn build(&self) -> L;
 };
 
+type KeyedFactory<L> is
+    | Dyn(Heap<dyn LimiterFactory<L>>)
+    | Fn(fn() -> L);
+
+implement<L> KeyedFactory<L> {
+    fn build(&self) -> L {
+        match self {
+            KeyedFactory.Dyn(f) => f.build(),
+            KeyedFactory.Fn(f)  => (*f)(),
+        }
+    }
+}
+
 public type KeyedRateLimiter<K: Hash + Eq, L> is {
-    limiters: Map<K, L>,
-    factory:  Heap<dyn LimiterFactory<L>>,
+    limiters: LruCache<K, L>,
+    factory:  KeyedFactory<L>,
 };
 
 implement<K: Hash + Eq, L> KeyedRateLimiter<K, L> {
+    /// Construct a keyed limiter using `DEFAULT_MAX_KEYS` LRU capacity.
     public fn new(factory: Heap<dyn LimiterFactory<L>>) -> KeyedRateLimiter<K, L> {
-        KeyedRateLimiter { limiters: Map.new(), factory: factory }
+        KeyedRateLimiter.with_max_keys(factory, DEFAULT_MAX_KEYS)
+    }
+
+    /// Construct a keyed limiter with an explicit positive `max_keys` LRU bound.
+    /// Values `< 1` clamp to `1` so at least one active key can always be tracked.
+    public fn with_max_keys(
+        factory: Heap<dyn LimiterFactory<L>>,
+        max_keys: Int,
+    ) -> KeyedRateLimiter<K, L> {
+        KeyedRateLimiter {
+            limiters: LruCache.new(max_keys),
+            factory:  KeyedFactory.Dyn(factory),
+        }
+    }
+
+    /// Construct a keyed limiter from a plain builder function without boxing
+    /// a `dyn LimiterFactory<L>`.
+    public fn from_fn(builder: fn() -> L, max_keys: Int) -> KeyedRateLimiter<K, L> {
+        KeyedRateLimiter {
+            limiters: LruCache.new(max_keys),
+            factory:  KeyedFactory.Fn(builder),
+        }
     }
 
     public fn len(&self) -> Int { self.limiters.len() }
 
-    /// Number of live keys — useful for sizing / eviction policies.
+    /// Number of live keys currently retained.
     public fn keys(&self) -> Int { self.limiters.len() }
+
+    /// Configured maximum number of concurrent keys before LRU eviction triggers.
+    public fn max_keys(&self) -> Int { self.limiters.capacity() }
+
+    /// Cumulative number of keys evicted by the bounded LRU policy.
+    public fn evictions(&self) -> UInt64 { self.limiters.stats().evicted() }
+
+    public fn contains_key(&self, key: &K) -> Bool {
+        self.limiters.contains(key)
+    }
+
+    /// Remove a specific key immediately. Returns `true` if the key existed.
+    public fn remove(&mut self, key: &K) -> Bool {
+        self.limiters.remove(key).is_some()
+    }
+
+    /// Drop all tracked keys and reset the LRU order (preserving `evictions`).
+    public fn clear(&mut self) {
+        self.limiters.clear();
+    }
+}
+
+fn try_admit_existing<K: Hash + Eq, L: RateLimiter>(
+    cache: &mut LruCache<K, L>,
+    @noescape key: &K,
+    cost: UInt64,
+    now: Instant,
+) -> Maybe<RateDecision> {
+    match cache.get_mut(key) {
+        Maybe.Some(existing) => Maybe.Some(existing.try_admit(cost, now)),
+        Maybe.None => Maybe.None,
+    }
+}
+
+fn admit_in_cache<K: Hash + Eq + Clone, L: RateLimiter>(
+    cache: &mut LruCache<K, L>,
+    factory: &KeyedFactory<L>,
+    key: K,
+    cost: UInt64,
+    now: Instant,
+) -> RateDecision {
+    let key_probe = key.clone();
+    if let Maybe.Some(decision) = try_admit_existing(cache, &key_probe, cost, now.clone()) {
+        return decision;
+    }
+    let fresh: L = factory.build();
+    drop(cache.insert(key, fresh));
+    match try_admit_existing(cache, &key_probe, cost, now) {
+        Maybe.Some(decision) => decision,
+        Maybe.None => unreachable(),
+    }
+}
+
+implement<K: Hash + Eq + Clone, L: RateLimiter> KeyedRateLimiter<K, L> {
+    /// Check admission for `key` at `now` charging `cost` tokens.
+    ///
+    /// Lazily builds a fresh limiter for unseen keys; when inserting a new key
+    /// would exceed `max_keys`, evicts the least-recently-used key first.
+    public fn try_admit(&mut self, key: K, cost: UInt64, now: Instant) -> RateDecision {
+        admit_in_cache(&mut self.limiters, &self.factory, key, cost, now)
+    }
 }
 
 // =============================================================================

@@ -102,11 +102,11 @@ implement<K: Hash + Eq> RecencyIndex<K> {
     public(in core.collections) fn oldest(&self) -> Int { self.links.first }
     public(in core.collections) fn next_slot(&self, slot: Int) -> Int { self.links.following[slot] }
 
-    public(in core.collections) fn find(&self, key: &K) -> Maybe<Int> {
+    public(in core.collections) fn find(&self, @noescape key: &K) -> Maybe<Int> {
         self.find_hashed(key, key.hash_value())
     }
 
-    fn find_hashed(&self, key: &K, hash: Int) -> Maybe<Int> {
+    fn find_hashed(&self, @noescape key: &K, hash: Int) -> Maybe<Int> {
         if let Maybe.Some(bucket) = self.buckets.get_ref_by_owned_key(hash) {
             for idx in bucket {
                 if let Maybe.Some(stored) = self.keys.get_ref_by_owned_key(*idx) {
@@ -233,6 +233,18 @@ implement<K: Hash + Eq, V> LruCache<K, V> {
                 self.hits += 1_u64;
                 self.index.touch(slot);
                 copy_slot(&self.values, slot)
+            },
+            Maybe.None => { self.misses += 1_u64; Maybe.None },
+        }
+    }
+
+    /// Borrow a stored value mutably and mark its key as most recently used.
+    public fn get_mut(&mut self, @noescape key: &K) -> Maybe<&mut V> {
+        match self.index.find(key) {
+            Maybe.Some(slot) => {
+                self.hits += 1_u64;
+                self.index.touch(slot);
+                self.values.get_mut_by_owned_key(slot)
             },
             Maybe.None => { self.misses += 1_u64; Maybe.None },
         }

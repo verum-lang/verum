@@ -16,9 +16,11 @@
 
 mount core.net.proxy.rate_limit.{
     RateDecision, TokenBucket, LeakyBucket, SlidingWindow,
+    KeyedRateLimiter, DEFAULT_MAX_KEYS,
     CHEAP_COST, HEAVY_COST
 };
 mount core.time.duration.{Duration};
+mount core.time.instant.{Instant};
 
 // =============================================================================
 // Section 1: RateDecision — 2-variant disjointness
@@ -162,4 +164,51 @@ fn test_rate_limit_heavy_cost_is_ten() {
 @test
 fn test_rate_limit_cost_relative_order() {
     assert(HEAVY_COST > CHEAP_COST);
+}
+
+// =============================================================================
+// Section 6: KeyedRateLimiter — per-key try_admit + bounded LRU eviction
+// =============================================================================
+
+fn build_two_token_bucket() -> TokenBucket {
+    TokenBucket.new(2_u64, 0_u64)
+}
+
+@test
+fn test_keyed_rate_limiter_default_max_keys_positive() {
+    assert(DEFAULT_MAX_KEYS > 0);
+}
+
+@test
+fn test_keyed_rate_limiter_per_key_isolation_and_try_admit() {
+    let mut keyed: KeyedRateLimiter<Text, TokenBucket> =
+        KeyedRateLimiter.from_fn(build_two_token_bucket, 4);
+    let now = Instant.now();
+    assert_eq(keyed.max_keys(), 4);
+    assert_eq(keyed.len(), 0);
+    assert(keyed.try_admit("alice".to_text(), 1_u64, now.clone()) is RateDecision.Admit);
+    assert(keyed.try_admit("alice".to_text(), 1_u64, now.clone()) is RateDecision.Admit);
+    assert(keyed.try_admit("alice".to_text(), 1_u64, now.clone()) is RateDecision.NotNow);
+    // Independent key still has its own fresh bucket.
+    assert(keyed.try_admit("bob".to_text(), 1_u64, now.clone()) is RateDecision.Admit);
+    assert_eq(keyed.keys(), 2);
+    assert_eq(keyed.evictions(), 0_u64);
+}
+
+@test
+fn test_keyed_rate_limiter_bounded_lru_evicts_least_recently_used() {
+    let mut keyed: KeyedRateLimiter<Text, TokenBucket> =
+        KeyedRateLimiter.from_fn(build_two_token_bucket, 2);
+    let now = Instant.now();
+    let _ = keyed.try_admit("k1".to_text(), 1_u64, now.clone());
+    let _ = keyed.try_admit("k2".to_text(), 1_u64, now.clone());
+    // Touch k1 again so k2 becomes least-recently-used.
+    let _ = keyed.try_admit("k1".to_text(), 1_u64, now.clone());
+    // Inserting k3 must evict k2 and preserve k1.
+    let _ = keyed.try_admit("k3".to_text(), 1_u64, now.clone());
+    assert_eq(keyed.len(), 2);
+    assert_eq(keyed.evictions(), 1_u64);
+    assert(keyed.contains_key(&"k1".to_text()));
+    assert(!keyed.contains_key(&"k2".to_text()));
+    assert(keyed.contains_key(&"k3".to_text()));
 }
