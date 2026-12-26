@@ -1,0 +1,34 @@
+-- The reference signatures are taken from GST, without either proof body.
+namespace Signature
+{{cycle}}
+  exact GSTPort.cycle n
+
+{{period}}
+  GSTPort.period n
+end Signature
+
+private theorem reduceStock (n : Nat) : advance n seed = advance (n % 4) seed := by
+  have liftPeriod (k : Nat) : advance (n % 4 + 4 * k) seed = advance (n % 4) seed := by
+    induction k with
+    | zero => rfl
+    | succ k ih => rw [Nat.mul_succ, ← Nat.add_assoc, Signature.cycle, ih]
+  exact (congrArg (fun i => advance i seed) (Nat.mod_add_div n 4)).symm.trans (liftPeriod (n / 4))
+
+-- Distinguish full stocks, even when the two readings agree.
+theorem sameStock (m n : Nat) : advance m seed = advance n seed ↔ m % 4 = n % 4 := by
+  have small : ∀ i j : Fin 4, advance i.val seed = advance j.val seed → i.val = j.val := by decide
+  constructor
+  · intro h
+    exact small ⟨_, Nat.mod_lt m (by decide)⟩ ⟨_, Nat.mod_lt n (by decide)⟩
+      ((reduceStock m).symm.trans (h.trans (reduceStock n)))
+  · intro h
+    exact (reduceStock m).trans ((congrArg (fun i => advance i seed) h).trans (reduceStock n).symm)
+
+theorem returnToSeed (n : Nat) : advance n seed = seed ↔ n % 4 = 0 :=
+  sameStock n 0
+
+#print axioms Signature.cycle
+#print axioms Signature.period
+#print axioms sameStock
+#print axioms returnToSeed
+end GSTPort
