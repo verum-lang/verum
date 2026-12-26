@@ -1319,54 +1319,45 @@ Hint selection respects priority and pattern match against the current goal.
 
 Timeout per backend: 5 s default, configurable via `@verify(strategy, timeout_ms = …)`. Cache hits are free.
 
-### 8.5 Certificate export (five formats, day-one) **[100% — V8 #238 (statement-only export shipping) + V8.1 #196 (provenance sidecar + proof-replay framework + all 5 ProofReplayBackend impls + V4.2 export-pipeline wiring + V4.3 persistent CertificateStore + emit_lean wired); end-to-end working]**
+### 8.5 Ontology export and source attribution
 
-**V2-foundation shipped V8.1 #196.** `verum export --with-provenance` emits a per-declaration JSON sidecar at `<output>.provenance.json` carrying `name` / `kind` / `source_file` / `framework_name` / `framework_citation` / `discharge_strategy` (today: `statement_only`; reserved future variant `smt_replay_pending`) / `obligation_hash` (V2.1 slot, currently `null`) / `proof_term` (V2.1 slot, currently `null`). `schema_version: 1` pinned. Statement-level export (Admitted / sorry / `?`) is unchanged when the flag is absent — V2-foundation is opt-in. Coverage: `crates/verum_cli/tests/export_provenance_sidecar.rs` (4 integration tests across Lean / Coq / Dedukti targets, plus `export-proofs` alias parity).
+`verum export --to owl2-fs --with-provenance -o out.ofn` writes an OWL 2
+ontology and `out.ofn.provenance.json`. The alias `export-proofs` has the same
+restrictions. Without the flag the command exports the ontology alone.
+The separate `typed-ir` path checks a single source file and ignores this flag.
 
-**Remaining V2 scope** (multi-week, blocked on kernel-side SmtCertificate→target-language lowering):
-* Per-target proof-term emission (Coq tactics / Lean tactics / Agda terms / Dedukti rewrite rules / Metamath proof steps) replacing the current `Admitted` / `sorry` / `?` placeholders.
-* `obligation_hash` population from the kernel's SmtCertificate (blake3-prefixed) so the sidecar identifies the exact obligation each declaration discharged.
-* `proof_term` lowering — backend-per work; the foundation crate `verum_smt::program_extraction` already emits a target-typed program, but the SMT-replay backend that turns proof-search output into target-language tactic chains is the missing piece. Tracked under V8.1 follow-up.
+The sidecar inventories top-level axioms, theorems, lemmas and corollaries
+from the project's discovered Verum sources. It records the explicit
+`@framework(identifier, "citation")` occurrences on each declaration, including
+unregistered names. It provides no evidence of discharge, catalogue membership,
+transitive dependencies or minimum proof depth. Use `verum audit --coord`
+for the separate catalogue and dependency labels.
 
-**Implementation**: `crates/verum_cli/src/commands/export.rs` (~1370 LOC).
+The document contains `schema_version`, `target_format` (`owl2-fs`),
+`declaration_count` and `declarations`. Each row has `kind`, `name`,
+`source_file` relative to the project, `framework_name`, `framework_citation`,
+`discharge_strategy` (`statement_only`), `obligation_hash` (null) and
+`proof_term` (null).
 
-**Status by target**:
+| Schema | Selection | Citation fields |
+| --- | --- | --- |
+| 1 | Every declaration has at most one citation | The singular fields hold that citation or both are null. The row omits `frameworks`. |
+| 2 | Any declaration has multiple citations | Every row has a `frameworks` array of `{"name": "...", "citation": "..."}` objects in source order. Only a row with exactly one occurrence populates the singular fields. Otherwise both are null. |
 
-| Target | Format | Statement export | Lineage imports | Proof bodies |
-|--------|--------|------------------|-----------------|--------------|
-| Lean 4 | `--to lean` | ✓ | 5/8 frameworks mapped | `:= sorry` |
-| Coq | `--to coq` | ✓ | 4/8 frameworks mapped | `Admitted.` |
-| Agda | `--to agda` | ✓ | 4/8 frameworks mapped | `postulate` |
-| Dedukti | `--to dedukti` | ✓ | 0/8 frameworks mapped | comment-only |
-| Metamath | `--to metamath` | ✓ | 0/8 frameworks mapped | `$= ? $.` |
-| OWL 2 FS | `--to owl2-fs` | ✓ (separate path) | n/a | n/a |
+Consumers should check the version before reading the singular fields. In
+version 2, `frameworks: []` denotes an unattributed declaration. Identical
+markers at separate byte ranges remain distinct. Matching copies of the same
+source marker on the item and declaration count once. With provenance enabled,
+source discovery or parse errors, malformed markers and ambiguous marker
+ranges stop the command before it writes either output.
 
-**Lineage-import table** (`LINEAGE_IMPORTS` in `export.rs`): curated map from Verum framework slug → target-ecosystem dependency stanza. Alphabetically sorted by slug for deterministic output. Eight entries today: `arnold_mather`, `baez_dolan`, `connes_reconstruction`, `diakrisis` (meta-classifier), `lurie_htt`, `owl2_fs`, `petz_classification`, `schreiber_dcct`, `univalence`. New in V8 #238: `diakrisis` + `owl2_fs` table-coverage entries; `schreiber_dcct.coq` (HoTT.Modalities.Modality) + `schreiber_dcct.agda` (Cubical.Modalities.Everything) populated for the cohesive triple-adjunction ∫ ⊣ ♭ ⊣ ♯.
-
-**Coverage**: 16 unit tests in `crates/verum_cli/src/commands/export.rs::format_tests` — alphabetical-ordering invariant pinned, table-membership for diakrisis + owl2_fs, schreiber_dcct Coq+Agda mappings populated, defensive lookup-of-unknown returns None.
-
-**V2 scope**: full proof-term re-derivation through `verum_kernel` and serialisation of the resulting CoreTerm; per-backend SMT reconstruction (Z3 trace → Lean tactic / Coq Ltac / Agda reflection); `verum ci --export-roundtrip` wiring for end-to-end smoke coverage.
-
-
-
-```bash
-verum export --to lean ./src/theorems.vr   -o ./out/theorems.lean
-verum export --to coq    ./src/theorems.vr -o ./out/Theorems.v
-verum export --to agda   ./src/theorems.vr -o ./out/Theorems.agda
-verum export --to dedukti ./src/theorems.vr -o ./out/theorems.dk
-verum export --to metamath ./src/theorems.vr -o ./out/theorems.mm
-```
-
-Each exporter is a CoreTerm walker. Lossless export is guaranteed for theorems whose framework axioms have a known mapping in the target system (`lurie_htt` → Lean `mathlib.CategoryTheory`, `baez_dolan` → HoTT-Book chapter 8, etc.). Axioms without a mapping are emitted as target-specific `axiom` declarations with a comment referencing the Verum lineage.
-
-**Independent checking** round-trips:
-
-```bash
-verum export --to lean ./th.vr -o th.lean && lean th.lean
-verum export --to coq ./th.vr -o Th.v && coqc Th.v
-```
-
-On CI, `verum ci --export-roundtrip` runs all five for smoke coverage.
+Lean, Coq, Agda, Dedukti and Metamath targets fail before writing files
+(T1773). Their historical renderers erase source statements. Neither their
+lineage import tables nor the SMT replay infrastructure below establish a
+source-faithful translation. Coverage lives in
+`crates/verum_cli/tests/export_provenance_sidecar.rs`,
+`crates/verum_cli/tests/export_provenance_sidecar/mirrors.rs` and
+`crates/verum_cli/tests/export_lineage_tests.rs`.
 
 ### 8.6 Program extraction **[100% — V8 #239 audit + V8.1 #196 V12.0/V12.1/V12.2 (surface @extract attrs + `verum extract` CLI + span-based body capture + Verum re-checkable extraction + V12.2 lowerers for OCaml / Lean 4 / Coq); only V12.2.1 micro-coverage and `@extract(realize=...)` routing remain as deltas]**
 

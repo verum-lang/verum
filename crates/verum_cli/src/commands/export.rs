@@ -12,7 +12,7 @@ use crate::error::{CliError, Result};
 use crate::ui;
 use colored::Colorize;
 use verum_ast::Item;
-use verum_ast::attr::FrameworkAttr;
+use verum_ast::attr::{Attribute, FrameworkAttr};
 use verum_ast::decl::ItemKind;
 use verum_common::{List, Maybe, Text};
 use verum_compiler::CompilerOptions;
@@ -180,9 +180,7 @@ pub struct ExportOptions {
     /// Source file for single-file formats (`typed-ir`).
     pub input: Maybe<PathBuf>,
     pub output: Maybe<PathBuf>,
-    /// emit a
-    /// per-declaration provenance JSON sidecar alongside the main
-    /// certificate. See `emit_provenance_sidecar` for the schema.
+    /// Emit per-declaration attribution alongside the OWL 2 ontology.
     pub with_provenance: bool,
 }
 
@@ -280,7 +278,7 @@ pub fn run(options: ExportOptions) -> Result<()> {
     ui::step("Exporting OWL 2 ontology");
 
     let manifest_dir = Manifest::find_manifest_dir()?;
-    let vr_files = discover_vr_files(&manifest_dir);
+    let vr_files = discover_vr_files(&manifest_dir, options.with_provenance)?;
 
     if vr_files.is_empty() {
         ui::warn("no .vr files found under the current project");
@@ -288,6 +286,7 @@ pub fn run(options: ExportOptions) -> Result<()> {
     }
 
     let mut declarations = Vec::new();
+    let mut provenance = List::new();
     let mut owl2_graph = crate::commands::owl2::Owl2Graph::default();
     let mut skipped_files = 0usize;
 
@@ -306,6 +305,12 @@ pub fn run(options: ExportOptions) -> Result<()> {
             .to_path_buf();
         let module = match parse_file_for_export(abs_path) {
             Ok(m) => m,
+            Err(error) if options.with_provenance => {
+                return Err(CliError::Custom(format!(
+                    "cannot collect provenance from {}: {error}",
+                    rel_path.display()
+                )));
+            }
             Err(_) => {
                 skipped_files += 1;
                 continue;
@@ -313,7 +318,18 @@ pub fn run(options: ExportOptions) -> Result<()> {
         };
 
         for item in &module.items {
-            if let Some(decl) = collect_declaration(item, &rel_path, &cert_store) {
+            if options.with_provenance {
+                if let Some((kind, name, attrs)) = declaration_header(item) {
+                    // Ontology attribution needs neither an SMT certificate nor
+                    // a lossy projection through a foreign proof renderer.
+                    provenance.push(ProvenanceEntry {
+                        kind,
+                        frameworks: source_frameworks(&item.attributes, attrs, &rel_path, &name)?,
+                        name,
+                        source: rel_path.clone(),
+                    });
+                }
+            } else if let Some(decl) = collect_declaration(item, &rel_path, &cert_store) {
                 declarations.push(decl);
             }
             // The Owl2Fs target consumes the same parse pass — single
@@ -364,12 +380,8 @@ pub fn run(options: ExportOptions) -> Result<()> {
         CliError::Custom(format!("writing certificate to {}: {}", output_path.display(), e).into())
     })?;
 
-    // provenance sidecar.
-    // Statement-level export remains unchanged (Admitted / sorry / `?`);
-    // the sidecar carries the per-declaration metadata downstream
-    // tools need to drive SMT replay or fill in proof terms.
     if options.with_provenance {
-        let sidecar = emit_provenance_sidecar(&declarations, options.format);
+        let sidecar = emit_provenance_sidecar(&provenance, options.format);
         let sidecar_path = sidecar_path_for(&output_path);
         std::fs::write(&sidecar_path, &sidecar).map_err(|e| {
             CliError::Custom(
@@ -381,15 +393,21 @@ pub fn run(options: ExportOptions) -> Result<()> {
                 .into(),
             )
         })?;
+        ui::success(&format!(
+            "OWL 2 ontology → {}, attribution for {} declaration(s) → {}",
+            output_path.display(),
+            provenance.len(),
+            sidecar_path.display()
+        ));
+    } else {
+        print_summary(options.format, &declarations, &output_path, skipped_files);
     }
-
-    print_summary(options.format, &declarations, &output_path, skipped_files);
 
     Ok(())
 }
 
 /// derive `<output>.provenance.json` from
-/// `<output>` so the sidecar lands next to the main certificate.
+/// `<output>` so the sidecar lands next to the ontology.
 fn sidecar_path_for(main: &Path) -> PathBuf {
     let mut p = main.to_path_buf();
     let stem = p
@@ -400,28 +418,72 @@ fn sidecar_path_for(main: &Path) -> PathBuf {
     p
 }
 
-/// emit a JSON sidecar
-/// describing every exported declaration. The sidecar is a stable,
-/// versioned schema (`schema_version: 1`) with one entry per
-/// declaration carrying:
-///
-///  - `name` / `kind` / `source_file`
-///  - `framework_name` + `framework_citation` when present
-///  - `discharge_strategy` ∈ {`statement_only`, `smt_replay_pending`}:
-///  today every entry is `statement_only` because the kernel-side
-///  SmtCertificate→target-language lowering is V2.1+ work; the
-///  field is reserved so future emitters can mark certificates
-///  where SMT replay landed without bumping the schema version.
-///  - `obligation_hash`: `null` until the kernel exposes per-decl
-///  SmtCertificate hashes through the export pipeline.
-///  - `proof_term`: `null` — V2.1+ slot for the lowered proof term.
-///
-/// Output is deterministic (declarations preserve emit order; field
-/// ordering is stable) so CI diffs stay clean across runs.
-fn emit_provenance_sidecar(decls: &[Declaration], format: ExportFormat) -> String {
+struct ProvenanceEntry {
+    kind: &'static str,
+    name: Text,
+    source: PathBuf,
+    frameworks: List<FrameworkAttr>,
+}
+
+/// Follow the same two AST locations as `audit --coord`. A mirrored
+/// attribute has the same file, byte range and payload. Identical citations
+/// written twice at different offsets are two separate occurrences.
+fn source_frameworks(
+    outer: &[Attribute],
+    inner: &[Attribute],
+    file: &Path,
+    name: &str,
+) -> Result<List<FrameworkAttr>> {
+    let mut markers = List::new();
+    for (is_outer, attrs) in [(true, outer), (false, inner)] {
+        for attr in attrs.iter().filter(|a| a.is_named("framework")) {
+            let fw = FrameworkAttr::from_attribute(attr).ok_or_else(|| {
+                CliError::Custom(format!(
+                    "{} bytes {}..{}: invalid @framework on {name}, expected @framework(identifier, \"citation\")",
+                    file.display(), attr.span.start, attr.span.end
+                ))
+            })?;
+            if fw.span.is_dummy() || fw.span.start >= fw.span.end {
+                return Err(CliError::Custom(format!(
+                    "{}: missing @framework source range on {name}",
+                    file.display()
+                )));
+            }
+            markers.push((is_outer, fw));
+        }
+    }
+    markers.sort_by_key(|(_, fw)| (fw.span.start, fw.span.end));
+    for pair in markers.windows(2) {
+        let (left, a) = &pair[0];
+        let (right, b) = &pair[1];
+        if a.span.file_id != b.span.file_id
+            || (a.span.overlaps(b.span) && (left == right || a != b))
+        {
+            return Err(CliError::Custom(format!(
+                "{} bytes {}..{}: ambiguous @framework source range on {name}",
+                file.display(),
+                b.span.start,
+                b.span.end
+            )));
+        }
+    }
+    markers.dedup_by(|a, b| a.1 == b.1);
+    Ok(markers.into_iter().map(|(_, fw)| fw).collect())
+}
+
+#[cfg(test)]
+#[path = "../../tests/export_provenance_sidecar/mirrors.rs"]
+mod provenance_mirrors;
+
+/// Preserve the v1 wire format whenever it can represent the whole document.
+/// In v2 every declaration has a list, and the singular fields are populated
+/// only when the declaration has exactly one citation.
+fn emit_provenance_sidecar(decls: &[ProvenanceEntry], format: ExportFormat) -> String {
+    let multiple = decls.iter().any(|d| d.frameworks.len() > 1);
+    let version = if multiple { 2 } else { 1 };
     let mut out = String::new();
     out.push_str("{\n");
-    out.push_str("  \"schema_version\": 1,\n");
+    out.push_str(&format!("  \"schema_version\": {version},\n"));
     out.push_str(&format!("  \"target_format\": \"{}\",\n", format.as_str()));
     out.push_str(&format!("  \"declaration_count\": {},\n", decls.len()));
     out.push_str("  \"declarations\": [\n");
@@ -437,7 +499,7 @@ fn emit_provenance_sidecar(decls: &[Declaration], format: ExportFormat) -> Strin
             "      \"source_file\": \"{}\",\n",
             json_escape_export(&d.source.display().to_string())
         ));
-        if let Maybe::Some(fw) = &d.framework {
+        if let [fw] = d.frameworks.as_slice() {
             out.push_str(&format!(
                 "      \"framework_name\": \"{}\",\n",
                 json_escape_export(fw.name.as_str())
@@ -449,6 +511,20 @@ fn emit_provenance_sidecar(decls: &[Declaration], format: ExportFormat) -> Strin
         } else {
             out.push_str("      \"framework_name\": null,\n");
             out.push_str("      \"framework_citation\": null,\n");
+        }
+        if multiple {
+            out.push_str("      \"frameworks\": [");
+            for (index, fw) in d.frameworks.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format!(
+                    "{{\"name\": \"{}\", \"citation\": \"{}\"}}",
+                    json_escape_export(fw.name.as_str()),
+                    json_escape_export(fw.citation.as_str())
+                ));
+            }
+            out.push_str("],\n");
         }
         out.push_str("      \"discharge_strategy\": \"statement_only\",\n");
         out.push_str("      \"obligation_hash\": null,\n");
@@ -486,25 +562,34 @@ fn json_escape_export(s: &str) -> String {
 // Walking the project AST
 // -----------------------------------------------------------------------------
 
-fn discover_vr_files(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+fn discover_vr_files(root: &Path, with_provenance: bool) -> Result<List<PathBuf>> {
+    let mut out = List::new();
     for entry in walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            // Like audit --coord, filter descendants, never the manifest root.
+            if e.depth() == 0 {
+                return true;
+            }
             let name = e.file_name().to_string_lossy();
             !name.starts_with('.') && name != "target" && name != "node_modules"
         })
     {
         let entry = match entry {
             Ok(e) => e,
+            Err(error) if with_provenance => {
+                return Err(CliError::Custom(format!(
+                    "cannot discover sources for provenance: {error}"
+                )));
+            }
             Err(_) => continue,
         };
         if entry.file_type().is_file() && entry.path().extension().map_or(false, |e| e == "vr") {
             out.push(entry.into_path());
         }
     }
-    out
+    Ok(out)
 }
 
 fn parse_file_for_export(path: &Path) -> std::result::Result<verum_ast::Module, String> {
@@ -520,18 +605,22 @@ fn parse_file_for_export(path: &Path) -> std::result::Result<verum_ast::Module, 
         .map_err(|e| format!("parse: {}", e))
 }
 
-fn collect_declaration(
-    item: &Item,
-    rel_path: &Path,
-    cert_store: &dyn verum_smt::cert_store::CertificateStore,
-) -> Option<Declaration> {
-    let (kind, name, decl_attrs) = match &item.kind {
+fn declaration_header(item: &Item) -> Maybe<(&'static str, Text, &List<Attribute>)> {
+    Some(match &item.kind {
         ItemKind::Theorem(decl) => ("theorem", decl.name.name.clone(), &decl.attributes),
         ItemKind::Lemma(decl) => ("lemma", decl.name.name.clone(), &decl.attributes),
         ItemKind::Corollary(decl) => ("corollary", decl.name.name.clone(), &decl.attributes),
         ItemKind::Axiom(decl) => ("axiom", decl.name.name.clone(), &decl.attributes),
         _ => return None,
-    };
+    })
+}
+
+fn collect_declaration(
+    item: &Item,
+    rel_path: &Path,
+    cert_store: &dyn verum_smt::cert_store::CertificateStore,
+) -> Option<Declaration> {
+    let (kind, name, decl_attrs) = declaration_header(item)?;
 
     // Framework attribution: check both the item's outer attributes
     // and the inner decl.attributes — the parser can place the
