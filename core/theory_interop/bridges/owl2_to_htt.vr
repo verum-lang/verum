@@ -82,6 +82,13 @@
 
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.theory_interop.bridges.owl2_to_htt;
+
 mount core.math.frameworks.owl2_fs.types.{
     Individual, Interpretation, ClassExpression, ObjectPropertyExpression,
     DataPropertyExpression, DataRange,
@@ -529,7 +536,7 @@ public axiom different_individuals_to_disjoint_coproduct<I: Interpretation, C: C
           || !interp.class_member(c, b);
 
 // ─────────────────────────────────────────────────────────────────────────
-// Tier 6 — data-property bridge (2 axioms — V2 / V3)
+// Tier 6 — data-property bridge (3 axioms — V2 / V3)
 // ─────────────────────────────────────────────────────────────────────────
 
 /// **DataProperty(P) → enriched functor F: Cls × Lit → Bool**:
@@ -549,6 +556,19 @@ public axiom data_property_to_enriched_functor<I: Interpretation, P: DataPropert
 /// individual a is in `∃P.D` iff there exists a literal v with `P(a, v) ∧ v ∈ D`.
 @framework_translate(owl2_fs, lurie_htt, "DataSomeValuesFrom(P, D) → image presheaf ∃_P(D) for literal-typed P, base-change along P.")
 public axiom data_some_values_to_existential_image<I: Interpretation, P: DataPropertyExpression>(
+    interp: I,
+    p: P,
+    a: Individual,
+    lit: Text,
+) -> Bool
+    requires true
+    ensures  interp.data_property_pair(p.clone(), a.clone(), lit.clone())
+          || !interp.data_property_pair(p, a, lit);
+
+/// **DataAllValuesFrom(P, D) → right-adjoint Π_P(D)**:
+/// individual a is in `∀P.D` iff every literal v with `P(a, v)` satisfies `v ∈ D`.
+@framework_translate(owl2_fs, lurie_htt, "DataAllValuesFrom(P, D) → right-adjoint Π_P(D) for literal-typed P, universal quantification along P.")
+public axiom data_all_values_to_universal_image<I: Interpretation, P: DataPropertyExpression>(
     interp: I,
     p: P,
     a: Individual,

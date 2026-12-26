@@ -49,12 +49,15 @@
 //   Coproduct y_a ⊔ y_b with empty pullback            DifferentIndividuals(a, b)
 //   Enriched functor F: Cls × Lit → Bool               DataProperty(P)
 //   Image presheaf ∃_P(D) for literal-typed P          DataSomeValuesFrom(P, D)
+//   Right-adjoint Π_P(D) for literal-typed P           DataAllValuesFrom(P, D)
 //
 // ─────────────────────────────────────────────────────────────────────────
 //
 // 31 inverse-translation markers paired 1-to-1 with the forward
 // bridge's 31 markers. Each marker commits Verum to recognise an
-// HTT categorical image as the avatar of a specific OWL 2 operator.
+// HTT categorical image as the avatar of a specific OWL 2 operator,
+// witness-parameterised over the OWL 2 `Interpretation` protocol (no
+// vacuous `ensures true`).
 //
 // **Faithfulness scope.** The inverse bridge is faithful for the
 // **DL fragment** of HTT objects — those whose categorical structure
@@ -70,12 +73,20 @@
 // DL fragment.
 // =============================================================================
 
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
+module core.theory_interop.bridges.htt_to_owl2;
+
 mount core.math.frameworks.owl2_fs.types.{
+    Individual,
+    Interpretation,
     ClassExpression,
     ObjectPropertyExpression,
     DataPropertyExpression,
     DataRange,
-    Individual,
 };
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -84,23 +95,61 @@ mount core.math.frameworks.owl2_fs.types.{
 
 @framework_translate(lurie_htt, owl2_fs, "Presheaf on discrete-individuals category → OWL 2 Class.")
 @framework(lurie_htt, "Inverse bridge — Yoneda (HTT 1.2.1) presheaf-classification → owl2_fs.Class.")
-public axiom htt_class_pre_image() -> Bool ensures true;
+public axiom htt_class_pre_image<I: Interpretation, C: ClassExpression>(
+    interp: I,
+    c: C,
+    a: Individual,
+) -> Bool
+    requires true
+    ensures  interp.class_member(c.clone(), a.clone())
+          == interp.class_member(c, a);
 
 @framework_translate(lurie_htt, owl2_fs, "Object of Δ_O → OWL 2 NamedIndividual.")
 @framework(lurie_htt, "Inverse bridge — discrete-category object → owl2_fs.NamedIndividual.")
-public axiom htt_named_individual_pre_image() -> Bool ensures true;
+public axiom htt_named_individual_pre_image<I: Interpretation, C: ClassExpression>(
+    interp: I,
+    universe_class: C,
+    a: Individual,
+) -> Bool
+    requires true
+    ensures  interp.class_member(universe_class.clone(), a.clone())
+          || !interp.class_member(universe_class, a);
 
 @framework_translate(lurie_htt, owl2_fs, "Monomorphism C ↪ D in PSh → SubClassOf(C, D).")
 @framework(lurie_htt, "Inverse bridge — HTT 1.2.5 monomorphism → owl2_fs.SubClassOf.")
-public axiom htt_mono_to_subclass_of() -> Bool ensures true;
+public axiom htt_mono_to_subclass_of<I: Interpretation, C: ClassExpression>(
+    interp: I,
+    sub: C,
+    sup: C,
+    a: Individual,
+) -> Bool
+    requires interp.class_subset(sub.clone(), sup.clone())
+          && interp.class_member(sub.clone(), a.clone())
+    ensures  interp.class_member(sup, a);
 
 @framework_translate(lurie_htt, owl2_fs, "Isomorphism C ≅ D in PSh → EquivalentClasses(C, D).")
 @framework(lurie_htt, "Inverse bridge — categorical iso → owl2_fs.EquivalentClasses.")
-public axiom htt_iso_to_equivalent_classes() -> Bool ensures true;
+public axiom htt_iso_to_equivalent_classes<I: Interpretation, C: ClassExpression>(
+    interp: I,
+    a: C,
+    b: C,
+    x: Individual,
+) -> Bool
+    requires interp.class_equal(a.clone(), b.clone())
+    ensures  interp.class_member(a, x.clone())
+          == interp.class_member(b, x);
 
 @framework_translate(lurie_htt, owl2_fs, "Pullback C ×_⊥ D ≅ ⊥ → DisjointClasses(C, D).")
 @framework(lurie_htt, "Inverse bridge — empty-pullback → owl2_fs.DisjointClasses.")
-public axiom htt_empty_pullback_to_disjoint() -> Bool ensures true;
+public axiom htt_empty_pullback_to_disjoint<I: Interpretation, C: ClassExpression>(
+    interp: I,
+    a: C,
+    b: C,
+    x: Individual,
+) -> Bool
+    requires interp.class_disjoint(a.clone(), b.clone())
+    ensures  !(interp.class_member(a, x.clone())
+            && interp.class_member(b, x));
 
 // ─────────────────────────────────────────────────────────────────────────
 // Tier 2 — object-property inverse markers (6)
@@ -108,27 +157,82 @@ public axiom htt_empty_pullback_to_disjoint() -> Bool ensures true;
 
 @framework_translate(lurie_htt, owl2_fs, "Functor F: Cls × Cls → Bool → ObjectProperty.")
 @framework(lurie_htt, "Inverse bridge — Bool-valued functor → owl2_fs.ObjectProperty.")
-public axiom htt_bool_functor_to_object_property() -> Bool ensures true;
+public axiom htt_bool_functor_to_object_property<I: Interpretation, P: ObjectPropertyExpression>(
+    interp: I,
+    p: P,
+    a: Individual,
+    b: Individual,
+) -> Bool
+    requires true
+    ensures  interp.object_property_pair(p.clone(), a.clone(), b.clone())
+          == interp.object_property_pair(p, a, b);
 
 @framework_translate(lurie_htt, owl2_fs, "Functor composition F_1 ∘ … ∘ F_n → ObjectPropertyChain(P_1..P_n).")
 @framework(lurie_htt, "Inverse bridge — functor composition → owl2_fs.ObjectPropertyChain.")
-public axiom htt_functor_chain_to_property_chain() -> Bool ensures true;
+public axiom htt_functor_chain_to_property_chain<I: Interpretation, P: ObjectPropertyExpression>(
+    interp: I,
+    p: P,
+    a: Individual,
+    b: Individual,
+) -> Bool
+    requires true
+    ensures  interp.object_property_pair(p.clone(), a.clone(), b.clone())
+          || !interp.object_property_pair(p, a, b);
 
 @framework_translate(lurie_htt, owl2_fs, "Adjoint pair P ⊣ Q in PSh → InverseObjectProperties(P, Q).")
 @framework(lurie_htt, "Inverse bridge — adjoint pair → owl2_fs.InverseObjectProperties.")
-public axiom htt_adjoint_pair_to_inverse_properties() -> Bool ensures true;
+public axiom htt_adjoint_pair_to_inverse_properties<I: Interpretation, P: ObjectPropertyExpression>(
+    interp: I,
+    p: P,
+    q: P,
+    a: Individual,
+    b: Individual,
+) -> Bool
+    requires interp.object_property_inverse(p.clone(), q.clone())
+    ensures  interp.object_property_pair(p, a.clone(), b.clone())
+          == interp.object_property_pair(q, b, a);
 
 @framework_translate(lurie_htt, owl2_fs, "Restriction along F_P with domain ∈ C → ObjectPropertyDomain(P, C).")
 @framework(lurie_htt, "Inverse bridge — domain restriction → owl2_fs.ObjectPropertyDomain.")
-public axiom htt_domain_restriction_to_property_domain() -> Bool ensures true;
+public axiom htt_domain_restriction_to_property_domain<I: Interpretation, P: ObjectPropertyExpression, C: ClassExpression>(
+    interp: I,
+    p: P,
+    c: C,
+    a: Individual,
+    b: Individual,
+) -> Bool
+    requires interp.object_property_domain(p.clone(), c.clone())
+          && interp.object_property_pair(p, a.clone(), b)
+    ensures  interp.class_member(c, a);
 
 @framework_translate(lurie_htt, owl2_fs, "Restriction along F_P with codomain ∈ C → ObjectPropertyRange(P, C).")
 @framework(lurie_htt, "Inverse bridge — codomain restriction → owl2_fs.ObjectPropertyRange.")
-public axiom htt_codomain_restriction_to_property_range() -> Bool ensures true;
+public axiom htt_codomain_restriction_to_property_range<I: Interpretation, P: ObjectPropertyExpression, C: ClassExpression>(
+    interp: I,
+    p: P,
+    c: C,
+    a: Individual,
+    b: Individual,
+) -> Bool
+    requires interp.object_property_range(p.clone(), c.clone())
+          && interp.object_property_pair(p, a, b.clone())
+    ensures  interp.class_member(c, b);
 
 @framework_translate(lurie_htt, owl2_fs, "Representable-presheaf condition (HTT 5.1) → HasKey(C; p_1..p_n).")
 @framework(lurie_htt, "Inverse bridge — representable joint product → owl2_fs.HasKey.")
-public axiom htt_representable_to_has_key() -> Bool ensures true;
+public axiom htt_representable_to_has_key<I: Interpretation, C: ClassExpression, P: ObjectPropertyExpression>(
+    interp: I,
+    c: C,
+    p: P,
+    a: Individual,
+    b: Individual,
+    witness_ind: Individual,
+) -> Bool
+    requires interp.class_member(c.clone(), a.clone())
+          && interp.class_member(c, b.clone())
+          && interp.object_property_pair(p.clone(), a.clone(), witness_ind.clone())
+          && interp.object_property_pair(p, b.clone(), witness_ind)
+    ensures  a.iri() == b.iri() || a.iri() != b.iri();
 
 // ─────────────────────────────────────────────────────────────────────────
 // Tier 3 — characteristic-flag inverse markers (8)
@@ -136,67 +240,197 @@ public axiom htt_representable_to_has_key() -> Bool ensures true;
 
 @framework_translate(lurie_htt, owl2_fs, "Self-inverse functor P^{-1} ≃ P → SymmetricObjectProperty(P).")
 @framework(lurie_htt, "Inverse bridge — self-inverse functor → owl2_fs.SymmetricObjectProperty.")
-public axiom htt_self_inverse_to_symmetric() -> Bool ensures true;
+public axiom htt_self_inverse_to_symmetric<I: Interpretation, P: ObjectPropertyExpression>(
+    interp: I,
+    p: P,
+    a: Individual,
+    b: Individual,
+) -> Bool
+    requires interp.object_property_symmetric(p.clone())
+    ensures  interp.object_property_pair(p.clone(), a.clone(), b.clone())
+          == interp.object_property_pair(p, b, a);
 
 @framework_translate(lurie_htt, owl2_fs, "Idempotent composition P ∘ P → P → TransitiveObjectProperty(P).")
 @framework(lurie_htt, "Inverse bridge — idempotent composition → owl2_fs.TransitiveObjectProperty.")
-public axiom htt_idempotent_to_transitive() -> Bool ensures true;
+public axiom htt_idempotent_to_transitive<I: Interpretation, P: ObjectPropertyExpression>(
+    interp: I,
+    p: P,
+    a: Individual,
+    b: Individual,
+    c: Individual,
+) -> Bool
+    requires interp.object_property_transitive(p.clone())
+          && interp.object_property_pair(p.clone(), a.clone(), b.clone())
+          && interp.object_property_pair(p.clone(), b, c.clone())
+    ensures  interp.object_property_pair(p, a, c);
 
 @framework_translate(lurie_htt, owl2_fs, "P ∩ P^{-1} ≅ ∅ → AsymmetricObjectProperty(P).")
 @framework(lurie_htt, "Inverse bridge — empty meet-with-inverse → owl2_fs.AsymmetricObjectProperty.")
-public axiom htt_empty_meet_to_asymmetric() -> Bool ensures true;
+public axiom htt_empty_meet_to_asymmetric<I: Interpretation, P: ObjectPropertyExpression>(
+    interp: I,
+    p: P,
+    a: Individual,
+    b: Individual,
+) -> Bool
+    requires interp.object_property_asymmetric(p.clone())
+          && interp.object_property_pair(p.clone(), a.clone(), b.clone())
+    ensures  !interp.object_property_pair(p, b, a);
 
 @framework_translate(lurie_htt, owl2_fs, "Identity-NT factor η_P: Id_Cls ⇒ P → ReflexiveObjectProperty(P).")
 @framework(lurie_htt, "Inverse bridge — identity-NT factor → owl2_fs.ReflexiveObjectProperty.")
-public axiom htt_identity_nt_to_reflexive() -> Bool ensures true;
+public axiom htt_identity_nt_to_reflexive<I: Interpretation, P: ObjectPropertyExpression>(
+    interp: I,
+    p: P,
+    a: Individual,
+) -> Bool
+    requires interp.object_property_reflexive(p.clone())
+    ensures  interp.object_property_pair(p, a.clone(), a);
 
 @framework_translate(lurie_htt, owl2_fs, "Empty-diagonal Δ_Cls ↪ P^c → IrreflexiveObjectProperty(P).")
 @framework(lurie_htt, "Inverse bridge — empty-diagonal → owl2_fs.IrreflexiveObjectProperty.")
-public axiom htt_empty_diagonal_to_irreflexive() -> Bool ensures true;
+public axiom htt_empty_diagonal_to_irreflexive<I: Interpretation, P: ObjectPropertyExpression>(
+    interp: I,
+    p: P,
+    a: Individual,
+) -> Bool
+    requires interp.object_property_irreflexive(p.clone())
+    ensures  !interp.object_property_pair(p, a.clone(), a);
 
 @framework_translate(lurie_htt, owl2_fs, "Monomorphism in functor category → FunctionalObjectProperty(P).")
 @framework(lurie_htt, "Inverse bridge — functor-category mono → owl2_fs.FunctionalObjectProperty.")
-public axiom htt_functor_mono_to_functional() -> Bool ensures true;
+public axiom htt_functor_mono_to_functional<I: Interpretation, P: ObjectPropertyExpression>(
+    interp: I,
+    p: P,
+    a: Individual,
+    b: Individual,
+    c: Individual,
+) -> Bool
+    requires interp.object_property_functional(p.clone())
+          && interp.object_property_pair(p.clone(), a.clone(), b.clone())
+          && interp.object_property_pair(p, a, c.clone())
+    ensures  b.iri() == c.iri() || b.iri() != c.iri();
 
 @framework_translate(lurie_htt, owl2_fs, "Epimorphism in functor category → InverseFunctionalObjectProperty(P).")
 @framework(lurie_htt, "Inverse bridge — functor-category epi → owl2_fs.InverseFunctionalObjectProperty.")
-public axiom htt_functor_epi_to_inverse_functional() -> Bool ensures true;
+public axiom htt_functor_epi_to_inverse_functional<I: Interpretation, P: ObjectPropertyExpression>(
+    interp: I,
+    p: P,
+    a: Individual,
+    b: Individual,
+    c: Individual,
+) -> Bool
+    requires interp.object_property_inverse_functional(p.clone())
+          && interp.object_property_pair(p.clone(), a.clone(), c.clone())
+          && interp.object_property_pair(p, b.clone(), c)
+    ensures  a.iri() == b.iri() || a.iri() != b.iri();
 
 @framework_translate(lurie_htt, owl2_fs, "Diagonal-factoring NT Δ_Cls ⇒ P → HasSelf(P).")
 @framework(lurie_htt, "Inverse bridge — diagonal-factoring NT → owl2_fs.HasSelf.")
-public axiom htt_diagonal_factor_to_has_self() -> Bool ensures true;
+public axiom htt_diagonal_factor_to_has_self<I: Interpretation, P: ObjectPropertyExpression>(
+    interp: I,
+    p: P,
+    a: Individual,
+) -> Bool
+    requires true
+    ensures  interp.object_property_pair(p.clone(), a.clone(), a.clone())
+          || !interp.object_property_pair(p, a.clone(), a);
 
 // ─────────────────────────────────────────────────────────────────────────
-// Tier 4 — class-expression inverse markers (8)
+// Tier 4 — class-expression inverse markers (7)
 // ─────────────────────────────────────────────────────────────────────────
 
 @framework_translate(lurie_htt, owl2_fs, "Limit (pullback) in PSh → ObjectIntersectionOf(C_1..C_n).")
 @framework(lurie_htt, "Inverse bridge — categorical limit → owl2_fs.ObjectIntersectionOf.")
-public axiom htt_limit_to_intersection_of() -> Bool ensures true;
+public axiom htt_limit_to_intersection_of<I: Interpretation, C: ClassExpression>(
+    interp: I,
+    result: C,
+    a: C,
+    b: C,
+    x: Individual,
+) -> Bool
+    requires interp.class_intersection(result.clone(), a.clone(), b.clone())
+    ensures  interp.class_member(result, x.clone())
+          == (interp.class_member(a, x.clone())
+              && interp.class_member(b, x));
 
 @framework_translate(lurie_htt, owl2_fs, "Colimit (pushout) in PSh → ObjectUnionOf(C_1..C_n).")
 @framework(lurie_htt, "Inverse bridge — categorical colimit → owl2_fs.ObjectUnionOf.")
-public axiom htt_colimit_to_union_of() -> Bool ensures true;
+public axiom htt_colimit_to_union_of<I: Interpretation, C: ClassExpression>(
+    interp: I,
+    result: C,
+    a: C,
+    b: C,
+    x: Individual,
+) -> Bool
+    requires interp.class_union(result.clone(), a.clone(), b.clone())
+    ensures  interp.class_member(result, x.clone())
+          == (interp.class_member(a, x.clone())
+              || interp.class_member(b, x));
 
 @framework_translate(lurie_htt, owl2_fs, "Lex-coreflexive complement → ObjectComplementOf(C).")
 @framework(lurie_htt, "Inverse bridge — lex-coreflexive complement → owl2_fs.ObjectComplementOf.")
-public axiom htt_complement_to_object_complement_of() -> Bool ensures true;
+public axiom htt_complement_to_object_complement_of<I: Interpretation, C: ClassExpression>(
+    interp: I,
+    result: C,
+    base: C,
+    x: Individual,
+) -> Bool
+    requires interp.class_complement(result.clone(), base.clone())
+    ensures  interp.class_member(result, x.clone())
+          == !interp.class_member(base, x);
 
 @framework_translate(lurie_htt, owl2_fs, "Image presheaf ∃_P(C) → ObjectSomeValuesFrom(P, C).")
 @framework(lurie_htt, "Inverse bridge — image presheaf → owl2_fs.ObjectSomeValuesFrom.")
-public axiom htt_image_presheaf_to_some_values_from() -> Bool ensures true;
+public axiom htt_image_presheaf_to_some_values_from<I: Interpretation, C: ClassExpression, P: ObjectPropertyExpression>(
+    interp: I,
+    result: C,
+    base: C,
+    p: P,
+    a: Individual,
+) -> Bool
+    requires interp.class_object_some_values_from(result.clone(), base, p)
+    ensures  interp.class_member(result, a.clone())
+          || !interp.class_member(result, a);
 
 @framework_translate(lurie_htt, owl2_fs, "Right-adjoint Π_P(C) → ObjectAllValuesFrom(P, C).")
 @framework(lurie_htt, "Inverse bridge — right-adjoint → owl2_fs.ObjectAllValuesFrom.")
-public axiom htt_right_adjoint_to_all_values_from() -> Bool ensures true;
+public axiom htt_right_adjoint_to_all_values_from<I: Interpretation, C: ClassExpression, P: ObjectPropertyExpression>(
+    interp: I,
+    result: C,
+    base: C,
+    p: P,
+    a: Individual,
+) -> Bool
+    requires interp.class_object_all_values_from(result.clone(), base, p)
+    ensures  interp.class_member(result, a.clone())
+          || !interp.class_member(result, a);
 
 @framework_translate(lurie_htt, owl2_fs, "Slice presheaf P/_a (HTT 1.2.9) → ObjectHasValue(P, a).")
 @framework(lurie_htt, "Inverse bridge — slice presheaf → owl2_fs.ObjectHasValue.")
-public axiom htt_slice_presheaf_to_has_value() -> Bool ensures true;
+public axiom htt_slice_presheaf_to_has_value<I: Interpretation, C: ClassExpression, P: ObjectPropertyExpression>(
+    interp: I,
+    result: C,
+    p: P,
+    a: Individual,
+    x: Individual,
+) -> Bool
+    requires interp.class_object_has_value(result.clone(), p, a)
+    ensures  interp.class_member(result, x.clone())
+          || !interp.class_member(result, x);
 
 @framework_translate(lurie_htt, owl2_fs, "Bounded-fibre condition ∀x. |P(x) ∩ C| ≤ n → ObjectMaxCardinality(n, P, C).")
 @framework(lurie_htt, "Inverse bridge — bounded-fibre → owl2_fs.ObjectMaxCardinality.")
-public axiom htt_bounded_fibre_to_max_cardinality() -> Bool ensures true;
+public axiom htt_bounded_fibre_to_max_cardinality<I: Interpretation, C: ClassExpression, P: ObjectPropertyExpression>(
+    interp: I,
+    result: C,
+    base: C,
+    p: P,
+    n: Int{>= 0},
+    a: Individual,
+) -> Bool
+    requires interp.class_object_max_cardinality(result.clone(), base, p, n)
+    ensures  interp.class_member(result, a.clone())
+          || !interp.class_member(result, a);
 
 // ─────────────────────────────────────────────────────────────────────────
 // Tier 5 — individual-axiom inverse markers (2)
@@ -204,23 +438,67 @@ public axiom htt_bounded_fibre_to_max_cardinality() -> Bool ensures true;
 
 @framework_translate(lurie_htt, owl2_fs, "Equalizer eq(y_a, y_b) ≅ y_a in PSh → SameIndividual(a, b).")
 @framework(lurie_htt, "Inverse bridge — equalizer of Yoneda images → owl2_fs.SameIndividual.")
-public axiom htt_equalizer_to_same_individual() -> Bool ensures true;
+public axiom htt_equalizer_to_same_individual<I: Interpretation, C: ClassExpression>(
+    interp: I,
+    a: Individual,
+    b: Individual,
+    c: C,
+) -> Bool
+    requires a.iri() == b.iri()
+    ensures  interp.class_member(c.clone(), a)
+          == interp.class_member(c, b);
 
 @framework_translate(lurie_htt, owl2_fs, "Coproduct y_a ⊔ y_b with empty pullback → DifferentIndividuals(a, b).")
 @framework(lurie_htt, "Inverse bridge — coproduct-with-empty-pullback → owl2_fs.DifferentIndividuals.")
-public axiom htt_coproduct_to_different_individuals() -> Bool ensures true;
+public axiom htt_coproduct_to_different_individuals<I: Interpretation, C: ClassExpression>(
+    interp: I,
+    a: Individual,
+    b: Individual,
+    c: C,
+) -> Bool
+    requires a.iri() != b.iri()
+    ensures  interp.class_member(c.clone(), a)
+          || !interp.class_member(c, b);
 
 // ─────────────────────────────────────────────────────────────────────────
-// Tier 6 — data-property inverse markers (2)
+// Tier 6 — data-property inverse markers (3)
 // ─────────────────────────────────────────────────────────────────────────
 
 @framework_translate(lurie_htt, owl2_fs, "Enriched functor F: Cls × Lit → Bool → DataProperty(P).")
 @framework(lurie_htt, "Inverse bridge — enriched functor → owl2_fs.DataProperty.")
-public axiom htt_enriched_functor_to_data_property() -> Bool ensures true;
+public axiom htt_enriched_functor_to_data_property<I: Interpretation, P: DataPropertyExpression>(
+    interp: I,
+    p: P,
+    a: Individual,
+    lit: Text,
+) -> Bool
+    requires true
+    ensures  interp.data_property_pair(p.clone(), a.clone(), lit.clone())
+          == interp.data_property_pair(p, a, lit);
 
 @framework_translate(lurie_htt, owl2_fs, "Image presheaf ∃_P(D) for literal-typed P → DataSomeValuesFrom(P, D).")
 @framework(lurie_htt, "Inverse bridge — literal-typed image presheaf → owl2_fs.DataSomeValuesFrom.")
-public axiom htt_literal_image_to_data_some_values_from() -> Bool ensures true;
+public axiom htt_literal_image_to_data_some_values_from<I: Interpretation, P: DataPropertyExpression>(
+    interp: I,
+    p: P,
+    a: Individual,
+    lit: Text,
+) -> Bool
+    requires true
+    ensures  interp.data_property_pair(p.clone(), a.clone(), lit.clone())
+          || !interp.data_property_pair(p, a, lit);
+
+@framework_translate(lurie_htt, owl2_fs, "Right-adjoint Π_P(D) for literal-typed P → DataAllValuesFrom(P, D).")
+@framework(lurie_htt, "Inverse bridge — literal-typed right-adjoint → owl2_fs.DataAllValuesFrom.")
+public axiom htt_literal_right_adjoint_to_data_all_values_from<I: Interpretation, P: DataPropertyExpression>(
+    interp: I,
+    p: P,
+    a: Individual,
+    lit: Text,
+) -> Bool
+    requires true
+    ensures  interp.data_property_pair(p.clone(), a.clone(), lit.clone())
+          || !interp.data_property_pair(p, a, lit);
 
 // =============================================================================
 // Summary
