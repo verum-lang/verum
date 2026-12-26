@@ -58,6 +58,7 @@ HTML_ANCHOR_ID = re.compile(r"""<a\b[^>]*\bid=(?:"([^"]+)"|'([^']+)')""", re.I)
 # [text](target#anchor) — target may be empty (same-page link).
 LINK = re.compile(r"\]\(([^)\s]*?)#([^)\s]+)\)")
 CODE_FENCE = re.compile(r"^(`{3,})[^\n]*\n.*?\n\1[ \t]*$", re.M | re.S)
+INLINE_CODE = re.compile(r"(`+)([^`\n]*?)\1")
 LOCALE_DOCS_PREFIX = re.compile(r"^/([a-z]{2}(?:-[a-z]{2})?)/docs/")
 
 
@@ -129,6 +130,7 @@ def scan_tree(docs_root: Path) -> tuple[int, list[tuple[str, int, str]]]:
     for src in sorted(docs_root.rglob("*.md")):
         text = src.read_text(errors="ignore")
         body = CODE_FENCE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+        body = INLINE_CODE.sub(lambda m: "\n" * m.group(0).count("\n"), body)
         for m in LINK.finditer(body):
             target, anchor = m.group(1), m.group(2)
             dest = resolve(src, target, docs_root)
@@ -231,8 +233,8 @@ def main() -> int:
             page.write_text(
                 "# Display + Debug + Eq\n\n"
                 "## <a id=\"explicit-anchor\"></a>Anchored section {#custom-id}\n\n"
-                "See [top](#display-debug-eq), [html](#explicit-anchor), "
-                "and [custom](#custom-id).\n\n"
+                "See [top](#display-debug-eq), [`html`](#explicit-anchor), "
+                "and [custom](#custom-id), not `[Type](#Type)`.\n\n"
                 "````markdown\n"
                 "[sample](#inside-four-tick-fence)\n"
                 "````\n",
