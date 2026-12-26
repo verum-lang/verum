@@ -1,9 +1,9 @@
 # GST V0 replay qualification
 
 Run from the Verum checkout with Python 3.11 or newer. The offline tests
-exercise the validator with wire doubles. The second command needs the GST
-Git object database and the reviewed macOS arm64 binaries. Set `GST` to the
-GST checkout and `BIN` to the directory containing both executables.
+exercise the validators with wire doubles. Live checks need the GST Git
+object database and the reviewed macOS arm64 binaries. Set `GST` to the
+GST checkout and `BIN` to the directory containing the pinned executables.
 
 ```sh
 python3 -B scripts/ci/tests/test_check_gst_replay.py
@@ -11,7 +11,7 @@ python3 -B scripts/gst/check_replay.py "$GST" "$BIN/verum-source-replay"
 ```
 
 The command reads blobs at GST
-`279c56f8a410b6dffebd0e93d9bed243ab52bd25ad6cda011e131b0407010608`.
+`7b1d5d703d13322bfe841c62e3631bea93633962c463b0802e957314442b6ffb`.
 It ignores working tree edits and Git replacement objects. The Verum job
 in `canon/replay-lock.json` binds the Pi/Id sources and expected answers.
 The finite fixtures come from the same revision of
@@ -32,22 +32,75 @@ The command checks both file digests before and after replay.
 The GST consumer reported `inconclusive / checker_identity_mismatch` when
 mixing this source worker with its embedded `verum_proof` revision
 `4e9f7c3f23d1b74fa25d945602162d1c8ee127a2`. Keep the two installed
-executables together. This check only qualifies the identified artifacts.
-It does not establish a reproducible source revision for them or run Noesis.
+executables together. No source revision has been established for the
+original pair. A mismatched executable produces `incompatible_toolchain`
+on stderr, a nonzero exit and no successful qualification.
+
+## Checking a candidate before changing the pin
+
+Set `CANDIDATE` to a directory containing both reviewed candidate binaries.
+Select the corresponding label explicitly. The installed GST policy remains
+the default. Substituting the other candidate's native binary fails even
+when their checker identities are identical.
+
+```sh
+python3 -B scripts/gst/check_replay.py "$GST" "$CANDIDATE/verum-source-replay" --candidate T6295
+```
+
+| Candidate | Artifact | SHA-256 |
+| --- | --- | --- |
+| T6278 | verum-source-replay | `c2add3e4cbc0b2b3843a622719a9cd350ee425368177fe5033e8ea41074ecb79` |
+| T6278 | verum-proof | `42f114e5007a74ebe5c3396841e1dce97f004db2fffa49097ecca2d3f626f8fe` |
+| T6295 | verum-source-replay | `73ec05a08d175c4f68fab64b64957fe8c0ca10239bfc3afe337765c6b66386a8` |
+| T6295 | verum-proof | `faa4aa7f202a7ba65bf00f0abdddd95ba1830ea695125318871ed7116f47937b` |
+
+T6278 uses Verum `525be1b24ae0ee01680b28545d41c13ed08ef249`.
+T6295 was built from `14c895bcdcb8e5022434ec0ec063fff7979e676c` with
+the three scoped proof source files in the manifest whose SHA-256 is
+`4976c0b2676d76e6593eb6bd7ae2709fddb628189e708b7c944c82e9986b7d5d`.
+The three source blobs match commit
+`1c2555ed610be533c57f981fad60321ef9cb1929`. To reproduce this source
+comparison on macOS, run the following from the Verum root.
+
+```sh
+for file in scoped.rs scoped/structured.rs scoped/tactics.rs; do
+  source_file="crates/verum_source_proof/src/$file"
+  git --no-replace-objects cat-file blob "1c2555ed610be533c57f981fad60321ef9cb1929:$source_file" |
+    shasum -a 256 | sed "s|  -$|  $source_file|"
+done | shasum -a 256
+```
+
+This comparison covers those three files only. It does not establish a
+byte-reproducible rebuild of the two executable artifacts.
+Their shared native checker is
+`53c3974f777420cffe589713fac26db4bf989c2329253b9a49088117f33d3869`.
+The validator checks the pinned elaborator and checker before replacing
+only their reviewed identity fields with the candidate values. Every other
+field must remain equal, including terms and auxiliary evidence.
+
+Candidate success prints `verum-gst-qualification/2` with both policies
+and `matches_gst_pin: false`. For each direct request the validator sends
+the same bytes to `--supervised`, including `--check-requires` for finite
+contracts. It checks the `verum-source-supervised/1` envelope against the
+exact request hash, mode, identities, installed and requested limits,
+outcome, diagnostic and full direct report. An unknown profile must be
+refused before launch, with no child output or installed limits.
 
 ## Reading the result
 
-Success prints one `verum-gst-qualification/1` JSON object. A refused
+The pinned check prints one `verum-gst-qualification/1` JSON object. A refused
 control is expected. Any disagreement, timeout, signal or incomplete reply
 fails the command without emitting a successful qualification.
 
-* The 22 direct source reports must match the reviewed JSON fixtures,
-  including byte spans, context and elaborator. Ten Pi/Id proofs pass and
-  ten mutations fail with `ill_typed_source`. The two finite requests use
+* All 68 direct source reports must match the reviewed JSON fixtures,
+  including byte spans, context and expected elaborator. Thirty-three Pi/Id
+  proofs pass and 33 mutations fail with `ill_typed_source`. These include
+  `exact_profile`, `matrix_obstruction`, `point_diagonal` and
+  `dialogue_transport`. The two finite requests use
   `--check-requires`. The first verifies and the second fails with
   `type_mismatch`.
 * Each verified conclusion and telescope must reconstruct the exact closed
-  statement. The ordinary `verum-proof` command then replays 11 primary
+  statement. The ordinary `verum-proof` command then replays 34 primary
   judgments, one precondition witness and one counterexample. Accepting
   that counterexample leaves its source contract rejected.
 * The validator compares each native receipt with the requested policy
@@ -60,8 +113,41 @@ fails the command without emitting a successful qualification.
 
 Request and report digests cover the bytes sent and received. The statement
 digest covers compact JSON in the submitted field order. Direct source
-reports contain `worker: null` in their embedded native results. Only the
-separate native replays provide supervisor receipts. Source supervision,
-independent AST extraction, transitive imports, used axioms and authenticated
-provenance remain open under T6156. The report carries no authority beyond
-this fixture set.
+reports contain `worker: null` in their embedded native results. A source
+supervisor receipt does not cover the separate native subprocess.
+
+## Local Noesis exchange
+
+Set `NOESIS` to a trusted local CLI. The following commands use a fresh
+embedded store and a temporary five-field toolchain policy. They never
+replace the GST policy, publish data or contact a remote service.
+
+```sh
+python3 -B scripts/gst/check_noesis.py "$GST" "$BIN/verum-source-replay" "$NOESIS"
+python3 -B scripts/gst/check_noesis.py "$GST" "$CANDIDATE/verum-source-replay" "$NOESIS" --candidate T6295
+```
+
+The exchange checks a mismatched policy before interpreting any success
+as compatible. It binds each `noesis/1` draft to the corpus, object,
+candidate revision and hash of the exact submitted source request. Both
+the elaboration and formal verdict must match the fixture. An admissible
+draft can contain a rejected proof. The finite precondition witness and
+counterexample each require a separate supervised native receipt.
+Noesis can reorder JSON fields and omit null worker fields. The validator
+checks every decoded value and verifies auxiliary hashes in the original
+producer's field order. The output identifies the Noesis executable by hash.
+Compare each case's `subject.blob`, `status` and `roles` with
+`request_sha256`, `status` and the keys of `supervised_native` in the
+qualification for the same pair. The local reference Noesis CLI had SHA-256
+`06c1c6e68960903532c94998a1bb09b2319fa30c0bbf9d62743d72b837c75d1d`.
+All 68 draft bindings matched for both the installed pair and T6295 using
+its temporary policy. The original policy refused T6295.
+
+Noesis uses direct source replay and the installed native supervisor.
+Its embedded process adapter at `4e9f7c3f` has a 64 KiB response ceiling.
+The candidate source supervisor requests 4 MiB. This exchange tests
+only the reviewed drafts, not adoption of the new envelope, durable
+storage or arbitrary larger replies. Require separate review of the
+consumer decoder, release artifacts and fixture identity changes before
+updating the GST pin. Independent AST extraction, import and axiom closure,
+source alignment and authenticated provenance remain open under T6156.

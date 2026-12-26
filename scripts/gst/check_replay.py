@@ -1,6 +1,7 @@
 """Qualify the reviewed GST V0 source/native pair on the actual wire vectors."""
 
 import argparse
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -11,7 +12,7 @@ import tempfile
 
 
 # This revision binds the policy, request sources, mutation sites and answers.
-GST = "279c56f8a410b6dffebd0e93d9bed243ab52bd25ad6cda011e131b0407010608"
+GST = "7b1d5d703d13322bfe841c62e3631bea93633962c463b0802e957314442b6ffb"
 # The mutation sites are data. Do not import or execute a corpus checkout.
 MUTATIONS = {
     "factor_through_observed_class": ("rewrite(left_unit); exact(functorial);", "exact(functorial);"),
@@ -24,6 +25,29 @@ MUTATIONS = {
     "forced_label": ("rewrite(corrected); rewrite(corrected);", "rewrite(corrected);"),
     "balance_excess": ("rewrite(inverse);", ""),
     "reflect_pasting": ("rewrite(pasted);", ""),
+    "transport_exact_depth": ("reflect(x, j, w)", "hit"),
+    "joint_minimum": ("project(a, j, w)", "project(a, d, hit)"),
+    "role_exclusion": ("cover(a, required)", "required"),
+    "union_excludes_l2": ("minimal(n, out, w)", "minimal(n, out, hit)"),
+    "singleton_obstruction": ("one(f(i), g(i))", "one(f(i), f(i))"),
+    "empty_not_representable": ("eliminate(out, compare(a, ident(a)))", "eliminate(out, ident(a))"),
+    "rank_path": ("smaller(b, c, e)", "smaller(a, c, e)"),
+    "rank_prefix": ("bound(next(rank(f(z))),", "bound(rank(f(z)),"),
+    "interval_endpoints": ("upper(v, a, ok, cover(a, required))", "upper(lo, a, ok, cover(a, required))"),
+    "separated_endpoints": ("take(lo, hi, low,", "take(lo, lo, low,"),
+    "mixing_fails": ("identify(c, u, v)", "identify(c, u, u)"),
+    "finite_log": ("trans(n, i, j, past, step)", "trans(n, j, i, past, step)"),
+    "matrix_obstruction": ("inj(i, j, same)", "inj(i, i, same)"),
+    "bounded_inclusions": ("strict(n, r, fit(n, early))", "strict(k, r, fit(n, early))"),
+    "inclusion_at_limit": ("strict(n, r, all(n))", "strict(n, r, all(next(n)))"),
+    "first_function": ("strip(g(z), n, z, all(z), early)", "strip(g(z), n, z, all(next(z)), early)"),
+    "escaping_arrow": ("rewrite(agree(n));", ""),
+    "point_diagonal": ("copy(a), step", "@builtin_refl(d(a)), step"),
+    "exact_profile": ("include(s, a, w, k)", "include(r, a, w, k)"),
+    "exact_bounds": ("inc(a, low(a, w))", "inc(a, w)"),
+    "no_finite_tail": ("ci, cj, ij", "ci, ci, ij"),
+    "split_iff_em": ("apart(na, nb)", "apart(na, na)"),
+    "dialogue_transport": ("mono(rank(x), b, ih)", "mono(rank(y), b, ih)"),
 }
 PI = "verum-source-pi-id/1"
 FINITE = "verum-source-finite/1"
@@ -32,6 +56,23 @@ ADMISSION = dict(max_bytes=1048576, max_nodes=65536, max_depth=128)
 PROCESS = dict(wall_time_ms=5000, cpu_seconds=3, memory_bytes=536870912,
                stack_bytes=16777216, output_bytes=65536)
 EXIT = dict(accepted=0, rejected=1, unsupported=2, resource_exhausted=3, inconclusive=4)
+SOURCE_PROCESS = dict(PROCESS, output_bytes=4 * 1024 * 1024)
+# Explicit opt-in artifacts. Equal checker identities do not make the binaries interchangeable.
+GST_ELABORATOR = "e35d1a02ee6605a21315e90f787baa87bc4bd6d198978de9eb29dcb43d6ffe3d"
+CANDIDATES = {
+    "T6278": dict(
+        source_sha256="c2add3e4cbc0b2b3843a622719a9cd350ee425368177fe5033e8ea41074ecb79",
+        native_sha256="42f114e5007a74ebe5c3396841e1dce97f004db2fffa49097ecca2d3f626f8fe",
+        checker="53c3974f777420cffe589713fac26db4bf989c2329253b9a49088117f33d3869",
+        elaborator="aed503003c55e55cadea8bb6be7fe7e0271d19bf18e101faa38e2f20ae31f1d6",
+    ),
+    "T6295": dict(
+        source_sha256="73ec05a08d175c4f68fab64b64957fe8c0ca10239bfc3afe337765c6b66386a8",
+        native_sha256="faa4aa7f202a7ba65bf00f0abdddd95ba1830ea695125318871ed7116f47937b",
+        checker="53c3974f777420cffe589713fac26db4bf989c2329253b9a49088117f33d3869",
+        elaborator="afdf3dc0b7154d69a7959518109ad46aa11bc69b15b71f6ef49198e5127681c2",
+    ),
+}
 
 
 def require(condition, message):
@@ -78,8 +119,38 @@ def verify_pair(source, policy):
     for path, key in ((source, "source_sha256"), (native, "native_sha256")):
         with path.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        require(digest == policy[key], f"incompatible {key}: {digest}")
+        require(digest == policy[key], f"incompatible_toolchain: {key} expected {policy[key]}, got {digest}")
     return native
+
+
+def toolchain(pinned, candidate):
+    if candidate is None:
+        return pinned
+    policy = CANDIDATES[candidate].copy()
+    del policy["elaborator"]
+    return dict(policy, schema="gst-verum-toolchain/1", profile=NATIVE)
+
+
+def reports(report):
+    """The native roles at the reviewed wire locations, without recursive field stripping."""
+    yield report
+    if report.get("implementation"):
+        yield report["implementation"]["requires_evidence"]
+    if report.get("counterexample"):
+        yield report["counterexample"]
+
+
+def expected_report(fixture, pinned, candidate):
+    expected = deepcopy(fixture)
+    same(expected["elaborator"], GST_ELABORATOR, "fixture elaborator")
+    if candidate:
+        expected["elaborator"] = CANDIDATES[candidate]["elaborator"]
+    for item in reports(expected):
+        if item["native"] is not None:
+            same(item["native"]["checker"], pinned["checker"], "fixture checker")
+            if candidate:
+                item["native"]["checker"] = CANDIDATES[candidate]["checker"]
+    return expected
 
 
 def vectors(root, policy):
@@ -87,7 +158,10 @@ def vectors(root, policy):
     job = lock["jobs"]["verum"]
     require(lock["schema"] == "gst-replay-lock/1" and job["checker"] == policy["source_sha256"]
             and job["binding"]["profile"] == PI
-            and set(job["observed"]) == set(MUTATIONS), "job/toolchain mismatch")
+            and job["observed"] == {k: ["accepted", "ill_typed_source"] for k in MUTATIONS},
+            "job/toolchain mismatch")
+    targets = [name for names in job["binding"]["targets"].values() for name in names]
+    require(sorted(targets) == sorted(MUTATIONS), "missing or duplicate replay target")
     inputs = {}
     for path, digest in job["binding"]["inputs"].items():
         inputs[path] = read(root, path)
@@ -216,23 +290,60 @@ def replay(native, checker, judgment, outcome="accepted", code=None, *, nodes=No
             "exit": status, "report_sha256": digest, "report": report}
 
 
-def qualify(root, source):
-    policy = decode(read(root, "canon/verum-toolchain.json"))
+def supervise_source(source, query, direct, candidate):
+    check_requires = query["profile"] == FINITE
+    command = [source, "--supervised"]
+    if check_requires:
+        command.append("--check-requires")
+    status, envelope, digest = invoke(command, query, SOURCE_PROCESS["output_bytes"])
+    check_source_receipt(status, envelope, query, direct, candidate)
+    return {"exit": status, "report_sha256": digest, "receipt": envelope}
+
+
+def check_source_receipt(status, envelope, query, direct, candidate):
+    """Compare the whole parent receipt, including its nested unmodified child report."""
+    require(status == 0, f"source supervisor exited {status}")
+    credentials = CANDIDATES[candidate]
+    supported = query["profile"] in (PI, FINITE)
+    if supported:
+        outcome = {"verified": "accepted", "rejected": "rejected"}[direct["status"]]
+        diagnostic = direct["diagnostic"]
+        installed = inherited_limits(SOURCE_PROCESS)
+    else:
+        # Unsupported profiles are refused by the parent before launch.
+        outcome, installed = "unsupported", None
+        diagnostic = dict(stage="profile", code="unsupported_profile", message="Unknown source profile.")
+    expected = dict(schema="verum-source-supervised/1", request_sha256=sha(encode(query)),
+                    check_requires=query["profile"] == FINITE, checker=credentials["checker"],
+                    elaborator=credentials["elaborator"], outcome=outcome, diagnostic=diagnostic,
+                    worker=dict(requested=dict(admission=ADMISSION, process=SOURCE_PROCESS),
+                                installed=installed),
+                    report=direct if supported else None)
+    same(envelope, expected, "supervised source receipt")
+
+
+def qualify(root, source, candidate=None):
+    pinned = decode(read(root, "canon/verum-toolchain.json"))
+    policy = toolchain(pinned, candidate)
     native = verify_pair(source, policy)
     checker = policy["checker"]
     cases = []
     sample = None
-    for query, expected, positive in vectors(root, policy):
+    for query, fixture, positive in vectors(root, pinned):
+        expected = expected_report(fixture, pinned, candidate)
         mode = "--worker" if query["profile"] == PI else "--check-requires"
         status, report, digest = invoke([source, mode], query, 4 * ADMISSION["max_bytes"])
         require(status == 0, f"source worker exited {status}")
         jobs = check_direct(query, report, expected, positive, checker)
+        supervision = supervise_source(source, query, report, candidate) if candidate else None
         cases.append({
             "request_sha256": sha(encode(query)), "source": report["source"], "mode": mode,
             "profile": query["profile"], "status": report["status"], "diagnostic": report["diagnostic"],
             "elaborator": report["elaborator"], "direct_report_sha256": digest,
             "supervised_native": {role: replay(native, checker, judgment) for role, judgment in jobs.items()},
         })
+        if supervision:
+            cases[-1]["supervised_source"] = supervision
         if sample is None and "primary" in jobs:
             sample = jobs["primary"]
             unknown = dict(query, profile="verum-source-pi-id/999")
@@ -254,19 +365,25 @@ def qualify(root, source):
         replay(native, checker, sample, "resource_exhausted", "structural_limit", nodes=1),
         replay(native, checker, sample, "resource_exhausted", "wall_limit", wall=0),
     ]
-    verify_pair(source, policy)
     source_control = {"request_sha256": sha(encode(unknown)), "report_sha256": digest, "report": unsupported}
-    return {"schema": "verum-gst-qualification/1", "toolchain": policy, "gst_commit": GST,
-            "source_mode": "direct", "cases": cases, "source_control": source_control, "native_controls": controls}
+    result = {"schema": "verum-gst-qualification/1", "toolchain": policy, "gst_commit": GST,
+              "source_mode": "direct", "cases": cases, "source_control": source_control, "native_controls": controls}
+    if candidate:
+        source_control["supervised_source"] = supervise_source(source, unknown, unsupported, candidate)
+        result.update(schema="verum-gst-qualification/2", source_mode="direct_and_supervised",
+                      candidate=candidate, pinned_toolchain=pinned, matches_gst_pin=policy == pinned)
+    verify_pair(source, policy)
+    return result
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("gst", type=Path, help="read-only GST checkout")
     cli.add_argument("source", type=Path, help="reviewed verum-source-replay beside verum-proof")
+    cli.add_argument("--candidate", choices=CANDIDATES, help="explicitly check a reviewed, unpinned pair")
     args = cli.parse_args()
     try:
-        result = qualify(args.gst, args.source.resolve(strict=True))
+        result = qualify(args.gst, args.source.resolve(strict=True), args.candidate)
     except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError) as error:
         sys.exit(f"GST replay qualification failed: {error}")
-    print(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=None if args.candidate else 2, allow_nan=False))
