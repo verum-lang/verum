@@ -1561,7 +1561,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                         .ok_or_else(|| LlvmLoweringError::internal("missing registered opcode expansion"))?;
                     let mut desc = func_desc.clone();
                     desc.register_count = body.register_count;
-                    self.lower_vbc_function(vbc_module, &VbcFunction::new(desc, body.instructions))?;
+                    self.lower_vbc_function(vbc_module, &mut VbcFunction::new(desc, body.instructions))?;
                     opcode_declarations.insert(func_desc.id);
                 }
                 continue;
@@ -1617,8 +1617,8 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     callable_defaults.push(func_desc);
                     continue;
                 }
-                let vbc_func = VbcFunction::new(func_desc.clone(), instructions.clone());
-                self.lower_vbc_function(vbc_module, &vbc_func)?;
+                let mut vbc_func = VbcFunction::new(func_desc.clone(), instructions.clone());
+                self.lower_vbc_function(vbc_module, &mut vbc_func)?;
                 if is_tracked {
                     let bb_count = self
                         .functions
@@ -1656,7 +1656,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             if let Some((id, inputs, places, target)) = self.callable_entries.get_mut().pending.pop() {
                 let desc = vbc_module.get_function(id).or_internal("checked callable body is absent")?;
                 let instructions = desc.instructions.as_ref().or_internal("checked callable instructions are absent")?;
-                self.lower_vbc_function_as(vbc_module, &VbcFunction::new(desc.clone(), instructions.clone()),
+                self.lower_vbc_function_as(vbc_module, &mut VbcFunction::new(desc.clone(), instructions.clone()),
                     Some(target), &inputs, &places)?;
                 continue;
             }
@@ -1679,7 +1679,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     .instructions
                     .clone()
                     .or_internal("default callable instructions are absent")?;
-                self.lower_vbc_function(vbc_module, &VbcFunction::new(desc.clone(), instructions))?;
+                self.lower_vbc_function(vbc_module, &mut VbcFunction::new(desc.clone(), instructions))?;
             }
         }
         if skipped_unreachable > 0 {
@@ -2828,14 +2828,14 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         Ok(())
     }
 
-    fn lower_vbc_function(&mut self, vbc_module: &VbcModule, vbc_func: &VbcFunction) -> Result<()> {
+    fn lower_vbc_function(&mut self, vbc_module: &VbcModule, vbc_func: &mut VbcFunction) -> Result<()> {
         self.lower_vbc_function_as(vbc_module, vbc_func, None, &[], &[])
     }
 
     fn lower_vbc_function_as(
         &mut self,
         vbc_module: &VbcModule,
-        vbc_func: &VbcFunction,
+        vbc_func: &mut VbcFunction,
         selected: Option<FunctionValue<'ctx>>,
         inputs: &[(verum_vbc::Reg, usize)],
         places: &[verum_vbc::Reg],
@@ -3183,6 +3183,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // decoded instruction offsets, including recovery and comparison branches.
         let flow = InstructionFlow::build(vbc_module, &vbc_func.instructions)?;
         flow.check_context_scopes(&vbc_func.instructions)?;
+        // CallR and Call have identical CFG edges. Resolve the private decoded
+        // copy before frame, ownership and physical argument analysis.
+        let bare_sites = flow.resolve_bare_calls(&ctx, &mut vbc_func.instructions)?;
         let mut field_inputs = super::array_storage::ContainerInputs::new();
         let field_body = vbc_module.get_function(vbc_func.descriptor.id).filter(|declaration| {
             vbc_func.instructions.len() <= instruction_flow::parameter_fields::LIMIT
@@ -4942,6 +4945,10 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             // Branches, cleanup and TryBegin bypass the ordinary instruction
             // lowerer. Count once here after dead-block filtering, before any
             // implementation can call another VBC function or transfer control.
+            if !bare_sites.is_empty() && bare_sites.contains(&instr_idx) {
+                // A raw call consumes a pending witness without applying it.
+                let _ = ctx.take_pending_call_witness();
+            }
             ctx.execution_counters.tick(&ctx, instr)?;
             ctx.scalar_input = scalar_inputs.get(&instr_idx).copied();
             let integer_inputs = integer_word_inputs.get(&instr_idx).copied().unwrap_or_default();

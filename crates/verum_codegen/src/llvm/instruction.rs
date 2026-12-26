@@ -7162,44 +7162,13 @@ fn lower_instruction_impl<'ctx>(
         // ====================================================================
         // Call Variants: CallR, CallG, CallV
         // ====================================================================
-        Instruction::CallR { dst, func, argc } => {
-            ctx.require_indirect_parameter_convention("CallR", *func)?;
-            // #24 CALLM-WITNESS-CONSUME-1 invariant: a pending call
-            // witness never survives past ANY call-family instruction —
-            // it belongs to the call it precedes.  CallR is dynamic
-            // (no static generic args to apply), so clear-only.
-            let _ = ctx.take_pending_call_witness();
-            // Indirect call through function pointer register
-            let func_ptr = as_ptr(ctx, ctx.get_register(func.0)?, "func_ptr")?;
-            let i64_type = ctx.types().i64_type();
-
-            // Arguments are in registers func.0+1 .. func.0+argc
-            // All coerced to i64 for uniform call ABI.
-            let mut arg_vals: Vec<BasicMetadataValueEnum> = Vec::new();
-            for i in 0..*argc {
-                let reg = func.0 + 1 + i as u16;
-                let val = ctx.get_register(reg)?;
-                let coerced = as_i64(ctx, val, &format!("callind_arg{}", i))?;
-                arg_vals.push(coerced.into());
-            }
-
-            // Build function type from arg count (all args are i64)
-            let param_types: Vec<BasicMetadataTypeEnum> =
-                arg_vals.iter().map(|_| i64_type.into()).collect();
-            let fn_type = i64_type.fn_type(&param_types, false);
-
-            let call_site = ctx
-                .builder()
-                .build_indirect_call(fn_type, func_ptr, &arg_vals, "callr_result")
-                .or_llvm_err()?;
-
-            if let Some(ret_val) = call_site.try_as_basic_value().basic() {
-                ctx.set_register(dst.0, ret_val);
-            } else {
-                ctx.set_register(dst.0, i64_type.const_int(0, false).into());
-            }
-            Ok(())
-        }
+        // Native module lowering resolves a proven bare reference to Call
+        // before register and ABI analysis. A standalone instruction has no
+        // reaching-definition proof and must never call a register as code.
+        Instruction::CallR { func, .. } => Err(LlvmLoweringError::unsupported(format!(
+            "CallR requires a proven bare function at VBC instruction {} (r{})",
+            ctx.current_vbc_instr_idx(), func.0,
+        ))),
 
         Instruction::CallG {
             dst,

@@ -47,7 +47,7 @@ fn record_copy(facts: &mut Declarations, pc: usize, dst: Reg, src: Reg) {
 /// Only a slot whose address has never been published is independent of
 /// writes in another frame. A callee can keep a reference across later
 /// assignments to the same slot.
-fn borrowed_slot(instruction: &I) -> Option<Reg> {
+pub(super) fn borrowed_slot(instruction: &I) -> Option<Reg> {
     match instruction {
         I::Ref { src, .. }
         | I::RefMut { src, .. }

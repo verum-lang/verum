@@ -1,6 +1,8 @@
 //! One bounded instruction-index graph for native block boundaries and reachability.
 //! TryBegin contributes its handler edge even when the throwing operation is an
 //! indirect call. This is conservative reachability, never proof that a call succeeds.
+#[path = "instruction_flow/bare_calls.rs"]
+mod bare_calls;
 #[path = "instruction_flow/callable.rs"]
 pub(super) mod callable;
 #[path = "instruction_flow/tables.rs"]
