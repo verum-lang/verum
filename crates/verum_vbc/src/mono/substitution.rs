@@ -222,10 +222,13 @@ fn validate_mapped_shape<'a>(
     ty: &'a TypeRef,
     mapping: ParameterMapping<'a>,
 ) -> Result<(), SubstitutionError> {
+    // Keep the top work item local. A unary path, including a simultaneous
+    // replacement, needs no backing storage. Siblings retain the same LIFO
+    // order and the same shared output budget as the current item.
+    let mut next = Some((ty, 0usize, 0u32, mapping));
     let mut pending = List::new();
-    pending.push((ty, 0usize, 0u32, mapping));
     let mut remaining = MAX_TYPE_REF_NODES;
-    while let Some((ty, depth, scope, mapping)) = pending.pop() {
+    while let Some((ty, depth, scope, mapping)) = next.take().or_else(|| pending.pop()) {
         if depth >= MAX_TYPE_REF_DEPTH {
             return Err(SubstitutionError::TypeDepthLimit);
         }
@@ -235,7 +238,7 @@ fn validate_mapped_shape<'a>(
                 .map_err(|_| SubstitutionError::ConstSequenceLimit)?;
         }
         if let Some(replacement) = mapping.replacement(ty, scope) {
-            pending.push((replacement, depth, 0, ParameterMapping::Lift(scope)));
+            next = Some((replacement, depth, 0, ParameterMapping::Lift(scope)));
             continue;
         }
         if let TypeRef::Generic(id) = ty
@@ -267,10 +270,10 @@ fn validate_mapped_shape<'a>(
             .ok_or(SubstitutionError::BinderDepthOverflow)?;
         let mut exceeded = false;
         ty.for_each_child(|child| {
-            if pending.len() >= remaining {
+            if pending.len() + usize::from(next.is_some()) >= remaining {
                 exceeded = true;
-            } else {
-                pending.push((child, depth + 1, scope, mapping));
+            } else if let Some(sibling) = next.replace((child, depth + 1, scope, mapping)) {
+                pending.push(sibling);
             }
         });
         if exceeded {
