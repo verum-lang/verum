@@ -1,0 +1,27 @@
+// @test: run
+// @tier: 0
+// @level: L2
+// @tags: shell, script, fs, read_dir, args
+// @expected-exit: 0
+// @description: read_dir iterates entries without stub/deref failures and script args_count() matches args().len() (T0916).
+
+mount core.io.fs.{read_dir};
+mount core.io.path.{Path};
+mount core.shell.script.{args, args_count, arg};
+
+fn main() {
+    let mut entries = 0;
+    let mut rd = read_dir(&Path.new(&"core/base")).unwrap();
+    while let Maybe.Some(_) = rd.next() {
+        entries += 1;
+    }
+    assert(entries > 10);
+
+    let argv = args();
+    assert_eq(args_count(), argv.len());
+    if argv.len() == 0 {
+        assert(arg(0) is Maybe.None);
+    } else {
+        assert_eq(arg(0), Maybe.Some(argv[0].clone()));
+    }
+}
