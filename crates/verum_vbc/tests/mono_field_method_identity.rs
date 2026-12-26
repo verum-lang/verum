@@ -3,13 +3,13 @@
 use verum_vbc::{
     bytecode::{decode_instructions, encode_instructions_with_fixup},
     codegen::{CodegenConfig, VbcCodegen},
-    instruction::Instruction as I,
+    instruction::{Instruction as I, Reg, RegRange},
     module::{FunctionId, VbcModule},
     mono::{InstantiationGraph, discover_call_instantiations, monomorphize_minimal},
     types::{TypeId, TypeRef},
 };
 
-fn source(nested: bool, borrowed: bool) -> VbcModule {
+fn source(nested: bool, borrowed: bool) -> String {
     let field = if nested { "Boxed<Item>" } else { "Item" };
     let value = if nested {
         "self.value.inner"
@@ -18,24 +18,116 @@ fn source(nested: bool, borrowed: bool) -> VbcModule {
     };
     let input = if nested { "Boxed { inner: 7 }" } else { "7" };
     let receiver = if borrowed { "&self" } else { "self" };
-    let text = format!(
+    format!(
         r#"
 module field_calls;
+type FromValue<T> is protocol {{ fn from_value(value: T) -> Self; }};
 type Answer is {{ value: Int }};
-implement Answer {{ fn from_value(value: Int) -> Answer {{ Answer {{ value }} }} }}
+implement FromValue<Int> for Answer {{ fn from_value(value: Int) -> Self {{ Answer {{ value }} }} }}
 type Boxed<T> is {{ inner: T }};
 type Factory<Item> is {{ value: {field} }};
-implement<Item> Factory<Item> {{ fn build<Output>({receiver}) -> Output {{ Output.from_value({value}) }} }}
+implement<Item> Factory<Item> {{ fn build<Output: FromValue<Item>>({receiver}) -> Output {{ Output.from_value({value}) }} }}
 fn probe() -> Int {{ let factory: Factory<Int> = Factory {{ value: {input} }}; factory.build<Answer>().value }}
 "#
-    );
-    let ast = verum_fast_parser::Parser::new(&text)
-        .parse_module()
-        .unwrap();
-    let mut module = VbcCodegen::with_config(CodegenConfig::new("field_calls"))
-        .compile_module(&ast)
-        .unwrap();
+    )
+}
+
+fn compile(text: &str) -> verum_vbc::codegen::CodegenResult<VbcModule> {
+    let ast = verum_fast_parser::Parser::new(text).parse_module().unwrap();
+    let mut module =
+        VbcCodegen::with_config(CodegenConfig::new("field_calls")).compile_module(&ast)?;
     module.resolve_protocol_dispatch();
+    Ok(module)
+}
+
+#[test]
+fn bounded_source_uses_the_protocol_application_and_requires_its_input_declaration() {
+    for (nested, borrowed) in [(false, false), (true, false), (false, true)] {
+        let text = source(nested, borrowed);
+        // A concrete implementation alone cannot establish input ownership.
+        let unbound = text.replacen(": FromValue<Item>", "", 1);
+        let error = compile(&unbound).expect_err("unbound static argument");
+        assert!(
+            matches!(&error.kind, verum_vbc::codegen::CodegenErrorKind::UnsupportedExpr(message)
+                if message == "owned parameter requires a complete declaration and binding inventory"),
+            "{error}"
+        );
+        let span = error.span.expect("static field application");
+        let value = if nested {
+            "self.value.inner"
+        } else {
+            "self.value"
+        };
+        assert_eq!(
+            &unbound[span.start as usize..span.end as usize],
+            format!("Output.from_value({value})")
+        );
+
+        let module = compile(&text).expect("declared static argument");
+        let build = function(&module, "Factory.build");
+        let ops = body(&module, build);
+        assert!(
+            ops.windows(2)
+                .any(|ops| matches!(ops, [I::BindProtocolReceiver { .. }, I::CallM { .. }])),
+            "missing bounded static dispatch: {ops:?}"
+        );
+        let entry = function(&module, "probe");
+        check_execution(module.clone(), entry);
+        check_execution(specialize(module), entry);
+    }
+}
+
+// Exercise the ordinary type-token VBC form independently of how the front
+// end lowers a bounded source call. Keep the real declarations, implementation
+// table and caller, supplying only the straight-line body under test.
+fn token_module(nested: bool, borrowed: bool) -> VbcModule {
+    let mut module = compile(&source(nested, borrowed)).unwrap();
+    let method_id = module.intern_string("from_value").0;
+    let build = function(&module, "Factory.build");
+    let f = module.get_function_mut(build).unwrap();
+    let owner = f.params[0].type_ref.clone();
+    let output = TypeRef::Generic(f.type_params[1].id);
+    f.register_count = 5;
+    let mut ops = vec![
+        I::LoadT {
+            dst: Reg(3),
+            type_ref: output,
+        },
+        I::GetF {
+            dst: Reg(1),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+    ];
+    let arg = if nested {
+        ops.push(I::GetF {
+            dst: Reg(2),
+            obj: Reg(1),
+            field_idx: 0,
+        });
+        Reg(2)
+    } else {
+        Reg(1)
+    };
+    // The only instantiation below reads a copyable Int leaf. Neither the
+    // owner nor the intermediate Boxed record is passed to the static method.
+    ops.push(I::CallM {
+        dst: Reg(4),
+        receiver: Reg(3),
+        method_id,
+        args: RegRange {
+            start: arg,
+            count: 1,
+        },
+    });
+    if !borrowed {
+        ops.push(I::DropTyped {
+            src: Reg(0),
+            type_ref: owner,
+        });
+    }
+    ops.push(I::Ret { value: Reg(4) });
+    install_body(&mut module, build, ops);
     module
 }
 fn body(module: &VbcModule, id: FunctionId) -> Vec<I> {
@@ -64,6 +156,18 @@ fn specialize(module: VbcModule) -> VbcModule {
         discover_call_instantiations(&module, &body(&module, f.id), 0, &mut graph).unwrap();
     }
     assert_eq!(graph.len(), 1);
+    let request = &graph.all_instantiations()[0];
+    assert_eq!(request.function_id, function(&module, "Factory.build"));
+    let answer = module
+        .get_function(function(&module, "Answer.from_value"))
+        .unwrap();
+    assert_eq!(
+        request.type_args.as_slice(),
+        [
+            TypeRef::Concrete(TypeId::INT),
+            TypeRef::Concrete(answer.parent_type.unwrap())
+        ]
+    );
     monomorphize_minimal(module, &graph).unwrap().module
 }
 fn specialized_body(module: &VbcModule) -> Vec<I> {
@@ -80,9 +184,10 @@ fn specialized_body(module: &VbcModule) -> Vec<I> {
     body(module, id)
 }
 fn positive(nested: bool, borrowed: bool) {
-    let source = source(nested, borrowed);
+    let source = token_module(nested, borrowed);
     let target = function(&source, "Answer.from_value");
     let entry = function(&source, "probe");
+    check_execution(source.clone(), entry);
     let result = specialize(source);
     let ops = specialized_body(&result);
     assert!(
@@ -94,11 +199,15 @@ fn positive(nested: bool, borrowed: bool) {
         !ops.iter().any(|op| matches!(op, I::CallM { .. })),
         "no unresolved from_value: {ops:?}"
     );
+    check_execution(result, entry);
+}
+fn check_execution(result: VbcModule, entry: FunctionId) {
     let bytes = verum_vbc::serialize::serialize_module(&result).unwrap();
     let decoded = verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
     for module in [result, decoded] {
-        let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(std::sync::Arc::new(module))
-            .expect("the specialized module must validate at its execution boundary");
+        let mut vm =
+            verum_vbc::interpreter::Interpreter::try_new_validated(std::sync::Arc::new(module))
+                .expect("the module must validate at its execution boundary");
         assert_eq!(vm.execute_function(entry).unwrap().as_i64(), 7);
     }
 }
@@ -119,6 +228,9 @@ fn mutate_body(module: &mut VbcModule, change: impl FnOnce(&mut Vec<I>)) {
     let id = function(module, "Factory.build");
     let mut ops = body(module, id);
     change(&mut ops);
+    install_body(module, id, ops);
+}
+fn install_body(module: &mut VbcModule, id: FunctionId, ops: Vec<I>) {
     let offset = module.bytecode.len() as u32;
     let length = encode_instructions_with_fixup(&ops, &mut module.bytecode) as u32;
     let f = module.get_function_mut(id).unwrap();
@@ -137,7 +249,7 @@ fn remains_dynamic(module: VbcModule) {
 }
 #[test]
 fn unknown_field_index_does_not_reuse_a_prior_argument_fact() {
-    let mut module = source(false, false);
+    let mut module = token_module(false, false);
     mutate_body(&mut module, |ops| {
         let index = ops
             .iter()
@@ -155,7 +267,7 @@ fn unknown_field_index_does_not_reuse_a_prior_argument_fact() {
 }
 #[test]
 fn field_write_to_type_token_register_invalidates_the_token() {
-    let mut module = source(false, false);
+    let mut module = token_module(false, false);
     mutate_body(&mut module, |ops| {
         let token = ops
             .iter()
@@ -194,7 +306,7 @@ fn field_write_to_type_token_register_invalidates_the_token() {
 }
 #[test]
 fn incompatible_declared_field_type_does_not_borrow_another_owner() {
-    let mut module = source(false, false);
+    let mut module = token_module(false, false);
     let owner = module
         .types
         .iter_mut()
@@ -205,7 +317,7 @@ fn incompatible_declared_field_type_does_not_borrow_another_owner() {
 }
 #[test]
 fn missing_owner_arguments_do_not_bind_fields_from_method_generic_ids() {
-    let mut module = source(false, false);
+    let mut module = token_module(false, false);
     let id = function(&module, "Factory.build");
     let f = module.get_function_mut(id).unwrap();
     let TypeRef::Instantiated { base, .. } = &f.params[0].type_ref else {
