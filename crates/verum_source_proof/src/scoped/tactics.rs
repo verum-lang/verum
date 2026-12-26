@@ -60,8 +60,10 @@ impl Elab {
 
     pub(super) fn prove_with_actions(&mut self, pending: List<Action<'_>>, goal: &Ir) -> Result<Ir> {
         let saved = self.stack.clone();
+        let projections = self.projections.clone();
         let result = self.tactics_inner(pending, goal.clone());
         self.stack = saved;
+        self.projections = projections;
         result
     }
 
@@ -89,6 +91,10 @@ impl Elab {
                         let value = self.ascribe_local_witness(&domain, value);
                         let binding = self.bind(Some(name.as_str().into()), domain, false)?;
                         frames.push(Frame::Let { id: binding.id, value });
+                        continue;
+                    }
+                    ProofStepKind::Obtain { pattern, from } => {
+                        self.obtain(pattern, from).map_err(|e| self.locate(e, step.span))?;
                         continue;
                     }
                     _ => return Err(self.locate(unsupported("unsupported structured proof step"), step.span)),
@@ -164,8 +170,13 @@ impl Elab {
                     let context = self.context()?;
                     let expected = lower(&goal, &mut self.frame())?;
                     let mut found = None;
-                    for binding in self.stack.iter().rev() {
-                        let proof = Ir::Var(binding.id);
+                    let candidates = self
+                        .stack
+                        .iter()
+                        .rev()
+                        .map(|binding| Ir::Var(binding.id))
+                        .chain(self.projections.values().cloned());
+                    for proof in candidates {
                         match k::check(&context, &lower(&proof, &mut self.frame())?, &expected) {
                             Ok(()) => {
                                 found = Some(proof);
@@ -356,6 +367,18 @@ impl Elab {
         for binding in &locals {
             self.require_type(&binding.domain)?;
             self.stack.push(binding.clone());
+        }
+        // Projections follow the same generalized pair as an explicit h.0
+        // or h.1, even when its original name has since been shadowed.
+        for mut alias in self.projections.values_mut() {
+            while let Ir::Fst(pair) | Ir::Snd(pair) = alias {
+                alias = pair;
+            }
+            if let Ir::Var(id) = alias
+                && let Some(replacement) = renamed.get(id)
+            {
+                *alias = replacement.clone();
+            }
         }
         self.require_type(&base)?;
         Ok((

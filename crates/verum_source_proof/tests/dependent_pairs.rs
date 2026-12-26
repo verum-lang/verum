@@ -146,6 +146,111 @@ fn second_projection_uses_the_first_projection_of_the_same_pair() {
 }
 
 #[test]
+fn obtain_is_exactly_projection_and_never_mixes_independent_witnesses() {
+    let named = PROJECT.replace("exact(f(h.0,h.1))", "obtain (z,p) from h; exact(f(z,p))");
+    let direct = verified(PROJECT);
+    let named = verified(&named);
+    assert_eq!(named.statement, direct.statement);
+    assert_eq!(named.certificate.term, direct.certificate.term);
+
+    let source = "theorem t(A:Type,P:fn(A)->Type,B:Type,f:fn<a:meta A>(P(a))->B):
+        (exists z:A. P(z)) implies (exists z:A. P(z)) implies B proof {
+        intro(h,k); obtain (z,p) from h; obtain (w,q) from k; exact(f(z,p));
+    }";
+    let mut forged = verified(source);
+    verified(&source.replace("f(z,p)", "f(w,q)"));
+    ill_typed(&source.replace("f(z,p)", "f(w,p)"));
+    ill_typed(&source.replace("f(z,p)", "f(z,q)"));
+
+    // Change only the evidence projection in the accepted term. A correct
+    // telescope, witness, and claimed type cannot authorize evidence from k.
+    let mut body = &mut forged.certificate.term;
+    while let Term::Lam(_, rest) = body {
+        body = rest;
+    }
+    let Term::App(_, evidence) = body else {
+        panic!("expected application to h.1")
+    };
+    assert_eq!(**evidence, Term::snd(Term::var(1)));
+    **evidence = Term::snd(Term::var(0));
+    assert_eq!(forged.certificate.claimed_type, forged.statement);
+    assert!(forged.certificate.verify().is_err());
+    assert!(proof_checker_nbe::verify_certificate(&forged.certificate).is_err());
+    let replay = admission::replay(&serde_json::to_vec(&forged).unwrap());
+    assert!(!replay.accepted);
+    assert_eq!(replay.diagnostic.unwrap().code, "domain_mismatch");
+}
+
+#[test]
+fn projection_names_keep_their_owner_through_shadowing_and_identity_induction() {
+    let source = "theorem t(A:Type,P:fn(A)->Type,B:Type,f:fn<a:meta A>(P(a))->B):
+        (exists z:A. P(z)) implies (forall y:A. B) proof {
+        intro(h); obtain (x,p) from h; intro(h);
+        have px:P(x) by assumption; exact(f(x,px));
+    }";
+    verified(source);
+    // A later ordinary binder takes precedence over a projection alias.
+    let direct = source.replace(
+        "have px:P(x) by assumption; exact(f(x,px))",
+        "exact(f(x,p))",
+    );
+    verified(&direct);
+    ill_typed(&direct.replace("intro(h);\n", "intro(x);\n"));
+    let transport = "theorem t(A:Type,R:fn(A,A)->Type,a:A,b:A,e:Path<A>(a,b)):
+        (exists z:A. R(z,b)) implies (exists z:A. R(z,a)) proof {
+        intro(h); obtain (i,p) from h; induction e; exact((i,p));
+    }";
+    let explicit = transport
+        .replace("obtain (i,p) from h; ", "")
+        .replace("(i,p)", "(h.0,h.1)");
+    assert_eq!(
+        verified(transport).certificate.term,
+        verified(&explicit).certificate.term
+    );
+    ill_typed(&transport.replace("induction e;", ""));
+    ill_typed(&transport.replace("exact((i,p))", "exact((a,p))"));
+
+    // Rebinding in a local proof must not leak the transported type into
+    // the enclosing proof. The outer projection still has type R(i,b).
+    let local = transport.replace(
+        "induction e; exact((i,p));",
+        "have lifted: exists z:A. R(z,a) by induction e, exact((i,p)); exact((i,p));",
+    );
+    verified(&local.replace(
+        "implies (exists z:A. R(z,a))",
+        "implies (exists z:A. R(z,b))",
+    ));
+    ill_typed(&local);
+}
+
+#[test]
+fn obtain_checks_even_unused_pairs_and_distinguishes_unsupported_patterns() {
+    let source = PROJECT.replace("exact(", "obtain (z,p) from h; exact(");
+    verified(&source);
+    for pattern in ["(z,z)", "(z,x)", "(h,p)"] {
+        let changed = source.replace("(z,p)", pattern);
+        let r = check(&changed, SourceOutcome::Rejected);
+        assert_eq!(r.diagnostic.unwrap().code, "unbound_or_duplicate_binder");
+    }
+    for pattern in ["z", "(z,p,w)", "(mut z,p)"] {
+        check(
+            &source.replace("(z,p)", pattern),
+            SourceOutcome::Unsupported,
+        );
+    }
+    check(
+        &source.replace("from h", "from (h.0,h.1)"),
+        SourceOutcome::Unsupported,
+    );
+    let bad = source.replace("from h", "from x");
+    let r = check(&bad, SourceOutcome::Rejected);
+    assert_eq!(r.diagnostic.unwrap().code, "ill_typed_source");
+    let span = r.diagnostic_span.unwrap();
+    assert_eq!(&bad[span.start as usize..span.end as usize], "x");
+    ill_typed(&source.replace("(z,p)", "(z,(p,w))"));
+}
+
+#[test]
 fn tuple_indices_never_wrap_to_the_first_projection() {
     let boundary = check(
         &PROJECT.replace("h.0", "h.4294967295"),
@@ -282,12 +387,24 @@ fn worker_preserves_the_exact_family_and_refuses_excessive_telescope_depth() {
         "theorem t(A:Type,x:A):A proof=x{};",
         ".0".repeat(admission::MAX_DEPTH + 1)
     );
+    // Naming h.0 consumes one projection even when the suffix on z is short
+    // enough on its own. At the exact limit, ordinary type checking runs.
+    let alias = |suffix| {
+        PROJECT.replace(
+            "exact(f(h.0,h.1))",
+            &format!("obtain (z,p) from h; exact(z{})", ".0".repeat(suffix)),
+        )
+    };
+    let at_limit = alias(admission::MAX_DEPTH - 1);
+    let too_deep = alias(admission::MAX_DEPTH);
     for (source, outcome) in [
         (PACK, SourceOutcome::Verified),
         (&nested, SourceOutcome::Verified),
         (&PACK.replace("(x,p)", "(y,p)"), SourceOutcome::Rejected),
         (&deep, SourceOutcome::Inconclusive),
         (&projections, SourceOutcome::Inconclusive),
+        (&at_limit, SourceOutcome::Rejected),
+        (&too_deep, SourceOutcome::Inconclusive),
     ] {
         let input = request(source);
         let bytes = process::run_worker_with_limits(

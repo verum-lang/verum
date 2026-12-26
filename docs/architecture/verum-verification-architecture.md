@@ -4905,6 +4905,13 @@ Within this profile:
   `h.1:P(h.0)`. Multiple bindings nest from left to right, so the proof of
   `exists (x:A,y:B(x)). C(x,y)` takes the form `(a,(b,c))`. Collection
   domains, guards and flat tuples of three or more elements remain unsupported.
+- In structured proofs, `obtain (x,p) from h;` gives fresh, immutable local
+  names to `h.0` and `h.1`. Nested binary patterns such as `(x,(p,q))` follow
+  the same rule. The source must be a bound name. Bind computed pairs first
+  with a typed `have`. The certificate contains ordinary projections and the
+  original telescope. In particular, a later binder shadowing `x` leaves
+  `p:P(h.0)` tied to the original pair. A use requiring a different index
+  must establish the corresponding transport unless the indices are convertible.
 - `fn(A, B) -> C` is a curried pure Pi type. Existing rank-2 syntax with explicitly
   typed meta indices, such as `fn<x: meta A>(P(x)) -> Q(x)`, adds a dependent Pi
   binder for `x`. This interpretation neither executes nor certifies runtime

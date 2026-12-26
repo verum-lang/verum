@@ -4,7 +4,7 @@ use verum_ast::decl::{FunctionParamKind, ProofBody, TacticExpr, TheoremDecl};
 use verum_ast::pattern::{Pattern, PatternKind};
 use verum_ast::ty::{GenericArg, GenericParamKind, Type, TypeKind, UniverseLevelExpr};
 use verum_ast::{BinOp, Expr, ExprKind, Path, PathSegment};
-use verum_common::{List, Maybe, span::Span};
+use verum_common::{List, Maybe, OrderedMap, Text, span::Span};
 use verum_proof::admission::MAX_DEPTH;
 use verum_proof::proof_checker::{self as k, Certificate, Context, Level, Term};
 
@@ -109,6 +109,9 @@ pub struct Artifact {
 struct Elab {
     next: u64,
     stack: Vec<Binding>,
+    // Local names for projections of existing proof binders. They add no
+    // premises to the kernel context and disappear from the certificate.
+    projections: OrderedMap<Text, Ir>,
     levels: BTreeMap<String, String>,
     error_span: Option<Span>,
 }
@@ -184,12 +187,25 @@ impl Elab {
         self.stack.push(b.clone());
         Ok(b)
     }
+    fn projection_alias(&self, name: &str) -> Maybe<&Ir> {
+        // OrderedMap::get needs an owned Text key. Borrow the exact key instead.
+        use std::ops::Bound::Included;
+        self.projections
+            .range::<str, _>((Included(name), Included(name)))
+            .next()
+            .map(|(_, projection)| projection)
+    }
+    fn bound_name(&self, name: &str) -> bool {
+        self.stack.iter().any(|b| b.name.as_deref() == Some(name))
+            || self.projection_alias(name).is_some()
+    }
     fn lookup(&self, name: &str) -> Result<Ir> {
         self.stack
             .iter()
             .rev()
             .find(|b| b.name.as_deref() == Some(name))
             .map(|b| Ir::Var(b.id))
+            .or_else(|| self.projection_alias(name).cloned())
             .ok_or_else(|| Error::Scope(format!("unbound identifier {name}")))
     }
     fn level(&self, l: &UniverseLevelExpr) -> Result<Level> {
@@ -409,7 +425,7 @@ impl Elab {
                 // Lexical bindings still take precedence in expression position.
                 if !type_args.is_empty()
                     && matches!(&func.kind, ExprKind::Path(p) if p.as_ident().is_some_and(|n| n.as_str() == "Path"))
-                    && !self.stack.iter().any(|b| b.name.as_deref() == Some("Path"))
+                    && !self.bound_name("Path")
                 {
                     let ([parameter], [left, right]) = (type_args.as_slice(), args.as_slice())
                     else {
@@ -553,16 +569,32 @@ impl Elab {
             ))),
         }
     }
+    fn projection_limit() -> Error {
+        Error::Inconclusive {
+            code: "structural_limit",
+            message: format!("pair projection exceeds depth {MAX_DEPTH}"),
+        }
+    }
+    // A short explicit suffix can extend a long sequence of named
+    // projections. Bound the combined path before lowering or cloning it.
+    fn projection_budget(mut base: &Ir, suffix: usize) -> Result<()> {
+        let mut depth = suffix;
+        while let Ir::Fst(pair) | Ir::Snd(pair) = base {
+            depth += 1;
+            if depth > MAX_DEPTH {
+                return Err(Self::projection_limit());
+            }
+            base = pair;
+        }
+        Ok(())
+    }
     fn projection(&mut self, mut base: &Expr) -> Result<Ir> {
         // Postfix chains are parsed iteratively and can be long even when
         // the source contains no nested parentheses.
         let mut path = List::new();
         while let ExprKind::TupleIndex { expr, index } = &base.kind {
             if path.len() == MAX_DEPTH {
-                return Err(Error::Inconclusive {
-                    code: "structural_limit",
-                    message: format!("pair projection exceeds depth {MAX_DEPTH}"),
-                });
+                return Err(Self::projection_limit());
             }
             if *index > 1 {
                 return Err(Error::Rejected(format!("invalid pair projection .{index}")));
@@ -571,6 +603,7 @@ impl Elab {
             base = expr;
         }
         let mut projected = self.expr(base)?;
+        Self::projection_budget(&projected, path.len())?;
         for index in path.into_iter().rev() {
             projected = if index == 0 {
                 Ir::Fst(Box::new(projected))
