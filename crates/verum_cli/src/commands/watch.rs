@@ -5,6 +5,7 @@ use crate::ui;
 use crossbeam_channel::unbounded;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 use verum_common::{List, Text};
 
@@ -59,6 +60,30 @@ fn event_is_relevant_change(event: &Event, watch_file: Option<&Path>) -> bool {
     })
 }
 
+// On macOS current_exe() can retain the launcher symlink. Pin the actual
+// installation before subscribing and reuse the command across edits.
+fn run_command(launcher: &Path) -> std::io::Result<Command> {
+    let mut command = Command::new(launcher.canonicalize()?);
+    command.arg("run");
+    Ok(command)
+}
+
+fn script_command(
+    launcher: &Path,
+    script: &Path,
+    aot: bool,
+    args: &[Text],
+) -> std::io::Result<Command> {
+    let mut command = run_command(launcher)?;
+    command
+        .arg(if aot { "--aot" } else { "--interp" })
+        .arg(script);
+    if !args.is_empty() {
+        command.arg("--").args(args.iter().map(Text::as_str));
+    }
+    Ok(command)
+}
+
 fn watch_script(script_path: &Path, clear: bool, aot: bool, args: List<Text>) -> Result<()> {
     if !script_path.is_file() {
         return Err(crate::error::CliError::FileNotFound(
@@ -72,8 +97,7 @@ fn watch_script(script_path: &Path, clear: bool, aot: bool, args: List<Text>) ->
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let exe = std::env::current_exe()?;
-    let script_str = canonical.to_string_lossy().into_owned();
+    let mut command = script_command(&std::env::current_exe()?, &canonical, aot, args.as_slice())?;
 
     ui::step(&format!(
         "Watching script {} ({})",
@@ -91,27 +115,13 @@ fn watch_script(script_path: &Path, clear: bool, aot: bool, args: List<Text>) ->
     })?;
     watcher.watch(&watch_dir, RecursiveMode::NonRecursive)?;
 
-    let run_once = || {
+    let mut run_once = || {
         if clear {
             print!("\x1B[2J\x1B[1;1H");
         }
         // Spawn a child `verum run` process so `exit(code)`, panics, signals,
         // or cached Tier-1 AOT `execve` can never terminate the watch loop.
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("run");
-        if aot {
-            cmd.arg("--aot");
-        } else {
-            cmd.arg("--interp");
-        }
-        cmd.arg(&script_str);
-        if !args.is_empty() {
-            cmd.arg("--");
-            for a in &args {
-                cmd.arg(a.as_str());
-            }
-        }
-        match cmd.status() {
+        match command.status() {
             Ok(status) if status.success() => ui::success("Done"),
             Ok(status) => match status.code() {
                 Some(code) => ui::warn(&format!("Exited with status {code}")),
@@ -146,6 +156,10 @@ fn watch_script(script_path: &Path, clear: bool, aot: bool, args: List<Text>) ->
 }
 
 fn watch_project(command: &str, clear: bool) -> Result<()> {
+    let mut run = match command {
+        "run" => Some(run_command(&std::env::current_exe()?)?),
+        _ => None,
+    };
     ui::step(&format!("Watching for changes (running '{}')", command));
 
     let (tx, rx) = unbounded();
@@ -178,8 +192,8 @@ fn watch_project(command: &str, clear: bool) -> Result<()> {
 
         ui::step("Files changed, rebuilding...");
 
-        let result = match command {
-            "build" => crate::commands::build::execute(
+        let result = match (command, run.as_mut()) {
+            ("build", _) => crate::commands::build::execute(
                 None,
                 None,
                 None,
@@ -203,21 +217,25 @@ fn watch_project(command: &str, clear: bool) -> Result<()> {
                 verum_compiler::lint::LintConfig::default(),
                 false,
             ),
-            "test" => crate::commands::test::execute(crate::commands::test::TestOptions::default()),
+            ("test", _) => {
+                crate::commands::test::execute(crate::commands::test::TestOptions::default())
+            }
             // Re-read project policy on every run. A manifest may switch
             // tiers while the watcher is alive. Never replace the watcher
             // itself with a native worker or the resulting program.
-            "run" => std::process::Command::new(std::env::current_exe()?)
-                .arg("run")
-                .status()
-                .map_err(crate::error::CliError::from)
-                .and_then(|status| {
-                    if status.success() {
-                        Ok(())
-                    } else {
-                        Err(crate::error::CliError::Custom(format!("verum run exited with {status}")))
-                    }
-                }),
+            ("run", Some(run)) => {
+                run.status()
+                    .map_err(crate::error::CliError::from)
+                    .and_then(|status| {
+                        if status.success() {
+                            Ok(())
+                        } else {
+                            Err(crate::error::CliError::Custom(format!(
+                                "verum run exited with {status}"
+                            )))
+                        }
+                    })
+            }
             _ => {
                 ui::warn(&format!("Unknown command: {}", command));
                 continue;
@@ -235,6 +253,10 @@ fn watch_project(command: &str, clear: bool) -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/fixtures/watch_commands.rs"]
+mod watch_commands;
 
 #[cfg(test)]
 mod tests {
