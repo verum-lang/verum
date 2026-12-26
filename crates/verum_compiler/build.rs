@@ -293,6 +293,13 @@ fn assert_embedded_budget(vbc_len: u64, meta_len: u64, sym_len: u64) {
 }
 
 pub(crate) fn main() {
+    // The outer Cargo process exports its CARGO_FEATURE_* environment to
+    // the nested precompiler. That compiler must bootstrap without an archive.
+    // Select the feature compiled into this build script for this Cargo unit.
+    build(cfg!(feature = "stdlib-sidecar"));
+}
+
+pub(crate) fn build(sidecar: bool) {
     // Policy-only environment changes must rerun this script even when its
     // source, output paths and archive checksum are unchanged.
     println!("cargo:rerun-if-env-changed=VERUM_NO_AUTO_PRECOMPILE");
@@ -302,7 +309,6 @@ pub(crate) fn main() {
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     let out_dir = env::var("OUT_DIR").unwrap();
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
-    let sidecar = env::var_os("CARGO_FEATURE_STDLIB_SIDECAR").is_some();
 
     // Locate core/ directory (two levels up from crates/verum_compiler/)
     let project_root = Path::new(&manifest_dir).parent().unwrap().parent().unwrap();

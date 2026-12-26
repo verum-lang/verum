@@ -303,20 +303,37 @@ impl Drop for OwnedChild {
     }
 }
 
+/// The fixture always models the nested compiler, including when the
+/// integration test itself is built with the external archive feature.
+fn bootstrap_build() {
+    // Keep libtest's single-threaded prefix off Cargo directive lines.
+    println!();
+    if cfg!(feature = "stdlib-sidecar") {
+        build_script::build(false);
+    } else {
+        build_script::main();
+    }
+}
+
 #[test]
 fn no_auto_still_reports_parser_dependencies_without_refreshing() {
     const CHILD: &str = "VERUM_CACHE_IDENTITY_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        build_script::main();
+    if let Ok(mode) = std::env::var(CHILD) {
+        if mode == "sidecar" {
+            build_script::build(true);
+        } else {
+            bootstrap_build();
+        }
         return;
     }
     // Exercise the actual build-script entry point in an isolated process.
     // An empty PATH also makes an accidental nested Cargo invocation fail
     // instead of allowing this control to bake or touch another target.
-    for (flag, value) in [
-        ("VERUM_NO_AUTO_PRECOMPILE", "1"),
-        ("VERUM_NO_AUTO_PRECOMPILE", "0"),
-        ("DOCS_RS", "1"),
+    for (flag, value, mode) in [
+        ("VERUM_NO_AUTO_PRECOMPILE", "1", "bootstrap"),
+        ("VERUM_NO_AUTO_PRECOMPILE", "0", "bootstrap"),
+        ("DOCS_RS", "1", "bootstrap"),
+        ("VERUM_NO_AUTO_PRECOMPILE", "1", "sidecar"),
     ] {
         let root = producer_fixture();
         let output = root.path().join("out");
@@ -339,7 +356,7 @@ fn no_auto_still_reports_parser_dependencies_without_refreshing() {
             .env_remove("VERUM_ALLOW_STALE_STDLIB")
             .env_remove("VERUM_STDLIB_SEED_DIR")
             .env(flag, value)
-            .env(CHILD, "1")
+            .env(CHILD, mode)
             .env("TARGET", env!("VERUM_BAKE_TARGET"))
             .env("PATH", root.path().join("no-executables"))
             .env("OUT_DIR", &output)
@@ -364,6 +381,12 @@ fn no_auto_still_reports_parser_dependencies_without_refreshing() {
         };
         let stdout: Text = fs::read_to_string(stdout).unwrap().into();
         let stderr: Text = fs::read_to_string(stderr).unwrap().into();
+        if mode == "sidecar" {
+            assert!(!status.success());
+            assert!(stderr.contains("stdlib-sidecar requires a matching verified bake"), "{stderr}");
+            assert!(!output.join("stdlib_runtime.vbca").exists());
+            continue;
+        }
         assert!(
             status.success(),
             "{flag}={value}: {status}; {stdout}; {stderr}"
@@ -422,7 +445,7 @@ fn no_auto_still_reports_parser_dependencies_without_refreshing() {
 fn cargo_rechecks_auto_precompile_policy_on_environment_changes() {
     const CHILD: &str = "VERUM_CACHE_POLICY_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        build_script::main();
+        bootstrap_build();
         return;
     }
     let root = producer_fixture();
@@ -452,6 +475,9 @@ fn main() {{
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let output = std::process::Command::new({exe:?})
         .args(["--exact", "cargo_rechecks_auto_precompile_policy_on_environment_changes", "--nocapture"])
+        // The bootstrap compiler is an embedded build nested below a
+        // sidecar parent. The inherited environment describes the parent.
+        .env("CARGO_FEATURE_STDLIB_SIDECAR", "1")
         .env("VERUM_CACHE_POLICY_CHILD", "1")
         .env("PATH", {empty_path:?})
         .output().expect("run actual build script");
@@ -1322,7 +1348,7 @@ fn seed_reuse_verifies_receipt_and_rejects_tampered_or_opted_out_seeds() {
 
     const CHILD: &str = "VERUM_SEED_REUSE_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        build_script::main();
+        bootstrap_build();
         return;
     }
 
