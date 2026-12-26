@@ -137,6 +137,68 @@ fn direct_output_calls_emit_debug_print_without_importing_namesakes() {
     }
 }
 
+// T6373. Exercise the checked script pipeline, including the type registry
+// attached to the implicit main, rather than the untyped archive API below.
+#[test]
+fn checked_script_output_keeps_only_the_entry_for_direct_operands() {
+    use verum_compiler::api::compile_script_to_vbc;
+    use verum_vbc::{Instruction, bytecode::decode_instructions};
+
+    for source in [
+        r#"println(f"hello, script {6}");"#,
+        r#"let n = 6; println(f"hello, script {n}");"#,
+        r#"let word = "hello, script"; println(f"{word} 6");"#,
+        r#"let msg: Text = "hello, script 6"; println(msg);"#,
+        r#"let n: Int = 5; let other = n; print(f"hello, script {other + 1}");"#,
+    ] {
+        let module = compile_script_to_vbc(source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert_eq!(module.functions.len(), 1, "{source}");
+        assert!(module.global_ctors.is_empty(), "{source}");
+        let entry = &module.functions[0];
+        let start = entry.bytecode_offset as usize;
+        let code = &module.bytecode[start..start + entry.bytecode_length as usize];
+        let ops = decode_instructions(code).unwrap();
+        assert_eq!(
+            ops.iter().filter(|op| matches!(op, Instruction::DebugPrint { .. })).count(),
+            1,
+            "{source}"
+        );
+    }
+    assert!(compile_script_to_vbc(r#"println(f"{missing_name}");"#).is_err());
+}
+
+#[test]
+fn checked_formatting_preserves_scalar_calls_shadowing_and_text_ownership() {
+    use verum_compiler::api::compile_script_to_vbc;
+    use verum_vbc::{
+        deserialize::deserialize_module_validated, interpreter::Interpreter,
+        serialize::serialize_module,
+    };
+
+    let module = compile_script_to_vbc(
+        r#"
+        fn number(n: Int) -> Int { n + 1 }
+        fn main() -> Text {
+            let n = "long text binding";
+            let message = { let n = 5; f"value {number(n)}" };
+            f"{n} {message} {n}"
+        }
+        "#,
+    ).unwrap();
+    assert_eq!(module.functions.len(), 2);
+    let bytes = serialize_module(&module).unwrap();
+    let restored = deserialize_module_validated(&bytes).unwrap();
+    let entry = restored.find_function_by_name("main")
+        .or_else(|| restored.find_function_by_unique_bare_suffix("main"))
+        .unwrap();
+    let mut vm = Interpreter::new(restored.into());
+    let value = vm.execute_function_with_args(entry, &[]).unwrap();
+    assert_eq!(
+        vm.state.read_text(value).as_deref(),
+        Some("long text binding value 6 long text binding")
+    );
+}
+
 #[test]
 fn output_call_pruning_keeps_selected_bindings_and_argument_dependencies() {
     let archive = output_archive();

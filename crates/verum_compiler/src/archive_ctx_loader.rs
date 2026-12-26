@@ -50,6 +50,8 @@ use verum_vbc::instruction::Instruction;
 use verum_vbc::module::VbcModule;
 use verum_vbc::types::{StringId, TypeId, TypeRef, VariantKind};
 
+mod formatting;
+pub(crate) use formatting::CheckedFormatting;
 mod retention;
 use retention::{Bodies, Edge};
 
@@ -3125,6 +3127,17 @@ impl<'a> ArchiveCtxCache<'a> {
         user_module: &verum_ast::Module,
         sibling_modules: &[std::sync::Arc<verum_ast::Module>],
     ) -> Result<(usize, usize), CtxLoadError> {
+        // Callers providing only a parsed AST have no proof of a direct conversion.
+        self.apply_with_formatting(codegen, user_module, sibling_modules, &CheckedFormatting::default())
+    }
+
+    pub(crate) fn apply_with_formatting(
+        &self,
+        codegen: &mut verum_vbc::codegen::VbcCodegen,
+        user_module: &verum_ast::Module,
+        sibling_modules: &[std::sync::Arc<verum_ast::Module>],
+        formatting: &CheckedFormatting,
+    ) -> Result<(usize, usize), CtxLoadError> {
         let archive = self.archive();
         let t_load = std::time::Instant::now();
         // **ONE-authority alias seeding** (T0695/T0692): every codegen
@@ -3185,14 +3198,21 @@ impl<'a> ArchiveCtxCache<'a> {
         }
         // A sibling can be the sole consumer of Display. Resolve local
         // variables separately per file and reuse the results below.
-        let (mut formatted, mut needs_fmt) = formatted_call_names_and_flag(user_module);
+        let (mut formatted, mut needs_fmt) = formatted_calls(user_module, formatting);
         for sibling in sibling_modules {
-            let (names, flag) = formatted_call_names_and_flag(sibling);
+            let (names, flag) = formatted_calls(sibling, formatting);
             formatted.extend(names);
             needs_fmt |= flag;
         }
+        let before_fmt = wanted.len();
         if std::env::var_os("VERUM_NO_FMT_SEED").is_none() && needs_fmt {
             seed_targeted_fmt_methods(&mut wanted);
+        }
+        if std::env::var_os("VERUM_TRACE_WANTED").is_some() {
+            eprintln!(
+                "[wanted] formatting needs_display={needs_fmt} before={before_fmt} added={}",
+                wanted.len() - before_fmt,
+            );
         }
         if wanted.is_empty() {
             loadcost::report("apply_lazy_with_types (empty wanted)", t_load.elapsed());
@@ -8151,7 +8171,8 @@ fn register_module_filtered(
 /// Built on `verum_ast::visitor::Visitor`, whose `walk_expr` covers
 /// all 73 expression forms: a hand-rolled recursion would silently
 /// miss the interpolation nested in a closure in a match arm.
-struct FormattedCallHarvest {
+struct FormattedCallHarvest<'a> {
+    checked: &'a CheckedFormatting,
     /// Depth of enclosing format positions.  A counter, not a flag —
     /// `f"{f"{x.cmp(y)}"}"` nests, and a flag would clear on the way
     /// out of the inner one while still inside the outer.
@@ -8180,7 +8201,17 @@ struct FormattedCallHarvest {
     formats_something: bool,
 }
 
-impl FormattedCallHarvest {
+impl FormattedCallHarvest<'_> {
+    /// A proven direct conversion consumes only this formatting demand.
+    /// Walk the operand even then: a nested format site may need Display,
+    /// and all ordinary calls and mounts remain roots of the main harvest.
+    fn visit_operand(&mut self, site: &verum_ast::Expr, operand: &verum_ast::Expr) {
+        let outer = self.depth;
+        self.depth = if self.checked.is_direct(site, operand) { 0 } else { outer + 1 };
+        verum_ast::visitor::Visitor::visit_expr(self, operand);
+        self.depth = outer;
+    }
+
     /// Functions whose arguments are formatted for output.  `print`
     /// is the one that matters in practice; the others are here
     /// because they format too, and a caller that reads
@@ -8285,7 +8316,7 @@ impl FormattedCallHarvest {
     }
 }
 
-impl verum_ast::visitor::Visitor for FormattedCallHarvest {
+impl verum_ast::visitor::Visitor for FormattedCallHarvest<'_> {
     fn visit_stmt(&mut self, stmt: &verum_ast::Stmt) {
         use verum_ast::stmt::StmtKind;
         // `let` and `let ... else` bind the same way; both are records
@@ -8388,17 +8419,16 @@ impl verum_ast::visitor::Visitor for FormattedCallHarvest {
             match &expr.kind {
                 ExprKind::Call { func, args, .. } => {
                     self.visit_expr(func);
-                    self.depth += 1;
                     for a in args.iter() {
-                        self.visit_expr(a);
+                        self.visit_operand(expr, a);
                     }
-                    self.depth -= 1;
                 }
-                _ => {
-                    self.depth += 1;
-                    verum_ast::visitor::walk_expr(self, expr);
-                    self.depth -= 1;
+                ExprKind::InterpolatedString { exprs, .. } => {
+                    for operand in exprs {
+                        self.visit_operand(expr, operand);
+                    }
                 }
+                _ => unreachable!("only format literals and calls open a format position"),
             }
         } else {
             verum_ast::visitor::walk_expr(self, expr);
@@ -8461,8 +8491,16 @@ fn seed_targeted_fmt_methods(wanted: &mut HashSet<String>) {
 fn formatted_call_names_and_flag(
     user_module: &verum_ast::Module,
 ) -> (HashSet<String>, bool) {
+    formatted_calls(user_module, &CheckedFormatting::default())
+}
+
+fn formatted_calls(
+    user_module: &verum_ast::Module,
+    checked: &CheckedFormatting,
+) -> (HashSet<String>, bool) {
     use verum_ast::visitor::Visitor;
     let mut harvest = FormattedCallHarvest {
+        checked,
         depth: 0,
         names: HashSet::new(),
         formatted_vars: HashSet::new(),
@@ -9597,3 +9635,7 @@ mod decode_failures;
 #[cfg(test)]
 #[path = "../tests/archive/cache_binding.rs"]
 mod cache_binding;
+
+#[cfg(test)]
+#[path = "../tests/archive/typed_formatting.rs"]
+mod typed_formatting;

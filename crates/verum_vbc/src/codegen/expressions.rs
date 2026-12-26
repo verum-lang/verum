@@ -129,6 +129,18 @@ struct SelectedClosureTypes {
     is_async: bool,
 }
 
+/// The conversion selected by a concrete declaration, before any fallback
+/// based on the spelling of an expression in an unchecked body.
+#[derive(Clone, Copy)]
+enum DirectTextConversion {
+    BorrowText,
+    Character,
+    Float,
+    Unsigned,
+    Signed,
+    Boolean,
+}
+
 /// A conversion either borrows its input or creates a separate Text value.
 /// Only the producing operation grants permission to retire that value.
 #[derive(Clone, Copy)]
@@ -46947,7 +46959,27 @@ impl VbcCodegen {
         Ok(Some(reg))
     }
 
-    /// Compiles interpolated string: f"Hello {name}"
+    /// A checked operand with this identity does not dispatch through Display.
+    /// Used by the archive planner before any user body has been lowered.
+    pub fn has_direct_text_conversion(id: crate::types::TypeId) -> bool {
+        Self::direct_text_conversion(id).is_some()
+    }
+
+    fn direct_text_conversion(id: crate::types::TypeId) -> Option<DirectTextConversion> {
+        use crate::types::TypeId;
+        use verum_common::well_known_types::type_names;
+        Some(match id {
+            TypeId::TEXT => DirectTextConversion::BorrowText,
+            TypeId::CHAR => DirectTextConversion::Character,
+            TypeId::BOOL => DirectTextConversion::Boolean,
+            id if id.is_float() => DirectTextConversion::Float,
+            id if id.well_known_name().is_some_and(type_names::is_unsigned_integer_type) =>
+                DirectTextConversion::Unsigned,
+            id if id.is_integer() => DirectTextConversion::Signed,
+            _ => return None,
+        })
+    }
+
     /// **ONE value→text conversion authority** for codegen (T0231).
     /// Type-directed: Text passes through, Char/Float take their typed
     /// conversions (the Float leg carries the decision in the bytecode
@@ -46964,39 +46996,41 @@ impl VbcCodegen {
         declared: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<TextConversion> {
         use crate::types::{TypeId, TypeRef};
-        use verum_common::well_known_types::type_names;
-
-        if declared == Some(&TypeRef::Concrete(TypeId::TEXT)) {
+        // The produced value retains the scalar identity across dereferences,
+        // module qualification and aliases. A user-defined nominal type keeps
+        // its own Display implementation even if its leaf name is numeric.
+        let direct = match declared {
+            Some(TypeRef::Concrete(id)) if *id != TypeId::PTR => Self::direct_text_conversion(*id),
+            None | Some(TypeRef::Concrete(TypeId::PTR)) => {
+                let inferred = self.infer_expr_type_name(expr).and_then(|name| {
+                    TypeId::from_well_known_scalar_name(&name)
+                        .map(|id| id.declared_scalar_identity(&name))
+                });
+                match inferred {
+                    // A spelling alone cannot authorize borrowing the input.
+                    Some(TypeId::TEXT) => None,
+                    Some(id) => Self::direct_text_conversion(id),
+                    None if declared.is_none() && self.infer_expr_is_unsigned(expr) =>
+                        Some(DirectTextConversion::Unsigned),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        if matches!(direct, Some(DirectTextConversion::BorrowText)) {
             // No Mov: an observation cannot transfer the source binding's owner.
             return Ok(TextConversion::Borrowed(expr_reg));
         }
         let str_reg = self.ctx.alloc_temp();
-        // The produced value retains the scalar identity across dereferences,
-        // module qualification and aliases. A user-defined nominal type keeps
-        // its own Display implementation even if its leaf name is numeric.
-        let scalar = match declared {
-            Some(TypeRef::Concrete(id)) if *id != TypeId::PTR => Some(*id),
-            None | Some(TypeRef::Concrete(TypeId::PTR)) => {
-                self.infer_expr_type_name(expr).and_then(|name| {
-                    TypeId::from_well_known_scalar_name(&name)
-                        .map(|id| id.declared_scalar_identity(&name))
-                })
-            }
-            _ => None,
-        };
-        let unsigned = match scalar {
-            Some(id) => id.well_known_name().is_some_and(type_names::is_unsigned_integer_type),
-            None => declared.is_none() && self.infer_expr_is_unsigned(expr),
-        };
-        if scalar == Some(TypeId::CHAR) {
+        if matches!(direct, Some(DirectTextConversion::Character)) {
             self.ctx.emit(Instruction::CharToStr { dst: str_reg, src: expr_reg });
-        } else if scalar.is_some_and(TypeId::is_float) {
+        } else if matches!(direct, Some(DirectTextConversion::Float)) {
             self.emit_intrinsic_library_call("verum_float_to_text", &[expr_reg], str_reg)?;
-        } else if unsigned {
+        } else if matches!(direct, Some(DirectTextConversion::Unsigned)) {
             self.emit_intrinsic_library_call("verum_uint_to_text", &[expr_reg], str_reg)?;
-        } else if scalar.is_some_and(TypeId::is_integer) {
+        } else if matches!(direct, Some(DirectTextConversion::Signed)) {
             self.emit_intrinsic_library_call("verum_int_to_text", &[expr_reg], str_reg)?;
-        } else if scalar == Some(TypeId::BOOL)
+        } else if matches!(direct, Some(DirectTextConversion::Boolean))
             || !self.try_emit_display_dispatch(expr, expr_reg, str_reg)?
         {
             self.ctx.emit(Instruction::ToString { dst: str_reg, src: expr_reg });

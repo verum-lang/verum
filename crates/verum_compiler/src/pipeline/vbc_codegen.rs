@@ -43,6 +43,7 @@ struct CodegenSources {
     entry: Module,
     siblings: List<Arc<Module>>,
     owners: Map<verum_ast::FileId, Text>,
+    formatting: crate::archive_ctx_loader::CheckedFormatting,
 }
 
 impl<'s> CompilationPipeline<'s> {
@@ -125,12 +126,9 @@ impl<'s> CompilationPipeline<'s> {
             units.push((owner.to_string(), self.session.get_source(module.file_id)
                 .map(|source| source.name.to_string()).unwrap_or_else(|| owner.to_string()), body));
         }
-        let original_entry = match inputs {
-            CodegenInputs::Project(checked) => {
-                checked.finish()?;
-                None
-            }
-            CodegenInputs::TestUnit(parsed) => Some(parsed),
+        let (original_entry, mut formatting) = match inputs {
+            CodegenInputs::Project(checked) => (None, checked.finish()?),
+            CodegenInputs::TestUnit(parsed) => (Some(parsed), Default::default()),
         };
         let refs: Vec<_> = units.iter().map(|(owner, path, module)| (owner.as_str(), path.as_str(), module)).collect();
         let mut units = crate::owned_source_semantics::prepare_source_roster(&refs, &target, self.session.language_features().meta.derive)?;
@@ -138,6 +136,9 @@ impl<'s> CompilationPipeline<'s> {
         // A composite entry can import executable siblings. Admit their original
         // bodies before publishing a test result, even without staged code.
         if staged || (original_entry.is_some() && units.len() > 1) {
+            // Re-admission and constant lowering replace these checked trees.
+            // Never transfer an operand decision to a generated replacement.
+            formatting = Default::default();
             // The parsed cache is the original source, before the typechecker
             // stamps resolved call targets. Never weaken the registry's exact
             // source comparison to authorize an annotated replacement.
@@ -187,7 +188,7 @@ impl<'s> CompilationPipeline<'s> {
             inactive
         };
         let siblings = units.into_iter().map(|(_, _, module)| Arc::new(module)).collect();
-        Ok(CodegenSources { entry: materialized, siblings, owners })
+        Ok(CodegenSources { entry: materialized, siblings, owners, formatting })
     }
 
     /// Check and lower a compilation unit whose items may originate in
@@ -196,7 +197,7 @@ impl<'s> CompilationPipeline<'s> {
         let mut checked = parsed.clone();
         self.check_parsed_module(&mut checked)?;
         self.apply_resolved_call_targets(&mut checked);
-        let CodegenSources { entry, siblings, owners } =
+        let CodegenSources { entry, siblings, owners, .. } =
             self.materialize_codegen_sources(&checked, CodegenInputs::TestUnit(&parsed))?;
         crate::single_module::compile_unit_with_stdlib(
             &entry, &siblings, &owners, CodegenConfig::new("test")
@@ -239,7 +240,7 @@ impl<'s> CompilationPipeline<'s> {
     ) -> Result<Arc<VbcModule>> {
         // This path can be entered in runtime-only mode. A staged computation
         // still requires original-source admission before its body is erased.
-        let CodegenSources { entry: materialized, siblings: sibling_modules, owners } =
+        let CodegenSources { entry: materialized, siblings: sibling_modules, owners, formatting } =
             self.materialize_codegen_sources(module, CodegenInputs::Project(siblings))?;
         let module = &materialized;
         // Phase 4.4: Dependent-type verification at module boundary.
@@ -607,10 +608,11 @@ impl<'s> CompilationPipeline<'s> {
         // explicitly — the name harvest that decides what is registered
         // from the archive is otherwise blind to every mount that lives
         // in a sibling file.
-        let (fn_modules, type_modules) = cache.apply_lazy_with_types(
+        let (fn_modules, type_modules) = cache.apply_with_formatting(
             &mut codegen,
             module,
             &sibling_modules,
+            &formatting,
         )?;
         tracing::debug!(
             target: "compile_ast_to_vbc",

@@ -8961,6 +8961,12 @@ impl TypeChecker {
         &self.module_registry
     }
 
+    /// Read one checked expression with the same substitution as the exported
+    /// registry. A consumer of a few operand types need not clone the module.
+    pub fn checked_expression_type(&self, span: Span) -> Maybe<Type> {
+        self.type_registry.lookup_expr(span).map(|ty| self.unifier.apply(ty))
+    }
+
     /// Get a clone of the type registry for passing to codegen
     /// This enables type inference information to flow from type checking to code generation.
     /// Types are resolved using the current unifier substitution to ensure concrete types.
