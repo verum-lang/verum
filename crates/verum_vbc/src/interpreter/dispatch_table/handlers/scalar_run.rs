@@ -5,9 +5,10 @@
 //! A branch may end a window. Its successor always re-enters dispatch.
 //! Never enter a call, destructor or other reentrant operation here.
 use super::super::{InterpreterState, POLL_MASK};
-use super::{arith_helpers::inline_int_i64, cbgr, data_movement};
+use super::{arith_helpers::inline_int_i64, cbgr, copy_typed, data_movement};
 use crate::encoding;
 use crate::instruction::{ExtendedSubOpcode, Opcode, Reg};
+use crate::types::{TypeId, TypeRef};
 use crate::value::Value;
 use verum_common::Maybe;
 
@@ -112,23 +113,45 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
             Opcode::Extended => {
                 // Only a concrete, immediate type can skip the ownership walk.
                 // All other type shapes use the full structural decoder.
-                let Some(&[sub, src, tag, id]) = code.get(next..next + 4) else {
+                let Some(&sub) = code.get(next) else { break };
+                next += 1;
+                let dst = match sub {
+                    x if x == ExtendedSubOpcode::DropTyped as u8 => None,
+                    x if x == ExtendedSubOpcode::CloneTyped as u8 => {
+                        let Some(&dst) = code.get(next) else { break };
+                        if dst >= 128 || u16::from(dst) >= slots {
+                            break;
+                        }
+                        next += 1;
+                        Some(Reg(dst.into()))
+                    }
+                    _ => break,
+                };
+                let Some(&[src, tag, id]) = code.get(next..next + 3) else {
                     break;
                 };
-                if sub != ExtendedSubOpcode::DropTyped as u8
-                    || src >= 128
+                if src >= 128
                     || u16::from(src) >= slots
                     || tag != crate::bytecode::CONCRETE_TYPE_TAG
                     || id >= 128
-                    || state.config.typed_copy_limits.max_work == 0
-                    || !crate::drop_plan::has_trivial_cleanup(&crate::types::TypeRef::Concrete(
-                        crate::types::TypeId(id.into()),
-                    ))
                 {
                     break;
                 }
-                cbgr::retire_typed_slot(state, Reg(src.into()));
-                next += 4;
+                let src = Reg(src.into());
+                let id = TypeId(id.into());
+                if let Some(dst) = dst {
+                    if !copy_typed::try_copy_leaf(state, dst, src, id) {
+                        break;
+                    }
+                } else {
+                    if state.config.typed_copy_limits.max_work == 0
+                        || !crate::drop_plan::has_trivial_cleanup(&TypeRef::Concrete(id))
+                    {
+                        break;
+                    }
+                    cbgr::retire_typed_slot(state, src);
+                }
+                next += 3;
             }
             Opcode::Jmp | Opcode::JmpIf | Opcode::JmpNot if completed != 0 => {
                 // Offsets are relative to the end of the actual wire operands.

@@ -172,13 +172,22 @@ See the [scope tests](../../crates/verum_vbc/tests/generic_scope.rs).
 ## Where can execution advance?
 
 The [scalar path](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/scalar_run.rs)
-starts at a move or integer literal. It consumes at most eight consecutive
+can start at a move, integer literal, or a typed copy or drop. It consumes at most eight consecutive
 operations directly from the current frame's operand envelope. It shares
 move, literal, inline arithmetic and slot retirement semantics with the
 single-instruction handlers. Each guard must succeed before its instruction
 can write. If a wide register, boxed operand, unsupported operation or
 truncated operand interrupts the run, resume at the first unconsumed byte.
 Previously committed operations must never run twice.
+
+A short concrete type operand is already a usable execution descriptor inside
+the pinned byte slice. Read its tag and ID within the current operand boundary.
+The copy policy determines whether the value can pass through unchanged. For
+Text this requires an inline value on this execution. Both paths publish the
+destination through the same automatic differentiation hook. A zero work
+budget, a wider encoding, a generic witness or a nontrivial owner leaves that
+opcode to the ordinary handler. Slot retirement still updates generations.
+Nothing from this decision survives a change of frame, module or operand.
 
 The dispatcher has already charged the initial instruction. It charges
 exactly the remaining completed operations and never advances through the

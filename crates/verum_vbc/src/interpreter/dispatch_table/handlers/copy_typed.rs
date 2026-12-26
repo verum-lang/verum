@@ -14,6 +14,7 @@ use super::{
 use crate::{
     array_storage::PackedElement,
     copy_plan::{self, CopyFailure, CopyLimits, CopyNode, CopyPlan, NodeId},
+    instruction::Reg,
     types::{CbgrTier, TypeId, TypeRef},
     value::Value,
 };
@@ -1199,9 +1200,33 @@ pub(in super::super) fn handle(state: &mut InterpreterState) -> InterpreterResul
     let declared = state.resolve_generic_witness(&declared)?;
     let source = state.get_reg(src);
     let result = copy_declared(state, source, &declared)?;
+    publish_copy(state, dst, src, result);
+    Ok(DispatchResult::Continue)
+}
+
+#[inline(always)]
+fn publish_copy(state: &mut InterpreterState, dst: Reg, src: Reg, result: Value) {
     state.set_reg(dst, result);
     super::super::super::autodiff_record::propagate_typed_copy(state, src, dst);
-    Ok(DispatchResult::Continue)
+}
+
+/// A concrete leaf needs no witness substitution. Only commit the write if
+/// the ordinary copy policy proves identity for this particular source.
+#[inline]
+pub(super) fn try_copy_leaf(
+    state: &mut InterpreterState,
+    dst: Reg,
+    src: Reg,
+    id: TypeId,
+) -> bool {
+    let source = state.get_reg(src);
+    if !direct_identity(&TypeRef::Concrete(id), source)
+        || state.config.typed_copy_limits.max_work == 0
+    {
+        return false;
+    }
+    publish_copy(state, dst, src, source);
+    true
 }
 
 /// A direct identity has no children, retained owners or mutable storage.

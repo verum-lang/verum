@@ -65,6 +65,52 @@ fn check(code: &[Instruction], limit: u64, cancelled: bool, zero_work: bool) -> 
 }
 
 #[test]
+fn typed_copy_and_retirement_match_single_step_at_every_exit() {
+    use Instruction::*;
+    let int = TypeRef::Concrete(TypeId::INT);
+    for dst in [Reg(0), Reg(1), Reg(128)] {
+        let mut code = [
+            LoadI {
+                dst: Reg(0),
+                value: 41,
+            },
+            CloneTyped {
+                dst,
+                src: Reg(0),
+                type_ref: int.clone(),
+            },
+            CloneTyped {
+                dst: Reg(2),
+                src: dst,
+                type_ref: int.clone(),
+            },
+            DropTyped {
+                src: dst,
+                type_ref: int.clone(),
+            },
+            Ret { value: Reg(2) },
+        ];
+        assert_eq!(check(&code, 0, false, false).result, Ok(41));
+        for limit in 1..=10 {
+            check(&code, limit, false, false);
+        }
+        assert!(check(&code, 0, false, true).result.is_err());
+        code[2] = CloneTyped {
+            dst: Reg(2),
+            src: dst,
+            type_ref: TypeRef::Generic(verum_vbc::types::TypeParamId(0)),
+        };
+        // This function declares no type parameters. A previous concrete
+        // copy cannot supply a witness, even if the same value is reused.
+        assert!(matches!(
+            Interpreter::try_new_validated(Arc::new(image(&code, 133))),
+            Err(verum_vbc::interpreter::InterpreterError::ValidationFailed { reason, .. })
+                if reason.contains("invalid type parameter reference")
+        ));
+    }
+}
+
+#[test]
 fn runs_stop_before_branch_targets_and_do_not_hide_fuel_exhaustion() {
     use Instruction::*;
     for (op, pass) in [
