@@ -1131,3 +1131,69 @@ fn t5591_json_nesting_depth_guard_enforces_exact_boundary_and_ignores_strings() 
     );
     assert!(json_nesting_depth_within(string_braces.as_bytes(), 128));
 }
+
+#[test]
+fn nominal_shapes_preserve_direction_scope_and_receiver_on_reuse() {
+    use verum_ast::source_signature::NominalPureOutputs;
+    use verum_common::{OrderedMap, Text};
+    let path = |name: &str| Type::new(TypeKind::Path(Path::single(ident(name))), Span::dummy());
+    let mut bindings = OrderedMap::new();
+    for (owner, target) in [
+        ("client", Some("lib.Carrier")),
+        ("scalar", Some("other.Carrier")),
+        ("blocked", None),
+    ] {
+        let mut scope = OrderedMap::new();
+        scope.insert(Text::from("Alias"), target.map(Text::from));
+        bindings.insert(Text::from(owner), scope);
+    }
+    let pure = Type::new(TypeKind::PureCallable(Heap::new(callable_universe())), Span::dummy());
+    let carrier = type_declaration(TypeDeclBody::Alias(pure));
+    let scalar = type_declaration(TypeDeclBody::Unit);
+    let mut catalog = NominalPureOutputs::new(&bindings, true);
+    catalog.add("lib.Carrier".into(), &carrier);
+    catalog.add("other.Carrier".into(), &scalar);
+    catalog.add("blocked.Alias".into(), &carrier);
+
+    let mut input = function();
+    input.params.push(parameter(path("Alias")));
+    let mut output = function();
+    output.return_type = Some(path("Alias"));
+    let mut write = function();
+    write.params.push(parameter(Type::new(
+        TypeKind::Reference { mutable: true, inner: Heap::new(path("Alias")) },
+        Span::dummy(),
+    )));
+    let mut receiver = function();
+    receiver.return_type = Some(path("Self"));
+    for _ in 0..2 {
+        catalog.check("client", &input, None, false).unwrap();
+        assert!(catalog.check("client", &output, None, false).is_err());
+        assert!(catalog.check("client", &write, None, false).is_err());
+        catalog.check("scalar", &output, None, false).unwrap();
+        catalog.check("blocked", &output, None, false).unwrap();
+        catalog.check("client", &receiver, Some("other.Carrier"), false).unwrap();
+        assert!(catalog.check("client", &receiver, Some("lib.Carrier"), false).is_err());
+    }
+
+    // Publishing a new declaration invalidates precisely its local shape.
+    catalog.add("lib.Carrier".into(), &scalar);
+    catalog.check("client", &output, None, false).unwrap();
+}
+
+#[test]
+fn archived_nominal_cycles_recheck_replaced_and_incomplete_storage() {
+    use verum_ast::source_signature::NominalPureOutputs;
+    let path = |name: &str| Type::new(TypeKind::Path(Path::single(ident(name))), Span::dummy());
+    let bindings = Default::default();
+    let mut catalog = NominalPureOutputs::new(&bindings, true);
+    let mut output = function();
+    output.return_type = Some(path("Outer"));
+    catalog.add_archived_storage("lib.Outer".into(), List::from_single(path("Inner")), List::new(), true);
+    for complete in [true, false, true] {
+        catalog.add_archived_storage("lib.Inner".into(), List::from_single(path("Outer")), List::new(), complete);
+        for _ in 0..2 {
+            assert_eq!(catalog.check("lib", &output, None, false).is_ok(), complete);
+        }
+    }
+}

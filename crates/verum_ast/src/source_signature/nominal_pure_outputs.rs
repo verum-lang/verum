@@ -4,7 +4,7 @@ use crate::{
     ty::{GenericParam, GenericParamKind},
     visitor::{Visitor, walk_type},
 };
-use std::ops::Deref;
+use std::{borrow::Borrow, ops::Deref, sync::OnceLock};
 use verum_common::{List, Map, OrderedMap, Set, Text};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -25,7 +25,7 @@ impl Position {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Shape {
     pure: bool,
     paths: Set<(Text, Position)>,
@@ -212,24 +212,29 @@ pub fn can_supply_nominal_pure_output(function: &FunctionDecl) -> bool {
 
 /// Traverse only data representations. Visiting a nominal once per direction
 /// closes recursive records while keeping callback arguments contravariant.
-fn follows_pure_value(
+fn follows_pure_value<S: Borrow<Shape>>(
     function: &FunctionDecl,
     owner: &str,
-    mut expand: impl FnMut(&str, &str, Position) -> Option<(Text, Text, Shape)>,
+    mut expand: impl FnMut(&Text, &Text, Position) -> Option<(Text, Text, S)>,
     require_resolved: bool,
 ) -> bool {
     let mut pending = List::new();
     let mut visited = Set::new();
     let mut scope: Text = owner.into();
-    let mut shape = Shape::boundary(function);
+    let boundary = Shape::boundary(function);
+    let mut current: Option<S> = None;
     let mut nodes = 0;
     loop {
+        // Shape storage can be shared. Visits and the full cost of every
+        // expanded shape still belong to this one callable check.
+        let shape = current.as_ref().map_or(&boundary, Borrow::borrow);
         nodes += shape.nodes;
         if shape.pure || shape.exceeded || nodes > 65_536 || visited.len() > 4096 {
             return true;
         }
-        for (name, position) in shape.paths {
-            let Some((declaring_scope, key, next)) = expand(&scope, &name, position) else {
+        for (name, position) in &shape.paths {
+            let position = *position;
+            let Some((declaring_scope, key, next)) = expand(&scope, name, position) else {
                 // Local binders, receiver projections and intrinsic leaves do
                 // not introduce a nominal declaration. An explicitly foreign
                 // carrier still needs its provider when it supplies a value.
@@ -249,7 +254,8 @@ fn follows_pure_value(
         let Some(next) = pending.pop() else {
             return false;
         };
-        (scope, shape) = next;
+        scope = next.0;
+        current = Some(next.1);
     }
 }
 
@@ -276,11 +282,38 @@ pub fn source_supplies_pure_value<D: Deref<Target = TypeDecl>>(
     )
 }
 
+// A representation depends on its declaration and direction only. The
+// owning catalog bounds the lifetime and number of entries. Replacing a
+// declaration drops its cells. No path resolution, receiver or verdict is
+// cached. Building a shape visits local syntax and never resolves a nominal,
+// so even mutually recursive types cannot re-enter a cell.
+#[derive(Debug)]
+struct Representation<T> {
+    data: T,
+    shapes: [OnceLock<Box<Shape>>; 3],
+}
+
+impl<T> Representation<T> {
+    fn new(data: T) -> Self {
+        Self {
+            data,
+            shapes: Default::default(),
+        }
+    }
+
+    fn shape(&self, position: Position, build: impl FnOnce(&T) -> Shape) -> &Shape {
+        let cell = &self.shapes[position as usize];
+        cell.get_or_init(|| Box::new(build(&self.data)))
+    }
+}
+
+type Storage = (List<Type>, List<Text>, bool);
+
 /// Resolve an archive's stored values in the scope of each declaring module.
 #[derive(Debug)]
 pub struct NominalPureOutputs<'a> {
-    declarations: Map<Text, &'a TypeDecl>,
-    archived_storage: Map<Text, (List<Type>, List<Text>, bool)>,
+    declarations: Map<Text, Representation<&'a TypeDecl>>,
+    archived_storage: Map<Text, Representation<Storage>>,
     bindings: &'a OrderedMap<Text, OrderedMap<Text, Option<Text>>>,
     complete_catalog: bool,
 }
@@ -299,7 +332,8 @@ impl<'a> NominalPureOutputs<'a> {
     }
 
     pub fn add(&mut self, key: Text, declaration: &'a TypeDecl) {
-        self.declarations.insert(key, declaration);
+        self.declarations
+            .insert(key, Representation::new(declaration));
     }
 
     /// Earlier aliases and sums retain their storage in ABI field declarations.
@@ -312,7 +346,7 @@ impl<'a> NominalPureOutputs<'a> {
         complete: bool,
     ) {
         self.archived_storage
-            .insert(key, (fields, parameters, complete));
+            .insert(key, Representation::new((fields, parameters, complete)));
     }
 
     pub fn check(
@@ -328,37 +362,41 @@ impl<'a> NominalPureOutputs<'a> {
                 return Ok(());
             }
         }
+        let unresolved = Shape {
+            exceeded: true,
+            ..Shape::default()
+        };
         let required = follows_pure_value(
             function,
             owner,
             |scope, name, position| {
-                let binding = self
-                    .bindings
-                    .get(&Text::from(scope))
-                    .and_then(|names| names.get(&Text::from(name)));
-                let key = match (name, binding) {
+                let binding = self.bindings.get(scope).and_then(|names| names.get(name));
+                let key = match (name.as_str(), binding) {
                     ("Self", _) => receiver?.into(),
                     (_, Some(Some(qualified))) => qualified.clone(),
                     (_, Some(None)) => return None,
-                    _ if name.contains('.') => name.into(),
+                    _ if name.contains(".") => name.clone(),
                     _ => verum_common::qualified_name::qualify_module_name(scope, name),
                 };
                 let declaring_scope = key.rsplit_once('.').map_or("", |(scope, _)| scope).into();
-                if let Some((fields, parameters, complete)) = self.archived_storage.get(&key) {
-                    let mut shape = Shape {
-                        position,
-                        exceeded: !complete,
-                        ..Shape::default()
-                    };
-                    for field in fields {
-                        shape.visit_type(field);
-                    }
-                    for name in parameters {
-                        let prefix = format!("{name}.");
+                if let Some(storage) = self.archived_storage.get(&key) {
+                    let shape = storage.shape(position, |(fields, parameters, complete)| {
+                        let mut shape = Shape {
+                            position,
+                            exceeded: !complete,
+                            ..Shape::default()
+                        };
+                        for field in fields {
+                            shape.visit_type(field);
+                        }
+                        for name in parameters {
+                            let prefix = format!("{name}.");
+                            shape
+                                .paths
+                                .retain(|(path, _)| path != name && !path.starts_with(&prefix));
+                        }
                         shape
-                            .paths
-                            .retain(|(path, _)| path != name && !path.starts_with(&prefix));
-                    }
+                    });
                     return Some((declaring_scope, key, shape));
                 }
                 let declaration = match self.declarations.get(&key) {
@@ -370,18 +408,12 @@ impl<'a> NominalPureOutputs<'a> {
                             .rsplit_once('.')
                             .is_some_and(|(module, _)| module != scope) =>
                     {
-                        return Some((
-                            scope.into(),
-                            key,
-                            Shape {
-                                exceeded: true,
-                                ..Shape::default()
-                            },
-                        ));
+                        return Some((scope.clone(), key, &unresolved));
                     }
                     None => return None,
                 };
-                Some((declaring_scope, key, Shape::stored(declaration, position)))
+                let shape = declaration.shape(position, |ty| Shape::stored(ty, position));
+                Some((declaring_scope, key, shape))
             },
             self.complete_catalog,
         );
