@@ -90,27 +90,24 @@ fn rgr_fn_local_statics_are_isolated_per_fn() {
 // static holding an interior-mutability cell, read + written per call).
 
 fn rgr_atomic_counter() -> UInt64 {
-    static C: AtomicU64 = AtomicU64.new(0);
-    let v = C.load(MemoryOrdering.Relaxed) + 1;
+    static C: AtomicU64 = AtomicU64.new(0_u64);
+    let current: UInt64 = C.load(MemoryOrdering.Relaxed);
+    let v: UInt64 = current + 1_u64;
     C.store(v, MemoryOrdering.Relaxed);
     v
 }
 
 fn rgr_xorshift() -> UInt64 {
-    static SEED: AtomicU64 = AtomicU64.new(0x853c49e6748fea9b);
-    let mut x = SEED.load(MemoryOrdering.Relaxed);
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
+    static SEED: AtomicU64 = AtomicU64.new(0x853c49e6748fea9b_u64);
+    let mut x: UInt64 = SEED.load(MemoryOrdering.Relaxed);
+    x ^= x << 13_u64;
+    x ^= x >> 7_u64;
+    x ^= x << 17_u64;
     SEED.store(x, MemoryOrdering.Relaxed);
     x
 }
 
-@ignore  // DROP-GLUE-TYPEID-1 — baked AtomicU64.load/.store bodies carry a  // T5271
-         // scope-exit DropRef on a raw-pointer local (see the pin in
-         // property_test.vr §D).  The FN-LOCAL-STATIC-ONCE-1 hoist itself
-         // is pinned live by §A/§B above and by the verum_vbc unit tests;
-         // FLIP this once the DROP-GLUE-TYPEID-1 pin flips.
+@ignore("T6336: AOT LLVM lowering Unproven native array storage in Blake3.add_chunk_cv pulled by AtomicU64; passes under --interp (T5271)")
 @test
 fn rgr_fn_local_static_atomic_counter_advances() {
     // Broken once-init: every call re-created the cell → 1, 1, 1
@@ -121,7 +118,7 @@ fn rgr_fn_local_static_atomic_counter_advances() {
     assert_eq(rgr_atomic_counter(), 3_u64);
 }
 
-@ignore  // DROP-GLUE-TYPEID-1 — same gate as above.  // T5271
+@ignore("T6336: AOT LLVM lowering Unproven native array storage in Blake3.add_chunk_cv pulled by AtomicU64; passes under --interp (T5271)")
 @test
 fn rgr_fn_local_static_xorshift_state_persists() {
     // With a persistent SEED cell, consecutive draws differ; with the
