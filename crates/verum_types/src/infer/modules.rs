@@ -4081,12 +4081,9 @@ impl TypeChecker {
     /// (v2.12 TYPE-ORIGIN-MODULE: a file submodule folded into a multi-file
     /// archive entry declares its own module, and that is the module a
     /// mount names), otherwise to `module_path`.
-    fn build_own_surface_index(&self) -> Map<Text, List<Text>> {
+    fn build_own_surface_index(in_mem: &crate::core_metadata::CoreMetadata) -> Map<Text, List<Text>> {
         type Buckets = std::collections::HashMap<Text, std::collections::BTreeSet<Text>>;
         let mut buckets: Buckets = std::collections::HashMap::new();
-        let Maybe::Some(metadata) = &self.core_metadata else {
-            return Map::new();
-        };
         // A descriptor's `name` is NOT always the item name: measured, every
         // free function of an archive-folded module carries its FULLY
         // QUALIFIED name there (`core.intrinsics.control.abort`, module_path
@@ -4097,11 +4094,8 @@ impl TypeChecker {
         // exactly how the first version of this index came out inert.
         // Store the last segment; the set collapses the duplicates.
         //
-        // This runs once per process but over every type and protocol
-        // descriptor, so it is on the cold-start path of every compile:
-        // allocate a `Text` only when the string actually has to change
-        // (a `cog.` prefix to strip, a qualified name to trim), and clone
-        // the existing handle otherwise.
+        // Only in-memory metadata needs this scan. Sharded archives
+        // already carry the same buckets in the immutable directory.
         let push = |buckets: &mut Buckets, owner: &Text, name: &Text| {
             let key_str = owner.as_str().strip_prefix("cog.").unwrap_or(owner.as_str());
             let name_str = name.as_str();
@@ -4120,16 +4114,6 @@ impl TypeChecker {
                 buckets.entry(Text::from(key_str))
             };
             bucket.or_default().insert(leaf);
-        };
-        if let Some(own) = metadata.own_surface_types() {
-            let mut index: Map<Text, List<Text>> = Map::with_capacity(own.len());
-            for (module, names) in own {
-                index.insert(module.clone(), names.clone());
-            }
-            return index;
-        }
-        let Some(in_mem) = metadata.as_in_memory() else {
-            return Map::new();
         };
         for td in in_mem.types.values() {
             if td.declared_visibility() != verum_ast::Visibility::Public {
@@ -4155,17 +4139,20 @@ impl TypeChecker {
         index
     }
 
-    /// One exact lookup in the own-surface index, building it on first
-    /// use.  `canonical` must already be normalised by
-    /// [`Self::canonical_module_key`].
+    /// One exact lookup. Only the caller decides whether to retry a miss
+    /// with a different spelling of the module path.
     fn own_surface_lookup(&self, canonical: &Text) -> Option<List<Text>> {
+        let metadata = self.core_metadata.as_ref()?;
+        if let Some(directory) = metadata.own_surface_types() {
+            return directory.get(canonical).cloned();
+        }
         {
             let cached = self.metadata_own_surface.borrow();
             if let Some(index) = cached.as_ref() {
                 return index.get(canonical).cloned();
             }
         }
-        let index = self.build_own_surface_index();
+        let index = Self::build_own_surface_index(metadata.as_in_memory()?);
         let hit = index.get(canonical).cloned();
         *self.metadata_own_surface.borrow_mut() = Some(index);
         hit
@@ -4305,10 +4292,10 @@ impl TypeChecker {
         }
         if with_types {
             if let Some(items) = self.own_surface_lookup(&Text::from(canonical.as_str())) {
-                names.extend(items.iter().cloned());
+                names.extend(items);
             } else if let Some(stripped) = canonical.strip_prefix("core.") {
                 if let Some(items) = self.own_surface_lookup(&Text::from(stripped)) {
-                    names.extend(items.iter().cloned());
+                    names.extend(items);
                 }
             }
         }
@@ -9376,16 +9363,9 @@ impl TypeChecker {
         //     module=core.prelude              reexport=482 registry=0  own=0
         //     module=core.intrinsics.control   reexport=0   registry=6  own=20
 
-        //
-        // The type/protocol index is consulted only when NOTHING else knew
-        // the module — no registry entry, no re-exports. Whenever either
-        // did, it already supplied the module's types (measured:
-        // `core.intrinsics.control`'s registry entry carries its two types
-        // and none of its functions), and building the index costs a pass
-        // over every type descriptor: +6% CPU on a hello-world that mounts
-        // only the implicit prelude. Functions never need it — they come
-        // from a range query over the qualified keys, which is O(log n + k)
-        // and always cheap.
+        // Sharded archives have an exact type/protocol directory even when
+        // earlier legs already bound some names. For large in-memory tables
+        // keep the descriptor scan as a last resort.
         let needs_type_index = already_bound.is_empty()
             || self.core_metadata.as_ref().is_some_and(|m| {
                 m.own_surface_types().is_some()

@@ -6,10 +6,10 @@ use verum_common::{List, ResourceDiscipline, Text};
 use verum_fast_parser::FastParser;
 use verum_modules::ModuleRegistry;
 use verum_types::{
-    TypeChecker,
+    TypeChecker, TypeError,
     core_metadata::{
-        CORE_METADATA_VERSION, CoreMetadata, FieldDescriptor, TypeDescriptor, TypeDescriptorKind,
-        VariantCase,
+        CORE_METADATA_VERSION, CoreMetadata, FieldDescriptor, FunctionDescriptor, TypeDescriptor,
+        TypeDescriptorKind, VariantCase,
     },
     core_metadata_index::{CoreMetadataIndex, encode_metadata_v2},
     module_projection::project_modules_from_index,
@@ -161,4 +161,176 @@ fn unknown_explicit_import_is_still_diagnosed() {
             .any(|error| format!("{error:?}").contains("Absent")),
         "{errors:?}"
     );
+}
+
+fn surface_metadata(owners: &[&str]) -> CoreMetadata {
+    let mut metadata = CoreMetadata {
+        version: CORE_METADATA_VERSION,
+        ..Default::default()
+    };
+    for (owner, name, public) in [
+        ("provider", "ShortName", true),
+        ("core.other", "Outside", true),
+        ("core.provider", "Hidden", false),
+        ("core.provider", "Zebra", true),
+        ("core.provider", "Anchor", true),
+    ] {
+        if !owners.contains(&owner) {
+            continue;
+        }
+        let mut record = descriptor(
+            name,
+            owner,
+            TypeDescriptorKind::Record {
+                fields: List::new(),
+            },
+        );
+        record.is_public = public;
+        metadata
+            .types
+            .insert(format!("{owner}.{name}").into(), record);
+    }
+    metadata
+}
+
+fn surface_index(sharded: bool, metadata: CoreMetadata) -> Arc<CoreMetadataIndex> {
+    Arc::new(if sharded {
+        CoreMetadataIndex::open_owned(encode_metadata_v2(&metadata).unwrap().into()).unwrap()
+    } else {
+        CoreMetadataIndex::from_metadata(Arc::new(metadata))
+    })
+}
+
+// An empty registry forces the directory to supply the names, without
+// projected exports or a pre-registration pass populating the checker.
+fn mount(checker: &mut TypeChecker, source: &str) -> Result<(), TypeError> {
+    let module = FastParser::new()
+        .parse_module_str(source, FileId::new(56))
+        .unwrap();
+    let ItemKind::Mount(import) = &module.items[0].kind else {
+        panic!("expected a mount")
+    };
+    checker.process_import(import, "demo.main", &ModuleRegistry::new())
+}
+
+#[test]
+fn glob_uses_only_the_exact_public_bucket_and_keeps_unrelated_shards_cold() {
+    for sharded in [false, true] {
+        let index = surface_index(sharded, surface_metadata(&["core.provider", "core.other"]));
+        let mut checker = TypeChecker::new_with_core_index(index.clone());
+        checker.set_current_module_path("demo.main");
+        checker.register_primitives();
+        mount(&mut checker, "mount core.provider.*;").unwrap();
+        for visible in ["Anchor", "Zebra"] {
+            assert!(checker.resolved_type(visible).is_some(), "{visible}");
+        }
+        for hidden in ["Hidden", "Outside"] {
+            assert!(checker.resolved_type(hidden).is_none(), "{hidden}");
+        }
+        assert!(matches!(
+            mount(&mut checker, "mount core.missing.*;"),
+            Err(TypeError::ImportModuleNotFound { .. })
+        ));
+        assert!(checker.take_deferred_errors().is_empty());
+        if sharded {
+            assert_eq!(index.loaded_shard_count(), 1);
+            assert!(index.get_type("core.other.Outside").is_some());
+            assert_eq!(index.loaded_shard_count(), 2);
+        }
+    }
+}
+
+#[test]
+fn exact_type_bucket_does_not_hide_functions_under_the_stripped_owner() {
+    for with_function in [false, true] {
+        let mut metadata = surface_metadata(&["core.provider", "provider", "core.other"]);
+        if with_function {
+            // A function key can itself be a prefix of a longer key.
+            for name in ["ping", "ping.detail"] {
+                metadata.functions.insert(
+                    format!("provider.{name}").into(),
+                    FunctionDescriptor {
+                        source_signature: None,
+                        name: name.into(),
+                        module_path: "provider".into(),
+                        origin_module_path: None,
+                        generic_params: List::new(),
+                        params: List::new(),
+                        return_type: "Int".into(),
+                        contexts: List::new(),
+                        is_async: false,
+                        is_unsafe: false,
+                        intrinsic_id: None,
+                        parent_type: None,
+                        impl_generic_names: List::new(),
+                        is_const: false,
+                        decl_span: None,
+                        is_public: true,
+                        explicit_type_param_ids: None,
+                    },
+                );
+            }
+        }
+        let index = surface_index(true, metadata);
+        let mut checker = TypeChecker::new_with_core_index(index.clone());
+        checker.set_current_module_path("demo.main");
+        checker.register_primitives();
+        mount(&mut checker, "mount core.provider.*;").unwrap();
+        assert!(checker.resolved_type("Anchor").is_some());
+        for hidden in ["Hidden", "ShortName", "Outside"] {
+            assert!(checker.resolved_type(hidden).is_none(), "{hidden}");
+        }
+        let bindings = checker.take_resolved_mount_bindings();
+        assert_eq!(
+            bindings.get(&Text::from("ping")).map(Text::as_str),
+            with_function.then_some("provider.ping"),
+        );
+        assert!(!bindings.contains_key(&Text::from("detail")));
+        assert!(checker.take_deferred_errors().is_empty());
+        // Value lookup probes both owner spellings, even on a type import.
+        // The independent owner must remain cold until explicitly queried.
+        assert_eq!(index.loaded_shard_count(), 2);
+        assert!(index.get_type("core.other.Outside").is_some());
+        assert_eq!(index.loaded_shard_count(), 3);
+    }
+}
+
+#[test]
+fn missing_item_suggestions_retry_stripped_owner_only_until_an_exact_bucket_exists() {
+    for sharded in [false, true] {
+        let mut checker = TypeChecker::new_with_core_index(surface_index(
+            sharded,
+            surface_metadata(&["provider"]),
+        ));
+        checker.set_current_module_path("demo.main");
+        checker.register_primitives();
+        for exact in [false, true] {
+            if exact {
+                checker.set_core_index(surface_index(
+                    sharded,
+                    surface_metadata(&["provider", "core.provider"]),
+                ));
+            }
+            let error = mount(&mut checker, "mount core.provider.Absent;").unwrap_err();
+            let TypeError::ImportItemNotFound {
+                available_items, ..
+            } = error
+            else {
+                panic!("unexpected diagnostic: {error:?}")
+            };
+            let expected: &[&str] = if exact {
+                &["Anchor", "Zebra"]
+            } else {
+                &["ShortName"]
+            };
+            assert!(
+                available_items
+                    .iter()
+                    .map(Text::as_str)
+                    .eq(expected.iter().copied()),
+                "sharded={sharded}, exact={exact}: {available_items:?}"
+            );
+            assert!(checker.take_deferred_errors().is_empty());
+        }
+    }
 }
