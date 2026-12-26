@@ -299,7 +299,7 @@ fn test_symlink_and_hard_link_both_create_something_that_exists() {
 }
 
 @test
-@ignore("read_link answers Err for EVERY input — a real symlink (is_symlink answers true on the same path), a plain file and a missing path all give the same Err, so it never discriminates and never succeeds. Measured 2026-09-12 at Tier 0; recorded as A127.")  // T5285
+@ignore("T6317: native AOT lowering fails with Unproven native array storage: RefSlice r9 in core.io.fs.read_link; passes under --interp")
 fn test_read_link_returns_the_target() {
     let root = scratch(&Text.from("readlink"));
     let _ = create_dir_all(&root.as_path());
@@ -314,6 +314,13 @@ fn test_read_link_returns_the_target() {
     match read_link(&sl.as_path()) {
         Result.Ok(t) => assert(t.to_text().contains("t.bin")),
         Result.Err(_) => panic("read_link on a symlink we just created"),
+    };
+
+    let mut missing = root.clone();
+    missing.push(&Path.new(&Text.from("absent_symlink")));
+    match read_link(&missing.as_path()) {
+        Result.Err(_) => assert(true),
+        Result.Ok(_) => panic("read_link on an absent path must return Err"),
     };
     let _ = remove_dir_all(&root.as_path());
 }
