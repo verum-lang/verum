@@ -1,8 +1,12 @@
-//! The three project entry points must report the same independent source
-//! errors, even when either file can fail before its sibling is examined.
+//! Check and interpret must agree on independent source errors. The default
+//! build also exercises native compilation. Standalone runtime builds need a
+//! separately installed native component to reach the compiler via `build`.
 use std::{fs, process::Command};
 use tempfile::TempDir;
 use verum_common::{List, Text};
+
+#[path = "project_diagnostic_parity/context_errors.rs"]
+mod context_errors;
 
 fn project(refinement: bool, mutation: bool) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -47,9 +51,22 @@ fn main() {
 }
 
 fn invoke(dir: &TempDir, args: &[&str], success: bool) -> Text {
-    let output = Command::new(env!("CARGO_BIN_EXE_verum"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_verum"));
+    // Project cache admission excludes invocations with developer overrides.
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("VERUM_")
+        {
+            command.env_remove(name);
+        }
+    }
+    let output = command
         .current_dir(dir.path())
         .env("NO_COLOR", "1")
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
         .env("XDG_CACHE_HOME", dir.path().join(".cache"))
         .args(args)
         .output()
@@ -65,6 +82,9 @@ fn invoke(dir: &TempDir, args: &[&str], success: bool) -> Text {
         "{args:?} terminated by signal\n{log}"
     );
     assert_eq!(output.status.success(), success, "{args:?}\n{log}");
+    if !success && args.first() == Some(&"run") {
+        assert!(output.stdout.is_empty(), "invalid project ran\n{log}");
+    }
     log
 }
 
@@ -86,7 +106,7 @@ fn diagnostics(dir: &TempDir, args: &[&str]) -> List<Text> {
 }
 
 #[test]
-fn independently_invalid_modules_keep_both_diagnostics_in_all_three_commands() {
+fn independently_invalid_modules_keep_both_diagnostics_across_entry_points() {
     let refinement = diagnostics(&project(true, false), &["check"]);
     let mutation = diagnostics(&project(false, true), &["check"]);
     assert!(
@@ -112,6 +132,7 @@ fn independently_invalid_modules_keep_both_diagnostics_in_all_three_commands() {
     }
     for args in [
         &["run", "--tier", "interpret"][..],
+        #[cfg(feature = "embedded-aot")]
         &["build", "--release"][..],
     ] {
         let emitted = diagnostics(&both, args);
@@ -121,6 +142,56 @@ fn independently_invalid_modules_keep_both_diagnostics_in_all_three_commands() {
                 "{args:?} lost {message} in {emitted:?}"
             );
         }
+    }
+}
+
+#[test]
+fn module_path_collision_and_both_sibling_errors_are_reported_once() {
+    let dir = project(true, true);
+    let src = dir.path().join("src");
+    fs::create_dir(src.join("measurements")).unwrap();
+    // Both discovery orders must still see the refinement error.
+    fs::copy(src.join("measurements.vr"), src.join("measurements/mod.vr")).unwrap();
+
+    for args in [
+        &["check"][..],
+        &["run", "--tier", "interpret"],
+        #[cfg(feature = "embedded-aot")]
+        &["build", "--release"],
+    ] {
+        let log = invoke(&dir, args, false);
+        let errors: List<_> = log
+            .as_str()
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("error<"))
+            .collect();
+        assert_eq!(errors.len(), 3, "{args:?}\n{log}");
+        for (code, subject) in [
+            ("error<E_MODULE_PATH_COLLISION>", "firstapp.measurements"),
+            ("error<E503>", "read"),
+            ("error<E100>", "missing_threshold"),
+        ] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|line| line.starts_with(code) && line.contains(subject)),
+                "{args:?} missing {code} for {subject}\n{log}"
+            );
+        }
+        // The first error exists before either module body has been checked.
+        // Reporting that earlier count after the full pass is misleading.
+        let mut summaries = log
+            .as_str()
+            .lines()
+            .filter(|line| line.contains("compilation failed with "));
+        assert!(
+            summaries
+                .next()
+                .is_some_and(|line| line.ends_with("compilation failed with 3 errors"))
+                && summaries.next().is_none(),
+            "{args:?} expected a single final count of three\n{log}"
+        );
     }
 }
 
@@ -142,6 +213,79 @@ fn layout_error_names_the_sibling_in_check_and_run() {
 }
 
 #[test]
+fn module_path_collisions_block_warm_projects_until_the_duplicate_is_removed() {
+    let dir = project(false, false);
+    let run = &["run", "--tier", "interpret", "--timings"][..];
+    invoke(&dir, &["check"], true);
+    let first = invoke(&dir, run, true);
+    assert!(first.as_str().lines().any(|line| line == "42"), "{first}");
+    let warm = invoke(&dir, run, true);
+    assert!(warm.contains("ProjectCachedVbc"), "{warm}");
+
+    // Check both a mounted sibling and the entry file, which is loaded
+    // separately and therefore absent from sibling discovery.
+    for (name, source) in [
+        (
+            "measurements",
+            "module firstapp.measurements;\npublic fn answer() -> Int { 58 }\n",
+        ),
+        ("main", "module firstapp.main;\nfn main() { print(99); }\n"),
+    ] {
+        let folder = dir.path().join("src").join(name);
+        fs::create_dir(&folder).unwrap();
+        let duplicate = folder.join("mod.vr");
+        fs::write(&duplicate, source).unwrap();
+        for args in [
+            &["check"][..],
+            run,
+            #[cfg(feature = "embedded-aot")]
+            &["build", "--release"],
+        ] {
+            let log = invoke(&dir, args, false);
+            let normalized = log.as_str().replace('\\', "/");
+            assert_eq!(
+                normalized.matches("error<E_MODULE_PATH_COLLISION>").count(),
+                1,
+                "{args:?}\n{log}"
+            );
+            assert!(
+                normalized.contains(&format!("firstapp.{name}"))
+                    && normalized.contains(&format!("src/{name}.vr"))
+                    && normalized.contains(&format!("src/{name}/mod.vr")),
+                "{args:?}\n{log}"
+            );
+            assert!(!log.contains("ProjectCachedVbc"), "{log}");
+            assert!(
+                !log.as_str().lines().any(|s| matches!(s, "42" | "99")),
+                "{log}"
+            );
+        }
+        fs::remove_file(duplicate).unwrap();
+        invoke(&dir, &["check"], true);
+        let repaired = invoke(&dir, run, true);
+        assert!(
+            repaired.as_str().lines().any(|line| line == "42"),
+            "{repaired}"
+        );
+    }
+
+    // A directory-form sibling alone is valid. An explicit entry header
+    // and an inline module in the same file do not create extra sources.
+    let src = dir.path().join("src");
+    fs::rename(src.join("measurements.vr"), src.join("measurements/mod.vr")).unwrap();
+    let entry = src.join("main.vr");
+    let mut body = fs::read_to_string(&entry).unwrap();
+    body.push_str("module nested { public fn extra() -> Int { 7 } }\n");
+    fs::write(entry, body).unwrap();
+    invoke(&dir, &["check"], true);
+    let directory = invoke(&dir, run, true);
+    assert!(
+        directory.as_str().lines().any(|line| line == "42"),
+        "{directory}"
+    );
+}
+
+#[test]
 fn valid_project_still_executes_the_imported_bodies() {
     let dir = project(false, false);
     invoke(&dir, &["check"], true);
@@ -151,6 +295,12 @@ fn valid_project_still_executes_the_imported_bodies() {
         1,
         "{result}"
     );
+}
+
+#[cfg(feature = "embedded-aot")]
+#[test]
+fn native_project_still_executes_the_imported_bodies() {
+    let dir = project(false, false);
     invoke(&dir, &["build", "--release"], true);
     let file = format!("firstapp{}", std::env::consts::EXE_SUFFIX);
     let output = Command::new(dir.path().join("target/release").join(file))

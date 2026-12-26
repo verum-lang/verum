@@ -270,10 +270,10 @@ impl<'s> CompilationPipeline<'s> {
         // Phase 5: CBGR analysis
         self.phase_cbgr_analysis(&module)?;
 
-        self.diagnostic_gate()?;
-
-        // Phase 6: Interpretation
-        self.phase_interpret(&module, siblings)?;
+        // Fail early on errors. Warnings are rendered once after context
+        // and boundary validation, inside the common interpreter entry.
+        self.session.abort_if_errors()?;
+        self.phase_interpret(&module, List::new(), siblings)?;
 
         let elapsed = start.elapsed();
         info!("Compilation completed in {:.2}s", elapsed.as_secs_f64());
@@ -502,10 +502,7 @@ impl<'s> CompilationPipeline<'s> {
 
         // A meta diagnostic takes precedence, but both producers must run.
         let meta_result = has_meta_functions.then(|| self.phase_meta_evaluation(module, &module_path));
-        let type_result = match core_owner.as_deref() {
-            Some(owner) => self.check_entry_types(module, Some(owner)),
-            None => self.phase_type_check(module),
-        };
+        let type_result = self.check_single_entry(module, core_owner.as_deref());
         if let Some(meta_result) = meta_result {
             meta_result?;
             type_result?;
@@ -689,14 +686,7 @@ impl<'s> CompilationPipeline<'s> {
         // are still checked independently; no entry evidence is inherited.
         let siblings = if self.session.options().verify_mode != VerifyMode::Runtime {
             let t = std::time::Instant::now();
-            let entry_tc = self.phase_type_check(&module);
-            let sibling_tc = self.check_loaded_project_siblings(&module);
-            entry_tc?;
-            let siblings = sibling_tc?;
-            // #91/#95 — apply the typechecker's resolution side-table
-            // to the AST so the VBC compile_method_call fast path
-            // can pick up `Expr::resolved_call_target` directly.
-            self.apply_resolved_call_targets(&mut module);
+            let siblings = self.check_codegen_unit(&mut module)?;
             if trace { eprintln!("[run_interpreter] phase_type_check: {:.2}ms", t.elapsed().as_secs_f64() * 1000.0); }
 
             let t = std::time::Instant::now();
@@ -724,14 +714,14 @@ impl<'s> CompilationPipeline<'s> {
             self.clear_non_compilable_stdlib_modules(Some(&module));
         }
 
-        self.diagnostic_gate()?;
+        self.session.abort_if_errors()?;
 
         // Interpret and execute the module
         info!("Executing program...");
         let t = std::time::Instant::now();
-        self.phase_interpret_with_args(&module, args, siblings)?;
+        self.phase_interpret(&module, args, siblings)?;
         if trace {
-            eprintln!("[run_interpreter] phase_interpret_with_args: {:.2}ms", t.elapsed().as_secs_f64() * 1000.0);
+            eprintln!("[run_interpreter] phase_interpret: {:.2}ms", t.elapsed().as_secs_f64() * 1000.0);
             eprintln!("[run_interpreter] TOTAL: {:.2}ms", t_total.elapsed().as_secs_f64() * 1000.0);
         }
 

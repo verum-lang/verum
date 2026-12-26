@@ -1471,7 +1471,7 @@ impl<'s> CompilationPipeline<'s> {
     /// Used by the `verum analyze` command to run type checking before
     /// CBGR analysis. Errors are returned but non-fatal for analysis purposes.
     pub fn run_type_check_phase(&mut self, module: &Module) -> Result<()> {
-        self.phase_type_check(module)
+        self.check_single_entry(module, None)
     }
 
     /// Public wrapper for building a function's control flow graph.

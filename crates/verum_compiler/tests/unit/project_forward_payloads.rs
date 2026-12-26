@@ -92,7 +92,7 @@ fn source_phase(source: &str, project_module: bool) -> Verdict {
             .analyze_module(&Text::from("fixture.main"), &module)
             .err()
     } else {
-        pipeline.phase_type_check(&module).err()
+        pipeline.check_single_entry(&module, None).err()
     };
     let mut diagnostics: Text = pipeline.session.format_diagnostics().into();
     let mut errors = pipeline.session.error_count();

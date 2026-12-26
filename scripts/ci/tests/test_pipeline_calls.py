@@ -32,11 +32,50 @@ class PipelineCalls(unittest.TestCase):
         self.assertNotIn("check_context_for_owner", phase_mapping(changed))
         self.assertTrue(verdict_gaps(changed))
 
+    def test_direct_lowerings_require_validation_before_codegen(self):
+        for owner in ("compile_string_to_vbc", "run_vbc_jit", "run_vbc_aot", "run_mlir_jit", "phase_interpret"):
+            changed = self.mutate(owner, "self.validate_execution_inputs(", "self.skip(")
+            self.assertTrue(verdict_gaps(changed), owner)
+
+    def test_reaching_a_validation_call_does_not_prove_error_propagation(self):
+        for owner, result in [
+            ("validate_execution_inputs", "ffi"),
+            ("validate_execution_inputs", "diagnostics"),
+            ("phase_interpret", "self.validate_execution_inputs(module)"),
+            ("compile_string", "self.validate_execution_inputs(&module)"),
+            ("compile_string_to_vbc", "self.validate_execution_inputs(&module)"),
+            ("run_vbc_jit", "self.validate_execution_inputs(&module)"),
+            ("run_vbc_aot", "self.validate_execution_inputs(&module)"),
+            ("run_mlir_jit", "self.validate_execution_inputs(&module)"),
+            ("compile_string", "self.phase_interpret(&module, List::new(), siblings)"),
+            ("run_full_compilation", "self.phase_interpret(&module, List::new(), siblings)"),
+            ("run_interpreter", "self.phase_interpret(&module, args, siblings)"),
+            ("run_for_test", "self.validate_module(&module)"),
+            ("run_for_test", "self.diagnostic_gate()"),
+            ("compile_native_unit", "self.diagnostic_gate()"),
+        ]:
+            with self.subTest(owner=owner, result=result):
+                changed = self.mutate(owner, f"{result}?;", f"let _ = {result};")
+                self.assertEqual(calls(changed[owner]), calls(self.live[owner]))
+                self.assertTrue(any(gap.startswith(owner + " ") for gap in verdict_gaps(changed)))
+
+    def test_type_check_needs_the_real_entry_phase(self):
+        for owner, entry in (
+            ("collect_codegen_unit", "run_interpreter"),
+            ("collect_codegen_unit", "run_for_test"),
+            ("check_single_entry", "run_check_only"),
+        ):
+            changed = self.mutate(owner, "self.phase_type_check(", "self.skip(")
+            self.assertNotIn(entry, phase_mapping(changed).get("phase_type_check", ()))
+            self.assertTrue(verdict_gaps(changed))
+
     def test_other_routes_cannot_substitute_for_an_entry_module(self):
         for owner, edge in [
             ("check_project", "self.check_context_for_owner("),
-            ("phase_interpret", "self.phase_context_validation("),
-            ("phase_interpret_with_args", "self.phase_context_validation("),
+            ("validate_execution_inputs", "self.phase_context_validation("),
+            ("run_interpreter", "self.phase_interpret("),
+            ("validate_execution_inputs", "self.diagnostic_gate("),
+            ("validate_execution_inputs", "diagnostics?"),
             ("validate_module", "self.phase_context_validation("),
             ("phase_context_validation", "self.validate_context_for_owner("),
             ("validate_context_for_owner", "self.emit_context_diagnostics("),

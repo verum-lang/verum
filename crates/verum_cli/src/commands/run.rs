@@ -139,11 +139,9 @@ pub fn execute(
 
 /// Run VBC interpreted (Tier 0).
 ///
-/// Routes through the canonical `CompilationPipeline::run_interpreter`,
-/// which applies the same load_stdlib_modules / load_project_modules /
-/// safety_gate / type_check / dependency_analysis / verify (if SMT) /
-/// cbgr_analysis / phase_interpret_with_args sequence that
-/// `verum build` and `vtest` already share.
+/// On a cache miss, `CompilationPipeline::run_interpreter` checks the
+/// project and runs the shared `phase_interpret` with the invocation's
+/// arguments. An empty argument list follows the same validation path.
 ///
 /// **History**: this function previously rebuilt `VbcCodegen` +
 /// `Interpreter` in place from a manually-merged AST, bypassing
@@ -202,9 +200,7 @@ fn run_vbc_interpreted(
     let installed_sources =
         crate::registry::installed::register(&mut session, manifest_dir, manifest)?;
 
-    // Forward CLI args (List<Text>) to main() if its signature accepts them;
-    // pipeline.phase_interpret_with_args handles the no-args fallback when
-    // main() takes 0 parameters.
+    // Both fresh and cached VBC receive the original invocation.
     let args_list: List<Text> = args.iter().cloned().collect();
 
     let cache = if installed_sources.is_none() {

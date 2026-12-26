@@ -7,10 +7,8 @@
 //!
 //! Methods:
 //!
-//!  * `phase_interpret` — primary AST-driven entry; compiles to
-//!  VBC, builds an interpreter, finds main, runs.
-//!  * `phase_interpret_with_args` — supplies the program's invocation
-//!  to the standard library before constructors and the entry point run.
+//!  * `phase_interpret` validates the entry before lowering it to VBC,
+//!  then supplies invocation arguments before running constructors and main.
 //!  * `phase_interpret_for_test` — captured-stdout/stderr variant
 //!  for the test harness; threads the same script-mode policy
 //!  into the interpreter's PermissionRouter.
@@ -38,13 +36,9 @@ use crate::session::Session;
 use super::{CompilationPipeline, TestExecutionResult, compile_orchestration::CheckedSiblings};
 
 impl<'s> CompilationPipeline<'s> {
-    /// VBC-first architecture: AST → VBC Codegen → VBC Interpreter
-    pub(super) fn phase_interpret(&mut self, module: &Module, siblings: CheckedSiblings) -> Result<()> {
-        let _bc = verum_error::breadcrumb::enter(
-            "compiler.phase.interpret",
-            self.session.options().input.display().to_string(),
-        );
-        debug!("Interpreting module via VBC-first architecture");
+    /// Final admission shared by the interpreter and direct VBC producers.
+    /// Invoke after type and borrow analysis, before publishing any bytecode.
+    pub(super) fn validate_execution_inputs(&self, module: &Module) -> Result<()> {
         let trace = std::env::var("VERUM_TRACE_PHASES").is_ok();
         let t_start = std::time::Instant::now();
 
@@ -68,14 +62,36 @@ impl<'s> CompilationPipeline<'s> {
         }
         let t_ffi = std::time::Instant::now();
 
-        // FFI boundary validation
-        self.phase_ffi_validation(module)?;
+        // These checks can emit errors without returning Err. Finish the
+        // entire batch before resolving main or creating any executable image.
+        // A hard FFI error must survive alongside the source diagnostics.
+        let ffi = self.phase_ffi_validation(module);
+        let diagnostics = self.diagnostic_gate();
+        ffi?;
+        diagnostics?;
         if trace {
             eprintln!(
                 "[phase_interpret] ffi_validation: {:.2}ms",
                 t_ffi.elapsed().as_secs_f64() * 1000.0
             );
         }
+        Ok(())
+    }
+
+    /// VBC-first architecture: AST → VBC Codegen → VBC Interpreter
+    pub(super) fn phase_interpret(
+        &mut self,
+        module: &Module,
+        args: List<Text>,
+        siblings: CheckedSiblings,
+    ) -> Result<()> {
+        let _bc = verum_error::breadcrumb::enter(
+            "compiler.phase.interpret",
+            self.session.options().input.display().to_string(),
+        );
+        debug!("Interpreting module via VBC-first architecture");
+        let trace = std::env::var("VERUM_TRACE_PHASES").is_ok();
+        self.validate_execution_inputs(module)?;
         let t_codegen = std::time::Instant::now();
 
         // Step 1: Compile AST to VBC
@@ -88,8 +104,7 @@ impl<'s> CompilationPipeline<'s> {
             );
         }
 
-        // Capture for the script-mode persistent cache. See the matching
-        // capture in `phase_interpret_with_args` for the full rationale.
+        // Only a fully checked image may enter the persistent script cache.
         self.session.record_compiled_vbc(vbc_module.clone());
 
         // Emit VBC bytecode dump if requested
@@ -106,46 +121,6 @@ impl<'s> CompilationPipeline<'s> {
                 );
             }
         }
-
-        self.session.interpret_vbc(vbc_module, List::new(), entry_name.as_deref())
-    }
-
-    /// Phase 5b: Interpretation with arguments
-    ///
-    /// VBC-first architecture: AST → VBC Codegen → VBC Interpreter with args
-    pub(super) fn phase_interpret_with_args(
-        &mut self,
-        module: &Module,
-        args: List<Text>,
-        siblings: CheckedSiblings,
-    ) -> Result<()> {
-        debug!(
-            "Interpreting module with {} args via VBC-first architecture",
-            args.len()
-        );
-
-        if args.is_empty() {
-            return self.phase_interpret(module, siblings);
-        }
-
-        // Two-path parity: run the same validation phases the no-args
-        // path does, so `verum run file.vr arg1` applies the same
-        // semantics as `verum run file.vr`. Previously these phases
-        // were silently skipped when args were present.
-        self.phase_context_validation(module);
-        self.phase_send_sync_validation(module);
-        self.phase_ffi_validation(module)?;
-
-        // Step 1: Compile AST to VBC
-        let entry_name = self.project_main_name(module)?;
-        let vbc_module = self.compile_interpreted_vbc(module, siblings)?;
-
-        // Capture for the script-mode persistent cache. The CLI runner
-        // pulls this back via `Session::take_compiled_vbc()` after a
-        // successful run and serialises it into the on-disk cache so
-        // the next invocation of an unchanged script can skip parse +
-        // typecheck + verify + codegen entirely.
-        self.session.record_compiled_vbc(vbc_module.clone());
 
         self.session.interpret_vbc(vbc_module, args, entry_name.as_deref())
     }
@@ -247,37 +222,14 @@ impl<'s> CompilationPipeline<'s> {
         let mut module = self.phase_parse(file_id)?;
         debug!("Phase 2 (parse): {:.2}s", start.elapsed().as_secs_f64());
 
-        // Phase 0 (stdlib) runs HERE, after the parse, and scoped to the
-        // user file's mount closure — byte-identical to what
-        // `run_interpreter` does (STDLIB-LOAD-COST-1).
-        //
-        // The ordering is not a local optimisation that each entry point
-        // may choose for itself.  T0732 closed exactly this class: the
-        // runner used to drive its own phase sequence, so specs were green
-        // on a pipeline no user ever executed.  A load that is scoped in
-        // `verum run` and unscoped here would put the two back out of step
-        // — and this time the divergence would be in WHICH stdlib modules
-        // exist, which is the kind that hides as "passes under the runner,
-        // module not found for the user".
-        let reachable = if std::env::var("VERUM_FULL_STDLIB").is_ok() {
-            None
-        } else {
-            crate::stdlib_reachability::compute_reachable_stdlib_modules(&module)
-        };
-        self.load_stdlib_modules_scoped(reachable.as_ref())?;
-        debug!("Phase 0 (stdlib): {:.2}s", start.elapsed().as_secs_f64());
-
-        // Project and cog modules load HERE, beside the stdlib, because that
-        // is where `run_interpreter` loads them — and the position, not just
-        // the presence, is what the harness has to match. Below
-        // `validate_module` they arrived too late: a `mount` of a sibling
-        // module was resolved against a world that did not contain it yet,
-        // so a two-file project reported `error<E402>: module `probe.lib`
-        // not found` under the harness while `verum run` on the same entry
-        // file printed its answer. Same six phases as before, in the order
-        // the user's path uses them.
+        // Use the same union of entry and sibling mounts as the program.
         self.load_project_modules()?;
         self.load_external_cog_modules()?;
+        let reachable = self.compute_reachable_stdlib_for_entry_and_siblings(&module);
+        self.load_stdlib_modules_scoped(reachable.as_ref())?;
+        if !self.project_modules.is_empty() {
+            self.resolve_loaded_reexports();
+        }
 
         // Get module path for registration and expansion
         let module_path = Text::from(self.session.options().input.display().to_string());
@@ -288,54 +240,26 @@ impl<'s> CompilationPipeline<'s> {
         // Expand macros (evaluates @macro() invocations)
         self.expand_module(&module_path, &mut module)?;
 
-        // Phase 3+: unified validation so test execution applies
-        // the same language-mechanism checks as `verum build` /
-        // `verum run`. Previously `run_for_test` skipped safety,
-        // context, send/sync, and FFI validation.
-        self.validate_module(&module, false)?;
-
-        // THE TEST HARNESS RUNS WHAT THE USER RUNS (T0732).
-        //
-        // These six phases were absent here and present in `run_interpreter`,
-        // the path `verum run` takes, so every `@test: run-interpreter` spec
-        // was green on a pipeline no user ever executes. Measured on one file
-        // with one binary: `verum run` printed `-140734938218496` where the
-        // runner reported PASS.
-        //
-        // The obvious worry — that turning them on reddens a suite whose
-        // green is vacuous — was MEASURED before this line went in, not
-        // argued about. On the 25 specs that declare an expected stdout and
-        // own a `main`, the full pipeline moved the count from 16 passed to
-        // 17: no wave, one spec that starts working because the type check
-        // now runs.
-        // Two more phases `verum run` performs and this path did not.
-        //
-        // `clear_non_compilable_stdlib_modules` decides WHICH stdlib modules
-        // reach codegen, so leaving it out compiled a different program than
-        // the user's. `diagnostic_gate` is what turns accumulated diagnostics
-        // into a failure — without it the harness could report PASS on a file
-        // the CLI refuses, which is the whole subject of this task: a green
-        // suite is only evidence if it exercised the user's path.
+        // One checker owns the entry's resolution tables. Inspect siblings
+        // before reporting, even if the entry produced recoverable errors.
+        self.phase_safety_gate(&module)?;
+        let siblings = if self.session.options().continue_on_error {
+            match self.collect_codegen_unit(&mut module) {
+                Ok(siblings) => Some(siblings),
+                Err(error) => {
+                    self.session.collect_phase_error("type_check", Err(error))?;
+                    None
+                }
+            }
+        } else {
+            Some(self.check_codegen_unit(&mut module)?)
+        };
+        self.validate_module(&module)?;
         if std::env::var("VERUM_FULL_STDLIB").is_err() {
             self.clear_non_compilable_stdlib_modules(Some(&module));
         }
-        self.phase_safety_gate(&module)?;
-        self.phase_type_check(&module)?;
-        self.apply_resolved_call_targets(&mut module);
-        self.phase_dependency_analysis(&module)?;
-        self.phase_cbgr_analysis(&module)?;
         self.diagnostic_gate()?;
-        debug!(
-            "Phase 3+ (validate_module): {:.2}s",
-            start.elapsed().as_secs_f64()
-        );
-
-        // Phase 5: Compile to VBC and execute with capture
-        debug!(
-            "Phase 5 starting (interpret_for_test): {:.2}s",
-            start.elapsed().as_secs_f64()
-        );
-        let siblings = self.check_loaded_project_siblings(&module)?;
+        let siblings = siblings.ok_or_else(|| anyhow::anyhow!("missing checked project bodies"))?;
         let result = self.phase_interpret_for_test(&module, siblings)?;
 
         let elapsed = start.elapsed();

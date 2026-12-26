@@ -192,10 +192,14 @@ impl<'s> CompilationPipeline<'s> {
         (diags, errors)
     }
 
-    pub(super) fn phase_safety_gate(&self, module: &Module) -> Result<()> {
+    pub(super) fn collect_safety_diagnostics(&self, module: &Module) -> usize {
         let (diags, errors) = Self::validate_safety_gate_local(self.session, module);
         self.session.emit_diagnostics(diags);
-        if errors > 0 {
+        errors
+    }
+
+    pub(super) fn phase_safety_gate(&self, module: &Module) -> Result<()> {
+        if self.collect_safety_diagnostics(module) > 0 {
             // Use the common diagnostic gate so early refusals retain their
             // actual reason and source information in every entry point.
             return self.diagnostic_gate().map_err(|error| error.context("safety gate rejected source"));
@@ -245,11 +249,14 @@ impl<'s> CompilationPipeline<'s> {
     /// other phase relies on while still routing the typechecker's
     /// resolutions to the AST without &mut plumbing through eight
     /// upstream phases.
-    pub(super) fn phase_type_check(&mut self, module: &Module) -> Result<()> {
-        self.check_entry_types(module, None)
+    pub(super) fn check_single_entry(&mut self, module: &Module, core_owner: Option<&str>) -> Result<()> {
+        self.phase_type_check(module, core_owner)?;
+        self.session.abort_if_errors()
     }
 
-    pub(super) fn check_entry_types(&mut self, module: &Module, core_owner: Option<&str>) -> Result<()> {
+    /// Collect diagnostics. The owner of the check unit reports them once,
+    /// after the last independent module, before using any resolution data.
+    pub(super) fn phase_type_check(&mut self, module: &Module, core_owner: Option<&str>) -> Result<()> {
         self.checked_project_entry = None;
         #[cfg(feature = "smt-verification")]
         self.mounted_proof_types.clear();
@@ -265,7 +272,10 @@ impl<'s> CompilationPipeline<'s> {
         // pipeline entry point that jumps directly to type_check keeps
         // the gate active. Idempotent — running twice costs one extra
         // walk on the fast path (no violations).
-        self.phase_safety_gate(module)?;
+        if self.collect_safety_diagnostics(module) > 0 {
+            // The owner will reject this unit at its diagnostic boundary.
+            return Ok(());
+        }
 
         // Stdlib-hazard lint pass — AST-only, emits W05xx
         // warnings. Runs before type checking so users see the
@@ -957,11 +967,8 @@ impl<'s> CompilationPipeline<'s> {
 
         self.emit_deferred_type_errors(&mut checker);
 
-        // Abort if errors
-        self.session.abort_if_errors()?;
-
         #[cfg(feature = "smt-verification")]
-        if checker.has_dependent_types() {
+        if !self.session.has_errors() && checker.has_dependent_types() {
             self.mounted_proof_types.insert(module.file_id, checker.mounted_proof_types(module));
         }
 

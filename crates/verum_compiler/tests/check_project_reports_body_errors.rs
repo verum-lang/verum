@@ -73,6 +73,39 @@ fn errors_for(root: &Path) -> usize {
 }
 
 #[test]
+fn project_path_collision_counts_as_a_user_error_alongside_body_errors() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
+
+    let root = scaffold(
+        "module-path-collision",
+        "fn bad() { let count: Int = \"wrong\"; }\n",
+        "public fn other() -> Int { 1 }\n",
+    );
+    assert_eq!(errors_for(&root), 1);
+    write(
+        &root.join("src/lib/mod.vr"),
+        "module demo.lib;\npublic fn other() -> Int { 2 }\n",
+    );
+    let mut session = Session::new(CompilerOptions {
+        input: root.join("src"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_check(&mut session)
+        .check_project()
+        .unwrap();
+    assert_eq!((result.errors, result.user_errors), (2, 2), "{}", session.format_diagnostics());
+    let diagnostics = session.diagnostics();
+    for code in ["E_MODULE_PATH_COLLISION", "E400"] {
+        assert_eq!(
+            diagnostics.iter().filter(|d| d.is_error() && d.code() == Some(code)).count(),
+            1,
+            "missing or repeated {code} in {}",
+            session.format_diagnostics()
+        );
+    }
+}
+
+#[test]
 fn project_reports_invalid_layout_targets_alongside_body_errors() {
     use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
 

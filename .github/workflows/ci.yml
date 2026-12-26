@@ -988,7 +988,8 @@ jobs:
         timeout-minutes: 10
         run: |
           cargo test --locked --release -p verum_compiler \
-            --test multi_file_project_runs --test check_project_reports_body_errors
+            --test multi_file_project_runs --test check_project_reports_body_errors \
+            --test project_run_diagnostics --test entry_context_gate
           cargo test --locked --release -p verum_cli \
             --test test_entry_selection --test test_case_rows_run_on_the_default_tier \
             --test run_project_entry --test script_cache_validation --test runtime_diagnostics \

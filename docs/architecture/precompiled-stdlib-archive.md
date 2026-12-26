@@ -974,7 +974,7 @@ model and one loader:
 | Channel | What | Producer | Consumer |
 |---------|------|----------|----------|
 | **Embedded stdlib** | `core` cog precompiled into VBC archive | `cargo xtask precompile-stdlib` (build-time) | `embedded_stdlib_vbc.rs`, included in binary |
-| **Script VBC cache** | User-script VBC after first cold compile | Compiler `phase_interpret_with_args` | `~/.verum/script-cache/<hash>/main.vbca` |
+| **Script VBC cache** | User-script VBC after first cold compile | Compiler `phase_interpret` | `~/.verum/script-cache/<hash>/main.vbca` |
 | **Registry cog artifacts** | Third-party cogs precompiled by the registry | Registry build worker (server-side) | Client `verum cog install foo@1.2.3` |
 
 Symmetry of these three closes the user's question about

@@ -94,7 +94,7 @@ impl<'s> CompilationPipeline<'s> {
         self.load_stdlib_modules_scoped(reachable.as_ref())?;
 
         // Type check
-        self.phase_type_check(&module)?;
+        self.check_single_entry(&module, None)?;
         self.apply_resolved_call_targets(&mut module);
 
         // Dependency analysis (validates against target constraints)
@@ -108,11 +108,15 @@ impl<'s> CompilationPipeline<'s> {
         // CBGR analysis
         self.phase_cbgr_analysis(&module)?;
 
-        // Execution (if mode requires it)
+        // The interpreter validates immediately before lowering. Other
+        // in-memory modes still owe the caller a complete source verdict.
+        if self.mode != CompilationMode::Interpret {
+            self.validate_execution_inputs(&module)?;
+        }
         match self.mode {
             CompilationMode::Interpret => {
                 let siblings = self.check_loaded_project_siblings(&module)?;
-                self.phase_interpret(&module, siblings)?;
+                self.phase_interpret(&module, List::new(), siblings)?;
             }
             CompilationMode::Check => {
                 info!("Check-only mode: skipping interpretation");
@@ -190,6 +194,7 @@ impl<'s> CompilationPipeline<'s> {
         lap!(t, "cbgr analysis");
 
         // Codegen: AST → VBC with the embedded stdlib archive linked.
+        self.validate_execution_inputs(&module)?;
         let vbc = self.compile_ast_to_vbc(&module, siblings)?;
         lap!(t, "codegen + archive link");
         self.session.record_compiled_vbc(vbc.clone());
@@ -222,7 +227,7 @@ impl<'s> CompilationPipeline<'s> {
         self.phase_safety_gate(&module)?;
         self.repl_type_probe = Some(probe_expr);
         self.repl_type_probe_result = None;
-        self.phase_type_check(&module)?;
+        self.check_single_entry(&module, None)?;
         self.repl_type_probe_result
             .take()
             .ok_or_else(|| anyhow::anyhow!("type inference did not produce a result"))
@@ -770,14 +775,10 @@ impl<'s> CompilationPipeline<'s> {
         // declarations unreachable.
         let mut path_to_source: std::collections::BTreeMap<String, PathBuf> =
             std::collections::BTreeMap::new();
-        let mut had_collision = false;
+        let mut collisions = List::new();
 
         for file_path in &project_files {
             debug!("Loading module: {}", file_path.display());
-
-            // Read source file
-            let source_text = std::fs::read_to_string(file_path)
-                .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
 
             // The module path this file DECLARES, derived the one way
             // (T0891/T0882/T0884). This pass used to derive it from the
@@ -797,25 +798,11 @@ impl<'s> CompilationPipeline<'s> {
             );
 
             if let Some(prev) = path_to_source.get(&module_path_str) {
-                had_collision = true;
-                eprintln!(
-                    "error<E_MODULE_PATH_COLLISION>: module path '{}' resolves to two source files",
-                    if module_path_str.is_empty() {
-                        "<root>"
-                    } else {
-                        module_path_str.as_str()
-                    },
-                );
-                eprintln!("  using:    {}", prev.display());
-                eprintln!("  ignoring: {}", file_path.display());
-                eprintln!(
-                    "  hint: pick exactly one of the file form (`<name>.vr`) \
-                     or the directory form (`<name>/mod.vr`); having both makes \
-                     declarations in the loser invisible at use sites and is \
-                     classified as `E_MODULE_PATH_COLLISION`"
-                );
+                collisions.push(Self::project_path_collision(&module_path_str, prev, file_path));
                 continue;
             }
+            let source_text = std::fs::read_to_string(file_path)
+                .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
             path_to_source.insert(module_path_str.clone(), file_path.clone());
 
             sources.insert(Text::from(module_path_str), Text::from(source_text));
@@ -852,7 +839,7 @@ impl<'s> CompilationPipeline<'s> {
         let pre_probe_error_count = self.session.error_count();
         let pre_probe_warning_count = self.session.warning_count();
         let check_cache_key = if self.mode == CompilationMode::Check
-            && !had_collision
+            && collisions.is_empty()
             && pre_probe_error_count == 0
         {
             super::check_cache::compute_check_cache_key(
@@ -898,6 +885,10 @@ impl<'s> CompilationPipeline<'s> {
         let initial_error_count = self.session.error_count();
         let initial_warning_count = self.session.warning_count();
         let initial_diag_len = self.session.diagnostics().len();
+
+        // Discovery runs before the stdlib baseline. Charge its errors to
+        // the project and keep checking the remaining declarations and bodies.
+        self.session.emit_diagnostics(collisions);
 
         info!("Found {} .vr file(s) to check", project_files.len());
 
@@ -1568,10 +1559,7 @@ impl<'s> CompilationPipeline<'s> {
             info!("Type checking succeeded with no errors");
             // M4C / T5637: Persist clean outcome (including any emitted warnings)
             // for subsequent warm `verum check` invocations. Errors are never cached.
-            if let Some(key) = check_cache_key
-                && result.user_errors == 0
-                && !had_collision
-            {
+            if let Some(key) = check_cache_key && result.user_errors == 0 {
                 let warnings: Vec<verum_diagnostics::Diagnostic> = self
                     .session
                     .diagnostics()
@@ -1595,11 +1583,33 @@ impl<'s> CompilationPipeline<'s> {
     /// Retain diagnostics from both entry and siblings, even if the entry
     /// fails. Publish nothing until all the original source checks succeed.
     pub(super) fn check_codegen_unit(&mut self, module: &mut Module) -> Result<CheckedSiblings> {
-        let entry = self.phase_type_check(module);
-        let siblings = self.check_loaded_project_siblings(module);
+        let checked = self.collect_codegen_unit(module);
+        self.finish_unit_check(checked)
+    }
+
+    pub(super) fn collect_codegen_unit(&mut self, module: &mut Module) -> Result<CheckedSiblings> {
+        let entry = self.phase_type_check(module, None);
+        let siblings = self.collect_sibling_types(module);
         entry?;
         let siblings = siblings?;
-        self.apply_resolved_call_targets(module);
+        if !self.session.has_errors() {
+            self.apply_resolved_call_targets(module);
+        }
+        Ok(siblings)
+    }
+
+    /// Finalize the unit once, even in runtime-only mode or when discovery
+    /// left no siblings. Render accumulated diagnostics without hiding a
+    /// hard failure behind the generic error count.
+    pub(super) fn check_loaded_project_siblings(&mut self, entry: &Module) -> Result<CheckedSiblings> {
+        let siblings = self.collect_sibling_types(entry);
+        self.finish_unit_check(siblings)
+    }
+
+    fn finish_unit_check(&self, siblings: Result<CheckedSiblings>) -> Result<CheckedSiblings> {
+        let diagnostics = self.session.abort_if_errors();
+        let siblings = siblings?;
+        diagnostics?;
         Ok(siblings)
     }
 
@@ -1615,7 +1625,7 @@ impl<'s> CompilationPipeline<'s> {
     ///
     /// Note: intentionally NOT named `phase_*` (see
     /// `scripts/ci/check_entry_points_agree_on_their_phases.py`).
-    pub(super) fn check_loaded_project_siblings(&mut self, entry: &Module) -> Result<CheckedSiblings> {
+    fn collect_sibling_types(&mut self, entry: &Module) -> Result<CheckedSiblings> {
         let mut checked = CheckedSiblings::default();
         if self.project_modules.is_empty() {
             return Ok(checked);
@@ -1693,11 +1703,8 @@ impl<'s> CompilationPipeline<'s> {
             {
                 first_err = Some(err);
             }
-            if let Err(err) = self.phase_safety_gate(module)
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
+            // A sibling's safety diagnostics belong to the project batch.
+            self.collect_safety_diagnostics(module);
             self.validate_context_for_owner(module, path.as_str());
 
             let mut checker = Box::new(TypeChecker::with_shared_methods(shared_inherent_methods.clone()));
@@ -1919,7 +1926,6 @@ impl<'s> CompilationPipeline<'s> {
         if let Some(err) = first_err {
             return Err(err);
         }
-        self.session.abort_if_errors()?;
         Ok(checked)
     }
 }

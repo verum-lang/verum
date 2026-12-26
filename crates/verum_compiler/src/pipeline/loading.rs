@@ -827,12 +827,12 @@ impl<'s> CompilationPipeline<'s> {
         self.session.record_project_membership(None);
         let entry = self.source_entry_path()?;
         let normal = matches!(self.build_mode, BuildMode::Normal);
-        let (inputs, package) = if let Some(project) = self.session.script_project() {
+        let (inputs, package, entry_path) = if let Some(project) = self.session.script_project() {
             let package = project.invocation.as_deref();
             let inputs = Self::project_inputs(
                 &project.location, normal, trace_load, Some(&project.location.identity), package,
             )?;
-            (inputs, project.invocation.clone())
+            (inputs, project.invocation.clone(), project.location.identity.clone())
         } else {
             let location = if Self::is_virtual_inline_path(&entry) {
                 ProjectLocation::anonymous(&entry)
@@ -844,7 +844,7 @@ impl<'s> CompilationPipeline<'s> {
             let inputs = Self::project_inputs(
                 &location, normal, trace_load, Some(&location.identity), package.as_deref(),
             )?;
-            (inputs, package)
+            (inputs, package, location.identity)
         };
         let membership = inputs.membership();
         let ProjectInputs { root: input_dir, files: project_files } = inputs;
@@ -885,56 +885,30 @@ impl<'s> CompilationPipeline<'s> {
 
         info!("Loading {} project module(s)", project_files.len());
 
-        // Track which module_path_str each filesystem source produced so a
-        // subsequent collision (two files mapping to the same module path —
-        // typically `foo.vr` Rule 2 vs `foo/mod.vr` Rule 4) can surface as a
-        // hard diagnostic instead of silently skipping the second loader. The
-        // first source wins; the loser's declarations would otherwise be
-        // unreachable through any `mount` and the user sees `unbound
-        // variable` errors at use sites with no hint about the cause.
+        // Discovery excludes the already loaded entry. Reserve its module
+        // path too, so e.g. src/main/mod.vr cannot shadow src/main.vr.
         let mut module_path_to_source: std::collections::BTreeMap<String, PathBuf> =
             std::collections::BTreeMap::new();
+        if entry_path.starts_with(&input_dir) {
+            let owner = Self::project_module_path_for(&input_dir, &project_prefix, &entry_path);
+            module_path_to_source.insert(owner, entry_path);
+        }
 
         // A skipped or unreadable sibling must not silently disappear from
         // the cache descriptor, even on a best-effort compilation path.
         let mut loaded = 0;
         for file_path in &project_files {
-            let stem = file_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown");
-            // Build dotted module path from relative directory components
-            // e.g. project_dir/sub/foo.vr -> "project.sub.foo"
-            //  project_dir/sub/mod.vr -> "project.sub"
-            //  project_dir/foo.vr -> "project.foo"
-            //  project_dir/mod.vr -> "project"
             let module_path_str = Text::from(Self::project_module_path_for(
                 &input_dir,
                 &project_prefix,
                 file_path,
             ));
-            let _ = stem;
-
-            // Detect E_MODULE_PATH_COLLISION: two files reach the same
-            // dotted module path. The most-common shape is `foo.vr` (Rule 2,
-            // file form) AND `foo/mod.vr` (Rule 4, directory form) both
-            // declaring module `<project>.foo`. Surface this as a hard
-            // diagnostic with both sources cited, and skip the loser so the
-            // rest of the project can keep building (the user gets a
-            // clear actionable message instead of silent loss).
             if let Some(prev_source) = module_path_to_source.get(module_path_str.as_str()) {
-                eprintln!(
-                    "error<E_MODULE_PATH_COLLISION>: module path '{}' resolves to two source files",
+                self.session.emit_diagnostic(Self::project_path_collision(
                     module_path_str.as_str(),
-                );
-                eprintln!("  using:    {}", prev_source.display());
-                eprintln!("  ignoring: {}", file_path.display());
-                eprintln!(
-                    "  hint: pick exactly one of the file form (`<name>.vr`) \
-                     or the directory form (`<name>/mod.vr`); having both makes \
-                     declarations in the loser invisible at use sites and is \
-                     classified as `E_MODULE_PATH_COLLISION`"
-                );
+                    prev_source,
+                    file_path,
+                ));
                 continue;
             }
             module_path_to_source.insert(module_path_str.as_str().to_string(), file_path.clone());
@@ -1144,6 +1118,26 @@ impl<'s> CompilationPipeline<'s> {
     /// Eager and on-demand stdlib loading share the same source namespace.
     pub(super) fn stdlib_source_owner(root: &Path, file: &Path) -> ModulePath {
         ModulePath::for_source_file(root, "core", file)
+    }
+
+    pub(super) fn project_path_collision(
+        module: &str,
+        first: &Path,
+        second: &Path,
+    ) -> verum_diagnostics::Diagnostic {
+        let owner = if module.is_empty() { "<root>" } else { module };
+        // Entry-first loading and directory discovery can visit these in
+        // opposite order. Keep the diagnostic independent of that choice.
+        let mut paths = [first, second];
+        paths.sort();
+        DiagnosticBuilder::error()
+            .code(verum_modules::error::ModuleErrorKind::PathCollision.code())
+            .message(format!(
+                "module path '{owner}' resolves to both '{}' and '{}'",
+                paths[0].display(), paths[1].display()
+            ))
+            .help("Keep exactly one source for this module, either `<name>.vr` or `<name>/mod.vr`")
+            .build()
     }
 
     /// The dotted module path a project file declares.

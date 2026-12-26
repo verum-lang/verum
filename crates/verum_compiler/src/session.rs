@@ -411,15 +411,11 @@ pub struct Session {
     #[cfg(feature = "smt-verification")]
     routing_stats: std::sync::Arc<verum_smt::routing_stats::RoutingStats>,
 
-    /// Capture slot for the VBC module produced by the most recent
-    /// compilation. Populated by `phase_interpret_with_args` after
-    /// `compile_ast_to_vbc` succeeds, so the script-mode runner can
-    /// serialise the result into the persistent script cache without
-    /// re-running the pipeline.
+    /// Capture the checked VBC image after compilation or cache admission.
+    /// The script runner can persist the same module without recompiling it.
     ///
-    /// `None` until the first compile-and-run succeeds; `Some` after.
-    /// `Arc` so callers receive a cheap clone of the same module the
-    /// interpreter just executed — no double-allocation, no re-encode.
+    /// `phase_interpret` records the shared image before invoking main.
+    /// Its presence alone says nothing about the program's exit status.
     last_compiled_vbc: Shared<RwLock<Option<std::sync::Arc<verum_vbc::module::VbcModule>>>>,
 
     /// Script-mode permission policy installed by the CLI runner.
@@ -800,7 +796,7 @@ impl Session {
 
     /// Install a script-mode permission policy. Called by the CLI
     /// runner immediately after building the `Session` and before
-    /// the pipeline reaches `phase_interpret_with_args`. The policy
+    /// the pipeline reaches `phase_interpret`. The policy
     /// is transferred into the `VbcInterpreter`'s `PermissionRouter`
     /// after the interpreter is constructed; subsequent intrinsic
     /// dispatches consult the script's grants on cache miss.

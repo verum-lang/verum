@@ -1923,87 +1923,10 @@ impl<'s> CompilationPipeline<'s> {
         Self::fresh_meta_ctx_for_session(self.session, &self.cached_version_stamp)
     }
 
-    /// Unified pre-codegen validation.
-    ///
-    /// Runs every language-mechanism validation that must agree
-    /// between the interpreter, CPU AOT, and GPU paths:
-    ///  1. `[safety]` gates (unconditional, regardless of verify_mode)
-    ///  2. Type check
-    ///  3. Target-profile / dependency analysis
-    ///  4. SMT refinement verification (if `verify_mode.use_smt()`)
-    ///  5. Context / DI validation
-    ///  6. Send/Sync boundary enforcement
-    ///  7. CBGR tier analysis
-    ///  8. FFI boundary validation
-    ///
-    /// Every pipeline entry point (`run_interpreter`,
-    /// `run_native_compilation`, `run_mlir_aot`, `run_for_test`, …)
-    /// should call this method to guarantee identical semantics on
-    /// every .vr file across every execution path. The `skip_type`
-    /// flag is offered for pathological fast-paths (e.g.,
-    /// verify_mode = Runtime + no user-requested gates), but even
-    /// then the safety gate still fires.
-    fn validate_module(&mut self, module: &Module, skip_type_check: bool) -> Result<()> {
-        let trace = std::env::var("VERUM_TRACE_PHASES").is_ok();
-        let t_start = std::time::Instant::now();
-        if trace {
-            eprintln!(
-                "[phase] validate_module: enter (skip_type_check={})",
-                skip_type_check
-            );
-        }
-        // Safety gate ALWAYS runs. Independent of verify_mode AND of
-        // continue_on_error — a safety violation is a HARD security
-        // boundary; collecting more diagnostics past that point risks
-        // running gate-bypassed analyses on unsafe code.
-        self.phase_safety_gate(module)?;
-        if trace {
-            eprintln!(
-                "[phase] safety_gate: {:.2}ms",
-                t_start.elapsed().as_secs_f64() * 1000.0
-            );
-        }
-
-        if skip_type_check {
-            // Only the minimum gates that don't depend on typed AST.
-            // Context/send_sync/ffi walkers inspect the untyped AST so
-            // they're still correct here; skipping them would
-            // introduce a runtime-mode bypass. Three independent &self
-            // walks → fan out via rayon::scope.
-            let parallel = std::env::var("VERUM_NO_PARALLEL_POST_TYPECHECK").is_err();
-            if parallel {
-                let ffi_result = std::sync::Mutex::new(Ok(()));
-                rayon::scope(|s| {
-                    s.spawn(|_| self.phase_context_validation(module));
-                    s.spawn(|_| self.phase_send_sync_validation(module));
-                    s.spawn(|_| {
-                        *ffi_result.lock().unwrap() = self.phase_ffi_validation(module);
-                    });
-                });
-                self.session
-                    .collect_phase_error("ffi_validation", ffi_result.into_inner().unwrap())?;
-            } else {
-                self.phase_context_validation(module);
-                self.phase_send_sync_validation(module);
-                let r = self.phase_ffi_validation(module);
-                self.session.collect_phase_error("ffi_validation", r)?;
-            }
-            // Final accumulation point: under continue_on_error the
-            // per-phase errors were swallowed into the diagnostic
-            // stream; abort here if any accumulated.
-            return self.session.abort_if_errors();
-        }
-
-        let t_tc = std::time::Instant::now();
-        let r = self.phase_type_check(module);
-        self.session.collect_phase_error("type_check", r)?;
-        if trace {
-            eprintln!(
-                "[phase] type_check: {:.2}ms",
-                t_tc.elapsed().as_secs_f64() * 1000.0
-            );
-        }
-
+    /// Post-typecheck validation for the captured-output test harness.
+    /// The caller has applied the safety policy and checked the whole unit.
+    /// Keep the original checker’s resolution data for VBC lowering.
+    fn validate_module(&mut self, module: &Module) -> Result<()> {
         // ATS-V phase 6.5 — architectural type checking. Walks every
         // `@arch_module(...)` declaration, runs the canonical 32-pattern
         // anti-pattern checker (AP-001..032), and emits per-violation

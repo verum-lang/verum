@@ -115,6 +115,7 @@ impl<'s> CompilationPipeline<'s> {
         self.phase_cbgr_analysis(&module)?;
 
         // Phase 6: Compile AST to VBC
+        self.validate_execution_inputs(&module)?;
         let vbc_module = self.compile_ast_to_vbc(&module, siblings)?;
 
         // Phase 6.5: Compilation path analysis
@@ -182,6 +183,7 @@ impl<'s> CompilationPipeline<'s> {
         self.phase_cbgr_analysis(&module)?;
 
         // Phase 6: Compile AST to VBC
+        self.validate_execution_inputs(&module)?;
         let vbc_module = self.compile_ast_to_vbc(&module, siblings)?;
 
         // Phase 6.5: Compilation path analysis

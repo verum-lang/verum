@@ -81,14 +81,50 @@ def verdict_gaps(methods: dict[str, str]) -> list[str]:
         ("validate_context_for_owner", "emit_context_diagnostics"),
         ("emit_context_diagnostics", "context_diagnostics"),
         ("validate_context_local", "context_diagnostics"),
-        ("phase_interpret", "phase_context_validation"),
-        ("phase_interpret_with_args", "phase_context_validation"),
+        ("phase_interpret", "validate_execution_inputs"),
+        ("validate_execution_inputs", "phase_context_validation"),
+        ("run_interpreter", "phase_interpret"),
         ("validate_module", "phase_context_validation"),
     ):
         if adapter not in calls(methods.get(caller, "")):
             gaps.append(f"{caller} does not call {adapter}")
         elif "context_diagnostics" not in reachable(methods, adapter):
             gaps.append(f"{adapter} does not reach context_diagnostics")
+
+    # Context failures enter the session. The final gate must follow all
+    # producers and precede code generation, cache capture and execution.
+    # Include the propagation operators. Dropping a Result preserves the
+    # call graph and still lets an invalid module through.
+    def tokens(text):
+        return " " + " ".join(re.findall(r"\w+|\S", text)) + " "
+
+    def require_order(method, *steps):
+        body = tokens(methods.get(method, ""))
+        positions = [body.find(tokens(step)) for step in steps]
+        if -1 in positions or positions != sorted(positions):
+            gaps.append(f"{method} must execute in order: {', '.join(steps)}")
+
+    require_order("validate_execution_inputs", "self.phase_context_validation(module);",
+                  "self.phase_send_sync_validation(module);",
+                  "let ffi = self.phase_ffi_validation(module);",
+                  "let diagnostics = self.diagnostic_gate();", "ffi?;", "diagnostics?;")
+    require_order("phase_interpret", "self.validate_execution_inputs(module)?;",
+                  "self.compile_interpreted_vbc(")
+    require_order("compile_string", "self.validate_execution_inputs(&module)?;",
+                  "self.phase_interpret(&module, List::new(), siblings)?;")
+    require_order("run_interpreter", "self.phase_interpret(&module, args, siblings)?;")
+    require_order("run_full_compilation", "self.phase_interpret(&module, List::new(), siblings)?;")
+    require_order("run_for_test", "self.validate_module(&module)?;",
+                  "self.diagnostic_gate()?;", "self.phase_interpret_for_test(")
+    require_order("compile_native_unit", "self.phase_context_validation(&module);",
+                  "self.diagnostic_gate()?;", "self.phase_generate_native(")
+    for owner, lower in (
+        ("compile_string_to_vbc", "self.compile_ast_to_vbc("),
+        ("run_vbc_jit", "self.compile_ast_to_vbc("),
+        ("run_vbc_aot", "self.compile_ast_to_vbc("),
+        ("run_mlir_jit", ".compile_module("),
+    ):
+        require_order(owner, "self.validate_execution_inputs(&module)?;", lower)
 
     # Both adapters must deliver the common validator's output. A stdlib-only
     # call or logging the result without emitting it is insufficient.

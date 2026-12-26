@@ -75,7 +75,8 @@ impl<'s> CompilationPipeline<'s> {
         let module = self.phase_parse(file_id)?;
 
         // Phase 3: Type check
-        self.phase_type_check(&module)?;
+        self.check_single_entry(&module, None)?;
+        self.validate_execution_inputs(&module)?;
 
         // Phase 4: Convert AST to VBC bytecode
         info!("  Converting AST to VBC bytecode");

@@ -43,7 +43,7 @@ import re
 import sys
 from pathlib import Path
 
-from pipeline_calls import PIPELINE, calls, load_methods
+from pipeline_calls import PIPELINE, PIPELINE_RS, calls, load_methods
 
 ENTRY_POINTS = ("run_check_only", "run_interpreter", "run_for_test")
 
@@ -56,8 +56,15 @@ EXPECTED = {
     "phase_parse": ("run_check_only", "run_for_test", "run_interpreter"),
     "phase_type_check": ("run_check_only", "run_for_test", "run_interpreter"),
     "phase_dependency_analysis": ("run_check_only", "run_for_test", "run_interpreter"),
-    "phase_verify": ("run_check_only", "run_interpreter"),
-    # INTENDED: `run_for_test` reaches phase_verify through validate_module.
+    "phase_verify": ("run_check_only", "run_for_test", "run_interpreter"),
+    # INTENDED: include the test harness's post-typecheck continuation.
+    "phase_context_validation": ("run_for_test",),
+    # INTENDED: the run adapter validates context before lowering.
+    "phase_send_sync_validation": ("run_for_test",),
+    # INTENDED: direct execution validates Send/Sync at VBC admission.
+    "phase_ffi_validation": ("run_for_test",),
+    # INTENDED: the run adapter applies these at VBC admission. The check
+    # path has its own context adapter. The verdict gate follows both.
     "phase_safety_gate": ("run_check_only", "run_for_test", "run_interpreter"),
     # INTENDED: all three now run it. Was DEFECT T1101 — `verum check`
     # skipped the safety gate, inert on the default permissive [safety]
@@ -71,7 +78,7 @@ EXPECTED = {
     # passed `check` clean. Closed 2026-09-03; it runs last, after
     # dependency analysis, for the same reason it runs last in
     # `run_interpreter` — it reads the types the checker has just settled.
-    "phase_interpret_with_args": ("run_interpreter",),
+    "phase_interpret": ("run_interpreter",),
     # INTENDED: only the run path executes.
     "phase_interpret_for_test": ("run_for_test",),
     # INTENDED: the harness variant, with output capture.
@@ -82,18 +89,20 @@ EXPECTED = {
     # owner and send warnings to the session. Interpreter and test execution
     # use the trace adapter through nested methods. The reachability gate
     # follows both adapters to the shared validator (T1095, T5927).
-    "phase_ats_v": (),
-    # INTENDED: reached through validate_module, never called directly here.
+    "phase_ats_v": ("run_for_test",),
+    # INTENDED: validate_module additionally checks the expanded AST.
 }
 
 def phase_mapping(methods):
     actual = {}
     for name in ENTRY_POINTS:
         direct = calls(methods[name])
-        # The check driver has an explicit continuation for parsed modules.
-        # Removing its call must also remove the phases contributed by it.
-        if "check_parsed_module" in direct:
-            direct.update(calls(methods["check_parsed_module"]))
+        # Follow only the explicit phase continuations, in call order.
+        # A sibling check cannot stand in for checking the entry itself.
+        for adapter in ("check_parsed_module", "check_single_entry", "check_codegen_unit",
+                        "collect_codegen_unit", "validate_module"):
+            if adapter in direct:
+                direct.update(calls(methods[adapter]))
         for phase in direct:
             if phase.startswith("phase_") or phase == "check_context_for_owner":
                 actual.setdefault(phase, set()).add(name)
@@ -121,7 +130,8 @@ def main(argv):
     # false comfort. Kept here as the reason the general gate exists.
     update = "--update" in argv
     try:
-        methods = load_methods([PIPELINE / "dispatch.rs", PIPELINE / "interpreter.rs"])
+        methods = load_methods([PIPELINE_RS, PIPELINE / "dispatch.rs", PIPELINE / "interpreter.rs",
+                                PIPELINE / "phases_orchestration.rs", PIPELINE / "compile_orchestration.rs"])
         actual = phase_mapping(methods)
     except (KeyError, OSError, ValueError) as error:
         print(f"check_phase_parity: FAILED — cannot read pipeline methods: {error}")

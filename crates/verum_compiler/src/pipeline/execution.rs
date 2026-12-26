@@ -208,9 +208,8 @@ impl Session {
     /// code from `Session::take_exit_code()` after housekeeping and
     /// translates to `process::exit` there.
     ///
-    /// Called from BOTH `phase_interpret` (no-args entry) and
-    /// `phase_interpret_with_args` (args-aware entry) so behaviour is
-    /// uniform across `verum run file.vr` and `verum run file.vr a b`.
+    /// The shared interpreter entry forwards the result with or without
+    /// arguments to the program.
     /// Script wrappers (`__verum_script_main`) pass through transparently:
     /// the parser lifts an unsemicoloned tail expression into the
     /// wrapper's return slot, so a script ending in `42` records 42 here.
