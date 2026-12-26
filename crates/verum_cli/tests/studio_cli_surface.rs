@@ -51,6 +51,35 @@ fn supported_interactive_commands_remain_discoverable() {
 }
 
 #[test]
+fn explicit_empty_studio_token_is_never_treated_as_omitted() {
+    // A missing workspace prevents opening a listener even on regression.
+    let root = tempfile::tempdir().unwrap();
+    let fallback = "valid-environment-credential";
+    for args in [&["--token", ""][..], &["--token="][..], &["--token", "  "][..], &[]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_verum"))
+            .current_dir(root.path())
+            .args(["studio", "missing-workspace"])
+            .args(args)
+            .env_remove("VERUM_STUDIO_HOST")
+            .env_remove("VERUM_STUDIO_PUBLIC_ORIGIN")
+            .env(
+                "VERUM_STUDIO_TOKEN",
+                if args.is_empty() { "" } else { fallback },
+            )
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "unexpected Studio banner");
+        let error = std::str::from_utf8(&output.stderr).unwrap();
+        assert!(
+            error.contains("Studio session token must not be empty"),
+            "{error}"
+        );
+        assert!(!error.contains(fallback));
+    }
+}
+
+#[test]
 fn removed_notebook_commands_are_rejected() {
     for command in ["playbook", "play", "playbook-convert"] {
         let output = Command::new(env!("CARGO_BIN_EXE_verum"))

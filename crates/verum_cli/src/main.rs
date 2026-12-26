@@ -3902,7 +3902,7 @@ fn run_command(
                     .filter(|s| !s.trim().is_empty())
                     .map(Text::from)
                     .collect(),
-                token: token.filter(|s| !s.trim().is_empty()).map(Text::from),
+                token: token.map(Text::from),
             }
             .run()
         },

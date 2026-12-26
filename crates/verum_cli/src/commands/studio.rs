@@ -16,6 +16,14 @@ pub(super) fn launch(
     public_origins: List<Text>,
     token: Maybe<Text>,
 ) -> Result<()> {
+    // The launcher protocol reserves zero bytes for an omitted credential.
+    // Keep an explicit empty value distinct in both layouts. The server owns
+    // all other token policy.
+    if token.as_deref().is_some_and(|value| value.trim().is_empty()) {
+        return Err(CliError::Custom(
+            "Studio session token must not be empty. Omit --token and unset VERUM_STUDIO_TOKEN to generate one.".into(),
+        ));
+    }
     #[cfg(feature = "embedded-studio")]
     {
         let config = verum_workbench::Config {
