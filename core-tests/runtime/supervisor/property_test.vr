@@ -83,8 +83,9 @@ fn sv_law_should_restart_transient_iff_abnormal() {
 @test
 fn sv_law_child_status_u8_roundtrip() {
     // from_u8(v).to_u8() == v for every canonical ordinal 0..=5
-    let ords = [0_u8, 1_u8, 2_u8, 3_u8, 4_u8, 5_u8];
-    for &v in ords.iter() {
+    let ords: [UInt8; 6] = [0_u8, 1_u8, 2_u8, 3_u8, 4_u8, 5_u8];
+    for idx in 0..6 {
+        let v: UInt8 = ords[idx];
         assert_eq(ChildStatus.from_u8(v).to_u8(), v);
     }
 }
@@ -150,7 +151,8 @@ fn sv_law_escalation_policy_variants() {
         EscalationPolicy.Terminate,
         EscalationPolicy.LogAndIgnore,
     ];
-    for &x in p.iter() {
+    for idx in 0..4 {
+        let x: EscalationPolicy = p[idx];
         let n = (if x is EscalationPolicy.RestartSubtree { 1 } else { 0 })
               + (if x is EscalationPolicy.EscalateToParent { 1 } else { 0 })
               + (if x is EscalationPolicy.Terminate { 1 } else { 0 })

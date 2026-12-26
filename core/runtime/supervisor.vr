@@ -649,9 +649,9 @@ implement EscalationReason {
 /// Spec: 20-error-handling.md §3.1 (ShutdownStrategy)
 public type ShutdownStrategy is
     /// Graceful: Send cancel signal, wait for timeout, then force kill
-    | Graceful { timeout_ms: UInt32 }
+    | Graceful { public timeout_ms: UInt32 }
     /// Brutal: Force kill immediately (or after minimal timeout)
-    | Brutal { timeout_ms: UInt32 }
+    | Brutal { public timeout_ms: UInt32 }
     /// Infinite: Wait forever for graceful shutdown (for critical cleanup)
     | Infinite;
 
@@ -824,7 +824,7 @@ public type SupervisorStatus is {
 /// Errors that can occur during supervisor operations
 public type SupervisorError is
     /// Too many restarts within time window
-    | TooManyRestarts { count: Int, window_secs: UInt32 }
+    | TooManyRestarts { public count: Int, public window_secs: UInt32 }
     /// Child not found
     | ChildNotFound(ChildId)
     /// Supervisor is shutting down
