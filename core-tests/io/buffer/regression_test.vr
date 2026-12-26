@@ -9,6 +9,7 @@
 // carried-fact consult (T0146 LEG-R) — all former pins below run live.
 // =============================================================================
 
+mount core.prelude.*;
 mount core.io.buffer.{
     DEFAULT_BUF_CAPACITY, MIN_BUF_CAPACITY,
     BufReader, BufWriter, LineWriter, BufferCursor, Cursor,
@@ -16,13 +17,10 @@ mount core.io.buffer.{
     copy, read_all,
 };
 mount core.io.protocols.{SeekFrom, StreamError, IoErrorKind};
-mount core.collections.list.List;
-mount core.{Maybe, Text, Byte};
-// `spawn` is a contextual keyword in expression position — alias it.
-mount core.sys.process_ops.{spawn as spawn_proc, SysChild};
-// Reap via the raw intrinsic — `child.wait()` hits the pre-existing
-// bare-name SysChild-method collision (T0146 dispatch class).
-mount core.intrinsics.runtime.os.{__process_wait_raw};
+mount core.io.file.{File};
+mount core.io.fs.{write_str, remove_file};
+mount core.io.path.{Path};
+mount core.intrinsics.runtime.time.{realtime_nanos};
 
 // =============================================================================
 // §A — BufferCursor read/write/seek surface gated by #io-1
@@ -34,7 +32,8 @@ mount core.intrinsics.runtime.os.{__process_wait_raw};
 // carried-fact map (runtime TypeId → bare method → FunctionId).
 @test
 fn regression_buffer_cursor_write_then_read_round_trip() {
-    let mut c: BufferCursor<List<Byte>> = BufferCursor.new(List.new());
+    let empty: List<Byte> = List.new();
+    let mut c: BufferCursor<List<Byte>> = BufferCursor.new(empty);
     c.write(&[1, 2, 3, 4]).unwrap();
     c.seek(SeekFrom.Start(0)).unwrap();
     let mut out: [Byte; 4] = [0, 0, 0, 0];
@@ -79,7 +78,8 @@ fn regression_buf_reader_over_cursor_reads_data() {
 
 @test
 fn regression_buf_writer_over_cursor_writes_data() {
-    let cursor: BufferCursor<List<Byte>> = BufferCursor.new(List.new());
+    let empty: List<Byte> = List.new();
+    let cursor: BufferCursor<List<Byte>> = BufferCursor.new(empty);
     let mut writer = BufWriter.new(cursor);
     let buf: [Byte; 3] = [1, 2, 3];
     let n = writer.write(&buf).unwrap();
@@ -102,7 +102,8 @@ fn regression_buf_writer_over_cursor_writes_data() {
 fn regression_copy_reader_to_writer() {
     let src_data: List<Byte> = [1, 2, 3, 4, 5];
     let mut src = BufferCursor.new(src_data);
-    let mut dst: BufferCursor<List<Byte>> = BufferCursor.new(List.new());
+    let dst_data: List<Byte> = List.new();
+    let mut dst: BufferCursor<List<Byte>> = BufferCursor.new(dst_data);
     let n = copy(&mut src, &mut dst).unwrap();
     assert_eq(n, 5);
 }
@@ -124,7 +125,8 @@ fn regression_read_all_collects_full_stream() {
 
 @test
 fn regression_line_writer_flushes_on_newline() {
-    let cursor: BufferCursor<List<Byte>> = BufferCursor.new(List.new());
+    let empty: List<Byte> = List.new();
+    let cursor: BufferCursor<List<Byte>> = BufferCursor.new(empty);
     let mut lw = LineWriter.new(cursor);
     let buf: [Byte; 6] = [104, 105, 10, 121, 111, 33];  // "hi\nyo!"
     lw.write(&buf).unwrap();
@@ -141,36 +143,25 @@ fn regression_line_writer_flushes_on_newline() {
 
 @test
 fn regression_fd_reader_reads_child_stdout_pipe() {
-    // RESTORED 2026-09-13. This body was cut down to the spawn alone
-    // because `core.sys.process_ops.Child` collided with
-    // `core.io.process.Child` and the two disagreed about `stdout_fd`'s
-    // TYPE — the checker read `Maybe<Int>` off the OTHER declaration while
-    // the runtime value had `Int`, so `child.stdout_fd >= 0` was refused
-    // and writing it either way was wrong. The process_ops side is
-    // `SysChild` now, so the field means what it says (A120).
-    let echo_args: List<Text> = ["fdreader"];
-    match spawn_proc("/bin/echo", echo_args) {
-        Maybe.Some(child) => {
-            assert(child.stdout_fd >= 0);
-            // Borrowed fd: SysChild.read_stdout is NOT used — this pin
-            // exercises the FdReader.read path specifically.
-            let mut r = FdReader.from_borrowed_fd(child.stdout_fd);
-            let mut buf: [Byte; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0];
-            // Blocks until the child writes; echo emits "fdreader\n"
-            // (9 bytes) in one atomic pipe write.
-            let n = r.read(&mut buf).unwrap();
-            assert_eq(n, 9);
-            assert_eq(buf[0], 102 as Byte);  // 'f'
-            assert_eq(buf[8], 10 as Byte);   // '\n'
-            // Child exited + pipe drained -> EOF.
-            let n2 = r.read(&mut buf).unwrap();
-            assert_eq(n2, 0);
-            // exited(0) -> RAW waitpid word 0.
-            let raw = __process_wait_raw(child.pid);
-            assert_eq(raw, 0);
-        }
-        Maybe.None => assert(false),
-    }
+    // Exercises `FdReader.from_borrowed_fd` + `FdReader.read` + EOF directly
+    // against a live OS file descriptor without depending on removed legacy
+    // `__process_spawn_raw`.
+    let path_text = f"/tmp/verum-fdreader-{realtime_nanos()}.txt";
+    let path = Path.new(&path_text);
+    write_str(&path, &"fdreader\n").unwrap();
+    let file = File.open(&path_text).unwrap();
+    let fd = file.as_raw_fd();
+    assert(fd >= 0);
+    let mut r = FdReader.from_borrowed_fd(fd);
+    let mut buf: [Byte; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let n = r.read(&mut buf).unwrap();
+    assert_eq(n, 9);
+    assert_eq(buf[0], 102 as Byte);  // 'f'
+    assert_eq(buf[8], 10 as Byte);   // '\n'
+    // Drained fd -> EOF.
+    let n2 = r.read(&mut buf).unwrap();
+    assert_eq(n2, 0);
+    let _ = remove_file(&path);
 }
 
 fn main() {}

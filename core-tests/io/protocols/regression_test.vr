@@ -117,7 +117,7 @@ fn regression_cursor_slice_read_dispatches_correctly() {
 @test
 fn regression_cursor_seek_start_dispatches_correctly() {
     let data: [Byte; 5] = [1, 2, 3, 4, 5];
-    let mut c = Cursor.new(&data[..]);
+    let mut c = BufferCursor.new(&data[..]);
     let pos = c.seek(SeekFrom.Start(3)).unwrap();
     assert_eq(pos, 3);
 }
@@ -150,7 +150,7 @@ fn regression_sink_flush_dispatches_correctly() {
 @test
 fn regression_read_exact_default_method_dispatch() {
     let data: [Byte; 5] = [1, 2, 3, 4, 5];
-    let mut c = Cursor.new(&data[..]);
+    let mut c = BufferCursor.new(&data[..]);
     let mut buf = [0_u8; 3];
     c.read_exact(&mut buf).unwrap();
     assert_eq(buf[0], 1 as Byte);
@@ -160,7 +160,7 @@ fn regression_read_exact_default_method_dispatch() {
 @test
 fn regression_read_to_end_default_method_dispatch() {
     let data: [Byte; 4] = [10, 20, 30, 40];
-    let mut c = Cursor.new(&data[..]);
+    let mut c = BufferCursor.new(&data[..]);
     let mut out: List<Byte> = List.new();
     let n = c.read_to_end(&mut out).unwrap();
     assert_eq(n, 4);
@@ -187,7 +187,7 @@ fn regression_write_all_default_method_dispatch() {
 @test
 fn regression_take_read_limits_correctly() {
     let data: [Byte; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-    let c = Cursor.new(&data[..]);
+    let c = BufferCursor.new(&data[..]);
     let mut t = c.take(3);
     let mut buf = [0_u8; 10];
     let n = t.read(&mut buf).unwrap();
@@ -199,8 +199,8 @@ fn regression_take_read_limits_correctly() {
 fn regression_chain_reads_across_boundary() {
     let a: [Byte; 2] = [1, 2];
     let b: [Byte; 2] = [3, 4];
-    let ca = Cursor.new(&a[..]);
-    let cb = Cursor.new(&b[..]);
+    let ca = BufferCursor.new(&a[..]);
+    let cb = BufferCursor.new(&b[..]);
     let mut chained = ca.chain(cb);
     let mut buf = [0_u8; 4];
     let n = chained.read(&mut buf).unwrap();
@@ -274,7 +274,7 @@ fn regression_cursor_alias_collision_between_protocols_and_buffer() {
     // silently picks one based on lookup ordering — exercise both shapes
     // to surface the collision.
     let data: List<Byte> = [1, 2, 3];
-    let _c = Cursor.new(data);
+    let _c: Cursor<List<Byte>> = BufferCursor.new(data);
     // No assert — the bug manifests as a type-mismatch at the next op,
     // not at construction. See audit.md §E for full repro.
 }
