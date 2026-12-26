@@ -68,6 +68,7 @@ pub struct AssociatedImplementationSource {
     /// (Schema v51 / M4A, T5584). Human-readable formats still emit/accept JSON.
     declaration: Arc<[u8]>,
     /// Rebuilt from the validated source on every decode.
+    is_protocol: bool,
     uniform_head: Option<UniformImplementation>,
     open_receiver: Option<(usize, Text)>,
     blanket_receiver: Option<(usize, Text)>,
@@ -321,6 +322,7 @@ impl AssociatedImplementationSource {
         Self {
             origin_module,
             declaration: payload,
+            is_protocol: matches!(&declaration.kind, ImplKind::Protocol { .. }),
             uniform_head: Self::uniform_head(declaration),
             open_receiver: unconstrained_receiver(declaration).map(|(index, name)| (index, name.into())),
             blanket_receiver: blanket_receiver(declaration).map(|(index, name)| (index, name.into())),
@@ -337,6 +339,12 @@ impl AssociatedImplementationSource {
         let source = Self::from_parts(origin_module, &declaration, payload);
         let _ = source.parsed.set(Arc::new(declaration));
         Ok(source)
+    }
+
+    /// Read the declaration's role without materializing a lazy archive tree.
+    /// Specialized and constrained protocol heads need not be uniform.
+    pub fn is_protocol(&self) -> bool {
+        self.is_protocol
     }
 
     /// The receiver's ordinal and name in the implementation's type telescope

@@ -162,6 +162,16 @@ fn check_descriptor(
             }
         }
     }
+    // The decoder checks each inherent row as it is read. Existing modules
+    // may have moved a valid source into a different carrier since decoding.
+    if check_source {
+        if descriptor.source_inherent_implementations.len() > crate::source_signature_codec::MAX_INHERENT_IMPLEMENTATIONS {
+            return Err("too many inherent implementation declarations".into());
+        }
+        if descriptor.source_inherent_implementations.iter().any(|source| source.is_protocol()) {
+            return Err("inherent carrier contains a protocol implementation".into());
+        }
+    }
     for row in &descriptor.blanket_implementations {
         if descriptor.kind != TypeKind::Protocol || descriptor.source_declaration.is_none()
             || row.protocol.0 != descriptor.id.0 || row.application.is_none()
@@ -171,6 +181,9 @@ fn check_descriptor(
         }
     }
     for implementation in descriptor.protocols.iter().chain(&descriptor.blanket_implementations) {
+        if implementation.source_implementation.as_ref().is_some_and(|source| !source.is_protocol()) {
+            return Err("protocol carrier contains an inherent implementation".into());
+        }
         validate_impl_function_bounds(implementation, strings)?;
     }
     if descriptor.kind != TypeKind::Protocol

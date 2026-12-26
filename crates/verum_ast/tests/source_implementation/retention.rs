@@ -85,6 +85,7 @@ fn binary_archive_checks_the_payload_and_retains_only_demanded_trees() {
     let bytes = codec.serialize(&source).unwrap();
     let restored: Source = codec.deserialize(&bytes).unwrap();
     assert_eq!(restored, source);
+    assert!(restored.is_protocol());
     assert!(restored.has_unconditional_member("Item"));
     assert!(restored.parsed.get().is_none());
     let other = restored.clone();
@@ -102,6 +103,33 @@ fn binary_archive_checks_the_payload_and_retains_only_demanded_trees() {
     let malformed = codec.serialize(&(source.origin_module(), payload)).unwrap();
     let error = codec.deserialize::<Source>(&malformed).unwrap_err();
     assert!(error.to_string().contains("trailing bytes"), "{error}");
+}
+
+#[test]
+fn role_survives_lazy_archive_replay_without_a_uniform_receiver() {
+    let codec = crate::bounded_bincode::binary_options(MAX_BYTES);
+    let span = Span::dummy();
+    for protocol in [true, false] {
+        let mut declaration = implementation();
+        let receiver = Type::int(span);
+        declaration.kind = if protocol {
+            ImplKind::Protocol {
+                protocol: Path::single(Ident::new("Container", span)),
+                protocol_args: List::new(),
+                for_type: receiver,
+            }
+        } else {
+            ImplKind::Inherent(receiver)
+        };
+        let source = Source::new("core.example".into(), &declaration).unwrap();
+        let bytes = codec.serialize(&source).unwrap();
+        let lazy: Source = codec.deserialize(&bytes).unwrap();
+        assert_eq!(source.is_protocol(), protocol);
+        assert!(lazy.uniform_requirements().is_none());
+        assert_eq!(lazy.clone().is_protocol(), protocol);
+        assert!(lazy.parsed.get().is_none());
+        assert_eq!(codec.serialize(&lazy).unwrap(), bytes);
+    }
 }
 
 #[test]
