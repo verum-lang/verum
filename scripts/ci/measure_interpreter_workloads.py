@@ -201,6 +201,27 @@ def trace_environment(home):
                 VERUM_TRACE_REGIMPL="1", VERUM_TRACE_CODEGEN_PATH="1")
 
 
+def sibling_prelude(stderr, expected):
+    """Within one invocation only. A fork still checks the sibling's body."""
+    events = [line for line in stderr.splitlines()
+              if line.startswith(b"[run_interpreter] sibling prelude")]
+    if not expected and not events:
+        return None
+    if len(events) != 1 or not expected:
+        raise ValueError("missing or unexpected sibling prelude trace")
+    match = re.fullmatch(rb"\[run_interpreter\] sibling prelude hits (\d+)/(\d+) "
+                         rb"eligible=(true|false) captured=(true|false)", events[0])
+    if not match:
+        raise ValueError("malformed sibling prelude trace")
+    hits, siblings = int(match[1]), int(match[2])
+    eligible, captured = match[3] == b"true", match[4] == b"true"
+    # The producer of the snapshot cannot also count as a consumer.
+    if (siblings != expected or hits >= siblings or (hits and not captured)
+            or (captured and not eligible) or (eligible and siblings < 2)):
+        raise ValueError("inconsistent sibling prelude trace")
+    return dict(siblings=siblings, eligible=eligible, captured=captured, hits=hits)
+
+
 def stdlib_work(stderr):
     """Count work observed on generated inputs, which declare no implementations."""
     sites = Counter()
@@ -317,7 +338,10 @@ def workload(exe, args, project):
                     sample = {k: v for k, v in sample.items() if not k.endswith(("_ms", "_bytes"))}
                     if sample["ok"]:
                         try:
-                            sample["stdlib_work"] = stdlib_work(stderr)
+                            work = stdlib_work(stderr)
+                            count = sum(p.suffix == ".vr" for p in sources) - 1
+                            work["sibling_prelude"] = sibling_prelude(stderr, count)
+                            sample["stdlib_work"] = work
                         except ValueError as error:
                             sample.update(ok=False, trace_error=str(error))
             sample["phase"] = phase
@@ -339,7 +363,7 @@ def main():
     p.add_argument("--project-cache", action="store_true",
                    help="require ProjectCachedVbc on each unchanged project repeat")
     p.add_argument("--trace-stdlib-work", action="store_true",
-                   help="count library work on generated clean and edited inputs in fresh homes "
+                   help="count library work and sibling prelude reuse on generated clean and edited inputs in fresh homes "
                         "instead of timing runs or testing cache hits")
     p.add_argument("--channels", type=int, default=32)
     p.add_argument("--modules", type=int,

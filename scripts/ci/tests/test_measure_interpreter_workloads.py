@@ -73,6 +73,8 @@ if fault == "large-stderr":
 if fault == "trace":
     for name in ("PHASES", "REGIMPL", "CODEGEN_PATH", "LOADCOST"):
         assert os.environ["VERUM_TRACE_" + name] == "1"
+    if project:
+        print("[run_interpreter] sibling prelude hits 1/2 eligible=true captured=true", file=sys.stderr)
     print("[stdlib-registry] scoped closure=8 modules, built=5 in 1.25ms", file=sys.stderr)
     for _ in range(2):
         print("[regimpl] proto=Eq for=Z from=crates/types/src/protocol.rs:20:4", file=sys.stderr)
@@ -208,6 +210,9 @@ class InterpreterWorkloadTests(unittest.TestCase):
                 self.assertTrue(row["ok"])
                 self.assertFalse(any(k.endswith(("_ms", "_bytes")) for k in row))
                 work = row["stdlib_work"]
+                self.assertEqual(work["sibling_prelude"],
+                                 dict(siblings=2, eligible=True, captured=True, hits=1)
+                                 if workload["kind"] == "project" else None)
                 self.assertEqual(work["registrations"], 2)
                 self.assertEqual(work["registration_sites"], {"types/src/protocol.rs:20:4": 2})
                 self.assertEqual(work["primary_closure_passes"], 2)
@@ -217,6 +222,22 @@ class InterpreterWorkloadTests(unittest.TestCase):
             with patch.object(sys, "argv", argv + extra), redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit):
                 bench.main()
+
+    def test_prelude_trace_requires_a_complete_run_with_the_right_sibling_count(self):
+        row = b"[run_interpreter] sibling prelude hits 1/3 eligible=true captured=true\n"
+        self.assertEqual(bench.sibling_prelude(row, 3),
+                         dict(hits=1, siblings=3, eligible=True, captured=True))
+        self.assertIsNone(bench.sibling_prelude(b"", 0))
+        single = row.replace(b"1/3", b"0/1").replace(b"true", b"false")
+        self.assertEqual(bench.sibling_prelude(single, 1),
+                         dict(hits=0, siblings=1, eligible=False, captured=False))
+        for bad, count in [(b"", 3), (row, 0), (row, 2), (row + row, 3), (row[:-4], 3),
+                           (row.replace(b"1/3", b"3/3"), 3),
+                           (row.replace(b"eligible=true", b"eligible=false"), 3),
+                           (row.replace(b"captured=true", b"captured=false"), 3),
+                           (row.replace(b"1/3", b"0/1"), 1)]:
+            with self.subTest(event=bad, count=count), self.assertRaisesRegex(ValueError, "prelude"):
+                bench.sibling_prelude(bad, count)
 
     def test_missing_or_inconsistent_trace_never_counts_as_reduced_work(self):
         self.args.trace_stdlib_work = True

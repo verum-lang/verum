@@ -115,6 +115,45 @@ exercise both hits and misses. Check the actual hit count with
 `VERUM_TRACE_PHASES=1` on a fresh project run. A hit here says nothing
 about reuse of previously compiled function bodies between processes.
 
+### How much of a real project qualifies?
+
+The [workload driver](../../scripts/ci/measure_interpreter_workloads.py)
+records `stdlib_work.sibling_prelude` for each generated project. It checks
+the denominator against the actual source set and reports eligibility,
+capture and successful forks separately. A standalone script has no
+siblings and reports `null`. The first producer cannot count as a hit.
+
+```sh
+python3 -B scripts/ci/measure_interpreter_workloads.py \
+  --verum "$VERUM" --work-dir "$SCRATCH" --trace-stdlib-work \
+  --channels 96 --modules 96 --stages 24 --samples 16384
+```
+
+On build 84 the project produced 95 hits in 96 siblings both before and
+after a one-function edit. With the same operations grouped into one
+sibling, it produced zero hits. Both partitions retained 9,804 of 18,517
+functions in the first archive pruning pass. Yet the implementation
+registration count went from 1,440 to 8,850 as the partition count grew.
+The difference was 78 registrations per additional sibling in
+`protocol.rs` and `send_sync.rs`. Registration counts do not assign CPU cost.
+
+An isolated control constructed and dropped 95 protocol checkers per
+sample, rotating the three cases across 18 rounds. Median process CPU
+was 9.67 ms for fresh initialization, 3.27 ms for cloning a prepared
+checker with a new identity and 0.01 ms for an empty checker. This used
+the identical type library from builds 83 and 84 with build 83 support
+libraries. Even eliminating all that constructor work would explain
+only milliseconds of the multi-second project run. An empty checker
+also loses 31 protocols and 78 implementations on a prelude miss.
+
+The seven-file scientific project had zero hits in six siblings. Its
+constants, type declarations and annotated proofs fall outside the shared
+prefix rule. The rule applies to the group as a whole. Measure this case
+with the phase trace on a private copy of the application. It has its own
+implementations, so registration totals cannot be attributed solely to the
+standard library. Trace variables disable project cache admission. Verify
+the normal cached route separately, with tracing off.
+
 ## How to separate application execution from startup
 
 Use a trusted project, a private home and an explicitly identified binary.
