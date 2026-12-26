@@ -22,6 +22,7 @@
 //! ```
 
 use serde::Serialize;
+use verum_common::List;
 
 use crate::compression::{CompressionOptions, compress};
 use crate::encoding::*;
@@ -36,6 +37,16 @@ use crate::module::{
 use crate::types::{
     DeclaredFieldVisibility, FieldDescriptor, TypeDescriptor, TypeParamDescriptor, TypeRef, VariantDescriptor,
 };
+
+/// Keep the map wire format and visit each borrowed layout in name order.
+/// The fields within a layout are positional and must never be sorted.
+struct FieldLayouts<'a, V>(List<(&'a str, &'a V)>);
+
+impl<V: Serialize> Serialize for FieldLayouts<'_, V> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().copied())
+    }
+}
 
 /// Bundle for serializing FFI tables together.
 /// This groups libraries, symbols, and layouts for efficient serialization.
@@ -1304,21 +1315,22 @@ impl Serializer {
         // Present iff at least one of them is non-default; readers that
         // predate it simply stop at the end of the previous record.
         if has_module_tables || has_module_tables2 || has_declaration_bindings {
-            // Empty stand-ins when the program tables are off (archive member).
-            let empty_field_names: Vec<String> = Vec::new();
-            let empty_layouts: std::collections::HashMap<String, Vec<String>> =
-                std::collections::HashMap::new();
-            let (empty_field_names, empty_layouts) = if heavy_ok {
-                (module.field_id_to_name.clone(), module.type_field_layouts.clone())
+            // Sort once before bincode's sizing and writing passes. An archive
+            // member omits both program tables without traversing either.
+            let mut layouts = List::new();
+            let field_names = if heavy_ok {
+                layouts.extend(module.type_field_layouts.iter().map(|(name, fields)| (name.as_str(), fields)));
+                layouts.sort_unstable_by_key(|(name, _)| *name);
+                module.field_id_to_name.as_slice()
             } else {
-                (empty_field_names, empty_layouts)
+                &[]
             };
             let payload = (
                 &module.global_ctors,
                 &module.global_dtors,
                 &module.context_names,
-                &empty_field_names,
-                &empty_layouts,
+                field_names,
+                FieldLayouts(layouts),
                 module.user_function_start,
             );
             let data = bincode::serialize(&payload).map_err(|e| {

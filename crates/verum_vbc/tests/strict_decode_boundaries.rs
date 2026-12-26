@@ -19,6 +19,41 @@ fn append(module: &mut VbcModule, body: &[Instruction]) {
     module.header.function_table_count = id + 1;
 }
 
+#[test]
+fn program_layout_keys_are_canonical_but_fields_keep_their_declared_order() {
+    let mut first = VbcModule::new("layouts".into());
+    append(&mut first, &[Instruction::RetV]);
+    let mut second = first.clone();
+    for id in 0..64 {
+        let fields = vec!["z".into(), "a".into()];
+        first
+            .type_field_layouts
+            .insert(format!("scope.T{id:02}"), fields.clone());
+        second
+            .type_field_layouts
+            .insert(format!("scope.T{:02}", 63 - id), fields);
+    }
+    let bytes = serialize_module(&first).unwrap();
+    assert_eq!(bytes, serialize_module(&second).unwrap());
+    let decoded = deserialize_module_validated(&bytes).unwrap();
+    assert_eq!(decoded.type_field_layouts, first.type_field_layouts);
+    assert_eq!(serialize_module(&decoded).unwrap(), bytes);
+
+    second
+        .type_field_layouts
+        .get_mut("scope.T01")
+        .unwrap()
+        .swap(0, 1);
+    assert_ne!(bytes, serialize_module(&second).unwrap());
+    let member = verum_vbc::serialize::serialize_archive_member(&second).unwrap();
+    assert!(
+        deserialize_module_validated(&member)
+            .unwrap()
+            .type_field_layouts
+            .is_empty()
+    );
+}
+
 fn check_jump(module: &VbcModule, source: u32, target: u32, end: u32, valid: bool) {
     let wire = serialize_module(module).unwrap();
     for result in [
