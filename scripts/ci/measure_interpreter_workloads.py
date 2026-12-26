@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Measure trusted applications and equivalent single-file / project calibration workloads.
+
+A new home means a cold Verum cache. The OS page cache is left alone.
+Repeats use new processes. Only CachedVbc and ProjectCachedVbc count as hits.
+For an existing project supply Verum.toml (or verum.toml), a self-contained src tree and exact stdout.
+Do not run untrusted inputs here. Copying the source is not a security sandbox.
+"""
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import selectors
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+from measure_script_runtime import child_environment, digest
+
+MANIFEST = """[cog]
+name = "calibration"
+version = "0.1.0"
+[language]
+profile = "application"
+[dependencies]
+stdlib = "0.1"
+"""
+ROUTE = re.compile(rb"Run route (\w+) \((project|script) preparation through VM execution\) "
+                   rb"([0-9]+(?:\.[0-9]+)?) ms")
+
+
+def calibration(channels, stages, samples, project, edited=False):
+    """Each sensor has its own transfer curve. The edit changes one leaf function."""
+    files = {}
+    imports, calls, body = [], [], []
+    total = 0
+    for channel in range(channels):
+        gain = 13 + 2 * channel
+        offset = (29 + 47 * channel) % 1024
+        functions = []
+        values = [(stamp * gain + offset) % 1024 for stamp in range(samples)]
+        chain = [f"    let x0 = (sample * {gain} + {offset}) % 1024;"]
+        for stage in range(stages):
+            pivot = 256 + (channel * 23 + stage * 59) % 512
+            delta = 1 + (7 * channel + 3 * stage) % 13
+            bias = 1 + (channel + 5 * stage) % 7
+            if edited and channel == channels - 1 and stage == stages - 1:
+                bias += 1
+                delta -= 1
+            name = f"trim_{channel}_{stage}"
+            functions.append(f"fn {name}(x: Int) -> Int {{\n"
+                             f"    if x > {pivot} {{ x - {delta} }} else {{ x + {bias} }}\n}}")
+            chain.append(f"    let x{stage + 1} = {name}(x{stage});")
+            values = [v + (bias if v <= pivot else -delta) for v in values]
+        total += sum(values)
+        read = f"reading{channel}"
+        functions.append(f"public fn {read}(sample: Int) -> Int {{\n"
+                         + "\n".join(chain) + f"\n    x{stages}\n}}")
+        source = "\n\n".join(functions) + "\n"
+        if project:
+            files[f"src/sensor{channel}.vr"] = source
+            imports.append(f"mount calibration.sensor{channel}.{{{read}}};")
+        else:
+            body.append(source)
+        calls.append(f"        total = (total + {read}(stamp)) % 1000003;")
+    if project:
+        files["verum.toml"] = MANIFEST
+    files["src/main.vr" if project else "main.vr"] = "\n".join([
+        *imports, *body, "fn main() {", "    let mut stamp = 0;", "    let mut total = 0;",
+        f"    while stamp < {samples} {{", *calls, "        stamp += 1;", "    }",
+        "    print(total);", "}", "",
+    ])
+    return files, f"{total % 1000003}\n".encode()
+
+
+def read_pipes(child, start, remaining):
+    """Bound both streams even if an inherited writer outlives the measured process."""
+    stdout, stderr = bytearray(), bytearray()
+    first = None
+    with selectors.DefaultSelector() as pipes:
+        pipes.register(child.stdout, selectors.EVENT_READ, stdout)
+        pipes.register(child.stderr, selectors.EVENT_READ, stderr)
+        while pipes.get_map():
+            for key, _ in pipes.select(remaining()):
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    pipes.unregister(key.fileobj)
+                    continue
+                if key.data is stdout and first is None:
+                    first = (time.perf_counter_ns() - start) / 1e6
+                key.data.extend(chunk)
+    return first, bytes(stdout), bytes(stderr)
+
+
+def observe(cmd, cwd, home, timeout):
+    """Wait for this PID only. A cumulative child high-water mark would hide smaller samples."""
+    def reap():
+        if not hasattr(os, "wait4"):
+            child.wait()
+            return (time.perf_counter_ns() - start) / 1e6, None, None
+        _, status, usage = os.wait4(child.pid, 0)
+        elapsed = (time.perf_counter_ns() - start) / 1e6
+        child.returncode = os.waitstatus_to_exitcode(status)
+        rss = usage.ru_maxrss if sys.platform == "darwin" else usage.ru_maxrss * 1024
+        return elapsed, (usage.ru_utime + usage.ru_stime) * 1000, rss
+
+    def output(stream):
+        first = stream.read(1)
+        seen = (time.perf_counter_ns() - start) / 1e6 if first else None
+        return seen, first + stream.read()
+
+    def remaining():
+        seconds = timeout - (time.perf_counter_ns() - start) / 1e9
+        if seconds <= 0:
+            raise concurrent.futures.TimeoutError
+        return seconds
+
+    posix = os.name == "posix"
+    env = child_environment(home)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        start = time.perf_counter_ns()
+        with subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                              start_new_session=posix,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            if not posix:
+                out = pool.submit(output, child.stdout)
+                err = pool.submit(child.stderr.read)
+            waiter = pool.submit(reap)
+            try:
+                if posix:
+                    first, stdout, stderr = read_pipes(child, start, remaining)
+                elapsed, cpu, rss = waiter.result(timeout=remaining())
+                if not posix:
+                    first, stdout = out.result()
+                    stderr = err.result()
+            except BaseException:
+                if posix:
+                    # The leader can already have exited while its group
+                    # still holds a pipe. Popen.kill() would also poll and
+                    # race the sole wait4 owner for the leader's status.
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    child.kill()
+                concurrent.futures.wait([waiter])
+                raise
+    return dict(rc=child.returncode, process_ms=elapsed, first_stdout_ms=first,
+                cpu_ms=cpu, peak_rss_bytes=rss), stdout, stderr
+
+
+def confirm(sample, stdout, stderr, expected, project, phase, project_cache=False):
+    markers = [line.strip() for line in stderr.splitlines() if b"Run route" in line]
+    marker = ROUTE.fullmatch(markers[0]) if len(markers) == 1 else None
+    repeat = phase in ("repeat", "repeat-edit")
+    if project:
+        route = "ProjectCachedVbc" if project_cache and repeat else "ProjectInterpreter"
+    else:
+        route = "CachedVbc" if repeat else "Interpreter"
+    duration = float(marker[3]) if marker else None
+    if duration is not None and not math.isfinite(duration):
+        duration = None
+    match = (duration is not None and marker[1] == route.encode()
+             and marker[2] == (b"project" if project else b"script"))
+    sample.update(route=marker[1].decode() if marker else None,
+                  route_ms=duration,
+                  stdout_sha256=hashlib.sha256(stdout).hexdigest(),
+                  ok=sample["rc"] == 0 and stdout == expected and match)
+    if not sample["ok"]:
+        sample.update(expected_route=route, expected_sha256=hashlib.sha256(expected).hexdigest(),
+                      stderr=stderr[:4000].decode(errors="replace"))
+
+
+def workload(exe, args, project):
+    with tempfile.TemporaryDirectory(prefix="verum-scale-", dir=args.work_dir) as name:
+        root = Path(name).resolve()
+        cwd, home = root / "input", root / "home"
+        cwd.mkdir()
+        home.mkdir()
+        script = "main.vr"
+        if args.input:
+            if project:
+                # Match Manifest::manifest_path while preserving spelling on
+                # case-insensitive volumes where both probes can succeed.
+                names = {path.name for path in args.input.iterdir()}
+                manifest = "Verum.toml" if "Verum.toml" in names else "verum.toml"
+                shutil.copyfile(args.input / manifest, cwd / manifest)
+                shutil.copytree(args.input / "src", cwd / "src")
+            else:
+                script = args.input.name
+                shutil.copyfile(args.input, cwd / script)
+            expected = args.stdout.read_bytes()
+        else:
+            files, expected = calibration(args.channels, args.stages, args.samples, project)
+            for relative, source in files.items():
+                path = cwd / relative
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(source.encode())
+        sources = sorted(p for p in cwd.rglob("*") if p.is_file())
+        result = dict(kind="project" if project else "script", samples=[],
+                      inputs={str(p.relative_to(cwd)): digest(p) for p in sources},
+                      lines=sum(len(p.read_bytes().splitlines()) for p in sources if p.suffix == ".vr"))
+        phases = ["clean"] + ["repeat"] * args.repeats
+        if not args.input:
+            phases.extend(["edit", "repeat-edit"])
+        for phase in phases:
+            if phase == "edit":
+                edited, expected = calibration(args.channels, args.stages, args.samples, project, True)
+                changed, = [k for k in files if files[k] != edited[k]]
+                (cwd / changed).write_bytes(edited[changed].encode())
+                result["edit"] = {changed: digest(cwd / changed)}
+            cmd = [str(exe), "run", "--interp", "--timings", "." if project else script]
+            try:
+                sample, stdout, stderr = observe(cmd, cwd, home, args.timeout)
+            except concurrent.futures.TimeoutError:
+                sample = dict(ok=False, timeout_s=args.timeout)
+            else:
+                confirm(sample, stdout, stderr, expected, project, phase, args.project_cache)
+            sample["phase"] = phase
+            sample["cached_payload_bytes"] = sorted(
+                p.stat().st_size for p in (home / ".verum/script-cache").glob("*/cog.vbc"))
+            result["samples"].append(sample)
+            if not sample["ok"]:
+                break
+        return result
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--verum", required=True, type=Path)
+    p.add_argument("--work-dir", required=True, type=Path)
+    p.add_argument("--input", type=Path)
+    p.add_argument("--stdout", type=Path)
+    p.add_argument("--project-cache", action="store_true",
+                   help="require ProjectCachedVbc on each unchanged project repeat")
+    p.add_argument("--channels", type=int, default=32)
+    p.add_argument("--stages", type=int, default=12)
+    p.add_argument("--samples", type=int, default=1024)
+    p.add_argument("--repeats", type=int, default=2)
+    p.add_argument("--timeout", type=int, default=180)
+    args = p.parse_args()
+    if bool(args.input) != bool(args.stdout):
+        p.error("existing workloads require --input and --stdout together")
+    if min(args.channels, args.stages, args.samples, args.repeats, args.timeout) < 1:
+        p.error("sizes, repeats and timeout must be positive")
+    exe = args.verum.resolve(strict=True)
+    kinds = [args.input.is_dir()] if args.input else [False, True]
+    report = dict(schema="verum.interpreter-workloads/1", host=platform.platform(),
+                  executable=str(exe), bytes=exe.stat().st_size, sha256=digest(exe),
+                  input=str(args.input) if args.input else None,
+                  require_project_cache=args.project_cache,
+                  calibration=None if args.input else dict(channels=args.channels,
+                      stages=args.stages, samples=args.samples),
+                  workloads=[workload(exe, args, kind) for kind in kinds])
+    print(json.dumps(report, indent=2))
+    return int(any(not sample["ok"] for w in report["workloads"] for sample in w["samples"]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
