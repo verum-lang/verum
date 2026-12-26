@@ -134,13 +134,13 @@ implement MemoryPositionStore {
 
 implement PositionStore for MemoryPositionStore {
     fn save(&self, pos: &TrackedPosition) -> StoreOutcome {
-        let mut g = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.last.lock_recover();
         *g = Maybe.Some(pos.clone());
         SoStored
     }
 
     fn load(&self) -> Maybe<TrackedPosition> {
-        let g = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        let g = self.last.lock_recover();
         match &*g {
             Maybe.Some(p) => Maybe.Some(p.clone()),
             Maybe.None    => Maybe.None,
@@ -220,13 +220,13 @@ type TrackerShutdown is {
 
 implement TrackerShutdown {
     fn withdraw_registrations(&self) {
-        let mut entries = self.registrations.lock().unwrap_or_else(|p| p.into_inner());
+        let mut entries = self.registrations.lock_recover();
         entries.clear();
     }
 
     fn keep_registration(&self, registration: OneshotSender<()>) {
         let stop = self.stop.clone();
-        let mut entries = self.registrations.lock().unwrap_or_else(|p| p.into_inner());
+        let mut entries = self.registrations.lock_recover();
         if !stop.is_cancelled() { entries.push(registration); }
     }
 }
@@ -262,7 +262,7 @@ implement LsnTracker {
     /// observability code on a separate task — never blocks
     /// the LSN tuple write path.
     public fn metrics(&self) -> LsnTrackerMetrics {
-        let guard = self.metrics.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = self.metrics.lock_recover();
         let counts: &LsnTrackerMetrics = &*guard;
         counts.clone()
     }
@@ -270,7 +270,7 @@ implement LsnTracker {
     /// Read the current LSN tuple. Cheap — clones a 24-byte
     /// struct under the state lock.
     public fn snapshot(&self) -> TrackedPosition {
-        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = self.state.lock_recover();
         let position: &TrackedPosition = &*guard;
         position.reportable()
     }
@@ -279,7 +279,7 @@ implement LsnTracker {
     /// stay put. Used by the consumer loop on every received
     /// XLogData to keep the server informed of wire progress.
     public fn update_received(&self, lsn: Lsn) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.state.lock_recover();
         let position: &mut TrackedPosition = &mut *guard;
         if lsn.follows(&position.write) {
             position.write = lsn;
@@ -302,7 +302,7 @@ implement LsnTracker {
     }
 
     fn advance_flush(&self, lsn: Lsn) -> TrackedPosition {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.state.lock_recover();
         let position: &mut TrackedPosition = &mut *guard;
         if lsn.follows(&position.flush) {
             position.flush = Lsn.from_int(lsn.raw());
@@ -317,7 +317,7 @@ implement LsnTracker {
     /// advance — no persistence; the next periodic standby-status
     /// will surface it to the server.
     public fn confirm_apply(&self, lsn: Lsn) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.state.lock_recover();
         let position: &mut TrackedPosition = &mut *guard;
         if lsn.follows(&position.apply) {
             position.apply = Lsn.from_int(lsn.raw());
@@ -464,7 +464,7 @@ implement StatusWatcher {
             return false;
         }
         let snap = {
-            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let guard = self.state.lock_recover();
             let position: &TrackedPosition = &*guard;
             position.reportable()
         };
@@ -488,7 +488,7 @@ async fn write_final(
         Result.Ok(())
     } else {
         let snap = {
-            let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+            let guard = state.lock_recover();
             let position: &TrackedPosition = &*guard;
             position.reportable()
         };
@@ -510,7 +510,7 @@ async fn write_position(repl: &AsyncPgReplicationConnection, pos: TrackedPositio
 }
 
 fn bump_status_write(metrics: &Shared<Mutex<LsnTrackerMetrics>>) {
-    let mut guard = metrics.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = metrics.lock_recover();
     let counts: &mut LsnTrackerMetrics = &mut *guard;
     counts.status_writes = counts.status_writes + 1;
     counts.last_status_us = wall_clock_us();
@@ -520,7 +520,7 @@ fn record_flush_outcome(
     metrics: &Shared<Mutex<LsnTrackerMetrics>>,
     outcome: &StoreOutcome,
 ) {
-    let mut guard = metrics.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = metrics.lock_recover();
     let counts: &mut LsnTrackerMetrics = &mut *guard;
     match outcome {
         SoStored      => { counts.flushes_persisted = counts.flushes_persisted + 1; }

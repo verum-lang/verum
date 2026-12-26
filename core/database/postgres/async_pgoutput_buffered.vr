@@ -305,19 +305,19 @@ implement AsyncPgoutputBufferedConsumer {
 
     fn handle_stream_start(&self, s: &StreamStartMessage) {
         {
-            let mut bufs = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+            let mut bufs = self.buffers.lock_recover();
             if s.first_segment || !bufs.contains_key(s.xid) {
                 let _ = bufs.insert(s.xid, BufferedTx.empty());
             }
         }
         // Mark this xid as the active one.
-        let mut cur = self.current_xid.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cur = self.current_xid.lock_recover();
         *cur = Maybe.Some(s.xid);
     }
 
     fn handle_stream_stop(&self) {
         // Segment boundary — clear current xid, keep buffer.
-        let mut cur = self.current_xid.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cur = self.current_xid.lock_recover();
         *cur = Maybe.None;
     }
 
@@ -325,7 +325,7 @@ implement AsyncPgoutputBufferedConsumer {
         let xid = commit.xid;
         self.clear_dropped(xid);
         let changes: List<PgoutputChange> = {
-            let mut bufs = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+            let mut bufs = self.buffers.lock_recover();
             match bufs.remove(xid) {
                 Maybe.Some(tx) => tx.changes,
                 Maybe.None => List.new(),
@@ -337,11 +337,11 @@ implement AsyncPgoutputBufferedConsumer {
     fn handle_stream_abort(&self, a: &StreamAbortMessage) {
         self.clear_dropped(a.xid);
         {
-            let mut bufs = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+            let mut bufs = self.buffers.lock_recover();
             let _ = (*bufs).remove(a.xid);
         }
         // Clear current_xid if it matched.
-        let mut cur = self.current_xid.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cur = self.current_xid.lock_recover();
         match *cur {
             Maybe.Some(xid) if xid == a.xid => { *cur = Maybe.None; }
             _ => {}
@@ -386,7 +386,7 @@ implement AsyncPgoutputBufferedConsumer {
                 // Sink owns historical batch — start a fresh
                 // in-memory buffer holding ONLY the new change.
                 let new_bytes = estimate_change_bytes(&new_change);
-                let mut bufs = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+                let mut bufs = self.buffers.lock_recover();
                 let tx = (*bufs).entry(xid).or_insert(BufferedTx.empty());
                 tx.changes.push(new_change);
                 tx.bytes_estimate += new_bytes;
@@ -395,7 +395,7 @@ implement AsyncPgoutputBufferedConsumer {
             SoDrop => {
                 // Mark xid dropped + remove buffer entry.
                 self.mark_dropped(xid);
-                let mut bufs = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+                let mut bufs = self.buffers.lock_recover();
                 let _ = bufs.remove(xid);
                 AppendDropped
             }
@@ -406,22 +406,22 @@ implement AsyncPgoutputBufferedConsumer {
     }
 
     fn is_dropped(&self, xid: Int) -> Bool {
-        let dropped = self.dropped_xids.lock().unwrap_or_else(|p| p.into_inner());
+        let dropped = self.dropped_xids.lock_recover();
         dropped.contains(xid)
     }
 
     fn mark_dropped(&self, xid: Int) {
-        let mut dropped = self.dropped_xids.lock().unwrap_or_else(|p| p.into_inner());
+        let mut dropped = self.dropped_xids.lock_recover();
         let _ = dropped.insert(xid);
     }
 
     fn clear_dropped(&self, xid: Int) {
-        let mut dropped = self.dropped_xids.lock().unwrap_or_else(|p| p.into_inner());
+        let mut dropped = self.dropped_xids.lock_recover();
         let _ = dropped.remove(xid);
     }
 
     fn read_current_xid(&self) -> Maybe<Int> {
-        let g = self.current_xid.lock().unwrap_or_else(|p| p.into_inner());
+        let g = self.current_xid.lock_recover();
         g.clone()
     }
 
@@ -491,7 +491,7 @@ fn buffer_change(
     byte_cap: Int,
 ) -> Maybe<(BufferedTx, PgoutputChange)> {
     let change_bytes = estimate_change_bytes(&change);
-    let mut bufs = buffers.lock().unwrap_or_else(|p| p.into_inner());
+    let mut bufs = buffers.lock_recover();
     let tx = (*bufs).entry(xid).or_insert(BufferedTx.empty());
     let next_bytes = tx.bytes_estimate + change_bytes;
     if tx.changes.len() < row_cap && (byte_cap == 0 || next_bytes <= byte_cap) {

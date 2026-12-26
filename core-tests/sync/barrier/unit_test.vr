@@ -261,3 +261,19 @@ fn test_phaser_terminate_is_callable_and_idempotent() {
     r.terminate();
     assert(true);
 }
+
+@test
+fn test_barrier_sequential_lock_acquire_does_not_deadlock() {
+    // T6358: sequential calls to waiting_count/generation/wait must release
+    // the internal MutexGuard on every call instead of leaking via unwrap_or_else.
+    let b = Barrier.new(1);
+    assert_eq(b.waiting_count(), 0);
+    assert_eq(b.generation(), 0);
+    let r1 = b.wait();
+    assert(r1.is_leader());
+    assert_eq(b.generation(), 1);
+    assert_eq(b.waiting_count(), 0);
+    let r2 = b.wait();
+    assert(r2.is_leader());
+    assert_eq(b.generation(), 2);
+}

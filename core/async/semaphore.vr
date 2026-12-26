@@ -78,14 +78,14 @@ type SemaphoreRegistration is { waiter: Maybe<Waker> };
 type SemaphoreWaiter is { registration: Mutex<SemaphoreRegistration> };
 
 fn lock_semaphore<T>(cell: &Mutex<T>) -> MutexGuard<T> {
-    cell.lock().unwrap_or_else(|p| p.into_inner())
+    cell.lock_recover()
 }
 
 implement SemaphoreWaiter {
     fn register(&self, cx: &Context) {
         let next = cx.waker().clone();
         let previous: Maybe<Waker> = {
-            let mut state: MutexGuard<SemaphoreRegistration> = self.registration.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state: MutexGuard<SemaphoreRegistration> = self.registration.lock_recover();
             state.waiter.replace(next)
         };
         drop(previous);
@@ -93,7 +93,7 @@ implement SemaphoreWaiter {
 
     fn wake(&self) {
         let pending: Maybe<Waker> = {
-            let mut state: MutexGuard<SemaphoreRegistration> = self.registration.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state: MutexGuard<SemaphoreRegistration> = self.registration.lock_recover();
             state.waiter.take()
         };
         if let Maybe.Some(waker) = &pending { waker.wake_by_ref(); }
@@ -122,7 +122,7 @@ implement SemaphoreInner {
 fn release_permits(cell: &Mutex<SemaphoreInner>, n: Int) {
     if n <= 0 { return; }
     let next: Maybe<Shared<SemaphoreWaiter>> = {
-        let mut inner: MutexGuard<SemaphoreInner> = cell.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner: MutexGuard<SemaphoreInner> = cell.lock_recover();
         inner.permits += n;
         inner.waiters.front()
     };
@@ -175,7 +175,7 @@ implement AsyncSemaphore {
     /// are available.
     public fn try_acquire(&self) -> Maybe<SemaphorePermit> {
         let shared = self.inner.clone();
-        let mut inner = (*shared).lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = (*shared).lock_recover();
         if inner.closed || inner.permits <= 0 || !inner.waiters.is_empty() {
             Maybe.None
         } else {
@@ -212,7 +212,7 @@ implement AsyncSemaphore {
     /// the caller acts on it). For metrics only.
     public fn available_permits(&self) -> Int {
         let shared = self.inner.clone();
-        let inner = (*shared).lock().unwrap_or_else(|p| p.into_inner());
+        let inner = (*shared).lock_recover();
         inner.permits
     }
 }

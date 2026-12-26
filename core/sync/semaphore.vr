@@ -58,9 +58,9 @@ implement Semaphore {
 
     fn acquire_permits(&self, n: Int) {
         if self.try_acquire_many(n) { return; }
-        let mut capacity = self.capacity.lock().unwrap_or_else(|p| p.into_inner());
+        let mut capacity = self.capacity.lock_recover();
         while !self.try_acquire_many(n) {
-            capacity = self.changed.wait(capacity).unwrap_or_else(|p| p.into_inner());
+            capacity = self.changed.wait_recover(capacity);
         }
     }
 
@@ -83,7 +83,7 @@ implement Semaphore {
 
     public fn release_many(&self, n: Int) {
         assert(n > 0, "Must release at least one permit");
-        let capacity = self.capacity.lock().unwrap_or_else(|p| p.into_inner());
+        let capacity = self.capacity.lock_recover();
         assert(n <= *capacity - self.available_permits(), "Semaphore released more than acquired");
         self.publish_permits(n);
     }
@@ -100,14 +100,14 @@ implement Semaphore {
     public fn available_permits(&self) -> Int { self.permits.load(MemoryOrdering.Relaxed) }
 
     public fn max_permits(&self) -> Int {
-        let capacity = self.capacity.lock().unwrap_or_else(|p| p.into_inner());
+        let capacity = self.capacity.lock_recover();
         *capacity
     }
 
     public fn add_permits(&self, n: Int) {
         assert(n >= 0, "Cannot add negative permits");
         if n == 0 { return; }
-        let mut capacity = self.capacity.lock().unwrap_or_else(|p| p.into_inner());
+        let mut capacity = self.capacity.lock_recover();
         assert(n <= Int.MAX - *capacity, "Semaphore capacity overflow");
         *capacity += n;
         self.publish_permits(n);
@@ -115,7 +115,7 @@ implement Semaphore {
 
     /// Permanently remove one acquired permit from the capacity.
     public fn forget_permit(&self) {
-        let mut capacity = self.capacity.lock().unwrap_or_else(|p| p.into_inner());
+        let mut capacity = self.capacity.lock_recover();
         assert(*capacity > self.available_permits(), "No acquired semaphore permit to forget");
         *capacity -= 1;
     }

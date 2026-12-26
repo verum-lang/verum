@@ -72,6 +72,22 @@ implement<T> RwLock<T> {
         }
     }
 
+    /// Acquire a shared read guard even if the lock is poisoned.
+    public(in core) fn read_recover(&self) -> RwLockReadGuard<T> {
+        loop {
+            let sequence = self.reader_sequence.load(MemoryOrdering.Acquire);
+            let state = self.state.load(MemoryOrdering.Acquire);
+            let queued_writers = self.writers_waiting.load(MemoryOrdering.Acquire);
+            if state >= 0 && queued_writers == 0 {
+                if self.state.compare_exchange(state, state + 1, MemoryOrdering.AcqRel, MemoryOrdering.Relaxed).is_ok() {
+                    return RwLockReadGuard { rwlock: self };
+                }
+            } else {
+                park_until_change(&self.reader_sequence, sequence);
+            }
+        }
+    }
+
     // Acquire a shared guard once the active or queued writers have passed.
     public fn read(&self) -> LockResult<RwLockReadGuard<T>> {
         loop {
@@ -110,6 +126,23 @@ implement<T> RwLock<T> {
             }
         }
         Result.Err(TryLockError.WouldBlock)
+    }
+
+    /// Acquire an exclusive write guard even if the lock is poisoned.
+    public(in core) fn write_recover(&self) -> RwLockWriteGuard<T> {
+        self.writers_waiting.fetch_add(1, MemoryOrdering.Release);
+        loop {
+            let sequence = self.writer_sequence.load(MemoryOrdering.Acquire);
+            let state = self.state.load(MemoryOrdering.Acquire);
+            if state == 0 {
+                if self.state.compare_exchange(0, WRITE_LOCKED, MemoryOrdering.AcqRel, MemoryOrdering.Relaxed).is_ok() {
+                    self.writers_waiting.fetch_sub(1, MemoryOrdering.Release);
+                    return RwLockWriteGuard { rwlock: self };
+                }
+            } else {
+                park_until_change(&self.writer_sequence, sequence);
+            }
+        }
     }
 
     // Register once and hold the reader gate until the exclusive CAS succeeds.

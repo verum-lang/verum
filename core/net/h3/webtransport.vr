@@ -299,7 +299,7 @@ implement WtBidirectional {
         if self.fin_sent.load(MemoryOrdering.Acquire) {
             return Result.Err(H3Error.WriteAfterFinish);
         }
-        let mut b = self.send_buf.lock().unwrap_or_else(|p| p.into_inner());
+        let mut b = self.send_buf.lock_recover();
         b.extend_from_slice(bytes);
         Result.Ok(())
     }
@@ -308,7 +308,7 @@ implement WtBidirectional {
         if self.cancel.is_cancelled() {
             return Result.Err(H3Error.StreamCancelled);
         }
-        let mut b = self.recv_buf.lock().unwrap_or_else(|p| p.into_inner());
+        let mut b = self.recv_buf.lock_recover();
         let n = b.len();
         let mut i: Int = 0;
         while i < n { into.push(b[i]); i = i + 1; }
@@ -333,7 +333,7 @@ implement WtBidirectional {
 
     /// Used by the integration layer to push inbound bytes.
     public fn ingest(&self, bytes: &[Byte]) {
-        let mut b = self.recv_buf.lock().unwrap_or_else(|p| p.into_inner());
+        let mut b = self.recv_buf.lock_recover();
         let mut i: Int = 0;
         while i < bytes.len() { b.push(bytes[i]); i = i + 1; }
     }
@@ -363,7 +363,7 @@ implement WtUnidirectional {
         if self.fin_sent.load(MemoryOrdering.Acquire) {
             return Result.Err(H3Error.WriteAfterFinish);
         }
-        let mut b = self.send_buf.lock().unwrap_or_else(|p| p.into_inner());
+        let mut b = self.send_buf.lock_recover();
         b.extend_from_slice(bytes);
         Result.Ok(())
     }

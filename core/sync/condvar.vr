@@ -18,7 +18,7 @@
 
 // // Producer thread
 // {
-//  let mut guard = mutex.lock().unwrap_or_else(|p| p.into_inner());
+//  let mut guard = match mutex.lock() { Result.Ok(g) => g, Result.Err(p) => p.into_inner() };
 //  guard.push(item);
 //  condvar.notify_one();
 // }
@@ -26,9 +26,9 @@
 
 // // Consumer thread
 // {
-//  let mut guard = mutex.lock().unwrap_or_else(|p| p.into_inner());
+//  let mut guard = match mutex.lock() { Result.Ok(g) => g, Result.Err(p) => p.into_inner() };
 //  while guard.is_empty() {
-//  guard = condvar.wait(guard).unwrap();
+//  guard = match condvar.wait(guard) { Result.Ok(g) => g, Result.Err(p) => p.into_inner() };
 //  }
 //  let item = guard.pop();
 // }
@@ -83,6 +83,12 @@ implement Condvar {
         }
     }
 
+    /// Block until notified and re-acquire the mutex even if poisoned.
+    public(in core) fn wait_recover<T>(&self, guard: MutexGuard<T>) -> MutexGuard<T> {
+        let (relocked, _) = self.wait_inner_recover(guard, Maybe.None);
+        relocked
+    }
+
     /// Block the current thread until notified.
     ///
 
@@ -94,7 +100,10 @@ implement Condvar {
     /// May return spuriously. Always check the condition in a loop:
     /// ```verum
     /// while not condition {
-    ///  guard = condvar.wait(guard).unwrap();
+    ///  guard = match condvar.wait(guard) {
+    ///      Result.Ok(g) => g,
+    ///      Result.Err(p) => p.into_inner(),
+    ///  };
     /// }
     /// ```
     public fn wait<T>(&self, guard: MutexGuard<T>) -> LockResult<MutexGuard<T>> {
@@ -114,6 +123,27 @@ implement Condvar {
         match result {
             Result.Ok(relocked) => Result.Ok((relocked, timed_out)),
             Result.Err(poison) => Result.Err(PoisonError.new((poison.into_inner(), timed_out))),
+        }
+    }
+
+    fn wait_inner_recover<T>(
+        &self,
+        guard: MutexGuard<T>,
+        timeout_ns: Maybe<Int>
+    ) -> (MutexGuard<T>, Bool) {
+        self.waiters.fetch_add(1, MemoryOrdering.Relaxed);
+        let expected = self.seq.load(MemoryOrdering.Acquire);
+        let mutex = guard.unlock_for_wait();
+        let waited = match timeout_ns {
+            Maybe.None => self.seq.park_if_equal(expected, 0),
+            Maybe.Some(ns) if ns <= 0 => Result.Ok(true),
+            Maybe.Some(ns) => self.seq.park_if_equal(expected, ns as UInt64),
+        };
+        self.waiters.fetch_sub(1, MemoryOrdering.Relaxed);
+        let relocked = mutex.lock_recover();
+        match waited {
+            Result.Ok(timed_out) => (relocked, timed_out),
+            Result.Err(status) => panic(f"futex wait failed with status {status}"),
         }
     }
 
@@ -268,7 +298,7 @@ implement Drop for CondvarNotifyGuard {
 
 /// // Producer
 /// {
-///  let mut guard = mutex.lock().unwrap_or_else(|p| p.into_inner());
+///  let mut guard = match mutex.lock() { Result.Ok(g) => g, Result.Err(p) => p.into_inner() };
 ///  guard.push(item);
 ///  condvar.notify_one();
 /// }
@@ -276,7 +306,7 @@ implement Drop for CondvarNotifyGuard {
 
 /// // Consumer
 /// {
-///  let mut guard = mutex.lock().unwrap_or_else(|p| p.into_inner());
+///  let mut guard = match mutex.lock() { Result.Ok(g) => g, Result.Err(p) => p.into_inner() };
 ///  guard = condvar.wait_while(guard, |q| q.is_empty()).unwrap();
 ///  let item = guard.pop();
 /// }

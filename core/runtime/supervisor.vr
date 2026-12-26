@@ -1015,7 +1015,7 @@ implement SupervisorHandle {
     /// Get current status
     public fn status(&self) -> SupervisorStatus {
         let inner = &*self.inner;
-        let children = inner.children.read().unwrap();
+        let children = inner.children.read_recover();
 
         let mut running_count = 0;
         for child in children.iter() {
@@ -1094,7 +1094,7 @@ implement SupervisorHandle {
 
         // Close admission while taking the snapshot, then sort and wait outside the lock.
         let children: List<Shared<ChildState>> = {
-            let registered = inner.children.write().unwrap();
+            let registered = inner.children.write_recover();
             inner.is_running.store(false, MemoryOrdering.Release);
             (*registered).clone()
         };
@@ -1347,12 +1347,12 @@ public type SupervisorInner is {
 
 implement SupervisorInner {
     fn child_snapshot(&self) -> List<Shared<ChildState>> {
-        let children = self.children.read().unwrap();
+        let children = self.children.read_recover();
         (*children).clone()
     }
 
     fn register(&self, child: Shared<ChildState>) -> Bool {
-        let mut children = self.children.write().unwrap();
+        let mut children = self.children.write_recover();
         let admitted = self.is_running.load(MemoryOrdering.Acquire);
         if admitted { children.push(child); }
         admitted
@@ -1361,7 +1361,7 @@ implement SupervisorInner {
     fn prepare_run(&self, id: ChildId) -> Result<(Shared<ChildState>, Shared<ChildRun>), SupervisorError> {
         // Shutdown takes the write lock before closing admission; it must
         // observe this generation or prevent it from starting.
-        let children = self.children.read().unwrap();
+        let children = self.children.read_recover();
         if !self.is_running.load(MemoryOrdering.Acquire) {
             return Result.Err(SupervisorError.ShuttingDown);
         }
@@ -1373,7 +1373,7 @@ implement SupervisorInner {
     }
 
     fn find_child(&self, id: ChildId) -> Maybe<Shared<ChildState>> {
-        let children = self.children.read().unwrap();
+        let children = self.children.read_recover();
         match child_index(&*children, id) {
             Maybe.Some(index) => Maybe.Some(children[index].clone()),
             Maybe.None => Maybe.None,

@@ -142,7 +142,7 @@ implement Barrier {
     /// }
     /// ```
     public fn wait(&self) -> BarrierWaitResult {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.state.lock_recover();
         let my_generation = guard.generation;
 
         guard.count = guard.count + 1;
@@ -161,7 +161,7 @@ implement Barrier {
 
         // Wait for other threads
         while guard.generation == my_generation {
-            guard = self.condvar.wait(guard).unwrap();
+            guard = self.condvar.wait_recover(guard);
         }
 
         BarrierWaitResult { is_leader: false }
@@ -177,7 +177,10 @@ implement Barrier {
 
     /// Note: This is approximate due to concurrent modifications.
     public fn waiting_count(&self) -> Int {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).count
+        let guard = self.state.lock_recover();
+        let c = guard.count;
+        drop(guard);
+        c
     }
 
     /// Get the current generation number.
@@ -185,7 +188,10 @@ implement Barrier {
 
     /// The generation increments each time all threads pass the barrier.
     public fn generation(&self) -> Int {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).generation
+        let guard = self.state.lock_recover();
+        let g = guard.generation;
+        drop(guard);
+        g
     }
 }
 
@@ -317,7 +323,7 @@ implement Phaser {
 
     /// Returns the current phase number.
     public fn register(&self) -> Int {
-        let _guard = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.mutex.lock_recover();
 
         let old_state = self.state.fetch_add(1, MemoryOrdering.SeqCst);
         // PHASE_MASK_SHIFTED guarantees the TERMINATED_BIT (now at
@@ -382,9 +388,9 @@ implement Phaser {
         }
 
         // Wait for phase to advance
-        let mut guard = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.mutex.lock_recover();
         while self.get_phase() == phase {
-            guard = self.condvar.wait(guard).unwrap();
+            guard = self.condvar.wait_recover(guard);
         }
 
         phase
@@ -407,7 +413,7 @@ implement Phaser {
     /// `arrive_and_await` itself. We now use the same CAS-loop
     /// pattern with TERMINATED_BIT preservation.
     public fn arrive_and_deregister(&self) -> Int {
-        let _guard = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.mutex.lock_recover();
 
         // Decrement parties && increment arrived
         let adjustment = (1 << ARRIVED_SHIFT) - 1;  // +1 arrived, -1 parties
@@ -541,9 +547,9 @@ implement CountDownLatch {
             return;
         }
 
-        let mut guard = self.latch_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.latch_lock.lock_recover();
         while self.count.load(MemoryOrdering.SeqCst) > 0 {
-            guard = self.condvar.wait(guard).unwrap();
+            guard = self.condvar.wait_recover(guard);
         }
     }
 
@@ -570,7 +576,7 @@ implement CountDownLatch {
         }
 
         let deadline = monotonic_nanos() as Int + timeout_ns;
-        let mut guard = self.latch_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.latch_lock.lock_recover();
         while self.count.load(MemoryOrdering.SeqCst) > 0 {
             let remaining = deadline - (monotonic_nanos() as Int);
             if remaining <= 0 {

@@ -88,7 +88,7 @@ implement WeftHistogram {
 
     public fn observe_ms(&self, ms: Int) {
         assert(ms >= 0, "Request durations must be nonnegative");
-        let mut guard = self.observations.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.observations.lock_recover();
         let observations: &mut LatencyObservations = guard.deref_mut();
         let sum = observations.sum_ms.checked_add(ms).expect("Weft duration sum exceeds Int");
         observations.distribution.observe(ms as Float);
@@ -96,7 +96,7 @@ implement WeftHistogram {
     }
 
     fn snapshot(&self) -> (HistogramSnapshot, Int) {
-        let observations = self.observations.lock().unwrap_or_else(|p| p.into_inner());
+        let observations = self.observations.lock_recover();
         (observations.distribution.snapshot(), observations.sum_ms)
     }
 }
@@ -145,7 +145,7 @@ implement WeftMetricsRegistry {
     /// exporter to produce byte-stable wire output across runs.
     public fn counter_snapshot(&self) -> core.collections.list.List<(Text, Int)> {
         let mut out: core.collections.list.List<(Text, Int)> = [];
-        let cs = self.counters.lock().unwrap_or_else(|p| p.into_inner());
+        let cs = self.counters.lock_recover();
         for (name, counter) in cs.iter() {
             out.push((name.clone(), counter.value()));
         }
@@ -156,7 +156,7 @@ implement WeftMetricsRegistry {
     /// Export disjoint millisecond buckets in metric-name order.
     public fn histogram_snapshot(&self) -> List<(Text, OtlpHistogramSnapshot)> {
         let mut out: List<(Text, OtlpHistogramSnapshot)> = [];
-        let histograms = self.histograms.lock().unwrap_or_else(|p| p.into_inner());
+        let histograms = self.histograms.lock_recover();
         for (name, histogram) in histograms.iter() {
             let (distribution, sum_ms) = histogram.snapshot();
             out.push((name.clone(), OtlpHistogramSnapshot.from_milliseconds(&distribution, sum_ms)));
@@ -170,13 +170,13 @@ implement WeftMetricsRegistry {
     public fn render_prometheus(&self) -> Text {
         let mut out = TextBuilder.new();
         // Counters.
-        let cs = self.counters.lock().unwrap_or_else(|p| p.into_inner());
+        let cs = self.counters.lock_recover();
         for (name, counter) in cs.iter() {
             out.push(&f"# TYPE {name} counter\n");
             out.push(&f"{name} {counter.value()}\n");
         }
         // Histograms.
-        let hs = self.histograms.lock().unwrap_or_else(|p| p.into_inner());
+        let hs = self.histograms.lock_recover();
         for (name, hist) in hs.iter() {
             out.push(&f"# TYPE {name} histogram\n");
             let (distribution, sum_ms_val) = hist.snapshot();

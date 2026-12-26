@@ -164,7 +164,7 @@ public type Task<T> is {
 };
 
 fn lock_completion<T>(cell: &Mutex<TaskCompletion<T>>) -> MutexGuard<TaskCompletion<T>> {
-    cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    cell.lock_recover()
 }
 
 fn request_task_cancel<T>(cell: &Mutex<TaskCompletion<T>>) -> Bool {
@@ -589,7 +589,7 @@ implement SetCompletion {
 
     public(in super) fn retire(&self, id: Int) {
         let waiter: Maybe<Waker> = {
-            let mut state: MutexGuard<RetiredTasks> = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state: MutexGuard<RetiredTasks> = self.state.lock_recover();
             state.ids.push(id);
             state.waiter.take()
         };
@@ -605,7 +605,7 @@ implement SetCompletion {
     }
 
     public(in super) fn take_retired(&self) -> Maybe<Int> {
-        let mut state: MutexGuard<RetiredTasks> = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state: MutexGuard<RetiredTasks> = self.state.lock_recover();
         state.ids.pop_front()
     }
 
@@ -613,7 +613,7 @@ implement SetCompletion {
         let waiter = cx.waker().clone();
         let mut ready: Maybe<Int> = Maybe.None;
         let old: Maybe<Waker> = {
-            let mut state: MutexGuard<RetiredTasks> = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state: MutexGuard<RetiredTasks> = self.state.lock_recover();
             if state.ids.is_empty() {
                 state.waiter.replace(waiter)
             } else {

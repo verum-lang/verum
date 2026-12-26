@@ -454,7 +454,7 @@ implement SimUdpTransport {
 
 implement UdpTransport for SimUdpTransport {
     fn poll_recv(&self, cx: &mut Context) -> Poll<Result<InboundDatagram, TransportError>> {
-        let mut net = self.network.lock().unwrap_or_else(|p| p.into_inner());
+        let mut net = self.network.lock_recover();
         let mut idx: Int = 0;
         while idx < net.inflight.len() {
             let (_, to, _, _) = &net.inflight[idx];
@@ -476,7 +476,7 @@ implement UdpTransport for SimUdpTransport {
 
     async fn recv(&self) -> Result<InboundDatagram, TransportError> {
         loop {
-            let mut net = self.network.lock().unwrap_or_else(|p| p.into_inner());
+            let mut net = self.network.lock_recover();
             // Scan inflight for first datagram addressed to us.
             let mut idx: Int = 0;
             while idx < net.inflight.len() {
@@ -499,7 +499,7 @@ implement UdpTransport for SimUdpTransport {
     }
 
     async fn send(&self, data: &[Byte], to: &SocketAddr, ecn: EcnCodepoint) -> Result<(), TransportError> {
-        let mut net = self.network.lock().unwrap_or_else(|p| p.into_inner());
+        let mut net = self.network.lock_recover();
         net.sent_count = net.sent_count + 1_u64;
 
         // Loss gate: consult deterministic PRNG. Returning Result.Ok(()) on a
@@ -522,7 +522,7 @@ implement UdpTransport for SimUdpTransport {
     fn max_datagram_size(&self) -> Int { 1472 }
 
     async fn close(self) -> Result<(), TransportError> {
-        let mut net = self.network.lock().unwrap_or_else(|p| p.into_inner());
+        let mut net = self.network.lock_recover();
         let mut i = net.inflight.len();
         while i > 0 {
             i = i - 1;

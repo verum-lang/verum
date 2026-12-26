@@ -197,3 +197,20 @@ fn test_try_acquire_guard_returns_its_permit() {
     }
     assert_eq(s.available_permits(), 1);
 }
+
+@test
+fn test_semaphore_sequential_acquire_release_does_not_deadlock() {
+    // T6358: sequential acquire/release/add_permits calls must release
+    // the internal capacity MutexGuard instead of leaking via unwrap_or_else.
+    let s = Semaphore.new(2);
+    s.acquire();
+    assert_eq(s.available_permits(), 1);
+    s.acquire();
+    assert_eq(s.available_permits(), 0);
+    s.release();
+    assert_eq(s.available_permits(), 1);
+    s.add_permits(2);
+    assert_eq(s.available_permits(), 3);
+    s.acquire();
+    assert_eq(s.available_permits(), 2);
+}

@@ -158,7 +158,7 @@ implement AsyncPgoutputConsumer {
     /// the count for diagnostics; full inspection happens via
     /// the cache's own lookup() if exposed (V1).
     public fn relation_cache_len(&self) -> Int {
-        let g = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let g = self.cache.lock_recover();
         g.len()
     }
 
@@ -229,7 +229,7 @@ implement AsyncPgoutputConsumer {
             PgoBegin(b)  => CdcBegin(b),
             PgoCommit(c) => CdcCommit(c),
             PgoRelation(rel) => {
-                let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                let mut cache = self.cache.lock_recover();
                 CdcRelationOnly((*cache).record(rel))
             }
             PgoInsert(ins) => {
@@ -270,7 +270,7 @@ implement AsyncPgoutputConsumer {
     }
 
     fn lookup_relation(&self, relid: Int) -> Maybe<Shared<RelationMessage>> {
-        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let cache = self.cache.lock_recover();
         (*cache).lookup(relid)
     }
 }

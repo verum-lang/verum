@@ -126,7 +126,7 @@ implement CompositeRegistry {
     /// schema for the same OID — e.g. as new pg_type entries
     /// appear during a long-running session).
     public fn register(&self, schema: CompositeSchema) {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.inner.lock_recover();
         let mut i: Int = 0;
         while i < (guard.len() as Int) {
             if guard[i].type_oid == schema.type_oid {
@@ -141,7 +141,7 @@ implement CompositeRegistry {
     /// Look up a schema by its outer PG OID. Returns a clone so
     /// the caller doesn't hold the registry lock across decode.
     public fn lookup_by_oid(&self, type_oid: Int) -> Maybe<CompositeSchema> {
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = self.inner.lock_recover();
         let mut i: Int = 0;
         while i < (guard.len() as Int) {
             if guard[i].type_oid == type_oid {
@@ -156,7 +156,7 @@ implement CompositeRegistry {
     /// entries). Useful when caller only knows the type name
     /// e.g. from a `format_type(typname)` round-trip.
     public fn lookup_by_name(&self, name: &Text) -> Maybe<CompositeSchema> {
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = self.inner.lock_recover();
         let mut i: Int = 0;
         while i < (guard.len() as Int) {
             if &guard[i].name == name {
@@ -168,7 +168,7 @@ implement CompositeRegistry {
     }
 
     public fn len(&self) -> Int {
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = self.inner.lock_recover();
         guard.len() as Int
     }
 }
