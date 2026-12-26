@@ -2710,16 +2710,18 @@ impl<'a> RecursiveParser<'a> {
 
         // Check if it's a tuple index (numeric literal)
         if let Some(TokenKind::Integer(int_lit)) = self.stream.peek_kind() {
-            let index_value = int_lit.as_i64().unwrap_or(0);
+            // Integer tokens retain arbitrary precision. Overflow must never
+            // select field zero, including in dependent proof projections.
+            let index = int_lit
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| {
+                    ParseError::invalid_syntax(
+                        format!("invalid tuple index: {int_lit}"),
+                        self.stream.current_span(),
+                    )
+                })?;
             self.stream.advance();
-
-            // Convert to u32 for tuple index
-            let index = u32::try_from(index_value).map_err(|_| {
-                ParseError::invalid_syntax(
-                    format!("invalid tuple index: {}", index_value),
-                    self.stream.make_span(start_pos),
-                )
-            })?;
 
             let span = lhs_span.merge(self.stream.make_span(start_pos));
             Ok((

@@ -4899,6 +4899,12 @@ Within this profile:
   `Type` means level zero. Universe variables require declared universe binders.
 - Typed theorem parameters and typed `forall` binders denote dependent Pi
   quantification. Immutable typed closures denote lambda abstraction.
+- An explicitly typed, unguarded `exists x:A. P(x)` denotes a constructive
+  dependent pair (Sigma). A proof `(a,p)` supplies a witness `a:A` and evidence
+  `p:P(a)`. Given such a proof `h`, the projections have types `h.0:A` and
+  `h.1:P(h.0)`. Multiple bindings nest from left to right, so the proof of
+  `exists (x:A,y:B(x)). C(x,y)` takes the form `(a,(b,c))`. Collection
+  domains, guards and flat tuples of three or more elements remain unsupported.
 - `fn(A, B) -> C` is a curried pure Pi type. Existing rank-2 syntax with explicitly
   typed meta indices, such as `fn<x: meta A>(P(x)) -> Q(x)`, adds a dependent Pi
   binder for `x`. This interpretation neither executes nor certifies runtime
@@ -4923,6 +4929,29 @@ theorem, lemma or corollary. Other declarations and imports are **not** availabl
 as proof assumptions. Supporting imported proofs later requires an explicit,
 source-bound dependency closure; names and persistent name-only caches do not
 supply that evidence.
+
+For example, the following theorem allows the witness to depend on the input.
+
+```verum
+theorem t(X:Type,Y:Type,R:fn(X,Y)->Type,f:fn(X)->Y,
+    z:X,h:fn<x:meta X>()->R(x,f(x))):
+    forall i:X. exists j:Y. R(i,j)
+proof by intro(a); exact((f(a),h(a)));
+```
+
+Choosing `f(z)` for every input would require evidence of `R(a,f(z))`.
+In particular, `(f(z),h)` fails to prove `exists j:Y. forall i:X. R(i,j)`.
+For a local `have` whose declared result is a Sigma, the elaborator applies
+the identity function at the declared type to the proof. This carries the
+family through native let inference, which can otherwise infer only the
+second component's type at one witness. Both native algorithms check the
+application, and the theorem's telescope remains unchanged.
+
+Run `cargo test --locked -p verum_source_proof --test dependent_pairs`
+to check witness substitution, projections, local lemmas, equality transport,
+the closed certificate, and resource limits. The
+[GST coverage criteria](gst-proof-coverage.md) track separately the
+correspondence between such judgments and statements in another foundation.
 
 The strict JSON request is an envelope around the existing language:
 
@@ -4959,8 +4988,9 @@ is a termination threshold, not an instantaneous macOS memory cap. Resource
 exhaustion is inconclusive. The library entry point is for already isolated or
 trusted use, not in-process verification of hostile server requests.
 
-Foreign-prover certificate export remains unsupported until it preserves this
-exact typed statement and all assumptions. Historical renderers that emit
-`Prop`, `sorry`, `Admitted` or target axioms cannot establish correspondence with
-the source theorem. CLI proof export now fails before creating output files;
-independent typed-IR and OWL ontology export retain their own contracts.
+For a supported closed intensional judgment, pass the `judgment` field to
+`verum-proof export-lean` and run Lean on the generated source. The exporter
+translates the statement and term, including Pi, Sigma and identity.
+Successful emission alone supplies no proof. Lean must check the term and
+report its axioms. This path is separate from general CLI proof export,
+typed-IR export and OWL ontology export.

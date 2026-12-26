@@ -31,6 +31,29 @@ enum Frame {
 }
 
 impl Elab {
+    fn ascribe_local_witness(&mut self, domain: &Ir, value: Ir) -> Ir {
+        let mut result = domain;
+        while let Ir::Pi { body, .. } = result {
+            result = body;
+        }
+        if !matches!(result, Ir::Sigma { .. }) {
+            return value;
+        }
+        // A native Let synthesizes its value's type. For a pair this only
+        // gives the evidence type at the chosen witness, even under lambdas.
+        // An explicitly typed identity makes the kernel check the full
+        // declared family before the local theorem is used or projected.
+        let id = self.fresh();
+        Ir::App(
+            Box::new(Ir::Lam {
+                id,
+                domain: Box::new(domain.clone()),
+                body: Box::new(Ir::Var(id)),
+            }),
+            Box::new(value),
+        )
+    }
+
     pub(super) fn tactics(&mut self, tactic: &TacticExpr, goal: &Ir) -> Result<Ir> {
         self.prove_with_actions(List::from_iter([Action::Tactic(tactic)]), goal)
     }
@@ -63,6 +86,7 @@ impl Elab {
                         self.require_type(&domain).map_err(|e| self.locate(e, proposition.span))?;
                         let value = self.tactics(justification, &domain)
                             .map_err(|e| self.locate(e, step.span))?;
+                        let value = self.ascribe_local_witness(&domain, value);
                         let binding = self.bind(Some(name.as_str().into()), domain, false)?;
                         frames.push(Frame::Let { id: binding.id, value });
                         continue;
@@ -443,7 +467,9 @@ fn free_binders(term: &Ir, free: &mut BTreeSet<BinderId>) {
             free.insert(*id);
         }
         Ir::Universe(_) => {}
-        Ir::Pi { id, domain, body } | Ir::Lam { id, domain, body } => {
+        Ir::Pi { id, domain, body }
+        | Ir::Sigma { id, domain, body }
+        | Ir::Lam { id, domain, body } => {
             free_binders(body, free);
             free.remove(id);
             free_binders(domain, free);
@@ -453,11 +479,11 @@ fn free_binders(term: &Ir, free: &mut BTreeSet<BinderId>) {
             free.remove(id);
             free_binders(value, free);
         }
-        Ir::App(a, b) => {
+        Ir::App(a, b) | Ir::Pair(a, b) => {
             free_binders(a, free);
             free_binders(b, free);
         }
-        Ir::Refl { value } => free_binders(value, free),
+        Ir::Refl { value } | Ir::Fst(value) | Ir::Snd(value) => free_binders(value, free),
         Ir::Id {
             carrier,
             left,
@@ -501,6 +527,14 @@ fn rewrite_ir(term: &Ir, substitute: &impl Fn(&Ir) -> Option<Ir>) -> (Ir, bool) 
             domain: child(domain),
             body: child(body),
         },
+        Ir::Sigma { id, domain, body } => Ir::Sigma {
+            id: *id,
+            domain: child(domain),
+            body: child(body),
+        },
+        Ir::Pair(a, b) => Ir::Pair(child(a), child(b)),
+        Ir::Fst(pair) => Ir::Fst(child(pair)),
+        Ir::Snd(pair) => Ir::Snd(child(pair)),
         Ir::Lam { id, domain, body } => Ir::Lam {
             id: *id,
             domain: child(domain),

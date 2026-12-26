@@ -4,7 +4,8 @@ use verum_ast::decl::{FunctionParamKind, ProofBody, TacticExpr, TheoremDecl};
 use verum_ast::pattern::{Pattern, PatternKind};
 use verum_ast::ty::{GenericArg, GenericParamKind, Type, TypeKind, UniverseLevelExpr};
 use verum_ast::{BinOp, Expr, ExprKind, Path, PathSegment};
-use verum_common::{Maybe, span::Span};
+use verum_common::{List, Maybe, span::Span};
+use verum_proof::admission::MAX_DEPTH;
 use verum_proof::proof_checker::{self as k, Certificate, Context, Level, Term};
 
 mod structured;
@@ -42,6 +43,15 @@ pub enum Ir {
         domain: Box<Ir>,
         body: Box<Ir>,
     },
+    /// Constructive existential. Its evidence family may use the witness.
+    Sigma {
+        id: BinderId,
+        domain: Box<Ir>,
+        body: Box<Ir>,
+    },
+    Pair(Box<Ir>, Box<Ir>),
+    Fst(Box<Ir>),
+    Snd(Box<Ir>),
     Lam {
         id: BinderId,
         domain: Box<Ir>,
@@ -361,6 +371,18 @@ impl Elab {
             // Grouping does not add a logical rule: elaborate the enclosed term
             // and retain its source range if it fails.
             ExprKind::Paren(inner) => self.expr(inner),
+            ExprKind::Tuple(items) => {
+                let [witness, evidence] = items.as_slice() else {
+                    return Err(unsupported("constructive witnesses require a binary pair"));
+                };
+                // Leave the family to the expected Sigma. Inferring a product
+                // here would lose its dependency on the first component.
+                Ok(Ir::Pair(
+                    Box::new(self.expr(witness)?),
+                    Box::new(self.expr(evidence)?),
+                ))
+            }
+            ExprKind::TupleIndex { .. } => self.projection(e),
             ExprKind::Path(p) => self.lookup(path_name(p)?),
             ExprKind::TypeExpr(t) => self.ty(t),
             ExprKind::MetaFunction {
@@ -480,8 +502,16 @@ impl Elab {
                 self.stack.truncate(saved);
                 result
             }
-            ExprKind::Forall { bindings, body } => {
+            ExprKind::Forall { bindings, body } | ExprKind::Exists { bindings, body } => {
                 let saved = self.stack.len();
+                // A single flat list becomes one nested binder per entry.
+                if bindings.len() > MAX_DEPTH.saturating_sub(saved) {
+                    return Err(Error::Inconclusive {
+                        code: "structural_limit",
+                        message: format!("quantified telescope exceeds depth {MAX_DEPTH}"),
+                    });
+                }
+                let existential = matches!(&e.kind, ExprKind::Exists { .. });
                 let mut bound = Vec::new();
                 let result = (|| {
                     for b in bindings {
@@ -503,10 +533,13 @@ impl Elab {
                     let mut b = self.expr(body)?;
                     self.require_type(&b)?;
                     for x in bound.into_iter().rev() {
-                        b = Ir::Pi {
-                            id: x.id,
-                            domain: Box::new(x.domain),
-                            body: Box::new(b),
+                        let id = x.id;
+                        let domain = Box::new(x.domain);
+                        let body = Box::new(b);
+                        b = if existential {
+                            Ir::Sigma { id, domain, body }
+                        } else {
+                            Ir::Pi { id, domain, body }
                         };
                     }
                     Ok(b)
@@ -520,6 +553,34 @@ impl Elab {
             ))),
         }
     }
+    fn projection(&mut self, mut base: &Expr) -> Result<Ir> {
+        // Postfix chains are parsed iteratively and can be long even when
+        // the source contains no nested parentheses.
+        let mut path = List::new();
+        while let ExprKind::TupleIndex { expr, index } = &base.kind {
+            if path.len() == MAX_DEPTH {
+                return Err(Error::Inconclusive {
+                    code: "structural_limit",
+                    message: format!("pair projection exceeds depth {MAX_DEPTH}"),
+                });
+            }
+            if *index > 1 {
+                return Err(Error::Rejected(format!("invalid pair projection .{index}")));
+            }
+            path.push(*index);
+            base = expr;
+        }
+        let mut projected = self.expr(base)?;
+        for index in path.into_iter().rev() {
+            projected = if index == 0 {
+                Ir::Fst(Box::new(projected))
+            } else {
+                Ir::Snd(Box::new(projected))
+            };
+        }
+        self.infer(&projected)?;
+        Ok(projected)
+    }
     fn raise(&mut self, t: &Term, frame: &mut Vec<BinderId>) -> Result<Ir> {
         Ok(match t {
             Term::Universe(l) => Ir::Universe(l.clone()),
@@ -530,26 +591,27 @@ impl Elab {
                     .nth(*i)
                     .ok_or_else(|| Error::Scope(format!("kernel result escaped index {i}")))?,
             ),
-            Term::Pi(a, b) | Term::Lam(a, b) => {
-                let dom = self.raise(a, frame)?;
+            Term::Pi(a, b) | Term::Lam(a, b) | Term::Sigma(a, b) => {
+                let domain = Box::new(self.raise(a, frame)?);
                 let id = self.fresh();
                 frame.push(id);
-                let body = self.raise(b, frame)?;
+                let body = self.raise(b, frame);
                 frame.pop();
+                let body = Box::new(body?);
                 if matches!(t, Term::Pi(..)) {
-                    Ir::Pi {
-                        id,
-                        domain: Box::new(dom),
-                        body: Box::new(body),
-                    }
+                    Ir::Pi { id, domain, body }
+                } else if matches!(t, Term::Sigma(..)) {
+                    Ir::Sigma { id, domain, body }
                 } else {
-                    Ir::Lam {
-                        id,
-                        domain: Box::new(dom),
-                        body: Box::new(body),
-                    }
+                    Ir::Lam { id, domain, body }
                 }
             }
+            Term::Pair(a, b) => Ir::Pair(
+                Box::new(self.raise(a, frame)?),
+                Box::new(self.raise(b, frame)?),
+            ),
+            Term::Fst(pair) => Ir::Fst(Box::new(self.raise(pair, frame)?)),
+            Term::Snd(pair) => Ir::Snd(Box::new(self.raise(pair, frame)?)),
             Term::App(a, b) => Ir::App(
                 Box::new(self.raise(a, frame)?),
                 Box::new(self.raise(b, frame)?),
@@ -605,7 +667,9 @@ pub fn lower(t: &Ir, frame: &mut Vec<BinderId>) -> Result<Term> {
                 .ok_or_else(|| Error::Scope(format!("escaped binder {id:?}")))?,
         ),
         Ir::Universe(l) => Term::Universe(l.clone()),
-        Ir::Pi { id, domain, body } | Ir::Lam { id, domain, body } => {
+        Ir::Pi { id, domain, body }
+        | Ir::Sigma { id, domain, body }
+        | Ir::Lam { id, domain, body } => {
             if frame.contains(id) {
                 return Err(Error::Scope("binder identity reused".into()));
             }
@@ -616,10 +680,15 @@ pub fn lower(t: &Ir, frame: &mut Vec<BinderId>) -> Result<Term> {
             let b = b?;
             if matches!(t, Ir::Pi { .. }) {
                 Term::pi(d, b)
+            } else if matches!(t, Ir::Sigma { .. }) {
+                Term::sigma(d, b)
             } else {
                 Term::lam(d, b)
             }
         }
+        Ir::Pair(a, b) => Term::pair(lower(a, frame)?, lower(b, frame)?),
+        Ir::Fst(pair) => Term::fst(lower(pair, frame)?),
+        Ir::Snd(pair) => Term::snd(lower(pair, frame)?),
         Ir::Let { id, value, body } => {
             if frame.contains(id) {
                 return Err(Error::Scope("local proof identity reused".into()));
