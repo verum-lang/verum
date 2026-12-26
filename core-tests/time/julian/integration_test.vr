@@ -56,7 +56,11 @@ fn test_full_timestamp_midnight_round_trip() {
     let dates: List<(Int, Int, Int)> = [
         (1970, 1, 1), (2000, 2, 29), (2026, 12, 31),
     ];
-    for &(y, m, d) in dates.iter() {
+    for idx in 0..dates.len() {
+        let entry: (Int, Int, Int) = dates[idx];
+        let y: Int = entry.0;
+        let m: Int = entry.1;
+        let d: Int = entry.2;
         let jd = julian_from_gregorian(y, m, d, 0, 0, 0, 0);
         let (y2, m2, d2, h2, mi2, s2, ms2) = gregorian_from_julian(jd);
         assert_eq(y2, y);
