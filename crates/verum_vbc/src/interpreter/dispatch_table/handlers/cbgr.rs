@@ -1471,7 +1471,7 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
     finish_drop_dispatch(state, pending, dropped)
 }
 
-fn retire_typed_slot(state: &mut InterpreterState, src: Reg) {
+pub(super) fn retire_typed_slot(state: &mut InterpreterState, src: Reg) {
     state.set_reg(src, Value::unit());
     state.registers.bump_generation(state.registers.physical_slot(state.reg_base() + u32::from(src.0)));
 }

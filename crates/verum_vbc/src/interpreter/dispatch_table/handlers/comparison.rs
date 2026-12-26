@@ -100,8 +100,8 @@ pub(in super::super) fn handle_lti(
     let (dst, a, b) = read_reg3(state)?;
     let raw_a = state.get_reg(a);
     let raw_b = state.get_reg(b);
-    if raw_a.is_inline_int() && raw_b.is_inline_int() {
-        state.set_reg(dst, Value::from_bool(inline_int_i64(raw_a) < inline_int_i64(raw_b)));
+    if let Some(value) = super::scalar_run::binary(crate::instruction::Opcode::LtI, raw_a, raw_b) {
+        state.set_reg(dst, value);
         return Ok(DispatchResult::Continue);
     }
     let va = resolve_arith_value(state, raw_a)?;
@@ -121,8 +121,8 @@ pub(in super::super) fn handle_lei(
     let (dst, a, b) = read_reg3(state)?;
     let raw_a = state.get_reg(a);
     let raw_b = state.get_reg(b);
-    if raw_a.is_inline_int() && raw_b.is_inline_int() {
-        state.set_reg(dst, Value::from_bool(inline_int_i64(raw_a) <= inline_int_i64(raw_b)));
+    if let Some(value) = super::scalar_run::binary(crate::instruction::Opcode::LeI, raw_a, raw_b) {
+        state.set_reg(dst, value);
         return Ok(DispatchResult::Continue);
     }
     let va = resolve_arith_value(state, raw_a)?;
@@ -142,8 +142,8 @@ pub(in super::super) fn handle_gti(
     let (dst, a, b) = read_reg3(state)?;
     let raw_a = state.get_reg(a);
     let raw_b = state.get_reg(b);
-    if raw_a.is_inline_int() && raw_b.is_inline_int() {
-        state.set_reg(dst, Value::from_bool(inline_int_i64(raw_a) > inline_int_i64(raw_b)));
+    if let Some(value) = super::scalar_run::binary(crate::instruction::Opcode::GtI, raw_a, raw_b) {
+        state.set_reg(dst, value);
         return Ok(DispatchResult::Continue);
     }
     let va = resolve_arith_value(state, raw_a)?;
@@ -163,8 +163,8 @@ pub(in super::super) fn handle_gei(
     let (dst, a, b) = read_reg3(state)?;
     let raw_a = state.get_reg(a);
     let raw_b = state.get_reg(b);
-    if raw_a.is_inline_int() && raw_b.is_inline_int() {
-        state.set_reg(dst, Value::from_bool(inline_int_i64(raw_a) >= inline_int_i64(raw_b)));
+    if let Some(value) = super::scalar_run::binary(crate::instruction::Opcode::GeI, raw_a, raw_b) {
+        state.set_reg(dst, value);
         return Ok(DispatchResult::Continue);
     }
     let va = resolve_arith_value(state, raw_a)?;

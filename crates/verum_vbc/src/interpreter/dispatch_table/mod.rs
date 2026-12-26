@@ -17,8 +17,8 @@
 //!
 //! Interpreter dispatch optimization: pre-computed function pointer table indexed by opcode
 //! byte (0x00-0xFF). Each handler reads operands from the bytecode stream, executes the
-//! operation, and returns a DispatchResult. Expected throughput improvement of 30-50% over
-//! match-based dispatch. Sub-opcodes (for extended instructions like ArithExtended 0xBD,
+//! operation, and returns a DispatchResult. Scalar runs share the underlying operations with the table.
+//! Sub-opcodes (for extended instructions like ArithExtended 0xBD,
 //! TensorExtended 0xFE, etc.) use a secondary dispatch within the handler.
 
 use crate::instruction::Reg;
@@ -1444,6 +1444,9 @@ fn handle_dispatch_error(
     })
 }
 
+/// The mask also bounds speculative runs between cancellation and deadline polls.
+const POLL_MASK: u64 = 0xff;
+
 fn dispatch_until_return_inner(
     state: &mut InterpreterState,
     entry_depth: usize,
@@ -1462,6 +1465,8 @@ fn dispatch_until_return_inner(
     // (env_flags is process-lifetime OnceLock-cached).
     let trace_mask = crate::interpreter::env_flags::dispatch_trace_mask();
     let max_instructions = state.config.max_instructions;
+    let scalar_runs = trace_mask == 0
+        && !crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TrapSelfref);
 
     // Outer loop pins the active `Arc<VbcModule>` so the inner hot loop borrows
     // `&module.bytecode` directly without per-instruction `Arc` derefs or
@@ -1477,7 +1482,7 @@ fn dispatch_until_return_inner(
         loop {
             state.global_instruction_count += 1;
             // Cooperative cancellation: check external flag every 256 instructions (~2.5μs)
-            if state.global_instruction_count & 0xFF == 0 {
+            if state.global_instruction_count & POLL_MASK == 0 {
                 if let Some(ref flag) = state.config.cancel_flag
                     && flag.load(std::sync::atomic::Ordering::Relaxed)
                 {
@@ -1574,8 +1579,18 @@ fn dispatch_until_return_inner(
                 }
             }
 
-            // Fetch opcode from the cached slice and advance PC.
+            // A scalar window has only Continue exits. Do not batch past
+            // an observable return to an outer dispatcher or a pending yield.
             let opcode_byte = cached_bc[pc];
+            if scalar_runs
+                && (opcode_byte == crate::instruction::Opcode::Mov as u8
+                    || opcode_byte == crate::instruction::Opcode::LoadI as u8)
+                && (entry_depth == 0 || state.call_stack.depth() > entry_depth)
+                && !(state.task_may_suspend && state.turn_yielded)
+                && handlers::scalar_run::run(state, cached_bc, pc)
+            {
+                continue;
+            }
             state.call_stack.set_pc((pc + 1) as u32);
             state.record_instruction();
 
@@ -1775,7 +1790,7 @@ where
             }
 
             state.global_instruction_count += 1;
-            if state.global_instruction_count & 0xFF == 0 {
+            if state.global_instruction_count & POLL_MASK == 0 {
                 if let Some(ref flag) = state.config.cancel_flag
                     && flag.load(std::sync::atomic::Ordering::Relaxed)
                 {

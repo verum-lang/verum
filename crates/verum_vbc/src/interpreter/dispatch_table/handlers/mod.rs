@@ -27,6 +27,7 @@ pub(crate) mod net_runtime;
 
 // Data movement and type conversions (0x00-0x0F)
 pub(super) mod data_movement;
+pub(super) mod scalar_run;
 
 // Arithmetic (0x10-0x2F)
 pub(super) mod float_arith;

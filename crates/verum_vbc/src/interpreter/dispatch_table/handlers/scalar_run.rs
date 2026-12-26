@@ -1,0 +1,143 @@
+//! A bounded execution window over the original VBC stream.
+//!
+//! There are no relocated branch targets or cached register addresses.
+//! A failed guard leaves the first unconsumed opcode to normal dispatch.
+//! Never enter a call, jump, destructor or other reentrant operation here.
+use super::super::{InterpreterState, POLL_MASK};
+use super::{arith_helpers::inline_int_i64, cbgr, data_movement};
+use crate::encoding;
+use crate::instruction::{ExtendedSubOpcode, Opcode, Reg};
+use crate::value::Value;
+use verum_common::Maybe;
+
+/// Keep the semantics of the table path and of a scalar run together.
+/// Boxed integers, references and erased operands need the full handler.
+#[inline(always)]
+pub(super) fn binary(op: Opcode, a: Value, b: Value) -> Maybe<Value> {
+    if !a.is_inline_int() || !b.is_inline_int() {
+        return None;
+    }
+    let a = inline_int_i64(a);
+    let b = inline_int_i64(b);
+    Some(match op {
+        Opcode::AddI => Value::from_i64(a.wrapping_add(b)),
+        Opcode::SubI => Value::from_i64(a.wrapping_sub(b)),
+        Opcode::MulI => Value::from_i64(a.wrapping_mul(b)),
+        Opcode::LtI => Value::from_bool(a < b),
+        Opcode::LeI => Value::from_bool(a <= b),
+        Opcode::GtI => Value::from_bool(a > b),
+        Opcode::GeI => Value::from_bool(a >= b),
+        _ => return None,
+    })
+}
+
+// Eight ordinary instructions fit entirely between two adjacent cancellation
+// polls. Leave the end of a polling interval to the ordinary dispatcher.
+const WIDTH: u64 = 8;
+
+#[inline(always)]
+pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: usize) -> bool {
+    // The dispatcher already charged the first opcode. Do not speculate
+    // over an interrupt, an operand envelope, or an observable instruction.
+    let count = state.global_instruction_count;
+    if count & POLL_MASK > POLL_MASK + 1 - WIDTH
+        || (state.config.max_instructions != 0
+            && state.config.max_instructions.saturating_sub(count) < WIDTH - 1)
+        || state.config.count_instructions
+        || state.cbgr_diagnostics.is_some()
+    {
+        return false;
+    }
+    let frame = state
+        .call_stack
+        .current()
+        .expect("dispatch requires a current frame");
+    let bound = frame.operand_end as usize;
+    let code = &bytes[..bound.min(bytes.len())];
+    let slots = frame.reg_count;
+    let mut cursor = start;
+    let mut completed = 0;
+    while completed < WIDTH {
+        let Some(&byte) = code.get(cursor) else { break };
+        let mut next = cursor + 1;
+        let Some(op) = Opcode::from_byte(byte) else {
+            break;
+        };
+        match op {
+            Opcode::Mov => {
+                let Some(&[dst, src]) = code.get(next..next + 2) else {
+                    break;
+                };
+                if (dst | src) >= 128 || u16::from(dst.max(src)) >= slots {
+                    break;
+                }
+                data_movement::move_register(state, Reg(dst.into()), Reg(src.into()));
+                next += 2;
+            }
+            Opcode::LoadI => {
+                let Some(&dst) = code.get(next) else { break };
+                if dst >= 128 || u16::from(dst) >= slots {
+                    break;
+                }
+                next += 1;
+                let Ok(n) = encoding::decode_signed_varint(code, &mut next) else {
+                    break;
+                };
+                data_movement::set_constant(state, Reg(dst.into()), Value::from_i64(n));
+            }
+            Opcode::AddI
+            | Opcode::SubI
+            | Opcode::MulI
+            | Opcode::LtI
+            | Opcode::LeI
+            | Opcode::GtI
+            | Opcode::GeI => {
+                let Some(&[dst, a, b]) = code.get(next..next + 3) else {
+                    break;
+                };
+                if (dst | a | b) >= 128 || u16::from(dst.max(a).max(b)) >= slots {
+                    break;
+                }
+                let Some(value) = binary(
+                    op,
+                    state.get_reg(Reg(a.into())),
+                    state.get_reg(Reg(b.into())),
+                ) else {
+                    break;
+                };
+                state.set_reg(Reg(dst.into()), value);
+                next += 3;
+            }
+            Opcode::Extended => {
+                // Only a concrete, immediate type can skip the ownership walk.
+                // All other type shapes use the full structural decoder.
+                let Some(&[sub, src, tag, id]) = code.get(next..next + 4) else {
+                    break;
+                };
+                if sub != ExtendedSubOpcode::DropTyped as u8
+                    || src >= 128
+                    || u16::from(src) >= slots
+                    || tag != crate::bytecode::CONCRETE_TYPE_TAG
+                    || id >= 128
+                    || state.config.typed_copy_limits.max_work == 0
+                    || !crate::drop_plan::has_trivial_cleanup(&crate::types::TypeRef::Concrete(
+                        crate::types::TypeId(id.into()),
+                    ))
+                {
+                    break;
+                }
+                cbgr::retire_typed_slot(state, Reg(src.into()));
+                next += 4;
+            }
+            _ => break,
+        }
+        cursor = next;
+        completed += 1;
+    }
+    if completed == 0 {
+        return false;
+    }
+    state.set_pc(cursor as u32);
+    state.global_instruction_count += completed - 1;
+    true
+}

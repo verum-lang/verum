@@ -3345,6 +3345,9 @@ fn encode_optional_reg(reg: Option<Reg>, output: &mut Vec<u8>) {
     }
 }
 
+/// Wire tag shared by the full type codec and the bounded scalar reader.
+pub(crate) const CONCRETE_TYPE_TAG: u8 = 0x00;
+
 /// Encodes a TypeRef.
 ///
 /// Encoding format matches the actual TypeRef enum variants:
@@ -3365,7 +3368,7 @@ fn encode_optional_reg(reg: Option<Reg>, output: &mut Vec<u8>) {
 pub(crate) fn encode_type_ref(type_ref: &TypeRef, output: &mut Vec<u8>) {
     match type_ref {
         TypeRef::Concrete(type_id) => {
-            output.push(0x00);
+            output.push(CONCRETE_TYPE_TAG);
             encode_varint(type_id.0 as u64, output);
         }
         TypeRef::Generic(type_param_id) => {
@@ -6609,7 +6612,7 @@ fn decode_type_ref_scoped(
     let discriminant = decode_u8(data, offset)?;
 
     match discriminant {
-        0x00 => {
+        CONCRETE_TYPE_TAG => {
             // Concrete(TypeId)
             let id = decode_varint(data, offset)? as u32;
             Ok(TypeRef::Concrete(TypeId(id)))

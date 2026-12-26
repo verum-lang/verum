@@ -17,6 +17,12 @@ pub(in super::super) fn handle_mov(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let (dst, src) = read_reg2(state)?;
+    move_register(state, dst, src);
+    Ok(DispatchResult::Continue)
+}
+
+#[inline]
+pub(super) fn move_register(state: &mut InterpreterState, dst: Reg, src: Reg) {
     let value = state.get_reg(src);
     // SELF-REF WRITE context (#48 forensics, opt-in): name the fn+pc
     // that Movs a register-ref into its own referent slot (pairs with
@@ -42,12 +48,11 @@ pub(in super::super) fn handle_mov(
     }
     state.set_reg(dst, value);
     super::super::super::autodiff_record::propagate_move(state, src, dst);
-    Ok(DispatchResult::Continue)
 }
 
 /// A literal is independent of the value that previously occupied its slot.
 #[inline]
-fn set_constant(state: &mut InterpreterState, dst: Reg, value: Value) {
+pub(super) fn set_constant(state: &mut InterpreterState, dst: Reg, value: Value) {
     state.set_reg(dst, value);
     super::super::super::autodiff_record::clear_register(state, dst);
 }

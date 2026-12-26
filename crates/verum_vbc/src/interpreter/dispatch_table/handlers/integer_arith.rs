@@ -66,9 +66,8 @@ pub(in super::super) fn handle_addi(
 
     // Pre-`arith_operand` fast path: inline integers (TAG_INTEGER) are disjoint
     // from every reference encoding, float, boxed int, string, and pointer.
-    if raw_a.is_inline_int() && raw_b.is_inline_int() {
-        let result = inline_int_i64(raw_a).wrapping_add(inline_int_i64(raw_b));
-        state.set_reg(dst, Value::from_i64(result));
+    if let Some(value) = super::scalar_run::binary(crate::instruction::Opcode::AddI, raw_a, raw_b) {
+        state.set_reg(dst, value);
         return Ok(DispatchResult::Continue);
     }
 
@@ -169,9 +168,8 @@ pub(in super::super) fn handle_subi(
     let (dst, a, b) = read_reg3(state)?;
     let raw_a = state.get_reg(a);
     let raw_b = state.get_reg(b);
-    if raw_a.is_inline_int() && raw_b.is_inline_int() {
-        let result = inline_int_i64(raw_a).wrapping_sub(inline_int_i64(raw_b));
-        state.set_reg(dst, Value::from_i64(result));
+    if let Some(value) = super::scalar_run::binary(crate::instruction::Opcode::SubI, raw_a, raw_b) {
+        state.set_reg(dst, value);
         return Ok(DispatchResult::Continue);
     }
     let va = resolve_arith_value(state, raw_a)?;
@@ -230,9 +228,8 @@ pub(in super::super) fn handle_muli(
     let (dst, a, b) = read_reg3(state)?;
     let raw_a = state.get_reg(a);
     let raw_b = state.get_reg(b);
-    if raw_a.is_inline_int() && raw_b.is_inline_int() {
-        let result = inline_int_i64(raw_a).wrapping_mul(inline_int_i64(raw_b));
-        state.set_reg(dst, Value::from_i64(result));
+    if let Some(value) = super::scalar_run::binary(crate::instruction::Opcode::MulI, raw_a, raw_b) {
+        state.set_reg(dst, value);
         return Ok(DispatchResult::Continue);
     }
     let va = resolve_arith_value(state, raw_a)?;
