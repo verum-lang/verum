@@ -73,12 +73,12 @@ public fn guard_page_size() -> Int { safe_page_size() }
 public type SysTlsError is
     | NotInitialized
     | AlreadyInitialized
-    | AllocationFailed { code: Int }
-    | InvalidSlot { slot: Int }
-    | StackOverflow { slot: Int }
-    | StackUnderflow { slot: Int }
+    | AllocationFailed { public code: Int }
+    | InvalidSlot { public slot: Int }
+    | StackOverflow { public slot: Int }
+    | StackUnderflow { public slot: Int }
     | InvalidTcb
-    | PthreadError { code: Int }
+    | PthreadError { public code: Int }
     ;
 
 implement Display for SysTlsError {

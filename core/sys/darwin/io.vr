@@ -66,9 +66,9 @@ public const DEFAULT_TIMEOUT_NS: Int = 1_000_000_000;
 public type DarwinIoDriverError is
     | WouldBlock
     | Interrupted
-    | NotFound { path: Text }
+    | NotFound { public path: Text }
     | AlreadyExists
-    | InvalidInput { reason: Text }
+    | InvalidInput { public reason: Text }
     | PermissionDenied
     | ConnectionRefused
     | ConnectionReset
@@ -76,7 +76,7 @@ public type DarwinIoDriverError is
     | TimedOut
     | QueueFull
     | Closed
-    | Other { code: Int, message: Text }
+    | Other { public code: Int, public message: Text }
     ;
 
 implement DarwinIoDriverError {
@@ -195,17 +195,17 @@ public type DarwinIoToken is (UInt64);
 /// I/O operation submission
 public type DarwinIoOp is {
     /// Operation kind
-    kind: DarwinIoOpKind,
+    public kind: DarwinIoOpKind,
     /// File descriptor (or timer id for timers)
-    fd: Int,
+    public fd: Int,
     /// User token for completion identification
-    token: DarwinIoToken,
+    public token: DarwinIoToken,
     /// Buffer address (for read/write)
-    buf_addr: Int,
+    public buf_addr: Int,
     /// Buffer length (for read/write) or timeout (for timer)
-    buf_len: Int,
+    public buf_len: Int,
     /// Flags (operation-specific)
-    flags: Int,
+    public flags: Int,
 };
 
 /// I/O completion result

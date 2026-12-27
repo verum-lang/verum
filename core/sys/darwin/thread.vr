@@ -60,13 +60,13 @@ mount core.mem.allocator.{cbgr_alloc_zeroed, cbgr_dealloc};
 
 /// DarwinThread operation error
 public type DarwinThreadError is
-    | CreateFailed { code: Int }
-    | JoinFailed { code: Int }
-    | DetachFailed { code: Int }
-    | MutexInitFailed { code: Int }
-    | MutexLockFailed { code: Int }
-    | CondInitFailed { code: Int }
-    | CondWaitFailed { code: Int }
+    | CreateFailed { public code: Int }
+    | JoinFailed { public code: Int }
+    | DetachFailed { public code: Int }
+    | MutexInitFailed { public code: Int }
+    | MutexLockFailed { public code: Int }
+    | CondInitFailed { public code: Int }
+    | CondWaitFailed { public code: Int }
     | TlsInitFailed
     | CapturedCallback
     | AlreadyJoined
