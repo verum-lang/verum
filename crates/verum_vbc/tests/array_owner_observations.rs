@@ -602,6 +602,423 @@ fn fixed_ints() -> TypeRef {
     }
 }
 
+const PACKET: TypeId = TypeId(TypeId::FIRST_USER);
+const COPY_PAYLOAD: usize = (3 + 64) * size_of::<Value>();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReturnArray {
+    LastUse,
+    Alias,
+    Address,
+    Read,
+    Update,
+    Handler,
+}
+
+fn record_machines(ops: &[I], fields: &[(&str, TypeRef)], registers: u16) -> [Interpreter; 3] {
+    use verum_vbc::types::{FieldDescriptor, TypeDescriptor, TypeKind};
+    let mut module = VbcModule::new("owners".into());
+    let mut record = TypeDescriptor {
+        id: PACKET,
+        name: module.intern_string("Packet"),
+        kind: TypeKind::Record,
+        ..Default::default()
+    };
+    for (index, (name, ty)) in fields.iter().enumerate() {
+        record.fields.push(FieldDescriptor {
+            name: module.intern_string(name),
+            type_ref: ty.clone(),
+            declaration_type: Some(ty.clone()),
+            offset: (index * size_of::<Value>()) as u32,
+            ..Default::default()
+        });
+    }
+    module.types.push(record);
+    module.header.type_table_count = module.types.len() as u32;
+    let mut f = FunctionDescriptor::new(module.intern_string("packet"));
+    f.id = ID;
+    f.return_type = TypeRef::Concrete(PACKET);
+    f.register_count = registers;
+    f.bytecode_length = encode_instructions_with_fixup(ops, &mut module.bytecode) as u32;
+    module.add_function(f);
+    module_machines(module)
+}
+
+fn packet_ops(case: ReturnArray) -> List<I> {
+    let mut tail = List::new();
+    match case {
+        ReturnArray::Alias => tail.push(I::Mov {
+            dst: Reg(0),
+            src: Reg(5),
+        }),
+        ReturnArray::Address => tail.push(I::RefLocal {
+            dst: Reg(0),
+            src: ARRAY,
+        }),
+        _ => {}
+    }
+    tail.extend([
+        I::New {
+            dst: Reg(3),
+            type_id: PACKET.0,
+            field_count: 1,
+        },
+        I::CloneTyped {
+            dst: Reg(4),
+            src: Reg(5),
+            type_ref: fixed_ints(),
+        },
+        I::SetF {
+            obj: Reg(3),
+            field_idx: 0,
+            value: Reg(4),
+        },
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+    ]);
+    if case == ReturnArray::Handler {
+        // Installing a handler between allocation and copy is observable.
+        tail.insert(1, I::TryBegin { handler_offset: 7 });
+    }
+    if matches!(case, ReturnArray::Read | ReturnArray::Update) {
+        tail.push(I::LoadI {
+            dst: Reg(0),
+            value: 0,
+        });
+        if case == ReturnArray::Read {
+            tail.push(I::GetE {
+                dst: Reg(2),
+                arr: Reg(5),
+                idx: Reg(0),
+            });
+        } else {
+            // Mutating the source after installation must leave the field alone.
+            tail.push(I::SetE {
+                arr: Reg(5),
+                idx: Reg(0),
+                value: Reg(0),
+            });
+        }
+    }
+    let mut ops = private_array(tail);
+    if case == ReturnArray::Handler {
+        let before_ret = ops.len() - 1;
+        ops.insert(before_ret, I::TryEnd);
+        ops.extend([
+            I::GetException { dst: Reg(2) },
+            I::GetF {
+                dst: Reg(0),
+                obj: ARRAY,
+                field_idx: 2,
+            },
+            I::Throw { error: Reg(2) },
+        ]);
+    }
+    ops
+}
+
+fn packet_machines(case: ReturnArray) -> [Interpreter; 3] {
+    record_machines(&packet_ops(case), &[("samples", fixed_ints())], 6)
+}
+
+fn packet_field(vm: &Interpreter, value: Value, index: usize) -> Value {
+    let fields = value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE);
+    let packet = vm
+        .state
+        .heap
+        .get_object(fields)
+        .expect("live returned record");
+    assert_eq!(packet.type_id(), PACKET);
+    let from = index * size_of::<Value>();
+    let bytes = &packet.data_slice()[from..from + size_of::<Value>()];
+    Value::from_bits(u64::from_ne_bytes(bytes.try_into().unwrap()))
+}
+
+fn check_packet(vm: &Interpreter, value: Value) -> *mut u8 {
+    let samples = packet_field(vm, value, 0);
+    let data = backing_of(vm, samples, 49);
+    assert_contents(vm, data, 64, 49);
+    data
+}
+
+fn short_ints() -> TypeRef {
+    TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(TypeId::INT)),
+        length: 17,
+    }
+}
+
+fn short_prefix() -> List<I> {
+    let mut ops = repeat_ops(17, 0);
+    ops.truncate(11);
+    ops[1] = I::NewList {
+        dst: Reg(6),
+        capacity_hint: 0,
+    };
+    ops[8] = I::ListPush {
+        list: Reg(6),
+        val: Reg(4),
+    };
+    ops.push(I::Mov {
+        dst: Reg(7),
+        src: Reg(6),
+    });
+    ops
+}
+
+#[test]
+fn a_cleanup_for_an_unrelated_vacant_binding_does_not_consume_its_former_array() {
+    let mut ops = short_prefix();
+    ops.push(I::LoadUnit { dst: Reg(7) });
+    ops.extend(packet_ops(ReturnArray::LastUse));
+    let before_ret = ops.len() - 1;
+    ops.insert(
+        before_ret,
+        I::DropTyped {
+            src: Reg(7),
+            type_ref: short_ints(),
+        },
+    );
+    for (index, mut vm) in record_machines(&ops, &[("samples", fixed_ints())], 8)
+        .into_iter()
+        .enumerate()
+    {
+        let before = vm.state.heap.stats().clone();
+        let result = vm.execute_function(ID).unwrap();
+        check_packet(&vm, result);
+        let after = vm.state.heap.stats();
+        // The first array's old buffer was replaced, but the vacant
+        // binding did not establish ownership of its current buffer.
+        assert_eq!(
+            after.total_frees - before.total_frees,
+            if index == 0 { 0 } else { 5 }
+        );
+        assert_eq!(
+            after.elided_allocs - before.elided_allocs,
+            if index == 0 { 0 } else { 2 }
+        );
+        assert_eq!(vm.state.global_instruction_count, 420);
+    }
+}
+
+fn two_field_machines(duplicate: bool) -> [Interpreter; 3] {
+    let short = short_ints();
+    let other = if duplicate {
+        short.clone()
+    } else {
+        fixed_ints()
+    };
+    let mut ops = short_prefix();
+    ops.extend(private_array([
+        I::New {
+            dst: Reg(3),
+            type_id: PACKET.0,
+            field_count: 2,
+        },
+        I::CloneTyped {
+            dst: Reg(4),
+            src: Reg(7),
+            type_ref: short.clone(),
+        },
+        I::SetF {
+            obj: Reg(3),
+            field_idx: 0,
+            value: Reg(4),
+        },
+        I::CloneTyped {
+            dst: Reg(4),
+            src: if duplicate { Reg(7) } else { Reg(5) },
+            type_ref: other.clone(),
+        },
+        I::SetF {
+            obj: Reg(3),
+            field_idx: 1,
+            value: Reg(4),
+        },
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+        I::DropTyped {
+            src: Reg(7),
+            type_ref: short.clone(),
+        },
+    ]));
+    record_machines(&ops, &[("short", short), ("other", other)], 8)
+}
+
+#[test]
+fn both_fields_need_distinct_private_storage_even_when_the_same_source_is_copied_twice() {
+    for duplicate in [false, true] {
+        for (index, mut vm) in two_field_machines(duplicate).into_iter().enumerate() {
+            let before = vm.state.heap.stats().clone();
+            let value = vm.execute_function(ID).unwrap();
+            let first = backing_of(&vm, packet_field(&vm, value, 0), 17);
+            let (len, cap) = if duplicate { (17, 32) } else { (49, 64) };
+            let second = backing_of(&vm, packet_field(&vm, value, 1), len);
+            assert_ne!(first, second);
+            assert_contents(&vm, first, 32, 17);
+            assert_contents(&vm, second, cap, len as usize);
+            assert_eq!(vm.state.global_instruction_count, 421);
+            let after = vm.state.heap.stats();
+            assert_eq!(after.total_allocs - before.total_allocs, 12);
+            assert_eq!(
+                after.elided_allocs - before.elided_allocs,
+                if index != 0 && !duplicate { 4 } else { 0 }
+            );
+        }
+    }
+}
+
+#[test]
+fn second_field_budget_failure_preserves_the_first_copy_and_both_live_sources() {
+    for mut vm in two_field_machines(false) {
+        let old = vm.execute_function(ID).unwrap();
+        let before = vm.state.heap.stats().clone();
+        let start = vm.state.global_instruction_count;
+        vm.state.config.typed_copy_limits.max_allocation_bytes = (3 + 32) * size_of::<Value>();
+        assert!(matches!(
+            vm.execute_function(ID),
+            Err(InterpreterError::InvalidOperand { message })
+                if message == verum_vbc::copy_plan::CopyFailure::AllocationLimit.message()
+        ));
+        assert_eq!(vm.state.global_instruction_count - start, 416);
+        let after = vm.state.heap.stats();
+        assert_eq!(after.total_allocs - before.total_allocs, 10);
+        assert_eq!(after.elided_allocs, before.elided_allocs);
+        let partial = vm.state.get_reg(Reg(3));
+        let first = backing_of(&vm, packet_field(&vm, partial, 0), 17);
+        let source = backing_of(&vm, vm.state.get_reg(Reg(7)), 17);
+        let other = backing_of(&vm, vm.state.get_reg(Reg(5)), 49);
+        assert_ne!(source, first);
+        assert_contents(&vm, source, 32, 17);
+        assert_contents(&vm, first, 32, 17);
+        assert_contents(&vm, other, 64, 49);
+        let prior_short = backing_of(&vm, packet_field(&vm, old, 0), 17);
+        let prior_long = backing_of(&vm, packet_field(&vm, old, 1), 49);
+        assert_ne!(first, prior_short);
+        assert_ne!(source, prior_short);
+        assert_ne!(other, prior_long);
+        assert_contents(&vm, prior_short, 32, 17);
+        assert_contents(&vm, prior_long, 64, 49);
+    }
+}
+
+#[test]
+fn returning_a_record_transfers_only_the_terminal_private_array_and_charges_the_copy() {
+    for (index, mut vm) in packet_machines(ReturnArray::LastUse)
+        .into_iter()
+        .enumerate()
+    {
+        let mut previous = None;
+        for counted in [false, true, false] {
+            vm.state.config.count_instructions = counted;
+            vm.state.config.typed_copy_limits.max_allocation_bytes = COPY_PAYLOAD;
+            let before = vm.state.heap.stats().clone();
+            let live = vm.state.heap.allocated();
+            let start = vm.state.global_instruction_count;
+            let value = vm.execute_function(ID).unwrap();
+            let data = check_packet(&vm, value);
+            if let Some(old) = previous {
+                assert_ne!(data, check_packet(&vm, old));
+            }
+            previous = Some(value);
+            let heap = &vm.state.heap;
+            let after = heap.stats();
+            let charged =
+                7 * OBJECT_HEADER_SIZE + (3 + 16 + 32 + 64 + 1) * size_of::<Value>() + COPY_PAYLOAD;
+            let copied = COPY_PAYLOAD + 2 * OBJECT_HEADER_SIZE;
+            let retained = copied + OBJECT_HEADER_SIZE + size_of::<Value>();
+            let transfer = index != 0 && !counted;
+            assert_eq!(vm.state.global_instruction_count - start, 308);
+            assert_eq!(after.total_allocs - before.total_allocs, 7);
+            assert_eq!(after.total_bytes - before.total_bytes, charged as u64);
+            assert_eq!(
+                after.total_frees - before.total_frees,
+                if index == 0 { 0 } else { 4 }
+            );
+            assert_eq!(
+                after.elided_allocs - before.elided_allocs,
+                if transfer { 2 } else { 0 }
+            );
+            assert_eq!(
+                after.elided_bytes - before.elided_bytes,
+                if transfer { copied as u64 } else { 0 }
+            );
+            assert_eq!(
+                heap.allocated() - live,
+                if index == 0 { charged } else { retained }
+            );
+        }
+    }
+}
+
+#[test]
+fn another_array_observer_or_use_after_installation_requires_a_real_copy() {
+    for case in [
+        ReturnArray::Alias,
+        ReturnArray::Address,
+        ReturnArray::Read,
+        ReturnArray::Update,
+        ReturnArray::Handler,
+    ] {
+        for mut vm in packet_machines(case) {
+            let before = vm.state.heap.stats().elided_allocs;
+            let result = vm.execute_function(ID).unwrap();
+            check_packet(&vm, result);
+            assert_eq!(vm.state.heap.stats().elided_allocs, before, "{case:?}");
+        }
+    }
+}
+
+#[test]
+fn a_cached_transfer_must_check_the_full_capacity_budget_before_the_first_write() {
+    for mut vm in packet_machines(ReturnArray::LastUse) {
+        let old = vm.execute_function(ID).unwrap();
+        let before = vm.state.heap.stats().clone();
+        let start = vm.state.global_instruction_count;
+        vm.state.config.typed_copy_limits.max_allocation_bytes = COPY_PAYLOAD - 1;
+        assert!(matches!(
+            vm.execute_function(ID),
+            Err(InterpreterError::InvalidOperand { message })
+                if message == verum_vbc::copy_plan::CopyFailure::AllocationLimit.message()
+        ));
+        assert_eq!(vm.state.global_instruction_count - start, 304);
+        let after = vm.state.heap.stats();
+        assert_eq!(after.total_allocs - before.total_allocs, 5);
+        assert_eq!(after.elided_allocs, before.elided_allocs);
+        check_packet(&vm, old);
+        let data = observe_backing(&vm, 49);
+        assert_contents(&vm, data, 64, 49);
+    }
+}
+
+#[test]
+fn stopping_inside_record_initialization_keeps_independent_source_and_field_storage() {
+    // The 303rd instruction allocates the record. Stop at each boundary
+    // through the source cleanup, then resume with the observed data live.
+    for limit in 303..=307 {
+        for mut vm in packet_machines(ReturnArray::LastUse) {
+            vm.state.config.max_instructions = limit;
+            let before = vm.state.heap.stats().elided_allocs;
+            assert!(matches!(vm.execute_function(ID),
+                Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == limit + 1
+            ));
+            let source = observe_backing(&vm, 49);
+            assert_contents(&vm, source, 64, 49);
+            vm.state.config.max_instructions = 0;
+            vm.state.global_instruction_count = limit;
+            let value = dispatch_loop_table(&mut vm.state).unwrap();
+            assert_ne!(source, check_packet(&vm, value));
+            assert_contents(&vm, source, 64, 49);
+            assert_eq!(vm.state.global_instruction_count, 308);
+            assert_eq!(vm.state.heap.stats().elided_allocs, before);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum BorrowUse {
     Read,

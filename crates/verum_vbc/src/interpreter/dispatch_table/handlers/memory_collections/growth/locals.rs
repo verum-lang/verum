@@ -9,6 +9,8 @@ use super::{
 use crate::interpreter::transient::{Deferred, ListPlan};
 use verum_common::List;
 
+mod transfer;
+
 #[derive(Clone, Copy, PartialEq)]
 struct Site(FunctionId, Reg, u32);
 
@@ -49,6 +51,7 @@ fn matches_frame(state: &InterpreterState, p: &Growth, binding: Reg) -> bool {
 #[derive(Default)]
 pub(in crate::interpreter) struct Locals {
     pub(in crate::interpreter) deferred: Deferred,
+    transfers: transfer::Cache,
     cache: List<Maybe<(Site, Maybe<ListPlan>)>>,
     depth: usize,
     active: List<Local>,
@@ -60,6 +63,11 @@ pub(in crate::interpreter) struct Locals {
 }
 
 impl Locals {
+    #[inline]
+    pub(in crate::interpreter) fn has_private_arrays(&self) -> bool {
+        !self.active.is_empty()
+    }
+
     pub(in crate::interpreter) fn interrupt(&mut self) {
         self.deferred = Deferred::default();
         self.active.clear();
@@ -232,7 +240,10 @@ impl Locals {
 
 impl Local {
     fn release(&self, state: &mut InterpreterState, result: Value) {
-        if let Some((owner, backing)) = self.check(state, result) {
+        if self.dropped
+            && state.get_reg(self.binding).is_unit()
+            && let Some((owner, backing)) = self.storage(state, result)
+        {
             state.set_reg(self.producer.list, Value::unit());
             // SAFETY: both live identities still belong to the private
             // construction. The binding has completed its trivial drop,
@@ -245,16 +256,15 @@ impl Local {
         }
     }
 
-    fn check(&self, state: &InterpreterState, result: Value) -> Maybe<(Object, Object)> {
+    fn storage(&self, state: &InterpreterState, result: Value) -> Maybe<(Object, Object)> {
         let p = &self.producer;
-        if !self.dropped || !eligible(state, p.function) || !matches_frame(state, p, self.binding) {
+        if !eligible(state, p.function) || !matches_frame(state, p, self.binding) {
             return None;
         }
         let slot = p.base + u32::from(p.list.0);
         let value = state.get_reg(p.list);
         if !state.registers.is_live_slot(slot)
             || state.registers.get_generation_epoch(slot) != p.slot
-            || !state.get_reg(self.binding).is_unit()
             || !value.is_regular_ptr()
             || result.to_bits() == value.to_bits()
             || state.heap.has_projections(p.owner.address)

@@ -1317,6 +1317,31 @@ impl Heap {
         self.stats.peak_bytes = self.stats.peak_bytes.max(self.allocated);
     }
 
+    /// Charge the temporary copies and matching releases in a verified
+    /// last-use transfer. No vacancies are published. The caller reissues
+    /// the private headers in allocator order, without crossing an epoch.
+    pub(super) fn transfer_budget(&mut self, count: u32, bytes: usize) -> Option<u32> {
+        let end = self.generation.checked_add(count)?;
+        let peak = self.allocated.checked_add(bytes)?;
+        if end > verum_common::cbgr::GEN_MAX || peak > self.threshold {
+            return None;
+        }
+        let charges = u64::from(count);
+        let total = u64::try_from(bytes).ok()?;
+        self.stats.total_allocs.checked_add(charges)?;
+        self.stats.total_frees.checked_add(charges)?;
+        self.stats.total_bytes.checked_add(total)?;
+        let first = self.generation;
+        self.generation = end;
+        self.stats.peak_bytes = self.stats.peak_bytes.max(peak);
+        self.stats.total_allocs += charges;
+        self.stats.total_frees += charges;
+        self.stats.total_bytes += total;
+        self.stats.elided_allocs += charges;
+        self.stats.elided_bytes += total;
+        Some(first)
+    }
+
     /// Only for a fully proved and uninterruptible producer/consumer pair.
     /// The returned bits identify the ordinary vacancy in retiring slots.
     /// No object is constructed, published or available for dereference.

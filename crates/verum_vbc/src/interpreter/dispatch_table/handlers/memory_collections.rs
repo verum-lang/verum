@@ -37,6 +37,9 @@ pub(in super::super) fn handle_new(
     state.record_allocation();
 
     state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
+    if type_id.0 >= TypeId::FIRST_USER && state.transient.local_lists.has_private_arrays() {
+        Locals::transfer_fields(state, dst, obj, field_count);
+    }
     Ok(DispatchResult::Continue)
 }
 
