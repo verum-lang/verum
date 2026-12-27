@@ -13,7 +13,7 @@
 // =============================================================================
 
 mount core.collections.list.List;
-mount core.math.linalg.{DiagonalType, Matrix, Side, Transpose, TriangularType, Vector, gemv};
+mount core.math.linalg.{DiagonalType, Matrix, Side, StaticMatrix, StaticVector, Transpose, TriangularType, Vector, gemv};
 
 // =============================================================================
 // Section 1: Transpose 3-variant
@@ -223,6 +223,24 @@ fn test_matrix_products_use_fused_scalar_multiplication() {
     let applied: Vector<Float> = left.matvec(&vector);
     assert(product.get(0, 0) == -5.551115123125783e-17);
     assert(applied.get(0) == -5.551115123125783e-17);
+}
+
+@test
+fn test_static_vector_and_matrix_accessors() {
+    let v: StaticVector<Float, 3> = StaticVector.from_array([1.0, 2.0, 3.0]);
+    assert_eq(v.as_array()[0], 1.0);
+    assert_eq(v.as_array()[2], 3.0);
+    let raw = v.into_array();
+    assert_eq(raw[1], 2.0);
+
+    let m: StaticMatrix<Float, 2, 2> = StaticMatrix.from_rows([
+        [1.0, 2.0],
+        [3.0, 4.0],
+    ]);
+    assert_eq(m.as_rows()[0][1], 2.0);
+    assert_eq(m.as_rows()[1][0], 3.0);
+    let rows = m.into_rows();
+    assert_eq(rows[1][1], 4.0);
 }
 
 fn main() {}

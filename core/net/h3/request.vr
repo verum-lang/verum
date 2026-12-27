@@ -89,6 +89,21 @@ public type H3Response is {
 };
 
 implement H3Request {
+    /// Borrow the HTTP/3 request method.
+    public fn method(&self) -> &H3Method { &self.method }
+
+    /// Borrow the URI scheme (`"https"` or `"http"`).
+    public fn scheme(&self) -> &Text { &self.scheme }
+
+    /// Borrow the `:authority` pseudo-header value (`host[:port]`).
+    public fn authority(&self) -> &Text { &self.authority }
+
+    /// Borrow the `:path` pseudo-header value (path plus optional query).
+    public fn path(&self) -> &Text { &self.path }
+
+    /// Borrow the ordinary (non-pseudo) header fields.
+    public fn headers(&self) -> &List<QpackHeaderField> { &self.headers }
+
     /// Transfer the method, scheme, authority, request target, ordinary fields and body.
     public pure fn into_parts(self) -> (H3Method, Text, Text, Text, List<QpackHeaderField>, List<Byte>) {
         (self.method, self.scheme, self.authority, self.path, self.headers, self.body)

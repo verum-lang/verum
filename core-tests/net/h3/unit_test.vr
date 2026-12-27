@@ -15,6 +15,7 @@
 //     Push 0x01, QPACK Encoder 0x02, QPACK Decoder 0x03).
 // =============================================================================
 
+mount core.net.h3.request.{H3Request};
 mount core.net.h3.frame.{
     FT_DATA, FT_HEADERS, FT_CANCEL_PUSH, FT_SETTINGS, FT_PUSH_PROMISE,
     FT_GOAWAY, FT_MAX_PUSH_ID,
@@ -115,4 +116,15 @@ fn test_stream_types_pairwise_distinct() {
     assert(!(STREAM_TYPE_PUSH == STREAM_TYPE_QPACK_ENCODER));
     assert(!(STREAM_TYPE_QPACK_ENCODER == STREAM_TYPE_QPACK_DECODER));
     assert(!(STREAM_TYPE_CONTROL == STREAM_TYPE_QPACK_DECODER));
+}
+
+@test
+fn test_h3_request_borrowing_accessors() {
+    let req = H3Request.get("api.verum-lang.org", "/v1/health")
+        .with_header("accept", "application/json");
+    assert_eq(req.method().as_text(), "GET");
+    assert_eq(*req.scheme(), "https");
+    assert_eq(*req.authority(), "api.verum-lang.org");
+    assert_eq(*req.path(), "/v1/health");
+    assert_eq(req.headers().len(), 1);
 }

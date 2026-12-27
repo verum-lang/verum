@@ -97,6 +97,23 @@ public type StaticVector<T, N: meta USize{N > 0}> is {
     data: [T; N],
 };
 
+implement<T, N: meta USize{N > 0}> StaticVector<T, N> {
+    /// Build a static vector from a fixed-size array of exactly N elements.
+    public fn from_array(data: [T; N]) -> Self {
+        StaticVector { data }
+    }
+
+    /// Borrow the underlying fixed-size array without moving.
+    public fn as_array(&self) -> &[T; N] {
+        &self.data
+    }
+
+    /// Transfer the stored elements back to the caller as a fixed-size array.
+    public fn into_array(self) -> [T; N] {
+        self.data
+    }
+}
+
 // Dynamic matrix (row-major storage)
 public type Matrix<T> is {
     data: List<T>,
@@ -113,6 +130,11 @@ implement<T, M: meta USize{M > 0}, N: meta USize{N > 0}> StaticMatrix<T, M, N> {
     /// Build a matrix from exactly M rows of N elements each.
     public fn from_rows(rows: [[T; N]; M]) -> Self {
         StaticMatrix { data: rows }
+    }
+
+    /// Borrow the stored rows without moving the matrix.
+    public fn as_rows(&self) -> &[[T; N]; M] {
+        &self.data
     }
 
     /// Transfer the stored rows back to the caller in their original order.
