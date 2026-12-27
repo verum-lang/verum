@@ -34,56 +34,80 @@ mount core.net.addr.{Ipv4Addr, Ipv6Addr};
 @test
 fn prop_dns_type_a_vs_aaaa_disjoint() {
     // RFC 1035 §3.2.2 A=1 vs RFC 3596 AAAA=28 — must never collide.
-    assert(!(DNS_TYPE_A == DNS_TYPE_AAAA));
+    let a: UInt16 = DNS_TYPE_A;
+    let aaaa: UInt16 = DNS_TYPE_AAAA;
+    assert(!(a == aaaa));
 }
 
 @test
 fn prop_dns_type_a_vs_cname_disjoint() {
-    assert(!(DNS_TYPE_A == DNS_TYPE_CNAME));
+    let a: UInt16 = DNS_TYPE_A;
+    let cname: UInt16 = DNS_TYPE_CNAME;
+    assert(!(a == cname));
 }
 
 @test
 fn prop_dns_type_ns_vs_soa_disjoint() {
     // NS=2 vs SOA=6 — both authority-zone identifiers, must stay distinct.
-    assert(!(DNS_TYPE_NS == DNS_TYPE_SOA));
+    let ns: UInt16 = DNS_TYPE_NS;
+    let soa: UInt16 = DNS_TYPE_SOA;
+    assert(!(ns == soa));
 }
 
 @test
 fn prop_dns_type_ptr_vs_a_disjoint() {
     // PTR=12 vs A=1 — reverse-DNS vs forward-DNS must stay distinct.
-    assert(!(DNS_TYPE_PTR == DNS_TYPE_A));
+    let ptr: UInt16 = DNS_TYPE_PTR;
+    let a: UInt16 = DNS_TYPE_A;
+    assert(!(ptr == a));
 }
 
 @test
 fn prop_dns_type_mx_vs_srv_disjoint() {
     // MX=15 vs SRV=33 — both service-locator records.
-    assert(!(DNS_TYPE_MX == DNS_TYPE_SRV));
+    let mx: UInt16 = DNS_TYPE_MX;
+    let srv: UInt16 = DNS_TYPE_SRV;
+    assert(!(mx == srv));
 }
 
 @test
 fn prop_dns_type_txt_vs_srv_disjoint() {
     // TXT=16 vs SRV=33 — small numerical gap, easy to typo.
-    assert(!(DNS_TYPE_TXT == DNS_TYPE_SRV));
+    let txt: UInt16 = DNS_TYPE_TXT;
+    let srv: UInt16 = DNS_TYPE_SRV;
+    assert(!(txt == srv));
 }
 
 @test
 fn prop_dns_type_aaaa_vs_srv_disjoint() {
     // AAAA=28 vs SRV=33 — both in the 28-33 cluster.
-    assert(!(DNS_TYPE_AAAA == DNS_TYPE_SRV));
+    let aaaa: UInt16 = DNS_TYPE_AAAA;
+    let srv: UInt16 = DNS_TYPE_SRV;
+    assert(!(aaaa == srv));
 }
 
 @test
 fn prop_dns_type_any_disjoint_from_all() {
     // ANY=255 — the meta-query type, must not collide with any concrete.
-    assert(!(DNS_TYPE_ANY == DNS_TYPE_A));
-    assert(!(DNS_TYPE_ANY == DNS_TYPE_AAAA));
-    assert(!(DNS_TYPE_ANY == DNS_TYPE_CNAME));
-    assert(!(DNS_TYPE_ANY == DNS_TYPE_SOA));
-    assert(!(DNS_TYPE_ANY == DNS_TYPE_PTR));
-    assert(!(DNS_TYPE_ANY == DNS_TYPE_MX));
-    assert(!(DNS_TYPE_ANY == DNS_TYPE_TXT));
-    assert(!(DNS_TYPE_ANY == DNS_TYPE_NS));
-    assert(!(DNS_TYPE_ANY == DNS_TYPE_SRV));
+    let any_t: UInt16 = DNS_TYPE_ANY;
+    let a: UInt16 = DNS_TYPE_A;
+    let aaaa: UInt16 = DNS_TYPE_AAAA;
+    let cname: UInt16 = DNS_TYPE_CNAME;
+    let soa: UInt16 = DNS_TYPE_SOA;
+    let ptr: UInt16 = DNS_TYPE_PTR;
+    let mx: UInt16 = DNS_TYPE_MX;
+    let txt: UInt16 = DNS_TYPE_TXT;
+    let ns: UInt16 = DNS_TYPE_NS;
+    let srv: UInt16 = DNS_TYPE_SRV;
+    assert(!(any_t == a));
+    assert(!(any_t == aaaa));
+    assert(!(any_t == cname));
+    assert(!(any_t == soa));
+    assert(!(any_t == ptr));
+    assert(!(any_t == mx));
+    assert(!(any_t == txt));
+    assert(!(any_t == ns));
+    assert(!(any_t == srv));
 }
 
 // =============================================================================
