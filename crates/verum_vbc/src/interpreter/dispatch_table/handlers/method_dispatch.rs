@@ -9,6 +9,7 @@
 //! - Helper functions: call_closure_sync, call_function_sync, alloc_list_from_values, etc.
 
 use super::super::DispatchResult;
+use super::super::conventions::Receiver;
 use crate::instruction::{Reg, RegRange};
 use crate::interpreter::error::{InterpreterError, InterpreterResult};
 use crate::interpreter::heap;
@@ -907,14 +908,13 @@ fn enter_method_frame(
     let function = state.module.get_function(target)
         .ok_or(InterpreterError::FunctionNotFound(target))?;
     let reg_count = function.register_count;
-    let first = function.params.first();
-    let takes_self = first.is_some_and(|p| {
-        state.module.get_string(p.name).is_none_or(|name| name == "self")
-    });
+    let shape = state.conventions.receiver(&state.module, target)
+        .ok_or(InterpreterError::FunctionNotFound(target))?;
+    let takes_self = shape.takes_receiver();
     let caller = state.reg_base();
-    let self_value = match first.filter(|p| state.module.get_string(p.name) == Some("self")).map(|p| &p.type_ref) {
-        Some(crate::types::TypeRef::Reference { mutability, .. }) =>
-            borrow_method_receiver(state, receiver, receiver_reg, *mutability == crate::types::Mutability::Mutable)?,
+    let self_value = match shape {
+        Receiver::Shared | Receiver::Mutable =>
+            borrow_method_receiver(state, receiver, receiver_reg, shape == Receiver::Mutable)?,
         _ => receiver,
     };
     let base = state.call_stack.push_frame(target, reg_count, state.pc(), dst)?;
@@ -1019,8 +1019,7 @@ fn execute_method_call(
         && let Some((target, arguments)) = state.module
             .witnessed_source_method(StringId(method_id), args.count, witness)
             .map_err(|message| InterpreterError::Panic { message })?
-        && let Some(function) = state.module.get_function(target)
-        && function.params.first().is_none_or(|p| state.module.get_string(p.name) != Some("self"))
+        && state.conventions.receiver(&state.module, target).is_some_and(|shape| !shape.named())
     {
         // The bytecode selected a complete static source body. Its receiver
         // identifies the type and contributes no runtime argument.
@@ -1170,13 +1169,7 @@ fn execute_method_call(
         let resolved = selected
             .and_then(|fid| state.module.get_function(fid).map(|f| (fid, f)))
             .and_then(|(fid, func)| {
-                let takes_self = func
-                    .params
-                    .first()
-                    .and_then(|p| state.module.strings.get(p.name))
-                    .map(|n| n == "self")
-                    .unwrap_or(false);
-                if takes_self {
+                if state.conventions.receiver(&state.module, fid)?.named() {
                     // A value method — a TYPE is not a valid self.
                     None
                 } else {
@@ -4714,12 +4707,7 @@ fn execute_method_call(
             && let Some(func) = state.module.get_function(fid)
             && func.bytecode_length > 0
         {
-            let takes_self = func
-                .params
-                .first()
-                .and_then(|p| state.module.strings.get(p.name))
-                .map(|n| n == "self")
-                .unwrap_or(false);
+            let takes_self = state.conventions.receiver(&state.module, fid).is_some_and(Receiver::named);
             let reg_count = func.register_count;
             let return_pc = state.pc();
             let caller_base = state.reg_base();
@@ -4806,12 +4794,7 @@ fn execute_method_call(
         if blanket.len() == 1 {
             let fid = blanket[0];
             if let Some(func) = state.module.get_function(fid) {
-                let takes_self = func
-                    .params
-                    .first()
-                    .and_then(|p| state.module.strings.get(p.name))
-                    .map(|n| n == "self")
-                    .unwrap_or(false);
+                let takes_self = state.conventions.receiver(&state.module, fid).is_some_and(Receiver::named);
                 let reg_count = func.register_count;
                 let return_pc = state.pc();
                 let caller_base = state.reg_base();

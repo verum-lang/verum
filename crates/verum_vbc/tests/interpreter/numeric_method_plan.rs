@@ -105,6 +105,68 @@ fn warm() -> InterpreterState {
     s
 }
 
+// Exercise the same entry used by both bound plans and freshly selected
+// methods. Distinct spellings, a missing string, and a missing parameter
+// have different legacy behavior even at the same target slot.
+#[test]
+fn resolved_entry_rebinds_named_self_and_checks_the_live_borrow_each_time() {
+    let mut s = start(image("Example.method", RECEIVER, INT));
+    let invoke_target = |s: &mut InterpreterState, value: Value| {
+        s.set_pc(RESUME);
+        super::enter_resolved_method(
+            s,
+            FunctionId(1),
+            value,
+            RECEIVER,
+            RegRange::new(ARG, 1),
+            DST,
+            None,
+        )
+        .map(|_| ())
+    };
+    for mutable in [false, true] {
+        let kind = if mutable {
+            Mutability::Mutable
+        } else {
+            Mutability::Immutable
+        };
+        let body = &mut Arc::make_mut(&mut s.module).functions[1];
+        body.params[0].type_ref = TypeRef::reference(INT, kind, CbgrTier::Tier0);
+        for value in [11, 17] {
+            s.set_reg(RECEIVER, Value::from_i64(value));
+            let slot = s.registers.physical_slot(u32::from(RECEIVER.0));
+            let expected = Value::cbgr_regref(slot, s.registers.get_generation(slot), mutable);
+            invoke_target(&mut s, Value::from_i64(value)).unwrap();
+            assert_eq!(s.get_reg(Reg(0)).to_bits(), expected.to_bits());
+            assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(23));
+            leave(&mut s);
+            assert!(matches!(
+                invoke_target(&mut s, Value::from_i64(value + 1)),
+                Err(InterpreterError::InvalidOperand { .. })
+            ));
+            assert_eq!(s.pc(), RESUME);
+            assert_eq!(s.call_stack.depth(), 1);
+            assert_eq!(s.registers.top(), usize::from(COUNT));
+        }
+    }
+    // Missing string remains an unborrowed positional receiver, even with
+    // a reference ABI. A present non-self parameter takes argument zero.
+    Arc::make_mut(&mut s.module).functions[1].params[0].name = crate::types::StringId(u32::MAX);
+    invoke_target(&mut s, Value::from_i64(99)).unwrap();
+    assert_eq!(s.get_reg(Reg(0)).try_as_i64(), Some(99));
+    assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(23));
+    leave(&mut s);
+    let other = s.module.functions[1].params[1].name;
+    Arc::make_mut(&mut s.module).functions[1].params[0].name = other;
+    invoke_target(&mut s, Value::from_i64(99)).unwrap();
+    assert_eq!(s.get_reg(Reg(0)).try_as_i64(), Some(23));
+    leave(&mut s);
+    Arc::make_mut(&mut s.module).functions[1].params.clear();
+    invoke_target(&mut s, Value::from_i64(99)).unwrap();
+    assert_eq!(s.get_reg(Reg(0)).try_as_i64(), Some(23));
+    leave(&mut s);
+}
+
 #[test]
 fn prepared_call_reads_live_values_and_respects_polymorphic_receivers() {
     let mut s = warm();

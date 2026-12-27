@@ -51,6 +51,114 @@ fn edge_classes_follow_each_dynamic_target_without_revalidating_descriptors() {
     assert_eq!(cache.prepared, 4);
     assert!(cache.references.is_empty());
     assert_eq!(std::mem::size_of::<Maybe<Plan>>(), 2);
+    assert_eq!(std::mem::size_of::<Slot>(), 3);
+    assert_eq!(cache.classified, 0, "plain calls need no name lookup");
+}
+
+#[test]
+fn receiver_evidence_follows_the_actual_slot_and_never_admits_an_invalid_frame() {
+    let mut module = image();
+    let m = Arc::make_mut(&mut module);
+    let named = m.intern_string("self");
+    let unrelated = m.intern_string("value");
+    let missing = crate::types::StringId(u32::MAX);
+    let borrowed = TypeRef::reference(
+        TypeRef::Concrete(TypeId::INT),
+        Mutability::Mutable,
+        CbgrTier::Tier0,
+    );
+    for (slot, name) in [(1, missing), (2, unrelated), (3, named)] {
+        let body = &mut m.functions[slot];
+        body.id = FunctionId(0);
+        body.params.push(ParamDescriptor {
+            name,
+            type_ref: borrowed.clone(),
+            ..Default::default()
+        });
+    }
+    // Classification before push must not validate the target prematurely.
+    m.functions[3].invocation_type_params = 1;
+    let mut cache = Conventions::default();
+    for _ in 0..3 {
+        for (id, expected, named, takes) in [
+            (0, Receiver::Absent, false, false),
+            (3, Receiver::Mutable, true, true),
+            (1, Receiver::Unnamed, false, true),
+            (2, Receiver::Other, false, false),
+        ] {
+            let actual = cache.receiver(&module, FunctionId(id)).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(actual.named(), named);
+            assert_eq!(actual.takes_receiver(), takes);
+        }
+        assert_eq!(cache.receiver(&module, FunctionId(4)), None);
+        assert!(matches!(
+            cache.validate(&module, Some(FunctionId(9)), FunctionId(3)),
+            Err(InterpreterError::FunctionNotFound(FunctionId(9)))
+        ));
+        assert!(matches!(
+            cache.validate(&module, None, FunctionId(3)),
+            Err(InterpreterError::InvalidBytecode { pc: 0, message })
+                if message.contains("locally quantified")
+        ));
+    }
+    assert_eq!((cache.classified, cache.prepared), (4, 0));
+    assert_eq!(Arc::strong_count(&module), 1);
+    Arc::make_mut(&mut module).functions[1].params[0].name = named;
+    assert_eq!(
+        cache.receiver(&module, FunctionId(1)),
+        Some(Receiver::Mutable)
+    );
+    assert_eq!(
+        cache.receiver(&image(), FunctionId(1)),
+        Some(Receiver::Absent)
+    );
+    assert_eq!(cache.classified, 6);
+}
+
+#[test]
+fn dense_and_wide_reference_slots_preserve_order_on_hits_and_image_replacement() {
+    let mut module = image();
+    let name = Arc::make_mut(&mut module).intern_string("input");
+    let body = &mut Arc::make_mut(&mut module).functions[1];
+    body.register_count = 260;
+    for index in 0..260 {
+        let type_ref = if [0, 2, 6, 7, 16, 259].contains(&index) {
+            TypeRef::reference(
+                TypeRef::Concrete(TypeId::INT),
+                Mutability::Immutable,
+                CbgrTier::Tier0,
+            )
+        } else {
+            TypeRef::Concrete(TypeId::INT)
+        };
+        body.params.push(ParamDescriptor {
+            name,
+            type_ref,
+            ..Default::default()
+        });
+    }
+    let mut cache = Conventions::default();
+    let id = FunctionId(1);
+    for _ in 0..3 {
+        let plan = cache.validate(&module, None, id).unwrap();
+        assert!(
+            cache
+                .reference_slots(id, plan.references)
+                .eq([0, 2, 6, 7, 16, 259])
+        );
+    }
+    assert_eq!(cache.prepared, 1);
+    assert_eq!(cache.classified, 0);
+    assert_eq!(cache.references.len(), 1);
+    assert_eq!(cache.references.get(&id).unwrap().as_ref(), &[7, 16, 259]);
+    assert_eq!(cache.receiver(&module, id), Some(Receiver::Other));
+    Arc::make_mut(&mut module).functions[1].params.truncate(7);
+    let plan = cache.validate(&module, None, id).unwrap();
+    assert!(cache.reference_slots(id, plan.references).eq([0, 2, 6]));
+    assert_eq!(cache.prepared, 2);
+    assert_eq!(cache.references.capacity(), 0);
+    assert!(cache.plans[1].receiver.is_none());
 }
 
 #[test]
