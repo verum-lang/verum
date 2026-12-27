@@ -108,10 +108,10 @@ mount meta.span.{MetaSpan};
 @compiler_type
 public type TokenStream is {
     /// Internal token buffer
-    tokens: List<TokenTree>,
+    public tokens: List<TokenTree>,
 
     /// MetaSpan covering entire stream
-    span: MetaSpan,
+    public span: MetaSpan,
 };
 
 implement TokenStream {
@@ -477,9 +477,9 @@ public type Delimiter is
 
 /// Delimited group of tokens (forward declaration stub)
 public type TokenGroup is {
-    delimiter: Delimiter,
-    tokens: TokenStream,
-    span: MetaSpan,
+    public delimiter: Delimiter,
+    public tokens: TokenStream,
+    public span: MetaSpan,
 };
 
 // =============================================================================
@@ -573,10 +573,10 @@ implement TokenTree {
 @derive(Clone)
 public type Token is {
     /// Token kind
-    kind: TokenKind,
+    public kind: TokenKind,
 
     /// Source span
-    span: MetaSpan,
+    public span: MetaSpan,
 };
 
 implement Token {
@@ -863,11 +863,11 @@ implement Keyword {
 @derive(Clone)
 public type Literal is
     /// Integer literal
-    | Int { value: Int, suffix: Maybe<Text> }
+    | Int { public value: Int, public suffix: Maybe<Text> }
     /// Float literal
-    | Float { value: Float64, suffix: Maybe<Text> }
+    | Float { public value: Float64, public suffix: Maybe<Text> }
     /// String literal
-    | String { value: Text, kind: StringKind }
+    | String { public value: Text, public kind: StringKind }
     /// Character literal
     | Char(Char)
     /// Boolean literal

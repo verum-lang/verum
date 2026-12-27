@@ -73,10 +73,10 @@ mount meta.contexts.{AstAccess, ToTokens};
 /// ```
 public type QuoteBuilder is {
     /// Accumulated tokens
-    tokens: List<TokenTree>,
+    public tokens: List<TokenTree>,
 
     /// Current span for new tokens
-    span: MetaSpan,
+    public span: MetaSpan,
 };
 
 implement QuoteBuilder {
@@ -327,9 +327,9 @@ implement QuoteBuilder {
 
 /// Created by `QuoteBuilder.paren_open()`, etc.
 public type GroupBuilder is {
-    parent: QuoteBuilder,
-    delimiter: Delimiter,
-    inner: QuoteBuilder,
+    public parent: QuoteBuilder,
+    public delimiter: Delimiter,
+    public inner: QuoteBuilder,
 };
 
 implement GroupBuilder {
@@ -416,10 +416,10 @@ public type QuotePart is
     | Interpolate(TokenStream)
     /// Repetition ($[for x in iter { ... }])
     | Repeat {
-        var_name: Text,
-        iterator: TokenStream,
-        body: List<QuotePart>,
-        separator: Maybe<Text>,
+        public var_name: Text,
+        public iterator: TokenStream,
+        public body: List<QuotePart>,
+        public separator: Maybe<Text>,
     };
 
 // =============================================================================

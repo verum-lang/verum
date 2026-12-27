@@ -974,11 +974,11 @@ public context CompileDiag {
 ///  .emit();
 /// ```
 public type DiagnosticBuilder is {
-    severity: DiagnosticSeverity,
-    code: Maybe<Text>,
-    message: Maybe<Text>,
-    spans: List<SpanLabel>,
-    suggestions: List<Suggestion>,
+    public severity: DiagnosticSeverity,
+    public code: Maybe<Text>,
+    public message: Maybe<Text>,
+    public spans: List<SpanLabel>,
+    public suggestions: List<Suggestion>,
 };
 
 implement DiagnosticBuilder {
@@ -2106,16 +2106,16 @@ public type CodeSchema is {
 /// Schema validation error
 public type SchemaError is {
     /// Error message
-    message: Text,
+    public message: Text,
 
     /// Location of error
-    span: MetaSpan,
+    public span: MetaSpan,
 
     /// Severity
-    severity: SchemaErrorSeverity,
+    public severity: SchemaErrorSeverity,
 
     /// Suggested fix
-    suggestion: Maybe<Text>,
+    public suggestion: Maybe<Text>,
 };
 
 /// Schema error severity

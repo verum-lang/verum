@@ -56,19 +56,19 @@ mount meta.token.{TokenStream};
 /// ```
 public type Attribute is {
     /// Attribute name (without @)
-    name: Text,
+    public name: Text,
 
     /// Attribute style
-    style: AttributeStyle,
+    public style: AttributeStyle,
 
     /// Attribute arguments
-    args: List<AttributeArg>,
+    public args: List<AttributeArg>,
 
     /// Raw token stream of arguments
-    tokens: TokenStream,
+    public tokens: TokenStream,
 
     /// Source span
-    span: MetaSpan,
+    public span: MetaSpan,
 };
 
 implement Attribute {
@@ -324,13 +324,13 @@ public type AttributeStyle is
 /// Single attribute argument
 public type AttributeArg is {
     /// Argument name (for named args)
-    name: Maybe<Text>,
+    public name: Maybe<Text>,
 
     /// Argument value
-    value: MetaAttributeValue,
+    public value: MetaAttributeValue,
 
     /// Source span
-    span: MetaSpan,
+    public span: MetaSpan,
 };
 
 implement AttributeArg {

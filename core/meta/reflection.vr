@@ -983,13 +983,13 @@ public type OwnershipInfo is {
     public needs_drop: Bool,
 
     /// Whether type is Unpin (safe to move while borrowed)
-    is_unpin: Bool,
+    public is_unpin: Bool,
 
     /// Whether type has interior mutability
-    has_interior_mutability: Bool,
+    public has_interior_mutability: Bool,
 
     /// Fields that prevent Copy/Send/Sync
-    blocking_fields: List<Text>,
+    public blocking_fields: List<Text>,
 };
 
 implement OwnershipInfo {
@@ -1043,19 +1043,19 @@ implement OwnershipInfo {
 /// ```
 public type FieldOffset is {
     /// Field name
-    name: Text,
+    public name: Text,
 
     /// Byte offset from start of struct
-    offset: Int,
+    public offset: Int,
 
     /// Field size in bytes
-    size: Int,
+    public size: Int,
 
     /// Field alignment in bytes
-    align: Int,
+    public align: Int,
 
     /// Padding bytes before this field
-    padding_before: Int,
+    public padding_before: Int,
 };
 
 implement FieldOffset {
