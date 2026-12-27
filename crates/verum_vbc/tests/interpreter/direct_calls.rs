@@ -75,11 +75,18 @@ fn warm(s: &mut InterpreterState) -> Site {
 fn repeated_operands_enter_fresh_unchecked_frames_and_transfer_live_ad_origins() {
     for (arg, target) in [(Reg(1), 1), (Reg(128), 129)] {
         let mut s = driver(arg, target);
-        let site = warm(&mut s);
-        let body = s.direct_calls.lookup(site).unwrap();
-        assert_eq!(body.args.start, arg);
+        let site = Sites::current(&mut s).unwrap();
         let slot = s.registers.top() as u32;
-        let generation = s.registers.get_generation(slot);
+        handle_call(&mut s).unwrap();
+        // The generation belongs to the live physical slot. Snapshot the
+        // first invocation before popping it, then observe each reuse.
+        let physical = s.registers.physical_slot(slot);
+        let generation = s.registers.get_generation(physical);
+        let resume = leave(&mut s);
+        assert!(!s.registers.is_live_slot(physical));
+        let body = s.direct_calls.lookup(site).unwrap();
+        assert_eq!(body.resume, resume);
+        assert_eq!(body.args.start, arg);
         s.grad_recording = true;
         for (step, track) in [true, false].into_iter().enumerate() {
             let n = (30 + step) as f64;
@@ -99,11 +106,16 @@ fn repeated_operands_enter_fresh_unchecked_frames_and_transfer_live_ad_origins()
             assert_eq!(s.get_reg(Reg(0)).try_as_f64(), Some(n));
             assert!(s.get_reg(Reg(1)).is_unit());
             let dst = s.registers.physical_slot(slot);
+            assert_eq!(dst, physical);
+            assert_eq!(
+                s.registers.get_generation(dst),
+                generation + 2 * (step as u32 + 1)
+            );
             assert_eq!(s.grad_reg_nodes.get(&dst).copied(), track.then_some(origin));
             s.set_reg(Reg(1), Value::from_f64(88.));
             assert_eq!(leave(&mut s), body.resume);
+            assert!(!s.registers.is_live_slot(physical));
         }
-        assert_eq!(s.registers.get_generation(slot), generation + 4);
     }
 }
 
