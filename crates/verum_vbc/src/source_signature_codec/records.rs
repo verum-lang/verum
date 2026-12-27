@@ -2,6 +2,8 @@
 //! The former have a distinct magic and use the same bounded typed codec as
 //! compiler metadata. Never infer the format by trying a second parser.
 
+mod size;
+
 use super::MAX_SOURCE_SIGNATURE_BYTES;
 use crate::{VbcError, VbcResult};
 use serde::{Serialize, de::DeserializeOwned};
@@ -13,6 +15,7 @@ pub(crate) const CACHE_MAGIC: [u8; 4] = *b"VEX1";
 const MAX_DEPTH: usize = 128;
 const LABEL: &str = "executable declaration";
 const JSON_DEPTH_ERROR: &str = "source declaration exceeds JSON recursion limit";
+const BYTE_ERROR: &str = "source declaration exceeds byte budget";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Format {
@@ -38,8 +41,8 @@ impl Format {
         match self {
             Self::Module => {
                 let mut bytes = List::new();
-                let len =
-                    canonical_json(declaration, &mut bytes).map_err(VbcError::Serialization)?;
+                let len = canonical_json(declaration, Some(&mut bytes))
+                    .map_err(VbcError::Serialization)?;
                 Ok((bytes, len))
             }
             Self::Executable => {
@@ -59,9 +62,7 @@ impl Format {
         validate: impl FnOnce(&T) -> Result<(), Text>,
     ) -> VbcResult<(T, usize)> {
         if bytes.len() > MAX_SOURCE_SIGNATURE_BYTES {
-            return Err(VbcError::Deserialization(
-                "source declaration exceeds byte budget".into(),
-            ));
+            return Err(VbcError::Deserialization(BYTE_ERROR.into()));
         }
         let value = match self {
             Self::Module => serde_json::from_slice(bytes)
@@ -85,7 +86,14 @@ impl Format {
 // supplied by the producer. The table charges this once per use, including
 // every reference to a shared definition.
 fn expanded_cost(value: &impl Serialize, physical: usize) -> Result<usize, String> {
-    Ok(physical.max(canonical_json(value, io::sink())?))
+    let expanded = match size::measure(value) {
+        Ok(bytes) => bytes,
+        // Future schema extensions with JSON-specific representations
+        // must pass the original bounded formatter. Never retry a limit.
+        Err(size::Error::UseFormatter) => canonical_json(value, None)?,
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(physical.max(expanded))
 }
 
 // Account for JSON containers at their actual emission sites. An externally
@@ -142,22 +150,24 @@ impl serde_json::ser::Formatter for DeclarationFormatter {
     }
 }
 
-fn canonical_json(value: &impl Serialize, output: impl io::Write) -> Result<usize, String> {
-    struct Counter<W> {
+fn canonical_json(value: &impl Serialize, output: Option<&mut List<u8>>) -> Result<usize, String> {
+    struct Counter<'a> {
         bytes: usize,
-        output: W,
+        output: Option<&'a mut List<u8>>,
     }
-    impl<W: io::Write> io::Write for Counter<W> {
+    impl io::Write for Counter<'_> {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if bytes.len() > MAX_SOURCE_SIGNATURE_BYTES - self.bytes {
-                return Err(io::Error::other("source declaration exceeds byte budget"));
+                return Err(io::Error::other(BYTE_ERROR));
             }
-            self.output.write_all(bytes)?;
+            if let Some(output) = &mut self.output {
+                output.extend_from_slice(bytes);
+            }
             self.bytes += bytes.len();
             Ok(bytes.len())
         }
         fn flush(&mut self) -> io::Result<()> {
-            self.output.flush()
+            Ok(())
         }
     }
     let mut counter = Counter { bytes: 0, output };
@@ -169,3 +179,7 @@ fn canonical_json(value: &impl Serialize, output: impl io::Write) -> Result<usiz
         .map_err(|e| e.to_string())?;
     Ok(counter.bytes)
 }
+
+#[cfg(test)]
+#[path = "../../tests/format/declaration_size.rs"]
+mod tests;
