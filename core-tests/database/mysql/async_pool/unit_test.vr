@@ -1,6 +1,6 @@
 mount core.database.mysql.async_pool.{AsyncMysqlPool, AsyncMysqlPoolConfig};
 mount core.database.mysql.config.MysqlConfig;
-mount core.database.common.error.DbError;
+mount core.database.common.error.{AdapterSpecific, DbError};
 
 @test
 async fn test_zero_minimum_starts_without_a_connection() {
@@ -12,7 +12,10 @@ async fn test_zero_minimum_starts_without_a_connection() {
 async fn invalid_bounds(minimum: Int, maximum: Int) -> Bool {
     let bounds = AsyncMysqlPoolConfig.default().with_size(minimum, maximum);
     match AsyncMysqlPool.launch(MysqlConfig.local_dev(), bounds).await {
-        Result.Err(DbError.Adapter(error)) => *error.code() == "ASYNC_POOL",
+        Result.Err(DbError.Adapter(raw)) => {
+            let error: AdapterSpecific = raw;
+            *error.code() == "ASYNC_POOL"
+        }
         _ => false,
     }
 }

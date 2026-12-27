@@ -1,7 +1,7 @@
 mount core.database.mysql.wire.backend.parse_binary_row;
 mount core.database.mysql.typed_prepared.typed_prepared_row;
 mount core.database.mysql.binlog_rows.RowValue;
-mount core.database.common.error.DbError;
+mount core.database.common.error.{AdapterSpecific, DbError};
 
 @test
 fn prepared_result_preserves_cells_and_null_positions() {
@@ -39,14 +39,20 @@ fn incomplete_and_misaligned_prepared_rows_are_rejected() {
     assert(parse_binary_row(invalid_null.as_slice(), &column).is_err());
     let empty: List<Maybe<List<Byte>>> = [];
     match typed_prepared_row(&empty, &column) {
-        Result.Err(DbError.Adapter(e)) => assert_eq(*e.code(), "PREPARED_ROW_ARITY"),
+        Result.Err(DbError.Adapter(raw)) => {
+            let e: AdapterSpecific = raw;
+            assert_eq(*e.code(), "PREPARED_ROW_ARITY");
+        }
         _ => panic("expected a row arity error"),
     }
     let numeric: List<Int> = [3];
     let partial: List<Byte> = [1, 2];
     let bad: List<Maybe<List<Byte>>> = [Maybe.Some(partial)];
     match typed_prepared_row(&bad, &numeric) {
-        Result.Err(DbError.Adapter(e)) => assert_eq(*e.code(), "PREPARED_CELL"),
+        Result.Err(DbError.Adapter(raw)) => {
+            let e: AdapterSpecific = raw;
+            assert_eq(*e.code(), "PREPARED_CELL");
+        }
         _ => panic("expected an invalid integer width"),
     }
 }

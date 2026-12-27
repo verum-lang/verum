@@ -1,5 +1,5 @@
 mount core.database.mysql.json_binary.decode_json_binary;
-mount core.database.common.error.{DbError, ErrorCategory};
+mount core.database.common.error.{AdapterSpecific, DbError, ErrorCategory};
 mount core.encoding.json.JsonValue;
 mount core.collections.List;
 
@@ -11,7 +11,8 @@ fn test_binary_json_decoder_returns_the_vendor_error() {
             assert(!error.is_retryable());
             assert(error.category() is ErrorCategory.EcUpstream);
             match error {
-                DbError.Adapter(details) => {
+                DbError.Adapter(raw) => {
+                    let details: AdapterSpecific = raw;
                     assert_eq(*details.code(), "BINLOG_JSON");
                     assert_eq(*details.message(), "binary JSON decode error: empty payload");
                 }
