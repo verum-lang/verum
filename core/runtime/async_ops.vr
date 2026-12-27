@@ -54,7 +54,7 @@ public type SingleThreadExecutorOpaque is (Int);
 
 /// Recovery error type.
 public type AsyncRecoveryError is {
-    message: Text,
+    public message: Text,
 };
 
 implement Display for AsyncRecoveryError {

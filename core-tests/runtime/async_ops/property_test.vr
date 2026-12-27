@@ -26,8 +26,8 @@ mount core.runtime.async_ops.{
 @test
 fn ao_law_recovery_error_eq_reflexive() {
     let msgs = ["", "boom", "executor shut down", "task panicked: index oob"];
-    for &m in msgs.iter() {
-        let e = AsyncRecoveryError { message: m };
+    for i in 0..msgs.len() {
+        let e = AsyncRecoveryError { message: msgs[i] };
         assert(e == e);
     }
 }
