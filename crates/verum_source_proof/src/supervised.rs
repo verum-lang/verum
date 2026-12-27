@@ -1,20 +1,27 @@
 //! Source replay with a trusted parent. A child can report installed ceilings,
 //! but only the parent that watched it exit can issue a supervised receipt.
+use crate::{
+    SourceOutcome, SourceProfile, SourceReport, SourceRequest, WORKER_LIMITS, elaborator_identity,
+    finite::reachability::Outcome, sha256,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
-use verum_common::{Maybe, Text};
+use verum_common::{List, Maybe, Text};
 use verum_proof::{
     admission::{self, Diagnostic, ReplayOutcome},
     limits::{InstalledLimits, WorkerReceipt},
     process::{effective_limits, install_worker_limits_with_policy, run_worker_with_limits},
 };
-use verum_source_proof::{
-    SourceOutcome, SourceProfile, SourceReport, SourceRequest, WORKER_LIMITS, elaborator_identity,
-    finite::reachability::Outcome, replay, replay_with_requires, sha256,
-};
 
-pub(super) const WORKER: &str = "--source-report-worker";
-pub(super) const REQUIRES_WORKER: &str = "--source-requires-report-worker";
+mod closed;
+pub use closed::{ClosedGoal, ClosedReceipt, replay_closed};
+
+#[doc(hidden)]
+pub const WORKER: &str = "--source-report-worker";
+#[doc(hidden)]
+pub const REQUIRES_WORKER: &str = "--source-requires-report-worker";
+#[doc(hidden)]
+pub const CLOSED_WORKER: &str = "--internal-closed-source-proof-worker";
 
 // One bounded metadata line, then exactly one direct report. Keep the existing
 // typed, depth-bounded decoder for the report, including deep finite terms.
@@ -22,26 +29,30 @@ pub(super) const REQUIRES_WORKER: &str = "--source-requires-report-worker";
 #[serde(deny_unknown_fields)]
 struct Header {
     check_requires: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    closed: bool,
     request_sha256: Text,
     installed: InstalledLimits,
 }
 
-pub(super) fn worker(check_requires: bool) -> io::Result<()> {
+#[doc(hidden)]
+pub fn worker(
+    check_requires: bool,
+    closed: bool,
+    input: fn() -> io::Result<List<u8>>,
+) -> io::Result<()> {
     let mut output = io::stdout().lock();
     let Ok(installed) = install_worker_limits_with_policy(WORKER_LIMITS.process) else {
         return output.write_all(b"sandbox_unavailable");
     };
-    let bytes = super::input()?;
+    let bytes = input()?;
     let header = Header {
         check_requires,
+        closed,
         request_sha256: sha256(&bytes).into(),
         installed,
     };
-    let report = if check_requires {
-        replay_with_requires(&bytes)
-    } else {
-        replay(&bytes)
-    };
+    let report = crate::replay_mode(&bytes, check_requires, closed);
     let mut frame = serde_json::to_vec(&header)?;
     frame.push(b'\n');
     let start = frame.len();
@@ -59,6 +70,8 @@ pub(super) fn worker(check_requires: bool) -> io::Result<()> {
 
 #[derive(Serialize)]
 struct Receipt {
+    #[serde(skip)]
+    closed: bool,
     schema: &'static str,
     request_sha256: Maybe<Text>,
     check_requires: bool,
@@ -157,6 +170,7 @@ fn classify(
 impl Receipt {
     fn new(bytes: &[u8], check_requires: bool) -> Self {
         Self {
+            closed: false,
             schema: "verum-source-supervised/1",
             request_sha256: (bytes.len() <= WORKER_LIMITS.admission.max_bytes)
                 .then(|| sha256(bytes).into()),
@@ -195,6 +209,7 @@ impl Receipt {
             .ok_or_else(protocol)?;
         let header: Header = serde_json::from_slice(&bytes[..split]).map_err(|_| protocol())?;
         if header.installed != expected
+            || header.closed != self.closed
             || header.check_requires != self.check_requires
             || Some(&header.request_sha256) != self.request_sha256.as_ref()
         {
@@ -213,7 +228,7 @@ impl Receipt {
         Ok(())
     }
 
-    fn launch(&mut self, bytes: &[u8]) -> Result<(), Diagnostic> {
+    fn launch(&mut self, bytes: &[u8], executable: &std::path::Path) -> Result<(), Diagnostic> {
         if self.request_sha256.is_none() {
             return Err(diagnostic(
                 "decode",
@@ -249,19 +264,14 @@ impl Receipt {
                 "Cannot determine inherited worker ceilings.",
             )
         })?;
-        let executable = std::env::current_exe().map_err(|_| {
-            diagnostic(
-                "process",
-                "worker_unavailable",
-                "Cannot locate the configured source worker.",
-            )
-        })?;
-        let arg = if self.check_requires {
+        let arg = if self.closed {
+            CLOSED_WORKER
+        } else if self.check_requires {
             REQUIRES_WORKER
         } else {
             WORKER
         };
-        let response = run_worker_with_limits(&executable, arg, bytes, WORKER_LIMITS)?;
+        let response = run_worker_with_limits(executable, arg, bytes, WORKER_LIMITS)?;
         self.consume(&response, expected, &request)
     }
 
@@ -286,10 +296,19 @@ impl Receipt {
     }
 }
 
-pub(super) fn run(check_requires: bool) -> io::Result<()> {
-    let bytes = super::input()?;
-    let mut receipt = Receipt::new(&bytes, check_requires);
-    if let Err(error) = receipt.launch(&bytes) {
+#[doc(hidden)]
+pub fn run(bytes: &[u8], check_requires: bool) -> io::Result<()> {
+    let mut receipt = Receipt::new(bytes, check_requires);
+    let result = std::env::current_exe()
+        .map_err(|_| {
+            diagnostic(
+                "process",
+                "worker_unavailable",
+                "Cannot locate the configured source worker.",
+            )
+        })
+        .and_then(|executable| receipt.launch(bytes, &executable));
+    if let Err(error) = result {
         receipt.outcome = interrupted(&error);
         receipt.diagnostic = Some(error);
     }

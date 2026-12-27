@@ -8,6 +8,7 @@
 pub mod finite;
 mod profile;
 pub mod scoped;
+pub mod supervised;
 
 pub use profile::{
     RECEIPT_JSON_NESTING_LIMIT, REPORT_BYTE_LIMIT, REPORT_JSON_NESTING_LIMIT, SourceOutcome,
@@ -149,15 +150,15 @@ impl SourceReport {
 /// Strict JSON admission and exact statement extraction. Resource isolation is
 /// required before calling this function for input not trusted by the caller.
 pub fn replay(bytes: &[u8]) -> SourceReport {
-    replay_mode(bytes, false)
+    replay_mode(bytes, false, false)
 }
 
 /// Opt-in finite replay. Use the same isolated worker policy as ordinary replay.
 pub fn replay_with_requires(bytes: &[u8]) -> SourceReport {
-    replay_mode(bytes, true)
+    replay_mode(bytes, true, false)
 }
 
-fn replay_mode(bytes: &[u8], check_requires: bool) -> SourceReport {
+fn replay_mode(bytes: &[u8], check_requires: bool, closed: bool) -> SourceReport {
     if bytes.len() > admission::MAX_BYTES {
         return SourceReport::failure(
             "inconclusive",
@@ -235,7 +236,26 @@ fn replay_mode(bytes: &[u8], check_requires: bool) -> SourceReport {
         }
     };
     if request.profile == finite::PROFILE {
+        // The finite collector already rejects imports, module attributes
+        // and all declarations except local types and functions.
         return replay_finite(&request, &module, source, check_requires);
+    }
+    if closed
+        && (!module.attributes.is_empty()
+            || module.items.iter().any(|item| {
+                !matches!(
+                    &item.kind,
+                    ItemKind::Theorem(_) | ItemKind::Lemma(_) | ItemKind::Corollary(_)
+                )
+            }))
+    {
+        return failure(
+            "unsupported",
+            "declaration",
+            "unsupported_environment",
+            "Closed logical replay admits only local proof declarations without module attributes.",
+            &source,
+        );
     }
     let mut selected = module.items.iter().filter_map(|item| match &item.kind {
         ItemKind::Theorem(theorem) | ItemKind::Lemma(theorem) | ItemKind::Corollary(theorem)

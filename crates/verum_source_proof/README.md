@@ -70,3 +70,35 @@ the complete `report.judgment` to `verum-proof` on stdin, verify its checker
 identity, outcome and installed limits, and repeat for every required
 auxiliary judgment. The source receipt alone cannot establish independent
 native replay, theorem equivalence across systems or executable behavior.
+
+## Closed replay for GST and Noesis
+
+Use the Rust API in `verum_source_proof::supervised` with a trusted, immutable
+`verum-source-replay` executable built from the same revision as the library.
+The host authenticates its binary digest independently of the submission.
+
+1. `ClosedGoal::candidate(&request, &direct_report_bytes)` extracts a
+   `verum-closed-goal/1` candidate. Review the declaration, context, closed
+   statement, assumptions and dependencies against the intended goal. Store
+   the approved target separately. Never take approval from submitted data.
+2. `replay_closed(worker_path, &request_bytes, &approved_goal)` runs the source
+   worker and checks the fresh target against the approved one. Only a match
+   permits a second process to check the exact native judgment. The same
+   executable supplies both workers under distinct limits.
+3. Require `receipt.outcome()` to equal `ReplayOutcome::Accepted`. The
+   `verum-closed-replay/1` record includes the two worker reports, applied
+   limits, request digest and judgment digest on success. A saved receipt is
+   unsigned. Rerun verification before reuse.
+
+A rejected submission has no closed judgment to compare. Its refusal stays
+in `source.outcome` and `receipt.source_diagnostic()`. The reviewed goal
+remains `inconclusive` with `closed_goal_mismatch`. Only native replay of a
+matched judgment can yield an outer `rejected`. Unsupported inputs and
+resource exhaustion retain their distinct outcomes.
+
+This version admits local logical declarations under `verum-native/1` and
+single-file finite contracts including their transitive local dependencies.
+Imports, module attributes and external axioms are unsupported. For finite
+input existence or counterexamples use the separate `--check-requires` path.
+Earlier builds lacking the closed-worker protocol require a new build and
+reviewed pin. Existing CLI report formats are unchanged.

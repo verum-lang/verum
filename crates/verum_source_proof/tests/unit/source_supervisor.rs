@@ -1,7 +1,7 @@
 use super::*;
+use crate::{PROFILE, finite, replay, replay_with_requires};
 use serde_json::{Value, json};
 use verum_common::List;
-use verum_source_proof::{PROFILE, finite};
 
 fn sample(requires: bool) -> (SourceRequest, List<u8>, Header, Value) {
     let request = SourceRequest {
@@ -22,6 +22,7 @@ fn sample(requires: bool) -> (SourceRequest, List<u8>, Header, Value) {
     };
     assert_eq!(report.status, "verified");
     let header = Header {
+        closed: false,
         request_sha256: sha256(&input).into(),
         check_requires: requires,
         installed: InstalledLimits {
@@ -63,6 +64,13 @@ fn damaged_mixed_or_unbound_worker_output_is_inconclusive() {
     refuses(&bytes.as_slice()[..header_end], false, expected);
     refuses(&bytes.as_slice()[..bytes.len() - 1], false, expected);
     refuses(&bytes, true, expected);
+    // An ordinary or legacy private response carries no attestation of
+    // the stricter single-file environment.
+    let mut closed = Receipt::new(&input, false);
+    closed.closed = true;
+    let error = closed.consume(&bytes, expected, &request).unwrap_err();
+    assert_eq!(error.code, "worker_protocol");
+    assert!(closed.report.is_none() && closed.worker.installed.is_none());
     refuses(
         &bytes,
         false,

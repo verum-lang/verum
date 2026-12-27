@@ -1,8 +1,6 @@
-mod supervised;
-
 use std::io::{Read, Write};
 use verum_proof::{admission::MAX_BYTES, process::install_worker_limits_with_policy};
-use verum_source_proof::{SourceReport, WORKER_LIMITS, replay, replay_with_requires};
+use verum_source_proof::{SourceReport, WORKER_LIMITS, replay, replay_with_requires, supervised};
 
 fn input() -> std::io::Result<verum_common::List<u8>> {
     let mut bytes = verum_common::List::new();
@@ -15,10 +13,27 @@ fn main() -> std::io::Result<()> {
     let mode = match (args.next().as_deref(), args.next().as_deref(), args.next()) {
         (Some("--worker"), None, None) => replay,
         (Some("--check-requires"), None, None) => replay_with_requires,
-        (Some("--supervised"), None, None) => return supervised::run(false),
-        (Some("--supervised"), Some("--check-requires"), None) => return supervised::run(true),
-        (Some(supervised::WORKER), None, None) => return supervised::worker(false),
-        (Some(supervised::REQUIRES_WORKER), None, None) => return supervised::worker(true),
+        (Some("--supervised"), None, None) => return supervised::run(&input()?, false),
+        (Some("--supervised"), Some("--check-requires"), None) => {
+            return supervised::run(&input()?, true);
+        }
+        (Some(supervised::WORKER), None, None) => return supervised::worker(false, false, input),
+        (Some(supervised::REQUIRES_WORKER), None, None) => {
+            return supervised::worker(true, false, input);
+        }
+        (Some(supervised::CLOSED_WORKER), None, None) => {
+            return supervised::worker(false, true, input);
+        }
+        (
+            Some(verum_proof::process::WORKER_ARG),
+            Some(verum_proof::process::POLICY_ARG),
+            Some(policy),
+        ) if args.next().is_none()
+            && serde_json::from_str::<verum_proof::limits::ReplayLimits>(&policy).ok()
+                == Some(Default::default()) =>
+        {
+            return verum_proof::process::worker();
+        }
         _ => {
             eprintln!(
                 "usage: verum-source-replay (--worker | --check-requires | --supervised [--check-requires]) < source-request.json"
