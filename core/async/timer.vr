@@ -59,9 +59,9 @@ mount core.time.instant.{Instant};
 /// ```
 public type Sleep is {
     /// Target deadline (set on first poll)
-    deadline: Maybe<Instant>,
+    public deadline: Maybe<Instant>,
     /// Duration to sleep
-    duration: Duration,
+    public duration: Duration,
 };
 
 implement Sleep {
@@ -120,7 +120,7 @@ public fn sleep_secs(secs: Int) -> Sleep {
 /// Unlike `sleep` which is relative, `sleep_until` takes an absolute
 /// monotonic instant. Useful for scheduling at precise times.
 public type SleepUntil is {
-    deadline: Instant,
+    public deadline: Instant,
 };
 
 implement SleepUntil {
@@ -178,9 +178,9 @@ public fn sleep_until(deadline: Instant) -> SleepUntil {
 /// ```
 public type TimerInterval is {
     /// Period between ticks
-    period: Duration,
+    public period: Duration,
     /// Next deadline
-    next_tick: Maybe<Instant>,
+    public next_tick: Maybe<Instant>,
 };
 
 implement TimerInterval {
@@ -259,9 +259,9 @@ implement TimerInterval {
 /// let result = delayed.await; // waits 1s before starting
 /// ```
 public type Delay<F: Future> is {
-    sleep: Sleep,
-    future: F,
-    sleep_done: Bool,
+    public sleep: Sleep,
+    public future: F,
+    public sleep_done: Bool,
 };
 
 implement<F: Future> Delay<F> {
@@ -403,8 +403,8 @@ public fn timeout_ms<F: Future>(ms: Int, future: F) -> Timeout<F> {
 /// After each trigger, waits for `delay` without another trigger before firing.
 /// Useful for input handling, search-as-you-type, window resize, etc.
 public type Debounce is {
-    delay: Duration,
-    deadline: Maybe<Instant>,
+    public delay: Duration,
+    public deadline: Maybe<Instant>,
 };
 
 implement Debounce {
@@ -460,8 +460,8 @@ implement Debounce {
 /// Allows at most one operation per `interval`.
 /// Unlike debounce, the first call goes through immediately.
 public type Throttle is {
-    interval: Duration,
-    last_allowed: Maybe<Instant>,
+    public interval: Duration,
+    public last_allowed: Maybe<Instant>,
 };
 
 implement Throttle {
