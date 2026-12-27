@@ -186,6 +186,44 @@ fn slice_receiver_binders_survive_source_wire_and_archive_body_merge() {
 }
 
 #[test]
+fn anonymous_output_keeps_the_declaring_file_of_a_slice_catalogue() {
+    use verum_vbc::{VbcError, codegen::ItemFailurePolicy};
+
+    let api = Parser::new(SLICE).parse_module().expect("slice source");
+    let other = Parser::new("module other;")
+        .parse_module()
+        .expect("sibling");
+    let units = [&api, &other];
+    let mut compiler = VbcCodegen::with_config(CodegenConfig::new(""));
+    compiler.initialize();
+    compiler.collect_unit_declarations(&units).unwrap();
+    compiler
+        .compile_unit_items(&units, ItemFailurePolicy::Strict)
+        .unwrap();
+    let source = compiler.finalize_module().expect("anonymous output");
+    for mut module in [source.clone(), wire(&source)] {
+        assert!(module.name.is_empty());
+        let parent = method(&module).parent_type.expect("slice method owner");
+        let index = module.type_index_by_id(parent).expect("slice catalogue");
+        let catalogue = &module.types[index];
+        assert_eq!(catalogue.structural_method_kind(), Some(TypeKind::Slice));
+        let owner = catalogue.origin_module.expect("explicit catalogue origin");
+        assert_eq!(module.get_string(owner), Some("api"));
+        execute(module.clone());
+
+        // The method's own signature cannot substitute for the missing
+        // catalogue origin when the output has no name to inherit.
+        module.types[index].origin_module = None;
+        let error = verum_vbc::serialize::serialize_module(&module)
+            .expect_err("reject a catalogue with no source module");
+        let VbcError::Serialization(message) = error else {
+            panic!("unexpected error: {error}");
+        };
+        assert_eq!(message, "declaration has no source module");
+    }
+}
+
+#[test]
 fn fixed_array_receiver_retains_its_exact_element_and_extent() {
     verify_roundtrips(
         r#"

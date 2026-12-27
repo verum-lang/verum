@@ -13574,6 +13574,9 @@ impl VbcCodegen {
         td.id = type_id;
         td.name = name_sid;
         td.kind = kind;
+        // This catalogue has no named type declaration. Its first impl
+        // supplies the source scope, even in an anonymous linked image.
+        td.origin_module = self.current_origin_module_sid();
         for g in impl_decl.generics.iter() {
             if let verum_ast::ty::GenericParamKind::Type { name, .. } = &g.kind {
                 let pname = StringId(self.ctx.intern_string_raw(name.name.as_str()));
