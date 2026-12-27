@@ -1,8 +1,88 @@
 # Decision record for lowering VBC to executable regions
 
-This is a proposed migration. The paired admission experiment is implemented.
-The region compiler, common admission and reclamation design below are work
-to be qualified. The reference dispatch loop remains the semantic oracle.
+The reference dispatch loop remains the semantic oracle. The migration
+below has a working subset. The following boundaries describe which
+proofs the current interpreter consumes and where it still needs dispatch.
+
+## Implemented boundaries
+
+* [Admission](../../crates/verum_vbc/src/interpreter/image.rs) (T6533).
+  A linked module passes version, declaration and executable validation.
+  For each retained structured body, relocate its branches, encode it
+  into reusable scratch storage and compare every byte with its own
+  range. Discard the redundant view. Cache replay still checks its wire
+  schema separately. Both producers now grant the same kind of execution
+  evidence only for the original function range. Synthetic wrappers get
+  context slots but no inherited evidence. A failed entry or constructor
+  leaves no candidate for publication. An arbitrary embedded module gets
+  no such evidence.
+* [Library loading](../../crates/verum_compiler/src/archive_ctx_loader/retention_index.rs)
+  (T6535). Index immutable declarations once per decoded member within
+  one load. Rebind aliases and recompute the worklist on every extension.
+  A newly visible direct declaration can shadow an earlier alias. Function
+  IDs remain local to their archive member. Compare the retained rows at
+  **each** frontier with `VERUM_RETENTION_TRACE_DIR` pointing at an empty
+  directory. The trace adds I/O and must be disabled for timings.
+* [Scalar regions](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/scalar_leaf/region.rs)
+  (T6534). Versioned integer lanes support bounded diamonds and one level
+  of direct calls. The evaluator prepares all destinations and generation
+  changes before writing any of them. A declined region leaves the original
+  PC and budget intact. Success leaves the original return to dispatch.
+  Indexed reads followed by floating-point expressions have a different
+  exit contract. When the continuation declines after the read prefix,
+  the prefix survives and the first remaining operation runs normally.
+* [Temporary sums](../../crates/verum_vbc/src/interpreter/transient/consumer.rs)
+  (T6369). Last use covers multiple private projections and checks the
+  actual selected target before using an ordinary call as evidence.
+  An observed alias, cleanup obligation or unknown target retains the
+  owner. Source-level destruction and physical retirement remain separate.
+
+### Which regions matter
+
+On the eight-module input below, two orders of replay of **the same**
+checked image on macOS arm64 gave the following entry CPU times. The
+probes used optimized VM code and excluded CLI startup and image decode.
+These small samples locate work and do not qualify a release.
+
+| Entry | Previous VM | Combined changes | Logical instructions |
+| --- | ---: | ---: | ---: |
+| Scientific, 10,000 states | 6,854 ms | 7,023 ms | 555,047,650 |
+| Generated 96 modules, direct calls | 3,380 ms | 698 ms | 381,361,166 |
+| Same expressions in the callers | 2,781 ms | 743 ms | 343,612,430 |
+
+The first entry left 101,401,525 bytes registered, down from 141,780,125.
+The difference is exactly 1,009,465 fewer 40-byte objects. This is a heap
+accounting measurement. On a second call without recreating the VM,
+the two totals grew to 202,800,685 and 283,558,085 bytes respectively.
+The remaining growth of 101,399,160 bytes per second invocation is an
+open issue. The counters alone cannot classify objects as unreachable.
+
+The application issues 10,562,699 iterator steps. Together with the
+receiver binding and tag, branch and payload consumers these account for
+236,768,077 logical operations. Another 133,770,000 occur in a repeated
+39-operation indexed floating-point block. Logical coverage and elapsed
+time require separate measurements. A pure integer region misses both.
+
+The next region boundary needs two distinct recovery points. Before a
+cursor update, recheck the selected method, actual receiver place and
+write permission. Decline without mutation if any check fails. After
+the store, continue at the next instruction with the original payload
+and precise cleanup state. Never replay the store. For the indexed block,
+carry only versions live on the back edge and materialize observable
+registers at every exit. Keep publication, retirement and generation
+changes for any slot visible via a reference. A borrowed storage pointer
+cannot cross an allocation, mutation, poll or unproven call.
+
+An offline upper bound is useful for deciding whether to widen the region.
+In a straight section, version each destination. Count a version as a
+candidate only if overwritten or retired before the next observer. Keep
+all versions read within the section as inputs to the subsequent operations.
+On this trace, 117,564,679 of 358,440,127 writes met that conditional test.
+They all had readers. Existing indexed and floating-point regions already
+cover shapes accounting for up to 88,847,822 of those writes, assuming
+every runtime guard succeeds. The trace lacks guard outcomes and 202 steps
+have no recorded PC. Use runtime counters for committed regions and their
+side exits before attributing further savings to this estimate.
 
 ## What a change has to explain
 
