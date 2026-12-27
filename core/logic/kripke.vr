@@ -58,14 +58,14 @@ mount core.collections.graph.{Edge};
 // =============================================================================
 
 /// A world in a Kripke frame.
-public type World is { id: Text };
+public type World is { public id: Text };
 
 public fn world(id: Text) -> World {
     World { id }
 }
 
 /// An accessibility edge `from → to`.
-public type KripkeEdge is { from: World, to: World };
+public type KripkeEdge is { public from: World, public to: World };
 
 public fn edge(from: World, to: World) -> KripkeEdge {
     KripkeEdge { from, to }
@@ -73,8 +73,8 @@ public fn edge(from: World, to: World) -> KripkeEdge {
 
 /// A Kripke frame: worlds + accessibility edges.
 public type KripkeFrame is {
-    worlds: List<World>,
-    edges: List<KripkeEdge>,
+    public worlds: List<World>,
+    public edges: List<KripkeEdge>,
 };
 
 public fn frame(worlds: List<World>, edges: List<KripkeEdge>) -> KripkeFrame {
@@ -170,9 +170,9 @@ public fn kripke_out_edges(f: &KripkeFrame, w: &World) -> List<core.collections.
 /// A single fact: atom `name` holds at world `world` with value
 /// `truth`.
 public type WorldFact is {
-    world_id: Text,
-    atom: Text,
-    truth: Bool,
+    public world_id: Text,
+    public atom: Text,
+    public truth: Bool,
 };
 
 /// Assign an atom a truth value at a world.
@@ -181,7 +181,7 @@ public fn world_fact(w: &World, atom: Text, truth: Bool) -> WorldFact {
 }
 
 /// Truth-value assignment per (world, atom) pair.
-public type Valuation is { facts: List<WorldFact> };
+public type Valuation is { public facts: List<WorldFact> };
 
 public fn valuation(facts: List<WorldFact>) -> Valuation {
     Valuation { facts }
@@ -209,15 +209,15 @@ public fn lookup(v: &Valuation, w: &World, atom: &Text) -> Bool {
 public type ModalForm is
     | True
     | False
-    | Atom { name: Text }
-    | Not { inner: Heap<ModalForm> }
-    | And { left: Heap<ModalForm>, right: Heap<ModalForm> }
-    | Or { left: Heap<ModalForm>, right: Heap<ModalForm> }
-    | Implies { left: Heap<ModalForm>, right: Heap<ModalForm> }
+    | Atom { public name: Text }
+    | Not { public inner: Heap<ModalForm> }
+    | And { public left: Heap<ModalForm>, public right: Heap<ModalForm> }
+    | Or { public left: Heap<ModalForm>, public right: Heap<ModalForm> }
+    | Implies { public left: Heap<ModalForm>, public right: Heap<ModalForm> }
     /// `□φ` — necessity (holds at every accessible world).
-    | Box { inner: Heap<ModalForm> }
+    | Box { public inner: Heap<ModalForm> }
     /// `◇φ` — possibility (holds at some accessible world).
-    | Diamond { inner: Heap<ModalForm> };
+    | Diamond { public inner: Heap<ModalForm> };
 
 public fn modal_atom(name: Text) -> ModalForm {
     ModalForm.Atom { name }

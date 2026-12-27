@@ -129,11 +129,11 @@ mount core.logic.linear.{LinForm};
 /// expression-shaped value.
 public type HeapPredicate is
     | Emp
-    | PointsTo { addr: Text, value: Text }
-    | Sep { lhs: Heap<HeapPredicate>, rhs: Heap<HeapPredicate> }
-    | And { lhs: Heap<HeapPredicate>, rhs: Heap<HeapPredicate> }
-    | Pure { prop: Text }
-    | Named { name: Text, args: Text };
+    | PointsTo { public addr: Text, public value: Text }
+    | Sep { public lhs: Heap<HeapPredicate>, public rhs: Heap<HeapPredicate> }
+    | And { public lhs: Heap<HeapPredicate>, public rhs: Heap<HeapPredicate> }
+    | Pure { public prop: Text }
+    | Named { public name: Text, public args: Text };
 
 // =============================================================================
 // 2. Smart constructors — the user-facing surface
@@ -231,9 +231,9 @@ public fn is_separating_conjunction(p: HeapPredicate) -> Bool {
 /// Construct a triple with [`hoare`]. The command is a textual description.
 /// Constructing this value does not execute the command or prove the triple.
 public type HoareTriple is {
-    pre: HeapPredicate,
-    command: Text,
-    post: HeapPredicate,
+    public pre: HeapPredicate,
+    public command: Text,
+    public post: HeapPredicate,
 };
 
 /// Construct a Hoare triple. The smart constructor: the .vr-side
