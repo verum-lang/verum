@@ -1,0 +1,303 @@
+//! Differential checks at real byte offsets. Include dead temporaries, their
+//! generations, the current wire PC and exact cancellation/budget charges.
+use super::*;
+use crate::{
+    FunctionDescriptor, Instruction as I,
+    bytecode::{decode_instruction, encode_instructions_with_fixup},
+    instruction::{BinaryFloatOp, BinaryIntOp, CompareOp},
+    interpreter::{
+        Interpreter, InterpreterConfig, InterpreterImage,
+        dispatch_table::{DISPATCH_TABLE, DispatchResult, validate_frame_parameter_convention},
+    },
+    serialize::serialize_module,
+};
+
+const SLOTS: u16 = 8;
+const ID: FunctionId = FunctionId(0);
+const STEPS: u64 = 11;
+
+fn body(op: BinaryIntOp) -> List<I> {
+    vec![
+        I::LoadK {
+            dst: Reg(6),
+            const_id: 0,
+        },
+        I::CmpI {
+            op: CompareOp::Lt,
+            dst: Reg(5),
+            a: Reg(0),
+            b: Reg(6),
+        },
+        I::DropTyped {
+            src: Reg(6),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        },
+        I::JmpNot {
+            cond: Reg(5),
+            offset: 8,
+        },
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(2),
+        },
+        I::Mov {
+            dst: Reg(2),
+            src: Reg(3),
+        },
+        I::Mov {
+            dst: Reg(3),
+            src: Reg(4),
+        },
+        I::BinaryF {
+            op: BinaryFloatOp::Sub,
+            dst: Reg(1),
+            a: Reg(1),
+            b: Reg(3),
+        },
+        I::LoadI {
+            dst: Reg(6),
+            value: 1,
+        },
+        I::BinaryI {
+            op,
+            dst: Reg(0),
+            a: Reg(0),
+            b: Reg(6),
+        },
+        I::Jmp { offset: -10 },
+        I::Ret { value: Reg(1) },
+    ]
+    .into()
+}
+
+fn frame(sequence: &[I], limit: i64) -> (Interpreter, usize, usize) {
+    let mut m = VbcModule::new("loop_region".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("step"));
+    f.id = ID;
+    f.register_count = SLOTS;
+    f.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    m.add_constant(Constant::Int(limit));
+    encode_instructions_with_fixup(sequence, &mut m.bytecode);
+    f.bytecode_length = m.bytecode.len() as u32;
+    m.add_function(f);
+    m.header.function_table_count = 1;
+    let mut end = 0;
+    for _ in 0..sequence.len() - 2 {
+        decode_instruction(&m.bytecode, &mut end).unwrap();
+    }
+    let branch = end;
+    decode_instruction(&m.bytecode, &mut end).unwrap();
+    let mut vm = InterpreterImage::decode(&serialize_module(&m).unwrap())
+        .unwrap()
+        .instantiate(InterpreterConfig::default())
+        .unwrap();
+    let s = &mut vm.state;
+    assert!(!s.transient.enter(0, &s.module));
+    s.call_stack.push_frame(ID, SLOTS, 0, Reg(0)).unwrap();
+    s.registers.push_frame(SLOTS);
+    validate_frame_parameter_convention(s).unwrap();
+    s.config.count_instructions = false;
+    s.set_pc(0);
+    s.global_instruction_count = 1;
+    s.set_reg(Reg(0), Value::from_i64(0));
+    for (r, n) in [(1, -0.0), (2, 1.25), (3, -2.5)] {
+        s.set_reg(Reg(r), Value::from_f64(n));
+    }
+    (vm, branch, end)
+}
+
+fn snapshot(s: &InterpreterState) -> (u32, u64, List<(u64, (u32, u16))>) {
+    (
+        s.pc(),
+        s.global_instruction_count,
+        (0..SLOTS)
+            .map(|r| {
+                (
+                    s.get_reg(Reg(r)).to_bits(),
+                    s.registers.get_generation_epoch(u32::from(r)),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn ordinary(s: &mut InterpreterState, steps: u64) {
+    for _ in 0..steps {
+        let op = s.module.bytecode[s.pc() as usize];
+        s.global_instruction_count += 1;
+        s.set_pc(s.pc() + 1);
+        assert!(matches!(
+            DISPATCH_TABLE[usize::from(op)](s),
+            Ok(DispatchResult::Continue)
+        ));
+    }
+}
+
+#[test]
+fn complete_rounds_match_handlers_even_with_aliases_and_drop_redefinitions() {
+    for bound in [0, 1, 2, 3, 1000] {
+        let (mut vm, branch, _) = frame(&body(BinaryIntOp::Add), bound);
+        let (mut oracle, _, _) = frame(&body(BinaryIntOp::Add), bound);
+        let s = &mut vm.state;
+        let image = s.module.clone();
+        s.set_pc(branch as u32);
+        assert!(super::super::run(s, &image.bytecode, branch));
+        ordinary(
+            &mut oracle.state,
+            (bound as u64).min((POLL_MASK - 1) / STEPS) * STEPS,
+        );
+        assert_eq!(snapshot(s), snapshot(&oracle.state));
+    }
+}
+
+#[test]
+fn budget_and_poll_leave_partial_round_at_header() {
+    let (mut vm, _, end) = frame(&body(BinaryIntOp::Add), 1000);
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    for (count, max, rounds) in [
+        (1, 11, 0),
+        (1, 12, 1),
+        (1, 22, 1),
+        (222, 0, 3),
+        (245, 0, 0),
+        (255, 0, 0),
+    ] {
+        s.global_instruction_count = count;
+        s.config.max_instructions = max;
+        let before = s.get_reg(Reg(0)).as_i64();
+        repeat(s, &image.bytecode, 0, end);
+        assert_eq!(s.global_instruction_count, count + rounds * STEPS);
+        assert_eq!(s.get_reg(Reg(0)).as_i64(), before + rounds as i64);
+        assert_eq!(s.pc(), 0);
+    }
+}
+
+#[test]
+fn failure_after_success_does_not_publish_half_of_the_next_round() {
+    let mut seq = body(BinaryIntOp::Mul);
+    seq[8] = I::LoadI {
+        dst: Reg(6),
+        value: 2,
+    };
+    let (mut vm, _, end) = frame(&seq, MAX_SMALL_INT);
+    let (mut oracle, _, _) = frame(&seq, MAX_SMALL_INT);
+    for s in [&mut vm.state, &mut oracle.state] {
+        s.set_reg(Reg(0), Value::from_i64(1 << 45));
+    }
+    let image = vm.state.module.clone();
+    repeat(&mut vm.state, &image.bytecode, 0, end).unwrap();
+    ordinary(&mut oracle.state, STEPS);
+    assert_eq!(snapshot(&vm.state), snapshot(&oracle.state));
+}
+
+#[test]
+fn dynamic_guards_and_foreign_code_cannot_consume_state() {
+    let (mut vm, _, end) = frame(&body(BinaryIntOp::Add), 9);
+    let s = &mut vm.state;
+    let m = s.module.clone();
+    let before = snapshot(s);
+    assert!(repeat(s, &m.bytecode.to_vec(), 0, end).is_none());
+    s.config.count_instructions = true;
+    assert!(repeat(s, &m.bytecode, 0, end).is_none());
+    s.config.count_instructions = false;
+    s.config.typed_copy_limits.max_work = 0;
+    assert!(repeat(s, &m.bytecode, 0, end).is_none());
+    assert_eq!(before, snapshot(s));
+    for offset in 0..end {
+        assert!(prepare(&m, &m.bytecode, 0, offset, SLOTS).is_none());
+    }
+    assert!(prepare(&m, &m.bytecode, 0, end, 2).is_none());
+}
+
+#[test]
+fn modulo_by_zero_after_a_swap_preserves_the_last_complete_round() {
+    // The Euclidean step sends one version into the next header's divisor.
+    // Probe a second round with divisor zero. Ordinary dispatch owns the
+    // exception, and every swap and retirement up to the fault remains due.
+    let mut seq = body(BinaryIntOp::Mod);
+    seq[8] = I::Mov {
+        dst: Reg(6),
+        src: Reg(0),
+    };
+    let (mut vm, _, end) = frame(&seq, 19);
+    let (mut oracle, _, _) = frame(&seq, 19);
+    for s in [&mut vm.state, &mut oracle.state] {
+        s.set_reg(Reg(0), Value::from_i64(-3));
+    }
+    let image = vm.state.module.clone();
+    repeat(&mut vm.state, &image.bytecode, 0, end).unwrap();
+    ordinary(&mut oracle.state, STEPS);
+    assert_eq!(snapshot(&vm.state), snapshot(&oracle.state));
+    assert_eq!(vm.state.get_reg(Reg(0)).as_i64(), 0);
+    let before = snapshot(&vm.state);
+    repeat(&mut vm.state, &image.bytecode, 0, end).unwrap();
+    assert_eq!(snapshot(&vm.state), before);
+}
+
+#[test]
+fn a_prepared_plan_cannot_bypass_live_literals_or_observers() {
+    let (mut vm, _, end) = frame(&body(BinaryIntOp::Add), 100);
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    s.config.max_instructions = STEPS + 1;
+    repeat(s, &image.bytecode, 0, end).unwrap();
+    assert_eq!(s.get_reg(Reg(0)).as_i64(), 1);
+    s.config.max_instructions = 0;
+    let before = snapshot(s);
+    s.literal_cache.resize(1, None);
+    s.literal_cache[0] = Some(Value::from_i64(1));
+    assert!(repeat(s, &image.bytecode, 0, end).is_none());
+    s.literal_cache[0] = None;
+    s.grad_recording = true;
+    assert!(repeat(s, &image.bytecode, 0, end).is_none());
+    s.grad_recording = false;
+    s.task_may_suspend = true;
+    assert!(repeat(s, &image.bytecode, 0, end).is_none());
+    assert_eq!(before, snapshot(s));
+}
+
+#[test]
+fn scalar_prefix_then_backedge_preserves_repeated_retirements_and_inverted_exit() {
+    let mut seq = body(BinaryIntOp::Add);
+    seq[1] = I::CmpI {
+        op: CompareOp::Ge,
+        dst: Reg(5),
+        a: Reg(0),
+        b: Reg(6),
+    };
+    seq[3] = I::JmpIf {
+        cond: Reg(5),
+        offset: 10,
+    };
+    seq.insert(8, seq[8].clone());
+    seq.insert(9, seq[2].clone());
+    seq[12] = I::Jmp { offset: -12 };
+    let (mut vm, _, _) = frame(&seq, 4);
+    let (mut oracle, _, _) = frame(&seq, 4);
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    let mut pc = 0;
+    for _ in 0..10 {
+        decode_instruction(&image.bytecode, &mut pc).unwrap();
+    }
+    s.set_pc(pc as u32);
+    oracle.state.set_pc(pc as u32);
+    oracle.state.global_instruction_count = 0;
+    ordinary(&mut oracle.state, 3 + 3 * 13);
+    assert!(super::super::run(s, &image.bytecode, pc));
+    assert_eq!(snapshot(s), snapshot(&oracle.state));
+}
+
+#[test]
+fn standalone_forward_jump_is_charged_once_and_never_opens_a_cycle() {
+    let mut seq = body(BinaryIntOp::Add);
+    seq[0] = I::Jmp { offset: 11 };
+    let (mut vm, _, end) = frame(&seq, 11);
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    assert!(super::super::run(s, &image.bytecode, 0));
+    assert_eq!(s.pc() as usize, end);
+    assert_eq!(s.global_instruction_count, 1);
+    assert!(s.transient.numeric_loops.sites.is_empty());
+}

@@ -55,7 +55,7 @@ struct Plan {
 struct Window {
     copies: [Reg; 4],
     count: u8,
-    retire_after: Maybe<u8>,
+    retirement: Maybe<Reg>,
     condition: Reg,
     projection: Maybe<Reg>,
     producer_slots: u16,
@@ -65,6 +65,7 @@ struct Window {
 pub(super) struct Candidate {
     site: Site,
     plan: Plan,
+    payload: Maybe<Value>,
     due: u64,
     base: u32,
 }
@@ -158,6 +159,7 @@ pub(super) struct Sites {
     pub(super) leaves: super::dispatch_table::handlers::scalar_leaf::Cache,
     pub(super) iterations: super::dispatch_table::handlers::iteration::Cache,
     pub(super) indexed_reads: super::dispatch_table::handlers::scalar_run::ReadCache,
+    pub(super) numeric_loops: super::dispatch_table::handlers::scalar_run::LoopCache,
     pub(super) float_regions: super::dispatch_table::handlers::scalar_run::FloatCache,
     pub(super) growth: Maybe<super::dispatch_table::handlers::memory_collections::Growth>,
     pub(super) local_lists: super::dispatch_table::handlers::memory_collections::Locals,
@@ -170,6 +172,7 @@ impl Sites {
         self.leaves = Default::default();
         self.iterations = Default::default();
         self.indexed_reads = Default::default();
+        self.numeric_loops = Default::default();
         self.float_regions = Default::default();
         self.local_lists = Default::default();
         self.module = Arc::downgrade(module);
@@ -264,6 +267,7 @@ pub(super) fn prepare(
     owner: TypeId,
     tag: u32,
     arity: u32,
+    read: impl FnOnce(&InterpreterState, Reg) -> Value,
 ) -> Maybe<Candidate> {
     if arity > 1 || !eligible(state) {
         return None;
@@ -299,18 +303,24 @@ pub(super) fn prepare(
     {
         return None;
     }
-    if let Some(src) = plan.payload {
+    // The producer may still hold the latest version in a private scalar
+    // binding. Use the same value for admission and for the caller's read.
+    let payload = if let Some(src) = plan.payload {
         if src.0 >= frame.reg_count {
             return None;
         }
-        let value = state.get_reg(src);
+        let value = read(state, src);
         if !(value.is_int() || value.is_bool() || value.is_float() || value.is_unit()) {
             return None;
         }
-    }
+        Some(value)
+    } else {
+        None
+    };
     Some(Candidate {
         site: key,
         plan,
+        payload,
         due: state.global_instruction_count.checked_add(plan.distance)?,
         base: parent.reg_base,
     })
@@ -323,6 +333,7 @@ pub(super) fn produced(state: &mut InterpreterState, object: &Object, candidate:
         plan,
         due,
         base,
+        ..
     }) = candidate
     else {
         return;
@@ -349,7 +360,7 @@ pub(super) struct Committed {
     pub bits: Value,
     pub copies: [Reg; 4],
     pub count: u8,
-    pub retirement: Maybe<(u8, Reg)>,
+    pub retirement: Maybe<Reg>,
     pub condition: Reg,
     pub projection: Maybe<(Reg, Value)>,
     pub end: u32,
@@ -372,7 +383,7 @@ impl Candidate {
             || state.hessian_input.is_some()
             || state.task_may_suspend
             || state.turn_yielded
-            || (w.retire_after.is_some() && state.config.typed_copy_limits.max_work == 0)
+            || (w.retirement.is_some() && state.config.typed_copy_limits.max_work == 0)
             || env_flags::dispatch_trace_mask() != 0
             || env_flags::is_set(Flag::TrapSelfref)
             || env_flags::is_set(Flag::TraceMatchtag)
@@ -402,15 +413,9 @@ impl Candidate {
         {
             return None;
         }
-        let projection = match (self.plan.payload, w.projection) {
+        let projection = match (self.payload, w.projection) {
             (None, None) => None,
-            (Some(src), Some(dst)) => {
-                let value = state.get_reg(src);
-                if !value.is_inline_int() {
-                    return None;
-                }
-                Some((dst, value))
-            }
+            (Some(value), Some(dst)) if value.is_inline_int() => Some((dst, value)),
             _ => return None,
         };
         let bits = state.heap.transient_variant(self.site.arity, |addr| {
@@ -423,7 +428,7 @@ impl Candidate {
             bits,
             copies: w.copies,
             count: w.count,
-            retirement: w.retire_after.zip(self.plan.payload),
+            retirement: w.retirement,
             condition: w.condition,
             projection,
             end: self.plan.after_use,
@@ -627,13 +632,15 @@ fn prove(module: &VbcModule, site: Site) -> Maybe<Plan> {
                 && matches!(ty, TypeId::INT | TypeId::BOOL | TypeId::F64 | TypeId::UNIT) =>
             {
                 window = window.and_then(|mut w| {
-                    if w.retire_after.is_some()
+                    if w.retirement.is_some()
                         || ty != TypeId::INT
                         || !drop_plan::has_trivial_cleanup(&TypeRef::Concrete(ty))
                     {
                         return None;
                     }
-                    w.retire_after = Some(w.count);
+                    // SetVariantData and all moves exclude this register.
+                    // The retirement commutes with the private copies.
+                    w.retirement = Some(src);
                     Some(w)
                 });
             }

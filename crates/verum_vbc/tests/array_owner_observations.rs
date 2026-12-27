@@ -5,13 +5,15 @@ use verum_common::List;
 use verum_vbc::{
     FunctionDescriptor, FunctionId, Instruction as I, Reg, TypeId, TypeRef, Value, VbcModule,
     bytecode::encode_instructions_with_fixup,
-    instruction::{CompareOp, MemSubOpcode as Mem, UnaryIntOp},
+    instruction::{CompareOp, MemSubOpcode as Mem, RegRange, UnaryIntOp},
     interpreter::{
         CbgrTarget, CbgrViolationKind, DebugControl, DebugRunOutcome, Interpreter,
         InterpreterConfig, InterpreterError, InterpreterImage, OBJECT_HEADER_SIZE,
         dispatch_loop_debug, dispatch_loop_table,
     },
+    module::ParamDescriptor,
     serialize::serialize_module,
+    types::{CbgrTier, Mutability},
 };
 
 const ID: FunctionId = FunctionId(0);
@@ -36,7 +38,11 @@ fn machines_with_registers(ops: &[I], result: TypeId, registers: u16) -> [Interp
     f.return_type = TypeRef::Concrete(result);
     f.bytecode_length = encode_instructions_with_fixup(ops, &mut m.bytecode) as u32;
     m.add_function(f);
-    m.header.function_table_count = 1;
+    module_machines(m)
+}
+
+fn module_machines(mut m: VbcModule) -> [Interpreter; 3] {
+    m.header.function_table_count = m.functions.len() as u32;
     let wire = serialize_module(&m).unwrap();
     [
         // Assembly validates operands, but only the two image paths below
@@ -593,6 +599,302 @@ fn fixed_ints() -> TypeRef {
     TypeRef::Array {
         element: Box::new(TypeRef::Concrete(TypeId::INT)),
         length: 49,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BorrowUse {
+    Read,
+    NestedArray,
+    CalleeAlias,
+    CallerAlias,
+    Handler,
+    ImplicitOperand,
+    LaterAddress,
+}
+
+fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
+    let mut module = VbcModule::new("loans".into());
+    let mut owner = FunctionDescriptor::new(module.intern_string("fill"));
+    owner.id = ID;
+    owner.return_type = TypeRef::Concrete(TypeId::INT);
+    owner.register_count = 11;
+    let mut ops = List::from(vec![
+        I::LoadI {
+            dst: Reg(8),
+            value: 0,
+        },
+        I::LoadI {
+            dst: Reg(9),
+            value: 3,
+        },
+    ]);
+    let start = ops.len();
+    let mut fill = repeat_ops(49, 0);
+    fill.truncate(11);
+    ops.extend(fill);
+    let method = if usage == BorrowUse::ImplicitOperand {
+        "min"
+    } else {
+        "to_f64"
+    };
+    ops.extend([
+        I::Mov {
+            dst: Reg(5),
+            src: ARRAY,
+        },
+        I::LoadI {
+            dst: Reg(3),
+            value: 0,
+        },
+        I::SetE {
+            arr: Reg(5),
+            idx: Reg(3),
+            value: Reg(8),
+        },
+    ]);
+    if usage == BorrowUse::Handler {
+        // Cover the loan and its call with an exceptional edge. Even a
+        // successful call must use the conservative lifetime in this frame.
+        ops.push(I::TryBegin { handler_offset: 5 });
+    }
+    ops.extend([
+        I::Ref {
+            dst: Reg(6),
+            src: Reg(5),
+        },
+        I::Mov {
+            dst: Reg(7),
+            src: Reg(6),
+        },
+        I::Call {
+            dst: Reg(6),
+            func_id: 1,
+            args: RegRange::new(Reg(7), 1),
+        },
+    ]);
+    if usage == BorrowUse::Handler {
+        ops.push(I::TryEnd);
+    }
+    ops.extend([
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(6),
+        },
+        // A zero-argument method can still read the first argument slot.
+        // A second, proved numeric dispatch must not reinstate a lost grant.
+        I::CallM {
+            dst: Reg(10),
+            receiver: Reg(4),
+            method_id: module.intern_string(method).0,
+            args: RegRange::new(Reg(2), 0),
+        },
+        I::CallM {
+            dst: Reg(10),
+            receiver: Reg(10),
+            method_id: module.intern_string("abs").0,
+            args: RegRange::default(),
+        },
+    ]);
+    if usage == BorrowUse::CallerAlias {
+        ops.push(I::Mov {
+            dst: Reg(10),
+            src: Reg(7),
+        });
+    }
+    ops.push(I::DropTyped {
+        src: Reg(5),
+        type_ref: fixed_ints(),
+    });
+    if usage == BorrowUse::LaterAddress {
+        ops.push(I::GetF {
+            dst: Reg(10),
+            obj: ARRAY,
+            field_idx: 2,
+        });
+    }
+    ops.extend([
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: Reg(8),
+            src: Reg(8),
+        },
+        I::CmpI {
+            op: CompareOp::Lt,
+            dst: Reg(4),
+            a: Reg(8),
+            b: Reg(9),
+        },
+    ]);
+    ops.push(I::JmpIf {
+        cond: Reg(4),
+        offset: start as i32 - ops.len() as i32,
+    });
+    ops.push(I::Ret {
+        value: if usage == BorrowUse::LaterAddress {
+            Reg(10)
+        } else {
+            Reg(6)
+        },
+    });
+    owner.bytecode_length = encode_instructions_with_fixup(&ops, &mut module.bytecode) as u32;
+    module.add_function(owner);
+
+    let mut reader = FunctionDescriptor::new(module.intern_string("first"));
+    reader.id = FunctionId(1);
+    reader.register_count = 9;
+    reader.params.push(ParamDescriptor {
+        name: module.intern_string("input"),
+        type_ref: TypeRef::reference(fixed_ints(), Mutability::Immutable, CbgrTier::Tier0),
+        ..Default::default()
+    });
+    if usage == BorrowUse::NestedArray {
+        // An erased array ABI can still carry a declaration-owned borrow.
+        reader.semantic_params = Some(List::from(vec![Some(reader.params[0].type_ref.clone())]));
+        reader.params[0].type_ref = fixed_ints();
+    }
+    reader.return_type = TypeRef::Concrete(TypeId::INT);
+    let mut read = List::from(vec![
+        I::LoadI {
+            dst: Reg(7),
+            value: 0,
+        },
+        I::GetE {
+            dst: Reg(8),
+            arr: Reg(0),
+            idx: Reg(7),
+        },
+    ]);
+    if usage == BorrowUse::NestedArray {
+        let mut nested = private_array([]);
+        // The repeat bound must not overwrite the borrowed parameter.
+        nested[0] = I::LoadI {
+            dst: Reg(6),
+            value: 49,
+        };
+        nested[5] = I::CmpI {
+            op: CompareOp::Lt,
+            dst: Reg(4),
+            a: Reg(3),
+            b: Reg(6),
+        };
+        nested.pop();
+        read.extend(nested);
+    }
+    if usage == BorrowUse::CalleeAlias {
+        read.push(I::Mov {
+            dst: Reg(7),
+            src: Reg(0),
+        });
+    }
+    read.push(I::Ret { value: Reg(8) });
+    reader.bytecode_offset = module.bytecode.len() as u32;
+    encode_instructions_with_fixup(&read, &mut module.bytecode);
+    reader.bytecode_length = module.bytecode.len() as u32 - reader.bytecode_offset;
+    module.add_function(reader);
+    module_machines(module)
+}
+
+#[test]
+fn a_read_only_call_allows_retirement_at_the_next_constructor_and_exit() {
+    for usage in [BorrowUse::Read, BorrowUse::NestedArray] {
+        for (index, mut vm) in borrowed_loop(usage).into_iter().enumerate() {
+            for cold in [true, false] {
+                let before = vm.state.heap.stats().clone();
+                let live = vm.state.heap.allocated();
+                assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(2));
+                let heap = &vm.state.heap;
+                let allocated = if usage == BorrowUse::Read { 12 } else { 24 };
+                assert_eq!(heap.stats().total_allocs - before.total_allocs, allocated);
+                // A cold site lacks an ordinary direct-call witness until
+                // after the first completed invocation.
+                let freed = if index == 0 {
+                    0
+                } else {
+                    allocated - 2 * u64::from(cold)
+                };
+                assert_eq!(
+                    heap.stats().total_frees - before.total_frees,
+                    freed,
+                    "{usage:?}"
+                );
+                if index != 0 && !cold {
+                    assert_eq!(heap.allocated(), live);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn interruption_after_the_read_and_drop_revokes_the_overwrite_grant() {
+    for (index, mut vm) in borrowed_loop(BorrowUse::Read).into_iter().enumerate() {
+        let before = vm.state.heap.stats().total_frees;
+        // Two initial operations. Each pass fills the array (301), then
+        // binds, updates, calls the reader and drops (13). Three operations
+        // on the first back edge. Stop before the second back edge.
+        let limit = 2 + 2 * (301 + 13) + 3;
+        vm.state.config.max_instructions = limit;
+        assert!(matches!(
+            vm.execute_function(ID),
+            Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == limit + 1
+        ));
+        assert!(vm.state.get_reg(Reg(5)).is_unit());
+        let observed = observe_backing(&vm, 49);
+        let first = |vm: &Interpreter| {
+            let data = vm
+                .state
+                .heap
+                .get_object(observed)
+                .expect("observed backing");
+            Value::from_bits(u64::from_ne_bytes(
+                data.data_slice()[..8].try_into().unwrap(),
+            ))
+            .try_as_i64()
+        };
+        assert_eq!(first(&vm), Some(1));
+        vm.state.config.max_instructions = 0;
+        vm.state.global_instruction_count = limit;
+        assert_eq!(
+            dispatch_loop_table(&mut vm.state).unwrap().try_as_i64(),
+            Some(2)
+        );
+        assert_eq!(first(&vm), Some(1));
+        // Only the last complete pass may release its owner and backing.
+        assert_eq!(
+            vm.state.heap.stats().total_frees - before,
+            if index == 0 { 0 } else { 8 }
+        );
+    }
+}
+
+#[test]
+fn another_use_implicit_operand_or_handler_pins_each_borrowed_array() {
+    for usage in [
+        BorrowUse::CalleeAlias,
+        BorrowUse::CallerAlias,
+        BorrowUse::Handler,
+        BorrowUse::ImplicitOperand,
+        BorrowUse::LaterAddress,
+    ] {
+        for (index, mut vm) in borrowed_loop(usage).into_iter().enumerate() {
+            let before = vm.state.heap.stats().total_frees;
+            let value = vm.execute_function(ID).unwrap().try_as_i64().unwrap();
+            if usage == BorrowUse::LaterAddress {
+                let last = vm.state.heap.get_object(value as *mut u8).unwrap();
+                assert_eq!(
+                    &last.data_slice()[..8],
+                    &Value::from_i64(2).to_bits().to_ne_bytes()
+                );
+            } else {
+                assert_eq!(value, 2);
+            }
+            assert_eq!(
+                vm.state.heap.stats().total_frees - before,
+                if index == 0 { 0 } else { 6 },
+                "{usage:?}"
+            );
+        }
     }
 }
 

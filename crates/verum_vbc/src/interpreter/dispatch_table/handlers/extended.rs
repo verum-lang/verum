@@ -13,8 +13,11 @@ use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
 use super::bytecode_io::*;
-use crate::instruction::{ExtendedSubOpcode, Opcode};
+use crate::instruction::{ExtendedSubOpcode, Opcode, Reg};
+use crate::interpreter::transient;
 use crate::types::{VariantDescriptor, VariantKind};
+use crate::value::Value;
+use verum_common::Maybe;
 
 /// Execute a proven private return through its immediate last read. Only
 /// ordinary slot writes, one optional trivial drop, and the real frame exit
@@ -22,23 +25,19 @@ use crate::types::{VariantDescriptor, VariantKind};
 #[inline]
 fn finish_transient(
     state: &mut InterpreterState,
-    dst: crate::instruction::Reg,
-    window: crate::interpreter::transient::Committed,
+    dst: Reg,
+    window: transient::Committed,
 ) -> InterpreterResult<DispatchResult> {
-    use crate::value::Value;
     state.record_allocation();
     // Preserve even the bits left behind in the popped register window.
     // They name a vacant slot, never a live reference or heap object.
-    state.set_reg(dst, window.bits);
-    for i in 0..=window.count {
-        if let Some((at, src)) = window.retirement
-            && i == at
-        {
-            super::cbgr::retire_typed_slot(state, src);
-        }
-        if i < window.count {
-            state.set_reg(window.copies[i as usize], window.bits);
-        }
+    let base = state.reg_base();
+    state.registers.set(base, dst, window.bits);
+    for &copy in &window.copies[..usize::from(window.count)] {
+        state.registers.set(base, copy, window.bits);
+    }
+    if let Some(src) = window.retirement {
+        super::cbgr::retire_register(&mut state.registers, base, src);
     }
 
     // Both frames are active, no recording, pending throw, suspension or
@@ -48,12 +47,19 @@ fn finish_transient(
     if !matches!(result, DispatchResult::Continue) {
         return Ok(result);
     }
-    state.set_reg(
-        window.condition,
-        Value::from_bool(window.projection.is_none()),
-    );
+    let base = state.reg_base();
+    if window
+        .projection
+        .is_none_or(|(out, _)| out != window.condition)
+    {
+        state.registers.set(
+            base,
+            window.condition,
+            Value::from_bool(window.projection.is_none()),
+        );
+    }
     if let Some((out, value)) = window.projection {
-        state.set_reg(out, value);
+        state.registers.set(base, out, value);
     }
     state.set_pc(window.end);
     state.global_instruction_count = window.due;
@@ -64,19 +70,45 @@ fn finish_transient(
 /// materialization and retirement, including after a lowered cursor write.
 pub(super) fn make_variant_typed(
     state: &mut InterpreterState,
-    dst_reg: crate::instruction::Reg,
+    dst_reg: Reg,
     type_id: crate::types::TypeId,
     tag: u32,
     field_count: u32,
 ) -> InterpreterResult<DispatchResult> {
-    validate_make_variant_typed(&state.module, type_id, tag, field_count)?;
+    make_variant_with(
+        state,
+        dst_reg,
+        type_id,
+        tag,
+        field_count,
+        InterpreterState::get_reg,
+        |_, _| {},
+    )
+}
 
-    let candidate =
-        crate::interpreter::transient::prepare(state, dst_reg, type_id, tag, field_count);
-    if let Some(window) = candidate
+/// Read the payload from its producer. Publish the whole prefix before an
+/// error or a real allocation, and only surviving definitions before a
+/// committed private return. No user code runs between read and publish.
+#[inline]
+pub(super) fn make_variant_with(
+    state: &mut InterpreterState,
+    dst_reg: Reg,
+    type_id: crate::types::TypeId,
+    tag: u32,
+    field_count: u32,
+    read: impl FnOnce(&InterpreterState, Reg) -> Value,
+    publish: impl FnOnce(&mut InterpreterState, Maybe<&transient::Committed>),
+) -> InterpreterResult<DispatchResult> {
+    if let Err(error) = validate_make_variant_typed(&state.module, type_id, tag, field_count) {
+        publish(state, None);
+        return Err(error);
+    }
+    let candidate = transient::prepare(state, dst_reg, type_id, tag, field_count, read);
+    let window = candidate
         .as_ref()
-        .and_then(|c| c.commit(state, super::super::POLL_MASK))
-    {
+        .and_then(|c| c.commit(state, super::super::POLL_MASK));
+    publish(state, window.as_ref());
+    if let Some(window) = window {
         return finish_transient(state, dst_reg, window);
     }
     let object = super::pattern_matching::alloc_variant_into_with_type_id(
@@ -86,7 +118,7 @@ pub(super) fn make_variant_typed(
         field_count,
         type_id,
     )?;
-    crate::interpreter::transient::produced(state, &object, candidate);
+    transient::produced(state, &object, candidate);
     Ok(DispatchResult::Continue)
 }
 

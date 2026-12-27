@@ -224,47 +224,49 @@ pub(in crate::interpreter) fn direct_record(
     Some(DirectRecord { header, data })
 }
 
-/// Consume a scalar version at SetF. Reborrow at the store, after every
-/// earlier definition is visible. No address or write right is cached by
-/// the region. A miss leaves the instruction (including its error) to SetF.
-#[inline]
-pub(super) fn try_store_scalar(
-    state: &mut InterpreterState,
+/// One uninterrupted read/compute/store. The exclusive borrow prevents
+/// reentry, receiver rebinding and changes to the VM heap or generations.
+/// The read proof alone never authorizes a store.
+pub(super) struct RecordUpdate<'a> {
+    state: &'a InterpreterState,
     receiver: Value,
-    index: usize,
-    value: Value,
-) -> bool {
-    use crate::value::Capabilities;
-    let borrowed = is_cbgr_ref(&receiver);
-    if state.hessian_input.is_some()
-        || !value.is_int()
-        || (borrowed && !super::cbgr_helpers::is_cbgr_ref_mutable(receiver))
-    {
-        return false;
+    record: DirectRecord<'a>,
+}
+
+impl<'a> RecordUpdate<'a> {
+    #[inline]
+    pub(super) fn borrow(state: &'a mut InterpreterState, receiver: Value) -> Maybe<Self> {
+        let record = direct_record(state, receiver)?;
+        Some(Self { state, receiver, record })
     }
-    // direct_record admits only an owned object or one live register hop
-    // to an owned object. That hop can restrict WRITE independently of READ.
-    let Some(record) = direct_record(state, receiver) else {
-        return false;
-    };
-    if index >= record.header.size as usize / size_of::<Value>()
-        || record.header.type_id.is_list_like()
-        || matches!(record.header.type_id, TypeId::DEQUE | TypeId::ARRAY)
-        || (borrowed
-            && super::cbgr_helpers::require_reference_capability(
-                state,
-                receiver,
-                Capabilities::WRITE,
-            )
-            .is_err())
-    {
-        return false;
+
+    #[inline]
+    pub(super) fn field(&self, index: usize) -> Maybe<Value> {
+        self.record.field(index)
     }
-    // SAFETY: exclusive VM access, a fresh direct_record and WRITE above.
-    // Only the disjoint header is borrowed. The entire aligned field lies
-    // in the live payload and no callback, allocation or release intervenes.
-    unsafe { record.data.cast_mut().add(index).write(value) };
-    true
+
+    /// Consume the proof at SetF. A miss leaves both the store and any
+    /// diagnostic to the ordinary handler with all input slots published.
+    #[inline]
+    pub(super) fn try_store_scalar(self, index: usize, value: Value) -> bool {
+        let Self { state, receiver, record } = self;
+        if state.hessian_input.is_some()
+            || !value.is_int()
+            || index >= record.header.size as usize / size_of::<Value>()
+            || record.header.type_id.is_list_like()
+            || matches!(record.header.type_id, TypeId::DEQUE | TypeId::ARRAY)
+            || (is_cbgr_ref(&receiver)
+                && (!super::cbgr_helpers::is_cbgr_ref_mutable(receiver)
+                    || super::cbgr_helpers::require_reference_write(state, receiver).is_err()))
+        {
+            return false;
+        }
+        // SAFETY: borrow obtained an exclusive VM loan for the entire
+        // operation. Only the disjoint header is borrowed. WRITE is checked
+        // above for the same live receiver and the entire slot is in bounds.
+        unsafe { record.data.cast_mut().add(index).write(value) };
+        true
+    }
 }
 
 /// GetF (0x62) - Get field: dst = obj.field
@@ -2185,6 +2187,9 @@ pub(in super::super) fn handle_new_list(
         *data_ptr.add(2) = Value::from_ptr(backing.as_ptr() as *mut u8); // backing_ptr
     }
 
+    // Both fresh allocations have committed. A failed construction must
+    // leave a previous temporary in the destination untouched.
+    Locals::overwriting(state, dst);
     state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
     state.transient.growth = Growth::issue(state, dst, cap, &obj, &backing);
     Ok(DispatchResult::Continue)

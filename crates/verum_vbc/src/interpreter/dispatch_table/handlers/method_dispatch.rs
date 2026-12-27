@@ -747,7 +747,14 @@ pub(in super::super) fn handle_call_method(
             state, target, receiver, Some(slot), &plan.args, plan.dst, None,
         );
     }
-    read_method_call(state, None, None, site)
+    // A prepared integer frame above consumes just the declared operands.
+    // On a miss, require the actual selection to discharge the array guard.
+    let plain = site.is_some() && state.pending_deref_receiver.is_none()
+        && state.pending_call_witness.is_none();
+    state.transient.local_lists.begin_method(state.call_stack.depth(), plain);
+    let result = read_method_call(state, None, None, site);
+    state.transient.local_lists.end_method();
+    result
 }
 
 /// The image and PC establish the decoded operands and the exact declaration.
@@ -962,6 +969,11 @@ fn execute_method_call(
         Some(inner) => inner,
         None => state.get_reg(receiver_reg),
     };
+    if declared_receiver.is_none() && !(receiver.is_inline_int() || receiver.is_float()) {
+        // A later scalar reached through dynamic forwarding does not
+        // establish the operands of this invocation.
+        state.transient.local_lists.end_method();
+    }
 
     // #44-B: take the generic-witness sidecar staged by the preceding
     // `Extended/SetCallWitness` (if any). Attached to whichever callee
@@ -1370,6 +1382,7 @@ fn execute_method_call(
     if let Some(target) = declared_numeric
         && (target.borrows_self || !is_cbgr_ref(&receiver))
     {
+        state.transient.local_lists.selected_numeric(state.call_stack.depth());
         if let Some(watch) = watch
             && site.is_some()
             && declared_receiver.is_none()
@@ -6092,6 +6105,12 @@ pub(super) fn dispatch_primitive_method(
         }
     }
 
+    // A marked unary operation produces its entire result from the
+    // receiver. A method's declared arity alone cannot prove this.
+    let unary = |state: &mut InterpreterState, value: Value| {
+        state.transient.local_lists.selected_numeric(state.call_stack.depth());
+        value
+    };
     // Int methods
     if receiver.is_int() {
         let v = receiver.as_i64();
@@ -6101,7 +6120,7 @@ pub(super) fn dispatch_primitive_method(
             if let Some(watch) = scalar_watch {
                 crate::interpreter::transient::selected_numeric(state, watch);
             }
-            value
+            unary(state, value)
         };
         let ascii = || u8::try_from(v).ok();
         let result = match method {
@@ -6122,7 +6141,7 @@ pub(super) fn dispatch_primitive_method(
             // equivalent to the Verum-side path and skips the
             // Hasher heap allocation entirely.
             "hash_value" => Value::from_i64(hash_value_i64(v)),
-            "abs" => Value::from_i64(v.abs()),
+            "abs" => unary(state, Value::from_i64(v.abs())),
             // Negation surface — closes task #20 §A's "Int.neg not found
             // on receiver of runtime kind `Int`" defense-in-depth path.
             // The codegen fix in `compile_unary::Neg` routes primitive
@@ -6781,21 +6800,21 @@ pub(super) fn dispatch_primitive_method(
             // see `hash_value_i64` for the precompile-order gap that
             // necessitates direct dispatcher-tier monomorphisation.
             "hash_value" => Value::from_i64(fxhash_bytes(0, &v.to_le_bytes())),
-            "abs" => Value::from_f64(v.abs()),
+            "abs" => unary(state, Value::from_f64(v.abs())),
             // Negation surface — symmetric to the Int.neg intercept
             // above. Catches legacy CallM("neg") emitted by the
             // precompiled `implement Neg for Float { neg(self) {
             // neg(self) } }` body. Fresh codegen routes `-x: Float`
             // through `UnaryF{Neg}` directly via the task #20 §A fix
             // in compile_unary.
-            "neg" => Value::from_f64(-v),
-            "ceil" => Value::from_f64(v.ceil()),
-            "floor" => Value::from_f64(v.floor()),
-            "round" => Value::from_f64(v.round()),
-            "trunc" => Value::from_f64(v.trunc()),
-            "fract" => Value::from_f64(v.fract()),
-            "sqrt" => Value::from_f64(v.sqrt()),
-            "cbrt" => Value::from_f64(v.cbrt()),
+            "neg" => unary(state, Value::from_f64(-v)),
+            "ceil" => unary(state, Value::from_f64(v.ceil())),
+            "floor" => unary(state, Value::from_f64(v.floor())),
+            "round" => unary(state, Value::from_f64(v.round())),
+            "trunc" => unary(state, Value::from_f64(v.trunc())),
+            "fract" => unary(state, Value::from_f64(v.fract())),
+            "sqrt" => unary(state, Value::from_f64(v.sqrt())),
+            "cbrt" => unary(state, Value::from_f64(v.cbrt())),
             "sin" => Value::from_f64(v.sin()),
             "cos" => Value::from_f64(v.cos()),
             "tan" => Value::from_f64(v.tan()),

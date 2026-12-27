@@ -226,8 +226,13 @@ impl Step {
     }
 
     fn reads_explicitly(&self, reg: Reg) -> bool {
-        matches!(self.prefix, Prefix::Observer)
-            || self.reads.contains(&Some(reg))
+        matches!(self.prefix, Prefix::Observer) || self.operand(reg)
+    }
+
+    // A live object can cross formatting of unrelated operands. The
+    // earlier-retirement proofs above still stop at every observer.
+    fn operand(&self, reg: Reg) -> bool {
+        self.reads.contains(&Some(reg))
             || self.args.is_some_and(|range| {
                 reg.0
                     .checked_sub(range.start.0)

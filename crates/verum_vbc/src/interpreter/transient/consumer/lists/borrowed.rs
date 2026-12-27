@@ -1,0 +1,197 @@
+//! Confine one immutable array argument to an ordinary callee. Check the
+//! entire wire, including earlier slot lifetimes, back edges and handlers.
+//! No inference from the declared parameter or result type alone.
+use super::{
+    Body, FunctionId, I, InterpreterState, ListPlan, Maybe, Reg, TypeRef, VbcModule,
+    decode_instruction, direct_calls,
+};
+use crate::types::{CbgrTier, Mutability};
+
+pub(super) struct Reader {
+    pub(super) argument: Reg,
+    callee: FunctionId,
+    caller_sites: [u16; 48],
+    callee_sites: [u16; 16],
+}
+
+impl Reader {
+    pub(super) fn permitted(&self, state: &InterpreterState, caller: FunctionId) -> bool {
+        let plain = |id, sites: &[u16]| {
+            sites
+                .iter()
+                .copied()
+                .take_while(|pc| *pc != 0)
+                .all(|pc| direct_calls::Sites::reads_only_arguments(state, id, pc))
+        };
+        crate::interpreter::transient::verified_entry(state, self.callee)
+            && plain(caller, &self.caller_sites)
+            && plain(self.callee, &self.callee_sites)
+    }
+}
+
+// Every direct site must have selected a normal frame. Bound methods must
+// always resolve to an exact frame. Only the allocating frame has a live
+// dispatch guard for the remaining zero-argument calls.
+fn calls<const N: usize>(body: &Body<'_>, guarded: bool) -> Maybe<[u16; N]> {
+    let mut sites = [0; N];
+    let mut next = sites.iter_mut();
+    for step in &body.steps {
+        let Some(args) = step.args else { continue };
+        if step.receiver.is_none() {
+            *next.next()? = (step.pc + 1).try_into().ok()?;
+        } else if step.exact_call.is_none() && !(guarded && step.plain_method && args.count == 0) {
+            return None;
+        }
+    }
+    Some(sites)
+}
+
+pub(super) fn prove(
+    module: &VbcModule,
+    body: &Body<'_>,
+    root: Reg,
+    after_push: u32,
+) -> Maybe<ListPlan> {
+    let mut binding = None;
+    let mut constructor = false;
+    for step in &body.steps {
+        // A caught failure can resume before Call has replaced the temporary
+        // holding the loan. Until handler edges carry separate register
+        // versions, retain normal ownership for the entire caller.
+        if step.handler {
+            return None;
+        }
+        if step.writes != Some(root) && !step.operand(root) {
+            continue;
+        }
+        let mut pc = step.pc;
+        match decode_instruction(body.wire, &mut pc).ok()? {
+            I::NewList { dst, .. } if dst == root && !constructor => constructor = true,
+            I::ListPush { list, val }
+                if list == root && val != root && pc == after_push as usize => {}
+            I::Mov { src, dst } if src == root && dst != root && binding.is_none() => {
+                binding = Some(dst)
+            }
+            _ => return None,
+        }
+    }
+    let binding = binding?;
+    let mut borrow = None;
+    let mut shape = None;
+    for (i, step) in body.steps.iter().enumerate() {
+        if step.writes != Some(binding) && !step.operand(binding) {
+            continue;
+        }
+        let mut pc = step.pc;
+        match decode_instruction(body.wire, &mut pc).ok()? {
+            I::Mov { src, dst } if src == root && dst == binding => {}
+            I::SetE { arr, idx, value } if arr == binding && idx != binding && value != binding => {
+            }
+            I::GetE { arr, idx, dst } if arr == binding && idx != binding && dst != binding => {}
+            I::Ref { src, dst } if src == binding && dst != binding && borrow.is_none() => {
+                borrow = Some((i, dst));
+            }
+            I::DropTyped {
+                src,
+                type_ref: TypeRef::Array { element, length },
+            } if src == binding => {
+                let TypeRef::Concrete(id) = *element else {
+                    return None;
+                };
+                if !id.is_numeric() || shape.is_some_and(|s| s != (id, length)) {
+                    return None;
+                }
+                shape = Some((id, length));
+            }
+            _ => return None,
+        }
+    }
+
+    // Ref writes a temporary, Mov copies it into the argument window, and
+    // Call overwrites the temporary with the result. The only residual
+    // reference must still name the consumed binding at physical release.
+    let (index, temp) = borrow?;
+    let mut pc = body.steps.get(index + 1)?.pc;
+    let I::Mov { src, dst: argument } = decode_instruction(body.wire, &mut pc).ok()? else {
+        return None;
+    };
+    let I::Call { dst, args, func_id } = decode_instruction(body.wire, &mut pc).ok()? else {
+        return None;
+    };
+    if !constructor
+        || src != temp
+        || dst != temp
+        || args.count != 1
+        || args.start != argument
+        || [root, binding, temp].contains(&argument)
+    {
+        return None;
+    }
+    for (i, step) in body.steps.iter().enumerate() {
+        if step.borrow == Some(temp)
+            || step.receiver == Some(temp)
+            || step
+                .target
+                .is_some_and(|t| t == index + 1 || t == index + 2)
+            || (step.operand(argument) && i != index + 2)
+            || (step.writes == Some(argument) && i != index + 1)
+        {
+            return None;
+        }
+    }
+    let callee = module
+        .resolve_band_id(func_id)
+        .unwrap_or(FunctionId(func_id));
+    let f = module.get_function(callee)?;
+    let [param] = f.params.as_slice() else {
+        return None;
+    };
+    // The calling convention reads the declaration before ABI erasure.
+    // An immutable reference to a fixed array can have an array ABI slot.
+    let ty = f
+        .semantic_parameter_types()
+        .and_then(|params| params[0].as_ref())
+        .unwrap_or(&param.type_ref);
+    let TypeRef::Reference {
+        inner,
+        mutability: Mutability::Immutable,
+        tier: CbgrTier::Tier0,
+    } = ty
+    else {
+        return None;
+    };
+    let (id, length) = shape?;
+    if !matches!(inner.as_ref(), TypeRef::Array { element, length: n }
+        if *n == length && matches!(element.as_ref(), TypeRef::Concrete(t) if *t == id))
+    {
+        return None;
+    }
+    let reader = Body::read(module, f)?;
+    let mut used = false;
+    for step in &reader.steps {
+        let input = Reg(0);
+        if step.writes == Some(input) {
+            return None;
+        }
+        if step.reads_explicitly(input) {
+            let mut pc = step.pc;
+            if !matches!(decode_instruction(reader.wire, &mut pc).ok()?,
+                I::GetE { arr, idx, .. } if arr == input && idx != input)
+            {
+                return None;
+            }
+            used = true;
+        }
+    }
+    used.then_some(ListPlan {
+        binding,
+        length,
+        calls: [0; 16],
+        borrowed: Some(Box::new(Reader {
+            argument,
+            callee,
+            caller_sites: calls(body, true)?,
+            callee_sites: calls(&reader, false)?,
+        })),
+    })
+}

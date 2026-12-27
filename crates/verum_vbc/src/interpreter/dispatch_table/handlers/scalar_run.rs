@@ -2,7 +2,7 @@
 //!
 //! There are no relocated branch targets or cached register addresses.
 //! A failed guard leaves the first unconsumed opcode to normal dispatch.
-//! A branch may end a window. Its successor always re-enters dispatch.
+//! Backward jumps can also run complete numeric rounds before returning.
 //! Never enter a call, destructor or other reentrant operation here.
 use super::super::{InterpreterState, POLL_MASK};
 use super::{arith_helpers::inline_int_i64, cbgr, copy_typed, data_movement, float_arith};
@@ -14,8 +14,10 @@ use verum_common::Maybe;
 
 mod float_region;
 mod indexed_reads;
+mod loop_region;
 pub(in crate::interpreter) use float_region::Cache as FloatCache;
 pub(in crate::interpreter) use indexed_reads::Cache as ReadCache;
+pub(in crate::interpreter) use loop_region::Cache as LoopCache;
 
 #[inline(always)]
 pub(super) fn arithmetic(op: Opcode, a: i64, b: i64) -> Maybe<i64> {
@@ -72,6 +74,7 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
     let mut cursor = start;
     let mut completed = 0;
     let mut taken_end = None;
+    let mut backedge = None;
     while completed < WIDTH {
         let Some(&byte) = code.get(cursor) else { break };
         let mut next = cursor + 1;
@@ -214,7 +217,7 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
                 }
                 next += 3;
             }
-            Opcode::Jmp | Opcode::JmpIf | Opcode::JmpNot if completed != 0 => {
+            Opcode::Jmp | Opcode::JmpIf | Opcode::JmpNot if completed != 0 || op == Opcode::Jmp => {
                 // Offsets are relative to the end of the actual wire operands.
                 // Leave a bad register, truncated offset or out-of-window
                 // destination to the handler with the branch PC still intact.
@@ -238,6 +241,9 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
                 if target > code.len() {
                     break;
                 }
+                if op == Opcode::Jmp && target < cursor {
+                    backedge = Some(next);
+                }
                 let taken = condition
                     .is_none_or(|reg| state.get_reg(reg).is_truthy() == (op == Opcode::JmpIf));
                 taken_end = (taken && condition.is_some()).then_some(next);
@@ -255,7 +261,9 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
     }
     state.set_pc(cursor as u32);
     state.global_instruction_count += completed - 1;
-    if let Some(end) = taken_end {
+    if let Some(end) = backedge {
+        loop_region::repeat(state, code, cursor, end);
+    } else if let Some(end) = taken_end {
         crate::interpreter::transient::taken(state, end as u32, cursor as u32);
     }
     true

@@ -22,6 +22,7 @@ enum Input {
     Right,
     Predicate,
     Literal(i32),
+    Computed,
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +52,13 @@ struct Store {
     result: Maybe<Constructor>,
 }
 
+// Only producer-local bytecode facts. The caller, permission to fold and
+// actual values must be checked afresh on every invocation.
+struct ReturnWrites {
+    surviving: u8,
+    payload: Maybe<(Reg, Input)>,
+}
+
 struct Plan {
     owner: Reg,
     fields: [u32; 2],
@@ -62,7 +70,8 @@ struct Plan {
     resume: u32,
     count: u8,
     live: u8,
-    writes: [(Reg, Input); TAIL + 3],
+    writes: [(Reg, Input); TAIL + 4],
+    returning: Maybe<ReturnWrites>,
     store: Maybe<Store>,
 }
 
@@ -87,6 +96,37 @@ impl Plan {
             self.live += 1;
         }
     }
+
+    // A committed return proves exactly which definitions will be replaced
+    // before the frame leaves. Keep the full set for every other exit.
+    #[cold]
+    fn compose(&mut self, dst: Reg, window: &transient::Committed) -> u8 {
+        let copies = &window.copies[..usize::from(window.count)];
+        let payload = window.retirement.and_then(|r| Some((r, self.version(r)?)));
+        let mut surviving = 0;
+        for i in 0..usize::from(self.live) {
+            let reg = self.writes[i].0;
+            if reg != dst && Some(reg) != window.retirement && !copies.contains(&reg) {
+                self.writes.swap(surviving, i);
+                surviving += 1;
+            }
+        }
+        self.returning = Some(ReturnWrites {
+            surviving: surviving as u8,
+            payload,
+        });
+        surviving as u8
+    }
+
+    #[inline]
+    fn payload(&self, reg: Reg) -> Maybe<Input> {
+        if let Some((source, input)) = self.returning.as_ref().and_then(|r| r.payload)
+            && source == reg
+        {
+            return Some(input);
+        }
+        self.version(reg)
+    }
 }
 
 type Step = (usize, Opcode, InterpreterResult<DispatchResult>);
@@ -99,6 +139,24 @@ pub(in crate::interpreter) struct Cache {
 }
 
 impl Cache {
+    // From selection to publication there is no call, image swap or
+    // reentry. The checked scalar store can only mutate the receiver.
+    #[inline]
+    fn selected(&self, index: usize) -> &Plan {
+        self.slots[index]
+            .as_ref()
+            .and_then(|(_, p)| p.as_deref())
+            .expect("selected record step")
+    }
+
+    #[inline]
+    fn selected_mut(&mut self, index: usize) -> &mut Plan {
+        self.slots[index]
+            .as_mut()
+            .and_then(|(_, p)| p.as_deref_mut())
+            .expect("selected record step")
+    }
+
     fn find(&mut self, id: FunctionId, code: &[u8], slots: u16) -> Maybe<(usize, Reg)> {
         const N: usize = 64;
         if self.slots.is_empty() {
@@ -197,7 +255,8 @@ fn prepare(code: &[u8], slots: u16) -> Maybe<Plan> {
         resume: pc.try_into().ok()?,
         count: 0,
         live: 0,
-        writes: [(Reg(0), Input::Left); TAIL + 3],
+        writes: [(Reg(0), Input::Left); TAIL + 4],
+        returning: None,
         store: None,
     };
     result.bind(x, Input::Left);
@@ -255,6 +314,9 @@ fn prepare(code: &[u8], slots: u16) -> Maybe<Plan> {
         result.resume = pc.try_into().ok()?;
     }
     result.store = store(&result, code.get(..target)?, slots);
+    if let Some(c) = result.store.and_then(|s| s.compute) {
+        result.bind(c.dst, Input::Computed);
+    }
     (result.count != 0 || result.store.is_some()).then_some(result)
 }
 
@@ -392,23 +454,28 @@ fn execute(state: &mut InterpreterState, id: FunctionId) -> Maybe<Step> {
     {
         return None;
     }
-    // direct_record checks the generation and live slot, and rejects a
-    // second indirection. The index comparison above grants no read rights.
-    let record = memory_collections::direct_record(state, receiver)?;
-    let plan = state.transient.iterations.slots[index]
-        .as_ref()?
-        .1
-        .as_deref()?;
-    let left = record.field(plan.fields[0] as usize)?;
-    let right = record.field(plan.fields[1] as usize)?;
-    let (a, b) = if plan.reverse {
+    // Copy only bytecode facts before borrowing the VM exclusively. The
+    // borrow checks the generation and live slot and rejects a second hop.
+    let Plan {
+        fields,
+        relation,
+        reverse,
+        jump_on,
+        store: update,
+        ..
+    } = *state.transient.iterations.selected(index);
+    let record = memory_collections::RecordUpdate::borrow(state, receiver)?;
+    let left = record.field(fields[0] as usize)?;
+    let right = record.field(fields[1] as usize)?;
+    let (a, b) = if reverse {
         (right, left)
     } else {
         (left, right)
     };
-    let flag = scalar_run::binary(plan.relation, a, b)?;
+    let flag = scalar_run::binary(relation, a, b)?;
     let resume = (0, Opcode::GetF, Ok(DispatchResult::Continue));
-    if flag.is_truthy() == plan.jump_on {
+    if flag.is_truthy() == jump_on {
+        let plan = state.transient.iterations.selected(index);
         for (dst, value) in plan.first.into_iter().zip([left, right, flag]) {
             state.registers.set(base, dst, value);
         }
@@ -416,48 +483,80 @@ fn execute(state: &mut InterpreterState, id: FunctionId) -> Maybe<Step> {
         state.call_stack.set_pc(plan.branch);
         return Some(resume);
     }
-    let read = |src| match src {
+    let read = |src, computed| match src {
         Input::Left => left,
         Input::Right => right,
         Input::Predicate => flag,
         Input::Literal(i) => Value::from_i64(i64::from(i)),
+        Input::Computed => computed,
     };
-    // No permission, validation or allocation has run yet. Evaluate the
-    // final arithmetic version only after admission. A wide result must
-    // be boxed exactly once, even when its register is soon overwritten.
-    let update = plan.store;
-    let binary = match update.and_then(|store| store.compute) {
-        Some(c) => Some((c.dst, scalar_run::binary(c.op, read(c.a), read(c.b))?)),
-        None => None,
+    // Evaluate the final arithmetic version only after admission. A wide
+    // result must be boxed exactly once, even if its slot is overwritten.
+    let compute = update.and_then(|store| store.compute);
+    let binary = match compute {
+        Some(c) => scalar_run::binary(c.op, read(c.a, Value::unit()), read(c.b, Value::unit()))?,
+        None => Value::unit(),
     };
-    for &(dst, src) in &plan.writes[..plan.live as usize] {
-        if binary.is_none_or(|(out, _)| out != dst) {
-            state.registers.set(base, dst, read(src));
+    // SetF is the first possible effect on the VM. Only the arithmetic
+    // result is forwarded here. The receiver has stayed borrowed since
+    // GetF and WRITE is checked now. No speculative exits past this point.
+    let direct = update.is_some_and(|store| {
+        compute.is_some_and(|c| c.dst == store.src)
+            && record.try_store_scalar(store.field as usize, binary)
+    });
+    let value = |src| read(src, binary);
+    let publish = |registers: &mut crate::interpreter::RegisterFile, plan: &Plan, live: u8| {
+        for &(dst, src) in &plan.writes[..usize::from(live)] {
+            registers.set(base, dst, value(src));
         }
-    }
-    state.global_instruction_count += 3 + u64::from(plan.count);
+    };
+    let plan = state.transient.iterations.selected(index);
+    state.global_instruction_count += 3 + u64::from(plan.count) + u64::from(compute.is_some());
     let Some(update) = update else {
+        publish(&mut state.registers, plan, plan.live);
         state.call_stack.set_pc(plan.resume);
         return Some(resume);
     };
-    if let Some((dst, value)) = binary {
-        state.set_reg(dst, value);
-        state.global_instruction_count += 1;
-    }
-    // A published definition cannot change the owner or its referent:
-    // the owner is never a destination, and a borrowed slot precedes the
-    // current frame. Forward the computed version only to its own store.
-    // All exits now return a dispatch result, including permission errors.
     state.global_instruction_count += 1;
+    if direct && let Some(sum) = update.result {
+        // From here the receiver has advanced. Even a failed constructor
+        // must expose the original slot versions and its own charged PC.
+        state.global_instruction_count += 1;
+        state.set_pc(sum.end);
+        let result = extended::make_variant_with(
+            state,
+            sum.dst,
+            sum.type_id,
+            sum.tag,
+            sum.fields,
+            |s, reg| {
+                s.transient
+                    .iterations
+                    .selected(index)
+                    .payload(reg)
+                    .map(value)
+                    .unwrap_or_else(|| s.get_reg(reg))
+            },
+            |s, window| {
+                let plan = s.transient.iterations.selected_mut(index);
+                let live = match window {
+                    None => plan.live,
+                    Some(w) => match &plan.returning {
+                        Some(ret) => ret.surviving,
+                        None => plan.compose(sum.dst, w),
+                    },
+                };
+                publish(&mut s.registers, plan, live);
+            },
+        );
+        return Some((update.end as usize, Opcode::Extended, result));
+    }
+    publish(&mut state.registers, plan, plan.live);
     state.set_pc(update.end);
-    let field = update.field as usize;
-    let stored = if let Some((dst, value)) = binary
-        && dst == update.src
-        && memory_collections::try_store_scalar(state, receiver, field, value)
-    {
+    let stored = if direct {
         Ok(DispatchResult::Continue)
     } else {
-        memory_collections::set_field(state, owner, field, update.src)
+        memory_collections::set_field(state, owner, update.field as usize, update.src)
     };
     let Some(sum) = update
         .result

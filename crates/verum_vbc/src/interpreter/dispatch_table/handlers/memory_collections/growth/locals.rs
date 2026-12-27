@@ -1,6 +1,6 @@
-//! Retire a final buffer and its private header only as the allocating
-//! frame departs. A successful DropTyped alone leaves the producer slot
-//! intact and cannot justify invalidating another register's contents.
+//! Retire only as the allocating frame departs or its sole constructor
+//! overwrites the last private temporary. A successful DropTyped alone
+//! leaves the producer slot intact and cannot invalidate it.
 
 use super::{
     Allocation, FunctionId, Growth, InterpreterState, Maybe, OBJECT_HEADER_SIZE, Object, Reg,
@@ -17,6 +17,12 @@ struct Local {
     binding: Reg,
     len: usize,
     dropped: bool,
+}
+
+struct Borrowed {
+    local: Local,
+    argument: Reg,
+    reference: Value,
 }
 
 fn matches_frame(state: &InterpreterState, p: &Growth, binding: Reg) -> bool {
@@ -45,12 +51,48 @@ pub(in crate::interpreter) struct Locals {
     cache: List<Maybe<(Site, Maybe<ListPlan>)>>,
     depth: usize,
     active: List<Local>,
+    // One outer borrow can survive a call into a frame with its own
+    // private arrays. A deeper borrow never displaces the existing one.
+    borrowed: Maybe<Borrowed>,
+    borrow_depth: usize,
+    awaiting_numeric: bool,
 }
 
 impl Locals {
     pub(in crate::interpreter) fn interrupt(&mut self) {
         self.active.clear();
         self.depth = 0;
+        self.take_borrow();
+    }
+
+    fn take_borrow(&mut self) -> Maybe<Borrowed> {
+        self.borrow_depth = 0;
+        self.awaiting_numeric = false;
+        self.borrowed.take()
+    }
+
+    // A zero-argument unbound CallM can still consume implicit operands.
+    // Only the selected numeric branch can discharge this invocation.
+    pub(in crate::interpreter) fn begin_method(&mut self, depth: usize, plain: bool) {
+        if self.borrow_depth == depth {
+            if plain && !self.awaiting_numeric {
+                self.awaiting_numeric = true;
+            } else {
+                self.take_borrow();
+            }
+        }
+    }
+
+    pub(in crate::interpreter) fn selected_numeric(&mut self, depth: usize) {
+        if self.borrow_depth == depth {
+            self.awaiting_numeric = false;
+        }
+    }
+
+    pub(in crate::interpreter) fn end_method(&mut self) {
+        if self.awaiting_numeric {
+            self.take_borrow();
+        }
     }
 
     pub(super) fn track(
@@ -60,8 +102,7 @@ impl Locals {
         capacity: usize,
         len: usize,
     ) {
-        // One bounded cohort. Never displace an outer frame's evidence
-        // during a call, nor let a cache collision trigger repeated analysis.
+        // A cache collision must not trigger repeated analysis.
         const SITES: usize = 256;
         let depth = state.call_stack.depth();
         let locals = &mut state.transient.local_lists;
@@ -72,13 +113,15 @@ impl Locals {
         }
         let key = Site(producer.function, producer.list, producer.visit.after_push);
         if locals.cache.is_empty() {
-            locals.cache.resize(SITES, None);
+            locals.cache.resize_with(SITES, || None);
         }
         let index = (key.0.0.wrapping_mul(31) ^ key.2) as usize % SITES;
-        let (saved, plan) = *locals.cache[index]
+        locals.cache[index]
             .get_or_insert_with(|| (key, ListPlan::prove(&state.module, key.0, key.1, key.2)));
-        let Some(plan) = plan else { return };
-        if saved != key
+        let Some((saved, Some(plan))) = &state.transient.local_lists.cache[index] else {
+            return;
+        };
+        if *saved != key
             || !matches_frame(state, &producer, plan.binding)
             || !plan.permitted(state, producer.function, len)
         {
@@ -86,14 +129,29 @@ impl Locals {
         }
         producer.backing = Allocation::issued(backing);
         producer.capacity = capacity;
-        let locals = &mut state.transient.local_lists;
-        locals.depth = depth;
-        locals.active.push(Local {
+        let local = Local {
             producer,
             binding: plan.binding,
             len,
             dropped: false,
-        });
+        };
+        if let Some(argument) = plan.argument() {
+            let slot = local.producer.base + u32::from(local.binding.0);
+            let reference = Value::cbgr_regref(slot, state.registers.get_generation(slot), false);
+            let locals = &mut state.transient.local_lists;
+            if locals.borrowed.is_none() {
+                locals.borrow_depth = depth;
+                locals.borrowed = Some(Borrowed {
+                    local,
+                    argument,
+                    reference,
+                });
+            }
+        } else {
+            let locals = &mut state.transient.local_lists;
+            locals.depth = depth;
+            locals.active.push(local);
+        }
     }
 
     pub(in crate::interpreter) fn dropped(
@@ -103,46 +161,81 @@ impl Locals {
         value: Value,
         length: u64,
     ) {
-        if self.depth != depth {
-            return;
-        }
-        for local in &mut self.active {
+        let mark = |local: &mut Local| {
             if local.binding == src
                 && local.len as u64 == length
                 && value.as_ptr::<u8>().addr() == local.producer.owner.address
             {
                 local.dropped = true;
             }
+        };
+        if self.borrow_depth == depth
+            && let Some(borrow) = &mut self.borrowed
+        {
+            mark(&mut borrow.local);
+        }
+        if self.depth == depth {
+            self.active.iter_mut().for_each(mark);
         }
     }
 
     #[inline]
     pub(in crate::interpreter) fn departing(&self, depth: usize) -> bool {
-        self.depth != 0 && self.depth == depth
+        depth != 0 && (self.depth == depth || self.borrow_depth == depth)
+    }
+
+    pub(in crate::interpreter) fn overwriting(state: &mut InterpreterState, dst: Reg) {
+        let locals = &state.transient.local_lists;
+        if locals.borrow_depth == state.call_stack.depth()
+            && locals
+                .borrowed
+                .as_ref()
+                .is_some_and(|b| b.local.producer.list == dst)
+        {
+            Self::finish_borrow(state, Value::unit());
+        }
+    }
+
+    fn finish_borrow(state: &mut InterpreterState, result: Value) {
+        let locals = &mut state.transient.local_lists;
+        let pending = locals.awaiting_numeric;
+        if let Some(borrow) = locals.take_borrow()
+            && !pending
+            && state.get_reg(borrow.argument).to_bits() == borrow.reference.to_bits()
+        {
+            borrow.local.release(state, result);
+        }
     }
 
     pub(in crate::interpreter) fn finish(state: &mut InterpreterState, result: Value) {
-        let locals = &mut state.transient.local_lists;
-        locals.depth = 0;
-        while let Some(local) = state.transient.local_lists.active.pop() {
-            if let Some((owner, backing)) = local.check(state, result) {
-                // Erase the last temporary before returning either allocation
-                // to the heap. Normal pop invalidates this slot's generation.
-                state.set_reg(local.producer.list, Value::unit());
-                // SAFETY: both live identities still belong to the private
-                // construction. The binding has completed its trivial drop,
-                // no allowed operation published either address, and the
-                // remaining register was just cleared before frame teardown.
-                unsafe {
-                    state.heap.free(backing);
-                    state.heap.free(owner);
-                }
+        let depth = state.call_stack.depth();
+        if state.transient.local_lists.borrow_depth == depth {
+            Self::finish_borrow(state, result);
+        }
+        if state.transient.local_lists.depth == depth {
+            state.transient.local_lists.depth = 0;
+            while let Some(local) = state.transient.local_lists.active.pop() {
+                local.release(state, result);
             }
         }
     }
 }
 
 impl Local {
+    fn release(&self, state: &mut InterpreterState, result: Value) {
+        if let Some((owner, backing)) = self.check(state, result) {
+            state.set_reg(self.producer.list, Value::unit());
+            // SAFETY: both live identities still belong to the private
+            // construction. The binding has completed its trivial drop,
+            // no allowed operation published either address, and the last
+            // temporary was just cleared at overwrite or frame departure.
+            unsafe {
+                state.heap.free(backing);
+                state.heap.free(owner);
+            }
+        }
+    }
+
     fn check(&self, state: &InterpreterState, result: Value) -> Maybe<(Object, Object)> {
         let p = &self.producer;
         if !self.dropped || !eligible(state, p.function) || !matches_frame(state, p, self.binding) {

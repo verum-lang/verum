@@ -7,22 +7,31 @@ use super::{
     receiver_cleanup,
 };
 use crate::interpreter::{InterpreterState, dispatch_table::handlers::direct_calls};
+mod borrowed;
 
-#[derive(Clone, Copy)]
 pub(in crate::interpreter) struct ListPlan {
     pub(in crate::interpreter) binding: Reg,
     length: u64,
     calls: [u16; 16],
+    borrowed: Maybe<Box<borrowed::Reader>>,
 }
 
 impl ListPlan {
+    pub(in crate::interpreter) fn argument(&self) -> Maybe<Reg> {
+        self.borrowed.as_ref().map(|b| b.argument)
+    }
+
     pub(in crate::interpreter) fn permitted(
-        self,
+        &self,
         state: &InterpreterState,
         caller: FunctionId,
         len: usize,
     ) -> bool {
         self.length == len as u64
+            && self
+                .borrowed
+                .as_ref()
+                .is_none_or(|reader| reader.permitted(state, caller))
             && self
                 .calls
                 .into_iter()
@@ -39,6 +48,17 @@ impl ListPlan {
         let f = module.get_function(function)?;
         let body = Body::read(module, f)?;
         let start = body.index(after_push as usize)?;
+        Self::frame_local(module, &body, root, start, after_push)
+            .or_else(|| borrowed::prove(module, &body, root, after_push))
+    }
+
+    fn frame_local(
+        module: &VbcModule,
+        body: &Body<'_>,
+        root: Reg,
+        start: usize,
+        after_push: u32,
+    ) -> Maybe<Self> {
         let mut alias = None;
         let mut calls = [0u16; 16];
         let mut count = 0;
@@ -82,7 +102,7 @@ impl ListPlan {
                     if !private_slots(module, target) {
                         return None;
                     }
-                    receiver_cleanup(module, &body, target, slot)?;
+                    receiver_cleanup(module, body, target, slot)?;
                     break;
                 }
             }
@@ -124,6 +144,7 @@ impl ListPlan {
             binding,
             length: shape?.1,
             calls,
+            borrowed: None,
         })
     }
 }

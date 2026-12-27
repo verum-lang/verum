@@ -371,18 +371,26 @@ fn a_store_checks_live_write_authority_then_commits_once_before_constructor_fail
 
 #[test]
 fn direct_store_reborrows_the_current_record_and_its_write_authority() {
-    use super::memory_collections::{direct_record, try_store_scalar};
+    use super::memory_collections::{RecordUpdate, direct_record};
     let mut vm = step_frame(true);
     let s = &mut vm.state;
     let old = pair(s, 7, 11);
     let next = pair(s, 13, 17);
     let field =
         |s: &InterpreterState, v| direct_record(s, v).unwrap().field(0).unwrap().try_as_i64();
+    let try_store_scalar = |s: &mut InterpreterState, receiver, index, value| {
+        RecordUpdate::borrow(s, receiver)
+            .is_some_and(|record| record.try_store_scalar(index, value))
+    };
     let value = Value::from_i64(23);
     s.registers.set_absolute(0, old);
     let generation = s.registers.get_generation(0);
     let writable = Value::cbgr_regref(0, generation, true);
     let shared = Value::cbgr_regref(0, generation, false);
+    let read = RecordUpdate::borrow(s, shared).unwrap();
+    assert_eq!(read.field(0).unwrap().try_as_i64(), Some(7));
+    assert!(read.field(usize::MAX).is_none());
+    assert!(!read.try_store_scalar(0, value));
     assert!(!try_store_scalar(s, shared, 0, value));
     assert!(!try_store_scalar(s, writable, usize::MAX, value));
     assert!(!try_store_scalar(s, writable, 0, next));
@@ -394,6 +402,7 @@ fn direct_store_reborrows_the_current_record_and_its_write_authority() {
     assert!(try_store_scalar(s, writable, 0, Value::from_i64(31)));
     s.registers.bump_generation(0);
     s.registers.set_absolute(0, next);
+    assert!(RecordUpdate::borrow(s, writable).is_none());
     assert!(!try_store_scalar(s, writable, 0, value));
     assert_eq!(field(s, old), Some(23));
     assert_eq!(field(s, next), Some(31));
@@ -461,5 +470,367 @@ fn forwarded_update_matches_dispatch_at_both_errors_and_with_an_unrelated_result
             )
         };
         assert_eq!(execute(true), execute(false));
+    }
+}
+
+const CALLER: FunctionId = FunctionId(1);
+const SLOTS: u16 = 6;
+
+// The update overwrites its input. The constructor then kills the bound,
+// two moves kill the literal and predicate, and DropTyped kills the payload.
+// One continuation consumes the result in place, another reads it twice.
+fn returning_frame(payload: Reg) -> Interpreter {
+    use crate::types::{FieldDescriptor, TypeDescriptor, TypeKind, VariantDescriptor, VariantKind};
+    let mut module = VbcModule::new("returning".into());
+    let owner = TypeId(TypeId::FIRST_USER);
+    let int = TypeRef::Concrete(TypeId::INT);
+    let mut ty = TypeDescriptor {
+        id: owner,
+        name: module.intern_string("Turn"),
+        kind: TypeKind::Sum,
+        ..Default::default()
+    };
+    ty.variants.push(VariantDescriptor {
+        name: module.intern_string("End"),
+        ..Default::default()
+    });
+    let mut item = VariantDescriptor {
+        name: module.intern_string("Element"),
+        tag: 1,
+        kind: VariantKind::Tuple,
+        arity: 1,
+        payload: Some(int.clone()),
+        ..Default::default()
+    };
+    item.fields.push(FieldDescriptor {
+        name: module.intern_string("_0"),
+        type_ref: int.clone(),
+        declaration_type: Some(int.clone()),
+        ..Default::default()
+    });
+    ty.variants.push(item);
+    module.types.push(ty);
+    module.header.type_table_count = 1;
+    let mut add = |name: &str, id, output: TypeRef, body: &[I]| {
+        let mut f = FunctionDescriptor::new(module.intern_string(name));
+        f.id = id;
+        f.return_type = output;
+        f.register_count = SLOTS;
+        f.bytecode_offset = module.bytecode.len() as u32;
+        encode_instructions_with_fixup(body, &mut module.bytecode);
+        f.bytecode_length = module.bytecode.len() as u32 - f.bytecode_offset;
+        module.add_function(f);
+    };
+    add(
+        "advance",
+        ID,
+        TypeRef::Concrete(owner),
+        &[
+            I::GetF {
+                dst: Reg(1),
+                obj: Reg(0),
+                field_idx: 0,
+            },
+            I::GetF {
+                dst: Reg(2),
+                obj: Reg(0),
+                field_idx: 1,
+            },
+            I::CmpI {
+                op: CompareOp::Ge,
+                dst: Reg(3),
+                a: Reg(1),
+                b: Reg(2),
+            },
+            I::JmpIf {
+                cond: Reg(3),
+                offset: 11,
+            },
+            I::Mov {
+                dst: Reg(4),
+                src: Reg(1),
+            },
+            I::LoadI {
+                dst: Reg(5),
+                value: 2,
+            },
+            I::BinaryI {
+                op: BinaryIntOp::Add,
+                dst: Reg(1),
+                a: Reg(1),
+                b: Reg(5),
+            },
+            I::SetF {
+                obj: Reg(0),
+                field_idx: 0,
+                value: Reg(1),
+            },
+            I::MakeVariantTyped {
+                dst: Reg(2),
+                type_id: owner.0,
+                tag: 1,
+                field_count: 1,
+            },
+            I::SetVariantData {
+                variant: Reg(2),
+                field: 0,
+                value: payload,
+            },
+            I::Mov {
+                dst: Reg(5),
+                src: Reg(2),
+            },
+            I::DropTyped {
+                src: payload,
+                type_ref: int.clone(),
+            },
+            I::Mov {
+                dst: Reg(3),
+                src: Reg(5),
+            },
+            I::Ret { value: Reg(3) },
+            I::MakeVariantTyped {
+                dst: Reg(2),
+                type_id: owner.0,
+                tag: 0,
+                field_count: 0,
+            },
+            I::Ret { value: Reg(2) },
+        ],
+    );
+    add(
+        "consume",
+        CALLER,
+        int,
+        &[
+            I::IsVar {
+                dst: Reg(2),
+                value: Reg(1),
+                tag: 0,
+            },
+            I::JmpIf {
+                cond: Reg(2),
+                offset: 2,
+            },
+            I::GetVariantData {
+                dst: Reg(2),
+                variant: Reg(1),
+                field: 0,
+            },
+            I::Ret { value: Reg(2) },
+            I::IsVar {
+                dst: Reg(2),
+                value: Reg(1),
+                tag: 0,
+            },
+            I::JmpIf {
+                cond: Reg(2),
+                offset: 3,
+            },
+            I::GetVariantData {
+                dst: Reg(3),
+                variant: Reg(1),
+                field: 0,
+            },
+            I::GetVariantData {
+                dst: Reg(4),
+                variant: Reg(1),
+                field: 0,
+            },
+            I::Ret { value: Reg(4) },
+        ],
+    );
+    module.header.function_table_count = 2;
+    let mut vm = InterpreterImage::decode(&serialize_module(&module).unwrap())
+        .unwrap()
+        .instantiate(InterpreterConfig::default())
+        .unwrap();
+    let s = &mut vm.state;
+    assert!(!s.transient.enter(0, &s.module));
+    s.config.count_instructions = false;
+    s.call_stack.push_frame(CALLER, SLOTS, 0, Reg(0)).unwrap();
+    s.registers.push_frame(SLOTS);
+    validate_frame_parameter_convention(s).unwrap();
+    vm
+}
+
+fn enter(s: &mut InterpreterState, left: i64) -> Value {
+    let record = pair(s, left, left + 1);
+    s.set_reg(Reg(0), record);
+    s.set_pc(0);
+    s.call_stack.push_frame(ID, SLOTS, 0, Reg(1)).unwrap();
+    s.registers.push_frame(SLOTS);
+    validate_frame_parameter_convention(s).unwrap();
+    let generation = s.registers.get_generation(0);
+    s.set_reg(Reg(0), Value::cbgr_regref(0, generation, true));
+    s.global_instruction_count = 1;
+    record
+}
+
+#[test]
+fn private_return_forwards_the_selected_version_and_preserves_retired_slots() {
+    for (payload, survivor) in [(Reg(4), Reg(1)), (Reg(1), Reg(4))] {
+        let mut vm = returning_frame(payload);
+        let s = &mut vm.state;
+        for left in [7, -80] {
+            let record = enter(s, left);
+            let base = s.reg_base();
+            let retired = base + u32::from(payload.0);
+            let kept = base + u32::from(survivor.0);
+            let generation = s.registers.get_generation(retired);
+            let other = s.registers.get_generation(kept);
+            let before = s.heap.stats().clone();
+            s.config.max_instructions = 17;
+            assert!(matches!(
+                run(s, ID),
+                Some((_, Opcode::Extended, Ok(DispatchResult::Continue)))
+            ));
+            assert_eq!(s.global_instruction_count, 17);
+            assert_eq!(s.call_stack.depth(), 1);
+            assert_eq!(s.registers.top(), usize::from(SLOTS));
+            let mut pc = (s.module.get_function(CALLER).unwrap().bytecode_offset + s.pc()) as usize;
+            assert!(matches!(
+                decode_instruction(&s.module.bytecode, &mut pc).unwrap(),
+                I::Ret { value: Reg(2) }
+            ));
+            assert_eq!(s.heap.stats().total_allocs, before.total_allocs + 1);
+            assert_eq!(s.heap.stats().total_frees, before.total_frees + 1);
+            assert_eq!(s.heap.stats().elided_allocs, before.elided_allocs + 1);
+            assert_eq!(s.get_reg(Reg(1)), Value::unit());
+            let expected = |reg| if reg == Reg(1) { left + 2 } else { left };
+            assert_eq!(s.get_reg(Reg(2)).try_as_i64(), Some(expected(payload)));
+            assert_eq!(s.registers.get(base, payload), Value::unit());
+            assert_eq!(
+                s.registers.get(base, survivor).try_as_i64(),
+                Some(expected(survivor))
+            );
+            let vacant = s.registers.get(base, Reg(2));
+            assert!(vacant.is_regular_ptr());
+            for copy in [Reg(3), Reg(5)] {
+                assert_eq!(s.registers.get(base, copy).bits(), vacant.bits());
+            }
+            let plan = s.transient.iterations.selected(0);
+            assert_eq!(plan.returning.as_ref().unwrap().surviving, 1);
+            assert_eq!(
+                super::memory_collections::direct_record(s, record)
+                    .unwrap()
+                    .field(0)
+                    .unwrap()
+                    .try_as_i64(),
+                Some(left + 2)
+            );
+            // Re-open the same register range to inspect both generation deltas.
+            assert_eq!(s.registers.push_frame(SLOTS), base);
+            assert_eq!(s.registers.get_generation(retired), generation + 3);
+            assert_eq!(s.registers.get_generation(kept), other + 2);
+            s.registers.pop_frame(base);
+        }
+    }
+}
+
+#[test]
+fn a_cached_projection_never_skips_publication_across_a_limit_or_a_poll() {
+    for (limit, start) in [(16, 1), (0, super::POLL_MASK - 15)] {
+        let mut vm = returning_frame(Reg(4));
+        let s = &mut vm.state;
+        enter(s, 12);
+        assert!(matches!(
+            run(s, ID),
+            Some((_, _, Ok(DispatchResult::Continue)))
+        ));
+        assert_eq!(s.call_stack.depth(), 1);
+        let record = enter(s, 37);
+        s.global_instruction_count = start;
+        s.config.max_instructions = limit;
+        let before = s.heap.stats().clone();
+        assert!(matches!(
+            run(s, ID),
+            Some((_, Opcode::Extended, Ok(DispatchResult::Continue)))
+        ));
+        assert_eq!(s.call_stack.depth(), 2);
+        assert_eq!(s.global_instruction_count, start + 8);
+        assert_eq!(s.heap.stats().elided_allocs, before.elided_allocs);
+        assert_eq!(s.heap.stats().total_allocs, before.total_allocs + 1);
+        assert_eq!(s.heap.stats().total_frees, before.total_frees);
+        assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(39));
+        assert!(s.get_reg(Reg(2)).is_regular_ptr());
+        assert_eq!(s.get_reg(Reg(3)), Value::from_bool(false));
+        assert_eq!(s.get_reg(Reg(4)).try_as_i64(), Some(37));
+        assert_eq!(s.get_reg(Reg(5)).try_as_i64(), Some(2));
+        let mut pc = s.pc() as usize;
+        assert!(matches!(
+            decode_instruction(&s.module.bytecode, &mut pc).unwrap(),
+            I::SetVariantData { value: Reg(4), .. }
+        ));
+        assert_eq!(
+            super::memory_collections::direct_record(s, record)
+                .unwrap()
+                .field(0)
+                .unwrap()
+                .try_as_i64(),
+            Some(39)
+        );
+    }
+}
+
+#[test]
+fn another_consumer_or_a_boxed_payload_keeps_the_real_result_after_a_fold() {
+    use crate::{interpreter::dispatch_table::DISPATCH_TABLE, value::MAX_SMALL_INT};
+    for twice in [false, true] {
+        let mut vm = returning_frame(Reg(1));
+        let s = &mut vm.state;
+        enter(s, 7);
+        assert!(matches!(
+            run(s, ID),
+            Some((_, _, Ok(DispatchResult::Continue)))
+        ));
+        assert_eq!(s.call_stack.depth(), 1);
+        let left = if twice { 9 } else { MAX_SMALL_INT - 1 };
+        let record = enter(s, left);
+        if twice {
+            let offset = s.module.get_function(CALLER).unwrap().bytecode_offset as usize;
+            let mut pc = offset;
+            for _ in 0..4 {
+                decode_instruction(&s.module.bytecode, &mut pc).unwrap();
+            }
+            s.call_stack.current_mut().unwrap().return_pc = (pc - offset) as u32;
+        }
+        let before = s.heap.stats().clone();
+        assert!(matches!(
+            run(s, ID),
+            Some((_, Opcode::Extended, Ok(DispatchResult::Continue)))
+        ));
+        assert_eq!(s.global_instruction_count, 9);
+        assert_eq!(s.heap.stats().elided_allocs, before.elided_allocs);
+        assert_eq!(s.call_stack.depth(), 2);
+        let updated = s.get_reg(Reg(1));
+        assert_eq!(updated.is_boxed_int(), !twice);
+        assert_eq!(updated.try_as_i64(), Some(left + 2));
+        assert_eq!(
+            updated.bits(),
+            super::memory_collections::direct_record(s, record)
+                .unwrap()
+                .field(0)
+                .unwrap()
+                .bits()
+        );
+        // Resume ordinary dispatch. The ticket expires only on the last
+        // actual read, without changing the old cursor position again.
+        for _ in 0..8 + usize::from(twice) {
+            let f = s
+                .module
+                .get_function(s.call_stack.current().unwrap().function)
+                .unwrap();
+            let opcode = s.module.bytecode[(f.bytecode_offset + s.pc()) as usize];
+            s.set_pc(s.pc() + 1);
+            s.global_instruction_count += 1;
+            DISPATCH_TABLE[opcode as usize](s).unwrap();
+        }
+        assert_eq!(s.call_stack.depth(), 1);
+        assert_eq!(s.heap.stats().total_frees, before.total_frees + 1);
+        assert_eq!(s.get_reg(Reg(1)), Value::unit());
+        for dst in if twice { &[3, 4][..] } else { &[2][..] } {
+            assert_eq!(s.get_reg(Reg(*dst)).bits(), updated.bits());
+        }
     }
 }

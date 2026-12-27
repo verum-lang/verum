@@ -1489,6 +1489,7 @@ static SCALAR_START: [bool; 256] = {
     use crate::instruction::Opcode;
     let mut eligible = [false; 256];
     eligible[Opcode::Mov as usize] = true;
+    eligible[Opcode::Jmp as usize] = true;
     eligible[Opcode::GetF as usize] = true;
     eligible[Opcode::LoadI as usize] = true;
     eligible[Opcode::Extended as usize] = true;
