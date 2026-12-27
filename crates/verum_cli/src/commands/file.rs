@@ -921,6 +921,7 @@ fn run_script_interpreted(
     runtime_report: Option<crate::runtime_diagnostics::ReportRequest>,
 ) -> Result<(), CliError> {
     use crate::script::cache::ScriptCache;
+    use verum_compiler::compilation_metrics::invocation::mark;
 
     let clock = observation.start_at(run.started_at);
     let FileRun {
@@ -975,7 +976,16 @@ fn run_script_interpreted(
         ScriptCache::at_default().ok()
     };
 
-    let cached = cache.as_ref().and_then(|cache| validated_cached_image(ctx.cache_lookup(cache)));
+    mark("lookup_begin");
+    let cached = if let Some(cache) = cache.as_ref() {
+        let entry = ctx.cache_lookup(cache);
+        mark("lookup_end");
+        validated_cached_image(entry)
+    } else {
+        mark("lookup_skipped");
+        None
+    };
+    mark("admission_end");
 
     // Only resolve frontmatter dependencies on a cache MISS.
     let mut script_cog_resolver: Option<verum_modules::cog_resolver::CogResolver> = None;
@@ -1017,8 +1027,10 @@ fn run_script_interpreted(
             session, args, module, project_file, observation.timings, runtime_report,
         )?;
         clock.finish(RunRoute::CachedVbc)?;
+        mark("cached_return");
         drop(_source_snapshots);
         if let Some(code) = exit_code {
+            mark("script_exit");
             std::process::exit(code);
         }
         return Ok(());
@@ -1040,6 +1052,7 @@ fn run_script_interpreted(
     result.map_err(|e| CliError::interpreter_failure(&session, e))?;
     reported?;
     clock.finish(RunRoute::Interpreter)?;
+    mark("compiled_return");
 
     if observation.timings {
         print_phase_timings(&session);
@@ -1047,6 +1060,7 @@ fn run_script_interpreted(
 
     // The cache compresses the whole artifact once, including code and tables.
     // A failed write is diagnostic only. User code has already run.
+    mark("publication_begin");
     let cache_start = observation.start_instant();
     if let (Some(c), Some(mut vbc)) = (cache.as_ref(), session.take_compiled_vbc())
         && ctx.matches_entry(input)
@@ -1071,6 +1085,7 @@ fn run_script_interpreted(
         }
     }
 
+    mark("publication_end");
     // Translate the script's recorded exit code to process exit.
     //  The pipeline records via `Session::record_exit_code` instead
     //  of calling `process::exit` directly, so the cache-store step
@@ -1078,6 +1093,7 @@ fn run_script_interpreted(
     //  or a non-numeric value — exit 0 by convention.
     drop(_source_snapshots);
     if let Some(code) = session.take_exit_code() {
+        mark("script_exit");
         std::process::exit(code);
     }
 
@@ -1131,7 +1147,9 @@ pub(super) fn execute_cached_vbc(
 ) -> Result<Option<i32>, CliError> {
     // Deserialization already resolves external bands. Recreate the
     // remaining derived dispatch tables only after validation (T0737).
+    verum_compiler::compilation_metrics::invocation::mark("dispatch_begin");
     image.prepare_dispatch();
+    verum_compiler::compilation_metrics::invocation::mark("dispatch_ready");
     let result = session.run_compiled_vbc(image, args, project_file);
     let reported = runtime_report
         .as_mut()

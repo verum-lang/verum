@@ -121,10 +121,41 @@ def validate_packaged_trace(p, cached):
                            f"stdout={p.stdout[:200]!r}, routes={markers[:3]!r}: {p.stderr[:1500]!r}")
 
 
+def startup_intervals(stderr, cached):
+    """Attribute the two Unit-returning disk controls with private cache homes.
+
+    entry_call includes preparing the application arguments. The residual outside
+    this trace includes OS startup, exit, pipe handling and parent scheduling.
+    Reject other routes, nested executions, skipped lookups and early exits.
+    """
+    rows = [line for line in stderr.splitlines() if line.startswith(b"[startup]")]
+    if not rows:
+        return None
+    order = ("main arguments_begin arguments_end runtime_begin runtime_ready "
+             "worker_spawn worker_start lookup_begin lookup_end admission_end ").split()
+    if cached:
+        order.extend(("dispatch_begin", "dispatch_ready"))
+    order.extend(("vm_begin", "constructors_begin", "entry_call", "entry_return"))
+    order.extend(["cached_return"] if cached else ["compiled_return", "publication_begin", "publication_end"])
+    order.extend(("worker_return", "main_return"))
+    if len(rows) != len(order):
+        raise RuntimeError(f"incomplete or ambiguous startup trace: {rows[:24]!r}")
+    previous = 0
+    intervals = {}
+    for key, line in zip(order, rows):
+        found = re.fullmatch(rb"\[startup\] ([a-z_]+) ([0-9]{1,20})", line)
+        if not found or found[1] != key.encode() or int(found[2]) < previous:
+            raise RuntimeError(f"invalid startup boundary, expected {key}: {line!r}")
+        now = int(found[2])
+        intervals[key] = now - previous
+        previous = now
+    return intervals
+
+
 def trace_startup(exe, root, cached, timeout, *, packaged=False):
     """A separate instrumented process. Pipe times are observations by the parent."""
     env = child_environment(root)
-    env.update(VERUM_TRACE_PHASES="1", VERUM_TRACE_LOADCOST="1", VERUM_TRACE_CODEGEN_PATH="1",
+    env.update(VERUM_TRACE_PHASES="startup", VERUM_TRACE_LOADCOST="1", VERUM_TRACE_CODEGEN_PATH="1",
                VERUM_TRACE_WANTED="", VERUM_TRACE_DECODE="1", VERUM_TRACE_ACCEPT="1")
     cmd = [str(exe), "run", "--interp", "--timings"]
     cmd.extend(["entry.vr", "--", "hello, script"] if packaged else ["hello.vr"])
@@ -171,8 +202,13 @@ def trace_startup(exe, root, cached, timeout, *, packaged=False):
     # Each traced pair has its own home and one workload. Inspect the payloads
     # outside the timed process, never walk the developer's configured cache.
     payloads = sorted(p.stat().st_size for p in (root / ".verum" / "script-cache").glob("*/cog.vbc"))
+    intervals = startup_intervals(err, cached)
+    if intervals is not None and sum(intervals.values()) > end - start:
+        raise RuntimeError("child startup trace exceeds observed process lifetime")
     return {
         "cached": cached,
+        "intervals_ending_at_ns": intervals,
+        "outside_trace_ns": None if intervals is None else end - start - sum(intervals.values()),
         "first_stderr_ms": (err_seen - start) / 1e6,
         "first_stdout_ms": (out_seen - start) / 1e6,
         "process_ms": (end - start) / 1e6,

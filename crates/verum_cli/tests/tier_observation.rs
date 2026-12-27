@@ -58,9 +58,14 @@ fn plain_cached_execution_does_not_request_a_target_machine() {
     let root = dir.path();
     fs::write(root.join("plain.vr"), "fn main() { print(\"ready\"); }\n").unwrap();
     let args = ["run", "--interp", "plain.vr"];
-    let cold = run(root, &args);
+    let cold = command(root, &args)
+        .env_remove("VERUM_TRACE_PHASES")
+        .output()
+        .unwrap();
     assert!(cold.status.success(), "{cold:?}");
     assert_eq!(cold.stdout, b"ready\n");
+    let stderr = std::str::from_utf8(&cold.stderr).unwrap();
+    assert!(!stderr.contains("[startup]"), "{stderr}");
     let hit = command(root, &args)
         .env("VERUM_TRACE_PHASES", "1")
         .output()
@@ -69,7 +74,11 @@ fn plain_cached_execution_does_not_request_a_target_machine() {
     assert!(hit.status.success(), "{stderr}");
     assert_eq!(hit.stdout, cold.stdout);
     assert!(stderr.contains("plain.vr (cached VBC)"), "{stderr}");
-    assert!(stderr.contains("[vm] execution target requested=false"), "{stderr}");
+    assert!(
+        stderr.contains("[vm] execution target requested=false"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("[startup]"), "{stderr}");
 }
 
 fn judge(root: &Path, entry: &str, exit: i32) -> Value {
@@ -106,6 +115,79 @@ fn assert_profile_run(output: Output, route: &str) {
     assert_eq!(output.stdout, b"snapshot\n");
     let detail = std::str::from_utf8(&output.stderr).unwrap();
     assert!(detail.contains(&format!("Run route {route} ")), "{detail}");
+}
+
+// T6370. Check the actual producer against the benchmark's boundary order.
+// Equal timestamps are possible on coarse clocks.
+#[test]
+fn startup_trace_follows_the_interpreted_route_and_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let check = |args: &[&str], route: &str, expected: &str| {
+        let output = command(root, args)
+            .env("VERUM_TRACE_PHASES", "startup")
+            .output()
+            .unwrap();
+        let detail = std::str::from_utf8(&output.stderr).unwrap();
+        assert_eq!(detail.matches("Run route ").count(), 1, "{detail}");
+        let mut names = expected.split_ascii_whitespace();
+        let mut previous = 0;
+        for line in detail.lines().filter(|line| line.starts_with("[startup]")) {
+            let (name, ns) = line
+                .strip_prefix("[startup] ")
+                .and_then(|row| row.split_once(' '))
+                .unwrap_or_else(|| panic!("malformed boundary: {line}"));
+            assert_eq!(Some(name), names.next(), "{detail}");
+            assert!(ns.bytes().all(|b| b.is_ascii_digit()), "{line}");
+            let now = ns.parse::<u128>().unwrap();
+            assert!(now >= previous, "{detail}");
+            previous = now;
+        }
+        assert_eq!(names.next(), None, "{detail}");
+        assert_profile_run(output, route);
+    };
+
+    let start = "main arguments_begin arguments_end runtime_begin runtime_ready \
+                 worker_spawn worker_start lookup_begin";
+    let vm = "vm_begin constructors_begin entry_call entry_return";
+    let publish = "compiled_return publication_begin publication_end";
+    let normal = "worker_return main_return";
+    let disk = ["run", "--interp", "--timings", "trace.vr"];
+    // Changing only the return contract must invalidate the first image.
+    // Returning Int 0 exits from the worker despite the same status and stdout.
+    for (source, end) in [
+        ("fn main() { println(\"snapshot\"); }\n", normal),
+        (
+            "fn main() -> Int { println(\"snapshot\"); return 0; }\n",
+            "script_exit",
+        ),
+    ] {
+        fs::write(root.join("trace.vr"), source).unwrap();
+        check(
+            &disk,
+            "Interpreter",
+            &format!("{start} lookup_end admission_end {vm} {publish} {end}"),
+        );
+        check(
+            &disk,
+            "CachedVbc",
+            &format!(
+                "{start} lookup_end admission_end dispatch_begin dispatch_ready \
+                 {vm} cached_return {end}"
+            ),
+        );
+    }
+    check(
+        &[
+            "run",
+            "--interp",
+            "--timings",
+            "-e",
+            "println(\"snapshot\");",
+        ],
+        "Interpreter",
+        &format!("{start} lookup_skipped admission_end {vm} {publish} {normal}"),
+    );
 }
 
 // The pipeline asks for a version stamp before phase_load_source. Use that

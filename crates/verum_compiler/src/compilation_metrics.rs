@@ -38,6 +38,10 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use verum_common::{List, Map, Text};
 
+/// Instrument the lifetime of one CLI invocation across the main and execution threads.
+#[doc(hidden)]
+pub mod invocation;
+
 /// Complete profiling report for compilation
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompilationProfileReport {

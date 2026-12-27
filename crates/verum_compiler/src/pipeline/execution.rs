@@ -81,6 +81,8 @@ impl Session {
         args: List<Text>,
         entry_name: Option<&str>,
     ) -> Result<()> {
+        use crate::compilation_metrics::invocation::mark;
+        mark("vm_begin");
         crate::api::ensure_scripting_compiler_installed();
         let rt = &self.language_features().runtime;
         // Always admit an explicit target before constructors. A cached
@@ -143,11 +145,14 @@ impl Session {
         let result = (|| {
             let main = Self::find_main_function_id(&interpreter.state.module, entry_name)?;
             check_cancelled()?;
+            mark("constructors_begin");
             interpreter
                 .run_global_ctors()
                 .map_err(|error| anyhow::anyhow!("VBC global_ctors error: {error:?}"))?;
             check_cancelled()?;
+            mark("entry_call");
             let result = Self::invoke_application(&mut interpreter, main);
+            mark("entry_return");
             self.finalize_run_result(result)
         })();
         if let Some(cbgr) = interpreter.state.cbgr_report()

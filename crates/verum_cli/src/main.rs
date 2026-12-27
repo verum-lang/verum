@@ -2828,6 +2828,7 @@ enum WorkspaceCommands {
 }
 
 fn main() {
+    verum_compiler::compilation_metrics::invocation::begin();
     // Industrial crash reporter: panic hook + fatal-signal handlers +
     // breadcrumb-enriched structured reports to `~/.verum/crashes/`.
     verum_error::crash::install(verum_error::crash::CrashReporterConfig {
@@ -2837,6 +2838,7 @@ fn main() {
     });
 
     main_inner();
+    verum_compiler::compilation_metrics::invocation::mark("main_return");
 }
 
 /// Read a disk script once, before deciding whether LLVM is needed. The
@@ -3009,6 +3011,8 @@ fn prepare_eval_source(code: &str) -> String {
 }
 
 fn main_inner() {
+    use verum_compiler::compilation_metrics::invocation::mark;
+    mark("arguments_begin");
     // Use the same command tree for script detection and parsing. Drop
     // argument storage before loading the compiler or the interpreter.
     let (cli, invocation, worker) = {
@@ -3032,6 +3036,7 @@ fn main_inner() {
             .unwrap_or_else(|err| err.format(&mut Cli::command()).exit());
         (cli, invocation, worker)
     };
+    mark("arguments_end");
 
     if cli.vva_version {
         println!("{}", verum_kernel::VVA_VERSION);
@@ -3057,6 +3062,7 @@ fn main_inner() {
 
     // A separate Studio admits the same SDK before opening its server.
     // Informational commands must work even when repairing a missing pack.
+    mark("runtime_begin");
     let needs_runtime = match &cli.command {
         None | Some(Commands::Info { .. } | Commands::LocalVerbose(LocalVerboseCommands::Version { .. })) => false,
         Some(Commands::Studio { .. }) => cfg!(feature = "embedded-studio"),
@@ -3067,6 +3073,7 @@ fn main_inner() {
         process::exit(74);
     }
 
+    mark("runtime_ready");
     let prepared = match prepare_file_run(cli.command.as_ref(), invocation, &worker) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -3092,9 +3099,15 @@ fn main_inner() {
  // Keep command failure reporting isolated on an ordinary worker. Parsing
  // and elaboration own their structural limits; stack inflation must not
  // conceal a recursion defect in either path.
+    mark("worker_spawn");
     let spawned = match std::thread::Builder::new()
         .name("verum-main".into())
-        .spawn(move || run_command(cli, prepared, worker))
+        .spawn(move || {
+            mark("worker_start");
+            let result = run_command(cli, prepared, worker);
+            mark("worker_return");
+            result
+        })
     {
         Ok(handle) => handle,
         Err(e) => {

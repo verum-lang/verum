@@ -11,6 +11,32 @@ import measure_script_runtime as bench
 
 
 class RuntimeMeasurementTests(unittest.TestCase):
+    def test_startup_intervals_are_consecutive_and_route_specific(self):
+        self.assertIsNone(bench.startup_intervals(b"legacy\n", False))
+        for cached in (False, True):
+            stages = ["main", "arguments_begin", "arguments_end", "runtime_begin",
+                      "runtime_ready", "worker_spawn", "worker_start", "lookup_begin",
+                      "lookup_end", "admission_end"]
+            if cached:
+                stages += ["dispatch_begin", "dispatch_ready"]
+            stages += ["vm_begin", "constructors_begin", "entry_call", "entry_return"]
+            stages += ["cached_return"] if cached else ["compiled_return", "publication_begin", "publication_end"]
+            stages += ["worker_return", "main_return"]
+            rows = [f"[startup] {key} {i*i}".encode() for i, key in enumerate(stages, 1)]
+            trace = b"\n[vm] trace\n".join(rows)
+            result = bench.startup_intervals(trace, cached)
+            self.assertEqual(sum(result.values()), len(stages)**2)
+            self.assertEqual(result["entry_return"], 2 * stages.index("entry_return") + 1)
+            with self.assertRaises(RuntimeError):
+                bench.startup_intervals(trace, not cached)
+            for bad in [rows[:-1], rows + rows, rows[::-1],
+                        [*rows[:-2], b"[startup] script_exit 900"],
+                        [*rows[:8], b"[startup] lookup_skipped 81", *rows[9:]],
+                        [*rows[:-1], b"[startup] main_return 0"],
+                        [*rows[:-1], b"[startup] main_return 1ms"]]:
+                with self.assertRaises(RuntimeError):
+                    bench.startup_intervals(b"\n".join(bad), cached)
+
     def test_import_profiles_require_one_valid_cold_measurement(self):
         route = b"Running hello.vr (interpreter)\n"
         marker = b"[loadcost]     prep_imports              163.4 ms (inputs=2)\n"
