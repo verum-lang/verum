@@ -45,7 +45,8 @@ fn integration_medium_alloc_fits_in_medium_page() {
 
 @test
 fn integration_page_size_multiple_of_slice() {
-    for b in 0..BIN_COUNT {
+    let bin_count: Int = BIN_COUNT;
+    for b in 0..bin_count {
         let ps = page_size_for_bin(b);
         assert_eq(ps % SLICE_SIZE, 0);
     }
@@ -57,7 +58,8 @@ fn integration_page_size_multiple_of_slice() {
 
 @test
 fn integration_slice_count_times_slice_size_is_page_size() {
-    for b in 0..BIN_COUNT {
+    let bin_count: Int = BIN_COUNT;
+    for b in 0..bin_count {
         let slices = slices_for_bin(b);
         let ps = page_size_for_bin(b);
         assert_eq(slices * SLICE_SIZE, ps);

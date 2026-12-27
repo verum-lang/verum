@@ -97,7 +97,8 @@ fn law_align_down_idempotent() {
 
 @test
 fn law_size_class_round_trip_exhaustive() {
-    for i in 0..SIZE_CLASS_COUNT {
+    let count: Int = SIZE_CLASS_COUNT;
+    for i in 0..count {
         let s = size_class_to_size(i);
         let r = size_class_index(s);
         assert(r.is_some());

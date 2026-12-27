@@ -64,7 +64,8 @@ fn integration_hazard_table_per_thread_smaller_than_header() {
     // smallness invariant; hazard table is a fixed-cost overhead and
     // shouldn't dwarf the inline header.
     let per_thread_bytes: Int = HAZARD_POINTERS_PER_THREAD * 8;
-    let four_headers_bytes: Int = (HEADER_SIZE as Int) * 4;
+    let hs: UInt32 = HEADER_SIZE;
+    let four_headers_bytes: Int = (hs as Int) * 4;
     assert(per_thread_bytes <= four_headers_bytes * 2);
 }
 
@@ -162,7 +163,8 @@ fn integration_hazard_stats_field_types_are_int() {
 
 @test
 fn integration_epoch_max_dominates_retired_threshold() {
-    let epoch_max_int: Int = EPOCH_MAX as Int;
+    let em: UInt16 = EPOCH_MAX;
+    let epoch_max_int: Int = em as Int;
     // EPOCH_MAX = 65535 must be much larger than RETIRED_THRESHOLD = 64
     // — pin a 100x+ margin so reclaim cycles within a wraparound window
     // are bounded by the threshold, not the epoch.
