@@ -361,10 +361,10 @@ implement Eq for UseAfterFreeError {}
 
 /// Error returned when revocation fails.
 public type RevocationError is
-    | NullPointer { type_name: Text }
-    | CapabilityViolation { type_name: Text }
-    | AlreadyRevoked { type_name: Text }
-    | Internal { type_name: Text, reason: Text }
+    | NullPointer { public type_name: Text }
+    | CapabilityViolation { public type_name: Text }
+    | AlreadyRevoked { public type_name: Text }
+    | Internal { public type_name: Text, public reason: Text }
     ;
 
 implement RevocationError {

@@ -371,8 +371,8 @@ implement<const SIZE: Int> Alloc for StackAllocator<SIZE> {
 
 /// Save point for stack allocator
 public type StackSavepoint is {
-    top: Int,
-    alloc_count: Int,
+    public top: Int,
+    public alloc_count: Int,
 };
 
 // =============================================================================
