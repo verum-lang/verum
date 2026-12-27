@@ -1281,6 +1281,95 @@ The large path and outline workloads retained 51,795,398 and 33,405,848
 guest bytes. The path workload also kept 733,602 entries in its separate
 boxed integer table. These remain independent performance problems.
 
+### Register windows, read-only cycles and final uses (T6534, T6369)
+
+The reader of a byte slice needs two independent bounds. The descriptor
+must contain a pointer and a length. The entire range must fit a live
+backing allocation. The latter may be the managed U8 buffer used for
+short text. An opaque pointer or a truncated allocation takes the
+ordinary checked path. No address survives a visit to a cached plan.
+
+The plan follows a forward branch inside a backedge as a guard. It reads
+from at most four invariant roots, rejects a root redefinition and keeps
+writes to collections out of read paths. Each complete round commits its
+register bank and instruction charge. A failed guard, value check or
+index check leaves the last committed state at the header. Ordinary
+dispatch sees the same first unfinished round and reports any error at
+its wire PC. The instruction and cancellation budgets still limit rounds.
+The direct call path checks the window before transferring registers.
+Retiring a frame also retires references to its old slots, including
+when the next invocation occupies the same range.
+
+A returned array and its caller binding can die at different points.
+Bounded, frame-scoped receipts distinguish simultaneously live results.
+The matching typed drop must retire the binding's generation. Reclaiming
+a displaced temporary additionally checks for surviving aliases and
+projections and revalidates both allocations. The end of a protected
+region by itself conveys no ownership. A later user destructor could
+observe a loan hidden inside another object. The terminal cleanup proof
+covers both normal and handler paths and refuses such a callback.
+An unresolved call or an interrupted observation invalidates the grant.
+
+For the 129-document image the instrumented final build recorded
+44,648,224 logical steps in prepared read cycles and 693,608 checked
+slice-length projections. These counters include initialization. The
+entry alone executed 96,442,058 logical instructions. A separate run
+without instrumentation compared optimized VMs against `783691bed` on
+macOS arm64. All six stages used the same nine prebuilt inputs. Image,
+payload, stdout, constructor and entry instruction counts matched. These
+measurements exclude building the inputs and launching the CLI.
+
+| Workload | Baseline CPU ms | Final CPU ms | CPU change | Baseline wall ms | Final wall ms |
+|---|---:|---:|---:|---:|---:|
+| UHM M1, eight modules | 5,431.611 | 5,448.412 | +0.31% | 6,979.100 | 9,449.777 |
+| Routes, 19,321 paths | 6,235.050 | 6,017.071 | -3.50% | 13,420.929 | 7,779.341 |
+| Outlines, 129 documents | 3,497.084 | 3,081.834 | -11.87% | 4,720.782 | 4,943.818 |
+| Routes, small | 114.144 | 110.718 | -3.00% | 126.163 | 125.002 |
+| Outlines, small | 143.767 | 135.556 | -5.71% | 244.583 | 183.056 |
+| 96 modules | 761.638 | 809.295 | +6.26% | 887.884 | 1,134.227 |
+| Inline arithmetic | 833.342 | 853.191 | +2.38% | 940.361 | 1,163.175 |
+| Euclid | 27.157 | 27.392 | +0.87% | 59.041 | 31.962 |
+| Oscillator | 5.646 | 5.161 | -8.59% | 5.906 | 6.756 |
+
+Each timing cell is a median of four fresh processes in ABBA and BAAB order.
+The CPU improvement for outlines did not translate to a lower median wall
+time. M1 still spent most of its steps outside the prepared read cycles.
+In that instrumented first run there were 68,322,612 generic dispatches,
+351,588 logical steps in prepared cycles and zero in the new read path.
+Each timer covers the VM entry. Host load varied. Proof tests and replay
+qualification shared the machine during the comparison. The following separate
+outline runs used three versions in forward and reverse order. The last
+available process instruction sample includes loading the image.
+
+| VM | Both entry CPU times, ms | Mean sampled host instructions, billions |
+|---|---:|---:|
+| Before the earlier regression | 3,583.3, 3,339.4 | 58.878 |
+| Baseline | 3,532.1, 3,521.3 | 58.810 |
+| Guarded read cycles | 2,904.7, 2,992.6 | 49.520 |
+
+Five calls to the M1 entry on the same VM produced these live heap sizes
+in bytes, including initialization once.
+
+| VM | Live bytes after successive calls | Added per further call | Peak process RSS, MiB |
+|---|---|---:|---:|
+| Baseline | 24,469 → 34,805 → 45,141 → 55,477 → 65,813 | 10,336 in 172 objects | 151.36 |
+| Final | 17,717 → 18,733 → 19,749 → 20,765 → 21,781 | 1,016 in 7 objects | 151.73 |
+
+The slope is still positive. On the second instrumented entry, the
+private list at PCs 1563 and 1589 retained 48 + 536 bytes. The return at
+1888 retained two objects for 200 bytes. An allocation from the call at
+76 retained 152 bytes. The variant paths at 241 and 1545 each retained
+40 bytes. These locations belong to this image of the entry function.
+They identify provenance only. Unconditionally freeing the buffers
+would bypass the proof of transfer and the remaining drop paths.
+
+The earlier 720-byte result relied on an
+insufficient cleanup condition and was discarded. The first entry still
+published 3,258,784 objects and 170,922,023 bytes, down by just 51 objects
+and 1,984 bytes. Fewer survivors do not establish low allocation traffic.
+The large route and outline entries retained 51,795,398 and 33,405,848
+bytes respectively in both builds. Each peak RSS comes from one process.
+
 ## How to reject a design
 
 Measure a fresh CLI, a fresh process with an existing cache, one edited
