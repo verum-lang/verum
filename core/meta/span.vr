@@ -88,13 +88,13 @@ mount core.{Maybe, Text, Ordering};
 @derive(Clone)
 public type MetaSpan is {
     /// Internal span ID (opaque to users)
-    id: UInt64,
+    public id: UInt64,
 
     /// Hygiene context ID
-    hygiene: UInt32,
+    public hygiene: UInt32,
 
     /// MetaSpan flags
-    flags: SpanFlags,
+    public flags: SpanFlags,
 };
 
 // THE SHORT ALIAS IS GONE. It read
@@ -117,13 +117,13 @@ public type MetaSpan is {
 @derive(Clone)
 public type SpanFlags is {
     /// MetaSpan is from macro expansion
-    is_expansion: Bool,
+    public is_expansion: Bool,
 
     /// MetaSpan is synthetic (generated, not from source)
-    is_synthetic: Bool,
+    public is_synthetic: Bool,
 
     /// MetaSpan should be hidden in error messages
-    is_hidden: Bool,
+    public is_hidden: Bool,
 };
 
 implement MetaSpan {
@@ -333,16 +333,16 @@ implement Debug for MetaSpan {
 /// Human-readable location information (file, line, column).
 public type SourceLocation is {
     /// File path (relative to project root)
-    file: Text,
+    public file: Text,
 
     /// Line number (1-based)
-    line: Int,
+    public line: Int,
 
     /// Column number (1-based, in characters not bytes)
-    column: Int,
+    public column: Int,
 
     /// Byte offset in file
-    offset: Int,
+    public offset: Int,
 };
 
 implement SourceLocation {
@@ -383,10 +383,10 @@ implement Eq for SourceLocation {}
 /// Used for multi-span diagnostics covering a range of code.
 public type SpanRange is {
     /// Start span
-    start: MetaSpan,
+    public start: MetaSpan,
 
     /// End span
-    end: MetaSpan,
+    public end: MetaSpan,
 };
 
 implement SpanRange {
@@ -431,10 +431,10 @@ implement SpanRange {
 /// Used when a diagnostic refers to multiple locations in the source.
 public type MultiSpan is {
     /// Primary span (main location)
-    primary: Maybe<MetaSpan>,
+    public primary: Maybe<MetaSpan>,
 
     /// Additional spans with labels
-    spans: List<(MetaSpan, Text)>,
+    public spans: List<(MetaSpan, Text)>,
 };
 
 implement MultiSpan {
