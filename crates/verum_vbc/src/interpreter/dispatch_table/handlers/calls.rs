@@ -1301,6 +1301,7 @@ pub(in super::super) fn handle_tail_call_op(
         .map(|i| state.registers.get(current_base, Reg(args.start.0 + i)))
         .collect();
 
+    super::exceptions::leave_frame(state, state.call_stack.depth());
     state.call_stack.clear_current_generic_witnesses();
 
     // Update current frame to new function

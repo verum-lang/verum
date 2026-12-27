@@ -2,7 +2,7 @@
 
 use super::super::super::env_flags::{self, Flag};
 use super::super::super::error::{InterpreterError, InterpreterResult};
-use super::super::super::state::{InterpreterState, PendingException};
+use super::super::super::state::{ExceptionHandler, InterpreterState, PendingException};
 use super::super::DispatchResult;
 use super::super::format_value_for_print;
 use super::bytecode_io::*;
@@ -198,13 +198,49 @@ pub(in super::super) fn handle_throw(
     dispatch_thrown_value(state, error_value)
 }
 
+/// A normal return may skip lexical TryEnd instructions. A tail call
+/// replaces the owner at the same depth, even for self recursion. Pop
+/// only the departing suffix, without scanning the caller's handlers.
+#[inline]
+pub(in super::super) fn leave_frame(state: &mut InterpreterState, depth: usize) {
+    while state
+        .exception_handlers
+        .peek()
+        .is_some_and(|h| h.stack_depth >= depth)
+    {
+        state.exception_handlers.pop();
+    }
+    // A staged witness belongs to the next method in this invocation.
+    // Never let it influence the caller or a replacement tail frame.
+    if state.pending_call_witness.is_some() {
+        state.pending_call_witness = None;
+    }
+}
+
+fn owns_handler(state: &InterpreterState, handler: &ExceptionHandler) -> bool {
+    handler
+        .stack_depth
+        .checked_sub(1)
+        .and_then(|index| state.call_stack.at(index))
+        .is_some_and(|frame| {
+            frame.function == handler.func_id && frame.reg_base as usize == handler.reg_base
+        })
+}
+
 /// Restore the same frame-owned state for Throw and caught panic (T1536).
 /// Register popping invalidates CBGR slot generations; call-frame popping
 /// removes generic witnesses. Context providers end with their owner frame.
 pub(in super::super) fn unwind_to_handler(
     state: &mut InterpreterState,
-    handler: super::super::super::state::ExceptionHandler,
+    handler: ExceptionHandler,
 ) -> InterpreterResult<()> {
+    // Validate before changing the tape, register generations or PC.
+    if !owns_handler(state, &handler) {
+        return Err(InterpreterError::InvalidBytecode {
+            pc: state.pc() as usize,
+            message: "exception handler does not belong to a live call frame".into(),
+        });
+    }
     state.grad_guards.unwind(handler.grad_guard_watermark);
     super::super::super::autodiff_record::restore_hessian(state, handler.hessian_watermark);
     super::super::super::autodiff_record::unwind_recording(state, handler.stack_depth);
@@ -274,8 +310,15 @@ pub(in super::super) fn handle_try_begin(
 pub(in super::super) fn handle_try_end(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    // Pop the exception handler - we're leaving the try block normally
-    let _ = state.exception_handlers.pop();
+    if !state.exception_handlers.peek().is_some_and(|handler| {
+        handler.stack_depth == state.call_stack.depth() && owns_handler(state, handler)
+    }) {
+        return Err(InterpreterError::InvalidBytecode {
+            pc: state.pc() as usize,
+            message: "TryEnd without a matching TryBegin in this frame".into(),
+        });
+    }
+    state.exception_handlers.pop();
     Ok(DispatchResult::Continue)
 }
 
@@ -311,3 +354,7 @@ pub(in super::super) fn handle_get_exception(
 #[cfg(test)]
 #[path = "../../../../tests/interpreter/owned_exception_payloads.rs"]
 mod owned_payload_tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/interpreter/handler_owners.rs"]
+mod handler_owners;

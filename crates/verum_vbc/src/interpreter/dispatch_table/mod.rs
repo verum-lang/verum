@@ -651,6 +651,7 @@ pub(crate) fn do_return(
             return Ok(DispatchResult::FinalReturn(value));
         }
     };
+    handlers::exceptions::leave_frame(state, departing_depth);
     state.context_stack.end_scope(departing_depth);
 
     // Pop registers
