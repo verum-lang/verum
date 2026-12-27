@@ -76,8 +76,8 @@ implement FieldChoice {
 ///
 /// A typical zk-VM step trace runs `length = 2^20`, `width = 32`.
 public type TraceLayout is {
-    length: Int,            // 2^k
-    width:  Int,
+    public length: Int,            // 2^k
+    public width:  Int,
 };
 
 implement TraceLayout {
@@ -345,8 +345,8 @@ implement ProofParams {
 public type AirError is
     | NonPowerOfTwoTrace(Int)
     | TraceTooSmall(Int)
-    | BoundaryRowOutOfRange { row: Int, length: Int }
-    | BoundaryColumnOutOfRange { column: Int, width: Int }
+    | BoundaryRowOutOfRange { public row: Int, public length: Int }
+    | BoundaryColumnOutOfRange { public column: Int, public width: Int }
     | InvalidTraceWidth(Int)
     | InvalidInputArity(Int)
     | InvalidExponent(Int)
