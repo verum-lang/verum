@@ -113,25 +113,29 @@ fn test_kind_float() {
 
 @test
 fn test_kind_text_array() {
-    let v = AttributeValue.TextArray([]);
+    let items: List<Text> = List.new();
+    let v = AttributeValue.TextArray(items);
     assert(v.kind() is AttributeKind.KTextArray);
 }
 
 @test
 fn test_kind_bool_array() {
-    let v = AttributeValue.BoolArray([]);
+    let items: List<Bool> = List.new();
+    let v = AttributeValue.BoolArray(items);
     assert(v.kind() is AttributeKind.KBoolArray);
 }
 
 @test
 fn test_kind_int_array() {
-    let v = AttributeValue.IntArray([]);
+    let items: List<Int> = List.new();
+    let v = AttributeValue.IntArray(items);
     assert(v.kind() is AttributeKind.KIntArray);
 }
 
 @test
 fn test_kind_float_array() {
-    let v = AttributeValue.FloatArray([]);
+    let items: List<Float> = List.new();
+    let v = AttributeValue.FloatArray(items);
     assert(v.kind() is AttributeKind.KFloatArray);
 }
 

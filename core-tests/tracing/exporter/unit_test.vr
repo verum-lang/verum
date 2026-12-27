@@ -23,7 +23,7 @@ fn test_trace_export_result_success_variant() {
 
 @test
 fn test_trace_export_result_failure_variant() {
-    let r: TraceExportResult = TraceExportResult.Failure(ExportError.transport("network timeout".into()));
+    let r: TraceExportResult = TraceExportResult.Failure(ExportError.transport("network timeout"));
     assert(r is TraceExportResult.Failure);
 }
 
@@ -35,7 +35,7 @@ fn test_trace_export_result_success_disjoint_failure() {
 
 @test
 fn test_trace_export_result_failure_disjoint_success() {
-    let r: TraceExportResult = TraceExportResult.Failure(ExportError.transport("io".into()));
+    let r: TraceExportResult = TraceExportResult.Failure(ExportError.transport("io"));
     assert(!(r is TraceExportResult.Success));
 }
 
@@ -55,9 +55,12 @@ fn test_trace_export_result_is_success_is_failure() {
 
 @test
 fn test_trace_export_result_failure_payload_round_trip() {
-    let r: TraceExportResult = TraceExportResult.Failure(ExportError.transport("connection refused".into()));
+    let r: TraceExportResult = TraceExportResult.Failure(ExportError.transport("connection refused"));
     match r {
-        TraceExportResult.Failure(err) => assert_eq(err.message(), "connection refused".into()),
+        TraceExportResult.Failure(err) => {
+            let e: ExportError = err;
+            assert_eq(e.message(), "connection refused");
+        }
         TraceExportResult.Success => panic("expected Failure"),
     }
 }
@@ -68,21 +71,21 @@ fn test_trace_export_result_failure_payload_round_trip() {
 
 @test
 fn test_export_error_timeout_is_retryable() {
-    let e = ExportError.timeout("deadline".into());
+    let e = ExportError.timeout("deadline");
     assert(e.kind() is ExportErrorKind.Timeout);
     assert(e.is_retryable());
 }
 
 @test
 fn test_export_error_transport_is_retryable() {
-    let e = ExportError.transport("reset".into());
+    let e = ExportError.transport("reset");
     assert(e.kind() is ExportErrorKind.Transport);
     assert(e.is_retryable());
 }
 
 @test
 fn test_export_error_serialization_is_permanent() {
-    let e = ExportError.serialization("bad encoding".into());
+    let e = ExportError.serialization("bad encoding");
     assert(e.kind() is ExportErrorKind.Serialization);
     assert(!e.is_retryable());
 }
@@ -103,17 +106,17 @@ fn test_export_error_shut_down_is_permanent() {
 
 @test
 fn test_export_error_internal_is_permanent() {
-    let e = ExportError.internal("invariant".into());
+    let e = ExportError.internal("invariant");
     assert(e.kind() is ExportErrorKind.Internal);
     assert(!e.is_retryable());
 }
 
 @test
 fn test_export_error_clone_preserves_fields() {
-    let e = ExportError.transport("boom".into());
+    let e = ExportError.transport("boom");
     let c = e.clone();
     assert(c.kind() is ExportErrorKind.Transport);
-    assert_eq(c.message(), "boom".into());
+    assert_eq(c.message(), "boom");
     assert(c.is_retryable());
 }
 
@@ -130,10 +133,13 @@ fn test_result_combine_success_then_failure() {
 
 @test
 fn test_result_combine_failure_keeps_first_error() {
-    let first = TraceExportResult.Failure(ExportError.timeout("first".into()));
-    let r = first.combine(TraceExportResult.Failure(ExportError.transport("second".into())));
+    let first = TraceExportResult.Failure(ExportError.timeout("first"));
+    let r = first.combine(TraceExportResult.Failure(ExportError.transport("second")));
     match r {
-        TraceExportResult.Failure(err) => assert_eq(err.message(), "first".into()),
+        TraceExportResult.Failure(err) => {
+            let e: ExportError = err;
+            assert_eq(e.message(), "first");
+        }
         TraceExportResult.Success => panic("expected Failure"),
     }
 }
@@ -162,7 +168,7 @@ fn test_trace_export_result_describe_success() {
 
 @test
 fn test_trace_export_result_describe_failure() {
-    assert_eq(describe(&TraceExportResult.Failure(ExportError.internal("x".into()))), "failure");
+    assert_eq(describe(&TraceExportResult.Failure(ExportError.internal("x"))), "failure");
 }
 
 fn main() {}
