@@ -5,7 +5,7 @@ base/result.vr Result Result<T,E>.map_err
 base/iterator.vr Iterator Iterator#next IntoIterator IntoIterator#into_iter Range range IntoIterator@Range<Int>.into_iter Iterator@Range<Int>.next
 collections/list.vr List List<T>.new List<T>.with_capacity List<T>.push List<T>.len List<T>.as_slice List<T>.as_mut_slice List<T>.clear List<T>.truncate List<T>.free_buffer List<T>.next_cap List<T>.grow List<T>.resize_buffer List<T>.resize List<T>.get List<T>.get_mut List<T>.is_empty List<T>.from_slice list_max_len Drop@List<T>.drop Clone@List<T>.clone Index@List<T>.index IndexMut@List<T>.index_mut List<T>.extend_from_slice List<T>.reserve
 text/text.vr Text Text.from Text.as_bytes Text.as_ptr Text.len Clone@Text.clone Drop@Text.drop PartialEq@Text.eq
-intrinsics/runtime/text.vr text_copy text_as_bytes text_release_storage text_byte_len
+intrinsics/runtime/text.vr text_copy text_as_bytes text_release_storage text_byte_len text_capacity
 base/mod.vr Maybe Result Text From Byte
 collections/mod.vr List mount:List
 intrinsics/memory.vr null_ptr_mut list_storage_read list_storage_write list_storage_move list_storage_resize list_storage_stride list_storage_as_mut_slice list_storage_as_slice slice_len
@@ -25,8 +25,8 @@ net/tls13/cipher_suite.vr AeadKind AeadKind.tag_len CipherSuite HashKind CipherS
 subtle/constant_time.vr constant_time_eq
 intrinsics/conversion.vr to_be_bytes_8 to_be_bytes_4
 hash/crypto/sha256.vr Sha256.new Sha256 Sha256.update Sha256.finalize H_INIT BLOCK_SIZE compress_block K OUTPUT_SIZE Sha256.digest
-hash/crypto/sha384.vr Sha384.new Sha384 Sha384.update Sha384.finalize H_INIT BLOCK_SIZE OUTPUT_SIZE Sha384.digest
-hash/crypto/sha512.vr compress_block K BLOCK_SIZE OUTPUT_SIZE ch maj rotr64 big_sigma0 big_sigma1 small_sigma0 small_sigma1
+hash/crypto/sha384.vr Sha384.new Sha384 Sha384.update Sha384.finalize H_INIT BLOCK_SIZE OUTPUT_SIZE Sha384.digest sha384_words_init Sha384.finalize_words words_to_bytes48 mount:sha512 mount:Sha512Words8 mount:Sha512Buf128 mount:sha512_buf_zero mount:compress_words_buf mount:compress_words_slice
+hash/crypto/sha512.vr compress_block K BLOCK_SIZE OUTPUT_SIZE ch maj rotr64 big_sigma0 big_sigma1 small_sigma0 small_sigma1 Sha512Words8 Sha512Buf128 Sha512Sched80 sha512_buf_zero sha512_sched_zero compress_words_sched compress_words_buf compress_words_slice
 mac/hmac.vr IPAD OPAD HmacSha256 HmacSha256.new HmacSha256.update HmacSha256.finalize HmacSha384 HmacSha384.new HmacSha384.update HmacSha384.finalize mount:sha256 mount:sha384 mount:Sha256 mount:Sha384
 security/kdf/hkdf.vr HkdfError HkdfError.output_too_long hkdf_expand_sha256 hkdf_expand_sha384 MAX_EXPAND_OUTPUT_256 MAX_EXPAND_OUTPUT_384
 net/tls13/keyschedule/hkdf_label.vr hkdf_expand_label encode_hkdf_label TLS13_LABEL_PREFIX

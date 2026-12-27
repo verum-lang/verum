@@ -50,6 +50,7 @@ pub(super) fn check_pure_declarations_for_target(
             "core.collections.list" => &["List"],
             "core.collections.slice" | "core.intrinsics.memory" => &[],
             "core.collections.deque" => &["Deque"],
+            "core.time.duration" => &["Duration"],
             "core.sys.common" => &["OSError"],
             "core.sys.error" => &["OSErrorKind"],
             "core.sys.darwin.errno" | "core.sys.windows.winerror" | "core.intrinsics.platform" => &[],
@@ -62,7 +63,12 @@ pub(super) fn check_pure_declarations_for_target(
             }
             cfg.should_include_item(item)
                 && match &mut item.kind {
-                    ItemKind::Const(_) => matches!(owner, "core.sys.darwin.errno" | "core.sys.windows.winerror"),
+                    // Check conversions against the selected unit constants
+                    // from their source, including the duration scales.
+                    ItemKind::Const(_) => matches!(
+                        owner,
+                        "core.sys.darwin.errno" | "core.sys.windows.winerror" | "core.time.duration"
+                    ),
                     ItemKind::Type(decl) => types.contains(&decl.name.as_str()),
                     ItemKind::Function(f) => {
                         supplies_purity(f)
@@ -146,9 +152,35 @@ pub(super) fn check_pure_declarations_for_target(
                     _ => false,
                 }
         });
-        // core.prelude reexports core.base.protocols.* and core.base.maybe.Maybe.
-        // Import only the selected headers present in this partial image, never synthetic types.
+        if !projection
+            .items
+            .iter()
+            .any(|item| !matches!(item.kind, ItemKind::Mount(_) | ItemKind::Module(_)))
+        {
+            continue;
+        }
+        selected.push((index, Text::from(owner), projection));
+    }
+
+    // A roster may mention a module but retain no checked declarations.
+    // Resolve implicit imports against the completed projections, so unit
+    // order cannot change which method bodies the checker sees.
+    let has_primitives = selected.iter().any(|(_, name, _)| name.as_str() == "core.base.primitives");
+    let has_maybe = selected.iter().any(|(_, name, module)| {
+        name.as_str() == "core.base.maybe" && module.items.iter().any(|item|
+            matches!(&item.kind, ItemKind::Type(decl) if decl.name.as_str() == "Maybe"))
+    });
+    for (index, name, projection) in &mut selected {
+        let owner = name.as_str();
+        let unit = &units[*index];
         if verum_ast::prelude::implicit_prelude_path(unit).is_some() {
+            // Duration saturation uses the selected Int bound methods.
+            if owner == "core.time.duration" && has_primitives {
+                let header = verum_fast_parser::FastParser::new()
+                    .parse_module_str("mount core.base.primitives.*;", unit.file_id)
+                    .expect("primitive implementation import");
+                projection.items.extend(header.items);
+            }
             if owner == "core.text.text"
                 && projection.items.iter().any(|item| matches!(&item.kind,
                     ItemKind::Impl(decl) if matches!(&decl.kind, verum_ast::decl::ImplKind::Protocol { protocol, .. } if protocol.to_string() == "Clone")))
@@ -158,27 +190,15 @@ pub(super) fn check_pure_declarations_for_target(
                     .expect("prelude protocol import");
                 projection.items.extend(header.items);
             }
-            if matches!(owner, "core.text.text" | "core.collections.list" | "core.base.primitives") {
-                let has_maybe_module = units.iter().any(|candidate| {
-                    candidate.items.iter().any(|item| matches!(&item.kind,
-                        ItemKind::Module(m) if m.items.is_none() && m.name.as_str() == "core.base.maybe"))
-                        && candidate.items.iter().any(|item| matches!(&item.kind,
-                            ItemKind::Type(decl) if decl.name.as_str() == "Maybe"))
-                });
-                if has_maybe_module {
-                    let header = verum_fast_parser::FastParser::new()
-                        .parse_module_str("mount core.base.maybe.Maybe;", unit.file_id)
-                        .expect("prelude Maybe import");
-                    projection.items.extend(header.items);
-                }
+            if has_maybe && matches!(
+                owner,
+                "core.text.text" | "core.collections.list" | "core.base.primitives" | "core.time.duration"
+            ) {
+                let header = verum_fast_parser::FastParser::new()
+                    .parse_module_str("mount core.base.maybe.Maybe;", unit.file_id)
+                    .expect("prelude Maybe import");
+                projection.items.extend(header.items);
             }
-        }
-        if !projection
-            .items
-            .iter()
-            .any(|item| !matches!(item.kind, ItemKind::Mount(_) | ItemKind::Module(_)))
-        {
-            continue;
         }
         let path = ModulePath::from_str(owner);
         let id = registry.allocate_id();
@@ -190,9 +210,8 @@ pub(super) fn check_pure_declarations_for_target(
             Text::new(),
         );
         info.exports =
-            extract_exports_from_module(&projection, id, &path).expect("fixture exports");
+            extract_exports_from_module(projection, id, &path).expect("fixture exports");
         registry.register(info);
-        selected.push((index, Text::from(owner), projection));
     }
 
     for (index, owner, module) in selected {
