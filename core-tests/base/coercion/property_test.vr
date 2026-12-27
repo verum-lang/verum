@@ -217,7 +217,7 @@ fn law_array_coercible_preserves_order() {
 @property
 fn prop_array_coercible_length_matches_literal(n: Int) {
     if n >= 0 && n < 32 {
-        let mut acc = [];
+        let mut acc: List<Int> = List.new();
         let mut i = 0;
         while i < n {
             acc.push(i);
