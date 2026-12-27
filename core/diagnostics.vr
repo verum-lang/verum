@@ -150,31 +150,31 @@ public mount core.base.panic.{PanicInfo, Location};
 public type PanicReport is {
     /// Always present. The panic message + location identifying the
     /// panic site.
-    info: PanicInfo,
+    public info: PanicInfo,
 
     /// Async task snapshot at panic time, when the panic occurred
     /// inside a task driven by an executor with diagnostics enabled.
     /// Empty for synchronous panics or async runtimes that opted out
     /// of task introspection.
-    task: Maybe<TaskInfo>,
+    public task: Maybe<TaskInfo>,
 
     /// CBGR allocation snapshot when the panic was triggered by a
     /// pointer operation (use-after-free, capability violation, etc.)
     /// and the panic site had access to the source `AllocationHeader`.
     /// Empty for non-memory-related panics.
-    header: Maybe<MemHeaderView>,
+    public header: Maybe<MemHeaderView>,
 
     /// Symbolicated call stack at panic time. Empty list when frame
     /// walking is unavailable (Tier-0 interpreter without VBC debug-
     /// info, Tier-1 AOT with stripped DWARF) or the panic hook opted
     /// out of capture for performance. Frames are in innermost-first
     /// order (matching `current_call_stack()`).
-    call_stack: List<CallFrame>,
+    public call_stack: List<CallFrame>,
 
     /// OS thread name when one was set on the panicking thread.
     /// Empty when no name was supplied; observers should fall back to
     /// the platform-specific thread identifier in that case.
-    thread_name: Text,
+    public thread_name: Text,
 };
 
 implement PanicReport {
