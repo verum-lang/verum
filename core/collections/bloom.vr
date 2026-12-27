@@ -60,9 +60,9 @@ mount core.random.secure.{fill_secure};
 
 public type BloomConfig is {
     /// Expected number of items.
-    capacity:      Int,
+    public capacity:      Int,
     /// Target false-positive rate × 1_000_000.
-    fp_rate_ppm:   Int,
+    public fp_rate_ppm:   Int,
 };
 
 implement BloomConfig {
