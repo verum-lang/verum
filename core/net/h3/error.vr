@@ -48,11 +48,11 @@ implement H3ErrorCode {
 }
 
 public type H3Error is
-      ConnectionError { code: H3ErrorCode, reason: Text }
-    | StreamError { stream_id: UInt64, code: H3ErrorCode }
+      ConnectionError { public code: H3ErrorCode, public reason: Text }
+    | StreamError { public stream_id: UInt64, public code: H3ErrorCode }
     | FrameDecode(Text)
     | StreamTypeDecode
-    | UnexpectedFrame { on_stream_kind: Text, frame_type: UInt64 }
+    | UnexpectedFrame { public on_stream_kind: Text, public frame_type: UInt64 }
     | MissingSettings
     | SettingsRepeat
     | SettingOutOfRange

@@ -56,7 +56,7 @@ mount core.net.h3.error.{H3Error};
 
 public type PushError is
     /// Push_id requested exceeds the client-granted MAX_PUSH_ID budget.
-      BudgetExhausted { requested: UInt64, limit: UInt64 }
+      BudgetExhausted { public requested: UInt64, public limit: UInt64 }
     /// Push_id was previously cancelled by the client; re-emission
     /// would be a protocol error (RFC 9114 §7.2.3).
     | AlreadyCancelled(UInt64)
@@ -223,8 +223,8 @@ implement PushEmitter {
 /// caller can build the push response stream header) and the
 /// PUSH_PROMISE frame to emit on the originating request stream.
 public type PushReservation is {
-    push_id: UInt64,
-    promise: H3Frame,
+    public push_id: UInt64,
+    public promise: H3Frame,
 };
 
 implement PushReservation {

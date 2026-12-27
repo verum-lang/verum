@@ -137,10 +137,10 @@ public type H3Frame is
     | HeadersFrame(List<Byte>)                              // QPACK field section
     | CancelPushFrame(UInt64)                               // push_id
     | SettingsFrame(List<(UInt64, UInt64)>)                 // (id, value) pairs
-    | PushPromiseFrame { push_id: UInt64, encoded_headers: List<Byte> }
+    | PushPromiseFrame { public push_id: UInt64, public encoded_headers: List<Byte> }
     | GoawayFrame(UInt64)                                   // stream_id (req stream) or push_id (control)
     | MaxPushIdFrame(UInt64)
-    | ReservedFrame { frame_type: UInt64, payload: List<Byte> };
+    | ReservedFrame { public frame_type: UInt64, public payload: List<Byte> };
 
 implement H3Frame {
     public(in core.net.h3) fn push_promise(push_id: UInt64, encoded_headers: List<Byte>) -> H3Frame {

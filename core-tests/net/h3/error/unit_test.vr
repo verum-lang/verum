@@ -95,7 +95,7 @@ fn test_h3err_h3_range_below_qpack_range() {
 
 @test
 fn test_h3err_connection_error_variant() {
-    let e = H3Error.ConnectionError { code: H3ErrorCode.new(H3ErrorCode.H3_FRAME_UNEXPECTED), reason: "x".into() };
+    let e = H3Error.ConnectionError { code: H3ErrorCode.new(H3ErrorCode.H3_FRAME_UNEXPECTED), reason: "x" };
     assert(e is H3Error.ConnectionError);
 }
 

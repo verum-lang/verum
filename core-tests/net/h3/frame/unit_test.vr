@@ -73,7 +73,7 @@ fn test_h3frame_error_truncated_eq() {
 
 @test
 fn test_h3frame_error_invalid_value_payload() {
-    assert_eq(H3FrameError.InvalidValue("x".into()), H3FrameError.InvalidValue("x".into()));
+    assert_eq(H3FrameError.InvalidValue("x"), H3FrameError.InvalidValue("x"));
 }
 
 @test
@@ -87,25 +87,25 @@ fn test_h3frame_error_variants_disjoint() {
 
 @test
 fn test_h3frame_settings_legal_on_control() {
-    let f = H3Frame.SettingsFrame([]);
+    let f = H3Frame.SettingsFrame(List.new());
     assert(f.is_control_stream_legal());
 }
 
 @test
 fn test_h3frame_settings_illegal_on_request() {
-    let f = H3Frame.SettingsFrame([]);
+    let f = H3Frame.SettingsFrame(List.new());
     assert(!f.is_request_stream_legal());
 }
 
 @test
 fn test_h3frame_data_legal_on_request() {
-    let f = H3Frame.DataFrame([]);
+    let f = H3Frame.DataFrame(List.new());
     assert(f.is_request_stream_legal());
 }
 
 @test
 fn test_h3frame_data_illegal_on_control() {
-    let f = H3Frame.DataFrame([]);
+    let f = H3Frame.DataFrame(List.new());
     assert(!f.is_control_stream_legal());
 }
 
@@ -126,7 +126,7 @@ fn test_h3frame_cancel_push_legal_on_control() {
 
 @test
 fn test_h3frame_reserved_legal_on_both() {
-    let f = H3Frame.ReservedFrame { frame_type: 0x21_u64, payload: [] };
+    let f = H3Frame.ReservedFrame { frame_type: 0x21_u64, payload: List.new() };
     assert(f.is_control_stream_legal());
     assert(f.is_request_stream_legal());
 }
