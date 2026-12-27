@@ -32,9 +32,9 @@ mount core.base.protocols.{Formatter, FormatError, Debug, Display, Eq, PartialEq
 mount core.text.text.{Text};
 
 public type HexError is {
-    kind: HexErrorKind,
-    position: Int,
-    message: Text,
+    public kind: HexErrorKind,
+    public position: Int,
+    public message: Text,
 };
 
 public type HexErrorKind is
