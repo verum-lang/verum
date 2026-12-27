@@ -45,7 +45,7 @@ module core.math.category_finite;
 // =============================================================================
 
 /// A categorical object — opaque, identified by name.
-public type CatObject is { name: Text };
+public type CatObject is { public name: Text };
 
 public fn cat_object(name: Text) -> CatObject {
     CatObject { name }
@@ -53,9 +53,9 @@ public fn cat_object(name: Text) -> CatObject {
 
 /// A morphism with explicit source and target.
 public type CatMorphism is {
-    name: Text,
-    source: CatObject,
-    target: CatObject,
+    public name: Text,
+    public source: CatObject,
+    public target: CatObject,
 };
 
 public fn cat_morphism(name: Text, source: CatObject, target: CatObject) -> CatMorphism {
@@ -67,13 +67,13 @@ public fn cat_morphism(name: Text, source: CatObject, target: CatObject) -> CatM
 // =============================================================================
 
 /// Identity assignment: object name → identity-morphism name.
-public type IdentityEntry is { object_name: Text, identity_name: Text };
+public type IdentityEntry is { public object_name: Text, public identity_name: Text };
 
 /// Composition table entry: g_name ∘ f_name = result_name.
 public type CompositionEntry is {
-    g: Text,
-    f: Text,
-    result: Text,
+    public g: Text,
+    public f: Text,
+    public result: Text,
 };
 
 // =============================================================================
@@ -82,10 +82,10 @@ public type CompositionEntry is {
 
 /// A finite category presentation.
 public type FiniteCategory is {
-    objects: List<CatObject>,
-    morphisms: List<CatMorphism>,
-    identities: List<IdentityEntry>,
-    composition_table: List<CompositionEntry>,
+    public objects: List<CatObject>,
+    public morphisms: List<CatMorphism>,
+    public identities: List<IdentityEntry>,
+    public composition_table: List<CompositionEntry>,
 };
 
 public fn empty_category() -> FiniteCategory {

@@ -67,8 +67,8 @@ fn list_capacity(count: USize) -> Int {
 // Random key for functional PRNG
 // Uses 128-bit state for high quality randomness
 public type RandomKey is {
-    high: UInt64,
-    low: UInt64,
+    public high: UInt64,
+    public low: UInt64,
 };
 
 implement RandomKey {
@@ -159,8 +159,8 @@ fn splitmix64(x: UInt64) -> UInt64 {
 // XorShift128+ generator state
 // Fast, high-quality PRNG with 2^128-1 period
 public type XorShift128 is {
-    s0: UInt64,
-    s1: UInt64,
+    public s0: UInt64,
+    public s1: UInt64,
 };
 
 implement XorShift128 {
@@ -230,8 +230,8 @@ implement XorShift128 {
 // PCG-XSH-RR 32/64 generator
 // Excellent statistical properties, good for simulations
 public type PCG is {
-    state: UInt64,
-    inc: UInt64,
+    public state: UInt64,
+    public inc: UInt64,
 };
 
 implement PCG {
@@ -597,7 +597,7 @@ public fn choice_without_replacement<T: Copy>(key: RandomKey, v: &List<T>, n: US
 // Context for random number generation
 // Provides imperative-style interface by managing key splitting automatically
 public type Rng is {
-    key: RandomKey,
+    public key: RandomKey,
 };
 
 implement Rng {
