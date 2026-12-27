@@ -20,6 +20,8 @@ mount core.encoding.bson.{
 };
 mount core.base.maybe.{Maybe, Some, None};
 mount core.base.result.{Result, Ok, Err};
+mount core.base.memory.{Heap};
+mount core.collections.list.{List};
 
 // =============================================================================
 // Section 1: BSON type-byte constants
@@ -218,7 +220,8 @@ fn test_nested_array_wire_round_trip() {
     let original: [Byte; 30] = [0x1e_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x04_u8, 0x61_u8, 0x00_u8, 0x16_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x10_u8, 0x30_u8, 0x00_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x02_u8, 0x31_u8, 0x00_u8, 0x03_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0xc3_u8, 0xa9_u8, 0x00_u8, 0x00_u8, 0x00_u8];
     match decode(&original[..]) {
         Ok(BsonValue.BsonV_Document(doc)) => {
-            let bytes = encode(doc.as_ref());
+            let doc_box: Heap<BsonDocument> = doc;
+            let bytes: List<Byte> = encode(&*doc_box);
             assert_eq(bytes.len(), original.len());
             let mut i = 0;
             while i < bytes.len() { assert_eq(bytes[i], original[i]); i = i + 1; }
@@ -248,7 +251,10 @@ fn test_utf8_field_name_and_value() {
         3_u8, 0_u8, 0_u8, 0_u8, 0xc3_u8, 0xa9_u8, 0_u8, 0_u8,
     ];
     match decode(&wire[..]) {
-        Ok(BsonValue.BsonV_Document(owner)) => assert_unicode_field(owner.as_ref()),
+        Ok(BsonValue.BsonV_Document(owner)) => {
+            let owner_box: Heap<BsonDocument> = owner;
+            assert_unicode_field(&*owner_box);
+        },
         _ => panic("expected a BSON document"),
     }
 }
