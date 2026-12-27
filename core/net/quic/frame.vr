@@ -138,12 +138,12 @@ fn vfail<T>(_: VarintError) -> Result<T, FrameError> { Result.Err(FrameError.Var
 ///  non-negative (largest >= smallest).
 public type AckRange is {
     /// Smallest packet number in this range.
-    smallest: UInt64,
+    public smallest: UInt64,
     /// Largest packet number in this range. Carries the structural
     /// refinement that it must be >= `smallest` at construction.
     /// The struct-field refinement path is live: see
     /// `crates/verum_types/src/infer.rs` — `check_refinement_for_expanded_alias`.
-    largest:  UInt64,
+    public largest:  UInt64,
 };
 
 implement AckRange {
@@ -168,9 +168,9 @@ implement AckRange {
 }
 
 public type EcnCounts is {
-    ect0:   UInt64,
-    ect1:   UInt64,
-    ce:     UInt64,
+    public ect0:   UInt64,
+    public ect1:   UInt64,
+    public ce:     UInt64,
 };
 
 // =============================================================================
@@ -179,11 +179,11 @@ public type EcnCounts is {
 
 public type StreamFlags is {
     /// Offset field present? (OFF bit, 0x04 in type code)
-    has_offset: Bool,
+    public has_offset: Bool,
     /// Length field present? (LEN bit, 0x02)
-    has_length: Bool,
+    public has_length: Bool,
     /// Final stream frame? (FIN bit, 0x01)
-    fin:        Bool,
+    public fin:        Bool,
 };
 
 // =============================================================================
@@ -193,31 +193,31 @@ public type StreamFlags is {
 public type QuicFrame is
       PaddingRun(Int)                                                               // N × 0x00
     | PingFrame
-    | AckFrame { pub(in core.net.quic) largest_acked: UInt64, pub(in core.net.quic) ack_delay: UInt64,
-                 pub(in core.net.quic) ranges: List<AckRange>, pub(in core.net.quic) ecn: Maybe<EcnCounts> }
-    | ResetStream { pub(in core.net.quic) stream_id: UInt64, pub(in core.net.quic) error_code: UInt64, pub(in core.net.quic) final_size: UInt64 }
-    | StopSending { pub(in core.net.quic) stream_id: UInt64, pub(in core.net.quic) error_code: UInt64 }
-    | CryptoFrame { pub(in core.net.quic) offset: UInt64, pub(in core.net.quic) data: List<Byte> }
+    | AckFrame { public largest_acked: UInt64, public ack_delay: UInt64,
+                 public ranges: List<AckRange>, public ecn: Maybe<EcnCounts> }
+    | ResetStream { public stream_id: UInt64, public error_code: UInt64, public final_size: UInt64 }
+    | StopSending { public stream_id: UInt64, public error_code: UInt64 }
+    | CryptoFrame { public offset: UInt64, public data: List<Byte> }
     | NewToken(List<Byte>)
-    | StreamFrame { pub(in core.net.quic) stream_id: UInt64, pub(in core.net.quic) offset: UInt64, pub(in core.net.quic) data: List<Byte>,
-                    pub(in core.net.quic) fin: Bool }
+    | StreamFrame { public stream_id: UInt64, public offset: UInt64, public data: List<Byte>,
+                    public fin: Bool }
     | MaxData(UInt64)
-    | MaxStreamData { pub(in core.net.quic) stream_id: UInt64, pub(in core.net.quic) limit: UInt64 }
+    | MaxStreamData { public stream_id: UInt64, public limit: UInt64 }
     | MaxStreamsBidi(UInt64)
     | MaxStreamsUni(UInt64)
     | DataBlocked(UInt64)
-    | StreamDataBlocked { stream_id: UInt64, limit: UInt64 }
+    | StreamDataBlocked { public stream_id: UInt64, public limit: UInt64 }
     | StreamsBlockedBidi(UInt64)
     | StreamsBlockedUni(UInt64)
-    | NewConnectionId { pub(in core.net.quic) sequence_number: UInt64, pub(in core.net.quic) retire_prior_to: UInt64,
-                        pub(in core.net.quic) connection_id: List<Byte>, pub(in core.net.quic) stateless_reset_token: [Byte; 16] }
+    | NewConnectionId { public sequence_number: UInt64, public retire_prior_to: UInt64,
+                        public connection_id: List<Byte>, public stateless_reset_token: [Byte; 16] }
     | RetireConnectionId(UInt64)
     | PathChallenge([Byte; 8])
     | PathResponse([Byte; 8])
-    | ConnectionCloseTransport { pub(in core.net.quic) error_code: UInt64, pub(in core.net.quic) frame_type: UInt64, pub(in core.net.quic) reason: List<Byte> }
-    | ConnectionCloseApplication { pub(in core.net.quic) error_code: UInt64, pub(in core.net.quic) reason: List<Byte> }
+    | ConnectionCloseTransport { public error_code: UInt64, public frame_type: UInt64, public reason: List<Byte> }
+    | ConnectionCloseApplication { public error_code: UInt64, public reason: List<Byte> }
     | HandshakeDone
-    | Datagram { pub(in core.net.quic) data: List<Byte>, pub(in core.net.quic) with_length: Bool };
+    | Datagram { public data: List<Byte>, public with_length: Bool };
 
 // =============================================================================
 // QuicFrame attributes (RFC 9000 §13.2, §13.4)
