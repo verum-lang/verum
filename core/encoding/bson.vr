@@ -151,7 +151,7 @@ public const MAX_BSON_FIELDS: Int = 1_000_000;
 ///   bytes [0..4)   — seconds since Unix epoch (BE)
 ///   bytes [4..9)   — random value, per-process unique
 ///   bytes [9..12)  — counter, BE, monotonic per second
-public type BsonObjectId is { bytes: List<Byte> };
+public type BsonObjectId is { public bytes: List<Byte> };
 
 implement BsonObjectId {
     /// Construct from 12 raw bytes; returns `Maybe.None` on length
@@ -217,7 +217,7 @@ public type BsonTimestamp is {
 /// order is preserved by `encode`; `encode_canonical` sorts
 /// lexicographically by UTF-8 key bytes.
 public type BsonDocument is {
-    fields: List<(Text, BsonValue)>,
+    public fields: List<(Text, BsonValue)>,
 };
 
 implement BsonDocument {
