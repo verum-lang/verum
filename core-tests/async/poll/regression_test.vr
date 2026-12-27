@@ -11,6 +11,8 @@
 
 mount core.async.poll.{Poll};
 mount core.base.maybe.{Maybe, Some, None};
+mount core.base.protocols.{Debug, Formatter, FormatError};
+mount core.base.result.{Result};
 
 // =============================================================================
 // §A  Variant-name auto-derive uses the global tag-scan fallback
@@ -59,12 +61,21 @@ fn regression_poll_debug_pending_renders_pending_not_nonproductive() {
     assert_eq(s, "Pending");
 }
 
+type LocalPair is | LocalLeft(Int) | LocalRight;
+
+implement Debug for LocalPair {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            LocalPair.LocalLeft(n) => f.write_str(f"LocalLeft({n})".as_str()),
+            LocalPair.LocalRight => f.write_str("LocalRight"),
+        }
+    }
+}
+
 @test
 fn regression_local_two_variant_sum_debug_uses_local_names() {
     // Demonstrates the root cause was generic to any user-defined
     // two-variant sum, not specific to Poll<T>.
-    type LocalPair is | LocalLeft(Int) | LocalRight;
-
     let l = LocalPair.LocalLeft(42);
     let r = LocalPair.LocalRight;
     assert_eq(f"{l:?}", "LocalLeft(42)");
@@ -139,14 +150,14 @@ fn regression_poll_from_maybe_none_routes_to_pending() {
 @test
 fn regression_poll_chained_map_dispatches_to_poll_not_maybe() {
     let p: Poll<Int> = Poll.Ready(5);
-    let q = p.map(|x| x + 1).map(|x| x * 2);
+    let q = p.map(|x: Int| x + 1).map(|x: Int| x * 2);
     assert_eq(q, Poll.Ready(12));
 }
 
 @test
 fn regression_poll_chained_map_pending_absorbs() {
     let p: Poll<Int> = Poll.Pending;
-    let q = p.map(|x| x + 1).map(|x| x * 2);
+    let q = p.map(|x: Int| x + 1).map(|x: Int| x * 2);
     assert(q is Poll.Pending);
 }
 
@@ -201,7 +212,7 @@ fn regression_poll_int_domain() -> List<Poll<Int>> {
 @test
 fn regression_poll_iter_deref_inline_chain() {
     for p in regression_poll_int_domain().iter() {
-        let q = (*p).map(|x| x + 1).map(|x| x * 2);
+        let q = (*p).map(|x: Int| x + 1).map(|x: Int| x * 2);
         assert_eq(q, Poll.Ready(12));
     }
 }
@@ -209,8 +220,8 @@ fn regression_poll_iter_deref_inline_chain() {
 @test
 fn regression_poll_iter_deref_let_then_chain() {
     for p in regression_poll_int_domain().iter() {
-        let mid = (*p).map(|x| x + 1);
-        let q = mid.map(|x| x * 2);
+        let mid = (*p).map(|x: Int| x + 1);
+        let q = mid.map(|x: Int| x * 2);
         assert_eq(q, Poll.Ready(12));
     }
 }

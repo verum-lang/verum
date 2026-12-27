@@ -46,13 +46,13 @@ fn integration_map_of_shared_int() {
 fn integration_cow_borrowed_path() {
     let original = "borrowed";
     let cow: Cow<Text> = Cow.borrowed(&original);
-    assert_eq(&*cow, &original);
+    assert_eq(cow.as_ref(), &original);
 }
 
 @test
 fn integration_cow_owned_path() {
     let cow: Cow<Text> = Cow.owned("owned".to_text());
-    assert_eq(&*cow, &"owned");
+    assert_eq(cow.as_ref(), &"owned");
 }
 
 // -----------------------------------------------------------------------------
@@ -66,7 +66,8 @@ fn integration_swap_list_elements() {
     let a = xs[0];
     xs[0] = xs[3];
     xs[3] = a;
-    assert_eq(xs, [4, 2, 3, 1]);
+    let expected: List<Int> = [4, 2, 3, 1];
+    assert_eq(xs, expected);
 }
 
 // -----------------------------------------------------------------------------

@@ -141,17 +141,20 @@ fn integration_references_survives_normalisation() {
     assert(references_elaborator(n, Text.from("ring")));
 }
 
-@test
-fn integration_references_five_level_custom_nest() {
+fn mk_five_level_custom() -> MetaTerm {
     // custom(a, custom(b, custom(c, custom(d, custom(e, quote(x))))))
     let l5 = meta_custom(Text.from("e"), meta_quote(Text.from("x")));
     let l4 = meta_custom(Text.from("d"), l5);
     let l3 = meta_custom(Text.from("c"), l4);
     let l2 = meta_custom(Text.from("b"), l3);
-    let l1 = meta_custom(Text.from("a"), l2);
-    assert(references_elaborator(l1, Text.from("e")));
-    assert(references_elaborator(l1, Text.from("c")));
-    assert(!references_elaborator(l1, Text.from("z")));
+    meta_custom(Text.from("a"), l2)
+}
+
+@test
+fn integration_references_five_level_custom_nest() {
+    assert(references_elaborator(mk_five_level_custom(), Text.from("e")));
+    assert(references_elaborator(mk_five_level_custom(), Text.from("c")));
+    assert(!references_elaborator(mk_five_level_custom(), Text.from("z")));
 }
 
 @test
@@ -181,9 +184,10 @@ fn integration_beta_cancel_leaves_splice_of_reflect_reducible_head_intact() {
 fn integration_value_head_seq_is_not_normal_but_normalises() {
     // seq(const(a), reflect(g)): first is a value → not normal;
     // normalising collapses it to the second (reflect), which is normal.
-    let s = meta_seq(meta_const(Text.from("a")), meta_reflect(Text.from("g")));
-    assert(!meta_is_normal(s));
-    let n = meta_normalise(s);
+    let s1 = meta_seq(meta_const(Text.from("a")), meta_reflect(Text.from("g")));
+    assert(!meta_is_normal(s1));
+    let s2 = meta_seq(meta_const(Text.from("a")), meta_reflect(Text.from("g")));
+    let n = meta_normalise(s2);
     assert(n is MetaTerm.Reflect);
     assert(meta_is_normal(n));
 }

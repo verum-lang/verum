@@ -13,7 +13,7 @@
 // =============================================================================
 
 mount core.async.executor.{
-    RuntimeBuilder, AsyncRuntimeConfig, RuntimeConfig,
+    RuntimeBuilder, AsyncRuntimeConfig,
 };
 mount core.collections.list.List;
 
@@ -52,7 +52,7 @@ fn integration_executor_list_of_config_presets() {
 //   AsyncRuntimeConfig type at function boundaries
 // =============================================================================
 
-fn config_round_trip(c: RuntimeConfig) -> RuntimeConfig {
+fn config_round_trip(c: AsyncRuntimeConfig) -> AsyncRuntimeConfig {
     c
 }
 
