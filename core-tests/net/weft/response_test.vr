@@ -86,8 +86,9 @@ async fn weft_response_zero_rtt_rejection_closes_the_connection() {
     let mut headers = Headers.new();
     headers.set(&"x-weft-via-0rtt", &"1");
     let req = WeftRequest.new(Method.Post, "/", Maybe.None, headers, []);
-    let handler: ZeroRttGateHandler<InnerHandler> = ServiceBuilder.new(InnerHandler {})
-        .layer(ZeroRttGateLayer.new()).build();
+    let gate = ZeroRttGateLayer.new();
+    let wrapped: ServiceBuilder<ZeroRttGateHandler<InnerHandler>> = ServiceBuilder.new(InnerHandler {}).layer(&gate);
+    let handler = wrapped.build();
     let response: Response = match handler.handle(req).await {
         Result.Ok(reply) => reply,
         Result.Err(_) => panic("the rejected request reached the inner handler"),

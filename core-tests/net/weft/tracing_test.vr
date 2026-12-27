@@ -10,11 +10,14 @@ const TRACE_PREFIX: Text = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7
 
 @test
 fn traceparent_checks_ids_and_flags() {
-    let sampled = TraceContext.parse_header(&f"{TRACE_PREFIX}-0f").unwrap();
-    let unsampled = TraceContext.parse_header(&f"{TRACE_PREFIX}-fe").unwrap();
+    let h_sampled = f"{TRACE_PREFIX}-0f";
+    let h_unsampled = f"{TRACE_PREFIX}-fe";
+    let h_bad = f"{TRACE_PREFIX}-gg";
+    let sampled = TraceContext.parse_header(&h_sampled).unwrap();
+    let unsampled = TraceContext.parse_header(&h_unsampled).unwrap();
     assert_eq(sampled.to_header(), f"{TRACE_PREFIX}-01");
     assert_eq(unsampled.to_header(), f"{TRACE_PREFIX}-00");
-    assert(TraceContext.parse_header(&f"{TRACE_PREFIX}-gg").is_none());
+    assert(TraceContext.parse_header(&h_bad).is_none());
     assert(TraceContext.parse_header(&"00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_none());
     assert(TraceContext.parse_header(&"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01").is_none());
     let fresh = TraceContext.synthesise().to_header();
@@ -34,11 +37,12 @@ implement Handler for TraceEndpoint {
 @test
 async fn tracing_layer_propagates_the_header_and_preserves_failures() {
     let mut headers = Headers.new();
-    headers.set(&"traceparent", &f"{TRACE_PREFIX}-0f");
+    let tp_in = f"{TRACE_PREFIX}-0f";
+    headers.set(&"traceparent", &tp_in);
     let layer = TracingLayer.named("trace-test");
     let applied: &dyn Layer<TraceEndpoint, Wrapped = TracingHandler<TraceEndpoint>> = &layer;
     let builder = ServiceBuilder.new(TraceEndpoint { fail: false });
-    let wrapped: ServiceBuilder<TracingHandler<TraceEndpoint>> = builder.layer(layer);
+    let wrapped: ServiceBuilder<TracingHandler<TraceEndpoint>> = builder.layer(&layer);
     let endpoint = wrapped.build();
     let success = WeftRequest.new(Method.Get, "/ok", Maybe.None, headers, []);
     let response: Response = match endpoint.handle(success).await {
@@ -54,7 +58,9 @@ async fn tracing_layer_propagates_the_header_and_preserves_failures() {
         Result.Ok(reply) => reply,
         Result.Err(_) => panic("tracing rejected a malformed incoming header"),
     };
-    let header = generated.headers().get(&"traceparent").unwrap();
+    let gen_headers = generated.headers();
+    let tp_key = "traceparent".to_text();
+    let header = gen_headers.get(&tp_key).unwrap();
     let parsed = TraceContext.parse_header(header).unwrap();
     assert_eq(parsed.to_header(), *header);
 
