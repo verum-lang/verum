@@ -226,9 +226,9 @@ public const MAX_JWT_TOKEN_BYTES: Int = 64 * 1024;
 // =============================================================================
 
 public type JwtHeader is {
-    alg: JwtAlgorithm,
-    typ: Text,           // typically "JWT"
-    kid: Maybe<Text>,    // optional key ID
+    public alg: JwtAlgorithm,
+    public typ: Text,           // typically "JWT"
+    public kid: Maybe<Text>,    // optional key ID
 };
 
 implement JwtHeader {
@@ -314,21 +314,21 @@ public type VerifyOptions is {
     /// Only these algorithms are accepted. Prevents algorithm-
     /// confusion even when the caller hands us a JwtKey that
     /// could be used with multiple algos (e.g. HMAC over HS256/384/512).
-    allowed_algorithms: List<JwtAlgorithm>,
+    public allowed_algorithms: List<JwtAlgorithm>,
     /// When Some, `iss` claim MUST equal this.
-    expected_iss:       Maybe<Text>,
+    public expected_iss:       Maybe<Text>,
     /// When Some, `aud` claim MUST equal this (string form).
-    expected_aud:       Maybe<Text>,
+    public expected_aud:       Maybe<Text>,
     /// Current wall-clock (unix seconds) for exp/nbf checks.
-    now_unix:           Int,
+    public now_unix:           Int,
     /// Tolerance for exp/nbf checks in seconds.
-    clock_skew_sec:     Int,
+    public clock_skew_sec:     Int,
 };
 
 public type JwtPayload is {
-    header:       JwtHeader,
-    claims:       JsonValue,
-    signing_input: List<Byte>,
+    public header:        JwtHeader,
+    public claims:        JsonValue,
+    public signing_input: List<Byte>,
 };
 
 implement VerifyOptions {

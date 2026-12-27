@@ -54,14 +54,14 @@ mount core.redis.protocol.RespValue;
 @derive(Eq, Clone, Debug)
 public type PubSubMessage is
     /// Ordinary message on a subscribed channel.
-    | Message { channel: Text, payload: List<Byte> }
+    | Message { public channel: Text, public payload: List<Byte> }
     /// Pattern-matched message — `pattern` is the matching subscription pattern.
-    | PMessage { pattern: Text, channel: Text, payload: List<Byte> }
+    | PMessage { public pattern: Text, public channel: Text, public payload: List<Byte> }
     /// Subscription confirmation — server reply to SUBSCRIBE / UNSUBSCRIBE.
-    | Subscribed { channel: Text, total_subscriptions: Int }
-    | Unsubscribed { channel: Text, total_subscriptions: Int }
-    | PSubscribed { pattern: Text, total_subscriptions: Int }
-    | PUnsubscribed { pattern: Text, total_subscriptions: Int };
+    | Subscribed { public channel: Text, public total_subscriptions: Int }
+    | Unsubscribed { public channel: Text, public total_subscriptions: Int }
+    | PSubscribed { public pattern: Text, public total_subscriptions: Int }
+    | PUnsubscribed { public pattern: Text, public total_subscriptions: Int };
 
 // =============================================================================
 // Publisher

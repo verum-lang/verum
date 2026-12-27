@@ -50,9 +50,9 @@ mount core.redis.protocol.RespValue;
 @derive(Eq, Clone, Debug)
 public type StreamEntry is {
     /// Server-assigned ID, format `<ms>-<seq>` (e.g., `1700000000000-0`).
-    id:     Text,
+    public id:     Text,
     /// Field-value pairs in insertion order.
-    fields: List<(Text, List<Byte>)>,
+    public fields: List<(Text, List<Byte>)>,
 };
 
 implement StreamEntry {

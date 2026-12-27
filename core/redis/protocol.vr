@@ -72,8 +72,8 @@ public type RespValue is
     | Boolean(Bool)
     | Double(Float)
     | BigNumber(Text)
-    | BulkError { code: Text, message: Text }
-    | VerbatimString { format: Text, content: Text }
+    | BulkError { public code: Text, public message: Text }
+    | VerbatimString { public format: Text, public content: Text }
     | MapValue(List<(RespValue, RespValue)>)
     | SetValue(List<RespValue>)
     | Push(List<RespValue>)
@@ -86,8 +86,8 @@ public type RespError is
     | InvalidInteger(Text)
     | InvalidBulkLength(Int)
     | InvalidArrayLength(Int)
-    | TooDeep { depth: Int, limit: Int }
-    | TooLarge { size: Int, limit: Int };
+    | TooDeep { public depth: Int, public limit: Int }
+    | TooLarge { public size: Int, public limit: Int };
 
 implement Display for RespError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
