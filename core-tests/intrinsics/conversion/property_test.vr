@@ -63,7 +63,9 @@ fn law_f64_bits_zero_preserved() {
 @test
 fn law_int_float_round_trip() {
     for x in int_samples().iter() {
-        assert_eq(float_to_int(int_to_float(*x)), *x);
+        let f: Float64 = int_to_float(*x);
+        let back: Int = float_to_int(f);
+        assert_eq(back, *x);
     }
 }
 
@@ -102,21 +104,26 @@ fn law_le_bytes_8_round_trip() {
 @test
 fn law_to_from_le_round_trip() {
     for x in u64_samples().iter() {
-        assert_eq(from_le(to_le(*x)), *x);
+        let le: UInt64 = to_le(*x);
+        let back: UInt64 = from_le(le);
+        assert_eq(back, *x);
     }
 }
 
 @test
 fn law_to_from_be_round_trip() {
     for x in u64_samples().iter() {
-        assert_eq(from_be(to_be(*x)), *x);
+        let be: UInt64 = to_be(*x);
+        let back: UInt64 = from_be(be);
+        assert_eq(back, *x);
     }
 }
 
 @test
 fn law_to_le_is_identity_on_le_target() {
     for x in u64_samples().iter() {
-        assert_eq(to_le(*x), *x);
+        let le: UInt64 = to_le(*x);
+        assert_eq(le, *x);
     }
 }
 
@@ -124,7 +131,9 @@ fn law_to_le_is_identity_on_le_target() {
 fn law_to_be_then_to_be_is_identity() {
     // to_be = bswap on LE; bswap is its own inverse.
     for x in u64_samples().iter() {
-        assert_eq(to_be(to_be(*x)), *x);
+        let be1: UInt64 = to_be(*x);
+        let be2: UInt64 = to_be(be1);
+        assert_eq(be2, *x);
     }
 }
 

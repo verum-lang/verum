@@ -175,10 +175,10 @@ fn integration_align_up_at_header_align_idempotent() {
     // boundaries.
     let ha: USize = HEADER_ALIGN as USize;
     let x: USize = 33 as USize;
-    let up = align_up(x, ha);
+    let up: USize = align_up(x, ha);
     assert(up >= x);
     assert(up % ha == 0 as USize);
-    let up2 = align_up(up, ha);
+    let up2: USize = align_up(up, ha);
     assert_eq(up2, up);
 }
 
@@ -186,14 +186,18 @@ fn integration_align_up_at_header_align_idempotent() {
 fn integration_size_class_small_max_is_within_slice_size() {
     // SMALL_SIZE_MAX must be < SLICE_SIZE — small allocations live
     // within the smallest segment slice.
-    assert((SMALL_SIZE_MAX as Int) <= (SLICE_SIZE as Int));
+    let small: USize = SMALL_SIZE_MAX;
+    let slice: Int = SLICE_SIZE;
+    assert((small as Int) <= slice);
 }
 
 @test
 fn integration_size_class_large_max_is_within_segment_size() {
     // LARGE_SIZE_MAX must be < SEGMENT_SIZE — large allocations fit
     // within a single segment.
-    assert((LARGE_SIZE_MAX as Int) <= (SEGMENT_SIZE as Int));
+    let large: USize = LARGE_SIZE_MAX;
+    let seg: Int = SEGMENT_SIZE;
+    assert((large as Int) <= seg);
 }
 
 @test
@@ -206,8 +210,10 @@ fn integration_segment_kind_constants_pairwise_disjoint() {
 fn integration_cap_audit_ring_capacity_bound_by_segment() {
     // Sanity: a ring of CAP_AUDIT_RING_CAPACITY entries × ~64-byte
     // CapEvent should fit comfortably within one segment.
-    let max_bytes: Int = (CAP_AUDIT_RING_CAPACITY as Int) * 64;
-    assert(max_bytes < SEGMENT_SIZE as Int);
+    let cap: USize = CAP_AUDIT_RING_CAPACITY;
+    let seg: Int = SEGMENT_SIZE;
+    let max_bytes: Int = (cap as Int) * 64;
+    assert(max_bytes < seg);
 }
 
 // =============================================================================

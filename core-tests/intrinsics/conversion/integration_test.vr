@@ -74,8 +74,9 @@ fn serialize_u64_le_round_trip() {
 fn network_order_round_trip() {
     // htonl/ntohl-style: host → big-endian → host.
     let host: UInt64 = 0x0000000012345678 as UInt64;
-    let net = to_be(host);
-    assert_eq(from_be(net), host);
+    let net: UInt64 = to_be(host);
+    let back: UInt64 = from_be(net);
+    assert_eq(back, host);
 }
 
 @test
@@ -94,8 +95,12 @@ fn be_bytes_are_network_order() {
 fn float_floor_via_truncation() {
     // float_to_int truncates toward zero — combined with sign handling this
     // backs floor/ceil in the numeric layer.
-    assert_eq(float_to_int(int_to_float(7) + 0.99), 7);
-    assert_eq(float_to_int(int_to_float(-7) - 0.99), -7);
+    let f_pos: Float64 = int_to_float(7);
+    let i_pos: Int = float_to_int(f_pos + 0.99);
+    assert_eq(i_pos, 7);
+    let f_neg: Float64 = int_to_float(-7);
+    let i_neg: Int = float_to_int(f_neg - 0.99);
+    assert_eq(i_neg, -7);
 }
 
 // =============================================================================
