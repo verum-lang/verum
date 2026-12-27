@@ -377,9 +377,9 @@ implement Runtime {
 /// Provides iteration-based timing with statistical analysis.
 public type Bencher is {
     /// Number of iterations to run
-    iterations: Int,
+    public iterations: Int,
     /// Total elapsed nanoseconds
-    elapsed_ns: Int,
+    public elapsed_ns: Int,
 };
 
 implement Bencher {
@@ -433,10 +433,10 @@ public fn benchmark<F: fn() -> R, R>(name: Text, f: F) -> BenchmarkResult {
 
 /// Result of a benchmark run.
 public type BenchmarkResult is {
-    name: Text,
-    ns_per_iter: Int,
-    iterations: Int,
-    total_ns: Int,
+    public name: Text,
+    public ns_per_iter: Int,
+    public iterations: Int,
+    public total_ns: Int,
 };
 
 /// Benchmark context for VCS performance tests.

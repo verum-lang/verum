@@ -103,8 +103,8 @@ implement Default for PriorityLevel {
 
 /// The first four typed bindings are held inline.
 public type InlineContextStorage is {
-    entries: [Maybe<CapabilityBinding>; 4],
-    count: UInt8,
+    public entries: [Maybe<CapabilityBinding>; 4],
+    public count: UInt8,
 };
 
 implement InlineContextStorage {
@@ -151,40 +151,40 @@ implement InlineContextStorage {
 /// when it cannot honor an override.
 public type SupervisorSpawnConfig is {
     /// Task name for identification and logging
-    name: Maybe<Text>,
+    public name: Maybe<Text>,
 
     /// Override parent error recovery strategy
-    recovery: Maybe<RuntimeRecoveryStrategy>,
+    public recovery: Maybe<RuntimeRecoveryStrategy>,
 
     /// Override parent restart policy
-    restart: Maybe<RuntimeRestartPolicy>,
+    public restart: Maybe<RuntimeRestartPolicy>,
 
     /// Override parent isolation level
-    isolation: Maybe<EnvIsolationLevel>,
+    public isolation: Maybe<EnvIsolationLevel>,
 
     /// Task priority hint
-    priority: PriorityLevel,
+    public priority: PriorityLevel,
 
     /// Circuit breaker configuration (creates new breaker for this task)
-    circuit_breaker: Maybe<RecoveryCircuitBreakerConfig>,
+    public circuit_breaker: Maybe<RecoveryCircuitBreakerConfig>,
 
     /// Inline context storage (up to 4 contexts)
-    contexts_inline: InlineContextStorage,
+    public contexts_inline: InlineContextStorage,
 
     /// Bindings supplied after four inline slots are used.
-    contexts_overflow: CapabilityContext,
+    public contexts_overflow: CapabilityContext,
 
     /// Supervisor attachment
-    supervisor: Maybe<&SupervisorHandle>,
+    public supervisor: Maybe<&SupervisorHandle>,
 
     /// Child specification for supervised tasks
-    child_spec: Maybe<ChildSpec>,
+    public child_spec: Maybe<ChildSpec>,
 
     /// Deadline in monotonic nanoseconds (0 = no deadline)
-    deadline_ns: UInt64,
+    public deadline_ns: UInt64,
 
     /// Stack size hint (0 = default)
-    stack_size: Int,
+    public stack_size: Int,
 };
 
 /// Public alias — short canonical name. The internal type's verbose

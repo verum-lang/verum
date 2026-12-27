@@ -127,13 +127,13 @@ public type StackAllocator<const SIZE: Int> is {
     buffer: [Byte; SIZE],
 
     /// Current allocation position (bump pointer)
-    top: Int,
+    public top: Int,
 
     /// High watermark (maximum usage recorded)
-    watermark: Int,
+    public watermark: Int,
 
     /// Allocation count (for debugging)
-    alloc_count: Int,
+    public alloc_count: Int,
 };
 
 implement<const SIZE: Int> StackAllocator<SIZE> {
