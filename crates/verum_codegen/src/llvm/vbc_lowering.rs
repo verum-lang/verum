@@ -721,6 +721,25 @@ fn lower_parameter_value<'ctx>(
     Ok(value)
 }
 
+/// Raw pointers and unsafe borrows both carry a Tier-2 semantic reference.
+/// Only the selected source pointer declaration proves a native pointer result.
+fn declares_raw_pointer_result(function: &verum_vbc::module::FunctionDescriptor) -> bool {
+    let Some(TypeRef::Reference {
+        tier: verum_vbc::types::CbgrTier::Tier2,
+        mutability,
+        ..
+    }) = function.semantic_return.as_ref() else {
+        return false;
+    };
+    matches!(
+        function.source_signature.as_ref()
+            .and_then(|source| source.return_type.as_ref())
+            .map(|ty| &ty.kind),
+        Some(verum_ast::ty::TypeKind::Pointer { mutable, .. })
+            if *mutable == (*mutability == verum_vbc::Mutability::Mutable)
+    )
+}
+
 /// Store a declared user argument and its scalar-reference convention together.
 /// A closure's environment is separate. Its first user register follows its
 /// captures, regardless of where this parameter sits in the native signature.
@@ -2115,6 +2134,11 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 abi => numeric_id(abi),
             }.map(TypeRef::Concrete).unwrap_or_else(|| func_desc.return_type.clone());
             let effective_return_type = match &return_type {
+                TypeRef::Concrete(TypeId::PTR)
+                    if func_desc.has_source_body && declares_raw_pointer_result(func_desc) =>
+                {
+                    TypeRef::Concrete(TypeId::PTR)
+                }
                 // A specialized runtime descriptor can erase &T to T. Keep
                 // the complete register word across the source call even
                 // when T would select i1 or a floating point ABI. This only

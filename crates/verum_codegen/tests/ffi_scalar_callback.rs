@@ -134,6 +134,61 @@ fn narrow_callback_values_use_the_target_c_abi() {
 }
 
 #[test]
+fn a_pointer_callback_requires_matching_result_evidence() {
+    use verum_vbc::types::{CbgrTier, Mutability, TypeRef};
+
+    let original = source_image::specialize(source_image::module(
+        r#"extern "C" { fn receive(callback: fn(*mut Byte) -> *mut Byte); }
+        fn forward(value: *mut Byte) -> *mut Byte { value }
+        fn main() -> Int { unsafe { receive(forward); }; 73 }"#,
+    ));
+    let id = original.find_function_by_name("forward").unwrap();
+    for matching in [true, false] {
+        let mut wire = original.clone();
+        let function = wire.get_function_mut(id).unwrap();
+        let Some(TypeRef::Reference {
+            tier: CbgrTier::Tier2,
+            mutability,
+            ..
+        }) = function.semantic_return.as_mut()
+        else {
+            panic!("expected the raw pointer's Tier-2 declaration");
+        };
+        assert_eq!(*mutability, Mutability::Mutable);
+        if !matching {
+            // Keep the same runtime PTR and source spelling. A contradictory
+            // semantic result must never authorize an integer-to-pointer thunk.
+            *mutability = Mutability::Immutable;
+        }
+        let context = Context::create();
+        let mut lower = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("pointer_callback").with_target("aarch64-apple-darwin"),
+        );
+        lower.lower_module(&wire).expect("callback lowering");
+        let module = lower.module();
+        let target = module.get_function("forward").unwrap();
+        let result = target.get_type().get_return_type().unwrap();
+        if matching {
+            assert!(result.is_pointer_type());
+            let thunk = module.get_function("verum.ffi.callback").unwrap();
+            assert_eq!(thunk.get_type().get_return_type(), Some(result));
+            assert_eq!(thunk.get_first_param().unwrap().get_type(), result);
+        } else {
+            assert_eq!(result, context.i64_type().into());
+            assert!(module.get_function("verum.ffi.callback").is_none());
+            assert!(
+                module
+                    .print_to_string()
+                    .to_string()
+                    .contains("FFI CreateCallback")
+            );
+        }
+        module.verify().expect("verified callback or refusal");
+    }
+}
+
+#[test]
 fn a_legacy_callback_without_its_parameter_declaration_refuses_formation() {
     let mut wire = source_image::specialize(source_image::module(include_str!(
         "fixtures/ffi_scalar_callback.vr"
