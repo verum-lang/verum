@@ -78,6 +78,16 @@ fn source_goal_proof_and_names_are_not_interchangeable() {
     );
 }
 #[test]
+fn variadic_proof_parameters_cannot_disappear_from_the_goal() {
+    let trailing_comma = ID.replace("x:a)", "x:a,)");
+    assert_eq!(check(&trailing_comma, "identity").status, "verified");
+    let variadic = ID.replace("x:a)", "x:a,...)");
+    let report = check(&variadic, "identity");
+    assert_eq!(report.status, "rejected");
+    assert_eq!(report.diagnostic.unwrap().code, "source_parse_error");
+    assert!(report.judgment.is_none() && report.native.is_none());
+}
+#[test]
 fn neither_attributes_contracts_nor_runtime_bodies_are_silently_erased() {
     for text in [
         "@custom public theorem t(a:Type,x:a):a proof=x;",
@@ -235,4 +245,17 @@ fn other_declarations_and_imports_do_not_add_implicit_assumptions() {
         check(&source.replace("proof=x", "proof=arbitrary(a)"), "t").status,
         "rejected"
     );
+}
+
+#[test]
+fn delaying_a_proof_is_not_the_proof_itself() {
+    for delayed in ["|| x", "| | x", "|| || x"] {
+        let response = check(&ID.replace("= x;", &format!("= {delayed};")), "identity");
+        assert_eq!(response.status, "unsupported");
+        assert_eq!(
+            response.diagnostic.unwrap().code,
+            "unsupported_source_construct"
+        );
+        assert!(response.judgment.is_none());
+    }
 }

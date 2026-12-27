@@ -6,6 +6,7 @@
 //! The wire protocol and binder IR deliberately use the portable native checker's
 //! Rust ownership types. They are not language-runtime values or a second checker.
 pub mod finite;
+pub mod modules;
 mod profile;
 pub mod scoped;
 pub mod supervised;
@@ -212,6 +213,16 @@ fn replay_mode(bytes: &[u8], check_requires: bool, closed: bool) -> SourceReport
     {
         Ok(module) => module,
         Err(errors) => {
+            if let Some(limit) = errors.iter().find(|e| e.kind.is_resource_limit()) {
+                return failure(
+                    "inconclusive",
+                    "parse",
+                    "parser_limit",
+                    &limit.kind.to_string(),
+                    &source,
+                )
+                .at_source(&request.source, limit.span);
+            }
             let Some(error) = errors.first() else {
                 return failure(
                     "inconclusive",

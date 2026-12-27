@@ -17,6 +17,9 @@ fn main() -> std::io::Result<()> {
         (Some("--supervised"), Some("--check-requires"), None) => {
             return supervised::run(&input()?, true);
         }
+        (Some(verum_source_proof::modules::WORKER), None, None) => {
+            return verum_source_proof::modules::worker(input);
+        }
         (Some(supervised::WORKER), None, None) => return supervised::worker(false, false, input),
         (Some(supervised::REQUIRES_WORKER), None, None) => {
             return supervised::worker(true, false, input);

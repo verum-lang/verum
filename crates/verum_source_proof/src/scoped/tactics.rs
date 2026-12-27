@@ -43,15 +43,7 @@ impl Elab {
         // gives the evidence type at the chosen witness, even under lambdas.
         // An explicitly typed identity makes the kernel check the full
         // declared family before the local theorem is used or projected.
-        let id = self.fresh();
-        Ir::App(
-            Box::new(Ir::Lam {
-                id,
-                domain: Box::new(domain.clone()),
-                body: Box::new(Ir::Var(id)),
-            }),
-            Box::new(value),
-        )
+        self.ascribe(domain.clone(), value)
     }
 
     pub(super) fn tactics(&mut self, tactic: &TacticExpr, goal: &Ir) -> Result<Ir> {
@@ -117,6 +109,7 @@ impl Elab {
                             return Err(Error::Scope("introduced binder identity reused".into()));
                         }
                         self.require_type(&domain)?;
+                        self.check_local_name(names.get(index).map(|name| name.as_str()))?;
                         self.stack.push(Binding {
                             id,
                             name: names.get(index).map(|name| name.as_str().into()),

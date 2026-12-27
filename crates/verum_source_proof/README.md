@@ -102,3 +102,102 @@ Imports, module attributes and external axioms are unsupported. For finite
 input existence or counterexamples use the separate `--check-requires` path.
 Earlier builds lacking the closed-worker protocol require a new build and
 reviewed pin. Existing CLI report formats are unchanged.
+
+## Closed proofs across modules
+
+The Rust [modules API](src/modules.rs) has its own strict request format.
+It leaves the single-file source commands unchanged. A minimal request is
+
+```json
+{
+  "schema": "verum-source-modules/1",
+  "profile": "verum-source-pi-id/1",
+  "root": "example.claim",
+  "modules": [
+    {"name": "example.claim", "source": "mount example.base.copy_value as keep; public theorem use_value(A:Type,x:A):A proof=keep(A,x);"},
+    {"name": "example.base", "source": "public theorem copy_value(A:Type,x:A):A proof=x;"}
+  ]
+}
+```
+
+Only the supplied UTF-8 strings participate. Each module has a dotted ASCII
+identifier, zero or more private mounts of individual qualified symbols and
+one public theorem, lemma or corollary with a proof. The production parser
+reads each file separately. Mounts precede the declaration. Each target must
+exist, be reachable from the root and actually occur in the elaborated proof.
+A dependency is checked before use. Its closed term is reintroduced with
+fresh binder identities and a typed local definition inside the consumer's
+proof. This adds no premise to the consumer's statement. Shared dependencies
+are admitted once per graph. Their terms can occur in multiple descendant
+certificates because each certificate must stand alone.
+
+1. A trusted host calls `modules::review(source_worker, request)`. Inspect
+   `evidence` and compare **all** full statements, assumptions, source spans,
+   names and edges with the intended application. The resulting
+   `verum-module-goal/1` is a proposal. Retain an independently approved
+   goal outside the submission. A certificate digest alone cannot establish
+   what was intended.
+2. Call `modules::replay(source_worker, native_worker, request, approved)`.
+   Both immutable executable paths and their trusted build digests come from
+   the host. The producer runs again with enforced process limits. The host
+   compares the whole closure before sending any judgment to a separate
+   native process. Each native invocation checks the exact typed judgment.
+3. Require `receipt.outcome() == ReplayOutcome::Accepted`. In the serialized
+   `verum-module-replay/1` result, `native[i]` checks `review.evidence[i]`,
+   bound by `review.goal.nodes[i]`. The root comes last. Partial reports,
+   the private producer frame, the proposal and saved unsigned receipts
+   cannot authorize reuse.
+
+The goal binds the schema, both profiles, elaborator and checker identities,
+root, topological order, local aliases and qualified targets, source hashes,
+half-open declaration byte ranges and digests of each closed statement and
+judgment. Typed digests use compact Rust serde JSON. Equal-ready nodes sort
+by module name and imports by alias. The canonical file hash sorts the exact
+mount byte slices lexicographically in their original slots, preserving
+every intervening byte. This admits reordering independent mounts and
+request files. The request digest and raw source hashes in the evidence
+still identify the original bytes. A changed proof with the same signature,
+a redirected alias or changed trivia elsewhere needs new approval.
+
+The source failure and the reviewed goal have different scopes. An invalid
+submission can produce `failure.outcome = rejected` while the unbound goal
+remains `inconclusive`. Examples include `missing_module`, `missing_symbol`,
+`module_cycle` and `ill_typed_source`. A well-typed change reports
+`module_goal_mismatch`. Exhaustion and unsupported features retain their
+own outcomes. A rejected native judgment after successful binding can
+reject the reviewed certificate.
+
+Limits include 32 modules, 128 edges, 64 KiB per file, 256 KiB of total
+source and 1 MiB of request JSON. Native admission applies its depth,
+node and byte limits to every expanded judgment. Each supervised process
+gets its own time and memory budgets. The source frame is capped at 4 MiB,
+each native report at 64 KiB, subject to inherited ceilings. Bound total
+wall time and serialized receipt storage separately in the application.
+No filesystem resolution, re-exports, external axioms, level-polymorphic
+imports, use of imported terms inside statements, or cross-module finite
+contracts are admitted. Concrete universe levels are checked. The native
+checker verifies terms while the producer remains trusted for mapping
+source syntax to those terms.
+
+### Running the example host
+
+Save the request above as `modules.json`. With the worker binaries built
+as above and a private Cargo target directory, run
+
+```sh
+cargo build --locked -p verum_source_proof --example module_replay
+BIN="$CARGO_TARGET_DIR/debug"
+"$BIN/examples/module_replay" review "$BIN/verum-source-replay" < modules.json > proposal.json
+```
+
+Inspect the independent specification and the proposal. After approval
+store the object at `Ok.goal` as `approved.json` under host control.
+Use the same immutable executables on the replay path.
+
+```sh
+"$BIN/examples/module_replay" replay "$BIN/verum-source-replay" "$BIN/verum-proof" approved.json < modules.json > receipt.json
+```
+
+The example exits successfully on a produced proposal in review mode or an
+accepted replay in replay mode. See the [GST exchange](../../scripts/gst/README.md)
+for the external composition and negative controls.

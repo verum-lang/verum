@@ -83,7 +83,7 @@ struct Receipt {
     report: Maybe<SourceReport>,
 }
 
-fn diagnostic(stage: &str, code: &str, message: &str) -> Diagnostic {
+pub(crate) fn diagnostic(stage: &str, code: &str, message: &str) -> Diagnostic {
     Diagnostic {
         stage: stage.into(),
         code: code.into(),
@@ -91,7 +91,7 @@ fn diagnostic(stage: &str, code: &str, message: &str) -> Diagnostic {
     }
 }
 
-fn protocol() -> Diagnostic {
+pub(crate) fn protocol() -> Diagnostic {
     diagnostic(
         "process",
         "worker_protocol",
@@ -99,7 +99,7 @@ fn protocol() -> Diagnostic {
     )
 }
 
-fn output_limit() -> Diagnostic {
+pub(crate) fn output_limit() -> Diagnostic {
     diagnostic(
         "process",
         "output_limit",
@@ -109,7 +109,7 @@ fn output_limit() -> Diagnostic {
 
 // The generic process transport retains the diagnostic but not the native
 // enum. Unknown interruptions, including unclassified signals, stay uncertain.
-fn interrupted(d: &Diagnostic) -> ReplayOutcome {
+pub(crate) fn interrupted(d: &Diagnostic) -> ReplayOutcome {
     match (d.stage.as_str(), d.code.as_str()) {
         (
             "process",
@@ -117,6 +117,7 @@ fn interrupted(d: &Diagnostic) -> ReplayOutcome {
             | "memory_limit",
         )
         | ("decode", "byte_limit")
+        | ("parse", "parser_limit")
         | (
             "elaboration" | "precondition",
             "derivation_limit"

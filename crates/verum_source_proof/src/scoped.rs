@@ -8,6 +8,7 @@ use verum_common::{List, Maybe, OrderedMap, Text, span::Span};
 use verum_proof::admission::MAX_DEPTH;
 use verum_proof::proof_checker::{self as k, Certificate, Context, Level, Term};
 
+mod imports;
 mod structured;
 mod tactics;
 
@@ -113,6 +114,8 @@ struct Elab {
     // premises to the kernel context and disappear from the certificate.
     projections: OrderedMap<Text, Ir>,
     levels: BTreeMap<String, String>,
+    // Reserved throughout the declaration, bound only in the proof.
+    imported: BTreeSet<Text>,
     error_span: Option<Span>,
 }
 fn unsupported(s: impl Into<String>) -> Error {
@@ -139,6 +142,19 @@ fn pattern_name(p: &Pattern) -> Result<&str> {
         )),
     }
 }
+// Flat lists become nested Pi, Lam or App nodes. Bound the resulting
+// structure before building those chains or descending into their bodies.
+fn check_depth(count: usize, prefix: usize) -> Result<()> {
+    if count.saturating_add(prefix) > MAX_DEPTH {
+        Err(Error::Inconclusive {
+            code: "structural_limit",
+            message: format!("proof structure exceeds depth {MAX_DEPTH}"),
+        })
+    } else {
+        Ok(())
+    }
+}
+
 impl Elab {
     fn fresh(&mut self) -> BinderId {
         let id = BinderId(self.next);
@@ -170,6 +186,7 @@ impl Elab {
         }
     }
     fn bind(&mut self, name: Option<String>, domain: Ir, premise: bool) -> Result<Binding> {
+        self.check_local_name(name.as_deref())?;
         self.require_type(&domain)?;
         let role = if premise {
             Role::Premise
@@ -206,7 +223,13 @@ impl Elab {
             .find(|b| b.name.as_deref() == Some(name))
             .map(|b| Ir::Var(b.id))
             .or_else(|| self.projection_alias(name).cloned())
-            .ok_or_else(|| Error::Scope(format!("unbound identifier {name}")))
+            .ok_or_else(|| {
+                if self.imported.contains(name) {
+                    unsupported("an imported proof cannot occur in the statement")
+                } else {
+                    Error::Scope(format!("unbound identifier {name}"))
+                }
+            })
     }
     fn level(&self, l: &UniverseLevelExpr) -> Result<Level> {
         Ok(match l {
@@ -276,6 +299,7 @@ impl Elab {
                         "zero-argument runtime calls need explicit Unit semantics",
                     ));
                 }
+                check_depth(params.len(), 0)?;
                 let mut args = Vec::new();
                 for p in params {
                     args.push((self.fresh(), self.ty(p)?));
@@ -450,6 +474,7 @@ impl Elab {
                 if args.is_empty() {
                     return Err(unsupported("empty calls need explicit Unit semantics"));
                 }
+                check_depth(args.len(), 0)?;
                 let mut x = self.expr(func)?;
                 for a in args {
                     x = Ir::App(Box::new(x), Box::new(self.expr(a)?));
@@ -457,7 +482,11 @@ impl Elab {
                 self.infer(&x)?;
                 Ok(x)
             }
-            ExprKind::Binary { op: BinOp::Imply, left, right } => {
+            ExprKind::Binary {
+                op: BinOp::Imply,
+                left,
+                right,
+            } => {
                 let domain = self.expr(left)?;
                 let body = self.expr(right)?;
                 self.require_type(&domain)?;
@@ -494,7 +523,12 @@ impl Elab {
                 return_type: Maybe::None,
                 body,
             } if contexts.is_empty() => {
+                // A nullary closure is a delayed computation, never its body.
+                if params.is_empty() {
+                    return Err(unsupported("empty closures need explicit Unit semantics"));
+                }
                 let saved = self.stack.len();
+                check_depth(params.len(), saved)?;
                 let mut bound = Vec::new();
                 let result = (|| {
                     for p in params {
@@ -521,12 +555,7 @@ impl Elab {
             ExprKind::Forall { bindings, body } | ExprKind::Exists { bindings, body } => {
                 let saved = self.stack.len();
                 // A single flat list becomes one nested binder per entry.
-                if bindings.len() > MAX_DEPTH.saturating_sub(saved) {
-                    return Err(Error::Inconclusive {
-                        code: "structural_limit",
-                        message: format!("quantified telescope exceeds depth {MAX_DEPTH}"),
-                    });
-                }
+                check_depth(bindings.len(), saved)?;
                 let existential = matches!(&e.kind, ExprKind::Exists { .. });
                 let mut bound = Vec::new();
                 let result = (|| {
@@ -624,6 +653,20 @@ impl Elab {
                     .nth(*i)
                     .ok_or_else(|| Error::Scope(format!("kernel result escaped index {i}")))?,
             ),
+            // An imported closed derivation may itself contain local proofs.
+            // Its value lies outside the scope of the fresh definition.
+            Term::Let { value, body } if !self.imported.is_empty() => {
+                let value = Box::new(self.raise(value, frame)?);
+                let id = self.fresh();
+                frame.push(id);
+                let body = self.raise(body, frame);
+                frame.pop();
+                Ir::Let {
+                    id,
+                    value,
+                    body: Box::new(body?),
+                }
+            }
             Term::Pi(a, b) | Term::Lam(a, b) | Term::Sigma(a, b) => {
                 let domain = Box::new(self.raise(a, frame)?);
                 let id = self.fresh();
@@ -780,13 +823,28 @@ pub fn elaborate_diagnostic(
     theorem: &TheoremDecl,
     profile: &str,
 ) -> std::result::Result<Artifact, LocatedError> {
+    elaborate_importing(theorem, profile, &[])
+}
+
+/// Imports are already verified, closed artifacts from a resolved source graph.
+/// Their named definitions are available only below the declaration telescope.
+pub(crate) fn elaborate_importing(
+    theorem: &TheoremDecl,
+    profile: &str,
+    imports: &[(Text, &Certificate)],
+) -> std::result::Result<Artifact, LocatedError> {
     let mut e = Elab::default();
-    elaborate_in(theorem, profile, &mut e).map_err(|error| LocatedError {
+    elaborate_in(theorem, profile, &mut e, imports).map_err(|error| LocatedError {
         error,
         span: e.error_span,
     })
 }
-fn elaborate_in(theorem: &TheoremDecl, profile: &str, e: &mut Elab) -> Result<Artifact> {
+fn elaborate_in(
+    theorem: &TheoremDecl,
+    profile: &str,
+    e: &mut Elab,
+    imports: &[(Text, &Certificate)],
+) -> Result<Artifact> {
     if profile != PROFILE {
         return Err(unsupported(
             "explicit proof-only Pi/Id profile selection required",
@@ -811,6 +869,8 @@ fn elaborate_in(theorem: &TheoremDecl, profile: &str, e: &mut Elab) -> Result<Ar
             "multiple or separate ensures and explicit propositions require conjunction elaboration; none may be discarded",
         ));
     }
+    check_depth(theorem.params.len(), theorem.requires.len())?;
+    e.reserve_imports(theorem, imports)?;
     let mut names = BTreeSet::new();
     let mut levels = Vec::new();
     for g in &theorem.generics {
@@ -862,6 +922,7 @@ fn elaborate_in(theorem: &TheoremDecl, profile: &str, e: &mut Elab) -> Result<Ar
     e.require_type(&goal)
         .map_err(|error| e.locate(error, theorem.proposition.span))?;
     let proof = match &theorem.proof {
+        Maybe::Some(p) if !imports.is_empty() => e.importing_proof(p, &goal, imports)?,
         Maybe::Some(p) => e.proof(p, &goal)?,
         _ => return Err(unsupported("proof body missing")),
     };
@@ -895,6 +956,9 @@ fn elaborate_in(theorem: &TheoremDecl, profile: &str, e: &mut Elab) -> Result<Ar
         claimed_type: lower(&scoped_type, &mut Vec::new())?,
         metadata,
     };
+    if !imports.is_empty() {
+        imports::check_closed(&certificate)?;
+    }
     certificate.verify().map_err(|x| {
         e.error_span = e.error_span.or(proof_span);
         Error::from(x)

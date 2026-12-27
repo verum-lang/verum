@@ -206,3 +206,17 @@ fn inherited_output_limit_and_next_launch_with_source_budget() {
     let recovered = compare(&raw, false, "accepted");
     assert!(serde_json::to_vec(&recovered["report"]).unwrap().len() > 65536);
 }
+
+#[test]
+fn parser_budget_is_not_a_mathematical_refutation() {
+    let groups = 129;
+    let source = format!(
+        "theorem t(a:Type,x:a):a proof={}x{};",
+        "(".repeat(groups),
+        ")".repeat(groups)
+    );
+    let result = compare(&input(PROFILE, &source), false, "resource_exhausted");
+    assert_eq!(result["report"]["status"], "inconclusive");
+    assert_eq!(result["diagnostic"]["code"], "parser_limit");
+    assert!(result["report"]["judgment"].is_null());
+}
