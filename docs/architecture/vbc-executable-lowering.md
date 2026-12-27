@@ -31,13 +31,35 @@ proofs the current interpreter consumes and where it still needs dispatch.
   Indexed reads followed by floating-point expressions have a different
   exit contract. When the continuation declines after the read prefix,
   the prefix survives and the first remaining operation runs normally.
+  A [read region](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/scalar_run/indexed_reads.rs)
+  numbers versions across at most 32 instructions and four list sources.
+  Each entry borrows the current storage again. Two field projections
+  can share one checked backing only when their actual values agree.
+* [Iterator updates](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/iteration.rs)
+  (T6534). Within the selected frame, forward field reads, comparisons,
+  copies and the scalar update. Keep the last version of each destination.
+  Publish the operand boundary before the common field store. A failed
+  store or a failing constructor follows ordinary exception dispatch at
+  its own PC. The constructor cannot repeat the store. Preserve logical
+  charges even when the region consumes several wire instructions.
 * [Temporary sums](../../crates/verum_vbc/src/interpreter/transient/consumer.rs)
   (T6369). Last use covers multiple private projections and checks the
   actual selected target before using an ordinary call as evidence.
+  A receiver-only scalar operation can discharge an obligation at the
+  selected implementation. A conditional branch around a single such
+  call requires a separate proof for the destination and handler paths.
+  Match both ends of that edge at runtime. Reject an address taken from
+  an earlier lifetime of the same physical result slot.
   An observed alias, cleanup obligation or unknown target retains the
   owner. Source-level destruction and physical retirement remain separate.
+* [List growth](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/memory_collections/growth.rs)
+  (T5375, T6369). Only a fresh list in a checked frame can lend authority
+  to a bounded scalar initializer or a counted push loop. On replacement,
+  check the scheduled visit, physical slot, both allocation identities,
+  capacities and outstanding projections after publication. Error and
+  host exit cancel the permission. The final buffer needs its own proof.
 
-### Which regions matter
+### First scalar regions
 
 On the eight-module input below, two orders of replay of **the same**
 checked image on macOS arm64 gave the following entry CPU times. The
@@ -54,8 +76,8 @@ The first entry left 101,401,525 bytes registered, down from 141,780,125.
 The difference is exactly 1,009,465 fewer 40-byte objects. This is a heap
 accounting measurement. On a second call without recreating the VM,
 the two totals grew to 202,800,685 and 283,558,085 bytes respectively.
-The remaining growth of 101,399,160 bytes per second invocation is an
-open issue. The counters alone cannot classify objects as unreachable.
+At that stage the second invocation added 101,399,160 bytes. The
+counters alone cannot classify objects as unreachable.
 
 The application issues 10,562,699 iterator steps. Together with the
 receiver binding and tag, branch and payload consumers these account for
@@ -63,7 +85,69 @@ receiver binding and tag, branch and payload consumers these account for
 39-operation indexed floating-point block. Logical coverage and elapsed
 time require separate measurements. A pure integer region misses both.
 
-The next region boundary needs two distinct recovery points. Before a
+### Checked updates and storage lifetimes
+
+The next comparison used the same three images, once in each order,
+starting at `7683034f7` and ending at `0c0b80628`. Each row includes
+the preceding changes. Values are mean entry CPU milliseconds from
+two fresh replays per case. The replay checks the payload, output bytes
+and logical instruction count. VM code was built at optimization level
+3. The two 96-module controls show no clear improvement in this sample.
+
+| Change | Scientific | Direct calls | Inline |
+| --- | ---: | ---: | ---: |
+| Baseline | 6,828 | 682 | 727 |
+| Index arithmetic across projections | 6,574 | 699 | 746 |
+| Iterator store and constructor | 6,103 | 681 | 734 |
+| Retire superseded list storage | 5,963 | 691 | 729 |
+| Separate unrelated slots in the caller | 5,957 | 677 | 729 |
+| Confirm receiver-only projections | 5,964 | 681 | 745 |
+| Confirm a taken edge around one call | 5,983 | 687 | 736 |
+
+For the scientific input, the fresh replay process used 277.2 MiB peak
+RSS on average before these changes and 227.0 MiB after. Its sampled
+host instruction count fell from 134.6 to 120.1 billion, including image
+loading. The last two rows reduce retained bytes without a corresponding
+CPU gain. The memory table below accounts for the second invocation.
+
+Separate counters on the scientific input recorded 331,439,506 reads and
+385,188,429 writes through `RegisterFile::get` and `set` before the changes.
+With cursor, index and ownership checks enabled these fell to 277,392,165
+and 335,810,661. This instrumentation preceded a final restriction of
+exit proofs to conditional branches. The logical instruction count and
+retained bytes matched the final build. Absolute accesses, local scratch,
+CBGR metadata and heap operations are outside these counts.
+
+The instrumented version committed 7,066,475 indexed regions, including
+3,001,923 linked floating-point continuations, and 307,331 separate
+floating-point regions. Of 10,067,660 committed cursor prefixes, 980,702
+took the early branch. The other 9,086,958 delegated the store and typed
+constructor to the standard handlers. These counts exclude failed probes
+and do not imply that every call or result allocation disappeared.
+
+### Application boundary
+
+A new process with a populated project cache took 7.809 s before and
+6.558 s after on the eight-module scientific application (three-run
+medians). Both builds used optimization level 1 for the compiler and
+CLI and level 3 for the VM. These are development probes on arm64 macOS.
+Two runs per build with an empty application cache took 18.43 and
+20.99 s before, 18.27 and 17.64 s after. Peak RSS on those first runs
+rose from 1,156–1,222 MiB to 1,313 MiB. The samples cannot establish
+a reliable cold-start speedup.
+
+In a separate trace the entry began at 12.059 s and returned at 18.209 s.
+Type checking took 8.139 s. VBC preparation took 3.470 s, including
+2.883 s applying lazy archive contents with types. All seven siblings
+contain theorem declarations, excluded by the [function-only prelude
+guard](../../crates/verum_types/src/infer/core/sibling_prelude.rs).
+The trace recorded zero prelude hits. It does not quantify potential
+savings. Reusing archive facts must preserve module-specific declarations,
+proof checking, import visibility and diagnostics.
+
+### Recovery after a committed prefix
+
+The cursor region needs two distinct recovery points. Before a
 cursor update, recheck the selected method, actual receiver place and
 write permission. Decline without mutation if any check fails. After
 the store, continue at the next instruction with the original payload
@@ -373,13 +457,32 @@ says nothing about the lifetime of its backing store. The [heap threshold](../..
 increases without tracing roots. CBGR checks use of a reference. It does
 not compute reachability.
 
-After constructors the full VM held 1,480 bytes. Consecutive entries in
+After constructors the earlier full VM held 1,480 bytes. Consecutive entries in
 the same VM left 141,780,125 and 283,558,085 bytes. A separate instrumented
 replay attributed its matching first-entry net increase to variant storage
 (75,380,832 bytes), list objects and buffers (66,397,400) and strings (413).
 An allocation census alone cannot prove which objects remain reachable.
-An isolated replacement-buffer prototype recovered 22,038,912 bytes per
-entry. It is excluded from the release pending a proof of exclusive storage.
+The checked replacement-buffer path now recovers 22,038,912 bytes per
+entry on that input. At `0c0b80628`, the first two entries left
+53,814,741 and 107,626,957 bytes. An independent allocation census
+reconciled the 410,486 additional objects on the second entry. It matched
+the issued allocation on retirement and counted the remaining allocations
+by producer and size. No timing result uses the instrumented binary.
+
+| Site of allocation | Additional objects | Additional bytes |
+| --- | ---: | ---: |
+| Replacement buffers still registered | 51,016 | 27,344,576 |
+| Typed copies of lists and backing storage | 42,032 | 12,273,344 |
+| Initial list headers | 64,054 | 3,074,592 |
+| Initial buffers still registered | 13,039 | 1,665,976 |
+| Variant shells | 240,345 | 9,453,728 |
+| Total | 410,486 | 53,812,216 |
+
+The first four rows cover 82% of the remaining increase. A final list
+owner and a value copy can have independent lifetimes even when the
+element drop plan is trivial. The next ownership proof must distinguish
+each backing transferred to a caller from each unobserved local. A source
+variable going out of scope alone cannot authorize either release.
 
 Define two independent obligations for every creation and every exit.
 
