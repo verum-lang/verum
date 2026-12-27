@@ -53,7 +53,8 @@ fn env_reg_epoch_implies_generation_all_tiers() {
         ExecutionTier.Tier2_Gen,
         ExecutionTier.Tier3_Unchecked,
     ];
-    for &t in tiers.iter() {
+    for i in 0..tiers.len() {
+        let t = tiers[i];
         if t.requires_epoch() {
             assert(t.requires_generation());
         }
