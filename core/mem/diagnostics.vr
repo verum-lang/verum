@@ -68,32 +68,32 @@ public type MemHeaderView is {
     /// Generation counter at observation time. Used by CBGR to detect
     /// use-after-free; observers can tag log entries with this value to
     /// reconstruct the lifetime ordering of references in a panic dump.
-    generation:   UInt32,
+    public generation:   UInt32,
 
     /// Epoch counter at observation time. Lower 16 bits of
     /// `epoch_and_caps`; advances on generation wraparound.
-    epoch:        UInt16,
+    public epoch:        UInt16,
 
     /// Capability mask (upper 16 bits of `epoch_and_caps`). Bit set
     /// iff the corresponding capability is currently granted.
-    capabilities: UInt16,
+    public capabilities: UInt16,
 
     /// Allocation payload size in bytes (excluding the 32-byte header).
-    size:         UInt32,
+    public size:         UInt32,
 
     /// Required alignment for the payload. Always a power of two.
-    alignment:    UInt32,
+    public alignment:    UInt32,
 
     /// Runtime type identifier. Used by debug builds to symbolicate
     /// allocations in dumps; production builds may compress to 0.
-    type_id:      UInt32,
+    public type_id:      UInt32,
 
     /// Allocation-state flag bitmap (FLAG_PINNED, FLAG_LEAKED, …).
-    flags:        UInt32,
+    public flags:        UInt32,
 
     /// Outstanding reference count. Counts owners, not borrowed
     /// references — borrows do not modify this field.
-    ref_count:    UInt32,
+    public ref_count:    UInt32,
 };
 
 implement MemHeaderView {
