@@ -4,6 +4,9 @@ The reference dispatch loop remains the semantic oracle. The migration
 below has a working subset. The following boundaries describe which
 proofs the current interpreter consumes and where it still needs dispatch.
 
+See the [native tier decision](vbc-baseline-execution.md) for the proposed
+region interface, deployment boundaries and measurement criteria.
+
 ## Implemented boundaries
 
 * [Admission](../../crates/verum_vbc/src/interpreter/image.rs) (T6533).
