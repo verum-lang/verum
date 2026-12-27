@@ -32,7 +32,8 @@ fn vars_from(pairs: List<(Text, Text)>) -> Map<Text, TemplateValue> {
 
 @test
 fn integration_repo_route_expansion() {
-    let tpl = UriTemplate.parse(&"/repos/{owner}/{repo}/issues/{number}".clone()).unwrap();
+    let raw = "/repos/{owner}/{repo}/issues/{number}".clone();
+    let tpl = UriTemplate.parse(&raw).unwrap();
     let mut pairs: List<(Text, Text)> = [];
     pairs.push(("owner".clone(), "verum-lang".clone()));
     pairs.push(("repo".clone(), "verum".clone()));
@@ -43,7 +44,8 @@ fn integration_repo_route_expansion() {
 
 @test
 fn integration_query_parameters_from_map() {
-    let tpl = UriTemplate.parse(&"/search{?q,lang,page}".clone()).unwrap();
+    let raw = "/search{?q,lang,page}".clone();
+    let tpl = UriTemplate.parse(&raw).unwrap();
     let mut pairs: List<(Text, Text)> = [];
     pairs.push(("q".clone(), "verum lang".clone()));
     pairs.push(("lang".clone(), "en".clone()));
@@ -59,7 +61,8 @@ fn integration_query_parameters_from_map() {
 
 @test
 fn integration_list_value_path_segments() {
-    let tpl = UriTemplate.parse(&"/files{/segments*}".clone()).unwrap();
+    let raw = "/files{/segments*}".clone();
+    let tpl = UriTemplate.parse(&raw).unwrap();
     let mut segs: List<Text> = [];
     segs.push("a".clone());
     segs.push("b".clone());
@@ -75,7 +78,8 @@ fn integration_list_value_path_segments() {
 
 @test
 fn integration_partial_variable_set() {
-    let tpl = UriTemplate.parse(&"/api/{version}/users{?filter,sort}".clone()).unwrap();
+    let raw = "/api/{version}/users{?filter,sort}".clone();
+    let tpl = UriTemplate.parse(&raw).unwrap();
     let mut pairs: List<(Text, Text)> = [];
     pairs.push(("version".clone(), "v3".clone()));
     pairs.push(("sort".clone(), "name".clone()));

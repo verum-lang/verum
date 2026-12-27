@@ -15,8 +15,8 @@
 // =============================================================================
 
 mount core.prelude.*;
-mount core.mem.heap.{DIRECT_LOOKUP_SIZE, PAGE_HEADER_SIZE, HeapStats, HeapError};
-mount core.mem.size_class.{SMALL_SIZE_MAX, WORD_SIZE};
+mount core.mem.heap.{DIRECT_LOOKUP_SIZE, HeapStats, HeapError};
+mount core.mem.size_class.{PAGE_HEADER_SIZE, SMALL_SIZE_MAX, WORD_SIZE};
 
 // -----------------------------------------------------------------------------
 // §1  Static-shape composition

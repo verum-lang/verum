@@ -15,9 +15,10 @@
 
 mount core.prelude.*;
 mount core.mem.heap.{
-    DIRECT_LOOKUP_SIZE, PAGE_HEADER_SIZE,
+    DIRECT_LOOKUP_SIZE,
     PAGE_FLAG_IN_FULL_QUEUE, PAGE_FLAG_HAS_ALIGNED, PAGE_FLAG_ZERO_INIT,
 };
+mount core.mem.size_class.{PAGE_HEADER_SIZE};
 
 @test
 fn regression_direct_lookup_size_is_129() {

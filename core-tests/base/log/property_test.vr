@@ -100,9 +100,14 @@ fn test_log_record_fields_keys_accessible() {
         ("request_id".to_text(), "abc123".to_text()),
     ];
     let rec = LogRecord.new(LogLevel.Info, "auth", fields);
-    let user_field = rec.fields.iter().find(|(k, _)| *k == "user");
-    assert(user_field.is_some());
-    assert_eq(user_field.map(|(_, v)| v.clone()), Maybe.Some("alice".to_text()));
+    let mut found: Maybe<Text> = Maybe.None;
+    for i in 0..rec.fields.len() {
+        if rec.fields[i].0 == "user" {
+            found = Maybe.Some(rec.fields[i].1.clone());
+        }
+    }
+    assert(found.is_some());
+    assert_eq(found, Maybe.Some("alice".to_text()));
 }
 
 @test
