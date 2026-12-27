@@ -42,19 +42,19 @@ mount collections.list.List;
 // Parsed URL. Empty/absent components are Maybe.None; present-but-empty
 // components (e.g. `"http:///path"` has empty host) are Maybe.Some("").
 public type Url is {
-    scheme: Text,
-    userinfo: Maybe<Text>,
-    host: Maybe<Text>,
-    port: Maybe<Int>,
-    path: Text,
-    query: Maybe<Text>,
-    fragment: Maybe<Text>,
+    public scheme: Text,
+    public userinfo: Maybe<Text>,
+    public host: Maybe<Text>,
+    public port: Maybe<Int>,
+    public path: Text,
+    public query: Maybe<Text>,
+    public fragment: Maybe<Text>,
 };
 
 public type UrlError is {
-    kind: UrlErrorKind,
-    position: Int,
-    message: Text,
+    public kind: UrlErrorKind,
+    public position: Int,
+    public message: Text,
 };
 
 public type UrlErrorKind is

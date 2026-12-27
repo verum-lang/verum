@@ -57,10 +57,10 @@ mount core.collections.list.{List};
 // =============================================================================
 
 public type MediaRangeSpec is {
-    type_main: Text,    // "text", "application", or "*"
-    subtype:   Text,    // "html", "json", or "*"
+    public type_main: Text,    // "text", "application", or "*"
+    public subtype:   Text,    // "html", "json", or "*"
     /// Quality factor ∈ [0, 1].
-    q:         Float,
+    public q:         Float,
 };
 
 /// Accept-Encoding / Accept-Language entries share the same shape —
@@ -68,8 +68,8 @@ public type MediaRangeSpec is {
 /// coding name ("gzip", "br", "identity", "*") or language tag
 /// ("en-US", "fr", "*").
 public type CodedPreference is {
-    value: Text,
-    q:     Float,
+    public value: Text,
+    public q:     Float,
 };
 
 // =============================================================================

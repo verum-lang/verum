@@ -36,7 +36,7 @@ module core.net.tls13.version;
 
 /// Protocol version ID as it appears on the wire.
 /// Encoded big-endian — 0x03_04 for TLS 1.3.
-public type ProtocolVersion is { major: UInt8, minor: UInt8 };
+public type ProtocolVersion is { public major: UInt8, public minor: UInt8 };
 
 public const TLS_1_3: ProtocolVersion = ProtocolVersion { major: 0x03_u8, minor: 0x04_u8 };
 

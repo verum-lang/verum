@@ -67,14 +67,14 @@ public const H3_SETTINGS_MAX_FIELD_SECTION_SIZE: UInt64   = SETTING_MAX_FIELD_SE
 public const H3_SETTINGS_QPACK_BLOCKED_STREAMS: UInt64    = SETTING_QPACK_BLOCKED_STREAMS;
 
 public type Http3Frame is
-    | DataFrame { stream_id: UInt64, data: List<Byte> }
-    | HeadersFrame { stream_id: UInt64, encoded_headers: List<Byte> }
-    | SettingsFrame { params: List<(UInt64, UInt64)> }
-    | CancelPushFrame { push_id: UInt64 }
-    | PushPromiseFrame { push_id: UInt64, encoded_headers: List<Byte> }
-    | GoAwayFrame { stream_id: UInt64 }
-    | MaxPushIdFrame { push_id: UInt64 }
-    | UnknownFrame { type_: UInt64, payload: List<Byte> };
+    | DataFrame { public stream_id: UInt64, public data: List<Byte> }
+    | HeadersFrame { public stream_id: UInt64, public encoded_headers: List<Byte> }
+    | SettingsFrame { public params: List<(UInt64, UInt64)> }
+    | CancelPushFrame { public push_id: UInt64 }
+    | PushPromiseFrame { public push_id: UInt64, public encoded_headers: List<Byte> }
+    | GoAwayFrame { public stream_id: UInt64 }
+    | MaxPushIdFrame { public push_id: UInt64 }
+    | UnknownFrame { public type_: UInt64, public payload: List<Byte> };
 
 // =============================================================================
 // Varint codec — thin re-export over core.encoding.varint.quic_*

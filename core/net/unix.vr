@@ -116,7 +116,7 @@ mount core.sys.darwin.libsystem.{
 /// Error from AF_UNIX operations.
 public type UnixError is
     | IoFailure(Text)
-    | PathTooLong { limit: Int, actual: Int }
+    | PathTooLong { public limit: Int, public actual: Int }
     | InvalidPath(Text)
     | PermissionDenied
     | PathInUse(Text)

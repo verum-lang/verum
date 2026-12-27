@@ -62,8 +62,8 @@ mount core.net.ipv6_canonical.{format_ipv6};
 // =============================================================================
 
 public type Cidr is
-      V4 { addr: Ipv4Addr, prefix_len: Int }     // 0..=32
-    | V6 { addr: Ipv6Addr, prefix_len: Int };    // 0..=128
+      V4 { public addr: Ipv4Addr, public prefix_len: Int }     // 0..=32
+    | V6 { public addr: Ipv6Addr, public prefix_len: Int };    // 0..=128
 
 public type CidrError is
       Malformed(Text)

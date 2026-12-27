@@ -17,8 +17,8 @@ module core.net.http2.static_table;
 public const STATIC_TABLE_SIZE: Int = 61;
 
 public type HpackStaticEntry is {
-    name: &'static Text,
-    value: &'static Text,
+    public name: &'static Text,
+    public value: &'static Text,
 }
 
 implement HpackStaticEntry {
