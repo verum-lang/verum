@@ -67,18 +67,18 @@ public type OracleConfig is {
     /// Minimum confidence threshold for accepting a suggestion.
     /// Range: [0.0, 1.0]. Suggestions below this threshold are discarded
     /// before even attempting SMT verification.
-    min_confidence: Float{>= 0.0, <= 1.0},
+    public min_confidence: Float{>= 0.0, <= 1.0},
 
     /// Maximum number of candidate suggestions to try per goal.
-    max_candidates: Int{>= 1, <= 16},
+    public max_candidates: Int{>= 1, <= 16},
 
     /// Maximum wall-clock time (in milliseconds) to wait for the LLM
     /// to respond. Exceeding this is a tactic failure, not an error.
-    timeout_ms: Int{>= 100, <= 60_000},
+    public timeout_ms: Int{>= 100, <= 60_000},
 
     /// Optional explicit model identifier (e.g., "claude-sonnet-4-6").
     /// When empty, the MetaRuntime's default model is used.
-    model: Text,
+    public model: Text,
 };
 
 /// Default minimum confidence threshold (conservative exploration).
@@ -121,25 +121,25 @@ public fn aggressive_oracle_config() -> OracleConfig {
 /// the oracle's self-assessment.
 public type OracleCandidate is {
     /// Textual proof term as returned by the LLM.
-    proof_term: Text,
+    public proof_term: Text,
 
     /// Oracle's confidence score in [0, 1].
-    confidence: Float{>= 0.0, <= 1.0},
+    public confidence: Float{>= 0.0, <= 1.0},
 
     /// Optional justification the oracle provided.
-    justification: Text,
+    public justification: Text,
 };
 
 /// A collection of candidates returned for a single goal.
 public type OracleResponse is {
     /// Candidates sorted by confidence (descending).
-    candidates: List<OracleCandidate>,
+    public candidates: List<OracleCandidate>,
 
     /// The goal text the oracle was given (for debugging / caching).
-    goal: Text,
+    public goal: Text,
 
     /// Elapsed wall-clock time for the oracle query, in milliseconds.
-    elapsed_ms: Int{>= 0},
+    public elapsed_ms: Int{>= 0},
 };
 
 // =============================================================================

@@ -61,17 +61,17 @@ module core.meta.tactic;
 /// expression. Construct with the `meta_*` smart constructors.
 public type MetaTerm is
     /// `⌜e⌝` — quoted expression payload.
-    | Quote { payload: Text }
+    | Quote { public payload: Text }
     /// `▸M` — splice; reduces if `M` is a Quote.
-    | Splice { inner: Heap<MetaTerm> }
+    | Splice { public inner: Heap<MetaTerm> }
     /// `reflect(g)` — reify a goal name.
-    | Reflect { goal_name: Text }
+    | Reflect { public goal_name: Text }
     /// `custom(F, arg)` — invoke registered elaborator `F`.
-    | Custom { name: Text, arg: Heap<MetaTerm> }
+    | Custom { public name: Text, public arg: Heap<MetaTerm> }
     /// `M₁ ; M₂` — sequential composition; result is M₂.
-    | Seq { first: Heap<MetaTerm>, second: Heap<MetaTerm> }
+    | Seq { public first: Heap<MetaTerm>, public second: Heap<MetaTerm> }
     /// Opaque constant.
-    | Const { payload: Text };
+    | Const { public payload: Text };
 
 // =============================================================================
 // 2. Smart constructors

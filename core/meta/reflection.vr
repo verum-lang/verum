@@ -133,31 +133,31 @@ implement TypeKind {
 /// Information about a struct field
 public type FieldInfo is {
     /// Field name (empty for tuple struct fields)
-    name: Text,
+    public name: Text,
 
     /// Field index (position in struct)
-    index: Int,
+    public index: Int,
 
     /// Field type name
-    type_name: Text,
+    public type_name: Text,
 
     /// Field type kind
-    type_kind: TypeKind,
+    public type_kind: TypeKind,
 
     /// Field visibility
-    visibility: Visibility,
+    public visibility: Visibility,
 
     /// Whether field is mutable
-    is_mutable: Bool,
+    public is_mutable: Bool,
 
     /// Field attributes
-    attributes: List<Attribute>,
+    public attributes: List<Attribute>,
 
     /// Field documentation
-    doc: Maybe<Text>,
+    public doc: Maybe<Text>,
 
     /// Source span of field declaration
-    span: MetaSpan,
+    public span: MetaSpan,
 };
 
 fn find_attribute(attributes: &List<Attribute>, name: &Text) -> Maybe<&Attribute> {
@@ -965,22 +965,22 @@ implement LifetimeParam {
 /// ```
 public type OwnershipInfo is {
     /// Whether type implements Copy
-    is_copy: Bool,
+    public is_copy: Bool,
 
     /// Whether type implements Clone
-    is_clone: Bool,
+    public is_clone: Bool,
 
     /// Whether type is Send (safe to transfer between threads)
-    is_send: Bool,
+    public is_send: Bool,
 
     /// Whether type is Sync (safe to share between threads)
-    is_sync: Bool,
+    public is_sync: Bool,
 
     /// Whether type has Drop implementation
-    has_drop: Bool,
+    public has_drop: Bool,
 
     /// Whether type needs drop (has non-trivial destructor)
-    needs_drop: Bool,
+    public needs_drop: Bool,
 
     /// Whether type is Unpin (safe to move while borrowed)
     is_unpin: Bool,
