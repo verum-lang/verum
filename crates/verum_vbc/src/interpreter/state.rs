@@ -1130,6 +1130,29 @@ impl ExceptionHandlerStack {
         self.handlers.last()
     }
 
+    /// A stored destination alone is insufficient. Require every entry
+    /// to belong to a live frame at or below the caller. The isolated
+    /// producer cannot have installed any handlers. Older recursive
+    /// invocations still block retirement at a matching destination.
+    pub(super) fn excludes_target(&self, stack: &CallStack, caller_depth: usize, pc: u16) -> bool {
+        let Some(caller) = caller_depth.checked_sub(1).and_then(|i| stack.at(i)) else {
+            return false;
+        };
+        let mut previous = 0;
+        self.handlers.len() <= 16 && self.handlers.iter().all(|h| {
+            let depth = h.stack_depth;
+            if depth == 0 || depth < previous || depth > caller_depth {
+                return false;
+            }
+            previous = depth;
+            stack.at(depth - 1).is_some_and(|frame| {
+                h.func_id == frame.function
+                    && h.reg_base == frame.reg_base as usize
+                    && (h.func_id != caller.function || h.handler_pc != usize::from(pc))
+            })
+        })
+    }
+
     /// Returns true if there are no active exception handlers.
     pub fn is_empty(&self) -> bool {
         self.handlers.is_empty()
@@ -4852,3 +4875,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/interpreter/image.rs"]
 mod image_tests;
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/transient_handlers.rs"]
+mod transient_handlers;

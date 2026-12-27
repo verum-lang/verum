@@ -1,0 +1,270 @@
+//! Compare a prepared block against individual table handlers on an admitted
+//! image. Check every slot, including scratch slots and their generations.
+use super::{FunctionId, InterpreterState, Reg, TypeId, TypeRef, Value, prepare, run};
+use crate::{
+    FunctionDescriptor, Instruction as I, VbcModule,
+    bytecode::encode_instructions_with_fixup,
+    instruction::BinaryFloatOp,
+    interpreter::{
+        Interpreter, InterpreterConfig, InterpreterImage,
+        dispatch_table::{DISPATCH_TABLE, DispatchResult, validate_frame_parameter_convention},
+    },
+    serialize::serialize_module,
+};
+use verum_common::List;
+
+const SLOTS: u16 = 8;
+const ID: FunctionId = FunctionId(0);
+const STEPS: u64 = 11;
+
+fn expr(op: BinaryFloatOp, dst: u16, a: u16, b: u16) -> I {
+    I::BinaryF {
+        op,
+        dst: Reg(dst),
+        a: Reg(a),
+        b: Reg(b),
+    }
+}
+
+fn body() -> List<I> {
+    use BinaryFloatOp::*;
+    vec![
+        expr(Mul, 3, 0, 1),
+        expr(Sub, 4, 3, 2),
+        expr(Add, 3, 4, 1),
+        expr(Mul, 3, 3, 1),
+        I::Mov {
+            dst: Reg(5),
+            src: Reg(3),
+        },
+        expr(Div, 3, 0, 1),
+        expr(Add, 0, 3, 5),
+        expr(Sub, 1, 0, 2),
+        I::DropTyped {
+            src: Reg(3),
+            type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        },
+        I::DropTyped {
+            src: Reg(2),
+            type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        },
+        I::Jmp { offset: 2 },
+        I::LoadI {
+            dst: Reg(0),
+            value: 77,
+        },
+        I::Ret { value: Reg(0) },
+    ]
+    .into()
+}
+
+fn frame(sequence: &[I]) -> Interpreter {
+    let mut m = VbcModule::new("arithmetic".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("step"));
+    f.id = ID;
+    f.register_count = SLOTS;
+    f.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    encode_instructions_with_fixup(sequence, &mut m.bytecode);
+    f.bytecode_length = m.bytecode.len() as u32;
+    m.add_function(f);
+    m.header.function_table_count = 1;
+    let mut vm = InterpreterImage::decode(&serialize_module(&m).unwrap())
+        .unwrap()
+        .instantiate(InterpreterConfig::default())
+        .unwrap();
+    let s = &mut vm.state;
+    assert!(!s.transient.enter(0, &s.module));
+    s.call_stack.push_frame(ID, SLOTS, 0, Reg(0)).unwrap();
+    s.registers.push_frame(SLOTS);
+    validate_frame_parameter_convention(s).unwrap();
+    s.config.count_instructions = false;
+    reset(s, [2., 3., 4.]);
+    vm
+}
+
+fn reset(s: &mut InterpreterState, args: [f64; 3]) {
+    s.set_pc(0);
+    s.global_instruction_count = 1;
+    for (slot, n) in args.into_iter().enumerate() {
+        s.set_reg(Reg(slot as u16), Value::from_f64(n));
+    }
+}
+
+fn snapshot(s: &InterpreterState) -> (u32, u64, List<(u64, (u32, u16))>) {
+    (
+        s.pc(),
+        s.global_instruction_count,
+        (0..SLOTS)
+            .map(|r| {
+                (
+                    s.get_reg(Reg(r)).to_bits(),
+                    s.registers.get_generation_epoch(u32::from(r)),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn ordinary(s: &mut InterpreterState, steps: u64) {
+    for i in 0..steps {
+        let op = s.module.bytecode[s.pc() as usize];
+        if i > 0 {
+            s.global_instruction_count += 1;
+        }
+        s.set_pc(s.pc() + 1);
+        assert!(matches!(
+            DISPATCH_TABLE[usize::from(op)](s),
+            Ok(DispatchResult::Continue)
+        ));
+    }
+}
+
+fn refused(s: &mut InterpreterState) {
+    let image = s.module.clone();
+    let before = snapshot(s);
+    assert!(!run(s, &image.bytecode, 0, 0));
+    assert_eq!(snapshot(s), before);
+}
+
+#[test]
+fn warm_register_versions_preserve_rounding_aliases_retirements_and_jump() {
+    let mut vm = frame(&body());
+    let mut oracle = frame(&body());
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    let dx = 1. / 134_217_728.;
+    for (i, args) in [
+        [1. + dx, 1. - dx, 1.],
+        [-0., 2., 0.],
+        [f64::from_bits(1), 0.5, -1.],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        reset(s, args);
+        reset(&mut oracle.state, args);
+        ordinary(&mut oracle.state, STEPS);
+        let generation = s.registers.get_generation(3);
+        assert!(super::super::run(s, &image.bytecode, 0));
+        assert_eq!(snapshot(s), snapshot(&oracle.state));
+        assert_eq!(s.global_instruction_count, STEPS);
+        assert_eq!(s.registers.get_generation(3), generation + 1);
+        assert_eq!(s.pc() as usize + 2, image.bytecode.len());
+        if i == 0 {
+            // A multiply-add contraction would give -2^-54 instead.
+            assert_eq!(s.get_reg(Reg(4)).to_bits(), 0.0_f64.to_bits());
+        }
+    }
+}
+
+#[test]
+fn exact_fuel_and_poll_include_an_already_executed_prefix() {
+    let mut sequence = body();
+    sequence.insert(
+        0,
+        I::Mov {
+            dst: Reg(7),
+            src: Reg(0),
+        },
+    );
+    let mut vm = frame(&sequence);
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    let code = &image.bytecode;
+    let mut oracle = frame(&sequence);
+    s.config.max_instructions = 255;
+    s.global_instruction_count = 255 - STEPS;
+    oracle.state.global_instruction_count = s.global_instruction_count;
+    ordinary(&mut oracle.state, STEPS + 1);
+    assert!(super::super::run(s, code, 0));
+    assert_eq!(snapshot(s), snapshot(&oracle.state));
+    assert_eq!(s.global_instruction_count, 255);
+    for (limit, count) in [(256, 256 - STEPS), (254, 255 - STEPS)] {
+        reset(s, [2., 3., 4.]);
+        s.config.max_instructions = limit;
+        s.global_instruction_count = count;
+        ordinary(s, 1);
+        let before = snapshot(s);
+        assert!(!run(s, code, 3, 1));
+        assert_eq!(snapshot(s), before);
+    }
+}
+
+#[test]
+fn a_hit_rechecks_operand_tags_recording_image_and_limits_before_writing() {
+    let mut vm = frame(&body());
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    assert!(run(s, &image.bytecode, 0, 0));
+    for value in [
+        Value::from_i64(4),
+        Value::projected_slot(1).unwrap(),
+        Value::from_f64(f64::from_bits(0x7ff8_0000_0000_002a)),
+        Value::cbgr_regref(0, s.registers.get_generation(0), false),
+    ] {
+        reset(s, [1., 2., 3.]);
+        s.set_reg(Reg(2), value);
+        refused(s);
+    }
+    // The first op produces NaN, re-read by the second.
+    reset(s, [f64::INFINITY, 0., 1.]);
+    refused(s);
+    reset(s, [1., 2., 3.]);
+    s.grad_recording = true;
+    refused(s);
+    s.grad_recording = false;
+    s.config.count_instructions = true;
+    refused(s);
+    s.config.count_instructions = false;
+    s.config.typed_copy_limits.max_work = 0;
+    refused(s);
+    s.config.typed_copy_limits.max_work = 1;
+    s.call_stack.current_mut().unwrap().operand_end = 9;
+    refused(s);
+    s.call_stack.current_mut().unwrap().operand_end = u32::MAX;
+    let copy = image.bytecode.clone();
+    assert!(!run(s, &copy, 0, 0));
+    s.module = frame(&body()).state.module.clone();
+    refused(s);
+    s.module = image.clone();
+    assert!(run(s, &image.bytecode, 0, 0));
+}
+
+#[test]
+fn a_middle_entry_observes_current_values_and_a_dynamic_fault_resumes_precisely() {
+    let mut vm = frame(&body());
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    assert!(run(s, &image.bytecode, 0, 0));
+    reset(s, [2., 3., 4.]);
+    s.set_pc(8);
+    s.set_reg(Reg(4), Value::from_f64(-1.));
+    assert!(run(s, &image.bytecode, 8, 0));
+    assert_eq!(s.get_reg(Reg(5)).as_f64(), 6.);
+    assert_eq!(s.global_instruction_count, STEPS - 2);
+    reset(s, [2., 3., 4.]);
+    s.set_reg(Reg(2), Value::projected_slot(1).unwrap());
+    assert!(super::super::run(s, &image.bytecode, 0));
+    assert_eq!((s.pc(), s.global_instruction_count), (4, 1));
+    assert_eq!(s.get_reg(Reg(3)).as_f64(), 6.);
+}
+
+#[test]
+fn malformed_or_unproved_operations_cannot_extend_a_short_prefix() {
+    let mut bytes = Default::default();
+    encode_instructions_with_fixup(&body(), &mut bytes);
+    for end in 0..16 {
+        assert!(prepare(&bytes[..end], 0, SLOTS).is_none());
+    }
+    assert!(prepare(&bytes, 0, 4).is_none());
+    bytes[12 + 1] = 128;
+    assert!(prepare(&bytes, 0, SLOTS).is_none());
+    let mut code = body();
+    code[3] = I::Mov {
+        dst: Reg(3),
+        src: Reg(0),
+    };
+    bytes.clear();
+    encode_instructions_with_fixup(&code, &mut bytes);
+    assert!(prepare(&bytes, 0, SLOTS).is_none());
+}

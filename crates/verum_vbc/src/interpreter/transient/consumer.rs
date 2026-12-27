@@ -4,7 +4,8 @@
 use crate::{
     bytecode::decode_instruction,
     instruction::{Instruction as I, Reg, RegRange},
-    module::{FunctionDescriptor as Function, VbcModule},
+    iteration_step::isolated_step,
+    module::{FunctionDescriptor as Function, FunctionId, VbcModule},
     types::{StringId, TypeRef},
 };
 use verum_common::{List, Maybe};
@@ -19,7 +20,7 @@ struct Step {
     reads: [Maybe<Reg>; 3],
     args: Maybe<RegRange>,
     receiver: Maybe<Reg>,
-    exact_call: bool,
+    exact_call: Maybe<FunctionId>,
     writes: Maybe<Reg>,
     fallthrough: bool,
     target: Maybe<usize>,
@@ -35,7 +36,7 @@ impl Step {
             reads: [None; 3],
             args: None,
             receiver: None,
-            exact_call: false,
+            exact_call: None,
             writes: None,
             fallthrough: true,
             target: None,
@@ -165,21 +166,28 @@ impl Step {
 // The more general try_bound_method can also select later name-based paths;
 // those cannot establish an exact set of caller operands. Witness staging is
 // outside the vocabulary, and an erased receiver can change between visits.
-fn enters_frame(module: &VbcModule, ty: &TypeRef, method: StringId, arity: u8) -> bool {
-    crate::mono::is_concrete_type(ty)
-        && module.object_method_receiver(ty, method).is_none()
-        && module
-            .bound_protocol_method(
-                ty,
-                method,
-                arity,
-                None,
-                &[],
-                &mut |head, qualifier, member, static_only| {
-                    module.protocol_member_owner(head, qualifier, member, static_only)
-                },
-            )
-            .is_ok_and(|selected| selected.is_some())
+fn frame_target(
+    module: &VbcModule,
+    ty: &TypeRef,
+    method: StringId,
+    arity: u8,
+) -> Maybe<FunctionId> {
+    if !crate::mono::is_concrete_type(ty) || module.object_method_receiver(ty, method).is_some() {
+        return None;
+    }
+    let (target, _) = module
+        .bound_protocol_method(
+            ty,
+            method,
+            arity,
+            None,
+            &[],
+            &mut |head, qualifier, member, static_only| {
+                module.protocol_member_owner(head, qualifier, member, static_only)
+            },
+        )
+        .ok()??;
+    Some(target)
 }
 
 struct Body<'a> {
@@ -215,7 +223,7 @@ impl<'a> Body<'a> {
                     return None;
                 };
                 let mut step = Step::decode(at, pc, &call, f.register_count)?;
-                step.exact_call = enters_frame(module, &type_ref, StringId(method_id), args.count);
+                step.exact_call = frame_target(module, &type_ref, StringId(method_id), args.count);
                 step
             } else {
                 Step::decode(at, pc, &op, f.register_count)?
@@ -249,9 +257,16 @@ impl<'a> Body<'a> {
     }
 
     // The predicate rejects an observation, continues on a live slot and
-    // stops on a definite overwrite. Seed ALL handlers, even those installed
-    // before the call. A fault before a write can bypass that write.
-    fn walk(&self, start: usize, mut follow: impl FnMut(&Step) -> Maybe<bool>) -> Maybe<()> {
+    // stops on a definite overwrite. A fault before a write can bypass it.
+    // Seed every handler except one checked absent on the live stack.
+    // A subsequent TryBegin still enqueues BOTH successors below, even
+    // when it installs that very handler again.
+    fn walk(
+        &self,
+        start: usize,
+        absent: Maybe<usize>,
+        mut follow: impl FnMut(&Step) -> Maybe<bool>,
+    ) -> Maybe<()> {
         let mut seen = vec![false; self.steps.len()];
         let mut pending = List::new();
         let mut enqueue = |pending: &mut List<usize>, index: usize| -> Maybe<()> {
@@ -264,7 +279,7 @@ impl<'a> Body<'a> {
         };
         enqueue(&mut pending, start)?;
         for step in &self.steps {
-            if step.handler {
+            if step.handler && step.target != absent {
                 enqueue(&mut pending, step.target?)?;
             }
         }
@@ -304,7 +319,7 @@ pub(super) fn private_slots(module: &VbcModule, f: &Function) -> bool {
         }
     }
     borrow.is_none_or(|(start, receiver)| {
-        body.walk(start, |step| {
+        body.walk(start, None, |step| {
             (step.writes != Some(receiver)).then_some(true)
         })
         .is_some()
@@ -317,20 +332,75 @@ pub(super) struct Consumption {
     pub condition: Reg,
     pub projection: Maybe<Reg>,
     pub direct_operand: Maybe<u16>,
+    pub absent_handler: Maybe<u16>,
+}
+
+// A previous use of the result slot as a receiver can leave an implicit
+// reference to the slot, even after the value has been overwritten. Admit
+// only calls to the very same, isolated body. enter_method_frame passes the
+// implicit borrow in r0. No instruction can publish it or pass it on.
+fn receiver_cleanup(
+    module: &VbcModule,
+    body: &Body<'_>,
+    producer: &Function,
+    reg: Reg,
+) -> Maybe<Maybe<usize>> {
+    let mut reused = false;
+    for step in &body.steps {
+        if step.receiver == Some(reg) {
+            if step.exact_call != Some(producer.id) || step.args?.count != 0 {
+                return None;
+            }
+            reused = true;
+        }
+    }
+    if !reused {
+        return Some(None);
+    }
+    let [receiver] = producer.params.as_slice() else {
+        return None;
+    };
+    let ty = crate::receiver_methods::pointee(&receiver.type_ref);
+    let fields = module.get_type(ty.base_type_id()?)?.fields.len();
+    // private_slots already checked the byte and step bounds and every
+    // branch boundary. Inspect the same wire body, including untaken arms.
+    let offset = producer.bytecode_offset as usize;
+    let wire = module
+        .bytecode
+        .get(offset..offset.checked_add(producer.bytecode_length as usize)?)?;
+    let mut at = 0;
+    while at < wire.len() {
+        let op = decode_instruction(wire, &mut at).ok()?;
+        if !isolated_step(&op, fields) {
+            return None;
+        }
+    }
+    // A previous loop's cleanup may mention this same physical slot. Its
+    // lifetime is a runtime obligation, never inferred from lexical order.
+    for step in &body.steps {
+        if step.handler {
+            let target = step.target?;
+            let mut pc = body.steps[target].pc;
+            if matches!(decode_instruction(body.wire, &mut pc).ok()?, I::DropTyped { src, .. } if src == reg)
+            {
+                return Some(Some(target));
+            }
+        }
+    }
+    Some(None)
 }
 
 pub(super) fn last_use(
     module: &VbcModule,
     caller: &Function,
+    producer: &Function,
     return_pc: usize,
     reg: Reg,
     tag: u32,
     arity: usize,
 ) -> Maybe<Consumption> {
     let body = Body::read(module, caller)?;
-    if body.steps.iter().any(|step| step.receiver == Some(reg)) {
-        return None;
-    }
+    let absent = receiver_cleanup(module, &body, producer, reg)?;
     let mut pc = return_pc;
     body.index(pc)?;
     let I::IsVar {
@@ -377,12 +447,12 @@ pub(super) fn last_use(
         _ => return None,
     };
     let mut direct_operand = None;
-    body.walk(start, |step| {
+    body.walk(start, absent, |step| {
         // Reads precede any destination store, including overlapping calls.
         if step.reads_explicitly(reg) {
             return None;
         }
-        if step.args.is_some() && !step.exact_call {
+        if step.args.is_some() && step.exact_call.is_none() {
             // Only Call and CallM have ranges in our closed vocabulary.
             // No unbound method, and at most one plain Call across the
             // entire graph (including handlers). Record its operand PC
@@ -400,5 +470,9 @@ pub(super) fn last_use(
         condition: dst,
         projection,
         direct_operand,
+        absent_handler: absent
+            .map(|i| u16::try_from(body.steps[i].pc))
+            .transpose()
+            .ok()?,
     })
 }

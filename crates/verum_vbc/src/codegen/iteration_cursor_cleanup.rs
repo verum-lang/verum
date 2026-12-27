@@ -7,6 +7,7 @@ use crate::{
     Instruction,
     drop_plan::{self, DropPlan},
     instruction::Reg,
+    iteration_step::{isolated_step, scalar},
     module::{FunctionDescriptor, FunctionId, VbcFunction, VbcModule},
     mono::TypeSubstitution,
     types::{StringId, TypeId, TypeRef},
@@ -175,10 +176,6 @@ fn fresh_record(
         }
     }
     (initialized == fields).then_some((*root, *arg))
-}
-
-fn scalar(ty: &TypeRef) -> bool {
-    matches!(ty, TypeRef::Concrete(id) if id.is_integer() || *id == TypeId::BOOL)
 }
 
 impl CursorSites {
@@ -404,38 +401,4 @@ fn method(descriptor: &FunctionDescriptor, cursor: &TypeRef, kind: ReceiverKind)
         && descriptor.contexts.is_empty()
         && descriptor.closure_capture_count.is_none()
         && !descriptor.is_generator
-}
-
-/// Only field operations may observe the exclusive receiver. In particular
-/// it cannot be copied into a result, projected by address, captured, stored
-/// or passed on. Inspect every instruction, including untaken branches.
-fn isolated_step(op: &Instruction, fields: usize) -> bool {
-    use Instruction::*;
-    let other = |slot: &Reg| slot.0 != 0;
-    match op {
-        GetF {
-            dst,
-            obj: Reg(0),
-            field_idx,
-        } => other(dst) && (*field_idx as usize) < fields,
-        SetF {
-            value,
-            obj: Reg(0),
-            field_idx,
-        } => other(value) && (*field_idx as usize) < fields,
-        Mov { dst, src } => other(src) && other(dst),
-        CloneTyped { dst, src, type_ref } => other(src) && other(dst) && scalar(type_ref),
-        DropTyped { src, type_ref } => other(src) && scalar(type_ref),
-        LoadI { dst, .. }
-        | LoadSmallI { dst, .. }
-        | LoadFalse { dst }
-        | LoadTrue { dst }
-        | MakeVariantTyped { dst, .. } => other(dst),
-        BinaryI { dst, a, b, .. } | CmpI { dst, a, b, .. } => other(a) && other(b) && other(dst),
-        SetVariantData { variant, value, .. } => other(variant) && other(value),
-        Jmp { .. } | Nop => true,
-        JmpIf { cond, .. } | JmpNot { cond, .. } => other(cond),
-        Ret { value } => other(value),
-        _ => false,
-    }
 }

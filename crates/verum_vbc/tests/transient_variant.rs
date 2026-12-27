@@ -751,3 +751,226 @@ fn alias_and_exception_observers_still_block_early_retirement() {
         assert_eq!(row.frees, 0);
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reuse {
+    Retired,
+    ActiveOnSecondVisit,
+    Reinstalled,
+    AliasingArm,
+    UnboundArm,
+    ReadAgain,
+}
+
+// r2 was a borrowed receiver in a previous scope. Its old cleanup reads r2
+// on unwind. The following call overwrites r2 with a sum and projects once.
+fn reused_slot(case: Reuse) -> VbcModule {
+    use verum_vbc::types::{CbgrTier, Mutability};
+    let mut m = VbcModule::new("turn".into());
+    declarations(&mut m, Path::Loop);
+    let mut main = FunctionDescriptor::new(m.intern_string("turn.main"));
+    main.return_type = INT;
+    let method_id = m.intern_string("dyn:turn.Source.advance").0;
+    let bind = || I::BindMethodReceiver {
+        type_ref: TypeRef::Concrete(CELL),
+    };
+    let advance = |receiver, dst| I::CallM {
+        dst,
+        receiver,
+        method_id,
+        args: RegRange::default(),
+    };
+    let cleanup = || I::DropTyped {
+        src: Reg(2),
+        type_ref: TypeRef::Concrete(CELL),
+    };
+    let new = |dst| I::New {
+        dst,
+        type_id: CELL.0,
+        field_count: 1,
+    };
+    let set = |obj| I::SetF {
+        obj,
+        field_idx: 0,
+        value: Reg(0),
+    };
+    let mut ops = List::new();
+    ops.extend([
+        I::LoadI {
+            dst: Reg(0),
+            value: 73,
+        },
+        I::LoadFalse { dst: Reg(5) },
+    ]);
+    let head = ops.len() as i32;
+    ops.extend([
+        new(Reg(2)),
+        set(Reg(2)),
+        I::TryBegin { handler_offset: 7 },
+        bind(),
+        advance(Reg(2), Reg(4)),
+        cleanup(),
+        I::JmpIf {
+            cond: Reg(5),
+            offset: 2,
+        },
+        I::TryEnd,
+        I::Jmp { offset: 3 },
+        cleanup(),
+        I::RethrowException,
+    ]);
+    let handler = ops.len() as i32 - 2;
+    if case == Reuse::UnboundArm {
+        // Identical spelling but no binding. The call must block the proof
+        // even though it is never taken on this particular run.
+        ops.extend([I::Jmp { offset: 2 }, advance(Reg(2), Reg(4))]);
+    }
+    ops.extend([
+        new(Reg(1)),
+        set(Reg(1)),
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(0),
+        },
+        bind(),
+        advance(Reg(1), Reg(2)),
+        I::IsVar {
+            dst: Reg(3),
+            value: Reg(2),
+            tag: 0,
+        },
+        I::JmpIf {
+            cond: Reg(3),
+            offset: 2,
+        },
+        I::GetVariantData {
+            dst: Reg(4),
+            variant: Reg(2),
+            field: 0,
+        },
+    ]);
+    match case {
+        Reuse::ActiveOnSecondVisit => {
+            // Same instructions, same cached site. The second visit leaves
+            // the handler above installed until after the projection.
+            let back = head - ops.len() as i32 - 2;
+            ops.extend([
+                I::JmpIf {
+                    cond: Reg(5),
+                    offset: 3,
+                },
+                I::LoadTrue { dst: Reg(5) },
+                I::Jmp { offset: back },
+                I::TryEnd,
+            ]);
+        }
+        Reuse::Reinstalled => {
+            let handler_offset = handler - ops.len() as i32;
+            ops.extend([I::TryBegin { handler_offset }, I::TryEnd]);
+        }
+        Reuse::ReadAgain => ops.push(I::GetVariantData {
+            dst: Reg(4),
+            variant: Reg(2),
+            field: 0,
+        }),
+        _ => {}
+    }
+    ops.push(I::Ret { value: Reg(4) });
+    add(&mut m, main, ops);
+    let mut method = FunctionDescriptor::new(m.intern_string("Cell.advance"));
+    method.return_type = TypeRef::Concrete(STEP);
+    method.parent_type = Some(CELL);
+    method.params.push(ParamDescriptor {
+        name: m.intern_string("self"),
+        type_ref: TypeRef::Reference {
+            inner: Box::new(TypeRef::Concrete(CELL)),
+            tier: CbgrTier::Tier1,
+            mutability: Mutability::Mutable,
+        },
+        ..Default::default()
+    });
+    let mut body = List::new();
+    if case == Reuse::AliasingArm {
+        body.extend([
+            I::Jmp { offset: 2 },
+            I::Mov {
+                dst: Reg(5),
+                src: Reg(0),
+            },
+        ]);
+    }
+    body.extend([
+        I::GetF {
+            dst: Reg(3),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+        I::MakeVariantTyped {
+            dst: Reg(1),
+            type_id: STEP.0,
+            tag: 1,
+            field_count: 1,
+        },
+        I::SetVariantData {
+            variant: Reg(1),
+            field: 0,
+            value: Reg(3),
+        },
+        I::Ret { value: Reg(1) },
+    ]);
+    add(&mut m, method, body);
+    m
+}
+
+#[test]
+fn prior_receiver_requires_isolation_and_a_discharged_cleanup_on_every_visit() {
+    for case in [
+        Reuse::Retired,
+        Reuse::ActiveOnSecondVisit,
+        Reuse::Reinstalled,
+        Reuse::AliasingArm,
+        Reuse::UnboundArm,
+        Reuse::ReadAgain,
+    ] {
+        let module = reused_slot(case);
+        let bytes = serialize_module(&module).unwrap();
+        let run = |mut vm: Interpreter, count, verified| {
+            vm.run_global_ctors().unwrap();
+            vm.state.config.count_instructions = count;
+            vm.state.heap.alloc(TypeId::U64, 16).unwrap();
+            let before = vm.state.heap.stats().clone();
+            let result = vm.execute_function(FunctionId(0)).unwrap();
+            assert_eq!(result.try_as_i64(), Some(73), "{case:?}");
+            assert!(vm.state.exception_handlers.is_empty());
+            let after = vm.state.heap.stats();
+            let loops = if case == Reuse::ActiveOnSecondVisit {
+                2
+            } else {
+                1
+            };
+            let retired = verified && matches!(case, Reuse::Retired | Reuse::ActiveOnSecondVisit);
+            assert_eq!(
+                after.total_allocs - before.total_allocs,
+                4 * loops,
+                "{case:?}"
+            );
+            assert_eq!(
+                after.total_frees - before.total_frees,
+                loops + u64::from(retired),
+                "{case:?}"
+            );
+            assert_eq!(
+                after.elided_allocs - before.elided_allocs,
+                u64::from(retired && !count),
+                "{case:?}"
+            );
+            vm.state.global_instruction_count
+        };
+        let base = run(Interpreter::try_new(module.into()).unwrap(), false, false);
+        for count in [false, true] {
+            let image = InterpreterImage::decode(&bytes).unwrap();
+            let vm = image.instantiate(InterpreterConfig::default()).unwrap();
+            assert_eq!(run(vm, count, true), base, "{case:?}");
+        }
+    }
+}

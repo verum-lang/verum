@@ -40,6 +40,7 @@ struct Plan {
     after_use: u32,
     distance: u64,
     direct_operand: Maybe<u16>,
+    absent_handler: Maybe<u16>,
     window: Maybe<Window>,
 }
 
@@ -75,6 +76,7 @@ struct Ticket {
     after_use: u32,
     due: u64,
     direct_operand: Maybe<u16>,
+    absent_handler: Maybe<u16>,
 }
 
 #[derive(Default)]
@@ -87,6 +89,7 @@ pub(super) struct Sites {
     pub(super) leaves: super::dispatch_table::handlers::scalar_leaf::Cache,
     pub(super) iterations: super::dispatch_table::handlers::iteration::Cache,
     pub(super) indexed_reads: super::dispatch_table::handlers::scalar_run::ReadCache,
+    pub(super) float_regions: super::dispatch_table::handlers::scalar_run::FloatCache,
 }
 
 impl Sites {
@@ -96,6 +99,7 @@ impl Sites {
         self.leaves = Default::default();
         self.iterations = Default::default();
         self.indexed_reads = Default::default();
+        self.float_regions = Default::default();
         self.module = Arc::downgrade(module);
         self.verified = verified;
     }
@@ -201,6 +205,15 @@ pub(super) fn prepare(
         result: frame.return_reg,
     };
     let plan = state.transient.plan(&state.module, key)?;
+    if let Some(pc) = plan.absent_handler
+        && !state.exception_handlers.excludes_target(
+            &state.call_stack,
+            state.call_stack.depth().checked_sub(1)?,
+            pc,
+        )
+    {
+        return None;
+    }
     if let Some(src) = plan.payload {
         if src.0 >= frame.reg_count {
             return None;
@@ -240,6 +253,7 @@ pub(super) fn produced(state: &mut InterpreterState, object: &Object, candidate:
         after_use: plan.after_use,
         due,
         direct_operand: plan.direct_operand,
+        absent_handler: plan.absent_handler,
     });
 }
 
@@ -366,6 +380,15 @@ pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, ari
     }
     // The plan stores only an obligation, never a cached permission.
     // Check it at the release point, including after a reset or a cold miss.
+    if let Some(pc) = t.absent_handler
+        && !state.exception_handlers.excludes_target(
+            &state.call_stack,
+            state.call_stack.depth(),
+            pc,
+        )
+    {
+        return;
+    }
     if let Some(pc) = t.direct_operand
         && (frame.operand_end != u32::MAX
             || !super::dispatch_table::handlers::direct_calls::Sites::reads_only_arguments(
@@ -392,7 +415,10 @@ pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, ari
 fn prove(module: &VbcModule, site: Site) -> Maybe<Plan> {
     let producer = module.get_function(site.producer)?;
     let caller = module.get_function(site.caller)?;
-    if !consumer::private_slots(module, producer) {
+    if producer.id != site.producer
+        || caller.id != site.caller
+        || !consumer::private_slots(module, producer)
+    {
         return None;
     }
     let DropPlan::Sum { owner, variants } = drop_plan::build(module, &producer.return_type).ok()?
@@ -463,6 +489,7 @@ fn prove(module: &VbcModule, site: Site) -> Maybe<Plan> {
                 let usage = consumer::last_use(
                     module,
                     caller,
+                    producer,
                     site.resume as usize,
                     site.result,
                     site.tag,
@@ -473,6 +500,7 @@ fn prove(module: &VbcModule, site: Site) -> Maybe<Plan> {
                     after_use: usage.end,
                     distance: distance + usage.reads,
                     direct_operand: usage.direct_operand,
+                    absent_handler: usage.absent_handler,
                     window: window.map(|w| Window {
                         condition: usage.condition,
                         projection: usage.projection,

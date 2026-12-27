@@ -12,7 +12,9 @@ use crate::types::{TypeId, TypeRef};
 use crate::value::Value;
 use verum_common::Maybe;
 
+mod float_region;
 mod indexed_reads;
+pub(in crate::interpreter) use float_region::Cache as FloatCache;
 pub(in crate::interpreter) use indexed_reads::Cache as ReadCache;
 
 #[inline(always)]
@@ -144,6 +146,11 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
                     || !state.registers.direct_access()
                 {
                     break;
+                }
+                if float_region::candidate(code, cursor)
+                    && float_region::run(state, code, cursor, completed)
+                {
+                    return true;
                 }
                 let Some(&[dst, a, b]) = code.get(next..next + 3) else {
                     break;
