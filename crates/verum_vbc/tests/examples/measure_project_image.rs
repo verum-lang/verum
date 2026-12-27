@@ -11,8 +11,14 @@ fn heap_snapshots_preserve_live_counts_and_cumulative_validation_errors() {
     let second = heap.alloc(TypeId::UNIT, 16).unwrap();
     let (generation, epoch) = (second.generation(), second.epoch());
     heap.validate_reference(&second, generation, epoch).unwrap();
-    assert!(heap.validate_reference(&second, generation + 1, epoch).is_err());
-    assert!(heap.validate_reference(&second, generation, epoch + 1).is_err());
+    assert!(
+        heap.validate_reference(&second, generation + 1, epoch)
+            .is_err()
+    );
+    assert!(
+        heap.validate_reference(&second, generation, epoch + 1)
+            .is_err()
+    );
     // SAFETY: first is a unique live allocation of this heap.
     unsafe { heap.free(first) };
     let after = HeapSnapshot::capture(&heap);
@@ -30,6 +36,10 @@ fn heap_snapshots_preserve_live_counts_and_cumulative_validation_errors() {
             "allocated": OBJECT_HEADER_SIZE + 16,
             "object_count": 1,
             "total_allocs": 2,
+            "elided_allocs": 0,
+            "elided_bytes": 0,
+            "published_allocs": 2,
+            "published_bytes": 2 * OBJECT_HEADER_SIZE + 24,
             "total_frees": 1,
             "total_bytes": 2 * OBJECT_HEADER_SIZE + 24,
             "peak_bytes": 2 * OBJECT_HEADER_SIZE + 24,
@@ -162,4 +172,40 @@ fn correct_lz4_metadata_cannot_authorize_invalid_bytecode() {
     let mut vm = loaded.instantiate(InterpreterConfig::default()).unwrap();
     assert!(vm.execute_function(entry).unwrap().is_unit());
     assert!(load(&[0; 1024]).is_err());
+}
+
+#[test]
+fn repeat_count_is_bounded_and_isolated_from_profiling() {
+    let args = |options: &[&str]| -> List<std::ffi::OsString> {
+        options
+            .iter()
+            .copied()
+            .chain(["file", "hash", "1", "2", "module.main"])
+            .map(Into::into)
+            .collect()
+    };
+    assert_eq!(arguments(&args(&[])).unwrap().entries, 1);
+    assert_eq!(
+        arguments(&args(&["--entries", "256"])).unwrap().entries,
+        256
+    );
+    for count in ["", "0", "257", "-1", "65537"] {
+        assert!(arguments(&args(&["--entries", count])).is_err());
+    }
+    assert!(arguments(&args(&["--entries", "2", "--profile-sites", "a"])).is_err());
+    assert!(arguments(&args(&["--profile-sites", "a", "--entries", "2"])).is_err());
+    assert!(arguments(&[]).is_err());
+}
+
+#[test]
+fn new_entries_get_one_budget_without_an_instruction_clock_reset() {
+    assert_eq!(entry_limit(12, 12).unwrap(), MAX_INSTRUCTIONS);
+    assert_eq!(entry_limit(12, 42).unwrap(), MAX_INSTRUCTIONS + 30);
+    assert_eq!(
+        entry_limit(MAX_INSTRUCTIONS, MAX_INSTRUCTIONS).unwrap(),
+        MAX_INSTRUCTIONS
+    );
+    assert!(entry_limit(13, 12).is_err());
+    assert!(entry_limit(MAX_INSTRUCTIONS + 1, MAX_INSTRUCTIONS + 1).is_err());
+    assert!(entry_limit(1, u64::MAX).is_err());
 }

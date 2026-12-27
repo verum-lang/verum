@@ -1144,13 +1144,14 @@ pub struct Heap {
 /// Heap statistics including CBGR validation metrics.
 #[derive(Debug, Clone, Default)]
 pub struct HeapStats {
-    /// Total allocations.
+    /// Logical allocations, including producer/consumer pairs that did
+    /// not publish an object. This count participates in VM accounting.
     pub total_allocs: u64,
 
-    /// Total frees.
+    /// Logical frees, including the matching retirements of elided values.
     pub total_frees: u64,
 
-    /// Total bytes allocated.
+    /// Logical bytes charged, including the object headers.
     pub total_bytes: u64,
 
     /// Peak memory usage.
@@ -1170,6 +1171,13 @@ pub struct HeapStats {
 
     /// Epoch violations detected.
     pub epoch_violations: u64,
+
+    /// Logical allocations satisfied without constructing a heap object.
+    /// Subtract from total_allocs to count objects actually published.
+    pub elided_allocs: u64,
+
+    /// Portion of total_bytes charged to those elided objects.
+    pub elided_bytes: u64,
 }
 
 impl Default for Heap {
@@ -1341,6 +1349,10 @@ impl Heap {
         self.next_generation();
         self.account_allocation(total);
         self.account_retirement(address, total);
+        // The checked logical counters above bound each corresponding
+        // subset. Failed attempts and materialized fallbacks never get here.
+        self.stats.elided_allocs += 1;
+        self.stats.elided_bytes += total as u64;
         Some(bits)
     }
 

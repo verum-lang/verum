@@ -19,7 +19,13 @@
 //! using a profile. The file may contain names and operands from the project.
 //! `vm_heap` records the interpreter heap after constructors and after entry,
 //! before teardown. `allocated` counts live object headers and payload bytes.
-//! Counters and peak bytes are cumulative. CBGR counts cover validations
+//! Counters and peak bytes are cumulative. Logical totals include elided
+//! alloc/free pairs. Published objects exclude them. Neither counts host
+//! allocator calls. Use `--entries N` (1 through 256) to invoke the same
+//! entry repeatedly without resetting the VM or rerunning constructors.
+//! Each successful invocation emits a JSON line with its own execution
+//! interval and steps, the shared load/ctor measurements and cumulative
+//! heap snapshots. A later failure exits nonzero. CBGR counts cover validations
 //! recorded by this heap. Host allocator overhead and VM tables are excluded.
 //!
 //! This is a measurement tool, not a sandbox. VM deadlines are cooperative
@@ -42,7 +48,7 @@ use verum_vbc::{
 mod profile;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = "usage: measure_project_image [--profile-sites NEW_FILE] COG.vbc BLAKE3_HEX VBC_LEN DECODED_LEN QUALIFIED_MAIN";
+const USAGE: &str = "usage: measure_project_image [--profile-sites NEW_FILE | --entries N] COG.vbc BLAKE3_HEX VBC_LEN DECODED_LEN QUALIFIED_MAIN";
 const MAX_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_INSTRUCTIONS: u64 = 1_000_000_000;
 const TIMEOUT_MS: u64 = 300_000;
@@ -149,6 +155,10 @@ impl HeapSnapshot {
             "allocated": self.allocated,
             "object_count": self.object_count,
             "total_allocs": self.stats.total_allocs,
+            "elided_allocs": self.stats.elided_allocs,
+            "elided_bytes": self.stats.elided_bytes,
+            "published_allocs": self.stats.total_allocs - self.stats.elided_allocs,
+            "published_bytes": self.stats.total_bytes - self.stats.elided_bytes,
             "total_frees": self.stats.total_frees,
             "total_bytes": self.stats.total_bytes,
             "peak_bytes": self.stats.peak_bytes,
@@ -227,21 +237,57 @@ fn successful(value: Value) -> bool {
     value.is_unit() || (value.try_as_i64().is_some() && value.as_i128_raw() == 0)
 }
 
-fn arguments(args: &[std::ffi::OsString]) -> Result<(Option<&Path>, &[std::ffi::OsString])> {
-    match args {
-        [flag, file, rest @ ..]
-            if flag == "--profile-sites" && !file.is_empty() && rest.len() == 5 =>
-        {
-            Ok((Some(Path::new(file)), rest))
-        }
-        [first, ..] if first != "--profile-sites" && args.len() == 5 => Ok((None, args)),
-        _ => Err(USAGE.into()),
+struct Replay<'a> {
+    profile: Option<&'a Path>,
+    entries: u16,
+    payload: &'a [std::ffi::OsString],
+}
+
+fn arguments(args: &[std::ffi::OsString]) -> Result<Replay<'_>> {
+    let (options, payload) = args.split_at(args.len().checked_sub(5).ok_or(USAGE)?);
+    if payload[0] == "--entries" || payload[0] == "--profile-sites" {
+        return Err(USAGE.into());
     }
+    let (profile, entries) = match options {
+        [] => (None, 1),
+        [flag, file] if flag == "--profile-sites" && !file.is_empty() => (Some(Path::new(file)), 1),
+        [flag, count] if flag == "--entries" => {
+            let n = count
+                .to_str()
+                .and_then(|s| s.parse::<u16>().ok())
+                .filter(|n| (1..=256).contains(n))
+                .ok_or(USAGE)?;
+            (None, n)
+        }
+        _ => return Err(USAGE.into()),
+    };
+    Ok(Replay {
+        profile,
+        entries,
+        payload,
+    })
+}
+
+// The VM fuel counter and polling cadence are cumulative. Give each entry
+// exactly the same budget as a single replay (including the cost of ctors).
+// Never zero the instruction counter or carry unused fuel across entries.
+fn entry_limit(ctor_steps: u64, previous: u64) -> Result<u64> {
+    let remaining = MAX_INSTRUCTIONS
+        .checked_sub(ctor_steps)
+        .ok_or("constructor instruction limit exceeded")?;
+    previous
+        .checked_add(remaining)
+        .filter(|limit| previous >= ctor_steps && *limit != 0)
+        .ok_or_else(|| "invalid cumulative instruction count".into())
 }
 
 fn measure() -> Result<()> {
     let args: List<_> = std::env::args_os().skip(1).collect();
-    let (profile, args) = arguments(&args)?;
+    let Replay {
+        profile,
+        entries,
+        payload: args,
+    } = arguments(&args)?;
     let [path, digest, stored, decoded, name] = args else {
         return Err(USAGE.into());
     };
@@ -286,49 +332,58 @@ fn measure() -> Result<()> {
         return Ok(());
     }
     let ready = Mark::now();
-    let value = vm
-        .execute_function(entry)
-        .map_err(|e| format!("entry {name:?} failed: {e}"))?;
-    let finished = Mark::now();
-    let entry_heap = HeapSnapshot::capture(&vm.state.heap);
-    if !successful(value) {
-        return Err("application must return unit or integer zero".into());
+    let mut previous_steps = ctor_steps;
+    for invocation in 1..=entries {
+        vm.state.config.max_instructions = entry_limit(ctor_steps, previous_steps)?;
+        let start = if invocation == 1 { ready } else { Mark::now() };
+        let value = vm
+            .execute_function(entry)
+            .map_err(|e| format!("entry {name:?} failed: {e}"))?;
+        let finished = Mark::now();
+        let entry_heap = HeapSnapshot::capture(&vm.state.heap);
+        if !successful(value) {
+            return Err("application must return unit or integer zero".into());
+        }
+        let steps = vm
+            .state
+            .global_instruction_count
+            .checked_sub(previous_steps)
+            .ok_or("instruction counter reset during execution")?;
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "payload_blake3": payload.digest.to_hex().as_str(),
+                "vbc_len": payload.stored,
+                "decoded_len": payload.decoded,
+                "entry": name,
+                "invocation": invocation,
+                "entries": entries,
+                "entry_index": entry.0,
+                "max_instructions": MAX_INSTRUCTIONS,
+                "cumulative_limit": vm.state.config.max_instructions,
+                "timeout_ms_per_invocation": TIMEOUT_MS,
+                "load_ns": loaded.wall.duration_since(begin.wall).as_nanos(),
+                "load_cpu_ns": cpu_ns(begin.cpu, loaded.cpu),
+                "load_phases": {
+                    "read_and_verify": begin.interval(verified),
+                    "decompress": verified.interval(unpacked),
+                    "decode_and_validate": unpacked.interval(decoded),
+                    "entry_and_vm": decoded.interval(loaded),
+                },
+                "ctors_ns": ready.wall.duration_since(loaded.wall).as_nanos(),
+                "execution_ns": finished.wall.duration_since(start.wall).as_nanos(),
+                "ctors_cpu_ns": cpu_ns(loaded.cpu, ready.cpu),
+                "execution_cpu_ns": cpu_ns(start.cpu, finished.cpu),
+                "ctor_instructions": ctor_steps,
+                "entry_instructions": steps,
+                "vm_heap": {
+                    "after_ctors": ctor_heap.json(),
+                    "after_entry": entry_heap.json(),
+                },
+            })
+        );
+        previous_steps = vm.state.global_instruction_count;
     }
-    let steps = vm
-        .state
-        .global_instruction_count
-        .checked_sub(ctor_steps)
-        .ok_or("instruction counter reset during execution")?;
-    eprintln!(
-        "{}",
-        serde_json::json!({
-            "payload_blake3": payload.digest.to_hex().as_str(),
-            "vbc_len": payload.stored,
-            "decoded_len": payload.decoded,
-            "entry": name,
-            "entry_index": entry.0,
-            "max_instructions": MAX_INSTRUCTIONS,
-            "timeout_ms_per_invocation": TIMEOUT_MS,
-            "load_ns": loaded.wall.duration_since(begin.wall).as_nanos(),
-            "load_cpu_ns": cpu_ns(begin.cpu, loaded.cpu),
-            "load_phases": {
-                "read_and_verify": begin.interval(verified),
-                "decompress": verified.interval(unpacked),
-                "decode_and_validate": unpacked.interval(decoded),
-                "entry_and_vm": decoded.interval(loaded),
-            },
-            "ctors_ns": ready.wall.duration_since(loaded.wall).as_nanos(),
-            "execution_ns": finished.wall.duration_since(ready.wall).as_nanos(),
-            "ctors_cpu_ns": cpu_ns(loaded.cpu, ready.cpu),
-            "execution_cpu_ns": cpu_ns(ready.cpu, finished.cpu),
-            "ctor_instructions": ctor_steps,
-            "entry_instructions": steps,
-            "vm_heap": {
-                "after_ctors": ctor_heap.json(),
-                "after_entry": entry_heap.json(),
-            },
-        })
-    );
     Ok(())
 }
 

@@ -22,11 +22,16 @@ fn transient_vacancy_preserves_slot_clock_and_page_accounting() {
             assert_eq!(heap.object_count(), count);
             assert_eq!(heap.allocated(), total * count);
             assert_eq!(heap.stats().total_allocs, count as u64 + 1);
+            assert_eq!(heap.stats().elided_allocs, 1);
+            assert_eq!(heap.stats().elided_bytes, total as u64);
             assert_eq!(heap.stats().total_frees, 1);
             assert_eq!(heap.stats().total_bytes, (total * (count + 1)) as u64);
             assert_eq!(heap.stats().peak_bytes, total * (count + 1));
 
             let fresh = heap.alloc_variant(TypeId::MAYBE, 1, arity).unwrap();
+            assert_eq!(heap.stats().total_allocs, count as u64 + 2);
+            assert_eq!(heap.stats().elided_allocs, 1);
+            assert_eq!(heap.stats().elided_bytes, total as u64);
             assert_eq!(fresh.as_ptr(), vacancy);
             assert!(heap.contains(vacancy));
             assert_eq!(fresh.generation(), verum_common::cbgr::GEN_INITIAL);
@@ -55,6 +60,8 @@ fn rejected_transient_reservations_do_not_touch_the_heap() {
     assert_eq!(heap.allocated(), bytes);
     assert_eq!(heap.stats().peak_bytes, bytes);
     assert_eq!(heap.stats().total_allocs, 1);
+    assert_eq!(heap.stats().elided_allocs, 0);
+    assert_eq!(heap.stats().elided_bytes, 0);
     assert_eq!(heap.stats().total_frees, 0);
     assert_eq!(heap.generation, generation);
     let fresh = heap.alloc_variant(TypeId::MAYBE, 1, 1).unwrap();

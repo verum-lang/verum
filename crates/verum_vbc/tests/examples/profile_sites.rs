@@ -55,11 +55,14 @@ fn profiling_requires_an_explicit_output_and_all_normal_image_arguments() {
     let ordinary = ["cog", "digest", "5", "20", "a.main"].map(OsString::from);
     let mut flagged = List::from_iter(["--profile-sites", "out"].map(OsString::from));
     flagged.extend(ordinary.clone());
-    assert_eq!(arguments(&ordinary).unwrap(), (None, ordinary.as_slice()));
-    assert_eq!(
-        arguments(&flagged).unwrap(),
-        (Some(Path::new("out")), ordinary.as_slice())
-    );
+    let single = arguments(&ordinary).unwrap();
+    assert_eq!(single.profile, None);
+    assert_eq!(single.entries, 1);
+    assert_eq!(single.payload, ordinary.as_slice());
+    let profiled = arguments(&flagged).unwrap();
+    assert_eq!(profiled.profile, Some(Path::new("out")));
+    assert_eq!(profiled.entries, 1);
+    assert_eq!(profiled.payload, ordinary.as_slice());
     assert!(arguments(&flagged.as_slice()[..5]).is_err());
     flagged[1] = OsString::new();
     assert!(arguments(&flagged).is_err());
