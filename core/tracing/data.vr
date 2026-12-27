@@ -303,9 +303,9 @@ implement TraceExportResult {
 // =============================================================================
 
 public type SpanEvent is {
-    name: Text,
-    timestamp: Instant,
-    attributes: AttributeSet,
+    public name: Text,
+    public timestamp: Instant,
+    public attributes: AttributeSet,
 };
 
 implement SpanEvent {
@@ -1000,10 +1000,10 @@ implement SimpleProcessor {
 // =============================================================================
 
 public type BatchConfig is {
-    max_queue_size: Int,
-    scheduled_delay: Duration,
-    max_export_batch_size: Int,
-    export_timeout: Duration,
+    public max_queue_size: Int,
+    public scheduled_delay: Duration,
+    public max_export_batch_size: Int,
+    public export_timeout: Duration,
 };
 
 implement BatchConfig {
@@ -1486,19 +1486,19 @@ public type Span is {
 };
 
 public type SpanInner is {
-    name: Text,
-    parent_span_id: Maybe<SpanId>,
-    kind: SpanKind,
-    start_time: Instant,
-    start_system_time: SystemTime,
-    end_time: Maybe<Instant>,
-    attributes: AttributeSet,
-    events: List<SpanEvent>,
-    links: List<SpanLink>,
-    status: SpanStatus,
-    resource: Shared<Resource>,
-    instrumentation_scope: Text,
-    instrumentation_version: Text,
+    public name: Text,
+    public parent_span_id: Maybe<SpanId>,
+    public kind: SpanKind,
+    public start_time: Instant,
+    public start_system_time: SystemTime,
+    public end_time: Maybe<Instant>,
+    public attributes: AttributeSet,
+    public events: List<SpanEvent>,
+    public links: List<SpanLink>,
+    public status: SpanStatus,
+    public resource: Shared<Resource>,
+    public instrumentation_scope: Text,
+    public instrumentation_version: Text,
 };
 
 /// Mutex as a DIRECT record field (the channel-module idiom), with
