@@ -113,8 +113,8 @@ const M128_C1: UInt64 = 0x87C37B91114253D5_u64;
 const M128_C2: UInt64 = 0x4CF5AD432745937F_u64;
 
 public type Murmur3Hash128 is {
-    high: UInt64,
-    low:  UInt64,
+    public high: UInt64,
+    public low:  UInt64,
 };
 
 implement Murmur3Hash128 {

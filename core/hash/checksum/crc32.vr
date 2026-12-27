@@ -114,7 +114,7 @@ fn build_table() -> [UInt32; 256] {
 /// Incremental CRC32 state. Fresh instances start at `0xFFFFFFFF` (pre-XOR).
 /// Feed bytes with `update`, extract the final digest with `finalize`.
 public type Crc32 is {
-    state: UInt32,
+    public state: UInt32,
 };
 
 implement Crc32 {

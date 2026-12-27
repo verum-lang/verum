@@ -91,7 +91,7 @@ public(in core) fn crc32c_continue(previous: UInt32, data: &[Byte]) -> UInt32 {
 // =============================================================================
 
 public type Crc32c is {
-    state: UInt32,
+    public state: UInt32,
 };
 
 implement Crc32c {

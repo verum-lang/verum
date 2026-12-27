@@ -115,8 +115,8 @@ public fn fnv1a_64(data: &[Byte]) -> UInt64 {
 // Streaming wrappers — for multi-chunk consumers
 // =============================================================================
 
-public type Fnv1a32 is { state: UInt32 };
-public type Fnv1a64 is { state: UInt64 };
+public type Fnv1a32 is { public state: UInt32 };
+public type Fnv1a64 is { public state: UInt64 };
 
 implement Fnv1a32 {
     public fn new() -> Fnv1a32 { Fnv1a32 { state: FNV_OFFSET_32 } }

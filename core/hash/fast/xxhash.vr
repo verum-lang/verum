@@ -97,15 +97,15 @@ public fn xxh64(data: &[Byte], seed: UInt64) -> UInt64 {
 // =============================================================================
 
 public type XxHash64 is {
-    seed:        UInt64,
-    total_len:   UInt64,
-    v1:          UInt64,
-    v2:          UInt64,
-    v3:          UInt64,
-    v4:          UInt64,
+    public seed:        UInt64,
+    public total_len:   UInt64,
+    public v1:          UInt64,
+    public v2:          UInt64,
+    public v3:          UInt64,
+    public v4:          UInt64,
     /// 32-byte buffer for partial block.
-    buf:         [Byte; 32],
-    buf_len:     Int,
+    public buf:         [Byte; 32],
+    public buf_len:     Int,
 };
 
 implement XxHash64 {
