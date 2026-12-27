@@ -32,8 +32,8 @@ module core.security.x509.ext.basic_constraints;
 mount core.encoding.der.{DerReader, DerError, DerErrorKind, TagClass};
 
 public type BasicConstraints is {
-    is_ca:            Bool,
-    path_len_constraint: Maybe<Int>,
+    public is_ca:            Bool,
+    public path_len_constraint: Maybe<Int>,
 };
 
 implement BasicConstraints {
