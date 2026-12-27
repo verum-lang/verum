@@ -56,10 +56,10 @@ mount super.parse.ArchParseError;
 /// Per-module result of running ATS-V phase.  Mirrors
 /// `verum_kernel.arch_phase.ModuleArchResult`.
 public type ModuleArchResult is {
-    module_name: Text,
-    shape: Maybe<ModuleShape>,
-    parse_errors: List<ArchParseError>,
-    violations: List<AntiPatternViolation>,
+    public module_name: Text,
+    public shape: Maybe<ModuleShape>,
+    public parse_errors: List<ArchParseError>,
+    public violations: List<AntiPatternViolation>,
 };
 
 /// True iff the module's arch_type is load-bearing — no parse
@@ -75,7 +75,7 @@ public fn module_arch_result_is_load_bearing(r: ModuleArchResult) -> Bool {
 /// Aggregated ATS-V phase report across all modules.  Mirrors
 /// `verum_kernel.arch_phase.ArchPhaseReport`.
 public type ArchPhaseReport is {
-    modules: List<ModuleArchResult>,
+    public modules: List<ModuleArchResult>,
 };
 
 /// Empty phase report — initial accumulator.
@@ -137,16 +137,16 @@ public fn arch_phase_report_annotated_count(r: ArchPhaseReport) -> Int {
 
 /// Per-step result of cross-module composition verification.
 public type CompositionStep is {
-    left: Text,
-    right: Text,
-    composed: Bool,
-    violations: List<(AntiPatternCode, Text)>,
+    public left: Text,
+    public right: Text,
+    public composed: Bool,
+    public violations: List<(AntiPatternCode, Text)>,
 };
 
 /// Aggregate report describing every composition step the phase
 /// verified across the mounted module graph.
 public type CompositionVerificationReport is {
-    steps: List<CompositionStep>,
+    public steps: List<CompositionStep>,
 };
 
 /// Load-bearing iff every composition step succeeded.

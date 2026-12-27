@@ -91,10 +91,10 @@ public fn corpus_invariant_roster_size_invariant() -> Bool {
 
 /// Structured diagnostic produced when a corpus invariant fails.
 public type CorpusViolation is {
-    kind: CorpusInvariant,
-    summary: Text,
-    human_message: Text,
-    affected_cogs: List<Text>,
+    public kind: CorpusInvariant,
+    public summary: Text,
+    public human_message: Text,
+    public affected_cogs: List<Text>,
 };
 
 // =============================================================================
@@ -104,8 +104,8 @@ public type CorpusViolation is {
 /// Aggregated cross-cog verification report.  Mirrors
 /// `verum_kernel.arch_corpus.CorpusReport`.
 public type CorpusReport is {
-    total_cogs: Int,
-    violations: List<CorpusViolation>,
+    public total_cogs: Int,
+    public violations: List<CorpusViolation>,
 };
 
 /// Empty report — used as the corpus-walker initial accumulator.

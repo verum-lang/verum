@@ -48,24 +48,24 @@ public type ArchParseError is
     /// Field name not in the canonical roster.  `suggestion` is a
     /// Levenshtein-style hint when the parser found a near-miss.
     | UnknownField {
-        name: Text,
-        suggestion: Maybe<Text>,
+        public name: Text,
+        public suggestion: Maybe<Text>,
       }
     /// Field value has wrong AST shape — e.g. `at_tier = 42` where
     /// `at_tier` expects a `Tier` variant.
     | InvalidValue {
-        field: Text,
-        expected: Text,
+        public field: Text,
+        public expected: Text,
       }
     /// Required field missing in strict mode.
     | MissingRequired {
-        field: Text,
+        public field: Text,
       }
     /// Capability variant references unknown `ResourceTag` /
     /// `ExecTarget` / `PrivilegeRealm` / etc.
     | UnknownVariant {
-        kind: Text,
-        value: Text,
+        public kind: Text,
+        public value: Text,
       }
     /// Generic AST mismatch — caller passed an expression that is
     /// not an `@arch_module(...)` call.

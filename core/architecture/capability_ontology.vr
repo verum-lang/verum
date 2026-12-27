@@ -47,13 +47,13 @@ mount core.prelude.{Text};
 public type CapabilityRegistration is {
  /// Stable canonical name — what cogs reference via
  /// `Capability.CustomCapability(name)`.
-    name: Text,
+    public name: Text,
  /// Human-readable description (review aid + LSP hover).
-    description: Text,
+    public description: Text,
  /// Whether the capability transfers privilege (escalation-style).
-    transfers_privilege: Bool,
+    public transfers_privilege: Bool,
  /// Deprecation status: Maybe.None = active; Maybe.Some(replacement) = deprecated.
-    deprecation: Maybe<Text>,
+    public deprecation: Maybe<Text>,
 };
 
 mount core.prelude.{Maybe};
