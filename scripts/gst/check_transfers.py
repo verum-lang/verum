@@ -1,4 +1,4 @@
-"""Replay five GST proofs and their changed claims with the Lean reference checker.
+"""Replay GST proofs and their changed claims with the Lean reference checker.
 
 Use a private Cargo target containing debug/verum-proof. The Rust tests own
 the source fixtures and the choice of substitutions. Lean independently checks
@@ -23,6 +23,11 @@ TESTS = {
     "no_common_source": "gst_quantifiers",
     "connected_coherence": "gst_analysis_boundary",
     "issued_sender": "gst_transitions",
+    "ordered_extensional": "gst_ordered",
+    "unique_ids": "gst_unique_ids",
+    "exact_for_sorted": "gst_unique_ids",
+    "filter_member": "gst_filter_member",
+    "wanted_increasing": "gst_increasing",
 }
 CASES = ("original", "substitution")
 
@@ -88,7 +93,8 @@ def run(target, checker):
     require(native.is_file(), f"missing native worker {native}")
     require(checker.is_file(), f"missing Lean checker {checker}")
     command = ["cargo", "test", "--locked", "-p", "verum_source_proof"]
-    for test in TESTS.values():
+    # One integration target can export several related judgments.
+    for test in dict.fromkeys(TESTS.values()):
         command.extend(["--test", test])
     with tempfile.TemporaryDirectory(prefix="gst-transfers-", dir=target) as directory:
         env = dict(os.environ, CARGO_TARGET_DIR=str(target), VERUM_NATIVE_WORKER=str(native),

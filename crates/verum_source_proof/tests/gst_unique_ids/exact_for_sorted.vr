@@ -1,0 +1,28 @@
+mount gst.unique.unique_ids;
+mount gst.exact.exact_membership;
+public theorem exact_for_sorted(
+    C:Type, L:Type, nil:L, cons:fn(C,L)->L,
+    lists:fn<pred:meta fn(L)->Type>(
+        pred(nil),fn<x:meta C,xs:meta L>(pred(xs))->pred(cons(x,xs))
+    )->fn<xs:meta L>()->pred(xs),
+    I:Type, key:fn(C)->I, mem:fn(L,C)->Type, sorted:fn(L)->Type, lt:fn(I,I)->Type,
+    void:Type, absurd:fn<t:meta Type>(void)->t,
+    empty:fn<p:meta C>(mem(nil,p))->void,
+    split:fn<a:meta C,xs:meta L,p:meta C,t:meta Type>(
+        mem(cons(a,xs),p),fn(Path<C>(p,a))->t,fn(mem(xs,p))->t)->t,
+    rest:fn<a:meta C,xs:meta L>(sorted(cons(a,xs)))->sorted(xs),
+    strict:fn<a:meta C,xs:meta L,p:meta C>(sorted(cons(a,xs)),mem(xs,p))->lt(key(a),key(p)),
+    asym:fn<i:meta I,j:meta I>(lt(i,j),lt(j,i))->void,
+    xs:L, l:sorted(xs), compatible:fn(C)->Type, retained:fn(I)->Type
+):
+    (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+        (forall i:I. (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+            retained(i),
+            (exists q:C. exists m:mem(xs,q). exists e:Path<I>(key(q),i). compatible(q)))),
+        (|a:Type| |b:Type| exists x:a. b)(
+            (forall p:C. mem(xs,p) implies
+                (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+                    (exists j:I. exists k:retained(j). j == key(p)),compatible(p))),
+            (forall i:I. retained(i) implies (exists q:C. exists m:mem(xs,q). key(q) == i))))
+proof = exact_membership(C,I,key,|p:C| mem(xs,p),compatible,retained,
+    unique_ids(C,L,nil,cons,lists,I,key,mem,sorted,lt,void,absurd,empty,split,rest,strict,asym,xs,l));

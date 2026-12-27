@@ -24,7 +24,8 @@ with patch.dict(sys.modules, {"check_replay": wire}):
     gate = load("check_transfers")
 
 NAMES = ("exact_membership", "compose_descents", "no_common_source",
-         "connected_coherence", "issued_sender")
+         "connected_coherence", "issued_sender", "ordered_extensional",
+         "unique_ids", "exact_for_sorted", "filter_member", "wanted_increasing")
 
 
 def exports():
@@ -61,7 +62,7 @@ class TransferTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
 
-    def test_private_cargo_run_and_ten_explicit_lean_claims(self):
+    def test_private_cargo_run_and_explicit_lean_claims(self):
         target = self.root / "private target"
         native = target / "debug" / "verum-proof"
         native.parent.mkdir(parents=True)
@@ -79,7 +80,10 @@ class TransferTests(unittest.TestCase):
                 "cargo", "test", "--locked", "-p", "verum_source_proof",
                 "--test", "gst_exact_membership", "--test", "gst_descent",
                 "--test", "gst_quantifiers", "--test", "gst_analysis_boundary",
-                "--test", "gst_transitions", "--", "--test-threads=1"])
+                "--test", "gst_transitions", "--test", "gst_ordered",
+                "--test", "gst_unique_ids", "--test", "gst_filter_member",
+                "--test", "gst_increasing",
+                "--", "--test-threads=1"])
             self.assertEqual(env["CARGO_TARGET_DIR"], str(target))
             self.assertEqual(env["VERUM_NATIVE_WORKER"], str(native))
             directory = Path(env["VERUM_GST_TRANSFERS"])

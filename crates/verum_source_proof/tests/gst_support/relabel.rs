@@ -32,30 +32,12 @@ pub fn check(name: &str, original: &Judgment, replacement: Term) {
         substitution,
     };
     let directory = env::var_os("VERUM_GST_TRANSFERS");
-    let worker = env::var_os("VERUM_NATIVE_WORKER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            assert!(
-                directory.is_none(),
-                "export requires the separate native worker"
-            );
-            PathBuf::from(env!("CARGO_BIN_EXE_verum-source-replay"))
-        });
-    for (input, outcome, code) in [
-        (original, ReplayOutcome::Accepted, None),
-        (
-            &pair.substitution,
-            ReplayOutcome::Rejected,
-            Some("type_mismatch"),
-        ),
-    ] {
-        let bytes = serde_json::to_vec(input).unwrap();
-        let mut live = process::replay(&worker, &bytes);
-        assert_eq!(live.outcome, outcome, "{name}: {:?}", live.diagnostic);
-        assert_eq!(live.diagnostic.as_ref().map(|d| d.code.as_str()), code);
-        assert!(live.worker.take().unwrap().installed.is_some());
-        assert_eq!(live, admission::replay(&bytes));
-    }
+    assert_native(original, ReplayOutcome::Accepted, None);
+    assert_native(
+        &pair.substitution,
+        ReplayOutcome::Rejected,
+        Some("type_mismatch"),
+    );
     // Only the opt-in transfer runner requests files. It supplies an empty
     // private directory. Never silently replace a stale or duplicate case.
     if let Some(dir) = directory {
@@ -63,4 +45,22 @@ pub fn check(name: &str, original: &Judgment, replacement: Term) {
         let path = PathBuf::from(dir).join(format!("{name}.json"));
         serde_json::to_writer(File::create_new(path).unwrap(), &pair).unwrap();
     }
+}
+
+pub(super) fn assert_native(input: &Judgment, outcome: ReplayOutcome, code: Option<&str>) {
+    let worker = env::var_os("VERUM_NATIVE_WORKER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            assert!(
+                env::var_os("VERUM_GST_TRANSFERS").is_none(),
+                "export requires the separate native worker"
+            );
+            PathBuf::from(env!("CARGO_BIN_EXE_verum-source-replay"))
+        });
+    let bytes = serde_json::to_vec(input).unwrap();
+    let mut live = process::replay(&worker, &bytes);
+    assert_eq!(live.outcome, outcome, "{:?}", live.diagnostic);
+    assert_eq!(live.diagnostic.as_ref().map(|d| d.code.as_str()), code);
+    assert!(live.worker.take().unwrap().installed.is_some());
+    assert_eq!(live, admission::replay(&bytes));
 }
