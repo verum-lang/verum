@@ -104,10 +104,10 @@ implement FrameFlags {
 // =============================================================================
 
 public type FrameHeader is {
-    length: Int,
-    frame_type: FrameType,
-    flags: FrameFlags,
-    stream_id: UInt32,    // top bit reserved, must be zero
+    public length: Int,
+    public frame_type: FrameType,
+    public flags: FrameFlags,
+    public stream_id: UInt32,    // top bit reserved, must be zero
 };
 
 implement FrameHeader {

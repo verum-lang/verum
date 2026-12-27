@@ -44,9 +44,9 @@ implement ErrorCode {
 
 public type Http2Error is
     /// Connection-level error — MUST emit GOAWAY and terminate the connection.
-    | ConnectionError { code: ErrorCode, reason: Text }
+    | ConnectionError { public code: ErrorCode, public reason: Text }
     /// Stream-level error — MUST emit RST_STREAM on that stream only.
-    | StreamError { stream_id: UInt32, code: ErrorCode, reason: Text }
+    | StreamError { public stream_id: UInt32, public code: ErrorCode, public reason: Text }
     /// Wire buffer too short — caller should read more and retry.
     | NeedMore
     /// Client sent an invalid preface (not the 24-byte magic).

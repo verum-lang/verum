@@ -57,17 +57,17 @@ public type StreamState is
     | Closed;
 
 public type StreamEvent is
-    | SendHeaders { end_stream: Bool }
-    | RecvHeaders { end_stream: Bool }
+    | SendHeaders { public end_stream: Bool }
+    | RecvHeaders { public end_stream: Bool }
     | SendPushPromise
     | RecvPushPromise
-    | SendData { end_stream: Bool }
-    | RecvData { end_stream: Bool }
+    | SendData { public end_stream: Bool }
+    | RecvData { public end_stream: Bool }
     | SendRstStream
     | RecvRstStream;
 
 public type StreamTransitionError is
-    | InvalidTransition { state: StreamState, event: Text }
+    | InvalidTransition { public state: StreamState, public event: Text }
     | OverflowedStreamId;
 
 fn stream_state_name(s: &StreamState) -> Text {

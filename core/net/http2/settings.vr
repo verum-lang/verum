@@ -41,12 +41,12 @@ public const MAX_MAX_FRAME_SIZE: UInt32      = 16777215;  // 2^24-1
 
 /// In-memory settings snapshot — mutated as SETTINGS frames arrive.
 public type Settings is {
-    header_table_size: UInt32,
-    enable_push: Bool,
-    max_concurrent_streams: UInt32,
-    initial_window_size: UInt32,
-    max_frame_size: UInt32,
-    max_header_list_size: UInt32,
+    public header_table_size: UInt32,
+    public enable_push: Bool,
+    public max_concurrent_streams: UInt32,
+    public initial_window_size: UInt32,
+    public max_frame_size: UInt32,
+    public max_header_list_size: UInt32,
 };
 
 implement Settings {

@@ -84,19 +84,19 @@ fn test_h2err_code_eq_distinct() {
 
 @test
 fn test_h2err_connection_error_constructor() {
-    let e = connection_error(ErrorCode.PROTOCOL_ERROR, &"bad preface".into());
+    let e = connection_error(ErrorCode.PROTOCOL_ERROR, &"bad preface");
     assert(e is Http2Error.ConnectionError);
 }
 
 @test
 fn test_h2err_stream_error_constructor() {
-    let e = stream_error(5_u32, ErrorCode.CANCEL, &"cancelled".into());
+    let e = stream_error(5_u32, ErrorCode.CANCEL, &"cancelled");
     assert(e is Http2Error.StreamError);
 }
 
 @test
 fn test_h2err_connection_vs_stream_disjoint() {
-    let c = connection_error(ErrorCode.INTERNAL_ERROR, &"x".into());
+    let c = connection_error(ErrorCode.INTERNAL_ERROR, &"x");
     assert(!(c is Http2Error.StreamError));
 }
 
@@ -120,7 +120,7 @@ fn test_h2err_frame_size_exceeded_payload() {
 
 @test
 fn test_h2err_io_failure_payload() {
-    let e = Http2Error.IoFailure("read frame header".into());
+    let e = Http2Error.IoFailure("read frame header");
     assert(e is Http2Error.IoFailure);
 }
 
@@ -135,15 +135,15 @@ fn test_h2err_need_more_eq_reflexive() {
 
 @test
 fn test_h2err_connection_error_eq_payload() {
-    let a = connection_error(ErrorCode.PROTOCOL_ERROR, &"r".into());
-    let b = connection_error(ErrorCode.PROTOCOL_ERROR, &"r".into());
+    let a = connection_error(ErrorCode.PROTOCOL_ERROR, &"r");
+    let b = connection_error(ErrorCode.PROTOCOL_ERROR, &"r");
     assert_eq(a, b);
 }
 
 @test
 fn test_h2err_connection_error_neq_distinct_code() {
-    let a = connection_error(ErrorCode.PROTOCOL_ERROR, &"r".into());
-    let b = connection_error(ErrorCode.INTERNAL_ERROR, &"r".into());
+    let a = connection_error(ErrorCode.PROTOCOL_ERROR, &"r");
+    let b = connection_error(ErrorCode.INTERNAL_ERROR, &"r");
     assert(!(a == b));
 }
 
@@ -156,21 +156,21 @@ fn test_h2err_frame_size_exceeded_eq_payload() {
 
 @test
 fn test_h2err_io_failure_eq_payload() {
-    let a = Http2Error.IoFailure("write GOAWAY".into());
-    let b = Http2Error.IoFailure("write GOAWAY".into());
+    let a = Http2Error.IoFailure("write GOAWAY");
+    let b = Http2Error.IoFailure("write GOAWAY");
     assert_eq(a, b);
 }
 
 @test
 fn test_h2err_io_failure_neq_distinct_reason() {
-    let a = Http2Error.IoFailure("write GOAWAY".into());
-    let b = Http2Error.IoFailure("read frame header".into());
+    let a = Http2Error.IoFailure("write GOAWAY");
+    let b = Http2Error.IoFailure("read frame header");
     assert(!(a == b));
 }
 
 @test
 fn test_h2err_io_failure_not_a_protocol_variant() {
-    assert(!(Http2Error.IoFailure("x".into()) == Http2Error.NeedMore));
+    assert(!(Http2Error.IoFailure("x") == Http2Error.NeedMore));
 }
 
 @test
