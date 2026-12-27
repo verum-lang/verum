@@ -143,6 +143,58 @@ fn declared_capacity_must_fit_before_even_the_first_element_is_read() {
 }
 
 #[test]
+fn direct_reads_bind_only_the_live_value_prefix_of_managed_storage() {
+    use super::DirectList;
+
+    let mut vm = reader(false);
+    let object = one_element(&mut vm, TypeId::LIST);
+    let data = Value::from_ptr(object.as_ptr());
+    for backing in [data, Value::from_ptr(object.data_ptr())] {
+        let owner = list(&mut vm, TypeId::LIST, 1, 1, backing);
+        let values = DirectList::borrow(&vm.state, owner).unwrap();
+        assert_eq!(values.get(0).unwrap().try_as_i64(), Some(73));
+        for invalid in [-1, 1, i64::MAX] {
+            assert!(values.get(invalid).is_none());
+        }
+        let empty = list(&mut vm, TypeId::LIST, 0, 1, backing);
+        assert!(
+            DirectList::borrow(&vm.state, empty)
+                .unwrap()
+                .get(0)
+                .is_none()
+        );
+    }
+
+    // The general GetE supports these two encodings. Neither is a managed
+    // array of full Value slots carried by a regular backing pointer.
+    let bytes = one_element(&mut vm, TypeId::BYTE_LIST);
+    let packed = list(
+        &mut vm,
+        TypeId::BYTE_LIST,
+        1,
+        1,
+        Value::from_ptr(bytes.as_ptr()),
+    );
+    let raw = list(
+        &mut vm,
+        TypeId::LIST,
+        1,
+        1,
+        Value::from_i64(object.data_ptr() as i64),
+    );
+    for owner in [packed, raw] {
+        assert!(DirectList::borrow(&vm.state, owner).is_none());
+        assert_eq!(read(&mut vm, owner, 0).unwrap().try_as_i64(), Some(73));
+    }
+    let wide = Value::from_u128((1u128 << 64) | 1);
+    let one = Value::from_i64(1);
+    for fields in [[wide, one, data], [one, wide, data]] {
+        let bad = slots(&mut vm, TypeId::LIST, &fields);
+        assert!(DirectList::borrow(&vm.state, bad).is_none());
+    }
+}
+
+#[test]
 fn index_diagnostics_and_element_width_follow_the_current_owner() {
     for borrowed in [false, true] {
         let mut vm = reader(borrowed);

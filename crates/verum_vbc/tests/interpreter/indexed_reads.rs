@@ -201,6 +201,98 @@ fn region_shares_addresses_and_live_lists_and_preserves_scratch_slots() {
 }
 
 #[test]
+fn a_warm_plan_reborrows_the_backing_of_the_same_list_after_a_store() {
+    let mut sequence = code();
+    sequence.insert(
+        24,
+        I::SetF {
+            obj: Reg(0),
+            field_idx: 2,
+            value: Reg(18),
+        },
+    );
+    let mut vm = frame(&sequence);
+    let s = &mut vm.state;
+    let owner = s.get_reg(Reg(0));
+    compare(s, 24);
+    assert_eq!(s.get_reg(Reg(10)).as_f64(), 12.);
+    let replacement = words(s, TypeId::UNIT, &[Value::from_f64(71.); 3]);
+    s.set_reg(Reg(18), replacement);
+    ordinary(s).unwrap();
+    s.set_pc(0);
+    compare(s, 24);
+    assert_eq!(s.get_reg(Reg(0)).bits(), owner.bits());
+    assert_eq!(s.get_reg(Reg(10)).as_f64(), 71.);
+
+    // Leave the header and logical length unchanged but replace the payload
+    // with one too small for the capacity. Fail before publishing any slot.
+    let short = words(s, TypeId::UNIT, &[Value::from_f64(19.)]);
+    s.set_reg(Reg(18), short);
+    ordinary(s).unwrap();
+    s.set_pc(0);
+    refused(s);
+    for _ in 0..3 {
+        ordinary(s).unwrap();
+    }
+    assert!(matches!(
+        ordinary(s),
+        Err(InterpreterError::Panic { message }) if message.contains("capacity exceeds")
+    ));
+}
+
+#[test]
+fn an_index_read_through_a_copy_is_checked_before_reusing_its_register() {
+    let mut sequence = code();
+    sequence.truncate(4);
+    sequence.extend([
+        I::CloneTyped {
+            dst: Reg(7),
+            src: Reg(6),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        },
+        I::Mov {
+            dst: Reg(8),
+            src: Reg(7),
+        },
+        I::GetE {
+            dst: Reg(6),
+            arr: Reg(0),
+            idx: Reg(8),
+        },
+        I::Ret { value: Reg(6) },
+    ]);
+    let mut vm = frame(&sequence);
+    let s = &mut vm.state;
+    let owner = |s: &mut InterpreterState, index| {
+        let data = words(
+            s,
+            TypeId::UNIT,
+            &[Value::from_f64(71.), Value::unit(), index],
+        );
+        words(
+            s,
+            TypeId::LIST,
+            &[Value::from_i64(3), Value::from_i64(3), data],
+        )
+    };
+    let valid = owner(s, Value::from_i64(0));
+    s.set_reg(Reg(0), valid);
+    compare(s, 7);
+    assert_eq!(s.get_reg(Reg(6)).as_f64(), 71.);
+    assert_eq!(s.get_reg(Reg(8)).try_as_i64(), Some(0));
+    s.set_pc(0);
+    // Both would decode to the valid index zero if their tags were ignored.
+    for invalid in [Value::from_f64(0.), Value::from_bool(false)] {
+        let bad = owner(s, invalid);
+        s.set_reg(Reg(0), bad);
+        refused(s);
+    }
+    s.set_reg(Reg(0), valid);
+    s.set_reg(Reg(4), Value::from_f64(0.));
+    refused(s);
+}
+
+#[test]
 fn redefinitions_get_distinct_value_numbers_and_keep_the_prefix_charge() {
     let mut sequence = code();
     sequence.insert(

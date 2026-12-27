@@ -18,15 +18,28 @@ const STEPS: usize = 32;
 const VALUES: usize = 2 * STEPS;
 const LISTS: usize = 4;
 type Id = u8;
+const _: () = assert!(VALUES <= u64::BITS as usize);
+
+/// A value number consumed as an integer. Its producer must establish the
+/// representation before any use, including uses through Mov and CloneTyped.
+#[derive(Clone, Copy, PartialEq)]
+struct Integer(Id);
+
+impl Integer {
+    #[inline]
+    fn get(self, values: &[Value; VALUES]) -> i64 {
+        inline_int_i64(values[self.0 as usize])
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum ValueDef {
-    Input(Reg),
+    IntegerInput(Reg),
     Literal(i32),
-    Arithmetic(Opcode, Id, Id),
+    Arithmetic(Opcode, Integer, Integer),
     // The same managed List is first materialized by GetF on each arm.
     Field,
-    Read(u8, Id),
+    Read(u8, Integer),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -65,6 +78,8 @@ struct Plan {
     values: List<ValueDef>,
     owners: List<Owner>,
     outputs: List<(Reg, Id)>,
+    // Bit i constrains the dynamic result of Read i, not its source register.
+    integer_reads: u64,
     steps: u8,
     resume: u32,
 }
@@ -89,11 +104,16 @@ impl Plan {
             .map(|&(_, id)| id)
     }
 
-    fn scalar(&mut self, reg: Reg) -> Maybe<Id> {
-        if let Some(id) = self.current(reg) {
-            return Some(id);
+    fn integer(&mut self, reg: Reg) -> Maybe<Integer> {
+        let Some(id) = self.current(reg) else {
+            return self.intern(ValueDef::IntegerInput(reg)).map(Integer);
+        };
+        match self.values[id as usize] {
+            ValueDef::Field => return None, // always the List carrier
+            ValueDef::Read(..) => self.integer_reads |= 1u64 << id,
+            ValueDef::IntegerInput(_) | ValueDef::Literal(_) | ValueDef::Arithmetic(..) => {}
         }
-        self.intern(ValueDef::Input(reg))
+        Some(Integer(id))
     }
 
     fn owner(&mut self, owner: Owner) -> Maybe<u8> {
@@ -126,24 +146,27 @@ impl Plan {
         }
         for (i, &value) in self.values.iter().enumerate() {
             values[i] = match value {
-                ValueDef::Input(reg) => state.get_reg(reg),
+                ValueDef::IntegerInput(reg) => {
+                    let value = state.get_reg(reg);
+                    if !value.is_inline_int() {
+                        return None;
+                    }
+                    value
+                }
                 ValueDef::Field => field,
                 ValueDef::Literal(v) => Value::from_i64(i64::from(v)),
                 ValueDef::Arithmetic(op, a, b) => {
-                    let n = arithmetic(
-                        op,
-                        integer(values[a as usize])?,
-                        integer(values[b as usize])?,
-                    )?;
+                    let n = arithmetic(op, a.get(values), b.get(values))?;
                     if !(MIN_SMALL_INT..=MAX_SMALL_INT).contains(&n) {
                         return None;
                     }
                     Value::from_i64(n)
                 }
                 ValueDef::Read(owner, idx) => {
-                    let index = integer(values[idx as usize])?;
-                    let value = lists[owner as usize].as_ref()?.get(index)?;
-                    if !(value.is_inline_int() || value.is_float()) {
+                    let value = lists[owner as usize].as_ref()?.get(idx.get(values))?;
+                    if !value.is_inline_int()
+                        && (self.integer_reads & (1u64 << i) != 0 || !value.is_float())
+                    {
                         return None;
                     }
                     value
@@ -152,11 +175,6 @@ impl Plan {
         }
         Some(())
     }
-}
-
-#[inline]
-fn integer(value: Value) -> Maybe<i64> {
-    value.is_inline_int().then(|| inline_int_i64(value))
 }
 
 /// Cheap filter for short GetF followed by indexing, with or without
@@ -221,8 +239,8 @@ fn prepare(code: &[u8], start: usize, slots: u16) -> Maybe<Plan> {
                 (dst, plan.intern(ValueDef::Literal(value.try_into().ok()?))?)
             }
             I::BinaryI { dst, a, b, .. } if a.0 < slots && b.0 < slots => {
-                let left = plan.scalar(a)?;
-                let right = plan.scalar(b)?;
+                let left = plan.integer(a)?;
+                let right = plan.integer(b)?;
                 (dst, plan.intern(ValueDef::Arithmetic(op, left, right))?)
             }
             I::GetE { dst, arr, idx } if arr.0 < slots && idx.0 < slots => {
@@ -234,7 +252,7 @@ fn prepare(code: &[u8], start: usize, slots: u16) -> Maybe<Plan> {
                 } else {
                     plan.owner(Owner::Register(arr))?
                 };
-                let index = plan.scalar(idx)?;
+                let index = plan.integer(idx)?;
                 let read = plan.intern(ValueDef::Read(owner, index))?;
                 if projected && *first_read.get_or_insert(read) != read {
                     return None;

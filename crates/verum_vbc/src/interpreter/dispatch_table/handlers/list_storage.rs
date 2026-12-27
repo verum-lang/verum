@@ -21,7 +21,15 @@ fn invalid(message: impl Into<verum_common::Text>) -> InterpreterError {
 
 /// A wider register must not alias a small index, length or capacity by
 /// truncation. Keep representable values, including signed negative indices.
+#[inline]
 fn exact_int(value: Value) -> Option<i64> {
+    if value.is_inline_int() {
+        return Some(super::arith_helpers::inline_int_i64(value));
+    }
+    non_inline_int(value)
+}
+
+fn non_inline_int(value: Value) -> Option<i64> {
     if !value.is_boxed_i128() {
         return value.try_as_i64();
     }
@@ -87,15 +95,14 @@ impl Storage {
             .filter(|&n| n <= capacity)
             .ok_or_else(|| invalid("List storage length exceeds capacity"))?;
         let backing_value = unsafe { fields.add(2).read_unaligned() };
-        if matches!(extent, Extent::ManagedRead) && !backing_value.is_regular_ptr() {
+        let data = if backing_value.is_regular_ptr() {
+            backing_value.as_ptr::<u8>()
+        } else if matches!(extent, Extent::ManagedRead) {
             return Err(invalid("expected a managed List backing"));
-        }
-        let data = if backing_value.is_int() {
+        } else if backing_value.is_int() {
             backing_value.try_as_u128_bits()
                 .and_then(|bits| usize::try_from(bits).ok())
                 .ok_or_else(|| invalid("List storage backing address exceeds pointer width"))? as *mut u8
-        } else if backing_value.is_regular_ptr() {
-            backing_value.as_ptr::<u8>()
         } else {
             std::ptr::null_mut()
         };
@@ -405,11 +412,13 @@ pub(super) fn take_owned_elements(
 /// Only a managed, direct List can be borrowed over several scalar reads.
 /// No reference resolution, bridge lookup, or address survives a state write.
 pub(super) struct DirectList<'a> {
-    storage: Storage,
+    data: std::ptr::NonNull<Value>,
+    len: usize,
     _state: std::marker::PhantomData<&'a InterpreterState>,
 }
 
 impl<'a> DirectList<'a> {
+    #[inline]
     pub(super) fn borrow(state: &'a InterpreterState, owner: Value) -> Option<Self> {
         // Same direct case as resolve_receiver_place. Any other representation
         // must use GetE, including Shared, projections and mutable interiors.
@@ -419,14 +428,28 @@ impl<'a> DirectList<'a> {
             return None;
         }
         let storage = Storage::from_owner(state, owner, Extent::ManagedRead).ok()?;
-        Some(Self { storage, _state: std::marker::PhantomData })
-    }
-
-    pub(super) fn get(&self, index: i64) -> Option<Value> {
-        if usize::try_from(index).ok()? >= self.storage.len {
+        // The only admitted encoding is LIST. Bind its physical stride once
+        // and keep just the initialized prefix for this immutable visit.
+        if storage.width != std::mem::size_of::<Value>() {
             return None;
         }
-        self.storage.read(index).ok()
+        Some(Self {
+            data: std::ptr::NonNull::new(storage.data.cast())?,
+            len: storage.len,
+            _state: std::marker::PhantomData,
+        })
+    }
+
+    #[inline]
+    pub(super) fn get(&self, index: i64) -> Option<Value> {
+        let index = usize::try_from(index).ok()?;
+        if index >= self.len {
+            return None;
+        }
+        // SAFETY: from_owner checked len <= capacity and the full checked
+        // capacity * stride against this live allocation. The state borrow
+        // excludes changes to the owner or backing up to this read.
+        Some(unsafe { self.data.as_ptr().add(index).read_unaligned() })
     }
 }
 
