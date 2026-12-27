@@ -33,6 +33,9 @@
 //! interval and steps, the shared load/ctor measurements and cumulative
 //! heap snapshots. A later failure exits nonzero. CBGR counts cover validations
 //! recorded by this heap. Host allocator overhead and VM tables are excluded.
+//! `thread_value_tables` measures the four per-thread indexed value stores
+//! separately. Compare entry counts and reserved bytes across invocations.
+//! Counts include unreachable handles. Reserved bytes are not resident size.
 //!
 //! This is a measurement tool, not a sandbox. VM deadlines are cooperative
 //! per invocation. Use an external process timeout, including for host I/O.
@@ -346,6 +349,7 @@ fn measure() -> Result<()> {
         .map_err(|e| format!("global initialization failed: {e}"))?;
     let ctor_steps = vm.state.global_instruction_count;
     let ctor_heap = HeapSnapshot::capture(&vm.state.heap);
+    let ctor_tables = verum_vbc::value::ValueTableUsage::current_thread();
     if let Some((file, image)) = profile {
         let summary = profile::record(&mut vm.state, &image, name, &payload, &ctor_heap, file)?;
         eprintln!("{summary}");
@@ -400,6 +404,10 @@ fn measure() -> Result<()> {
                 "vm_heap": {
                     "after_ctors": ctor_heap.json(),
                     "after_entry": entry_heap.json(),
+                },
+                "thread_value_tables": {
+                    "after_ctors": ctor_tables,
+                    "after_entry": verum_vbc::value::ValueTableUsage::current_thread(),
                 },
             })
         );

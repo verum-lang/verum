@@ -366,6 +366,51 @@ thread_local! {
     static FAT_REFS: RefCell<List<FatRef>> = RefCell::new(List::new());
 }
 
+/// Host storage behind a family of indexed VBC values on one thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct TableUsage {
+    /// Issued indices, including those no longer reachable from a guest root.
+    pub entries: usize,
+    /// Bytes in the list's reserved element slots, including unused capacity.
+    pub capacity_bytes: usize,
+}
+
+impl TableUsage {
+    fn of<T>(table: &RefCell<List<T>>) -> Self {
+        let elements = table.borrow();
+        Self {
+            entries: elements.len(),
+            capacity_bytes: elements.capacity() * size_of::<T>(),
+        }
+    }
+}
+
+/// Read-only census shared by all VM instances on the current thread.
+/// Counts exclude the guest heap, allocator overhead and the TLS headers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ValueTableUsage {
+    /// Integers outside the inline payload range.
+    pub boxed_i64: TableUsage,
+    /// Signed and unsigned full-width integer payloads.
+    pub boxed_i128: TableUsage,
+    /// Thin reference carriers.
+    pub thin_refs: TableUsage,
+    /// Fat reference carriers.
+    pub fat_refs: TableUsage,
+}
+
+impl ValueTableUsage {
+    /// Take a snapshot between VM operations, without retiring any handles.
+    pub fn current_thread() -> Self {
+        Self {
+            boxed_i64: BOXED_INTS.with(TableUsage::of),
+            boxed_i128: BOXED_I128S.with(TableUsage::of),
+            thin_refs: THIN_REFS.with(TableUsage::of),
+            fat_refs: FAT_REFS.with(TableUsage::of),
+        }
+    }
+}
+
 /// Clears the current thread's NaN-boxed Value side tables (T0829).
 ///
 /// The VBC Value representation uses thread-local `RefCell<List<_>>` side tables
