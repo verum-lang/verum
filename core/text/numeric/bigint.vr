@@ -95,8 +95,8 @@ const POW10_BIGINT: [Int; 10] = [
 /// Arbitrary-precision signed integer.  See module header for the
 /// canonical-form invariants.
 public type BigInt is {
-    sign: Bool,
-    digits: List<Int>,
+    public sign: Bool,
+    public digits: List<Int>,
 };
 
 /// Errors surfaced by the BigInt API.
