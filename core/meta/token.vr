@@ -947,10 +947,10 @@ public type StringKind is
 /// Lexer error
 public type LexError is {
     /// Error message
-    message: Text,
+    public message: Text,
 
     /// Location of error
-    span: MetaSpan,
+    public span: MetaSpan,
 };
 
 implement LexError {

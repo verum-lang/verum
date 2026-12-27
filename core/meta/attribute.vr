@@ -618,16 +618,16 @@ implement DeriveInfo {
 /// Parsed @repr attribute
 public type ReprInfo is {
     /// Representation kind
-    kind: ReprKind,
+    public kind: ReprKind,
 
     /// Alignment (if specified)
-    align: Maybe<Int>,
+    public align: Maybe<Int>,
 
     /// Whether packed
-    packed: Bool,
+    public packed: Bool,
 
     /// Source span
-    span: MetaSpan,
+    public span: MetaSpan,
 };
 
 /// Representation kind
