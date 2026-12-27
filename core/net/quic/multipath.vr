@@ -79,7 +79,7 @@ mount core.net.quic.connection_id.{ConnectionId};
 // =============================================================================
 
 @derive(Clone)
-public type PathId is { value: UInt64 };
+public type PathId is { public value: UInt64 };
 
 implement PathId {
     public fn new(v: UInt64) -> PathId { PathId { value: v } }
