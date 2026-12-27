@@ -58,7 +58,7 @@ mount core.sys.common.ctx_get;
 public type ExecutorHandle is {
     /// Opaque pointer to the runtime implementation.
     /// May be a C runtime handle or a native Verum executor.
-    handle: Int,
+    public handle: Int,
 };
 
 implement ExecutorHandle {
@@ -166,7 +166,7 @@ public mount core.intrinsics.runtime.async_ops.{
 /// The current task will be re-queued and other tasks get a chance to run.
 /// This is the intrinsic backing `yield_now()`.
 public type IntrinsicsYieldNow is {
-    yielded: Bool,
+    public yielded: Bool,
 };
 
 implement IntrinsicsYieldNow {
