@@ -51,12 +51,12 @@ mount core.encoding.der.{DerReader, DerError, DerErrorKind, Tag, TagClass};
 mount core.security.x509.ext.subject_alt_name.{GeneralName, parse_general_name_in_context};
 
 public type GeneralSubtree is {
-    base: GeneralName,
+    public base: GeneralName,
 };
 
 public type NameConstraints is {
-    permitted: List<GeneralSubtree>,
-    excluded:  List<GeneralSubtree>,
+    public permitted: List<GeneralSubtree>,
+    public excluded:  List<GeneralSubtree>,
 };
 
 implement GeneralSubtree {
