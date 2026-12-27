@@ -29,11 +29,13 @@ mount core.intrinsics.runtime.tier.{get_tier};
 
 @test
 fn test_umbrella_chain_cbgr_mem_raw_round_trip() {
-    let p = cbgr_allocate(8, 8);
+    let p = unsafe { cbgr_allocate(8, 8) };
+
     assert(p != 0);
     store_byte(p, 42);
     assert_eq(load_byte(p), 42);
-    cbgr_deallocate(p);
+    unsafe { cbgr_deallocate(p); }
+
 }
 
 @test

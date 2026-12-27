@@ -27,10 +27,12 @@ fn law_allocate_honours_alignment_sweep() {
     // beyond 32 are a documented bridge limitation (audit.md).
     let aligns: List<Int> = [1, 2, 4, 8, 16, 32];
     for a in aligns.iter() {
-        let p = cbgr_allocate(40, *a);
+        let p = unsafe { cbgr_allocate(40, *a) };
+
         assert(p != 0);
         assert_eq(p % *a, 0);
-        cbgr_deallocate(p);
+        unsafe { cbgr_deallocate(p); }
+
     }
 }
 
@@ -42,39 +44,45 @@ fn law_allocate_honours_alignment_sweep() {
 fn law_realloc_grow_preserves_all_old_bytes() {
     let sizes: List<Int> = [1, 7, 8, 16, 33];
     for n in sizes.iter() {
-        let p = cbgr_allocate(*n, 8);
+        let p = unsafe { cbgr_allocate(*n, 8) };
+
         let mut i = 0;
         while i < *n {
             store_byte(p + i, (i * 3 + 1) % 256);
             i = i + 1;
         }
-        let q = cbgr_realloc(p, *n * 4);
+        let q = unsafe { cbgr_realloc(p, *n * 4) };
+
         assert(q != 0);
         let mut j = 0;
         while j < *n {
             assert_eq(load_byte(q + j), (j * 3 + 1) % 256);
             j = j + 1;
         }
-        cbgr_deallocate(q);
+        unsafe { cbgr_deallocate(q); }
+
     }
 }
 
 @test
 fn law_realloc_shrink_preserves_prefix() {
-    let p = cbgr_allocate(32, 8);
+    let p = unsafe { cbgr_allocate(32, 8) };
+
     let mut i = 0;
     while i < 32 {
         store_byte(p + i, i);
         i = i + 1;
     }
-    let q = cbgr_realloc(p, 8);
+    let q = unsafe { cbgr_realloc(p, 8) };
+
     assert(q != 0);
     let mut j = 0;
     while j < 8 {
         assert_eq(load_byte(q + j), j);
         j = j + 1;
     }
-    cbgr_deallocate(q);
+    unsafe { cbgr_deallocate(q); }
+
 }
 
 // =============================================================================
@@ -85,7 +93,8 @@ fn law_realloc_shrink_preserves_prefix() {
 fn law_every_requested_byte_is_writable_size_sweep() {
     let sizes: List<Int> = [1, 2, 3, 8, 15, 16, 17, 64, 255, 256, 4096];
     for n in sizes.iter() {
-        let p = cbgr_allocate(*n, 8);
+        let p = unsafe { cbgr_allocate(*n, 8) };
+
         assert(p != 0);
         // First and last byte of the requested extent, checked
         // SEQUENTIALLY — for n == 1 they are the same byte, so a
@@ -95,7 +104,8 @@ fn law_every_requested_byte_is_writable_size_sweep() {
         assert_eq(load_byte(p), 1);
         store_byte(p + *n - 1, 2);
         assert_eq(load_byte(p + *n - 1), 2);
-        cbgr_deallocate(p);
+        unsafe { cbgr_deallocate(p); }
+
     }
 }
 

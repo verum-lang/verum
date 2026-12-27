@@ -25,13 +25,15 @@ mount core.intrinsics.runtime.mem_raw.{
 // Int-address surface).
 @test
 fn regression_int_address_arithmetic_is_byte_granular() {
-    let p = cbgr_allocate(16, 8);
+    let p = unsafe { cbgr_allocate(16, 8) };
+
     memset_addr(p, 0, 16);
     store_byte(p + 1, 77);
     assert_eq(load_byte(p), 0);
     assert_eq(load_byte(p + 1), 77);
     assert_eq(load_byte(p + 2), 0);
-    cbgr_deallocate(p);
+    unsafe { cbgr_deallocate(p); }
+
 }
 
 // =============================================================================

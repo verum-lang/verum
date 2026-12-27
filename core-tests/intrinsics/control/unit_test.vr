@@ -153,7 +153,8 @@ fn test_nop_callable() {
 
 @test
 fn test_assume_true_callable() {
-    assume(true);
+    unsafe { assume(true); }
+
     assert(true);
 }
 

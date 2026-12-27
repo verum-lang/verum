@@ -62,7 +62,8 @@ fn regression_nop_is_callable() {
 fn regression_assume_true_is_noop() {
     // `assume(true)` is a sound optimiser hint (UB only if the condition is
     // false, which we never pass). It must return normally.
-    assume(true);
+    unsafe { assume(true); }
+
     assert(true);
 }
 

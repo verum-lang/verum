@@ -12,7 +12,8 @@ mount core.intrinsics.runtime.cbgr.{cbgr_allocate, cbgr_deallocate};
 
 @test
 fn regression_deallocate_null_documented_noop() {
-    cbgr_deallocate(0);
+    unsafe { cbgr_deallocate(0); }
+
     // Reaching this line is the assertion.
     assert(true);
 }
@@ -20,11 +21,15 @@ fn regression_deallocate_null_documented_noop() {
 @test
 fn regression_allocate_then_deallocate_then_fresh_allocate() {
     // A dealloc must not poison the allocator for subsequent allocations.
-    let a = cbgr_allocate(32, 8);
-    cbgr_deallocate(a);
-    let b = cbgr_allocate(32, 8);
+    let a = unsafe { cbgr_allocate(32, 8) };
+
+    unsafe { cbgr_deallocate(a); }
+
+    let b = unsafe { cbgr_allocate(32, 8) };
+
     assert(b != 0);
-    cbgr_deallocate(b);
+    unsafe { cbgr_deallocate(b); }
+
 }
 
 // =============================================================================

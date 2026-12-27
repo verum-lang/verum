@@ -30,30 +30,38 @@ fn validate_through_call(r: &Int) -> Bool {
 
 @test
 fn integration_alloc_fill_copy_realloc_pipeline() {
-    let src = cbgr_allocate(16, 8);
+    let src = unsafe { cbgr_allocate(16, 8) };
+
     let mut i = 0;
     while i < 16 {
         store_byte(src + i, 100 + i);
         i = i + 1;
     }
-    let dst = cbgr_allocate(16, 8);
+    let dst = unsafe { cbgr_allocate(16, 8) };
+
     memcpy_addr(dst, src, 16);
     assert_eq(memcmp_addr(src, dst, 16), 0);
     // Growing the copy must not disturb its contents.
-    let grown = cbgr_realloc(dst, 64);
+    let grown = unsafe { cbgr_realloc(dst, 64) };
+
     assert_eq(memcmp_addr(src, grown, 16), 0);
-    cbgr_deallocate(src);
-    cbgr_deallocate(grown);
+    unsafe { cbgr_deallocate(src); }
+
+    unsafe { cbgr_deallocate(grown); }
+
 }
 
 @test
 fn integration_memset_over_reallocated_extent() {
-    let p = cbgr_allocate(8, 8);
-    let q = cbgr_realloc(p, 32);
+    let p = unsafe { cbgr_allocate(8, 8) };
+
+    let q = unsafe { cbgr_realloc(p, 32) };
+
     memset_addr(q, 7, 32);
     assert_eq(load_byte(q), 7);
     assert_eq(load_byte(q + 31), 7);
-    cbgr_deallocate(q);
+    unsafe { cbgr_deallocate(q); }
+
 }
 
 // =============================================================================

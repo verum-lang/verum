@@ -35,45 +35,57 @@ mount core.intrinsics.runtime.mem_raw.{load_byte, store_byte};
 
 @test
 fn test_allocate_nonzero() {
-    let p = cbgr_allocate(64, 8);
+    let p = unsafe { cbgr_allocate(64, 8) };
+
     assert(p != 0);
-    cbgr_deallocate(p);
+    unsafe { cbgr_deallocate(p); }
+
 }
 
 @test
 fn test_allocate_is_8_aligned() {
-    let p = cbgr_allocate(24, 8);
+    let p = unsafe { cbgr_allocate(24, 8) };
+
     assert_eq(p % 8, 0);
-    cbgr_deallocate(p);
+    unsafe { cbgr_deallocate(p); }
+
 }
 
 @test
 fn test_allocate_is_16_aligned_on_request() {
-    let p = cbgr_allocate(24, 16);
+    let p = unsafe { cbgr_allocate(24, 16) };
+
     assert_eq(p % 16, 0);
-    cbgr_deallocate(p);
+    unsafe { cbgr_deallocate(p); }
+
 }
 
 @test
 fn test_allocate_full_extent_is_writable() {
-    let p = cbgr_allocate(128, 8);
+    let p = unsafe { cbgr_allocate(128, 8) };
+
     store_byte(p, 1);
     store_byte(p + 127, 2);
     assert_eq(load_byte(p), 1);
     assert_eq(load_byte(p + 127), 2);
-    cbgr_deallocate(p);
+    unsafe { cbgr_deallocate(p); }
+
 }
 
 @test
 fn test_allocations_do_not_alias() {
-    let a = cbgr_allocate(16, 8);
-    let b = cbgr_allocate(16, 8);
+    let a = unsafe { cbgr_allocate(16, 8) };
+
+    let b = unsafe { cbgr_allocate(16, 8) };
+
     store_byte(a, 11);
     store_byte(b, 22);
     assert_eq(load_byte(a), 11);
     assert_eq(load_byte(b), 22);
-    cbgr_deallocate(a);
-    cbgr_deallocate(b);
+    unsafe { cbgr_deallocate(a); }
+
+    unsafe { cbgr_deallocate(b); }
+
 }
 
 // =============================================================================
@@ -83,7 +95,8 @@ fn test_allocations_do_not_alias() {
 @test
 fn test_deallocate_null_is_noop() {
     // Documented: "No-op on null."
-    cbgr_deallocate(0);
+    unsafe { cbgr_deallocate(0); }
+
     assert(true);
 }
 
@@ -93,30 +106,36 @@ fn test_deallocate_null_is_noop() {
 
 @test
 fn test_realloc_grow_preserves_prefix() {
-    let p = cbgr_allocate(8, 8);
+    let p = unsafe { cbgr_allocate(8, 8) };
+
     let mut i = 0;
     while i < 8 {
         store_byte(p + i, 50 + i);
         i = i + 1;
     }
-    let q = cbgr_realloc(p, 32);
+    let q = unsafe { cbgr_realloc(p, 32) };
+
     assert(q != 0);
     let mut j = 0;
     while j < 8 {
         assert_eq(load_byte(q + j), 50 + j);
         j = j + 1;
     }
-    cbgr_deallocate(q);
+    unsafe { cbgr_deallocate(q); }
+
 }
 
 @test
 fn test_realloc_extended_region_is_writable() {
-    let p = cbgr_allocate(8, 8);
-    let q = cbgr_realloc(p, 64);
+    let p = unsafe { cbgr_allocate(8, 8) };
+
+    let q = unsafe { cbgr_realloc(p, 64) };
+
     assert(q != 0);
     store_byte(q + 63, 9);
     assert_eq(load_byte(q + 63), 9);
-    cbgr_deallocate(q);
+    unsafe { cbgr_deallocate(q); }
+
 }
 
 // =============================================================================

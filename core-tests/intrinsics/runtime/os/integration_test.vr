@@ -36,14 +36,16 @@ fn integration_raw_fd_read_into_cbgr_buffer() {
     // O_RDONLY = 0 — no create bit needed.
     let rfd = __file_open_raw(path, 0, 0);
     assert(rfd >= 0);
-    let dst = cbgr_allocate(8, 8);
+    let dst = unsafe { cbgr_allocate(8, 8) };
+
     let r = __file_read_raw(rfd, dst, 8);
     assert_eq(r, 8);
     assert_eq(load_byte(dst), 65);     // 'A'
     assert_eq(load_byte(dst + 7), 72); // 'H'
     __file_close_raw(rfd);
 
-    cbgr_deallocate(dst);
+    unsafe { cbgr_deallocate(dst); }
+
     __file_delete_raw(path);
 }
 
@@ -57,7 +59,8 @@ fn integration_seek_then_read_offset() {
     // Seek to byte 5 (whence 0 = SET).
     let pos = __file_seek_raw(rfd, 5, 0);
     assert_eq(pos, 5);
-    let dst = cbgr_allocate(5, 8);
+    let dst = unsafe { cbgr_allocate(5, 8) };
+
     let r = __file_read_raw(rfd, dst, 5);
     assert_eq(r, 5);
     // Bytes 5..10 are '5'..'9'.
@@ -65,7 +68,8 @@ fn integration_seek_then_read_offset() {
     assert_eq(load_byte(dst + 4), 57); // '9'
     __file_close_raw(rfd);
 
-    cbgr_deallocate(dst);
+    unsafe { cbgr_deallocate(dst); }
+
     __file_delete_raw(path);
 }
 
