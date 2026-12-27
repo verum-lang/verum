@@ -88,7 +88,7 @@ public type Base58Error is
       InvalidCharacter(Byte)
     | ChecksumMismatch
     | TruncatedChecksum
-    | InputTooLong { len: Int, limit: Int };
+    | InputTooLong { public len: Int, public limit: Int };
 
 implement Display for Base58Error {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
