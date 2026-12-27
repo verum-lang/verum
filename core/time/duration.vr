@@ -101,7 +101,7 @@ public const MICROS_PER_SEC: Int = 1_000_000;
 /// ```
 public type Duration is {
     /// Signed nanoseconds (Int64).
-    nanos: Int,
+    public nanos: Int,
 };
 
 implement Duration {

@@ -76,7 +76,7 @@ public type DurationParseError is
     | Malformed(Text)
     | UnknownUnit(Text)
     | Overflow
-    | InputTooLong { limit_bytes: Int };
+    | InputTooLong { public limit_bytes: Int };
 
 implement Display for DurationParseError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
