@@ -47,7 +47,7 @@ mount core.collections.map.{Map};
 /// A goal hash — content-addressed identifier of a verification
 /// obligation. Computed from the textual representation of the
 /// goal via a deterministic hash function.
-public type GoalHash is { digest: Text };
+public type GoalHash is { public digest: Text };
 
 public fn goal_hash(digest: Text) -> GoalHash {
     GoalHash { digest }
@@ -55,11 +55,11 @@ public fn goal_hash(digest: Text) -> GoalHash {
 
 /// A proof certificate for a single verification obligation.
 public type ProofCertificate is {
-    goal_text: Text,
-    solver: Text,
-    proof_object: Text,
-    duration_ms: Int{>= 0},
-    timestamp: Text,
+    public goal_text: Text,
+    public solver: Text,
+    public proof_object: Text,
+    public duration_ms: Int{>= 0},
+    public timestamp: Text,
 };
 
 public fn proof_certificate(
@@ -74,16 +74,16 @@ public fn proof_certificate(
 
 /// Bundle metadata — audit trail for the whole compilation.
 public type BundleMetadata is {
-    compiler_version: Text,
-    source_path: Text,
-    certificate_count: Int{>= 0},
-    total_duration_ms: Int{>= 0},
+    public compiler_version: Text,
+    public source_path: Text,
+    public certificate_count: Int{>= 0},
+    public total_duration_ms: Int{>= 0},
 };
 
 /// A complete proof bundle: certificates keyed by goal hash.
 public type ProofBundle is {
-    certificates: Map<Text, ProofCertificate>,
-    metadata: BundleMetadata,
+    public certificates: Map<Text, ProofCertificate>,
+    public metadata: BundleMetadata,
 };
 
 /// Build an empty proof bundle with initial metadata.

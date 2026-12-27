@@ -310,7 +310,7 @@ public type ReflectabilityVerdict is
     /// Function passes all three soundness checks.
     | Reflectable
     /// Function failed a check; reason is human-readable text.
-    | NotReflectable { reason: Text };
+    | NotReflectable { public reason: Text };
 
 /// Decide whether a function may be reflected. Callers supply
 /// the three booleans derived from the type checker's analysis
