@@ -74,8 +74,8 @@ mount core.mac.hmac.{
 // =============================================================================
 
 public type HkdfError is
-    | OutputTooLong { requested: Int, limit: Int }
-    | InvalidPrk { len: Int };
+    | OutputTooLong { public requested: Int, public limit: Int }
+    | InvalidPrk { public len: Int };
 
 implement HkdfError {
     pub(in core) fn output_too_long(requested: Int, limit: Int) -> HkdfError {

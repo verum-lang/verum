@@ -163,19 +163,16 @@ fn test_hkdf_expand_sha256_error_paths() {
     let mut out: List<Byte> = [];
 
     match hkdf_expand_sha256(&short_prk[..], empty.as_slice(), 32, &mut out) {
-        Result.Err(e) => {
-            assert(e is HkdfError.InvalidPrk { .. });
-            assert_eq(f"{e}", "HKDF pseudo-random key has invalid length: 16");
-        }
-        Result.Ok(_) => assert(false),
+        Result.Err(HkdfError.InvalidPrk { len }) => assert_eq(len, 16),
+        _ => assert(false),
     }
 
     match hkdf_expand_sha256(&ok_prk[..], empty.as_slice(), MAX_EXPAND_OUTPUT_256 + 1, &mut out) {
-        Result.Err(e) => {
-            assert(e is HkdfError.OutputTooLong { .. });
-            assert_eq(f"{e}", "HKDF output length 8161 exceeds RFC 5869 limit 8160");
+        Result.Err(HkdfError.OutputTooLong { requested, limit }) => {
+            assert_eq(requested, MAX_EXPAND_OUTPUT_256 + 1);
+            assert_eq(limit, MAX_EXPAND_OUTPUT_256);
         }
-        Result.Ok(_) => assert(false),
+        _ => assert(false),
     }
 
     assert(hkdf_expand_sha256(&ok_prk[..], empty.as_slice(), 0, &mut out).is_ok());
