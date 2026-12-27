@@ -38,6 +38,9 @@ fn only_the_injected_mount_is_a_candidate() {
         "@repr(C) public fn one() -> Int { 1 }",
         "@inline fn one() -> Int { 1 }",
         "type Local is { value: Int };",
+        "mount other.answer; public theorem law(x: Int): x == x { proof by reflexivity }",
+        "@inline public theorem law(x: Int): x == x { proof by reflexivity }",
+        "public type Local is (); mount core.prelude.*;",
     ] {
         assert!(!SiblingPrelude::eligible("app.one", &sibling(1, source)));
     }
@@ -45,6 +48,15 @@ fn only_the_injected_mount_is_a_candidate() {
     assert!(!SiblingPrelude::eligible("core.one", &module));
     assert!(!SiblingPrelude::eligible("std.one", &module));
     assert!(SiblingPrelude::eligible("app.one", &module));
+    let proofs = sibling(
+        2,
+        "public type Mark is ();
+         public const N: Int = 2;
+         @verify(certified) public pure fn twice(x: Int) -> Int { x * N }
+         @verify(certified) public theorem mark_refl(): Mark == Mark { proof by reflexivity }
+         public lemma int_refl(x: Int): x == x { proof by reflexivity }",
+    );
+    assert!(SiblingPrelude::eligible("app.proofs", &proofs));
 }
 
 #[test]
@@ -108,7 +120,13 @@ fn check_prefix(registry: ModuleRegistry, snapshot: CoreMetadataSnapshot, source
         checker.set_core_snapshot(archive);
         checker
     };
-    let a = sibling(2, "fn first() -> Int { 1 }");
+    let a = sibling(
+        2,
+        "fn first() -> Int { 1 }
+         public type Marker is ();
+         public const LOCAL: Int = 1;
+         @verify(certified) public theorem marker_refl(): Marker == Marker { proof by reflexivity }",
+    );
     let b = sibling(3, source);
     let mut first = configure("app.first", &snapshot);
     let registered = registry.read().clone();
@@ -144,6 +162,34 @@ fn check_prefix(registry: ModuleRegistry, snapshot: CoreMetadataSnapshot, source
     );
     fork.check_item(&b.items[1]).unwrap();
     assert!(fork.diagnostic_sources().is_empty());
+    // The same prefix also works between proof-bearing siblings. A private
+    // function in the first file must remain unbound in the second one.
+    let other = sibling(
+        7,
+        "public type Token is ();
+         @verify(certified) public theorem token_refl(): Token == Token { proof by reflexivity }
+         @verify(certified) public pure fn second() -> Int { first() }",
+    );
+    let mut other_checker = seed.fork(&next, &other).expect("same archive roots");
+    assert_eq!(other_checker.current_module_path().as_str(), "app.second");
+    let failure = other_checker.body_diagnostic(other.items.last().unwrap(), &[]);
+    assert!(
+        failure
+            .iter()
+            .chain(other_checker.diagnostic_sources().iter())
+            .any(|error| {
+                error.span().file_id == other.file_id
+                    && matches!(error, verum_types::TypeError::UnboundVariable { name, .. }
+                        if name.as_str() == "first")
+            })
+    );
+    let different_roots = sibling(
+        8,
+        "public const N: Another = 2;
+         public theorem law(x: Int): x == x { proof by reflexivity }",
+    );
+    assert!(SiblingPrelude::eligible("app.second", &different_roots));
+    assert!(seed.fork(&next, &different_roots).is_none());
     let invalid = sibling(5, "fn second() -> Int { missing_sibling_value() }");
     let mut checked = seed
         .fork(&next, &invalid)

@@ -1726,6 +1726,18 @@ impl<'s> CompilationPipeline<'s> {
             if let Some(library) = &library {
                 checker.set_core_snapshot(library);
             }
+            // Fork before installing the per-file dependent checker. A seed
+            // carries archive declarations, never an SMT backend or proof state.
+            let eligible = share_prelude && first_err.is_none() && !self.session.has_errors();
+            let reused = if eligible
+                && let Some(fork) = prelude.as_ref().and_then(|s| s.fork(&checker, module))
+            {
+                checker = fork;
+                prelude_hits += 1;
+                true
+            } else {
+                false
+            };
             let has_proof_items = module.items.iter().any(|item| {
                 matches!(
                     &item.kind,
@@ -1783,11 +1795,7 @@ impl<'s> CompilationPipeline<'s> {
                 }
                 complete
             }
-            let eligible = share_prelude && first_err.is_none() && !self.session.has_errors();
-            if eligible && let Some(fork) = prelude.as_ref().and_then(|s| s.fork(&checker, module)) {
-                checker = fork;
-                prelude_hits += 1;
-            } else {
+            if !reused {
                 let before = (eligible && prelude.is_none()).then(|| registry.read().clone());
                 self.register_checker_declarations(&mut checker, module)?;
                 let complete = process_sibling_imports(

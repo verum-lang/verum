@@ -274,12 +274,28 @@ fn checked_project(entry: &str, sibling: Option<&str>, flat: bool) -> (tempfile:
 
 #[test]
 fn sibling_prelude_keeps_body_checks_and_diagnostic_ownership() {
+    check_sibling_body("public fn left() -> Int { 19 }", "");
+}
+
+#[test]
+fn proof_bearing_siblings_still_check_each_ordinary_body() {
+    // This exercises project type checking, not theorem discharge.
+    check_sibling_body(
+        "public const LEFT_VALUE: Int = 19;\n\
+         @verify(certified) public theorem left_refl(x: Int): x == x { proof by reflexivity }\n\
+         public fn left() -> Int { LEFT_VALUE }",
+        "public type Marker is ();\n\
+         @verify(certified) public theorem marker_refl(): Marker == Marker { proof by reflexivity }\n",
+    );
+}
+
+fn check_sibling_body(left: &str, prefix: &str) {
     use verum_compiler::{CompilationPipeline, CompilerOptions, Session};
 
     let entry = "mount sample.neighbor.left; mount sample.other.right; fn main() { print(left() + right()); }";
-    let (_dir, input) = checked_project(entry, Some("public fn left() -> Int { 19 }"), false);
+    let (_dir, input) = checked_project(entry, Some(left), false);
     let other = input.with_file_name("other.vr");
-    write(&other, "public fn right() -> Int { 23 }");
+    write(&other, &format!("{prefix}public fn right() -> Int {{ 23 }}"));
     let run = |input: PathBuf| {
         let mut session = Session::new(CompilerOptions { input, ..Default::default() });
         let run = CompilationPipeline::new_interpreter(&mut session).run_for_test();
@@ -291,13 +307,15 @@ fn sibling_prelude_keeps_body_checks_and_diagnostic_ownership() {
 
     // A signature-identical edit must fail even when the import prefix hits.
     let invalid = "public fn right() -> Int { missing_sibling_value() }";
-    write(&other, invalid);
+    write(&other, &format!("{prefix}{invalid}"));
     let (result, session) = run(input);
     assert!(result.is_err());
     assert!(session.diagnostics().iter().any(|diagnostic| {
         diagnostic.code() == Some("E100")
             && diagnostic.primary_span().is_some_and(|span| {
-                span.file.ends_with("other.vr") && (span.line, span.column) == (1, 28)
+                span.file.ends_with("other.vr")
+                    && span.line as usize == prefix.lines().count() + 1
+                    && span.column == 28
             })
     }));
 }

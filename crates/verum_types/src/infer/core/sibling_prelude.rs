@@ -1,5 +1,5 @@
-//! Local to a single interpreted project check. Only the declaration prefix of
-//! an ordinary function file can be reused, never a user declaration or a body.
+//! Local to a single interpreted project check. Share only the archive
+//! registration and implicit import, before any user declaration or proof.
 
 use super::{
     Map, ModuleRegistry, PreludeSeed, Set, Text, TypeChecker, collect_named_types_from_module,
@@ -9,7 +9,7 @@ use crate::{
     ty::{Type, TypeVar},
 };
 use std::sync::Arc;
-use verum_ast::{ItemKind, Module};
+use verum_ast::{ItemKind, Module, decl::TypeDeclBody};
 use verum_common::List;
 
 /// A successful embedded prelude, captured before preparing the first user item.
@@ -44,15 +44,39 @@ impl SiblingPrelude {
             && module.attributes.is_empty()
             && verum_ast::prelude::is_injected_prelude_mount(first, module.file_id)
             && rest.iter().all(|item| {
-                // The fast parser attaches attributes to the declaration.
-                // The standard-library marker is stored separately.
-                let ItemKind::Function(function) = &item.kind else {
-                    return false;
-                };
-                item.attributes.is_empty()
-                    && function.attributes.is_empty()
-                    && function.std_attr.is_none()
-                    && function.params.iter().all(|p| p.attributes.is_empty())
+                // Verification policy is applied to the actual declaration.
+                // Other attributes (including cfg) can change its surface.
+                let verification_only = item.attributes.iter().all(|a| a.is_named("verify"));
+                match &item.kind {
+                    ItemKind::Function(function) => {
+                        verification_only
+                            && function.attributes.iter().all(|a| a.is_named("verify"))
+                            && function.std_attr.is_none()
+                            && function.params.iter().all(|p| p.attributes.is_empty())
+                    }
+                    ItemKind::Theorem(proof)
+                    | ItemKind::Lemma(proof)
+                    | ItemKind::Corollary(proof) => {
+                        verification_only
+                            && proof.attributes.iter().all(|a| a.is_named("verify"))
+                            && proof.params.iter().all(|p| p.attributes.is_empty())
+                    }
+                    // Constant types participate in the root comparison. Unit
+                    // carriers can shadow an archive name, but introduce no
+                    // fields, constructors with payloads or implementations.
+                    ItemKind::Const(c) => item.attributes.is_empty() && c.generics.is_empty(),
+                    ItemKind::Type(ty) => {
+                        item.attributes.is_empty()
+                            && ty.attributes.is_empty()
+                            && matches!(ty.body, TypeDeclBody::Unit)
+                            && ty.generics.is_empty()
+                            && ty.value_params.is_empty()
+                            && ty.resource_modifier.is_none()
+                            && ty.generic_where_clause.is_none()
+                            && ty.meta_where_clause.is_none()
+                    }
+                    _ => false,
+                }
             })
     }
 
@@ -148,6 +172,9 @@ impl SiblingPrelude {
                 != self.seed.generic_associated_types_enabled
             || configured.protocol_checker.read().coherence_mode() != CoherenceMode::Strict
             || configured.analysis_control.is_some()
+            // A fork creates fresh refinement state. The caller must install
+            // its module-local dependent checker after choosing the fork.
+            || configured.has_dependent_types()
             || !configured.diagnostics.is_empty()
             || !configured.deferred_soundness_errors.is_empty()
             || !configured.deferred_refinement_names.is_empty()
