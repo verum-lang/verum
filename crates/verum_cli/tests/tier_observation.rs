@@ -190,40 +190,61 @@ fn startup_trace_follows_the_interpreted_route_and_exit() {
     );
 }
 
-// The pipeline asks for a version stamp before phase_load_source. Use that
-// point to change a file after selection, without sleeps or scheduler races.
+// A successful writer open proves that the CLI resolved and opened the
+// original entry. Restore the file and perform the edit while that reader
+// still owns its descriptor. No compiler subprocess or scheduling race.
 #[cfg(unix)]
-fn replace_input_during_compile(root: &Path, entry: &Path, args: &[&str]) -> Output {
-    use std::os::unix::fs::PermissionsExt;
-    let tools = root.join("tools");
-    fs::create_dir_all(&tools).unwrap();
-    let git = tools.join("git");
-    fs::write(
-        &git,
-        r#"#!/bin/sh
-if [ -L "$TEST_ENTRY" ]; then
-    ln -sf "$TEST_ENTRY.changed" "$TEST_ENTRY"
-else
-    printf '%s\n' '#!/usr/bin/env verum' 'println("changed");' > "$TEST_ENTRY"
-fi
-exit 1
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let path =
-        std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&path))).unwrap();
-    let out = command(root, args)
-        .env("TEST_ENTRY", entry)
-        .env("PATH", path)
-        .output()
-        .unwrap();
+fn during_entry_read(root: &Path, entry: &Path, args: &[&str], edit: impl FnOnce()) -> Output {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+
+    let physical = fs::canonicalize(entry).unwrap();
+    let source = fs::read(&physical).unwrap();
+    let original = physical.with_extension("before-read");
+    fs::rename(&physical, &original).unwrap();
     assert!(
-        fs::read_to_string(entry).unwrap().contains("changed"),
-        "{out:?}"
+        Command::new("mkfifo")
+            .arg(&physical)
+            .status()
+            .unwrap()
+            .success()
     );
-    out
+
+    let mut child = command(root, args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut writer = loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&physical)
+        {
+            Ok(handshake) => {
+                // Hold the reader open while switching to blocking writes.
+                // A long profile may exceed the capacity of the FIFO.
+                let file = fs::OpenOptions::new().write(true).open(&physical).unwrap();
+                drop(handshake);
+                break file;
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+                    let _ = child.kill();
+                    panic!("entry was never opened: {:?}", child.wait_with_output());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("open writer: {error}"),
+        }
+    };
+    fs::rename(original, &physical).unwrap();
+    edit();
+    writer.write_all(&source).unwrap();
+    drop(writer);
+    child.wait_with_output().unwrap()
 }
 
 #[cfg(unix)]
@@ -241,7 +262,10 @@ fn check_retargeted_entry(root: &Path) {
     ] {
         let args = ["run", tier, "--timings", entry.to_str().unwrap()];
         symlink(&target, &entry).unwrap();
-        let rejected = replace_input_during_compile(root, &entry, &args);
+        let rejected = during_entry_read(root, &entry, &args, || {
+            fs::remove_file(&entry).unwrap();
+            symlink(&other, &entry).unwrap();
+        });
         assert_eq!(fs::read_link(&entry).unwrap(), other);
         assert!(!rejected.status.success(), "{rejected:?}");
         assert!(rejected.stdout.is_empty(), "{rejected:?}");
@@ -263,10 +287,6 @@ fn check_retargeted_entry(root: &Path) {
 #[cfg(unix)]
 #[test]
 fn cached_script_timer_includes_reading_the_entry() {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::time::{Duration, Instant};
-
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let entry = root.join("slow.vr");
@@ -276,42 +296,15 @@ fn cached_script_timer_includes_reading_the_entry() {
     let first = run(root, &args);
     let diagnostic = std::str::from_utf8(&first.stderr).unwrap();
     let (_, after) = diagnostic.split_once("Run route Interpreter ").unwrap();
-    assert!(after.contains("Script cache after execution: prepare "), "{diagnostic}");
+    assert!(
+        after.contains("Script cache after execution: prepare "),
+        "{diagnostic}"
+    );
     assert!(after.contains("publish and prune "), "{diagnostic}");
     assert_profile_run(first, "Interpreter");
-    let original = root.join("original");
-    fs::rename(&entry, &original).unwrap();
-    assert!(Command::new("mkfifo").arg(&entry).status().unwrap().success());
-
-    let mut child = command(root, &args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut writer = loop {
-        match fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&entry)
-        {
-            Ok(file) => break file,
-            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
-                if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
-                    let _ = child.kill();
-                    panic!("entry was never opened: {:?}", child.wait_with_output());
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("open writer: {error}"),
-        }
-    };
-    // Restore the regular file while the reader still holds the descriptor.
-    fs::rename(original, &entry).unwrap();
-    std::thread::sleep(Duration::from_millis(250));
-    writer.write_all(source.as_bytes()).unwrap();
-    drop(writer);
-    let output = child.wait_with_output().unwrap();
+    let output = during_entry_read(root, &entry, &args, || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    });
     let detail = std::str::from_utf8(&output.stderr).unwrap();
     assert!(!detail.contains("Script cache after execution"), "{detail}");
     let mut routes = detail.lines().filter(|line| line.contains("Run route "));
@@ -352,7 +345,9 @@ fn check_full_profile_on_disk(root: &Path) {
         let native = ["run", "--timings", entry.to_str().unwrap()];
         let interp = ["run", "--interp", "--timings", entry.to_str().unwrap()];
         #[cfg(unix)]
-        let first = replace_input_during_compile(root, &entry, &native);
+        let first = during_entry_read(root, &entry, &native, || {
+            fs::write(&entry, "#!/usr/bin/env verum\nprintln(\"changed\");\n").unwrap();
+        });
         #[cfg(not(unix))]
         let first = run(root, &native);
         assert_profile_run(first, "CompiledAot");

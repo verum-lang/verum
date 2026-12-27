@@ -100,9 +100,13 @@ staleness and corruption in the user's local cache. A writer with control of
 both files can create a matching digest.
 
 On a standalone hit, `Session::run_compiled_vbc` bypasses construction of
-the compilation pipeline and its Git probe. Project entries still need
-declaration resolution. The interpreter obtains immutable machine facts
-from the session, initializes a new VM and installs the invocation policy
+the compilation pipeline. Project entries still need declaration resolution.
+A cold compilation also skips Git unless compile-time code requests the
+revision. The first request resolves the revision for the captured project
+root and shares that result, including absence, within the compilation.
+
+The interpreter obtains immutable machine facts from the session,
+initializes a new VM and installs the invocation policy
 before running constructors. An explicit target always requires admission.
 On a cache hit with the default host the VM can omit machine discovery
 when the complete byte stream contains no machine-query instruction header.

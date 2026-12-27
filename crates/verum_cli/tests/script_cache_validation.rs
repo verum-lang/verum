@@ -219,7 +219,7 @@ fn invalid_cache_recompiles_but_a_failure_after_start_does_not_replay() {
 
 #[cfg(unix)]
 #[test]
-fn a_standalone_vbc_hit_never_starts_git() {
+fn standalone_compile_and_vbc_hit_skip_unrequested_git_metadata() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
@@ -227,24 +227,38 @@ fn a_standalone_vbc_hit_never_starts_git() {
     std::fs::write(&git, "#!/bin/sh\necho called >> \"$HOME/probe\"\nexit 1\n").unwrap();
     std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(root.join("standalone.vr"), "fn main() { print(42); }\n").unwrap();
-    let run = |expected: &str| {
-        let result = Command::new(env!("CARGO_BIN_EXE_verum"))
-            .args(["run", "--interp"])
-            .arg(root.join("standalone.vr"))
-            .current_dir(root)
+    let command = |program: &str| {
+        let mut cmd = Command::new(program);
+        cmd.current_dir(root)
             .env("PATH", root)
             .env("HOME", root)
-            .env("NO_COLOR", "1")
+            .env("NO_COLOR", "1");
+        cmd
+    };
+    // Exercise the probe through the same PATH. Neither execution route
+    // should need a repository query to compile or run this script.
+    let probe = root.join("probe");
+    let control = command("git").args(["rev-parse", "HEAD"]).output().unwrap();
+    assert_eq!(control.status.code(), Some(1));
+    assert_eq!(std::fs::read(&probe).unwrap(), b"called\n");
+    std::fs::remove_file(&probe).unwrap();
+    let run = |expected: &str| {
+        let result = command(env!("CARGO_BIN_EXE_verum"))
+            .args(["run", "--interp"])
+            .arg(root.join("standalone.vr"))
             .output()
             .unwrap();
         assert!(result.status.success(), "{result:?}");
-        assert!(std::str::from_utf8(&result.stderr).unwrap().contains(expected), "{result:?}");
+        assert!(
+            std::str::from_utf8(&result.stderr)
+                .unwrap()
+                .contains(expected),
+            "{result:?}"
+        );
         assert_eq!(result.stdout, b"42\n");
     };
     run("(interpreter)");
-    let probe = root.join("probe");
-    assert!(probe.exists(), "the cold compiler did not observe the test probe");
-    std::fs::remove_file(&probe).unwrap();
+    assert!(!probe.exists(), "the cold path queried repository metadata");
     run("(cached VBC)");
     assert!(!probe.exists(), "the warm path queried repository metadata");
 }

@@ -248,40 +248,23 @@ fn file_symlink_tracks_both_invocation_and_declaration_policy() {
     }
 }
 
-#[cfg(unix)]
+// The prepared-run fixture also changes the file between selection and
+// compilation. Here the real CLI must keep both cache identities usable.
 #[test]
-fn replacing_the_manifest_between_preflight_and_compile_cannot_poison_replay() {
-    use std::os::unix::fs::PermissionsExt;
+fn replacing_then_restoring_the_manifest_selects_the_original_entry() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let path = manifest(root, "original", true);
     let first = fs::read(&path).unwrap();
-    let replacement = manifest(&root.join("replacement"), "changed", true);
     let entry = "src/probe.vr";
     fs::write(root.join(entry), "fn main() { print(\"selected\"); }\n").unwrap();
-
-    // The compiler captures its version stamp after file preparation. The
-    // hook replaces the TOML deterministically, without sleeps or polling.
-    let tools = root.join("tools");
-    fs::create_dir(&tools).unwrap();
-    let git = tools.join("git");
-    fs::write(&git, "#!/bin/sh\ncp \"$REPLACEMENT\" \"$ACTIVE\"\nexit 1\n").unwrap();
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
-    let path_var = std::env::var_os("PATH").unwrap_or_default();
-    let tools_path =
-        std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&path_var)))
-            .unwrap();
-    let run = command(root)
-        .env("PATH", tools_path)
-        .env("REPLACEMENT", &replacement)
-        .env("ACTIVE", &path)
-        .arg(entry)
-        .output()
-        .unwrap();
-    expect_run(run, false);
-    assert_eq!(fs::read(&path).unwrap(), fs::read(&replacement).unwrap());
+    let run = || command(root).arg(entry).output().unwrap();
+    expect_run(run(), false);
+    manifest(root, "changed", true);
+    expect_run(run(), false);
+    expect_run(run(), true);
     fs::write(&path, first).unwrap();
-    expect_run(command(root).arg(entry).output().unwrap(), true);
+    expect_run(run(), true);
 }
 
 #[cfg(unix)]
