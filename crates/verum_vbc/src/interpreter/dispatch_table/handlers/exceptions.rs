@@ -241,6 +241,7 @@ pub(in super::super) fn unwind_to_handler(
             message: "exception handler does not belong to a live call frame".into(),
         });
     }
+    state.transient.local_lists.interrupt();
     state.grad_guards.unwind(handler.grad_guard_watermark);
     super::super::super::autodiff_record::restore_hessian(state, handler.hessian_watermark);
     super::super::super::autodiff_record::unwind_recording(state, handler.stack_depth);

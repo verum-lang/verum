@@ -1480,6 +1480,11 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
     // zero-budget refusal. No callback can replace a pending exception.
     if state.config.typed_copy_limits.max_work != 0 && empty_drop(value, &plan) {
         retire_typed_slot(state, src);
+        if let crate::types::TypeRef::Array { length, .. } = ty
+            && value.is_regular_ptr()
+        {
+            state.transient.local_lists.dropped(state.call_stack.depth(), src, value, length);
+        }
         return Ok(DispatchResult::Continue);
     }
     if state.current_exception.is_none()

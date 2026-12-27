@@ -5,6 +5,7 @@
 //! within one uninterrupted dispatch, without publishing an object.
 
 mod consumer;
+pub(super) use consumer::lists::ListPlan;
 
 use super::{
     heap::{OBJECT_HEADER_SIZE, Object},
@@ -159,6 +160,7 @@ pub(super) struct Sites {
     pub(super) indexed_reads: super::dispatch_table::handlers::scalar_run::ReadCache,
     pub(super) float_regions: super::dispatch_table::handlers::scalar_run::FloatCache,
     pub(super) growth: Maybe<super::dispatch_table::handlers::memory_collections::Growth>,
+    pub(super) local_lists: super::dispatch_table::handlers::memory_collections::Locals,
 }
 
 impl Sites {
@@ -169,6 +171,7 @@ impl Sites {
         self.iterations = Default::default();
         self.indexed_reads = Default::default();
         self.float_regions = Default::default();
+        self.local_lists = Default::default();
         self.module = Arc::downgrade(module);
         self.verified = verified;
     }
@@ -176,12 +179,14 @@ impl Sites {
     pub(super) fn enter(&mut self, depth: usize, module: &Arc<VbcModule>) -> bool {
         let saved = self.active;
         self.cancel();
+        self.local_lists.interrupt();
         self.active = depth == 0 && !saved && self.module.as_ptr() == Arc::as_ptr(module);
         saved
     }
 
     pub(super) fn leave(&mut self, saved: bool) {
         self.cancel();
+        self.local_lists.interrupt();
         self.active = saved;
     }
 

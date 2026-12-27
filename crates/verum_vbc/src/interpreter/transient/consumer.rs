@@ -11,6 +11,8 @@ use crate::{
 };
 use verum_common::{List, Maybe};
 
+pub(super) mod lists;
+
 // A proof miss simply retains the allocation. Bound both decoding and the
 // size of the work list independently of VM execution limits.
 const MAX_BYTES: usize = 16 * 1024;
@@ -416,6 +418,18 @@ impl<'a> Body<'a> {
         &self,
         start: usize,
         absent: Maybe<usize>,
+        follow: impl FnMut(&Step) -> Maybe<bool>,
+    ) -> Maybe<()> {
+        self.walk_edges(start, true, absent, follow)
+    }
+
+    // A proof invalidated by unwind_to_handler can cover just normal edges.
+    // All other proofs must include the exceptional successors as well.
+    fn walk_edges(
+        &self,
+        start: usize,
+        handlers: bool,
+        absent: Maybe<usize>,
         mut follow: impl FnMut(&Step) -> Maybe<bool>,
     ) -> Maybe<()> {
         let mut seen = vec![false; self.steps.len()];
@@ -430,7 +444,7 @@ impl<'a> Body<'a> {
         };
         enqueue(&mut pending, start)?;
         for step in &self.steps {
-            if step.handler && step.target != absent {
+            if handlers && step.handler && step.target != absent {
                 enqueue(&mut pending, step.target?)?;
             }
         }
@@ -439,7 +453,9 @@ impl<'a> Body<'a> {
             if !follow(step)? {
                 continue;
             }
-            if let Some(target) = step.target {
+            if let Some(target) = step.target
+                && (handlers || !step.handler)
+            {
                 enqueue(&mut pending, target)?;
             }
             if step.fallthrough {

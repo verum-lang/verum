@@ -25,10 +25,14 @@ fn array_type() -> TypeRef {
 }
 
 fn machines(ops: &[I], result: TypeId) -> [Interpreter; 3] {
+    machines_with_registers(ops, result, 6)
+}
+
+fn machines_with_registers(ops: &[I], result: TypeId, registers: u16) -> [Interpreter; 3] {
     let mut m = VbcModule::new("owners".into());
     let mut f = FunctionDescriptor::new(m.intern_string("observe"));
     f.id = ID;
-    f.register_count = 6;
+    f.register_count = registers;
     f.return_type = TypeRef::Concrete(result);
     f.bytecode_length = encode_instructions_with_fixup(ops, &mut m.bytecode) as u32;
     m.add_function(f);
@@ -312,11 +316,11 @@ fn assert_contents(vm: &Interpreter, data: *mut u8, capacity: usize, count: usiz
 }
 
 fn observe_backing(vm: &Interpreter, expected_len: i64) -> *mut u8 {
-    let owner = vm
-        .state
-        .get_reg(ARRAY)
-        .as_ptr::<u8>()
-        .wrapping_add(OBJECT_HEADER_SIZE);
+    backing_of(vm, vm.state.get_reg(ARRAY), expected_len)
+}
+
+fn backing_of(vm: &Interpreter, array: Value, expected_len: i64) -> *mut u8 {
+    let owner = array.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE);
     let header = vm.state.heap.get_object(owner).unwrap();
     let bytes = header.data_slice();
     let len = Value::from_bits(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
@@ -566,5 +570,247 @@ fn failed_scalar_copy_preserves_initial_allocations() {
         assert_eq!(vm.state.heap.stats().total_allocs - before.total_allocs, 2);
         assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
         assert_eq!(vm.state.global_instruction_count, 8);
+    }
+}
+
+fn private_array(tail: impl IntoIterator<Item = I>) -> List<I> {
+    let mut ops = repeat_ops(49, 0);
+    ops.truncate(11);
+    ops.push(I::Mov {
+        dst: Reg(5),
+        src: ARRAY,
+    });
+    ops.extend(tail);
+    ops.push(I::DropTyped {
+        src: Reg(5),
+        type_ref: fixed_ints(),
+    });
+    ops.push(I::Ret { value: Reg(4) });
+    ops
+}
+
+fn fixed_ints() -> TypeRef {
+    TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(TypeId::INT)),
+        length: 49,
+    }
+}
+
+#[test]
+fn a_private_array_and_its_final_storage_die_at_frame_exit() {
+    let ops = private_array([
+        I::LoadI {
+            dst: Reg(3),
+            value: 12,
+        },
+        I::SetE {
+            arr: Reg(5),
+            idx: Reg(3),
+            value: Reg(0),
+        },
+        I::GetE {
+            dst: Reg(4),
+            arr: Reg(5),
+            idx: Reg(3),
+        },
+    ]);
+    for (index, mut vm) in machines(&ops, TypeId::INT).into_iter().enumerate() {
+        for counted in [true, false] {
+            vm.state.config.count_instructions = counted;
+            let before = vm.state.heap.stats().clone();
+            let live = vm.state.heap.allocated();
+            assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(49));
+            let heap = &vm.state.heap;
+            assert_eq!(heap.stats().total_allocs - before.total_allocs, 4);
+            assert_eq!(
+                heap.stats().total_frees - before.total_frees,
+                if index == 0 { 0 } else { 4 }
+            );
+            let charged = 4 * OBJECT_HEADER_SIZE + (3 + 16 + 32 + 64) * size_of::<Value>();
+            assert_eq!(
+                heap.stats().total_bytes - before.total_bytes,
+                charged as u64
+            );
+            assert_eq!(
+                heap.allocated() - live,
+                if index == 0 { charged } else { 0 }
+            );
+        }
+    }
+}
+
+#[test]
+fn returning_an_independent_copy_does_not_pin_the_private_source() {
+    let ops = private_array([
+        I::CloneTyped {
+            dst: Reg(3),
+            src: Reg(5),
+            type_ref: fixed_ints(),
+        },
+        I::GetF {
+            dst: Reg(4),
+            obj: Reg(3),
+            field_idx: 2,
+        },
+    ]);
+    for (index, mut vm) in machines(&ops, TypeId::INT).into_iter().enumerate() {
+        let before = vm.state.heap.stats().total_frees;
+        let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+        assert_contents(&vm, data, 64, 49);
+        assert_eq!(
+            vm.state.heap.stats().total_frees - before,
+            if index == 0 { 0 } else { 4 }
+        );
+    }
+}
+
+#[test]
+fn a_backing_export_or_second_alias_pins_the_final_array() {
+    for source in [ARRAY, Reg(5)] {
+        for alias in [false, true] {
+            let mut tail = List::new();
+            if alias {
+                tail.push(I::Mov {
+                    dst: Reg(3),
+                    src: source,
+                });
+            }
+            tail.push(I::GetF {
+                dst: Reg(4),
+                obj: if alias { Reg(3) } else { source },
+                field_idx: 2,
+            });
+            for (index, mut vm) in machines(&private_array(tail), TypeId::INT)
+                .into_iter()
+                .enumerate()
+            {
+                let before = vm.state.heap.stats().total_frees;
+                let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+                assert_contents(&vm, data, 64, 49);
+                assert_eq!(
+                    vm.state.heap.stats().total_frees - before,
+                    if index == 0 { 0 } else { 2 }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_earlier_address_of_either_slot_prevents_final_retirement() {
+    for src in [ARRAY, Reg(5)] {
+        let mut ops = private_array([I::LoadI {
+            dst: Reg(4),
+            value: 73,
+        }]);
+        // Issuing a slot reference predates the allocation. Overwriting the
+        // slot later is not evidence that every reference has expired.
+        ops.insert(0, I::Ref { dst: Reg(4), src });
+        for (index, mut vm) in machines(&ops, TypeId::INT).into_iter().enumerate() {
+            let before = vm.state.heap.stats().total_frees;
+            assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(73));
+            assert_eq!(
+                vm.state.heap.stats().total_frees - before,
+                if index == 0 { 0 } else { 2 }
+            );
+        }
+    }
+}
+
+#[test]
+fn a_caught_throw_can_export_the_backing_before_the_same_cleanup() {
+    let mut ops = private_array([
+        I::TryBegin { handler_offset: 6 },
+        I::JmpNot {
+            cond: Reg(0),
+            offset: 2,
+        },
+        I::Throw { error: Reg(2) },
+        I::TryEnd,
+    ]);
+    // The handler lies beyond the normal Ret. After publishing the backing
+    // it rejoins the same DropTyped, so the drop alone cannot prove privacy.
+    ops.extend([
+        I::GetException { dst: Reg(3) },
+        I::GetF {
+            dst: Reg(4),
+            obj: Reg(5),
+            field_idx: 2,
+        },
+        I::Jmp { offset: -4 },
+    ]);
+    for (index, mut vm) in machines(&ops, TypeId::INT).into_iter().enumerate() {
+        let before = vm.state.heap.stats().total_frees;
+        let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+        assert_contents(&vm, data, 64, 49);
+        assert_eq!(
+            vm.state.heap.stats().total_frees - before,
+            if index == 0 { 0 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn returning_an_incoming_slot_reference_keeps_the_stabilized_owner_alive() {
+    let mut ops = private_array([]);
+    *ops.last_mut().unwrap() = I::Ret { value: Reg(6) };
+    for (index, mut vm) in machines_with_registers(&ops, TypeId::INT, 7)
+        .into_iter()
+        .enumerate()
+    {
+        let before = vm.state.heap.stats().total_frees;
+        vm.state.call_stack.push_frame(ID, 7, 0, Reg(0)).unwrap();
+        let base = vm.state.registers.push_frame(7);
+        let slot = base + u32::from(ARRAY.0);
+        let (generation, _) = vm.state.registers.get_generation_epoch(slot);
+        // No Ref instruction in the body. An incoming stale register
+        // reference names the physical slot reused by the constructor.
+        vm.state.set_reg(
+            Reg(6),
+            Value::cbgr_regref(slot, generation.wrapping_sub(1), false),
+        );
+        let result = dispatch_loop_table(&mut vm.state).unwrap();
+        assert!(result.is_thin_ref());
+        let escaped = *vm.state.escape_cells.last_mut().unwrap().get_mut();
+        assert_contents(&vm, backing_of(&vm, escaped, 49), 64, 49);
+        assert_eq!(
+            vm.state.heap.stats().total_frees - before,
+            if index == 0 { 0 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn interruption_after_typed_cleanup_exposes_the_still_live_temporary() {
+    let ops = private_array([I::LoadI {
+        dst: Reg(4),
+        value: 73,
+    }]);
+    for (index, mut vm) in machines(&ops, TypeId::INT).into_iter().enumerate() {
+        let before = vm.state.heap.stats().total_frees;
+        // Five initial operations, 49 iterations, two for the exit test,
+        // then Mov, LoadI and DropTyped. Stop before the return itself.
+        vm.state.config.max_instructions = 304;
+        assert!(matches!(
+            vm.execute_function(ID),
+            Err(InterpreterError::InstructionLimitExceeded {
+                count: 305,
+                limit: 304
+            })
+        ));
+        assert!(vm.state.get_reg(Reg(5)).is_unit());
+        let observed = observe_backing(&vm, 49);
+        assert_contents(&vm, observed, 64, 49);
+        vm.state.config.max_instructions = 0;
+        vm.state.global_instruction_count = 304;
+        assert_eq!(
+            dispatch_loop_table(&mut vm.state).unwrap().try_as_i64(),
+            Some(73)
+        );
+        assert_contents(&vm, observed, 64, 49);
+        assert_eq!(
+            vm.state.heap.stats().total_frees - before,
+            if index == 0 { 0 } else { 2 }
+        );
     }
 }

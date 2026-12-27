@@ -611,6 +611,10 @@ pub(crate) fn do_return(
             handlers::cbgr_helpers::decode_cbgr_ref(value);
         let frame_base = state.reg_base();
         if state.registers.belongs_to_current_frame(abs_index, frame_base) {
+            // Stabilization reads by physical index, even for a reference
+            // made in an earlier lifetime of that slot. The cell can keep
+            // a private array alive after the return value becomes a ThinRef.
+            state.transient.local_lists.interrupt();
             // Read the referenced Value while the slot is still live.
             let inner = state.registers.get_absolute(abs_index);
             super::autodiff_record::note_reference_escape(state, abs_index, inner);
@@ -644,6 +648,9 @@ pub(crate) fn do_return(
     // shadow safely. Depth is read BEFORE the pop (entries were recorded
     // with the departing frame's depth).
     let departing_depth = state.call_stack.depth();
+    if state.transient.local_lists.departing(departing_depth) {
+        handlers::memory_collections::Locals::finish(state, value);
+    }
     let frame = match state.call_stack.pop_frame() {
         Ok(f) => f,
         Err(_) => {
@@ -1440,6 +1447,7 @@ fn handle_dispatch_error(
     error: InterpreterError,
 ) -> InterpreterResult<bool> {
     state.transient.cancel();
+    state.transient.local_lists.interrupt();
     state.observe_cbgr_dispatch(diagnostic_site, &error);
     // T1536: panic-class errors follow the bytecode handler stack too.
     // A synchronous nested dispatch must propagate to its Rust caller

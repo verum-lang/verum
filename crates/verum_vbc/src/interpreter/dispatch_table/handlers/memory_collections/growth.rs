@@ -5,6 +5,7 @@
 //! (transient::Sites::cancel). Debug dispatch never enters a verified site.
 
 use super::{InterpreterState, Maybe, TypeId, Value};
+mod locals;
 use crate::{
     bytecode::decode_instruction,
     copy_plan::{self, CopyNode},
@@ -17,6 +18,7 @@ use crate::{
     module::{ConstId, Constant, FunctionId},
     types::TypeRef,
 };
+pub(in crate::interpreter) use locals::Locals;
 
 struct Allocation {
     address: usize,
@@ -328,6 +330,7 @@ impl Growth {
         unsafe { state.heap.free(old) };
         if let Some((period, final_len)) = self.visit.repeat {
             if next_cap >= final_len {
+                Locals::track(state, self, new, next_cap, final_len);
                 return None;
             }
             self.visit.due = self
