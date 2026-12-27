@@ -108,16 +108,17 @@ fn rows(dir: &std::path::Path) -> List<Value> {
 fn trace_reconciles_independent_reasons_without_changing_the_closure() {
     for lifetime_first in [true, false] {
         let decoded = [("sample".to_owned(), fixture(lifetime_first))];
+        let mut index = RetentionIndex::new(1);
+        index.append(&decoded);
         let dir = tempfile::tempdir().unwrap();
         let run = |probe| {
             compute_merge_keep_sets_with_graph(
                 probe,
-                &decoded,
+                &index,
                 &HashMap::new(),
                 &HashSet::new(),
                 &HashSet::new(),
                 &mut RequiredArchiveOwners::default(),
-                1,
                 false,
                 None,
                 &mut Bodies::new((1, 0)),
@@ -178,15 +179,17 @@ fn failed_body_validation_never_produces_a_complete_trace() {
     let mut m = fixture(true);
     m.functions[7].instructions = None;
     m.functions[7].bytecode_length = 1;
+    let decoded = [("sample".to_owned(), m)];
+    let mut index = RetentionIndex::new(1);
+    index.append(&decoded);
     let dir = tempfile::tempdir().unwrap();
     let result = compute_merge_keep_sets_with_graph(
         Some(retention_trace::Probe::open(dir.path(), "fixture").unwrap()),
-        &[("sample".to_owned(), m)],
+        &index,
         &HashMap::new(),
         &HashSet::new(),
         &HashSet::new(),
         &mut RequiredArchiveOwners::default(),
-        1,
         false,
         None,
         &mut Bodies::new((1, 0)),

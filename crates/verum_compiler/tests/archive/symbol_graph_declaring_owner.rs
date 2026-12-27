@@ -789,18 +789,23 @@ fn same_width_scalar_alias_requires_the_actual_implementation_scope() {
 
 #[test]
 fn owner_waves_reuse_local_edges_but_resolve_against_the_current_owners() {
-    let mut decoded = List::from_single((
-        "caller".to_owned(),
-        module("caller", "run", None, Some("support.supply")),
-    ));
+    let decoded = [
+        (
+            "caller".to_owned(),
+            module("caller", "run", None, Some("support.supply")),
+        ),
+        (
+            "support".to_owned(),
+            module("support", "supply", None, None),
+        ),
+    ];
+    let mut index = RetentionIndex::new(1);
+    index.append(&decoded[..1]);
     let mut facts = Bodies::new((1, 0));
     let mut roots = HashSet::from(["run".to_owned()]);
     for wave in 0..3 {
         if wave == 1 {
-            decoded.push((
-                "support".to_owned(),
-                module("support", "supply", None, None),
-            ));
+            index.append(&decoded[1..]);
         }
         if wave == 2 {
             // A supplemental seed need not have the same closure as the
@@ -810,19 +815,18 @@ fn owner_waves_reuse_local_edges_but_resolve_against_the_current_owners() {
         let mut owners = RequiredArchiveOwners::default();
         let kept = compute_merge_keep_sets_with_graph(
             None,
-            &decoded,
+            &index,
             &HashMap::new(),
             &roots,
             &HashSet::new(),
             &mut owners,
-            1,
             false,
             None,
             &mut facts,
         )
         .unwrap();
         let rebuilt = compute_merge_keep_sets(
-            &decoded,
+            &decoded[..index.entries.len()],
             &HashMap::new(),
             &roots,
             &HashSet::new(),
@@ -840,6 +844,99 @@ fn owner_waves_reuse_local_edges_but_resolve_against_the_current_owners() {
         }
     }
     assert_eq!(facts.counts(), (4, 2, 0));
+}
+
+#[test]
+fn owner_waves_rebind_alias_chains_when_a_real_declaration_arrives() {
+    let mut caller = module("caller", "run", None, Some("api.redirect"));
+    for (alias, target) in [
+        ("api.redirect", "api.middle"),
+        ("api.middle", "left.supply"),
+        ("api.a", "api.b"),
+        ("api.b", "api.a"),
+    ] {
+        caller.mount_aliases.push((
+            caller.strings.intern(alias),
+            FunctionId(0),
+            caller.strings.intern(target),
+        ));
+    }
+    let decoded = [
+        ("caller".to_owned(), caller),
+        ("left".to_owned(), module("left", "supply", None, None)),
+        (
+            "direct".to_owned(),
+            module("direct", "middle", Some("api"), None),
+        ),
+    ];
+    let mut index = RetentionIndex::new(1);
+    let mut facts = Bodies::new((1, 0));
+    let roots = HashSet::from(["run".to_owned()]);
+    for wave in 0..decoded.len() {
+        index.append(&decoded[wave..=wave]);
+        let mut owners = RequiredArchiveOwners::default();
+        let kept = compute_merge_keep_sets_with_graph(
+            None,
+            &index,
+            &HashMap::new(),
+            &roots,
+            &HashSet::new(),
+            &mut owners,
+            false,
+            None,
+            &mut facts,
+        )
+        .unwrap();
+        let mut rebuilt_owners = RequiredArchiveOwners::default();
+        let rebuilt = compute_merge_keep_sets(
+            &decoded[..=wave],
+            &HashMap::new(),
+            &roots,
+            &HashSet::new(),
+            &mut rebuilt_owners,
+            1,
+            false,
+        );
+        assert_eq!(kept, rebuilt);
+        assert_eq!(owners.calls, rebuilt_owners.calls);
+        assert!(index.lookup("api.a").is_none());
+        assert!(index.lookup("api.b").is_none());
+        assert_eq!(index.lookup("api.redirect").copied(), (wave > 0).then_some((wave, 0)));
+        assert_eq!(owners.calls.is_empty(), wave > 0);
+        assert!(kept["caller"].contains(&0));
+        if wave > 0 {
+            assert_eq!(kept["left"].contains(&0), wave == 1);
+        }
+        if wave == 2 {
+            assert!(kept["direct"].contains(&0));
+        }
+    }
+}
+
+#[test]
+fn owner_waves_keep_auxiliary_methods_out_of_the_primary_selector_space() {
+    let primary = [(
+        "base".to_owned(),
+        module("base", "prefix.Widget.open", None, None),
+    )];
+    let next = [(
+        "aux".to_owned(),
+        module("aux", "aux.Widget.open", None, None),
+    )];
+    let mut index = RetentionIndex::new(1);
+    index.append(&primary);
+    // Warm the lazy type lookup, then append a colliding auxiliary family.
+    let methods = index.entries[0].methods_for("Widget").unwrap().as_ptr();
+    index.append(&next);
+    assert_eq!(index.entries[0].methods_for("Widget").unwrap().as_ptr(), methods);
+    assert_eq!(index.entries[0].methods_for("prefix").unwrap().as_slice(), &[0]);
+    assert!(index.entries[0].methods_for("Widgets").is_none());
+    assert_eq!(index.lookup("Widget.open"), Some(&(0, 0)));
+    assert_eq!(index.lookup("aux.Widget.open"), Some(&(1, 0)));
+    let bare = index.methods_by_bare.get_borrowed("open").unwrap();
+    let suffix = index.methods_by_suffix2.get_borrowed("Widget.open").unwrap();
+    assert_eq!(bare.as_slice(), &[(0, 0)]);
+    assert_eq!(suffix.as_slice(), &[(0, 0)]);
 }
 
 #[test]

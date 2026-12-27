@@ -54,7 +54,9 @@ mod formatting;
 pub(crate) use formatting::CheckedFormatting;
 mod mounted_calls;
 mod retention;
+mod retention_index;
 mod retention_trace;
+use retention_index::{RetentionIndex, method_keys};
 use retention::{Bodies, Edge};
 
 /// Per-phase accounting for the archive→ctx load (T0753).
@@ -3582,7 +3584,7 @@ impl<'a> ArchiveCtxCache<'a> {
                 target_entries.iter().map(|(_, n)| n).collect::<Vec<_>>(),
             );
         }
-        let mut decoded = loadcost::timed("decode_entries", || {
+        let first_wave = loadcost::timed("decode_entries", || {
             decode_archive_entries(archive, &target_entries)
         })?;
         // Split borrows: ctx and next_func_id are separate fields, but
@@ -3610,7 +3612,7 @@ impl<'a> ArchiveCtxCache<'a> {
         //          archive_func_name_to_fid fully populated across all
         //          loaded archives.
         let mut per_archive_remaps: Vec<(String, std::collections::HashMap<u32, verum_vbc::module::FunctionId>)> =
-            Vec::with_capacity(decoded.len());
+            Vec::with_capacity(first_wave.len());
         let mut registered_ids_by_entry: std::collections::HashMap<String, std::collections::HashSet<u32>> =
             std::collections::HashMap::new();
         let prune_disabled = std::env::var("VERUM_NO_MOUNT_PRUNE").is_ok();
@@ -3635,9 +3637,16 @@ impl<'a> ArchiveCtxCache<'a> {
         // Preserve the registered names and IDs of every original group.
         // Extra groups are dependencies of retained calls, not new mounts.
         // Each nonempty wave adds a previously undecoded archive entry.
-        let primary = decoded.len();
+        let primary = first_wave.len();
+        // Allocate only the batch slots up front, never the module contents.
+        // Every extension adds at least one new owner. The disjoint slots
+        // keep earlier batches borrowed without moving their modules.
+        let mut storage = List::new();
+        storage.resize_with(archive.index.len() - primary, || None);
+        let mut slots = storage.iter_mut();
+        let mut wave = first_wave.as_slice();
+        let mut index = RetentionIndex::new(primary);
         let mut bodies = Bodies::new((archive.header.version_major, archive.header.version_minor));
-        let mut registered = 0;
         let dependency_only = HashSet::new();
         let keep_by_entry = loop {
             let t_register = std::time::Instant::now();
@@ -3646,8 +3655,8 @@ impl<'a> ArchiveCtxCache<'a> {
             // their bodies are selected by the keep closure below. Registering
             // aliases from the client's loose method names here could expose a
             // constant whose body was never selected (T5814).
-            let visible = if registered < primary { &wanted } else { &dependency_only };
-            for (entry_name, module) in &decoded[registered..] {
+            let visible = if index.entries.len() < primary { &wanted } else { &dependency_only };
+            for (entry_name, module) in wave {
                 // Function side first so Pass 4 (variant ctors) sees
                 // the stable function-id namespace.
                 // SAFETY: ctx and next_func_id are non-overlapping fields
@@ -3667,17 +3676,16 @@ impl<'a> ArchiveCtxCache<'a> {
                 per_archive_remaps.push((entry_name.clone(), func_id_remap));
             }
             loadcost::record("register_filtered", t_register.elapsed());
-            registered = decoded.len();
+            loadcost::timed("index_new_owners", || index.append(wave));
             let mut owners = RequiredArchiveOwners::default();
             let kept = loadcost::timed("keep_set_fixpoint", || {
                 compute_merge_keep_sets_with_graph(
                     retention_trace::Probe::from_env("primary"),
-                    &decoded,
+                    &index,
                     &registered_ids_by_entry,
                     &reached_qualified,
                     &wanted,
                     &mut owners,
-                    primary,
                     prune_disabled,
                     Some(graph),
                     &mut bodies,
@@ -3698,7 +3706,10 @@ impl<'a> ArchiveCtxCache<'a> {
             let extra_decoded = loadcost::timed("decode_extra_owners", || {
                 decode_archive_entries(archive, extra.as_slice())
             })?;
-            decoded.extend(extra_decoded);
+            wave = slots.next()
+                .expect("every additional batch contains a new archive owner")
+                .insert(extra_decoded)
+                .as_slice();
         };
         // Type side — push every non-protocol descriptor.  MUST happen
         // before body merge so the body's TypeId remap (consults
@@ -3707,16 +3718,16 @@ impl<'a> ArchiveCtxCache<'a> {
         // Preserve archive-local and named external glue ids until the
         // codegen merger translates them once, alongside the function bodies.
         let t_types = std::time::Instant::now();
-        for (_, module) in &decoded {
-            if !module.types.is_empty() {
-                import_module_types(codegen, module)?;
+        for entry in &index.entries {
+            if !entry.module.types.is_empty() {
+                import_module_types(codegen, entry.module)?;
                 type_modules += 1;
             }
         }
         loadcost::record("types_import", t_types.elapsed());
-        let module_by_name: std::collections::HashMap<&str, &VbcModule> = decoded
+        let module_by_name: std::collections::HashMap<&str, &VbcModule> = index.entries
             .iter()
-            .map(|(n, m)| (n.as_str(), m))
+            .map(|entry| (entry.name, entry.module))
             .collect();
         let pruned_remaps: Vec<(String, std::collections::HashMap<u32, verum_vbc::module::FunctionId>)> =
             per_archive_remaps
@@ -4021,12 +4032,11 @@ impl<'a> ArchiveCtxCache<'a> {
                 let prune_disabled = std::env::var("VERUM_NO_MOUNT_PRUNE").is_ok();
                 let keep2 = compute_merge_keep_sets_with_graph(
                     retention_trace::Probe::from_env("supplemental"),
-                    &decoded,
+                    &index,
                     &registered_ids_by_entry,
                     &supplemental_seeds,
                     &wanted,
                     &mut Default::default(),
-                    primary,
                     prune_disabled,
                     Some(graph),
                     &mut bodies,
@@ -4459,14 +4469,15 @@ fn compute_merge_keep_sets(
     primary: usize,
     keep_all: bool,
 ) -> HashMap<String, HashSet<u32>> {
+    let mut index = RetentionIndex::new(primary);
+    index.append(decoded);
     compute_merge_keep_sets_with_graph(
         None,
-        decoded,
+        &index,
         registered_by_entry,
         reached_names,
         wanted,
         owners,
-        primary,
         keep_all,
         None,
         &mut Bodies::new((0, 0)),
@@ -4476,212 +4487,25 @@ fn compute_merge_keep_sets(
 #[allow(clippy::too_many_arguments)]
 fn compute_merge_keep_sets_with_graph(
     probe: Maybe<retention_trace::Probe>,
-    decoded: &[(String, VbcModule)],
+    declarations: &RetentionIndex<'_>,
     registered_by_entry: &HashMap<String, HashSet<u32>>,
     reached_names: &HashSet<String>,
     wanted: &HashSet<String>,
     owners: &mut RequiredArchiveOwners,
-    primary: usize,
     keep_all: bool,
     graph: Option<&SymbolGraph>,
     bodies: &mut Bodies,
 ) -> Result<HashMap<String, HashSet<u32>>, CtxLoadError> {
-    use verum_vbc::module::FunctionDescriptor;
-    use verum_vbc::types::TypeDescriptor;
-
-    struct EntryAux<'m> {
-        module: &'m VbcModule,
-        /// archive-local fn id → descriptor.
-        desc_by_id: HashMap<u32, &'m FunctionDescriptor>,
-        /// archive-local fn id → descriptor name.
-        fn_name_by_id: HashMap<u32, &'m str>,
-        /// cross-module sparse id → callee name.
-        external_name_by_id: HashMap<u32, &'m str>,
-        /// archive-local type id → descriptor.
-        type_by_id: HashMap<u32, &'m TypeDescriptor>,
-    }
-
-    // Method lookup indexes the final two segments, including any empty
-    // segment. Both keys borrow the same spelling from the decoded module.
-    fn method_keys(name: &str) -> Option<(&str, &str)> {
-        let (prefix, method) = name.rsplit_once('.')?;
-        let start = prefix.rfind('.').map_or(0, |dot| dot + 1);
-        Some((&name[start..], method))
-    }
-
-    let mut aux: Vec<EntryAux<'_>> = Vec::with_capacity(decoded.len());
-    // Callee-name → (entry index, archive-local fn id) resolution
-    // index.  First-wins in decode order, which follows archive-index
-    // order — the same discipline as `SymbolGraph::qualified_to_module`
-    // and the runtime's first-wins name registration.
-    //
-    // **Spelling completeness** (root cause of the span-suite interp
-    // regressions during bring-up): a caller module's
-    // `external_function_names` records the callee under the SPELLING
-    // THE CALLER KNEW — commonly the fully-ROOTED canonical form
-    // (`core.base.semver.semver_compare`), while the defining entry's
-    // descriptor stores the relative/promoted form
-    // (`base.semver.semver_compare`) or a bare `Type.method`.  Exact
-    // raw-name matching therefore missed cross-entry callees whose two
-    // spellings differ, the callee stayed unkept/unmerged, and the
-    // caller's operand fell through every merge remap tier to the raw
-    // id — observed as `Signal.name`-class misdispatch and per-test
-    // global-ctor failure/slowdown.  Index every function under all
-    // the spellings the resolution tiers use:
-    //   1. raw descriptor name,
-    //   2. the canonical merged form
-    //      (`merge_module_and_simple_name(entry, raw)` — the rooted
-    //      spelling callers record),
-    //   3. the 2-segment `Type.method` suffix of deep promoted names.
-    // Owned keys because form 2 is synthesised.
+    let primary = declarations.primary;
+    let aux = &declarations.entries;
+    let methods_by_bare = &declarations.methods_by_bare;
+    let methods_by_suffix2 = &declarations.methods_by_suffix2;
     let callm_census = std::env::var_os("VERUM_TRACE_ACCEPT").is_some();
     let mut callm_bare_edges = 0usize;
     let mut callm_bare_kept = 0usize;
     let mut callm_qualified_edges = 0usize;
     let mut callm_qualified_kept = 0usize;
     let mut callm_bare_by_name: HashMap<String, (usize, usize)> = HashMap::new();
-    let mut name_to_loc: HashMap<String, (usize, u32)> = HashMap::new();
-    // CALLM-KEEP-CLOSURE-1: method-DISPATCH resolution indexes.  The
-    // fixpoint below follows `Call`-family edges by func-id/name, but a
-    // `CallM` edge carries only a METHOD-NAME StringId and resolves at
-    // RUNTIME against the receiver — invisible to a func-id closure.
-    // Any body reachable ONLY through method dispatch (every
-    // `implement <Proto> for <Primitive>` — `Int.fmt_debug`,
-    // `Int.to_text`, `Bool.fmt`, … — plus all `dyn:Proto.method`
-    // targets) was silently pruned, and the runtime's bare-suffix
-    // fallback then executed an ARBITRARY same-suffix body from another
-    // type (observed: `f"{n:?}"` → `Text.fmt_debug` on an Int receiver
-    // → `""`).  Index every function under (a) its 2-segment
-    // `Type.method` suffix and (b) its bare method name, so the CallM
-    // arm of the fixpoint can keep every candidate the runtime's
-    // dispatch tiers could legitimately pick.  Presence-only guarantee:
-    // over-keeping is safe (the merge remap still routes dispatch);
-    // under-keeping is the defect class this closes.
-    // Auxiliary groups can contain private callees of Drop/Clone and
-    // implementation bodies. Retain their full source selector only.
-    // Publishing a short alias would enlarge unrelated dispatch sets.
-    let mut auxiliary_methods = Map::<Text, List<(usize, u32)>>::new();
-    let mut methods_by_suffix2: HashMap<&str, List<(usize, u32)>> = HashMap::new();
-    let mut methods_by_bare: HashMap<&str, List<(usize, u32)>> = HashMap::new();
-    for (idx, (_entry_name, module)) in decoded.iter().enumerate() {
-        // StringTable already owns the validated reverse index. Reuse it
-        // across owner waves instead of rehashing all strings on each pass.
-        let mut desc_by_id: HashMap<u32, &FunctionDescriptor> =
-            HashMap::with_capacity(module.functions.len());
-        let mut fn_name_by_id: HashMap<u32, &str> =
-            HashMap::with_capacity(module.functions.len());
-        for f in &module.functions {
-            desc_by_id.insert(f.id.0, f);
-            if let Some(n) = module.get_string(f.name) {
-                fn_name_by_id.insert(f.id.0, n);
-                if idx >= primary && f.has_source_body && f.has_definition()
-                    && f.source_receiver.is_some() && f.source_signature.is_some()
-                    && let Some(origin) = f.origin_module.and_then(|id| module.get_string(id))
-                    && !origin.is_empty()
-                    && n.strip_prefix(origin).is_some_and(|tail| tail.starts_with('.'))
-                {
-                    auxiliary_methods.entry(Text::from(n)).or_default().push((idx, f.id.0));
-                }
-                if idx < primary && let Some((suffix, method)) = method_keys(n) {
-                    methods_by_suffix2.entry(suffix).or_default().push((idx, f.id.0));
-                    methods_by_bare.entry(method).or_default().push((idx, f.id.0));
-                }
-            }
-        }
-        let mut external_name_by_id: HashMap<u32, &str> =
-            HashMap::with_capacity(module.external_function_names.len());
-        for (fid, sid) in module.external_function_names.iter() {
-            if let Some(n) = module.get_string(*sid) {
-                external_name_by_id.insert(fid.0, n);
-            }
-        }
-        let mut type_by_id: HashMap<u32, &TypeDescriptor> =
-            HashMap::with_capacity(module.types.len());
-        for t in &module.types {
-            type_by_id.insert(t.id.0, t);
-        }
-        for (fid, n) in &fn_name_by_id {
-            name_to_loc.entry((*n).to_string()).or_insert((idx, *fid));
-            let canonical = merge_module_and_simple_name(_entry_name, n);
-            if canonical.as_str() != *n {
-                name_to_loc.entry(canonical).or_insert((idx, *fid));
-            }
-            // 2-segment `Type.method` suffix of deep promoted names
-            // (`base.fmt.Formatter.new` → `Formatter.new`).
-            if let Some((suffix, _)) = method_keys(n)
-                && suffix.len() < n.len()
-            {
-                name_to_loc.entry(suffix.to_owned()).or_insert((idx, *fid));
-            }
-        }
-        for function in &module.functions {
-            if let Some(name) = module.strings.get(function.name) {
-                let owner = function.origin_module
-                    .and_then(|id| module.strings.get(id))
-                    .unwrap_or(&module.name);
-                name_to_loc.entry(merge_module_and_simple_name(owner, name))
-                    .or_insert((idx, function.id.0));
-            }
-        }
-        aux.push(EntryAux {
-            module,
-            desc_by_id,
-            fn_name_by_id,
-            external_name_by_id,
-            type_by_id,
-        });
-    }
-
-    // STUB-STAGE-INSUITE-1: re-export alias SPELLINGS are first-class
-    // callee keys.  A body's cross-module Call edge records the
-    // spelling the caller knew — for a re-exported function that is
-    // the alias's qualified key (`core.base.memory.memcpy` for
-    // `public mount core.intrinsics.memory.memcpy` in
-    // `core/base/memory.vr`); NO descriptor carries that name, so the
-    // descriptor-derived index above can never chase the edge
-    // (observed as `ext_resolved=false` under
-    // VERUM_TRACE_MOUNT_PRUNE) and an alias-only-reachable callee
-    // body gets pruned.  Index every `mount_aliases` row under its
-    // alias spelling, resolved name-authoritatively through the
-    // carried target key (REEXPORT-QUALIFIED-KEY-1; per-entry fid
-    // renumbering makes the row's fid unreliable across entries).
-    // Bounded fixpoint for alias→alias chains; cycles terminate by
-    // no-progress.  `or`-semantics: a genuine descriptor spelling
-    // already in the index wins.
-    {
-        let mut pending_aliases: Vec<(String, String)> = Vec::new();
-        for (_entry_name, module) in decoded.iter() {
-            for (alias_sid, _archive_fid, target_sid) in module.mount_aliases.iter() {
-                let alias = match module.get_string(*alias_sid) {
-                    Some(s) if !s.is_empty() => s,
-                    _ => continue,
-                };
-                let target = module.get_string(*target_sid).unwrap_or("");
-                if target.is_empty() || alias == target {
-                    continue;
-                }
-                pending_aliases.push((alias.to_string(), target.to_string()));
-            }
-        }
-        loop {
-            let mut progressed = false;
-            pending_aliases.retain(|(alias, target)| {
-                if name_to_loc.contains_key(alias.as_str()) {
-                    return false;
-                }
-                if let Some(loc) = name_to_loc.get(target.as_str()).copied() {
-                    name_to_loc.insert(alias.clone(), loc);
-                    progressed = true;
-                    false
-                } else {
-                    true
-                }
-            });
-            if !progressed || pending_aliases.is_empty() {
-                break;
-            }
-        }
-    }
     use retention_trace::Node;
     // A disabled observer must not allocate, serialize, or resolve additional
     // names. Record *before* each cut so fan-in survives the worklist dedup.
@@ -4693,12 +4517,12 @@ fn compute_merge_keep_sets_with_graph(
         };
     }
     if let Some(trace) = &probe {
-        trace.header(primary, keep_all, decoded.len());
-        for (idx, (name, module)) in decoded.iter().enumerate() {
-            trace.emit(("entry", idx, name, module.functions.len(), module.types.len()));
+        trace.header(primary, keep_all, aux.len());
+        for (idx, entry) in aux.iter().enumerate() {
+            trace.emit(("entry", idx, entry.name, entry.module.functions.len(), entry.module.types.len()));
         }
     }
-    let mut keep: Vec<HashSet<u32>> = vec![HashSet::new(); decoded.len()];
+    let mut keep: Vec<HashSet<u32>> = vec![HashSet::new(); aux.len()];
     let mut worklist: Vec<(usize, u32)> = Vec::new();
     macro_rules! push_fn {
         ($idx:expr, $fid:expr $(, $src:expr, $why:expr, $detail:expr)?) => {{
@@ -4712,31 +4536,11 @@ fn compute_merge_keep_sets_with_graph(
         }};
     }
 
-    // Lazily-built per-entry index: type name → local fn ids whose
-    // name shape marks them as that type's methods (`T.m` or
-    // `<mod...>.T.m`).
-    let mut methods_index: Vec<Option<HashMap<&str, Vec<u32>>>> =
-        (0..decoded.len()).map(|_| None).collect();
-    fn build_methods_index<'m>(a: &EntryAux<'m>) -> HashMap<&'m str, Vec<u32>> {
-        let mut m: HashMap<&str, Vec<u32>> = HashMap::new();
-        for (fid, name) in &a.fn_name_by_id {
-            let Some((first, rest)) = name.split_once('.') else { continue };
-            m.entry(first).or_default().push(*fid);
-            if let Some((prefix, _)) = rest.rsplit_once('.') {
-                let penult = prefix.rsplit('.').next().unwrap_or_default();
-                if penult != first {
-                    m.entry(penult).or_default().push(*fid);
-                }
-            }
-        }
-        m
-    }
-
     // A glue reference can be a local body or a canonical external name.
     macro_rules! keep_glue {
         ($idx:expr, $fid:expr, $src:expr, $why:expr, $tid:expr) => {
             if let Some(name) = aux[$idx].external_name_by_id.get(&$fid) {
-                if let Some(&(owner, fid)) = name_to_loc.get(*name) {
+                if let Some(&(owner, fid)) = declarations.lookup(*name) {
                     push_fn!(owner, fid, $src, $why, ($tid, $fid, *name));
                 } else {
                     trace!(("need", $src, "glue", *name));
@@ -4825,16 +4629,11 @@ fn compute_merge_keep_sets_with_graph(
                     {
                         keep_lifecycle_glue!($idx, $tid, ty);
                     }
-                    if let Some(tname) = aux[$idx].module.get_string(ty.name) {
-                        if methods_index[$idx].is_none() {
-                            methods_index[$idx] = Some(build_methods_index(&aux[$idx]));
-                        }
-                        if let Some(map) = methods_index[$idx].as_ref()
-                            && let Some(fids) = map.get(tname)
-                        {
-                            for &fid in fids {
-                                push_fn!($idx, fid, Node::Surface($idx, $tid), "surface.name", tname);
-                            }
+                    if let Some(tname) = aux[$idx].module.get_string(ty.name)
+                        && let Some(fids) = aux[$idx].methods_for(tname)
+                    {
+                        for &fid in fids {
+                            push_fn!($idx, fid, Node::Surface($idx, $tid), "surface.name", tname);
                         }
                     }
                 }
@@ -4848,49 +4647,15 @@ fn compute_merge_keep_sets_with_graph(
         }};
     }
 
-    // Extra entries contribute implementation bodies only.  Index their
-    // declared members by implementation scope, never by bare method name.
-    let mut witnesses = Map::<([u8; 32], Text), List<(usize, u32)>>::new();
-    // Both type and selector ids are local to the decoded entry.
+    // A supplemental seed set or an additional owner can change every
+    // resolution. Only immutable declaration facts survive a wave.
     let mut static_requests = verum_common::Set::new();
-    // Index protocol-member implementations across ALL decoded entries (both
-    // primary and auxiliary) so open `dyn:` calls resolve on demand without
-    // blanket-retaining every TypeDescriptor in umbrella primary entries like
-    // `core.base` and `core.collections` (T0753).
-    let mut open_members = Map::<Text, List<(usize, u32)>>::new();
     let mut requested_members = verum_common::Set::new();
-    for (idx, (_, module)) in decoded.iter().enumerate() {
-        for owner in &module.types {
-            for row in owner.protocols.iter().chain(&owner.blanket_implementations) {
-                let Some(application) = &row.application else { continue; };
-                let Some(protocol) = module.get_type(TypeId(row.protocol.0)) else { continue; };
-                for member in &protocol.variants {
-                    let Some(&raw) = row.methods.get(member.tag as usize) else { continue; };
-                    let Some(body) = aux[idx].desc_by_id.get(&raw) else { continue; };
-                    if body.source_definition.and_then(|d| d.implementation_scope) != Some(application.scope) {
-                        continue;
-                    }
-                    if let Some(name) = module.get_string(member.name) {
-                        witnesses.entry((application.scope, Text::from(name)))
-                            .or_default().push((idx, raw));
-                        if let Some(owner) = module.get_string(protocol.name)
-                            && let Ok(origin) = verum_vbc::module::declaration_origin(
-                                &module.name, protocol.origin_module, |id| module.get_string(id),
-                            )
-                        {
-                            let identity = verum_vbc::module::qualify_module_name(origin, owner);
-                            let selector = Text::from(format!("{identity}.{name}"));
-                            open_members.entry(selector).or_default().push((idx, raw));
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     // ---- seeds ----
-    let mut tls_seeded: Vec<bool> = (0..decoded.len()).map(|i| i < primary || keep_all).collect();
-    for (idx, (entry_name, _module)) in decoded.iter().enumerate() {
+    let mut tls_seeded: Vec<bool> = (0..aux.len()).map(|i| i < primary || keep_all).collect();
+    for (idx, entry) in aux.iter().enumerate() {
+        let entry_name = entry.name;
         // Extra groups (`idx >= primary`) are decoded solely to satisfy
         // transitive edges from retained calls, not as new user mounts —
         // seeding their `wanted`-filtered bare methods pulls unrelated
@@ -5021,7 +4786,7 @@ fn compute_merge_keep_sets_with_graph(
     // matching descriptor.  Without this, an alias-spelled seed was
     // silently dropped and the target body stayed pruned.
     for name in reached_names.iter() {
-        if let Some(&(eidx, efid)) = name_to_loc.get(name.as_str()) {
+        if let Some(&(eidx, efid)) = declarations.lookup(name.as_str()) {
             push_fn!(eidx, efid, Node::Root, "reached.lookup", name);
         }
     }
@@ -5050,10 +4815,10 @@ fn compute_merge_keep_sets_with_graph(
         let dots = name.matches('.').count();
         let locs = if dots == 0 {
             methods_by_bare
-                .get(name.as_str())
+                .get_borrowed(name.as_str())
                 .filter(|l| l.len() <= BARE_KEEP_FANOUT_CAP)
         } else if dots == 1 {
-            methods_by_suffix2.get(name.as_str())
+            methods_by_suffix2.get_borrowed(name.as_str())
         } else {
             None
         };
@@ -5063,7 +4828,8 @@ fn compute_merge_keep_sets_with_graph(
             }
         }
     }
-    for (idx, (_entry_name, module)) in decoded.iter().enumerate() {
+    for (idx, entry) in aux.iter().enumerate() {
+        let module = entry.module;
         if idx >= primary {
             // A generic body in a witness group can acquire a scalar
             // receiver only after specialization. Its vtable can still have
@@ -5143,15 +4909,15 @@ fn compute_merge_keep_sets_with_graph(
         {
             eprintln!(
                 "[mount-prune-trace] visit entry={} fid={} name='{}' bc_len={}",
-                decoded[idx].0, fid, nm, desc.bytecode_length,
+                aux[idx].name, fid, nm, desc.bytecode_length,
             );
         }
-        let body = bodies.get(idx, &decoded[idx].0, aux[idx].module, desc)?;
+        let body = bodies.get(idx, aux[idx].name, aux[idx].module, desc)?;
         visit_witness_owners(idx, fid, aux[idx].module, &body.methods, &mut static_requests,
             probe.as_ref(), |source, origin, scope, member| {
                 trace!(("need", source, "witness", (origin, scope, member)));
                 owners.witnesses.insert(Text::from(origin));
-                if let Some(candidates) = witnesses.get(&(scope, Text::from(member))) {
+                if let Some(candidates) = declarations.witnesses.get(&(scope, Text::from(member))) {
                     for &(target, id) in candidates {
                         push_fn!(target, id, source, "witness", (origin, scope, member));
                     }
@@ -5166,7 +4932,7 @@ fn compute_merge_keep_sets_with_graph(
             if method.open
                 && let Some(selector) = aux[idx].module.get_string(method.selector)
                     .and_then(|name| name.strip_prefix("dyn:"))
-                && let Some(candidates) = open_members.get_borrowed(selector)
+                && let Some(candidates) = declarations.open_members.get_borrowed(selector)
             {
                 trace!(("edge", Node::Method(idx, fid, ordinal), Node::Open(selector), "request.open", ()));
                 if !requested_members.insert(Text::from(selector)) {
@@ -5190,7 +4956,7 @@ fn compute_merge_keep_sets_with_graph(
                         if callee_desc.contains(needle) {
                             eprintln!(
                                 "[mount-prune-trace] edge entry={} caller_fid={} -> callee_id={} callee='{}' local={} ext_resolved={}",
-                                decoded[idx].0,
+                                aux[idx].name,
                                 fid,
                                 func_id,
                                 callee_desc,
@@ -5198,7 +4964,7 @@ fn compute_merge_keep_sets_with_graph(
                                 aux[idx]
                                     .external_name_by_id
                                     .get(func_id)
-                                    .map(|n| name_to_loc.contains_key(*n))
+                                    .map(|n| declarations.lookup(n).is_some())
                                     .unwrap_or(false),
                             );
                         }
@@ -5216,16 +4982,16 @@ fn compute_merge_keep_sets_with_graph(
                         // merge remap still picks the real dispatch
                         // target; the keep set only guarantees the
                         // body is PRESENT.
-                        let loc = name_to_loc.get(name).copied().or_else(|| {
+                        let loc = declarations.lookup(name).copied().or_else(|| {
                             // A suffix match may keep a homonym alive but cannot
                             // satisfy the external declaration's qualified edge.
                             trace!(("need", Node::F(idx, fid), "direct", name));
                             owners.require_call(name);
                             let (suffix, _) = method_keys(name)?;
-                            name_to_loc.get(suffix).copied()
+                            declarations.lookup(suffix).copied()
                         });
                         if let Some((eidx, efid)) = loc {
-                            push_fn!(eidx, efid, Node::F(idx, fid), if name_to_loc.contains_key(name) { "direct.external" } else { "direct.suffix" }, (*func_id, name, kind));
+                            push_fn!(eidx, efid, Node::F(idx, fid), if declarations.lookup(name).is_some() { "direct.external" } else { "direct.suffix" }, (*func_id, name, kind));
                         }
                     }
                 }
@@ -5262,7 +5028,7 @@ fn compute_merge_keep_sets_with_graph(
                 Edge::Method(index) => {
                     let method = &body.methods[*index];
                     if let Some(raw) = aux[idx].module.get_string(method.selector) {
-                        if let Some(targets) = auxiliary_methods.get_borrowed(raw) {
+                        if let Some(targets) = declarations.auxiliary_methods.get_borrowed(raw) {
                             for &(entry, id) in targets {
                                 push_fn!(entry, id, Node::Method(idx, fid, *index), "method.auxiliary", ());
                             }
@@ -5304,7 +5070,7 @@ fn compute_merge_keep_sets_with_graph(
                                 {
                                     let bare = raw.strip_prefix("ctx:").unwrap_or(raw);
                                     let suffix2 = format!("{tname}.{bare}");
-                                    if let Some(locs) = methods_by_suffix2.get(suffix2.as_str())
+                                    if let Some(locs) = methods_by_suffix2.get_borrowed(suffix2.as_str())
                                         && !locs.is_empty()
                                     {
                                         for &(eidx, efid) in locs {
@@ -5321,9 +5087,9 @@ fn compute_merge_keep_sets_with_graph(
                             .or_else(|| raw.strip_prefix("ctx:"))
                             .unwrap_or(raw);
                         let locs = if let Some((suffix, _)) = method_keys(name) {
-                            methods_by_suffix2.get(suffix)
+                            methods_by_suffix2.get_borrowed(suffix)
                         } else {
-                            methods_by_bare.get(name)
+                            methods_by_bare.get_borrowed(name)
                         };
                         if let Some(locs) = locs {
                             // CALLM-KEEP CENSUS (`VERUM_TRACE_ACCEPT=1`):
@@ -5404,7 +5170,8 @@ fn compute_merge_keep_sets_with_graph(
         // function in every entry it decodes, then the merge size is
         // set by WHICH ENTRIES get decoded — the archive's bundling —
         // and not by any rule inside this fixpoint.
-        for (eidx, (entry_name, module)) in decoded.iter().enumerate() {
+        for (eidx, entry) in aux.iter().enumerate() {
+            let (entry_name, module) = (entry.name, entry.module);
             let kept = keep[eidx].len();
             let tot = module.functions.len();
             if tot > 0 {
@@ -5446,11 +5213,11 @@ fn compute_merge_keep_sets_with_graph(
         }
         probe.finish(keep.iter().map(|set| set.len()).sum());
     }
-    Ok(decoded
+    Ok(aux
         .iter()
         .enumerate()
-        .map(|(idx, (entry_name, _))| {
-            (entry_name.clone(), std::mem::take(&mut keep[idx]))
+        .map(|(idx, entry)| {
+            (entry.name.to_owned(), std::mem::take(&mut keep[idx]))
         })
         .collect())
 }
