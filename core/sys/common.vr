@@ -411,9 +411,9 @@ implement Eq for FileDesc {}
 /// I/O vector for scatter/gather operations (readv, writev).
 public type IOVec is {
     /// Base address of the buffer.
-    base: &unsafe Byte,
+    public base: &unsafe Byte,
     /// Length of the buffer in bytes.
-    len: Int,
+    public len: Int,
 };
 
 implement IOVec {
@@ -426,7 +426,7 @@ implement IOVec {
     }
 
     /// Create an I/O vector from raw parts.
-    fn from_raw_parts(base: &unsafe Byte, len: Int) -> IOVec {
+    public fn from_raw_parts(base: &unsafe Byte, len: Int) -> IOVec {
         IOVec { base: base, len: len }
     }
 }
@@ -437,9 +437,9 @@ implement IOVec {
 
 /// Memory protection flags for mmap.
 public type MemProt is {
-    read: Bool,
-    write: Bool,
-    exec: Bool,
+    public read: Bool,
+    public write: Bool,
+    public exec: Bool,
 };
 
 // IntCoercible (core.base.coercion) — MemProt packs into a
@@ -511,10 +511,10 @@ public pure fn is_page_aligned(size: USize) -> Bool {
 
 /// Memory mapping flags for mmap.
 public type MapFlags is {
-    shared: Bool,
-    is_private: Bool,
-    anonymous: Bool,
-    fixed: Bool,
+    public shared: Bool,
+    public is_private: Bool,
+    public anonymous: Bool,
+    public fixed: Bool,
 };
 
 // IntCoercible (core.base.coercion) — MapFlags packs into a
@@ -1514,11 +1514,11 @@ implement ContextSlots {
 
 /// Context system error types.
 public type SysContextError is
-    | SlotNotFound { slot: UInt8 }
-    | SlotOverflow { slot: UInt8 }
-    | StackOverflow { depth: Int }
+    | SlotNotFound { public slot: UInt8 }
+    | SlotOverflow { public slot: UInt8 }
+    | StackOverflow { public depth: Int }
     | TlsNotInitialized
-    | InvalidSlot { slot: Int }
+    | InvalidSlot { public slot: Int }
     ;
 
 implement SysContextError {
