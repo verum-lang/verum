@@ -56,8 +56,13 @@ DOCS = Path(os.environ.get("VERUM_STDLIB_DOCS")
             or os.environ.get("VERUM_DOCS_DIR")
             or (REPO.parent / "website" / "docs"))
 CORE = REPO / "core"
-BASELINE = 12  # Lowered by FIXING, never by argument.
+BASELINE = 2  # Lowered by FIXING, never by argument.
 #
+# 12 -> 2 on 2026-12-27: eliminated 10 example-helper names (`build_request`,
+# `fetch_or_load`, `find_user`, `first_order_holds`, `from_row`, `get_page`,
+# `get_profile`, `is_infinity_topos`, `take_request_info`, `to_canonical_sql`)
+# by declaring the example types/contexts/methods inline across 8 pages x 16
+# locales (Wave 19). Only `meta` and `node_iter` remain.
 # 13 -> 12 on 2026-12-27: eliminated `widget` by defining `CounterModel.widget()`
 # inline in `website/docs/stdlib/term/guides/testing-tui.md` (Wave 17).
 #
@@ -212,9 +217,7 @@ BASELINE = 12  # Lowered by FIXING, never by argument.
 # predicate is `pages[n] <= self_declared[n]` and not `n in self_declared`
 # — the stricter reading drops `inv` and gives 43.
 KNOWN = {
-    "build_request", "fetch_or_load", "find_user", "first_order_holds",
-    "from_row", "get_page", "get_profile", "is_infinity_topos",
-    "meta", "node_iter", "take_request_info", "to_canonical_sql",
+    "meta", "node_iter",
 }
 assert BASELINE == len(KNOWN), (
     f"BASELINE says {BASELINE}, the roster holds {len(KNOWN)} — they are two "
