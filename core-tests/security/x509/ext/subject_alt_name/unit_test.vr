@@ -107,11 +107,12 @@ fn test_general_name_unsupported_disjoint_from_all() {
 fn test_dns_name_reads_ia5_and_rejects_invalid_bytes_or_der() {
     let valid: List<Byte> = [48_u8, 3_u8, 130_u8, 1_u8, 120_u8];
     assert(parse(valid.as_slice()).unwrap().matches_dns(&"x"));
-    for invalid in [
+    let invalid_cases: List<List<Byte>> = [
         [48_u8, 3_u8, 130_u8, 1_u8, 255_u8],
         [48_u8, 3_u8, 162_u8, 1_u8, 120_u8],
         [48_u8, 3_u8, 130_u8, 2_u8, 120_u8],
-    ] { assert(parse(invalid.as_slice()).is_err()); }
+    ];
+    for invalid in &invalid_cases { assert(parse(invalid.as_slice()).is_err()); }
 }
 
 fn main() {}
