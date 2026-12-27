@@ -18,7 +18,7 @@ use std::time::Instant;
 use anyhow::Result;
 use tracing::info;
 
-use verum_common::{List, Text};
+use verum_common::{List, Shared, Text};
 
 use crate::options::VerifyMode;
 
@@ -684,7 +684,7 @@ impl<'s> CompilationPipeline<'s> {
         // Type check unless in runtime-only mode
         // Runtime mode skips static analysis for the entry. Its siblings
         // are still checked independently; no entry evidence is inherited.
-        let siblings = if self.session.options().verify_mode != VerifyMode::Runtime {
+        let (module, siblings) = if self.session.options().verify_mode != VerifyMode::Runtime {
             let t = std::time::Instant::now();
             let siblings = self.check_codegen_unit(&mut module)?;
             if trace { eprintln!("[run_interpreter] phase_type_check: {:.2}ms", t.elapsed().as_secs_f64() * 1000.0); }
@@ -702,12 +702,13 @@ impl<'s> CompilationPipeline<'s> {
             }
 
             let t = std::time::Instant::now();
-            // CBGR analysis
-            self.phase_cbgr_analysis(&module)?;
+            let module = Shared::new(module);
+            self.interpreted_tier_report(module.clone())?;
             if trace { eprintln!("[run_interpreter] phase_cbgr_analysis: {:.2}ms", t.elapsed().as_secs_f64() * 1000.0); }
-            siblings
+            (module, siblings)
         } else {
-            self.check_loaded_project_siblings(&module)?
+            let siblings = self.check_loaded_project_siblings(&module)?;
+            (Shared::new(module), siblings)
         };
 
         if std::env::var("VERUM_FULL_STDLIB").is_err() {

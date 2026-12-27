@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use verum_ast::{CfgEvaluator, FileId, Module, SourceFile, TargetConfig};
-use verum_common::{List, Map, Shared, Text};
+use verum_common::{List, Map, Maybe, Shared, Text};
 #[cfg(feature = "aot")]
 use verum_codegen::llvm::{error::Result as TargetResult, target_settings::TargetSettings};
 use verum_diagnostics::{Diagnostic, Emitter, EmitterConfig};
@@ -110,6 +110,16 @@ impl Drop for PhaseTimer {
 /// Function identifier for tier analysis caching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FunctionId(pub u64);
+
+/// A cold interpreter run can leave one exact source report unevaluated.
+/// Publish entries and totals together so concurrent first readers observe
+/// the same report. A later write must follow (or explicitly clear) it.
+#[derive(Debug, Default)]
+struct TierReports {
+    pending: Maybe<Shared<Module>>,
+    results: Map<FunctionId, TierAnalysisResult>,
+    statistics: TierStatistics,
+}
 
 /// A compilation session that tracks all state during compilation
 ///
@@ -370,17 +380,8 @@ pub struct Session {
     /// Start time of compilation (for total duration calculation)
     compilation_start: Instant,
 
-    /// Tier analysis cache for reference tier decisions.
-    ///
-    /// Stores the results of tier analysis for each function, indexed by
-    /// FunctionId. The codegen phase uses this cache to determine which references
-    /// can be promoted from Tier 0 (~15ns) to Tier 1 (0ns).
-    ///
-    /// CBGR analysis results from escape analysis (tier promotion decisions).
-    tier_analysis_cache: Shared<RwLock<Map<FunctionId, TierAnalysisResult>>>,
-
-    /// Global tier statistics across all analyzed functions.
-    tier_statistics: Shared<RwLock<TierStatistics>>,
+    /// Source-level CBGR reports. Code generation builds its own TierContext.
+    tier_reports: Shared<RwLock<TierReports>>,
 
     /// Configuration evaluator for @cfg conditional compilation.
     ///
@@ -532,8 +533,7 @@ impl Session {
             has_errors: AtomicBool::new(false),
             metrics: Shared::new(RwLock::new(CompilationProfileReport::new())),
             compilation_start: Instant::now(),
-            tier_analysis_cache: Shared::new(RwLock::new(Map::new())),
-            tier_statistics: Shared::new(RwLock::new(TierStatistics::default())),
+            tier_reports: Shared::new(RwLock::new(TierReports::default())),
             cfg_evaluator,
             #[cfg(feature = "aot")]
             machine: Default::default(),
@@ -1280,8 +1280,7 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
             has_errors: AtomicBool::new(false),
             metrics: Shared::new(RwLock::new(CompilationProfileReport::new())),
             compilation_start: Instant::now(),
-            tier_analysis_cache: Shared::new(RwLock::new(Map::new())),
-            tier_statistics: Shared::new(RwLock::new(TierStatistics::default())),
+            tier_reports: Shared::new(RwLock::new(TierReports::default())),
             cfg_evaluator,
             #[cfg(feature = "aot")]
             machine: Default::default(),
@@ -2369,24 +2368,38 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
 
     // ==================== TIER ANALYSIS CACHE API ====================
 
-    /// Store tier analysis result in the session cache.
-    ///
-    /// Called by the tier analysis phase to cache tier decisions for later
-    /// use by the codegen phase.
-    ///
-    /// # Arguments
-    ///
-    /// * `function_id` - Unique identifier for the function
-    /// * `result` - The analysis result containing tier decisions for all references
-    ///
-    /// CBGR analysis results from escape analysis (tier promotion decisions).
+    pub(crate) fn defer_tier_report(&mut self, module: Shared<Module>) {
+        // Preserve cumulative statistics in reused sessions without retaining
+        // a history of source trees.
+        self.write_tier_reports().pending = Some(module);
+    }
+
+    fn write_tier_reports(&self) -> parking_lot::RwLockWriteGuard<'_, TierReports> {
+        let mut reports = self.tier_reports.write();
+        if let Some(module) = reports.pending.take() {
+            for (id, result) in Self::deferred_tier_results(&module) {
+                reports.statistics.merge(&result.stats);
+                reports.results.insert(id, result);
+            }
+        }
+        reports
+    }
+
+    fn read_tier_reports(&self) -> parking_lot::RwLockReadGuard<'_, TierReports> {
+        let reports = self.tier_reports.read();
+        if reports.pending.is_none() {
+            return reports;
+        }
+        drop(reports);
+        parking_lot::RwLockWriteGuard::downgrade(self.write_tier_reports())
+    }
+
+    /// Store a source-level tier analysis result in the session cache.
     pub fn cache_tier_analysis(&self, function_id: FunctionId, result: TierAnalysisResult) {
-        self.tier_analysis_cache.write().insert(function_id, result);
+        self.write_tier_reports().results.insert(function_id, result);
     }
 
     /// Get cached tier analysis result for a function.
-    ///
-    /// Called by the codegen phase to retrieve tier decisions for references.
     ///
     /// # Arguments
     ///
@@ -2396,12 +2409,12 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
     ///
     /// The cached analysis result if available, None otherwise.
     pub fn get_tier_analysis(&self, function_id: FunctionId) -> Option<TierAnalysisResult> {
-        self.tier_analysis_cache.read().get(&function_id).cloned()
+        self.read_tier_reports().results.get(&function_id).cloned()
     }
 
     /// Check if tier analysis exists for a function.
     pub fn has_tier_analysis(&self, function_id: FunctionId) -> bool {
-        self.tier_analysis_cache.read().contains_key(&function_id)
+        self.read_tier_reports().results.contains_key(&function_id)
     }
 
     /// Merge tier statistics from another analysis.
@@ -2409,33 +2422,31 @@ VERUM_SUPPRESS_RUNTIME_WARNINGS=1 to keep the value with telemetry only."
     /// Called after analyzing functions to accumulate statistics across
     /// all functions in the compilation unit.
     pub fn merge_tier_statistics(&self, stats: &TierStatistics) {
-        self.tier_statistics.write().merge(stats);
+        self.write_tier_reports().statistics.merge(stats);
     }
 
     /// Get a copy of the current tier statistics.
     pub fn tier_statistics(&self) -> TierStatistics {
-        self.tier_statistics.read().clone()
+        self.read_tier_reports().statistics.clone()
     }
 
     /// Get all cached tier analysis results.
     ///
-    /// Returns a cloned map of all function analysis results. Useful for
-    /// bulk codegen operations.
+    /// Returns a cloned map of all function analysis results.
     pub fn all_tier_analyses(&self) -> Map<FunctionId, TierAnalysisResult> {
-        self.tier_analysis_cache.read().clone()
+        self.read_tier_reports().results.clone()
     }
 
     /// Clear the tier analysis cache.
     ///
     /// Useful for incremental compilation when functions are recompiled.
     pub fn clear_tier_cache(&self) {
-        self.tier_analysis_cache.write().clear();
-        *self.tier_statistics.write() = TierStatistics::default();
+        *self.tier_reports.write() = TierReports::default();
     }
 
     /// Get the number of functions with cached tier analysis.
     pub fn tier_cache_size(&self) -> usize {
-        self.tier_analysis_cache.read().len()
+        self.read_tier_reports().results.len()
     }
 }
 

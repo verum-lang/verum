@@ -28,12 +28,40 @@ use std::time::Instant;
 use anyhow::Result;
 use tracing::{debug, info};
 
-use verum_ast::{Module, decl::ItemKind};
-use verum_common::List;
+use verum_ast::{Module, decl::{FunctionDecl, ItemKind}};
+use verum_cbgr::tier_analysis::{TierAnalysisResult, TierAnalyzer};
+use verum_common::{List, Shared};
 
+use crate::session::FunctionId;
 use super::{CfgBuildContext, CompilationPipeline};
 
 impl<'s> CompilationPipeline<'s> {
+    /// The source-level report is observable through Session and diagnostics.
+    /// VBC promotion uses its own CFG over the materialized, erased module.
+    /// Share the exact checked input until the report is first requested.
+    pub(super) fn interpreted_tier_report(&mut self, module: Shared<Module>) -> Result<()> {
+        let options = self.session.options();
+        if options.verbose > 0
+            || options.runtime_diagnostics
+            || options.profile_memory
+            || options.profile_verification
+            || options.profile_obligation
+            || tracing::enabled!(tracing::Level::DEBUG)
+            || tracing::enabled!(target: "verum_cbgr", tracing::Level::DEBUG)
+            || std::env::var_os("VERUM_CBGR_DIAGNOSTICS").is_some()
+            || std::env::var_os("VERUM_NO_PARALLEL_CBGR").is_some()
+        {
+            return self.phase_cbgr_analysis(&module);
+        }
+        if self.session.language_features().runtime.cbgr_mode.as_str() != "unsafe" {
+            self.session.defer_tier_report(module);
+            if std::env::var_os("VERUM_TRACE_PHASES").is_some() {
+                eprintln!("[run_interpreter] deferred source CBGR report");
+            }
+        }
+        Ok(())
+    }
+
     /// Phase 4a: Tier analysis
     ///
     /// Performs tier analysis on all functions in the module. This phase:
@@ -45,8 +73,6 @@ impl<'s> CompilationPipeline<'s> {
     /// CBGR analysis: builds CFGs, runs escape analysis to promote references from
     /// Tier 0 (~15ns managed) to Tier 1 (0ns compiler-proven safe, `&checked T`).
     pub(super) fn phase_cbgr_analysis(&self, module: &Module) -> Result<()> {
-        use crate::session::FunctionId;
-        use verum_cbgr::tier_analysis::{TierAnalysisConfig, TierAnalyzer};
         use verum_cbgr::tier_types::TierStatistics;
 
         // Gate on [runtime].cbgr_mode:
@@ -68,25 +94,6 @@ impl<'s> CompilationPipeline<'s> {
         debug!("Running tier analysis (cbgr_mode = {})", cbgr_mode);
         let start = Instant::now();
 
-        // Create tier analysis configuration based on [runtime].cbgr_mode.
-        // "managed" → disable promotion (nothing can be promoted to checked).
-        // "checked" / "mixed" → full analysis.
-        // (enable_promotion would gate tier promotion if the analyzer API
-        //  accepted it; TierAnalysisConfig does not currently expose a
-        //  flag for it, so we record the decision here for documentation.)
-        let _enable_promotion = cbgr_mode != "managed";
-        let config = TierAnalysisConfig {
-            confidence_threshold: 0.95,
-            analyze_async_boundaries: true,
-            analyze_exception_paths: true,
-            enable_ownership_analysis: true,
-            enable_concurrency_analysis: true,
-            enable_lifetime_analysis: true,
-            enable_nll_analysis: true,
-            max_iterations: 1000,
-            timeout_ms: 5000,
-        };
-
         // Process each function in the module.
         //
 
@@ -104,17 +111,7 @@ impl<'s> CompilationPipeline<'s> {
         // ordering and parallel-only regression triage.
         let parallel_cbgr = std::env::var("VERUM_NO_PARALLEL_CBGR").is_err();
 
-        let funcs: Vec<&verum_ast::decl::FunctionDecl> = module
-            .items
-            .iter()
-            .filter_map(|item| {
-                if let ItemKind::Function(func) = &item.kind {
-                    if func.is_meta { None } else { Some(func) }
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let funcs: List<_> = SourceCfg::functions(module).collect();
 
         let stats_mu = std::sync::Mutex::new(TierStatistics::new());
         // T1102 step 1: count only, behind a switch, no behaviour change.
@@ -122,10 +119,7 @@ impl<'s> CompilationPipeline<'s> {
         let diag_tally: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
             std::sync::Mutex::new(std::collections::BTreeMap::new());
         let analyse_one = |func: &verum_ast::decl::FunctionDecl| {
-            let cfg = self.build_function_cfg(func);
-            let function_id = FunctionId(Self::hash_function_name(&func.name.name));
-            let analyzer = TierAnalyzer::with_config(cfg, config.clone());
-            let result = analyzer.analyze();
+            let (function_id, result) = SourceCfg::analyze(func);
 
             if result.stats.total_refs > 0 {
                 debug!(
@@ -200,7 +194,7 @@ impl<'s> CompilationPipeline<'s> {
                     }
                 }
             }
-            // Cache for codegen phase. `cache_tier_analysis` is `&self`
+            // Cache for report consumers. `cache_tier_analysis` is `&self`
             // with internal RwLock — safe under concurrent writes.
             self.session.cache_tier_analysis(function_id, result);
         };
@@ -258,6 +252,41 @@ impl<'s> CompilationPipeline<'s> {
         self.session.merge_tier_statistics(&global_stats);
 
         Ok(())
+    }
+
+    pub(super) fn build_function_cfg(
+        &self,
+        func: &FunctionDecl,
+    ) -> verum_cbgr::analysis::ControlFlowGraph {
+        SourceCfg.build_function_cfg(func)
+    }
+}
+
+impl crate::Session {
+    /// Materialize a quiet report without creating a pipeline, loading files
+    /// again or consulting new session options. No nested parallel work while
+    /// the caller serializes concurrent readers of the same report.
+    pub(crate) fn deferred_tier_results(
+        module: &Module,
+    ) -> impl Iterator<Item = (FunctionId, TierAnalysisResult)> + '_ {
+        SourceCfg::functions(module).map(SourceCfg::analyze)
+    }
+}
+
+struct SourceCfg;
+
+impl SourceCfg {
+    fn functions(module: &Module) -> impl Iterator<Item = &FunctionDecl> {
+        module.items.iter().filter_map(|item| match &item.kind {
+            ItemKind::Function(func) if !func.is_meta => Some(func),
+            _ => None,
+        })
+    }
+
+    fn analyze(func: &FunctionDecl) -> (FunctionId, TierAnalysisResult) {
+        let id = FunctionId(Self::hash_function_name(&func.name.name));
+        let cfg = SourceCfg.build_function_cfg(func);
+        (id, TierAnalyzer::new(cfg).analyze())
     }
 
     /// Build a control flow graph from a function declaration
