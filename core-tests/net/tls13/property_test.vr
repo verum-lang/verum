@@ -34,13 +34,13 @@
 
 mount core.net.tls13.{
     ProtocolVersion, TLS_1_3, LEGACY_VERSION_TLS_1_2,
-    CipherSuite, HashKind, AeadKind,
     NamedGroup,
     AlertLevel, AlertDescription,
     ContentType,
     MAX_PLAINTEXT_SIZE, MAX_CIPHERTEXT_SIZE,
     TlsError
 };
+mount core.net.tls13.cipher_suite.{CipherSuite, HashKind, AeadKind};
 mount core.net.tls13.sig_scheme.{SignatureScheme};
 mount core.net.tls13.handshake.extension.{
     EXT_SUPPORTED_GROUPS, EXT_SIGNATURE_ALGORITHMS, EXT_ALPN,
@@ -183,16 +183,19 @@ fn prop_tls13_pv_tls_1_3_major_minor_independent() {
     // RFC 8446 §4.2.1: TLS 1.3 carries the actual version in
     // supported_versions, but legacy_version on the wire stays at
     // {0x03, 0x03} for compat. Pinned both fields.
-    assert_eq(TLS_1_3.major, 0x03_u8);
-    assert_eq(TLS_1_3.minor, 0x04_u8);
+    let v13: ProtocolVersion = TLS_1_3;
+    assert_eq(v13.major, 0x03_u8);
+    assert_eq(v13.minor, 0x04_u8);
 }
 
 @test
 fn prop_tls13_pv_legacy_disjoint_from_tls_1_3() {
     // Legacy version {0x03, 0x03} must differ from TLS 1.3 {0x03, 0x04}
     // in the minor byte.
-    assert_eq(LEGACY_VERSION_TLS_1_2.major, TLS_1_3.major);
-    assert(!(LEGACY_VERSION_TLS_1_2.minor == TLS_1_3.minor));
+    let v12: ProtocolVersion = LEGACY_VERSION_TLS_1_2;
+    let v13: ProtocolVersion = TLS_1_3;
+    assert_eq(v12.major, v13.major);
+    assert(!(v12.minor == v13.minor));
 }
 
 @test
@@ -336,12 +339,16 @@ fn prop_tls13_ext_alpn_pinned_16() {
 @test
 fn prop_tls13_ext_pre_shared_key_vs_early_data_disjoint() {
     // pre_shared_key=41 vs early_data=42 — adjacent PSK-cluster IDs.
-    assert(!(EXT_PRE_SHARED_KEY == EXT_EARLY_DATA));
+    let psk: UInt16 = EXT_PRE_SHARED_KEY;
+    let ed: UInt16 = EXT_EARLY_DATA;
+    assert(!(psk == ed));
 }
 
 @test
 fn prop_tls13_ext_signature_algorithms_vs_supported_groups_disjoint() {
-    assert(!(EXT_SIGNATURE_ALGORITHMS == EXT_SUPPORTED_GROUPS));
+    let sa: UInt16 = EXT_SIGNATURE_ALGORITHMS;
+    let sg: UInt16 = EXT_SUPPORTED_GROUPS;
+    assert(!(sa == sg));
 }
 
 // =============================================================================
@@ -406,7 +413,9 @@ fn prop_tls13_sig_sha1_legacy_not_valid_for_cert_verify() {
 @test
 fn prop_tls13_hash_sha256_vs_sha384_output_len_disjoint() {
     // SHA-256 (32 bytes) vs SHA-384 (48 bytes) — distinct output sizes.
-    assert(!(HashKind.Sha256.output_len() == HashKind.Sha384.output_len()));
+    let l256: Int = HashKind.Sha256.output_len();
+    let l384: Int = HashKind.Sha384.output_len();
+    assert(!(l256 == l384));
 }
 
 @test
@@ -420,14 +429,18 @@ fn prop_tls13_aead_iv_len_invariant_12() {
 @test
 fn prop_tls13_aead_ccm8_tag_len_truncated() {
     // CCM-8 truncates tag to 8 bytes; CCM (full) keeps 16.
-    assert(!(AeadKind.Aes128Ccm.tag_len() == AeadKind.Aes128Ccm8.tag_len()));
-    assert_eq(AeadKind.Aes128Ccm8.tag_len(), 8);
+    let full: Int = AeadKind.Aes128Ccm.tag_len();
+    let trunc: Int = AeadKind.Aes128Ccm8.tag_len();
+    assert(!(full == trunc));
+    assert_eq(trunc, 8);
 }
 
 @test
 fn prop_tls13_aead_aes128_vs_aes256_key_len_disjoint() {
     // 16-byte vs 32-byte AES keys.
-    assert(!(AeadKind.Aes128Gcm.key_len() == AeadKind.Aes256Gcm.key_len()));
+    let k128: Int = AeadKind.Aes128Gcm.key_len();
+    let k256: Int = AeadKind.Aes256Gcm.key_len();
+    assert(!(k128 == k256));
 }
 
 // =============================================================================
@@ -452,7 +465,9 @@ fn prop_tls13_max_ciphertext_size_pinned_16640() {
 fn prop_tls13_ciphertext_exceeds_plaintext() {
     // Ciphertext-cap MUST exceed plaintext-cap to accommodate the
     // ContentType byte + AEAD overhead.
-    assert(MAX_CIPHERTEXT_SIZE > MAX_PLAINTEXT_SIZE);
+    let max_ct: Int = MAX_CIPHERTEXT_SIZE;
+    let max_pt: Int = MAX_PLAINTEXT_SIZE;
+    assert(max_ct > max_pt);
 }
 
 // =============================================================================
