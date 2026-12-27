@@ -251,7 +251,7 @@ where H.Error: From<WeftError> {
 /// shedding is a dedicated phase-3 item once the header-classification
 /// plumbing lands.
 public type LoadShedLayer is {
-    retry_after_seconds: Int,
+    public retry_after_seconds: Int,
 };
 
 implement LoadShedLayer {

@@ -28,7 +28,7 @@
 module core.cli.error;
 
 mount core.{Maybe, Result, List, Text};
-mount core.base.protocols.{Display, Debug, Clone, Eq, Default};
+mount core.base.protocols.{Display, Debug, Formatter, FormatError, Clone, Eq, Default};
 mount core.base.string_distance;
 
 // =============================================================================
@@ -351,6 +351,35 @@ implement ParseError {
 
     /// Categorical exit code for this error.
     public fn exit_code(&self) -> ExitCode { self.kind.to_exit() }
+}
+
+implement Display for ParseError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(self.message.as_str())
+    }
+}
+
+implement Debug for ParseError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let tag = self.kind.tag();
+        f.write_str("ParseError(")?;
+        f.write_str(tag.as_str())?;
+        f.write_str(": ")?;
+        f.write_str(self.message.as_str())?;
+        f.write_str(")")
+    }
+}
+
+implement Display for ExitCode {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(f"exit({self.code()})".as_str())
+    }
+}
+
+implement Debug for ExitCode {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(f"ExitCode({self.code()})".as_str())
+    }
 }
 
 // =============================================================================

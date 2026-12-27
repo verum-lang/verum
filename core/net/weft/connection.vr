@@ -35,9 +35,9 @@ mount core.net.weft.response_ext.{
 };
 
 public type ConnectionConfig is {
-    max_request_size: Int,
-    read_buffer_capacity: Int,
-    keep_alive: Bool,
+    public max_request_size: Int,
+    public read_buffer_capacity: Int,
+    public keep_alive: Bool,
     /// Per-request deadline for reading the request line + headers.
     /// Closes slowloris (one-byte-per-minute drip-feed): if the
     /// peer hasn't delivered a parseable request frame within this
@@ -47,16 +47,16 @@ public type ConnectionConfig is {
     /// Default 5 s — generous for legitimate clients across slow
     /// links (mobile hotspots), aggressive enough to evict the
     /// classic slowloris.
-    header_deadline_ms: Int,
+    public header_deadline_ms: Int,
     /// Per-request deadline for reading the body. Body is
     /// usually larger than headers + may stream over a slow
     /// uplink, so the budget is more generous. 0 = no deadline.
     /// Default 30 s.
-    body_deadline_ms: Int,
+    public body_deadline_ms: Int,
     /// Idle deadline between keep-alive requests. Prevents
     /// holding a connection slot indefinitely after a successful
     /// response. 0 = no deadline. Default 60 s.
-    idle_deadline_ms: Int,
+    public idle_deadline_ms: Int,
     /// Optional registered-buffer pool (#315 — wires `bufpool.vr`
     /// into the connection lifecycle).
     ///
