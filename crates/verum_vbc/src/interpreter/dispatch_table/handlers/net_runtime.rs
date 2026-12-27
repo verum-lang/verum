@@ -1596,7 +1596,8 @@ mod tests {
 // is fully usable end-to-end.
 // ============================================================================
 
-use super::super::super::error::InterpreterResult;
+use super::super::super::error::{InterpreterError, InterpreterResult};
+use super::cbgr_helpers::{require_register_value, writable_register_value};
 use super::heap_helpers::{
     alloc_record_n_fields, extract_byte_slice, extract_text_arg, is_record_typed_as,
     read_buffer_capacity, wrap_in_variant, write_into_byte_slice,
@@ -2030,18 +2031,30 @@ pub(in super::super) fn try_intercept_tcp_method(
     arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    // Receiver must be a TcpStream record. Cheap check first:
-    // method_name should mention "TcpStream" OR the receiver heap
-    // object's TypeId must resolve to a type named "TcpStream".
-    // Receiver may arrive as a CBGR-ref (negative Int) when dispatch
-    // routes `&mut self` through register-encoded references — unwrap
-    // before any TcpStream-shape checks.
-    let receiver = if super::cbgr_helpers::is_cbgr_ref(&receiver) {
-        let (abs_index, _) = super::cbgr_helpers::decode_cbgr_ref(receiver);
-        state.registers.get_absolute(abs_index)
-    } else {
-        receiver
+    // This probe precedes reference metadata methods. Do not touch the
+    // receiver until the selector and argument count require its value.
+    enum Operation {
+        SendTo,
+        ReceiveFrom,
+        Close,
+        Accept,
+        LocalPort,
+        Write,
+        Read,
+        Flush,
+    }
+    let operation = match (bare_method, arg_count) {
+        ("send_to", 2) => Operation::SendTo,
+        ("recv_from", 1) => Operation::ReceiveFrom,
+        ("close", 0) => Operation::Close,
+        ("accept", 0) => Operation::Accept,
+        ("local_port", 0) => Operation::LocalPort,
+        ("write", 1) => Operation::Write,
+        ("read", 1) => Operation::Read,
+        ("flush", 0) => Operation::Flush,
+        _ => return Ok(None),
     };
+    let receiver = require_register_value(state, receiver)?;
     // UdpSocket / TcpListener method dispatch — same shape as
     // TcpStream (record with fd at field 0). Detect via
     // method_name OR receiver TypeId.
@@ -2066,15 +2079,27 @@ pub(in super::super) fn try_intercept_tcp_method(
         Some(fd) => fd,
         None => return Ok(None),
     };
+    // A matching selector may belong to another transport or a user
+    // method. Only check operands once the intercept owns the call.
+    let takes_buffer = match operation {
+        Operation::SendTo | Operation::ReceiveFrom => is_udp,
+        Operation::Read | Operation::Write => !is_udp && !is_listener,
+        _ => false,
+    };
+    if takes_buffer && !state.contains_arguments(caller_base, args_start_reg, arg_count) {
+        return Err(InterpreterError::InvalidOperand {
+            message: "socket arguments exceed the live frame".into(),
+        });
+    }
     if is_udp {
-        return match bare_method {
-            "send_to" if arg_count == 2 => {
+        return match operation {
+            Operation::SendTo => {
                 intercept_udp_send_to(state, fd, args_start_reg, caller_base)
             }
-            "recv_from" if arg_count == 1 => {
+            Operation::ReceiveFrom => {
                 intercept_udp_recv_from(state, fd, args_start_reg, caller_base)
             }
-            "close" if arg_count == 0 => {
+            Operation::Close => {
                 let _ = udp_close(fd);
                 Ok(Some(wrap_in_variant(state, "Result", 0, &[Value::unit()])?))
             }
@@ -2082,10 +2107,10 @@ pub(in super::super) fn try_intercept_tcp_method(
         };
     }
     if is_listener {
-        return match bare_method {
+        return match operation {
             // `listener.accept() -> Result<(TcpStream, SocketAddr), IoError>`
-            "accept" if arg_count == 0 => intercept_listener_accept(state, fd),
-            "local_port" if arg_count == 0 => {
+            Operation::Accept => intercept_listener_accept(state, fd),
+            Operation::LocalPort => {
                 let p = tcp_local_port(fd);
                 if p < 0 {
                     Ok(Some(build_io_err(
@@ -2103,21 +2128,21 @@ pub(in super::super) fn try_intercept_tcp_method(
                     )?))
                 }
             }
-            "close" if arg_count == 0 => {
+            Operation::Close => {
                 let _ = tcp_close(fd);
                 Ok(Some(wrap_in_variant(state, "Result", 0, &[Value::unit()])?))
             }
             _ => Ok(None),
         };
     }
-    match bare_method {
-        "write" if arg_count == 1 => intercept_tcp_write(state, fd, args_start_reg, caller_base),
-        "read" if arg_count == 1 => intercept_tcp_read(state, fd, args_start_reg, caller_base),
-        "flush" if arg_count == 0 => {
+    match operation {
+        Operation::Write => intercept_tcp_write(state, fd, args_start_reg, caller_base),
+        Operation::Read => intercept_tcp_read(state, fd, args_start_reg, caller_base),
+        Operation::Flush => {
             // TCP is unbuffered; flush is a no-op returning Ok(()).
             Ok(Some(wrap_in_variant(state, "Result", 0, &[Value::unit()])?))
         }
-        "close" if arg_count == 0 => {
+        Operation::Close => {
             let _ = tcp_close(fd);
             Ok(Some(wrap_in_variant(state, "Result", 0, &[Value::unit()])?))
         }
@@ -2175,12 +2200,7 @@ fn intercept_udp_send_to(
     let addr_v = state
         .registers
         .get(caller_base, crate::instruction::Reg(args_start_reg + 1));
-    let addr_v = if super::cbgr_helpers::is_cbgr_ref(&addr_v) {
-        let (abs_index, _) = super::cbgr_helpers::decode_cbgr_ref(addr_v);
-        state.registers.get_absolute(abs_index)
-    } else {
-        addr_v
-    };
+    let addr_v = require_register_value(state, addr_v)?;
     let (host, port) = match read_socket_addr_value(addr_v) {
         Some(parts) => parts,
         None => {
@@ -2230,12 +2250,7 @@ fn intercept_udp_recv_from(
     let buf_v = state
         .registers
         .get(caller_base, crate::instruction::Reg(args_start_reg));
-    let unwrapped = if super::cbgr_helpers::is_cbgr_ref(&buf_v) {
-        let (abs_index, _) = super::cbgr_helpers::decode_cbgr_ref(buf_v);
-        state.registers.get_absolute(abs_index)
-    } else {
-        buf_v
-    };
+    let unwrapped = writable_register_value(state, buf_v)?;
     let cap = read_buffer_capacity(unwrapped).unwrap_or(1500);
     let cap = cap.min(64 * 1024).max(1);
     // VBC-NET-AUDIT-1 — call udp_recv_from (returns the real peer)
@@ -2464,12 +2479,7 @@ fn intercept_tcp_read(
     let buf_v = state
         .registers
         .get(caller_base, crate::instruction::Reg(args_start_reg));
-    let unwrapped = if super::cbgr_helpers::is_cbgr_ref(&buf_v) {
-        let (abs_index, _) = super::cbgr_helpers::decode_cbgr_ref(buf_v);
-        state.registers.get_absolute(abs_index)
-    } else {
-        buf_v
-    };
+    let unwrapped = writable_register_value(state, buf_v)?;
     // Determine slice capacity to bound the recv. FatRef carries
     // (ptr, len) in `len` field; raw List<Byte> carries it in the
     // List header. Worst-case fallback: 4 KiB.

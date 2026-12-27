@@ -724,7 +724,7 @@ pub(in crate::interpreter) fn resolve_comparison_operand(
 ) -> InterpreterResult<Value> {
     // Register-ref chains peel to a fixpoint: a reference forwarded
     // through nested frames can name another reference.
-    let v = resolve_register_chain(state, val)?;
+    let v = resolve_register_chain(state, val, false)?;
     if v.is_ptr() && !v.is_nil() {
         let addr = v.as_ptr::<u8>() as usize;
         if state.cbgr_mutable_ptrs.contains(&addr)
@@ -766,11 +766,15 @@ pub(in crate::interpreter) fn resolve_comparison_operand(
 // Validate each hop before following another register reference. Pointer
 // interiors have different comparison and dispatch semantics below.
 #[inline]
-fn resolve_register_chain(state: &InterpreterState, val: Value) -> InterpreterResult<Value> {
+fn resolve_register_chain(state: &InterpreterState, val: Value, writing: bool) -> InterpreterResult<Value> {
     let mut v = val;
     let mut hops = 0u8;
-    while hops < 8 && is_cbgr_ref(&v) {
-        let next = resolve_arg_value(state, v)?;
+    while hops < 8 {
+        let Some(index) = live_register_slot(state, v)? else { break };
+        if writing {
+            require_reference_write(state, v)?;
+        }
+        let next = state.registers.get_absolute(index);
         if next.bits() == v.bits() {
             break;
         }
@@ -778,6 +782,38 @@ fn resolve_register_chain(state: &InterpreterState, val: Value) -> InterpreterRe
         hops += 1;
     }
     Ok(v)
+}
+
+/// A native operation needs the terminal value before it may perform I/O.
+/// A cycle or a chain beyond the bounded walk cannot be treated as an
+/// empty buffer. Stop at a non-register carrier; its owner decides whether
+/// a further pointer projection is appropriate.
+#[inline]
+pub(super) fn require_register_value(state: &InterpreterState, value: Value) -> InterpreterResult<Value> {
+    terminal_register_value(state, value, false)
+}
+
+/// A mutable buffer must retain write authority through every forwarded
+/// borrow as well as at the final storage. Check before consuming input.
+pub(super) fn writable_register_value(state: &InterpreterState, value: Value) -> InterpreterResult<Value> {
+    let resolved = terminal_register_value(state, value, true)?;
+    if resolved.is_fat_ref() {
+        state.heap.slice_access(resolved.as_fat_ref(), Capabilities::WRITE)?;
+    } else {
+        require_reference_write(state, resolved)?;
+    }
+    Ok(resolved)
+}
+
+#[inline]
+fn terminal_register_value(state: &InterpreterState, value: Value, writing: bool) -> InterpreterResult<Value> {
+    let resolved = resolve_register_chain(state, value, writing)?;
+    if is_cbgr_ref(&resolved) {
+        return Err(InterpreterError::InvalidOperand {
+            message: "unresolved register reference chain".into(),
+        });
+    }
+    Ok(resolved)
 }
 
 pub(in crate::interpreter) fn resolve_receiver(
@@ -795,7 +831,7 @@ pub(in crate::interpreter) fn resolve_receiver(
     // computation `Int(1)` — the value of the very field it was trying
     // to address (measured verbatim: `[fieldaddr-ok] tag=Some(1)
     // is_int=true obj=0x1 field_addr=0x19 off=0`).
-    let v = resolve_register_chain(state, val)?;
+    let v = resolve_register_chain(state, val, false)?;
     resolve_arg_value(state, v)
 }
 

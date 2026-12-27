@@ -263,7 +263,15 @@ pub(super) fn extract_byte_slice(state: &InterpreterState, reg: u16, caller_base
     // is the fourth instance of the class recorded at T0403 / T0899 /
     // T0911: a deref helper that knows register-refs and not interior
     // pointers is a latent `&field`-argument corruptor.
-    let unwrapped = super::cbgr_helpers::resolve_arg_value(state, v)?;
+    let unwrapped = if super::cbgr_helpers::is_cbgr_ref(&v) {
+        v
+    } else {
+        super::cbgr_helpers::resolve_arg_value(state, v)?
+    };
+    let unwrapped = super::cbgr_helpers::require_register_value(state, unwrapped)?;
+    if unwrapped.is_fat_ref() {
+        state.heap.readable_slice_access(unwrapped.as_fat_ref())?;
+    }
     if let Some(len) = state.heap.projection_len(unwrapped)? {
         let mut bytes = Vec::with_capacity(len);
         for index in 0..len {

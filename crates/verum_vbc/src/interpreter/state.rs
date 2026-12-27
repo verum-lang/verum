@@ -3562,6 +3562,21 @@ impl InterpreterState {
         self.call_stack.reg_base()
     }
 
+    /// Both the declared frame and the live register file must contain
+    /// all operands. An empty range has no meaningful start register.
+    #[inline]
+    pub(super) fn contains_arguments(&self, base: u32, start: u16, count: u8) -> bool {
+        if count == 0 {
+            return true;
+        }
+        let end = usize::from(start) + usize::from(count);
+        self.call_stack.current().is_some_and(|frame| {
+            frame.reg_base == base
+                && end <= usize::from(frame.reg_count)
+                && end <= self.registers.top().saturating_sub(base as usize)
+        })
+    }
+
     /// Gets a register value.
     #[inline]
     pub fn get_reg(&self, reg: crate::instruction::Reg) -> Value {

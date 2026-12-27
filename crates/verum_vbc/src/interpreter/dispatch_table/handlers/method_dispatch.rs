@@ -5579,18 +5579,8 @@ impl NumericArgs<'_> {
                 ),
             });
         }
-        let frame = state
-            .call_stack
-            .current()
-            .ok_or(InterpreterError::StackUnderflow)?;
-        let end = usize::from(args.start.0) + N;
-        if end > usize::from(frame.reg_count)
-            || end
-                > state
-                    .registers
-                    .top()
-                    .saturating_sub(frame.reg_base as usize)
-        {
+        let frame = state.call_stack.current().ok_or(InterpreterError::StackUnderflow)?;
+        if !state.contains_arguments(frame.reg_base, args.start.0, args.count) {
             return Err(InterpreterError::InvalidOperand {
                 message: format!(
                     "numeric {} argument range exceeds the live frame",

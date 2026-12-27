@@ -27,6 +27,20 @@ fn with_operands(
     ty: TypeId,
     before: impl IntoIterator<Item = I>,
 ) -> VbcModule {
+    let call = I::Call {
+        dst: Reg(3),
+        func_id: SOURCE.0,
+        args: RegRange::default(),
+    };
+    method_entry(method, args, ty, std::iter::once(call).chain(before))
+}
+
+fn method_entry(
+    method: &str,
+    args: RegRange,
+    ty: TypeId,
+    before: impl IntoIterator<Item = I>,
+) -> VbcModule {
     let mut m = VbcModule::new("orders".into());
     let mut caller = FunctionDescriptor::new(m.intern_string("choose"));
     caller.id = CALLER;
@@ -40,11 +54,6 @@ fn with_operands(
         });
     }
     let mut body = verum_common::List::new();
-    body.push(I::Call {
-        dst: Reg(3),
-        func_id: SOURCE.0,
-        args: RegRange::default(),
-    });
     for op in before {
         body.push(op);
     }
@@ -486,5 +495,92 @@ fn comparison_opcodes_validate_each_hop_before_reading_a_reused_slot() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn out_of_scope_references_allow_metadata_but_no_slot_access() {
+    // Register 4 is outside the four-slot entry frame. The host can
+    // supply this handle even when no child is currently active.
+    let input = [
+        Value::cbgr_regref(u32::from(WIDTH), 37, false),
+        Value::from_i64(-7),
+        Value::unit(),
+    ];
+    for counted in [false, true] {
+        for enabled in [true, false] {
+            for (method, expected) in [
+                ("is_valid", Some(Value::from_bool(false))),
+                ("stored_generation", Some(Value::from_i64(37))),
+                ("clone", None),
+                ("abs", None),
+                ("close", None),
+            ] {
+                // A direct call may inspect implicit arguments before this method.
+                let m = method_entry(method, RegRange::default(), TypeId::INT, []);
+                let mut vm = warmed(&m, counted);
+                vm.state.config.cbgr_enabled = enabled;
+                let result = vm.execute_function_with_args(CALLER, &input);
+                if let Some(expected) = expected {
+                    assert_eq!(
+                        result.as_ref().ok().map(|v| v.bits()),
+                        Some(expected.bits()),
+                        "{method} {result:?} depth={} steps={}",
+                        vm.state.call_stack.depth(),
+                        vm.state.global_instruction_count
+                    );
+                } else {
+                    assert!(
+                        matches!(&result, Err(InterpreterError::InvalidOperand { message })
+                            if message == "reference is outside its register scope"),
+                        "{method}: {result:?}"
+                    );
+                }
+            }
+        }
+        // Explicitly disabling generation checks only affects live places.
+        let mut vm = warmed(&borrowed_number("clone", true, false), counted);
+        vm.state.config.cbgr_enabled = false;
+        let value = vm
+            .execute_function_with_args(CALLER, &[0, -7, 0].map(Value::from_i64))
+            .unwrap();
+        assert_eq!(value.try_as_i64(), Some(-7));
+    }
+}
+
+#[test]
+fn socket_receiver_checks_the_inner_reference_after_a_register_call() {
+    let m = with_operands(
+        "close",
+        RegRange::default(),
+        TypeId::INT,
+        [
+            I::Ref {
+                dst: Reg(3),
+                src: Reg(1),
+            },
+            I::Ref {
+                dst: Reg(0),
+                src: Reg(3),
+            },
+            I::DropTyped {
+                src: Reg(1),
+                type_ref: TypeRef::Concrete(TypeId::INT),
+            },
+            I::LoadI {
+                dst: Reg(1),
+                value: -7,
+            },
+        ],
+    );
+    for counted in [false, true] {
+        let mut vm = warmed(&m, counted);
+        let result = vm.execute_function_with_args(CALLER, &[0, -7, 0].map(Value::from_i64));
+        assert!(
+            matches!(&result, Err(InterpreterError::CbgrPanic { failure, .. })
+            if failure.kind == CbgrViolationKind::GenerationMismatch
+                && failure.target == CbgrTarget::Register(1)),
+            "{result:?}"
+        );
     }
 }

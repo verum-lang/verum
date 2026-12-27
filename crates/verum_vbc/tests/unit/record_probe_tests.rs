@@ -1,8 +1,12 @@
 //! Exact descriptor authority and bounded work for receiver probes (T1743).
 
-use super::is_record_typed_as;
-use crate::interpreter::state::InterpreterState;
-use crate::module::VbcModule;
+use super::super::net_runtime::try_intercept_tcp_method;
+use super::{alloc_declared_record, is_record_typed_as};
+use crate::instruction::Reg;
+use crate::interpreter::{
+    CbgrTarget, CbgrViolationKind, InterpreterError, state::InterpreterState,
+};
+use crate::module::{FunctionId, VbcModule};
 use crate::types::{TypeDescriptor, TypeId, TypeKind};
 use crate::value::Value;
 use std::cell::Cell;
@@ -163,31 +167,122 @@ fn repeated_unrelated_intercepts_do_not_rescan_all_descriptors() {
     }
     let mut state = state(module);
     let receiver = record(&mut state, 1_000_000 + TYPE_COUNT - 1);
-    let mut intercept = || {
-        super::super::net_runtime::try_intercept_tcp_method(
-            &mut state,
-            "application.Credentials.inspect",
-            "inspect",
-            receiver,
-            0,
-            0,
-            0,
-        )
-        .expect("unrelated interceptor probe")
-    };
-    assert!(intercept().is_none()); // Exclude one possible lazy index build.
-    take_descriptor_visits();
-    for _ in 0..CALL_COUNT {
-        assert!(intercept().is_none());
+    for (method, argc, probes) in [("inspect", 0, 0), ("close", 1, 0), ("close", 0, 3)] {
+        let name = format!("application.Credentials.{method}");
+        let mut intercept = || {
+            try_intercept_tcp_method(&mut state, &name, method, receiver, 0, argc, 0)
+                .expect("unrelated interceptor probe")
+        };
+        assert!(intercept().is_none()); // Exclude one possible lazy index build.
+        take_descriptor_visits();
+        for _ in 0..CALL_COUNT {
+            assert!(intercept().is_none());
+        }
+        assert_eq!(
+            take_descriptor_visits(),
+            CALL_COUNT * probes,
+            "{name} with arity {argc} in a module of {TYPE_COUNT} types"
+        );
     }
-    let visits = take_descriptor_visits();
-    assert_eq!(
-        visits,
-        CALL_COUNT * 3,
-        "three exact receiver probes should each inspect one selected descriptor, not all {TYPE_COUNT}"
-    );
 }
 
+#[test]
+fn socket_probes_check_arity_before_following_each_register_reference() {
+    let mut state = state(module(&[]));
+    state.config.cbgr_enabled = true;
+    state
+        .call_stack
+        .push_frame(FunctionId(0), 4, 0, Reg(0))
+        .unwrap();
+    state.registers.push_frame(4);
+    let inner = Value::cbgr_regref(0, state.registers.get_generation(0), false);
+    let outer = Value::cbgr_regref(1, state.registers.get_generation(1), false);
+    state.set_reg(Reg(1), inner);
+    state.registers.bump_generation(0);
+    state.set_reg(Reg(0), Value::from_i64(17));
+    let cycle = Value::cbgr_regref(2, state.registers.get_generation(2), false);
+    state.set_reg(Reg(2), cycle);
+    let result = try_intercept_tcp_method(&mut state, "close", "close", cycle, 0, 0, 0);
+    assert!(matches!(&result, Err(InterpreterError::InvalidOperand { message })
+        if message.contains("unresolved register reference chain")), "{result:?}");
+    for (method, arity) in [
+        ("send_to", 2),
+        ("recv_from", 1),
+        ("close", 0),
+        ("accept", 0),
+        ("local_port", 0),
+        ("write", 1),
+        ("read", 1),
+        ("flush", 0),
+    ] {
+        for receiver in [inner, outer] {
+            let mut probe =
+                |count| try_intercept_tcp_method(&mut state, method, method, receiver, 2, count, 0);
+            assert!(matches!(probe(arity + 1), Ok(None)), "{method}");
+            if arity > 0 {
+                assert!(matches!(probe(arity - 1), Ok(None)), "{method}");
+            }
+            let result = probe(arity);
+            assert!(
+                matches!(&result, Err(InterpreterError::CbgrPanic { failure, .. })
+                    if failure.kind == CbgrViolationKind::GenerationMismatch
+                        && failure.target == CbgrTarget::Register(0)),
+                "{method}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn forwarded_receive_buffer_needs_write_access_at_each_hop() {
+    use super::super::cbgr_helpers::writable_register_value;
+    let mut state = state(module(&[]));
+    state.call_stack.push_frame(FunctionId(0), 2, 0, Reg(0)).unwrap();
+    state.registers.push_frame(2);
+    let buffer = record(&mut state, 91);
+    state.set_reg(Reg(0), buffer);
+    for inner in [false, true] {
+        let first = Value::cbgr_regref(0, state.registers.get_generation(0), inner);
+        state.set_reg(Reg(1), first);
+        for outer in [false, true] {
+            let second = Value::cbgr_regref(1, state.registers.get_generation(1), outer);
+            let result = writable_register_value(&state, second);
+            if inner && outer {
+                assert_eq!(result.unwrap().bits(), buffer.bits());
+            } else {
+                assert!(matches!(result, Err(InterpreterError::CapabilityDenied { .. })));
+            }
+        }
+    }
+}
+
+#[test]
+fn only_selected_socket_operations_require_their_full_argument_window() {
+    let mut state = state(module(&[
+        (91, "TcpStream"),
+        (92, "UdpSocket"),
+        (93, "Other"),
+    ]));
+    state
+        .call_stack
+        .push_frame(FunctionId(0), 4, 0, Reg(0))
+        .unwrap();
+    state.registers.push_frame(4);
+    let unrelated = record(&mut state, 93);
+    for (id, method, start, count) in [(91, "read", 4, 1), (92, "send_to", 3, 2)] {
+        let receiver =
+            alloc_declared_record(&mut state, TypeId(id), &[Value::from_i64(-1)]).unwrap();
+        let mut probe =
+            |value| try_intercept_tcp_method(&mut state, method, method, value, start, count, 0);
+        assert!(matches!(probe(unrelated), Ok(None)), "{method}");
+        let result = probe(receiver);
+        assert!(
+            matches!(&result, Err(InterpreterError::InvalidOperand { message })
+                if message.contains("socket arguments")),
+            "{method}: {result:?}"
+        );
+    }
+}
 
 #[test]
 fn editing_an_indexed_descriptor_table_restores_first_declaration_authority() {
