@@ -19,7 +19,7 @@ public type LabelValue is Text;
 /// Ordered list of label values. The corresponding label-name list is
 /// stored once per MetricFamily; this type stores only values.
 public type LabelSet is {
-    values: List<LabelValue>,
+    public values: List<LabelValue>,
 };
 
 implement LabelSet {

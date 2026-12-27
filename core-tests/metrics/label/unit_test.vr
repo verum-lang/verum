@@ -12,7 +12,28 @@
 // is ORDERED (insertion order) and compared value-by-value.
 // =============================================================================
 
-mount core.metrics.label.{LabelSet};
+mount core.metrics.label.{LabelSet, LabelValue};
+
+fn list1(a: Text) -> List<LabelValue> {
+    let mut v: List<LabelValue> = List.new();
+    v.push(a);
+    v
+}
+
+fn list2(a: Text, b: Text) -> List<LabelValue> {
+    let mut v: List<LabelValue> = List.new();
+    v.push(a);
+    v.push(b);
+    v
+}
+
+fn list3(a: Text, b: Text, c: Text) -> List<LabelValue> {
+    let mut v: List<LabelValue> = List.new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v
+}
 
 // =============================================================================
 // Section 1: LabelSet.new — empty construction
@@ -86,25 +107,25 @@ fn test_values_accessor_on_empty() {
 fn test_direct_field_construction_empty() {
     // Build via direct field literal (bypassing the new()/from_slice
     // ctors). Confirms the field is exposed and observable.
-    let s = LabelSet { values: [] };
+    let s = LabelSet { values: List.new() };
     assert(s.is_empty());
     assert_eq(s.len(), 0);
 }
 
 @test
 fn test_direct_field_construction_one_value() {
-    let s = LabelSet { values: ["region:eu-west-1".clone()] };
+    let s = LabelSet { values: list1("region:eu-west-1".clone()) };
     assert(!s.is_empty());
     assert_eq(s.len(), 1);
 }
 
 @test
 fn test_direct_field_construction_multiple_values() {
-    let s = LabelSet { values: [
+    let s = LabelSet { values: list3(
         "method:GET".clone(),
         "path:/users".clone(),
         "status:200".clone(),
-    ] };
+    ) };
     assert_eq(s.len(), 3);
 }
 
@@ -114,38 +135,38 @@ fn test_direct_field_construction_multiple_values() {
 
 @test
 fn test_equal_single_value_label_sets() {
-    let a = LabelSet { values: ["x".clone()] };
-    let b = LabelSet { values: ["x".clone()] };
+    let a = LabelSet { values: list1("x".clone()) };
+    let b = LabelSet { values: list1("x".clone()) };
     assert(a.equals(&b));
 }
 
 @test
 fn test_unequal_single_value_label_sets() {
-    let a = LabelSet { values: ["x".clone()] };
-    let b = LabelSet { values: ["y".clone()] };
+    let a = LabelSet { values: list1("x".clone()) };
+    let b = LabelSet { values: list1("y".clone()) };
     assert(!a.equals(&b));
 }
 
 @test
 fn test_unequal_length_label_sets() {
-    let a = LabelSet { values: ["x".clone()] };
-    let b = LabelSet { values: ["x".clone(), "y".clone()] };
+    let a = LabelSet { values: list1("x".clone()) };
+    let b = LabelSet { values: list2("x".clone(), "y".clone()) };
     assert(!a.equals(&b));
     assert(!b.equals(&a));
 }
 
 @test
 fn test_equal_multi_value_label_sets() {
-    let a = LabelSet { values: ["x".clone(), "y".clone(), "z".clone()] };
-    let b = LabelSet { values: ["x".clone(), "y".clone(), "z".clone()] };
+    let a = LabelSet { values: list3("x".clone(), "y".clone(), "z".clone()) };
+    let b = LabelSet { values: list3("x".clone(), "y".clone(), "z".clone()) };
     assert(a.equals(&b));
 }
 
 @test
 fn test_unequal_order_label_sets() {
     // LabelSet is insertion-order; permuted values are unequal.
-    let a = LabelSet { values: ["x".clone(), "y".clone()] };
-    let b = LabelSet { values: ["y".clone(), "x".clone()] };
+    let a = LabelSet { values: list2("x".clone(), "y".clone()) };
+    let b = LabelSet { values: list2("y".clone(), "x".clone()) };
     assert(!a.equals(&b));
 }
 
@@ -155,7 +176,7 @@ fn test_unequal_order_label_sets() {
 
 @test
 fn test_clone_preserves_multi_value() {
-    let a = LabelSet { values: ["a".clone(), "b".clone(), "c".clone()] };
+    let a = LabelSet { values: list3("a".clone(), "b".clone(), "c".clone()) };
     let b = a.clone();
     assert_eq(b.len(), 3);
     assert(a.equals(&b));
