@@ -4,7 +4,7 @@
 module test.net.tls13.certificate_state;
 
 mount core.security.x509.{X509Certificate, TrustStore, ChainError, parse_certificate, validate_chain};
-mount core.net.tls13.handshake.client_sm.{Tls13ClientConfig, ClientSm};
+mount core.net.tls13.handshake.client_sm.{Tls13ClientConfig, ClientSm, WaitCertVerify};
 mount core.net.tls13.handshake.dhe_pool.{DhePool, DheKeyPair};
 mount core.net.tls13.handshake.messages.{HandshakeMessage, CertificateMessage, encode_handshake};
 mount core.net.tls13.named_group.NamedGroup;
@@ -141,7 +141,8 @@ fn certificate_step_retains_the_parsed_certificate() {
     let (next, output) = awaiting_certificate().on_handshake(wire.as_slice()).unwrap();
     assert(!output.is_connected());
     match next {
-        ClientSm.WaitCertVerifySm(state) => {
+        ClientSm.WaitCertVerifySm(raw_state) => {
+            let state: WaitCertVerify = raw_state;
             let certificate: &X509Certificate = state.received_certificate();
             assert(certificate.der_bytes() == der.as_slice());
             assert(certificate.signature_bytes().len() == 64);
@@ -160,7 +161,8 @@ fn certificate_step_preserves_peer_wire_order() {
     let (next, result) = awaiting_certificate().on_handshake(wire.as_slice()).unwrap();
     assert(!result.is_connected());
     match next {
-        ClientSm.WaitCertVerifySm(state) => {
+        ClientSm.WaitCertVerifySm(raw_state) => {
+            let state: WaitCertVerify = raw_state;
             let chain = state.received_chain_der();
             assert_eq(chain.len(), 2);
             assert(chain[0].as_slice() == presented[0].as_slice());

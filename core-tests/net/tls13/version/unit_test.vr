@@ -32,10 +32,16 @@ fn test_tls13ver_legacy_tls12_minor_3() { assert_eq(LEGACY_VERSION_TLS_1_2.minor
 // =============================================================================
 
 @test
-fn test_tls13ver_tls13_to_u16_0304() { assert_eq(TLS_1_3.to_u16(), 0x0304_u16); }
+fn test_tls13ver_tls13_to_u16_0304() {
+    let v: ProtocolVersion = TLS_1_3;
+    assert_eq(v.to_u16(), 0x0304_u16);
+}
 
 @test
-fn test_tls13ver_legacy_to_u16_0303() { assert_eq(LEGACY_VERSION_TLS_1_2.to_u16(), 0x0303_u16); }
+fn test_tls13ver_legacy_to_u16_0303() {
+    let v: ProtocolVersion = LEGACY_VERSION_TLS_1_2;
+    assert_eq(v.to_u16(), 0x0303_u16);
+}
 
 // =============================================================================
 // Section 3: from_u16 + round-trip + eq
@@ -44,23 +50,28 @@ fn test_tls13ver_legacy_to_u16_0303() { assert_eq(LEGACY_VERSION_TLS_1_2.to_u16(
 @test
 fn test_tls13ver_from_u16_0304_is_tls13() {
     let v = ProtocolVersion.from_u16(0x0304_u16);
-    assert(v.eq(&TLS_1_3));
+    let expected: ProtocolVersion = TLS_1_3;
+    assert(v.eq(&expected));
 }
 
 @test
 fn test_tls13ver_round_trip_tls13() {
-    let v = ProtocolVersion.from_u16(TLS_1_3.to_u16());
+    let tls13: ProtocolVersion = TLS_1_3;
+    let v = ProtocolVersion.from_u16(tls13.to_u16());
     assert_eq(v.to_u16(), 0x0304_u16);
 }
 
 @test
 fn test_tls13ver_eq_reflexive() {
-    assert(TLS_1_3.eq(&TLS_1_3));
+    let tls13: ProtocolVersion = TLS_1_3;
+    assert(tls13.eq(&tls13));
 }
 
 @test
 fn test_tls13ver_tls13_neq_legacy() {
-    assert(!TLS_1_3.eq(&LEGACY_VERSION_TLS_1_2));
+    let tls13: ProtocolVersion = TLS_1_3;
+    let legacy: ProtocolVersion = LEGACY_VERSION_TLS_1_2;
+    assert(!tls13.eq(&legacy));
 }
 
 fn main() {}
