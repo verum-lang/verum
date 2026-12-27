@@ -54,7 +54,7 @@ mount core.base.result.{Result, Ok, Err};
 
 /// Error type for serialization/deserialization failures.
 public type SerdeError is {
-    message: Text,
+    public message: Text,
 };
 
 implement SerdeError {
