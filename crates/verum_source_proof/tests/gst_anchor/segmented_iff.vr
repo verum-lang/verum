@@ -1,0 +1,81 @@
+// Owner ranges over the complete merged set of slots. The local test
+// requires the anchor to survive only if a decision is made.
+mount gst.anchor.anchor_iff;
+
+public theorem segmented_iff(
+    Owner:Type, kept:fn(Owner)->Type, survives:fn(Owner)->Type, anchor:Owner,
+    full:fn(Owner)->Type,
+    B:Type, yes:B, no:B, void:Type, absurd:fn<t:meta Type>(void)->t,
+    clash:fn(Path<B>(no,yes))->void,
+    bits:fn<x:meta B,t:meta Type>(fn(Path<B>(x,yes))->t,fn(Path<B>(x,no))->t)->t,
+    seen:B, active:B, field_only:B
+): ((exists i:Owner. kept(i)) implies kept(anchor)) implies
+    (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+    (forall i:Owner. (|a:Type| |b:Type| exists x:a. b)(
+        (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(kept(i),survives(i)),
+        ((active == yes) implies (|a:Type| |b:Type| exists x:a. b)((seen == yes),
+            (|a:Type| |b:Type| exists x:a. b)((field_only == no),
+                (|a:Type| |b:Type| exists x:a. b)(((i == anchor) implies survives(i)),
+                    (survives(i) implies full(i)))))))),
+    (|a:Type| |b:Type| exists x:a. b)(
+        (forall i:Owner. (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(kept(i),survives(i))),
+        (|a:Type| |b:Type| exists x:a. b)(
+            ((active == yes) implies (|a:Type| |b:Type| exists x:a. b)((seen == yes),
+                (|a:Type| |b:Type| exists x:a. b)((exists i:Owner. survives(i)),
+                    (forall i:Owner. survives(i) implies full(i))))),
+            ((field_only == yes) implies active == no))))
+proof {
+    intro(pick);
+    have conflict: forall x:B. (x == no) implies (x == yes) implies void
+        by intro(x,k), rewrite(k), exact(clash);
+    have exchange: forall x:B. forall y:B. ((x == yes) implies y == no) implies
+        (y == yes) implies x == no
+        by intro(x,y,h,k), exact(bits(x,(x == no),
+            |p:Path<B>(x,yes)| absurd((x == no),conflict(y,h(p),k)),
+            |n:Path<B>(x,no)| n));
+    have required: forall i:Owner. survives(anchor) implies (i == anchor) implies survives(i)
+        by intro(i,h,k), rewrite(k), exact(h);
+
+    have forward:
+    (forall i:Owner. (|a:Type| |b:Type| exists x:a. b)(
+        (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(kept(i),survives(i)),
+        ((active == yes) implies (|a:Type| |b:Type| exists x:a. b)((seen == yes),
+            (|a:Type| |b:Type| exists x:a. b)((field_only == no),
+                (|a:Type| |b:Type| exists x:a. b)(((i == anchor) implies survives(i)),
+                    (survives(i) implies full(i)))))))) implies
+    (|a:Type| |b:Type| exists x:a. b)(
+        (forall i:Owner. (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(kept(i),survives(i))),
+        (|a:Type| |b:Type| exists x:a. b)(
+            ((active == yes) implies (|a:Type| |b:Type| exists x:a. b)((seen == yes),
+                (|a:Type| |b:Type| exists x:a. b)((exists i:Owner. survives(i)),
+                    (forall i:Owner. survives(i) implies full(i))))),
+            ((field_only == yes) implies active == no)))
+        by intro(rows), exact((
+            |i:Owner| rows(i).0,
+            (|d:Path<B>(active,yes)| (rows(anchor).1(d).0,(
+                anchor_iff(Owner,kept,survives,anchor,|i:Owner| rows(i).0,pick).1(
+                    rows(anchor).1(d).1.1.0(@builtin_refl(anchor))),
+                |i:Owner| rows(i).1(d).1.1.1)),
+             exchange(active,field_only,|d:Path<B>(active,yes)| rows(anchor).1(d).1.0))));
+
+    have backward:
+    (|a:Type| |b:Type| exists x:a. b)(
+        (forall i:Owner. (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(kept(i),survives(i))),
+        (|a:Type| |b:Type| exists x:a. b)(
+            ((active == yes) implies (|a:Type| |b:Type| exists x:a. b)((seen == yes),
+                (|a:Type| |b:Type| exists x:a. b)((exists i:Owner. survives(i)),
+                    (forall i:Owner. survives(i) implies full(i))))),
+            ((field_only == yes) implies active == no))) implies
+    (forall i:Owner. (|a:Type| |b:Type| exists x:a. b)(
+        (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(kept(i),survives(i)),
+        ((active == yes) implies (|a:Type| |b:Type| exists x:a. b)((seen == yes),
+            (|a:Type| |b:Type| exists x:a. b)((field_only == no),
+                (|a:Type| |b:Type| exists x:a. b)(((i == anchor) implies survives(i)),
+                    (survives(i) implies full(i))))))))
+        by intro(g,i), exact((g.0(i),
+            |d:Path<B>(active,yes)| (g.1.0(d).0,(
+                exchange(field_only,active,g.1.1,d),(
+                    required(i,anchor_iff(Owner,kept,survives,anchor,g.0,pick).0(g.1.0(d).1.0)),
+                    g.1.0(d).1.1(i))))));
+    exact((forward,backward));
+}

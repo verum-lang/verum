@@ -1,0 +1,31 @@
+// Construct decisions for conjunction and implication from their operands.
+public theorem combine(
+    void:Type, absurd:fn<t:meta Type>(void)->t,
+    D:fn(Type)->Type,
+    pos:fn<a:meta Type>(a)->D(a),
+    neg:fn<a:meta Type>(fn(a)->void)->D(a),
+    cases:fn<a:meta Type,t:meta Type>(D(a),fn(a)->t,fn(fn(a)->void)->t)->t,
+    a:Type, b:Type, x:D(a), y:D(b)
+): (|a:Type| |b:Type| exists x:a. b)(D((|a:Type| |b:Type| exists x:a. b)(a,b)),D(a implies b))
+proof {
+    have prune: (a implies void) implies (|a:Type| |b:Type| exists x:a. b)(a,b) implies void
+        by intro(n,p), exact(n(p.0));
+    have prune_second: (b implies void) implies (|a:Type| |b:Type| exists x:a. b)(a,b) implies void
+        by intro(n,p), exact(n(p.1));
+    have omit_first: (a implies void) implies D((|a:Type| |b:Type| exists x:a. b)(a,b))
+        by intro(n), exact(neg((|a:Type| |b:Type| exists x:a. b)(a,b),prune(n)));
+    have omit: (b implies void) implies D((|a:Type| |b:Type| exists x:a. b)(a,b))
+        by intro(n), exact(neg((|a:Type| |b:Type| exists x:a. b)(a,b),prune_second(n)));
+    have joint: a implies D((|a:Type| |b:Type| exists x:a. b)(a,b))
+        by intro(p), exact(cases(b,D((|a:Type| |b:Type| exists x:a. b)(a,b)),y,
+            |q:b| pos((|a:Type| |b:Type| exists x:a. b)(a,b),(p,q)),
+            omit));
+    have implies_yes: a implies D(a implies b)
+        by intro(p), exact(cases(b,D(a implies b),y,
+            |q:b| pos((a implies b),|u:a| q),
+            |n:fn(b)->void| neg((a implies b),|f:fn(a)->b| n(f(p)))));
+    have implies_no: (a implies void) implies D(a implies b)
+        by intro(n), exact(pos((a implies b),|p:a| absurd(b,n(p))));
+    exact((cases(a,D((|a:Type| |b:Type| exists x:a. b)(a,b)),x,joint,omit_first),
+        cases(a,D(a implies b),x,implies_yes,implies_no)));
+}

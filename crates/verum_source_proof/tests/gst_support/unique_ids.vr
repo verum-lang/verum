@@ -1,0 +1,43 @@
+public theorem unique_ids(
+    C:Type, L:Type, nil:L, cons:fn(C,L)->L,
+    lists:fn<pred:meta fn(L)->Type>(
+        pred(nil),fn<x:meta C,xs:meta L>(pred(xs))->pred(cons(x,xs))
+    )->fn<xs:meta L>()->pred(xs),
+    I:Type, key:fn(C)->I, mem:fn(L,C)->Type, sorted:fn(L)->Type, lt:fn(I,I)->Type,
+    void:Type, absurd:fn<t:meta Type>(void)->t,
+    empty:fn<p:meta C>(mem(nil,p))->void,
+    split:fn<a:meta C,xs:meta L,p:meta C,t:meta Type>(
+        mem(cons(a,xs),p),fn(Path<C>(p,a))->t,fn(mem(xs,p))->t)->t,
+    rest:fn<a:meta C,xs:meta L>(sorted(cons(a,xs)))->sorted(xs),
+    strict:fn<a:meta C,xs:meta L,p:meta C>(sorted(cons(a,xs)),mem(xs,p))->lt(key(a),key(p)),
+    asym:fn<i:meta I,j:meta I>(lt(i,j),lt(j,i))->void
+): forall xs:L. sorted(xs) implies forall p:C. forall q:C.
+    mem(xs,p) implies mem(xs,q) implies (key(p) == key(q)) implies p == q
+proof {
+    have flip: forall i:I. forall j:I. (i == j) implies j == i
+        by intro(i,j,e), rewrite(e), reflexivity;
+    have heads: forall a:C. forall p:C. forall q:C. (p == a) implies (q == a) implies p == q
+        by intro(a,p,q,e,f), rewrite(e), rewrite(f), reflexivity;
+    have clash: forall i:I. forall j:I. (i == j) implies lt(i,j) implies void
+        by intro(i,j,e), rewrite(e), intro(edge), exact(asym(j,j,edge,edge));
+    have separate: forall a:C. forall xs:L. sorted(cons(a,xs)) implies forall p:C. forall q:C.
+        (p == a) implies mem(xs,q) implies (key(p) == key(q)) implies void
+        by intro(a,xs,l,p,q,e), rewrite(e), intro(v,h),
+           exact(clash(key(a),key(q),h,strict(a,xs,q,l,v)));
+    have base: sorted(nil) implies forall p:C. forall q:C.
+        mem(nil,p) implies mem(nil,q) implies (key(p) == key(q)) implies p == q
+        by intro(l,p,q,m,n,h), exact(absurd((p == q),empty(p,m)));
+    have step: forall a:C. forall xs:L.
+        (sorted(xs) implies forall p:C. forall q:C.
+            mem(xs,p) implies mem(xs,q) implies (key(p) == key(q)) implies p == q) implies
+        sorted(cons(a,xs)) implies forall p:C. forall q:C.
+            mem(cons(a,xs),p) implies mem(cons(a,xs),q) implies (key(p) == key(q)) implies p == q
+        by intro(a,xs,ih,l,p,q,m,n,h), exact(split(a,xs,p,(p == q),m,
+            |e:Path<C>(p,a)| split(a,xs,q,(p == q),n,heads(a,p,q,e),
+                |v:mem(xs,q)| absurd((p == q),separate(a,xs,l,p,q,e,v,h))),
+            |u:mem(xs,p)| split(a,xs,q,(p == q),n,
+                |e:Path<C>(q,a)| absurd((p == q),separate(a,xs,l,q,p,e,u,flip(key(p),key(q),h))),
+                |v:mem(xs,q)| ih(rest(a,xs,l),p,q,u,v,h))));
+    exact(lists(|xs:L| sorted(xs) implies forall p:C. forall q:C.
+        mem(xs,p) implies mem(xs,q) implies (key(p) == key(q)) implies p == q,base,step));
+}

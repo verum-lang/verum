@@ -1,0 +1,22 @@
+// Boolean conjunction reflects a pair of equalities to the true bit.
+public theorem both_true(
+    B:Type, yes:B, no:B, void:Type, absurd:fn<t:meta Type>(void)->t,
+    clash:fn(Path<B>(no,yes))->void,
+    bits:fn<x:meta B,t:meta Type>(fn(Path<B>(x,yes))->t,fn(Path<B>(x,no))->t)->t,
+    join:fn(B,B)->B,
+    on:fn<y:meta B>()->Path<B>(join(yes,y),y),
+    off:fn<y:meta B>()->Path<B>(join(no,y),no),
+    x:B, y:B
+): (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)((join(x,y) == yes),(|a:Type| |b:Type| exists x:a. b)((x == yes),(y == yes)))
+proof {
+    have positive: (x == yes) implies (join(x,y) == yes) implies (|a:Type| |b:Type| exists x:a. b)((x == yes),(y == yes))
+        by intro(k), rewrite(k), rewrite(on(y)), intro(e), exact((@builtin_refl(yes),e));
+    have negative: (x == no) implies (join(x,y) == yes) implies (|a:Type| |b:Type| exists x:a. b)((x == yes),(y == yes))
+        by intro(k), rewrite(k), rewrite(off(y)), intro(e),
+            exact(absurd((|a:Type| |b:Type| exists x:a. b)((no == yes),(y == yes)),clash(e)));
+    have forward: (join(x,y) == yes) implies (|a:Type| |b:Type| exists x:a. b)((x == yes),(y == yes))
+        by exact(bits(x,((join(x,y) == yes) implies (|a:Type| |b:Type| exists x:a. b)((x == yes),(y == yes))),positive,negative));
+    have backward: (|a:Type| |b:Type| exists x:a. b)((x == yes),(y == yes)) implies join(x,y) == yes
+        by intro(h), rewrite(h.0), rewrite(on(y)), exact(h.1);
+    exact((forward,backward));
+}

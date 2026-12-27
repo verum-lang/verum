@@ -15,56 +15,7 @@ use verum_proof::proof_checker::Term;
 use verum_source_proof::{PROFILE, SourceOutcome};
 
 const NAME: &str = "wanted_increasing";
-const LAW: &str = r#"public theorem wanted_increasing(
-    C:Type, L:Type, nil:L, cons:fn(C,L)->L,
-    lists:fn<pred:meta fn(L)->Type>(pred(nil),fn<x:meta C,xs:meta L>(pred(xs))->pred(cons(x,xs)))->fn<xs:meta L>()->pred(xs),
-    I:Type, IL:Type, inil:IL, icons:fn(I,IL)->IL,
-    ilists:fn<pred:meta fn(IL)->Type>(pred(inil),fn<i:meta I,isq:meta IL>(pred(isq))->pred(icons(i,isq)))->fn<isq:meta IL>()->pred(isq),
-    key:fn(C)->I, next:fn(I)->I, le:fn(I,I)->Type,
-    rise:fn<i:meta I>()->le(i,next(i)),
-    trans:fn<i:meta I,j:meta I,k:meta I>(le(i,j),le(j,k))->le(i,k),
-    ordered:fn(I,L)->Type, sorted:fn(I,IL)->Type,
-    bound:fn<lo:meta I,p:meta C,ps:meta L>(ordered(lo,cons(p,ps)))->le(lo,key(p)),
-    suffix:fn<lo:meta I,p:meta C,ps:meta L>(ordered(lo,cons(p,ps)))->ordered(next(key(p)),ps),
-    empty:fn<lo:meta I>()->sorted(lo,inil),
-    front:fn<lo:meta I,i:meta I,ys:meta IL>(sorted(lo,icons(i,ys)))->le(lo,i),
-    rest:fn<lo:meta I,i:meta I,ys:meta IL>(sorted(lo,icons(i,ys)))->sorted(next(i),ys),
-    build:fn<lo:meta I,i:meta I,ys:meta IL>(le(lo,i),sorted(next(i),ys))->sorted(lo,icons(i,ys)),
-    compatible:fn(C)->Type, wanted:fn(L)->IL, initial:Path<IL>(wanted(nil),inil),
-    decide:fn<p:meta C,t:meta Type>(fn(compatible(p))->t,fn(fn<z:meta Type>(compatible(p))->z)->t)->t,
-    keep:fn<p:meta C,ps:meta L>(compatible(p))->Path<IL>(wanted(cons(p,ps)),icons(key(p),wanted(ps))),
-    drop:fn<p:meta C,ps:meta L>(fn<z:meta Type>(compatible(p))->z)->Path<IL>(wanted(cons(p,ps)),wanted(ps))
-): forall ps:L. forall lo:I. ordered(lo,ps) implies sorted(lo,wanted(ps))
-proof {
-    have weaken: forall i:I. forall ys:IL. forall hi:I. sorted(hi,icons(i,ys)) implies
-        forall lo:I. le(lo,hi) implies sorted(lo,icons(i,ys))
-        by intro(i,ys,hi,h,lo,e), exact(build(lo,i,ys,
-            trans(lo,hi,i,e,front(hi,i,ys,h)),rest(hi,i,ys,h)));
-    have lower: forall ids:IL. forall hi:I. sorted(hi,ids) implies
-        forall lo:I. le(lo,hi) implies sorted(lo,ids)
-        by exact(ilists(
-            |ids:IL| forall hi:I. sorted(hi,ids) implies forall lo:I. le(lo,hi) implies sorted(lo,ids),
-            |hi:I| |h:sorted(hi,inil)| |lo:I| |e:le(lo,hi)| empty(lo),
-            |i:I| |ys:IL| |ih:fn<hi:meta I>(sorted(hi,ys))->fn<lo:meta I>(le(lo,hi))->sorted(lo,ys)| weaken(i,ys)));
-    have base: forall lo:I. ordered(lo,nil) implies sorted(lo,wanted(nil))
-        by intro(lo,h), rewrite(initial), exact(empty(lo));
-    have yes: forall p:C. forall ps:L. forall lo:I. ordered(lo,cons(p,ps)) implies
-        sorted(next(key(p)),wanted(ps)) implies compatible(p) implies sorted(lo,wanted(cons(p,ps)))
-        by intro(p,ps,lo,h,t,c), rewrite(keep(p,ps,c)),
-            exact(build(lo,key(p),wanted(ps),bound(lo,p,ps,h),t));
-    have no: forall p:C. forall ps:L. forall lo:I. ordered(lo,cons(p,ps)) implies
-        sorted(next(key(p)),wanted(ps)) implies (forall z:Type. compatible(p) implies z) implies
-        sorted(lo,wanted(cons(p,ps)))
-        by intro(p,ps,lo,h,t,c), rewrite(drop(p,ps,c)), exact(lower(wanted(ps),next(key(p)),t,
-            lo,trans(lo,key(p),next(key(p)),bound(lo,p,ps,h),rise(key(p)))));
-    have step: forall p:C. forall ps:L.
-        (forall lo:I. ordered(lo,ps) implies sorted(lo,wanted(ps))) implies
-        forall lo:I. ordered(lo,cons(p,ps)) implies sorted(lo,wanted(cons(p,ps)))
-        by intro(p,ps,ih,lo,h), exact(decide(p,sorted(lo,wanted(cons(p,ps))),
-            yes(p,ps,lo,h,ih(next(key(p)),suffix(lo,p,ps,h))),
-            no(p,ps,lo,h,ih(next(key(p)),suffix(lo,p,ps,h)))));
-    exact(lists(|ps:L| forall lo:I. ordered(lo,ps) implies sorted(lo,wanted(ps)),base,step));
-}"#;
+const LAW: &str = include_str!("gst_support/wanted_increasing.vr");
 
 fn telescope<const N: usize>(domains: [Term; N], result: Term) -> Term {
     domains

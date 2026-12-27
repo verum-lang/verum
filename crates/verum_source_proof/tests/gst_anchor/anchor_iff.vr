@@ -1,0 +1,16 @@
+// At least one retained owner forces the selected anchor to be retained.
+// No assumption of nonempty retention or actual survival is needed.
+public theorem anchor_iff(
+    Owner:Type, kept:fn(Owner)->Type, survives:fn(Owner)->Type, anchor:Owner
+): (forall i:Owner. (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(kept(i),survives(i))) implies
+    ((exists i:Owner. kept(i)) implies kept(anchor)) implies
+    (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+        (exists i:Owner. survives(i)),survives(anchor))
+proof {
+    intro(correspondence,pick);
+    have carry: (exists i:Owner. survives(i)) implies (exists i:Owner. kept(i))
+        by intro(w), exact((w.0,correspondence(w.0).1(w.1)));
+    have locate: (exists i:Owner. survives(i)) implies survives(anchor)
+        by intro(w), exact(correspondence(anchor).0(pick(carry(w))));
+    exact((locate,|s:survives(anchor)| (anchor,s)));
+}

@@ -1,0 +1,216 @@
+// GST.PartialEvent.quickIff, for arbitrary low bound and projection.
+// (seen, observation) and (active, decision) encode two options. A payload
+// behind a false tag is unconstrained. In particular the compatibility
+// implication is vacuous when the observation is absent.
+//
+// D(P) is Decidable P. Branches carry both their tag and the corresponding
+// positive or negative evidence. We build both decisions and prove the
+// equivalence for every choice of them. Neither a decision for Permitted
+// nor a relation between quick and Valid is an input.
+mount gst.check.check_exact;
+mount gst.both.both_true;
+mount gst.combine.combine;
+mount gst.guard.guard_decision;
+mount gst.rule.decision_rule;
+
+public theorem quick_iff(
+    C:Type,
+    L:Type,
+    nil:L,
+    cons:fn(C,L)->L,
+    lists:fn<pred:meta fn(L)->Type>(pred(nil),fn<x:meta C,xs:meta L>(pred(xs))->pred(cons(x,xs)))->fn<xs:meta L>()->pred(xs),
+    I:Type,
+    IL:Type,
+    inil:IL,
+    icons:fn(I,IL)->IL,
+    ilists:fn<pred:meta fn(IL)->Type>(pred(inil),fn<i:meta I,isq:meta IL>(pred(isq))->pred(icons(i,isq)))->fn<isq:meta IL>()->pred(isq),
+    B:Type,
+    D:fn(Type)->Type,
+    O:Type,
+    V:Type
+):
+    forall key:fn(C)->I.
+    forall next:fn(I)->I.
+    forall le:fn(I,I)->Type.
+    forall rise:fn<i:meta I>()->le(i,next(i)).
+    forall trans:fn<i:meta I,j:meta I,k:meta I>(le(i,j),le(j,k))->le(i,k).
+    forall yes:B.
+    forall no:B.
+    forall void:Type.
+    forall absurd:fn<t:meta Type>(void)->t.
+    forall clash:fn(Path<B>(no,yes))->void.
+    forall bits:fn<x:meta B,t:meta Type>(fn(Path<B>(x,yes))->t,fn(Path<B>(x,no))->t)->t.
+    forall join:fn(B,B)->B.
+    forall on:fn<y:meta B>()->Path<B>(join(yes,y),y).
+    forall off:fn<y:meta B>()->Path<B>(join(no,y),no).
+    forall ordered:fn(I,L)->B.
+    forall sorted:fn(I,IL)->B.
+    forall bound:fn<lo:meta I,p:meta C,ps:meta L>(Path<B>(ordered(lo,cons(p,ps)),yes))->le(lo,key(p)).
+    forall suffix:fn<lo:meta I,p:meta C,ps:meta L>(Path<B>(ordered(lo,cons(p,ps)),yes))->Path<B>(ordered(next(key(p)),ps),yes).
+    forall id_base:fn<lo:meta I>()->Path<B>(sorted(lo,inil),yes).
+    forall front:fn<lo:meta I,i:meta I,ys:meta IL>(Path<B>(sorted(lo,icons(i,ys)),yes))->le(lo,i).
+    forall rest:fn<lo:meta I,i:meta I,ys:meta IL>(Path<B>(sorted(lo,icons(i,ys)),yes))->Path<B>(sorted(next(i),ys),yes).
+    forall build:fn<lo:meta I,i:meta I,ys:meta IL>(le(lo,i),Path<B>(sorted(next(i),ys),yes))->Path<B>(sorted(lo,icons(i,ys)),yes).
+    forall mem:fn(L,C)->Type.
+    forall imem:fn(IL,I)->Type.
+    forall empty:fn<p:meta C>(mem(nil,p))->void.
+    forall head:fn<a:meta C,xs:meta L>()->mem(cons(a,xs),a).
+    forall tail:fn<a:meta C,xs:meta L,p:meta C>(mem(xs,p))->mem(cons(a,xs),p).
+    forall split:fn<a:meta C,xs:meta L,p:meta C,t:meta Type>(
+        mem(cons(a,xs),p),fn(Path<C>(p,a))->t,fn(mem(xs,p))->t)->t.
+    forall iempty:fn<i:meta I>(imem(inil,i))->void.
+    forall ihead:fn<a:meta I,ys:meta IL>()->imem(icons(a,ys),a).
+    forall itail:fn<a:meta I,ys:meta IL,i:meta I>(imem(ys,i))->imem(icons(a,ys),i).
+    forall isplit:fn<a:meta I,ys:meta IL,i:meta I,t:meta Type>(
+        imem(icons(a,ys),i),fn(Path<I>(i,a))->t,fn(imem(ys,i))->t)->t.
+    forall no_back:fn<i:meta I>(le(next(i),i))->void.
+    forall read:fn<a:meta Type>(D(a))->B.
+    forall branch:fn<a:meta Type,d:meta D(a),t:meta Type>(
+        fn(a,Path<B>(read(a,d),yes))->t,fn(fn(a)->void,Path<B>(read(a,d),no))->t)->t.
+    forall pos:fn<a:meta Type>(a)->D(a).
+    forall neg:fn<a:meta Type>(fn(a)->void)->D(a).
+    forall same_ids:fn<x:meta IL,y:meta IL>()->D(Path<IL>(x,y)).
+    forall out:fn(C)->O.
+    forall same_out:fn<x:meta O,y:meta O>()->D(Path<O>(x,y)).
+    forall project:fn(IL,O)->V.
+    forall same_proj:fn<x:meta V,y:meta V>()->D(Path<V>(x,y)).
+    forall positions:IL.
+    forall seen:B.
+    forall observation:O.
+    forall active:B.
+    forall decision:O.
+    forall field_only:B.
+    forall wanted:fn(L)->IL.
+    forall initial:Path<IL>(wanted(nil),inil).
+    forall keep:fn<p:meta C,ps:meta L>(
+            fn(Path<B>(seen,yes))->Path<V>(project(positions,out(p)),project(positions,observation)))->
+            Path<IL>(wanted(cons(p,ps)),icons(key(p),wanted(ps))).
+    forall drop:fn<p:meta C,ps:meta L>(
+            fn<z:meta Type>(fn(Path<B>(seen,yes))->Path<V>(project(positions,out(p)),project(positions,observation)))->z)->
+            Path<IL>(wanted(cons(p,ps)),wanted(ps)).
+    forall lo:I.
+    forall ps:L.
+    forall ids:IL.
+    forall canonical:Path<B>(join(ordered(lo,ps),sorted(lo,ids)),yes).
+    (|a:Type| |e:Type| |s:Type|
+    exists d0:D(a). exists g0:D(s).
+    (forall d:D(a). forall g:D(s). (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+        (join(read(a,d),read(s,g)) == yes),(|a:Type| |b:Type| exists x:a. b)(e,s))))(
+    (wanted(ps) == ids),
+    (|a:Type| |b:Type| exists x:a. b)(
+        (forall p:C. mem(ps,p) implies (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+            (exists j:I. exists k:imem(ids,j). j == key(p)),((seen == yes) implies
+                (project(positions,out(p)) == project(positions,observation))))),
+        (forall i:I. imem(ids,i) implies (exists q:C. exists m:mem(ps,q). key(q) == i))),
+    (|a:Type| |b:Type| exists x:a. b)(
+        ((active == yes) implies (|a:Type| |b:Type| exists x:a. b)((seen == yes),
+        (|a:Type| |b:Type| exists x:a. b)((exists p:C. exists m:mem(ps,p). ((seen == yes) implies
+                (project(positions,out(p)) == project(positions,observation)))),
+            (forall p:C. mem(ps,p) implies ((seen == yes) implies
+                (project(positions,out(p)) == project(positions,observation)))
+                implies out(p) == decision)))),
+        ((field_only == yes) implies active == no)))
+proof {
+    intro(key,next,le,rise,trans,yes,no,void,absurd,
+        clash,bits,join,on,off,ordered,sorted,bound,suffix,
+        id_base,front,rest,build,mem,imem,empty,head,tail,
+        split,iempty,ihead,itail,isplit,no_back,read,branch,pos,
+        neg,same_ids,out,same_out,project,same_proj,positions,seen,observation,
+        active,decision,field_only,wanted,initial,keep,drop,lo,ps,
+        ids,canonical);
+
+    // Instantiate the checked theorem in two steps to keep the
+    // application spine within the ordinary native depth limit.
+    have reduction: forall decider:fn<p:meta C,t:meta Type>(
+        fn(fn(Path<B>(seen,yes))->Path<V>(project(positions,out(p)),project(positions,observation)))->t,
+        fn(fn<z:meta Type>(fn(Path<B>(seen,yes))->Path<V>(project(positions,out(p)),project(positions,observation)))->z)->t)->t.
+        forall kept:fn<p:meta C,ps:meta L>(
+            fn(Path<B>(seen,yes))->Path<V>(project(positions,out(p)),project(positions,observation)))->
+            Path<IL>(wanted(cons(p,ps)),icons(key(p),wanted(ps))).
+        forall dropped:fn<p:meta C,ps:meta L>(
+            fn<z:meta Type>(fn(Path<B>(seen,yes))->Path<V>(project(positions,out(p)),project(positions,observation)))->z)->
+            Path<IL>(wanted(cons(p,ps)),wanted(ps)).
+        forall k:I. forall cs:L. forall ix:IL.
+        (ordered(k,cs) == yes) implies (sorted(k,ix) == yes) implies
+        (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)((wanted(cs) == ix),(|a:Type| |b:Type| exists x:a. b)(
+        (forall p:C. mem(cs,p) implies (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+            (exists j:I. exists k:imem(ix,j). j == key(p)),((seen == yes) implies
+                (project(positions,out(p)) == project(positions,observation))))),
+        (forall i:I. imem(ix,i) implies (exists q:C. exists m:mem(cs,q). key(q) == i))))
+        by exact(check_exact(C,L,nil,cons,lists,I,IL,inil,icons,ilists,
+            key,next,le,rise,trans,
+            |i:I| |xs:L| ordered(i,xs) == yes,|i:I| |ys:IL| sorted(i,ys) == yes,
+            bound,suffix,id_base,front,rest,build,mem,imem,void,absurd,
+            empty,head,tail,split,iempty,ihead,itail,isplit,no_back,
+            |p:C| ((seen == yes) implies
+                (project(positions,out(p)) == project(positions,observation))),wanted,initial));
+
+    // Build the compatibility test from tag and projection equality.
+    have choose: forall a:Type. forall t:Type. D(a) implies
+        (a implies t) implies ((a implies void) implies t) implies t
+        by intro(a,t,d,f,g), exact(branch(a,d,t,
+            |p:a| |u:Path<B>(read(a,d),yes)| f(p),
+            |n:fn(a)->void| |u:Path<B>(read(a,d),no)| g(n)));
+    have cannot: (seen == no) implies (seen == yes) implies void
+        by intro(h), rewrite(h), exact(clash);
+    have presence: D(seen == yes)
+        by exact(bits(seen,D(seen == yes),pos((seen == yes)),
+            |k:Path<B>(seen,no)| neg((seen == yes),cannot(k))));
+    have fits: forall p:C. D(((seen == yes) implies
+                (project(positions,out(p)) == project(positions,observation))))
+        by intro(p), exact(combine(void,absurd,D,pos,neg,choose,
+            (seen == yes),(project(positions,out(p)) == project(positions,observation)),presence,
+            same_proj(project(positions,out(p)),project(positions,observation))).1);
+    have decide: forall p:C. forall t:Type. (((seen == yes) implies
+                (project(positions,out(p)) == project(positions,observation))) implies t) implies
+        ((forall z:Type. ((seen == yes) implies
+                (project(positions,out(p)) == project(positions,observation))) implies z) implies t) implies t
+        by intro(p,t,f,g), exact(choose(((seen == yes) implies
+                (project(positions,out(p)) == project(positions,observation))),t,fits(p),f,
+            |n:fn(fn(Path<B>(seen,yes))->Path<V>(project(positions,out(p)),project(positions,observation)))->void|
+                g(|z:Type| |k:fn(Path<B>(seen,yes))->
+                    Path<V>(project(positions,out(p)),project(positions,observation))| absurd(z,n(k)))));
+
+    // Canonicality contains two different order checks.
+    have ordered_rows: (|a:Type| |b:Type| exists x:a. b)((ordered(lo,ps) == yes),(sorted(lo,ids) == yes))
+        by exact(both_true(B,yes,no,void,absurd,clash,bits,join,on,off,
+            ordered(lo,ps),sorted(lo,ids)).0(canonical));
+    have checked_rows: (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)((wanted(ps) == ids),(|a:Type| |b:Type| exists x:a. b)(
+        (forall p:C. mem(ps,p) implies (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+            (exists j:I. exists k:imem(ids,j). j == key(p)),((seen == yes) implies
+                (project(positions,out(p)) == project(positions,observation))))),
+        (forall i:I. imem(ids,i) implies (exists q:C. exists m:mem(ps,q). key(q) == i))))
+        by exact(reduction(decide,keep,drop,
+            lo,ps,ids,ordered_rows.0,ordered_rows.1));
+
+    // Produce actual decisions before eliminating arbitrary decisions.
+    have permitted: D((|a:Type| |b:Type| exists x:a. b)(
+    ((active == yes) implies (|a:Type| |b:Type| exists x:a. b)((seen == yes),
+        (|a:Type| |b:Type| exists x:a. b)((exists p:C. exists m:mem(ps,p). ((seen == yes) implies
+                (project(positions,out(p)) == project(positions,observation)))),
+            (forall p:C. mem(ps,p) implies ((seen == yes) implies
+                (project(positions,out(p)) == project(positions,observation)))
+                implies out(p) == decision)))),
+        ((field_only == yes) implies active == no)))
+        by exact(guard_decision(C,L,nil,cons,lists,mem,void,absurd,empty,head,tail,split,
+            D,pos,neg,choose,B,yes,no,clash,bits,O,out,same_out,
+            seen,active,decision,field_only,ps,|p:C| ((seen == yes) implies
+                (project(positions,out(p)) == project(positions,observation))),fits));
+    exact((same_ids(wanted(ps),ids),(permitted,
+        decision_rule(B,yes,no,void,absurd,clash,bits,join,on,off,D,read,branch,
+            (wanted(ps) == ids),
+            (|a:Type| |b:Type| exists x:a. b)(
+                (forall p:C. mem(ps,p) implies (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+            (exists j:I. exists k:imem(ids,j). j == key(p)),((seen == yes) implies
+                (project(positions,out(p)) == project(positions,observation))))),
+        (forall i:I. imem(ids,i) implies (exists q:C. exists m:mem(ps,q). key(q) == i))),
+            (|a:Type| |b:Type| exists x:a. b)(
+        ((active == yes) implies (|a:Type| |b:Type| exists x:a. b)((seen == yes),
+        (|a:Type| |b:Type| exists x:a. b)((exists p:C. exists m:mem(ps,p). ((seen == yes) implies
+                (project(positions,out(p)) == project(positions,observation)))),
+            (forall p:C. mem(ps,p) implies ((seen == yes) implies
+                (project(positions,out(p)) == project(positions,observation)))
+                implies out(p) == decision)))),
+        ((field_only == yes) implies active == no)),
+            checked_rows))));
+}

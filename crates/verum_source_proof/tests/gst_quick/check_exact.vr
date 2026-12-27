@@ -1,0 +1,123 @@
+// A sorted candidate list fixes the owner of each ID. Filter membership
+// then recovers both clauses of Exact. The converse also needs sorted
+// retained IDs: membership alone cannot exclude repetition or reordering.
+mount gst.strict.strict_order;
+mount gst.asym.strict_asym;
+mount gst.sorted.exact_for_sorted;
+mount gst.member.filter_member;
+mount gst.increasing.wanted_increasing;
+mount gst.ordered.ordered_extensional;
+
+public theorem check_exact(
+    C:Type,
+    L:Type,
+    nil:L,
+    cons:fn(C,L)->L,
+    lists:fn<pred:meta fn(L)->Type>(pred(nil),fn<x:meta C,xs:meta L>(pred(xs))->pred(cons(x,xs)))->fn<xs:meta L>()->pred(xs),
+    I:Type,
+    IL:Type,
+    inil:IL,
+    icons:fn(I,IL)->IL,
+    ilists:fn<pred:meta fn(IL)->Type>(pred(inil),fn<i:meta I,isq:meta IL>(pred(isq))->pred(icons(i,isq)))->fn<isq:meta IL>()->pred(isq)
+):
+    forall key:fn(C)->I.
+    forall next:fn(I)->I.
+    forall le:fn(I,I)->Type.
+    forall rise:fn<i:meta I>()->le(i,next(i)).
+    forall trans:fn<i:meta I,j:meta I,k:meta I>(le(i,j),le(j,k))->le(i,k).
+    forall ordered:fn(I,L)->Type.
+    forall sorted:fn(I,IL)->Type.
+    forall bound:fn<lo:meta I,p:meta C,ps:meta L>(ordered(lo,cons(p,ps)))->le(lo,key(p)).
+    forall suffix:fn<lo:meta I,p:meta C,ps:meta L>(ordered(lo,cons(p,ps)))->ordered(next(key(p)),ps).
+    forall id_base:fn<lo:meta I>()->sorted(lo,inil).
+    forall front:fn<lo:meta I,i:meta I,ys:meta IL>(sorted(lo,icons(i,ys)))->le(lo,i).
+    forall rest:fn<lo:meta I,i:meta I,ys:meta IL>(sorted(lo,icons(i,ys)))->sorted(next(i),ys).
+    forall build:fn<lo:meta I,i:meta I,ys:meta IL>(le(lo,i),sorted(next(i),ys))->sorted(lo,icons(i,ys)).
+    forall mem:fn(L,C)->Type.
+    forall imem:fn(IL,I)->Type.
+    forall void:Type.
+    forall absurd:fn<t:meta Type>(void)->t.
+    forall empty:fn<p:meta C>(mem(nil,p))->void.
+    forall head:fn<a:meta C,xs:meta L>()->mem(cons(a,xs),a).
+    forall tail:fn<a:meta C,xs:meta L,p:meta C>(mem(xs,p))->mem(cons(a,xs),p).
+    forall split:fn<a:meta C,xs:meta L,p:meta C,t:meta Type>(
+        mem(cons(a,xs),p),fn(Path<C>(p,a))->t,fn(mem(xs,p))->t)->t.
+    forall iempty:fn<i:meta I>(imem(inil,i))->void.
+    forall ihead:fn<a:meta I,ys:meta IL>()->imem(icons(a,ys),a).
+    forall itail:fn<a:meta I,ys:meta IL,i:meta I>(imem(ys,i))->imem(icons(a,ys),i).
+    forall isplit:fn<a:meta I,ys:meta IL,i:meta I,t:meta Type>(
+        imem(icons(a,ys),i),fn(Path<I>(i,a))->t,fn(imem(ys,i))->t)->t.
+    forall no_back:fn<i:meta I>(le(next(i),i))->void.
+    forall compatible:fn(C)->Type.
+    forall wanted:fn(L)->IL.
+    forall initial:Path<IL>(wanted(nil),inil).
+    forall decide:fn<p:meta C,t:meta Type>(fn(compatible(p))->t,fn(fn<z:meta Type>(compatible(p))->z)->t)->t.
+    forall keep:fn<p:meta C,ps:meta L>(compatible(p))->Path<IL>(wanted(cons(p,ps)),icons(key(p),wanted(ps))).
+    forall drop:fn<p:meta C,ps:meta L>(fn<z:meta Type>(compatible(p))->z)->Path<IL>(wanted(cons(p,ps)),wanted(ps)).
+    forall lo:I.
+    forall ps:L.
+    forall ids:IL.
+    forall l:ordered(lo,ps).
+    forall r:sorted(lo,ids).
+    (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)((wanted(ps) == ids),(|a:Type| |b:Type| exists x:a. b)(
+        (forall p:C. mem(ps,p) implies (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+            (exists j:I. exists k:imem(ids,j). j == key(p)),compatible(p))),
+        (forall i:I. imem(ids,i) implies (exists q:C. exists m:mem(ps,q). key(q) == i))))
+proof {
+    intro(key,next,le,rise,trans,ordered,sorted,bound,suffix,
+        id_base,front,rest,build,mem,imem,void,absurd,empty,
+        head,tail,split,iempty,ihead,itail,isplit,no_back,compatible,
+        wanted,initial,decide,keep,drop,lo,ps,ids,l,
+        r);
+
+    have asymmetry: forall i:I. forall j:I. le(next(i),j) implies le(next(j),i) implies void
+        by exact(strict_asym(I,next,le,rise,trans,void,no_back));
+    have rows: (|r:Type| |s:Type| exists h:r. s)(
+    (forall a:C. forall xs:L. (exists lo:I. ordered(lo,cons(a,xs))) implies
+        (exists lo:I. ordered(lo,xs))),
+    (forall a:C. forall xs:L. forall p:C. (exists lo:I. ordered(lo,cons(a,xs))) implies
+        mem(xs,p) implies le(next(key(a)),key(p))))
+        by exact(strict_order(C,L,nil,cons,lists,I,key,next,le,rise,trans,
+            ordered,bound,suffix,mem,void,absurd,empty,split));
+    have keys: (|r:Type| |s:Type| exists h:r. s)(
+    (forall a:I. forall xs:IL. (exists lo:I. sorted(lo,icons(a,xs))) implies
+        (exists lo:I. sorted(lo,xs))),
+    (forall a:I. forall xs:IL. forall p:I. (exists lo:I. sorted(lo,icons(a,xs))) implies
+        imem(xs,p) implies le(next(a),p)))
+        by exact(strict_order(I,IL,inil,icons,ilists,I,|i:I| i,next,le,rise,trans,
+            sorted,front,rest,imem,void,absurd,iempty,isplit));
+
+    have bridge: (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)((forall i:I. (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(imem(ids,i),
+        (exists p:C. exists m:mem(ps,p). exists e:Path<I>(key(p),i). compatible(p)))),(|a:Type| |b:Type| exists x:a. b)(
+        (forall p:C. mem(ps,p) implies (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+            (exists j:I. exists k:imem(ids,j). j == key(p)),compatible(p))),
+        (forall i:I. imem(ids,i) implies (exists q:C. exists m:mem(ps,q). key(q) == i))))
+        by exact(exact_for_sorted(C,L,nil,cons,lists,I,key,mem,
+            |xs:L| exists k:I. ordered(k,xs),|a:I| |b:I| le(next(a),b),
+            void,absurd,empty,split,rows.0,rows.1,asymmetry,
+            ps,(lo,l),compatible,|i:I| imem(ids,i)));
+    have filtered: (forall i:I. (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(imem(wanted(ps),i),
+        (exists p:C. exists m:mem(ps,p). exists e:Path<I>(key(p),i). compatible(p))))
+        by intro(i), exact(filter_member(C,L,nil,cons,lists,I,IL,inil,icons,key,mem,imem,
+            void,absurd,empty,head,tail,split,iempty,ihead,itail,isplit,
+            compatible,wanted,initial,decide,keep,drop,i,ps));
+
+    have inc: sorted(lo,wanted(ps))
+        by exact(wanted_increasing(C,L,nil,cons,lists,I,IL,inil,icons,ilists,
+            key,next,le,rise,trans,ordered,sorted,bound,suffix,id_base,front,rest,build,
+            compatible,wanted,initial,decide,keep,drop,ps,lo,l));
+    have same: (wanted(ps) == ids) implies (forall i:I. (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(imem(ids,i),
+        (exists p:C. exists m:mem(ps,p). exists e:Path<I>(key(p),i). compatible(p))))
+        by intro(e), rewrite < e, exact(filtered);
+    have backward: (|a:Type| |b:Type| exists x:a. b)(
+        (forall p:C. mem(ps,p) implies (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+            (exists j:I. exists k:imem(ids,j). j == key(p)),compatible(p))),
+        (forall i:I. imem(ids,i) implies (exists q:C. exists m:mem(ps,q). key(q) == i))) implies wanted(ps) == ids
+        by intro(h), exact(ordered_extensional(I,IL,inil,icons,ilists,imem,
+            |ys:IL| exists k:I. sorted(k,ys),|a:I| |b:I| le(next(a),b),
+            void,absurd,iempty,ihead,itail,isplit,keys.0,keys.1,asymmetry,
+            wanted(ps),ids,(lo,inc),(lo,r),
+            |i:I| |m:imem(wanted(ps),i)| bridge.1(h,i).1(filtered(i).0(m)),
+            |i:I| |m:imem(ids,i)| filtered(i).1(bridge.1(h,i).0(m))));
+    exact((|eq:Path<IL>(wanted(ps),ids)| bridge.0(same(eq)),backward));
+}

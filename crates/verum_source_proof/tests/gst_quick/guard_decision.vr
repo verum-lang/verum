@@ -1,0 +1,82 @@
+// Build the Permitted and field-only decision. A confirmation requires
+// an observation, at least one compatible candidate, and agreement of
+// every compatible output. A field-only event must have no decision.
+mount gst.rows.decide_rows;
+mount gst.combine.combine;
+
+public theorem guard_decision(
+    C:Type, L:Type, nil:L, cons:fn(C,L)->L,
+    lists:fn<pred:meta fn(L)->Type>(pred(nil),fn<x:meta C,xs:meta L>(pred(xs))->pred(cons(x,xs)))->fn<xs:meta L>()->pred(xs),
+    mem:fn(L,C)->Type,
+    void:Type, absurd:fn<t:meta Type>(void)->t,
+    empty:fn<p:meta C>(mem(nil,p))->void,
+    head:fn<a:meta C,xs:meta L>()->mem(cons(a,xs),a),
+    tail:fn<a:meta C,xs:meta L,p:meta C>(mem(xs,p))->mem(cons(a,xs),p),
+    split:fn<a:meta C,xs:meta L,p:meta C,t:meta Type>(
+        mem(cons(a,xs),p),fn(Path<C>(p,a))->t,fn(mem(xs,p))->t)->t,
+
+    D:fn(Type)->Type,
+    pos:fn<a:meta Type>(a)->D(a),
+    neg:fn<a:meta Type>(fn(a)->void)->D(a),
+    cases:fn<a:meta Type,t:meta Type>(D(a),fn(a)->t,fn(fn(a)->void)->t)->t,
+    B:Type, yes:B, no:B, clash:fn(Path<B>(no,yes))->void,
+    bits:fn<x:meta B,t:meta Type>(fn(Path<B>(x,yes))->t,fn(Path<B>(x,no))->t)->t,
+    O:Type, out:fn(C)->O, same_out:fn<x:meta O,y:meta O>()->D(Path<O>(x,y)),
+    seen:B, active:B, decision:O, field_only:B, ps:L,
+    compatible:fn(C)->Type, test:fn<p:meta C>()->D(compatible(p))
+): D((|a:Type| |b:Type| exists x:a. b)(
+    ((active == yes) implies (|a:Type| |b:Type| exists x:a. b)((seen == yes),
+        (|a:Type| |b:Type| exists x:a. b)((exists p:C. exists m:mem(ps,p). compatible(p)),
+            (forall p:C. mem(ps,p) implies compatible(p) implies out(p) == decision)))),
+    ((field_only == yes) implies active == no)))
+proof {
+    have inverse: forall x:B. forall y:B. (x == y) implies y == x
+        by intro(x,y,e), rewrite(e), reflexivity;
+    have disjoint: (yes == no) implies void
+        by intro(e), exact(clash(inverse(yes,no,e)));
+    have one: forall x:B. (x == yes) implies (|a:Type| |b:Type| exists x:a. b)(D(x == yes),D(x == no))
+        by intro(x,k), rewrite(k), exact((pos((yes == yes),@builtin_refl(yes)),
+            neg((yes == no),disjoint)));
+    have zero: forall x:B. (x == no) implies (|a:Type| |b:Type| exists x:a. b)(D(x == yes),D(x == no))
+        by intro(x,k), rewrite(k), exact((neg((no == yes),clash),
+            pos((no == no),@builtin_refl(no))));
+    have flags: forall x:B. (|a:Type| |b:Type| exists x:a. b)(D(x == yes),D(x == no))
+        by intro(x), exact(bits(x,(|a:Type| |b:Type| exists x:a. b)(D(x == yes),D(x == no)),one(x),zero(x)));
+
+    have glue: forall a:Type. forall b:Type. D(a) implies D(b) implies
+        (|a:Type| |b:Type| exists x:a. b)(D((|a:Type| |b:Type| exists x:a. b)(a,b)),D(a implies b))
+        by exact(combine(void,absurd,D,pos,neg,cases));
+    have each: forall p:C. D(compatible(p) implies out(p) == decision)
+        by intro(p), exact(glue(compatible(p),(out(p) == decision),test(p),
+            same_out(out(p),decision)).1);
+    have present: D((exists p:C. exists m:mem(ps,p). compatible(p)))
+        by exact(decide_rows(C,L,nil,cons,lists,mem,void,absurd,empty,head,tail,split,
+            D,pos,neg,cases,compatible,test,ps).0);
+    have agreements: D((forall p:C. mem(ps,p) implies compatible(p) implies out(p) == decision))
+        by exact(decide_rows(C,L,nil,cons,lists,mem,void,absurd,empty,head,tail,split,
+            D,pos,neg,cases,|p:C| compatible(p) implies out(p) == decision,each,ps).1);
+
+    have owners: D((|a:Type| |b:Type| exists x:a. b)((exists p:C. exists m:mem(ps,p). compatible(p)),
+            (forall p:C. mem(ps,p) implies compatible(p) implies out(p) == decision)))
+        by exact(glue((exists p:C. exists m:mem(ps,p). compatible(p)),
+            (forall p:C. mem(ps,p) implies compatible(p) implies out(p) == decision),present,agreements).0);
+    have observation: D((|a:Type| |b:Type| exists x:a. b)((seen == yes),
+        (|a:Type| |b:Type| exists x:a. b)((exists p:C. exists m:mem(ps,p). compatible(p)),
+            (forall p:C. mem(ps,p) implies compatible(p) implies out(p) == decision))))
+        by exact(glue((seen == yes),(|a:Type| |b:Type| exists x:a. b)((exists p:C. exists m:mem(ps,p). compatible(p)),
+            (forall p:C. mem(ps,p) implies compatible(p) implies out(p) == decision)),
+            flags(seen).0,owners).0);
+    have permit: D(((active == yes) implies (|a:Type| |b:Type| exists x:a. b)((seen == yes),
+        (|a:Type| |b:Type| exists x:a. b)((exists p:C. exists m:mem(ps,p). compatible(p)),
+            (forall p:C. mem(ps,p) implies compatible(p) implies out(p) == decision)))))
+        by exact(glue((active == yes),(|a:Type| |b:Type| exists x:a. b)((seen == yes),
+        (|a:Type| |b:Type| exists x:a. b)((exists p:C. exists m:mem(ps,p). compatible(p)),
+            (forall p:C. mem(ps,p) implies compatible(p) implies out(p) == decision))),
+            flags(active).0,observation).1);
+    have field_rule: D(((field_only == yes) implies active == no))
+        by exact(glue((field_only == yes),(active == no),flags(field_only).0,flags(active).1).1);
+    exact(glue(((active == yes) implies (|a:Type| |b:Type| exists x:a. b)((seen == yes),
+        (|a:Type| |b:Type| exists x:a. b)((exists p:C. exists m:mem(ps,p). compatible(p)),
+            (forall p:C. mem(ps,p) implies compatible(p) implies out(p) == decision)))),
+        ((field_only == yes) implies active == no),permit,field_rule).0);
+}

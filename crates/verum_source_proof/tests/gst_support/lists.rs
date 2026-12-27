@@ -9,7 +9,7 @@ use verum_proof::{
 use verum_source_proof::SourceReport;
 
 // The element type I is bound outside the declaration at offset `id`.
-fn list(id: usize) -> Term {
+pub(super) fn list(id: usize) -> Term {
     Term::Data {
         name: "List".into(),
         level: Level::Concrete(0),
@@ -25,7 +25,7 @@ fn list(id: usize) -> Term {
     }
 }
 
-fn nil(id: usize) -> Term {
+pub(super) fn nil(id: usize) -> Term {
     Term::Construct {
         data: Box::new(list(id)),
         constructor: 0,
@@ -33,7 +33,7 @@ fn nil(id: usize) -> Term {
     }
 }
 
-fn cons(id: usize, head: Term, tail: Term) -> Term {
+pub(super) fn cons(id: usize, head: Term, tail: Term) -> Term {
     Term::Construct {
         data: Box::new(list(id)),
         constructor: 1,
@@ -55,6 +55,17 @@ fn recursor(id: usize, body: Term) -> Term {
         ),
     );
     lam(motive, lam(base, lam(step, lam(list(id + 3), body))))
+}
+
+pub(super) fn induction(id: usize) -> Term {
+    recursor(
+        id,
+        Term::Induct {
+            scrutinee: Box::new(Term::var(0)),
+            motive: Box::new(Term::var(3)),
+            cases: vec![Term::var(2), Term::var(1)],
+        },
+    )
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -82,16 +93,12 @@ fn apply(mut term: Term, interfaces: &[&[&str]], implementation: Implementation)
         if names.len() == 4 {
             continue;
         }
-        let body = if implementation == Implementation::AlwaysBase(id) {
-            v(2)
+        let elim = if implementation == Implementation::AlwaysBase(id) {
+            recursor(id, v(2))
         } else {
-            Term::Induct {
-                scrutinee: Box::new(v(0)),
-                motive: Box::new(v(3)),
-                cases: vec![v(2), v(1)],
-            }
+            induction(id)
         };
-        term = app(term, recursor(id, body));
+        term = app(term, elim);
     }
     term
 }

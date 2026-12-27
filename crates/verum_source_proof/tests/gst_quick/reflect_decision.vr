@@ -1,0 +1,21 @@
+// Eliminate a decision through both tagged branches.
+public theorem reflect_decision(
+    B:Type, yes:B, no:B, void:Type, absurd:fn<t:meta Type>(void)->t,
+    clash:fn(Path<B>(no,yes))->void,
+    D:fn(Type)->Type,
+    read:fn<a:meta Type>(D(a))->B,
+    branch:fn<a:meta Type,d:meta D(a),t:meta Type>(
+        fn(a,Path<B>(read(a,d),yes))->t,fn(fn(a)->void,Path<B>(read(a,d),no))->t)->t,
+    a:Type, d:D(a)
+): (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)((read(a,d) == yes),a)
+proof {
+    have disjoint: forall x:B. (x == no) implies (x == yes) implies void
+        by intro(x,k), rewrite(k), exact(clash);
+    have positive: a implies (read(a,d) == yes) implies (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)((read(a,d) == yes),a)
+        by intro(p,e), exact((|u:Path<B>(read(a,d),yes)| p,|q:a| e));
+    have negative: (a implies void) implies (read(a,d) == no) implies (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)((read(a,d) == yes),a)
+        by intro(n,e), exact((
+            |u:Path<B>(read(a,d),yes)| absurd(a,disjoint(read(a,d),e,u)),
+            |p:a| absurd((read(a,d) == yes),n(p))));
+    exact(branch(a,d,(|a:Type| |b:Type| exists f:fn(a)->b. b implies a)((read(a,d) == yes),a),positive,negative));
+}

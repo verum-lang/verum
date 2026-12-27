@@ -3,6 +3,8 @@
 Use a private Cargo target containing debug/verum-proof. The Rust tests own
 the source fixtures and the choice of substitutions. Lean independently checks
 each exported term at both types under the intensional native profile.
+Native Nat/List instances are applications of the source proofs. Compare
+the embedded arguments and domains with the unspecialized judgments too.
 """
 
 import argparse
@@ -28,7 +30,17 @@ TESTS = {
     "exact_for_sorted": "gst_unique_ids",
     "filter_member": "gst_filter_member",
     "wanted_increasing": "gst_increasing",
+    "strict_order": "gst_bounds",
+    "strict_asym": "gst_bounds",
+    "strict_order_nat": "gst_bounds",
+    "strict_asym_nat": "gst_bounds",
+    "check_exact": "gst_quick",
+    "quick_iff": "gst_quick",
+    "anchor_iff": "gst_anchor",
+    "segmented_iff": "gst_anchor",
+    "partition_iff": "gst_partition",
 }
+SPECIALIZATIONS = {"strict_order_nat": "strict_order", "strict_asym_nat": "strict_asym"}
 CASES = ("original", "substitution")
 
 
@@ -36,10 +48,17 @@ def digest(value):
     return sha(encode(value, sort=True))
 
 
+def operands(term, tag, name):
+    require(isinstance(term, dict) and set(term) == {tag}
+            and isinstance(term[tag], list) and len(term[tag]) == 2,
+            f"{name}: expected {tag} in native specialization")
+    return term[tag]
+
+
 def collect(directory):
     files = {path.name for path in directory.iterdir()}
     require(files == {name + ".json" for name in TESTS}, "unexpected transfer file set")
-    vectors, hashes = [], {}
+    vectors, hashes, originals = [], {}, {}
     terms, types = set(), set()
     for name in TESTS:
         path = directory / (name + ".json")
@@ -51,18 +70,22 @@ def collect(directory):
         require(len(raw) <= bound, f"{name}: oversized transfer")
         pair = decode(raw)
         require(isinstance(pair, dict) and set(pair) == set(CASES), f"{name}: invalid pair")
+        originals[name] = pair["original"]
         term = pair["original"]["certificate"]["term"]
+        origin = NATIVE if name in SPECIALIZATIONS else PI
         fingerprint = digest(term)
         require(fingerprint not in terms, f"{name}: repeated proof term")
         terms.add(fingerprint)
         hashes[name] = {"term": fingerprint}
         for case in CASES:
             label = name + "/" + case
+            require(len(encode(pair[case])) <= ADMISSION["max_bytes"],
+                    f"{label}: oversized native judgment")
             statement = pair[case]["statement"]
             # Apart from the full statement and claimed type, the two
             # judgments must be identical, including their proof term.
             certificate = dict(term=term, claimed_type=statement,
-                               metadata=dict(profile=PI, declaration=name))
+                               metadata=dict(profile=origin, declaration=name))
             same(pair[case], dict(profile=NATIVE, statement=statement, certificate=certificate),
                  label + " judgment")
             fingerprint = digest(statement)
@@ -70,6 +93,13 @@ def collect(directory):
             types.add(fingerprint)
             hashes[name][case] = fingerprint
             vectors.append(dict(id=label, profile=NATIVE, term=term, claimed_type=statement))
+    for name, source in SPECIALIZATIONS.items():
+        # (λ proof : source.statement. body) source.term. Lean checks
+        # the complete application, including all arguments in body.
+        function, proof = operands(originals[name]["certificate"]["term"], "App", name)
+        domain, _ = operands(function, "Lam", name)
+        same(proof, originals[source]["certificate"]["term"], f"{name}: source term")
+        same(domain, originals[source]["statement"], f"{name}: source statement")
     return vectors, hashes
 
 

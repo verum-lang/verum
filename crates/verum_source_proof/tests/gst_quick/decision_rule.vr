@@ -1,0 +1,37 @@
+// Replacing one decided proposition by an equivalent one preserves both
+// directions of acceptance. The other decision stays in the conjunction.
+mount gst.both.both_true;
+mount gst.reflect.reflect_decision;
+
+public theorem decision_rule(
+    B:Type, yes:B, no:B, void:Type, absurd:fn<t:meta Type>(void)->t,
+    clash:fn(Path<B>(no,yes))->void,
+    bits:fn<x:meta B,t:meta Type>(fn(Path<B>(x,yes))->t,fn(Path<B>(x,no))->t)->t,
+    join:fn(B,B)->B,
+    on:fn<y:meta B>()->Path<B>(join(yes,y),y),
+    off:fn<y:meta B>()->Path<B>(join(no,y),no),
+    D:fn(Type)->Type,
+    read:fn<a:meta Type>(D(a))->B,
+    branch:fn<a:meta Type,d:meta D(a),t:meta Type>(
+        fn(a,Path<B>(read(a,d),yes))->t,fn(fn(a)->void,Path<B>(read(a,d),no))->t)->t,
+    a:Type, e:Type, s:Type
+): (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(a,e) implies
+    (forall d:D(a). forall g:D(s). (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+        (join(read(a,d),read(s,g)) == yes),(|a:Type| |b:Type| exists x:a. b)(e,s)))
+proof {
+    intro(convert);
+    intro(d,g);
+    have first: (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)((read(a,d) == yes),a)
+        by exact(reflect_decision(B,yes,no,void,absurd,clash,D,read,branch,a,d));
+    have second: (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)((read(s,g) == yes),s)
+        by exact(reflect_decision(B,yes,no,void,absurd,clash,D,read,branch,s,g));
+    have pair: (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+        (join(read(a,d),read(s,g)) == yes),
+        (|a:Type| |b:Type| exists x:a. b)((read(a,d) == yes),(read(s,g) == yes)))
+        by exact(both_true(B,yes,no,void,absurd,clash,bits,join,on,off,read(a,d),read(s,g)));
+    have forward: (join(read(a,d),read(s,g)) == yes) implies (|a:Type| |b:Type| exists x:a. b)(e,s)
+        by intro(h), exact((convert.0(first.0(pair.0(h).0)),second.0(pair.0(h).1)));
+    have backward: (|a:Type| |b:Type| exists x:a. b)(e,s) implies join(read(a,d),read(s,g)) == yes
+        by intro(h), exact(pair.1((first.1(convert.1(h.0)),second.1(h.1))));
+    exact((forward,backward));
+}

@@ -1,0 +1,70 @@
+// Decide existence and universality together, given only a pointwise
+// decision and the list induction and membership rules.
+public theorem decide_rows(
+    C:Type, L:Type, nil:L, cons:fn(C,L)->L,
+    lists:fn<pred:meta fn(L)->Type>(pred(nil),fn<x:meta C,xs:meta L>(pred(xs))->pred(cons(x,xs)))->fn<xs:meta L>()->pred(xs),
+    mem:fn(L,C)->Type,
+    void:Type, absurd:fn<t:meta Type>(void)->t,
+    empty:fn<p:meta C>(mem(nil,p))->void,
+    head:fn<a:meta C,xs:meta L>()->mem(cons(a,xs),a),
+    tail:fn<a:meta C,xs:meta L,p:meta C>(mem(xs,p))->mem(cons(a,xs),p),
+    split:fn<a:meta C,xs:meta L,p:meta C,t:meta Type>(
+        mem(cons(a,xs),p),fn(Path<C>(p,a))->t,fn(mem(xs,p))->t)->t,
+
+    D:fn(Type)->Type,
+    pos:fn<a:meta Type>(a)->D(a),
+    neg:fn<a:meta Type>(fn(a)->void)->D(a),
+    cases:fn<a:meta Type,t:meta Type>(D(a),fn(a)->t,fn(fn(a)->void)->t)->t,
+    pred:fn(C)->Type, choose:fn<p:meta C>()->D(pred(p))
+): forall xs:L. (|a:Type| |b:Type| exists x:a. b)(
+        D((exists p:C. exists m:mem(xs,p). pred(p))),
+        D((forall p:C. mem(xs,p) implies pred(p))))
+proof {
+
+    have transport: forall p:C. forall q:C. (p == q) implies pred(p) implies pred(q)
+        by intro(p,q,e), rewrite(e), intro(k), exact(k);
+    have extend: forall q:C. forall xs:L. (exists p:C. exists m:mem(xs,p). pred(p)) implies D((exists p:C. exists m:mem(cons(q,xs),p). pred(p)))
+        by intro(q,xs,z), exact(pos((exists p:C. exists m:mem(cons(q,xs),p). pred(p)),(z.0,(tail(q,xs,z.0,z.1.0),z.1.1))));
+    have exclude: forall q:C. forall xs:L. ((exists p:C. exists m:mem(xs,p). pred(p)) implies void) implies
+        (pred(q) implies void) implies (exists p:C. exists m:mem(cons(q,xs),p). pred(p)) implies void
+        by intro(q,xs,n,b,z), exact(split(q,xs,z.0,void,z.1.0,
+            |e:Path<C>(z.0,q)| b(transport(z.0,q,e,z.1.1)),
+            |m:mem(xs,z.0)| n((z.0,(m,z.1.1)))));
+    have absent: forall q:C. forall xs:L. ((exists p:C. exists m:mem(xs,p). pred(p)) implies void) implies D((exists p:C. exists m:mem(cons(q,xs),p). pred(p)))
+        by intro(q,xs,n), exact(cases(pred(q),D((exists p:C. exists m:mem(cons(q,xs),p). pred(p))),choose(q),
+            |p:pred(q)| pos((exists p:C. exists m:mem(cons(q,xs),p). pred(p)),(q,(head(q,xs),p))),
+            |b:fn(pred(q))->void| neg((exists p:C. exists m:mem(cons(q,xs),p). pred(p)),exclude(q,xs,n,b))));
+
+    have transport_back: forall p:C. forall q:C. (p == q) implies pred(q) implies pred(p)
+        by intro(p,q,e), rewrite(e), intro(k), exact(k);
+    have prepend: forall q:C. forall xs:L. (forall p:C. mem(xs,p) implies pred(p)) implies D((forall p:C. mem(cons(q,xs),p) implies pred(p)))
+        by intro(q,xs,h), exact(cases(pred(q),D((forall p:C. mem(cons(q,xs),p) implies pred(p))),choose(q),
+            |k:pred(q)| pos((forall p:C. mem(cons(q,xs),p) implies pred(p)),|p:C| |m:mem(cons(q,xs),p)|
+                split(q,xs,p,pred(p),m,
+                    |e:Path<C>(p,q)| transport_back(p,q,e,k),h(p))),
+            |n:fn(pred(q))->void| neg((forall p:C. mem(cons(q,xs),p) implies pred(p)),
+                |f:fn<p:meta C>(mem(cons(q,xs),p))->pred(p)| n(f(q,head(q,xs))))));
+    have refute: forall q:C. forall xs:L. ((forall p:C. mem(xs,p) implies pred(p)) implies void) implies D((forall p:C. mem(cons(q,xs),p) implies pred(p)))
+        by intro(q,xs,n), exact(neg((forall p:C. mem(cons(q,xs),p) implies pred(p)),
+            |f:fn<p:meta C>(mem(cons(q,xs),p))->pred(p)|
+                n(|p:C| |m:mem(xs,p)| f(p,tail(q,xs,p,m)))));
+
+    have impossible: (exists p:C. exists m:mem(nil,p). pred(p)) implies void
+        by intro(z), exact(empty(z.0,z.1.0));
+    have base: (|a:Type| |b:Type| exists x:a. b)(
+        D((exists p:C. exists m:mem(nil,p). pred(p))),
+        D((forall p:C. mem(nil,p) implies pred(p))))
+        by exact((neg((exists p:C. exists m:mem(nil,p). pred(p)),impossible),
+            pos((forall p:C. mem(nil,p) implies pred(p)),|p:C| |m:mem(nil,p)| absurd(pred(p),empty(p,m)))));
+    have step: forall q:C. forall xs:L. (|a:Type| |b:Type| exists x:a. b)(
+        D((exists p:C. exists m:mem(xs,p). pred(p))),
+        D((forall p:C. mem(xs,p) implies pred(p)))) implies (|a:Type| |b:Type| exists x:a. b)(
+        D((exists p:C. exists m:mem(cons(q,xs),p). pred(p))),
+        D((forall p:C. mem(cons(q,xs),p) implies pred(p))))
+        by intro(q,xs,h), exact((
+            cases((exists p:C. exists m:mem(xs,p). pred(p)),D((exists p:C. exists m:mem(cons(q,xs),p). pred(p))),h.0,extend(q,xs),absent(q,xs)),
+            cases((forall p:C. mem(xs,p) implies pred(p)),D((forall p:C. mem(cons(q,xs),p) implies pred(p))),h.1,prepend(q,xs),refute(q,xs))));
+    exact(lists(|xs:L| (|a:Type| |b:Type| exists x:a. b)(
+        D((exists p:C. exists m:mem(xs,p). pred(p))),
+        D((forall p:C. mem(xs,p) implies pred(p)))),base,step));
+}

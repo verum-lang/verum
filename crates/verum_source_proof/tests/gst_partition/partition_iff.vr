@@ -1,0 +1,22 @@
+// K(j) contains exactly the admissible local slots of block j. Coverage
+// supplies the slot and the equation identifying its global owner.
+public theorem partition_iff(
+    Owner:Type, J:Type, K:fn(J)->Type,
+    owner:fn<j:meta J>(K(j))->Owner, P:fn(Owner)->Type
+): (forall o:Owner. exists j:J. exists k:K(j). owner(j,k) == o) implies
+    (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+        (forall o:Owner. P(o)),
+        (forall j:J. forall k:K(j). P(owner(j,k))))
+proof {
+    intro(cover);
+    have transfer: forall x:Owner. forall y:Owner. (x == y) implies P(x) implies P(y)
+        by intro(x,y,e,h), rewrite < e, exact(h);
+    have forward: (forall o:Owner. P(o)) implies
+        (forall j:J. forall k:K(j). P(owner(j,k)))
+        by intro(all,j,k), exact(all(owner(j,k)));
+    have backward: (forall j:J. forall k:K(j). P(owner(j,k))) implies
+        (forall o:Owner. P(o))
+        by intro(rows,o), exact(transfer(owner(cover(o).0,cover(o).1.0),o,
+            cover(o).1.1,rows(cover(o).0,cover(o).1.0)));
+    exact((forward,backward));
+}

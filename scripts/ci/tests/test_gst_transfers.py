@@ -25,7 +25,9 @@ with patch.dict(sys.modules, {"check_replay": wire}):
 
 NAMES = ("exact_membership", "compose_descents", "no_common_source",
          "connected_coherence", "issued_sender", "ordered_extensional",
-         "unique_ids", "exact_for_sorted", "filter_member", "wanted_increasing")
+         "unique_ids", "exact_for_sorted", "filter_member", "wanted_increasing",
+         "strict_order", "strict_asym", "strict_order_nat", "strict_asym_nat",
+         "check_exact", "quick_iff", "anchor_iff", "segmented_iff", "partition_iff")
 
 
 def exports():
@@ -33,10 +35,15 @@ def exports():
     for level, name in enumerate(NAMES):
         universe = {"Universe": {"Concrete": level}}
         term = {"Lam": [universe, {"Var": 0}]}
+        profile = wire.PI
+        if name.endswith("_nat"):
+            profile = wire.NATIVE
+            source = pairs[name.removesuffix("_nat")]["original"]
+            term = {"App": [{"Lam": [source["statement"], term]}, source["certificate"]["term"]]}
         pairs[name] = {}
         for index, case in enumerate(("original", "substitution")):
             statement = {"Pi": [universe, {"Universe": {"Concrete": level + index}}]}
-            certificate = dict(metadata=dict(declaration=name, profile=wire.PI),
+            certificate = dict(metadata=dict(declaration=name, profile=profile),
                                term=deepcopy(term), claimed_type=deepcopy(statement))
             pairs[name][case] = dict(profile=wire.NATIVE, statement=statement,
                                      certificate=certificate)
@@ -82,7 +89,7 @@ class TransferTests(unittest.TestCase):
                 "--test", "gst_quantifiers", "--test", "gst_analysis_boundary",
                 "--test", "gst_transitions", "--test", "gst_ordered",
                 "--test", "gst_unique_ids", "--test", "gst_filter_member",
-                "--test", "gst_increasing",
+                "--test", "gst_increasing", "--test", "gst_bounds", "--test", "gst_quick", "--test", "gst_anchor", "--test", "gst_partition",
                 "--", "--test-threads=1"])
             self.assertEqual(env["CARGO_TARGET_DIR"], str(target))
             self.assertEqual(env["VERUM_NATIVE_WORKER"], str(native))
@@ -139,6 +146,41 @@ class TransferTests(unittest.TestCase):
         write(self.root, pairs)
         with self.assertRaisesRegex(ValueError, "repeated statement"):
             gate.collect(self.root)
+
+    def test_one_native_judgment_cannot_borrow_the_other_budget(self):
+        pairs = exports()
+        row = pairs["quick_iff"]["original"]
+        row["statement"] = row["certificate"]["claimed_type"] = {
+            "Universe": {"Var": "x" * (wire.ADMISSION["max_bytes"] // 2)}}
+        write(self.root, pairs)
+        with self.assertRaisesRegex(ValueError, "quick_iff/original: oversized native judgment"):
+            gate.collect(self.root)
+
+    def test_native_specializations_use_the_same_full_source_proof_and_type(self):
+        for name, other in (("strict_order_nat", "strict_asym"), ("strict_asym_nat", "strict_order")):
+            for edit in ("term", "domain", "profile", "app", "lambda"):
+                pairs = exports()
+                # Tamper identically in both halves. Comparing them only to
+                # one another cannot detect this change of dependency.
+                for row in pairs[name].values():
+                    cert = row["certificate"]
+                    app = cert["term"]["App"]
+                    if edit == "term":
+                        app[1] = pairs[other]["original"]["certificate"]["term"]
+                    elif edit == "domain":
+                        app[0]["Lam"][0] = pairs[other]["original"]["statement"]
+                    elif edit == "profile":
+                        cert["metadata"]["profile"] = wire.PI
+                    elif edit == "app":
+                        app.append({"Var": 1})
+                    else:
+                        app[0]["Pi"] = app[0].pop("Lam")
+                write(self.root, pairs)
+                with (self.subTest(name=name, edit=edit),
+                      patch.object(subprocess, "check_output") as lean,
+                      self.assertRaisesRegex(ValueError, name)):
+                    gate.replay("checker", self.root)
+                lean.assert_not_called()
 
     def test_failed_cargo_run_cannot_pass_on_preexisting_files(self):
         native = self.root / "debug" / "verum-proof"
