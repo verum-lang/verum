@@ -10,13 +10,14 @@ use verum_ast::{
 };
 use verum_fast_parser::Parser;
 use verum_vbc::{
-    codegen::{CodegenConfig, VbcCodegen},
+    codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen},
     interpreter::Interpreter,
     Value,
 };
 
 const SOURCE: &str = r#"
 module tcp_bytes;
+mount core.base.result.Result;
 type FileDesc is (Int);
 type TcpStream is { fd: FileDesc };
 type OSError is { code: Int };
@@ -47,7 +48,10 @@ fn write_probe(fd: Int) -> Int {
     bytes.push(37_u8);
     let mut offset = 1;
     while offset < bytes.len() - 1 {
-        let n = stream.write(&bytes[offset..bytes.len() - 1]).unwrap();
+        let n = match stream.write(&bytes[offset..bytes.len() - 1]) {
+            Result.Ok(count) => count,
+            Result.Err(_) => panic("unexpected socket error"),
+        };
         assert(n > 0 && n <= bytes.len() - 1 - offset);
         offset = offset + n;
     }
@@ -60,7 +64,10 @@ fn read_probe(fd: Int) -> Int {
     while i < 10005 { bytes.push(37_u8); i = i + 1; }
     let mut offset = 1;
     while offset < bytes.len() - 1 {
-        let n = stream.read(&mut bytes[offset..bytes.len() - 1]).unwrap();
+        let n = match stream.read(&mut bytes[offset..bytes.len() - 1]) {
+            Result.Ok(count) => count,
+            Result.Err(_) => panic("unexpected socket error"),
+        };
         if n == 0 { break; }
         assert(n > 0 && n <= bytes.len() - 1 - offset);
         offset = offset + n;
@@ -79,7 +86,10 @@ fn packed_probe(fd: Int) -> Int {
     bytes[1] = 37; bytes[2] = 37; bytes[3] = 37;
     let mut offset = 1;
     while offset < 4 {
-        let n = stream.read(&mut bytes[offset..4]).unwrap();
+        let n = match stream.read(&mut bytes[offset..4]) {
+            Result.Ok(count) => count,
+            Result.Err(_) => panic("unexpected socket error"),
+        };
         assert(n > 0 && n <= 4 - offset);
         offset = offset + n;
     }
@@ -100,16 +110,27 @@ fn module() -> verum_vbc::module::VbcModule {
     };
     let source = format!(
         r#"{SOURCE}
+        const MSG_DONTWAIT: Int = {};
         @ffi("{library}") extern {{
             @link_name("send") fn socket_send(fd: Int32, buf: &unsafe Byte, count: Int, flags: Int32) -> Int;
             @link_name("recv") fn socket_recv(fd: Int32, buf: &unsafe Byte, count: Int, flags: Int32) -> Int;
-        }}"#
+        }}"#,
+        libc::MSG_DONTWAIT,
     );
     let mut ast = Parser::new(&source).parse_module().unwrap();
     let mut tcp = Parser::new(include_str!("../../../core/net/tcp.vr"))
         .parse_module()
         .unwrap();
+    // The protocol methods delegate to the same staging helpers as the
+    // other transports. Keep those bodies intact down to the socket ABI.
+    let staging = [
+        "tcp_read_staged",
+        "tcp_read_staged_flags",
+        "tcp_write_staged",
+        "tcp_write_staged_flags",
+    ];
     tcp.items.retain_mut(|item| match &mut item.kind {
+        ItemKind::Function(function) => staging.contains(&function.name.as_str()),
         ItemKind::Impl(decl) if matches!(&decl.kind, ImplKind::Protocol { protocol, .. }
             if protocol.as_ident().is_some_and(|name| name.name == "Read" || name.name == "Write")) => {
             decl.items.retain(|item| matches!(&item.kind, ImplItemKind::Function(function)
@@ -119,14 +140,35 @@ fn module() -> verum_vbc::module::VbcModule {
         _ => false,
     });
     assert_eq!(
-        tcp.items.len(),
+        tcp.items
+            .iter()
+            .filter(|item| matches!(&item.kind, ItemKind::Impl(_)))
+            .count(),
         2,
         "both actual synchronous protocol implementations"
     );
+    assert_eq!(tcp.items.len(), 2 + staging.len(), "TCP staging helpers");
     ast.items.extend(tcp.items);
-    VbcCodegen::with_config(CodegenConfig::new("tcp_bytes"))
-        .compile_module(&ast)
-        .unwrap()
+
+    // Both the syscall and the stream construct Result, with distinct
+    // error payloads. Resolve the actual owner before compiling either.
+    let mut result = Parser::new(include_str!("../../../core/base/result.vr"))
+        .parse_module()
+        .expect("production Result grammar");
+    result.items.retain(|item| match &item.kind {
+        ItemKind::Module(decl) => decl.items.is_none(),
+        ItemKind::Type(decl) => decl.name.as_str() == "Result",
+        _ => false,
+    });
+    let units = [&result, &ast];
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new("tcp_bytes"));
+    codegen.initialize();
+    codegen.collect_unit_declarations(&units).unwrap();
+    codegen.resolve_pending_imports();
+    codegen
+        .compile_unit_items(&units, ItemFailurePolicy::Strict)
+        .unwrap();
+    codegen.finalize_module().unwrap()
 }
 
 fn run(module: verum_vbc::module::VbcModule, name: &str, socket: &UnixStream) -> i64 {
