@@ -231,33 +231,27 @@ public type Text is {
 /// scratch on a mismatch.
 ///
 
-/// O(m) time + space where `m = pattern.len()`. Building the table
-/// once and reusing it across repeated searches (as `replace` does)
-/// gives the search loop an amortised O(n + km) cost — linear in the
-/// haystack length plus pattern-length per match — versus the naive
-/// O(n·m) nested-loop scan.
+/// Empty and single-byte searches have no fallback transitions and
+/// never need table storage. For longer patterns, each entry depends
+/// only on earlier entries, so append the final values in one pass.
 fn kmp_failure_table(pattern: &[Byte]) -> List<Int> {
     let plen = pattern.len();
     let mut table: List<Int> = List.new();
-    let mut idx = 0;
-    while idx < plen {
-        table.push(0);
-        idx = idx + 1;
-    }
     if plen <= 1 {
         return table;
     }
+    table.push(0);
     let mut k = 0;
     let mut j = 1;
     while j < plen {
         if pattern[j] == pattern[k] {
             k = k + 1;
-            table[j] = k;
+            table.push(k);
             j = j + 1;
         } else if k > 0 {
             k = table[k - 1];
         } else {
-            table[j] = 0;
+            table.push(0);
             j = j + 1;
         }
     }
@@ -280,10 +274,18 @@ fn kmp_find(haystack: &[Byte], pattern: &[Byte], table: &List<Int>, start: Int) 
     if plen == 0 {
         return start;
     }
-    if start < 0 || start > hlen {
+    if start < 0 || start > hlen || plen > hlen - start {
         return -1;
     }
     let mut i = start;
+    if plen == 1 {
+        let byte = pattern[0];
+        while i < hlen {
+            if haystack[i] == byte { return i; }
+            i = i + 1;
+        }
+        return -1;
+    }
     let mut j = 0;
     while i < hlen {
         if haystack[i] == pattern[j] {
@@ -802,13 +804,12 @@ implement Text {
 
     /// Check if starts with prefix.
     public pure fn starts_with(&self, prefix: &Text) -> Bool {
+        let plen = prefix.len();
+        if plen == 0 { return true; }
+        if plen > self.len() { return false; }
         let self_bytes = self.as_bytes();
         let prefix_bytes = prefix.as_bytes();
-        let plen = prefix_bytes.len();
-
-        if plen > self_bytes.len() {
-            return false;
-        }
+        if plen == 1 { return self_bytes[0] == prefix_bytes[0]; }
 
         let mut i = 0;
         while i < plen {
@@ -822,15 +823,14 @@ implement Text {
 
     /// Check if ends with suffix.
     public pure fn ends_with(&self, suffix: &Text) -> Bool {
+        let slen = suffix.len();
+        if slen == 0 { return true; }
+        let len = self.len();
+        if slen > len { return false; }
         let self_bytes = self.as_bytes();
         let suffix_bytes = suffix.as_bytes();
-        let slen = suffix_bytes.len();
-
-        if slen > self_bytes.len() {
-            return false;
-        }
-
-        let offset = self_bytes.len() - slen;
+        let offset = len - slen;
+        if slen == 1 { return self_bytes[offset] == suffix_bytes[0]; }
         let mut i = 0;
         while i < slen {
             if self_bytes[offset + i] != suffix_bytes[i] {
@@ -938,6 +938,15 @@ implement Text {
             return Maybe.Some(hlen);
         }
         if nlen > hlen {
+            return Maybe.None;
+        }
+        if nlen == 1 {
+            let byte = needle_bytes[0];
+            let mut pos = hlen;
+            while pos > 0 {
+                pos = pos - 1;
+                if self_bytes[pos] == byte { return Maybe.Some(pos); }
+            }
             return Maybe.None;
         }
 
@@ -1222,52 +1231,22 @@ implement Text {
 
     /// Trim whitespace from both ends.
     public fn trim(&self) -> Text {
-        self.trim_start().trim_end()
+        let bytes = self.as_bytes();
+        let start = trim_start_index(bytes);
+        let end = trim_end_index(bytes, start);
+        self.slice(start, end)
     }
 
     /// Trim whitespace from start.
     public fn trim_start(&self) -> Text {
         let bytes = self.as_bytes();
-        let blen = bytes.len();
-        let mut i = 0;
-        while i < blen {
-            let b = bytes[i];
-            // ASCII whitespace: space(32), tab(9), newline(10), carriage-return(13), form-feed(12)
-            if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 {
-                i = i + 1;
-            } else {
-                return self.slice(i, blen);
-            }
-        }
-        Text.new()
+        self.slice(trim_start_index(bytes), bytes.len())
     }
 
     /// Trim whitespace from end.
     public fn trim_end(&self) -> Text {
         let bytes = self.as_bytes();
-        let mut end = bytes.len();
-        // Walk backwards through bytes, finding last non-whitespace character
-        let mut i = bytes.len();
-        while i > 0 {
-            i = utf8_scalar_start(bytes, i - 1);
-            // Now i is at a character boundary - decode the character
-            match self.char_at(i) {
-                Maybe.Some(ch) => {
-                    if !ch.is_whitespace() {
-                        end = i + ch.len_utf8();
-                        break;
-                    }
-                }
-                Maybe.None => {
-                    break;
-                }
-            }
-            if i == 0 {
-                // All characters are whitespace
-                end = 0;
-            }
-        }
-        self.slice(0, end)
+        self.slice(0, trim_end_index(bytes, 0))
     }
 
     /// Replace every occurrence of `pattern` with `replacement`.
@@ -1283,10 +1262,9 @@ implement Text {
         }
     }
 
-    /// Split by separator.
-    /// Split by separator. Linear-time via KMP — pre-fix the inner
-    /// search was O(n·m) per separator hit, so a 1MB log split on
-    /// "==" with 1k separators was 10^9+ byte comparisons.
+    /// Split into owned pieces, preserving empty fields. Single-byte
+    /// separators are ASCII and never match inside another UTF-8 scalar.
+    /// Longer separators share one KMP table across all matches.
     public fn split(&self, sep: &Text) -> List<Text> {
         let mut res = List.new();
         let bytes = self.as_bytes();
@@ -1298,9 +1276,25 @@ implement Text {
             res.push(self.clone());
             return res;
         }
-
-        let table = kmp_failure_table(sep_bytes);
         let mut start = 0;
+        if slen == 1 {
+            let delimiter = sep_bytes[0];
+            let mut i = 0;
+            while i < blen {
+                if bytes[i] == delimiter {
+                    res.push(self.slice(start, i));
+                    start = i + 1;
+                }
+                i = i + 1;
+            }
+            res.push(self.slice(start, blen));
+            return res;
+        }
+        if slen > blen {
+            res.push(self.slice(0, blen));
+            return res;
+        }
+        let table = kmp_failure_table(sep_bytes);
         while start <= blen {
             let found_at = kmp_find(bytes, sep_bytes, &table, start);
             if found_at < 0 {
@@ -2359,8 +2353,17 @@ implement Text {
         if plen > blen {
             return 0;
         }
-        let table = kmp_failure_table(pat_bytes);
         let mut count = 0;
+        if plen == 1 {
+            let byte = pat_bytes[0];
+            let mut i = 0;
+            while i < blen {
+                if bytes[i] == byte { count = count + 1; }
+                i = i + 1;
+            }
+            return count;
+        }
+        let table = kmp_failure_table(pat_bytes);
         let mut start = 0;
         while start <= blen {
             let found_at = kmp_find(bytes, pat_bytes, &table, start);
@@ -4164,6 +4167,32 @@ implement Eq for Utf16Error {}
 fn is_utf8_char_boundary(byte: Byte) -> Bool {
     // UTF-8 continuation bytes are 10xxxxxx
     (byte as Int) & 0xC0 != 0x80
+}
+
+// Preserve the leading ASCII set and trailing Char predicate of
+// trim_start().trim_end(), without materializing an intermediate Text.
+fn trim_start_index(bytes: &[Byte]) -> Int {
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        if b != 32 && b != 9 && b != 10 && b != 13 && b != 12 { break; }
+        i = i + 1;
+    }
+    i
+}
+
+fn trim_end_index(bytes: &[Byte], start: Int) -> Int {
+    let mut end = bytes.len();
+    while end > start {
+        let last = bytes[end - 1];
+        if last > 32 && last < 128 { break; }
+        let i = utf8_scalar_start(bytes, end - 1);
+        let ch: Char = intrinsic_utf8_decode_char(bytes, i) as Char;
+        if !ch.is_whitespace() { break; }
+        end = i;
+    }
+    end
 }
 
 /// First byte of the scalar containing `index`, an existing byte of valid UTF-8.

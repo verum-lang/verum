@@ -1,0 +1,91 @@
+mount core.prelude.*;
+
+@test
+fn byte_delimiters() {
+    let nul = "猫\0λ\0".split(&"\0");
+    assert_eq(nul.len(), 3);
+    assert_eq(nul[0], "猫");
+    assert_eq(nul[1], "λ");
+    assert_eq(nul[2], "");
+    assert_eq("猫\0λ\0".find(&"\0").unwrap(), 3);
+    assert_eq("猫\0λ\0".rfind(&"\0").unwrap(), 6);
+    let fields = "/é//猫/".split(&"/");
+    assert_eq(fields.len(), 5);
+    assert_eq(fields[0], "");
+    assert_eq(fields[1], "é");
+    assert_eq(fields[2], "");
+    assert_eq(fields[3], "猫");
+    assert_eq(fields[4], "");
+    assert_eq("é/猫/".find(&"/").unwrap(), 2);
+    assert_eq("é/猫/".rfind(&"/").unwrap(), 6);
+    assert_eq("é/猫/".count_matches(&"/"), 2);
+    assert("é/猫/".contains(&"/"));
+    assert(!"é猫".contains(&"/"));
+    assert("é猫".rfind(&"/").is_none());
+    assert_eq("é/猫/".replace(&"/", &"::"), "é::猫::");
+}
+
+@test
+fn empty_and_long_patterns() {
+    let empty = "".split(&",");
+    assert_eq(empty.len(), 1);
+    assert_eq(empty[0], "");
+    let no_separator = "ж".split(&"");
+    assert_eq(no_separator.len(), 1);
+    assert_eq(no_separator[0], "ж");
+    let too_long = "ж".split(&"жa");
+    assert_eq(too_long.len(), 1);
+    assert_eq(too_long[0], "ж");
+    assert(!"ж".is_char_boundary(-1));
+    assert(!"ж".is_char_boundary(1));
+    assert(!"ж".is_char_boundary(3));
+    assert_eq("ж".find(&"").unwrap(), 0);
+    assert_eq("ж".rfind(&"").unwrap(), 2);
+    assert_eq("ж".count_matches(&""), 2);
+    assert("ж".starts_with(&""));
+    assert("ж".ends_with(&""));
+    assert(!"ж".starts_with(&"жa"));
+    assert(!"ж".ends_with(&"aж"));
+}
+
+@test
+fn overlapping_and_multibyte_patterns() {
+    assert_eq("abababaca".find(&"ababaca").unwrap(), 2);
+    assert("abababac".find(&"ababaca").is_none());
+    assert_eq("aaaaa".rfind(&"aa").unwrap(), 3);
+    assert_eq("aaaaa".count_matches(&"aa"), 2);
+    let overlap = "aaaaa".split(&"aa");
+    assert_eq(overlap.len(), 3);
+    assert_eq(overlap[2], "a");
+
+    let mut source = Text.with_capacity(96);
+    source.push_str(&"猫猫abcdefghijklmnopqrstuvwxyz猫猫猫猫λ");
+    let pieces = source.split(&"猫猫");
+    source.clear();
+    source.push_str(&"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+    assert_eq(pieces.len(), 4);
+    assert_eq(pieces[0], "");
+    assert_eq(pieces[1], "abcdefghijklmnopqrstuvwxyz");
+    assert_eq(pieces[2], "");
+    assert_eq(pieces[3], "λ");
+}
+
+@test
+fn text_edges() {
+    // Leading whitespace is ASCII-only. Trailing whitespace includes U+3000.
+    assert_eq(" \u{3000}猫\u{3000} ".trim(), "\u{3000}猫");
+    assert("/猫/".starts_with(&"/"));
+    assert("/猫/".ends_with(&"/"));
+    assert(!"/猫/".starts_with(&"."));
+    assert(!"/猫/".ends_with(&"."));
+    assert("猫/λ".starts_with(&"猫"));
+    assert("猫/λ".ends_with(&"λ"));
+    assert_eq("".trim(), "");
+    assert_eq(" \t\r\n".trim(), "");
+    assert_eq("\t é/猫 \r\n".trim(), "é/猫");
+    assert_eq("  éλ ".trim_start(), "éλ ");
+    assert_eq("  éλ ".trim_end(), "  éλ");
+    let text = "  λ猫　 ";
+    assert_eq(text.trim(), "λ猫");
+    assert_eq(text.trim(), text.trim_start().trim_end());
+}
