@@ -263,7 +263,7 @@ implement PanicReport {
         out = out + f"  panic: {self.info.message()}";
         match self.info.location() {
             Maybe.Some(loc) => {
-                out = out + f"\n  at: {loc}";
+                out = out + f"\n  at: {loc.file}:{loc.line}:{loc.column}";
             }
             Maybe.None => {}
         }

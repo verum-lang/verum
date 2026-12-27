@@ -31,7 +31,7 @@ implement Resource {
 
     /// Convenience — single (service.name, service.version) pair which
     /// is by far the most common resource shape.
-    public fn service(name: &Text, version: &Text) -> Resource {
+    public fn service(@noescape name: &Text, @noescape version: &Text) -> Resource {
         let mut attrs = AttributeSet.new();
         let _ = attrs.set("service.name", AttributeValue.Text(name.clone()));
         let _ = attrs.set("service.version", AttributeValue.Text(version.clone()));

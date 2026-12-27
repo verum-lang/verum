@@ -36,11 +36,11 @@ mount core.tracing.span.{Span};
 public type Tracer is protocol {
     fn start_span(
         &self,
-        name: &Text,
+        @noescape name: &Text,
         kind: SpanKind,
         attributes: AttributeSet,
         links: List<SpanLink>,
-        parent: &SpanContext,
+        @noescape parent: &SpanContext,
     ) -> Span;
 
     fn instrumentation_scope(&self) -> &Text;
@@ -67,7 +67,7 @@ implement NoopTracer {
 
     /// Uniquely-named workers so handle dispatch resolves on any
     /// receiver-tracking tier.
-    public fn noop_start_span(&self, parent: &SpanContext) -> Span {
+    public fn noop_start_span(&self, @noescape parent: &SpanContext) -> Span {
         // Per OTel API: a no-op tracer still propagates a valid parent
         // context so downstream hops keep their traceparent.
         if parent.is_valid() {
@@ -84,11 +84,11 @@ implement NoopTracer {
 implement Tracer for NoopTracer {
     fn start_span(
         &self,
-        _name: &Text,
+        @noescape _name: &Text,
         _kind: SpanKind,
         _attributes: AttributeSet,
         _links: List<SpanLink>,
-        parent: &SpanContext,
+        @noescape parent: &SpanContext,
     ) -> Span {
         // Per OTel API: a no-op tracer still propagates a valid parent
         // context so downstream hops keep their traceparent.
@@ -137,11 +137,11 @@ implement SdkTracer {
 
     public fn start_span(
         &self,
-        name: &Text,
+        @noescape name: &Text,
         kind: SpanKind,
         attributes: AttributeSet,
         links: List<SpanLink>,
-        parent: &SpanContext,
+        @noescape parent: &SpanContext,
     ) -> Span {
         self.start_owned_span(name.clone(), kind, attributes, links, parent.clone())
     }
@@ -207,13 +207,13 @@ implement SdkTracer {
     /// receiver-tracking tier.
     public fn sdk_start_span(
         &self,
-        name: &Text,
+        @noescape name: &Text,
         kind: SpanKind,
         attributes: AttributeSet,
         links: List<SpanLink>,
-        parent: &SpanContext,
+        @noescape parent: &SpanContext,
     ) -> Span {
-        self.start_span(name, kind, attributes, links, parent)
+        self.start_owned_span(name.clone(), kind, attributes, links, parent.clone())
     }
 
     public fn sdk_scope_text(&self) -> Text { self.scope.clone() }
@@ -231,15 +231,17 @@ public type TracerHandle is
 implement TracerHandle {
     public fn start_span(
         &self,
-        name: &Text,
+        @noescape name: &Text,
         kind: SpanKind,
         attributes: AttributeSet,
         links: List<SpanLink>,
-        parent: &SpanContext,
+        @noescape parent: &SpanContext,
     ) -> Span {
+        let owned_name = name.clone();
+        let owned_parent = parent.clone();
         match self {
-            TracerHandle.ThSdk(t) => t.sdk_start_span(name, kind, attributes, links, parent),
-            TracerHandle.ThNoop(t) => t.noop_start_span(parent),
+            TracerHandle.ThSdk(t) => t.start_owned_span(owned_name, kind, attributes, links, owned_parent),
+            TracerHandle.ThNoop(t) => t.noop_start_span(&owned_parent),
         }
     }
 
@@ -309,7 +311,7 @@ implement TracerProvider {
     /// Obtain a tracer for the given instrumentation scope. Each call
     /// constructs a fresh handle over the provider's shared pipeline —
     /// resolve tracers once per component at startup, not per request.
-    public fn tracer(&self, name: &Text, version: &Text) -> TracerHandle {
+    public fn tracer(&self, @noescape name: &Text, @noescape version: &Text) -> TracerHandle {
         self.tracer_for_scope(name.clone(), version.clone())
     }
 
@@ -464,7 +466,7 @@ fn installed_provider() -> Maybe<Shared<TracerProvider>> {
 }
 
 /// Shorthand — `get_tracer(name, version)` = `global_tracer_provider().tracer(...)`.
-public fn get_tracer(name: &Text, version: &Text) -> TracerHandle {
+public fn get_tracer(@noescape name: &Text, @noescape version: &Text) -> TracerHandle {
     tracer_for_scope(name.clone(), version.clone())
 }
 
