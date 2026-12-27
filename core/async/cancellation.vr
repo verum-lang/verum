@@ -173,7 +173,7 @@ implement Eq for CancelReason {}
 // -----------------------------------------------------------------------------
 
 public type CancellationError is {
-    reason: CancelReason,
+    public reason: CancelReason,
 };
 
 implement CancellationError {
