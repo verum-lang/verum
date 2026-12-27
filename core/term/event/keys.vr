@@ -127,7 +127,7 @@ implement KeyCode {
 /// Keyboard modifiers as a bitfield.
 /// Can be combined with union() and tested with contains().
 public type Modifiers is {
-    bits: UInt8,
+    public bits: UInt8,
 };
 
 implement Modifiers {

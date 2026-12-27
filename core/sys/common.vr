@@ -465,7 +465,7 @@ implement MemProt {
     public const READ_WRITE_EXEC: MemProt = MemProt { read: true, write: true, exec: true };
 
     /// Convert to Unix PROT_* flags.
-    pub(in core.sys) fn to_unix_flags(&self) -> Int {
+    public fn to_unix_flags(&self) -> Int {
         let mut flags = 0;
         if self.read { flags = flags | 1; }   // PROT_READ
         if self.write { flags = flags | 2; }  // PROT_WRITE
@@ -540,7 +540,7 @@ implement MapFlags {
     };
 
     /// Convert to Unix MAP_* flags.
-    pub(in core.sys) fn to_unix_flags(&self) -> Int {
+    public fn to_unix_flags(&self) -> Int {
         let mut flags = 0;
         if self.shared { flags = flags | 0x01; }        // MAP_SHARED
         if self.is_private { flags = flags | 0x02; }    // MAP_PRIVATE
@@ -565,7 +565,7 @@ public type SysMemoryOrdering is Relaxed | Acquire | Release | AcqRel | SeqCst;
 
 implement SysMemoryOrdering {
     /// Convert to VBC opcode encoding.
-    fn to_opcode(&self) -> Int {
+    public fn to_opcode(&self) -> Int {
         match self {
             SysMemoryOrdering.Relaxed => 0,
             SysMemoryOrdering.Acquire => 1,

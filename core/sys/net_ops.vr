@@ -164,7 +164,7 @@ implement RawTcpListener {
 
 /// A UDP socket.
 public type RawUdpSocket is {
-    fd: Int,
+    public fd: Int,
 };
 
 implement RawUdpSocket {

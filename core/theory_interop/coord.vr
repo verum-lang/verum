@@ -107,8 +107,8 @@ public fn verdict_admits(v: TranslationVerdict) -> Bool {
 
 @derive(Clone)
 public type Ordinal is {
-    omega_coefficient: Int,   // 0 ⇒ finite; 1 ⇒ ω; 2 ⇒ ω·2; …
-    finite_offset:     Int,   // additive remainder
+    public omega_coefficient: Int,   // 0 ⇒ finite; 1 ⇒ ω; 2 ⇒ ω·2; …
+    public finite_offset:     Int,   // additive remainder
 };
 
 public fn ord_zero() -> Ordinal {
