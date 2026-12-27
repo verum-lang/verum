@@ -737,6 +737,11 @@ pub(in super::super) fn handle_call_method(
         && let Some((plan, target, receiver)) = prepared_integer_call(state, key)
     {
         state.set_pc(plan.resume);
+        if let Some(watch) = state.transient.take_watch()
+            && plan.args.count == 0
+        {
+            crate::interpreter::transient::selected_numeric(state, watch);
+        }
         let slot = state.registers.physical_slot(state.reg_base() + u32::from(plan.receiver.0));
         return enter_declared_numeric_method(
             state, target, receiver, Some(slot), &plan.args, plan.dst, None,
@@ -942,6 +947,9 @@ fn execute_method_call(
     mut site: Option<Site>,
 ) -> InterpreterResult<DispatchResult> {
     let MethodOperands { instruction_pc, dst, receiver_reg, method_id, args } = call;
+    // A refused selection (including a Deref rewind) consumes this evidence.
+    // A later visit cannot retroactively make this invocation transparent.
+    let watch = state.transient.take_watch();
     // T1183: a Deref hop at the foot of this function rewound here after
     // staging the unwrapped value. Take it INSTEAD of reading the
     // register — the register belongs to the caller's variable, and
@@ -1362,6 +1370,14 @@ fn execute_method_call(
     if let Some(target) = declared_numeric
         && (target.borrows_self || !is_cbgr_ref(&receiver))
     {
+        if let Some(watch) = watch
+            && site.is_some()
+            && declared_receiver.is_none()
+            && args.count == 0
+            && (receiver.is_inline_int() || receiver.is_float())
+        {
+            crate::interpreter::transient::selected_numeric(state, watch);
+        }
         let slot = state.registers.physical_slot(state.reg_base() + u32::from(receiver_reg.0));
         let receiver_slot = (!target.borrows_self).then_some(slot);
         let receiver = if target.borrows_self {

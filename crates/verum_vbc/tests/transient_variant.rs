@@ -4,7 +4,7 @@ use verum_common::List;
 use verum_vbc::{
     FunctionDescriptor, FunctionId, VbcModule,
     bytecode::encode_instructions_with_fixup,
-    instruction::{Instruction as I, Reg, RegRange},
+    instruction::{BinaryIntOp, Instruction as I, Reg, RegRange},
     interpreter::{Interpreter, InterpreterConfig, InterpreterImage},
     module::ParamDescriptor,
     serialize::serialize_module,
@@ -24,12 +24,27 @@ enum Path {
     Present,
     Empty,
     ReadAgain,
+    TwoProjections,
+    CopyBeforeProjection,
+    Methods(Methods),
     ConditionalRead,
     HandlerRead,
     LexicalDrop,
     Escape,
     Method,
     Loop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Methods {
+    Integer,
+    Float,
+    SkipFirst,
+    BuiltinFirst,
+    BuiltinLast,
+    BackEdge,
+    ReadAfter,
+    Third,
 }
 
 fn field(module: &mut VbcModule, name: &str, ty: TypeRef) -> FieldDescriptor {
@@ -259,6 +274,101 @@ fn fixture(path: Path) -> VbcModule {
             variant: Reg(2),
         });
     }
+    if matches!(path, Path::TwoProjections | Path::CopyBeforeProjection) {
+        let alias = path == Path::CopyBeforeProjection;
+        present.extend([
+            I::Mov {
+                dst: Reg(5),
+                src: if alias { Reg(2) } else { Reg(4) },
+            },
+            I::GetVariantData {
+                dst: Reg(4),
+                variant: Reg(2),
+                field: 0,
+            },
+        ]);
+        if alias {
+            present.push(I::GetVariantData {
+                dst: Reg(5),
+                variant: Reg(5),
+                field: 0,
+            });
+        }
+        present.push(I::BinaryI {
+            op: BinaryIntOp::Add,
+            dst: Reg(4),
+            a: Reg(4),
+            b: Reg(5),
+        });
+    }
+    let mut numeric = None;
+    if let Path::Methods(case) = path {
+        let float = case == Methods::Float;
+        let selector = m.intern_string(if float {
+            "Float.project"
+        } else {
+            "Int.project"
+        });
+        let builtin = m.intern_string("abs");
+        let mut method = FunctionDescriptor::new(selector);
+        method.return_type = INT;
+        method.params.push(ParamDescriptor {
+            name: m.intern_string("self"),
+            type_ref: if float {
+                TypeRef::Concrete(TypeId::F64)
+            } else {
+                INT
+            },
+            ..Default::default()
+        });
+        let mut body = List::new();
+        if float {
+            present.push(I::LoadF {
+                dst: Reg(5),
+                value: 1.25,
+            });
+            body.push(I::LoadI {
+                dst: Reg(0),
+                value: 97,
+            });
+        }
+        body.push(I::Ret { value: Reg(0) });
+        numeric = Some((method, body));
+        let invoke = |fallback| I::CallM {
+            dst: Reg(4),
+            receiver: if float { Reg(5) } else { Reg(4) },
+            method_id: if fallback { builtin.0 } else { selector.0 },
+            args: RegRange::new(Reg(0), 0),
+        };
+        // The live arm always has a false tag test. Both edges must be
+        // checked even when they lead to the same method declaration.
+        present.push(if case == Methods::SkipFirst {
+            I::JmpNot {
+                cond: Reg(3),
+                offset: 2,
+            }
+        } else {
+            I::JmpIf {
+                cond: Reg(3),
+                offset: 2,
+            }
+        });
+        present.push(invoke(case == Methods::BuiltinFirst));
+        present.push(invoke(case == Methods::BuiltinLast));
+        match case {
+            Methods::BackEdge => present.push(I::JmpIf {
+                cond: Reg(3),
+                offset: -1,
+            }),
+            Methods::ReadAfter => present.push(I::GetVariantData {
+                dst: Reg(4),
+                variant: Reg(2),
+                field: 0,
+            }),
+            Methods::Third => present.push(invoke(false)),
+            _ => {}
+        }
+    }
     if path == Path::LexicalDrop {
         present.push(I::DropTyped {
             src: Reg(2),
@@ -319,6 +429,9 @@ fn fixture(path: Path) -> VbcModule {
     ops.push(I::Ret { value: Reg(4) });
     add(&mut m, main, ops);
     producer(&mut m, path);
+    if let Some((method, body)) = numeric {
+        add(&mut m, method, body);
+    }
     m
 }
 
@@ -364,6 +477,48 @@ fn check(path: Path, strict: bool, result: i64, steps: u64, allocations: u64, fr
 #[test]
 fn final_projection_retires_only_the_fresh_sum() {
     check(Path::Present, true, 73, 11, 1, 1);
+}
+
+#[test]
+fn repeated_projections_keep_the_materialized_owner_until_the_final_read() {
+    check(Path::TwoProjections, true, 146, 14, 1, 1);
+    check(Path::TwoProjections, false, 146, 14, 1, 0);
+    check(Path::CopyBeforeProjection, true, 146, 15, 1, 0);
+    for fuel in 9..=14 {
+        let row = compare_suffix(Path::TwoProjections, fuel, 0, false, false);
+        assert_eq!(row.outcome.is_ok(), fuel == 14);
+        // The first projection is step 10. The second is step 12.
+        assert_eq!(row.frees, u64::from(fuel >= 12), "fuel={fuel}");
+    }
+}
+
+#[test]
+fn unresolved_methods_wait_for_the_actual_last_numeric_selection() {
+    for (case, result, steps) in [(Methods::Integer, 73, 16), (Methods::Float, 97, 19)] {
+        check(Path::Methods(case), true, result, steps, 1, 1);
+        check(Path::Methods(case), false, result, steps, 1, 0);
+    }
+    // Selection is at 12 and 14. A stop between them must leave the
+    // materialized owner alive, with the same frames and generations.
+    for fuel in 10..=16 {
+        let row = compare_suffix(Path::Methods(Methods::Integer), fuel, 0, false, false);
+        assert_eq!(row.outcome.is_ok(), fuel == 16);
+        assert_eq!(row.frees, u64::from(fuel >= 14), "fuel={fuel}");
+    }
+}
+
+#[test]
+fn skipped_or_unresolved_method_obligations_never_retire_the_shell() {
+    for (case, steps) in [
+        (Methods::SkipFirst, 14),
+        (Methods::BuiltinFirst, 15),
+        (Methods::BuiltinLast, 15),
+        (Methods::BackEdge, 17),
+        (Methods::ReadAfter, 17),
+        (Methods::Third, 18),
+    ] {
+        check(Path::Methods(case), true, 73, steps, 1, 0);
+    }
 }
 
 #[test]
@@ -440,6 +595,10 @@ enum Follow {
     Overwrite,
     Overlap,
     Second,
+    Four,
+    Five,
+    ColdBranch,
+    SecondIntercept,
     Intercept,
     Handler,
 }
@@ -499,8 +658,28 @@ fn across_call(follow: Follow, strict: bool) -> Interpreter {
         args: RegRange::new(if overlap { Reg(2) } else { Reg(4) }, 1),
     };
     ops.push(invoke());
-    if follow == Follow::Second {
-        ops.push(invoke());
+    match follow {
+        Follow::Second => ops.push(invoke()),
+        Follow::Four | Follow::Five => {
+            for _ in 1..if follow == Follow::Four { 4 } else { 5 } {
+                ops.push(invoke());
+            }
+        }
+        Follow::ColdBranch => {
+            // Same declaration, different PC. The earlier call is warm,
+            // but the call on the untaken edge has no live evidence.
+            ops.push(I::JmpNot {
+                cond: Reg(3),
+                offset: 2,
+            });
+            ops.push(invoke());
+        }
+        Follow::SecondIntercept => ops.push(I::Call {
+            dst: result,
+            func_id: 3,
+            args: RegRange::new(Reg(4), 1),
+        }),
+        _ => {}
     }
     if follow == Follow::Handler {
         ops.push(I::TryEnd);
@@ -546,6 +725,10 @@ fn across_call(follow: Follow, strict: bool) -> Interpreter {
         });
     }
     body.push(I::Ret { value: Reg(0) });
+    if follow == Follow::SecondIntercept {
+        add(&mut module, callee.clone(), body.clone());
+        callee.name = module.intern_string("Heap.into_raw");
+    }
     add(&mut module, callee, body);
     let mut vm = if strict {
         InterpreterImage::decode(&serialize_module(&module).unwrap())
@@ -576,13 +759,20 @@ fn consume_then_call(vm: &mut Interpreter, freed: u64) -> (i64, u64) {
 
 #[test]
 fn a_direct_call_needs_live_site_evidence_on_every_entry() {
-    for follow in [Follow::Plain, Follow::Empty, Follow::Overwrite] {
+    for follow in [
+        Follow::Plain,
+        Follow::Empty,
+        Follow::Overwrite,
+        Follow::Second,
+        Follow::Four,
+    ] {
         let mut strict = across_call(follow, true);
         let mut ordinary = across_call(follow, false);
-        let expected = if follow == Follow::Empty {
-            (-17, 10)
-        } else {
-            (73, 14)
+        let expected = match follow {
+            Follow::Empty => (-17, 10),
+            Follow::Second => (73, 16),
+            Follow::Four => (73, 20),
+            _ => (73, 14),
         };
         for freed in [0, 1, 1] {
             assert_eq!(consume_then_call(&mut ordinary, 0), expected, "{follow:?}");
@@ -605,7 +795,9 @@ fn a_direct_call_needs_live_site_evidence_on_every_entry() {
 fn implicit_observers_and_escaping_arguments_keep_the_owner_even_when_warm() {
     for (follow, steps) in [
         (Follow::Overlap, 15),
-        (Follow::Second, 16),
+        (Follow::ColdBranch, 15),
+        (Follow::SecondIntercept, 16),
+        (Follow::Five, 22),
         (Follow::Intercept, 14),
         (Follow::Handler, 16),
     ] {
@@ -647,12 +839,11 @@ fn compare_suffix(
     zero_work: bool,
 ) -> ObservedSuffix {
     use std::sync::{Arc, atomic::AtomicBool};
-    let bytes = serialize_module(&fixture(path)).unwrap();
-    let run = |count| {
-        let mut vm = InterpreterImage::decode(&bytes)
-            .unwrap()
-            .instantiate(InterpreterConfig::default())
-            .unwrap();
+    let mut module = fixture(path);
+    let bytes = verum_vbc::serialize::serialize_interpreter_cache(&mut module).unwrap();
+    let run = |mut image: InterpreterImage, count| {
+        image.prepare_dispatch();
+        let mut vm = image.instantiate(InterpreterConfig::default()).unwrap();
         vm.run_global_ctors().unwrap();
         // Supply the same existing vacancy for both arities. Cold classes
         // must take the allocating path even on a fully admitted image.
@@ -701,8 +892,12 @@ fn compare_suffix(
             next_generation: heap.next_generation(),
         }
     };
-    let expected = run(true);
-    assert_eq!(run(false), expected, "{path:?} limit={limit} start={start}");
+    let cached = || InterpreterImage::decode_cache(&bytes).unwrap();
+    let expected = run(cached(), true);
+    let linked = InterpreterImage::from_linked(fixture(path).into()).unwrap();
+    for image in [cached(), linked] {
+        assert_eq!(run(image, false), expected, "{path:?} limit={limit} start={start}");
+    }
     expected
 }
 
@@ -1009,7 +1204,7 @@ fn prior_receiver_requires_isolation_and_a_discharged_cleanup_on_every_visit() {
             );
             assert_eq!(
                 after.total_frees - before.total_frees,
-                loops + u64::from(retired),
+                loops + u64::from(retired || (verified && case == Reuse::ReadAgain)),
                 "{case:?}"
             );
             assert_eq!(

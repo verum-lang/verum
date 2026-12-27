@@ -15,11 +15,22 @@ use verum_common::{List, Maybe};
 const MAX_BYTES: usize = 16 * 1024;
 const MAX_STEPS: usize = 2048;
 
+// Ordinary reads before the final projection execute on the real object.
+// Restrict their prefix to single-dispatch, fallthrough-only operations.
+#[derive(Clone, Copy)]
+enum Prefix {
+    Scalar,
+    Projection,
+    Barrier,
+}
+
 struct Step {
+    prefix: Prefix,
     pc: usize,
     reads: [Maybe<Reg>; 3],
     args: Maybe<RegRange>,
     receiver: Maybe<Reg>,
+    plain_method: bool,
     exact_call: Maybe<FunctionId>,
     writes: Maybe<Reg>,
     fallthrough: bool,
@@ -32,10 +43,23 @@ impl Step {
     // deferred, closure or indirect operations, even on unreachable paths.
     fn decode(pc: usize, end: usize, op: &I, width: u16) -> Maybe<Self> {
         let mut step = Self {
+            prefix: match op {
+                I::GetVariantData { field: 0, .. } => Prefix::Projection,
+                I::Nop
+                | I::Mov { .. }
+                | I::LoadI { .. }
+                | I::LoadTrue { .. }
+                | I::LoadFalse { .. }
+                | I::LoadUnit { .. }
+                | I::LoadF { .. }
+                | I::IsVar { .. } => Prefix::Scalar,
+                _ => Prefix::Barrier,
+            },
             pc,
             reads: [None; 3],
             args: None,
             receiver: None,
+            plain_method: false,
             exact_call: None,
             writes: None,
             fallthrough: true,
@@ -114,6 +138,7 @@ impl Step {
                 step.args = Some(args);
                 if let I::CallM { receiver, .. } = *op {
                     step.receiver = Some(receiver);
+                    step.plain_method = true;
                     inputs(&[receiver]);
                 }
                 Some(dst)
@@ -223,6 +248,7 @@ impl<'a> Body<'a> {
                     return None;
                 };
                 let mut step = Step::decode(at, pc, &call, f.register_count)?;
+                step.plain_method = false;
                 step.exact_call = frame_target(module, &type_ref, StringId(method_id), args.count);
                 step
             } else {
@@ -254,6 +280,66 @@ impl<'a> Body<'a> {
             .as_slice()
             .binary_search_by_key(&pc, |s| s.pc)
             .ok()
+    }
+
+    // Move the end of the lifetime only across an unbroken sequence. A
+    // branch, handler, call or alias stops the scan. The ordinary walk
+    // below will still reject any later read (including on a back edge).
+    fn after_last_projection(&self, start: usize, reg: Reg) -> usize {
+        let mut end = start;
+        for (offset, step) in self.steps.iter().skip(start).take(32).enumerate() {
+            if step.writes == Some(reg) {
+                break;
+            }
+            match step.prefix {
+                Prefix::Scalar if !step.reads_explicitly(reg) => {}
+                Prefix::Projection if step.reads_explicitly(reg) => end = start + offset + 1,
+                _ => break,
+            }
+        }
+        end
+    }
+
+    // An unbound method might observe implicit operands. Keep the shell
+    // until the *actual* dispatch of the last such call. Up to that point
+    // require a forward-only region with no other calls, slot reuse or
+    // newly installed handlers. A skipped guard never authorizes release.
+    fn method_region(
+        &self,
+        start: usize,
+        reg: Reg,
+        absent: Maybe<usize>,
+        guards: &super::MethodGuards,
+    ) -> Maybe<()> {
+        let Some(end) = guards.last() else {
+            return Some(());
+        };
+        let resume = self.index(usize::from(end))?;
+        if !(1..=96).contains(&resume.checked_sub(start)?) {
+            return None;
+        }
+        for (i, step) in self.steps.iter().enumerate() {
+            let inside = (start..resume).contains(&i);
+            if inside
+                && (step.handler
+                    || step.writes == Some(reg)
+                    || (step.args.is_some() && !step.plain_method))
+            {
+                return None;
+            }
+            if let Some(target) = step.target
+                && (start..resume).contains(&target)
+                && (!inside || target <= i)
+            {
+                return None;
+            }
+        }
+        // In particular, forbid running either guarded call *again* before
+        // a definite overwrite. The initial walk has checked the reads,
+        // ordinary calls and all handler edges of this suffix already.
+        self.walk(resume, absent, |step| {
+            (!step.plain_method).then_some(step.writes != Some(reg))
+        })
     }
 
     // The predicate rejects an observation, continues on a live slot and
@@ -329,9 +415,11 @@ pub(super) fn private_slots(module: &VbcModule, f: &Function) -> bool {
 pub(super) struct Consumption {
     pub end: u32,
     pub reads: u64,
+    pub foldable: bool,
     pub condition: Reg,
     pub projection: Maybe<Reg>,
-    pub direct_operand: Maybe<u16>,
+    pub direct_operands: super::DirectOperands,
+    pub methods: super::MethodGuards,
     pub absent_handler: Maybe<u16>,
 }
 
@@ -446,30 +534,43 @@ pub(super) fn last_use(
         }
         _ => return None,
     };
-    let mut direct_operand = None;
-    body.walk(start, absent, |step| {
+    let last = if projection.is_some() {
+        body.after_last_projection(start, reg)
+    } else {
+        start
+    };
+    if last != start {
+        pc = body.steps.get(last)?.pc;
+    }
+    let mut direct_operands = super::DirectOperands::default();
+    let mut methods = super::MethodGuards::default();
+    body.walk(last, absent, |step| {
         // Reads precede any destination store, including overlapping calls.
         if step.reads_explicitly(reg) {
             return None;
         }
         if step.args.is_some() && step.exact_call.is_none() {
             // Only Call and CallM have ranges in our closed vocabulary.
-            // No unbound method, and at most one plain Call across the
-            // entire graph (including handlers). Record its operand PC
-            // so the live dispatcher can rule out implicit reads.
-            if step.receiver.is_some() || direct_operand.is_some() {
+            if step.plain_method && step.args?.count == 0 && projection.is_some() {
+                let resume = body.steps.get(body.index(step.pc)? + 1)?.pc;
+                methods.add(resume)?;
+            } else if step.receiver.is_some() {
                 return None;
+            } else {
+                direct_operands.add(step.pc)?;
             }
-            direct_operand = Some(u16::try_from(step.pc.checked_add(1)?).ok()?);
         }
         Some(step.writes != Some(reg))
     })?;
+    body.method_region(last, reg, absent, &methods)?;
     Some(Consumption {
         end: pc.try_into().ok()?,
-        reads,
+        reads: reads + (last - start) as u64,
+        foldable: last == start && methods.last().is_none(),
         condition: dst,
         projection,
-        direct_operand,
+        direct_operands,
+        methods,
         absent_handler: absent
             .map(|i| u16::try_from(body.steps[i].pc))
             .transpose()

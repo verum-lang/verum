@@ -1,4 +1,4 @@
-//! A returned sum may die at the tag test or after one scalar extraction.
+//! A returned sum may die after a tag test or its last scalar extraction.
 //! This is a proof about *both* frames, never a property of the opcode alone.
 //! Plans cache only bytecode facts. The ordinary path retains a real object
 //! and a last-use ticket. A stronger proof can instead retire a private slot
@@ -18,7 +18,10 @@ use crate::{
     types::{TypeId, TypeRef},
     value::Value,
 };
-use std::sync::{Arc, Weak};
+use std::{
+    num::NonZeroU16,
+    sync::{Arc, Weak},
+};
 use verum_common::{List, Maybe};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -39,7 +42,8 @@ struct Plan {
     payload: Maybe<Reg>,
     after_use: u32,
     distance: u64,
-    direct_operand: Maybe<u16>,
+    direct_operands: DirectOperands,
+    methods: MethodGuards,
     absent_handler: Maybe<u16>,
     window: Maybe<Window>,
 }
@@ -75,8 +79,67 @@ struct Ticket {
     arity: u32,
     after_use: u32,
     due: u64,
-    direct_operand: Maybe<u16>,
+    direct_operands: DirectOperands,
+    methods: MethodGuards,
     absent_handler: Maybe<u16>,
+}
+
+// Resume PCs are strictly positive and fit in the bounded wire body.
+// Record the obligations in program order, independent of DFS order.
+#[derive(Clone, Copy, Default)]
+struct MethodGuards([u16; 2]);
+
+impl MethodGuards {
+    fn add(&mut self, resume: usize) -> Maybe<()> {
+        let pc = NonZeroU16::new(resume.try_into().ok()?)?.get();
+        self.0 = match self.0 {
+            [0, 0] => [pc, 0],
+            [first, 0] => [first.min(pc), first.max(pc)],
+            _ => return None,
+        };
+        Some(())
+    }
+
+    fn last(self) -> Maybe<u16> {
+        NonZeroU16::new(self.0[1].max(self.0[0])).map(NonZeroU16::get)
+    }
+}
+
+// Move this proof out on *every* unbound method dispatch. Only the selected
+// numeric-frame route can return it. Fallback, redispatch and failure thus
+// lose permission even if a later call uses the same declaration or PC.
+pub(super) struct Watch {
+    slot: (u32, u16),
+    ticket: Ticket,
+}
+
+// The operand PC follows the opcode, so zero cannot designate a call.
+// Store a bounded set of obligations in the plan. No growth, no permission
+// inferred from an earlier visit, and no lookup for a call-free continuation.
+#[derive(Clone, Copy, Default)]
+struct DirectOperands([Maybe<NonZeroU16>; 4]);
+
+impl DirectOperands {
+    fn add(&mut self, opcode: usize) -> Maybe<()> {
+        let pc = NonZeroU16::new(opcode.checked_add(1)?.try_into().ok()?)?;
+        let slot = self.0.iter_mut().find(|entry| entry.is_none())?;
+        *slot = Some(pc);
+        Some(())
+    }
+
+    #[inline]
+    fn permitted(self, state: &InterpreterState, caller: FunctionId, operand_end: u32) -> bool {
+        use super::dispatch_table::handlers::direct_calls::Sites;
+        if self.0[0].is_none() {
+            return true;
+        }
+        operand_end == u32::MAX
+            && self
+                .0
+                .iter()
+                .flatten()
+                .all(|pc| Sites::reads_only_arguments(state, caller, pc.get()))
+    }
 }
 
 #[derive(Default)]
@@ -86,6 +149,7 @@ pub(super) struct Sites {
     active: bool,
     cache: List<Maybe<(Site, Maybe<Plan>)>>,
     pending: Maybe<Ticket>,
+    watching: Maybe<(u32, u16)>,
     pub(super) leaves: super::dispatch_table::handlers::scalar_leaf::Cache,
     pub(super) iterations: super::dispatch_table::handlers::iteration::Cache,
     pub(super) indexed_reads: super::dispatch_table::handlers::scalar_run::ReadCache,
@@ -95,7 +159,7 @@ pub(super) struct Sites {
 impl Sites {
     pub(super) fn admit(&mut self, module: &Arc<VbcModule>, verified: usize) {
         self.cache.clear();
-        self.pending = None;
+        self.cancel();
         self.leaves = Default::default();
         self.iterations = Default::default();
         self.indexed_reads = Default::default();
@@ -118,6 +182,16 @@ impl Sites {
 
     pub(super) fn cancel(&mut self) {
         self.pending = None;
+        self.watching = None;
+    }
+
+    #[inline]
+    pub(super) fn take_watch(&mut self) -> Maybe<Watch> {
+        let slot = self.watching.take()?;
+        Some(Watch {
+            slot,
+            ticket: self.pending.take()?,
+        })
     }
 
     fn plan(&mut self, module: &VbcModule, site: Site) -> Maybe<Plan> {
@@ -252,7 +326,8 @@ pub(super) fn produced(state: &mut InterpreterState, object: &Object, candidate:
         arity: site.arity,
         after_use: plan.after_use,
         due,
-        direct_operand: plan.direct_operand,
+        direct_operands: plan.direct_operands,
+        methods: plan.methods,
         absent_handler: plan.absent_handler,
     });
 }
@@ -309,12 +384,10 @@ impl Candidate {
         }
         // The folded suffix contains no intervening call. The same verdict
         // must already be live as would be required at ordinary consumption.
-        if let Some(pc) = self.plan.direct_operand
-            && !super::dispatch_table::handlers::direct_calls::Sites::reads_only_arguments(
-                state,
-                self.site.caller,
-                pc,
-            )
+        if !self
+            .plan
+            .direct_operands
+            .permitted(state, self.site.caller, parent.operand_end)
         {
             return None;
         }
@@ -348,8 +421,9 @@ impl Candidate {
     }
 }
 
-/// For materialized sums this is the only release point. Until the final read,
-/// original representation, error behavior and ownership all remain intact.
+/// Never retire a materialized owner before its final scalar read. If the
+/// continuation contains an unresolved call, keep the real object and its
+/// original slot intact until all runtime obligations have been discharged.
 #[inline]
 pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, arity: u32) {
     let Some(ticket) = &state.transient.pending else {
@@ -378,6 +452,59 @@ pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, ari
     {
         return;
     }
+    if t.methods.0[0] != 0 {
+        if frame.operand_end == u32::MAX {
+            state.transient.watching = Some(
+                state
+                    .registers
+                    .get_generation_epoch(t.base + u32::from(reg.0)),
+            );
+            state.transient.pending = Some(t);
+        }
+        return;
+    }
+    release(state, t, value);
+}
+
+/// This hook runs only on the raw numeric receiver path with no arguments,
+/// before entering the selected frame. No lookup or provisional selection.
+pub(super) fn selected_numeric(state: &mut InterpreterState, watch: Watch) {
+    let mut t = watch.ticket;
+    let Some(frame) = state.call_stack.current() else {
+        return;
+    };
+    if !eligible(state)
+        || state.transient.pending.is_some()
+        || frame.function != t.caller
+        || frame.reg_base != t.base
+        || frame.operand_end != u32::MAX
+        || frame.pc != u32::from(t.methods.0[0])
+        || t.methods.0[0] == 0
+        || t.result.0 >= frame.reg_count
+        || state
+            .registers
+            .get_generation_epoch(t.base + u32::from(t.result.0))
+            != watch.slot
+    {
+        return;
+    }
+    let value = state.get_reg(t.result);
+    if value.to_bits() != t.bits {
+        return;
+    }
+    if t.methods.0[1] != 0 {
+        t.methods.0 = [t.methods.0[1], 0];
+        state.transient.pending = Some(t);
+        state.transient.watching = Some(watch.slot);
+        return;
+    }
+    release(state, t, value);
+}
+
+fn release(state: &mut InterpreterState, t: Ticket, value: Value) {
+    let Some(frame) = state.call_stack.current() else {
+        return;
+    };
     // The plan stores only an obligation, never a cached permission.
     // Check it at the release point, including after a reset or a cold miss.
     if let Some(pc) = t.absent_handler
@@ -389,11 +516,9 @@ pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, ari
     {
         return;
     }
-    if let Some(pc) = t.direct_operand
-        && (frame.operand_end != u32::MAX
-            || !super::dispatch_table::handlers::direct_calls::Sites::reads_only_arguments(
-                state, t.caller, pc,
-            ))
+    if !t
+        .direct_operands
+        .permitted(state, t.caller, frame.operand_end)
     {
         return;
     }
@@ -404,7 +529,7 @@ pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, ari
     if object.generation() != t.generation || object.epoch() != t.epoch {
         return;
     }
-    state.set_reg(reg, Value::unit());
+    state.set_reg(t.result, Value::unit());
     // SAFETY: the producer only moves this fresh shell within its private,
     // now popped frame. The consumer proof excludes aliases and all further
     // reads of this slot. The selected branch owns no destructor or handle.
@@ -499,9 +624,12 @@ fn prove(module: &VbcModule, site: Site) -> Maybe<Plan> {
                     payload,
                     after_use: usage.end,
                     distance: distance + usage.reads,
-                    direct_operand: usage.direct_operand,
+                    direct_operands: usage.direct_operands,
+                    methods: usage.methods,
                     absent_handler: usage.absent_handler,
-                    window: window.map(|w| Window {
+                    // The folded suffix can reproduce exactly one projection.
+                    // Keep the real owner for every instruction in a longer chain.
+                    window: window.filter(|_| usage.foldable).map(|w| Window {
                         condition: usage.condition,
                         projection: usage.projection,
                         ..w
