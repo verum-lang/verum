@@ -22,8 +22,8 @@ mount core.runtime.thread.{ThreadId, ThreadError};
 @test
 fn th_law_thread_id_eq_reflexive() {
     let ids = [0_u64, 1_u64, 42_u64, 0xFFFF_FFFF_u64];
-    for &v in ids.iter() {
-        let t = ThreadId { id: v };
+    for i in 0..ids.len() {
+        let t = ThreadId { id: ids[i] };
         assert(t == t);
     }
 }
@@ -65,7 +65,8 @@ fn th_law_thread_error_exactly_one_variant() {
         ThreadError.Panicked,
         ThreadError.InvalidName,
     ];
-    for &e in errs.iter() {
+    for i in 0..errs.len() {
+        let e = errs[i];
         let n = (if e is ThreadError.SpawnFailed { 1 } else { 0 })
               + (if e is ThreadError.JoinFailed { 1 } else { 0 })
               + (if e is ThreadError.Panicked { 1 } else { 0 })

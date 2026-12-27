@@ -94,7 +94,7 @@ mount core.sys.windows.thread.{
 /// Thread IDs are assigned by the runtime and are unique for the lifetime
 /// of the thread. After a thread exits, its ID may be reused.
 public type ThreadId is {
-    id: UInt64,
+    public id: UInt64,
 };
 
 implement ThreadId {
