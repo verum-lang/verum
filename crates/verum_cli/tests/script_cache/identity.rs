@@ -5,6 +5,14 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+#[test]
+fn cache_fields_have_unambiguous_boundaries() {
+    let key = |flags: &[&str]| key_with_identity(b"script", "0.1", flags, b"compiler");
+    assert_ne!(key(&["a", "b"]), key(&["a\0b"]));
+    assert_ne!(key(&["a", "b"]), key(&["b", "a"]));
+    assert_ne!(key(&[]), key(&[""]));
+}
+
 fn stamp(path: &std::path::Path, seconds: u64) {
     fs::File::options()
         .write(true)

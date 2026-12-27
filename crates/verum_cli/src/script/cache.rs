@@ -11,8 +11,9 @@
 //!
 //! # Cache key
 //!
-//! `CacheKey = blake3(wire_schema ++ vbc_version ++ compiler_identity ++ source_bytes ++
-//! compiler_version ++ flags)`.
+//! The key includes the wire schema, VBC version, interpreter platform,
+//! compiler identity, source bytes, compiler version and ordered flags.
+//! Each variable-length field has an explicit byte length.
 //!
 //! Every field is part of the digest because a source file alone does NOT
 //! determine the compilation output:
@@ -131,9 +132,9 @@ impl std::fmt::Display for CacheKey {
 /// content-based compiler identity ([`verum_compiler::cache_identity::executable`]), so changed compiler
 /// bytes invalidate the cache even without a manual schema bump.
 ///
-/// Schema 6 binds the key to the exact VBC version, including the GPU-only
-/// function flag introduced in VBC 2.155.
-pub const WIRE_SCHEMA_VERSION: u32 = 6;
+/// Schema 7 binds both project and script entries to the linked interpreter
+/// projection. Ordinary module and archive writers keep the full evidence.
+pub const WIRE_SCHEMA_VERSION: u32 = 7;
 
 pub fn key_for(source: &[u8], compiler_version: &str, flags: &[&str]) -> io::Result<CacheKey> {
     Ok(key_with_identity(
@@ -159,16 +160,19 @@ fn key_with_identity(
     hasher.update(&WIRE_SCHEMA_VERSION.to_le_bytes());
     hasher.update(&verum_vbc::VERSION_MAJOR.to_le_bytes());
     hasher.update(&verum_vbc::VERSION_MINOR.to_le_bytes());
-    hasher.update(&[0]);
-    // Content identity, independent of file timestamps and package versions.
-    hasher.update(compiler_identity);
-    hasher.update(&[0]);
-    hasher.update(source);
-    hasher.update(&[0]);
-    hasher.update(compiler_version.as_bytes());
+    let mut field = |bytes: &[u8]| {
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    // The same universal executable can run on different interpreter
+    // platforms. This cache is never used to select an AOT target.
+    field(std::env::consts::OS.as_bytes());
+    field(std::env::consts::ARCH.as_bytes());
+    field(compiler_identity);
+    field(source);
+    field(compiler_version.as_bytes());
     for flag in flags {
-        hasher.update(&[0]);
-        hasher.update(flag.as_bytes());
+        field(flag.as_bytes());
     }
     let hash = hasher.finalize();
     let mut bytes = [0u8; 32];

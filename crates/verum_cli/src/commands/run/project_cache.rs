@@ -145,8 +145,7 @@ impl ProjectCache {
         let Some(mut vbc) = session.take_compiled_vbc() else {
             return;
         };
-        Arc::make_mut(&mut vbc).strip_compile_only_metadata();
-        match verum_vbc::serialize::serialize_module(&vbc) {
+        match verum_vbc::serialize::serialize_interpreter_cache(Arc::make_mut(&mut vbc)) {
             Ok(bytes) => {
                 if let Err(e) = self.store.store(
                     self.key,

@@ -160,6 +160,89 @@ fn compact_script_retains_the_imported_context_and_the_provider() {
 }
 
 #[test]
+fn interpreter_cache_preserves_provider_ownership_even_without_instruction_trees() {
+    use verum_ast::source_implementation::AssociatedImplementationSource as Source;
+    use verum_vbc::{interpreter::InterpreterImage, serialize::serialize_interpreter_cache};
+
+    let full = serialize_module(&import(&library())).unwrap();
+    let mut script = deserialize_module_validated(&full).unwrap();
+    let receiver = script
+        .functions
+        .iter()
+        .find_map(|f| {
+            let decl = f.source_signature.as_ref()?;
+            (decl.name.as_str() == "read").then_some(f.parent_type?)
+        })
+        .unwrap();
+    let rows = &mut script
+        .types
+        .iter_mut()
+        .find(|ty| ty.id == receiver)
+        .unwrap()
+        .source_inherent_implementations;
+    // An unrelated inherent block on the *same* owner can be omitted.
+    let empty = Source::new_with_items(
+        "library.storage".into(),
+        rows[0].declaration_ref().unwrap(),
+        &[],
+    )
+    .unwrap();
+    rows.push(empty.clone());
+    let cache = serialize_interpreter_cache(&mut script).unwrap();
+    let mut image = InterpreterImage::decode(&cache).unwrap();
+    let retained = &image
+        .module()
+        .get_type(receiver)
+        .unwrap()
+        .source_inherent_implementations;
+    assert!(!retained.is_empty() && !retained.contains(&empty));
+    let entry = image
+        .module()
+        .find_function_by_name("library.storage.probe")
+        .unwrap();
+    image.prepare_dispatch();
+    let mut vm = image.instantiate(Default::default()).unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(43));
+
+    for change_owner in [false, true] {
+        let mut wrong = deserialize_module_validated(&cache).unwrap();
+        for ty in &mut wrong.types {
+            for row in &mut ty.source_inherent_implementations {
+                let mut decl = row.declaration().unwrap();
+                let owner = if change_owner {
+                    "foreign.storage"
+                } else {
+                    for item in &mut decl.items {
+                        if let verum_ast::decl::ImplItemKind::Function(method) = &mut item.kind {
+                            method.span.start += 1;
+                            method.span.end += 1;
+                        }
+                    }
+                    row.origin_module()
+                };
+                *row = Source::new(owner.into(), &decl).unwrap();
+            }
+        }
+        // Both serializations rebuild the fingerprints. Only the actual
+        // source owner and span can justify the installation.
+        for wire in [
+            serialize_module(&wrong).unwrap(),
+            serialize_interpreter_cache(&mut wrong).unwrap().into(),
+        ] {
+            let error = InterpreterImage::decode(&wire)
+                .err()
+                .expect("forged provider");
+            assert!(
+                error
+                    .to_string()
+                    .contains("structural context target does not belong"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn wrong_context_ordinal_is_rejected_after_import() {
     let mut image = import(&library());
     let bytes = serialize_module(&image).unwrap();

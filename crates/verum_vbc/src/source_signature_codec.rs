@@ -308,12 +308,21 @@ pub(crate) fn decode_implementation(
 ) -> VbcResult<verum_ast::source_implementation::AssociatedImplementationSource> {
     let source = verum_ast::source_implementation::AssociatedImplementationSource::decode_for_replay(bytes)
         .map_err(|reason| VbcError::Deserialization(reason.to_string()))?;
-    let implementation = source.declaration_ref().map_err(|reason| VbcError::Deserialization(reason.to_string()))?;
+    check_implementation_evidence(&source)
+        .map_err(|reason| VbcError::Deserialization(reason.to_string()))?;
+    Ok(source)
+}
+
+/// The carrier is immutable and bounded, but an implementation method
+/// cannot inherit the pure-write exemption of a protocol requirement.
+pub(crate) fn check_implementation_evidence(
+    source: &verum_ast::source_implementation::AssociatedImplementationSource,
+) -> Result<(), Text> {
+    let implementation = source.declaration_ref()?;
     for item in &implementation.items {
         if let verum_ast::decl::ImplItemKind::Function(function) = &item.kind {
-            verum_ast::source_signature::check_pure_write_evidence(function, false)
-                .map_err(|reason| VbcError::Deserialization(reason.to_string()))?;
+            verum_ast::source_signature::check_pure_write_evidence(function, false)?;
         }
     }
-    Ok(source)
+    Ok(())
 }

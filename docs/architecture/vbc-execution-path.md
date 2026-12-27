@@ -42,6 +42,38 @@ empty images, duplicate ids, wrapper preparation, capacity and edits.
 The [binding tests](../../crates/verum_vbc/tests/decoded_callable_identity.rs)
 check ambiguous names, mutated mappings and malformed unused functions.
 
+### Which declarations belong in a linked interpreter cache?
+
+Scripts and projects use the same [cache writer](../../crates/verum_vbc/src/serialize/cache.rs).
+The input is the linked program after entry selection. Compiler imports,
+archive members and native compilation use the full declarations. A script
+cache image is private to replay. In particular, the compiler may distinguish
+a transparent alias by looking for its inherent implementations.
+
+| Record | Rule at publication |
+|---|---|
+| Bytecode, functions, type layouts, signatures, protocol witnesses and source locations | Keep executable and diagnostic evidence across the entire image, including uncalled functions |
+| Inherent implementation | Keep the complete declaration if any structural operation has a candidate method with matching receiver type, name and both source offsets |
+| Anonymous binding origin | Keep every corresponding anonymous implementation since it can be the only owner |
+| Other inherent implementations | Check counts, carrier role, representation limits and pure-write evidence before omitting the source row |
+
+The selection deliberately keeps ambiguous candidates. The strict validator
+still decides whether a particular provider is legal. The writer retains the
+method bodies in bytecode even when their source rows can be omitted.
+See [projection checks](../../crates/verum_vbc/tests/interpreter_cache_projection.rs)
+and [a replay with a structural provider](../../crates/verum_cli/tests/script_cache_validation.rs).
+
+The [key](../../crates/verum_cli/src/script/cache.rs) includes schema,
+wire version, host OS and architecture, compiler identity and version,
+source bytes and the invocation's ordered inputs. Project membership,
+manifest, language options and the stdlib build enter through the
+[project front end](../../crates/verum_cli/src/commands/run/project_cache.rs).
+Dependency freshness, declared lengths and payload integrity are checked at
+lookup. These checks assume a locally controlled cache directory. An actor
+able to replace both files can supply a new internally consistent pair.
+All instructions and retained witnesses still go through strict admission.
+A miss or rejection can lead to compilation only before execution begins.
+
 ## What can an ordinary call reuse?
 
 An ordinary [call site](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/direct_calls.rs)

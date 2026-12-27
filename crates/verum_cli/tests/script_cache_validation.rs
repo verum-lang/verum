@@ -128,10 +128,15 @@ fn invalid_cache_recompiles_but_a_failure_after_start_does_not_replay() {
            implement Cache {
                fn read(&self, index: Int) -> Int { self.base + index }
            }
+           type Offset is { value: Int };
+           implement Offset {
+               fn add(&self, x: Int) -> Int { self.value + x }
+           }
            fn lookup() -> Int using [Storage] { Storage.read(3) }
            fn main() {
                provide Storage = Cache { base: 40 };
-               assert_eq(lookup(), 43);
+               let offset = Offset { value: 2 };
+               assert_eq(offset.add(lookup()), 45);
                print("entered-once");
                if args_count() > 1 { panic("deliberate runtime failure"); }
            }"#,
@@ -166,8 +171,21 @@ fn invalid_cache_recompiles_but_a_failure_after_start_does_not_replay() {
     assert_eq!(entries.len(), 1);
     let (key, meta) = &entries[0];
     let mut damaged = cache.lookup(*key).unwrap().unwrap().vbc;
-    // Check the actual compact, compressed output before wrapper synthesis.
-    deserialize_module_validated(&damaged).expect("fresh cache entry must be reusable");
+    // Both methods execute on a hit. Only the structural provider still
+    // needs its source implementation as an ownership witness.
+    let image = deserialize_module_validated(&damaged).expect("fresh cache entry must be reusable");
+    for (name, retained) in [("Offset", false), ("Cache", true)] {
+        let descriptor = image
+            .types
+            .iter()
+            .find(|ty| image.get_string(ty.name) == Some(name))
+            .unwrap_or_else(|| panic!("missing linked type {name}"));
+        assert_eq!(
+            !descriptor.source_inherent_implementations.is_empty(),
+            retained,
+            "{name}"
+        );
+    }
     // The content hash follows the first 72 bytes of the fixed header.
     damaged[72] ^= 1;
     deserialize_module(&damaged).unwrap();

@@ -24,6 +24,9 @@
 use serde::Serialize;
 use verum_common::List;
 
+mod cache;
+pub use cache::serialize_interpreter_cache;
+
 use crate::compression::{CompressionOptions, compress};
 use crate::encoding::*;
 use crate::error::{VbcError, VbcResult};
@@ -67,7 +70,7 @@ pub fn serialize_module(module: &VbcModule) -> VbcResult<Vec<u8>> {
 pub fn serialize_archive_member(module: &VbcModule) -> VbcResult<Vec<u8>> {
     let mut serializer = Serializer::new(CompressionOptions::none());
     serializer.program_tables = false;
-    serializer.serialize(module)?;
+    serializer.serialize(module, None)?;
     Ok(serializer.finish())
 }
 
@@ -97,7 +100,7 @@ pub fn serialize_module_compressed(
     options: CompressionOptions,
 ) -> VbcResult<Vec<u8>> {
     let mut serializer = Serializer::new(options);
-    serializer.serialize(module)?;
+    serializer.serialize(module, None)?;
     Ok(serializer.finish())
 }
 
@@ -136,7 +139,11 @@ impl Serializer {
     }
 
     /// Serializes a complete module.
-    fn serialize(&mut self, module: &VbcModule) -> VbcResult<()> {
+    fn serialize(
+        &mut self,
+        module: &VbcModule,
+        cache: Option<&cache::ProviderSources<'_>>,
+    ) -> VbcResult<()> {
         crate::callable_identity::validate_module(module)
             .map_err(|message| VbcError::Serialization(message.into_string()))?;
         crate::declaration_bindings_codec::validate_module(module)
@@ -154,7 +161,7 @@ impl Serializer {
         for type_desc in &module.types {
             crate::source_declaration_integrity::validate_type_descriptor(type_desc, &module.strings)
                 .map_err(|message| crate::VbcError::Serialization(message.to_string()))?;
-            self.serialize_type_descriptor(type_desc)?;
+            self.serialize_type_descriptor(type_desc, cache)?;
         }
 
         // 3. Serialize function table
@@ -371,7 +378,11 @@ impl Serializer {
     }
 
     /// Serializes a type descriptor.
-    fn serialize_type_descriptor(&mut self, desc: &TypeDescriptor) -> VbcResult<()> {
+    fn serialize_type_descriptor(
+        &mut self,
+        desc: &TypeDescriptor,
+        cache: Option<&cache::ProviderSources<'_>>,
+    ) -> VbcResult<()> {
         encode_u32(desc.id.0, &mut self.output);
         encode_u32(desc.name.0, &mut self.output);
         self.output.push(desc.kind as u8);
@@ -445,11 +456,10 @@ impl Serializer {
             encode_varint(bytes.len() as u64, &mut self.output);
             self.output.extend_from_slice(&bytes);
         }
-        encode_varint(desc.source_inherent_implementations.len() as u64, &mut self.output);
-        for source in &desc.source_inherent_implementations {
-            let bytes = crate::source_signature_codec::encode_implementation(source)?;
-            encode_varint(bytes.len() as u64, &mut self.output);
-            self.output.extend_from_slice(&bytes);
+        if let Some(cache) = cache {
+            self.serialize_inherent_sources(cache.retained(desc)?.into_iter())?;
+        } else {
+            self.serialize_inherent_sources(desc.source_inherent_implementations.iter())?;
         }
         self.output.push(u8::from(desc.structural_context_methods.is_some()));
         if let Some(methods) = &desc.structural_context_methods {
@@ -464,6 +474,19 @@ impl Serializer {
             }
         }
 
+        Ok(())
+    }
+
+    fn serialize_inherent_sources<'a>(
+        &mut self,
+        sources: impl ExactSizeIterator<Item = &'a verum_ast::source_implementation::AssociatedImplementationSource>,
+    ) -> VbcResult<()> {
+        encode_varint(sources.len() as u64, &mut self.output);
+        for source in sources {
+            let bytes = crate::source_signature_codec::encode_implementation(source)?;
+            encode_varint(bytes.len() as u64, &mut self.output);
+            self.output.extend_from_slice(&bytes);
+        }
         Ok(())
     }
 
