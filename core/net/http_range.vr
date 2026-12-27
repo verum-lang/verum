@@ -64,23 +64,23 @@ mount core.collections.list.{List};
 // =============================================================================
 
 public type RangeSpec is
-      Closed { start: UInt64, end: UInt64 }    // "a-b" — both endpoints known
-    | Prefix { start: UInt64 }                  // "a-"  — from a to EOF
-    | Suffix { length: UInt64 };                // "-b"  — last b bytes
+      Closed { public start: UInt64, public end: UInt64 }    // "a-b" — both endpoints known
+    | Prefix { public start: UInt64 }                  // "a-"  — from a to EOF
+    | Suffix { public length: UInt64 };                // "-b"  — last b bytes
 
 public type RangeSet is {
-    specs: List<RangeSpec>,
+    public specs: List<RangeSpec>,
 };
 
 public type ResolvedRange is {
-    start: UInt64,   // inclusive
-    end:   UInt64,   // inclusive
+    public start: UInt64,   // inclusive
+    public end:   UInt64,   // inclusive
 };
 
 public type RangeError is
       Malformed(Text)
     | UnsatisfiableRange
-    | TooManyRanges { declared: Int, limit: Int };
+    | TooManyRanges { public declared: Int, public limit: Int };
 
 implement Display for RangeError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {

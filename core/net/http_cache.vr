@@ -55,28 +55,28 @@ mount core.time.duration.{Duration};
 
 public type CacheControl is {
     // Request + response directives.
-    no_cache:       Bool,
-    no_store:       Bool,
-    no_transform:   Bool,
+    public no_cache:       Bool,
+    public no_store:       Bool,
+    public no_transform:   Bool,
 
     // Response-only.
-    public_:        Bool,
-    private_:       Bool,
-    immutable:      Bool,
-    must_revalidate:        Bool,
-    proxy_revalidate:       Bool,
-    must_understand:        Bool,
+    public public_:        Bool,
+    public private_:       Bool,
+    public immutable:      Bool,
+    public must_revalidate:        Bool,
+    public proxy_revalidate:       Bool,
+    public must_understand:        Bool,
 
     // Numeric directives (seconds). `Maybe.None` = directive absent.
-    max_age:                Maybe<UInt64>,
-    s_maxage:               Maybe<UInt64>,
-    stale_while_revalidate: Maybe<UInt64>,
-    stale_if_error:         Maybe<UInt64>,
+    public max_age:                Maybe<UInt64>,
+    public s_maxage:               Maybe<UInt64>,
+    public stale_while_revalidate: Maybe<UInt64>,
+    public stale_if_error:         Maybe<UInt64>,
 
     // Request-only.
-    max_stale:      Maybe<UInt64>,
-    min_fresh:      Maybe<UInt64>,
-    only_if_cached: Bool,
+    public max_stale:      Maybe<UInt64>,
+    public min_fresh:      Maybe<UInt64>,
+    public only_if_cached: Bool,
 };
 
 public type CacheControlError is
@@ -204,17 +204,17 @@ fn empty_cache_control() -> CacheControl {
 public type AgeInputs is {
     /// Unix-seconds of response arrival at the cache (the "now" when
     /// the cache stored the response).
-    now_unix:           UInt64,
+    public now_unix:           UInt64,
     /// Unix-seconds of `Date:` header on the original response, or
     /// `response_received_unix` if the origin didn't send one.
-    date_header_unix:   UInt64,
+    public date_header_unix:   UInt64,
     /// Unix-seconds the cache received the response.
-    response_received_unix: UInt64,
+    public response_received_unix: UInt64,
     /// Unix-seconds a downstream request is being evaluated against
     /// the cached entry.
-    request_unix:       UInt64,
+    public request_unix:       UInt64,
     /// Value of the `Age:` header from upstream (or 0 if absent).
-    age_header_sec:     UInt64,
+    public age_header_sec:     UInt64,
 };
 
 /// Effective age of a cached response per RFC 9111 §4.2.3 formula.
@@ -278,13 +278,13 @@ public type CacheDecision is
     | MustNotCache;               // no-store / private in shared cache / similar
 
 public type DecisionInputs is {
-    resp_cc:       CacheControl,
-    age:           AgeInputs,
-    expires_unix:  Maybe<UInt64>,
-    shared_cache:  Bool,
+    public resp_cc:       CacheControl,
+    public age:           AgeInputs,
+    public expires_unix:  Maybe<UInt64>,
+    public shared_cache:  Bool,
     /// Caller already decided an origin error is happening (5xx);
     /// lets `stale-if-error` win.
-    upstream_error: Bool,
+    public upstream_error: Bool,
 };
 
 public fn decide(di: &DecisionInputs) -> CacheDecision {

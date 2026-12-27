@@ -61,13 +61,13 @@ mount core.collections.list.{List};
 // =============================================================================
 
 public type LinkEntry is {
-    uri:    Text,
-    params: List<(Text, Text)>,
+    public uri:    Text,
+    public params: List<(Text, Text)>,
 };
 
 public type LinkHeaderError is
       Malformed(Text)
-    | TooManyEntries { declared: Int, limit: Int };
+    | TooManyEntries { public declared: Int, public limit: Int };
 
 // Display + Debug + Eq for LinkHeaderError — adds the
 // standard stdlib protocol impls so callers can log,

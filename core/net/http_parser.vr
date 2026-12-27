@@ -240,10 +240,10 @@ public type ParseProgress is
 // =============================================================================
 
 public type HeaderView is {
-    key_start: Int,
-    key_len: Int,
-    value_start: Int,
-    value_len: Int,
+    public key_start: Int,
+    public key_len: Int,
+    public value_start: Int,
+    public value_len: Int,
 }
 
 implement HeaderView {
