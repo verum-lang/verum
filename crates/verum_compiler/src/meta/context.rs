@@ -161,6 +161,8 @@ pub struct MetaContext {
     // ======== ProjectInfo Context Fields ========
     /// Project metadata
     pub project_info: ProjectInfoData,
+    /// Shared only by contexts from the same compiler pipeline.
+    pub(crate) compilation_stamp: Maybe<std::sync::Arc<super::subsystems::project_info::CompilationStamp>>,
 
     // ======== SourceMap Context Fields ========
     /// Stack of generated code scopes
@@ -310,6 +312,7 @@ impl MetaContext {
             string_literals: List::new(),
             module_registry: Map::new(),
             project_info: ProjectInfoData::default(),
+            compilation_stamp: None,
             source_map_scope_stack: List::new(),
             span_mappings: List::new(),
             generated_to_source_map: Map::new(),
@@ -617,18 +620,20 @@ impl MetaContext {
         self
     }
 
-    /// Builder: Replace the entire project info block.
-    ///
-    /// The pipeline driver typically constructs a `ProjectInfoData`
-    /// with captured `git_revision` + `build_time_unix_ms`
-    /// (`with_captured_version_stamp`) and attaches it via this
-    /// method so the `@version_stamp` family of meta builtins
-    /// (#20 / P7) returns real data instead of the deterministic
-    /// fallback (empty SHA + zero timestamp).
+    /// Explicit project information is authoritative, including a
+    /// deliberately suppressed revision or build timestamp.
     #[inline]
     pub fn with_project_info(mut self, project_info: ProjectInfoData) -> Self {
+        self.compilation_stamp = None;
         self.project_info = project_info;
         self
+    }
+
+    pub(super) fn project_git_revision(&self) -> Maybe<Text> {
+        self.project_info
+            .git_revision
+            .clone()
+            .or_else(|| self.compilation_stamp.as_ref()?.git_revision())
     }
 
     /// Builder: Capture git revision + build-time stamp from the
@@ -639,6 +644,7 @@ impl MetaContext {
     /// `Option`-typed and overwritten unconditionally.
     #[inline]
     pub fn with_captured_version_stamp(mut self) -> Self {
+        self.compilation_stamp = None;
         self.project_info.capture_version_stamp_in_place();
         self
     }

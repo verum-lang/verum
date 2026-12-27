@@ -58,6 +58,7 @@ use verum_modules::{
 use verum_common::Maybe;
 
 use crate::meta::MetaRegistry;
+use crate::meta::subsystems::project_info::CompilationStamp;
 // IntrinsicDiagnostics / IntrinsicLint / module_utils now used only inside
 // crate::pipeline::stdlib_bootstrap (#106 Phase 8).
 use crate::core_cache::global_cache_or_init;
@@ -127,6 +128,10 @@ mod meta_aggregate_const_evaluation_tests;
 #[cfg(test)]
 #[path = "../tests/unit/meta_evaluation_failures.rs"]
 mod meta_evaluation_failure_tests;
+
+#[cfg(all(test, unix))]
+#[path = "../tests/unit/metadata_stamp.rs"]
+mod metadata_stamp_tests;
 
 #[cfg(test)]
 #[path = "../tests/unit/external_cog_sources.rs"]
@@ -583,15 +588,8 @@ pub struct CompilationPipeline<'s> {
     /// Meta registry for cross-file resolution
     meta_registry: MetaRegistry,
 
-    /// Captured version stamp (#20 / P7). Resolved once at pipeline
-    /// construction so the per-meta-call sites (`MetaContext::new()`
-    /// at expand_module / @const-block / per-meta-fn) hand back the
-    /// same git revision + build-time millisecond stamp without
-    /// invoking `git rev-parse HEAD` every time. `None` for either
-    /// component when capture failed (no git tree, missing binary,
-    /// reproducible-build mode); the `@version_stamp` builtin
-    /// substitutes its deterministic fallback in that case.
-    cached_version_stamp: (Option<verum_common::Text>, Option<u64>),
+    /// Shared across expansion, const lowering and bootstrap workers.
+    cached_version_stamp: Arc<CompilationStamp>,
 
     /// Module loader for file system operations
     /// Loads modules from file system following the module-file mapping rules
@@ -1007,29 +1005,7 @@ impl<'s> CompilationPipeline<'s> {
             // ModuleRegistry::get_by_path_aliased).
             install_canonical_module_aliases(&mut reg, session.target_config().target_os.as_str());
         }
-        // Capture git revision + build time once at pipeline
-        // construction so per-meta-eval sites don't fork `git
-        // rev-parse HEAD` every time. The capture's project-root
-        // input is the parent directory of the input source file
-        // (or cwd as fallback) — `capture_git_revision` already
-        // tolerates empty / nonexistent paths by returning None,
-        // which the `@version_stamp` builtin substitutes with the
-        // documented empty-string fallback.
-        let project_root_for_capture = session
-            .options()
-            .input
-            .parent()
-            .map(|p| p.to_string_lossy().to_string())
-            .or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .map(|p| p.to_string_lossy().to_string())
-            })
-            .unwrap_or_default();
-        let cached_version_stamp = (
-            crate::meta::subsystems::project_info::capture_git_revision(&project_root_for_capture),
-            crate::meta::subsystems::project_info::capture_build_time_unix_ms(),
-        );
+        let cached_version_stamp = Arc::new(CompilationStamp::new(&session.options().input));
 
         Self {
             session,
@@ -1147,23 +1123,7 @@ impl<'s> CompilationPipeline<'s> {
         let lazy_resolver: SharedModuleResolver =
             std::sync::Arc::new(std::sync::Mutex::new(lazy_loader));
 
-        // #20 / P7 — capture once for stdlib bootstrap path too;
-        // see `new()` for rationale.
-        let project_root_for_capture = session
-            .options()
-            .input
-            .parent()
-            .map(|p| p.to_string_lossy().to_string())
-            .or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .map(|p| p.to_string_lossy().to_string())
-            })
-            .unwrap_or_default();
-        let cached_version_stamp = (
-            crate::meta::subsystems::project_info::capture_git_revision(&project_root_for_capture),
-            crate::meta::subsystems::project_info::capture_build_time_unix_ms(),
-        );
+        let cached_version_stamp = Arc::new(CompilationStamp::new(&session.options().input));
 
         Self {
             session,
@@ -1746,7 +1706,7 @@ impl<'s> CompilationPipeline<'s> {
     pub(super) fn evaluate_module_meta_local(
         session: &Session,
         meta_registry: &std::sync::Arc<MetaRegistry>,
-        version_stamp: &(Option<Text>, Option<u64>),
+        version_stamp: &Arc<CompilationStamp>,
         module: &Module,
         module_path: &Text,
     ) -> (Vec<verum_diagnostics::Diagnostic>, Result<()>) {
@@ -1903,13 +1863,13 @@ impl<'s> CompilationPipeline<'s> {
     /// and a cached version stamp (worker-safe `&Session` version).
     pub(super) fn fresh_meta_ctx_for_session(
         session: &Session,
-        version_stamp: &(Option<Text>, Option<u64>),
+        version_stamp: &Arc<CompilationStamp>,
     ) -> crate::meta::MetaContext {
         let mut ctx = crate::meta::MetaContext::new();
         ctx.set_session_target(session);
         ctx.syntax_sources = Some(crate::meta::SyntaxSources::Pipeline(session.syntax_sources()));
-        ctx.project_info.git_revision = version_stamp.0.clone();
-        ctx.project_info.build_time_unix_ms = version_stamp.1;
+        ctx.project_info.build_time_unix_ms = version_stamp.build_time_unix_ms;
+        ctx.compilation_stamp = Some(Arc::clone(version_stamp));
         ctx
     }
 

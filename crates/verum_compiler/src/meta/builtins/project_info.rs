@@ -462,8 +462,8 @@ fn meta_project_is_feature_enabled(
 /// Returns a 3-tuple `(package_version, git_revision, build_time_ms)`:
 ///  * `package_version` — `version` field from `Verum.toml`
 ///  (`ProjectInfoData.version`).
-///  * `git_revision` — full SHA-1 of HEAD captured by the
-///  pipeline driver, or empty string when unavailable
+///  * `git_revision` — HEAD supplied explicitly or captured on
+///  the first revision query, or empty string when unavailable
 ///  (`--no-version-stamp`, no git tree, `git` binary missing).
 ///  * `build_time_ms` — Unix-millisecond timestamp captured
 ///  when the pipeline started, or `0` in reproducible-build
@@ -484,11 +484,7 @@ fn meta_version_stamp(
         });
     }
     let version = ctx.project_info.version.clone();
-    let revision = ctx
-        .project_info
-        .git_revision
-        .clone()
-        .unwrap_or_else(|| Text::from(""));
+    let revision = ctx.project_git_revision().unwrap_or_default();
     let build_ms = ctx.project_info.build_time_unix_ms.unwrap_or(0);
     Ok(ConstValue::Tuple(List::from(vec![
         ConstValue::Text(version),
@@ -510,11 +506,7 @@ fn meta_project_git_revision(
             got: args.len(),
         });
     }
-    let revision = ctx
-        .project_info
-        .git_revision
-        .clone()
-        .unwrap_or_else(|| Text::from(""));
+    let revision = ctx.project_git_revision().unwrap_or_default();
     Ok(ConstValue::Text(revision))
 }
 

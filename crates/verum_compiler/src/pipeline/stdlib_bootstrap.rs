@@ -37,7 +37,7 @@ use crate::core_compiler::{CoreConfig, StdlibCompilationResult, StdlibInputs, St
 use crate::Session;
 use crate::module_utils;
 
-use super::CompilationPipeline;
+use super::{CompilationPipeline, CompilationStamp};
 
 /// A parsed source file carries its lexical owner through every bootstrap phase.
 /// File-mount aliases are already complete owners, unlike directory groups.
@@ -135,7 +135,7 @@ fn is_canonical_stdlib_type(name: &str) -> bool {
 struct BootstrapDeclarationSnapshot<'s> {
     session: &'s Session,
     meta_registry: Arc<crate::meta::MetaRegistry>,
-    cached_version_stamp: (Option<Text>, Option<u64>),
+    cached_version_stamp: Arc<CompilationStamp>,
     validation_mode: String,
     base_module_registry: verum_modules::ModuleRegistry,
     fn_registry: Arc<verum_vbc::codegen::FunctionRegistry>,
@@ -204,7 +204,7 @@ fn parse_bake_validation_mode() -> Result<String> {
 fn validate_core_module_local(
     session: &Session,
     meta_registry: &Arc<crate::meta::MetaRegistry>,
-    version_stamp: &(Option<Text>, Option<u64>),
+    version_stamp: &Arc<CompilationStamp>,
     mode: &str,
     module_name: &str,
     ast_modules: &[(&str, &verum_ast::Module)],
