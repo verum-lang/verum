@@ -200,8 +200,8 @@ fn with_scoped_value<R>(slot_id: Int, raw_value: Int, body: fn() -> R) -> R {
 /// The compiler assigns each context type a unique slot ID at compile time.
 /// At runtime, ScopedProvider uses ctx_bridge functions to push/pop values.
 public type ScopedProvider<T> is {
-    slot_id: Int,
-    value: T,
+    public slot_id: Int,
+    public value: T,
 };
 
 implement ScopedProvider<T> {

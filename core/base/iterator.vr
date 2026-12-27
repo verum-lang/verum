@@ -2831,7 +2831,7 @@ implement<A: Iterator, B: Iterator> IntoIterator for ZipLongestIter<A, B> {
 /// IterNew/IterNext fast-path and the user-side Iterator impl share
 /// a single layout — no monomorphic split is required at the runtime
 /// boundary.
-public type Range<T> is { current: T, end: T, inclusive: Bool };
+public type Range<T> is { public current: T, public end: T, public inclusive: Bool };
 
 // Range/RangeInclusive — Indexable (`range[i]` enumeration), RangeLike
 // (start/end interval shape unifies with `(Maybe<USize>, Maybe<USize>)`
@@ -3713,7 +3713,7 @@ public type ReduceResult<R> is Continue(R) | Reduced(R);
 
 implement<R> ReduceResult<R> {
     /// Unwrap the result value regardless of termination state.
-    fn unwrap(self) -> R {
+    public fn unwrap(self) -> R {
         match self {
             ReduceResult.Continue(r) => r,
             ReduceResult.Reduced(r) => r,
@@ -3721,7 +3721,7 @@ implement<R> ReduceResult<R> {
     }
 
     /// Check if this is an early termination.
-    fn is_reduced(&self) -> Bool {
+    public fn is_reduced(&self) -> Bool {
         match self {
             ReduceResult.Reduced(_) => true,
             _ => false,
@@ -3729,7 +3729,7 @@ implement<R> ReduceResult<R> {
     }
 
     /// Map the inner value.
-    fn map<S>(self, f: fn(R) -> S) -> ReduceResult<S> {
+    public fn map<S>(self, f: fn(R) -> S) -> ReduceResult<S> {
         match self {
             ReduceResult.Continue(r) => ReduceResult.Continue(f(r)),
             ReduceResult.Reduced(r) => ReduceResult.Reduced(f(r)),

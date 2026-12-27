@@ -342,7 +342,7 @@ public type GenerationalArena is {
     /// Raw pointer to the active contiguous memory block.
     buffer: Int,
     /// Capacity of the active buffer in bytes.
-    capacity: Int,
+    public capacity: Int,
     /// Number of bytes currently allocated in the active buffer (bump pointer offset).
     used: Int,
     /// Shared generation counter — ALL refs into this arena check this value.
