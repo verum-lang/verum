@@ -16,14 +16,11 @@ mount core.collections.heap.BinaryHeap;
 
 @test
 fn integration_heap_top_3_of_stream() {
-    let stream: List<Int> = [5, 1, 8, 3, 9, 2, 7, 4, 6];
+    let values: List<Int> = [5, 1, 8, 3, 9, 2, 7, 4, 6];
     let mut h: BinaryHeap<Int> = BinaryHeap.new();
     let mut i = 0;
-    while i < stream.len() {
-        match stream.get(i) {
-            Maybe.Some(v) => h.push(v),
-            Maybe.None => {},
-        }
+    while i < values.len() {
+        h.push(values[i]);
         i = i + 1;
     }
     // Extract top 3 — pop yields max each time.
@@ -61,17 +58,14 @@ fn integration_heap_sort_via_into_sorted_list() {
     let input: List<Int> = [9, 3, 7, 1, 4, 8, 2, 5, 6];
     let mut i = 0;
     while i < input.len() {
-        match input.get(i) {
-            Maybe.Some(v) => h.push(v),
-            Maybe.None => {},
-        }
+        h.push(input[i]);
         i = i + 1;
     }
     let sorted = h.into_sorted_list();
     // Sorted output is [1, 2, 3, 4, 5, 6, 7, 8, 9].
     assert_eq(sorted.len(), 9);
-    assert_eq(sorted.get(0), Maybe.Some(1));
-    assert_eq(sorted.get(8), Maybe.Some(9));
+    assert_eq(sorted[0], 1);
+    assert_eq(sorted[8], 9);
 }
 
 // =============================================================================
@@ -87,8 +81,8 @@ fn integration_two_heaps_are_independent() {
     b.push(99);
     assert_eq(a.len(), 2);
     assert_eq(b.len(), 1);
-    assert_eq(a.peek(), Maybe.Some(2));
-    assert_eq(b.peek(), Maybe.Some(99));
+    assert_eq(*a.peek().unwrap(), 2);
+    assert_eq(*b.peek().unwrap(), 99);
 }
 
 fn main() {}

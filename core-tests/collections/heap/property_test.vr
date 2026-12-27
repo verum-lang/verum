@@ -18,13 +18,10 @@ fn property_peek_is_max_over_pushed_values() {
     let values: List<Int> = [7, 3, 1, 9, 5, 8, 2, 6, 4];
     let mut i = 0;
     while i < values.len() {
-        match values.get(i) {
-            Maybe.Some(v) => h.push(v),
-            Maybe.None => {},
-        }
+        h.push(values[i]);
         i = i + 1;
     }
-    assert_eq(h.peek(), Maybe.Some(9));
+    assert_eq(*h.peek().unwrap(), 9);
 }
 
 // =============================================================================
@@ -37,10 +34,7 @@ fn property_pop_sequence_is_non_increasing() {
     let values: List<Int> = [3, 7, 1, 8, 2, 9, 4, 6, 5];
     let mut i = 0;
     while i < values.len() {
-        match values.get(i) {
-            Maybe.Some(v) => h.push(v),
-            Maybe.None => {},
-        }
+        h.push(values[i]);
         i = i + 1;
     }
     let mut prev = h.pop();
@@ -85,10 +79,7 @@ fn property_into_sorted_list_is_monotone_non_decreasing() {
     let values: List<Int> = [3, 7, 1, 8, 2, 9, 4, 6, 5, 10];
     let mut i = 0;
     while i < values.len() {
-        match values.get(i) {
-            Maybe.Some(v) => h.push(v),
-            Maybe.None => {},
-        }
+        h.push(values[i]);
         i = i + 1;
     }
     let sorted = h.into_sorted_list();
