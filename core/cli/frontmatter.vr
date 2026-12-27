@@ -45,17 +45,17 @@ mount core.{Maybe, Result, List, Map, Text};
 /// A parsed frontmatter block.
 public type Frontmatter is {
     /// `name = "..."`
-    name:           Maybe<Text>,
+    public name:           Maybe<Text>,
     /// `version = "..."`
-    version:        Maybe<Text>,
+    public version:        Maybe<Text>,
     /// `description = "..."`
-    description:    Maybe<Text>,
+    public description:    Maybe<Text>,
     /// `requires-verum = "..."` — semver range string
-    requires_verum: Maybe<Text>,
+    public requires_verum: Maybe<Text>,
     /// `requires-cogs = [...]` — list of "name@semver-range"
-    requires_cogs:  List<Text>,
+    public requires_cogs:  List<Text>,
     /// Free-form key/value pairs (`tags`, `license`, ...).
-    extras:         Map<Text, Text>,
+    public extras:         Map<Text, Text>,
 };
 
 implement Frontmatter {
