@@ -739,10 +739,8 @@ impl Session {
         )
     }
 
-    /// Record the VBC module produced by the most recent compilation.
-    /// Called by the pipeline immediately after `compile_ast_to_vbc`
-    /// succeeds. Overwrites any prior recording — the slot reflects
-    /// the latest run.
+    /// Capture the admitted image after successful entry execution. Failed
+    /// runs must leave no candidate for persistent cache publication.
     pub fn record_compiled_vbc(&self, module: std::sync::Arc<verum_vbc::module::VbcModule>) {
         *self.last_compiled_vbc.write() = Some(module);
     }

@@ -27,6 +27,17 @@ fn a_declared_callback_keeps_its_callers_associated_parameter() {
         fn through<T: Family>(value: T.Item) -> T.Item { apply(value, |item| item) }
         fn run() -> Int { through<Owner>(Number { value: 43 }).value }
     "#).unwrap();
+    let mut linked = verum_vbc::interpreter::InterpreterImage::from_linked(module.clone().into()).unwrap();
+    let bytes = verum_vbc::serialize::serialize_interpreter_cache(&mut module.clone()).unwrap();
+    let mut cached = verum_vbc::interpreter::InterpreterImage::decode_cache(&bytes).unwrap();
+    for image in [&mut linked, &mut cached] {
+        image.prepare_dispatch();
+    }
+    for image in [linked, cached] {
+        let entry = image.module().find_function_by_name("consumer.run").unwrap();
+        let mut vm = image.instantiate(Default::default()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(43));
+    }
     let wire = verum_vbc::deserialize::deserialize_module(
         &verum_vbc::serialize::serialize_module(&module).unwrap(),
     ).unwrap();

@@ -221,3 +221,80 @@ fn even_unused_scalar_and_context_operands_must_fit_the_declared_frame() {
         );
     }
 }
+
+fn cache_image(module: &VbcModule) -> InterpreterImage {
+    let bytes = crate::serialize::serialize_interpreter_cache(&mut module.clone()).unwrap();
+    InterpreterImage::decode_cache(&bytes).unwrap()
+}
+
+#[test]
+fn linked_admission_consumes_only_matching_views_and_rebuilds_dispatch() {
+    let mut module = VbcModule::new("handoff".into());
+    let context = module.intern_string("provider").0;
+    add_body(&mut module, &[]);
+    add_body(&mut module, &[get(context)]);
+    module.functions[1].instructions = Some(vec![get(context), I::RetV]);
+    let eq = module.intern_string("core.base.primitives.eq");
+    module.external_function_names.push((FunctionId(BAND), eq));
+    // A stale unused slot must not silently capture a synthetic wrapper.
+    module.resolved_band_map.insert(BAND, FunctionId(0));
+    let mut cached = cache_image(&module);
+    let module = Arc::new(module);
+    let original = Arc::as_ptr(&module);
+    let mut linked = InterpreterImage::from_linked(module).unwrap();
+    assert_eq!(original, Arc::as_ptr(linked.module()));
+    assert!(linked.module().functions[1].instructions.is_none());
+    for image in [&mut linked, &mut cached] {
+        image.prepare_dispatch();
+        image.prepare_dispatch();
+        assert_eq!(image.module().resolve_band_id(BAND), Some(FunctionId(2)));
+    }
+    assert_eq!(linked.module().bytecode, cached.module().bytecode);
+    for image in [linked, cached] {
+        let mut vm = image.instantiate(InterpreterConfig::default()).unwrap();
+        assert_eq!(vm.state.ctx_dense_slot(context).unwrap(), BASE);
+        vm.execute_function(FunctionId(0)).unwrap();
+    }
+}
+
+#[test]
+fn linked_admission_checks_dead_bodies_bindings_and_stale_context_views() {
+    let mut m = VbcModule::new("unused".into());
+    add_body(&mut m, &[]);
+    add_body(&mut m, &[get(7)]);
+    for body in [vec![], vec![get(9), I::RetV], vec![get(7)], vec![I::RetV, get(7)]] {
+        m.functions[1].instructions = Some(body);
+        assert!(InterpreterImage::from_linked(Arc::new(m.clone())).is_err());
+    }
+    m.functions[1].instructions = None;
+    m.declaration_type_bindings.entry("a..b".into()).or_default();
+    assert!(InterpreterImage::from_linked(Arc::new(m.clone())).is_err());
+    m.declaration_type_bindings.clear();
+    let start = m.functions[1].bytecode_offset as usize;
+    m.bytecode.truncate(start);
+    encode_instruction(&I::Mov { dst: Reg(1), src: Reg(0) }, &mut m.bytecode);
+    m.functions[1].bytecode_length = (m.bytecode.len() - start) as u32;
+    assert!(InterpreterImage::from_linked(Arc::new(m)).is_err());
+}
+
+#[test]
+fn structured_branches_are_relative_to_their_instruction_even_at_the_sentinel() {
+    let mut m = VbcModule::new("edges".into());
+    add_body(&mut m, &[]);
+    for ops in [
+        vec![I::Jmp { offset: 1 }],
+        vec![I::LoadTrue { dst: Reg(0) }, I::Jmp { offset: -1 }],
+        vec![I::Jmp { offset: 0 }],
+    ] {
+        m.bytecode.clear();
+        crate::bytecode::encode_instructions_with_fixup(&ops, &mut m.bytecode);
+        m.functions[0].bytecode_length = m.bytecode.len() as u32;
+        m.functions[0].instructions = Some(ops);
+        InterpreterImage::from_linked(Arc::new(m.clone())).unwrap();
+    }
+    // A byte jump back to the first instruction is legal. Using its raw
+    // displacement as a negative instruction index is not.
+    let op = crate::bytecode::decode_instructions(&m.bytecode).unwrap();
+    m.functions[0].instructions = Some(op);
+    assert!(InterpreterImage::from_linked(Arc::new(m)).is_err());
+}

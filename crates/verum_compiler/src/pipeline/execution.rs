@@ -63,7 +63,6 @@ impl Session {
         // An in-memory image may still carry another caller's source path.
         let origin = self.execution_source_dir().to_string_lossy();
         image.set_source_dir(&origin);
-        self.record_compiled_vbc(image.module().clone());
         self.interpret_vbc(image, args, entry_name.as_deref())
     }
 
@@ -107,6 +106,7 @@ impl Session {
             max_instructions: 0,
             ..InterpreterConfig::default()
         };
+        let admitted = image.module().clone();
         let mut interpreter = image.instantiate(config)?;
         if let Some(policy) = self.take_script_permission_policy() {
             interpreter.state.permission_router.set_policy(policy.0);
@@ -164,6 +164,9 @@ impl Session {
                 method_dispatch,
                 async_tasks,
             });
+        }
+        if result.is_ok() {
+            self.record_compiled_vbc(admitted);
         }
         result
     }

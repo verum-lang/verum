@@ -73,6 +73,7 @@ fn runtime_capture_preserves_constructor_failures_with_and_without_arguments() {
         });
         let result = session.run_compiled_vbc(module(true), args, None);
         assert!(result.unwrap_err().to_string().contains("global_ctors"));
+        assert!(session.take_compiled_vbc().is_none());
         let report = session.take_runtime_report().unwrap();
         assert!(!report.truncated);
         assert_eq!(report.events.len(), 1);

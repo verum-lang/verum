@@ -1,13 +1,13 @@
 //! Interpreter admission owns the image and its derived facts together.
-//! A plain module can still be supplied by the compiler. Only the strict
-//! decoder and the validated interpreter constructor can attach context ids.
+//! An assembled module carries no optimization authority. Fresh and persisted
+//! programs both need a single checked execution view before acquiring it.
 
 use super::{Interpreter, InterpreterConfig, InterpreterResult};
 use crate::{
     deserialize::decode_interpreter_image,
-    error::VbcResult,
+    error::{VbcError, VbcResult},
     module::{ContextIds, VbcModule},
-    validate::{ValidationOptions, validate_decoded_module},
+    validate::{ValidationOptions, validate_decoded_module, validate_for_interpreter},
 };
 use std::sync::Arc;
 
@@ -17,13 +17,13 @@ pub struct InterpreterImage {
     module: Arc<VbcModule>,
     contexts: ContextIds,
     dispatch: Dispatch,
-    /// Only original bytecode accepted by the strict decoder, excluding synthetic wrappers.
+    /// The checked prefix, excluding wrappers appended after admission.
     verified_functions: usize,
 }
 
 enum Dispatch {
     Assembled,
-    Decoded,
+    Checked,
     Ready,
 }
 
@@ -48,12 +48,42 @@ impl InterpreterImage {
             &ValidationOptions::strict(),
             Some(&mut contexts),
         )?;
-        Ok(Self {
+        Ok(Self::checked(Arc::new(module), contexts))
+    }
+
+    /// Admit a freshly linked execution assembly. The compiler normally
+    /// transfers its sole Arc here. No serialization, hashing, deep copy or
+    /// mutable invocation state is needed for this in-process handoff.
+    pub fn from_linked(mut module: Arc<VbcModule>) -> VbcResult<Self> {
+        if !module.header.is_version_compatible() {
+            return Err(VbcError::UnsupportedVersion {
+                major: module.header.version_major,
+                minor: module.header.version_minor,
+                supported_major: crate::format::VERSION_MAJOR,
+                supported_minor: crate::format::VERSION_MINOR,
+            });
+        }
+        let mut contexts = ContextIds::default();
+        module.prepare_decoded_ids();
+        crate::declaration_bindings_codec::validate_module(&module)
+            .map_err(|message| VbcError::Deserialization(message.into_string()))?;
+        validate_for_interpreter(&module, &mut contexts)?;
+        let program = Arc::make_mut(&mut module);
+        discard_matching_views(program)?;
+        program.strip_compile_only_metadata();
+        // Validate active calls *before* rebuilding derived bindings. Even an
+        // unused import may otherwise keep a stale slot and skip its wrapper.
+        program.bind_external_bands(|_, _, _| {});
+        Ok(Self::checked(module, contexts))
+    }
+
+    fn checked(module: Arc<VbcModule>, contexts: ContextIds) -> Self {
+        Self {
             verified_functions: module.functions.len(),
-            module: Arc::new(module),
+            module,
             contexts,
-            dispatch: Dispatch::Decoded,
-        })
+            dispatch: Dispatch::Checked,
+        }
     }
 
     /// Admit an interpreter cache entry. A valid general-purpose module
@@ -87,7 +117,7 @@ impl InterpreterImage {
         }
     }
 
-    /// Rebuild dispatch after cache admission. Synthesized functions are
+    /// Rebuild dispatch after admission. Synthesized functions are
     /// appended. Project their structured operands in the same numbering
     /// domain before assigning any slots.
     pub fn prepare_dispatch(&mut self) {
@@ -96,7 +126,7 @@ impl InterpreterImage {
         }
         let module = Arc::make_mut(&mut self.module);
         let start = module.functions.len();
-        if matches!(self.dispatch, Dispatch::Decoded) {
+        if matches!(self.dispatch, Dispatch::Checked) {
             module.synthesize_import_wrappers(None);
         } else {
             module.synthesize_intrinsic_band_wrappers();
@@ -126,4 +156,33 @@ impl InterpreterImage {
         }
         Ok(vm)
     }
+}
+
+// The compiler stores instruction-relative branches. The interpreter uses
+// byte-relative ones. Consume the redundant view in place, using the same
+// relocation as code generation. Bitwise comparison also distinguishes signed
+// zeroes and accepts matching NaN payloads. Reuse one buffer across functions.
+fn discard_matching_views(module: &mut VbcModule) -> VbcResult<()> {
+    use crate::bytecode::{encode_instructions, relocate_jump_offsets};
+    let mut scratch = Default::default();
+    for function in &mut module.functions {
+        let Some(mut ops) = function.instructions.take() else { continue };
+        let start = function.bytecode_offset as usize;
+        let mismatch = || VbcError::InvalidInstructionEncoding {
+            offset: start,
+            reason: format!("fn#{} structured body differs from executable bytecode", function.id.0),
+        };
+        let wire = module.bytecode.as_slice().get(start..)
+            .and_then(|tail| tail.get(..function.bytecode_length as usize))
+            .ok_or_else(mismatch)?;
+        if ops.len() > wire.len() || !relocate_jump_offsets(&mut ops) {
+            return Err(mismatch());
+        }
+        encode_instructions(&ops, &mut scratch);
+        if scratch.as_slice() != wire {
+            return Err(mismatch());
+        }
+        scratch.clear();
+    }
+    Ok(())
 }

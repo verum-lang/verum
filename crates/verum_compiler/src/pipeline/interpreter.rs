@@ -28,7 +28,7 @@ use tracing::{debug, info, warn};
 
 use verum_ast::Module;
 use verum_common::{List, Text};
-use verum_vbc::interpreter::Interpreter as VbcInterpreter;
+use verum_vbc::interpreter::{InterpreterConfig, InterpreterImage};
 use verum_vbc::module::FunctionId as VbcFunctionId;
 
 use crate::session::Session;
@@ -104,9 +104,6 @@ impl<'s> CompilationPipeline<'s> {
             );
         }
 
-        // Only a fully checked image may enter the persistent script cache.
-        self.session.record_compiled_vbc(vbc_module.clone());
-
         // Emit VBC bytecode dump if requested
         if self.session.options().emit_vbc {
             let dump = verum_vbc::disassemble::disassemble_module(&vbc_module);
@@ -122,7 +119,9 @@ impl<'s> CompilationPipeline<'s> {
             }
         }
 
-        self.session.interpret_vbc(vbc_module.into(), args, entry_name.as_deref())
+        let mut image = InterpreterImage::from_linked(vbc_module)?;
+        image.prepare_dispatch();
+        self.session.interpret_vbc(image, args, entry_name.as_deref())
     }
 
     /// The application entry belongs to the project input AST; dependency bodies
@@ -303,14 +302,17 @@ impl<'s> CompilationPipeline<'s> {
         let vbc_module = self.compile_interpreted_vbc(module, siblings)?;
 
         // Step 2: Create VBC interpreter with output capture enabled
-        let mut interpreter = VbcInterpreter::new(vbc_module);
-        interpreter.state.config.program_arguments = self.session.program_arguments(List::new());
-        interpreter.state.config.target_capabilities = self.session.execution_target()?;
+        let mut image = InterpreterImage::from_linked(vbc_module)?;
+        image.prepare_dispatch();
+        let mut interpreter = image.instantiate(InterpreterConfig {
+            program_arguments: self.session.program_arguments(List::new()),
+            target_capabilities: self.session.execution_target()?,
+            count_instructions: true,
+            max_instructions: 1_000_000_000,
+            cancel_flag: self.session.options().cancel_flag.clone(),
+            ..InterpreterConfig::default()
+        })?;
         interpreter.state.enable_output_capture();
-        interpreter.state.config.count_instructions = true;
-        interpreter.state.config.max_instructions = 1_000_000_000; // 1B instruction limit for tests (minimax/DP algorithms)
-        // Wire cancel_flag from compiler options to interpreter for cooperative abort
-        interpreter.state.config.cancel_flag = self.session.options().cancel_flag.clone();
 
         // Step 2b: Global constructors, exactly as `phase_interpret` and
         // `run_compiled_vbc` run them (T0732).

@@ -7249,6 +7249,13 @@ pub fn fixup_jump_offsets(instructions: &mut [Instruction]) {
     // Start valid displacements at their shortest encoding. Increasing any
     // instruction's width can only increase the magnitude of a displacement
     // spanning it. Every signed i32 varint has at most five bytes.
+    let _ = relocate_jump_offsets(instructions);
+}
+
+/// Relocate an owned instruction view. Builders can keep diagnosing bad
+/// indices later, but a consumer proving correspondence to executable bytes
+/// must reject them even if the unchanged integer is a legal byte offset.
+pub(crate) fn relocate_jump_offsets(instructions: &mut [Instruction]) -> bool {
     let count = instructions.len();
     let mut targets = Vec::new();
     for (pc, instruction) in instructions.iter_mut().enumerate() {
@@ -7261,8 +7268,9 @@ pub fn fixup_jump_offsets(instructions: &mut [Instruction]) {
         });
     }
     if targets.is_empty() {
-        return;
+        return true;
     }
+    let complete = targets.iter().all(Option::is_some);
     let mut scratch = Vec::new();
     let mut widths: Vec<usize> = instructions
         .iter()
@@ -7297,7 +7305,7 @@ pub fn fixup_jump_offsets(instructions: &mut [Instruction]) {
             });
         }
         if !wider {
-            return;
+            return complete;
         }
     }
 }
