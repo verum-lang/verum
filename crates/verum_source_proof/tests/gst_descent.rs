@@ -4,12 +4,11 @@
 //! This does not construct a quotient, identify functions by extensionality,
 //! or assert higher coherence, sheaf descent or a universe transition.
 mod gst_support;
+#[path = "gst_support/relabel.rs"]
+mod relabel;
 
 use gst_support::{check, reject_pi};
-use verum_proof::{
-    admission::{self, ReplayOutcome},
-    proof_checker::Term,
-};
+use verum_proof::proof_checker::Term;
 use verum_source_proof::{PROFILE, SourceOutcome};
 
 const NAME: &str = "compose_descents";
@@ -97,18 +96,15 @@ fn direct_descent_agrees_with_both_stages_on_every_point() {
 
     // The reverse equation requires a new proof. Changing both copies
     // of the statement cannot make the original term prove it.
-    let mut wrong = report.judgment.unwrap();
-    wrong.statement = report
+    let judgment = report.judgment.unwrap();
+    let replacement = report
         .telescope
         .iter()
         .rev()
         .fold(goal(direct, stages), |body, binder| {
             pi(binder.domain.clone(), body)
         });
-    wrong.certificate.claimed_type = wrong.statement.clone();
-    let rejected = admission::replay(&serde_json::to_vec(&wrong).unwrap());
-    assert_eq!(rejected.outcome, ReplayOutcome::Rejected);
-    assert_eq!(rejected.diagnostic.unwrap().code, "type_mismatch");
+    relabel::check(NAME, &judgment, replacement);
 
     // Reverse the relation, erase each square separately, weaken coverage,
     // or try to skip the computation law on generators.

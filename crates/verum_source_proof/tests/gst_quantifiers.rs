@@ -3,12 +3,11 @@
 //! even if the destinations and diagonals of the pair factors can vary.
 //! The concrete orbit and the delay classification are separate obligations.
 mod gst_support;
+#[path = "gst_support/relabel.rs"]
+mod relabel;
 
 use gst_support::{check, reject_pi};
-use verum_proof::{
-    admission::{self, ReplayOutcome},
-    proof_checker::Term,
-};
+use verum_proof::proof_checker::Term;
 use verum_source_proof::{PROFILE, SourceOutcome};
 
 const NAME: &str = "no_common_source";
@@ -85,18 +84,15 @@ fn a_shared_source_is_impossible_even_with_separate_pair_legs() {
             sigma(symbol("node", 2), sigma(leg(3, 0, 2), leg(4, 1, 2))),
         ),
     );
-    let mut wrong = report.judgment.unwrap();
-    wrong.statement = report
+    let judgment = report.judgment.unwrap();
+    let replacement = report
         .telescope
         .iter()
         .rev()
         .fold(pi(per_pair, symbol("r", 1)), |body, binder| {
             pi(binder.domain.clone(), body)
         });
-    wrong.certificate.claimed_type = wrong.statement.clone();
-    let result = admission::replay(&serde_json::to_vec(&wrong).unwrap());
-    assert_eq!(result.outcome, ReplayOutcome::Rejected);
-    assert_eq!(result.diagnostic.unwrap().code, "type_mismatch");
+    relabel::check(NAME, &judgment, replacement);
 
     for (old, new) in [
         (

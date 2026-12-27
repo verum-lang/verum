@@ -1,0 +1,210 @@
+"""Offline contract checks for GST transfer replay. No Cargo or Lean process runs."""
+
+from copy import deepcopy
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+def load(name):
+    path = Path(__file__).resolve().parents[2] / "gst" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+wire = load("check_replay")
+with patch.dict(sys.modules, {"check_replay": wire}):
+    gate = load("check_transfers")
+
+NAMES = ("exact_membership", "compose_descents", "no_common_source",
+         "connected_coherence", "issued_sender")
+
+
+def exports():
+    pairs = {}
+    for level, name in enumerate(NAMES):
+        universe = {"Universe": {"Concrete": level}}
+        term = {"Lam": [universe, {"Var": 0}]}
+        pairs[name] = {}
+        for index, case in enumerate(("original", "substitution")):
+            statement = {"Pi": [universe, {"Universe": {"Concrete": level + index}}]}
+            certificate = dict(metadata=dict(declaration=name, profile=wire.PI),
+                               term=deepcopy(term), claimed_type=deepcopy(statement))
+            pairs[name][case] = dict(profile=wire.NATIVE, statement=statement,
+                                     certificate=certificate)
+    return pairs
+
+
+def write(root, pairs):
+    for name, pair in reversed(list(pairs.items())):
+        (root / (name + ".json")).write_bytes(wire.encode(pair))
+
+
+def answer():
+    verdicts = []
+    for name in NAMES:
+        verdicts.extend([dict(id=name + "/original", ok=True),
+                         dict(id=name + "/substitution", ok=False, error="TypeMismatch")])
+    return dict(schema_version=1, verdicts=verdicts)
+
+
+class TransferTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+
+    def test_private_cargo_run_and_ten_explicit_lean_claims(self):
+        target = self.root / "private target"
+        native = target / "debug" / "verum-proof"
+        native.parent.mkdir(parents=True)
+        native.touch()
+        checker = self.root / "lean checker"
+        checker.touch()
+        pairs = exports()
+        paths = []
+
+        def cargo(args, *, check, cwd, env, stdout):
+            self.assertTrue(check)
+            self.assertEqual(cwd, gate.ROOT)
+            self.assertIs(stdout, sys.stderr)
+            self.assertEqual(args, [
+                "cargo", "test", "--locked", "-p", "verum_source_proof",
+                "--test", "gst_exact_membership", "--test", "gst_descent",
+                "--test", "gst_quantifiers", "--test", "gst_analysis_boundary",
+                "--test", "gst_transitions", "--", "--test-threads=1"])
+            self.assertEqual(env["CARGO_TARGET_DIR"], str(target))
+            self.assertEqual(env["VERUM_NATIVE_WORKER"], str(native))
+            directory = Path(env["VERUM_GST_TRANSFERS"])
+            self.assertEqual(directory.parent, target)
+            self.assertEqual(list(directory.iterdir()), [])
+            paths.append(directory)
+            write(directory, pairs)
+
+        def lean(args, *, timeout):
+            self.assertEqual(args[0], checker)
+            self.assertEqual(args[1].parent, paths[-1])
+            self.assertGreater(timeout, 0)
+            vectors = [dict(id=f"{name}/{case}", profile=wire.NATIVE,
+                            term=judgment["certificate"]["term"], claimed_type=judgment["statement"])
+                       for name, pair in pairs.items() for case, judgment in pair.items()]
+            wire.same(wire.decode(args[1].read_bytes()), dict(schema_version=1, certificates=vectors),
+                      "Lean battery")
+            return wire.encode(answer())
+
+        with (patch.object(subprocess, "run", side_effect=cargo) as rust,
+              patch.object(subprocess, "check_output", side_effect=lean) as replay):
+            result = gate.run(Path(os.path.relpath(target)), Path(os.path.relpath(checker)))
+        rust.assert_called_once()
+        replay.assert_called_once()
+        self.assertFalse(paths[0].exists())
+        self.assertEqual(result["lean"], answer())
+        for name, pair in pairs.items():
+            self.assertEqual(result["sha256"][name], {
+                "original": gate.digest(pair["original"]["statement"]),
+                "substitution": gate.digest(pair["substitution"]["statement"]),
+                "term": gate.digest(pair["original"]["certificate"]["term"])})
+
+    def test_exact_files_and_unambiguous_json(self):
+        pairs = exports()
+        write(self.root, pairs)
+        extra = self.root / "unexpected"
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, "file set"):
+            gate.collect(self.root)
+        extra.unlink()
+        first = self.root / (NAMES[0] + ".json")
+        first.unlink()
+        with self.assertRaisesRegex(ValueError, "file set"):
+            gate.collect(self.root)
+        first.write_bytes(b'{"original":null,' + wire.encode(pairs[NAMES[0]])[1:])
+        with self.assertRaisesRegex(ValueError, "duplicate JSON"):
+            gate.collect(self.root)
+
+    def test_substitution_must_change_the_claim(self):
+        pairs = exports()
+        pair = pairs["connected_coherence"]
+        pair["substitution"] = deepcopy(pair["original"])
+        write(self.root, pairs)
+        with self.assertRaisesRegex(ValueError, "repeated statement"):
+            gate.collect(self.root)
+
+    def test_failed_cargo_run_cannot_pass_on_preexisting_files(self):
+        native = self.root / "debug" / "verum-proof"
+        native.parent.mkdir()
+        native.touch()
+        checker = self.root / "checker"
+        checker.touch()
+        write(self.root, exports())
+        with (patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "cargo")),
+              patch.object(subprocess, "check_output") as lean,
+              self.assertRaises(subprocess.CalledProcessError)):
+            gate.run(self.root, checker)
+        lean.assert_not_called()
+        self.assertFalse(list(self.root.glob("gst-transfers-*")))
+
+    def test_reject_changed_judgments_before_lean(self):
+        for case in ("original", "substitution"):
+            for key in ("term", "statement", "claimed_type", "metadata", "profile",
+                        "duplicate_type", "duplicate_term", "extra_case"):
+                pairs = exports()
+                pair = pairs[NAMES[0]]
+                row = pair[case]
+                cert = row["certificate"]
+                if key == "term":
+                    cert["term"]["Lam"][1]["Var"] = False  # 0 == False in Python
+                elif key == "statement":
+                    row[key] = {"Var": 0}
+                elif key == "claimed_type":
+                    cert[key] = {"Var": 0}
+                elif key == "metadata":
+                    for value in pair.values():
+                        value["certificate"]["metadata"]["declaration"] = NAMES[1]
+                elif key == "profile":
+                    row[key] = "verum-native-funext/1"
+                elif key == "duplicate_type":
+                    row["statement"] = cert["claimed_type"] = pairs[NAMES[1]][case]["statement"]
+                elif key == "duplicate_term":
+                    for value in pair.values():
+                        value["certificate"]["term"] = pairs[NAMES[1]][case]["certificate"]["term"]
+                else:
+                    pair["another"] = row
+                write(self.root, pairs)
+                with (self.subTest(case=case, key=key), patch.object(subprocess, "check_output") as lean,
+                      self.assertRaises(ValueError)):
+                    gate.replay("checker", self.root)
+                lean.assert_not_called()
+
+    def test_missing_permuted_or_untyped_verdicts_do_not_count_as_rejections(self):
+        for edit in ("missing", "permuted", "duplicate", "integer", "accepted", "FuelExhausted",
+                     "UnsupportedProfile", "DomainMismatch"):
+            result = answer()
+            rows = result["verdicts"]
+            if edit == "missing":
+                rows.pop()
+            elif edit == "permuted":
+                rows.reverse()
+            elif edit == "duplicate":
+                rows[3] = rows[1]
+            elif edit == "integer":
+                rows[0]["ok"] = 1
+            elif edit == "accepted":
+                rows[1] = dict(id=rows[1]["id"], ok=True)
+            else:
+                rows[1]["error"] = edit
+            with self.subTest(edit=edit), tempfile.TemporaryDirectory() as temp:
+                write(Path(temp), exports())
+                with (patch.object(subprocess, "check_output", return_value=wire.encode(result)),
+                      self.assertRaisesRegex(ValueError, "Lean transfer verdicts")):
+                    gate.replay("checker", Path(temp))
+
+
+if __name__ == "__main__":
+    unittest.main()

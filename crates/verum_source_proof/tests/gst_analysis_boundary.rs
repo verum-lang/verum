@@ -6,12 +6,11 @@
 //! dichotomy diagonal(A) or pos(q). Instantiation for actual matrices,
 //! including the squared-norm interpretation of q, remains separate.
 mod gst_support;
+#[path = "gst_support/relabel.rs"]
+mod relabel;
 
 use gst_support::{check, reject_pi};
-use verum_proof::{
-    admission::{self, ReplayOutcome},
-    proof_checker::Term,
-};
+use verum_proof::proof_checker::Term;
 use verum_source_proof::{PROFILE, SourceOutcome};
 
 const NAME: &str = "connected_coherence";
@@ -102,18 +101,15 @@ fn connected_stationary_nonuniform_state_has_strictly_positive_coherence() {
 
     // The other side of the norm dichotomy is diagonal(A). The same proof
     // must fail there even if both statement and claimed type are replaced.
-    let mut judgment = report.judgment.unwrap();
-    judgment.statement = report
+    let judgment = report.judgment.unwrap();
+    let replacement = report
         .telescope
         .iter()
         .rev()
         .fold(Term::app(v(39), v(30)), |body, binder| {
             Term::pi(binder.domain.clone(), body)
         });
-    judgment.certificate.claimed_type = judgment.statement.clone();
-    let replay = admission::replay(&serde_json::to_vec(&judgment).unwrap());
-    assert_eq!(replay.outcome, ReplayOutcome::Rejected);
-    assert_eq!(replay.diagnostic.unwrap().code, "type_mismatch");
+    relabel::check(NAME, &judgment, replacement);
 }
 
 #[test]

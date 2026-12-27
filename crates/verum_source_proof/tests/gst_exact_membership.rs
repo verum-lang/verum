@@ -5,13 +5,12 @@
 //! Membership cannot observe order or duplicates. The computation of wanted,
 //! ordered lists, their extensionality, and the other quickIff clauses remain open.
 mod gst_support;
+#[path = "gst_support/relabel.rs"]
+mod relabel;
 
 use gst_support::{check, reject_pi};
 use verum_common::Text;
-use verum_proof::{
-    admission::{self, ReplayOutcome},
-    proof_checker::Term,
-};
+use verum_proof::proof_checker::Term;
 use verum_source_proof::{PROFILE, SourceOutcome};
 
 const NAME: &str = "exact_membership";
@@ -134,16 +133,12 @@ fn statement(swap_predicates_in_rows: bool) -> Term {
 fn exact_iff_retained_ids_are_the_compatible_image() {
     let source = theorem();
     let report = check(PROFILE, NAME, &source, SourceOutcome::Verified);
-    let mut judgment = report.judgment.unwrap();
+    let judgment = report.judgment.unwrap();
     assert_eq!(judgment.statement, statement(false));
 
     // A well-formed permutation of two C -> Type predicates on just the
     // Exact side cannot reuse this proof, even if both type fields agree.
-    judgment.statement = statement(true);
-    judgment.certificate.claimed_type = judgment.statement.clone();
-    let replay = admission::replay(&serde_json::to_vec(&judgment).unwrap());
-    assert_eq!(replay.outcome, ReplayOutcome::Rejected);
-    assert_eq!(replay.diagnostic.unwrap().code, "type_mismatch");
+    relabel::check(NAME, &judgment, statement(true));
 }
 
 #[test]

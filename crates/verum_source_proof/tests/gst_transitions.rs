@@ -9,9 +9,11 @@
 #![cfg(unix)]
 
 mod gst_support;
+#[path = "gst_support/relabel.rs"]
+mod relabel;
+
 use gst_support::{check, reject_pi};
-use std::{env, path::PathBuf};
-use verum_proof::{admission::ReplayOutcome, process, proof_checker::Term};
+use verum_proof::proof_checker::Term;
 use verum_source_proof::{PROFILE, SourceOutcome};
 
 const NAME: &str = "issued_sender";
@@ -71,32 +73,18 @@ fn reissue_protects_the_sender_epoch_through_completion_and_retries() {
     let report = check(PROFILE, NAME, LAW, SourceOutcome::Verified);
     assert_eq!(report.telescope.len(), 16);
     assert_eq!(report.conclusion, Some(conclusion(4)));
-    let mut judgment = report.judgment.unwrap();
-    let worker = env::var_os("VERUM_NATIVE_WORKER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_verum-source-replay")));
-    let valid = process::replay(&worker, &serde_json::to_vec(&judgment).unwrap());
-    assert_eq!(
-        valid.outcome,
-        ReplayOutcome::Accepted,
-        "{:?}",
-        valid.diagnostic
-    );
-    assert!(valid.worker.unwrap().installed.is_some());
+    let judgment = report.judgment.unwrap();
 
     // Keep the original term, change both the statement and the claim.
     // Grant equality is not definitional, even when the two epochs coincide.
-    judgment.statement = report
+    let replacement = report
         .telescope
         .iter()
         .rev()
         .fold(conclusion(3), |body, binder| {
             Term::pi(binder.domain.clone(), body)
         });
-    judgment.certificate.claimed_type = judgment.statement.clone();
-    let forged = process::replay(&worker, &serde_json::to_vec(&judgment).unwrap());
-    assert_eq!(forged.outcome, ReplayOutcome::Rejected);
-    assert_eq!(forged.diagnostic.unwrap().code, "type_mismatch");
+    relabel::check(NAME, &judgment, replacement);
 }
 
 #[test]
