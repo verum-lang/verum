@@ -459,6 +459,32 @@ impl<'a> Body<'a> {
         super::NonZeroU16::new(self.steps[resume].pc.try_into().ok()?)
     }
 
+    // Both arms can replace the tested shell before a shared TryEnd.
+    // skip_observer already proved the taken edge and all handler roots.
+    // On fallthrough keep the real value throughout the observer region.
+    // Follow only one forward path, without a call or new handler, to a
+    // definite Unit store. Reads after that store see the new lifetime.
+    fn replaced_arm(&self, edge: (u16, u16), reg: Reg) -> Maybe<super::NonZeroU16> {
+        let mut next = self.index(usize::from(edge.0))?;
+        let mut replaced = false;
+        loop {
+            let step = self.steps.get(next)?;
+            next += 1;
+            if step.args.is_some() || step.handler || (!replaced && step.operand(reg)) {
+                return None;
+            }
+            let mut at = step.pc;
+            match decode_instruction(self.wire, &mut at).ok()? {
+                I::LoadUnit { dst } if dst == reg => replaced = true,
+                I::TryEnd if replaced => return super::NonZeroU16::new(at.try_into().ok()?),
+                I::Jmp { offset: 0.. } => next = step.target?,
+                I::TryEnd => return None,
+                _ if step.fallthrough && step.target.is_none() && step.writes != Some(reg) => {}
+                _ => return None,
+            }
+        }
+    }
+
     // The slot must be dead on every path after release, including all
     // handler roots. Only calls with fully resolved operands qualify.
     fn dead_suffix(&self, start: usize, reg: Reg) -> Maybe<()> {
@@ -560,6 +586,59 @@ impl<'a> Body<'a> {
             Some(step.writes != Some(reg))
         })?;
         direct.then_some(())
+    }
+
+    // Even an unrelated slot may contain a reference inside a record or
+    // container. Never cross a user destructor, a dynamic storage cleanup,
+    // or a generic witness. Admit only immediate cleanup and the built-in
+    // text codec, on normal and exceptional edges alike.
+    fn inert_drop(ty: &TypeRef) -> bool {
+        crate::drop_plan::has_trivial_cleanup(ty)
+            || matches!(ty, TypeRef::Concrete(crate::TypeId::TEXT))
+            || matches!(ty, TypeRef::Array { element, .. }
+                if matches!(element.as_ref(), TypeRef::Concrete(id) if id.is_numeric()))
+    }
+
+    // The normal result must be constructed after the checkpoint, never
+    // an incoming reference. The producer slot cannot be touched again.
+    fn terminal_cleanup(&self, root: Reg) -> Maybe<u32> {
+        let decode = |step: &Step| {
+            let mut pc = step.pc;
+            decode_instruction(self.wire, &mut pc).ok()
+        };
+        let last = self.steps.iter().rposition(|step| {
+            matches!(decode(step), Some(I::DropTyped {
+                src,
+                type_ref: TypeRef::Concrete(crate::TypeId::TEXT),
+            }) if src != root)
+        })?;
+        if let Some(handler) = self.steps.iter().find(|s| s.handler) {
+            self.walk(handler.target?, None, |step| match decode(step)? {
+                I::DropTyped { src, type_ref } if src != root && Self::inert_drop(&type_ref) => {
+                    Some(true)
+                }
+                I::RethrowException => Some(false),
+                _ => None,
+            })?;
+        }
+        let mut next = last + 1;
+        let checkpoint = self.steps.get(next)?.pc.try_into().ok()?;
+        let mut unit = None;
+        loop {
+            let step = self.steps.get(next)?;
+            next += 1;
+            match decode(step)? {
+                I::LoadUnit { dst } if dst != root => unit = Some(dst),
+                I::Mov { dst, src } if dst != root && Some(src) == unit => unit = Some(dst),
+                I::DropTyped { src, type_ref }
+                    if src != root && Some(src) != unit && Self::inert_drop(&type_ref) => {}
+                I::TryEnd | I::Nop => {}
+                I::Jmp { offset: 0.. } => next = step.target?,
+                I::Ret { value } if Some(value) == unit => return Some(checkpoint),
+                I::RetV => return Some(checkpoint),
+                _ => return None,
+            }
+        }
     }
 
     fn walk(
@@ -695,25 +774,24 @@ fn receiver_cleanup(
     if plain {
         return (!reused).then_some(ReceiverHistory::CheckFrame);
     }
-    if !reused {
-        return Some(ReceiverHistory::Isolated { absent: None });
-    }
-    let [receiver] = producer.params.as_slice() else {
-        return None;
-    };
-    let ty = crate::receiver_methods::pointee(&receiver.type_ref);
-    let fields = module.get_type(ty.base_type_id()?)?.fields.len();
-    // private_slots already checked the byte and step bounds and every
-    // branch boundary. Inspect the same wire body, including untaken arms.
-    let offset = producer.bytecode_offset as usize;
-    let wire = module
-        .bytecode
-        .get(offset..offset.checked_add(producer.bytecode_length as usize)?)?;
-    let mut at = 0;
-    while at < wire.len() {
-        let op = decode_instruction(wire, &mut at).ok()?;
-        if !isolated_step(&op, fields) {
+    if reused {
+        let [receiver] = producer.params.as_slice() else {
             return None;
+        };
+        let ty = crate::receiver_methods::pointee(&receiver.type_ref);
+        let fields = module.get_type(ty.base_type_id()?)?.fields.len();
+        // private_slots already checked the byte and step bounds and every
+        // branch boundary. Inspect the same wire body, including untaken arms.
+        let offset = producer.bytecode_offset as usize;
+        let wire = module
+            .bytecode
+            .get(offset..offset.checked_add(producer.bytecode_length as usize)?)?;
+        let mut at = 0;
+        while at < wire.len() {
+            let op = decode_instruction(wire, &mut at).ok()?;
+            if !isolated_step(&op, fields) {
+                return None;
+            }
         }
     }
     // A previous loop's cleanup may mention this same physical slot. Its
@@ -831,6 +909,10 @@ pub(super) fn last_use(
             methods.skip_edge = Some(edge);
             if projection.is_none() && jumps_on_test && absent.is_none() {
                 methods.after_try = body.guarded_arm(edge, reg);
+                if methods.after_try.is_none() {
+                    methods.after_try = body.replaced_arm(edge, reg);
+                    methods.replaced_with_unit = methods.after_try.is_some();
+                }
             }
         } else {
             // No handler exemptions or virtual object. A successful

@@ -256,7 +256,9 @@ impl RegisterFile {
         {
             return false;
         }
-        let start = caller as usize + usize::from(args.start.0);
+        // An empty range has no source operand. Its encoded start need not
+        // designate a live slot, even when the caller has no registers.
+        let start = if arguments == 0 { 0 } else { caller as usize + usize::from(args.start.0) };
         if start + arguments > self.top {
             return false;
         }
@@ -269,11 +271,14 @@ impl RegisterFile {
         // Fuse seeding, clearing and generation updates for short frames
         // with locals. Keep bulk transfers for full or wider windows.
         const INLINE_SLOTS: usize = 64 / size_of::<Value>();
-        if prefix == 0 && usize::from(count) <= INLINE_SLOTS && supplied < usize::from(count) {
-            let frame = &mut fresh[..usize::from(count)];
+        if usize::from(count) <= INLINE_SLOTS && supplied < usize::from(count) {
+            let frame = &mut fresh[prefix..usize::from(count)];
             let generations = &mut self.slot_generations[self.top..new_top];
-            let mut values = live[start..start + supplied].iter().copied();
-            for (slot, generation) in frame.iter_mut().zip(generations) {
+            if receiver.is_some() {
+                generations[0] = generations[0].wrapping_add(1);
+            }
+            let mut values = live[start..start + arguments].iter().copied();
+            for (slot, generation) in frame.iter_mut().zip(&mut generations[prefix..]) {
                 *slot = values.next().unwrap_or_else(Value::unit);
                 *generation = generation.wrapping_add(1);
             }
@@ -312,6 +317,7 @@ impl RegisterFile {
     ///
     /// Bumps generations of all popped slots so that any CBGR register refs
     /// pointing to them become stale (generation mismatch). Then sets top back.
+    #[inline]
     pub fn pop_frame(&mut self, base: u32) {
         debug_assert!(
             (base as usize) <= self.top,
@@ -319,10 +325,7 @@ impl RegisterFile {
             base,
             self.top
         );
-        self.retire_frame_slots(base, self.top);
-        if let Some(pages) = &mut self.pages {
-            pages.truncate(base as usize);
-        }
+        self.retire_frame_slots(base, self.top, base as usize);
         self.top = base as usize;
     }
 
@@ -354,15 +357,12 @@ impl RegisterFile {
         }
         // Retire even reused arguments. References to the former invocation
         // must not grant access to the new frame at the same physical slot.
-        self.retire_frame_slots(base, old_end);
+        self.retire_frame_slots(base, old_end, end);
         // Any extra slots above old_end were initialized by try_push_frame.
         let clear_end = end.min(old_end);
         if let Some(pages) = &mut self.pages {
             for range in pages.ranges(first + count, clear_end) {
                 self.registers[range].fill(Value::unit());
-            }
-            if end < old_end {
-                pages.truncate(end);
             }
         } else {
             self.registers[first + count..clear_end].fill(Value::unit());
@@ -370,7 +370,19 @@ impl RegisterFile {
         self.top = end;
     }
 
-    fn retire_frame_slots(&mut self, base: u32, end: usize) {
+    #[inline]
+    fn retire_frame_slots(&mut self, base: u32, end: usize, retained_top: usize) {
+        if self.flat_slots() {
+            for generation in &mut self.slot_generations[base as usize..end] {
+                *generation = generation.wrapping_add(1);
+            }
+        } else {
+            self.retire_mapped_slots(base, end, retained_top);
+        }
+    }
+
+    #[inline(never)]
+    fn retire_mapped_slots(&mut self, base: u32, end: usize, retained_top: usize) {
         if let Some(pages) = &mut self.pages {
             let mut retired = verum_common::List::new();
             for range in pages.ranges(base as usize, end) {
@@ -386,6 +398,11 @@ impl RegisterFile {
                 for generation in &mut self.slot_generations[range] {
                     *generation = generation.wrapping_add(1);
                 }
+            }
+            // Tail replacement can retain a prefix of the retired frame,
+            // or already have reserved pages beyond it for additional locals.
+            if retained_top < end {
+                pages.truncate(retained_top);
             }
             for addr in retired {
                 self.retire_scalar_address(addr);

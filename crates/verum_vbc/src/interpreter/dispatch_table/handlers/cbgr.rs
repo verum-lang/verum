@@ -17,6 +17,7 @@ use crate::instruction::{CbgrSubOpcode, Opcode, Reg};
 use super::ffi_extended::{AllocatingOperation, AllocationFailure, cbgr_header_generation_epoch, cbgr_legacy_alloc, cbgr_legacy_allocate, cbgr_user_allocate, cbgr_user_deallocate, cbgr_user_realloc, make_alloc_err, MAX_FFI_ALLOCATION_SIZE, value_as_addr};
 use crate::types::TypeId;
 use crate::value::{Capabilities, FatRef, Value};
+use verum_common::Maybe;
 use verum_common::cbgr::caps;
 
 /// Volatile-zero an initialized byte extent.
@@ -1508,7 +1509,14 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
     // the original handler executes its rethrow.
     let pending = state.current_exception.take();
     let dropped = execute_drop_plan(state, value, &plan, pending.is_some());
-    finish_drop_dispatch(state, pending, dropped)
+    let outcome = finish_drop_dispatch(state, pending, dropped)?;
+    // Only a completed, callback-free drop may discharge an earlier grant.
+    if matches!(plan, crate::drop_plan::DropPlan::Text)
+        && matches!(outcome, DispatchResult::Continue)
+    {
+        super::memory_collections::Locals::after_cleanup(state);
+    }
+    Ok(outcome)
 }
 
 /// Recheck the live owner and exact extent on every visit. Ignore children
@@ -2571,6 +2579,19 @@ fn validate_slice_range(start: usize, len: u64, available: u64) -> InterpreterRe
     Ok(())
 }
 
+/// Resolve the live view on every execution. The ordinary handler defines
+/// the result for non-views. A prepared leaf must decline those operands.
+pub(super) fn slice_length(state: &InterpreterState, operand: Value) -> InterpreterResult<Maybe<i64>> {
+    let slice = super::cbgr_helpers::resolve_receiver_place(state, operand)?.value;
+    if let Some(len) = state.heap.projection_len(slice)? {
+        Ok(Some(len as i64))
+    } else if slice.is_fat_ref() {
+        Ok(Some(slice.as_fat_ref().len() as i64))
+    } else {
+        Ok(heap::value_as_byte_slice(&slice).map(|(_, len)| len as i64))
+    }
+}
+
 pub(in super::super) fn handle_cbgr_extended(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
@@ -3384,21 +3405,7 @@ fn cbgr_extended_body(
             let dst = read_reg(state)?;
             let slice_reg = read_reg(state)?;
 
-            // Get slice value and extract length from FatRef or a
-            // BYTE_SLICE byte-view object (ARCH-P5).
-            let place =
-                super::cbgr_helpers::resolve_receiver_place(state, state.get_reg(slice_reg))?;
-            let slice = place.value;
-            let len = if let Some(len) = state.heap.projection_len(slice)? {
-                len as i64
-            } else if slice.is_fat_ref() {
-                slice.as_fat_ref().len() as i64
-            } else if let Some((_p, l)) = heap::value_as_byte_slice(&slice) {
-                l as i64
-            } else {
-                // For non-slice values, return 0 (or could be error)
-                0
-            };
+            let len = slice_length(state, state.get_reg(slice_reg))?.unwrap_or(0);
             state.set_reg(dst, Value::from_i64(len));
             Ok(DispatchResult::Continue)
         }

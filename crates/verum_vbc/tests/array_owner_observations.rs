@@ -19,6 +19,9 @@ use verum_vbc::{
 const ID: FunctionId = FunctionId(0);
 const ARRAY: Reg = Reg(1);
 
+#[path = "array_owner_observations/overwritten.rs"]
+mod overwritten;
+
 fn array_type() -> TypeRef {
     TypeRef::Array {
         element: Box::new(TypeRef::Concrete(TypeId::INT)),
@@ -1153,6 +1156,10 @@ fn stopping_inside_record_initialization_keeps_independent_source_and_field_stor
 enum ReturnedArray {
     Plain,
     ViaLocal,
+    Cleanup,
+    ScalarCleanup,
+    Destructor,
+    HandlerDestructor,
     Neighbor(u8),
     ProducerAlias,
     PriorAddress,
@@ -1170,8 +1177,20 @@ fn returned_loop(case: ReturnedArray) -> [Interpreter; 3] {
     let mut module = VbcModule::new("returned".into());
     let mut caller = FunctionDescriptor::new(module.intern_string("read_arrays"));
     caller.id = ID;
-    caller.register_count = 9;
-    caller.return_type = TypeRef::Concrete(TypeId::INT);
+    let destructor = matches!(
+        case,
+        ReturnedArray::Destructor | ReturnedArray::HandlerDestructor
+    );
+    caller.register_count = if destructor { 10 } else { 9 };
+    let unit_result = matches!(
+        case,
+        ReturnedArray::Cleanup | ReturnedArray::Destructor | ReturnedArray::HandlerDestructor
+    );
+    caller.return_type = TypeRef::Concrete(if unit_result {
+        TypeId::UNIT
+    } else {
+        TypeId::INT
+    });
     let mut ops = List::from(vec![
         I::LoadI {
             dst: Reg(5),
@@ -1292,7 +1311,60 @@ fn returned_loop(case: ReturnedArray) -> [Interpreter; 3] {
     if throwing {
         ops.push(I::TryEnd);
     }
-    ops.push(I::Ret { value: Reg(3) });
+    const OWNED: TypeId = TypeId(TypeId::FIRST_USER);
+    let callback = || I::DropTyped {
+        src: Reg(4),
+        type_ref: TypeRef::Concrete(OWNED),
+    };
+    if destructor {
+        // Store the incoming slot reference inside a record. By the time
+        // cleanup runs a scan of the registers cannot discover that alias.
+        ops.extend([
+            I::New {
+                dst: Reg(4),
+                type_id: OWNED.0,
+                field_count: 1,
+            },
+            I::SetF {
+                obj: Reg(4),
+                field_idx: 0,
+                value: Reg(9),
+            },
+            I::LoadUnit { dst: Reg(9) },
+        ]);
+    }
+    if case == ReturnedArray::HandlerDestructor {
+        ops.push(I::TryBegin { handler_offset: 7 });
+    }
+    if unit_result || case == ReturnedArray::ScalarCleanup {
+        ops.extend([
+            I::TextExtended {
+                sub_op: verum_vbc::instruction::TextSubOpcode::IntToText as u8,
+                operands: vec![7, 3],
+            },
+            I::DropTyped {
+                src: Reg(7),
+                type_ref: TypeRef::Concrete(TypeId::TEXT),
+            },
+            I::LoadUnit { dst: Reg(8) },
+            I::Mov {
+                dst: Reg(7),
+                src: Reg(8),
+            },
+        ]);
+    }
+    if case == ReturnedArray::Destructor {
+        ops.push(callback());
+    }
+    if case == ReturnedArray::HandlerDestructor {
+        ops.push(I::TryEnd);
+    }
+    ops.push(I::Ret {
+        value: if unit_result { Reg(7) } else { Reg(3) },
+    });
+    if case == ReturnedArray::HandlerDestructor {
+        ops.extend([callback(), I::RethrowException]);
+    }
     if throwing {
         ops[start - 1] = I::TryBegin {
             handler_offset: (ops.len() - start + 1) as i32,
@@ -1381,6 +1453,43 @@ fn returned_loop(case: ReturnedArray) -> [Interpreter; 3] {
     encode_instructions_with_fixup(&make, &mut module.bytecode);
     producer.bytecode_length = module.bytecode.len() as u32 - producer.bytecode_offset;
     module.add_function(producer);
+    if destructor {
+        use verum_vbc::types::{FieldDescriptor, TypeDescriptor, TypeKind};
+        let name = module.intern_string("Owner");
+        let mut owner = TypeDescriptor {
+            id: OWNED,
+            name,
+            kind: TypeKind::Record,
+            drop_fn: Some(2),
+            ..Default::default()
+        };
+        let alias = TypeRef::reference(array_type(), Mutability::Immutable, CbgrTier::Tier0);
+        owner.fields.push(FieldDescriptor {
+            name: module.intern_string("saved"),
+            type_ref: alias.clone(),
+            declaration_type: Some(alias),
+            ..Default::default()
+        });
+        module.types.push(owner);
+        module.header.type_table_count = 1;
+        let mut dropper = FunctionDescriptor::new(module.intern_string("Owner.drop"));
+        dropper.id = FunctionId(2);
+        dropper.register_count = 1;
+        let receiver = TypeRef::reference(
+            TypeRef::Concrete(OWNED),
+            Mutability::Mutable,
+            CbgrTier::Tier0,
+        );
+        dropper.params.push(ParamDescriptor {
+            type_ref: receiver.clone(),
+            ..Default::default()
+        });
+        dropper.semantic_params = Some(List::from_single(Some(receiver)));
+        dropper.bytecode_offset = module.bytecode.len() as u32;
+        dropper.bytecode_length =
+            encode_instructions_with_fixup(&[I::RetV], &mut module.bytecode) as u32;
+        module.add_function(dropper);
+    }
     module_machines(module)
 }
 
@@ -1400,6 +1509,122 @@ fn a_returned_fixed_array_retires_at_the_next_result_or_caller_exit() {
                     "{case:?}"
                 );
                 assert_eq!(vm.state.heap.allocated() == live, index != 0);
+            }
+        }
+    }
+}
+
+// Independent temporaries in one caller share the bounded stack with
+// nested frames. The prologue is deliberately placed after the body.
+fn sibling_returns(count: u16, alias: bool) -> [Interpreter; 3] {
+    let mut module = VbcModule::new("sibling_returns".into());
+    let mut caller = FunctionDescriptor::new(module.intern_string("read_siblings"));
+    caller.id = ID;
+    caller.register_count = 2 * count + 4;
+    caller.return_type = TypeRef::Concrete(TypeId::INT);
+    let mut ops = List::from(vec![I::Jmp { offset: 0 }]);
+    for i in 0..count {
+        let dst = Reg(4 + 2 * i);
+        ops.extend([
+            I::Call {
+                dst,
+                func_id: 1,
+                args: RegRange::default(),
+            },
+            I::Mov {
+                dst: Reg(dst.0 + 1),
+                src: dst,
+            },
+        ]);
+    }
+    for i in (0..count).rev() {
+        let binding = Reg(5 + 2 * i);
+        if i == 0 && alias {
+            ops.push(I::Mov {
+                dst: Reg(3),
+                src: binding,
+            });
+        }
+        ops.extend([
+            I::GetE {
+                dst: Reg(1),
+                arr: binding,
+                idx: Reg(0),
+            },
+            I::DropTyped {
+                src: binding,
+                type_ref: array_type(),
+            },
+            // The binding now has a new, observable scalar lifetime.
+            I::Mov {
+                dst: binding,
+                src: Reg(1),
+            },
+        ]);
+    }
+    ops.push(I::Ret { value: Reg(5) });
+    // A cold site in an unreachable block is not an earlier observer.
+    ops.push(I::Call {
+        dst: Reg(1),
+        func_id: 1,
+        args: RegRange::default(),
+    });
+    ops.push(I::Ret { value: Reg(1) });
+    let target = ops.len() as i32;
+    ops[0] = I::Jmp { offset: target };
+    ops.extend([
+        I::LoadI {
+            dst: Reg(0),
+            value: 0,
+        },
+        I::Jmp { offset: -target },
+    ]);
+    caller.bytecode_length = encode_instructions_with_fixup(&ops, &mut module.bytecode) as u32;
+    module.add_function(caller);
+    let mut producer = FunctionDescriptor::new(module.intern_string("make_pair"));
+    producer.id = FunctionId(1);
+    producer.register_count = 4;
+    producer.return_type = array_type();
+    let mut make = pair(false);
+    make.extend([
+        I::Mov {
+            dst: Reg(3),
+            src: ARRAY,
+        },
+        I::Ret { value: Reg(3) },
+    ]);
+    producer.bytecode_offset = module.bytecode.len() as u32;
+    encode_instructions_with_fixup(&make, &mut module.bytecode);
+    producer.bytecode_length = module.bytecode.len() as u32 - producer.bytecode_offset;
+    module.add_function(producer);
+    module_machines(module)
+}
+
+#[test]
+fn returned_arrays_share_the_bound_and_prove_each_binding_lifetime_separately() {
+    for (count, alias) in [(2, false), (2, true), (9, false)] {
+        for (index, mut vm) in sibling_returns(count, alias).into_iter().enumerate() {
+            for warm in [false, true] {
+                let before = vm.state.heap.stats().clone();
+                assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(73));
+                let after = vm.state.heap.stats();
+                let released = if index == 0 {
+                    0
+                } else if !warm {
+                    // Every actual cold dispatch revokes earlier grants.
+                    1
+                } else {
+                    u64::from(count.min(8)) - u64::from(alias)
+                };
+                assert_eq!(
+                    after.total_allocs - before.total_allocs,
+                    2 * u64::from(count)
+                );
+                assert_eq!(
+                    after.total_frees - before.total_frees,
+                    2 * released,
+                    "{index} {count} {alias} {warm}"
+                );
             }
         }
     }
@@ -1624,9 +1849,61 @@ fn interruption_in_either_frame_revokes_returned_array_retirement() {
     }
 }
 
+#[test]
+fn a_terminal_cleanup_needs_a_fresh_unit_result_no_user_drop_and_remaining_fuel() {
+    for case in [
+        ReturnedArray::Cleanup,
+        ReturnedArray::ScalarCleanup,
+        ReturnedArray::Destructor,
+        ReturnedArray::HandlerDestructor,
+    ] {
+        for extra in [0, 1] {
+            for (index, mut vm) in returned_loop(case).into_iter().enumerate() {
+                // Stop before the unrelated destructor would run. Even a
+                // callback reachable only during unwind prohibits retirement.
+                let handler = u64::from(case == ReturnedArray::HandlerDestructor);
+                let destructor = handler != 0 || case == ReturnedArray::Destructor;
+                let prefix = 2 + 3 * 16 + 3 * u64::from(destructor) + handler;
+                let limit = vm.state.global_instruction_count + prefix + 2 + extra;
+                vm.state.config.max_instructions = limit;
+                let outcome = if destructor {
+                    vm.state.call_stack.push_frame(ID, 10, 0, Reg(0)).unwrap();
+                    let base = vm.state.registers.push_frame(10);
+                    let slot = base + u32::from(ARRAY.0);
+                    let (generation, _) = vm.state.registers.get_generation_epoch(slot);
+                    vm.state
+                        .set_reg(Reg(9), Value::cbgr_regref(slot, generation, false));
+                    dispatch_loop_table(&mut vm.state)
+                } else {
+                    vm.execute_function(ID)
+                };
+                assert!(matches!(
+                    outcome,
+                    Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == limit + 1
+                ));
+                let retired = index != 0 && case == ReturnedArray::Cleanup && extra == 1;
+                assert_eq!(
+                    vm.state.get_reg(ARRAY).is_unit(),
+                    retired,
+                    "{case:?} {index} {extra}"
+                );
+                if !retired {
+                    let data = observe_backing(&vm, 2);
+                    assert_contents(&vm, data, 2, 2);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum BorrowUse {
     Read,
+    ScopeExit,
+    Rebind,
+    OpaqueAfterScope,
+    FormattingAfterScope,
+    IncomingSlot,
     NestedArray,
     CalleeAlias,
     CallerAlias,
@@ -1641,7 +1918,7 @@ fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
     let mut owner = FunctionDescriptor::new(module.intern_string("fill"));
     owner.id = ID;
     owner.return_type = TypeRef::Concrete(TypeId::INT);
-    owner.register_count = 11;
+    owner.register_count = 12;
     let mut ops = List::from(vec![
         I::LoadI {
             dst: Reg(8),
@@ -1656,6 +1933,7 @@ fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
     let mut fill = repeat_ops(49, 0);
     fill.truncate(11);
     ops.extend(fill);
+    let binding = ops.len();
     let method = if usage == BorrowUse::OpaqueMethod {
         "neg"
     } else {
@@ -1730,10 +2008,72 @@ fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
             src: Reg(7),
         });
     }
+    let scoped = matches!(
+        usage,
+        BorrowUse::ScopeExit
+            | BorrowUse::Rebind
+            | BorrowUse::OpaqueAfterScope
+            | BorrowUse::FormattingAfterScope
+            | BorrowUse::IncomingSlot
+    );
+    if scoped {
+        ops.push(I::TryBegin { handler_offset: 4 });
+    }
     ops.push(I::DropTyped {
         src: Reg(5),
         type_ref: fixed_ints(),
     });
+    if scoped {
+        // The borrow is dead at TryEnd, but r1 still owns the temporary.
+        // A later, independent cleanup can release it only with a proven
+        // terminal continuation and no externally supplied slot loan.
+        ops.extend([
+            I::TryEnd,
+            I::Jmp { offset: 2 },
+            I::RethrowException,
+            I::TextExtended {
+                sub_op: verum_vbc::instruction::TextSubOpcode::IntToText as u8,
+                operands: vec![10, 6],
+            },
+            I::DropTyped {
+                src: Reg(10),
+                type_ref: TypeRef::Concrete(TypeId::TEXT),
+            },
+        ]);
+        if usage == BorrowUse::Rebind {
+            // Even an untaken edge back to the Mov needs the original owner.
+            ops.push(I::LoadFalse { dst: Reg(10) });
+            ops.push(I::JmpIf {
+                cond: Reg(10),
+                offset: binding as i32 - ops.len() as i32,
+            });
+        } else if usage == BorrowUse::OpaqueAfterScope {
+            // Discharging the ticket before this call would lose its guard.
+            ops.push(I::CallM {
+                dst: Reg(10),
+                receiver: Reg(4),
+                method_id: module.intern_string("neg").0,
+                args: RegRange::new(Reg(2), 0),
+            });
+        } else if usage == BorrowUse::FormattingAfterScope {
+            // A different operand can still name the owner by slot number.
+            ops.push(I::DebugPrint { value: Reg(11) });
+        }
+        ops.extend([
+            I::LoadUnit { dst: Reg(9) },
+            I::Mov {
+                dst: Reg(6),
+                src: Reg(9),
+            },
+            I::Ret {
+                value: if usage == BorrowUse::IncomingSlot {
+                    Reg(11)
+                } else {
+                    Reg(6)
+                },
+            },
+        ]);
+    }
     if usage == BorrowUse::LaterAddress {
         ops.push(I::GetF {
             dst: Reg(10),
@@ -1741,30 +2081,32 @@ fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
             field_idx: 2,
         });
     }
-    ops.extend([
-        I::UnaryI {
-            op: UnaryIntOp::Inc,
-            dst: Reg(8),
-            src: Reg(8),
-        },
-        I::CmpI {
-            op: CompareOp::Lt,
-            dst: Reg(4),
-            a: Reg(8),
-            b: Reg(9),
-        },
-    ]);
-    ops.push(I::JmpIf {
-        cond: Reg(4),
-        offset: start as i32 - ops.len() as i32,
-    });
-    ops.push(I::Ret {
-        value: if usage == BorrowUse::LaterAddress {
-            Reg(10)
-        } else {
-            Reg(6)
-        },
-    });
+    if !scoped {
+        ops.extend([
+            I::UnaryI {
+                op: UnaryIntOp::Inc,
+                dst: Reg(8),
+                src: Reg(8),
+            },
+            I::CmpI {
+                op: CompareOp::Lt,
+                dst: Reg(4),
+                a: Reg(8),
+                b: Reg(9),
+            },
+        ]);
+        ops.push(I::JmpIf {
+            cond: Reg(4),
+            offset: start as i32 - ops.len() as i32,
+        });
+        ops.push(I::Ret {
+            value: if usage == BorrowUse::LaterAddress {
+                Reg(10)
+            } else {
+                Reg(6)
+            },
+        });
+    }
     owner.bytecode_length = encode_instructions_with_fixup(&ops, &mut module.bytecode) as u32;
     module.add_function(owner);
 
@@ -1896,6 +2238,85 @@ fn interruption_after_the_read_and_drop_revokes_the_overwrite_grant() {
         assert_eq!(
             vm.state.heap.stats().total_frees - before,
             if index == 0 { 0 } else { 8 }
+        );
+    }
+}
+
+#[test]
+fn only_a_dead_temporary_can_be_retired_at_a_completed_scope() {
+    for usage in [
+        BorrowUse::ScopeExit,
+        BorrowUse::Rebind,
+        BorrowUse::OpaqueAfterScope,
+        BorrowUse::FormattingAfterScope,
+        BorrowUse::IncomingSlot,
+    ] {
+        for extra in [0, 1] {
+            for (index, mut vm) in borrowed_loop(usage).into_iter().enumerate() {
+                vm.execute_function(ID).unwrap();
+                // Initialization, fill, read and drop, TryBegin/TryEnd,
+                // jump, format, text drop. At the immediate limit leave
+                // the original frame intact.
+                let limit = vm.state.global_instruction_count + 2 + 301 + 13 + 5 + extra;
+                vm.state.config.max_instructions = limit;
+                assert!(matches!(
+                    vm.execute_function(ID),
+                    Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == limit + 1
+                ));
+                assert!(vm.state.get_reg(Reg(5)).is_unit());
+                let retired = index != 0 && usage == BorrowUse::ScopeExit && extra == 1;
+                assert_eq!(
+                    vm.state.get_reg(ARRAY).is_unit(),
+                    retired,
+                    "{usage:?} {extra}"
+                );
+                if !retired {
+                    let address = observe_backing(&vm, 49);
+                    assert!(vm.state.heap.get_object(address).is_some());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn borrowed_storage_survives_an_incoming_reference_across_terminal_cleanup() {
+    // Even a Unit return does not justify changing an externally borrowed
+    // register. Stop just past the successful text drop to inspect it.
+    for mut vm in borrowed_loop(BorrowUse::ScopeExit) {
+        vm.execute_function(ID).unwrap();
+        vm.state.call_stack.push_frame(ID, 12, 0, Reg(0)).unwrap();
+        let base = vm.state.registers.push_frame(12);
+        let slot = base + u32::from(ARRAY.0);
+        let (generation, _) = vm.state.registers.get_generation_epoch(slot);
+        vm.state
+            .set_reg(Reg(11), Value::cbgr_regref(slot, generation, false));
+        let limit = vm.state.global_instruction_count + 2 + 301 + 13 + 5 + 1;
+        vm.state.config.max_instructions = limit;
+        assert!(matches!(
+            dispatch_loop_table(&mut vm.state),
+            Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == limit + 1
+        ));
+        let address = observe_backing(&vm, 49);
+        assert!(vm.state.heap.get_object(address).is_some());
+    }
+    // Returning the reference must stabilize the array itself.
+    for mut vm in borrowed_loop(BorrowUse::IncomingSlot) {
+        vm.execute_function(ID).unwrap();
+        vm.state.call_stack.push_frame(ID, 12, 0, Reg(0)).unwrap();
+        let base = vm.state.registers.push_frame(12);
+        let slot = base + u32::from(ARRAY.0);
+        let (generation, _) = vm.state.registers.get_generation_epoch(slot);
+        vm.state
+            .set_reg(Reg(11), Value::cbgr_regref(slot, generation, false));
+        let result = dispatch_loop_table(&mut vm.state).unwrap();
+        assert!(result.is_thin_ref());
+        let escaped = *vm.state.escape_cells.last_mut().unwrap().get_mut();
+        let backing = backing_of(&vm, escaped, 49);
+        let bytes = vm.state.heap.get_object(backing).unwrap();
+        assert_eq!(
+            &bytes.data_slice()[..8],
+            &Value::from_i64(0).to_bits().to_ne_bytes()
         );
     }
 }

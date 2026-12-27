@@ -103,6 +103,8 @@ struct MethodGuards {
     skip_edge: Maybe<(u16, u16)>,
     // Optional normal completion of the arm skipped by that branch.
     after_try: Maybe<NonZeroU16>,
+    // The arm joined its bypass after replacing the owner with Unit.
+    replaced_with_unit: bool,
 }
 
 impl MethodGuards {

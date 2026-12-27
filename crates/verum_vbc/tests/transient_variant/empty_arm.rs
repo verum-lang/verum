@@ -204,3 +204,88 @@ fn an_interrupted_arm_cannot_retire_at_a_future_try_end() {
         }
     }
 }
+
+#[test]
+fn a_shared_cleanup_can_retire_an_overwritten_shell_only_after_the_observer() {
+    for (alias, skip, handler, retired) in [
+        (false, false, false, 1),
+        (true, false, false, 0),
+        (true, true, false, 1),
+        (false, false, true, 0),
+    ] {
+        let mut module = VbcModule::new("cleanup".into());
+        declarations(&mut module, Path::Empty);
+        let mut main = FunctionDescriptor::new(module.intern_string("cleanup.main"));
+        main.return_type = INT;
+        let copy = || I::Mov {
+            dst: Reg(4),
+            src: Reg(2),
+        };
+        let ops = List::from_iter([
+            I::TryBegin { handler_offset: 16 },
+            I::LoadI {
+                dst: Reg(0),
+                value: 73,
+            },
+            I::Call {
+                dst: Reg(2),
+                func_id: 1,
+                args: RegRange::new(Reg(0), 1),
+            },
+            I::IsVar {
+                dst: Reg(3),
+                value: Reg(2),
+                tag: 0,
+            },
+            I::JmpIf {
+                cond: Reg(3),
+                offset: 2,
+            },
+            I::Ret { value: Reg(0) },
+            if skip {
+                I::JmpIf {
+                    cond: Reg(3),
+                    offset: 5,
+                }
+            } else {
+                I::JmpNot {
+                    cond: Reg(3),
+                    offset: 5,
+                }
+            },
+            I::Not {
+                dst: Reg(5),
+                src: Reg(3),
+            },
+            if alias { copy() } else { I::Nop },
+            I::LoadUnit { dst: Reg(2) },
+            I::Jmp { offset: 2 },
+            I::LoadUnit { dst: Reg(2) },
+            copy(), // Copies Unit after the join, never the old owner.
+            I::TryEnd,
+            // A missed checkpoint cannot be hidden by frame departure.
+            I::DropTyped {
+                src: Reg(2),
+                type_ref: INT,
+            },
+            I::Ret { value: Reg(0) },
+            I::GetException { dst: Reg(5) },
+            if handler { copy() } else { I::Nop },
+            I::Ret { value: Reg(0) },
+        ]);
+        add(&mut module, main, ops);
+        producer(&mut module, Path::Empty);
+        let bytes = serialize_module(&module).unwrap();
+        for counted in [true, false] {
+            let mut vm = InterpreterImage::decode(&bytes)
+                .unwrap()
+                .instantiate(InterpreterConfig::default())
+                .unwrap();
+            vm.run_global_ctors().unwrap();
+            vm.state.config.count_instructions = counted;
+            for _ in 0..2 {
+                assert_eq!(consume_then_call(&mut vm, retired).0, 73);
+            }
+        }
+    }
+}

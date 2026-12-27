@@ -8,6 +8,7 @@ use super::{
 pub(in crate::interpreter) struct ReturnPlan {
     pub binding: Reg,
     pub after_ret: u32,
+    pub after_cleanup: Maybe<u32>,
     pub length: usize,
     producer_calls: [u16; 16],
     caller_calls: [u16; 48],
@@ -96,21 +97,27 @@ impl ReturnPlan {
                     return None;
                 }
             }
-            if step.pc == resume as usize || !step.operand(binding) && step.writes != Some(binding)
-            {
-                continue;
+        }
+        // Only the first matching DropTyped ends this binding. A slot may
+        // then be reused for a completely different value. Seed handler
+        // entries too: an exceptional reader must never gain permission.
+        consume.walk(start + 1, None, |step| {
+            if !step.operand(binding) && step.writes != Some(binding) {
+                return Some(true);
             }
             let mut at = step.pc;
             match decode_instruction(consume.wire, &mut at).ok()? {
                 I::GetE { arr, idx, dst } if arr == binding && idx != binding && dst != binding => {
+                    Some(true)
                 }
-                I::LoadUnit { dst } if dst == binding => {}
+                I::LoadUnit { dst } if dst == binding => Some(false),
                 I::DropTyped { src, type_ref } if src == binding && type_ref == *ty => {
-                    drop_seen = true
+                    drop_seen = true;
+                    Some(false)
                 }
-                _ => return None,
+                _ => None,
             }
-        }
+        })?;
         // First store after the initial Mov ends the temporary's lifetime.
         // On an exception the dynamic grant is always revoked before re-entry.
         consume.walk_edges(start, false, None, |step| {
@@ -122,11 +129,58 @@ impl ReturnPlan {
         drop_seen.then_some(Self {
             binding,
             after_ret,
+            after_cleanup: consume.terminal_cleanup(output),
             length: *length as usize,
             producer_calls: borrowed::calls(&make, false)?,
-            caller_calls: borrowed::calls(&consume, true)?,
+            caller_calls: caller_history(&consume, start)?,
         })
     }
+}
+
+// Require the ordinary ABI at every direct site which can precede this
+// return. A later cache miss revokes the caller's live grants *before*
+// implicit operands can be inspected. Follow actual reverse edges: a
+// backward jump in an out-of-line prologue need not be a loop.
+fn caller_history(body: &Body<'_>, start: usize) -> Maybe<[u16; 48]> {
+    let calls = borrowed::calls::<48>(body, true)?;
+    let mut heads = vec![None; body.steps.len()];
+    let mut links = vec![None; body.steps.len()];
+    for (i, step) in body.steps.iter().enumerate() {
+        if let Some(target) = step.target {
+            links[i] = heads[target].replace(i);
+        }
+    }
+    let mut seen = vec![false; body.steps.len()];
+    let mut pending = verum_common::List::from(vec![start]);
+    seen[start] = true;
+    while let Some(i) = pending.pop() {
+        let mut enqueue = |from: usize| {
+            if !seen[from] {
+                seen[from] = true;
+                pending.push(from);
+            }
+        };
+        if i > 0 && body.steps[i - 1].fallthrough {
+            enqueue(i - 1);
+        }
+        let mut edge = heads[i];
+        while let Some(from) = edge {
+            // An exceptional predecessor can be any faulting instruction.
+            if body.steps[from].handler {
+                return Some(calls);
+            }
+            enqueue(from);
+            edge = links[from];
+        }
+    }
+    let mut history = [0; 48];
+    let mut next = history.iter_mut();
+    for pc in calls.into_iter().take_while(|pc| *pc != 0) {
+        if seen[body.index(usize::from(pc) - 1)?] {
+            *next.next()? = pc;
+        }
+    }
+    Some(history)
 }
 
 // Only the original list, one optional local binding and a terminal move

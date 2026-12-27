@@ -1,6 +1,6 @@
-//! Retire only as the allocating frame departs or its sole constructor
-//! overwrites the last private temporary. A successful DropTyped alone
-//! leaves the producer slot intact and cannot invalidate it.
+//! Retire private temporaries on frame departure, constructor overwrite,
+//! or a proven scope exit. A successful DropTyped alone leaves the producer
+//! slot intact and cannot invalidate it.
 
 use super::{
     Allocation, FunctionId, Growth, InterpreterState, Maybe, OBJECT_HEADER_SIZE, Object, Reg,
@@ -27,6 +27,7 @@ struct Borrowed {
     local: Local,
     argument: Reg,
     reference: Value,
+    after_cleanup: Maybe<u32>,
 }
 
 fn matches_frame(state: &InterpreterState, p: &Growth, binding: Reg) -> bool {
@@ -48,6 +49,22 @@ fn matches_frame(state: &InterpreterState, p: &Growth, binding: Reg) -> bool {
             .checked_add(u32::from(frame.reg_count))
             .map(|n| n as usize)
             == Some(state.registers.top())
+}
+
+// A physical slot can also be observed through an incoming register
+// reference. Reject even a generation mismatch and bound the extra work.
+fn no_slot_ref(state: &InterpreterState, root: Reg) -> bool {
+    let top = state.registers.top();
+    if top > 1024 || !state.registers.direct_access() {
+        return false;
+    }
+    let slot = state
+        .registers
+        .physical_slot(state.reg_base() + u32::from(root.0));
+    (0..top as u32).all(|i| {
+        let value = state.registers.get_absolute(i);
+        !value.is_cbgr_regref() || value.cbgr_regref_abs() != slot
+    })
 }
 
 #[derive(Default)]
@@ -85,6 +102,11 @@ impl Locals {
         self.borrow_depth = 0;
         self.awaiting_numeric = false;
         self.borrowed.take()
+    }
+
+    pub(in crate::interpreter) fn unresolved_call(&mut self, depth: usize) {
+        self.returned.unresolved_call(depth);
+        self.deferred.unresolved_call(depth);
     }
 
     // A zero-argument unbound CallM can still consume implicit operands.
@@ -160,7 +182,7 @@ impl Locals {
             len,
             dropped: false,
         };
-        if let Some(argument) = plan.argument() {
+        if let Some((argument, after_cleanup)) = plan.loan() {
             let slot = state
                 .registers
                 .physical_slot(local.producer.base + u32::from(local.binding.0));
@@ -172,6 +194,7 @@ impl Locals {
                     local,
                     argument,
                     reference,
+                    after_cleanup,
                 });
             }
         } else {
@@ -229,6 +252,48 @@ impl Locals {
         }
     }
 
+    pub(in crate::interpreter) fn after_cleanup(state: &mut InterpreterState) {
+        let depth = state.call_stack.depth();
+        let locals = &state.transient.local_lists;
+        if depth == 0 || (locals.borrow_depth != depth && !locals.returned.departing(depth)) {
+            return;
+        }
+        let limit = state.config.max_instructions;
+        if (limit != 0 && state.global_instruction_count >= limit)
+            || state
+                .config
+                .cancel_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            || state
+                .dispatch_deadline
+                .is_some_and(|d| std::time::Instant::now() >= d)
+            || !state
+                .call_stack
+                .current()
+                .is_some_and(|f| eligible(state, f.function))
+        {
+            return;
+        }
+        Self::after_borrow_cleanup(state);
+        returns::Returns::after_cleanup(state, depth);
+    }
+
+    // The binding's own drop can precede formatting, a call, or another
+    // iteration. Only discharge the temporary at a proven terminal cleanup.
+    fn after_borrow_cleanup(state: &mut InterpreterState) {
+        let locals = &state.transient.local_lists;
+        if locals.borrow_depth != 0
+            && locals.borrow_depth == state.call_stack.depth()
+            && let Some(borrow) = &locals.borrowed
+            && borrow.local.dropped
+            && borrow.after_cleanup == Some(state.pc())
+            && no_slot_ref(state, borrow.local.producer.list)
+        {
+            Self::finish_borrow(state, Value::unit());
+        }
+    }
+
     fn finish_borrow(state: &mut InterpreterState, result: Value) {
         let locals = &mut state.transient.local_lists;
         let pending = locals.awaiting_numeric;
@@ -271,7 +336,7 @@ impl Local {
             // SAFETY: both live identities still belong to the private
             // construction. The binding has completed its trivial drop,
             // no allowed operation published either address, and the last
-            // temporary was just cleared at overwrite or frame departure.
+            // temporary was just cleared at its proven end of life.
             unsafe {
                 state.heap.free(backing);
                 state.heap.free(owner);

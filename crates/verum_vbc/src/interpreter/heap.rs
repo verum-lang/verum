@@ -460,12 +460,16 @@ pub fn value_as_byte_slice(v: &Value) -> Option<(*mut u8, u64)> {
         return None;
     }
     let base = v.as_ptr::<u8>();
-    // SAFETY: a raw object address was established above; a BYTE_SLICE-stamped header implies the 16-byte raw
-    // payload contract documented on `byte_slice_payload`.
-    match unsafe { ObjectHeader::try_type_id(base) } {
-        Some(TypeId::BYTE_SLICE) => Some(unsafe { byte_slice_payload(base) }),
-        _ => None,
+    // SAFETY: inspect the object header under the same address and
+    // alignment contract as try_type_id. A type stamp alone does not
+    // establish that both words of the descriptor fit in the payload.
+    let header = unsafe { ObjectHeader::try_from_ptr(base) }?;
+    if header.type_id != TypeId::BYTE_SLICE || header.size < 16 {
+        return None;
     }
+    // SAFETY: the byte view contains the 16-byte (address, length) pair.
+    // Reading its metadata never dereferences the backing address.
+    Some(unsafe { byte_slice_payload(base) })
 }
 
 // ============================================================================

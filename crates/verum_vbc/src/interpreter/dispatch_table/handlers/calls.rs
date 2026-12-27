@@ -15,6 +15,7 @@ use crate::instruction::{Reg, RegRange};
 use crate::module::FunctionId;
 use crate::types::TypeId;
 use crate::value::Value;
+use verum_common::Maybe;
 
 // ============================================================================
 // Call Operations
@@ -80,7 +81,7 @@ pub(in super::super) fn handle_call(
     }
     // Only the resolved frame above is known to use exactly its
     // declared argument range. Revoke before trying implicit intercepts.
-    state.transient.local_lists.deferred.unresolved_call(state.call_stack.depth());
+    state.transient.local_lists.unresolved_call(state.call_stack.depth());
     resolve_call(state, site, trace)
 }
 
@@ -642,8 +643,7 @@ pub(super) fn admit_call_registers(
     Ok(())
 }
 
-/// Call, CallR and CallG have the same contiguous argument layout. Recording
-/// needs per-argument tape propagation, including clearing untracked origins.
+/// Call, CallR and CallG have the same contiguous argument layout.
 #[inline]
 fn push_function_arguments(
     state: &mut InterpreterState,
@@ -652,17 +652,65 @@ fn push_function_arguments(
     reg_count: u16,
     args: RegRange,
 ) -> InterpreterResult<()> {
-    if args.count == 0
-        || state.grad_recording
-        || !state.registers.try_push_call(caller_base, new_base, reg_count, args, None)
+    if !state.grad_recording
+        && state.registers.try_push_call(caller_base, new_base, reg_count, args, None)
     {
-        admit_call_registers(state, reg_count)?;
-        for i in 0..args.count {
-            let src = Reg(args.start.0 + u16::from(i));
-            let dst_reg = Reg(u16::from(i));
-            let arg_value = state.registers.get(caller_base, src);
-            state.registers.set(new_base, dst_reg, arg_value);
-            propagate_arg(state, caller_base, src, new_base, dst_reg);
+        return Ok(());
+    }
+    push_arguments_slow(state, caller_base, new_base, reg_count, args, None, true)
+}
+
+/// CallM and CallV have already selected the receiver (including whether
+/// to pass one). Only attach witnesses after the register window is live.
+/// CallFrame::new starts the callee at PC zero and retains the caller's PC.
+pub(super) fn enter_method_body(
+    state: &mut InterpreterState,
+    target: FunctionId,
+    registers: u16,
+    dst: Reg,
+    args: RegRange,
+    receiver: Maybe<Value>,
+    witnesses: Maybe<WitnessTable>,
+) -> InterpreterResult<DispatchResult> {
+    let caller = state.reg_base();
+    let callee = state.call_stack.push_frame(target, registers, state.pc(), dst)?;
+    if state.grad_recording
+        || !state.registers.try_push_call(caller, callee, registers, args, receiver)
+    {
+        push_arguments_slow(state, caller, callee, registers, args, receiver, false)?;
+    }
+    if let Some(table) = witnesses {
+        state.call_stack.attach_witnesses(table);
+    }
+    state.record_call();
+    Ok(DispatchResult::Continue)
+}
+
+/// Growth, mapped slots, tracing and recording require ordinary admission
+/// and per-slot access. Keep this loop out of the contiguous call path.
+/// Numeric methods transfer their own receiver and argument origins.
+#[inline(never)]
+fn push_arguments_slow(
+    state: &mut InterpreterState,
+    caller: u32,
+    callee: u32,
+    registers: u16,
+    args: RegRange,
+    receiver: Maybe<Value>,
+    propagate: bool,
+) -> InterpreterResult<()> {
+    admit_call_registers(state, registers)?;
+    if let Some(value) = receiver {
+        state.registers.set(callee, Reg(0), value);
+    }
+    let prefix = u16::from(receiver.is_some());
+    for index in 0..u16::from(args.count) {
+        let src = Reg(args.start.0 + index);
+        let dst = Reg(prefix + index);
+        let value = state.registers.get(caller, src);
+        state.registers.set(callee, dst, value);
+        if propagate {
+            propagate_arg(state, caller, src, callee, dst);
         }
     }
     Ok(())
@@ -957,9 +1005,6 @@ fn enter_generic_body(
     push_function_arguments(state, caller_base, new_base, body.registers, body.args)?;
     state.call_stack.attach_witnesses(witnesses);
 
-    // Reset PC to start of function
-    state.set_pc(0);
-
     state.record_call();
     Ok(DispatchResult::Continue)
 }
@@ -989,31 +1034,7 @@ pub(in super::super) fn handle_call_virtual(
         .ok_or(InterpreterError::FunctionNotFound(resolved_func_id))?;
 
     let reg_count = func.register_count;
-    let return_pc = state.pc();
-    let caller_base = state.reg_base();
-
-    // Push new frame
-    let new_base = state
-        .call_stack
-        .push_frame(resolved_func_id, reg_count, return_pc, dst)?;
-
-    // The receiver occupies the first slot, before the explicit argument window.
-    if state.grad_recording
-        || !state.registers.try_push_call(caller_base, new_base, reg_count, args, Some(recv_val))
-    {
-        admit_call_registers(state, reg_count)?;
-        state.registers.set(new_base, Reg(0), recv_val);
-        for i in 0..u16::from(args.count) {
-            let value = state.registers.get(caller_base, Reg(args.start.0 + i));
-            state.registers.set(new_base, Reg(1 + i), value);
-        }
-    }
-
-    // Reset PC to start of function
-    state.set_pc(0);
-
-    state.record_call();
-    Ok(DispatchResult::Continue)
+    enter_method_body(state, resolved_func_id, reg_count, dst, args, Some(recv_val), None)
 }
 
 /// Resolves a vtable slot to a concrete FunctionId based on the receiver's runtime type.

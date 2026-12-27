@@ -1,4 +1,4 @@
-//! One fixed array per caller can cross a verified direct return. Its constructor
+//! A fixed array can cross a verified direct return. Its constructor
 //! temporary and its caller-side binding are distinct lifetimes. Preserve
 //! the original pair until both have ended, even across loop iterations.
 use super::{
@@ -47,6 +47,7 @@ struct Ticket {
     generation: (u32, u16),
     slot: (u32, u16),
     after_ret: u32,
+    after_cleanup: Maybe<u32>,
     owner: Allocation,
     backing: Allocation,
     capacity: usize,
@@ -61,10 +62,9 @@ pub(super) struct Returns {
     building: usize,
     pending: Maybe<Ticket>,
     depth: usize,
-    held: Maybe<Ticket>,
-    // The current frame remains inline. Only successfully delivered nested
-    // returns park an outer grant, in strictly increasing caller depth.
-    outer: List<(usize, Ticket)>,
+    // Ordered by depth. Several independent sites can have live results
+    // in one frame. They share the same fixed bound with suspended frames.
+    held: List<(usize, Ticket)>,
     awaiting: bool,
 }
 
@@ -113,12 +113,7 @@ impl Locals {
             return None;
         }
         let active = &mut state.transient.local_lists.returned;
-        if active.pending.is_some()
-            || active.awaiting
-            || active.depth > depth - 1
-            || (active.depth == depth - 1 && active.held.as_ref().is_some_and(|t| t.site != site))
-            || (active.depth < depth - 1 && active.outer.len() >= MAX_HELD - 1)
-        {
+        if active.pending.is_some() || active.awaiting || active.depth > depth - 1 {
             return None;
         }
         if active.cache.is_empty() {
@@ -147,6 +142,22 @@ impl Locals {
         {
             return None;
         }
+        // Do not let a different return site replace either alias. Only
+        // the very same site can discharge a previous result on delivery.
+        for (_, old) in state
+            .transient
+            .local_lists
+            .returned
+            .held
+            .iter()
+            .rev()
+            .take_while(|(d, _)| *d == depth - 1)
+        {
+            let slots = [old.binding, old.site.output];
+            if old.site != site && (slots.contains(&plan.binding) || slots.contains(&site.output)) {
+                return None;
+            }
+        }
         let ticket = Ticket {
             site,
             base: parent.reg_base,
@@ -154,6 +165,7 @@ impl Locals {
             generation: slot_generation(state, parent.reg_base, plan.binding)?,
             slot: slot_generation(state, frame.reg_base, root)?,
             after_ret: plan.after_ret,
+            after_cleanup: plan.after_cleanup,
             owner: Allocation::issued(owner),
             backing: Allocation::issued(backing),
             capacity,
@@ -170,12 +182,23 @@ impl Locals {
 
 impl Returns {
     pub(super) fn interrupt(&mut self) {
-        self.held = None;
-        self.outer.clear();
+        self.held.clear();
         self.pending = None;
         self.depth = 0;
         self.building = 0;
         self.awaiting = false;
+    }
+
+    pub(super) fn unresolved_call(&mut self, depth: usize) {
+        if self.depth == depth {
+            // The current caller may expose either alias through an
+            // implicit operand. Earlier frames are still suspended.
+            while self.held.last().is_some_and(|(d, _)| *d == depth) {
+                self.held.pop();
+            }
+            self.depth = self.held.last().map_or(0, |(d, _)| *d);
+            self.awaiting = false;
+        }
     }
 
     pub(super) fn begin(&mut self, depth: usize, plain: bool) {
@@ -202,8 +225,12 @@ impl Returns {
 
     pub(super) fn dropped(&mut self, depth: usize, reg: Reg, value: Value, length: u64) {
         if self.depth == depth
-            && let Some(t) = &mut self.held
-            && t.binding == reg
+            && let Some((_, t)) = self
+                .held
+                .iter_mut()
+                .rev()
+                .take_while(|(d, _)| *d == depth)
+                .find(|(_, t)| t.binding == reg)
         {
             t.dropped = t.value == value && t.length as u64 == length;
         }
@@ -214,6 +241,29 @@ impl Returns {
         self.depth == depth || self.building == depth
     }
 
+    pub(super) fn after_cleanup(state: &mut InterpreterState, depth: usize) {
+        let active = &state.transient.local_lists.returned;
+        if active.depth != depth || active.awaiting {
+            return;
+        }
+        for i in (0..active.held.len()).rev() {
+            let (d, ticket) = &state.transient.local_lists.returned.held[i];
+            if *d != depth {
+                break;
+            }
+            if ticket.dropped
+                && (ticket.after_cleanup == Some(state.pc()) || ticket.overwritten(state))
+                && super::no_slot_ref(state, ticket.site.output)
+                && super::no_slot_ref(state, ticket.binding)
+            {
+                let active = &mut state.transient.local_lists.returned;
+                let (_, ticket) = active.held.remove(i);
+                active.depth = active.held.last().map_or(0, |(d, _)| *d);
+                ticket.release(state, depth, Value::unit());
+            }
+        }
+    }
+
     pub(super) fn finish(state: &mut InterpreterState, depth: usize, result: Value) {
         let active = &mut state.transient.local_lists.returned;
         if active.depth == depth {
@@ -221,15 +271,14 @@ impl Returns {
                 active.interrupt();
                 return;
             }
-            let departing = active.held.take();
-            if let Some((parent, ticket)) = active.outer.pop() {
-                active.depth = parent;
-                active.held = Some(ticket);
-            } else {
-                active.depth = 0;
-            }
-            if let Some(t) = departing {
-                t.release(state, depth, result);
+            while state.transient.local_lists.returned.depth == depth {
+                let active = &mut state.transient.local_lists.returned;
+                let Some((_, ticket)) = active.held.pop() else {
+                    active.depth = 0;
+                    break;
+                };
+                active.depth = active.held.last().map_or(0, |(d, _)| *d);
+                ticket.release(state, depth, result);
             }
             return;
         }
@@ -244,22 +293,45 @@ impl Returns {
         // temporary. A deeper call must retain the suspended caller's grant
         // until that frame can observe its own DropTyped and return.
         let active = &mut state.transient.local_lists.returned;
-        if active.depth != 0 && active.depth < depth - 1 {
-            if active.outer.try_reserve(1).is_err() {
-                return;
-            }
-            if let Some(outer) = active.held.take() {
-                active.outer.push((active.depth, outer));
-            }
-        }
-        active.depth = depth - 1;
-        if let Some(previous) = active.held.replace(ticket) {
-            previous.release(state, depth - 1, result);
+        let parent = depth - 1;
+        if let Some((_, prior)) = active
+            .held
+            .iter_mut()
+            .rev()
+            .take_while(|(d, _)| *d == parent)
+            .find(|(_, t)| t.site == ticket.site)
+        {
+            let previous = std::mem::replace(prior, ticket);
+            previous.release(state, parent, result);
+        } else if active.held.len() < MAX_HELD && active.held.try_reserve_exact(1).is_ok() {
+            active.depth = parent;
+            active.held.push((parent, ticket));
         }
     }
 }
 
 impl Ticket {
+    // A later scope can establish actual overwrite even if the original
+    // scope ended with the temporary still live. The binding was consumed
+    // by its own DropTyped. Neither slot nor any other live register may
+    // still contain the old owner or backing. Release will recheck the
+    // binding generation, both allocation identities and all projections.
+    fn overwritten(&self, state: &InterpreterState) -> bool {
+        let slots = &state.registers;
+        if state.reg_base() != self.base
+            || slots.top() > 1024
+            || slots.get(self.base, self.site.output).to_bits() == self.value.to_bits()
+            || slots.get(self.base, self.binding).to_bits() == self.value.to_bits()
+        {
+            return false;
+        }
+        (0..slots.top() as u32).all(|i| {
+            let value = slots.get_absolute(i);
+            !value.is_regular_ptr()
+                || ![self.owner.address, self.backing.address].contains(&value.as_ptr::<u8>().addr())
+        })
+    }
+
     fn delivered(&self, state: &InterpreterState, result: Value) -> Maybe<()> {
         let frame = state.call_stack.current()?;
         if frame.function != self.site.producer
@@ -301,7 +373,9 @@ impl Ticket {
             || frame.reg_base != self.base
             || !frame.parameter_convention_checked
             || frame.operand_end != u32::MAX
-            || !state.registers.get(self.base, self.binding).is_unit()
+            // The slot may already hold an unrelated value. The exact
+            // generation advance proves that the observed drop retired it.
+            || state.registers.get(self.base, self.binding).to_bits() == self.value.to_bits()
             || slot_generation(state, self.base, self.binding)?
                 != (self.generation.0.checked_add(1)?, self.generation.1)
         {

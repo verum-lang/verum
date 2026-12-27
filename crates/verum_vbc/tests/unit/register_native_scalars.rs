@@ -6,6 +6,101 @@ fn untraced() -> bool {
 }
 
 #[test]
+fn seeded_windows_match_slotwise_push_and_pop_across_the_inline_boundary() {
+    let mut ordinary = RegisterFile::with_capacity(32);
+    let mut seeded = RegisterFile::with_capacity(32);
+    for file in [&mut ordinary, &mut seeded] {
+        file.push_frame(2);
+        file.push_frame(12);
+        for i in 0..12 {
+            file.set(2, Reg(i), Value::from_i64(-100 - i64::from(i)));
+        }
+        // Stale words in the previous invocation must not become locals.
+        let previous = file.push_frame(12);
+        for i in 0..12 {
+            file.set(previous, Reg(i), Value::from_bool(true));
+        }
+        file.pop_frame(previous);
+    }
+    for receiver in [None, Some(Value::from_f64(-0.0))] {
+        let prefix = u16::from(receiver.is_some());
+        for width in prefix..=11 {
+            for arguments in 0..=width - prefix {
+                let start = if arguments == 0 { u16::MAX } else { 12 - arguments };
+                let args = RegRange::new(Reg(start), arguments as u8);
+                let accepted = seeded.try_push_call(2, 14, width, args, receiver);
+                assert_eq!(accepted, untraced());
+                if !accepted {
+                    assert_eq!(seeded.top(), 14);
+                    continue;
+                }
+                let base = ordinary.push_frame(width);
+                if let Some(value) = receiver {
+                    ordinary.set(base, Reg(0), value);
+                }
+                for i in 0..arguments {
+                    let value = ordinary.get(2, Reg(start + i));
+                    ordinary.set(base, Reg(prefix + i), value);
+                }
+                assert_eq!(ordinary.top(), seeded.top());
+                assert!(ordinary.registers.iter().zip(&seeded.registers)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+                assert_eq!(ordinary.slot_generations, seeded.slot_generations);
+                assert_eq!(ordinary.slot_epochs, seeded.slot_epochs);
+                let mut expected = seeded.slot_generations.clone();
+                for generation in &mut expected[14..seeded.top()] {
+                    *generation += 1;
+                }
+                ordinary.pop_frame(base);
+                seeded.pop_frame(base);
+                assert_eq!(seeded.top(), 14);
+                assert_eq!(seeded.slot_generations, expected);
+                assert_eq!(ordinary.slot_generations, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn shrinking_a_paged_frame_retires_cells_before_reusing_pages() {
+    let mut file = RegisterFile::new();
+    let mut parked = TaskRegisters::default();
+    file.push_frame(1);
+    file.set(0, Reg(0), Value::from_i64(61));
+    let parked_generation = file.get_generation_epoch(0);
+    file.switch_task(&mut parked);
+    let page = super::RegisterPages::from_root(1).reserve(1).unwrap() as u16;
+    file.push_frame(page - 1);
+    let base = file.push_frame(page + 2);
+    let parent = file.physical_slot(base - 1);
+    let parent_generation = file.get_generation_epoch(parent);
+    let kept = file.physical_slot(base);
+    let removed = file.physical_slot(base + u32::from(page) + 1);
+    file.set(base, Reg(0), Value::from_i64(9));
+    file.set(base, Reg(page + 1), Value::from_i64(267));
+    let a = file.expose_scalar(kept, CType::U8, 1).unwrap();
+    let b = file.expose_scalar(removed, CType::U8, 1).unwrap();
+    let previous = file.get_generation_epoch(removed);
+    file.replace_tail_frame(base, page + 2, 2, RegRange::new(Reg(page + 1), 1));
+    assert_eq!(file.get(base, Reg(0)).as_i64(), 11);
+    assert!(file.get(base, Reg(1)).is_unit());
+    assert!(file.is_retired_scalar_address(a as usize));
+    assert!(file.is_retired_scalar_address(b as usize));
+    assert!(!file.is_live_slot(removed));
+    assert_eq!(file.get_generation_epoch(parent), parent_generation);
+    let next = file.push_frame(page);
+    assert_eq!(file.physical_slot(next + u32::from(page) - 1), removed);
+    assert!(!file.validate_ref(removed, previous.0, previous.1));
+    file.pop_frame(base);
+    assert!(!file.is_live_slot(kept));
+    assert!(!file.is_live_slot(removed));
+    assert_eq!(file.get_generation_epoch(parent), parent_generation);
+    file.switch_task(&mut parked);
+    assert_eq!(file.get_generation_epoch(0), parked_generation);
+    assert_eq!(file.get(0, Reg(0)).as_i64(), 61);
+}
+
+#[test]
 fn method_frame_preserves_receiver_bits_arguments_and_slot_lifetimes() {
     let mut ordinary = RegisterFile::with_capacity(32);
     let mut seeded = RegisterFile::with_capacity(32);
@@ -257,6 +352,99 @@ fn task_pages_and_generation_changes_follow_physical_cells() {
     file.pop_frame(parent);
     assert!(file.native_scalars.is_empty());
     assert!(file.is_retired_scalar_address(parent_address as usize));
+}
+
+#[test]
+fn numeric_method_preserves_witness_and_tape_across_a_paged_return() {
+    use crate::{
+        FunctionDescriptor, FunctionId, TypeId, TypeRef, VbcModule,
+        bytecode::encode_instruction,
+        instruction::{Instruction as I, Opcode},
+        interpreter::{
+            InterpreterState, autodiff::TensorId,
+            dispatch_table::{DISPATCH_TABLE, DispatchResult},
+        },
+        module::ParamDescriptor,
+    };
+    let mut module = VbcModule::new("method_window".into());
+    let name = module.intern_string("Float.project");
+    let mut caller = FunctionDescriptor::new(module.intern_string("entry"));
+    caller.id = FunctionId(0);
+    caller.register_count = 4;
+    caller.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    caller.has_source_body = true;
+    let resume = encode_instruction(
+        &I::CallM {
+            dst: Reg(0),
+            receiver: Reg(1),
+            method_id: name.0,
+            args: RegRange::new(Reg(2), 2),
+        },
+        &mut module.bytecode,
+    ) as u32;
+    encode_instruction(&I::Ret { value: Reg(0) }, &mut module.bytecode);
+    caller.bytecode_length = module.bytecode.len() as u32;
+    module.add_function(caller);
+    let mut method = FunctionDescriptor::new(name);
+    method.id = FunctionId(1);
+    method.register_count = 4;
+    method.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    method.has_source_body = true;
+    for parameter in ["self", "left", "right"] {
+        method.params.push(ParamDescriptor {
+            name: module.intern_string(parameter),
+            type_ref: TypeRef::Concrete(TypeId::FLOAT),
+            ..Default::default()
+        });
+    }
+    method.bytecode_offset = module.bytecode.len() as u32;
+    method.bytecode_length = encode_instruction(&I::Ret { value: Reg(1) }, &mut module.bytecode) as u32;
+    module.add_function(method);
+    module.header.function_table_count = 2;
+
+    let mut state = InterpreterState::new(module.into());
+    state.call_stack.push_frame(FunctionId(0), 4, 0, Reg(0)).unwrap();
+    state.call_stack.set_generic_witnesses(Box::new([TypeRef::Concrete(TypeId::INT)]));
+    state.pending_call_witness = Some(Box::new([TypeRef::Concrete(TypeId::FLOAT)]));
+    let mut parked = TaskRegisters::default();
+    state.registers.push_frame(1);
+    state.registers.switch_task(&mut parked);
+    state.registers.push_frame(4);
+    let caller_slot = state.registers.physical_slot(0);
+    assert_ne!(caller_slot, 0);
+    let callee = state.registers.push_frame(4);
+    let callee_slot = state.registers.physical_slot(callee);
+    state.registers.pop_frame(callee);
+    // Three identical values with different histories. Only the receiver
+    // and the first argument have an origin in this invocation.
+    for index in 1..4 {
+        state.set_reg(Reg(index), Value::from_f64(3.25));
+    }
+    let receiver = (TensorId(7), 3.25f64.to_bits());
+    let argument = (TensorId(8), 3.25f64.to_bits());
+    state.grad_reg_nodes.insert(caller_slot + 1, receiver);
+    state.grad_reg_nodes.insert(caller_slot + 2, argument);
+    state.grad_reg_nodes.insert(callee_slot + 2, argument);
+    state.grad_recording = true;
+    state.set_pc(1);
+    let call = DISPATCH_TABLE[Opcode::CallM as usize];
+    assert!(matches!(call(&mut state), Ok(DispatchResult::Continue)));
+    assert_eq!(state.pc(), 0);
+    assert_eq!(state.reg_base(), callee);
+    assert!(state.pending_call_witness.is_none());
+    assert_eq!(state.call_stack.current_generic_witnesses().unwrap(), &[TypeRef::Concrete(TypeId::FLOAT)]);
+    assert_eq!(state.grad_reg_nodes.get(&callee_slot), Some(&receiver));
+    assert_eq!(state.grad_reg_nodes.get(&(callee_slot + 1)), Some(&argument));
+    assert!(!state.grad_reg_nodes.contains_key(&(callee_slot + 2)));
+    assert!(state.get_reg(Reg(3)).is_unit());
+    state.set_pc(1);
+    let ret = DISPATCH_TABLE[Opcode::Ret as usize];
+    assert!(matches!(ret(&mut state), Ok(DispatchResult::Continue)));
+    assert_eq!(state.pc(), resume);
+    assert_eq!(state.call_stack.current_generic_witnesses().unwrap(), &[TypeRef::Concrete(TypeId::INT)]);
+    assert_eq!(state.registers.top(), 4);
+    assert_eq!(state.get_reg(Reg(0)).try_as_f64(), Some(3.25));
+    assert_eq!(state.grad_reg_nodes.get(&caller_slot), Some(&argument));
 }
 
 #[test]

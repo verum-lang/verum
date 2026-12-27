@@ -187,9 +187,16 @@ impl Deferred {
             }
             active.entries.remove(i);
             active.depth = active.entries.last().map_or(0, |item| item.depth);
-            if Self::checked(state, ticket) == Some(slot)
-                && state.get_reg(ticket.result).to_bits() == ticket.bits
-            {
+            if Self::checked(state, ticket) != Some(slot) {
+                continue;
+            }
+            let current = state.get_reg(ticket.result);
+            let matches = if ticket.methods.replaced_with_unit {
+                current.is_unit()
+            } else {
+                current.to_bits() == ticket.bits
+            };
+            if matches {
                 super::release(state, ticket, Value::from_bits(ticket.bits));
             }
         }

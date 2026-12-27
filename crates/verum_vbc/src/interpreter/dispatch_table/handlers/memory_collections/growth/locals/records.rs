@@ -202,6 +202,7 @@ impl Locals {
             || ticket.generation != slot_generation(state, ticket.base, src)?
             || ticket.record.epoch != state.heap.current_epoch()
             || state.heap.has_projections(ticket.record.address)
+            || !plan.as_ref()?.handler_absent(state)
             || !plan.as_ref()?.permitted(state, site.caller)
         {
             return None;

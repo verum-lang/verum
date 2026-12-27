@@ -386,6 +386,140 @@ fn a_caller_alias_or_exporting_reader_preserves_the_field_after_drop() {
 }
 
 #[test]
+fn adjacent_loans_retain_only_the_field_exported_by_the_corresponding_parameter() {
+    for export in [None, Some(0), Some(1)] {
+        let mut module = VbcModule::new("paired_loans".into());
+        let mut caller = FunctionDescriptor::new(module.intern_string("pair"));
+        caller.return_type = INT;
+        caller.register_count = 10;
+        let mut ops = List::new();
+        for (output, binding) in [(OUTPUT, BINDING), (Reg(5), Reg(6))] {
+            ops.extend([
+                I::Call {
+                    dst: output,
+                    func_id: 1,
+                    args: RegRange::default(),
+                },
+                I::Mov {
+                    dst: binding,
+                    src: output,
+                },
+            ]);
+        }
+        ops.extend([
+            I::Ref {
+                dst: TEMP,
+                src: BINDING,
+            },
+            I::Ref {
+                dst: Reg(7),
+                src: Reg(6),
+            },
+            I::Mov {
+                dst: Reg(8),
+                src: TEMP,
+            },
+            I::Mov {
+                dst: Reg(9),
+                src: Reg(7),
+            },
+            I::Call {
+                dst: Reg(4),
+                func_id: 2,
+                args: RegRange::new(Reg(8), 2),
+            },
+            I::DropTyped {
+                src: Reg(6),
+                type_ref: OWNER,
+            },
+            I::DropTyped {
+                src: BINDING,
+                type_ref: OWNER,
+            },
+        ]);
+        if export.is_some() {
+            // Observe the escaped field only after both records have died.
+            ops.extend([
+                I::LoadI {
+                    dst: Reg(7),
+                    value: 16,
+                },
+                I::GetE {
+                    arr: Reg(4),
+                    idx: Reg(7),
+                    dst: Reg(4),
+                },
+            ]);
+        }
+        ops.push(I::Ret { value: Reg(4) });
+        append(&mut module, caller, &ops);
+        producer(&mut module, 1);
+
+        let mut reader = FunctionDescriptor::new(module.intern_string("read_pair"));
+        reader.register_count = 6;
+        reader.return_type = if export.is_some() {
+            TypeRef::Array {
+                element: Box::new(INT),
+                length: 17,
+            }
+        } else {
+            INT
+        };
+        let mut body = List::from(vec![I::LoadI {
+            dst: Reg(4),
+            value: 16,
+        }]);
+        for (i, name) in ["left", "right"].into_iter().enumerate() {
+            reader.params.push(ParamDescriptor {
+                name: module.intern_string(name),
+                type_ref: TypeRef::reference(OWNER, Mutability::Immutable, CbgrTier::Tier0),
+                ..Default::default()
+            });
+            let arr = Reg(2 + i as u16);
+            body.extend([
+                I::GetF {
+                    obj: Reg(i as u16),
+                    dst: arr,
+                    field_idx: 0,
+                },
+                I::GetE {
+                    arr,
+                    idx: Reg(4),
+                    dst: Reg(5),
+                },
+            ]);
+        }
+        body.push(I::Ret {
+            value: export.map_or(Reg(5), |i| Reg(2 + i)),
+        });
+        append(&mut module, reader, &body);
+        module.header.function_table_count = module.functions.len() as u32;
+        let wire = serialize_module(&module).unwrap();
+        for image in [
+            InterpreterImage::from_linked(module.into()).unwrap(),
+            InterpreterImage::decode(&wire).unwrap(),
+        ] {
+            let mut vm = image.instantiate(InterpreterConfig::default()).unwrap();
+            assert_eq!(vm.execute_function(ENTRY).unwrap().try_as_i64(), Some(73));
+            let live = vm.state.heap.allocated();
+            let expected = if export.is_some() {
+                2 * OBJECT_HEADER_SIZE + (3 + 32) * size_of::<Value>()
+            } else {
+                0
+            };
+            for run in 1..=3 {
+                assert_eq!(vm.execute_function(ENTRY).unwrap().try_as_i64(), Some(73));
+                assert_eq!(
+                    vm.state.heap.allocated() - live,
+                    run * expected,
+                    "export={export:?}, run={run}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_poll_without_a_pending_observer_cannot_change_array_ownership() {
     // The same constructor may straddle a poll at a different instruction
     // each iteration. Check every alignment of one poll interval.

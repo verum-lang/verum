@@ -3,7 +3,7 @@
 //! A parameter type or a successful return alone cannot prove confinement.
 
 use super::{
-    Body, FunctionId, I, Maybe, Reg, TypeRef, VbcModule, decode_instruction,
+    Body, FunctionId, I, Maybe, ReceiverHistory, Reg, TypeRef, VbcModule, decode_instruction,
     record_readers::RecordReaders,
 };
 use crate::{
@@ -15,12 +15,25 @@ pub(in crate::interpreter) struct RecordPlan {
     pub binding: Reg,
     calls: [u16; 48],
     loans: Maybe<RecordReaders>,
+    // A cleanup for a previous receiver may name the output slot. Only
+    // the live handler stack at retirement can discharge this obligation.
+    absent_handler: Maybe<u16>,
     // On entry a previous implicit receiver loan must not address any of
     // the slots that will contain the result, a temporary or an argument.
     check: verum_common::List<Reg>,
 }
 
 impl RecordPlan {
+    pub fn handler_absent(&self, state: &InterpreterState) -> bool {
+        self.absent_handler.is_none_or(|pc| {
+            state.exception_handlers.excludes_target(
+                &state.call_stack,
+                state.call_stack.depth(),
+                pc,
+            )
+        })
+    }
+
     pub fn permitted(&self, state: &InterpreterState, caller: FunctionId) -> bool {
         self.calls
             .iter()
@@ -79,12 +92,22 @@ impl RecordPlan {
             binding,
             calls: super::lists::borrowed::calls(&body, true)?,
             loans: None,
+            absent_handler: None,
             check: Default::default(),
         };
         // The raw result remains in its original slot until overwritten.
         // Neither it nor the binding may be addressable through an old loan.
-        plan.private_temp(module, &body, output)?;
-        dead(&body, start + 1, output)?;
+        let absent = match plan.private_temp(module, &body, output)? {
+            ReceiverHistory::Isolated { absent } => absent,
+            ReceiverHistory::CheckFrame => None,
+        };
+        // Suppress only one initial handler seed. An ordinary branch or
+        // registration in this lifetime must still visit its target. Any
+        // actual unwind before retirement revokes the whole field ticket.
+        dead(&body, start + 1, output, absent)?;
+        if let Some(target) = absent {
+            plan.absent_handler = Some(body.steps.get(target)?.pc.try_into().ok()?);
+        }
         let mut drop_seen = false;
         for (i, step) in body.steps.iter().enumerate() {
             if i == start || !step.operand(binding) && step.writes != Some(binding) {
@@ -108,7 +131,12 @@ impl RecordPlan {
         drop_seen.then_some(plan)
     }
 
-    fn private_temp(&mut self, module: &VbcModule, body: &Body<'_>, slot: Reg) -> Maybe<()> {
+    fn private_temp(
+        &mut self,
+        module: &VbcModule,
+        body: &Body<'_>,
+        slot: Reg,
+    ) -> Maybe<ReceiverHistory> {
         if slot == self.binding || self.check.len() >= 65 {
             return None;
         }
@@ -120,15 +148,11 @@ impl RecordPlan {
             if step.receiver == Some(slot) {
                 if !step.plain_method {
                     let target = module.get_function(step.exact_call?)?;
-                    if !super::private_slots(module, target)
-                        || !matches!(
-                            super::receiver_cleanup(module, body, target, slot)?,
-                            super::ReceiverHistory::Isolated { .. }
-                        )
-                    {
+                    if !super::private_slots(module, target) {
                         return None;
                     }
-                    break;
+                    let history = super::receiver_cleanup(module, body, target, slot)?;
+                    return matches!(history, ReceiverHistory::Isolated { .. }).then_some(history);
                 }
                 receiver = true;
             }
@@ -136,12 +160,14 @@ impl RecordPlan {
         // Unbound methods during the lifetime are checked at dispatch.
         if receiver {
             self.check.push(slot);
+            return Some(ReceiverHistory::CheckFrame);
         }
-        Some(())
+        Some(ReceiverHistory::Isolated { absent: None })
     }
 
-    // Follow one straight-line loan into the first parameter of one direct
-    // call. No control edge may enter the argument shuffle in the middle.
+    // Follow a loan to its exact parameter. Other arguments can be prepared
+    // alongside it, but may neither copy nor overwrite either loan slot.
+    // No control edge may enter the argument shuffle in the middle.
     fn loan(
         &mut self,
         module: &VbcModule,
@@ -162,11 +188,21 @@ impl RecordPlan {
                     arg = Some(dst);
                 }
                 I::LoadK { dst, .. } if dst != temp && Some(dst) != arg => {}
+                I::Ref { src, dst } | I::RefLocal { src, dst }
+                    if src != self.binding
+                        && dst != self.binding
+                        && src != temp
+                        && dst != temp
+                        && Some(src) != arg
+                        && Some(dst) != arg => {}
                 I::Mov { src, dst }
                     if src != temp && dst != temp && Some(src) != arg && Some(dst) != arg => {}
-                I::Call { func_id, args, dst }
-                    if Some(args.start) == arg && args.count > 0 && !step.operand(temp) =>
-                {
+                I::Call { func_id, args, dst } if !step.operand(temp) => {
+                    let arg = arg?;
+                    let parameter = arg.0.checked_sub(args.start.0)?;
+                    if parameter >= u16::from(args.count) {
+                        return None;
+                    }
                     if body
                         .steps
                         .iter()
@@ -180,9 +216,9 @@ impl RecordPlan {
                     if module.get_function(target)?.arity() != args.count as usize {
                         return None;
                     }
-                    for reg in [temp, arg?] {
+                    for reg in [temp, arg] {
                         if dst != reg {
-                            dead(body, i + 1, reg)?;
+                            dead(body, i + 1, reg, None)?;
                         } else {
                             super::record_readers::overwritten_on_success(body, reg, index)?;
                         }
@@ -190,7 +226,7 @@ impl RecordPlan {
                     return self.loans.get_or_insert_with(RecordReaders::default).add(
                         module,
                         target,
-                        Reg(0),
+                        Reg(parameter),
                         owner,
                         mutable,
                     );
@@ -202,8 +238,8 @@ impl RecordPlan {
     }
 }
 
-fn dead(body: &Body<'_>, start: usize, reg: Reg) -> Maybe<()> {
-    body.walk(start, None, |step| {
+fn dead(body: &Body<'_>, start: usize, reg: Reg, absent: Maybe<usize>) -> Maybe<()> {
+    body.walk(start, absent, |step| {
         if step.operand(reg) {
             return None;
         }

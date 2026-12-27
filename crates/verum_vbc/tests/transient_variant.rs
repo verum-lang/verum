@@ -1768,6 +1768,8 @@ fn alias_and_exception_observers_still_block_early_retirement() {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reuse {
+    NoReceiver,
+    NoReceiverReinstalled,
     Retired,
     ActiveOnSecondVisit,
     Reinstalled,
@@ -1851,6 +1853,12 @@ fn reused_slot(case: Reuse) -> VbcModule {
         cleanup(),
         I::RethrowException,
     ]);
+    // The first scope can also own an ordinary local that was never a
+    // receiver. The exact same exceptional edge must still be checked.
+    if matches!(case, Reuse::NoReceiver | Reuse::NoReceiverReinstalled) {
+        ops[head as usize + 3] = I::Nop;
+        ops[head as usize + 4] = I::Nop;
+    }
     let handler = ops.len() as i32 - 2;
     if case == Reuse::UnboundArm {
         // Identical spelling but no binding. The call must block the proof
@@ -1896,7 +1904,7 @@ fn reused_slot(case: Reuse) -> VbcModule {
                 I::TryEnd,
             ]);
         }
-        Reuse::Reinstalled => {
+        Reuse::Reinstalled | Reuse::NoReceiverReinstalled => {
             // The normal path overwrites r2. A failed field access would
             // dispatch to the newly installed cleanup before the write.
             let handler_offset = handler - ops.len() as i32;
@@ -1991,6 +1999,8 @@ fn reused_slot(case: Reuse) -> VbcModule {
 #[test]
 fn prior_receiver_requires_isolation_and_a_discharged_cleanup_on_every_visit() {
     for case in [
+        Reuse::NoReceiver,
+        Reuse::NoReceiverReinstalled,
         Reuse::Retired,
         Reuse::ActiveOnSecondVisit,
         Reuse::Reinstalled,
@@ -2015,10 +2025,19 @@ fn prior_receiver_requires_isolation_and_a_discharged_cleanup_on_every_visit() {
             } else {
                 1
             };
-            let retired = verified && matches!(case, Reuse::Retired | Reuse::ActiveOnSecondVisit);
+            let retired = verified
+                && matches!(
+                    case,
+                    Reuse::Retired | Reuse::ActiveOnSecondVisit | Reuse::NoReceiver
+                );
+            let per_loop = if matches!(case, Reuse::NoReceiver | Reuse::NoReceiverReinstalled) {
+                3
+            } else {
+                4
+            };
             assert_eq!(
                 after.total_allocs - before.total_allocs,
-                4 * loops,
+                per_loop * loops,
                 "{case:?}"
             );
             assert_eq!(

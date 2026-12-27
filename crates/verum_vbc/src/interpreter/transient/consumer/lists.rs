@@ -19,8 +19,8 @@ pub(in crate::interpreter) struct ListPlan {
 }
 
 impl ListPlan {
-    pub(in crate::interpreter) fn argument(&self) -> Maybe<Reg> {
-        self.borrowed.as_ref().map(|b| b.argument)
+    pub(in crate::interpreter) fn loan(&self) -> Maybe<(Reg, Maybe<u32>)> {
+        self.borrowed.as_ref().map(|b| (b.argument, b.after_cleanup))
     }
 
     pub(in crate::interpreter) fn permitted(

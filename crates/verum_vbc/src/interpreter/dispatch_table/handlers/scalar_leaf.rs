@@ -4,11 +4,11 @@
 //! Copy propagation builds final slot values, with explicit CBGR retirements.
 
 use super::super::{InterpreterState, POLL_MASK};
-use super::{cbgr, scalar_run};
+use super::{cbgr, cbgr_helpers, scalar_run};
 use crate::{
     bytecode::decode_instruction,
     encoding,
-    instruction::{ArithSubOpcode, ExtendedSubOpcode, Instruction as I, Opcode, Reg},
+    instruction::{ArithSubOpcode, CbgrSubOpcode, ExtendedSubOpcode, Instruction as I, Opcode, Reg},
     interpreter::{
         env_flags::{self, Flag},
         transient,
@@ -46,8 +46,14 @@ struct Expression {
     rhs: Source,
 }
 
+#[derive(Clone, Copy)]
+enum Computation {
+    Arithmetic(Expression),
+    SliceLength(u8),
+}
+
 struct Exit {
-    result: Expression,
+    result: Computation,
     writes: List<(Reg, Source)>,
     drops: List<Reg>,
     steps: u64,
@@ -113,7 +119,7 @@ struct Path {
     changed: u8,
     witness: Maybe<TypeParamId>,
     drops: List<Reg>,
-    result: Maybe<Expression>,
+    result: Maybe<Computation>,
     pc: usize,
     steps: u64,
 }
@@ -163,6 +169,16 @@ fn decode(code: &[u8], pc: &mut usize) -> Maybe<(Opcode, I)> {
         // return. Decode their operand-free terminator for boundaries only.
         // The path compiler rejects it on either executable successor.
         Opcode::Extended if *code.get(*pc + 1)? == ExtendedSubOpcode::RethrowException as u8 => {}
+        Opcode::CbgrExtended => {
+            // Check the complete canonical envelope before the instruction
+            // reader copies any payload. All leaf slots use single-byte Regs.
+            let &[sub, 2, dst, src] = code.get(*pc + 1..*pc + 5)? else {
+                return None;
+            };
+            if sub != CbgrSubOpcode::SliceLen as u8 || usize::from(dst.max(src)) >= SLOTS {
+                return None;
+            }
+        }
         Opcode::Extended => {
             if *code.get(*pc + 1)? != ExtendedSubOpcode::DropTyped as u8 {
                 return None;
@@ -225,6 +241,17 @@ fn prepare(code: &[u8], slots: u16, arity: usize) -> Maybe<Plan> {
         let start = pc;
         let (op, i) = decode(code, &mut pc)?;
         ops.push((start, pc, op, i));
+    }
+    // Check the whole body, including skipped ranges and bytes after Ret.
+    // A projection may commute only with copies. In particular a branch,
+    // retirement or handler installation cannot precede a speculative read.
+    if ops.iter().any(|(_, _, op, _)| *op == Opcode::CbgrExtended)
+        && ops.iter().any(|(_, end, op, _)| {
+            !matches!(op, Opcode::Mov | Opcode::CbgrExtended)
+                && !(*op == Opcode::Ret && *end == code.len())
+        })
+    {
+        return None;
     }
     let mut path = Path {
         locals: [None; SLOTS],
@@ -302,12 +329,22 @@ fn prepare(code: &[u8], slots: u16, arity: usize) -> Maybe<Plan> {
                     I::ArithExtended { sub_op, operands } => arithmetic(*sub_op, operands)?,
                     _ => return None,
                 };
-                path.result = Some(Expression {
+                path.result = Some(Computation::Arithmetic(Expression {
                     op,
                     lhs: path.input(a)?,
                     rhs: path.input(b)?,
-                });
+                }));
                 path.write(slots, dst, Source::Result)?;
+            }
+            I::CbgrExtended { sub_op, operands }
+                if *sub_op == CbgrSubOpcode::SliceLen as u8 && path.result.is_none() =>
+            {
+                let &[dst, src] = operands.as_slice() else { return None };
+                let Source::Argument(input) = path.read(Reg(src.into()))? else {
+                    return None;
+                };
+                path.result = Some(Computation::SliceLength(input));
+                path.write(slots, Reg(dst.into()), Source::Result)?;
             }
             I::DropTyped { src, type_ref } => {
                 path.read(*src)?;
@@ -364,6 +401,38 @@ impl Expression {
     }
 }
 
+/// Only admit direct views and a single checked borrow of a caller slot.
+/// A chain through a local or an arbitrary interior address could observe
+/// a preceding Mov. Leave those chains and all errors to the original PC.
+fn project_length(state: &InterpreterState, base: u32, input: Value) -> Maybe<Value> {
+    if state.config.trace_enabled || state.method_profile.is_some()
+        || env_flags::dispatch_trace_mask() != 0 || env_flags::is_set(Flag::TrapSelfref)
+    {
+        return None;
+    }
+    let view = match cbgr_helpers::live_register_slot(state, input).ok()? {
+        Some(slot) if slot < base => state.registers.get_absolute(slot),
+        Some(_) => return None,
+        None => input,
+    };
+    if view.is_regular_ptr() {
+        if state.cbgr_mutable_ptrs.contains(&(view.as_ptr::<u8>() as usize))
+            || !state.heap.contains(view.as_ptr())
+        {
+            return None;
+        }
+    } else if view.is_projected_slot() {
+        state.heap.projection_len(view).ok()??;
+    } else {
+        view.try_as_fat_ref()?;
+    }
+    let length = cbgr::slice_length(state, input).ok()??;
+    // A wide length allocates an integer handle. Never speculate on it.
+    (crate::value::MIN_SMALL_INT..=crate::value::MAX_SMALL_INT)
+        .contains(&length)
+        .then(|| Value::from_i64(length))
+}
+
 pub(in super::super) fn run(state: &mut InterpreterState, id: FunctionId) -> bool {
     if !transient::verified_entry(state, id)
         || state.config.count_instructions
@@ -396,7 +465,7 @@ pub(in super::super) fn run(state: &mut InterpreterState, id: FunctionId) -> boo
     let mut args = [Value::unit(); 2];
     for i in 0..plan.inputs {
         let v = state.registers.get(frame.reg_base, Reg(u16::from(i)));
-        if !v.is_inline_int() {
+        if !v.is_inline_int() && !matches!(plan.fallthrough.result, Computation::SliceLength(_)) {
             return false;
         }
         args[usize::from(i)] = v;
@@ -431,11 +500,14 @@ pub(in super::super) fn run(state: &mut InterpreterState, id: FunctionId) -> boo
     {
         return false;
     }
-    // Only inline arguments and small literals reach the evaluator. Compute
-    // once: boxing a wide result is observable. Retirements keep their
+    // Compute once, since boxing a wide result is observable. Retirements keep their
     // original generation order, then simultaneous assignments publish the
     // complete exit state without copying the plan or borrowing dead slots.
-    let Some(result) = exit.result.evaluate(args) else {
+    let computed = match exit.result {
+        Computation::Arithmetic(expr) => expr.evaluate(args),
+        Computation::SliceLength(input) => project_length(state, base, args[usize::from(input)]),
+    };
+    let Some(result) = computed else {
         return false;
     };
     for &reg in &exit.drops {

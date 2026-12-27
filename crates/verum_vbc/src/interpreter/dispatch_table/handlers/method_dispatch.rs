@@ -9,6 +9,7 @@
 //! - Helper functions: call_closure_sync, call_function_sync, alloc_list_from_values, etc.
 
 use super::super::DispatchResult;
+use super::calls::enter_method_body;
 use super::super::conventions::Receiver;
 use crate::instruction::{Reg, RegRange};
 use crate::interpreter::error::{InterpreterError, InterpreterResult};
@@ -506,48 +507,30 @@ fn enter_declared_numeric_method(
         return Ok(DispatchResult::Continue);
     }
     let caller_base = state.reg_base();
-    let return_pc = state.pc();
-    let new_base = state.call_stack.push_frame(
-        target.function, target.register_count, return_pc, dst,
+    let result = enter_method_body(
+        state, target.function, target.register_count, dst, *args, Some(receiver),
+        witnesses.map(WitnessTable::Owned),
     )?;
-    let seeded = !state.grad_recording
-        && state.registers.try_push_call(
-            caller_base, new_base, target.register_count, *args, Some(receiver),
+    if state.grad_recording {
+        let new_base = state.reg_base();
+        // A by-value CBGR call copies its referent's slot, not the reference bits.
+        // ThinRef/interior pointers have no register-origin proof, and a borrowed
+        // self still needs a dereference-to-tape transfer before it can carry AD.
+        crate::interpreter::autodiff_record::propagate_arg_from_slot(
+            state, receiver_slot, new_base,
         );
-    if !seeded {
-        super::calls::admit_call_registers(state, target.register_count)?;
-    }
-    if let Some(witnesses) = witnesses {
-        state.call_stack.set_generic_witnesses(witnesses);
-    }
-    if !seeded {
-        state.registers.set(new_base, Reg(0), receiver);
-    }
-    // A by-value CBGR call copied its referent's slot, not the reference bits.
-    // ThinRef/interior pointers have no register-origin proof, and a borrowed
-    // self still needs a dereference-to-tape transfer before it can carry AD.
-    crate::interpreter::autodiff_record::propagate_arg_from_slot(
-        state, receiver_slot, new_base,
-    );
-    if target.float_self && receiver_slot.is_none() {
-        crate::interpreter::autodiff_record::note_unsupported(
-            state, "numeric method receiver provenance is unavailable",
-        );
-    }
-    if !seeded {
-        for index in 0..args.count {
-            let source = Reg(args.start.0 + u16::from(index));
-            let destination = Reg(u16::from(index) + 1);
-            let value = state.registers.get(caller_base, source);
-            state.registers.set(new_base, destination, value);
+        if target.float_self && receiver_slot.is_none() {
+            crate::interpreter::autodiff_record::note_unsupported(
+                state, "numeric method receiver provenance is unavailable",
+            );
+        }
+        for index in 0..u16::from(args.count) {
             crate::interpreter::autodiff_record::propagate_arg(
-                state, caller_base, source, new_base, destination,
+                state, caller_base, Reg(args.start.0 + index), new_base, Reg(index + 1),
             );
         }
     }
-    state.set_pc(0);
-    state.record_call();
-    Ok(DispatchResult::Continue)
+    Ok(result)
 }
 
 /// Stack-allocated small string buffer for `CallM` method names so the hot
@@ -940,7 +923,6 @@ fn enter_method_frame(
     let shape = state.conventions.receiver(&state.module, target)
         .ok_or(InterpreterError::FunctionNotFound(target))?;
     let takes_self = shape.takes_receiver();
-    let caller = state.reg_base();
     let self_value = match shape {
         Receiver::Shared | Receiver::Mutable =>
             borrow_method_receiver(state, receiver, receiver_reg, shape == Receiver::Mutable)?,
@@ -951,27 +933,9 @@ fn enter_method_frame(
     {
         return Ok(DispatchResult::Continue);
     }
-    let base = state.call_stack.push_frame(target, reg_count, state.pc(), dst)?;
-    let seeded = !state.grad_recording
-        && state.registers.try_push_call(caller, base, reg_count, args, takes_self.then_some(self_value));
-    if !seeded {
-        super::calls::admit_call_registers(state, reg_count)?;
-    }
-    if let Some(witnesses) = witnesses {
-        state.call_stack.attach_witnesses(witnesses);
-    }
-    if !seeded {
-        if takes_self {
-            state.registers.set(base, Reg(0), self_value);
-        }
-        for i in 0..u16::from(args.count) {
-            let value = state.registers.get(caller, Reg(args.start.0 + i));
-            state.registers.set(base, Reg(u16::from(takes_self) + i), value);
-        }
-    }
-    state.set_pc(0);
-    state.record_call();
-    Ok(DispatchResult::Continue)
+    enter_method_body(
+        state, target, reg_count, dst, args, takes_self.then_some(self_value), witnesses,
+    )
 }
 
 fn execute_method_call(
@@ -1226,25 +1190,11 @@ fn execute_method_call(
             });
         if let Some((func_id, reg_count, has_body)) = resolved {
             if has_body {
-                let return_pc = state.pc();
-                let caller_base = state.reg_base();
                 let witnesses = take_witness(&state.module, func_id)?;
-                let new_base = state
-                    .call_stack
-                    .push_frame(func_id, reg_count, return_pc, dst)?;
-                super::calls::admit_call_registers(state, reg_count)?;
-                if let Some(w) = witnesses {
-                    state.call_stack.set_generic_witnesses(w);
-                }
-                for i in 0..args.count {
-                    let arg_value = state
-                        .registers
-                        .get(caller_base, Reg(args.start.0 + i as u16));
-                    state.registers.set(new_base, Reg(i as u16), arg_value);
-                }
-                state.set_pc(0);
-                state.record_call();
-                return Ok(DispatchResult::Continue);
+                return enter_method_body(
+                    state, func_id, reg_count, dst, args, None,
+                    witnesses.map(WitnessTable::Owned),
+                );
             }
             // T1328: a static call on a nominal user/stdlib type whose descriptor
             // exists with `bytecode_length == 0` must NOT silently fall through
@@ -2243,28 +2193,11 @@ fn execute_method_call(
                 })
                 .map(|(fid, f)| (fid, f.register_count));
             if let Some((func_id, reg_count)) = resolved {
-                let return_pc = state.pc();
-                let caller_base = state.reg_base();
                 let witnesses = take_witness(&state.module, func_id)?;
-                let new_base = state
-                    .call_stack
-                    .push_frame(func_id, reg_count, return_pc, dst)?;
-                super::calls::admit_call_registers(state, reg_count)?;
-                if let Some(w) = witnesses {
-                    state.call_stack.set_generic_witnesses(w);
-                }
-                state.registers.set(new_base, Reg(0), dispatch_receiver);
-                for i in 0..args.count {
-                    let arg_value = state
-                        .registers
-                        .get(caller_base, Reg(args.start.0 + i as u16));
-                    state
-                        .registers
-                        .set(new_base, Reg(i as u16 + 1), arg_value);
-                }
-                state.set_pc(0);
-                state.record_call();
-                return Ok(DispatchResult::Continue);
+                return enter_method_body(
+                    state, func_id, reg_count, dst, args, Some(dispatch_receiver),
+                    witnesses.map(WitnessTable::Owned),
+                );
             }
         }
     }
@@ -4777,40 +4710,12 @@ fn execute_method_call(
         {
             let takes_self = state.conventions.receiver(&state.module, fid).is_some_and(Receiver::named);
             let reg_count = func.register_count;
-            let return_pc = state.pc();
-            let caller_base = state.reg_base();
+            // Keep the SetCallWitness sidecar on a qualified-name retry (T0701).
             let witnesses = take_witness(&state.module, fid)?;
-            let new_base = state
-                .call_stack
-                .push_frame(fid, reg_count, return_pc, dst)?;
-            super::calls::admit_call_registers(state, reg_count)?;
-            // T0701: this resolved-by-name frame was the ONE CallM push
-            // that dropped the SetCallWitness sidecar — a
-            // `range(0,10).partition(..)` executed `Range.partition`
-            // here with an empty witness table, its `LoadT(Generic(C))`
-            // materialised a garbage type object, and the collected
-            // elements came back Some-wrapped (`peek` on the same shape
-            // walked a foreign fmt body and SIGSEGV'd).
-            if let Some(w) = witnesses {
-                state.call_stack.set_generic_witnesses(w);
-            }
-            let arg_offset = if takes_self {
-                state.registers.set(new_base, Reg(0), receiver);
-                1u16
-            } else {
-                0u16
-            };
-            for i in 0..args.count {
-                let arg_value = state
-                    .registers
-                    .get(caller_base, Reg(args.start.0 + i as u16));
-                state
-                    .registers
-                    .set(new_base, Reg(i as u16 + arg_offset), arg_value);
-            }
-            state.set_pc(0);
-            state.record_call();
-            return Ok(DispatchResult::Continue);
+            return enter_method_body(
+                state, fid, reg_count, dst, args, takes_self.then_some(receiver),
+                witnesses.map(WitnessTable::Owned),
+            );
         }
     }
 
@@ -4864,33 +4769,11 @@ fn execute_method_call(
             if let Some(func) = state.module.get_function(fid) {
                 let takes_self = state.conventions.receiver(&state.module, fid).is_some_and(Receiver::named);
                 let reg_count = func.register_count;
-                let return_pc = state.pc();
-                let caller_base = state.reg_base();
                 let witnesses = take_witness(&state.module, fid)?;
-                let new_base = state
-                    .call_stack
-                    .push_frame(fid, reg_count, return_pc, dst)?;
-                super::calls::admit_call_registers(state, reg_count)?;
-                if let Some(w) = witnesses {
-                    state.call_stack.set_generic_witnesses(w);
-                }
-                let arg_offset = if takes_self {
-                    state.registers.set(new_base, Reg(0), receiver);
-                    1u16
-                } else {
-                    0u16
-                };
-                for i in 0..args.count {
-                    let arg_value = state
-                        .registers
-                        .get(caller_base, Reg(args.start.0 + i as u16));
-                    state
-                        .registers
-                        .set(new_base, Reg(i as u16 + arg_offset), arg_value);
-                }
-                state.set_pc(0);
-                state.record_call();
-                return Ok(DispatchResult::Continue);
+                return enter_method_body(
+                    state, fid, reg_count, dst, args, takes_self.then_some(receiver),
+                    witnesses.map(WitnessTable::Owned),
+                );
             }
         }
     }

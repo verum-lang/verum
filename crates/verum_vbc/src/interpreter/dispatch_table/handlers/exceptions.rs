@@ -321,6 +321,9 @@ pub(in super::super) fn handle_try_end(
     }
     state.exception_handlers.pop();
     crate::interpreter::transient::Deferred::try_end(state);
+    // A completed scope can also find an earlier result whose binding
+    // was dropped and whose temporary has since been overwritten.
+    super::memory_collections::Locals::after_cleanup(state);
     Ok(DispatchResult::Continue)
 }
 

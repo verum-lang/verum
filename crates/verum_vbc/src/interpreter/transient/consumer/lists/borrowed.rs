@@ -9,6 +9,7 @@ use crate::types::{CbgrTier, Mutability};
 
 pub(super) struct Reader {
     pub(super) argument: Reg,
+    pub(super) after_cleanup: Maybe<u32>,
     callee: FunctionId,
     caller_sites: [u16; 48],
     callee_sites: [u16; 16],
@@ -196,6 +197,7 @@ pub(super) fn prove(
         calls: [0; 16],
         borrowed: Some(Box::new(Reader {
             argument,
+            after_cleanup: body.terminal_cleanup(root),
             callee,
             caller_sites: calls(body, true)?,
             callee_sites: calls(&reader, false)?,
