@@ -9,7 +9,7 @@ module core.async.generator;
 mount core.async.poll.Poll;
 mount core.async.stream.Stream;
 mount core.async.waker.Context;
-mount core.base.iterator.Iterator;
+mount core.base.iterator.{Iterator, IntoIterator};
 mount core.base.maybe.Maybe;
 mount core.base.protocols.{Clone, Copy};
 mount core.intrinsics.memory.replace;
@@ -32,6 +32,12 @@ implement<T> Generator<T> {
 implement<T> Iterator for Generator<T> {
     type Item = T;
     fn next(&mut self) -> Maybe<T> { next_fn(&mut self.produce) }
+}
+
+implement<T> IntoIterator for Generator<T> {
+    type Item = T;
+    type IntoIter = Generator<T>;
+    fn into_iter(self) -> Generator<T> { self }
 }
 
 /// A stream with an owned poll callback. Pending leaves the callback active.
@@ -85,6 +91,12 @@ implement<T, F: fn() -> Maybe<T>> Iterator for FnGenerator<T, F> {
     fn next(&mut self) -> Maybe<T> { next_fn(&mut self.f) }
 }
 
+implement<T, F: fn() -> Maybe<T>> IntoIterator for FnGenerator<T, F> {
+    type Item = T;
+    type IntoIter = FnGenerator<T, F>;
+    fn into_iter(self) -> FnGenerator<T, F> { self }
+}
+
 fn next_fn<T, F: fn() -> Maybe<T>>(slot: &mut Maybe<F>) -> Maybe<T> {
     match slot {
         Maybe.Some(f) => {
@@ -114,6 +126,12 @@ implement<T, St, F> UnfoldGenerator<T, St, F> {
 implement<T, St, F: fn(St) -> (T, St)> Iterator for UnfoldGenerator<T, St, F> {
     type Item = T;
     fn next(&mut self) -> Maybe<T> { next_unfold(&mut self.state, &self.f) }
+}
+
+implement<T, St, F: fn(St) -> (T, St)> IntoIterator for UnfoldGenerator<T, St, F> {
+    type Item = T;
+    type IntoIter = UnfoldGenerator<T, St, F>;
+    fn into_iter(self) -> UnfoldGenerator<T, St, F> { self }
 }
 
 fn next_unfold<T, St, F: fn(St) -> (T, St)>(slot: &mut Maybe<St>, step: &Maybe<F>) -> Maybe<T> {
@@ -162,6 +180,12 @@ implement Iterator for RangeGenerator {
     }
 }
 
+implement IntoIterator for RangeGenerator {
+    type Item = Int;
+    type IntoIter = RangeGenerator;
+    fn into_iter(self) -> RangeGenerator { self }
+}
+
 implement RangeGenerator {
     public fn has_next(&self) -> Bool { self.current < self.end }
     public fn close(&mut self) { self.current = self.end; }
@@ -189,6 +213,12 @@ implement<T: Clone> Iterator for RepeatGenerator<T> {
     }
 }
 
+implement<T: Clone> IntoIterator for RepeatGenerator<T> {
+    type Item = T;
+    type IntoIter = RepeatGenerator<T>;
+    fn into_iter(self) -> RepeatGenerator<T> { self }
+}
+
 implement<T: Clone> RepeatGenerator<T> {
     public fn has_next(&self) -> Bool { self.value.is_some() }
     public fn close(&mut self) { drop(self.value.take()); }
@@ -212,6 +242,12 @@ implement<T, F> SuccessorGenerator<T, F> {
 implement<T: Copy, F: fn(T) -> T> Iterator for SuccessorGenerator<T, F> {
     type Item = T;
     fn next(&mut self) -> Maybe<T> { next_successor(&mut self.current, &self.succ) }
+}
+
+implement<T: Copy, F: fn(T) -> T> IntoIterator for SuccessorGenerator<T, F> {
+    type Item = T;
+    type IntoIter = SuccessorGenerator<T, F>;
+    fn into_iter(self) -> SuccessorGenerator<T, F> { self }
 }
 
 fn next_successor<T: Copy, F: fn(T) -> T>(slot: &mut Maybe<T>, step: &Maybe<F>) -> Maybe<T> {

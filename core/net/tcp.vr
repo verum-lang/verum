@@ -1423,6 +1423,15 @@ implement Iterator for Incoming {
     }
 }
 
+implement IntoIterator for Incoming {
+    type Item = Result<TcpStream, IoError>;
+    type IntoIter = Incoming;
+
+    fn into_iter(self) -> Incoming {
+        self
+    }
+}
+
 // =============================================================================
 // AsyncIncoming — Stream<Item = Result<TcpStream, IoError>>
 // =============================================================================

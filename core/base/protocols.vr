@@ -278,11 +278,11 @@ public type Clone is protocol {
 };
 
 implement<A: Clone, B: Clone> Clone for (A, B) {
-    fn clone(&self) -> Self { (self.0.clone(), self.1.clone()) }
+    fn clone(@noescape &self) -> Self { (self.0.clone(), self.1.clone()) }
 }
 
 implement<T: Clone, const N: Int> Clone for [T; N] {
-    fn clone(&self) -> Self { [self[i].clone() for i in 0..N] }
+    fn clone(@noescape &self) -> Self { [self[i].clone() for i in 0..N] }
 }
 
 // =============================================================================
@@ -798,7 +798,7 @@ implement Formatter {
 
 
     // Write with padding based on alignment.
-    fn write_padded(&mut self, s: &Text, padding: Int) -> Result<(), FormatError> {
+    fn write_padded(@noescape &mut self, @noescape s: &Text, padding: Int) -> Result<(), FormatError> {
         let fill = self.spec.fill;
 
         match self.spec.align {
@@ -839,7 +839,7 @@ implement Formatter {
     // root).  Indexed access mirrors the canonical stdlib pattern
     // (`utf8_validate` / `kmp_failure_table`) and is uniformly
     // supported on both Tier-0 and Tier-1 paths.
-    public fn write_bytes(&mut self, bytes: &[Byte]) -> Result<(), FormatError> {
+    public fn write_bytes(@noescape &mut self, @noescape bytes: &[Byte]) -> Result<(), FormatError> {
         let n = bytes.len();
         let mut i: Int = 0;
         while i < n {
@@ -855,7 +855,7 @@ implement Formatter {
     // =========================================================================
 
     // Format an integer.
-    public fn write_int(&mut self, n: Int) -> Result<(), FormatError> {
+    public fn write_int(@noescape &mut self, n: Int) -> Result<(), FormatError> {
         let ty = self.spec.format_type.unwrap_or('d');
 
         match ty {
@@ -869,7 +869,7 @@ implement Formatter {
 
 
     // Format integer as decimal.
-    fn write_int_decimal(&mut self, n: Int) -> Result<(), FormatError> {
+    fn write_int_decimal(@noescape &mut self, n: Int) -> Result<(), FormatError> {
         let mut buf = [0_u8; 32];
         let len = int_to_string(n, &mut buf);
 
@@ -892,7 +892,7 @@ implement Formatter {
 
 
     /// Format a signed integer in base 2 through 16, applying the current spec.
-    public(in core) fn write_int_base(&mut self, n: Int, base: Int, uppercase: Bool) -> Result<(), FormatError> {
+    public(in core) fn write_int_base(@noescape &mut self, n: Int, base: Int, uppercase: Bool) -> Result<(), FormatError> {
         if base < 2 || base > 16 { return Result.Err(FormatError {}); }
         // One sign, two prefix bytes and at most 64 binary digits.
         let mut bytes: [Byte; 67] = [0; 67];
@@ -932,7 +932,7 @@ implement Formatter {
     }
 
     // Write value with sign, handling zero padding.
-    fn write_with_sign(&mut self, sign: &Text, value: &Text) -> Result<(), FormatError> {
+    fn write_with_sign(@noescape &mut self, @noescape sign: &Text, @noescape value: &Text) -> Result<(), FormatError> {
         let total_len = sign.len() + value.len();
 
         match self.spec.width {
@@ -965,7 +965,7 @@ implement Formatter {
     // =========================================================================
 
     // Format a float.
-    public fn write_float(&mut self, f: Float) -> Result<(), FormatError> {
+    public fn write_float(@noescape &mut self, f: Float) -> Result<(), FormatError> {
         let ty = self.spec.format_type.unwrap_or('g');
         let precision = self.spec.precision.unwrap_or(6);
 
@@ -1026,7 +1026,7 @@ implement Formatter {
     // =========================================================================
 
     // Write a string to output.
-    public fn write_str(&mut self, s: &Text) -> Result<(), FormatError> {
+    public fn write_str(@noescape &mut self, @noescape s: &Text) -> Result<(), FormatError> {
         // Apply width/precision if specified
         let s = match self.spec.precision {
             Maybe.Some(p) if s.char_count() > p => {
@@ -1059,7 +1059,7 @@ implement Formatter {
 
 
     // Write a single character.
-    public fn write_char(&mut self, c: Char) -> Result<(), FormatError> {
+    public fn write_char(@noescape &mut self, c: Char) -> Result<(), FormatError> {
         self.buffer.push(c);
         Result.Ok(())
     }
@@ -1541,7 +1541,7 @@ implement SignedNumeric for Float32 {}
 public type TypeId is (UInt64);
 
 implement Clone for TypeId {
-    fn clone(&self) -> Self {
+    fn clone(@noescape &self) -> Self {
         TypeId(self.0)
     }
 }

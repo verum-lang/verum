@@ -793,7 +793,7 @@ implement Hash for Int {
 
 implement Clone for Int {
     @inline(always)
-    public fn clone(&self) -> Int { *self }
+    public fn clone(@noescape &self) -> Int { *self }
 }
 
 implement Copy for Int {}
@@ -1449,7 +1449,7 @@ implement PartialOrd for Float {
 
 implement Clone for Float {
     @inline(always)
-    public fn clone(&self) -> Float { *self }
+    public fn clone(@noescape &self) -> Float { *self }
 }
 
 implement Default for Float {
@@ -1618,7 +1618,7 @@ implement Hash for Bool {
 
 implement Clone for Bool {
     @inline(always)
-    public fn clone(&self) -> Bool { *self }
+    public fn clone(@noescape &self) -> Bool { *self }
 }
 
 implement Copy for Bool {}
@@ -1787,7 +1787,7 @@ implement Hash for Byte {
 
 implement Clone for Byte {
     @inline(always)
-    public fn clone(&self) -> Byte { *self }
+    public fn clone(@noescape &self) -> Byte { *self }
 }
 
 implement Default for Byte {
@@ -1986,7 +1986,7 @@ implement Hash for Char {
 
 implement Clone for Char {
     @inline(always)
-    public fn clone(&self) -> Char { *self }
+    public fn clone(@noescape &self) -> Char { *self }
 }
 
 implement Copy for Char {}
@@ -2031,7 +2031,7 @@ implement Hash for () {
 }
 
 implement Clone for () {
-    public fn clone(&self) -> () { () }
+    public fn clone(@noescape &self) -> () { () }
 }
 
 implement Copy for () {}
@@ -4713,7 +4713,7 @@ implement Hash for Int8 {
     public fn hash(&self, hasher: &mut Hasher) { hasher.write_int(*self as Int); }
 }
 implement Clone for Int8 {
-    public fn clone(&self) -> Int8 { *self }
+    public fn clone(@noescape &self) -> Int8 { *self }
 }
 implement Copy for Int8 {}
 implement Sized for Int8 {}
@@ -4736,7 +4736,7 @@ implement Hash for Int16 {
     public fn hash(&self, hasher: &mut Hasher) { hasher.write_int(*self as Int); }
 }
 implement Clone for Int16 {
-    public fn clone(&self) -> Int16 { *self }
+    public fn clone(@noescape &self) -> Int16 { *self }
 }
 implement Copy for Int16 {}
 implement Sized for Int16 {}
@@ -4759,7 +4759,7 @@ implement Hash for Int32 {
     public fn hash(&self, hasher: &mut Hasher) { hasher.write_int(*self as Int); }
 }
 implement Clone for Int32 {
-    public fn clone(&self) -> Int32 { *self }
+    public fn clone(@noescape &self) -> Int32 { *self }
 }
 implement Copy for Int32 {}
 implement Sized for Int32 {}
@@ -4782,7 +4782,7 @@ implement Hash for Int128 {
     public fn hash(&self, hasher: &mut Hasher) { hasher.write_int(*self as Int); }
 }
 implement Clone for Int128 {
-    public fn clone(&self) -> Int128 { *self }
+    public fn clone(@noescape &self) -> Int128 { *self }
 }
 implement Copy for Int128 {}
 implement Sized for Int128 {}
@@ -4810,7 +4810,7 @@ implement Hash for UInt16 {
     public fn hash(&self, hasher: &mut Hasher) { hasher.write_int(*self as Int); }
 }
 implement Clone for UInt16 {
-    public fn clone(&self) -> UInt16 { *self }
+    public fn clone(@noescape &self) -> UInt16 { *self }
 }
 implement Copy for UInt16 {}
 implement Sized for UInt16 {}
@@ -4833,7 +4833,7 @@ implement Hash for UInt32 {
     public fn hash(&self, hasher: &mut Hasher) { hasher.write_int(*self as Int); }
 }
 implement Clone for UInt32 {
-    public fn clone(&self) -> UInt32 { *self }
+    public fn clone(@noescape &self) -> UInt32 { *self }
 }
 implement Copy for UInt32 {}
 implement Sized for UInt32 {}
@@ -4856,7 +4856,7 @@ implement Hash for UInt64 {
     public fn hash(&self, hasher: &mut Hasher) { hasher.write_int(*self as Int); }
 }
 implement Clone for UInt64 {
-    public fn clone(&self) -> UInt64 { *self }
+    public fn clone(@noescape &self) -> UInt64 { *self }
 }
 implement Copy for UInt64 {}
 implement Sized for UInt64 {}
@@ -4879,7 +4879,7 @@ implement Hash for UInt128 {
     public fn hash(&self, hasher: &mut Hasher) { hasher.write_int(*self as Int); }
 }
 implement Clone for UInt128 {
-    public fn clone(&self) -> UInt128 { *self }
+    public fn clone(@noescape &self) -> UInt128 { *self }
 }
 implement Copy for UInt128 {}
 implement Sized for UInt128 {}
@@ -4912,7 +4912,7 @@ implement PartialOrd for Float32 {
     }
 }
 implement Clone for Float32 {
-    public fn clone(&self) -> Float32 { *self }
+    public fn clone(@noescape &self) -> Float32 { *self }
 }
 implement Copy for Float32 {}
 implement Sized for Float32 {}

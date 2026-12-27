@@ -516,3 +516,12 @@ implement Iterator for MultiSpanIter {
         Maybe.Some((item.0, Maybe.Some(item.1.clone())))
     }
 }
+
+implement IntoIterator for MultiSpanIter {
+    type Item = (MetaSpan, Maybe<Text>);
+    type IntoIter = MultiSpanIter;
+
+    fn into_iter(self) -> MultiSpanIter {
+        self
+    }
+}

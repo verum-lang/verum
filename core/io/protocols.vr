@@ -728,6 +728,15 @@ implement<R: Read> Iterator for BytesIter<R> {
     }
 }
 
+implement<R: Read> IntoIterator for BytesIter<R> {
+    type Item = IoResult<Byte>;
+    type IntoIter = BytesIter<R>;
+
+    fn into_iter(self) -> BytesIter<R> {
+        self
+    }
+}
+
 // Iterator over lines.
 public type LinesIter<R: BufRead> is {
     reader: R,
@@ -759,6 +768,15 @@ implement<R: BufRead> Iterator for LinesIter<R> {
     }
 }
 
+implement<R: BufRead> IntoIterator for LinesIter<R> {
+    type Item = IoResult<Text>;
+    type IntoIter = LinesIter<R>;
+
+    fn into_iter(self) -> LinesIter<R> {
+        self
+    }
+}
+
 // Iterator for split.
 public type SplitIter<R: BufRead> is {
     reader: R,
@@ -781,6 +799,15 @@ implement<R: BufRead> Iterator for SplitIter<R> {
             }
             Result.Err(e) => Maybe.Some(Result.Err(e)),
         }
+    }
+}
+
+implement<R: BufRead> IntoIterator for SplitIter<R> {
+    type Item = IoResult<List<Byte>>;
+    type IntoIter = SplitIter<R>;
+
+    fn into_iter(self) -> SplitIter<R> {
+        self
     }
 }
 

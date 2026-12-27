@@ -2398,6 +2398,15 @@ implement<K: Hash + Eq, V> ExactSizeIterator for MapIntoIter<K, V> {
     fn len(&self) -> Int { self.map.len }
 }
 
+implement<K: Hash + Eq, V> IntoIterator for MapIntoIter<K, V> {
+    type Item = (K, V);
+    type IntoIter = MapIntoIter<K, V>;
+
+    fn into_iter(self) -> MapIntoIter<K, V> {
+        self
+    }
+}
+
 // =============================================================================
 // FusedIterator implementations
 // =============================================================================

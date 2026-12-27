@@ -1675,6 +1675,13 @@ implement<T> ExactSizeIterator for DequeIter<T> {
     }
 }
 
+implement<T> IntoIterator for DequeIter<T> {
+    type Item = &T;
+    type IntoIter = DequeIter<T>;
+
+    fn into_iter(self) -> DequeIter<T> { self }
+}
+
 // Mutable iterator.
 public type DequeIterMut<T> is {
     deque: &mut Deque<T>,
@@ -1761,6 +1768,13 @@ implement<T> ExactSizeIterator for DequeIntoIter<T> {
     fn len(&self) -> Int {
         self.deque.len
     }
+}
+
+implement<T> IntoIterator for DequeIntoIter<T> {
+    type Item = T;
+    type IntoIter = DequeIntoIter<T>;
+
+    fn into_iter(self) -> DequeIntoIter<T> { self }
 }
 
 // =============================================================================

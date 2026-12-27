@@ -496,6 +496,15 @@ implement<T: Hash + Eq> Iterator for MultisetIter<T> {
     }
 }
 
+implement<T: Hash + Eq> IntoIterator for MultisetIter<T> {
+    type Item = (&T, Int);
+    type IntoIter = MultisetIter<T>;
+
+    fn into_iter(self) -> MultisetIter<T> {
+        self
+    }
+}
+
 /// Yields distinct elements only.
 public type MultisetDistinctIter<T: Hash + Eq> is {
     inner: MapKeys<T, Int>,
@@ -505,6 +514,15 @@ implement<T: Hash + Eq> Iterator for MultisetDistinctIter<T> {
     type Item = &T;
 
     fn next(&mut self) -> Maybe<&T> { self.inner.next() }
+}
+
+implement<T: Hash + Eq> IntoIterator for MultisetDistinctIter<T> {
+    type Item = &T;
+    type IntoIter = MultisetDistinctIter<T>;
+
+    fn into_iter(self) -> MultisetDistinctIter<T> {
+        self
+    }
 }
 
 // =============================================================================

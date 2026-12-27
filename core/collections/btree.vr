@@ -2637,6 +2637,15 @@ implement<K: Ord, V> Iterator for BTreeMapValuesMut<K, V> {
     }
 }
 
+implement<K: Ord, V> IntoIterator for BTreeMapValuesMut<K, V> {
+    type Item = &mut V;
+    type IntoIter = BTreeMapValuesMut<K, V>;
+
+    fn into_iter(self) -> BTreeMapValuesMut<K, V> {
+        self
+    }
+}
+
 // =============================================================================
 // BTreeMap Mutable Entry Iterator
 // =============================================================================

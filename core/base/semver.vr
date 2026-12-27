@@ -492,6 +492,12 @@ implement Display for SemVer {
     }
 }
 
+implement Debug for SemVer {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(f"SemVer({render(self)})".as_str())
+    }
+}
+
 implement PartialEq for SemVer {
     /// Precedence equality per §11: build-meta is NOT significant, so
     /// `1.0.0+a == 1.0.0+b`.  Defined through the same comparison the

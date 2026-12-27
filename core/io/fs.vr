@@ -709,6 +709,15 @@ implement Iterator for ReadDir {
     }
 }
 
+implement IntoIterator for ReadDir {
+    type Item = IoResult<DirEntry>;
+    type IntoIter = ReadDir;
+
+    fn into_iter(self) -> ReadDir {
+        self
+    }
+}
+
 @cfg(target_os = "windows")
 implement Drop for ReadDir {
     fn drop(&mut self) {
@@ -1588,5 +1597,14 @@ implement Iterator for WalkDir {
                 Maybe.Some(_) => unreachable(),
             }
         }
+    }
+}
+
+implement IntoIterator for WalkDir {
+    type Item = IoResult<DirEntry>;
+    type IntoIter = WalkDir;
+
+    fn into_iter(self) -> WalkDir {
+        self
     }
 }

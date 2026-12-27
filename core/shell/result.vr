@@ -227,6 +227,15 @@ implement Iterator for ShellLinesIter {
     }
 }
 
+implement IntoIterator for ShellLinesIter {
+    type Item = Text;
+    type IntoIter = ShellLinesIter;
+
+    fn into_iter(self) -> ShellLinesIter {
+        self
+    }
+}
+
 // =============================================================================
 // ShellError — structured failure modes
 // =============================================================================

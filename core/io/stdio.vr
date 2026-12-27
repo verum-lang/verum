@@ -238,6 +238,15 @@ implement Iterator for StdinLines {
     }
 }
 
+implement IntoIterator for StdinLines {
+    type Item = IoResult<Text>;
+    type IntoIter = StdinLines;
+
+    fn into_iter(self) -> StdinLines {
+        self
+    }
+}
+
 // =============================================================================
 // Stdout
 // =============================================================================

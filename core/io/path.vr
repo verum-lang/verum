@@ -1006,6 +1006,15 @@ implement Iterator for Ancestors {
     }
 }
 
+implement IntoIterator for Ancestors {
+    type Item = Path;
+    type IntoIter = Ancestors;
+
+    fn into_iter(self) -> Ancestors {
+        self
+    }
+}
+
 /// Iterator yielding component strings.
 public type PathIter is {
     components: Components,
@@ -1020,6 +1029,15 @@ implement Iterator for PathIter {
             Maybe.Some(component) => Maybe.Some(component.to_text()),
             Maybe.None => Maybe.None,
         }
+    }
+}
+
+implement IntoIterator for PathIter {
+    type Item = Text;
+    type IntoIter = PathIter;
+
+    fn into_iter(self) -> PathIter {
+        self
     }
 }
 
