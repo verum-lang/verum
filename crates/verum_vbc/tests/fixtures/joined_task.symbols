@@ -32,7 +32,7 @@ sys/io_engine.vr CompletionResult CompletionResult.zeroed DEFAULT_SQ_ENTRIES
 runtime/thread.vr ThreadJoinHandle ThreadStart
 base/ops.vr ControlFlow
 intrinsics/arithmetic.vr checked_mul checked_add wrapping_mul eq normalize_wrapping_word mount:Integer mount:Maybe mount:shl mount:ashr mount:lshr
-intrinsics/runtime/mem_raw.vr memset_addr memcpy_addr __load_byte __store_byte
+intrinsics/runtime/mem_raw.vr memset_addr memcpy_addr
 mem/header.vr HEADER_SIZE AllocationHeader GEN_OFFSET EPOCH_CAPS_OFFSET
 base/primitives.vr Hash@Int.hash Hash@Int.hash_value PartialEq@Int.eq Int.rotate_left Int.wrapping_mul Int.checked_add Int.checked_mul Int.MAX Int.min
 intrinsics/bitwise.vr rotl shl ashr lshr

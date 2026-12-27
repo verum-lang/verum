@@ -337,113 +337,13 @@ fn ffi_extended_body(
         // ================================================================
         // Memory Operations
         // ================================================================
-        Some(SystemSubOpcode::CMemcpy) => {
-            // Format: dst_ptr:reg, src_ptr:reg, size:reg
-            //
-            // MEM-BULK-ADDR-DUAL-1: raw buffer addresses legitimately
-            // arrive EITHER pointer-tagged OR int-tagged (see
-            // `value_as_addr`).  The previous bare `as_ptr()` decoded an
-            // int-tagged address (cbgr_allocate bridge, `as *mut T`
-            // casts) as NULL, so the null-guard silently skipped the
-            // copy — every `core.intrinsics.memory.memcpy` over a
-            // bridge buffer was a no-op at Tier-0 while AOT copied.
-            let dst_reg = read_reg(state)?;
-            let src_reg = read_reg(state)?;
-            let size_reg = read_reg(state)?;
-            let dst_ptr = value_as_addr(super::cbgr_helpers::resolve_arg_value(state, state.get_reg(dst_reg))?) as *mut u8;
-            let src_ptr = value_as_addr(super::cbgr_helpers::resolve_arg_value(state, state.get_reg(src_reg))?) as *const u8;
-            let size_raw = state.get_reg(size_reg).as_i64();
-
-            // SECURITY: `size` is attacker-controlled. Reject negative values and
-            // cap at MAX_FFI_ALLOCATION_SIZE to prevent oversized copies that
-            // would read/write arbitrary memory or cause denial-of-service.
-            if size_raw < 0 || (size_raw as u64) > MAX_FFI_ALLOCATION_SIZE as u64 {
-                return Err(InterpreterError::InvalidOperand {
-                    message: format!(
-                        "CMemcpy: size {} exceeds maximum {} or is negative",
-                        size_raw, MAX_FFI_ALLOCATION_SIZE
-                    ),
-                });
-            }
-            let size = size_raw as usize;
-
-            if !dst_ptr.is_null() && !src_ptr.is_null() && size > 0 {
-                // SAFETY: size is bounded to <= MAX_FFI_ALLOCATION_SIZE and both
-                // pointers have been null-checked. Caller is responsible for
-                // ensuring regions are valid and non-overlapping per FFI contract.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, size);
-                }
-            }
-            Ok(DispatchResult::Continue)
-        }
-
-        Some(SystemSubOpcode::CMemset) => {
-            // Format: dst_ptr:reg, value:reg, size:reg
-            let dst_reg = read_reg(state)?;
-            let value_reg = read_reg(state)?;
-            let size_reg = read_reg(state)?;
-            // MEM-BULK-ADDR-DUAL-1: dual int-or-pointer extraction (see
-            // CMemcpy above) — bare `as_ptr()` no-op'd int-tagged buffers.
-            let dst_ptr = value_as_addr(super::cbgr_helpers::resolve_arg_value(state, state.get_reg(dst_reg))?) as *mut u8;
-            let value = state.get_reg(value_reg).as_i64() as u8;
-            let size_raw = state.get_reg(size_reg).as_i64();
-
-            // SECURITY: `size` is attacker-controlled. Reject negative values and
-            // cap at MAX_FFI_ALLOCATION_SIZE to prevent writing to arbitrary
-            // memory regions beyond the legitimate allocation.
-            if size_raw < 0 || (size_raw as u64) > MAX_FFI_ALLOCATION_SIZE as u64 {
-                return Err(InterpreterError::InvalidOperand {
-                    message: format!(
-                        "CMemset: size {} exceeds maximum {} or is negative",
-                        size_raw, MAX_FFI_ALLOCATION_SIZE
-                    ),
-                });
-            }
-            let size = size_raw as usize;
-
-            if !dst_ptr.is_null() && size > 0 {
-                // SAFETY: size is bounded to <= MAX_FFI_ALLOCATION_SIZE and
-                // dst_ptr has been null-checked. Caller is responsible for the
-                // destination region being valid for size bytes.
-                unsafe {
-                    std::ptr::write_bytes(dst_ptr, value, size);
-                }
-            }
-            Ok(DispatchResult::Continue)
-        }
-
-        Some(SystemSubOpcode::CMemmove) => {
-            // Format: dst_ptr:reg, src_ptr:reg, size:reg
-            let dst_reg = read_reg(state)?;
-            let src_reg = read_reg(state)?;
-            let size_reg = read_reg(state)?;
-            // MEM-BULK-ADDR-DUAL-1: dual int-or-pointer extraction (see
-            // CMemcpy above).
-            let dst_ptr = value_as_addr(super::cbgr_helpers::resolve_arg_value(state, state.get_reg(dst_reg))?) as *mut u8;
-            let src_ptr = value_as_addr(super::cbgr_helpers::resolve_arg_value(state, state.get_reg(src_reg))?) as *const u8;
-            let size_raw = state.get_reg(size_reg).as_i64();
-
-            // SECURITY: `size` is attacker-controlled. Reject negative values
-            // and cap at MAX_FFI_ALLOCATION_SIZE to prevent oversized copies.
-            if size_raw < 0 || (size_raw as u64) > MAX_FFI_ALLOCATION_SIZE as u64 {
-                return Err(InterpreterError::InvalidOperand {
-                    message: format!(
-                        "CMemmove: size {} exceeds maximum {} or is negative",
-                        size_raw, MAX_FFI_ALLOCATION_SIZE
-                    ),
-                });
-            }
-            let size = size_raw as usize;
-
-            if !dst_ptr.is_null() && !src_ptr.is_null() && size > 0 {
-                // SAFETY: size is bounded to <= MAX_FFI_ALLOCATION_SIZE and both
-                // pointers have been null-checked. `std::ptr::copy` handles
-                // overlapping regions correctly.
-                unsafe {
-                    std::ptr::copy(src_ptr, dst_ptr, size);
-                }
-            }
+        Some(op @ (SystemSubOpcode::CMemcpy | SystemSubOpcode::CMemset | SystemSubOpcode::CMemmove)) => {
+            // The following Mov returns the original destination carrier.
+            let dst = read_reg(state)?;
+            let operand = read_reg(state)?;
+            let count = read_reg(state)?;
+            let args = [dst, operand, count].map(|reg| state.get_reg(reg));
+            super::byte_span::execute(state, op, args)?;
             Ok(DispatchResult::Continue)
         }
 
@@ -454,7 +354,7 @@ fn ffi_extended_body(
             let ptr2_reg = read_reg(state)?;
             let size_reg = read_reg(state)?;
             // MEM-BULK-ADDR-DUAL-1: dual int-or-pointer extraction (see
-            // CMemcpy above) — bare `as_ptr()` compared garbage for
+            // `value_as_addr`) — bare `as_ptr()` compared garbage for
             // int-tagged buffers (two equal bridge buffers ranked -1).
             let ptr1 = value_as_addr(super::cbgr_helpers::resolve_arg_value(state, state.get_reg(ptr1_reg))?) as *const u8;
             let ptr2 = value_as_addr(super::cbgr_helpers::resolve_arg_value(state, state.get_reg(ptr2_reg))?) as *const u8;

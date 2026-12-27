@@ -41020,60 +41020,12 @@ impl VbcCodegen {
             InlineSequenceId::DeclaredAtomicRmw(_) => {
                 return Err(CodegenError::internal("atomic RMW requires a declared pointee"));
             }
-            // Memory operations - use FFI extended sub-opcodes for libc-free implementations
-            InlineSequenceId::Memcpy => {
-                // Format: dst:reg, src:reg, size:reg
-                if args.len() >= 3 {
-                    let mut operands = Vec::<u8>::new();
-                    Self::write_reg(&mut operands, args[0].0); // dst
-                    Self::write_reg(&mut operands, args[1].0); // src
-                    Self::write_reg(&mut operands, args[2].0); // size
-                    self.ctx.emit(Instruction::FfiExtended {
-                        sub_op: 0x43, // CMemcpy
-                        operands,
-                    });
+            InlineSequenceId::Memcpy | InlineSequenceId::Memmove | InlineSequenceId::Memset => {
+                let operations = crate::intrinsics::expand::byte_span_instructions(seq_id, dest, args)
+                    .ok_or_else(|| CodegenError::unsupported_expr("byte operation requires three operands"))?;
+                for operation in operations {
+                    self.ctx.emit(operation);
                 }
-                // Return dst pointer as result
-                self.ctx.emit(Instruction::Mov {
-                    dst: dest,
-                    src: args[0],
-                });
-            }
-            InlineSequenceId::Memmove => {
-                // Format: dst:reg, src:reg, size:reg
-                if args.len() >= 3 {
-                    let mut operands = Vec::<u8>::new();
-                    Self::write_reg(&mut operands, args[0].0); // dst
-                    Self::write_reg(&mut operands, args[1].0); // src
-                    Self::write_reg(&mut operands, args[2].0); // size
-                    self.ctx.emit(Instruction::FfiExtended {
-                        sub_op: 0x45, // CMemmove
-                        operands,
-                    });
-                }
-                // Return dst pointer as result
-                self.ctx.emit(Instruction::Mov {
-                    dst: dest,
-                    src: args[0],
-                });
-            }
-            InlineSequenceId::Memset => {
-                // Format: dst:reg, value:reg, size:reg
-                if args.len() >= 3 {
-                    let mut operands = Vec::<u8>::new();
-                    Self::write_reg(&mut operands, args[0].0); // dst
-                    Self::write_reg(&mut operands, args[1].0); // value (byte)
-                    Self::write_reg(&mut operands, args[2].0); // size
-                    self.ctx.emit(Instruction::FfiExtended {
-                        sub_op: 0x44, // CMemset
-                        operands,
-                    });
-                }
-                // Return dst pointer as result
-                self.ctx.emit(Instruction::Mov {
-                    dst: dest,
-                    src: args[0],
-                });
             }
             InlineSequenceId::SecureZero => {
                 // Format: dst:reg, size:reg

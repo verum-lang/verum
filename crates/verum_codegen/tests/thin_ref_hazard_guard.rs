@@ -24,7 +24,7 @@ const HAZARD_THIN_REF_MANIFEST: &str = concat!(
     "intrinsics/memory.vr ptr_read ptr_write ptr_offset ptr_offset_mut drop_in_place forget null_ptr null_ptr_mut ptr_is_null size_of slice_from_raw_parts slice_from_raw_parts_mut replace uninit list_storage_read list_storage_write list_storage_move list_storage_resize list_storage_stride\n",
     "intrinsics/runtime/cbgr.vr cbgr_allocate cbgr_deallocate cbgr_invalidate cbgr_validate_ref cbgr_new_generation cbgr_get_generation\n",
     "intrinsics/runtime/os.vr __alloc_zeroed_raw __dealloc_raw\n",
-    "intrinsics/runtime/mem_raw.vr memzero memcpy_addr memset_addr load_byte store_byte __load_byte __store_byte\n",
+    "intrinsics/runtime/mem_raw.vr memzero memcpy_addr memset_addr load_byte store_byte\n",
     "intrinsics/runtime/tier.vr get_tier is_interpreted\n",
     "sys/darwin/libsystem.vr PthreadAttr PthreadT pthread_create pthread_join sched_yield\n",
     "sys/darwin/thread.vr yield_now\n",

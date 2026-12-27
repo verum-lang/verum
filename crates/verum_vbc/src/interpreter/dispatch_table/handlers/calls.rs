@@ -1552,6 +1552,20 @@ fn try_dispatch_intrinsic_function(
                 });
             }
             if let crate::intrinsics::registry::CodegenStrategy::InlineSequence(sequence) = intrinsic.strategy
+                && let Some(op) = sequence.byte_span_opcode()
+            {
+                // Only an explicitly bodyless integer-address declaration
+                // reaches this path. Source bodies execute their own code.
+                if !super::byte_span::accepts_declaration(descriptor) {
+                    return Err(InterpreterError::InvalidBytecode {
+                        pc: state.pc() as usize,
+                        message: format!("{name} requires (Int, Int, Int) -> Int"),
+                    });
+                }
+                let args = [0, 1, 2].map(|index| state.registers.get(caller_base, Reg(args_start.0 + index)));
+                return super::byte_span::execute(state, op, args).map(Some);
+            }
+            if let crate::intrinsics::registry::CodegenStrategy::InlineSequence(sequence) = intrinsic.strategy
                 && let Some(operation) = sequence.raw_word_opcode()
             {
                 let address = state.registers.get(caller_base, args_start);
@@ -3254,30 +3268,6 @@ fn try_dispatch_intrinsic_named(
             let b = get_f64_arg(state, 1);
             let c = get_f64_arg(state, 2);
             Ok(Some(Value::from_f64(a.mul_add(b, c))))
-        }
-
-        // --- Memory Operations ---
-        "__llvm_memcpy" | "__llvm_memmove" => {
-            let dst = get_i64_arg(state, 0);
-            let src = get_i64_arg(state, 1);
-            let n = get_i64_arg(state, 2) as usize;
-            if dst != 0 && src != 0 && n > 0 {
-                unsafe {
-                    std::ptr::copy(src as *const u8, dst as *mut u8, n);
-                }
-            }
-            Ok(Some(Value::from_i64(dst)))
-        }
-        "__llvm_memset" => {
-            let dst = get_i64_arg(state, 0);
-            let val = get_i64_arg(state, 1) as u8;
-            let n = get_i64_arg(state, 2) as usize;
-            if dst != 0 && n > 0 {
-                unsafe {
-                    std::ptr::write_bytes(dst as *mut u8, val, n);
-                }
-            }
-            Ok(Some(Value::from_i64(dst)))
         }
 
         // --- Kernel-boundary time (bodyless decls in runtime/time.vr;

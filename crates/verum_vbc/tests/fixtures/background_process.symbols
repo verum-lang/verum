@@ -7,7 +7,7 @@ base/protocols.vr float_to_string Clone int_to_string PartialEq Eq Hash Hasher H
 base/iterator.vr range Range Iterator Iterator#next IntoIterator IntoIterator#into_iter Iterator@Range<Int>.next
 base/memory.vr replace Heap Heap<T>.new Heap<T>.as_ref alloc is_null Shared Shared<T>.new Clone@Shared<T>.clone Deref@Shared<T>.deref Drop@Shared<T>.drop release_shared_allocation SharedInner try_alloc drop AllocError AllocError.message Weak
 intrinsics/memory.vr list_storage_stride null_ptr ptr_offset ptr_is_null ptr_write list_storage_write slice_from_raw_parts list_storage_read list_storage_move list_storage_resize drop_in_place forget slice_from_raw_parts_mut ptr_read null_ptr_mut ptr_offset_mut
-intrinsics/runtime/mem_raw.vr memset_addr memcpy_addr __load_byte __store_byte load_byte store_byte
+intrinsics/runtime/mem_raw.vr memset_addr memcpy_addr load_byte store_byte
 mem/allocator.vr cbgr_alloc cbgr_dealloc
 intrinsics/conversion.vr f64_to_bits f64_from_bits
 collections/list.vr List<T>.grow List<T>.next_cap List<T>.resize_buffer list_max_len List List<T>.new List<T>.push List<T>.len List<T>.as_slice List<T>.with_capacity List<T>.is_empty List<T>.retain Clone@List<T>.clone List<T>.retain_mut List<T>.swap List<T>.truncate List<T>.pop List<T>.clear List<T>.free_buffer Drop@List<T>.drop List<T>.iter ListIter Iterator@ListIter<T>.next IntoIterator@ListIter<T>.into_iter List<T>.insert List<T>.remove IntoList IntoIterator@List<T>.into_iter Iterator@IntoList<T>.next List<T>.append_within_capacity

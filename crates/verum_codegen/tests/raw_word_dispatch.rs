@@ -280,3 +280,35 @@ fn malformed_raw_result_is_rejected_before_execution() {
         );
     }
 }
+
+#[test]
+fn byte_spans_lower_to_guarded_llvm_operations_for_both_images() {
+    let source = r#"
+        fn copy_part(p: Int) -> Int { @intrinsic("memcpy", p + 4, p, 4); 1 }
+        fn slide(p: Int) -> Int { @intrinsic("memmove", p + 1, p, 7); 2 }
+        fn paint(p: Int) -> Int { @intrinsic("memset", p + 1, 511, 6); 3 }
+    "#;
+    let mut copied = SENTINEL.to_ne_bytes();
+    copied.copy_within(0..4, 4);
+    let mut moved = SENTINEL.to_ne_bytes();
+    moved.copy_within(0..7, 1);
+    let mut filled = SENTINEL.to_ne_bytes();
+    filled[1..7].fill(255);
+    inspect(
+        source,
+        &[
+            ("copy_part", 1, u64::from_ne_bytes(copied)),
+            ("slide", 2, u64::from_ne_bytes(moved)),
+            ("paint", 3, u64::from_ne_bytes(filled)),
+        ],
+        |_, name, ir| {
+            let expected = match name {
+                "copy_part" => "llvm.memcpy.",
+                "slide" => "llvm.memmove.",
+                "paint" => "llvm.memset.",
+                _ => unreachable!(),
+            };
+            assert!(ir.contains(expected) && ir.contains("llvm.trap"), "{ir}");
+        },
+    );
+}

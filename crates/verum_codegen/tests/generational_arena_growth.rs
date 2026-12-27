@@ -27,7 +27,7 @@ const MANIFEST: &str = concat!(
         "intrinsics/memory.vr ptr_read ptr_write ptr_offset ptr_offset_mut drop_in_place forget null_ptr null_ptr_mut ptr_is_null size_of memcpy memmove memset slice_from_raw_parts slice_from_raw_parts_mut list_storage_read list_storage_write list_storage_move list_storage_resize list_storage_stride\n",
         "intrinsics/runtime/cbgr.vr cbgr_deallocate cbgr_allocate cbgr_invalidate\n",
         "intrinsics/runtime/os.vr __alloc_raw __alloc_zeroed_raw __dealloc_raw\n",
-        "intrinsics/runtime/mem_raw.vr memcpy_addr memset_addr memzero load_i64 store_i64 load_byte store_byte __load_byte __store_byte\n",
+        "intrinsics/runtime/mem_raw.vr memcpy_addr memset_addr memzero load_i64 store_i64 load_byte store_byte\n",
         "mem/header.vr AllocationHeader HEADER_SIZE GEN_INITIAL FLAG_ARENA\n",
         "mem/hazard.vr HAZARD_POINTERS_PER_THREAD MAX_THREADS WORD_BYTES ROW_BYTES TABLE RETIRED_HEAD RETIRED_COUNT current_table hazard_domain_active is_hazard_protected noop_retired_drop RetiredNode enqueue retire_cbgr_raw retire_cbgr_with_drop\n",
         "mem/allocator.vr cbgr_alloc cbgr_dealloc cbgr_realloc AllocError AllocError.message\n",

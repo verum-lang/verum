@@ -78,7 +78,7 @@ fn timers_fire_in_deadline_and_registration_order_and_release_their_wakers() {
         ),
         (
             "intrinsics/runtime/mem_raw.vr",
-            "memset_addr memcpy_addr __load_byte __store_byte load_byte store_byte",
+            "memset_addr memcpy_addr load_byte store_byte",
         ),
         ("mem/allocator.vr", "cbgr_alloc"),
         ("collections/mod.vr", "List"),

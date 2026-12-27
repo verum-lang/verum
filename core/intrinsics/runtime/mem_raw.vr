@@ -14,9 +14,8 @@
 //
 // # Performance
 //
-// `@intrinsic` annotations let LLVM lower these to hardware-specific
-// instructions (`rep movsb` on x86, NEON loads on ARM); the function
-// bodies are interpreter fallbacks for Tier 0.
+// Bulk operations use the same registered VBC primitives as the typed API.
+// Keep the address result explicit because the primitives return unit.
 // =============================================================================
 
 @arch_module(
@@ -26,60 +25,27 @@
 )
 module core.intrinsics.runtime.mem_raw;
 
-// =============================================================================
-// memcpy — Uses LLVM's llvm.memcpy intrinsic for maximum performance
-// =============================================================================
-
-/// Copy n bytes from src to dst. Regions must not overlap.
-/// This is lowered to llvm.memcpy.p0.p0.i64 which generates
-/// optimal code (rep movsb on x86, NEON loads on ARM).
+/// Copy n bytes between non-overlapping regions. Nonpositive lengths do nothing.
 @intrinsic("memcpy")
 public fn memcpy_addr(dst: Int, src: Int, n: Int) -> Int {
-    // Fallback for interpreter: byte-by-byte copy
-    let mut i = 0;
-    while i < n {
-        let byte = __load_byte(src + i);
-        __store_byte(dst + i, byte);
-        i = i + 1;
-    }
+    if n <= 0 { return dst; }
+    @intrinsic("memcpy", dst, src, n);
     dst
 }
 
-/// Copy n bytes, handling overlapping regions correctly.
-/// Like memmove. Copies backwards if dst > src.
+/// Copy n bytes, allowing overlap in either direction.
 @intrinsic("memmove")
 public fn memmove_addr(dst: Int, src: Int, n: Int) -> Int {
-    if dst == src { return dst; }
-    if dst < src {
-        // Forward copy (same as memcpy_addr)
-        memcpy_addr(dst, src, n)
-    } else {
-        // Backward copy to handle overlap
-        let mut i = n - 1;
-        while i >= 0 {
-            let byte = __load_byte(src + i);
-            __store_byte(dst + i, byte);
-            i = i - 1;
-        }
-        dst
-    }
+    if n <= 0 || dst == src { return dst; }
+    @intrinsic("memmove", dst, src, n);
+    dst
 }
 
-// =============================================================================
-// memset — Uses LLVM's llvm.memset intrinsic
-// =============================================================================
-
-/// Fill n bytes at dst with value (0-255).
-/// Lowered to llvm.memset.p0.i64.
+/// Fill n bytes with the low byte of value.
 @intrinsic("memset")
 public fn memset_addr(dst: Int, value: Int, n: Int) -> Int {
-    // Fallback for interpreter
-    let byte = value % 256;
-    let mut i = 0;
-    while i < n {
-        __store_byte(dst + i, byte);
-        i = i + 1;
-    }
+    if n <= 0 { return dst; }
+    @intrinsic("memset", dst, value, n);
     dst
 }
 
@@ -97,8 +63,8 @@ public fn memzero(dst: Int, n: Int) -> Int {
 public fn memcmp_addr(a: Int, b: Int, n: Int) -> Int {
     let mut i = 0;
     while i < n {
-        let ba = __load_byte(a + i);
-        let bb = __load_byte(b + i);
+        let ba = load_byte(a + i);
+        let bb = load_byte(b + i);
         if ba != bb {
             return ba - bb;
         }
@@ -115,7 +81,7 @@ public fn memcmp_addr(a: Int, b: Int, n: Int) -> Int {
 @intrinsic("strlen")
 public fn strlen(s: Int) -> Int {
     let mut len = 0;
-    while __load_byte(s + len) != 0 {
+    while load_byte(s + len) != 0 {
         len = len + 1;
     }
     len
@@ -126,8 +92,8 @@ public fn strlen(s: Int) -> Int {
 public fn strcmp(a: Int, b: Int) -> Int {
     let mut i = 0;
     while true {
-        let ca = __load_byte(a + i);
-        let cb = __load_byte(b + i);
+        let ca = load_byte(a + i);
+        let cb = load_byte(b + i);
         if ca != cb {
             return ca - cb;
         }
@@ -158,12 +124,6 @@ public fn load_byte(addr: Int) -> Int;
 /// Store a single byte to memory address.
 @intrinsic("store_byte")
 public fn store_byte(addr: Int, value: Int) -> Int;
-
-/// Backwards-compatible private aliases — internal call sites in this
-/// module (memcpy/memset/memcmp/strlen/strcmp fallbacks) keep using
-/// the underscore-prefixed name.
-fn __load_byte(addr: Int) -> Int { load_byte(addr) }
-fn __store_byte(addr: Int, value: Int) -> Int { store_byte(addr, value) }
 
 /// Load an i64 from memory address.
 @intrinsic("load_i64")

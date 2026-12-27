@@ -76,6 +76,21 @@ fn extended_operands(dest: Reg, args: &[Reg]) -> Vec<u8> {
     operands
 }
 
+/// A byte span writes through the first operand. The public raw-address
+/// result reuses that register after the operation has succeeded.
+pub(crate) fn byte_span_instructions(
+    seq: InlineSequenceId, dest: Reg, args: &[Reg],
+) -> Option<[Instruction; 2]> {
+    let &[dst, value, size] = args else { return None };
+    Some([
+        Instruction::FfiExtended {
+            sub_op: seq.byte_span_opcode()?.to_byte(),
+            operands: extended_operands(dst, &[value, size]),
+        },
+        Instruction::Mov { dst: dest, src: dst },
+    ])
+}
+
 /// Share the destination-first encoding between direct and first-class calls.
 pub(crate) fn raw_word_instruction(
     seq: InlineSequenceId, dest: Reg, args: &[Reg],
@@ -586,35 +601,9 @@ fn expand_sequence(
                 operands: extended_operands(dest, args),
             });
         }
-        InlineSequenceId::Memcpy | InlineSequenceId::Memmove if args.len() >= 3 => {
-            let sub_op = if matches!(seq, InlineSequenceId::Memcpy) {
-                0x43 // CMemcpy
-            } else {
-                0x45 // CMemmove
-            };
-            let mut operands = Vec::<u8>::new();
-            crate::encoding::encode_reg(args[0], &mut operands);
-            crate::encoding::encode_reg(args[1], &mut operands);
-            crate::encoding::encode_reg(args[2], &mut operands);
-            e.emit(Instruction::FfiExtended { sub_op, operands });
-            e.emit(Instruction::Mov {
-                dst: dest,
-                src: args[0],
-            });
-        }
-        InlineSequenceId::Memset if args.len() >= 3 => {
-            let mut operands = Vec::<u8>::new();
-            crate::encoding::encode_reg(args[0], &mut operands);
-            crate::encoding::encode_reg(args[1], &mut operands);
-            crate::encoding::encode_reg(args[2], &mut operands);
-            e.emit(Instruction::FfiExtended {
-                sub_op: 0x44, // CMemset
-                operands,
-            });
-            e.emit(Instruction::Mov {
-                dst: dest,
-                src: args[0],
-            });
+        InlineSequenceId::Memcpy | InlineSequenceId::Memmove | InlineSequenceId::Memset => {
+            let Some(operations) = byte_span_instructions(seq, dest, args) else { return false };
+            for operation in operations { e.emit(operation); }
         }
         InlineSequenceId::Memcmp if args.len() >= 3 => {
             let mut operands = Vec::<u8>::new();

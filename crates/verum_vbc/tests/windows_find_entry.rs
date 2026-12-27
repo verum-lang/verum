@@ -50,7 +50,7 @@ fn check_decoder(symbols: &str, client: &str) {
         ),
         (
             "intrinsics/runtime/mem_raw.vr",
-            "memcpy_addr memset_addr __load_byte __store_byte",
+            "memcpy_addr memset_addr",
         ),
         (
             "intrinsics/runtime/text.vr",

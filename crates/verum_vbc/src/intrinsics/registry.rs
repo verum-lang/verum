@@ -1540,6 +1540,17 @@ pub enum InlineSequenceId {
 }
 
 impl InlineSequenceId {
+    /// Shared by expression lowering, call expansion and indirect dispatch.
+    pub(crate) fn byte_span_opcode(self) -> Option<crate::instruction::SystemSubOpcode> {
+        use crate::instruction::SystemSubOpcode as Op;
+        match self {
+            Self::Memcpy => Some(Op::CMemcpy),
+            Self::Memmove => Some(Op::CMemmove),
+            Self::Memset => Some(Op::CMemset),
+            _ => None,
+        }
+    }
+
     /// The declared intrinsic selects the VBC operation. No function name
     /// or suffix is a witness for a raw memory access.
     pub(crate) fn raw_word_opcode(self) -> Option<crate::instruction::MemSubOpcode> {

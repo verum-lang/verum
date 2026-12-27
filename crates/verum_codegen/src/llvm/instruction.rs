@@ -9,6 +9,7 @@ mod ffi_scalar;
 mod x25519;
 mod structural_context;
 mod control_hint;
+mod byte_span;
 mod io_readiness;
 mod ranked_closure;
 mod indexed_callback;
@@ -33913,69 +33914,8 @@ fn lower_ffi_extended<'ctx>(
         // ================================================================
         // Memory Operations (0x40-0x4F)
         // ================================================================
-        Some(SystemSubOpcode::CMemcpy) => {
-            // Format: dst_ptr:reg, src_ptr:reg, size:reg
-            if operands.len() < 3 {
-                return Err(LlvmLoweringError::internal(
-                    "CMemcpy: insufficient operands",
-                ));
-            }
-            let dst_reg = op_reg(operands, 0);
-            let src_reg = op_reg(operands, 1);
-            let size_reg = op_reg(operands, 2);
-
-            let dst_ptr = as_ptr(ctx, ctx.get_register(dst_reg)?, "dst_ptr")?;
-            let src_ptr = as_ptr(ctx, ctx.get_register(src_reg)?, "src_ptr")?;
-            let size = as_i64(ctx, ctx.get_register(size_reg)?, "size")?;
-
-            let module = ctx.get_module();
-            ffi.lower_memcpy(ctx.builder(), &module, dst_ptr, src_ptr, size)?;
-            Ok(())
-        }
-
-        // ================================================================
-        // Atomic read-modify-write (0xBC)
-        // ================================================================
-        Some(SystemSubOpcode::CMemset) => {
-            // Format: dst_ptr:reg, value:reg, size:reg
-            if operands.len() < 3 {
-                return Err(LlvmLoweringError::internal(
-                    "CMemset: insufficient operands",
-                ));
-            }
-            let dst_reg = op_reg(operands, 0);
-            let value_reg = op_reg(operands, 1);
-            let size_reg = op_reg(operands, 2);
-
-            let dst_ptr = as_ptr(ctx, ctx.get_register(dst_reg)?, "dst_ptr")?;
-            let value = as_i64(ctx, ctx.get_register(value_reg)?, "value")?;
-            let size = as_i64(ctx, ctx.get_register(size_reg)?, "size")?;
-
-            let module = ctx.get_module();
-            ffi.lower_memset(ctx.builder(), &module, dst_ptr, value, size)?;
-            Ok(())
-        }
-
-        Some(SystemSubOpcode::CMemmove) => {
-            // Format: dst_ptr:reg, src_ptr:reg, size:reg
-            if operands.len() < 3 {
-                return Err(LlvmLoweringError::internal(
-                    "CMemmove: insufficient operands",
-                ));
-            }
-            let dst_reg = op_reg(operands, 0);
-            let src_reg = op_reg(operands, 1);
-            let size_reg = op_reg(operands, 2);
-
-            let dst_ptr = as_ptr(ctx, ctx.get_register(dst_reg)?, "dst_ptr")?;
-            let src_ptr = as_ptr(ctx, ctx.get_register(src_reg)?, "src_ptr")?;
-            let size = as_i64(ctx, ctx.get_register(size_reg)?, "size")?;
-
-            let module = ctx.get_module();
-            ffi.lower_memmove(ctx.builder(), &module, dst_ptr, src_ptr, size)?;
-            Ok(())
-        }
-
+        Some(op @ (SystemSubOpcode::CMemcpy | SystemSubOpcode::CMemmove | SystemSubOpcode::CMemset)) =>
+            byte_span::lower(ctx, op, operands),
         Some(SystemSubOpcode::CMemcmp) => {
             // Format: dst:reg, ptr1:reg, ptr2:reg, size:reg
             if operands.len() < 4 {
