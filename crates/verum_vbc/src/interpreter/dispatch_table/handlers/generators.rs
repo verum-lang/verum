@@ -216,7 +216,7 @@ pub(in super::super) fn handle_generator_next(
     state
         .call_stack
         .push_frame(func_id, reg_count, resume_pc, dst)?;
-    state.registers.push_frame(reg_count);
+    super::calls::admit_call_registers(state, reg_count)?;
 
     // Restore registers if resuming from yield
     let new_reg_base = state.reg_base();

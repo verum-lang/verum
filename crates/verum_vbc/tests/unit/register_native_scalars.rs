@@ -6,6 +6,70 @@ fn untraced() -> bool {
 }
 
 #[test]
+fn method_frame_preserves_receiver_bits_arguments_and_slot_lifetimes() {
+    let mut ordinary = RegisterFile::with_capacity(32);
+    let mut seeded = RegisterFile::with_capacity(32);
+    for file in [&mut ordinary, &mut seeded] {
+        file.push_frame(4);
+        file.set(0, Reg(1), Value::from_f64(-0.0));
+        file.set(0, Reg(2), Value::from_i64(73));
+        file.set(0, Reg(3), Value::from_bool(true));
+    }
+    for (width, n) in [(1, 0), (12, 0), (4, 3), (8, 1), (12, 2)] {
+        let receiver = Value::cbgr_regref(2, ordinary.get_generation(2), true);
+        let args = RegRange::new(Reg(1), n);
+        assert_eq!(seeded.try_push_call(0, 4, width, args, Some(receiver)), untraced());
+        if !untraced() {
+            assert_eq!(seeded.top(), 4);
+            return;
+        }
+        let base = ordinary.push_frame(width);
+        ordinary.set(base, Reg(0), receiver);
+        for i in 1..=u16::from(n) {
+            ordinary.set(base, Reg(i), ordinary.get(0, Reg(i)));
+        }
+        assert_eq!(ordinary.top(), seeded.top());
+        for slot in 0..4 + u32::from(width) {
+            assert_eq!(ordinary.get_absolute(slot).to_bits(), seeded.get_absolute(slot).to_bits());
+            assert_eq!(ordinary.get_generation_epoch(slot), seeded.get_generation_epoch(slot));
+        }
+        ordinary.pop_frame(base);
+        seeded.pop_frame(base);
+    }
+}
+
+#[test]
+fn rejected_method_frame_preserves_the_entire_register_window() {
+    let mut file = RegisterFile::with_capacity(7);
+    file.push_frame(1);
+    let caller = file.push_frame(3);
+    for i in 0..3 {
+        file.set(caller, Reg(i), Value::from_i64(19 - i64::from(i)));
+    }
+    let callee = file.push_frame(3);
+    file.set(callee, Reg(0), Value::from_f64(-0.0));
+    file.pop_frame(callee);
+    let receiver = Some(Value::cbgr_regref(caller, file.get_generation(caller), false));
+    let words = file.registers.clone();
+    let generations = file.slot_generations.clone();
+    let epochs = file.slot_epochs.clone();
+    for (base, width, start, n) in [
+        (callee, 0, 0, 0), // no room for self
+        (callee, 2, 0, 2), // arguments fit only without self
+        (callee, 3, 2, 2), // reads the first callee slot
+        (callee, 3, u16::MAX, 1),
+        (callee - 1, 2, 0, 1),
+        (callee, 4, 0, 1), // requires growth
+    ] {
+        assert!(!file.try_push_call(caller, base, width, RegRange::new(Reg(start), n), receiver));
+        assert_eq!(file.top(), callee as usize);
+        assert_eq!(file.slot_generations, generations);
+        assert_eq!(file.slot_epochs, epochs);
+        assert!(file.registers.iter().zip(&words).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+}
+
+#[test]
 fn direct_and_paged_slots_preserve_the_same_words_across_growth() {
     let mut flat = RegisterFile::with_capacity(2);
     let mut paged = RegisterFile::with_capacity(2);
@@ -51,7 +115,8 @@ fn direct_and_paged_slots_preserve_the_same_words_across_growth() {
     paged.pop_frame(0);
     paged.switch_task(&mut other);
     assert_eq!(paged.get(0, Reg(0)).as_i64(), 73);
-    assert!(!paged.try_push_plain_call(0, 2, 1, RegRange::new(Reg(0), 1)));
+    assert!(!paged.try_push_call(0, 2, 1, RegRange::new(Reg(0), 1), None));
+    assert!(!paged.try_push_call(0, 2, 1, RegRange::new(Reg(0), 0), Some(Value::unit())));
     paged.clear();
     assert!(!paged.direct_access());
     paged.push_frame(1);
@@ -67,9 +132,9 @@ fn a_plain_call_observes_the_write_trap_even_before_the_first_relative_store() {
     file.set_absolute(0, Value::from_i64(73));
     assert!(!file.direct_access());
     let arg = RegRange::new(Reg(0), 1);
-    assert!(!file.try_push_plain_call(0, 2, 3, arg));
+    assert!(!file.try_push_call(0, 2, 3, arg, None));
     assert!(!file.direct_access());
-    assert_eq!(file.try_push_plain_call(0, 2, 2, arg), untraced());
+    assert_eq!(file.try_push_call(0, 2, 2, arg, None), untraced());
     assert_eq!(file.direct_access(), untraced());
     if untraced() {
         assert_eq!(file.get(2, Reg(0)).as_i64(), 73);
@@ -97,7 +162,8 @@ fn native_slots_revoke_direct_access_until_the_last_cell_retires() {
     file.set(0, Reg(0), Value::unit());
     assert!(file.is_retired_scalar_address(first as usize));
     assert!(!file.direct_access());
-    assert!(!file.try_push_plain_call(0, 2, 2, RegRange::new(Reg(0), 2)));
+    assert!(!file.try_push_call(0, 2, 2, RegRange::new(Reg(0), 2), None));
+    assert!(!file.try_push_call(0, 2, 3, RegRange::new(Reg(0), 2), Some(Value::unit())));
     assert_eq!(file.top(), 2);
     file.set(0, Reg(1), Value::from_i64(513));
     assert_eq!(file.get(0, Reg(1)).as_i64(), 1);
@@ -191,4 +257,259 @@ fn task_pages_and_generation_changes_follow_physical_cells() {
     file.pop_frame(parent);
     assert!(file.native_scalars.is_empty());
     assert!(file.is_retired_scalar_address(parent_address as usize));
+}
+
+#[test]
+fn call_rolls_back_a_refused_page_and_retries_with_the_original_argument() {
+    use super::{MAX_SIZE, RegisterPages};
+    use crate::{
+        FunctionDescriptor, FunctionId, VbcModule,
+        bytecode::encode_instruction,
+        instruction::{Instruction as I, Opcode},
+        interpreter::{
+            InterpreterError, InterpreterState,
+            dispatch_table::{DISPATCH_TABLE, DispatchResult},
+        },
+        module::ParamDescriptor,
+        types::{TypeId, TypeRef},
+    };
+
+    // Only page zero has backing storage. Model other tasks occupying all
+    // remaining physical pages using the allocator's page directory alone.
+    // Every caller slot, including the last argument, is real and in bounds.
+    let page = RegisterPages::from_root(1).reserve(1).unwrap();
+    let width = u16::try_from(page).unwrap();
+    let argument = Reg(width - 1);
+    let mut module = VbcModule::new("frame_limit".into());
+    let mut caller = FunctionDescriptor::new(module.intern_string("entry"));
+    caller.id = FunctionId(0);
+    caller.register_count = width;
+    caller.return_type = TypeRef::Concrete(TypeId::INT);
+    caller.has_source_body = true;
+    let resume = encode_instruction(
+        &I::Call {
+            dst: Reg(0),
+            func_id: 1,
+            args: RegRange::new(argument, 1),
+        },
+        &mut module.bytecode,
+    ) as u32;
+    let ret = I::Ret { value: Reg(0) };
+    encode_instruction(&ret, &mut module.bytecode);
+    caller.bytecode_length = module.bytecode.len() as u32;
+    module.add_function(caller);
+    let mut callee = FunctionDescriptor::new(module.intern_string("identity"));
+    callee.id = FunctionId(1);
+    callee.register_count = 1;
+    callee.params.push(ParamDescriptor {
+        name: module.intern_string("value"),
+        type_ref: TypeRef::Concrete(TypeId::INT),
+        ..Default::default()
+    });
+    callee.return_type = TypeRef::Concrete(TypeId::INT);
+    callee.has_source_body = true;
+    callee.bytecode_offset = module.bytecode.len() as u32;
+    callee.bytecode_length = encode_instruction(&ret, &mut module.bytecode) as u32;
+    module.add_function(callee);
+    module.header.function_table_count = 2;
+
+    let mut state = InterpreterState::new(module.into());
+    state.config.count_instructions = true;
+    state.call_stack.push_frame(FunctionId(0), width, 0, Reg(0)).unwrap();
+    state.registers = RegisterFile::with_capacity(page);
+    state.registers.push_frame(width);
+    let mut full = RegisterPages::from_root(MAX_SIZE);
+    full.active.truncate(1);
+    state.registers.pages = Some(full);
+    state.set_reg(Reg(0), Value::from_i64(17));
+    state.set_reg(argument, Value::from_i64(73));
+    let generations = state.registers.slot_generations.clone();
+    let epochs = state.registers.slot_epochs.clone();
+    let call = DISPATCH_TABLE[Opcode::Call as usize];
+    // The dispatch loop has already consumed the opcode at offset zero.
+    state.set_pc(1);
+    assert!(matches!(
+        call(&mut state),
+        Err(InterpreterError::StackOverflow { depth, max_depth: MAX_SIZE })
+            if depth == MAX_SIZE + page
+    ));
+    assert_eq!(state.call_stack.depth(), 1);
+    assert_eq!(state.call_stack.current().unwrap().function, FunctionId(0));
+    assert_eq!(state.pc(), resume);
+    assert_eq!(state.stats.calls, 0);
+    assert_eq!(state.registers.top(), page);
+    assert_eq!(state.registers.capacity(), page);
+    assert_eq!(state.registers.slot_generations, generations);
+    assert_eq!(state.registers.slot_epochs, epochs);
+    assert_eq!(state.get_reg(Reg(0)).as_i64(), 17);
+    assert_eq!(state.get_reg(argument).as_i64(), 73);
+
+    // The same caller can now enter the callee. Only Ret publishes r0.
+    state.registers.pages = Some(RegisterPages::from_root(page));
+    state.set_pc(1);
+    assert!(matches!(call(&mut state), Ok(DispatchResult::Continue)));
+    assert_eq!(state.call_stack.depth(), 2);
+    assert_eq!(state.stats.calls, 1);
+    assert_eq!(state.registers.top(), page + 1);
+    assert_eq!(state.get_reg(Reg(0)).as_i64(), 73);
+    assert_eq!(state.registers.get(0, Reg(0)).as_i64(), 17);
+    state.set_pc(1);
+    let restore = DISPATCH_TABLE[Opcode::Ret as usize];
+    assert!(matches!(restore(&mut state), Ok(DispatchResult::Continue)));
+    assert_eq!(state.call_stack.depth(), 1);
+    assert_eq!(state.registers.top(), page);
+    assert_eq!(state.pc(), resume);
+    assert_eq!(state.get_reg(Reg(0)).as_i64(), 73);
+    assert_eq!(state.get_reg(argument).as_i64(), 73);
+}
+
+fn tail_caller(
+    width: u16, next: u16, first: Reg, ty: crate::TypeId,
+) -> crate::interpreter::InterpreterState {
+    use crate::{
+        FunctionDescriptor, FunctionId, TypeRef, VbcModule,
+        bytecode::encode_instruction, instruction::Instruction as I,
+        interpreter::InterpreterState, module::ParamDescriptor,
+    };
+    let mut module = VbcModule::new("tail_window".into());
+    let mut caller = FunctionDescriptor::new(module.intern_string("entry"));
+    caller.id = FunctionId(0);
+    caller.register_count = width;
+    caller.return_type = TypeRef::Concrete(ty);
+    caller.has_source_body = true;
+    caller.bytecode_length = encode_instruction(
+        &I::TailCall {
+            func_id: 1,
+            args: RegRange::new(first, 2),
+        },
+        &mut module.bytecode,
+    ) as u32;
+    module.add_function(caller);
+    let mut callee = FunctionDescriptor::new(module.intern_string("first"));
+    callee.id = FunctionId(1);
+    callee.register_count = next;
+    for name in ["left", "right"] {
+        callee.params.push(ParamDescriptor {
+            name: module.intern_string(name),
+            type_ref: TypeRef::Concrete(ty),
+            ..Default::default()
+        });
+    }
+    callee.return_type = TypeRef::Concrete(ty);
+    callee.has_source_body = true;
+    callee.bytecode_offset = module.bytecode.len() as u32;
+    callee.bytecode_length =
+        encode_instruction(&I::Ret { value: Reg(0) }, &mut module.bytecode) as u32;
+    module.add_function(callee);
+    module.header.function_table_count = 2;
+    let mut state = InterpreterState::new(module.into());
+    state.call_stack.push_frame(FunctionId(0), width, 0, Reg(0)).unwrap();
+    state.set_pc(1);
+    state
+}
+
+#[test]
+fn tail_call_admits_growth_before_retiring_a_native_argument() {
+    use super::{MAX_SIZE, RegisterPages};
+    use crate::{
+        FunctionId, TypeId, instruction::Opcode,
+        interpreter::{
+            InterpreterError,
+            dispatch_table::{DISPATCH_TABLE, DispatchResult},
+        },
+    };
+    let page = RegisterPages::from_root(1).reserve(1).unwrap();
+    let width = u16::try_from(page).unwrap();
+    let mut state = tail_caller(width, width + 1, Reg(1), TypeId::INT);
+    state.registers = RegisterFile::with_capacity(page);
+    state.registers.push_frame(width);
+    let mut full = RegisterPages::from_root(MAX_SIZE);
+    full.active.truncate(1);
+    state.registers.pages = Some(full);
+    for reg in 0..width {
+        state.set_reg(Reg(reg), Value::from_i64(17));
+    }
+    // Overlap r1,r2 -> r0,r1. Only the native cell knows the first
+    // argument. The replacement in r1 must not be narrowed to U8.
+    let address = state.registers.expose_scalar(1, CType::U8, 1).unwrap();
+    assert!(state.registers.native_scalars.get(&1).unwrap().write(Value::from_i64(73)));
+    state.set_reg(Reg(2), Value::from_i64(1025));
+    let generations = state.registers.slot_generations.clone();
+    let epochs = state.registers.slot_epochs.clone();
+    let words = state.registers.registers.clone();
+    let tail = DISPATCH_TABLE[Opcode::TailCall as usize];
+    assert!(matches!(
+        tail(&mut state),
+        Err(InterpreterError::StackOverflow { depth, max_depth: MAX_SIZE })
+            if depth == MAX_SIZE + page
+    ));
+    assert_eq!(state.call_stack.depth(), 1);
+    let frame = state.call_stack.current().unwrap();
+    assert_eq!(frame.function, FunctionId(0));
+    assert_eq!(frame.reg_count, width);
+    assert_eq!(frame.pc, state.module.get_function(FunctionId(0)).unwrap().bytecode_length);
+    assert_eq!(state.registers.top(), page);
+    assert_eq!(state.registers.slot_generations, generations);
+    assert_eq!(state.registers.slot_epochs, epochs);
+    assert!(state.registers.registers.iter().zip(&words).all(|(a, b)| a.to_bits() == b.to_bits()));
+    assert_eq!(state.registers.exposed_scalar(1), Some((address, CType::U8, 1)));
+    assert_eq!(state.get_reg(Reg(1)).as_i64(), 73);
+
+    state.registers.pages = Some(RegisterPages::from_root(page));
+    state.set_pc(1);
+    assert!(matches!(tail(&mut state), Ok(DispatchResult::Continue)));
+    assert_eq!(state.call_stack.depth(), 1);
+    let frame = state.call_stack.current().unwrap();
+    assert_eq!(frame.function, FunctionId(1));
+    assert_eq!(frame.reg_count, width + 1);
+    assert_eq!(frame.pc, 0);
+    assert_eq!(state.registers.top(), page + 1);
+    assert!(state.registers.is_retired_scalar_address(address as usize));
+    assert_eq!(state.get_reg(Reg(0)).as_i64(), 73);
+    assert_eq!(state.get_reg(Reg(1)).as_i64(), 1025);
+    for slot in 0..page {
+        assert!(!state.registers.validate_ref(slot as u32, generations[slot], epochs[slot]));
+    }
+    for reg in 2..=width {
+        assert!(state.get_reg(Reg(reg)).is_unit(), "r{reg}");
+    }
+}
+
+#[test]
+fn tail_call_moves_tape_origins_before_unmapping_the_source_page() {
+    use crate::{
+        TypeId, instruction::Opcode,
+        interpreter::{
+            autodiff::TensorId,
+            dispatch_table::{DISPATCH_TABLE, DispatchResult},
+        },
+    };
+    let page = super::RegisterPages::from_root(1).reserve(1).unwrap();
+    let first = u16::try_from(page).unwrap();
+    let mut state = tail_caller(first + 2, 2, Reg(first), TypeId::FLOAT);
+    // Park page zero. The new task's physical slots differ from its logical
+    // registers, and both sources disappear when the tail frame shrinks.
+    let mut other = TaskRegisters::default();
+    state.registers.push_frame(1);
+    state.registers.switch_task(&mut other);
+    state.registers.push_frame(first + 2);
+    let src = state.registers.physical_slot(u32::from(first));
+    let dst = state.registers.physical_slot(0);
+    assert_ne!(dst, 0);
+    state.set_reg(Reg(first), Value::from_f64(-0.0));
+    state.set_reg(Reg(first + 1), Value::from_f64(3.25));
+    state.set_reg(Reg(1), Value::from_f64(3.25));
+    state.grad_recording = true;
+    let origin = (TensorId(8), (-0.0f64).to_bits());
+    state.grad_reg_nodes.insert(src, origin);
+    state.grad_reg_nodes.insert(dst + 1, (TensorId(9), 3.25f64.to_bits()));
+    let tail = DISPATCH_TABLE[Opcode::TailCall as usize];
+    assert!(matches!(tail(&mut state), Ok(DispatchResult::Continue)));
+    assert_eq!(state.registers.top(), 2);
+    assert!(!state.registers.is_live_slot(src));
+    assert_eq!(state.get_reg(Reg(0)).to_bits(), Value::from_f64(-0.0).to_bits());
+    assert_eq!(state.get_reg(Reg(1)).to_bits(), Value::from_f64(3.25).to_bits());
+    assert_eq!(state.grad_reg_nodes.get(&dst), Some(&origin));
+    assert!(!state.grad_reg_nodes.contains_key(&(dst + 1)));
+    assert!(!state.grad_reg_nodes.contains_key(&src));
 }

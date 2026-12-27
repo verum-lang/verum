@@ -549,9 +549,8 @@ fn propagate_move_cold(state: &mut InterpreterState, src: Reg, dst: Reg) {
 /// Rewrites bindings for a tail call, which shuffles arguments down to the
 /// start of the *same* frame.
 ///
-/// The whole set is snapshotted before anything is written, so an earlier
-/// argument cannot clobber a later one's binding mid-shuffle. Slots whose
-/// source was unbound are cleared rather than left stale.
+/// Copy in increasing logical order, like the registers. No source can
+/// precede its destination. Clear old locals before truncating task pages.
 #[inline(always)]
 pub(crate) fn propagate_tail_args(
     state: &mut InterpreterState,
@@ -568,25 +567,14 @@ pub(crate) fn propagate_tail_args(
 #[cold]
 #[inline(never)]
 fn propagate_tail_args_cold(state: &mut InterpreterState, base: u32, start: Reg, count: u16) {
-    let snapshot: Vec<Option<(TensorId, u64)>> = (0..count)
-        .map(|i| {
-            state
-                .grad_reg_nodes
-                .get(&state.registers.physical_slot(base + u32::from(start.0) + u32::from(i)))
-                .copied()
-        })
-        .collect();
-
-    for (i, entry) in snapshot.into_iter().enumerate() {
-        let slot = state.registers.physical_slot(base + i as u32);
-        match entry {
-            Some(e) => {
-                state.grad_reg_nodes.insert(slot, e);
-            }
-            None => {
-                state.grad_reg_nodes.remove(&slot);
-            }
-        }
+    for offset in 0..u32::from(count) {
+        let src = state.registers.physical_slot(base + u32::from(start.0) + offset);
+        let dst = state.registers.physical_slot(base + offset);
+        propagate_arg_cold(state, Some(src), dst);
+    }
+    for logical in base + u32::from(count)..state.registers.top() as u32 {
+        let slot = state.registers.physical_slot(logical);
+        state.grad_reg_nodes.remove(&slot);
     }
 }
 

@@ -510,17 +510,19 @@ fn enter_declared_numeric_method(
     let new_base = state.call_stack.push_frame(
         target.function, target.register_count, return_pc, dst,
     )?;
-    if let Err(new_top) = state.registers.try_push_frame(target.register_count) {
-        state.call_stack.pop_frame()?;
-        return Err(InterpreterError::StackOverflow {
-            depth: new_top,
-            max_depth: crate::interpreter::registers::MAX_SIZE,
-        });
+    let seeded = !state.grad_recording
+        && state.registers.try_push_call(
+            caller_base, new_base, target.register_count, *args, Some(receiver),
+        );
+    if !seeded {
+        super::calls::admit_call_registers(state, target.register_count)?;
     }
     if let Some(witnesses) = witnesses {
         state.call_stack.set_generic_witnesses(witnesses);
     }
-    state.registers.set(new_base, Reg(0), receiver);
+    if !seeded {
+        state.registers.set(new_base, Reg(0), receiver);
+    }
     // A by-value CBGR call copied its referent's slot, not the reference bits.
     // ThinRef/interior pointers have no register-origin proof, and a borrowed
     // self still needs a dereference-to-tape transfer before it can carry AD.
@@ -532,14 +534,16 @@ fn enter_declared_numeric_method(
             state, "numeric method receiver provenance is unavailable",
         );
     }
-    for index in 0..args.count {
-        let source = Reg(args.start.0 + u16::from(index));
-        let destination = Reg(u16::from(index) + 1);
-        let value = state.registers.get(caller_base, source);
-        state.registers.set(new_base, destination, value);
-        crate::interpreter::autodiff_record::propagate_arg(
-            state, caller_base, source, new_base, destination,
-        );
+    if !seeded {
+        for index in 0..args.count {
+            let source = Reg(args.start.0 + u16::from(index));
+            let destination = Reg(u16::from(index) + 1);
+            let value = state.registers.get(caller_base, source);
+            state.registers.set(new_base, destination, value);
+            crate::interpreter::autodiff_record::propagate_arg(
+                state, caller_base, source, new_base, destination,
+            );
+        }
     }
     state.set_pc(0);
     state.record_call();
@@ -948,16 +952,22 @@ fn enter_method_frame(
         return Ok(DispatchResult::Continue);
     }
     let base = state.call_stack.push_frame(target, reg_count, state.pc(), dst)?;
-    state.registers.push_frame(reg_count);
+    let seeded = !state.grad_recording
+        && state.registers.try_push_call(caller, base, reg_count, args, takes_self.then_some(self_value));
+    if !seeded {
+        super::calls::admit_call_registers(state, reg_count)?;
+    }
     if let Some(witnesses) = witnesses {
         state.call_stack.attach_witnesses(witnesses);
     }
-    if takes_self {
-        state.registers.set(base, Reg(0), self_value);
-    }
-    for i in 0..u16::from(args.count) {
-        let value = state.registers.get(caller, Reg(args.start.0 + i));
-        state.registers.set(base, Reg(u16::from(takes_self) + i), value);
+    if !seeded {
+        if takes_self {
+            state.registers.set(base, Reg(0), self_value);
+        }
+        for i in 0..u16::from(args.count) {
+            let value = state.registers.get(caller, Reg(args.start.0 + i));
+            state.registers.set(base, Reg(u16::from(takes_self) + i), value);
+        }
     }
     state.set_pc(0);
     state.record_call();
@@ -1222,7 +1232,7 @@ fn execute_method_call(
                 let new_base = state
                     .call_stack
                     .push_frame(func_id, reg_count, return_pc, dst)?;
-                state.registers.push_frame(reg_count);
+                super::calls::admit_call_registers(state, reg_count)?;
                 if let Some(w) = witnesses {
                     state.call_stack.set_generic_witnesses(w);
                 }
@@ -2239,10 +2249,10 @@ fn execute_method_call(
                 let new_base = state
                     .call_stack
                     .push_frame(func_id, reg_count, return_pc, dst)?;
+                super::calls::admit_call_registers(state, reg_count)?;
                 if let Some(w) = witnesses {
                     state.call_stack.set_generic_witnesses(w);
                 }
-                state.registers.push_frame(reg_count);
                 state.registers.set(new_base, Reg(0), dispatch_receiver);
                 for i in 0..args.count {
                     let arg_value = state
@@ -4773,7 +4783,7 @@ fn execute_method_call(
             let new_base = state
                 .call_stack
                 .push_frame(fid, reg_count, return_pc, dst)?;
-            state.registers.push_frame(reg_count);
+            super::calls::admit_call_registers(state, reg_count)?;
             // T0701: this resolved-by-name frame was the ONE CallM push
             // that dropped the SetCallWitness sidecar — a
             // `range(0,10).partition(..)` executed `Range.partition`
@@ -4860,7 +4870,7 @@ fn execute_method_call(
                 let new_base = state
                     .call_stack
                     .push_frame(fid, reg_count, return_pc, dst)?;
-                state.registers.push_frame(reg_count);
+                super::calls::admit_call_registers(state, reg_count)?;
                 if let Some(w) = witnesses {
                     state.call_stack.set_generic_witnesses(w);
                 }
@@ -12449,20 +12459,21 @@ fn resume_generator_step(
         _ => return Ok(None),
     };
 
-    if let Some(g) = state.generators.get_mut(gen_id) {
-        g.status = GeneratorStatus::Running;
-    }
-
     let entry_depth = state.call_stack.depth();
-    let outer_generator = state.current_generator.take();
 
     // Set up the generator's frame (mirroring the GenNext path).
     let return_pc = state.pc();
     state
         .call_stack
         .push_frame(func_id, reg_count, return_pc, frame_dst)?;
-    state.registers.push_frame(reg_count);
+    super::calls::admit_call_registers(state, reg_count)?;
 
+    // Admission can fail on either stack. Keep both generators resumable
+    // until the call frame and its complete register window are live.
+    if let Some(g) = state.generators.get_mut(gen_id) {
+        g.status = GeneratorStatus::Running;
+    }
+    let outer_generator = state.current_generator.take();
     let new_reg_base = state.reg_base();
     for (i, val) in restore_regs.iter().enumerate() {
         state.registers.set(new_reg_base, Reg(i as u16), *val);

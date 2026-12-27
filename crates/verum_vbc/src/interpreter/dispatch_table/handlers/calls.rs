@@ -619,12 +619,30 @@ fn enter_body(state: &mut InterpreterState, body: Body) -> InterpreterResult<Dis
     }
     let caller_base = state.reg_base();
     let new_base = state.call_stack.push_frame(body.target, body.registers, body.resume, body.dst)?;
-    push_function_arguments(state, caller_base, new_base, body.registers, body.args);
+    push_function_arguments(state, caller_base, new_base, body.registers, body.args)?;
     state.record_call();
     Ok(DispatchResult::Continue)
 }
 
-/// Call and CallR have the same contiguous argument layout. Recording
+/// Complete a just-pushed frame when the register window wasn't seeded.
+/// Register admission checks both logical and physical limits before any
+/// slot changes. On refusal only the provisional call frame needs undoing.
+#[inline]
+pub(super) fn admit_call_registers(
+    state: &mut InterpreterState,
+    reg_count: u16,
+) -> InterpreterResult<()> {
+    if let Err(new_top) = state.registers.try_push_frame(reg_count) {
+        state.call_stack.pop_frame()?;
+        return Err(InterpreterError::StackOverflow {
+            depth: new_top,
+            max_depth: crate::interpreter::registers::MAX_SIZE,
+        });
+    }
+    Ok(())
+}
+
+/// Call, CallR and CallG have the same contiguous argument layout. Recording
 /// needs per-argument tape propagation, including clearing untracked origins.
 #[inline]
 fn push_function_arguments(
@@ -633,12 +651,12 @@ fn push_function_arguments(
     new_base: u32,
     reg_count: u16,
     args: RegRange,
-) {
+) -> InterpreterResult<()> {
     if args.count == 0
         || state.grad_recording
-        || !state.registers.try_push_plain_call(caller_base, new_base, reg_count, args)
+        || !state.registers.try_push_call(caller_base, new_base, reg_count, args, None)
     {
-        state.registers.push_frame(reg_count);
+        admit_call_registers(state, reg_count)?;
         for i in 0..args.count {
             let src = Reg(args.start.0 + u16::from(i));
             let dst_reg = Reg(u16::from(i));
@@ -647,6 +665,7 @@ fn push_function_arguments(
             propagate_arg(state, caller_base, src, new_base, dst_reg);
         }
     }
+    Ok(())
 }
 
 /// CallR (0x5F) - Indirect call via register.
@@ -715,7 +734,7 @@ pub(in super::super) fn handle_call_indirect(
             .call_stack
             .push_frame(func_id, reg_count, return_pc, dst)?;
 
-        push_function_arguments(state, caller_base, new_base, reg_count, args);
+        push_function_arguments(state, caller_base, new_base, reg_count, args)?;
         state.record_call();
         Ok(DispatchResult::Continue)
     } else {
@@ -935,16 +954,8 @@ fn enter_generic_body(
 ) -> InterpreterResult<DispatchResult> {
     let caller_base = state.reg_base();
     let new_base = state.call_stack.push_frame(body.target, body.registers, body.resume, body.dst)?;
+    push_function_arguments(state, caller_base, new_base, body.registers, body.args)?;
     state.call_stack.attach_witnesses(witnesses);
-    state.registers.push_frame(body.registers);
-    let args = body.args;
-    for i in 0..args.count {
-        let src = Reg(args.start.0 + i as u16);
-        let dst_reg = Reg(i as u16);
-        let arg_value = state.registers.get(caller_base, src);
-        state.registers.set(new_base, dst_reg, arg_value);
-        propagate_arg(state, caller_base, src, new_base, dst_reg);
-    }
 
     // Reset PC to start of function
     state.set_pc(0);
@@ -986,18 +997,16 @@ pub(in super::super) fn handle_call_virtual(
         .call_stack
         .push_frame(resolved_func_id, reg_count, return_pc, dst)?;
 
-    // Allocate registers for new frame
-    state.registers.push_frame(reg_count);
-
-    // First argument is receiver
-    state.registers.set(new_base, Reg(0), recv_val);
-
-    // Copy remaining arguments from caller to callee
-    for i in 0..args.count {
-        let arg_value = state
-            .registers
-            .get(caller_base, Reg(args.start.0 + i as u16));
-        state.registers.set(new_base, Reg(1 + i as u16), arg_value);
+    // The receiver occupies the first slot, before the explicit argument window.
+    if state.grad_recording
+        || !state.registers.try_push_call(caller_base, new_base, reg_count, args, Some(recv_val))
+    {
+        admit_call_registers(state, reg_count)?;
+        state.registers.set(new_base, Reg(0), recv_val);
+        for i in 0..u16::from(args.count) {
+            let value = state.registers.get(caller_base, Reg(args.start.0 + i));
+            state.registers.set(new_base, Reg(1 + i), value);
+        }
     }
 
     // Reset PC to start of function
@@ -1227,12 +1236,7 @@ pub(super) fn call_closure(state: &mut InterpreterState, dst: Reg, closure_reg: 
     let new_base = state
         .call_stack
         .push_frame(func_id, reg_count, return_pc, dst)?;
-    if let Err(new_top) = state.registers.try_push_frame(reg_count) {
-        state.call_stack.pop_frame()?;
-        return Err(InterpreterError::StackOverflow {
-            depth: new_top, max_depth: crate::interpreter::registers::MAX_SIZE,
-        });
-    }
+    admit_call_registers(state, reg_count)?;
     if !witnesses.is_empty() { state.call_stack.set_generic_witnesses(witnesses); }
 
     if let Some(base_ptr) = base_ptr_opt {
@@ -1266,6 +1270,7 @@ pub(in super::super) fn handle_tail_call_op(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     super::super::super::autodiff_record::check_recording_return(state)?;
+    let call_pc = state.pc().saturating_sub(1) as usize;
     let func_id = FunctionId(read_operand(state, crate::bytecode::decode_call_target)?);
     let args = read_reg_range(state)?;
 
@@ -1294,6 +1299,17 @@ pub(in super::super) fn handle_tail_call_op(
     let reg_count = func.register_count;
     let intrinsic_stub = func.requires_intrinsic_implementation();
     let current_base = state.reg_base();
+    let old_count = state.call_stack.current()
+        .ok_or_else(|| InterpreterError::InvalidBytecode {
+            pc: call_pc, message: "tail call without a caller frame".into(),
+        })?.reg_count;
+    if current_base as usize + usize::from(old_count) != state.registers.top()
+        || (args.count != 0 && usize::from(args.start.0) + usize::from(args.count) > usize::from(old_count))
+    {
+        return Err(InterpreterError::InvalidBytecode {
+            pc: call_pc, message: "tail call argument range exceeds the caller frame".into(),
+        });
+    }
     if intrinsic_stub {
         if let Some(result) = try_dispatch_intrinsic_function(
             state, func_id, Reg(0), args.start, args.count, current_base,
@@ -1302,10 +1318,22 @@ pub(in super::super) fn handle_tail_call_op(
         }
     }
 
-    // Collect arguments first (before we modify registers)
-    let arg_values: Vec<Value> = (0..args.count as u16)
-        .map(|i| state.registers.get(current_base, Reg(args.start.0 + i)))
-        .collect();
+    if u16::from(args.count) > reg_count {
+        return Err(InterpreterError::InvalidBytecode {
+            pc: call_pc, message: "tail call arguments do not fit the target frame".into(),
+        });
+    }
+    // Grow before touching bindings, handlers or the continuation. A refusal
+    // leaves the current invocation intact. No fallible work follows admission.
+    if reg_count > old_count {
+        state.registers.try_push_frame(reg_count - old_count).map_err(|depth| {
+            InterpreterError::StackOverflow {
+                depth, max_depth: crate::interpreter::registers::MAX_SIZE,
+            }
+        })?;
+    }
+    propagate_tail_args(state, current_base, args.start, u16::from(args.count));
+    state.registers.replace_tail_frame(current_base, old_count, reg_count, args);
 
     super::exceptions::leave_frame(state, state.call_stack.depth());
     state.call_stack.clear_current_generic_witnesses();
@@ -1313,16 +1341,12 @@ pub(in super::super) fn handle_tail_call_op(
     // Update current frame to new function
     if let Some(frame) = state.call_stack.current_mut() {
         frame.function = func_id;
-        frame.parameter_convention_checked = true;
+        // The descriptor pair was checked above. Validate actual
+        // reference slots on entry just as for a freshly pushed frame.
+        frame.parameter_convention_checked = false;
         frame.pc = 0;
         frame.reg_count = reg_count;
     }
-
-    // Copy arguments to start of frame
-    for (i, value) in arg_values.into_iter().enumerate() {
-        state.registers.set(current_base, Reg(i as u16), value);
-    }
-    propagate_tail_args(state, current_base, args.start, args.count as u16);
 
     // Reset PC to start of new function (also in frame)
     state.set_pc(0);

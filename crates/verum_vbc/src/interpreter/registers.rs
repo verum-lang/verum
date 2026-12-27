@@ -26,6 +26,7 @@ use task_pages::RegisterPages;
 use crate::instruction::{Reg, RegRange};
 use crate::value::Value;
 use super::env_flags::{self, Flag};
+use verum_common::Maybe;
 
 /// Default initial capacity for register file.
 const INITIAL_CAPACITY: usize = 1024;
@@ -230,17 +231,21 @@ impl RegisterFile {
         true
     }
 
-    /// Seed a direct call in already allocated, contiguous storage. Return
-    /// false without changing the file if ordinary per-slot access is needed.
+    /// Seed a call in already allocated, contiguous storage. The receiver,
+    /// if present, is the selected value or borrow, not its source register.
+    /// On refusal no slot or generation changes.
     #[inline]
-    pub(super) fn try_push_plain_call(
+    pub(super) fn try_push_call(
         &mut self,
         caller: u32,
         callee: u32,
         count: u16,
         args: RegRange,
+        receiver: Maybe<Value>,
     ) -> bool {
-        let supplied = usize::from(args.count);
+        let arguments = usize::from(args.count);
+        let prefix = usize::from(receiver.is_some());
+        let supplied = prefix + arguments;
         let new_top = self.top + usize::from(count);
         if callee as usize != self.top
             || caller > callee
@@ -252,16 +257,19 @@ impl RegisterFile {
             return false;
         }
         let start = caller as usize + usize::from(args.start.0);
-        if start + supplied > self.top {
+        if start + arguments > self.top {
             return false;
         }
         // A Call transfers the register bits, including any CBGR reference.
         // The arguments cannot overlap the callee's fresh slots.
         let (live, fresh) = self.registers.split_at_mut(self.top);
+        if let Some(value) = receiver {
+            fresh[0] = value;
+        }
         // Fuse seeding, clearing and generation updates for short frames
         // with locals. Keep bulk transfers for full or wider windows.
         const INLINE_SLOTS: usize = 64 / size_of::<Value>();
-        if usize::from(count) <= INLINE_SLOTS && supplied < usize::from(count) {
+        if prefix == 0 && usize::from(count) <= INLINE_SLOTS && supplied < usize::from(count) {
             let frame = &mut fresh[..usize::from(count)];
             let generations = &mut self.slot_generations[self.top..new_top];
             let mut values = live[start..start + supplied].iter().copied();
@@ -270,7 +278,9 @@ impl RegisterFile {
                 *generation = generation.wrapping_add(1);
             }
         } else {
-            fresh[..supplied].copy_from_slice(&live[start..start + supplied]);
+            if arguments != 0 {
+                fresh[prefix..supplied].copy_from_slice(&live[start..start + arguments]);
+            }
             self.initialize_flat_frame(new_top, supplied);
         }
         self.top = new_top;
@@ -309,10 +319,61 @@ impl RegisterFile {
             base,
             self.top
         );
-        // Bump generations of popped slots to invalidate captured CBGR refs
+        self.retire_frame_slots(base, self.top);
+        if let Some(pages) = &mut self.pages {
+            pages.truncate(base as usize);
+        }
+        self.top = base as usize;
+    }
+
+    /// Replace a validated frame after reserving any additional slots. The
+    /// source range starts at or above the destination. Even through task
+    /// pages logical slots never alias, so a forward transfer is sufficient.
+    pub(super) fn replace_tail_frame(&mut self, base: u32, old: u16, new: u16, args: RegRange) {
+        let first = base as usize;
+        let old_end = first + usize::from(old);
+        let end = first + usize::from(new);
+        let count = usize::from(args.count);
+        debug_assert_eq!(self.top, old_end.max(end));
+        debug_assert!(count <= usize::from(new));
+        debug_assert!(count == 0 || usize::from(args.start.0) + count <= usize::from(old));
+
+        if self.flat_slots() {
+            if count != 0 {
+                let src = first + usize::from(args.start.0);
+                self.registers.copy_within(src..src + count, first);
+            }
+        } else {
+            // Read through any old native cell, but publish directly into
+            // the new slot. The old cell expires with its original frame.
+            for offset in 0..u16::from(args.count) {
+                let value = self.get(base, Reg(args.start.0 + offset));
+                let slot = self.physical_slot(base + u32::from(offset)) as usize;
+                self.registers[slot] = value;
+            }
+        }
+        // Retire even reused arguments. References to the former invocation
+        // must not grant access to the new frame at the same physical slot.
+        self.retire_frame_slots(base, old_end);
+        // Any extra slots above old_end were initialized by try_push_frame.
+        let clear_end = end.min(old_end);
+        if let Some(pages) = &mut self.pages {
+            for range in pages.ranges(first + count, clear_end) {
+                self.registers[range].fill(Value::unit());
+            }
+            if end < old_end {
+                pages.truncate(end);
+            }
+        } else {
+            self.registers[first + count..clear_end].fill(Value::unit());
+        }
+        self.top = end;
+    }
+
+    fn retire_frame_slots(&mut self, base: u32, end: usize) {
         if let Some(pages) = &mut self.pages {
             let mut retired = verum_common::List::new();
-            for range in pages.ranges(base as usize, self.top) {
+            for range in pages.ranges(base as usize, end) {
                 if !self.native_scalars.is_empty() {
                     self.native_scalars.retain(|slot, cell| {
                         let drop_it = range.contains(&(*slot as usize));
@@ -326,7 +387,6 @@ impl RegisterFile {
                     *generation = generation.wrapping_add(1);
                 }
             }
-            pages.truncate(base as usize);
             for addr in retired {
                 self.retire_scalar_address(addr);
             }
@@ -341,14 +401,13 @@ impl RegisterFile {
                     !drop_it
                 });
             }
-            for generation in &mut self.slot_generations[base as usize..self.top] {
+            for generation in &mut self.slot_generations[base as usize..end] {
                 *generation = generation.wrapping_add(1);
             }
             for addr in retired {
                 self.retire_scalar_address(addr);
             }
         }
-        self.top = base as usize;
     }
 
     pub(super) fn switch_task(&mut self, next: &mut TaskRegisters) {
