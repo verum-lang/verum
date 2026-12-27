@@ -1,0 +1,50 @@
+// A job can be reassigned to the same principal. The strict increase for
+// the issuing edge and monotonicity of ALL later edges are separate laws.
+public theorem stale_issue(
+    S: Type, L: Type, N: Type, edge: fn(S,L,S) -> Type, issue: fn(S) -> N,
+    le: fn(N,N) -> Type, lt: fn(N,N) -> Type,
+    monotone: fn<x: meta S, l: meta L, y: meta S>(edge(x,l,y)) -> le(issue(x),issue(y)),
+    compose: fn<i: meta N, j: meta N, k: meta N>(lt(i,j),le(j,k)) -> lt(i,k),
+    strict: fn<i: meta N, r: meta Type>(lt(i,i)) -> r,
+    old: S, fresh: S, now: S, raised: lt(issue(old),issue(fresh)),
+    trace: fn<P: meta fn(S) -> Type>(
+        P(fresh),fn<x: meta S, l: meta L, y: meta S>(P(x),edge(x,l,y)) -> P(y)) -> P(now)
+): forall (out: Type). forall (same: Path<N>(issue(old),issue(now))). out
+proof {
+    intro(out);
+    have later: lt(issue(old),issue(now)) by exact(trace(
+        |x: S| lt(issue(old),issue(x)), raised,
+        |x: S| |l: L| |y: S| |ih: lt(issue(old),issue(x))| |e: edge(x,l,y)|
+            compose(issue(old),issue(x),issue(y),ih,monotone(x,l,y,e))));
+    have clash: forall (same: Path<N>(issue(old),issue(now))).
+        forall (h: lt(issue(old),issue(now))). out
+        by intro(same), rewrite(same), intro(h), exact(strict(issue(now),out,h));
+    intro(same);
+    exact(clash(same,later));
+};
+
+// A trace pairs an actual transition and the observer update on the SAME
+// label carried through a lossless codec. The relation may be
+// nondeterministic. Only a left inverse, not surjectivity, is required.
+public theorem replay_labels(
+    S: Type, L: Type, V: Type, edge: fn(S,L,S) -> Type,
+    observe: fn(S) -> V, update: fn(V,L) -> V,
+    wire: Type, encode: fn(L) -> wire, decode: fn(wire) -> L,
+    round: fn<l: meta L>() -> Path<L>(decode(encode(l)),l),
+    start: S, finish: S, initial: V, reading: V,
+    reset: Path<V>(observe(start),initial),
+    step: fn<x: meta S, l: meta L, y: meta S>(edge(x,l,y)) ->
+        Path<V>(observe(y),update(observe(x),l)),
+    trace: fn<P: meta fn(S,V) -> Type>(
+        P(start,initial),
+        fn<x: meta S, l: meta L, y: meta S, v: meta V>(P(x,v),edge(x,l,y)) ->
+            P(y,update(v,decode(encode(l))))) -> P(finish,reading)
+): observe(finish) == reading
+proof {
+    have advance: forall x:S. forall l:L. forall y:S. forall v:V.
+        forall (ih: Path<V>(observe(x),v)). forall (e: edge(x,l,y)).
+        observe(y) == update(v,decode(encode(l)))
+        by intro(x,l,y,v,ih,e), rewrite(step(x,l,y,e)), rewrite(ih),
+            rewrite(round(l)), reflexivity;
+    exact(trace(|x: S| |v: V| observe(x) == v,reset,advance));
+};

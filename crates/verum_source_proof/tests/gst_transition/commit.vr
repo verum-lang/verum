@@ -1,0 +1,55 @@
+// One job, two successive issues (false then true, never wrapped).
+// The reply records concrete values, not precomputed comparisons.
+fn allows(token:Bool, current:Bool, sender:Bool, assignee:Bool,
+          revision:Bool, head:Bool, imported:Bool, pinned:Bool,
+          sample:Bool, observed:Bool, rights:Bool) -> Bool {
+    rights && (token==current) && (sender==assignee) && (revision==head) &&
+        (imported==pinned) && (sample==observed)
+}
+
+// Late answer arrives before the new one. Reassigning to the same
+// principal is essential. A sender check alone is then insufficient.
+fn reassigned(a:Bool,b:Bool,r:Bool,p:Bool,x:Bool) -> Bool ensures result {
+    let late = allows(false,true,a,b,r,r,p,p,x,x,true);
+    let live = allows(true,true,b,b,r,r,p,p,x,x,true);
+    !late && live
+}
+
+// Each change alone reopens the decision, even under the same job head
+// and principal. The unchanged request must remain possible.
+fn changed_context(n:Bool,a:Bool,r:Bool,p:Bool,x:Bool) -> Bool ensures result {
+    allows(n,n,a,a,r,r,p,p,x,x,true) &&
+    !allows(n,n,a,!a,r,r,p,p,x,x,true) &&
+    !allows(n,n,a,a,r,!r,p,p,x,x,true) &&
+    !allows(n,n,a,a,r,r,p,!p,x,x,true) &&
+    !allows(n,n,a,a,r,r,p,p,x,!x,true) &&
+    !allows(n,n,a,a,r,r,p,p,x,x,false)
+}
+
+// One durable slot with a fixed request key. Check the first write,
+// delivery after a lost acknowledgement, and a conflicting retry.
+fn insert(allowed:Bool,occupied:Bool) -> Bool { allowed && !occupied }
+fn disclose(allowed:Bool,occupied:Bool,stored:Bool,body:Bool) -> Bool {
+    allowed && occupied && (stored==body)
+}
+fn redelivery(stored:Bool,body:Bool,rights:Bool) -> Bool ensures result {
+    let wrote = insert(true,false);
+    let twice = insert(rights,wrote);
+    let read = disclose(rights,wrote,stored,body);
+    wrote && !twice && (read == (if rights { stored==body } else { false }))
+}
+
+// Two independent input labels. A reset clears the reading. A sample
+// toggles it. Consistently reversing the wire alphabet preserves meaning.
+fn encode(label:Bool) -> Bool { !label }
+fn decode(bit:Bool) -> Bool { !bit }
+fn advance(previous:Bool,clear:Bool) -> Bool {
+    if clear { false } else { !previous }
+}
+fn ordered(initial:Bool,first:Bool,second:Bool) -> Bool ensures result {
+    let left = encode(first);
+    let right = encode(second);
+    let actual = advance(advance(initial,decode(left)),decode(right));
+    let expected = if second { false } else { first || initial };
+    actual == expected
+}
