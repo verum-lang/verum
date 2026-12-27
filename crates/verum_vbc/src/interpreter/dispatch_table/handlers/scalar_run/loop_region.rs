@@ -2,7 +2,7 @@
 //! The wire PC remains at the header. Only complete rounds count, including
 //! the closing jump. On exit the table executes the first unfinished round
 //! from its original PC, with exactly the previous round's register file.
-use super::super::list_storage::DirectAppend;
+mod storage;
 use super::{
     InterpreterState, Opcode, POLL_MASK, Reg, TypeId, TypeRef, Value, cbgr, encoding, float_arith,
     inline_int_i64,
@@ -14,6 +14,7 @@ use crate::{
     module::{ConstId, Constant, FunctionId, VbcModule},
     value::{MAX_SMALL_INT, MIN_SMALL_INT},
 };
+use storage::Storage;
 use verum_common::{Heap, List, Maybe};
 
 const LIMIT: usize = 32;
@@ -43,6 +44,8 @@ struct Plan {
     // One non-growing store may be deferred to the round's commit point.
     // Capture the source version at the push, before any later overwrite.
     append: Maybe<(Reg, u8)>,
+    // Invariant roots only. A plan owns register numbers, never addresses.
+    reads: List<Reg>,
     typed_copy: bool,
     count: u8,
 }
@@ -97,6 +100,18 @@ impl Builder {
         {
             // The list is invariant. No scalar step can observe or replace
             // its header, even via an implicit input or a typed retirement.
+            return None;
+        }
+        if !self.plan.reads.is_empty()
+            && (self.plan.append.is_some()
+                || self
+                    .plan
+                    .reads
+                    .iter()
+                    .any(|reg| self.current[usize::from(reg.0)] != EMPTY))
+        {
+            // Refuse loop-carried owners, redefinitions (including drops)
+            // and all read/write combinations, even via different aliases.
             return None;
         }
         for &(reg, input) in &self.plan.inputs {
@@ -171,6 +186,26 @@ fn prepare(module: &VbcModule, code: &[u8], head: usize, end: usize, slots: u16)
                 b.plan.constants.push(index as usize);
                 b.literal(dst, value)?;
             }
+            Opcode::LoadUnit => {
+                let dst = reg(&mut pc)?;
+                b.literal(dst, Value::unit())?;
+            }
+            Opcode::GetE => {
+                let dst = reg(&mut pc)?;
+                let owner = Reg(reg(&mut pc)?.into());
+                let lhs = b.read(reg(&mut pc)?)?;
+                let rhs = match b.plan.reads.iter().position(|&r| r == owner) {
+                    Some(index) => index,
+                    None if b.plan.reads.len() < storage::ROOTS => {
+                        b.plan.reads.push(owner);
+                        b.plan.reads.len() - 1
+                    }
+                    None => return None,
+                } as u8;
+                let out = b.fresh()?;
+                b.plan.steps.push(Step { op, lhs, rhs, out });
+                b.write(dst, out);
+            }
             Opcode::Mov => {
                 let dst = reg(&mut pc)?;
                 let id = b.read(reg(&mut pc)?)?;
@@ -232,6 +267,8 @@ fn prepare(module: &VbcModule, code: &[u8], head: usize, end: usize, slots: u16)
             | Opcode::SubI
             | Opcode::MulI
             | Opcode::ModI
+            | Opcode::EqI
+            | Opcode::NeI
             | Opcode::LtI
             | Opcode::LeI
             | Opcode::GtI
@@ -241,6 +278,13 @@ fn prepare(module: &VbcModule, code: &[u8], head: usize, end: usize, slots: u16)
             | Opcode::MulF
             | Opcode::DivF => {
                 let dst = reg(&mut pc)?;
+                if op == Opcode::EqI
+                    && crate::interpreter::env_flags::is_set(
+                        crate::interpreter::env_flags::Flag::TraceEqRuntime,
+                    )
+                {
+                    return None;
+                }
                 let lhs = b.read(reg(&mut pc)?)?;
                 let rhs = b.read(reg(&mut pc)?)?;
                 let out = b.fresh()?;
@@ -251,12 +295,26 @@ fn prepare(module: &VbcModule, code: &[u8], head: usize, end: usize, slots: u16)
                 let lhs = b.read(reg(&mut pc)?)?;
                 let delta = crate::bytecode::decode_branch_offset(bytes, &mut pc).ok()?;
                 let target = pc.checked_add_signed(delta as isize)?;
-                if !(end..code.len()).contains(&target) {
+                // Trace forward edges inside the cycle and fall through
+                // exits. The other edge always replays from the header of
+                // the uncommitted round, including skipped calls or stores.
+                // A guard encodes the condition which *leaves* this path.
+                if target <= pc || target >= code.len() {
                     return None;
                 }
+                let exit = if target < end {
+                    pc = target;
+                    if op == Opcode::JmpIf {
+                        Opcode::JmpNot
+                    } else {
+                        Opcode::JmpIf
+                    }
+                } else {
+                    op
+                };
                 guarded = true;
                 b.plan.steps.push(Step {
-                    op,
+                    op: exit,
                     lhs,
                     rhs: 0,
                     out: 0,
@@ -277,9 +335,10 @@ fn prepare(module: &VbcModule, code: &[u8], head: usize, end: usize, slots: u16)
 
 impl Plan {
     #[inline]
-    fn evaluate(&self, v: &mut [Value; LANES]) -> Maybe<()> {
+    fn evaluate(&self, v: &mut [Value; LANES], storage: &Storage<'_>) -> Maybe<()> {
         for step in &self.steps {
             let lhs = v[step.lhs as usize];
+            // The index of a read-only owner uses the rhs lane field.
             let rhs = v[step.rhs as usize];
             v[step.out as usize] = match step.op {
                 Opcode::JmpNot | Opcode::JmpIf => {
@@ -293,6 +352,12 @@ impl Plan {
                 }
                 Opcode::LtI | Opcode::LeI | Opcode::GtI | Opcode::GeI => {
                     super::binary(step.op, lhs, rhs)?
+                }
+                Opcode::GetE if lhs.is_inline_int() => {
+                    storage.read(step.rhs, inline_int_i64(lhs))?
+                }
+                Opcode::EqI | Opcode::NeI if lhs.is_inline_int() && rhs.is_inline_int() => {
+                    Value::from_bool((lhs.to_bits() == rhs.to_bits()) == (step.op == Opcode::EqI))
                 }
                 Opcode::Inc | Opcode::Dec if lhs.is_inline_int() => {
                     let delta = if step.op == Opcode::Inc { 1 } else { -1 };
@@ -327,14 +392,8 @@ impl Plan {
         for &(id, literal) in &self.literals {
             first[id as usize] = literal;
         }
-        let mut append = if let Some((list, id)) = self.append {
-            let owner = state.registers.get(base, list);
-            let Some(window) = DirectAppend::borrow(state, owner) else {
-                return 0;
-            };
-            Some((window, id))
-        } else {
-            None
+        let Some(mut storage) = Storage::borrow(state, base, self) else {
+            return 0;
         };
         let mut second = first;
         let (mut committed, mut trial) = (&mut first, &mut second);
@@ -347,12 +406,12 @@ impl Plan {
                     trial[dst as usize] = committed[src as usize];
                 }
             }
-            if self.evaluate(trial).is_none() {
+            if self.evaluate(trial, &storage).is_none() {
                 break;
             }
             // All guards (including those after the store) have passed.
             // Growth and its ownership ticket stay at the ordinary opcode.
-            if let Some((window, lane)) = &mut append
+            if let Storage::Append(window, lane) = &mut storage
                 && !window.push(trial[*lane as usize])
             {
                 break;
@@ -403,6 +462,7 @@ pub(super) fn repeat(
     if !frame.parameter_convention_checked
         || frame.operand_end != u32::MAX
         || state.config.count_instructions
+        || state.transient.observes_branch()
         || state.task_may_suspend
         || state.turn_yielded
         || state.hessian_input.is_some()

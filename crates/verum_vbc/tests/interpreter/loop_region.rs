@@ -594,3 +594,248 @@ fn append_rejects_ambiguous_owners_nontrivial_copies_and_duplicate_stores() {
         assert!(prepare(&VbcModule::new("invalid".into()), &bytes, 0, end, SLOTS).is_none());
     }
 }
+
+// Two invariant inputs, a loop exit and a forward edge over an early
+// return. The plan can execute the taken edge only while the inputs agree.
+fn matching_prefix() -> List<I> {
+    vec![
+        I::CmpI {
+            op: CompareOp::Lt,
+            dst: Reg(6),
+            a: Reg(0),
+            b: Reg(1),
+        },
+        I::JmpNot {
+            cond: Reg(6),
+            offset: 10,
+        },
+        I::GetE {
+            dst: Reg(4),
+            arr: Reg(2),
+            idx: Reg(0),
+        },
+        I::GetE {
+            dst: Reg(5),
+            arr: Reg(3),
+            idx: Reg(0),
+        },
+        I::CmpI {
+            op: CompareOp::Eq,
+            dst: Reg(6),
+            a: Reg(4),
+            b: Reg(5),
+        },
+        I::JmpIf {
+            cond: Reg(6),
+            offset: 2,
+        },
+        I::Ret { value: Reg(4) },
+        I::LoadUnit { dst: Reg(7) },
+        I::LoadI {
+            dst: Reg(5),
+            value: 1,
+        },
+        I::BinaryI {
+            op: BinaryIntOp::Add,
+            dst: Reg(0),
+            a: Reg(0),
+            b: Reg(5),
+        },
+        I::Jmp { offset: -10 },
+        I::Ret { value: Reg(0) },
+    ]
+    .into()
+}
+
+fn install_bytes(s: &mut InterpreterState, reg: Reg, bytes: &[u8]) {
+    let object = s.heap.alloc_byte_literal(bytes).unwrap();
+    s.set_reg(reg, Value::from_ptr(object.as_ptr().cast::<u8>()));
+}
+
+#[test]
+fn read_cycle_matches_each_handler_up_to_the_first_unfinished_round() {
+    for (other, limit, expected) in [
+        (&b"abcde"[..], 0, 5),
+        (b"ab!de", 0, 2),
+        (b"a", 0, 1),
+        (b"", 0, 0),
+        (b"xy", 0, 0),
+        (b"abcde", 20, 1),
+        (b"abcde", 21, 2),
+    ] {
+        let (mut vm, _, end) = frame(&matching_prefix(), 0);
+        let s = &mut vm.state;
+        install_bytes(s, Reg(2), b"abcde");
+        install_bytes(s, Reg(3), other);
+        s.set_reg(Reg(1), Value::from_i64(5));
+        s.config.max_instructions = limit;
+        let image = s.module.clone();
+        let initial = snapshot(s);
+        repeat(s, &image.bytecode, 0, end).unwrap();
+        let fast = snapshot(s);
+        assert_eq!(s.get_reg(Reg(0)).as_i64(), expected);
+        assert_eq!(s.global_instruction_count, 1 + 10 * expected as u64);
+
+        // Restore only values, count and PC. Neither path changes any
+        // generation. Reuse the allocations so pointer bits match too.
+        for (reg, &(bits, generation)) in initial.2.iter().enumerate() {
+            assert_eq!(fast.2[reg].1, generation);
+            s.set_reg(Reg(reg as u16), Value::from_bits(bits));
+        }
+        s.set_pc(initial.0);
+        s.global_instruction_count = initial.1;
+        ordinary(s, 10 * expected as u64);
+        assert_eq!(fast, snapshot(s));
+    }
+}
+
+#[test]
+fn cached_read_cycle_rebinds_both_inputs_and_respects_poll_and_error_boundaries() {
+    let (mut vm, _, end) = frame(&matching_prefix(), 0);
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    s.set_reg(Reg(1), Value::from_i64(100));
+    install_bytes(s, Reg(2), b"first");
+    s.set_reg(Reg(3), s.get_reg(Reg(2)));
+    s.global_instruction_count = 236;
+    repeat(s, &image.bytecode, 0, end).unwrap();
+    assert_eq!(s.global_instruction_count, 246);
+    assert_eq!(s.get_reg(Reg(0)).as_i64(), 1);
+    install_bytes(s, Reg(2), b"new");
+    install_bytes(s, Reg(3), b"newer");
+    s.global_instruction_count = 256;
+    repeat(s, &image.bytecode, 0, end).unwrap();
+    assert_eq!(s.get_reg(Reg(0)).as_i64(), 3);
+    assert_eq!(s.global_instruction_count, 276);
+    let stop = snapshot(s);
+    repeat(s, &image.bytecode, 0, end).unwrap();
+    assert_eq!(stop, snapshot(s));
+    ordinary(s, 2);
+    assert_eq!(image.bytecode[s.pc() as usize], Opcode::GetE as u8);
+    s.set_pc(s.pc() + 1);
+    assert!(matches!(
+        DISPATCH_TABLE[Opcode::GetE as usize](s),
+        Err(crate::interpreter::InterpreterError::Panic { .. })
+    ));
+}
+
+#[test]
+fn cycles_reject_rebinding_an_owner_or_combining_a_read_and_write_loan() {
+    for replacement in [
+        I::Mov {
+            dst: Reg(2),
+            src: Reg(4),
+        },
+        I::ListPush {
+            list: Reg(3),
+            val: Reg(4),
+        },
+        I::DropTyped {
+            src: Reg(3),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        },
+    ] {
+        let mut sequence = matching_prefix();
+        sequence[7] = replacement;
+        let (mut vm, _, end) = frame(&sequence, 0);
+        let s = &mut vm.state;
+        let image = s.module.clone();
+        let before = snapshot(s);
+        assert!(repeat(s, &image.bytecode, 0, end).is_none());
+        assert_eq!(before, snapshot(s));
+    }
+}
+
+#[test]
+fn read_loans_mix_managed_lists_and_bytes_without_coercing_the_index() {
+    let (mut vm, _, end) = frame(&matching_prefix(), 0);
+    let numbers = vm
+        .alloc_list(&[
+            Value::from_i64(97),
+            Value::from_i64(98),
+            Value::from_i64(99),
+        ])
+        .unwrap();
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    s.set_reg(Reg(1), Value::from_i64(3));
+    install_bytes(s, Reg(2), b"abc");
+    s.set_reg(Reg(3), numbers);
+    s.set_reg(Reg(0), Value::from_i64(-1));
+    let before = snapshot(s);
+    repeat(s, &image.bytecode, 0, end).unwrap();
+    assert_eq!(before, snapshot(s));
+    s.set_reg(Reg(0), Value::from_i64(0));
+    repeat(s, &image.bytecode, 0, end).unwrap();
+    assert_eq!(s.get_reg(Reg(0)).as_i64(), 3);
+    assert_eq!(s.global_instruction_count, 31);
+}
+
+#[test]
+fn read_cycle_never_assumes_a_raw_external_byte_view_is_a_managed_loan() {
+    let (mut vm, _, end) = frame(&matching_prefix(), 0);
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    let bytes = b"hello";
+    let external = s
+        .heap
+        .alloc_byte_slice(bytes.as_ptr().cast_mut(), bytes.len() as u64)
+        .unwrap();
+    let value = Value::from_ptr(external.as_ptr().cast::<u8>());
+    s.set_reg(Reg(2), value);
+    s.set_reg(Reg(3), value);
+    s.set_reg(Reg(1), Value::from_i64(5));
+    let before = snapshot(s);
+    repeat(s, &image.bytecode, 0, end).unwrap();
+    assert_eq!(before, snapshot(s));
+    ordinary(s, 10);
+    assert_eq!(s.get_reg(Reg(0)).as_i64(), 1);
+}
+
+#[test]
+fn packed_storage_must_cover_the_entire_declared_view_on_each_visit() {
+    let (mut vm, _, end) = frame(&matching_prefix(), 0);
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    s.set_reg(Reg(1), Value::from_i64(3));
+    install_bytes(s, Reg(2), b"abc");
+    let buffer = s
+        .heap
+        .alloc_with_init(TypeId::U8, 3, |data| data.copy_from_slice(b"abc"))
+        .unwrap();
+    for len in [4, 3] {
+        let view = s.heap.alloc_byte_slice(buffer.data_ptr(), len).unwrap();
+        s.set_reg(Reg(3), Value::from_ptr(view.as_ptr()));
+        let before = snapshot(s);
+        repeat(s, &image.bytecode, 0, end).unwrap();
+        if len == 4 {
+            assert_eq!(before, snapshot(s));
+        } else {
+            assert_eq!(s.get_reg(Reg(0)).as_i64(), 3);
+            assert_eq!(s.global_instruction_count, 31);
+        }
+    }
+}
+
+#[test]
+fn an_exposed_destination_disables_the_cached_cycle() {
+    let (mut vm, _, end) = frame(&matching_prefix(), 0);
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    for reg in [Reg(2), Reg(3)] {
+        install_bytes(s, reg, b"xy");
+    }
+    s.set_reg(Reg(1), Value::from_i64(1));
+    repeat(s, &image.bytecode, 0, end).unwrap();
+    assert_eq!(s.get_reg(Reg(0)).as_i64(), 1);
+    s.set_reg(Reg(1), Value::from_i64(2));
+    s.registers
+        .expose_scalar(4, crate::module::CType::I8, 1)
+        .unwrap();
+    let before = snapshot(s);
+    assert!(repeat(s, &image.bytecode, 0, end).is_none());
+    assert_eq!(before, snapshot(s));
+    ordinary(s, 10);
+    assert_eq!(s.get_reg(Reg(0)).as_i64(), 2);
+    assert_eq!(s.get_reg(Reg(4)).as_i64(), i64::from(b'y'));
+}
