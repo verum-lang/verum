@@ -166,7 +166,7 @@ public type SrsError is
     | SetupFailed(Text)
     | IntegrityFailed
     | LoadFailed(Text)
-    | CapacityExceeded { circuit_k: Int, srs_k: Int };
+    | CapacityExceeded { public circuit_k: Int, public srs_k: Int };
 
 implement Display for SrsError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
