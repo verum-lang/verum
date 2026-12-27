@@ -121,7 +121,7 @@ public type MatchOptions is {
     /// When true, pre-release versions are eligible for matching even
     /// when constraint operands are non-pre-release. Default is false
     /// (Cargo / npm semantics).
-    allow_prerelease: Bool,
+    public allow_prerelease: Bool,
 };
 
 public fn match_options_default() -> MatchOptions {

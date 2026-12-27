@@ -118,7 +118,7 @@ public type Interval is {
 
 @derive(Eq, Clone, Debug)
 public type VersionRange is {
-    intervals: List<Interval>,
+    public intervals: List<Interval>,
 };
 
 // ----- VersionRange constructors -----
