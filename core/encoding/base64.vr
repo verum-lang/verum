@@ -31,9 +31,9 @@ mount core.base.protocols.{Formatter, FormatError, Debug, Display, Eq, PartialEq
 mount core.text.text.{Text};
 
 public type Base64Error is {
-    kind: Base64ErrorKind,
-    position: Int,
-    message: Text,
+    public kind: Base64ErrorKind,
+    public position: Int,
+    public message: Text,
 };
 
 public type Base64ErrorKind is
