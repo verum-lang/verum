@@ -52,7 +52,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use verum_common::{List, Text};
+use verum_common::{List, Maybe, Text};
 
 /// 32-byte blake3 digest used as the cache key. Stored hex-encoded on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -202,6 +202,21 @@ fn open_cache_input(path: &Path) -> io::Result<fs::File> {
     options.read(true).open(path)
 }
 
+/// The caller has checked the file kind and bounded its length on the same
+/// open handle. Read directly into the final allocation. `io::copy` into a
+/// `List` otherwise stages every chunk in a separate stack buffer.
+///
+/// Keep a single extra byte for detecting growth without reallocating the
+/// entire payload. A short read at EOF or a longer generation is a miss.
+fn read_cache_bytes(reader: impl Read, expected: usize) -> io::Result<Maybe<List<u8>>> {
+    let limit = expected.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
+    let mut bytes = List::<u8>::new();
+    bytes.try_reserve_exact(limit).map_err(io::Error::other)?;
+    let mut buffer = bytes.into();
+    let n = reader.take(limit as u64).read_to_end(&mut buffer)?;
+    Ok((n == expected).then(|| buffer.into()))
+}
+
 fn read_cache_meta(path: &Path) -> io::Result<Text> {
     let file = open_cache_input(path)?;
     let metadata = file.metadata()?;
@@ -209,11 +224,7 @@ fn read_cache_meta(path: &Path) -> io::Result<Text> {
     if !metadata.is_file() || metadata.len() > MAX_CACHE_META {
         return Err(invalid());
     }
-    let mut bytes = List::with_capacity(metadata.len() as usize);
-    io::copy(&mut file.take(MAX_CACHE_META + 1), &mut bytes)?;
-    if bytes.len() as u64 != metadata.len() {
-        return Err(invalid());
-    }
+    let bytes = read_cache_bytes(file, metadata.len() as usize)?.ok_or_else(invalid)?;
     Text::from_utf8(bytes.into()).map_err(|_| invalid())
 }
 
@@ -583,12 +594,12 @@ impl ScriptCache {
         if !payload_metadata.is_file() || payload_metadata.len() != meta.vbc_len {
             return Ok(None);
         }
-        let mut raw_vbc = List::with_capacity(meta.vbc_len as usize);
-        io::copy(&mut (&file).take(meta.vbc_len + 1), &mut raw_vbc)
-            .map_err(io_err("read cog.vbc", &vbc_path))?;
-        if raw_vbc.len() as u64 != meta.vbc_len
-            || blake3::hash(&raw_vbc).as_bytes() != &meta.payload_digest
-        {
+        let Some(raw_vbc) = read_cache_bytes(&file, meta.vbc_len as usize)
+            .map_err(io_err("read cog.vbc", &vbc_path))?
+        else {
+            return Ok(None);
+        };
+        if blake3::hash(&raw_vbc).as_bytes() != &meta.payload_digest {
             return Ok(None);
         }
         let Some(vbc) = decode_cache_blob(raw_vbc, meta.decoded_len) else {

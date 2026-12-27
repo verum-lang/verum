@@ -4,6 +4,77 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static SUFFIX: AtomicU64 = AtomicU64::new(0);
 
 #[test]
+fn bounded_reads_detect_short_and_growing_files_without_consuming_the_suffix() {
+    for n in [0, 1, 31, 32, 33, 8191, 8192, 8193, 65536] {
+        let bytes = List::from_elem(0xab, n + 128);
+        let data = bytes.as_slice();
+        let exact = read_cache_bytes(&data[..n], n).unwrap().unwrap();
+        assert_eq!(exact.as_slice(), &data[..n]);
+        if n > 0 {
+            assert!(read_cache_bytes(&data[..n - 1], n).unwrap().is_none());
+        }
+        let mut grown = data;
+        assert!(read_cache_bytes(&mut grown, n).unwrap().is_none());
+        assert_eq!(grown.len(), 127, "read past the single growth probe");
+    }
+    assert!(read_cache_bytes(io::empty(), usize::MAX).is_err());
+}
+
+#[test]
+fn bounded_reads_retry_interrupts_and_surface_io_errors_even_at_the_end() {
+    struct Fragmented {
+        left: usize,
+        interrupt: bool,
+        fail_at_end: bool,
+    }
+
+    impl Read for Fragmented {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.interrupt) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if self.left == 0 && self.fail_at_end {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let n = buffer.len().min(self.left).min(13);
+            buffer[..n].fill(0x2a);
+            self.left -= n;
+            self.interrupt = n > 0;
+            Ok(n)
+        }
+    }
+
+    let source = |fail_at_end| Fragmented {
+        left: 481,
+        interrupt: true,
+        fail_at_end,
+    };
+    assert_eq!(
+        read_cache_bytes(source(false), 481).unwrap().unwrap(),
+        List::from_elem(0x2a, 481)
+    );
+    assert_eq!(
+        read_cache_bytes(source(true), 481).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[test]
+fn bounded_reads_follow_the_open_handle_across_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("payload");
+    fs::write(&path, b"initial").unwrap();
+    let file = open_cache_input(&path).unwrap();
+    let len = file.metadata().unwrap().len() as usize;
+    let old = temp.path().join("old");
+    fs::rename(&path, old).unwrap();
+    fs::write(&path, b"changed").unwrap();
+    let bytes = read_cache_bytes(&file, len).unwrap().unwrap();
+    assert_eq!(bytes.as_slice(), b"initial");
+    assert_eq!(fs::read(path).unwrap(), b"changed");
+}
+
+#[test]
 fn descriptor_binds_both_successful_and_negative_resolution_probes() {
     use verum_compiler::session::ScriptPathState;
 
