@@ -2148,6 +2148,11 @@ impl Intrinsic {
             )
             // Clone setup copies the source encoding and allocates an empty buffer.
             | CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageEmptyLike)
+            // Byte transfers finish or report a fault in this instruction.
+            // They mutate storage but cannot suspend or invoke a callback.
+            | CodegenStrategy::InlineSequence(
+                InlineSequenceId::Memcpy | InlineSequenceId::Memmove | InlineSequenceId::Memset,
+            )
             // Raw scalar accesses return directly after one integer load or
             // store. Memory contents and access faults remain observable.
             | CodegenStrategy::InlineSequence(
