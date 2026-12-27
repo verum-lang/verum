@@ -157,7 +157,7 @@ type ServerConnectedData is {
 };
 
 implement Clone for ServerConnected {
-    fn clone(&self) -> ServerConnected { ServerConnected { state: self.state.clone() } }
+    fn clone(@noescape &self) -> ServerConnected { ServerConnected { state: self.state.clone() } }
 }
 
 implement ServerConnected {

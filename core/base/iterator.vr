@@ -1425,21 +1425,21 @@ implement FusedIterator for RangeInclusive<UInt64> {}
 
 /// `MappedIter` clones field-wise: inner iterator + map closure.
 implement<I: Clone, F: Clone> Clone for MappedIter<I, F> {
-    fn clone(&self) -> MappedIter<I, F> {
+    fn clone(@noescape &self) -> MappedIter<I, F> {
         MappedIter { iter: self.iter.clone(), f: self.f.clone() }
     }
 }
 
 /// `FilterIter` clones field-wise: inner iterator + predicate.
 implement<I: Clone, P: Clone> Clone for FilterIter<I, P> {
-    fn clone(&self) -> FilterIter<I, P> {
+    fn clone(@noescape &self) -> FilterIter<I, P> {
         FilterIter { iter: self.iter.clone(), predicate: self.predicate.clone() }
     }
 }
 
 /// `FilterMapIter` clones field-wise: inner iterator + map-with-skip closure.
 implement<I: Clone, F: Clone> Clone for FilterMapIter<I, F> {
-    fn clone(&self) -> FilterMapIter<I, F> {
+    fn clone(@noescape &self) -> FilterMapIter<I, F> {
         FilterMapIter { iter: self.iter.clone(), f: self.f.clone() }
     }
 }
@@ -1447,7 +1447,7 @@ implement<I: Clone, F: Clone> Clone for FilterMapIter<I, F> {
 /// `FlatMapIter` requires `U: Clone` because the partially-consumed
 /// `current` sub-iterator is part of the observable state.
 implement<I: Clone, U: Clone, F: Clone> Clone for FlatMapIter<I, U, F> {
-    fn clone(&self) -> FlatMapIter<I, U, F> {
+    fn clone(@noescape &self) -> FlatMapIter<I, U, F> {
         FlatMapIter {
             iter: self.iter.clone(),
             f: self.f.clone(),
@@ -1458,21 +1458,21 @@ implement<I: Clone, U: Clone, F: Clone> Clone for FlatMapIter<I, U, F> {
 
 /// `TakeIter` clones the remaining counter atomically.
 implement<I: Clone> Clone for TakeIter<I> {
-    fn clone(&self) -> TakeIter<I> {
+    fn clone(@noescape &self) -> TakeIter<I> {
         TakeIter { iter: self.iter.clone(), remaining: self.remaining }
     }
 }
 
 /// `SkipIter` clones the remaining-skip counter.
 implement<I: Clone> Clone for SkipIter<I> {
-    fn clone(&self) -> SkipIter<I> {
+    fn clone(@noescape &self) -> SkipIter<I> {
         SkipIter { iter: self.iter.clone(), remaining: self.remaining }
     }
 }
 
 /// `TakeWhileIter` clones inner + predicate + done flag.
 implement<I: Clone, P: Clone> Clone for TakeWhileIter<I, P> {
-    fn clone(&self) -> TakeWhileIter<I, P> {
+    fn clone(@noescape &self) -> TakeWhileIter<I, P> {
         TakeWhileIter {
             iter: self.iter.clone(),
             predicate: self.predicate.clone(),
@@ -1483,7 +1483,7 @@ implement<I: Clone, P: Clone> Clone for TakeWhileIter<I, P> {
 
 /// `SkipWhileIter` clones inner + predicate + done flag.
 implement<I: Clone, P: Clone> Clone for SkipWhileIter<I, P> {
-    fn clone(&self) -> SkipWhileIter<I, P> {
+    fn clone(@noescape &self) -> SkipWhileIter<I, P> {
         SkipWhileIter {
             iter: self.iter.clone(),
             predicate: self.predicate.clone(),
@@ -1494,42 +1494,42 @@ implement<I: Clone, P: Clone> Clone for SkipWhileIter<I, P> {
 
 /// `ChainIter` requires `A: Clone` for the buffered first iterator.
 implement<A: Clone, B: Clone> Clone for ChainIter<A, B> {
-    fn clone(&self) -> ChainIter<A, B> {
+    fn clone(@noescape &self) -> ChainIter<A, B> {
         ChainIter { first: self.first.clone(), second: self.second.clone() }
     }
 }
 
 /// `ZipIter` clones both halves.
 implement<A: Clone, B: Clone> Clone for ZipIter<A, B> {
-    fn clone(&self) -> ZipIter<A, B> {
+    fn clone(@noescape &self) -> ZipIter<A, B> {
         ZipIter { a: self.a.clone(), b: self.b.clone() }
     }
 }
 
 /// `EnumerateIter` clones the index counter.
 implement<I: Clone> Clone for EnumerateIter<I> {
-    fn clone(&self) -> EnumerateIter<I> {
+    fn clone(@noescape &self) -> EnumerateIter<I> {
         EnumerateIter { iter: self.iter.clone(), index: self.index }
     }
 }
 
 /// `StepByIter` clones the step + first-emit flag.
 implement<I: Clone> Clone for StepByIter<I> {
-    fn clone(&self) -> StepByIter<I> {
+    fn clone(@noescape &self) -> StepByIter<I> {
         StepByIter { iter: self.iter.clone(), step: self.step, first: self.first }
     }
 }
 
 /// `InspectIter` clones inner + side-effect closure.
 implement<I: Clone, F: Clone> Clone for InspectIter<I, F> {
-    fn clone(&self) -> InspectIter<I, F> {
+    fn clone(@noescape &self) -> InspectIter<I, F> {
         InspectIter { iter: self.iter.clone(), f: self.f.clone() }
     }
 }
 
 /// `FuseIter` clones the optional inner iterator.
 implement<I: Clone> Clone for FuseIter<I> {
-    fn clone(&self) -> FuseIter<I> {
+    fn clone(@noescape &self) -> FuseIter<I> {
         FuseIter { iter: self.iter.clone() }
     }
 }

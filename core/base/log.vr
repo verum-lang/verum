@@ -100,7 +100,7 @@ implement Debug for LogLevel {
 }
 
 implement Clone for LogLevel {
-    fn clone(&self) -> LogLevel {
+    fn clone(@noescape &self) -> LogLevel {
         match self {
             Trace => Trace,
             Debug => Debug,
@@ -318,7 +318,7 @@ implement LogRecord {
 }
 
 implement Clone for LogRecord {
-    fn clone(&self) -> LogRecord {
+    fn clone(@noescape &self) -> LogRecord {
         LogRecord {
             level: self.level.clone(),
             message: self.message.clone(),

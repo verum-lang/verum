@@ -3563,7 +3563,7 @@ implement AddAssign<Text> for Text {
 implement Unpin for Text {}
 
 implement Clone for Text {
-    pure fn clone(&self) -> Text {
+    pure fn clone(@noescape &self) -> Text {
         Text.from(self)
     }
 }

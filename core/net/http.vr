@@ -151,7 +151,7 @@ implement PartialEq for Method {
 implement Eq for Method {}
 
 implement Clone for Method {
-    fn clone(&self) -> Method { *self }
+    fn clone(@noescape &self) -> Method { *self }
 }
 
 implement Copy for Method {}
@@ -297,7 +297,7 @@ implement Hash for StatusCode {
 }
 
 implement Clone for StatusCode {
-    fn clone(&self) -> StatusCode { StatusCode { code: self.code } }
+    fn clone(@noescape &self) -> StatusCode { StatusCode { code: self.code } }
 }
 
 implement Copy for StatusCode {}
@@ -354,7 +354,7 @@ implement Hash for Version {
 }
 
 implement Clone for Version {
-    fn clone(&self) -> Version { *self }
+    fn clone(@noescape &self) -> Version { *self }
 }
 
 implement Copy for Version {}
@@ -502,7 +502,7 @@ implement Display for Headers {
 }
 
 implement Clone for Headers {
-    fn clone(&self) -> Headers {
+    fn clone(@noescape &self) -> Headers {
         Headers { entries: self.entries.clone() }
     }
 }
@@ -1006,7 +1006,7 @@ implement Display for HttpUrl {
 }
 
 implement Clone for HttpUrl {
-    fn clone(&self) -> HttpUrl {
+    fn clone(@noescape &self) -> HttpUrl {
         HttpUrl {
             scheme: self.scheme.clone(),
             host: self.host.clone(),
@@ -1152,7 +1152,7 @@ implement Cookie {
 }
 
 implement Clone for Cookie {
-    fn clone(&self) -> Cookie {
+    fn clone(@noescape &self) -> Cookie {
         Cookie {
             name: self.name.clone(),
             value: self.value.clone(),
@@ -1245,7 +1245,7 @@ implement HttpPoolConfig {
 }
 
 implement Clone for HttpPoolConfig {
-    fn clone(&self) -> HttpPoolConfig {
+    fn clone(@noescape &self) -> HttpPoolConfig {
         HttpPoolConfig {
             max_idle: self.max_idle,
             max_per_host: self.max_per_host,
@@ -1297,7 +1297,7 @@ implement Hash for PoolKey {
 }
 
 implement Clone for PoolKey {
-    fn clone(&self) -> PoolKey {
+    fn clone(@noescape &self) -> PoolKey {
         PoolKey {
             scheme: self.scheme.clone(),
             host: self.host.clone(),
@@ -1397,7 +1397,7 @@ implement ClientConfig {
 }
 
 implement Clone for ClientConfig {
-    fn clone(&self) -> ClientConfig {
+    fn clone(@noescape &self) -> ClientConfig {
         ClientConfig {
             timeout_ms: self.timeout_ms,
             connect_timeout_ms: self.connect_timeout_ms,

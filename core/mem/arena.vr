@@ -268,7 +268,7 @@ public(in core) type ArenaRegion is {
 };
 
 implement Clone for ArenaRegion {
-    fn clone(&self) -> ArenaRegion {
+    fn clone(@noescape &self) -> ArenaRegion {
         ArenaRegion {
             owner: self.owner.clone(), generation: self.generation,
             revision: self.revision, chunk: self.chunk, offset: self.offset,

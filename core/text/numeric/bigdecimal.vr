@@ -533,7 +533,7 @@ fn bigint_pow10(k: Int) -> BigInt {
 // =============================================================================
 
 implement Clone for BigDecimal {
-    fn clone(&self) -> BigDecimal {
+    fn clone(@noescape &self) -> BigDecimal {
         BigDecimal { coefficient: self.coefficient.clone(), scale: self.scale }
     }
 }
@@ -567,7 +567,7 @@ implement Ord for BigDecimal {
 }
 
 implement Clone for BigDecimalError {
-    fn clone(&self) -> BigDecimalError {
+    fn clone(@noescape &self) -> BigDecimalError {
         match self {
             BigDecimalError.ParseEmpty => BigDecimalError.ParseEmpty,
             BigDecimalError.ParseInvalidChar { byte_offset, byte } =>

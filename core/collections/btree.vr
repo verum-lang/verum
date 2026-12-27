@@ -1272,7 +1272,7 @@ implement<K: Ord + Debug, V: Debug> Debug for BTreeMap<K, V> {
 }
 
 implement<K: Ord + Clone, V: Clone> Clone for BTreeMap<K, V> {
-    fn clone(&self) -> BTreeMap<K, V> {
+    fn clone(@noescape &self) -> BTreeMap<K, V> {
         let mut new_map: BTreeMap<K, V> = BTreeMap.new();
         let mut iter = self.iter();
         loop {
@@ -2480,7 +2480,7 @@ implement<T: Ord + Debug> Debug for BTreeSet<T> {
 }
 
 implement<T: Ord + Clone> Clone for BTreeSet<T> {
-    fn clone(&self) -> BTreeSet<T> {
+    fn clone(@noescape &self) -> BTreeSet<T> {
         let mut new_set: BTreeSet<T> = BTreeSet.new();
         for x in self.iter() {
             new_set.insert(x.clone());

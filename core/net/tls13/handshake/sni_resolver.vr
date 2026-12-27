@@ -126,7 +126,7 @@ implement ServerIdentity {
 }
 
 implement Clone for ServerIdentity {
-    fn clone(&self) -> ServerIdentity {
+    fn clone(@noescape &self) -> ServerIdentity {
         ServerIdentity { credential: self.credential.clone() }
     }
 }

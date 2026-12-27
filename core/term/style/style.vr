@@ -45,6 +45,8 @@ implement PartialEq for Style {
     }
 }
 
+implement Eq for Style {}
+
 implement Style {
     /// Default style: no colors, no modifiers.
     public const DEFAULT: Style = Style {

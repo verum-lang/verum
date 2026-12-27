@@ -57,13 +57,13 @@ public type CompositeSchema is {
 };
 
 implement Clone for CompositeFieldDef {
-    fn clone(&self) -> Self {
+    fn clone(@noescape &self) -> Self {
         CompositeFieldDef { name: self.name.clone(), type_oid: self.type_oid }
     }
 }
 
 implement Clone for CompositeSchema {
-    fn clone(&self) -> Self {
+    fn clone(@noescape &self) -> Self {
         CompositeSchema {
             type_oid: self.type_oid,
             name: self.name.clone(),

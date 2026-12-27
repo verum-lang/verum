@@ -164,7 +164,7 @@ implement RpcStatus {
 }
 
 implement Clone for RpcStatus {
-    fn clone(&self) -> RpcStatus { *self }
+    fn clone(@noescape &self) -> RpcStatus { *self }
 }
 
 implement Copy for RpcStatus {}

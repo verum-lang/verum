@@ -96,7 +96,7 @@ implement Display for StackFrame {
 }
 
 implement Clone for StackFrame {
-    fn clone(&self) -> StackFrame {
+    fn clone(@noescape &self) -> StackFrame {
         StackFrame {
             function: self.function.clone(),
             file: self.file.clone(),
@@ -218,7 +218,7 @@ implement Display for Backtrace {
 }
 
 implement Clone for Backtrace {
-    fn clone(&self) -> Backtrace {
+    fn clone(@noescape &self) -> Backtrace {
         Backtrace { frames: self.frames.clone() }
     }
 }

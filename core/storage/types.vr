@@ -64,7 +64,7 @@ implement UserMetadata {
 }
 
 implement Clone for UserMetadata {
-    fn clone(&self) -> UserMetadata { UserMetadata { entries: self.entries.clone() } }
+    fn clone(@noescape &self) -> UserMetadata { UserMetadata { entries: self.entries.clone() } }
 }
 
 @derive(Eq, Clone, Debug)

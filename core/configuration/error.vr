@@ -85,7 +85,7 @@ implement PartialEq for FormatId {
 implement Eq for FormatId {}
 
 implement Clone for FormatId {
-    fn clone(&self) -> FormatId {
+    fn clone(@noescape &self) -> FormatId {
         let text: &Text = self;
         *text
     }

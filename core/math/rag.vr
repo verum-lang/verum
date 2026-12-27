@@ -115,7 +115,7 @@ fn copy_metadata(source: &Map<Text, Value>) -> Map<Text, Value> {
 }
 
 implement Clone for Document {
-    fn clone(&self) -> Document {
+    fn clone(@noescape &self) -> Document {
         Document {
             id: self.id.clone(),
             content: self.content.clone(),

@@ -45,7 +45,7 @@ public type Register is
 // A statement snapshot owns its SQL values. In particular, a blob clone must
 // use the collection's declared Clone operation, not duplicate its raw storage.
 implement Clone for Register {
-    fn clone(&self) -> Register {
+    fn clone(@noescape &self) -> Register {
         match self {
             RNull => RNull,
             RInt(value) => RInt(*value),

@@ -130,7 +130,7 @@ implement<H: Handler + Send + Sync + 'static> TlsHttp1Runner<H> {
 }
 
 implement<H: Handler + Send + Sync + 'static> Clone for TlsHttp1Runner<H> {
-    fn clone(&self) -> TlsHttp1Runner<H> {
+    fn clone(@noescape &self) -> TlsHttp1Runner<H> {
         TlsHttp1Runner {
             app: self.app.clone(),
             token: self.token.clone(),

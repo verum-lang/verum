@@ -48,7 +48,7 @@ public type PipelineStage is
     | Transduce(Transducer<Text, Text>);
 
 implement Clone for PipelineStage {
-    fn clone(&self) -> PipelineStage {
+    fn clone(@noescape &self) -> PipelineStage {
         match self {
             Command(t)    => Command(t.clone()),
             Map(f)        => Map(*f),

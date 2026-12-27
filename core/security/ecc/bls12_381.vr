@@ -74,7 +74,7 @@ public type BlsCipherSuite is
     | MinSig;
 
 implement Clone for BlsCipherSuite {
-    fn clone(&self) -> BlsCipherSuite {
+    fn clone(@noescape &self) -> BlsCipherSuite {
         match self {
             BlsCipherSuite.MinPk => BlsCipherSuite.MinPk,
             BlsCipherSuite.MinSig => BlsCipherSuite.MinSig,

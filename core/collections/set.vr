@@ -684,7 +684,7 @@ implement<T: Hash + Eq> IntoIterator for Set<T> {
 }
 
 implement<T: Hash + Eq + Clone> Clone for Set<T> {
-    fn clone(&self) -> Set<T> {
+    fn clone(@noescape &self) -> Set<T> {
         Set { inner: self.inner.clone() }
     }
 }

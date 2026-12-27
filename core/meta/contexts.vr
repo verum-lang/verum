@@ -307,7 +307,7 @@ public type AssetMetadata is {
 ///  let fields = TypeInfo.fields_of<T>();
 ///  quote {
 ///  implement Clone for $name {
-///  fn clone(&self) -> Self {
+///  fn clone(@noescape &self) -> Self {
 ///  Self {
 ///  $[for f in fields {
 ///  ${f.name}: self.${f.name}.clone(),
@@ -321,7 +321,7 @@ public type AssetMetadata is {
 ///  let variants = TypeInfo.variants_of<T>();
 ///  quote {
 ///  implement Clone for $name {
-///  fn clone(&self) -> Self {
+///  fn clone(@noescape &self) -> Self {
 ///  match self {
 ///  $[for v in variants {
 ///  ${v.pattern} => ${v.clone_expr},

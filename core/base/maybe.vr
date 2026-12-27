@@ -549,7 +549,7 @@ implement<T: Ord> Ord for Maybe<T> {
 }
 
 implement<T: Clone> Clone for Maybe<T> {
-    fn clone(&self) -> Maybe<T> {
+    fn clone(@noescape &self) -> Maybe<T> {
         match self {
             Some(v) => Some(v.clone()),
             None => None,

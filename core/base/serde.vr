@@ -116,7 +116,7 @@ implement Describable for SerdeError {
 }
 
 implement Clone for SerdeError {
-    fn clone(&self) -> SerdeError {
+    fn clone(@noescape &self) -> SerdeError {
         SerdeError { message: self.message.clone() }
     }
 }

@@ -108,7 +108,7 @@ implement Upstream {
 }
 
 implement Clone for Upstream {
-    fn clone(&self) -> Upstream {
+    fn clone(@noescape &self) -> Upstream {
         Upstream {
             scheme: self.scheme.clone(),
             host: self.host.clone(),

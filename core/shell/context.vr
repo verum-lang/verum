@@ -135,7 +135,7 @@ implement MockLayer {
 }
 
 implement Clone for MockResponse {
-    fn clone(&self) -> MockResponse {
+    fn clone(@noescape &self) -> MockResponse {
         MockResponse {
             pattern:   self.pattern.clone(),
             stdout:    self.stdout.clone(),
@@ -146,7 +146,7 @@ implement Clone for MockResponse {
 }
 
 implement Clone for MockLayer {
-    fn clone(&self) -> MockLayer {
+    fn clone(@noescape &self) -> MockLayer {
         let mut rs: List<MockResponse> = [];
         for r in self.responses.iter() { rs.push(r.clone()); }
         let mut rec: List<Text> = [];
@@ -286,7 +286,7 @@ implement ShellContext {
 }
 
 implement Clone for ShellContext {
-    fn clone(&self) -> ShellContext {
+    fn clone(@noescape &self) -> ShellContext {
         let mut env: List<(Text, Text)> = [];
         for (k, v) in self.env_overrides.iter() {
             env.push((k.clone(), v.clone()));
@@ -319,7 +319,7 @@ type ShellContextStack is {
 };
 
 implement Clone for ShellContextStack {
-    fn clone(&self) -> ShellContextStack {
+    fn clone(@noescape &self) -> ShellContextStack {
         let mut entries: List<ShellContext> = [];
         for ctx in self.entries.iter() {
             entries.push(ctx.clone());

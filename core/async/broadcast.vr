@@ -303,7 +303,7 @@ implement<T> BroadcastSender<T> {
 }
 
 implement<T> Clone for BroadcastSender<T> {
-    fn clone(&self) -> BroadcastSender<T> {
+    fn clone(@noescape &self) -> BroadcastSender<T> {
         self.inner.sender_count.fetch_add(1, MemoryOrdering.AcqRel);
         BroadcastSender { inner: self.inner.clone() }
     }

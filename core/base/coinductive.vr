@@ -57,7 +57,7 @@ public type CorecursiveCall is {
 };
 
 implement Clone for CorecursiveCall {
-    fn clone(&self) -> Self { corec_call(self.callee.clone(), self.guard_depth) }
+    fn clone(@noescape &self) -> Self { corec_call(self.callee.clone(), self.guard_depth) }
 }
 
 public fn corec_call(callee: Text, guard_depth: Int{>= 0}) -> CorecursiveCall {

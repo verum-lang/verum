@@ -110,7 +110,7 @@ implement ArenaPoolConfig {
 }
 
 implement Clone for ArenaPoolConfig {
-    fn clone(&self) -> ArenaPoolConfig {
+    fn clone(@noescape &self) -> ArenaPoolConfig {
         ArenaPoolConfig {
             warm_count: self.warm_count,
             per_arena_bytes: self.per_arena_bytes,
@@ -213,7 +213,7 @@ implement ArenaPool {
 }
 
 implement Clone for ArenaPool {
-    fn clone(&self) -> ArenaPool {
+    fn clone(@noescape &self) -> ArenaPool {
         ArenaPool { state: self.state.clone() }
     }
 }

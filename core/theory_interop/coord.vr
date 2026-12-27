@@ -473,7 +473,7 @@ implement PartialEq for TranslationVerdict {
 implement Eq for TranslationVerdict {}
 
 implement Clone for TranslationVerdict {
-    fn clone(&self) -> TranslationVerdict {
+    fn clone(@noescape &self) -> TranslationVerdict {
         match self {
             TranslationVerdict.Morita         => TranslationVerdict.Morita,
             TranslationVerdict.Strong         => TranslationVerdict.Strong,

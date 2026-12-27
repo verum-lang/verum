@@ -114,7 +114,7 @@ implement CertificateList {
 }
 
 implement Clone for RevokedEntry {
-    fn clone(&self) -> RevokedEntry {
+    fn clone(@noescape &self) -> RevokedEntry {
         let extensions = match &self.raw_entry_extensions {
             Maybe.Some(bytes) => Maybe.Some(bytes.clone()),
             Maybe.None => Maybe.None,

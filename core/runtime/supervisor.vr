@@ -970,7 +970,7 @@ public type SupervisorHandle is {
 };
 
 implement Clone for SupervisorHandle {
-    fn clone(&self) -> Self {
+    fn clone(@noescape &self) -> Self {
         Self {
             id: self.id,
             inner: self.inner.clone(),

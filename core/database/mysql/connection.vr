@@ -166,7 +166,7 @@ implement MysqlPreparedStatement {
 }
 
 implement Clone for MysqlPreparedStatement {
-    public fn clone(&self) -> MysqlPreparedStatement {
+    public fn clone(@noescape &self) -> MysqlPreparedStatement {
         MysqlPreparedStatement {
             statement_id: self.statement_id,
             num_params: self.num_params,

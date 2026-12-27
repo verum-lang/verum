@@ -127,7 +127,7 @@ implement Http2Limits {
 }
 
 implement Clone for Http2Limits {
-    fn clone(&self) -> Http2Limits {
+    fn clone(@noescape &self) -> Http2Limits {
         Http2Limits {
             max_concurrent_streams: self.max_concurrent_streams,
             initial_window_size:    self.initial_window_size,
@@ -209,7 +209,7 @@ implement RstBudget {
 }
 
 implement Clone for RstBudget {
-    fn clone(&self) -> RstBudget {
+    fn clone(@noescape &self) -> RstBudget {
         RstBudget {
             tokens_milli:        self.tokens_milli,
             capacity_milli:      self.capacity_milli,
@@ -391,7 +391,7 @@ implement<H: Handler + Send + Sync + 'static> Http2cRunner<H> {
 }
 
 implement<H: Handler + Send + Sync + 'static> Clone for Http2cRunner<H> {
-    fn clone(&self) -> Http2cRunner<H> {
+    fn clone(@noescape &self) -> Http2cRunner<H> {
         Http2cRunner {
             app: self.app.clone(),
             token: self.token.clone(),

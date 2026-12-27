@@ -169,7 +169,7 @@ implement ConnectionConfig {
 }
 
 implement Clone for ConnectionConfig {
-    fn clone(&self) -> ConnectionConfig {
+    fn clone(@noescape &self) -> ConnectionConfig {
         ConnectionConfig {
             max_request_size: self.max_request_size,
             read_buffer_capacity: self.read_buffer_capacity,

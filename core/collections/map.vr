@@ -1923,7 +1923,7 @@ implement<K: Hash + Eq, V> Drop for Map<K, V> {
 // =============================================================================
 
 implement<K: Hash + Eq + Clone, V: Clone> Clone for Map<K, V> {
-    fn clone(&self) -> Map<K, V> {
+    fn clone(@noescape &self) -> Map<K, V> {
         if self.len == 0 { return Map.new(); }
         // Preserve the probe layout, including tombstones between colliding
         // keys. Each live key and value still receives its own clone.

@@ -148,7 +148,7 @@ public fn ssa_value(id: ValueId, kind: SValueKind) -> SsaValue {
 }
 
 implement Clone for SsaValue {
-    fn clone(&self) -> SsaValue { ssa_value(self.id, self.kind) }
+    fn clone(@noescape &self) -> SsaValue { ssa_value(self.id, self.kind) }
 }
 
 implement SsaValue {

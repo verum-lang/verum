@@ -956,7 +956,7 @@ implement LifetimeParam {
 
 ///  if ownership.is_copy {
 ///  // Can use simple copy
-///  quote { implement Clone for T { fn clone(&self) -> Self { *self } } }
+///  quote { implement Clone for T { fn clone(@noescape &self) -> Self { *self } } }
 ///  } else {
 ///  // Need deep clone
 ///  generate_deep_clone<T>()

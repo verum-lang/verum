@@ -856,7 +856,7 @@ implement<T: Ord + Eq> PartialEq for BinaryHeap<T> {
 implement<T: Ord + Eq> Eq for BinaryHeap<T> {}
 
 implement<T: Ord + Clone> Clone for BinaryHeap<T> {
-    fn clone(&self) -> BinaryHeap<T> {
+    fn clone(@noescape &self) -> BinaryHeap<T> {
         BinaryHeap { data: self.data.clone() }
     }
 }
@@ -974,7 +974,7 @@ implement<T: Ord> PartialEq for Reverse<T> {
 implement<T: Ord> Eq for Reverse<T> {}
 
 implement<T: Ord + Clone> Clone for Reverse<T> {
-    fn clone(&self) -> Reverse<T> {
+    fn clone(@noescape &self) -> Reverse<T> {
         Reverse { value: self.value.clone() }
     }
 }

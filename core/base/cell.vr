@@ -128,7 +128,7 @@ implement<T: Clone + Ord> Ord for Cell<T> {
 
 implement<T: Clone> Clone for Cell<T> {
     @inline(always)
-    fn clone(&self) -> Cell<T> {
+    fn clone(@noescape &self) -> Cell<T> {
         Cell.new(self.get())
     }
 }
@@ -305,7 +305,7 @@ implement<T> RefCell<T> {
 }
 
 implement<T: Clone> Clone for RefCell<T> {
-    fn clone(&self) -> RefCell<T> {
+    fn clone(@noescape &self) -> RefCell<T> {
         RefCell.new(self.borrow().value.clone())
     }
 }
@@ -572,7 +572,7 @@ implement<T: Clone + Eq> PartialEq for OnceCell<T> {
 implement<T: Clone + Eq> Eq for OnceCell<T> {}
 
 implement<T: Clone> Clone for OnceCell<T> {
-    fn clone(&self) -> OnceCell<T> {
+    fn clone(@noescape &self) -> OnceCell<T> {
         OnceCell { value: self.value.clone() }
     }
 }

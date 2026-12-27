@@ -67,7 +67,7 @@ public type ShellFlavour is
     | PowerShell;
 
 implement Clone for ShellFlavour {
-    fn clone(&self) -> ShellFlavour { *self }
+    fn clone(@noescape &self) -> ShellFlavour { *self }
 }
 
 implement PartialEq for ShellFlavour {

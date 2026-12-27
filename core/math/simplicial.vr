@@ -74,7 +74,7 @@ implement Simplex {
 }
 
 implement Clone for Simplex {
-    fn clone(&self) -> Simplex {
+    fn clone(@noescape &self) -> Simplex {
         Simplex { dim: self.dim, vertices: self.vertices.clone() }
     }
 }

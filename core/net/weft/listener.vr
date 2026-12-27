@@ -207,7 +207,7 @@ implement<H: Handler + Send + Sync + 'static> PlainHttp1Runner<H> {
 }
 
 implement<H: Handler + Send + Sync + 'static> Clone for PlainHttp1Runner<H> {
-    fn clone(&self) -> PlainHttp1Runner<H> {
+    fn clone(@noescape &self) -> PlainHttp1Runner<H> {
         PlainHttp1Runner {
             app: self.app.clone(),
             token: self.token.clone(),

@@ -205,7 +205,7 @@ implement Hash for GoalHash {
 }
 
 implement Clone for GoalHash {
-    fn clone(&self) -> GoalHash {
+    fn clone(@noescape &self) -> GoalHash {
         GoalHash { digest: self.digest.clone() }
     }
 }

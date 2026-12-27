@@ -55,7 +55,7 @@ public type ProgressStyle is
     | Percent;     // 50%
 
 implement Clone for ProgressStyle {
-    fn clone(&self) -> ProgressStyle { *self }
+    fn clone(@noescape &self) -> ProgressStyle { *self }
 }
 
 @must_consume

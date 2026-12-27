@@ -39,7 +39,7 @@ mount core.database.sqlite.native.l4_vdbe.ssa.inst.{SsaInst, PhiOperand, inst_is
 public type BlockId is (Int);
 
 implement Clone for BlockId {
-    fn clone(&self) -> BlockId { BlockId(self.0) }
+    fn clone(@noescape &self) -> BlockId { BlockId(self.0) }
 }
 
 public fn block_id(n: Int) -> BlockId { BlockId(n) }

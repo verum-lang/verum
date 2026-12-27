@@ -424,7 +424,7 @@ implement TokenStream {
 }
 
 implement Clone for TokenStream {
-    fn clone(&self) -> Self { TokenStream { tokens: self.to_trees(), span: self.span } }
+    fn clone(@noescape &self) -> Self { TokenStream { tokens: self.to_trees(), span: self.span } }
 }
 
 // Implement concatenation via +

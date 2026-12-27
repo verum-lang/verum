@@ -1977,7 +1977,7 @@ public type PgPreparedStatement is {
 };
 
 implement Clone for PgPreparedStatement {
-    public fn clone(&self) -> PgPreparedStatement {
+    public fn clone(@noescape &self) -> PgPreparedStatement {
         PgPreparedStatement {
             name: self.name.clone(),
             sql: self.sql.clone(),

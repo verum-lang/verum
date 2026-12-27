@@ -608,7 +608,7 @@ fn clone_bigint(b: &BigInt) -> BigInt {
 // =============================================================================
 
 implement Clone for ModularError {
-    fn clone(&self) -> ModularError {
+    fn clone(@noescape &self) -> ModularError {
         match self {
             ModularError.ZeroModulus => ModularError.ZeroModulus,
             ModularError.NoInverse { reason } => ModularError.NoInverse { reason: reason.clone() },

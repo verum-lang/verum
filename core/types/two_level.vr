@@ -113,7 +113,7 @@ implement PartialEq for Layer {
 implement Eq for Layer {}
 
 implement Clone for Layer {
-    fn clone(&self) -> Layer {
+    fn clone(@noescape &self) -> Layer {
         match self {
             Layer.Fibrant => Layer.Fibrant,
             Layer.Strict  => Layer.Strict,
@@ -165,7 +165,7 @@ implement PartialEq for StratifiedUniverse {
 implement Eq for StratifiedUniverse {}
 
 implement Clone for StratifiedUniverse {
-    fn clone(&self) -> StratifiedUniverse {
+    fn clone(@noescape &self) -> StratifiedUniverse {
         StratifiedUniverse { layer: self.layer.clone(), level: self.level }
     }
 }
@@ -206,7 +206,7 @@ implement PartialEq for LayerVerdict {
 implement Eq for LayerVerdict {}
 
 implement Clone for LayerVerdict {
-    fn clone(&self) -> LayerVerdict {
+    fn clone(@noescape &self) -> LayerVerdict {
         match self {
             LayerVerdict.LayerOk => LayerVerdict.LayerOk,
             LayerVerdict.StrictInFibrant { universe } =>

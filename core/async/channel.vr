@@ -619,7 +619,7 @@ implement<T> Sender<T> {
 }
 
 implement<T> Clone for Sender<T> {
-    fn clone(&self) -> Sender<T> {
+    fn clone(@noescape &self) -> Sender<T> {
         self.inner.sender_count.fetch_add(1, MemoryOrdering.Relaxed);
         Sender { inner: self.inner.clone() }
     }
@@ -1069,13 +1069,13 @@ implement Display for RecvError {
 }
 
 implement<T: Clone> Clone for SendError<T> {
-    fn clone(&self) -> SendError<T> {
+    fn clone(@noescape &self) -> SendError<T> {
         SendError(self.0.clone())
     }
 }
 
 implement<T: Clone> Clone for TrySendError<T> {
-    fn clone(&self) -> TrySendError<T> {
+    fn clone(@noescape &self) -> TrySendError<T> {
         match self {
             Full(v) => TrySendError.Full(v.clone()),
             Disconnected(v) => TrySendError.Disconnected(v.clone()),
@@ -1084,7 +1084,7 @@ implement<T: Clone> Clone for TrySendError<T> {
 }
 
 implement Clone for TryRecvError {
-    fn clone(&self) -> TryRecvError {
+    fn clone(@noescape &self) -> TryRecvError {
         match self {
             Empty => TryRecvError.Empty,
             Disconnected => TryRecvError.Disconnected,
@@ -1093,7 +1093,7 @@ implement Clone for TryRecvError {
 }
 
 implement Clone for RecvError {
-    fn clone(&self) -> RecvError {
+    fn clone(@noescape &self) -> RecvError {
         RecvError
     }
 }

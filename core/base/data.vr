@@ -730,7 +730,7 @@ implement Debug for Data {
 }
 
 implement Clone for Data {
-    fn clone(&self) -> Self {
+    fn clone(@noescape &self) -> Self {
         match self {
             Data.Null => Data.Null,
             Data.Bool(b) => Data.Bool(*b),

@@ -69,7 +69,7 @@ fn clone_biguint(b: &BigUint) -> BigUint {
 }
 
 implement Clone for StarkElem {
-    fn clone(&self) -> StarkElem {
+    fn clone(@noescape &self) -> StarkElem {
         match self {
             StarkElem.U64(v) => StarkElem.U64(*v),
             StarkElem.M31Ext { c0, c1 } => StarkElem.M31Ext { c0: *c0, c1: *c1 },

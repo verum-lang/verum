@@ -778,7 +778,7 @@ fn digits_of(n: Int) -> List<Byte> {
 // =============================================================================
 
 implement Clone for Decimal {
-    fn clone(&self) -> Decimal { *self }
+    fn clone(@noescape &self) -> Decimal { *self }
 }
 
 implement Copy for Decimal {}
@@ -812,7 +812,7 @@ implement Ord for Decimal {
 }
 
 implement Clone for RoundingMode {
-    fn clone(&self) -> RoundingMode { *self }
+    fn clone(@noescape &self) -> RoundingMode { *self }
 }
 
 implement Copy for RoundingMode {}
@@ -850,7 +850,7 @@ implement PartialEq for RoundingMode {
 implement Eq for RoundingMode {}
 
 implement Clone for DecimalError {
-    fn clone(&self) -> DecimalError {
+    fn clone(@noescape &self) -> DecimalError {
         match self {
             DecimalError.ParseEmpty => DecimalError.ParseEmpty,
             DecimalError.ParseInvalidChar { byte_offset, byte } =>

@@ -132,7 +132,7 @@ implement WsConfig {
 }
 
 implement Clone for WsConfig {
-    fn clone(&self) -> WsConfig {
+    fn clone(@noescape &self) -> WsConfig {
         WsConfig {
             max_message_bytes: self.max_message_bytes,
             handshake_timeout_ms: self.handshake_timeout_ms,
@@ -475,7 +475,7 @@ implement<H: WsHandler + Send + Sync + 'static> WsRunner<H> {
 }
 
 implement<H: WsHandler + Send + Sync + 'static> Clone for WsRunner<H> {
-    fn clone(&self) -> WsRunner<H> {
+    fn clone(@noescape &self) -> WsRunner<H> {
         WsRunner {
             handler: self.handler.clone(),
             token: self.token.clone(),

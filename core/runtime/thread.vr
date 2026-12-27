@@ -131,7 +131,7 @@ implement Display for ThreadId {
 }
 
 implement Clone for ThreadId {
-    fn clone(&self) -> ThreadId {
+    fn clone(@noescape &self) -> ThreadId {
         ThreadId { id: self.id }
     }
 }

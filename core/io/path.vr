@@ -565,7 +565,7 @@ implement Path {
 }
 
 implement Clone for Path {
-    fn clone(&self) -> Path {
+    fn clone(@noescape &self) -> Path {
         Path { inner: self.inner.clone() }
     }
 }
@@ -866,7 +866,7 @@ implement Deref for PathBuf {
 }
 
 implement Clone for PathBuf {
-    fn clone(&self) -> PathBuf {
+    fn clone(@noescape &self) -> PathBuf {
         PathBuf { path: Path { inner: self.path.inner.clone() } }
     }
 }

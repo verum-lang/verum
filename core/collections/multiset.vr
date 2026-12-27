@@ -530,7 +530,7 @@ implement<T: Hash + Eq> IntoIterator for MultisetDistinctIter<T> {
 // =============================================================================
 
 implement<T: Hash + Eq + Clone> Clone for Multiset<T> {
-    fn clone(&self) -> Multiset<T> {
+    fn clone(@noescape &self) -> Multiset<T> {
         Multiset { inner: self.inner.clone(), cardinality: self.cardinality }
     }
 }

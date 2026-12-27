@@ -233,7 +233,7 @@ public type WaitFinished is {
 public type Connected is { state: Shared<ConnectedData> };
 
 implement Clone for Connected {
-    fn clone(&self) -> Connected { Connected { state: self.state.clone() } }
+    fn clone(@noescape &self) -> Connected { Connected { state: self.state.clone() } }
 }
 
 implement Connected {

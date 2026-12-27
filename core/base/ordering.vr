@@ -141,7 +141,7 @@ implement Eq for Ordering {}
 
 implement Clone for Ordering {
     @inline(always)
-    fn clone(&self) -> Ordering {
+    fn clone(@noescape &self) -> Ordering {
         match self {
             Less => Less,
             Equal => Equal,

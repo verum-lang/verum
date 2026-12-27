@@ -1611,7 +1611,7 @@ implement<T> Drop for Deque<T> {
 // =============================================================================
 
 implement<T: Clone> Clone for Deque<T> {
-    fn clone(&self) -> Deque<T> {
+    fn clone(@noescape &self) -> Deque<T> {
         let mut new_deque: Deque<T> = Deque.with_capacity(self.len);
         for i in range(0, self.len) {
             new_deque.push_back(self.index(i).clone());

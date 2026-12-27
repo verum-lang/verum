@@ -130,7 +130,7 @@ implement<T, E> Poll<Result<T, E>> {
 
 // Clone if T is Clone
 implement<T: Clone> Clone for Poll<T> {
-    fn clone(&self) -> Poll<T> {
+    fn clone(@noescape &self) -> Poll<T> {
         match self {
             Ready(t) => Ready(t.clone()),
             Pending => Pending,

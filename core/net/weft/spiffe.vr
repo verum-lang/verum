@@ -108,7 +108,7 @@ public type AuthMode is
 
 implement Copy for AuthMode {}
 implement Clone for AuthMode {
-    fn clone(&self) -> AuthMode { *self }
+    fn clone(@noescape &self) -> AuthMode { *self }
 }
 
 public type SpiffeAuthLayer<P> is {

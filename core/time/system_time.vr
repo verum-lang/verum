@@ -383,7 +383,7 @@ implement PartialOrd for SystemTime {
 // =============================================================================
 
 implement Clone for SystemTime {
-    fn clone(&self) -> SystemTime {
+    fn clone(@noescape &self) -> SystemTime {
         SystemTime { secs: self.secs, nanos: self.nanos }
     }
 }

@@ -61,7 +61,7 @@ public type OverflowPolicy is
     | Coalesce(fn(Text, Text) -> Text);
 
 implement Clone for OverflowPolicy {
-    fn clone(&self) -> OverflowPolicy {
+    fn clone(@noescape &self) -> OverflowPolicy {
         match self {
             Block          => Block,
             DropOldest     => DropOldest,
@@ -111,7 +111,7 @@ implement StreamConfig {
 }
 
 implement Clone for StreamConfig {
-    fn clone(&self) -> StreamConfig {
+    fn clone(@noescape &self) -> StreamConfig {
         StreamConfig {
             buffer:      self.buffer,
             on_overflow: self.on_overflow.clone(),

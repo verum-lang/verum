@@ -45,7 +45,7 @@ public fn bbox(min: List<Float64>, max: List<Float64>) -> BoundingBox {
 }
 
 implement Clone for BoundingBox {
-    fn clone(&self) -> BoundingBox {
+    fn clone(@noescape &self) -> BoundingBox {
         BoundingBox { min: self.min.clone(), max: self.max.clone() }
     }
 }

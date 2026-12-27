@@ -123,7 +123,7 @@ implement PermissionSet {
 }
 
 implement Clone for PermissionSet {
-    fn clone(&self) -> PermissionSet {
+    fn clone(@noescape &self) -> PermissionSet {
         PermissionSet {
             run:      clone_opt_list(&self.run),
             fs_read:  clone_opt_list(&self.fs_read),

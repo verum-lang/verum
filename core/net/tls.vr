@@ -146,7 +146,7 @@ implement PartialEq for TlsVersion {
 implement Eq for TlsVersion {}
 
 implement Clone for TlsVersion {
-    fn clone(&self) -> TlsVersion { *self }
+    fn clone(@noescape &self) -> TlsVersion { *self }
 }
 
 implement Copy for TlsVersion {}
@@ -187,7 +187,7 @@ public type CertVerifyMode is
     | Custom;
 
 implement Clone for CertVerifyMode {
-    fn clone(&self) -> CertVerifyMode { *self }
+    fn clone(@noescape &self) -> CertVerifyMode { *self }
 }
 
 implement Copy for CertVerifyMode {}
@@ -330,7 +330,7 @@ implement TlsConfig {
 }
 
 implement Clone for TlsConfig {
-    fn clone(&self) -> TlsConfig {
+    fn clone(@noescape &self) -> TlsConfig {
         TlsConfig {
             min_version: self.min_version,
             max_version: self.max_version,
@@ -2664,7 +2664,7 @@ implement TlsConnector {
 }
 
 implement Clone for TlsConnector {
-    fn clone(&self) -> TlsConnector {
+    fn clone(@noescape &self) -> TlsConnector {
         TlsConnector { config: self.config.clone() }
     }
 }
@@ -2726,7 +2726,7 @@ implement TlsAcceptor {
 }
 
 implement Clone for TlsAcceptor {
-    fn clone(&self) -> TlsAcceptor {
+    fn clone(@noescape &self) -> TlsAcceptor {
         TlsAcceptor { config: self.config.clone() }
     }
 }

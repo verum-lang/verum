@@ -332,7 +332,7 @@ fn free_vars_into(k: Kind, out: &mut Set<Text>) {
 
 implement Clone for Kind {
     // Arrow copies retain both children independently of the original root.
-    fn clone(&self) -> Self {
+    fn clone(@noescape &self) -> Self {
         match self {
             Kind.KType => Kind.KType,
             Kind.KConstraint => Kind.KConstraint,

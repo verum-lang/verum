@@ -108,7 +108,7 @@ type ParsedCertificate is {
 };
 
 implement Clone for X509Certificate {
-    fn clone(&self) -> X509Certificate { X509Certificate { parsed: self.parsed.clone() } }
+    fn clone(@noescape &self) -> X509Certificate { X509Certificate { parsed: self.parsed.clone() } }
 }
 
 implement X509Certificate {

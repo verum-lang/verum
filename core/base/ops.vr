@@ -96,7 +96,7 @@ implement<B, C> ControlFlow<B, C> {
 }
 
 implement<B: Clone, C: Clone> Clone for ControlFlow<B, C> {
-    fn clone(&self) -> ControlFlow<B, C> {
+    fn clone(@noescape &self) -> ControlFlow<B, C> {
         match self {
             Continue(c) => Continue(c.clone()),
             Break(b) => Break(b.clone()),

@@ -278,7 +278,7 @@ implement QuicConfig {
 }
 
 implement Clone for QuicConfig {
-    fn clone(&self) -> QuicConfig {
+    fn clone(@noescape &self) -> QuicConfig {
         QuicConfig {
             is_client: self.is_client,
             server_name: self.server_name.clone(),

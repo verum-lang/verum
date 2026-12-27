@@ -202,7 +202,7 @@ implement IoUringAcceptConfig {
 }
 
 implement Clone for IoUringAcceptConfig {
-    fn clone(&self) -> IoUringAcceptConfig {
+    fn clone(@noescape &self) -> IoUringAcceptConfig {
         IoUringAcceptConfig {
             multi_shot: self.multi_shot,
             sqe_batch_size: self.sqe_batch_size,
@@ -298,7 +298,7 @@ implement IoUringTelemetry {
 }
 
 implement Clone for IoUringTelemetry {
-    fn clone(&self) -> IoUringTelemetry {
+    fn clone(@noescape &self) -> IoUringTelemetry {
         IoUringTelemetry {
             shots_observed: self.shots_observed,
             fallbacks_used: self.fallbacks_used,
@@ -347,7 +347,7 @@ implement IoUringTelemetryAtomics {
 }
 
 implement Clone for IoUringTelemetryAtomics {
-    fn clone(&self) -> IoUringTelemetryAtomics {
+    fn clone(@noescape &self) -> IoUringTelemetryAtomics {
         IoUringTelemetryAtomics {
             shots_observed: self.shots_observed.clone(),
             fallbacks_used: self.fallbacks_used.clone(),

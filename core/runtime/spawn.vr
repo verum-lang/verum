@@ -441,7 +441,7 @@ implement Default for SupervisorSpawnConfig {
 }
 
 implement Clone for SupervisorSpawnConfig {
-    fn clone(&self) -> Self {
+    fn clone(@noescape &self) -> Self {
         Self {
             name: self.name.clone(),
             recovery: self.recovery,

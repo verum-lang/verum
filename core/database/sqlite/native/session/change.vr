@@ -105,13 +105,13 @@ public fn change_delete(table: Text, pk_columns: List<Bool>, old_row: List<Regis
 }
 
 implement Clone for SessionChangeOp {
-    fn clone(&self) -> SessionChangeOp {
+    fn clone(@noescape &self) -> SessionChangeOp {
         match self { OpInsert => OpInsert, OpUpdate => OpUpdate, OpDelete => OpDelete }
     }
 }
 
 implement Clone for Change {
-    fn clone(&self) -> Change {
+    fn clone(@noescape &self) -> Change {
         Change {
             op: self.op.clone(),
             table: self.table.clone(),

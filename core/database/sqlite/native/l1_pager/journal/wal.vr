@@ -137,7 +137,7 @@ implement WalChecksum {
 }
 
 implement Clone for WalChecksum {
-    fn clone(&self) -> WalChecksum { WalChecksum.from_words(self.s1, self.s2, self.big_endian) }
+    fn clone(@noescape &self) -> WalChecksum { WalChecksum.from_words(self.s1, self.s2, self.big_endian) }
 }
 
 /// Live WAL state — runtime accumulator used by the pager actor.

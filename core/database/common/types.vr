@@ -547,7 +547,7 @@ public type ArenaSlice is {
 };
 
 implement Clone for ArenaSlice {
-    fn clone(&self) -> ArenaSlice {
+    fn clone(@noescape &self) -> ArenaSlice {
         ArenaSlice { backing: self.backing.clone(), start: self.start, len: self.len }
     }
 }

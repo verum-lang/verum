@@ -97,7 +97,7 @@ public type CogArchive is {
 };
 
 implement Clone for CogArchive {
-    fn clone(&self) -> Self {
+    fn clone(@noescape &self) -> Self {
         CogArchive {
             header: self.header.clone(),
             modules: self.modules.clone(),

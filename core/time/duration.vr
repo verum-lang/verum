@@ -548,7 +548,7 @@ implement Default for Duration {
 }
 
 implement Clone for Duration {
-    fn clone(&self) -> Duration {
+    fn clone(@noescape &self) -> Duration {
         Duration { nanos: self.nanos }
     }
 }

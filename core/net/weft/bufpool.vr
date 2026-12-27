@@ -122,7 +122,7 @@ implement BufferPoolConfig {
 }
 
 implement Clone for BufferPoolConfig {
-    fn clone(&self) -> BufferPoolConfig {
+    fn clone(@noescape &self) -> BufferPoolConfig {
         BufferPoolConfig {
             count: self.count,
             buf_size: self.buf_size,
@@ -292,7 +292,7 @@ implement BufferPool {
 }
 
 implement Clone for BufferPool {
-    fn clone(&self) -> BufferPool {
+    fn clone(@noescape &self) -> BufferPool {
         BufferPool { state: self.state.clone() }
     }
 }

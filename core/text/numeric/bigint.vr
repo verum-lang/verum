@@ -622,7 +622,7 @@ implement BigInt {
 }
 
 implement Clone for BigInt {
-    fn clone(&self) -> BigInt {
+    fn clone(@noescape &self) -> BigInt {
         BigInt { sign: self.sign, digits: clone_digits(&self.digits) }
     }
 }
@@ -1268,7 +1268,7 @@ implement Ord for BigInt {
 }
 
 implement Clone for BigIntError {
-    fn clone(&self) -> BigIntError {
+    fn clone(@noescape &self) -> BigIntError {
         match self {
             BigIntError.ParseEmpty => BigIntError.ParseEmpty,
             BigIntError.ParseInvalidChar { byte_offset, byte } =>

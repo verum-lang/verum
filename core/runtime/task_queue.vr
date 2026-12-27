@@ -179,7 +179,7 @@ implement<T: Send> Stealer<T> {
 }
 
 implement<T: Send> Clone for Stealer<T> {
-    fn clone(&self) -> Self {
+    fn clone(@noescape &self) -> Self {
         Self {
             inner: self.inner.clone(),
         }

@@ -102,7 +102,7 @@ public type QpackHeaderField is {
 };
 
 implement Clone for QpackHeaderField {
-    fn clone(&self) -> Self {
+    fn clone(@noescape &self) -> Self {
         QpackHeaderField { name: self.name.clone(), value: self.value.clone() }
     }
 }

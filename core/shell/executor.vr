@@ -112,7 +112,7 @@ fn checked_attempt(outcome: Result<ShellResult, ShellError>) -> Result<ShellResu
 }
 
 implement Clone for ShellRetryPolicy {
-    fn clone(&self) -> ShellRetryPolicy {
+    fn clone(@noescape &self) -> ShellRetryPolicy {
         ShellRetryPolicy {
             max_attempts: self.max_attempts,
             backoff:      self.backoff.clone(),
@@ -282,7 +282,7 @@ implement Executor {
 }
 
 implement Clone for Executor {
-    fn clone(&self) -> Executor {
+    fn clone(@noescape &self) -> Executor {
         Executor {
             timeout:      self.timeout,
             retry:        self.retry.clone(),

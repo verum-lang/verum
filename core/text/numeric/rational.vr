@@ -473,7 +473,7 @@ fn map_bigdecimal_error(e: BigDecimalError) -> RationalError {
 // =============================================================================
 
 implement Clone for Rational {
-    fn clone(&self) -> Rational {
+    fn clone(@noescape &self) -> Rational {
         Rational { numerator: self.numerator.clone(), denominator: self.denominator.clone() }
     }
 }
@@ -507,7 +507,7 @@ implement Ord for Rational {
 }
 
 implement Clone for RationalError {
-    fn clone(&self) -> RationalError {
+    fn clone(@noescape &self) -> RationalError {
         match self {
             RationalError.DenominatorIsZero => RationalError.DenominatorIsZero,
             RationalError.ParseEmpty => RationalError.ParseEmpty,

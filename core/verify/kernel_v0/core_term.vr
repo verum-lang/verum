@@ -248,7 +248,7 @@ fn substitute_under(term: &CoreTerm, index: Int, replacement: &CoreTerm, depth: 
 }
 
 implement Clone for CoreTerm {
-    fn clone(&self) -> CoreTerm {
+    fn clone(@noescape &self) -> CoreTerm {
         match self {
             CoreTerm.Var { index } => variable(index),
             CoreTerm.Universe { level } => universe(level),

@@ -187,7 +187,7 @@ implement Debug for ShellResult {
 }
 
 implement Clone for ShellResult {
-    fn clone(&self) -> ShellResult {
+    fn clone(@noescape &self) -> ShellResult {
         ShellResult {
             stdout_bytes: self.stdout_bytes.clone(),
             stderr_bytes: self.stderr_bytes.clone(),
@@ -315,7 +315,7 @@ implement Debug for ShellError {
 }
 
 implement Clone for ShellError {
-    fn clone(&self) -> ShellError {
+    fn clone(@noescape &self) -> ShellError {
         match self {
             NonZeroExit      { command, status, stderr } =>
                 ShellError.NonZeroExit { command: command.clone(), status: *status, stderr: stderr.clone() },

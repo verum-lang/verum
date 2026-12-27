@@ -157,7 +157,7 @@ implement RecoveryRetryPolicy {
 }
 
 implement Clone for RecoveryRetryPolicy {
-    fn clone(&self) -> RecoveryRetryPolicy {
+    fn clone(@noescape &self) -> RecoveryRetryPolicy {
         RecoveryRetryPolicy {
             config: self.config.clone(),
             current_attempt: self.current_attempt,
@@ -986,7 +986,7 @@ implement Eq for RecoveryCircuitState {}
 // --- Clone ---
 
 implement Clone for RecoveryBackoffStrategy {
-    fn clone(&self) -> RecoveryBackoffStrategy {
+    fn clone(@noescape &self) -> RecoveryBackoffStrategy {
         match self {
             Fixed { delay_ms } => RecoveryBackoffStrategy.Fixed { delay_ms: delay_ms },
             Linear { base_ms, increment_ms, max_ms } => RecoveryBackoffStrategy.Linear {
@@ -1001,7 +1001,7 @@ implement Clone for RecoveryBackoffStrategy {
 }
 
 implement Clone for JitterConfig {
-    fn clone(&self) -> JitterConfig {
+    fn clone(@noescape &self) -> JitterConfig {
         match self {
             None => JitterConfig.None,
             Proportional(p) => JitterConfig.Proportional(*p),
@@ -1012,7 +1012,7 @@ implement Clone for JitterConfig {
 }
 
 implement Clone for RetryPredicate {
-    fn clone(&self) -> RetryPredicate {
+    fn clone(@noescape &self) -> RetryPredicate {
         match self {
             AllErrors => RetryPredicate.AllErrors,
             TransientOnly => RetryPredicate.TransientOnly,
@@ -1022,7 +1022,7 @@ implement Clone for RetryPredicate {
 }
 
 implement Clone for RuntimeRetryConfig {
-    fn clone(&self) -> RuntimeRetryConfig {
+    fn clone(@noescape &self) -> RuntimeRetryConfig {
         RuntimeRetryConfig {
             max_attempts: self.max_attempts,
             backoff: self.backoff.clone(),
@@ -1033,7 +1033,7 @@ implement Clone for RuntimeRetryConfig {
 }
 
 implement Clone for ErrorPredicate {
-    fn clone(&self) -> ErrorPredicate {
+    fn clone(@noescape &self) -> ErrorPredicate {
         match self {
             AllErrors => ErrorPredicate.AllErrors,
             Specific(types) => ErrorPredicate.Specific(types.clone()),
@@ -1043,7 +1043,7 @@ implement Clone for ErrorPredicate {
 }
 
 implement Clone for RecoveryCircuitBreakerConfig {
-    fn clone(&self) -> RecoveryCircuitBreakerConfig {
+    fn clone(@noescape &self) -> RecoveryCircuitBreakerConfig {
         RecoveryCircuitBreakerConfig {
             failure_threshold: self.failure_threshold,
             required_successes: self.required_successes,
@@ -1054,7 +1054,7 @@ implement Clone for RecoveryCircuitBreakerConfig {
 }
 
 implement Clone for RuntimeRecoveryStrategy {
-    fn clone(&self) -> RuntimeRecoveryStrategy {
+    fn clone(@noescape &self) -> RuntimeRecoveryStrategy {
         match self {
             None => RuntimeRecoveryStrategy.None,
             Retry(config) => RuntimeRecoveryStrategy.Retry(config.clone()),

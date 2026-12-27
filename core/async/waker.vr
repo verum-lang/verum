@@ -181,7 +181,7 @@ implement Waker {
 }
 
 implement Clone for Waker {
-    fn clone(&self) -> Waker {
+    fn clone(@noescape &self) -> Waker {
         // Same let-binding split as in `Waker.wake` etc — the
         // codegen's chain-field-access can't recover intermediate
         // types across `&self → RawWaker → RawWakerVTable → fn`,

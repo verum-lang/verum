@@ -67,7 +67,7 @@ implement Currency {
 }
 
 implement Clone for Currency {
-    fn clone(&self) -> Currency {
+    fn clone(@noescape &self) -> Currency {
         Currency { code: self.code.clone(), minor_units: self.minor_units }
     }
 }

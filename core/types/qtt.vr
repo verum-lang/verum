@@ -430,7 +430,7 @@ implement PartialEq for Quantity {
 implement Eq for Quantity {}
 
 implement Clone for Quantity {
-    fn clone(&self) -> Quantity {
+    fn clone(@noescape &self) -> Quantity {
         match self {
             Quantity.Zero       => Quantity.Zero,
             Quantity.One        => Quantity.One,
@@ -482,7 +482,7 @@ implement PartialEq for UsageCount {
 implement Eq for UsageCount {}
 
 implement Clone for UsageCount {
-    fn clone(&self) -> UsageCount { UsageCount { runtime: self.runtime } }
+    fn clone(@noescape &self) -> UsageCount { UsageCount { runtime: self.runtime } }
 }
 
 implement Copy for UsageCount {}
@@ -508,7 +508,7 @@ implement PartialEq for TrackedBinding {
 implement Eq for TrackedBinding {}
 
 implement Clone for TrackedBinding {
-    fn clone(&self) -> TrackedBinding {
+    fn clone(@noescape &self) -> TrackedBinding {
         TrackedBinding { name: self.name.clone(), declared: self.declared.clone() }
     }
 }
@@ -552,7 +552,7 @@ implement PartialEq for QttViolation {
 implement Eq for QttViolation {}
 
 implement Clone for QttViolation {
-    fn clone(&self) -> QttViolation {
+    fn clone(@noescape &self) -> QttViolation {
         match self {
             QttViolation.OverUse { binding, observed, declared } =>
                 QttViolation.OverUse {

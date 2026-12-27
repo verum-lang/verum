@@ -110,13 +110,13 @@ type RevocationCallbackEntry is {
 // `notify_callbacks` / `on_revocation` snapshot-iteration
 // (added to break the reentrant-deadlock bug) needs T: Clone.
 implement Clone for CallbackEntry {
-    fn clone(&self) -> CallbackEntry {
+    fn clone(@noescape &self) -> CallbackEntry {
         CallbackEntry { id: self.id, callback: self.callback }
     }
 }
 
 implement Clone for RevocationCallbackEntry {
-    fn clone(&self) -> RevocationCallbackEntry {
+    fn clone(@noescape &self) -> RevocationCallbackEntry {
         RevocationCallbackEntry { id: self.id, callback: self.callback }
     }
 }

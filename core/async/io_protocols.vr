@@ -38,6 +38,7 @@ mount core.async.future.Future;
 mount core.async.poll.{Poll};
 mount core.async.waker.{Context};
 public mount core.io.protocols.{IoResult, IoErrorKind, StreamError};
+mount core.io.protocols.{EmptyReader, ByteRepeat, Sink};
 
 // =============================================================================
 // AsyncRead Protocol
@@ -262,4 +263,41 @@ public fn write_async<W: AsyncWrite>(writer: W, buf: List<Byte>) -> WriteFuture<
 /// Create an async flush future from a writer.
 public fn flush_async<W: AsyncWrite>(writer: W) -> FlushFuture<W> {
     FlushFuture.new(writer)
+}
+
+// =============================================================================
+// Standard AsyncRead / AsyncWrite Implementations for Utility Adapters
+// =============================================================================
+
+implement AsyncRead for EmptyReader {
+    fn poll_read(&mut self, _cx: &mut Context, _buf: &mut List<Byte>) -> Poll<IoResult<Int>> {
+        Poll.Ready(Result.Ok(0))
+    }
+}
+
+implement AsyncRead for ByteRepeat {
+    fn poll_read(&mut self, _cx: &mut Context, buf: &mut List<Byte>) -> Poll<IoResult<Int>> {
+        let b = self.byte();
+        let n = buf.len();
+        let mut i: Int = 0;
+        while i < n {
+            buf[i] = b;
+            i = i + 1;
+        }
+        Poll.Ready(Result.Ok(n))
+    }
+}
+
+implement AsyncWrite for Sink {
+    fn poll_write(&mut self, _cx: &mut Context, buf: List<Byte>) -> Poll<IoResult<Int>> {
+        Poll.Ready(Result.Ok(buf.len()))
+    }
+
+    fn poll_flush(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> {
+        Poll.Ready(Result.Ok(()))
+    }
+
+    fn poll_shutdown(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> {
+        Poll.Ready(Result.Ok(()))
+    }
 }

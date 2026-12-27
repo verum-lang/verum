@@ -423,7 +423,7 @@ type GlobalProviderSlot is {
 };
 
 implement Clone for GlobalProviderSlot {
-    fn clone(&self) -> GlobalProviderSlot {
+    fn clone(@noescape &self) -> GlobalProviderSlot {
         GlobalProviderSlot { provider: self.provider.clone() }
     }
 }

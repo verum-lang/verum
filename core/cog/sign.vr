@@ -81,7 +81,7 @@ public type CogSignature is {
 };
 
 implement Clone for CogSignature {
-    fn clone(&self) -> Self {
+    fn clone(@noescape &self) -> Self {
         CogSignature {
             public_key: self.public_key,
             signature: self.signature,

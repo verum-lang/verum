@@ -56,7 +56,7 @@ public type FsEventKind is
     | AttribChanged;
 
 implement Clone for FsEventKind {
-    fn clone(&self) -> FsEventKind { *self }
+    fn clone(@noescape &self) -> FsEventKind { *self }
 }
 
 // =============================================================================

@@ -191,7 +191,7 @@ implement Display for TextBuilder {
 }
 
 implement Clone for TextBuilder {
-    fn clone(&self) -> TextBuilder {
+    fn clone(@noescape &self) -> TextBuilder {
         TextBuilder { buf: self.buf.clone() }
     }
 }

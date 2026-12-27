@@ -132,7 +132,7 @@ public type RefinementPredicate is
 /// Clone each owned payload using its declared operation. Heap nodes receive
 /// independent storage and list elements keep their original order.
 implement Clone for RefinementPredicate {
-    fn clone(&self) -> RefinementPredicate {
+    fn clone(@noescape &self) -> RefinementPredicate {
         match self {
             RpTrue => RpTrue,
             RpFalse => RpFalse,

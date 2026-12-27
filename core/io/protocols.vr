@@ -259,7 +259,7 @@ implement Debug for IoErrorKind {
 }
 
 implement Clone for StreamError {
-    fn clone(&self) -> StreamError {
+    fn clone(@noescape &self) -> StreamError {
         StreamError {
             kind: self.kind,
             message: self.message.clone(),
@@ -339,7 +339,7 @@ implement PartialEq for IoErrorKind {
 implement Eq for IoErrorKind {}
 
 implement Clone for IoErrorKind {
-    fn clone(&self) -> IoErrorKind {
+    fn clone(@noescape &self) -> IoErrorKind {
         match self {
             NotFound => IoErrorKind.NotFound,
             PermissionDenied => IoErrorKind.PermissionDenied,
@@ -387,7 +387,7 @@ implement PartialEq for SeekFrom {
 implement Eq for SeekFrom {}
 
 implement Clone for SeekFrom {
-    fn clone(&self) -> SeekFrom {
+    fn clone(@noescape &self) -> SeekFrom {
         match self {
             Start(n) => Start(*n),
             End(n) => End(*n),
@@ -912,6 +912,13 @@ public fn empty_reader() -> EmptyReader {
 public type ByteRepeat is {
     byte: Byte,
 };
+
+implement ByteRepeat {
+    /// Return the repeated byte value.
+    public fn byte(&self) -> Byte {
+        self.byte
+    }
+}
 
 implement Read for ByteRepeat {
     fn read(&mut self, buf: &mut [Byte]) -> IoResult<Int> {

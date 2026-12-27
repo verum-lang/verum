@@ -114,7 +114,7 @@ implement CircuitBreakerLayer {
 }
 
 implement Clone for CircuitBreakerLayer {
-    fn clone(&self) -> CircuitBreakerLayer {
+    fn clone(@noescape &self) -> CircuitBreakerLayer {
         CircuitBreakerLayer { state: self.state.clone() }
     }
 }

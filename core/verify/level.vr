@@ -284,7 +284,7 @@ implement PartialEq for VerificationLevel {
 implement Eq for VerificationLevel {}
 
 implement Clone for VerificationLevel {
-    fn clone(&self) -> VerificationLevel {
+    fn clone(@noescape &self) -> VerificationLevel {
         match self {
             VerificationLevel.Runtime         => VerificationLevel.Runtime,
             VerificationLevel.Static          => VerificationLevel.Static,

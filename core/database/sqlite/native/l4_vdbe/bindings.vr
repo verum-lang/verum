@@ -126,7 +126,7 @@ implement ParamBindings {
 
 // Each statement step installs a snapshot whose containers own their storage.
 implement Clone for ParamBindings {
-    fn clone(&self) -> ParamBindings {
+    fn clone(@noescape &self) -> ParamBindings {
         ParamBindings {
             positional: self.positional.clone(),
             named: self.named.clone(),

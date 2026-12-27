@@ -475,7 +475,7 @@ implement SemVer {
 }
 
 implement Clone for SemVer {
-    fn clone(&self) -> SemVer {
+    fn clone(@noescape &self) -> SemVer {
         SemVer {
             major: self.major,
             minor: self.minor,

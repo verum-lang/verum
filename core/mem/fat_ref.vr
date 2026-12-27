@@ -562,7 +562,7 @@ implement<T> Copy for FatRef<T> {}
 
 /// FatRef is Clone.
 implement<T> Clone for FatRef<T> {
-    fn clone(&self) -> FatRef<T> {
+    fn clone(@noescape &self) -> FatRef<T> {
         *self
     }
 }

@@ -37,7 +37,7 @@ public type Edge<V, L> is {
 };
 
 implement<V: Clone, L: Clone> Clone for Edge<V, L> {
-    fn clone(&self) -> Edge<V, L> {
+    fn clone(@noescape &self) -> Edge<V, L> {
         Edge {
             src: self.src.clone(),
             tgt: self.tgt.clone(),

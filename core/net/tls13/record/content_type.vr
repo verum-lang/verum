@@ -19,7 +19,7 @@ public type ContentType is
     | Unknown(UInt8);
 
 implement Clone for ContentType {
-    fn clone(&self) -> ContentType { *self }
+    fn clone(@noescape &self) -> ContentType { *self }
 }
 
 implement ContentType {

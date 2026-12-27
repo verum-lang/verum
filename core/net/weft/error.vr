@@ -92,7 +92,7 @@ implement Eq for WeftErrorCategory {}
 
 implement Copy for WeftErrorCategory {}
 implement Clone for WeftErrorCategory {
-    fn clone(&self) -> WeftErrorCategory { *self }
+    fn clone(@noescape &self) -> WeftErrorCategory { *self }
 }
 
 /// Base error taxonomy for framework-internal failures.

@@ -477,7 +477,7 @@ implement Hash for World {
 }
 
 implement Clone for World {
-    fn clone(&self) -> World {
+    fn clone(@noescape &self) -> World {
         World { id: self.id.clone() }
     }
 }

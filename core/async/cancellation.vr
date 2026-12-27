@@ -127,7 +127,7 @@ implement CancelReason {
 }
 
 implement Clone for CancelReason {
-    fn clone(&self) -> CancelReason {
+    fn clone(@noescape &self) -> CancelReason {
         match self {
             Cancelled => Cancelled,
             Timeout { deadline } => CancelReason.Timeout { deadline: *deadline },
@@ -187,7 +187,7 @@ implement CancellationError {
 }
 
 implement Clone for CancellationError {
-    fn clone(&self) -> CancellationError {
+    fn clone(@noescape &self) -> CancellationError {
         CancellationError { reason: self.reason.clone() }
     }
 }
@@ -448,7 +448,7 @@ public type CancellationToken is {
 
 implement Clone for CancellationToken {
     /// Clone — O(1), lock-free (refcount bump). All clones share one flag.
-    fn clone(&self) -> CancellationToken {
+    fn clone(@noescape &self) -> CancellationToken {
         CancellationToken { inner: self.inner.clone() }
     }
 }

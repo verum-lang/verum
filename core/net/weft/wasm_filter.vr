@@ -130,7 +130,7 @@ implement WasmCapabilities {
 }
 
 implement Clone for WasmCapabilities {
-    fn clone(&self) -> WasmCapabilities {
+    fn clone(@noescape &self) -> WasmCapabilities {
         WasmCapabilities {
             read_request_headers: self.read_request_headers,
             read_request_body: self.read_request_body,
@@ -169,7 +169,7 @@ implement WasmFilterConfig {
 }
 
 implement Clone for WasmFilterConfig {
-    fn clone(&self) -> WasmFilterConfig {
+    fn clone(@noescape &self) -> WasmFilterConfig {
         WasmFilterConfig {
             cpu_quota_ms: self.cpu_quota_ms,
             memory_bytes: self.memory_bytes,
@@ -283,7 +283,7 @@ implement WasmFilter {
 }
 
 implement Clone for WasmFilter {
-    fn clone(&self) -> WasmFilter {
+    fn clone(@noescape &self) -> WasmFilter {
         WasmFilter {
             handle: self.handle,
             config: self.config.clone(),

@@ -100,7 +100,7 @@ public type KeyShareEntry is {
 };
 
 implement Clone for KeyShareEntry {
-    fn clone(&self) -> KeyShareEntry {
+    fn clone(@noescape &self) -> KeyShareEntry {
         KeyShareEntry { group: self.group.clone(), key_exchange: self.key_exchange.clone() }
     }
 }

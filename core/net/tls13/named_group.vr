@@ -41,7 +41,7 @@ public type NamedGroup is
     | Unknown(UInt16);
 
 implement Clone for NamedGroup {
-    fn clone(&self) -> NamedGroup { *self }
+    fn clone(@noescape &self) -> NamedGroup { *self }
 }
 
 implement NamedGroup {

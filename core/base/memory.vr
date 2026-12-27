@@ -497,7 +497,7 @@ implement<T> Drop for Heap<T> {
 
 // Clone if T is Clone
 implement<T: Clone> Clone for Heap<T> {
-    fn clone(&self) -> Heap<T> {
+    fn clone(@noescape &self) -> Heap<T> {
         Heap.new((**self).clone())
     }
 }
@@ -828,7 +828,7 @@ implement<T> Shared<T> {
 }
 
 implement<T> Clone for Shared<T> {
-    fn clone(&self) -> Shared<T> {
+    fn clone(@noescape &self) -> Shared<T> {
         // SAFETY: strong_count is an aligned UInt32 used only by atomic
         // operations while the allocation is shared. This live handle keeps
         // its allocation alive throughout the checked retain. Project from the
@@ -1009,7 +1009,7 @@ implement<T> Weak<T> {
 }
 
 implement<T> Clone for Weak<T> {
-    fn clone(&self) -> Weak<T> {
+    fn clone(@noescape &self) -> Weak<T> {
         // SAFETY: this live observer keeps the allocation and its aligned
         // weak counter alive. Each observer contributes two units. The low
         // bit belongs to the strong group and is preserved by the retain.
@@ -1223,7 +1223,7 @@ implement<T> Drop for ManuallyDrop<T> {
 }
 
 implement<T: Clone> Clone for ManuallyDrop<T> {
-    fn clone(&self) -> ManuallyDrop<T> {
+    fn clone(@noescape &self) -> ManuallyDrop<T> {
         ManuallyDrop { value: self.value.clone() }
     }
 }
@@ -1527,7 +1527,7 @@ implement<T: Clone + Ord> Ord for Cow<T> {
 }
 
 implement<T: Clone> Clone for Cow<T> {
-    fn clone(&self) -> Cow<T> {
+    fn clone(@noescape &self) -> Cow<T> {
         match self {
             Borrowed(r) => Borrowed(*r),
             Owned(v) => Owned(v.clone()),
@@ -1635,7 +1635,7 @@ implement<T: Ord> Ord for Pin<T> {
 }
 
 implement<T: Clone> Clone for Pin<T> {
-    fn clone(&self) -> Pin<T> { Pin.new(self.get_ref().clone()) }
+    fn clone(@noescape &self) -> Pin<T> { Pin.new(self.get_ref().clone()) }
 }
 
 implement<T: Debug> Debug for Pin<T> {

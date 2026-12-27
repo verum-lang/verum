@@ -39,7 +39,7 @@ public type WatchEvent is
     | Renamed  { public path: PathBuf };
 
 implement Clone for WatchEvent {
-    fn clone(&self) -> WatchEvent {
+    fn clone(@noescape &self) -> WatchEvent {
         match self {
             WatchEvent.Created { path } => WatchEvent.Created { path: path.clone() },
             WatchEvent.Modified { path, prev_mtime, new_mtime } =>
@@ -100,7 +100,7 @@ implement WatchFilter {
 }
 
 implement Clone for WatchFilter {
-    fn clone(&self) -> WatchFilter {
+    fn clone(@noescape &self) -> WatchFilter {
         WatchFilter {
             skip_initial: self.skip_initial,
             debounce: self.debounce,

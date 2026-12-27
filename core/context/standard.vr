@@ -151,7 +151,7 @@ implement Ord for ContextLogLevel {
 }
 
 implement Clone for ContextLogLevel {
-    fn clone(&self) -> ContextLogLevel { *self }
+    fn clone(@noescape &self) -> ContextLogLevel { *self }
 }
 
 implement Copy for ContextLogLevel {}

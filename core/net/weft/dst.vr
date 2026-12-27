@@ -131,7 +131,7 @@ implement TestClock {
 }
 
 implement Clone for TestClock {
-    fn clone(&self) -> TestClock {
+    fn clone(@noescape &self) -> TestClock {
         TestClock { seed: self.seed, now_ns: self.now_ns.clone() }
     }
 }
@@ -180,7 +180,7 @@ implement SeededRng {
 }
 
 implement Clone for SeededRng {
-    fn clone(&self) -> SeededRng {
+    fn clone(@noescape &self) -> SeededRng {
         SeededRng { state: self.state.clone() }
     }
 }
@@ -248,7 +248,7 @@ implement SimNetworkConfig {
 }
 
 implement Clone for SimNetworkConfig {
-    fn clone(&self) -> SimNetworkConfig {
+    fn clone(@noescape &self) -> SimNetworkConfig {
         SimNetworkConfig {
             packet_loss_permille: self.packet_loss_permille,
             mean_latency_us: self.mean_latency_us,

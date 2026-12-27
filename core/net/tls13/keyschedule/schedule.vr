@@ -77,7 +77,7 @@ implement SecretBytes {
 }
 
 implement Clone for SecretBytes {
-    fn clone(&self) -> SecretBytes { SecretBytes { data: self.data.clone() } }
+    fn clone(@noescape &self) -> SecretBytes { SecretBytes { data: self.data.clone() } }
 }
 
 public type EarlySecret is { secret: SecretBytes, hash: HashKind }
@@ -97,15 +97,15 @@ public type TrafficPhase is EarlyPhase | HandshakePhase | ApplicationPhase;
 public type TrafficDirection is ClientToServer | ServerToClient;
 
 implement Clone for TrafficPhase {
-    fn clone(&self) -> TrafficPhase { *self }
+    fn clone(@noescape &self) -> TrafficPhase { *self }
 }
 
 implement Clone for TrafficDirection {
-    fn clone(&self) -> TrafficDirection { *self }
+    fn clone(@noescape &self) -> TrafficDirection { *self }
 }
 
 implement Clone for TrafficSecret {
-    fn clone(&self) -> TrafficSecret {
+    fn clone(@noescape &self) -> TrafficSecret {
         TrafficSecret {
             secret: self.secret.clone(),
             hash:   self.hash.clone(),

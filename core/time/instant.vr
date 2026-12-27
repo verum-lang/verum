@@ -327,7 +327,7 @@ implement PartialOrd for Instant {
 // =============================================================================
 
 implement Clone for Instant {
-    fn clone(&self) -> Instant {
+    fn clone(@noescape &self) -> Instant {
         Instant { nanos: self.nanos }
     }
 }

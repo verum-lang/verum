@@ -550,7 +550,7 @@ implement<T> Copy for ThinRef<T> {}
 
 /// ThinRef is Clone.
 implement<T> Clone for ThinRef<T> {
-    fn clone(&self) -> ThinRef<T> {
+    fn clone(@noescape &self) -> ThinRef<T> {
         *self
     }
 }

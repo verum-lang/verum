@@ -75,7 +75,7 @@ public type CacheTtl is
     | Millis(Int { >= 1 });
 
 implement Clone for CacheTtl {
-    fn clone(&self) -> Self { *self }
+    fn clone(@noescape &self) -> Self { *self }
 }
 
 // =============================================================================

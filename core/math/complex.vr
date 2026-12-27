@@ -379,7 +379,7 @@ implement<T: Eq> PartialEq for Complex<T> {
 implement<T: Eq> Eq for Complex<T> {}
 
 implement<T: Clone> Clone for Complex<T> {
-    fn clone(&self) -> Complex<T> {
+    fn clone(@noescape &self) -> Complex<T> {
         Complex { re: self.re.clone(), im: self.im.clone() }
     }
 }

@@ -44,7 +44,7 @@ public type CipherSuite is
 
 /// IANA u16 ID per RFC 8446 §B.4.
 implement Clone for CipherSuite {
-    fn clone(&self) -> CipherSuite { *self }
+    fn clone(@noescape &self) -> CipherSuite { *self }
 }
 
 implement CipherSuite {
@@ -105,7 +105,7 @@ implement CipherSuite {
 public type HashKind is Sha256 | Sha384;
 
 implement Clone for HashKind {
-    fn clone(&self) -> HashKind { *self }
+    fn clone(@noescape &self) -> HashKind { *self }
 }
 
 implement HashKind {
@@ -127,7 +127,7 @@ public type AeadKind is
     | Unknown;
 
 implement Clone for AeadKind {
-    fn clone(&self) -> AeadKind { *self }
+    fn clone(@noescape &self) -> AeadKind { *self }
 }
 
 implement AeadKind {

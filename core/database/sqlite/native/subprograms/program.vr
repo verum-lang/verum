@@ -127,7 +127,7 @@ implement SubProgram {
 }
 
 implement Clone for SubProgram {
-    fn clone(&self) -> SubProgram {
+    fn clone(@noescape &self) -> SubProgram {
         SubProgram {
             id: self.id,
             register_window: self.register_window,

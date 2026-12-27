@@ -70,7 +70,7 @@ public type SignatureScheme is
     | Unknown(UInt16);
 
 implement Clone for SignatureScheme {
-    fn clone(&self) -> SignatureScheme { *self }
+    fn clone(@noescape &self) -> SignatureScheme { *self }
 }
 
 implement SignatureScheme {
