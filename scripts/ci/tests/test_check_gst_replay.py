@@ -69,6 +69,13 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(len(current), 74)
         self.assertIn("time_read_alternation", current)
 
+    def test_closed_replay_has_a_distinct_source_and_executable_pair(self):
+        old, new = (gate.CANDIDATES[key] for key in ("T6302", "T6156"))
+        self.assertEqual(old["checker"], new["checker"])
+        for field in ("elaborator", "source_sha256", "native_sha256"):
+            self.assertNotEqual(old[field], new[field])
+        self.assertEqual(gate.toolchain({}, "T6156")["source_sha256"], new["source_sha256"])
+
     def test_shared_native_checker_does_not_license_an_old_source_report(self):
         query, fixture = identity()
         fixture["elaborator"] = gate.GST_ELABORATOR

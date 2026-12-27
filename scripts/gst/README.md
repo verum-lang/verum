@@ -49,9 +49,13 @@ on stderr, a nonzero exit and no successful qualification.
 ## Checking a candidate before changing the pin
 
 Set `CANDIDATE` to a directory containing both reviewed candidate binaries.
-Select the corresponding label explicitly. The installed GST policy remains
-the default. Each binary must match the selected digest. T6295, T6297 and T6302
-share a native binary and require different source executables.
+Select the corresponding label explicitly. T6156 identifies the closed-goal
+implementation at `d374d1a16` on the same host. Its executable hashes
+are specific to that build. Its native checker identity matches T6302,
+while its elaborator identity and the two file digests differ.
+The installed GST policy remains the default. Each binary must match
+the selected digest. T6295, T6297 and T6302 share a native binary and
+require different source executables.
 
 ```sh
 python3 -B scripts/gst/check_replay.py "$GST" "$CANDIDATE/verum-source-replay" --candidate T6302
@@ -67,6 +71,8 @@ python3 -B scripts/gst/check_replay.py "$GST" "$CANDIDATE/verum-source-replay" -
 | T6297 | verum-proof | `faa4aa7f202a7ba65bf00f0abdddd95ba1830ea695125318871ed7116f47937b` |
 | T6302 | verum-source-replay | `129342bcf47cba2553f7894632889b13ea233b48e06bdab92e230e52f74c1340` |
 | T6302 | verum-proof | `faa4aa7f202a7ba65bf00f0abdddd95ba1830ea695125318871ed7116f47937b` |
+| T6156 | verum-source-replay | `2b9a00991c67ef27bd31944fae3299dc2823326f1e6e99b9dbbb66e63b038b42` |
+| T6156 | verum-proof | `0c1c28414c9242119abd835d6b457adf521a791b8ab1976b845785f62b38738d` |
 
 T6278 uses Verum `525be1b24ae0ee01680b28545d41c13ed08ef249`.
 T6295 was built from `14c895bcdcb8e5022434ec0ec063fff7979e676c` with
@@ -223,6 +229,15 @@ source reports. The Noesis draft check with T6302 agreed on all request
 digests, result statuses and 77 native roles, including the finite
 counterexample. A mismatched policy failed before dispatch. Neither the
 toolchain pin in GST nor the consumer changed in this check.
+The T6156 pair matched the same 150 direct and supervised source cases
+and 77 native roles with the same Noesis executable. Its separate
+[`replay_closed` API](../../crates/verum_source_proof/README.md) checked all
+74 positive Pi/Id declarations against goals projected from the reviewed
+fixtures after the identity update. Substituting a zero context digest in
+each case refused the goal before the second process. This additional
+control exercises the Rust API. The Noesis draft operation still uses
+the direct source protocol.
+
 These checks cover individual declarations. They do not establish a
 correspondence between an observer and a deployed scheduler.
 
