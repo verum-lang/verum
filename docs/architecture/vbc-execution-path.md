@@ -232,6 +232,22 @@ bytecode, compiled trace, speculative branch or cache of raw pointers here.
 Relevant controls cover [fallthrough and traps](../../crates/verum_vbc/tests/scalar_run.rs)
 and [outer dispatch and cancellation](../../crates/verum_vbc/tests/scalar_entry.rs).
 
+### When can two indexed field reads share work?
+
+The [indexed read planner](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/scalar_run/indexed_reads.rs)
+numbers register values within a straight-line region. Two projections must
+use the same receiver binding, field and index computation. Reusing a
+register after a write does not establish equality. Starting execution in
+the middle also gives the region a different identity.
+
+At every entry the VM resolves the current receiver, checks its lifetime
+and borrows the actual list. It computes each distinct value once and
+publishes the final state of all written registers. Both operands of the
+consumer are still present. Any failed check leaves the region untouched
+so the ordinary instruction reports the original error. A field scan has
+its own bounded set of sites to keep unrelated misses from displacing
+direct list plans. See the [differential cases](../../crates/verum_vbc/tests/interpreter/indexed_reads.rs).
+
 ### When can the interpreter elide a returned variant?
 
 The [lifetime proof](../../crates/verum_vbc/src/interpreter/transient.rs)

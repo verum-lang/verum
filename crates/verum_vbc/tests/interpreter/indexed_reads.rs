@@ -372,3 +372,414 @@ fn invalid_owner_alias_and_mutation_cannot_extend_a_read_region() {
     let mut vm = frame(&dependent);
     refused(&mut vm.state);
 }
+
+fn field_reads(affine: bool) -> List<I> {
+    let mut sequence = List::new();
+    for (carrier, temp, result) in [(4, 5, 10), (6, 7, 11)] {
+        sequence.push(I::GetF {
+            dst: Reg(carrier),
+            obj: Reg(0),
+            field_idx: 1,
+        });
+        let idx = if affine {
+            sequence.extend([
+                I::LoadI {
+                    dst: Reg(temp),
+                    value: 2,
+                },
+                I::BinaryI {
+                    op: BinaryIntOp::Mul,
+                    dst: Reg(result),
+                    a: Reg(3),
+                    b: Reg(temp),
+                },
+                I::BinaryI {
+                    op: BinaryIntOp::Add,
+                    dst: Reg(temp),
+                    a: Reg(result),
+                    b: Reg(2),
+                },
+            ]);
+            Reg(temp)
+        } else {
+            Reg(2)
+        };
+        sequence.push(I::GetE {
+            dst: Reg(result),
+            arr: Reg(carrier),
+            idx,
+        });
+    }
+    sequence.extend([
+        I::BinaryF {
+            op: crate::instruction::BinaryFloatOp::Mul,
+            dst: Reg(4),
+            a: Reg(10),
+            b: Reg(11),
+        },
+        I::Ret { value: Reg(4) },
+    ]);
+    sequence
+}
+
+fn project(state: &mut InterpreterState, values: Value) -> Value {
+    let record = words(state, TypeId(4242), &[Value::unit(), values]);
+    state.set_reg(Reg(0), record);
+    record
+}
+
+#[test]
+fn projected_regions_read_once_and_publish_both_operands_and_every_scratch_slot() {
+    for (affine, steps) in [(false, 4), (true, 10)] {
+        let mut vm = frame(&field_reads(affine));
+        let s = &mut vm.state;
+        let plan = prepare(&s.module.bytecode, 0, SLOTS).unwrap();
+        assert_eq!(plan.owners.len(), 1);
+        assert_eq!(
+            plan.values
+                .iter()
+                .filter(|v| matches!(v, ValueDef::Field))
+                .count(),
+            1
+        );
+        assert_eq!(
+            plan.values
+                .iter()
+                .filter(|v| matches!(v, ValueDef::Read(..)))
+                .count(),
+            1
+        );
+        for bits in [
+            (-0.0_f64).to_bits(),
+            0x7ff0_0000_0000_0001,
+            4.25_f64.to_bits(),
+        ] {
+            let data = words(s, TypeId::UNIT, &[Value::unit(), Value::from_bits(bits)]);
+            let items = words(
+                s,
+                TypeId::LIST,
+                &[Value::from_i64(2), Value::from_i64(2), data],
+            );
+            project(s, items);
+            s.set_pc(0);
+            compare(s, steps);
+            assert_eq!(s.get_reg(Reg(4)).bits(), items.bits());
+            assert_eq!(s.get_reg(Reg(6)).bits(), items.bits());
+            for r in [10, 11] {
+                assert_eq!(s.get_reg(Reg(r)).bits(), bits);
+            }
+            let mut at = s.pc() as usize;
+            assert!(matches!(
+                decode_instruction(&s.module.bytecode, &mut at),
+                Ok(I::BinaryF {
+                    a: Reg(10),
+                    b: Reg(11),
+                    ..
+                })
+            ));
+        }
+    }
+}
+
+#[test]
+fn a_projected_visit_cannot_reuse_a_reference_to_its_own_output_or_a_stale_caller() {
+    let mut vm = frame(&field_reads(false));
+    let s = &mut vm.state;
+    let items = s.get_reg(Reg(0));
+    let record = project(s, items);
+    s.call_stack.push_frame(ID, SLOTS, 0, Reg(0)).unwrap();
+    s.registers.push_frame(SLOTS);
+    validate_frame_parameter_convention(s).unwrap();
+    let borrowed = Value::cbgr_regref(0, s.registers.get_generation(0), false);
+    s.set_reg(Reg(0), borrowed);
+    s.set_reg(Reg(2), Value::from_i64(1));
+    compare(s, 4);
+    s.set_pc(0);
+    s.registers.bump_generation(0);
+    s.registers.set_absolute(0, record);
+    refused(s);
+    // The first GetE would change the receiver of the second GetF.
+    let alias = s.reg_base() + 10;
+    s.set_reg(Reg(10), record);
+    s.set_reg(
+        Reg(0),
+        Value::cbgr_regref(alias, s.registers.get_generation(alias), true),
+    );
+    refused(s);
+    ordinary(s).unwrap();
+    ordinary(s).unwrap();
+    assert_eq!(s.get_reg(Reg(10)).try_as_f64(), Some(11.0));
+    assert!(matches!(ordinary(s), Err(InterpreterError::NullPointer)));
+}
+
+#[test]
+fn projected_misses_preserve_first_fault_and_all_observation_boundaries() {
+    let mut vm = frame(&field_reads(true));
+    let s = &mut vm.state;
+    let items = s.get_reg(Reg(0));
+    let record = project(s, items);
+    compare(s, 10);
+    s.set_pc(0);
+    s.global_instruction_count = 1;
+    for limit in 1..10 {
+        s.config.max_instructions = limit;
+        refused(s);
+    }
+    s.config.max_instructions = 10;
+    compare(s, 10);
+    s.set_pc(0);
+    s.config.max_instructions = 0;
+    for count in 247..=255 {
+        s.global_instruction_count = count;
+        refused(s);
+    }
+    s.global_instruction_count = 1;
+    s.config.count_instructions = true;
+    refused(s);
+    s.config.count_instructions = false;
+    s.grad_recording = true;
+    refused(s);
+    s.grad_recording = false;
+    s.call_stack.current_mut().unwrap().operand_end = 8;
+    refused(s);
+    s.call_stack.current_mut().unwrap().operand_end = u32::MAX;
+    let mutable = record.as_ptr::<u8>() as usize;
+    s.cbgr_mutable_ptrs.insert(mutable);
+    refused(s);
+    s.cbgr_mutable_ptrs.remove(&mutable);
+    let shared = words(s, TypeId::SHARED, &[Value::unit(), items]);
+    project(s, shared);
+    refused(s);
+    let raw = words(
+        s,
+        TypeId::LIST,
+        &[Value::from_i64(1), Value::from_i64(1), Value::from_i64(8)],
+    );
+    project(s, raw);
+    refused(s);
+    s.set_reg(Reg(0), record);
+    s.set_reg(Reg(2), Value::from_i64(3));
+    refused(s);
+    for _ in 0..4 {
+        ordinary(s).unwrap();
+    }
+    assert_eq!(s.get_reg(Reg(4)).bits(), items.bits());
+    assert!(matches!(
+        ordinary(s),
+        Err(InterpreterError::IndexOutOfBounds {
+            index: 3,
+            length: 3
+        })
+    ));
+    s.set_pc(0);
+    s.set_reg(Reg(2), Value::from_i64(1));
+    compare(s, 10);
+    s.set_pc(0);
+    s.module = frame(&field_reads(true)).state.module.clone();
+    refused(s);
+}
+
+#[test]
+fn changed_field_index_or_version_and_intervening_effects_are_not_repeated_reads() {
+    let original = field_reads(true);
+    for (at, replacement) in [
+        (
+            5,
+            I::GetF {
+                dst: Reg(6),
+                obj: Reg(0),
+                field_idx: 0,
+            },
+        ),
+        (
+            5,
+            I::GetF {
+                dst: Reg(6),
+                obj: Reg(1),
+                field_idx: 1,
+            },
+        ),
+        (
+            6,
+            I::LoadI {
+                dst: Reg(7),
+                value: 3,
+            },
+        ),
+        (
+            7,
+            I::BinaryI {
+                op: BinaryIntOp::Mul,
+                dst: Reg(11),
+                a: Reg(2),
+                b: Reg(7),
+            },
+        ),
+        (
+            7,
+            I::LoadI {
+                dst: Reg(6),
+                value: 1,
+            },
+        ),
+        (
+            4,
+            I::GetE {
+                dst: Reg(0),
+                arr: Reg(4),
+                idx: Reg(5),
+            },
+        ),
+        (
+            4,
+            I::GetE {
+                dst: Reg(2),
+                arr: Reg(4),
+                idx: Reg(5),
+            },
+        ),
+        (
+            9,
+            I::GetE {
+                dst: Reg(11),
+                arr: Reg(4),
+                idx: Reg(7),
+            },
+        ),
+        (
+            6,
+            I::SetE {
+                arr: Reg(6),
+                idx: Reg(2),
+                value: Reg(10),
+            },
+        ),
+    ] {
+        let mut sequence = original.clone();
+        sequence[at] = replacement;
+        let mut bytes = Default::default();
+        encode_instructions_with_fixup(&sequence, &mut bytes);
+        assert!(prepare(&bytes, 0, SLOTS).is_none(), "accepted {sequence:?}");
+    }
+}
+
+#[test]
+fn projected_reads_charge_a_completed_prefix_but_never_assume_one_on_a_side_entry() {
+    let mut sequence = field_reads(false);
+    sequence.insert(
+        0,
+        I::Mov {
+            dst: Reg(2),
+            src: Reg(3),
+        },
+    );
+    sequence.insert(
+        0,
+        I::JmpIf {
+            cond: Reg(19),
+            offset: 4,
+        },
+    );
+    let mut vm = frame(&sequence);
+    let s = &mut vm.state;
+    let items = s.get_reg(Reg(0));
+    project(s, items);
+    s.set_reg(Reg(19), Value::from_bool(false));
+    ordinary(s).unwrap();
+    compare(s, 5);
+    assert_eq!(s.get_reg(Reg(10)).try_as_f64(), Some(10.));
+    s.set_reg(Reg(19), Value::from_bool(true));
+    s.set_pc(0);
+    s.set_reg(Reg(2), Value::from_i64(2));
+    s.set_reg(Reg(10), Value::from_f64(-7.));
+    ordinary(s).unwrap();
+    refused(s);
+    ordinary(s).unwrap();
+    ordinary(s).unwrap();
+    assert_eq!(s.get_reg(Reg(10)).try_as_f64(), Some(-7.));
+    assert_eq!(s.get_reg(Reg(11)).try_as_f64(), Some(12.));
+}
+
+#[test]
+fn hessian_recording_retains_both_dependencies_on_the_same_element() {
+    use crate::interpreter::dispatch_table::handlers::list_storage;
+    let mut vm = frame(&field_reads(false));
+    let s = &mut vm.state;
+    let items = s.get_reg(Reg(0));
+    project(s, items);
+    compare(s, 4);
+    s.set_pc(0);
+    list_storage::begin_hessian(s, items).unwrap();
+    refused(s);
+    let coordinate = s.grad_tape.current_scope().unwrap().wrt[1];
+    for _ in 0..4 {
+        ordinary(s).unwrap();
+    }
+    for dst in [10, 11] {
+        assert_eq!(
+            s.grad_reg_nodes.get(&dst),
+            Some(&(coordinate, 11_f64.to_bits()))
+        );
+    }
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn a_source_field_pair_keeps_both_reads_in_the_image_and_instrumented_dispatch() {
+    use crate::codegen::{CodegenConfig, VbcCodegen};
+    let source = r#"
+        type Samples is { items: [Float; 3] };
+        fn square(row: &Samples, i: Int) -> Float { row.items[i] * row.items[i] }
+        fn probe() -> Float {
+            let row = Samples { items: [1.25, 2.5, 4.0] };
+            square(&row, 1)
+        }
+    "#;
+    let ast = verum_fast_parser::Parser::new(source)
+        .parse_module()
+        .unwrap();
+    let module = VbcCodegen::with_config(CodegenConfig::new("read_pair"))
+        .compile_module(&ast)
+        .unwrap();
+    let named = |suffix: &str| {
+        module
+            .functions
+            .iter()
+            .find(|f| {
+                module
+                    .get_string(f.name)
+                    .is_some_and(|name| name.ends_with(suffix))
+            })
+            .unwrap()
+    };
+    let f = named(".square");
+    let start = f.bytecode_offset as usize;
+    let code = &module.bytecode[start..start + f.bytecode_length as usize];
+    let mut pc = 0;
+    let mut pairs = 0;
+    while pc < code.len() {
+        let start = pc;
+        if matches!(decode_instruction(code, &mut pc).unwrap(), I::GetF { .. })
+            && super::field_candidate(code, start)
+            && let Some(plan) = prepare(code, start, f.register_count)
+        {
+            assert_eq!(plan.steps, 4);
+            pairs += 1;
+        }
+    }
+    assert_eq!(pairs, 1);
+    let bytes = serialize_module(&module).unwrap();
+    let run = |count_instructions| {
+        let mut vm = InterpreterImage::decode(&bytes)
+            .unwrap()
+            .instantiate(InterpreterConfig {
+                count_instructions,
+                ..InterpreterConfig::default()
+            })
+            .unwrap();
+        let result = vm.execute_function(named(".probe").id).unwrap();
+        assert_eq!(result.try_as_f64(), Some(6.25));
+        vm.state.global_instruction_count
+    };
+    assert_eq!(run(false), run(true));
+}

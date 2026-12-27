@@ -76,6 +76,16 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
             break;
         };
         match op {
+            Opcode::GetF => {
+                // A short-wire admission hint only. The region decoder still
+                // checks every operand and the actual successor boundaries.
+                if indexed_reads::field_candidate(code, cursor)
+                    && indexed_reads::run(state, code, cursor, completed)
+                {
+                    return true;
+                }
+                break;
+            }
             Opcode::Mov => {
                 let Some(&[dst, src]) = code.get(next..next + 2) else {
                     break;

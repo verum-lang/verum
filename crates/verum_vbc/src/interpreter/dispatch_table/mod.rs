@@ -1622,6 +1622,7 @@ fn dispatch_until_return_inner(
             let opcode_byte = cached_bc[pc];
             if scalar_runs
                 && (opcode_byte == crate::instruction::Opcode::Mov as u8
+                    || opcode_byte == crate::instruction::Opcode::GetF as u8
                     || opcode_byte == crate::instruction::Opcode::LoadI as u8
                     || opcode_byte == crate::instruction::Opcode::Extended as u8)
                 && (entry_depth == 0 || state.call_stack.depth() > entry_depth)
