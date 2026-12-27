@@ -2,7 +2,7 @@
 
 The comparison uses GST revision `279c56f8a410b6dffebd0e93d9bed243ab52bd25ad6cda011e131b0407010608`,
 `canon/stationary-state/ru.md` and `goal:stationary-state:t96-coherence`.
-The V4 regression covers two conditional inferences and one finite countermodel.
+The V4 regression covers three conditional inferences and one finite countermodel.
 The matrix proof and the correspondence with the Lean definitions remain open in Verum.
 
 ## Domain and hypotheses
@@ -37,10 +37,10 @@ $g=\operatorname{tr}(AY)-\operatorname{tr}(AA)$.
 | uniform_stationary | Special field at $U$, $a=0$ or $Y=U$ | Stationary. For a general field the baseline must also vanish at $U$. Matrix step open. |
 | t96_purity | Normalization, Hermitian $A$, $A\ne U$ | $\operatorname{tr}(AA)-u=E(e)$ for $e=\VertA-U\Vert_{\rm HS}^2>0$. Independent of stationarity. Open. |
 | t96_feedback | Full pointwise stationarity, $A\ne U$, zero baseline at this point implies $A=U$, $a=0$ or $a>0$ | $a>0$ and $Y\ne A$. Conditional source proof below. |
-| diagonal_uniform, coherence_positive | Normalization, special balance, connected $H$, diagonal $A$ implies diagonal $Y$ | A diagonal solution equals $U$ by propagation along edges. Hence $A\ne U$ implies $q>0$. Open. |
+| diagonal_uniform, coherence_positive | Normalization, special balance, connected $H$, diagonal $A$ implies diagonal $Y$ | A diagonal solution equals $U$ by propagation along edges. Hence $A\ne U$ implies $q>0$. Conditional derivation below. |
 | trace_balance | Special balance, Hermitian $A$ | $E(\alpha q)=E(a)g$ by trace cyclicity and the off-diagonal square norm. Open. |
 | baseline_unique | Normalization, Hermitian $A$, connected $H$, $\alpha>0$, vanishing baseline | $A=U$ independently of the self-model. Open. |
-| t96_coherence | Normalization, Hermitian $A$, special balance, connected $H$, $\alpha>0$, $a=0$ or $a>0$, diagonal preservation at $A$, $A\ne U$ | $a>0,\ Y\ne A,\ q>0,\ g=E(e)$ for some $e>0$. Only extraction of the positive witness from balance and positivity is checked below. |
+| t96_coherence | Normalization, Hermitian $A$, special balance, connected $H$, $\alpha>0$, $a=0$ or $a>0$, diagonal preservation at $A$, $A\ne U$ | $a>0,\ Y\ne A,\ q>0,\ g=E(e)$ for some $e>0$. The coherence and positive witness steps have separate conditional proofs. Their full matrix instantiation remains open. |
 
 The direct connected argument derives baseline uniqueness. The general feedback
 argument consumes it. GST's four named premises thus serve different proof
@@ -49,11 +49,28 @@ equilibrium of the full field.
 
 ## Verum evidence
 
-Run `cargo test --locked -j1 -p verum_source_proof --test gst_analysis -- --test-threads=1`
+Run `cargo test --locked -j1 -p verum_source_proof --test gst_analysis --test gst_analysis_boundary -- --test-threads=1`
 in a session-private Cargo target. The source tests live under
 `crates/verum_source_proof/tests/gst_analysis/`. The harness validates the
 worker report against the input, reassembles the closed Pi type and replays
 the judgment through `verum-native/1`.
+
+The additional [connected_coherence](../../crates/verum_source_proof/tests/gst_analysis_boundary.rs)
+lemma assumes the off-diagonal balance already expanded for diagonal $A$.
+If $A$ is diagonal, preservation gives diagonal $Y$. All off-diagonal
+feedback terms vanish. Cancelling $J$ and the nonzero edge weight leaves
+$A_{jj}=A_{ii}$. Directed reachability propagates this equality from an
+arbitrary starting index $r$ to every index. The common product
+$A_{rr}u$ can now be summed as either $A_{rr}\sum_i u$ or
+$u\sum_i A_{ii}$. The two unit totals imply $A_{rr}=u$. Recognition
+of the uniform matrix contradicts $A\ne U$. The explicit norm dichotomy
+then gives $q>0$. This argument requires neither a positive feedback rate
+nor a uniqueness hypothesis for the baseline.
+
+Controls weaken connectivity, change a cancellation condition, break
+diagonal preservation, alter the edge difference, duplicate either trace
+or move nonuniformity to $Y$. Reusing the proof at the alternative
+conclusion that $A$ is diagonal also fails native replay.
 
 * `feedback.vr` uses `verum-source-pi-id/1` with dependent pairs
   (T6259, `d82369809`). The earlier GST replay pin predates that extension.
@@ -106,8 +123,8 @@ The recorded axiom list is empty for `t96_feedback` and contains
 `propext` and `Quot.sound` for the other five targets of that job.
 This is provenance from GST, independent of the Verum regression.
 
-The first missing links are finite sums and extensional matrix equality,
-edge propagation, cyclic trace and the squared-norm expansion. Concrete
+The first missing links are concrete finite sums, extensional matrix equality,
+the diagonal commutator expansion, cyclic trace and the squared-norm dichotomy. Concrete
 real and complex instances, their order laws and a checked correspondence
 between the two formalizations remain separate obligations. No numerical
 error bound or dynamical convergence follows from these tests.
