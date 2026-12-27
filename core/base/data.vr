@@ -59,11 +59,11 @@ public type Data is
 
 /// Error type for Data operations
 public type DataError is
-    | TypeMismatch { expected: Text, actual: Text }
-    | KeyNotFound { key: Text }
-    | IndexOutOfBounds { index: Int, length: Int }
-    | ParseError { message: Text }
-    | InvalidCast { from: Text, to: Text };
+    | TypeMismatch { public expected: Text, public actual: Text }
+    | KeyNotFound { public key: Text }
+    | IndexOutOfBounds { public index: Int, public length: Int }
+    | ParseError { public message: Text }
+    | InvalidCast { public from: Text, public to: Text };
 
 implement Debug for DataError {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
@@ -123,47 +123,47 @@ implement Data {
     // =========================================================================
 
     /// Create null Data value
-    fn null() -> Data {
+    public fn null() -> Data {
         Data.Null
     }
 
     /// Create Data from bool
-    fn from_bool(value: Bool) -> Data {
+    public fn from_bool(value: Bool) -> Data {
         Data.Bool(value)
     }
 
     /// Create Data from integer
-    fn from_int(value: Int) -> Data {
+    public fn from_int(value: Int) -> Data {
         Data.Int(value)
     }
 
     /// Create Data from float
-    fn from_float(value: Float) -> Data {
+    public fn from_float(value: Float) -> Data {
         Data.Float(value)
     }
 
     /// Create Data from text
-    fn from_text(value: Text) -> Data {
+    public fn from_text(value: Text) -> Data {
         Data.Text(value)
     }
 
     /// Create Data from list
-    fn from_array(value: List<Data>) -> Data {
+    public fn from_array(value: List<Data>) -> Data {
         Data.Array(value)
     }
 
     /// Create Data from map
-    fn from_object(value: Map<Text, Data>) -> Data {
+    public fn from_object(value: Map<Text, Data>) -> Data {
         Data.Object(value)
     }
 
     /// Create empty object
-    fn empty_object() -> Data {
+    public fn empty_object() -> Data {
         Data.Object(Map.new())
     }
 
     /// Create empty array
-    fn empty_array() -> Data {
+    public fn empty_array() -> Data {
         Data.Array(List.new())
     }
 
@@ -172,7 +172,7 @@ implement Data {
     // =========================================================================
 
     /// Returns true if this is Null
-    fn is_null(&self) -> Bool {
+    public fn is_null(&self) -> Bool {
         match self {
             Data.Null => true,
             _ => false,
@@ -180,7 +180,7 @@ implement Data {
     }
 
     /// Returns true if this is a boolean
-    fn is_bool(&self) -> Bool {
+    public fn is_bool(&self) -> Bool {
         match self {
             Data.Bool(_) => true,
             _ => false,
@@ -188,7 +188,7 @@ implement Data {
     }
 
     /// Returns true if this is an integer
-    fn is_int(&self) -> Bool {
+    public fn is_int(&self) -> Bool {
         match self {
             Data.Int(_) => true,
             _ => false,
@@ -196,7 +196,7 @@ implement Data {
     }
 
     /// Returns true if this is a float
-    fn is_float(&self) -> Bool {
+    public fn is_float(&self) -> Bool {
         match self {
             Data.Float(_) => true,
             _ => false,
@@ -204,7 +204,7 @@ implement Data {
     }
 
     /// Returns true if this is numeric (int or float)
-    fn is_number(&self) -> Bool {
+    public fn is_number(&self) -> Bool {
         match self {
             Data.Int(_) | Data.Float(_) => true,
             _ => false,
@@ -212,7 +212,7 @@ implement Data {
     }
 
     /// Returns true if this is text
-    fn is_text(&self) -> Bool {
+    public fn is_text(&self) -> Bool {
         match self {
             Data.Text(_) => true,
             _ => false,
@@ -220,7 +220,7 @@ implement Data {
     }
 
     /// Returns true if this is an array
-    fn is_array(&self) -> Bool {
+    public fn is_array(&self) -> Bool {
         match self {
             Data.Array(_) => true,
             _ => false,
@@ -228,7 +228,7 @@ implement Data {
     }
 
     /// Returns true if this is an object
-    fn is_object(&self) -> Bool {
+    public fn is_object(&self) -> Bool {
         match self {
             Data.Object(_) => true,
             _ => false,
@@ -240,7 +240,7 @@ implement Data {
     // =========================================================================
 
     /// Extract boolean value, returns Maybe.None if not a Bool
-    fn as_bool(&self) -> Maybe<Bool> {
+    public fn as_bool(&self) -> Maybe<Bool> {
         match self {
             Data.Bool(b) => Maybe.Some(*b),
             _ => Maybe.None,
@@ -248,7 +248,7 @@ implement Data {
     }
 
     /// Extract integer value, returns Maybe.None if not an Int
-    fn as_int(&self) -> Maybe<Int> {
+    public fn as_int(&self) -> Maybe<Int> {
         match self {
             Data.Int(i) => Maybe.Some(*i),
             _ => Maybe.None,
@@ -256,7 +256,7 @@ implement Data {
     }
 
     /// Extract float value, returns Maybe.None if not a Float
-    fn as_float(&self) -> Maybe<Float> {
+    public fn as_float(&self) -> Maybe<Float> {
         match self {
             Data.Float(f) => Maybe.Some(*f),
             Data.Int(i) => Maybe.Some(*i as Float),  // Int coerces to Float
@@ -265,7 +265,7 @@ implement Data {
     }
 
     /// Extract text value, returns Maybe.None if not Text
-    fn as_text(&self) -> Maybe<Text> {
+    public fn as_text(&self) -> Maybe<Text> {
         match self {
             Data.Text(ref s) => Maybe.Some(s.clone()),
             _ => Maybe.None,
@@ -273,7 +273,7 @@ implement Data {
     }
 
     /// Extract array reference, returns Maybe.None if not Array
-    fn as_array(&self) -> Maybe<&List<Data>> {
+    public fn as_array(&self) -> Maybe<&List<Data>> {
         match self {
             Data.Array(ref arr) => Maybe.Some(arr),
             _ => Maybe.None,
@@ -281,7 +281,7 @@ implement Data {
     }
 
     /// Extract mutable array reference
-    fn as_array_mut(&mut self) -> Maybe<&mut List<Data>> {
+    public fn as_array_mut(&mut self) -> Maybe<&mut List<Data>> {
         match self {
             Data.Array(ref mut arr) => Maybe.Some(arr),
             _ => Maybe.None,
@@ -289,7 +289,7 @@ implement Data {
     }
 
     /// Extract object reference, returns Maybe.None if not Object
-    fn as_object(&self) -> Maybe<&Map<Text, Data>> {
+    public fn as_object(&self) -> Maybe<&Map<Text, Data>> {
         match self {
             Data.Object(ref obj) => Maybe.Some(obj),
             _ => Maybe.None,
@@ -297,7 +297,7 @@ implement Data {
     }
 
     /// Extract mutable object reference
-    fn as_object_mut(&mut self) -> Maybe<&mut Map<Text, Data>> {
+    public fn as_object_mut(&mut self) -> Maybe<&mut Map<Text, Data>> {
         match self {
             Data.Object(ref mut obj) => Maybe.Some(obj),
             _ => Maybe.None,
@@ -325,7 +325,7 @@ implement Data {
     }
 
     /// Check if object contains key
-    fn contains_key(&self, key: Text) -> Bool {
+    public fn contains_key(&self, key: Text) -> Bool {
         match self {
             Data.Object(ref obj) => obj.contains_key(&key),
             _ => false,
@@ -333,7 +333,7 @@ implement Data {
     }
 
     /// Set field in object (returns error if not an object)
-    fn set(&mut self, key: Text, value: Data) -> Result<(), DataError> {
+    public fn set(&mut self, key: Text, value: Data) -> Result<(), DataError> {
         match self {
             Data.Object(ref mut obj) => {
                 obj.insert(key, value);
@@ -347,7 +347,7 @@ implement Data {
     }
 
     /// Remove field from object
-    fn remove(&mut self, key: Text) -> Maybe<Data> {
+    public fn remove(&mut self, key: Text) -> Maybe<Data> {
         match self {
             Data.Object(ref mut obj) => obj.remove(&key),
             _ => Maybe.None,
@@ -381,7 +381,7 @@ implement Data {
     }
 
     /// Push element to array (returns error if not array)
-    fn push(&mut self, value: Data) -> Result<(), DataError> {
+    public fn push(&mut self, value: Data) -> Result<(), DataError> {
         match self {
             Data.Array(ref mut arr) => {
                 arr.push(value);
@@ -395,7 +395,7 @@ implement Data {
     }
 
     /// Pop element from array
-    fn pop(&mut self) -> Maybe<Data> {
+    public fn pop(&mut self) -> Maybe<Data> {
         match self {
             Data.Array(ref mut arr) => arr.pop(),
             _ => Maybe.None,
@@ -403,7 +403,7 @@ implement Data {
     }
 
     /// Get array length, returns 0 if not array
-    fn len(&self) -> Int {
+    public fn len(&self) -> Int {
         match self {
             Data.Array(ref arr) => arr.len() as Int,
             Data.Object(ref obj) => obj.len() as Int,
@@ -413,7 +413,7 @@ implement Data {
     }
 
     /// Check if empty (array, object, or text)
-    fn is_empty(&self) -> Bool {
+    public fn is_empty(&self) -> Bool {
         self.len() == 0
     }
 
@@ -422,7 +422,7 @@ implement Data {
     // =========================================================================
 
     /// Get the type name as a string
-    fn type_name(&self) -> Text {
+    public fn type_name(&self) -> Text {
         match self {
             Data.Null => "Null".to_text(),
             Data.Bool(_) => "Bool".to_text(),
@@ -440,7 +440,7 @@ implement Data {
 
     /// Access nested field using dot notation path
     /// Example: data.path("user.profile.name")
-    fn path(&self, path: Text) -> Maybe<&Data> {
+    public fn path(&self, path: Text) -> Maybe<&Data> {
         let parts = path.split(".");
         let mut current = self;
 
@@ -545,7 +545,7 @@ implement Data {
     }
 
     /// Try to convert to a specific numeric type
-    fn to_number(&self) -> Maybe<Float> {
+    public fn to_number(&self) -> Maybe<Float> {
         match self {
             Data.Int(i) => Maybe.Some(*i as Float),
             Data.Float(f) => Maybe.Some(*f),
