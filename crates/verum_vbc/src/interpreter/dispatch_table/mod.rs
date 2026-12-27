@@ -1474,6 +1474,22 @@ fn handle_dispatch_error(
     })
 }
 
+// Index the byte directly so that adding a family of eligible opcodes
+// doesn't add a sequence of comparisons to every ordinary dispatch.
+static SCALAR_START: [bool; 256] = {
+    use crate::instruction::Opcode;
+    let mut eligible = [false; 256];
+    eligible[Opcode::Mov as usize] = true;
+    eligible[Opcode::GetF as usize] = true;
+    eligible[Opcode::LoadI as usize] = true;
+    eligible[Opcode::Extended as usize] = true;
+    eligible[Opcode::AddF as usize] = true;
+    eligible[Opcode::SubF as usize] = true;
+    eligible[Opcode::MulF as usize] = true;
+    eligible[Opcode::DivF as usize] = true;
+    eligible
+};
+
 /// The mask also bounds speculative runs between cancellation and deadline polls.
 const POLL_MASK: u64 = 0xff;
 
@@ -1621,10 +1637,7 @@ fn dispatch_until_return_inner(
             // an observable return to an outer dispatcher or a pending yield.
             let opcode_byte = cached_bc[pc];
             if scalar_runs
-                && (opcode_byte == crate::instruction::Opcode::Mov as u8
-                    || opcode_byte == crate::instruction::Opcode::GetF as u8
-                    || opcode_byte == crate::instruction::Opcode::LoadI as u8
-                    || opcode_byte == crate::instruction::Opcode::Extended as u8)
+                && SCALAR_START[opcode_byte as usize]
                 && (entry_depth == 0 || state.call_stack.depth() > entry_depth)
                 && !(state.task_may_suspend && state.turn_yielded)
                 && handlers::scalar_run::run(state, cached_bc, pc)

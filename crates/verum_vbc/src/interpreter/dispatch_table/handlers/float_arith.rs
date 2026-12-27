@@ -9,76 +9,92 @@ use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
 use super::arith_helpers::{fast_as_f64, resolve_arith_value};
 use super::bytecode_io::*;
+use crate::instruction::Opcode;
 use crate::value::Value;
+use verum_common::Maybe;
 
 // ============================================================================
 // Handler Implementations - Float Arithmetic
 // ============================================================================
 
 #[inline(always)]
+fn direct_operand(raw: Value) -> Maybe<f64> {
+    if raw.is_float() && !raw.is_nan_float() {
+        Some(f64::from_bits(raw.to_bits()))
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
 fn float_operand(state: &InterpreterState, reg: crate::instruction::Reg) -> InterpreterResult<f64> {
     let raw = state.get_reg(reg);
-    if raw.is_float() && !raw.is_nan_float() {
-        Ok(f64::from_bits(raw.to_bits()))
-    } else {
-        Ok(fast_as_f64(resolve_arith_value(state, raw)?))
+    if let Some(value) = direct_operand(raw) {
+        return Ok(value);
     }
+    Ok(fast_as_f64(resolve_arith_value(state, raw)?))
+}
+
+// Keep the operation and the matching tape event together. Every individual
+// VBC result, including an intermediate NaN, crosses Value::from_f64.
+#[inline(always)]
+fn binary(op: Opcode, a: f64, b: f64) -> Maybe<(f64, TapeOp)> {
+    Some(match op {
+        Opcode::AddF => (a + b, TapeOp::Add),
+        Opcode::SubF => (a - b, TapeOp::Sub),
+        Opcode::MulF => (a * b, TapeOp::Mul),
+        Opcode::DivF => (a / b, TapeOp::Div),
+        _ => return None,
+    })
+}
+
+#[inline(always)]
+pub(super) fn direct_binary(op: Opcode, a: Value, b: Value) -> Maybe<Value> {
+    let (result, _) = binary(op, direct_operand(a)?, direct_operand(b)?)?;
+    Some(Value::from_f64(result))
+}
+
+#[inline(always)]
+fn handle_binary(
+    state: &mut InterpreterState,
+    op: Opcode,
+) -> InterpreterResult<DispatchResult> {
+    let (dst, a, b) = read_reg3(state)?;
+    let av = float_operand(state, a)?;
+    let bv = float_operand(state, b)?;
+    let (result, tape) = binary(op, av, bv).ok_or_else(|| InterpreterError::InvalidOpcode {
+        opcode: op as u8,
+        pc: state.pc() as usize,
+    })?;
+    state.set_reg(dst, Value::from_f64(result));
+    if state.grad_recording {
+        record_binop(state, tape, dst, a, b, av, bv, result);
+    }
+    Ok(DispatchResult::Continue)
 }
 
 pub(in super::super) fn handle_addf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let (dst, a, b) = read_reg3(state)?;
-    let av = float_operand(state, a)?;
-    let bv = float_operand(state, b)?;
-    let result = av + bv;
-    state.set_reg(dst, Value::from_f64(result));
-    if state.grad_recording {
-        record_binop(state, TapeOp::Add, dst, a, b, av, bv, result);
-    }
-    Ok(DispatchResult::Continue)
+    handle_binary(state, Opcode::AddF)
 }
 
 pub(in super::super) fn handle_subf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let (dst, a, b) = read_reg3(state)?;
-    let av = float_operand(state, a)?;
-    let bv = float_operand(state, b)?;
-    let result = av - bv;
-    state.set_reg(dst, Value::from_f64(result));
-    if state.grad_recording {
-        record_binop(state, TapeOp::Sub, dst, a, b, av, bv, result);
-    }
-    Ok(DispatchResult::Continue)
+    handle_binary(state, Opcode::SubF)
 }
 
 pub(in super::super) fn handle_mulf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let (dst, a, b) = read_reg3(state)?;
-    let av = float_operand(state, a)?;
-    let bv = float_operand(state, b)?;
-    let result = av * bv;
-    state.set_reg(dst, Value::from_f64(result));
-    if state.grad_recording {
-        record_binop(state, TapeOp::Mul, dst, a, b, av, bv, result);
-    }
-    Ok(DispatchResult::Continue)
+    handle_binary(state, Opcode::MulF)
 }
 
 pub(in super::super) fn handle_divf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let (dst, a, b) = read_reg3(state)?;
-    let av = float_operand(state, a)?;
-    let bv = float_operand(state, b)?;
-    let result = av / bv;
-    state.set_reg(dst, Value::from_f64(result));
-    if state.grad_recording {
-        record_binop(state, TapeOp::Div, dst, a, b, av, bv, result);
-    }
-    Ok(DispatchResult::Continue)
+    handle_binary(state, Opcode::DivF)
 }
 
 // ============================================================================

@@ -5,7 +5,7 @@
 //! A branch may end a window. Its successor always re-enters dispatch.
 //! Never enter a call, destructor or other reentrant operation here.
 use super::super::{InterpreterState, POLL_MASK};
-use super::{arith_helpers::inline_int_i64, cbgr, copy_typed, data_movement};
+use super::{arith_helpers::inline_int_i64, cbgr, copy_typed, data_movement, float_arith};
 use crate::encoding;
 use crate::instruction::{ExtendedSubOpcode, Opcode, Reg};
 use crate::types::{TypeId, TypeRef};
@@ -128,6 +128,32 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
                     break;
                 }
                 let Some(value) = binary(
+                    op,
+                    state.get_reg(Reg(a.into())),
+                    state.get_reg(Reg(b.into())),
+                ) else {
+                    break;
+                };
+                state.set_reg(Reg(dst.into()), value);
+                next += 3;
+            }
+            Opcode::AddF | Opcode::SubF | Opcode::MulF | Opcode::DivF => {
+                if state.grad_recording
+                    || state.scalar_recording.is_some()
+                    || state.hessian_input.is_some()
+                    || !state.registers.direct_access()
+                {
+                    break;
+                }
+                let Some(&[dst, a, b]) = code.get(next..next + 3) else {
+                    break;
+                };
+                if (dst | a | b) >= 128 || u16::from(dst.max(a).max(b)) >= slots {
+                    break;
+                }
+                // The destination may alias either input. Publish every
+                // rounded value before the next instruction can observe it.
+                let Some(value) = float_arith::direct_binary(
                     op,
                     state.get_reg(Reg(a.into())),
                     state.get_reg(Reg(b.into())),

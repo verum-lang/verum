@@ -4,7 +4,7 @@ use super::{InterpreterState, Opcode, Reg, Value, run};
 use crate::{
     FunctionId, Instruction, TypeId, TypeRef, VbcModule,
     bytecode::encode_instructions_with_fixup,
-    instruction::{BinaryIntOp, CompareOp},
+    instruction::{BinaryFloatOp, BinaryIntOp, CompareOp},
     interpreter::{InterpreterError, dispatch_loop_table},
     module::FunctionDescriptor,
 };
@@ -288,6 +288,234 @@ fn backward_branch_in_last_slot_preserves_cancel_before_fuel_and_resume_pc() {
             } if count == limit + 1 && actual == expected_limit));
             assert_eq!((s.pc(), s.global_instruction_count), (pc, limit + 1));
             assert_eq!(s.get_reg(Reg(0)).try_as_i64(), Some(value));
+        }
+    }
+}
+
+fn float(op: BinaryFloatOp, dst: u16, a: u16, b: u16) -> Instruction {
+    Instruction::BinaryF {
+        op,
+        dst: Reg(dst),
+        a: Reg(a),
+        b: Reg(b),
+    }
+}
+
+fn float_frame(code: &[u8], args: &[f64]) -> InterpreterState {
+    let mut state = frame(code, 8);
+    for (slot, &n) in args.iter().enumerate() {
+        state.set_reg(Reg(slot as u16), Value::from_f64(n));
+    }
+    state
+}
+
+// Exercise the actual table handlers without admitting a scalar window.
+fn ordinary_steps(state: &mut InterpreterState, code: &[u8]) {
+    use crate::interpreter::dispatch_table::{DISPATCH_TABLE, DispatchResult};
+    while let Some(&op) = code.get(state.pc() as usize) {
+        state.global_instruction_count += 1;
+        state.set_pc(state.pc() + 1);
+        assert!(matches!(
+            DISPATCH_TABLE[usize::from(op)](state),
+            Ok(DispatchResult::Continue)
+        ));
+    }
+}
+
+#[test]
+fn float_window_rounds_before_subtraction_and_commits_aliases_and_drops() {
+    use BinaryFloatOp::*;
+    let code = wire(&[
+        float(Mul, 0, 0, 1),
+        float(Sub, 2, 0, 2),
+        Instruction::Mov {
+            dst: Reg(3),
+            src: Reg(2),
+        },
+        float(Add, 3, 3, 2),
+        float(Mul, 4, 4, 0),
+        float(Div, 5, 0, 4),
+        Instruction::DropTyped {
+            src: Reg(0),
+            type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        },
+        float(Add, 0, 1, 2),
+    ]);
+    // The product rounds to 1. Contracting the subtraction would give -2^-54.
+    let dx = 1.0 / 134_217_728.0;
+    let args = [1.0 + dx, 1.0 - dx, 1.0, 12.0, -0.0];
+    let mut expected = float_frame(&code, &args);
+    ordinary_steps(&mut expected, &code);
+    let mut s = float_frame(&code, &args);
+    let generation = s.registers.get_generation(0);
+    s.global_instruction_count = 1;
+    assert!(run(&mut s, &code, 0));
+    assert_eq!(
+        (s.pc() as usize, s.global_instruction_count),
+        (code.len(), 8)
+    );
+    for i in 0..8 {
+        assert_eq!(
+            s.get_reg(Reg(i)).to_bits(),
+            expected.get_reg(Reg(i)).to_bits()
+        );
+        assert_eq!(
+            s.registers.get_generation_epoch(u32::from(i)),
+            expected.registers.get_generation_epoch(u32::from(i))
+        );
+    }
+    assert_eq!(s.registers.get_generation(0), generation + 1);
+    assert_eq!(s.get_reg(Reg(2)).to_bits(), 0.0_f64.to_bits());
+    assert_eq!(s.get_reg(Reg(4)).to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(s.get_reg(Reg(5)).to_bits(), f64::NEG_INFINITY.to_bits());
+}
+
+#[test]
+fn float_window_preserves_nan_carriers_subnormals_and_overflow() {
+    use BinaryFloatOp::*;
+    let code = wire(&[
+        float(Add, 2, 0, 1),
+        float(Sub, 3, 0, 1),
+        float(Mul, 4, 0, 1),
+        float(Div, 5, 0, 1),
+    ]);
+    for args in [
+        [f64::from_bits(1), 2.0],
+        [f64::MAX, 2.0],
+        [f64::INFINITY, f64::NEG_INFINITY],
+        [0.0, -0.0],
+        [f64::from_bits(0x7ff0_0000_0000_002a), 1.0],
+    ] {
+        let mut expected = float_frame(&code, &args);
+        ordinary_steps(&mut expected, &code);
+        let mut s = float_frame(&code, &args);
+        s.global_instruction_count = 1;
+        assert!(run(&mut s, &code, 0));
+        assert_eq!(
+            (s.pc() as usize, s.global_instruction_count),
+            (code.len(), 4)
+        );
+        for i in 2..6 {
+            assert_eq!(
+                s.get_reg(Reg(i)).to_bits(),
+                expected.get_reg(Reg(i)).to_bits()
+            );
+        }
+    }
+}
+
+#[test]
+fn float_window_defers_conversions_and_borrows_at_the_first_unconsumed_pc() {
+    let code = wire(&[
+        float(BinaryFloatOp::Add, 0, 0, 1),
+        float(BinaryFloatOp::Mul, 3, 0, 2),
+    ]);
+    let nan = Value::from_f64(f64::from_bits(0x7ff8_0000_0000_002a));
+    assert!(nan.is_nan_float());
+    for value in [Some(nan), Some(Value::from_i64(4)), None] {
+        let make = || {
+            let mut s = float_frame(&code, &[2.0, 3.0, 0.0, -1.0]);
+            let value = value
+                .unwrap_or_else(|| Value::cbgr_regref(0, s.registers.get_generation(0), false));
+            s.set_reg(Reg(2), value);
+            s
+        };
+        let mut expected = make();
+        ordinary_steps(&mut expected, &code);
+        let mut s = make();
+        s.global_instruction_count = 1;
+        assert!(run(&mut s, &code, 0));
+        assert_eq!((s.pc(), s.global_instruction_count), (4, 1));
+        assert_eq!(s.get_reg(Reg(0)).as_f64(), 5.0);
+        assert_eq!(s.get_reg(Reg(3)).as_f64(), -1.0);
+        ordinary_steps(&mut s, &code);
+        assert_eq!(
+            s.get_reg(Reg(3)).to_bits(),
+            expected.get_reg(Reg(3)).to_bits()
+        );
+    }
+}
+
+#[test]
+fn float_window_defers_to_reverse_recording_and_preserves_pullback() {
+    use crate::interpreter::{
+        autodiff::GradMode,
+        autodiff_record::{begin_recording, finish_recording},
+    };
+    use BinaryFloatOp::*;
+    let code = wire(&[
+        float(Mul, 2, 0, 1),
+        float(Add, 3, 2, 0),
+        float(Sub, 4, 3, 1),
+        float(Div, 5, 4, 1),
+    ]);
+    let mut s = float_frame(&code, &[2.0, 4.0]);
+    begin_recording(&mut s, 17, GradMode::Reverse, &[Reg(0), Reg(1)]).unwrap();
+    s.global_instruction_count = 1;
+    assert!(!run(&mut s, &code, 0));
+    assert_eq!((s.pc(), s.global_instruction_count), (0, 1));
+    assert!(s.get_reg(Reg(2)).is_unit());
+    s.global_instruction_count = 0;
+    ordinary_steps(&mut s, &code);
+    let handle = finish_recording(&mut s, 17, Reg(5), 2).unwrap();
+    assert_eq!(s.get_reg(Reg(5)).as_f64(), 1.5);
+    assert_eq!(
+        s.grad_tape.run_pullback(handle, 1.0).unwrap(),
+        [1.25, -0.125]
+    );
+}
+
+#[test]
+fn float_window_preserves_projection_fault_and_partial_operand_pc() {
+    let code = wire(&[
+        float(BinaryFloatOp::Mul, 0, 0, 1),
+        float(BinaryFloatOp::Add, 3, 0, 2),
+    ]);
+    for end in 5..=8 {
+        let execute = |counted| {
+            let mut s = float_frame(&code, &[2.0, 3.0, 0.0, 77.0]);
+            s.set_reg(Reg(2), Value::projected_slot(1).unwrap());
+            s.call_stack.current_mut().unwrap().operand_end = end;
+            s.config.count_instructions = counted;
+            let error = dispatch_loop_table(&mut s).unwrap_err();
+            if end == 8 {
+                assert!(
+                    matches!(error, InterpreterError::CbgrViolation { .. }),
+                    "{error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(error, InterpreterError::InvalidBytecode { .. }),
+                    "{error:?}"
+                );
+            }
+            assert_eq!(s.get_reg(Reg(0)).as_f64(), 6.0);
+            assert_eq!(s.get_reg(Reg(3)).as_f64(), 77.0);
+            assert_eq!(s.global_instruction_count, 2);
+            (format!("{error:?}"), s.pc())
+        };
+        assert_eq!(execute(false), execute(true));
+    }
+}
+
+#[test]
+fn float_window_stops_at_the_poll_and_each_exact_fuel_boundary() {
+    let code = wire(&vec![float(BinaryFloatOp::Add, 0, 0, 1); 12]);
+    for counted in [true, false] {
+        for (cancel, limit) in [(true, 255), (false, 255), (false, 256), (false, 257)] {
+            let mut s = float_frame(&code, &[0.0, 1.0]);
+            s.global_instruction_count = 247;
+            s.config.count_instructions = counted;
+            s.config.max_instructions = limit;
+            s.config.cancel_flag = Some(Arc::new(AtomicBool::new(cancel)));
+            let error = dispatch_loop_table(&mut s).unwrap_err();
+            let expected_limit = if cancel { 0 } else { limit };
+            assert!(
+                matches!(error, InterpreterError::InstructionLimitExceeded { count, limit: actual }
+                if count == limit + 1 && actual == expected_limit)
+            );
+            assert_eq!(s.pc() as u64, (limit - 247) * 4);
+            assert_eq!(s.get_reg(Reg(0)).as_f64(), (limit - 247) as f64);
         }
     }
 }
