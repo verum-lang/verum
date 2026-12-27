@@ -2,13 +2,15 @@
 //! The wire PC remains at the header. Only complete rounds count, including
 //! the closing jump. On exit the table executes the first unfinished round
 //! from its original PC, with exactly the previous round's register file.
+use super::super::list_storage::DirectAppend;
 use super::{
     InterpreterState, Opcode, POLL_MASK, Reg, TypeId, TypeRef, Value, cbgr, encoding, float_arith,
     inline_int_i64,
 };
 use crate::{
+    copy_plan::{self, CopyNode},
     instruction::ExtendedSubOpcode,
-    interpreter::{RegisterFile, transient},
+    interpreter::transient,
     module::{ConstId, Constant, FunctionId, VbcModule},
     value::{MAX_SMALL_INT, MIN_SMALL_INT},
 };
@@ -38,6 +40,10 @@ struct Plan {
     carried: List<(u8, u8)>,
     outputs: List<(Reg, u8)>,
     drops: List<Reg>,
+    // One non-growing store may be deferred to the round's commit point.
+    // Capture the source version at the push, before any later overwrite.
+    append: Maybe<(Reg, u8)>,
+    typed_copy: bool,
     count: u8,
 }
 
@@ -86,13 +92,20 @@ impl Builder {
     }
 
     fn finish(mut self) -> Maybe<Plan> {
+        if let Some((list, _)) = self.plan.append
+            && self.current[usize::from(list.0)] != EMPTY
+        {
+            // The list is invariant. No scalar step can observe or replace
+            // its header, even via an implicit input or a typed retirement.
+            return None;
+        }
         for &(reg, input) in &self.plan.inputs {
             let source = self.current[usize::from(reg.0)];
             if source != input {
                 self.plan.carried.push((input, source));
             }
         }
-        if self.plan.carried.is_empty() {
+        if self.plan.carried.is_empty() && self.plan.append.is_none() {
             return None;
         }
         while self.writes != 0 {
@@ -103,6 +116,17 @@ impl Builder {
             self.writes &= self.writes - 1;
         }
         Some(self.plan)
+    }
+}
+
+// Reject receiver bindings and other non-scalar extensions before looking
+// up the frame or reserving a site. The cold decoder uses the same set.
+#[inline(always)]
+fn scalar_extension(byte: u8) -> Maybe<ExtendedSubOpcode> {
+    match byte {
+        x if x == ExtendedSubOpcode::DropTyped as u8 => Some(ExtendedSubOpcode::DropTyped),
+        x if x == ExtendedSubOpcode::CloneTyped as u8 => Some(ExtendedSubOpcode::CloneTyped),
+        _ => None,
     }
 }
 
@@ -152,21 +176,57 @@ fn prepare(module: &VbcModule, code: &[u8], head: usize, end: usize, slots: u16)
                 let id = b.read(reg(&mut pc)?)?;
                 b.write(dst, id);
             }
-            Opcode::Extended if *bytes.get(pc)? == ExtendedSubOpcode::DropTyped as u8 => {
+            Opcode::ListPush if b.plan.append.is_none() => {
+                let list = Reg(reg(&mut pc)?.into());
+                let value = b.read(reg(&mut pc)?)?;
+                b.plan.append = Some((list, value));
+            }
+            Opcode::Extended => {
+                let sub = scalar_extension(*bytes.get(pc)?)?;
                 pc += 1;
+                let dst = if sub == ExtendedSubOpcode::CloneTyped {
+                    Some(reg(&mut pc)?)
+                } else {
+                    None
+                };
                 let src = reg(&mut pc)?;
                 let &[tag, id] = bytes.get(pc..pc + 2)? else {
                     return None;
                 };
                 pc += 2;
-                if tag != crate::bytecode::CONCRETE_TYPE_TAG
-                    || id >= 128
-                    || !crate::drop_plan::has_trivial_cleanup(&TypeRef::Concrete(TypeId(id.into())))
-                {
+                if tag != crate::bytecode::CONCRETE_TYPE_TAG || id >= 128 {
                     return None;
                 }
-                b.plan.drops.push(Reg(src.into()));
-                b.literal(src, Value::unit())?;
+                let ty = TypeId(id.into());
+                let declared = TypeRef::Concrete(ty);
+                if let Some(dst) = dst {
+                    if !ty.is_numeric()
+                        || !matches!(copy_plan::direct_node(&declared), Some(CopyNode::Identity))
+                    {
+                        return None;
+                    }
+                    let id = b.read(src)?;
+                    b.write(dst, id);
+                    b.plan.typed_copy = true;
+                } else {
+                    if !crate::drop_plan::has_trivial_cleanup(&declared) {
+                        return None;
+                    }
+                    b.plan.drops.push(Reg(src.into()));
+                    b.literal(src, Value::unit())?;
+                }
+            }
+            Opcode::Inc | Opcode::Dec => {
+                let dst = reg(&mut pc)?;
+                let lhs = b.read(reg(&mut pc)?)?;
+                let out = b.fresh()?;
+                b.plan.steps.push(Step {
+                    op,
+                    lhs,
+                    rhs: 0,
+                    out,
+                });
+                b.write(dst, out);
             }
             Opcode::AddI
             | Opcode::SubI
@@ -187,7 +247,7 @@ fn prepare(module: &VbcModule, code: &[u8], head: usize, end: usize, slots: u16)
                 b.plan.steps.push(Step { op, lhs, rhs, out });
                 b.write(dst, out);
             }
-            Opcode::JmpNot | Opcode::JmpIf if !guarded => {
+            Opcode::JmpNot | Opcode::JmpIf => {
                 let lhs = b.read(reg(&mut pc)?)?;
                 let delta = crate::bytecode::decode_branch_offset(bytes, &mut pc).ok()?;
                 let target = pc.checked_add_signed(delta as isize)?;
@@ -234,6 +294,10 @@ impl Plan {
                 Opcode::LtI | Opcode::LeI | Opcode::GtI | Opcode::GeI => {
                     super::binary(step.op, lhs, rhs)?
                 }
+                Opcode::Inc | Opcode::Dec if lhs.is_inline_int() => {
+                    let delta = if step.op == Opcode::Inc { 1 } else { -1 };
+                    small(inline_int_i64(lhs) + delta)?
+                }
                 _ if lhs.is_inline_int() && rhs.is_inline_int() => {
                     let (a, b) = (inline_int_i64(lhs), inline_int_i64(rhs));
                     let n = if step.op == Opcode::ModI {
@@ -251,10 +315,10 @@ impl Plan {
     }
 
     #[inline(never)]
-    fn execute(&self, registers: &mut RegisterFile, base: u32, rounds: u64) -> u64 {
+    fn execute(&self, state: &mut InterpreterState, base: u32, rounds: u64) -> u64 {
         let mut first = [Value::unit(); LANES];
         for &(reg, id) in &self.inputs {
-            let raw = registers.get(base, reg);
+            let raw = state.registers.get(base, reg);
             if !raw.is_inline_int() && !raw.is_float() && !raw.is_bool() {
                 return 0;
             }
@@ -263,6 +327,15 @@ impl Plan {
         for &(id, literal) in &self.literals {
             first[id as usize] = literal;
         }
+        let mut append = if let Some((list, id)) = self.append {
+            let owner = state.registers.get(base, list);
+            let Some(window) = DirectAppend::borrow(state, owner) else {
+                return 0;
+            };
+            Some((window, id))
+        } else {
+            None
+        };
         let mut second = first;
         let (mut committed, mut trial) = (&mut first, &mut second);
         let mut completed = 0;
@@ -277,10 +350,18 @@ impl Plan {
             if self.evaluate(trial).is_none() {
                 break;
             }
+            // All guards (including those after the store) have passed.
+            // Growth and its ownership ticket stay at the ordinary opcode.
+            if let Some((window, lane)) = &mut append
+                && !window.push(trial[*lane as usize])
+            {
+                break;
+            }
             std::mem::swap(&mut committed, &mut trial);
             completed += 1;
         }
         if completed > 0 {
+            let registers = &mut state.registers;
             // No references, observers, calls or allocations in the region.
             // Keep every retirement in order, including repeated drops of
             // one physical slot. Its final definition can be a later write.
@@ -314,6 +395,9 @@ pub(super) fn repeat(
     head: usize,
     end: usize,
 ) -> Maybe<()> {
+    if *code.get(head)? == Opcode::Extended as u8 {
+        scalar_extension(*code.get(head + 1)?)?;
+    }
     let frame = state.call_stack.current()?;
     let id = frame.function;
     if !frame.parameter_convention_checked
@@ -345,13 +429,13 @@ pub(super) fn repeat(
     }
     let key = (id, head, end);
     let index = ((id.0 as usize).wrapping_mul(31) ^ head ^ (end >> 4)) % SITES;
+    let index = (0..4)
+        .map(|n| (index + n) % SITES)
+        .find(|&i| sites[i].as_ref().is_none_or(|site| site.key == key))?;
     let site = sites[index].get_or_insert_with(|| Site {
         key,
         plan: prepare(&state.module, code, head, end, frame.reg_count).map(Heap::new),
     });
-    if site.key != key {
-        return None;
-    }
     let plan = site.plan.as_ref()?;
     let count = state.global_instruction_count;
     let mut budget = POLL_MASK - (count & POLL_MASK);
@@ -360,7 +444,8 @@ pub(super) fn repeat(
     }
     let rounds = budget / u64::from(plan.count);
     if rounds == 0
-        || (!plan.drops.is_empty() && state.config.typed_copy_limits.max_work == 0)
+        || ((plan.typed_copy || !plan.drops.is_empty())
+            && state.config.typed_copy_limits.max_work == 0)
         || plan
             .constants
             .iter()
@@ -368,7 +453,16 @@ pub(super) fn repeat(
     {
         return None;
     }
-    state.global_instruction_count += plan.execute(&mut state.registers, frame.reg_base, rounds);
+    let base = frame.reg_base;
+    // Lend the whole state exclusively to the checked storage window.
+    // The executor cannot reenter dispatch, change images or evict a site.
+    let plan = site.plan.take()?;
+    let charged = plan.execute(state, base, rounds);
+    state.global_instruction_count += charged;
+    state.transient.numeric_loops.sites[index]
+        .as_mut()
+        .expect("non-reentrant loop retains its site")
+        .plan = Some(plan);
     Some(())
 }
 

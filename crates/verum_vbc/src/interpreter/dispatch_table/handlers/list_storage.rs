@@ -453,6 +453,81 @@ impl<'a> DirectList<'a> {
     }
 }
 
+/// An exclusive, non-growing ListPush window. Reacquire after every return
+/// to dispatch, especially after a push that may replace the backing.
+pub(super) struct DirectAppend<'a> {
+    storage: Storage,
+    length: *mut Value,
+    _state: std::marker::PhantomData<&'a mut InterpreterState>,
+}
+
+impl<'a> DirectAppend<'a> {
+    pub(super) fn borrow(
+        state: &'a mut InterpreterState,
+        owner: Value,
+    ) -> verum_common::Maybe<Self> {
+        use crate::TypeId;
+        use crate::interpreter::env_flags;
+        if !owner.is_regular_ptr()
+            || state.config.trace_enabled
+            || env_flags::is_set(env_flags::Flag::TraceListrepr)
+        {
+            return None;
+        }
+        let storage = Storage::from_owner(state, owner, Extent::ManagedRead).ok()?;
+        if storage.len == storage.capacity || storage.width != size_of::<Value>() {
+            return None;
+        }
+        let fields = owner.as_ptr::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE);
+        let list = state.heap.get_object(fields)?;
+        let buffer = state.heap.get_object(storage.data)?;
+        // Only the two direct encodings issued by NewList and ListPush.
+        // Do not write through a projection, shared header or bridge.
+        if list.as_ptr() == buffer.as_ptr()
+            || list.size() as usize != 3 * size_of::<Value>()
+            || !matches!(buffer.type_id(), TypeId::LIST | TypeId::UNIT)
+            || buffer.size() as usize != storage.capacity.checked_mul(storage.width)?
+            || storage.backing.as_ptr::<u8>() != buffer.as_ptr().cast::<u8>()
+        {
+            return None;
+        }
+        for object in [&list, &buffer] {
+            let addr = object.as_ptr().addr();
+            if !object.header().flags.is_empty()
+                || object.refcount() != 1
+                || !object.has_capability(Capabilities::READ | Capabilities::WRITE)
+                || state.heap.has_projections(addr)
+                || state.cbgr_mutable_ptrs.contains(&addr)
+                || state.cbgr_mutable_ptrs.contains(&object.data_ptr().addr())
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            storage,
+            length: list.data_ptr().cast(),
+            _state: std::marker::PhantomData,
+        })
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, value: Value) -> bool {
+        let s = &mut self.storage;
+        if s.len == s.capacity || !(value.is_inline_int() || value.is_float() || value.is_bool()) {
+            return false;
+        }
+        // SAFETY: the exclusive state borrow preserves both live, distinct
+        // allocations and the checked capacity. Publish the new length only
+        // after its element, in the same order as a non-growing ListPush.
+        unsafe {
+            s.data.cast::<Value>().add(s.len).write_unaligned(value);
+            s.len += 1;
+            self.length.write_unaligned(Value::from_i64(s.len as i64));
+        }
+        true
+    }
+}
+
 /// GetE reads the initialized prefix. The storage intrinsic below may also
 /// read a slot initialized by its caller above the owner's current length.
 pub(super) fn get_index(

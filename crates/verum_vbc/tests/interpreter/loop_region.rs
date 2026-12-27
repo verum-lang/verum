@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     FunctionDescriptor, Instruction as I,
     bytecode::{decode_instruction, encode_instructions_with_fixup},
-    instruction::{BinaryFloatOp, BinaryIntOp, CompareOp},
+    instruction::{BinaryFloatOp, BinaryIntOp, CompareOp, UnaryIntOp},
     interpreter::{
         Interpreter, InterpreterConfig, InterpreterImage,
         dispatch_table::{DISPATCH_TABLE, DispatchResult, validate_frame_parameter_convention},
@@ -300,4 +300,268 @@ fn standalone_forward_jump_is_charged_once_and_never_opens_a_cycle() {
     assert_eq!(s.pc() as usize, end);
     assert_eq!(s.global_instruction_count, 1);
     assert!(s.transient.numeric_loops.sites.is_empty());
+}
+
+const LIST: Reg = Reg(7);
+
+fn append_body(capacity_hint: u16, bound: i64) -> List<I> {
+    vec![
+        I::LoadI {
+            dst: Reg(6),
+            value: bound,
+        },
+        I::NewList {
+            dst: LIST,
+            capacity_hint,
+        },
+        I::LoadI {
+            dst: Reg(0),
+            value: 0,
+        },
+        I::CmpI {
+            op: CompareOp::Lt,
+            dst: Reg(5),
+            a: Reg(0),
+            b: Reg(6),
+        },
+        I::JmpNot {
+            cond: Reg(5),
+            offset: 5,
+        },
+        I::CloneTyped {
+            dst: Reg(5),
+            src: Reg(1),
+            type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        },
+        I::ListPush {
+            list: LIST,
+            val: Reg(5),
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: Reg(0),
+            src: Reg(0),
+        },
+        I::Jmp { offset: -5 },
+        I::Ret { value: Reg(1) },
+    ]
+    .into()
+}
+
+fn elements(state: &InterpreterState) -> List<u64> {
+    use crate::interpreter::dispatch_table::handlers::list_storage::DirectList;
+    let list = DirectList::borrow(state, state.get_reg(LIST)).unwrap();
+    (0..)
+        .map_while(|i| list.get(i).map(|v| v.to_bits()))
+        .collect()
+}
+
+fn compare_lists(s: &InterpreterState, oracle: &InterpreterState) {
+    let mut actual = snapshot(s);
+    let mut expected = snapshot(oracle);
+    // Distinct heaps own the two headers. Compare their initialized contents
+    // and retain the checks on the list register's physical generation.
+    actual.2[LIST.0 as usize].0 = 0;
+    expected.2[LIST.0 as usize].0 = 0;
+    assert_eq!(actual, expected);
+    assert_eq!(elements(s), elements(oracle));
+    assert_eq!(s.heap.object_count(), oracle.heap.object_count());
+    assert_eq!(s.heap.allocated(), oracle.heap.allocated());
+}
+
+#[test]
+fn in_place_append_stops_before_each_growth_and_keeps_its_retirement_ticket() {
+    let seq = append_body(2, 8);
+    let (mut vm, branch, _) = frame(&seq, 0);
+    let (mut reference, _, _) = frame(&seq, 0);
+    let s = &mut vm.state;
+    let oracle = &mut reference.state;
+    let image = s.module.clone();
+    ordinary(s, 3);
+    ordinary(oracle, 3);
+    assert!(s.transient.growth.is_some());
+    for rounds in [2, 2, 4] {
+        // The first push in each new buffer executes through the table. The
+        // second and third visits replace buffers of capacity two and four.
+        ordinary(s, 5);
+        assert_eq!(s.pc() as usize, branch);
+        s.global_instruction_count += 1;
+        assert!(super::super::run(s, &image.bytecode, branch));
+        ordinary(oracle, rounds * 6);
+        compare_lists(s, oracle);
+        assert_eq!(s.heap.object_count(), 2);
+    }
+    assert!(s.transient.growth.is_none());
+    assert_eq!(elements(s).as_slice(), &[(-0.0f64).to_bits(); 8]);
+    ordinary(s, 2);
+    ordinary(oracle, 2);
+    compare_lists(s, oracle);
+}
+
+#[test]
+fn a_late_exit_replays_the_original_push_once_and_preserves_the_pushed_version() {
+    let mut seq = append_body(12, 9);
+    seq[4] = I::JmpNot {
+        cond: Reg(5),
+        offset: 8,
+    };
+    seq[5] = I::CloneTyped {
+        dst: Reg(5),
+        src: Reg(0),
+        type_ref: TypeRef::Concrete(TypeId::INT),
+    };
+    seq.insert(
+        7,
+        I::DropTyped {
+            src: Reg(5),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        },
+    );
+    seq.insert(
+        9,
+        I::UnaryI {
+            op: UnaryIntOp::Dec,
+            dst: Reg(4),
+            src: Reg(4),
+        },
+    );
+    seq.insert(
+        10,
+        I::JmpNot {
+            cond: Reg(4),
+            offset: 2,
+        },
+    );
+    seq[11] = I::Jmp { offset: -8 };
+    let (mut vm, _, end) = frame(&seq, 0);
+    let (mut reference, _, _) = frame(&seq, 0);
+    let s = &mut vm.state;
+    let oracle = &mut reference.state;
+    let image = s.module.clone();
+    for state in [&mut *s, &mut *oracle] {
+        state.set_reg(Reg(4), Value::from_i64(3));
+        ordinary(state, 3);
+    }
+    let head = s.pc() as usize;
+    repeat(s, &image.bytecode, head, end).unwrap();
+    ordinary(oracle, 18);
+    compare_lists(s, oracle);
+    assert_eq!(
+        elements(s).as_slice(),
+        &[Value::from_i64(0).bits(), Value::from_i64(1).bits()]
+    );
+    ordinary(s, 8);
+    ordinary(oracle, 8);
+    compare_lists(s, oracle);
+    assert_eq!(s.pc() as usize, end);
+    assert_eq!(elements(s).len(), 3);
+}
+
+#[test]
+fn append_eligibility_is_rechecked_after_a_cached_hit() {
+    use crate::interpreter::dispatch_table::handlers::{cbgr_helpers, list_storage};
+    let (mut vm, _, end) = frame(&append_body(10, 9), 0);
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    ordinary(s, 3);
+    let pc = s.pc() as usize;
+    // An unused alias observes the very same initialized prefix on exit.
+    let owner = s.get_reg(LIST);
+    s.set_reg(Reg(3), owner);
+    s.config.max_instructions = s.global_instruction_count + 11;
+    repeat(s, &image.bytecode, pc, end).unwrap();
+    assert_eq!(elements(s).len(), 1);
+    s.config.max_instructions = 0;
+    s.global_instruction_count = POLL_MASK - 11;
+    repeat(s, &image.bytecode, pc, end).unwrap();
+    assert_eq!(elements(s).len(), 2);
+    let alias = list_storage::DirectList::borrow(s, s.get_reg(Reg(3))).unwrap();
+    assert_eq!(alias.get(1).unwrap().to_bits(), (-0.0f64).to_bits());
+    assert!(alias.get(2).is_none());
+    assert_eq!(s.global_instruction_count, POLL_MASK - 5);
+    s.global_instruction_count = POLL_MASK + 1;
+    let before = snapshot(s);
+    let work = s.config.typed_copy_limits.max_work;
+    s.config.typed_copy_limits.max_work = 0;
+    assert!(repeat(s, &image.bytecode, pc, end).is_none());
+    s.config.typed_copy_limits.max_work = work;
+    s.set_reg(LIST, Value::unit());
+    repeat(s, &image.bytecode, pc, end).unwrap();
+    s.set_reg(LIST, owner);
+    s.set_reg(Reg(1), owner);
+    repeat(s, &image.bytecode, pc, end).unwrap();
+    s.set_reg(Reg(1), Value::from_f64(-0.0));
+    let place = cbgr_helpers::resolve_receiver_place(s, owner).unwrap();
+    let view = list_storage::project_view(s, &place, 0, None)
+        .unwrap()
+        .unwrap();
+    repeat(s, &image.bytecode, pc, end).unwrap();
+    assert_eq!(s.heap.projection_len(view).unwrap(), Some(2));
+    assert_eq!(snapshot(s), before);
+    assert_eq!(elements(s).len(), 2);
+}
+
+#[test]
+fn append_dispatch_and_counted_dispatch_stop_at_the_same_poll_and_fuel_boundaries() {
+    use crate::interpreter::{InterpreterError, dispatch_loop_table};
+    use std::sync::{Arc, atomic::AtomicBool};
+    let seq = append_body(20, 20);
+    // The fourth complete round ends at 254. The next poll precedes
+    // its successor's branch. The following push is instruction 258.
+    for (limit, cancel) in [(253, false), (255, true), (255, false), (258, false)] {
+        let (mut vm, _, _) = frame(&seq, 0);
+        let (mut reference, _, _) = frame(&seq, 0);
+        for (s, counted) in [(&mut vm.state, false), (&mut reference.state, true)] {
+            s.transient.leave(false);
+            s.global_instruction_count = 227;
+            s.config.count_instructions = counted;
+            s.config.max_instructions = limit;
+            s.config.cancel_flag = Some(Arc::new(AtomicBool::new(cancel)));
+            let error = dispatch_loop_table(s).unwrap_err();
+            let expected = if cancel { 0 } else { limit };
+            assert!(matches!(error, InterpreterError::InstructionLimitExceeded {
+                count, limit: actual
+            } if count == limit + 1 && actual == expected));
+            assert_eq!(s.transient.numeric_loops.sites.is_empty(), counted);
+        }
+        compare_lists(&vm.state, &reference.state);
+        assert_eq!(elements(&vm.state).len(), if limit == 258 { 5 } else { 4 });
+    }
+}
+
+#[test]
+fn append_rejects_ambiguous_owners_nontrivial_copies_and_duplicate_stores() {
+    for replacement in [
+        I::Mov {
+            dst: LIST,
+            src: Reg(1),
+        },
+        I::Mov {
+            dst: Reg(5),
+            src: LIST,
+        },
+        I::DropTyped {
+            src: LIST,
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        },
+        I::CloneTyped {
+            dst: Reg(5),
+            src: Reg(1),
+            type_ref: TypeRef::Concrete(TypeId::TEXT),
+        },
+        I::ListPush {
+            list: LIST,
+            val: Reg(1),
+        },
+    ] {
+        let mut seq = append_body(4, 3);
+        seq[5] = replacement;
+        let mut bytes = vec![];
+        encode_instructions_with_fixup(&seq.as_slice()[3..], &mut bytes);
+        let mut end = 0;
+        for _ in 0..6 {
+            decode_instruction(&bytes, &mut end).unwrap();
+        }
+        assert!(prepare(&VbcModule::new("invalid".into()), &bytes, 0, end, SLOTS).is_none());
+    }
 }
