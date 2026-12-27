@@ -502,3 +502,91 @@ fn a_context_signature_retains_its_mounted_owner_before_body_codegen() {
         );
     }
 }
+
+#[test]
+fn failed_parallel_wave_reports_archive_order_and_publishes_nothing() {
+    use verum_compiler::archive_ctx_loader::CtxLoadError;
+    use verum_compiler::symbol_graph_baked::{EncodedFunction, encode};
+    use verum_vbc::serialize::serialize_archive_member;
+
+    // Use a baked graph: scanning the broken members to build the graph
+    // would stop before reaching the parallel batch decoder under test.
+    let owners = ["alpha", "beta", "gamma"];
+    let entries = owners.map(|s| s.into());
+    let functions = std::array::from_fn::<_, 3, _>(|i| EncodedFunction {
+        name: format!("{}.provide_{i}", owners[i]),
+        module: i as u32,
+        callees: Default::default(),
+    });
+    let graph = encode(&entries, &functions, &[], &[]);
+    let members = std::array::from_fn::<_, 3, _>(|i| {
+        let ast = parse_module(&format!("public fn provide_{i}() -> Int {{ {i} }}"));
+        let module = VbcCodegen::with_config(CodegenConfig::new(owners[i]))
+            .compile_module(&ast)
+            .unwrap();
+        serialize_archive_member(&module).unwrap()
+    });
+    let make_archive = |faults: Option<(usize, usize)>| {
+        let mut builder = ArchiveBuilder::new();
+        for (i, member) in members.iter().enumerate() {
+            let mut wire = member.clone();
+            if faults.is_some_and(|(inner, _)| inner == i) {
+                wire[80] ^= 1; // Bad dependency fingerprint, valid outer fingerprint.
+            }
+            builder.add_module_data(owners[i], wire, &[]).unwrap();
+        }
+        let mut archive = builder.finish();
+        if let Some((_, outer)) = faults {
+            archive.index[outer].content_hash ^= 1;
+        }
+        archive
+    };
+    let wanted = || functions.iter().rev().map(|f| f.name.clone()).collect();
+    let valid = make_archive(None);
+    let clean = ArchiveCtxCache::with_baked_symbol_graph(&valid, graph.clone()).unwrap();
+
+    for threads in [1, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        // Competing tail failures in both orders and a failing publisher.
+        for (inner, outer) in [(1, 2), (2, 1), (0, 2)] {
+            let broken = make_archive(Some((inner, outer)));
+            let expected = inner.min(outer);
+            let reason = broken
+                .load_module_by_index(expected)
+                .unwrap_err()
+                .to_string();
+            let competing = broken.load_module_by_index(inner.max(outer)).unwrap_err();
+            assert_ne!(reason, competing.to_string());
+            let cache = ArchiveCtxCache::with_baked_symbol_graph(&broken, graph.clone()).unwrap();
+
+            pool.install(|| {
+                assert_eq!(rayon::current_num_threads(), threads);
+                let mut cg = VbcCodegen::with_config(CodegenConfig::new("consumer"));
+                let before = (cg.function_count(), cg.export_functions().len());
+                for _ in 0..2 {
+                    let err = cache
+                        .apply_lazy_supplemental(&mut cg, wanted())
+                        .unwrap_err();
+                    let CtxLoadError::ModuleDecode { module, source, .. } = err else {
+                        panic!("expected archive member decode failure");
+                    };
+                    assert_eq!(module, owners[expected]);
+                    assert_eq!(source.to_string(), reason);
+                    assert_eq!((cg.function_count(), cg.export_functions().len()), before);
+                    for f in &functions {
+                        assert!(cg.ctx_mut().lookup_function(&f.name).is_none());
+                    }
+                }
+                // A healthy retry on the same code generator must still
+                // publish all three bodies, including the earlier donor.
+                assert_eq!(clean.apply_lazy_supplemental(&mut cg, wanted()).unwrap(), 3);
+                for f in &functions {
+                    assert!(cg.ctx_mut().lookup_function(&f.name).is_some());
+                }
+            });
+        }
+    }
+}

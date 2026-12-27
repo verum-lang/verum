@@ -211,33 +211,78 @@ fn merge_module_bodies(
 /// Every decode route uses the same fallible boundary. Header inspection is
 /// diagnostic only; compatibility and validation belong to the VBC decoder.
 fn decode_archive_module(archive: &VbcArchive, index: usize) -> Result<VbcModule, CtxLoadError> {
-    archive.load_module_by_index(index).map_err(|source| {
-        let module_schema = archive.member_bytes(index).ok().and_then(|bytes| {
-            let header = bytes.get(..8)?;
-            (header[..4] == verum_vbc::format::MAGIC).then(|| (
+    archive
+        .load_module_by_index(index)
+        .map_err(|source| archive_decode_error(archive, index, source))
+}
+
+fn archive_decode_error(
+    archive: &VbcArchive,
+    index: usize,
+    source: verum_vbc::VbcError,
+) -> CtxLoadError {
+    let module_schema = archive.member_bytes(index).ok().and_then(|bytes| {
+        let header = bytes.get(..8)?;
+        (header[..4] == verum_vbc::format::MAGIC).then(|| {
+            (
                 u16::from_le_bytes([header[4], header[5]]),
                 u16::from_le_bytes([header[6], header[7]]),
-            ))
-        });
-        CtxLoadError::ModuleDecode {
-            module: archive.index[index].name.clone(),
-            archive_schema: (archive.header.version_major, archive.header.version_minor),
-            module_schema,
-            source: std::sync::Arc::new(source),
-        }
-    })
+            )
+        })
+    });
+    CtxLoadError::ModuleDecode {
+        module: archive.index[index].name.clone(),
+        archive_schema: (archive.header.version_major, archive.header.version_minor),
+        module_schema,
+        source: std::sync::Arc::new(source),
+    }
 }
 
 /// Decode first, publish only after the entire requested batch is valid.
-fn decode_archive_entries(archive: &VbcArchive, entries: &[(usize, String)])
-    -> Result<Vec<(String, VbcModule)>, CtxLoadError>
-{
+fn decode_archive_entries(
+    archive: &VbcArchive,
+    entries: &[(usize, String)],
+) -> Result<Vec<(String, VbcModule)>, CtxLoadError> {
     use rayon::prelude::*;
-    // Preserve archive order (including which error is reported) despite
-    // parallel decoding. No success is dropped by an Option/filter_map.
-    entries.par_iter().map(|(index, name)| {
-        decode_archive_module(archive, *index).map(|module| (name.clone(), module))
-    }).collect::<Vec<_>>().into_iter().collect()
+    let Some(((first, name), rest)) = entries.split_first() else {
+        return Ok(Default::default());
+    };
+    if rest.is_empty() {
+        return Ok([(name.clone(), decode_archive_module(archive, *first)?)].into());
+    }
+
+    // One publisher for this wave, chosen by archive order. Readers use
+    // get() exactly once and never wait, retry or write. Starting before
+    // publication (or after an error) just takes the ordinary strict path.
+    let ready = OnceLock::new();
+    let (_, tail) = rayon::join(
+        || ready.get_or_init(|| archive.begin_member_batch(*first)),
+        || {
+            rest.par_iter()
+                .map(|(index, name)| {
+                    let result = match ready.get() {
+                        Some(Ok(batch)) => batch.load_module_by_index(*index),
+                        _ => archive.load_module_by_index(*index),
+                    };
+                    result
+                        .map(|module| (name.clone(), module))
+                        .map_err(|source| archive_decode_error(archive, *index, source))
+                })
+                .collect::<Box<[_]>>()
+        },
+    );
+    // The initializer has returned. Report the first error in archive
+    // order, independent of work stealing. Nothing is registered on failure.
+    let batch = ready
+        .into_inner()
+        .expect("joined archive initializer")
+        .map_err(|source| archive_decode_error(archive, *first, source))?;
+    let mut decoded = List::with_capacity(entries.len());
+    decoded.push((name.clone(), batch.into_first()));
+    for result in tail {
+        decoded.push(result?);
+    }
+    Ok(decoded.into())
 }
 
 /// Stats returned by [`populate_ctx_from_archive`].  Used by callers

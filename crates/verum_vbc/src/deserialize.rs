@@ -10,6 +10,10 @@
 use serde::Deserialize;
 use smallvec::SmallVec;
 
+use crate::archive::{
+    ArchiveMemberBatch,
+    implementation_index::{Candidate, Role, bounded_origin},
+};
 use crate::compression::decompress;
 use crate::encoding::*;
 use crate::error::{VbcError, VbcResult};
@@ -93,7 +97,7 @@ struct ExtensionsData {
 /// (archives shared across processes, network-loaded modules, files
 /// edited by hand).
 pub fn deserialize_module(data: &[u8]) -> VbcResult<VbcModule> {
- Ok(decode(data)?.0)
+ Ok(decode(data, None)?.0)
 }
 
 /// The private constructor binds callable and source type declaration
@@ -125,9 +129,9 @@ impl DecodedModule {
  }
 }
 
-fn decode(data: &[u8]) -> VbcResult<DecodedModule> {
+fn decode(data: &[u8], batch: Option<&ArchiveMemberBatch<'_>>) -> VbcResult<DecodedModule> {
  let mut deserializer = Deserializer::new(data);
- let mut module = deserializer.deserialize()?;
+ let mut module = deserializer.deserialize(batch)?;
  module.prepare_decoded_ids();
  crate::callable_identity::validate_module(&module)
      .map_err(|message| VbcError::Deserialization(message.into_string()))?;
@@ -191,7 +195,17 @@ pub(crate) fn deserialize_with_verified_hashes(data: &[u8]) -> VbcResult<VbcModu
 }
 
 pub(crate) fn decode_verified(data: &[u8]) -> VbcResult<DecodedModule> {
- let decoded = decode(data)?;
+ decode_with_hashes(data, None)
+}
+
+pub(crate) fn deserialize_batch_member(
+    data: &[u8], batch: &ArchiveMemberBatch<'_>,
+) -> VbcResult<VbcModule> {
+    crate::validate::validate_archive_member(decode_with_hashes(data, Some(batch))?)
+}
+
+fn decode_with_hashes(data: &[u8], batch: Option<&ArchiveMemberBatch<'_>>) -> VbcResult<DecodedModule> {
+ let decoded = decode(data, batch)?;
  verify_content_hash(data, decoded.module().header.content_hash)?;
  verify_dependency_hash(decoded.module())?;
  Ok(decoded)
@@ -220,7 +234,7 @@ pub fn deserialize_module_validated_with_options(
  options: &crate::validate::ValidationOptions,
 ) -> VbcResult<VbcModule> {
  let decoded = if options.skip_hash_check {
-  decode(data)?
+  decode(data, None)?
  } else {
   decode_verified(data)?
  };
@@ -376,6 +390,32 @@ const MAX_SOURCE_MAP_ENTRIES: usize = 1 << 22; // 4 194 304
 /// compiled) is ~14 MB.
 const MAX_DECOMPRESSED_BYTECODE_BYTES: u32 = 1 << 30; // 1 GB
 
+// A protocol source precedes its application scope and descriptor origin.
+// Only delay an envelope already known to pass the *same* checked decoder.
+// An invalid or unfamiliar envelope follows the ordinary decoder immediately,
+// preserving both error order and the limits on malformed input.
+const MAX_PENDING_IMPLEMENTATIONS: usize = 256;
+
+struct PendingImplementation<'data, 'source> {
+    candidate: Candidate<'source>,
+    wire: &'data [u8],
+    role: Role,
+    row: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Receiver<'a> {
+    batch: &'a ArchiveMemberBatch<'a>,
+    name: &'a str,
+    kind: TypeKind,
+}
+
+impl<'a> Receiver<'a> {
+    fn candidate(self, role: Role, wire: &[u8]) -> Option<Candidate<'a>> {
+        self.batch.candidate(self.kind, self.name, role, wire)
+    }
+}
+
 /// VBC module deserializer.
 struct Deserializer<'a> {
     /// Input data.
@@ -401,10 +441,11 @@ impl<'a> Deserializer<'a> {
  }
 
  /// Deserializes a complete module.
- fn deserialize(&mut self) -> VbcResult<VbcModule> {
+ fn deserialize(&mut self, batch: Option<&ArchiveMemberBatch<'_>>) -> VbcResult<VbcModule> {
  // 1. Parse and validate header
  let header = self.parse_header()?;
  self.header = Some(header.clone());
+ let batch = batch.filter(|batch| batch.compatible(&header));
 
  // Memory-amplification defense: reject implausibly large
  // table-count fields before any allocation. See the
@@ -452,7 +493,7 @@ impl<'a> Deserializer<'a> {
  self.offset = header.type_table_offset as usize;
  let mut types = Vec::with_capacity(header.type_table_count as usize);
  for _ in 0..header.type_table_count {
- let descriptor = self.parse_type_descriptor()?;
+ let descriptor = self.parse_type_descriptor(&name, &strings, batch)?;
  crate::source_declaration_integrity::validate_decoded_type_descriptor(&descriptor, &strings)
      .map_err(|message| VbcError::Deserialization(message.to_string()))?;
  types.push(descriptor.0);
@@ -885,7 +926,9 @@ impl<'a> Deserializer<'a> {
  }
 
  /// Parses a type descriptor.
- fn parse_type_descriptor(&mut self) -> VbcResult<DecodedTypeDescriptor> {
+ fn parse_type_descriptor(
+     &mut self, module: &str, strings: &StringTable, batch: Option<&ArchiveMemberBatch<'_>>,
+ ) -> VbcResult<DecodedTypeDescriptor> {
  let id = TypeId(decode_u32(self.data, &mut self.offset)?);
  let name = StringId(decode_u32(self.data, &mut self.offset)?);
  let kind = TypeKind::try_from(decode_u8(self.data, &mut self.offset)?)
@@ -950,10 +993,12 @@ impl<'a> Deserializer<'a> {
  let drop_fn = self.parse_optional_u32()?;
  let clone_fn = self.parse_optional_u32()?;
 
- let protocols = self.parse_protocol_rows()?;
- let blanket_implementations = if kind == crate::types::TypeKind::Protocol
+ let receiver = batch.and_then(|batch| Some(Receiver { batch, name: strings.get(name)?, kind }));
+ let mut pending = verum_common::List::new();
+ let mut protocols = self.parse_protocol_rows(receiver, Role::Protocol, &mut pending)?;
+ let mut blanket_implementations: verum_common::List<ProtocolImpl> = if kind == crate::types::TypeKind::Protocol
      && self.header.as_ref().is_some_and(|header| header.version_minor >= crate::format::OPEN_PROTOCOL_IMPLEMENTATIONS_VERSION) {
-     self.parse_protocol_rows()?.into_iter().collect()
+     self.parse_protocol_rows(receiver, Role::Blanket, &mut pending)?.into_iter().collect()
  } else { verum_common::List::new() };
 
  // Alias target (Option<TypeRef>) — encoded for every
@@ -1000,6 +1045,21 @@ impl<'a> Deserializer<'a> {
  } else {
  None
  };
+ let origin = std::cell::LazyCell::new(|| {
+     bounded_origin(module, origin_module, |id| strings.get(id))
+ });
+ for item in pending {
+     let row = if item.role == Role::Protocol {
+         &mut protocols[item.row]
+     } else {
+         &mut blanket_implementations[item.row]
+     };
+     let scope = row.application.as_ref().map(|app| &app.scope);
+     row.source_implementation = Some(match item.candidate.resolve(*origin, scope) {
+         Some(source) => source,
+         None => crate::source_signature_codec::decode_implementation(item.wire)?,
+     });
+ }
  let declared_layout = if self.header.as_ref().map_or(0, |h| h.version_minor) >= 17 {
      match decode_u8(self.data, &mut self.offset)? {
          0 => None,
@@ -1044,7 +1104,12 @@ impl<'a> Deserializer<'a> {
          return Err(VbcError::Deserialization("too many inherent implementation declarations".into()));
      }
      for _ in 0..count {
-         let source = self.parse_source_implementation()?;
+         let wire = self.source_implementation_bytes()?;
+         let candidate = receiver.and_then(|r| r.candidate(Role::Inherent, wire));
+         let source = match candidate.and_then(|c| c.resolve(*origin, None)) {
+             Some(source) => source,
+             None => crate::source_signature_codec::decode_implementation(wire)?,
+         };
          if source.is_protocol() {
              return Err(VbcError::Deserialization("inherent carrier contains a protocol implementation".into()));
          }
@@ -1102,16 +1167,22 @@ impl<'a> Deserializer<'a> {
  }))
  }
 
- fn parse_protocol_rows(&mut self) -> VbcResult<SmallVec<[ProtocolImpl; 2]>> {
+ fn parse_protocol_rows<'src>(
+     &mut self, receiver: Option<Receiver<'src>>, role: Role,
+     pending: &mut verum_common::List<PendingImplementation<'a, 'src>>,
+ ) -> VbcResult<SmallVec<[ProtocolImpl; 2]>> {
  let count = self.parse_protocol_count()?;
  let mut rows = SmallVec::new();
- for _ in 0..count {
-     rows.push(self.parse_protocol_row()?);
+ for row in 0..count {
+     rows.push(self.parse_protocol_row(receiver, role, row, pending)?);
  }
  Ok(rows)
  }
 
- fn parse_protocol_row(&mut self) -> VbcResult<ProtocolImpl> {
+ fn parse_protocol_row<'src>(
+     &mut self, receiver: Option<Receiver<'src>>, role: Role, row: usize,
+     pending: &mut verum_common::List<PendingImplementation<'a, 'src>>,
+ ) -> VbcResult<ProtocolImpl> {
  let protocol = ProtocolId(decode_u32(self.data, &mut self.offset)?);
  let methods_count = decode_varint(self.data, &mut self.offset)? as usize;
  if methods_count > MAX_METHODS_PER_PROTOCOL_IMPL {
@@ -1206,7 +1277,15 @@ impl<'a> Deserializer<'a> {
      match decode_u8(self.data, &mut self.offset)? {
          0 => None,
          1 => {
-             Some(self.parse_source_implementation()?)
+             let wire = self.source_implementation_bytes()?;
+             if pending.len() < MAX_PENDING_IMPLEMENTATIONS
+                 && let Some(candidate) = receiver.and_then(|r| r.candidate(role, wire))
+             {
+                 pending.push(PendingImplementation { candidate, wire, role, row });
+                 None
+             } else {
+                 Some(crate::source_signature_codec::decode_implementation(wire)?)
+             }
          }
          _ => return Err(VbcError::Deserialization("invalid source implementation presence tag".into())),
      }
@@ -1242,16 +1321,16 @@ impl<'a> Deserializer<'a> {
  })
  }
 
- fn parse_source_implementation(&mut self) -> VbcResult<verum_ast::source_implementation::AssociatedImplementationSource> {
+ fn source_implementation_bytes(&mut self) -> VbcResult<&'a [u8]> {
      let length = decode_varint(self.data, &mut self.offset)?;
      if length > crate::source_signature_codec::MAX_SOURCE_SIGNATURE_BYTES as u64 {
          return Err(VbcError::Deserialization("source implementation exceeds byte budget".into()));
      }
      let end = self.offset.checked_add(length as usize).filter(|end| *end <= self.data.len())
          .ok_or_else(|| VbcError::Deserialization("truncated source implementation".into()))?;
-     let source = crate::source_signature_codec::decode_implementation(&self.data[self.offset..end])?;
+     let wire = &self.data[self.offset..end];
      self.offset = end;
-     Ok(source)
+     Ok(wire)
  }
 
  /// Parses a type parameter descriptor.

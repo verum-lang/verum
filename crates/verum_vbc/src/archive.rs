@@ -178,6 +178,9 @@ pub const ARCHIVE_VERSION_MINOR: u16 = 2;
 #[cfg(feature = "compression")]
 mod compact;
 
+pub(crate) mod implementation_index;
+pub use implementation_index::ArchiveMemberBatch;
+
 fn check_storage_version(minor: u16, flags: ArchiveFlags) -> io::Result<()> {
     let shared = flags.contains(ArchiveFlags::SHARED_BASE);
     if minor > ARCHIVE_VERSION_MINOR || shared != (minor != 0)

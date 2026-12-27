@@ -388,9 +388,7 @@ impl AssociatedImplementationSource {
         Ok(out)
     }
 
-    /// Read an implementation whose checked AST the consuming verifier
-    /// needs immediately. Ordinary metadata deserialization remains lazy.
-    pub fn decode_for_replay(bytes: &[u8]) -> Result<Self, Text> {
+    fn replay_parts(bytes: &[u8]) -> Result<(&[u8], &[u8]), Text> {
         if bytes.len() > MAX_BYTES {
             return Err("source implementation exceeds byte budget".into());
         }
@@ -403,6 +401,21 @@ impl AssociatedImplementationSource {
         if payload.is_empty() {
             return Err("source implementation declaration is empty".into());
         }
+        Ok((owner, payload))
+    }
+
+    /// Compare both fields of the exact replay envelope, without cloning
+    /// or re-encoding the tree. Equality alone does not establish validity.
+    pub fn matches_replay(&self, bytes: &[u8]) -> bool {
+        Self::replay_parts(bytes).is_ok_and(|(owner, declaration)| {
+            owner == self.origin_module.as_bytes() && declaration == self.declaration.as_ref()
+        })
+    }
+
+    /// Read an implementation whose checked AST the consuming verifier
+    /// needs immediately. Ordinary metadata deserialization remains lazy.
+    pub fn decode_for_replay(bytes: &[u8]) -> Result<Self, Text> {
+        let (owner, payload) = Self::replay_parts(bytes)?;
         let owner = Text::from(std::str::from_utf8(owner)
             .map_err(|_| Text::from("source implementation owner is not UTF-8"))?);
         Self::validate_origin(&owner)?;
