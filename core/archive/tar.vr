@@ -113,24 +113,24 @@ public fn entry_type_byte(t: &EntryType) -> Byte {
 public type TarEntry is {
     /// File path inside the archive (UTF-8). Slash-separated. PAX
     /// extended `path` attribute supports paths longer than 100 bytes.
-    path: Text,
+    public path: Text,
     /// File mode (POSIX bits, e.g., 0o644).
-    mode: Int,
+    public mode: Int,
     /// Owner uid (or `Maybe.None` to omit).
-    uid: Maybe<Int>,
-    gid: Maybe<Int>,
+    public uid: Maybe<Int>,
+    public gid: Maybe<Int>,
     /// File size in bytes. PAX extended `size` attribute supports >8 GiB.
-    size: Int,
+    public size: Int,
     /// Modification time (Unix seconds).
-    mtime: Int,
+    public mtime: Int,
     /// Entry kind.
-    entry_type: EntryType,
+    public entry_type: EntryType,
     /// Owner username (UTF-8).
-    uname: Text,
+    public uname: Text,
     /// Group name (UTF-8).
-    gname: Text,
+    public gname: Text,
     /// File contents (only for RegularFile entries).
-    content: List<Byte>,
+    public content: List<Byte>,
 };
 
 implement TarEntry {
