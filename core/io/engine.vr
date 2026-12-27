@@ -40,7 +40,7 @@ module core.io.engine;
 
 /// I/O event interest flags.
 public type IoEvent is {
-    flags: Int,
+    public flags: Int,
 };
 
 implement IoEvent {
