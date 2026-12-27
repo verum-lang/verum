@@ -98,7 +98,7 @@ public type CogSignatureError is
     | InvalidSignature(Text)
     | InvalidManifestHash(Text)
     | InvalidSourceHash(Text)
-    | HashMismatch { expected: Text, computed: Text }
+    | HashMismatch { public expected: Text, public computed: Text }
     | SignatureFailed(Ed25519Error)
     | VerificationFailed
     | EncodingError(Text);

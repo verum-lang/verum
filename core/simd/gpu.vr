@@ -165,16 +165,16 @@ public type TransferKind is
 
 /// Execution grid configuration.
 public type Grid is {
-    x: Int,
-    y: Int,
-    z: Int,
+    public x: Int,
+    public y: Int,
+    public z: Int,
 };
 
 /// Thread block configuration.
 public type GpuBlock is {
-    x: Int,
-    y: Int,
-    z: Int,
+    public x: Int,
+    public y: Int,
+    public z: Int,
 };
 
 implement Grid {
