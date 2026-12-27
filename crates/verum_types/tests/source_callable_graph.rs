@@ -910,6 +910,8 @@ fn discarded_scalar_results_preserve_the_operation_and_operand_obligations() {
         (r#"let unused = @intrinsic("syscall0", n); n"#, true),
         (r#"let unused: Int = @intrinsic("GPU_SET_DEVICE", n); n"#, false),
         (r#"@intrinsic("syscall0", opaque(n)); n"#, false),
+        (r#"@intrinsic("memcpy", n, n, n); n"#, true),
+        (r#"@intrinsic("memset", n, opaque(n), n); n"#, false),
     ] {
         let provider = format!(r#"
             fn opaque(n:Int)->Int {{ @intrinsic("GPU_SET_DEVICE", n) }}
