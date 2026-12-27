@@ -9,9 +9,10 @@ use std::panic::Location;
 use verum_common::{List, Maybe};
 
 const MAX_LIVE: usize = 262_144;
+const MAX_SITES: usize = 65_536;
 
 /// Entry to a dispatch, before reading the opcode. PCs are function-relative.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct HeapOrigin {
     /// Function whose dispatch issued or transferred the object.
     pub function_id: FunctionId,
@@ -55,6 +56,45 @@ pub struct HeapCensusRow {
     pub reissued: Maybe<HeapOrigin>,
 }
 
+/// Cumulative physical allocations at one producer since the last clear.
+/// Retirements stay attributed to the original producer across transfers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HeapTrafficRow {
+    /// Header type at publication, before any in-place change of owner.
+    pub type_id: TypeId,
+    /// Allocation source relative to VBC, or a host basename.
+    pub file: &'static str,
+    /// One-based line of the allocation site.
+    pub line: u32,
+    /// Dispatch at publication, absent outside the interpreter.
+    pub origin: Maybe<HeapOrigin>,
+    /// Number of published objects, including ones already freed.
+    pub objects: u64,
+    /// Header and payload bytes issued across all object sizes.
+    pub bytes: u64,
+    /// Objects whose lifetime has ended.
+    pub retired_objects: u64,
+    /// Corresponding bytes returned to the allocator.
+    pub retired_bytes: u64,
+}
+
+#[derive(Default)]
+struct Totals {
+    objects: u64,
+    bytes: u64,
+    retired: u64,
+}
+
+impl Totals {
+    fn physical(stats: &super::HeapStats) -> Self {
+        Self {
+            objects: stats.total_allocs - stats.elided_allocs,
+            bytes: stats.total_bytes - stats.elided_bytes,
+            retired: stats.total_frees - stats.elided_allocs,
+        }
+    }
+}
+
 /// Physical heap at the observation point. Byte totals include headers,
 /// exclude page slack and ignore purely logical allocation charges.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -77,9 +117,13 @@ pub struct HeapCensus {
     pub reissues: u64,
     /// Live allocation groups in decreasing byte order with stable tie breaks.
     pub rows: List<HeapCensusRow>,
+    /// Publication and retirement volume sorted by descending published bytes.
+    pub traffic: List<HeapTrafficRow>,
 }
 
 struct Issue {
+    // Stable until clear: only the live address table removes entries.
+    site: usize,
     generation: u32,
     epoch: u16,
     bytes: usize,
@@ -96,7 +140,17 @@ impl Issue {
     }
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct Producer {
+    origin: Maybe<HeapOrigin>,
+    type_id: TypeId,
+    file: &'static str,
+    line: u32,
+}
+
 pub(super) struct Ledger {
+    sites: IndexMap<Producer, HeapTrafficRow>,
+    baseline: Totals,
     limit: usize,
     live: IndexMap<usize, Issue>,
     dropped: u64,
@@ -107,6 +161,8 @@ pub(super) struct Ledger {
 impl Default for Ledger {
     fn default() -> Self {
         Self {
+            sites: IndexMap::new(),
+            baseline: Totals::default(),
             limit: MAX_LIVE,
             live: IndexMap::new(),
             dropped: 0,
@@ -117,9 +173,11 @@ impl Default for Ledger {
 }
 
 impl Ledger {
-    pub(super) fn clear(&mut self) {
+    pub(super) fn clear(&mut self, stats: &super::HeapStats) {
         *self = Self {
             limit: self.limit,
+            // Allocator counters outlive the heap contents.
+            baseline: Totals::physical(stats),
             ..Self::default()
         };
     }
@@ -134,10 +192,39 @@ impl Ledger {
             self.dropped = self.dropped.saturating_add(1);
             return;
         }
+        let key = Producer {
+            origin,
+            type_id: object.type_id(),
+            file: location.file(),
+            line: location.line(),
+        };
+        let bytes = OBJECT_HEADER_SIZE + object.size() as usize;
+        let site = if let Some((index, _, row)) = self.sites.get_full_mut(&key) {
+            row.objects += 1;
+            row.bytes += bytes as u64;
+            index
+        } else {
+            if self.sites.len() >= MAX_SITES.min(self.limit) || self.sites.try_reserve(1).is_err() {
+                self.dropped = self.dropped.saturating_add(1);
+                return;
+            }
+            let row = HeapTrafficRow {
+                type_id: key.type_id,
+                file: source_file(key.file),
+                line: key.line,
+                origin,
+                objects: 1,
+                bytes: bytes as u64,
+                retired_objects: 0,
+                retired_bytes: 0,
+            };
+            self.sites.insert_full(key, row).0
+        };
         let issue = Issue {
+            site,
             generation: object.generation(),
             epoch: object.epoch(),
-            bytes: OBJECT_HEADER_SIZE + object.size() as usize,
+            bytes,
             location,
             origin,
             reissued: None,
@@ -148,13 +235,22 @@ impl Ledger {
     }
 
     pub(super) fn retire(&mut self, object: &Object) {
-        let valid = self
-            .live
-            .swap_remove(&object.as_ptr().addr())
-            .map_or(self.dropped != 0, |issue| issue.matches(object));
-        if !valid {
+        let Some(issue) = self.live.swap_remove(&object.as_ptr().addr()) else {
+            if self.dropped == 0 {
+                self.mismatches = self.mismatches.saturating_add(1);
+            }
+            return;
+        };
+        if !issue.matches(object) {
             self.mismatches = self.mismatches.saturating_add(1);
+            return;
         }
+        let (_, row) = self
+            .sites
+            .get_index_mut(issue.site)
+            .expect("append-only producer table");
+        row.retired_objects += 1;
+        row.retired_bytes += issue.bytes as u64;
     }
 }
 
@@ -227,6 +323,7 @@ impl Heap {
             mismatches: ledger.mismatches,
             reissues: ledger.reissues,
             rows: List::new(),
+            traffic: List::new(),
         };
         if report.rows.try_reserve_exact(ledger.live.len()).is_err() {
             report.dropped = report.dropped.saturating_add(ledger.live.len() as u64);
@@ -255,7 +352,40 @@ impl Heap {
                 reissued: issue.reissued,
             });
         }
+        if report
+            .traffic
+            .try_reserve_exact(ledger.sites.len())
+            .is_err()
+        {
+            report.dropped = report.dropped.saturating_add(ledger.sites.len() as u64);
+            return report;
+        }
+        let mut total = Totals::default();
+        let mut retired_bytes = 0;
+        for row in ledger.sites.values() {
+            total.objects += row.objects;
+            total.bytes += row.bytes;
+            total.retired += row.retired_objects;
+            retired_bytes += row.retired_bytes;
+            report.traffic.push(row.clone());
+        }
+        report.traffic.as_mut_slice().sort_unstable_by_key(|r| {
+            (
+                std::cmp::Reverse(r.bytes),
+                r.origin.map(HeapOrigin::key),
+                r.type_id.0,
+                r.file,
+                r.line,
+            )
+        });
+        let stats = Totals::physical(&self.stats);
+        let base = &ledger.baseline;
         report.complete = report.dropped == 0
+            && stats.objects.checked_sub(base.objects) == Some(total.objects)
+            && stats.bytes.checked_sub(base.bytes) == Some(total.bytes)
+            && stats.retired.checked_sub(base.retired) == Some(total.retired)
+            && total.objects.checked_sub(total.retired) == Some(report.live_objects as u64)
+            && total.bytes.checked_sub(retired_bytes) == Some(report.live_bytes as u64)
             && report.mismatches == 0
             && report.tracked_bytes == report.live_bytes
             && report.tracked_objects == report.live_objects;

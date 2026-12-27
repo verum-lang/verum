@@ -18,6 +18,22 @@ fn complete(heap: &Heap) -> HeapCensus {
     assert_eq!(report.tracked_objects, report.live_objects);
     assert_eq!(report.tracked_bytes, report.live_bytes);
     assert_eq!(
+        report
+            .traffic
+            .iter()
+            .map(|r| r.objects - r.retired_objects)
+            .sum::<u64>(),
+        report.live_objects as u64
+    );
+    assert_eq!(
+        report
+            .traffic
+            .iter()
+            .map(|r| r.bytes - r.retired_bytes)
+            .sum::<u64>(),
+        report.live_bytes as u64
+    );
+    assert_eq!(
         report.rows.iter().map(|r| r.objects).sum::<usize>(),
         report.live_objects
     );
@@ -32,6 +48,48 @@ fn complete(heap: &Heap) -> HeapCensus {
             .all(|r| r.bytes == r.object_bytes * r.objects)
     );
     report
+}
+
+#[test]
+fn cumulative_traffic_keeps_retired_producers_and_aggregates_different_sizes() {
+    let mut heap = Heap::new();
+    for size in [0, 8, 16] {
+        let object = heap.alloc(TypeId::UNIT, size).unwrap();
+        // SAFETY: the newly allocated object has no observers.
+        unsafe { heap.free(object) };
+    }
+    let report = complete(&heap);
+    assert!(report.rows.is_empty());
+    assert_eq!(report.traffic.len(), 1);
+    let producer = &report.traffic[0];
+    assert_eq!((producer.objects, producer.retired_objects), (3, 3));
+    assert_eq!(producer.bytes, (3 * OBJECT_HEADER_SIZE + 24) as u64);
+    assert_eq!(producer.retired_bytes, producer.bytes);
+    assert_eq!(producer.file, "heap_census.rs");
+    // SAFETY: all objects have already been retired.
+    unsafe { heap.clear() };
+    assert!(complete(&heap).traffic.is_empty());
+    heap.alloc(TypeId::INT, 8).unwrap();
+    assert_eq!(complete(&heap).traffic[0].objects, 1);
+}
+
+#[test]
+fn exhausting_the_producer_budget_keeps_old_sites_and_marks_traffic_partial() {
+    let mut heap = Heap::new();
+    assert!(heap.set_census_limit(1));
+    for ty in [TypeId::INT, TypeId::FLOAT, TypeId::INT] {
+        let object = heap.alloc(ty, 8).unwrap();
+        // SAFETY: this is the only owner of the fresh allocation.
+        unsafe { heap.free(object) };
+    }
+    let report = heap.census();
+    assert!(!report.complete);
+    assert_eq!((report.dropped, report.mismatches), (1, 0));
+    assert_eq!(report.traffic.len(), 1);
+    assert_eq!(report.traffic[0].objects, 2);
+    assert_eq!(report.traffic[0].retired_objects, 2);
+    assert_eq!(heap.stats().total_allocs, 3);
+    assert_eq!(heap.stats().total_frees, 3);
 }
 
 #[test]
@@ -87,6 +145,12 @@ fn address_reuse_replaces_the_old_site_and_generation() {
     assert_ne!(replacement.generation(), generation);
     let after = complete(&heap);
     assert_eq!(after.live_bytes, before.live_bytes);
+    let prior = after
+        .traffic
+        .iter()
+        .find(|row| row.type_id == TypeId::INT)
+        .unwrap();
+    assert_eq!((prior.objects, prior.retired_objects), (2, 1));
     assert_eq!(after.rows.len(), 2);
     assert!(
         after
@@ -236,6 +300,15 @@ fn field_transfer_preserves_initial_sites_and_records_the_new_owner() {
     let report = complete(&vm.state.heap);
     assert_eq!((report.live_objects, report.reissues), (3, 2), "{report:?}");
     assert_eq!(vm.state.heap.stats().elided_allocs, 2);
+    let stats = vm.state.heap.stats();
+    assert_eq!(
+        report.traffic.iter().map(|r| r.objects).sum::<u64>(),
+        stats.total_allocs - stats.elided_allocs
+    );
+    assert_eq!(
+        report.traffic.iter().map(|r| r.bytes).sum::<u64>(),
+        stats.total_bytes - stats.elided_bytes
+    );
     let wire = &vm.module().bytecode;
     let mut resume = 0;
     assert!(matches!(
@@ -276,5 +349,6 @@ fn field_transfer_preserves_initial_sites_and_records_the_new_owner() {
     vm.reset();
     let reset = complete(&vm.state.heap);
     assert!(reset.rows.is_empty());
+    assert!(reset.traffic.is_empty());
     assert_eq!(reset.reissues, 0);
 }

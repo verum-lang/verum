@@ -331,6 +331,9 @@ fn check(usage: Use, retained: bool) {
             let after = heap.stats();
             let allocations = if fields == 1 { 6 } else { 12 };
             let pairs = 2 * fields as u64;
+            // The second producer fills 49 slots and avoids the intermediate
+            // 32-slot buffer independently of the two array transfers.
+            let skipped_growth = u64::from(fields == 2);
             assert_eq!(
                 after.total_allocs - before.total_allocs,
                 allocations,
@@ -338,7 +341,7 @@ fn check(usage: Use, retained: bool) {
             );
             assert_eq!(
                 after.elided_allocs - before.elided_allocs,
-                pairs,
+                pairs + skipped_growth,
                 "{usage:?}"
             );
             assert_eq!(

@@ -49,6 +49,7 @@ use crate::types::TypeId;
 use crate::value::Value;
 
 mod pages;
+mod counted_growth;
 #[cfg(feature = "heap_census")]
 pub(super) mod census;
 mod projections;
@@ -1726,7 +1727,7 @@ impl Heap {
         unsafe { self.objects.clear() };
         #[cfg(feature = "heap_census")]
         {
-            self.census.clear();
+            self.census.clear(&self.stats);
             self.census_origin = None;
         }
         self.callables.clear();

@@ -1,6 +1,7 @@
 //! A NewList can give up a replaced buffer while construction is private.
 //! The register alone grants no rights. Prove the path up to a specific
-//! growth, then check the live allocations after the ordinary push commits.
+//! growth, then check the live allocations at that push. An invariant fill
+//! may publish the last buffer directly after the first scalar copy.
 //! No permission survives an error, nested dispatch or exit to the host
 //! (transient::Sites::cancel). Debug dispatch never enters a verified site.
 
@@ -11,6 +12,7 @@ use crate::{
     copy_plan::{self, CopyNode},
     instruction::{CompareOp, ExtendedSubOpcode, Instruction as I, Opcode, Reg, UnaryIntOp},
     interpreter::{
+        dispatch_table::requires_wire_poll,
         env_flags,
         heap::{OBJECT_HEADER_SIZE, Object},
         transient,
@@ -55,7 +57,14 @@ struct Visit {
     after_push: u32,
     due: u64,
     // In a counted loop, one push per iteration until the final length.
-    repeat: Maybe<(u64, usize)>,
+    repeat: Maybe<Repeat>,
+}
+
+struct Repeat {
+    period: u64,
+    final_len: usize,
+    // Present only for an empty prefix and one invariant scalar seed.
+    fill_counter: Maybe<Reg>,
 }
 
 pub(in crate::interpreter) struct Growth {
@@ -213,7 +222,7 @@ fn schedule(state: &InterpreterState, list: Reg, mut len: usize, cap: usize) -> 
                     if !plain(dst) || [counter, limit].contains(&dst) || !scalar(src) {
                         return None;
                     }
-                    copied = Some(dst);
+                    copied = Some((dst, src));
                     period += 1;
                     op = next(code, &mut pc)?;
                 }
@@ -234,7 +243,7 @@ fn schedule(state: &InterpreterState, list: Reg, mut len: usize, cap: usize) -> 
                 };
                 if cond != flag
                     || owner != list
-                    || !(Some(val) == copied || scalar(val))
+                    || !(Some(val) == copied.map(|(dst, _)| dst) || scalar(val))
                     || dst != counter
                     || src != counter
                     || exit != pc
@@ -245,13 +254,23 @@ fn schedule(state: &InterpreterState, list: Reg, mut len: usize, cap: usize) -> 
                 // Until the requested push, the exit edge is unreachable.
                 // An error exits via cancel, including a copy budget failure.
                 let steps = period.checked_mul((cap - len) as u64 + 1)?.checked_sub(2)?;
+                // A counter-dependent clone is fine for retirement, but
+                // its first value cannot stand for all future iterations.
+                let invariant = match copied {
+                    Some((dst, src)) => val == dst && ![counter, flag, dst].contains(&src),
+                    None => ![counter, flag].contains(&val),
+                };
                 return Some(Visit {
                     after_push,
                     due: state
                         .global_instruction_count
                         .checked_add(index as u64)?
                         .checked_add(steps)?,
-                    repeat: Some((period, final_len)),
+                    repeat: Some(Repeat {
+                        period,
+                        final_len,
+                        fill_counter: (len == 0 && invariant).then_some(counter),
+                    }),
                 });
             }
             _ => return None,
@@ -294,6 +313,97 @@ impl Growth {
         })
     }
 
+    fn private_storage(
+        &self,
+        state: &InterpreterState,
+        list: Reg,
+        cap: usize,
+        data: *mut u8,
+    ) -> Maybe<(Object, Object)> {
+        let frame = state.call_stack.current()?;
+        if self.visit.after_push != frame.pc
+            || self.list != list
+            || self.capacity != cap
+            || self.function != frame.function
+            || self.base != frame.reg_base
+            || frame.operand_end != u32::MAX
+            || !eligible(state, self.function)
+            || self.slot != slot_generation(state, self.base, self.list)?
+            || self.owner.address == self.backing.address
+            || state.heap.has_projections(self.owner.address)
+            || state.heap.has_projections(self.backing.address)
+        {
+            return None;
+        }
+        let value = state.get_reg(list);
+        if !value.is_regular_ptr() {
+            return None;
+        }
+        let owner = self.owner.live(
+            state,
+            value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE),
+            3,
+        )?;
+        let old = self.backing.live(state, data, cap)?;
+        Some((owner, old))
+    }
+
+    /// At the first push, the actual seed, compare and numeric copy have
+    /// already succeeded. Replay only identical, unobservable iterations.
+    /// The final increment and loop exit still run on the wire.
+    pub(super) fn fill(
+        state: &mut InterpreterState,
+        list: Reg,
+        value: Value,
+        cap: usize,
+        data: *mut u8,
+    ) -> Maybe<()> {
+        let proof = state.transient.growth.as_ref()?;
+        let repeat = proof.visit.repeat.as_ref()?;
+        let counter = repeat.fill_counter?;
+        let len = repeat.final_len;
+        let start = state.global_instruction_count;
+        let end = start.checked_add(repeat.period.checked_mul(len.checked_sub(1)? as u64)?)?;
+        if state.config.count_instructions
+            || state.config.typed_copy_limits.max_work == 0
+            || !(value.is_inline_int() || value.is_float())
+            || proof.visit.due != start.checked_add(repeat.period.checked_mul(cap as u64)?)?
+            || state.get_reg(counter).to_bits() != Value::from_i64(0).to_bits()
+            || state.config.max_instructions != 0 && end > state.config.max_instructions
+            || proof.owner.epoch != state.heap.current_epoch()
+            || proof.backing.epoch != state.heap.current_epoch()
+        {
+            return None;
+        }
+        let (owner, old) = proof.private_storage(state, list, cap, data)?;
+        if requires_wire_poll(
+            start,
+            end,
+            state.config.cancel_flag.is_some(),
+            state.dispatch_deadline,
+        ) {
+            return None;
+        }
+        let (new, capacity) = state.heap.counted_growth(cap, len, value)?;
+        // SAFETY: private_storage checked both identities and their exact
+        // sizes. No admitted step can expose the initial empty buffer. The
+        // new, fully initialized object is live before we publish or free.
+        unsafe {
+            let slots = owner.data_ptr().cast::<Value>();
+            slots
+                .add(2)
+                .write(Value::from_ptr(new.as_ptr().cast::<u8>()));
+            slots.add(1).write(Value::from_i64(capacity as i64));
+            slots.write(Value::from_i64(len as i64));
+            state.heap.free(old);
+        }
+        state.set_reg(counter, Value::from_i64((len - 1) as i64));
+        state.global_instruction_count = end;
+        let permit = state.transient.growth.take().expect("validated fill");
+        Locals::track(state, permit, &new, capacity, len);
+        Some(())
+    }
+
     pub(super) fn replaced(
         mut self,
         state: &mut InterpreterState,
@@ -303,43 +413,23 @@ impl Growth {
         data: *mut u8,
         new: &Object,
     ) -> Maybe<Self> {
-        let frame = state.call_stack.current()?;
         let next_cap = cap.checked_mul(2)?;
         if self.visit.due != state.global_instruction_count
-            || self.visit.after_push != frame.pc
-            || self.list != list
-            || self.capacity != cap
             || len != cap
-            || self.function != frame.function
-            || self.base != frame.reg_base
-            || frame.operand_end != u32::MAX
-            || !eligible(state, self.function)
-            || self.slot != slot_generation(state, self.base, self.list)?
-            || self.owner.address == self.backing.address
             || new.as_ptr().addr() == self.backing.address
             || new.as_ptr().addr() == self.owner.address
-            || state.heap.has_projections(self.owner.address)
-            || state.heap.has_projections(self.backing.address)
             || new.type_id() != TypeId::UNIT
             || new.size() as usize != next_cap.checked_mul(size_of::<Value>())?
         {
             return None;
         }
-        let value = state.get_reg(list);
-        if !value.is_regular_ptr() {
-            return None;
-        }
-        self.owner.live(
-            state,
-            value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE),
-            3,
-        )?;
-        let old = self.backing.live(state, data, cap)?;
+        let (_, old) = self.private_storage(state, list, cap, data)?;
         // SAFETY: the live allocation is exactly the private NewList backing
         // (or its last committed replacement). No admitted step can project
         // or publish it. All slots have already moved to the new buffer.
         unsafe { state.heap.free(old) };
-        if let Some((period, final_len)) = self.visit.repeat {
+        if let Some(repeat) = self.visit.repeat.as_ref() {
+            let final_len = repeat.final_len;
             if next_cap >= final_len {
                 Locals::track(state, self, new, next_cap, final_len);
                 return None;
@@ -347,7 +437,7 @@ impl Growth {
             self.visit.due = self
                 .visit
                 .due
-                .checked_add(period.checked_mul(cap as u64)?)?;
+                .checked_add(repeat.period.checked_mul(cap as u64)?)?;
         } else {
             self.visit = schedule(state, list, len + 1, next_cap)?;
         }

@@ -2263,6 +2263,12 @@ pub(in super::super) fn handle_list_push(
         .backing_view(value_as_addr(unsafe { *data_ptr.add(2) }) as *mut u8)
         .data;
 
+    if len == 0 && !is_byte_list && state.transient.growth.is_some()
+        && Growth::fill(state, list_reg, value, cap, backing_ptr).is_some()
+    {
+        return Ok(DispatchResult::Continue);
+    }
+
     let mut replacement = None;
     if len >= cap {
         // Grow list: double capacity (minimum 16)

@@ -607,13 +607,13 @@ pub(crate) fn do_return(
     // value flowing back to the caller is already detached from the
     // register file.
     if handlers::cbgr_helpers::is_cbgr_ref(&value) {
-        let (abs_index, _gen) =
-            handlers::cbgr_helpers::decode_cbgr_ref(value);
+        let (abs_index, generation) = handlers::cbgr_helpers::decode_cbgr_ref(value);
         let frame_base = state.reg_base();
         if state.registers.belongs_to_current_frame(abs_index, frame_base) {
-            // Stabilization reads by physical index, even for a reference
-            // made in an earlier lifetime of that slot. The cell can keep
-            // a private array alive after the return value becomes a ThinRef.
+            // A tail transfer can reuse the same physical slot. Check the
+            // issuing generation before promoting its contents to a cell.
+            handlers::cbgr_helpers::validate_cbgr_generation(state, abs_index, generation)?;
+            // The cell can keep a private array alive beyond the return.
             state.transient.local_lists.interrupt();
             // Read the referenced Value while the slot is still live.
             let inner = state.registers.get_absolute(abs_index);

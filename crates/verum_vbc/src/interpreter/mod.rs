@@ -139,7 +139,7 @@ pub use dispatch_table::{
     dispatch_loop_table_with_entry_depth,
 };
 #[cfg(feature = "heap_census")]
-pub use heap::census::{HeapCensus, HeapCensusRow, HeapOrigin};
+pub use heap::census::{HeapCensus, HeapCensusRow, HeapOrigin, HeapTrafficRow};
 pub use heap::{
     Heap, HeapStats, OBJECT_HEADER_SIZE, Object, ObjectFlags, ObjectHeader, TEXT_RECORD_SIZE,
     byte_slice_payload, empty_byte_slice_ptr, text_record_cap, text_record_payload,

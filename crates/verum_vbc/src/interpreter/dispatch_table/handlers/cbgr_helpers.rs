@@ -1048,7 +1048,7 @@ pub(super) fn regref_generation_matches(ref_generation: u32, current_generation:
 /// The epoch check prevents the ABA problem where generation wraps around
 /// to a previously-used value after 2^32 allocations.
 #[inline(always)]
-pub(super) fn validate_cbgr_generation(
+pub(in crate::interpreter::dispatch_table) fn validate_cbgr_generation(
     state: &super::super::super::state::InterpreterState,
     abs_index: u32,
     ref_generation: u32,

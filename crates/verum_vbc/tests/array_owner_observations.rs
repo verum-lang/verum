@@ -7,7 +7,7 @@ use verum_vbc::{
     bytecode::encode_instructions_with_fixup,
     instruction::{CompareOp, MemSubOpcode as Mem, RegRange, UnaryIntOp},
     interpreter::{
-        CbgrTarget, CbgrViolationKind, DebugControl, DebugRunOutcome, Interpreter,
+        CbgrTarget, CbgrViolationKind, DebugControl, DebugRunOutcome, Heap, Interpreter,
         InterpreterConfig, InterpreterError, InterpreterImage, OBJECT_HEADER_SIZE,
         dispatch_loop_debug, dispatch_loop_table,
     },
@@ -391,6 +391,106 @@ fn private_growth_preserves_charges_and_only_retires_superseded_storage() {
 }
 
 #[test]
+fn a_counted_float_fill_charges_the_geometric_peak_and_final_generation() {
+    let mut ops = repeat_ops(49, 0);
+    ops[2] = I::LoadF {
+        dst: Reg(4),
+        value: -0.0,
+    };
+    ops[7] = I::CloneTyped {
+        dst: Reg(4),
+        src: Reg(2),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+    };
+    // On the last ordinary push that grows the array, its owner and
+    // both 32- and 64-slot buffers must be accounted simultaneously.
+    let peak = 3 * OBJECT_HEADER_SIZE + (3 + 32 + 64) * size_of::<Value>();
+    let charged = peak + OBJECT_HEADER_SIZE + 16 * size_of::<Value>();
+    for (threshold, counted) in [(peak, false), (peak - 1, false), (peak, true)] {
+        let mut baseline = None;
+        for (index, mut vm) in machines(&ops, TypeId::INT).into_iter().enumerate() {
+            vm.state.config.count_instructions = counted;
+            vm.state.heap = Heap::with_threshold(threshold);
+            let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+            let heap = &vm.state.heap;
+            let backing = heap.get_object(data).unwrap();
+            assert_eq!(
+                *baseline.get_or_insert(backing.generation()),
+                backing.generation()
+            );
+            assert_eq!(backing.type_id(), TypeId::UNIT);
+            assert_eq!(backing.size() as usize, 64 * size_of::<Value>());
+            for (i, slot) in backing
+                .data_slice()
+                .chunks_exact(size_of::<Value>())
+                .enumerate()
+            {
+                let expected = if i < 49 {
+                    Value::from_f64(-0.0).to_bits()
+                } else {
+                    0
+                };
+                assert_eq!(slot, expected.to_ne_bytes());
+            }
+            let stats = heap.stats();
+            let filled = index != 0 && !counted && threshold >= peak;
+            assert_eq!(stats.total_allocs, 4);
+            assert_eq!(stats.total_bytes, charged as u64);
+            assert_eq!(stats.peak_bytes, if index == 0 { charged } else { peak });
+            assert_eq!(stats.elided_allocs, u64::from(filled));
+            assert_eq!(stats.elided_bytes, if filled { SKIPPED_BUFFER } else { 0 });
+            assert_eq!(vm.state.global_instruction_count, 303);
+        }
+    }
+}
+
+#[test]
+fn a_changing_seed_still_requires_every_push() {
+    let mut ops = repeat_ops(49, 0);
+    ops[7] = I::CloneTyped {
+        dst: Reg(4),
+        src: Reg(3),
+        type_ref: TypeRef::Concrete(TypeId::INT),
+    };
+    for mut vm in machines(&ops, TypeId::INT) {
+        let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+        let backing = vm.state.heap.get_object(data).unwrap();
+        for (i, slot) in backing
+            .data_slice()
+            .chunks_exact(size_of::<Value>())
+            .take(49)
+            .enumerate()
+        {
+            assert_eq!(slot, Value::from_i64(i as i64).to_bits().to_ne_bytes());
+        }
+        assert_eq!(vm.state.heap.stats().elided_allocs, 0);
+        assert_eq!(vm.state.global_instruction_count, 303);
+    }
+}
+
+#[test]
+fn a_stop_inside_the_fill_exposes_the_exact_prefix_and_capacity() {
+    for (limit, len, cap) in [
+        (8, 0, 16),
+        (104, 16, 16),
+        (105, 17, 32),
+        (200, 32, 32),
+        (201, 33, 64),
+        (296, 48, 64),
+    ] {
+        for mut vm in machines(&repeat_ops(49, 0), TypeId::INT) {
+            vm.state.config.max_instructions = limit;
+            assert!(matches!(vm.execute_function(ID),
+                Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == limit + 1
+            ));
+            let data = observe_backing(&vm, len);
+            assert_contents(&vm, data, cap, len as usize);
+            assert_eq!(vm.state.heap.stats().elided_allocs, 0);
+        }
+    }
+}
+
+#[test]
 fn default_capacity_growth_retires_private_standalone_buffers() {
     // Array repetition emits a zero hint. The initial 16 slots and every
     // replacement exceed the heap's largest fixed-stride page class.
@@ -408,6 +508,10 @@ fn default_capacity_growth_retires_private_standalone_buffers() {
             2 * OBJECT_HEADER_SIZE + (3 + 128) * size_of::<Value>()
         };
         assert_eq!(heap.stats().total_allocs - before.total_allocs, 5);
+        assert_eq!(
+            heap.stats().elided_allocs - before.elided_allocs,
+            if index == 0 { 0 } else { 2 }
+        );
         assert_eq!(
             heap.stats().total_bytes - before.total_bytes,
             charged as u64
@@ -604,6 +708,9 @@ fn fixed_ints() -> TypeRef {
 
 const PACKET: TypeId = TypeId(TypeId::FIRST_USER);
 const COPY_PAYLOAD: usize = (3 + 64) * size_of::<Value>();
+// A 49-element private fill can skip exactly its 32-slot buffer before
+// any later decision about transferring the completed array into a record.
+const SKIPPED_BUFFER: u64 = (OBJECT_HEADER_SIZE + 32 * size_of::<Value>()) as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReturnArray {
@@ -797,7 +904,7 @@ fn a_cleanup_for_an_unrelated_vacant_binding_does_not_consume_its_former_array()
         );
         assert_eq!(
             after.elided_allocs - before.elided_allocs,
-            if index == 0 { 0 } else { 2 }
+            if index == 0 { 0 } else { 3 }
         );
         assert_eq!(vm.state.global_instruction_count, 420);
     }
@@ -866,7 +973,7 @@ fn both_fields_need_distinct_private_storage_even_when_the_same_source_is_copied
             assert_eq!(after.total_allocs - before.total_allocs, 12);
             assert_eq!(
                 after.elided_allocs - before.elided_allocs,
-                if index != 0 && !duplicate { 4 } else { 0 }
+                u64::from(index != 0) + if index != 0 && !duplicate { 4 } else { 0 }
             );
         }
     }
@@ -874,7 +981,7 @@ fn both_fields_need_distinct_private_storage_even_when_the_same_source_is_copied
 
 #[test]
 fn second_field_budget_failure_preserves_the_first_copy_and_both_live_sources() {
-    for mut vm in two_field_machines(false) {
+    for (index, mut vm) in two_field_machines(false).into_iter().enumerate() {
         let old = vm.execute_function(ID).unwrap();
         let before = vm.state.heap.stats().clone();
         let start = vm.state.global_instruction_count;
@@ -887,7 +994,10 @@ fn second_field_budget_failure_preserves_the_first_copy_and_both_live_sources() 
         assert_eq!(vm.state.global_instruction_count - start, 416);
         let after = vm.state.heap.stats();
         assert_eq!(after.total_allocs - before.total_allocs, 10);
-        assert_eq!(after.elided_allocs, before.elided_allocs);
+        assert_eq!(
+            after.elided_allocs - before.elided_allocs,
+            u64::from(index != 0)
+        );
         let partial = vm.state.get_reg(Reg(3));
         let first = backing_of(&vm, packet_field(&vm, partial, 0), 17);
         let source = backing_of(&vm, vm.state.get_reg(Reg(7)), 17);
@@ -941,11 +1051,15 @@ fn returning_a_record_transfers_only_the_terminal_private_array_and_charges_the_
             );
             assert_eq!(
                 after.elided_allocs - before.elided_allocs,
-                if transfer { 2 } else { 0 }
+                if transfer { 3 } else { 0 }
             );
             assert_eq!(
                 after.elided_bytes - before.elided_bytes,
-                if transfer { copied as u64 } else { 0 }
+                if transfer {
+                    copied as u64 + SKIPPED_BUFFER
+                } else {
+                    0
+                }
             );
             assert_eq!(
                 heap.allocated() - live,
@@ -964,18 +1078,25 @@ fn another_array_observer_or_use_after_installation_requires_a_real_copy() {
         ReturnArray::Update,
         ReturnArray::Handler,
     ] {
-        for mut vm in packet_machines(case) {
+        for (index, mut vm) in packet_machines(case).into_iter().enumerate() {
             let before = vm.state.heap.stats().elided_allocs;
             let result = vm.execute_function(ID).unwrap();
             check_packet(&vm, result);
-            assert_eq!(vm.state.heap.stats().elided_allocs, before, "{case:?}");
+            assert_eq!(
+                vm.state.heap.stats().elided_allocs - before,
+                u64::from(index != 0),
+                "{case:?}"
+            );
         }
     }
 }
 
 #[test]
 fn a_cached_transfer_must_check_the_full_capacity_budget_before_the_first_write() {
-    for mut vm in packet_machines(ReturnArray::LastUse) {
+    for (index, mut vm) in packet_machines(ReturnArray::LastUse)
+        .into_iter()
+        .enumerate()
+    {
         let old = vm.execute_function(ID).unwrap();
         let before = vm.state.heap.stats().clone();
         let start = vm.state.global_instruction_count;
@@ -988,7 +1109,10 @@ fn a_cached_transfer_must_check_the_full_capacity_budget_before_the_first_write(
         assert_eq!(vm.state.global_instruction_count - start, 304);
         let after = vm.state.heap.stats();
         assert_eq!(after.total_allocs - before.total_allocs, 5);
-        assert_eq!(after.elided_allocs, before.elided_allocs);
+        assert_eq!(
+            after.elided_allocs - before.elided_allocs,
+            u64::from(index != 0)
+        );
         check_packet(&vm, old);
         let data = observe_backing(&vm, 49);
         assert_contents(&vm, data, 64, 49);
@@ -1000,7 +1124,10 @@ fn stopping_inside_record_initialization_keeps_independent_source_and_field_stor
     // The 303rd instruction allocates the record. Stop at each boundary
     // through the source cleanup, then resume with the observed data live.
     for limit in 303..=307 {
-        for mut vm in packet_machines(ReturnArray::LastUse) {
+        for (index, mut vm) in packet_machines(ReturnArray::LastUse)
+            .into_iter()
+            .enumerate()
+        {
             vm.state.config.max_instructions = limit;
             let before = vm.state.heap.stats().elided_allocs;
             assert!(matches!(vm.execute_function(ID),
@@ -1014,7 +1141,10 @@ fn stopping_inside_record_initialization_keeps_independent_source_and_field_stor
             assert_ne!(source, check_packet(&vm, value));
             assert_contents(&vm, source, 64, 49);
             assert_eq!(vm.state.global_instruction_count, 308);
-            assert_eq!(vm.state.heap.stats().elided_allocs, before);
+            assert_eq!(
+                vm.state.heap.stats().elided_allocs - before,
+                u64::from(index != 0)
+            );
         }
     }
 }
@@ -1967,12 +2097,8 @@ fn returning_an_incoming_slot_reference_keeps_the_stabilized_owner_alive() {
         let base = vm.state.registers.push_frame(7);
         let slot = base + u32::from(ARRAY.0);
         let (generation, _) = vm.state.registers.get_generation_epoch(slot);
-        // No Ref instruction in the body. An incoming stale register
-        // reference names the physical slot reused by the constructor.
-        vm.state.set_reg(
-            Reg(6),
-            Value::cbgr_regref(slot, generation.wrapping_sub(1), false),
-        );
+        // The host supplied a reference to this live slot. No Ref in the body.
+        vm.state.set_reg(Reg(6), Value::cbgr_regref(slot, generation, false));
         let result = dispatch_loop_table(&mut vm.state).unwrap();
         assert!(result.is_thin_ref());
         let escaped = *vm.state.escape_cells.last_mut().unwrap().get_mut();
@@ -1981,6 +2107,27 @@ fn returning_an_incoming_slot_reference_keeps_the_stabilized_owner_alive() {
             vm.state.heap.stats().total_frees - before,
             if index == 0 { 0 } else { 2 }
         );
+    }
+}
+
+#[test]
+fn a_reused_slot_cannot_promote_a_stale_reference_to_a_live_array() {
+    let mut ops = private_array([]);
+    *ops.last_mut().unwrap() = I::Ret { value: Reg(6) };
+    for mut vm in machines_with_registers(&ops, TypeId::INT, 7) {
+        vm.state.call_stack.push_frame(ID, 7, 0, Reg(0)).unwrap();
+        let base = vm.state.registers.push_frame(7);
+        let slot = base + u32::from(ARRAY.0);
+        let (generation, _) = vm.state.registers.get_generation_epoch(slot);
+        let old = generation.wrapping_sub(1);
+        let cells = vm.state.escape_cells.len();
+        vm.state.set_reg(Reg(6), Value::cbgr_regref(slot, old, false));
+        let err = dispatch_loop_table(&mut vm.state).unwrap_err();
+        assert!(matches!(err, InterpreterError::CbgrPanic { failure, .. }
+            if failure.kind == CbgrViolationKind::GenerationMismatch
+                && failure.expected == Some(u64::from(old))
+                && failure.actual == Some(u64::from(generation))));
+        assert_eq!(vm.state.escape_cells.len(), cells);
     }
 }
 

@@ -370,6 +370,26 @@ fn compare_lists(s: &InterpreterState, oracle: &InterpreterState) {
 }
 
 #[test]
+fn a_complete_fill_matches_the_registers_and_owner_at_the_last_push() {
+    let seq = append_body(2, 8);
+    let (mut vm, _, _) = frame(&seq, 0);
+    let (mut reference, _, _) = frame(&seq, 0);
+    let s = &mut vm.state;
+    let oracle = &mut reference.state;
+    // Keep the reference interpreter on individual pushes even when
+    // executing the first ListPush would normally commit the whole fill.
+    oracle.config.count_instructions = true;
+    ordinary(s, 7);
+    ordinary(oracle, 7 + 7 * 6);
+    compare_lists(s, oracle);
+    assert_eq!(s.heap.stats().elided_allocs, 1);
+    assert_eq!(oracle.heap.stats().elided_allocs, 0);
+    assert_eq!(s.heap.stats().total_bytes, oracle.heap.stats().total_bytes);
+    assert_eq!(s.heap.stats().peak_bytes, oracle.heap.stats().peak_bytes);
+    assert_eq!(elements(s).as_slice(), &[(-0.0f64).to_bits(); 8]);
+}
+
+#[test]
 fn in_place_append_stops_before_each_growth_and_keeps_its_retirement_ticket() {
     let seq = append_body(2, 8);
     let (mut vm, branch, _) = frame(&seq, 0);
@@ -381,6 +401,12 @@ fn in_place_append_stops_before_each_growth_and_keeps_its_retirement_ticket() {
     ordinary(oracle, 3);
     assert!(s.transient.growth.is_some());
     for rounds in [2, 2, 4] {
+        // The first budget forbids a whole-loop fill. Leave one extra
+        // opcode for the scalar dispatch window. It cannot authorize a
+        // further six-instruction iteration across the capacity boundary.
+        let budget = s.global_instruction_count + rounds * 6 + 1;
+        s.config.max_instructions = budget;
+        oracle.config.max_instructions = budget;
         // The first push in each new buffer executes through the table. The
         // second and third visits replace buffers of capacity two and four.
         ordinary(s, 5);
@@ -391,7 +417,10 @@ fn in_place_append_stops_before_each_growth_and_keeps_its_retirement_ticket() {
         compare_lists(s, oracle);
         assert_eq!(s.heap.object_count(), 2);
     }
+    s.config.max_instructions = 0;
+    oracle.config.max_instructions = 0;
     assert!(s.transient.growth.is_none());
+    assert_eq!(s.heap.stats().elided_allocs, 0);
     assert_eq!(elements(s).as_slice(), &[(-0.0f64).to_bits(); 8]);
     ordinary(s, 2);
     ordinary(oracle, 2);
