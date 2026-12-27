@@ -36,8 +36,8 @@ mount super.super.layout.rect.Rect;
 /// - Fixed: renders into a specific rectangular area of the terminal.
 public type RenderViewport is
     | Fullscreen
-    | Inline { height: Int }
-    | Fixed { area: Rect };
+    | Inline { public height: Int }
+    | Fixed { public area: Rect };
 
 // =============================================================================
 // Constructors
