@@ -1,13 +1,13 @@
-//! A pure prefix of an already selected body. No value, reference, permission,
-//! or caller identity is cached. The next operation (including any dynamic
-//! call, write, or overflow check) always executes through ordinary dispatch.
-use super::super::{InterpreterState, POLL_MASK};
-use super::{cbgr_helpers, scalar_run};
+//! Lower a checked record step in its already selected frame. Each move
+//! forwards a version. A store or constructor publishes an exact PC and
+//! uses the ordinary operation, so failure can never repeat a write.
+use super::super::{DispatchResult, InterpreterState, POLL_MASK};
+use super::{cbgr_helpers, extended, memory_collections, scalar_run};
 use crate::{
     bytecode::decode_instruction,
     copy_plan::{self, CopyNode},
-    instruction::{Instruction as I, Opcode, Reg},
-    interpreter::transient,
+    instruction::{ExtendedSubOpcode, Instruction as I, Opcode, Reg},
+    interpreter::{error::InterpreterResult, transient},
     module::FunctionId,
     types::{TypeId, TypeRef},
     value::Value,
@@ -20,10 +20,37 @@ const TAIL: usize = 6;
 enum Input {
     Left,
     Right,
+    Predicate,
     Literal(i32),
 }
 
 #[derive(Clone, Copy)]
+struct Compute {
+    op: Opcode,
+    dst: Reg,
+    a: Input,
+    b: Input,
+}
+
+#[derive(Clone, Copy)]
+struct Constructor {
+    dst: Reg,
+    type_id: TypeId,
+    tag: u32,
+    fields: u32,
+    end: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Store {
+    compute: Maybe<Compute>,
+    site: u32,
+    field: u32,
+    src: Reg,
+    end: u32,
+    result: Maybe<Constructor>,
+}
+
 struct Plan {
     owner: Reg,
     fields: [u32; 2],
@@ -34,35 +61,63 @@ struct Plan {
     branch: u32,
     resume: u32,
     count: u8,
-    writes: [(Reg, Input); TAIL],
+    live: u8,
+    writes: [(Reg, Input); TAIL + 3],
+    store: Maybe<Store>,
 }
+
+impl Plan {
+    fn version(&self, src: Reg) -> Maybe<Input> {
+        self.writes[..self.live as usize]
+            .iter()
+            .find(|(dst, _)| *dst == src)
+            .map(|(_, input)| *input)
+    }
+
+    // Before the first effect, private slots have no observer. A later
+    // write replaces the slot binding, but aliases keep their old version.
+    fn bind(&mut self, dst: Reg, value: Input) {
+        if let Some(slot) = self.writes[..self.live as usize]
+            .iter_mut()
+            .find(|(r, _)| *r == dst)
+        {
+            slot.1 = value;
+        } else {
+            self.writes[self.live as usize] = (dst, value);
+            self.live += 1;
+        }
+    }
+}
+
+type Step = (usize, Opcode, InterpreterResult<DispatchResult>);
 
 /// Kept inside the image's verified function prefix. Bound space and cold
 /// analysis even for images containing many different accessors.
 #[derive(Default)]
 pub(in crate::interpreter) struct Cache {
-    slots: List<Maybe<(FunctionId, Maybe<Plan>)>>,
+    slots: List<Maybe<(FunctionId, Maybe<Box<Plan>>)>>,
 }
 
 impl Cache {
-    fn find(&mut self, id: FunctionId, code: &[u8], slots: u16) -> Maybe<Plan> {
+    fn find(&mut self, id: FunctionId, code: &[u8], slots: u16) -> Maybe<(usize, Reg)> {
         const N: usize = 64;
         if self.slots.is_empty() {
-            self.slots.resize(N, None);
+            self.slots.resize_with(N, || None);
         }
-        let slot = &mut self.slots[id.0 as usize % N];
-        if let Some((key, plan)) = slot {
-            return if *key == id { *plan } else { None };
+        let index = id.0 as usize % N;
+        let slot = &mut self.slots[index];
+        let (key, plan) = slot.get_or_insert_with(|| (id, prepare(code, slots).map(Box::new)));
+        if *key == id {
+            Some((index, plan.as_ref()?.owner))
+        } else {
+            None
         }
-        let result = prepare(code, slots);
-        *slot = Some((id, result));
-        result
     }
 }
 
 // Compile two same-owner projections, a scalar comparison and a conditional
 // branch. On fallthrough, forward only values whose origin is known inside
-// this region. Preserve every destination, including repeated assignments.
+// this region. Preserve the last version at every destination.
 #[cold]
 fn prepare(code: &[u8], slots: u16) -> Maybe<Plan> {
     let mut pc = 0;
@@ -141,9 +196,14 @@ fn prepare(code: &[u8], slots: u16) -> Maybe<Plan> {
         branch: target.try_into().ok()?,
         resume: pc.try_into().ok()?,
         count: 0,
-        writes: [(Reg(0), Input::Left); TAIL],
+        live: 0,
+        writes: [(Reg(0), Input::Left); TAIL + 3],
+        store: None,
     };
-    for index in 0..TAIL {
+    result.bind(x, Input::Left);
+    result.bind(y, Input::Right);
+    result.bind(flag, Input::Predicate);
+    for _ in 0..TAIL {
         let opcode = Opcode::from_byte(*code.get(pc)?)?;
         if !matches!(opcode, Opcode::GetF | Opcode::Mov | Opcode::LoadI)
             && !(opcode == Opcode::Extended
@@ -162,13 +222,6 @@ fn prepare(code: &[u8], slots: u16) -> Maybe<Plan> {
                 return None;
             }
         }
-        let previous = |src| {
-            result.writes[..index]
-                .iter()
-                .rev()
-                .find(|(reg, _)| *reg == src)
-                .map(|(_, input)| *input)
-        };
         let (dst, input) = match decode_instruction(code, &mut pc).ok()? {
             I::GetF {
                 dst,
@@ -180,12 +233,16 @@ fn prepare(code: &[u8], slots: u16) -> Maybe<Plan> {
                 obj,
                 field_idx,
             } if obj == owner && field_idx == right => (dst, Input::Right),
-            I::Mov { dst, src } => (dst, previous(src)?),
+            I::Mov { dst, src } => (dst, result.version(src)?),
             I::CloneTyped { dst, src, type_ref }
                 if type_ref == TypeRef::Concrete(TypeId::INT)
                     && matches!(copy_plan::direct_node(&type_ref), Some(CopyNode::Identity)) =>
             {
-                (dst, previous(src)?)
+                let input = result.version(src)?;
+                if matches!(input, Input::Predicate) {
+                    return None;
+                }
+                (dst, input)
             }
             I::LoadI { dst, value } => (dst, Input::Literal(value.try_into().ok()?)),
             _ => return None,
@@ -193,38 +250,109 @@ fn prepare(code: &[u8], slots: u16) -> Maybe<Plan> {
         if dst == owner || dst.0 >= slots || pc > target {
             return None;
         }
-        result.writes[index] = (dst, input);
+        result.bind(dst, input);
         result.count += 1;
         result.resume = pc.try_into().ok()?;
     }
-    if result.count == 0 {
+    result.store = store(&result, code.get(..target)?, slots);
+    (result.count != 0 || result.store.is_some()).then_some(result)
+}
+
+#[cold]
+fn store(plan: &Plan, code: &[u8], slots: u16) -> Maybe<Store> {
+    let mut pc = plan.resume as usize;
+    let op = Opcode::from_byte(*code.get(pc)?)?;
+    let compute = if matches!(op, Opcode::AddI | Opcode::SubI | Opcode::MulI) {
+        let I::BinaryI { dst, a, b, .. } = decode_instruction(code, &mut pc).ok()? else {
+            return None;
+        };
+        let (a, b) = (plan.version(a)?, plan.version(b)?);
+        if dst == plan.owner
+            || dst.0 >= slots
+            || matches!(a, Input::Predicate)
+            || matches!(b, Input::Predicate)
+        {
+            return None;
+        }
+        Some(Compute { op, dst, a, b })
+    } else {
+        None
+    };
+    let site = u32::try_from(pc).ok()?;
+    if *code.get(pc)? != Opcode::SetF as u8 {
         return None;
     }
-    Some(result)
+    let I::SetF {
+        obj,
+        field_idx,
+        value,
+    } = decode_instruction(code, &mut pc).ok()?
+    else {
+        return None;
+    };
+    if obj != plan.owner || (compute.map(|c| c.dst) != Some(value) && plan.version(value).is_none())
+    {
+        return None;
+    }
+    Some(Store {
+        compute,
+        site,
+        field: field_idx,
+        src: value,
+        end: pc.try_into().ok()?,
+        result: constructor(code, pc, slots),
+    })
+}
+
+#[cold]
+fn constructor(code: &[u8], mut pc: usize, slots: u16) -> Maybe<Constructor> {
+    if *code.get(pc)? != Opcode::Extended as u8
+        || *code.get(pc + 1)? != ExtendedSubOpcode::MakeVariantTyped as u8
+    {
+        return None;
+    }
+    let I::MakeVariantTyped {
+        dst,
+        type_id,
+        tag,
+        field_count,
+    } = decode_instruction(code, &mut pc).ok()?
+    else {
+        return None;
+    };
+    if dst.0 >= slots {
+        return None;
+    }
+    Some(Constructor {
+        dst,
+        type_id: TypeId(type_id),
+        tag,
+        fields: field_count,
+        end: pc.try_into().ok()?,
+    })
 }
 
 #[inline]
-pub(in super::super) fn run(state: &mut InterpreterState, id: FunctionId) -> bool {
-    let Some(f) = state.module.get_function(id) else {
-        return false;
-    };
+pub(in super::super) fn run(state: &mut InterpreterState, id: FunctionId) -> Maybe<Step> {
+    let f = state.module.get_function(id)?;
     let start = f.bytecode_offset as usize;
     if state.module.bytecode.get(start) != Some(&(Opcode::GetF as u8)) {
-        return false;
+        return None;
     }
-    execute(state, id).is_some()
+    execute(state, id)
 }
 
 #[inline(never)]
-fn execute(state: &mut InterpreterState, id: FunctionId) -> Maybe<()> {
+fn execute(state: &mut InterpreterState, id: FunctionId) -> Maybe<Step> {
     let count = state.global_instruction_count;
     // The initial poll and first charge already took place. A conservative
     // guard covers either successor, with no need to undo a partial region.
-    const EXTRA: u64 = 3 + TAIL as u64;
+    const EXTRA: u64 = 3 + TAIL as u64 + 3;
     if count & POLL_MASK > POLL_MASK - EXTRA
         || (state.config.max_instructions != 0
             && state.config.max_instructions.saturating_sub(count) < EXTRA)
         || state.config.count_instructions
+        || state.config.trace_enabled
         || state.config.typed_copy_limits.max_work == 0
         || state.task_may_suspend
         || state.turn_yielded
@@ -239,7 +367,12 @@ fn execute(state: &mut InterpreterState, id: FunctionId) -> Maybe<()> {
     let frame = state.call_stack.current()?;
     // Only a fresh, unrestricted frame has the sentinel. Even if the
     // selected prefix fits, never specialize inside an operand envelope.
-    if frame.reg_count != f.register_count || frame.operand_end != u32::MAX || frame.pc != 0 {
+    if frame.function != id
+        || !frame.parameter_convention_checked
+        || frame.reg_count != f.register_count
+        || frame.operand_end != u32::MAX
+        || frame.pc != 0
+    {
         return None;
     }
     let start = f.bytecode_offset as usize;
@@ -247,8 +380,10 @@ fn execute(state: &mut InterpreterState, id: FunctionId) -> Maybe<()> {
         .module
         .bytecode
         .get(start..start.checked_add(f.bytecode_length as usize)?)?;
-    let plan = state.transient.iterations.find(id, code, frame.reg_count)?;
-    let receiver = state.get_reg(plan.owner);
+    let base = frame.reg_base;
+    let slots = frame.reg_count;
+    let (index, owner) = state.transient.iterations.find(id, code, slots)?;
+    let receiver = state.get_reg(owner);
     // Accept a direct pointer or a single live reference to a prior frame.
     // Writes below cannot rebind a receiver or any intermediate referent.
     if !receiver.is_regular_ptr()
@@ -259,7 +394,11 @@ fn execute(state: &mut InterpreterState, id: FunctionId) -> Maybe<()> {
     }
     // direct_record checks the generation and live slot, and rejects a
     // second indirection. The index comparison above grants no read rights.
-    let record = super::memory_collections::direct_record(state, receiver)?;
+    let record = memory_collections::direct_record(state, receiver)?;
+    let plan = state.transient.iterations.slots[index]
+        .as_ref()?
+        .1
+        .as_deref()?;
     let left = record.field(plan.fields[0] as usize)?;
     let right = record.field(plan.fields[1] as usize)?;
     let (a, b) = if plan.reverse {
@@ -268,30 +407,58 @@ fn execute(state: &mut InterpreterState, id: FunctionId) -> Maybe<()> {
         (left, right)
     };
     let flag = scalar_run::binary(plan.relation, a, b)?;
-    // No effects above. From here the only operations are infallible writes
-    // to plain slots. No hooks, aliases to the current frame, AD, or raw
-    // reads remain. A CloneTyped of a guarded Int costs one work unit.
-    state.set_reg(plan.first[0], left);
-    state.set_reg(plan.first[1], right);
-    state.set_reg(plan.first[2], flag);
-    let mut extra = 3;
-    let pc = if flag.is_truthy() != plan.jump_on {
-        for &(dst, src) in &plan.writes[..usize::from(plan.count)] {
-            let value = match src {
-                Input::Left => left,
-                Input::Right => right,
-                Input::Literal(i) => Value::from_i64(i64::from(i)),
-            };
-            state.set_reg(dst, value);
+    let resume = (0, Opcode::GetF, Ok(DispatchResult::Continue));
+    if flag.is_truthy() == plan.jump_on {
+        for (dst, value) in plan.first.into_iter().zip([left, right, flag]) {
+            state.registers.set(base, dst, value);
         }
-        extra += u64::from(plan.count);
-        plan.resume
-    } else {
-        plan.branch
+        state.global_instruction_count += 3;
+        state.call_stack.set_pc(plan.branch);
+        return Some(resume);
+    }
+    let read = |src| match src {
+        Input::Left => left,
+        Input::Right => right,
+        Input::Predicate => flag,
+        Input::Literal(i) => Value::from_i64(i64::from(i)),
     };
-    state.global_instruction_count += extra;
-    state.set_pc(pc);
-    Some(())
+    // No permission, validation or allocation has run yet. Evaluate the
+    // final arithmetic version only after admission. A wide result must
+    // be boxed exactly once, even when its register is soon overwritten.
+    let update = plan.store;
+    let binary = match update.and_then(|store| store.compute) {
+        Some(c) => Some((c.dst, scalar_run::binary(c.op, read(c.a), read(c.b))?)),
+        None => None,
+    };
+    for &(dst, src) in &plan.writes[..plan.live as usize] {
+        if binary.is_none_or(|(out, _)| out != dst) {
+            state.registers.set(base, dst, read(src));
+        }
+    }
+    state.global_instruction_count += 3 + u64::from(plan.count);
+    let Some(update) = update else {
+        state.call_stack.set_pc(plan.resume);
+        return Some(resume);
+    };
+    if let Some((dst, value)) = binary {
+        state.set_reg(dst, value);
+        state.global_instruction_count += 1;
+    }
+    // From this point every exit is a dispatch result. The same SetF
+    // authority re-resolves the receiver and enforces write capability.
+    state.global_instruction_count += 1;
+    state.set_pc(update.end);
+    let stored = memory_collections::set_field(state, owner, update.field as usize, update.src);
+    let Some(sum) = update
+        .result
+        .filter(|_| matches!(stored, Ok(DispatchResult::Continue)))
+    else {
+        return Some((update.site as usize, Opcode::SetF, stored));
+    };
+    state.global_instruction_count += 1;
+    state.set_pc(sum.end);
+    let result = extended::make_variant_typed(state, sum.dst, sum.type_id, sum.tag, sum.fields);
+    Some((update.end as usize, Opcode::Extended, result))
 }
 
 #[cfg(test)]

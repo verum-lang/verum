@@ -1526,7 +1526,7 @@ fn dispatch_until_return_inner(
         let mut cached_func_id: Option<FunctionId> = None;
         let mut cached_bc: &[u8] = &[];
 
-        loop {
+        'step: loop {
             state.global_instruction_count += 1;
             // Cooperative cancellation: check external flag every 256 instructions (~2.5μs)
             if state.global_instruction_count & POLL_MASK == 0 {
@@ -1573,107 +1573,112 @@ fn dispatch_until_return_inner(
                 Some(frame) => (frame.function, frame.pc as usize, frame.parameter_convention_checked),
                 None => return Ok(DispatchExit::Returned(Value::unit())),
             };
-            // Every selected frame, including dynamic methods and synchronous
-            // runtime callbacks, is checked before its first instruction executes.
-            // Checking the actual frame avoids guessing an owner from a call name.
-            if !checked {
-                validate_frame_parameter_convention(state)?;
-                // Only a freshly validated frame can enter a prepared region.
-                // A guard failure leaves its first opcode charged and pending.
-                if pc == 0 && scalar_runs
-                    && (handlers::iteration::run(state, func_id)
-                        || handlers::scalar_leaf::run(state, func_id))
+            let (pc, opcode_byte, dispatched) = 'dispatch: {
+                // Every selected frame, including dynamic methods and synchronous
+                // runtime callbacks, is checked before its first instruction executes.
+                // Checking the actual frame avoids guessing an owner from a call name.
+                if !checked {
+                    validate_frame_parameter_convention(state)?;
+                    // Only a freshly validated frame can enter a prepared region.
+                    // A guard failure leaves its first opcode charged and pending.
+                    if pc == 0 && scalar_runs {
+                        if let Some((site, opcode, result)) = handlers::iteration::run(state, func_id) {
+                            break 'dispatch (site, opcode as u8, result);
+                        }
+                        if handlers::scalar_leaf::run(state, func_id) {
+                            continue 'step;
+                        }
+                    }
+                }
+
+                // Refresh cached function bytecode slice only when the active function changes.
+                if cached_func_id != Some(func_id) {
+                    let Some(func) = pinned_module.get_function(func_id) else {
+                        return Ok(DispatchExit::Returned(Value::unit()));
+                    };
+                    let start = func.bytecode_offset as usize;
+                    let Some(end) = start.checked_add(func.bytecode_length as usize) else {
+                        return Ok(DispatchExit::Returned(Value::unit()));
+                    };
+                    let Some(slice) = module_bytecode.get(start..end) else {
+                        return Ok(DispatchExit::Returned(Value::unit()));
+                    };
+                    cached_func_id = Some(func_id);
+                    cached_bc = slice;
+                    state.bc_cache.set_from_pinned(&pinned_module, func_id, slice);
+                }
+
+                // End of function check - handle implicit return unit
+                if pc >= cached_bc.len() {
+                    match do_return(state, Value::unit())? {
+                        DispatchResult::FinalReturn(value) => return Ok(DispatchExit::Returned(value)),
+                        DispatchResult::Continue => {
+                            if entry_depth > 0 && state.call_stack.depth() <= entry_depth {
+                                return Ok(DispatchExit::Returned(Value::unit()));
+                            }
+                            continue 'step;
+                        }
+                        DispatchResult::Return(value) => {
+                            if entry_depth > 0 && state.call_stack.depth() <= entry_depth {
+                                return Ok(DispatchExit::Returned(value));
+                            }
+                            continue 'step;
+                        }
+                        DispatchResult::Yield(value) => return Ok(DispatchExit::Returned(value)),
+                        DispatchResult::Rethrow => {
+                            if preserve_throw {
+                                return match handlers::exceptions::take_unhandled_throw_or_error(state)? {
+                                    Ok(value) => Ok(DispatchExit::UnhandledThrow(value)),
+                                    Err(error) => Err(error),
+                                };
+                            }
+                            return Err(handlers::exceptions::take_unhandled_error(state)?);
+                        }
+                    }
+                }
+
+                // A scalar window has only Continue exits. Do not batch past
+                // an observable return to an outer dispatcher or a pending yield.
+                let opcode_byte = cached_bc[pc];
+                if scalar_runs
+                    && SCALAR_START[opcode_byte as usize]
+                    && (entry_depth == 0 || state.call_stack.depth() > entry_depth)
+                    && !(state.task_may_suspend && state.turn_yielded)
+                    && handlers::scalar_run::run(state, cached_bc, pc)
                 {
-                    continue;
+                    continue 'step;
                 }
-            }
+                state.call_stack.set_pc((pc + 1) as u32);
+                state.record_instruction();
 
-            // Refresh cached function bytecode slice only when the active function changes.
-            if cached_func_id != Some(func_id) {
-                let Some(func) = pinned_module.get_function(func_id) else {
-                    return Ok(DispatchExit::Returned(Value::unit()));
-                };
-                let start = func.bytecode_offset as usize;
-                let Some(end) = start.checked_add(func.bytecode_length as usize) else {
-                    return Ok(DispatchExit::Returned(Value::unit()));
-                };
-                let Some(slice) = module_bytecode.get(start..end) else {
-                    return Ok(DispatchExit::Returned(Value::unit()));
-                };
-                cached_func_id = Some(func_id);
-                cached_bc = slice;
-                state.bc_cache.set_from_pinned(&pinned_module, func_id, slice);
-            }
-
-            // End of function check - handle implicit return unit
-            if pc >= cached_bc.len() {
-                match do_return(state, Value::unit())? {
-                    DispatchResult::FinalReturn(value) => return Ok(DispatchExit::Returned(value)),
-                    DispatchResult::Continue => {
-                        if entry_depth > 0 && state.call_stack.depth() <= entry_depth {
-                            return Ok(DispatchExit::Returned(Value::unit()));
-                        }
-                        continue;
-                    }
-                    DispatchResult::Return(value) => {
-                        if entry_depth > 0 && state.call_stack.depth() <= entry_depth {
-                            return Ok(DispatchExit::Returned(value));
-                        }
-                        continue;
-                    }
-                    DispatchResult::Yield(value) => return Ok(DispatchExit::Returned(value)),
-                    DispatchResult::Rethrow => {
-                        if preserve_throw {
-                            return match handlers::exceptions::take_unhandled_throw_or_error(state)? {
-                                Ok(value) => Ok(DispatchExit::UnhandledThrow(value)),
-                                Err(error) => Err(error),
-                            };
-                        }
-                        return Err(handlers::exceptions::take_unhandled_error(state)?);
-                    }
+                if trace_mask != 0 {
+                    run_dispatch_trace_hooks(state, trace_mask, pc, opcode_byte, cached_bc);
                 }
-            }
 
-            // A scalar window has only Continue exits. Do not batch past
-            // an observable return to an outer dispatcher or a pending yield.
-            let opcode_byte = cached_bc[pc];
-            if scalar_runs
-                && SCALAR_START[opcode_byte as usize]
-                && (entry_depth == 0 || state.call_stack.depth() > entry_depth)
-                && !(state.task_may_suspend && state.turn_yielded)
-                && handlers::scalar_run::run(state, cached_bc, pc)
-            {
-                continue;
-            }
-            state.call_stack.set_pc((pc + 1) as u32);
-            state.record_instruction();
-
-            if trace_mask != 0 {
-                run_dispatch_trace_hooks(state, trace_mask, pc, opcode_byte, cached_bc);
-            }
-
-            // Dispatch via table lookup - O(1) array indexing
-            let handler = DISPATCH_TABLE[opcode_byte as usize];
-            let dispatched = if state.cbgr_diagnostics.is_none() {
-                handler(state)
-            } else {
-                let diagnostic_site = state.cbgr_dispatch_site(pc as u32, opcode_byte);
-                match handler(state) {
-                    Ok(res) => Ok(res),
-                    Err(error) => {
-                        if handle_dispatch_error(
-                            state,
-                            entry_depth,
-                            diagnostic_site,
-                            pc,
-                            opcode_byte,
-                            error,
-                        )? {
-                            continue;
+                // Dispatch via table lookup - O(1) array indexing
+                let handler = DISPATCH_TABLE[opcode_byte as usize];
+                let dispatched = if state.cbgr_diagnostics.is_none() {
+                    handler(state)
+                } else {
+                    let diagnostic_site = state.cbgr_dispatch_site(pc as u32, opcode_byte);
+                    match handler(state) {
+                        Ok(res) => Ok(res),
+                        Err(error) => {
+                            if handle_dispatch_error(
+                                state,
+                                entry_depth,
+                                diagnostic_site,
+                                pc,
+                                opcode_byte,
+                                error,
+                            )? {
+                                continue 'step;
+                            }
+                            unreachable!()
                         }
-                        unreachable!()
                     }
-                }
+                };
+                (pc, opcode_byte, dispatched)
             };
             let result = match dispatched {
                 Ok(res) => res,

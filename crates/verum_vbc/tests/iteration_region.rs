@@ -11,17 +11,29 @@ use verum_vbc::{
     serialize::serialize_module,
     types::{
         FieldDescriptor, ProtocolId, ProtocolImpl, TypeDescriptor, TypeId, TypeKind, TypeRef,
-        VariantDescriptor,
+        VariantDescriptor, VariantKind,
     },
+    value::{MAX_SMALL_INT, MIN_SMALL_INT},
 };
 
 const CELL: TypeId = TypeId(TypeId::FIRST_USER);
 const SOURCE: TypeId = TypeId(TypeId::FIRST_USER + 1);
+const ITEM: TypeId = TypeId(TypeId::FIRST_USER + 2);
 const INT: TypeRef = TypeRef::Concrete(TypeId::INT);
+
+#[derive(Clone, Copy, Debug)]
+enum Handler {
+    Absent,
+    Discard,
+    Rethrow,
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Body {
     Advance,
+    ReturnSum(BinaryIntOp),
+    StoreFault(Handler),
+    Wide(BinaryIntOp),
     ReadOther,
     Reversed,
     Changed,
@@ -33,11 +45,11 @@ enum Body {
     Relation(CompareOp, bool, bool, bool, bool),
 }
 
-fn add(module: &mut VbcModule, mut f: FunctionDescriptor, ops: &[I]) {
+fn add(module: &mut VbcModule, mut f: FunctionDescriptor, ops: &[I], result: TypeRef) {
     f.id = FunctionId(module.functions.len() as u32);
     f.has_source_body = true;
-    f.return_type = INT;
-    f.semantic_return = Some(INT);
+    f.return_type = result.clone();
+    f.semantic_return = Some(result);
     f.semantic_params = Some(f.params.iter().map(|p| Some(p.type_ref.clone())).collect());
     f.register_count = 6;
     f.bytecode_offset = module.bytecode.len() as u32;
@@ -84,22 +96,53 @@ fn image(body: Body) -> VbcModule {
         ..Default::default()
     });
     m.types.push(source);
+    let sum = matches!(body, Body::ReturnSum(_));
+    if sum {
+        let mut item = TypeDescriptor {
+            id: ITEM,
+            name: m.intern_string("Reading"),
+            kind: TypeKind::Sum,
+            ..Default::default()
+        };
+        item.variants.push(VariantDescriptor {
+            name: m.intern_string("Stopped"),
+            tag: 0,
+            ..Default::default()
+        });
+        let mut payload = VariantDescriptor {
+            name: m.intern_string("Read"),
+            tag: 1,
+            kind: VariantKind::Tuple,
+            arity: 1,
+            payload: Some(INT),
+            ..Default::default()
+        };
+        payload.fields.push(FieldDescriptor {
+            name: m.intern_string("_0"),
+            type_ref: INT,
+            declaration_type: Some(INT),
+            ..Default::default()
+        });
+        item.variants.push(payload);
+        m.types.push(item);
+    }
     m.header.type_table_count = m.types.len() as u32;
     let main = FunctionDescriptor::new(m.intern_string("meter.main"));
+    let (start, stop) = match body {
+        Body::Boxed => (17, 1_i64 << 50),
+        Body::Relation(_, _, _, _, true) => (17, 17),
+        Body::Wide(BinaryIntOp::Add) => (MAX_SMALL_INT - 1, MAX_SMALL_INT),
+        Body::Wide(BinaryIntOp::Sub) => (MIN_SMALL_INT, MIN_SMALL_INT + 1),
+        _ => (17, 20),
+    };
     let mut setup = vec![
         I::LoadI {
             dst: Reg(0),
-            value: 17,
+            value: start,
         },
         I::LoadI {
             dst: Reg(1),
-            value: if matches!(body, Body::Boxed) {
-                1_i64 << 50
-            } else if matches!(body, Body::Relation(_, _, _, _, true)) {
-                17
-            } else {
-                20
-            },
+            value: stop,
         },
         I::New {
             dst: Reg(2),
@@ -123,12 +166,13 @@ fn image(body: Body) -> VbcModule {
             src: Reg(2),
         });
     }
+    let calls = setup.len();
     for dst in [Reg(3), Reg(4)] {
         setup.push(I::BindMethodReceiver {
             type_ref: TypeRef::Concrete(CELL),
         });
         setup.push(I::CallM {
-            dst,
+            dst: if sum { Reg(1) } else { dst },
             receiver: if matches!(body, Body::Borrow) {
                 Reg(5)
             } else {
@@ -137,6 +181,30 @@ fn image(body: Body) -> VbcModule {
             method_id: m.intern_string("dyn:meter.Step.read").0,
             args: RegRange::default(),
         });
+        if sum {
+            setup.extend([
+                I::IsVar {
+                    dst: Reg(0),
+                    value: Reg(1),
+                    tag: 0,
+                },
+                I::JmpIf {
+                    cond: Reg(0),
+                    offset: 3,
+                },
+                I::GetVariantData {
+                    dst,
+                    variant: Reg(1),
+                    field: 0,
+                },
+                I::Jmp { offset: 2 },
+                I::LoadI { dst, value: -1 },
+            ]);
+        }
+    }
+    let handler = matches!(body, Body::StoreFault(Handler::Discard | Handler::Rethrow));
+    if handler {
+        setup.push(I::TryEnd);
     }
     setup.push(I::BinaryI {
         op: BinaryIntOp::Add,
@@ -145,7 +213,24 @@ fn image(body: Body) -> VbcModule {
         b: Reg(4),
     });
     setup.push(I::Ret { value: Reg(5) });
-    add(&mut m, main, &setup);
+    if handler {
+        let handler_offset = (setup.len() + 1 - calls) as i32;
+        setup.insert(calls, I::TryBegin { handler_offset });
+        if matches!(body, Body::StoreFault(Handler::Rethrow)) {
+            setup.push(I::RethrowException);
+        } else {
+            setup.extend([
+                I::DiscardException { dst: Reg(5) },
+                I::GetF {
+                    dst: Reg(5),
+                    obj: Reg(2),
+                    field_idx: 0,
+                },
+                I::Ret { value: Reg(5) },
+            ]);
+        }
+    }
+    add(&mut m, main, &setup, INT);
 
     let mut selected = FunctionDescriptor::new(m.intern_string("Cell.read"));
     selected.parent_type = Some(CELL);
@@ -213,6 +298,65 @@ fn image(body: Body) -> VbcModule {
     ];
     match body {
         Body::Advance | Body::Boxed | Body::Borrow => {}
+        Body::StoreFault(_) => {
+            ops[10] = I::SetF {
+                obj: Reg(0),
+                field_idx: 2,
+                value: Reg(5),
+            };
+        }
+        Body::Wide(op) => {
+            ops[9] = I::BinaryI {
+                op,
+                dst: Reg(5),
+                a: Reg(1),
+                b: Reg(5),
+            };
+        }
+        Body::ReturnSum(op) => {
+            ops[3] = I::JmpNot {
+                cond: Reg(3),
+                offset: 12,
+            };
+            ops[8] = I::LoadI {
+                dst: Reg(5),
+                value: 2,
+            };
+            // Retain the old payload, overwrite the constant's slot with
+            // the new cursor and then reuse that slot for the result.
+            ops[9] = I::BinaryI {
+                op,
+                dst: Reg(5),
+                a: Reg(1),
+                b: Reg(5),
+            };
+            ops.truncate(11);
+            ops.extend([
+                I::MakeVariantTyped {
+                    dst: Reg(5),
+                    type_id: ITEM.0,
+                    tag: 1,
+                    field_count: 1,
+                },
+                I::SetVariantData {
+                    variant: Reg(5),
+                    field: 0,
+                    value: Reg(4),
+                },
+                I::DropTyped {
+                    src: Reg(4),
+                    type_ref: INT,
+                },
+                I::Ret { value: Reg(5) },
+                I::MakeVariantTyped {
+                    dst: Reg(5),
+                    type_id: ITEM.0,
+                    tag: 0,
+                    field_count: 0,
+                },
+                I::Ret { value: Reg(5) },
+            ]);
+        }
         Body::Relation(op, polarity, swap, reverse, _) => {
             ops[0] = I::GetF {
                 dst: Reg(1),
@@ -288,7 +432,12 @@ fn image(body: Body) -> VbcModule {
             }
         }
     }
-    add(&mut m, selected, &ops);
+    add(
+        &mut m,
+        selected,
+        &ops,
+        if sum { TypeRef::Concrete(ITEM) } else { INT },
+    );
     m
 }
 
@@ -428,4 +577,71 @@ fn a_fault_after_the_region_keeps_its_instruction_and_pc() {
     let boundary = compare(Body::Advance, 16, 0, false);
     assert!(boundary.value.is_err());
     assert_eq!(boundary.steps, 17);
+}
+
+#[test]
+fn updated_cursor_and_old_payload_survive_every_exit_through_the_caller() {
+    for (op, expected) in [
+        (BinaryIntOp::Add, 36),
+        (BinaryIntOp::Sub, 32),
+        (BinaryIntOp::Mul, 16),
+    ] {
+        let body = Body::ReturnSum(op);
+        let complete = compare(body, 0, 0, false);
+        assert_eq!(complete.value, Ok(expected));
+        for edge in 1..=complete.steps {
+            let row = compare(body, edge, 0, false);
+            assert_eq!(row.value.is_ok(), edge == complete.steps);
+            let stopped = compare(body, 0, edge, false);
+            assert!(stopped.value.is_err());
+            assert_eq!(stopped.steps, 256);
+        }
+    }
+}
+
+#[test]
+fn the_next_dispatch_observes_the_boxed_cursor_on_either_side_of_the_inline_range() {
+    for (op, expected) in [
+        (BinaryIntOp::Add, 2 * (MAX_SMALL_INT - 1) + 53),
+        (BinaryIntOp::Sub, 2 * MIN_SMALL_INT - 53),
+    ] {
+        let body = Body::Wide(op);
+        assert_eq!(compare(body, 0, 0, false).value, Ok(expected));
+    }
+}
+
+#[test]
+fn set_field_panic_reaches_the_original_caller_and_owns_one_packet() {
+    let unhandled = compare(Body::StoreFault(Handler::Absent), 0, 0, false);
+    let caught = compare(Body::StoreFault(Handler::Discard), 0, 0, false);
+    let rethrown = compare(Body::StoreFault(Handler::Rethrow), 0, 0, false);
+    for result in [&unhandled, &rethrown] {
+        assert!(
+            result
+                .value
+                .as_ref()
+                .unwrap_err()
+                .contains("field write out of bounds: field index 2")
+        );
+    }
+    // The receiver survives the failed store, and the panic's owned
+    // message and packet are released on either exception disposition.
+    assert_eq!(caught.value, Ok(17));
+    assert!(caught.pc.is_empty());
+    for result in [&caught, &rethrown] {
+        assert_eq!(result.live, unhandled.live);
+        assert_eq!(result.bytes, unhandled.bytes);
+        assert!(result.allocs > unhandled.allocs);
+        assert_eq!(
+            result.allocs - unhandled.allocs,
+            result.frees - unhandled.frees
+        );
+    }
+    for edge in 1..=caught.steps {
+        let row = compare(Body::StoreFault(Handler::Discard), edge, 0, false);
+        assert_eq!(row.value.is_ok(), edge == caught.steps);
+        let stopped = compare(Body::StoreFault(Handler::Discard), 0, edge, false);
+        assert!(stopped.value.is_err());
+        assert_eq!(stopped.steps, 256);
+    }
 }

@@ -60,6 +60,36 @@ fn finish_transient(
     Ok(DispatchResult::Continue)
 }
 
+/// Use the actual constructor site for validation, return-window proof,
+/// materialization and retirement, including after a lowered cursor write.
+pub(super) fn make_variant_typed(
+    state: &mut InterpreterState,
+    dst_reg: crate::instruction::Reg,
+    type_id: crate::types::TypeId,
+    tag: u32,
+    field_count: u32,
+) -> InterpreterResult<DispatchResult> {
+    validate_make_variant_typed(&state.module, type_id, tag, field_count)?;
+
+    let candidate =
+        crate::interpreter::transient::prepare(state, dst_reg, type_id, tag, field_count);
+    if let Some(window) = candidate
+        .as_ref()
+        .and_then(|c| c.commit(state, super::super::POLL_MASK))
+    {
+        return finish_transient(state, dst_reg, window);
+    }
+    let object = super::pattern_matching::alloc_variant_into_with_type_id(
+        state,
+        dst_reg,
+        tag,
+        field_count,
+        type_id,
+    )?;
+    crate::interpreter::transient::produced(state, &object, candidate);
+    Ok(DispatchResult::Continue)
+}
+
 /// Compute the expected payload-field count for a declared variant.
 ///
 /// `MakeVariantTyped` Phase 3b validation cross-checks the bytecode
@@ -865,25 +895,7 @@ pub(in super::super) fn handle_extended(
             let field_count = super::bytecode_io::read_varint(state)? as u32;
             let type_id = crate::types::TypeId(type_id_raw);
 
-            validate_make_variant_typed(&state.module, type_id, tag, field_count)?;
-
-            let candidate =
-                crate::interpreter::transient::prepare(state, dst_reg, type_id, tag, field_count);
-            if let Some(window) = candidate
-                .as_ref()
-                .and_then(|c| c.commit(state, super::super::POLL_MASK))
-            {
-                return finish_transient(state, dst_reg, window);
-            }
-            let object = super::pattern_matching::alloc_variant_into_with_type_id(
-                state,
-                dst_reg,
-                tag,
-                field_count,
-                type_id,
-            )?;
-            crate::interpreter::transient::produced(state, &object, candidate);
-            Ok(DispatchResult::Continue)
+            make_variant_typed(state, dst_reg, type_id, tag, field_count)
         }
         Some(ExtendedSubOpcode::ProcessExit) => {
             // Format: `[0x1F][0x10][reg:u16]`. Read the register holding

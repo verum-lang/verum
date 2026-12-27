@@ -927,6 +927,17 @@ pub(in super::super) fn handle_set_field(
     let obj = read_reg(state)?;
     let field_idx = read_operand(state, crate::bytecode::decode_field_index)? as usize;
     let val = read_reg(state)?;
+    set_field(state, obj, field_idx, val)
+}
+
+/// Shared by ordinary dispatch and the checked cursor region. The caller
+/// publishes the end of the operands before the first failure is possible.
+pub(super) fn set_field(
+    state: &mut InterpreterState,
+    obj: crate::instruction::Reg,
+    field_idx: usize,
+    val: crate::instruction::Reg,
+) -> InterpreterResult<DispatchResult> {
     super::super::super::autodiff_record::reject_hessian_store(state, val);
 
     // Retain the actual write authority while resolving the receiver. A field

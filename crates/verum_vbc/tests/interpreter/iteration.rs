@@ -1,10 +1,10 @@
 //! Require an actual successful window and its exact continuation without
 //! enabling permanent counters in the VM.
-use super::{FunctionId, InterpreterState, Reg, Value, run};
+use super::{DispatchResult, FunctionId, InterpreterState, Reg, Value, run};
 use crate::{
     FunctionDescriptor, Instruction as I, TypeId, TypeRef, VbcModule,
     bytecode::{decode_instruction, encode_instructions_with_fixup},
-    instruction::CompareOp,
+    instruction::{BinaryIntOp, CompareOp, Opcode},
     interpreter::{
         Interpreter, InterpreterConfig, InterpreterImage,
         dispatch_table::validate_frame_parameter_convention,
@@ -15,12 +15,20 @@ use std::sync::Arc;
 
 const ID: FunctionId = FunctionId(0);
 fn frame() -> Interpreter {
+    step_frame(false)
+}
+
+fn step_frame(update: bool) -> Interpreter {
+    step_with_flag(update, Reg(3))
+}
+
+fn step_with_flag(update: bool, flag: Reg) -> Interpreter {
     let mut module = VbcModule::new("window".into());
     let mut f = FunctionDescriptor::new(module.intern_string("inspect"));
     f.id = ID;
     f.register_count = 6;
     f.return_type = TypeRef::Concrete(TypeId::INT);
-    let code = [
+    let mut code = vec![
         I::GetF {
             dst: Reg(1),
             obj: Reg(0),
@@ -33,12 +41,12 @@ fn frame() -> Interpreter {
         },
         I::CmpI {
             op: CompareOp::Ge,
-            dst: Reg(3),
+            dst: flag,
             a: Reg(1),
             b: Reg(2),
         },
         I::JmpIf {
-            cond: Reg(3),
+            cond: flag,
             offset: 5,
         },
         I::GetF {
@@ -58,6 +66,34 @@ fn frame() -> Interpreter {
         I::Ret { value: Reg(4) },
         I::Ret { value: Reg(1) },
     ];
+    if update {
+        code[3] = I::JmpIf {
+            cond: flag,
+            offset: 8,
+        };
+        code.splice(
+            7..7,
+            [
+                I::BinaryI {
+                    op: BinaryIntOp::Sub,
+                    dst: Reg(1),
+                    a: Reg(1),
+                    b: Reg(5),
+                },
+                I::SetF {
+                    obj: Reg(0),
+                    field_idx: 0,
+                    value: Reg(1),
+                },
+                I::MakeVariantTyped {
+                    dst: Reg(1),
+                    type_id: TypeId::FIRST_USER + 7,
+                    tag: 0,
+                    field_count: 1,
+                },
+            ],
+        );
+    }
     encode_instructions_with_fixup(&code, &mut module.bytecode);
     f.bytecode_length = module.bytecode.len() as u32;
     module.add_function(f);
@@ -76,6 +112,93 @@ fn frame() -> Interpreter {
     s.config.count_instructions = false;
     s.global_instruction_count = 1;
     vm
+}
+
+#[test]
+fn predicate_replaces_either_input_on_both_edges_without_retyping_the_other() {
+    for flag in [Reg(1), Reg(2)] {
+        let mut vm = step_with_flag(false, flag);
+        let s = &mut vm.state;
+        for (x, y) in [(7, 11), (11, 7)] {
+            let record = pair(s, x, y);
+            s.set_reg(Reg(0), record);
+            s.set_pc(0);
+            s.global_instruction_count = 1;
+            assert!(matches!(
+                run(s, ID),
+                Some((_, _, Ok(DispatchResult::Continue)))
+            ));
+            let taken = x >= y;
+            assert_eq!(s.get_reg(flag), Value::from_bool(taken));
+            let (other, expected) = if flag == Reg(1) {
+                (Reg(2), y)
+            } else {
+                (Reg(1), x)
+            };
+            assert_eq!(s.get_reg(other).try_as_i64(), Some(expected));
+            assert_eq!(s.global_instruction_count, if taken { 4 } else { 7 });
+            if !taken {
+                assert_eq!(s.get_reg(Reg(4)).try_as_i64(), Some(y));
+            }
+        }
+    }
+
+    // Reusing x for the flag kills the integer version. The subtraction
+    // must see the new Bool through ordinary dispatch, never the old x.
+    let mut vm = step_with_flag(true, Reg(1));
+    let s = &mut vm.state;
+    let record = pair(s, 7, 11);
+    s.set_reg(Reg(0), record);
+    assert!(matches!(
+        run(s, ID),
+        Some((_, _, Ok(DispatchResult::Continue)))
+    ));
+    assert_eq!(s.get_reg(Reg(1)), Value::from_bool(false));
+    assert_eq!(s.global_instruction_count, 7);
+    let mut cursor = s.pc() as usize;
+    assert!(matches!(
+        decode_instruction(&s.module.bytecode, &mut cursor).unwrap(),
+        I::BinaryI {
+            op: BinaryIntOp::Sub,
+            a: Reg(1),
+            ..
+        }
+    ));
+    assert_eq!(
+        super::memory_collections::direct_record(s, record)
+            .unwrap()
+            .field(0)
+            .unwrap()
+            .try_as_i64(),
+        Some(7),
+    );
+}
+
+#[test]
+fn wide_update_preserves_the_same_box_in_the_slot_and_the_record() {
+    use crate::value::MAX_SMALL_INT;
+    let mut vm = step_frame(true);
+    let s = &mut vm.state;
+    let record = pair(s, MAX_SMALL_INT - 1, MAX_SMALL_INT);
+    s.set_reg(Reg(0), record);
+    assert!(matches!(
+        run(s, ID),
+        Some((
+            _,
+            Opcode::Extended,
+            Err(crate::interpreter::InterpreterError::LayoutMismatch { .. })
+        ))
+    ));
+    let value = s.get_reg(Reg(1));
+    assert!(value.is_boxed_int());
+    assert_eq!(value.try_as_i64(), Some(MAX_SMALL_INT + 88));
+    let stored = super::memory_collections::direct_record(s, record)
+        .unwrap()
+        .field(0)
+        .unwrap();
+    assert_eq!(stored.bits(), value.bits());
+    s.set_pc(0);
+    refused(s);
 }
 
 fn pair(s: &mut InterpreterState, left: i64, right: i64) -> Value {
@@ -101,7 +224,10 @@ fn successful_regions_stop_before_the_exact_untouched_operation() {
         s.set_reg(Reg(0), borrowed);
         s.set_pc(0);
         s.global_instruction_count = 1;
-        assert!(run(s, ID));
+        assert!(matches!(
+            run(s, ID),
+            Some((_, _, Ok(DispatchResult::Continue)))
+        ));
         assert_eq!(s.global_instruction_count, steps);
         let mut pc = s.pc() as usize;
         let next = decode_instruction(&s.module.bytecode, &mut pc).unwrap();
@@ -123,7 +249,7 @@ fn refused(s: &mut InterpreterState) {
     };
     let initial = slots();
     let count = s.global_instruction_count;
-    assert!(!run(s, ID));
+    assert!(run(s, ID).is_none());
     assert_eq!(s.global_instruction_count, count);
     assert_eq!(s.pc(), 0);
     for (i, bits) in initial.iter().enumerate() {
@@ -139,7 +265,10 @@ fn a_cached_success_carries_no_borrow_or_image_authority() {
     s.registers.set_absolute(0, record);
     let borrowed = Value::cbgr_regref(0, s.registers.get_generation(0), true);
     s.set_reg(Reg(0), borrowed);
-    assert!(run(s, ID));
+    assert!(matches!(
+        run(s, ID),
+        Some((_, _, Ok(DispatchResult::Continue)))
+    ));
     s.set_pc(0);
     s.registers.bump_generation(0);
     s.registers.set_absolute(0, record);
@@ -169,7 +298,10 @@ fn live_guards_are_checked_even_after_a_plan_was_selected() {
     let s = &mut vm.state;
     let record = pair(s, 7, 11);
     s.set_reg(Reg(0), record);
-    assert!(run(s, ID));
+    assert!(matches!(
+        run(s, ID),
+        Some((_, _, Ok(DispatchResult::Continue)))
+    ));
     s.set_pc(0);
     s.grad_recording = true;
     refused(s);
@@ -186,5 +318,49 @@ fn live_guards_are_checked_even_after_a_plan_was_selected() {
     s.config.max_instructions = 5;
     refused(s);
     s.config.max_instructions = 0;
-    assert!(run(s, ID));
+    assert!(matches!(
+        run(s, ID),
+        Some((_, _, Ok(DispatchResult::Continue)))
+    ));
+}
+
+#[test]
+fn a_store_checks_live_write_authority_then_commits_once_before_constructor_failure() {
+    let mut vm = step_frame(true);
+    let s = &mut vm.state;
+    let record = pair(s, 7, 11);
+    s.registers.set_absolute(0, record);
+    let generation = s.registers.get_generation(0);
+    for mutable in [false, true] {
+        s.set_reg(Reg(0), Value::cbgr_regref(0, generation, mutable));
+        s.set_pc(0);
+        s.global_instruction_count = 1;
+        let (site, op, result) = run(s, ID).expect("registered update");
+        let error = result.unwrap_err();
+        if mutable {
+            assert!(matches!(
+                error,
+                crate::interpreter::InterpreterError::LayoutMismatch { .. }
+            ));
+            assert_eq!(op, Opcode::Extended);
+            assert_eq!(s.global_instruction_count, 10);
+        } else {
+            assert!(matches!(
+                error,
+                crate::interpreter::InterpreterError::CapabilityDenied { .. }
+            ));
+            assert_eq!(op, Opcode::SetF);
+            assert_eq!(s.global_instruction_count, 9);
+        }
+        let mut cursor = site;
+        decode_instruction(&s.module.bytecode, &mut cursor).unwrap();
+        assert_eq!(s.pc() as usize, cursor);
+        let actual = super::memory_collections::direct_record(s, record)
+            .unwrap()
+            .field(0)
+            .unwrap();
+        assert_eq!(actual.try_as_i64(), Some(if mutable { 96 } else { 7 }));
+        assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(96));
+        assert_eq!(s.get_reg(Reg(4)).try_as_i64(), Some(11));
+    }
 }
