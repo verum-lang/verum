@@ -1121,6 +1121,166 @@ change. Keep declaration authority, identity validation and binding
 checks in that comparison. Saving the entire load would still leave
 the entry execution interval measured above.
 
+### Register replacement and allocation traffic (T6534, T6369)
+
+The argument range and the callee window are different live ranges.
+A direct, indirect or generic call copies the range to a new window.
+An instance method or virtual call prefixes it with the selected receiver.
+A receiver passed by value can differ from the bits of the source register.
+Selection, borrowing and type witnesses remain responsibilities of the
+call handler. In a contiguous window with capacity, each argument and
+remaining local can be written once. Updating generations can require
+a separate pass.
+A paged register file, a native scalar cell or a recording tape can
+require per-slot handling.
+
+When the ordinary call and method handlers have pushed a provisional
+frame, failed register admission pops only that frame. This covers the
+physical page budget even when the logical stack depth is small. No
+argument, generation or result is written on that refusal (T6592).
+Special callbacks with additional state to restore have a separate
+audit in T6596.
+
+A tail call keeps its caller's continuation. It can change the width of
+its window (T6594). Check the source, the destination and any extra
+capacity before committing the change. Transfer arguments toward lower
+logical indices, so each source remains readable until consumed. This
+also holds for distinct physical pages. Read native cells while live,
+move tape bindings before unmapping source pages, expire all generations
+of the old invocation and clear new locals. The surviving caller and its
+generations are unaffected. Before promoting a reference to a slot in
+the departing frame, check the issuing generation using the same policy
+as a register read (T6598). An equal payload in a new lifetime does not
+authorize a read.
+
+An empty variant can cross an arm containing calls. The VM keeps the
+object live through that arm. Release at a successful `TryEnd` requires
+a proved arm and suffix, checks on every observed dispatch and a match
+on the frame, program counter, slot lifetime and object identity.
+Exception handling and unresolved observers revoke permission.
+
+For a fresh private list the first push can establish an invariant
+numeric fill. Its first copy has already succeeded. A checked counted
+loop can write the remaining identical elements directly into the final
+geometric capacity. The last increment and exit remain ordinary VBC.
+The proof bounds the fill to 1,024 elements and preserves logical
+instructions, generation advances, allocation charges and peak live
+bytes for the largest adjacent pair of buffers. A changing source,
+a threshold crossing, a partial instruction budget or a required poll
+returns control to ordinary pushes. Deadline checks use the same
+bounded region policy as other prepared execution. An enabled mutable
+cancellation flag precludes skipping any poll boundary.
+
+#### Measuring allocations that are gone by return
+
+Enable `heap_census` only on a separate diagnostic executable. Every
+snapshot in the image probe contains `rows` for live groups and
+`traffic` for cumulative physical publications and retirements since
+the last clear. Each issue carries the index of an append-only producer
+record. Retiring an object charges the original producer even after
+a change of generation. Keys include the dispatch origin, caller,
+type and allocation site. Compare origins only within a fixed image.
+The caps are 262,144 tracked live objects and 65,536 producers. An
+incomplete snapshot cannot support conclusions about total traffic.
+A complete snapshot must reconcile both publication totals with the
+allocator and the difference between issued and retired totals with
+the current live count and bytes. Logical elisions never enter this
+ledger.
+
+On the baseline M1 image, 293 producer groups accounted for all
+185,227,639 bytes from constructors through the first return. Two
+variant producers in the iterator accounted for 80,741,736 bytes.
+Five list growth sites accounted for 40,800,000 bytes. A record site
+issued 490,000 objects totalling 23,520,000 bytes. Every one of those
+records had been retired by the first return.
+
+#### Replay with the same verified images
+
+This comparison uses the VBC crate from `19817204b` and `3b6c31c78`
+on macOS arm64.
+The runs used the optimized VM and probe at level 3, without
+`heap_census`. Both consumed identical previously verified images.
+They exclude CLI startup and compiling the inputs. Each version matched
+the image and payload hashes, output bytes, constructor instruction
+count and logical entry steps. No heap generation, epoch or CBGR violations were reported.
+
+| Last change included | M1 published objects | Published bytes | Live bytes on return |
+|---|---:|---:|---:|
+| Baseline | 3,310,330 | 185,227,639 | 40,437 |
+| Method windows | 3,310,330 | 185,227,639 | 40,437 |
+| Guarded variant retirement | 3,309,851 | 185,208,487 | 24,469 |
+| Counted fills | 3,258,835 | 170,924,007 | 24,469 |
+| Generic, virtual and tail transfers | 3,258,835 | 170,924,007 | 24,469 |
+
+The first M1 entry with constructors charged 530,499,559 logical
+allocation bytes. Each subsequent entry added 530,497,634 logical
+bytes. Each entry executed 555,047,650 logical instructions. The direct fill removed
+14,000,000 bytes of intermediate list buffers across five growth sites.
+Across all list growth sites the reduction was 14,284,480 bytes.
+Variant allocation sites accounted for a further 19,152 bytes. Other
+applications reported unchanged first entry heap counters.
+
+| Invocation in a single VM | Live bytes before | Live bytes after | Objects after |
+|---|---:|---:|---:|
+| 1 | 40,437 | 24,469 | 273 |
+| 2 | 66,773 | 34,805 | 445 |
+| 3 | 93,109 | 45,141 | 617 |
+| 4 | 119,445 | 55,477 | 789 |
+| 5 | 145,781 | 65,813 | 961 |
+
+Each subsequent invocation still adds 10,336 bytes in 172 objects.
+In the diagnostic run, entry two added 98 objects (4,704 bytes) at
+function 11236 and 61 objects (2,360 bytes) at function 2663. Five
+list headers and their buffers contributed another 2,920 bytes.
+Three objects accounted for the remaining 352 bytes. Function identifiers
+are local to this image. Liveness at return alone cannot establish that
+an object is safe to retire.
+
+Peak process RSS over those five entries was
+152.38 MiB before and 151.36 MiB after.
+There is one process per version for RSS. Peak RSS includes the loaded
+image, the host runtime and memory outside the VM heap.
+
+Separate timing runs used fresh processes in A B B A and B A A B order. Values are
+median entry CPU milliseconds over four samples per version. Shared host
+load varied during testing. These samples do not establish a speedup.
+
+| Workload | Before | After | Change |
+|---|---:|---:|---:|
+| M1 | 5,053.10 | 5,032.62 | -0.4% |
+| Paths, 19,321 | 5,807.36 | 5,857.70 | +0.9% |
+| Outlines, 129 | 3,223.48 | 3,305.80 | +2.6% |
+| Paths, 302 | 110.18 | 108.67 | -1.4% |
+| Outlines, 22 | 131.90 | 134.58 | +2.0% |
+| 96 modules | 700.67 | 711.58 | +1.6% |
+| Inline control | 751.46 | 755.00 | +0.5% |
+| Euclid | 24.76 | 25.08 | +1.3% |
+| Oscillator | 5.29 | 5.22 | -1.3% |
+
+For the 129-document outline workload we ran all five builds again
+in forward and reverse order, with two independent passes. Each cell
+below is the mean of two executions. The last column uses the last
+available hardware instruction sample for the whole process, including
+image load. Sampling was enabled only for the second pass.
+
+| Last change included | CPU ms, pass 1 | CPU ms, pass 2 | Process instructions, billions |
+|---|---:|---:|---:|
+| Baseline | 3,314.48 | 3,314.55 | 59.06 |
+| Method windows | 3,275.56 | 3,360.48 | 58.76 |
+| Guarded variant retirement | 3,329.72 | 3,342.56 | 59.38 |
+| Counted fills | 3,336.27 | 3,284.19 | 58.74 |
+| Generic, virtual and tail transfers | 3,356.48 | 3,421.48 | 59.09 |
+
+Final entry CPU time increased in both passes. The last transfer
+stage was slower than the preceding build in both, but the difference
+varied from 20 to 137 ms. These builds differ in code layout and share
+host resources. The samples cannot isolate the cost of a particular
+handler. All stages issued 57,119,266 bytes on this workload.
+
+The large path and outline workloads retained 51,795,398 and 33,405,848
+guest bytes. The path workload also kept 733,602 entries in its separate
+boxed integer table. These remain independent performance problems.
+
 ## How to reject a design
 
 Measure a fresh CLI, a fresh process with an existing cache, one edited
