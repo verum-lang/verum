@@ -1193,9 +1193,9 @@ public type HeapError is
     | PageExhausted
     | ThreadIdUnavailable
     | InvalidPointer
-    | InvalidSize { size: Int }
-    | InvalidAlignment { alignment: Int }
-    | SegmentError { inner: SegmentError }
+    | InvalidSize { public size: Int }
+    | InvalidAlignment { public alignment: Int }
+    | SegmentError { public inner: SegmentError }
     | UseAfterFree
     ;
 

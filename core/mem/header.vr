@@ -198,8 +198,8 @@ implement AllocationFlags {
 
 /// Error type for reference validation failures.
 public type MemValidationError is
-    | GenerationMismatch { expected: UInt32, actual: UInt32 }
-    | EpochMismatch { expected: UInt16, actual: UInt16 };
+    | GenerationMismatch { public expected: UInt32, public actual: UInt32 }
+    | EpochMismatch { public expected: UInt16, public actual: UInt16 };
 
 /// Public alias — short canonical name; internal call sites continue
 /// using `MemValidationError`.

@@ -153,11 +153,11 @@ public const ARENA_GEN_INITIAL: Int = 1;
 /// needs more memory (if auto-growth is desired).
 public type ArenaConfig is {
     /// Initial buffer capacity in bytes.
-    initial_capacity: Int,
+    public initial_capacity: Int,
     /// Maximum capacity the arena can grow to (0 = no limit).
-    max_capacity: Int,
+    public max_capacity: Int,
     /// Growth factor as a percentage (e.g., 200 = double capacity).
-    growth_factor: Int,
+    public growth_factor: Int,
 };
 
 implement ArenaConfig {
@@ -195,9 +195,9 @@ implement ArenaConfig {
 
 /// Errors that can occur during arena operations.
 public type ArenaError is
-    | OutOfMemory { requested: Int, available: Int }
-    | ExceedsMaxCapacity { requested: Int, max: Int }
-    | InvalidAlignment { alignment: Int }
+    | OutOfMemory { public requested: Int, public available: Int }
+    | ExceedsMaxCapacity { public requested: Int, public max: Int }
+    | InvalidAlignment { public alignment: Int }
     | AlreadyDestroyed
     ;
 

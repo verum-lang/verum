@@ -173,30 +173,30 @@ implement Eq for CapEventKind {}
 ///  out of timestamps for performance.
 public type CapEvent is {
     /// Category of state transition (Revoke, Attenuate, ...).
-    kind: CapEventKind,
+    public kind: CapEventKind,
 
     /// Monotonic global sequence number. `0` = un-committed.
-    seq: UInt64,
+    public seq: UInt64,
 
     /// CBGR user-pointer address as UInt64 (stable identity).
-    ptr_id: UInt64,
+    public ptr_id: UInt64,
 
     /// Generation counter on entry to the writer.
-    generation_before: UInt32,
+    public generation_before: UInt32,
 
     /// Generation counter on exit from the writer. Equal to
     /// `generation_before` for events that don't bump generation.
-    generation_after: UInt32,
+    public generation_after: UInt32,
 
     /// Capability mask on entry to the writer.
-    capabilities_before: UInt16,
+    public capabilities_before: UInt16,
 
     /// Capability mask on exit from the writer. Equal to
     /// `capabilities_before` for events that don't modify caps.
-    capabilities_after: UInt16,
+    public capabilities_after: UInt16,
 
     /// Monotonic-clock nanosecond timestamp. `0` when unsupported.
-    timestamp_ns: UInt64,
+    public timestamp_ns: UInt64,
 };
 
 public(in core.mem) const EMPTY_CAP_EVENT: CapEvent = CapEvent {

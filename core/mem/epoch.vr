@@ -442,13 +442,13 @@ implement EpochManager {
 /// For N=1000, average overhead: ~0.5ns (3ns amortized over 1000 checks)
 public type EpochCache is {
     /// Cached epoch value.
-    cached_epoch: UInt64,
+    public cached_epoch: UInt64,
 
     /// Number of checks since last sync.
-    checks_since_sync: Int,
+    public checks_since_sync: Int,
 
     /// Sync interval (checks between epoch reloads).
-    sync_interval: Int,
+    public sync_interval: Int,
 };
 
 implement EpochCache {

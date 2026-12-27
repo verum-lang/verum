@@ -90,9 +90,9 @@ public mount core.base.memory.{AllocError};
 /// It is used by allocators to properly align and size memory allocations.
 public type Layout is {
     /// Size in bytes required for the type.
-    size_: Int,
+    public size_: Int,
     /// Alignment in bytes required for the type (must be power of 2).
-    align_: Int,
+    public align_: Int,
 };
 
 implement Layout {

@@ -265,11 +265,11 @@ public mount .cap_audit_ring.{
 
 /// Describes a rejected reference and any allocation metadata observed during validation.
 public type UseAfterFreeError is {
-    expected_gen: UInt32,
-    expected_epoch: UInt16,
-    actual: Maybe<(UInt32, UInt16)>,
-    type_name: Text,
-    description: Text,
+    public expected_gen: UInt32,
+    public expected_epoch: UInt16,
+    public actual: Maybe<(UInt32, UInt16)>,
+    public type_name: Text,
+    public description: Text,
 };
 
 implement UseAfterFreeError {

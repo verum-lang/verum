@@ -840,8 +840,8 @@ pub(in core.mem) fn mapped_segment(ptr: &unsafe Byte) -> *mut MemSegment {
 
 /// MemSegment allocation errors
 public type SegmentError is
-    | MmapFailed { code: Int }
-    | MunmapFailed { code: Int }
+    | MmapFailed { public code: Int }
+    | MunmapFailed { public code: Int }
     | OutOfMemory
     /// The current target OS has no platform lowering for the
     /// segment-allocator entry point named by `op`. Surfaced as a
@@ -849,7 +849,7 @@ public type SegmentError is
     /// compile to an unsupported target is propagable, not a runtime
     /// panic from inside the segment hot path. Mirrors
     /// AllocError.UnsupportedOs in core/mem/allocator.vr.
-    | UnsupportedOs { op: Text }
+    | UnsupportedOs { public op: Text }
     ;
 
 implement SegmentError {
