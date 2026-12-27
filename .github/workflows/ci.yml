@@ -311,13 +311,19 @@ jobs:
       # --lib --bins job does not cover this proof-admission boundary.
       - name: Exact Verum source elaboration and proof admission
         timeout-minutes: 5
-        run: cargo test --locked -p verum_source_proof
+        run: |
+          cargo build --locked -p verum_proof --features process --bin verum-proof
+          export VERUM_NATIVE_WORKER="${CARGO_TARGET_DIR:-$PWD/target}/debug/verum-proof"
+          test -x "$VERUM_NATIVE_WORKER"
+          cargo test --locked -p verum_source_proof
 
       - name: Proof replay identity and finite support diagnostics
         timeout-minutes: 2
         run: |
           python3 -B scripts/ci/tests/test_check_gst_replay.py
           python3 -B scripts/ci/tests/test_gst_external.py
+          python3 -B scripts/ci/tests/test_gst_module_exchange.py
+          python3 -B scripts/ci/tests/test_gst_projection.py
           python3 -B scripts/ci/tests/test_check_gst_grounding.py
 
       # verum_codegen + verum_integration_tests tier: measured green

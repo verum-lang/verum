@@ -16,6 +16,7 @@ earlier set, pass `--gst-revision` with the full revision to both
 
 | Cases | GST revision | Last added proof and its mutation |
 | ---: | --- | --- |
+| 150 | `f149e5eedb4a606500a895b24fdf99e83b021effbc163e0962b5133447c02481` | Same locked set, separate module and projection checks below |
 | 150 | `92ffdd6b4b53730ea2415127cbfe8442fca6f5b088e5c71399b49fb42dfc8ea0` | `time_read_alternation` |
 | 72 | `6f89c0518452e578f833fa2775d688179419d1e0d89c67c862283da17b3863d0` | `transport_reaches` |
 | 70 | `c55806a38a073e6891494a1657d79ddbe65b0baf681ed721a4ea6f4defcf69bc` | `missing_predicate` |
@@ -55,6 +56,8 @@ are specific to that build. Its native checker identity matches T6302,
 while its elaborator identity and the two file digests differ.
 T6157 identifies the bounded module producer at `c44e03429` on the same host.
 It shares T6156's native executable and needs its own source identity.
+T6611 adds module review and replay to the source executable. The native
+executable is unchanged. Each entry identifies an exact macOS arm64 build.
 The installed GST policy remains the default. Each binary must match
 the selected digest. T6295, T6297 and T6302 share a native binary and
 require different source executables.
@@ -77,6 +80,8 @@ python3 -B scripts/gst/check_replay.py "$GST" "$CANDIDATE/verum-source-replay" -
 | T6156 | verum-proof | `0c1c28414c9242119abd835d6b457adf521a791b8ab1976b845785f62b38738d` |
 | T6157 | verum-source-replay | `92eb94c5166fce55bddbc33e9c06a46097f083bf145c6853ba8e24ae41d0c0bd` |
 | T6157 | verum-proof | `0c1c28414c9242119abd835d6b457adf521a791b8ab1976b845785f62b38738d` |
+| T6611 | verum-source-replay | `ae3fd4983e3a7b2488367bd431276a39a91579da400b22bd38f2d303e12d3b78` |
+| T6611 | verum-proof | `0c1c28414c9242119abd835d6b457adf521a791b8ab1976b845785f62b38738d` |
 
 T6278 uses Verum `525be1b24ae0ee01680b28545d41c13ed08ef249`.
 T6295 was built from `14c895bcdcb8e5022434ec0ec063fff7979e676c` with
@@ -294,3 +299,50 @@ the conditional theorem `stale_derivation`. Its full statement digest is
 Reversing the epoch order fails fresh elaboration. Reordering independent
 mounts and files succeeds on one approval. Even a newline added to the
 dependency needs new review. No scheduling or deployment guarantee follows.
+
+## Qualifying the two-executable module supervisor
+
+Use a read-only GST Git database containing `f149e5ee`. The 189 inputs of
+the Verum job, its lock, toolchain and both finite answers match `92ffdd6b`.
+The module and projection examples are additional obligations outside
+those 150 cases. Point `BIN` at a reviewed T6611 pair.
+
+```sh
+REV=f149e5eedb4a606500a895b24fdf99e83b021effbc163e0962b5133447c02481
+python3 -B scripts/gst/check_replay.py "$GST" "$BIN/verum-source-replay" --candidate T6611 --gst-revision "$REV"
+python3 -B scripts/gst/check_modules.py "$GST" "$BIN/verum-source-replay"
+python3 -B scripts/gst/check_projection.py "$GST" "$BIN/verum-source-replay" --candidate T6611
+```
+
+The reviewed GST graph has three independent reference signatures for
+`excludes_prior`, `judgment_conflict` and `stale_derivation`. The test
+reads the old goal (SHA-256 `2fd0f3c8d01a5ce631900875e971ea4a08d7fddf70347319ba5ece938b9e41a3`)
+from the pinned revision. It explicitly changes only the producer identity
+to `92ff0990f146e2c7cd060cb14566950e9cb7b82013daade75ca574d69d7a43e2`.
+The native checker identity remains
+`53c3974f777420cffe589713fac26db4bf989c2329253b9a49088117f33d3869`.
+This migration rule applies only to the reviewed fixture. In a deployment,
+approve each new producer and graph independently.
+
+The gate compares the entire goal, raw source, declaration ranges, ordered
+dependencies, terms and complete closed types. It repeats every native
+check on both valid orders. The previous approval, a missing module, a cycle,
+a changed file and reversed epochs must fail before native admission.
+Pass `--lean-checker "$VERUM_LEAN_REPLAY"` to `check_modules.py` to require
+the [external checker](../../verification/external/lean/VerumExternalReplay/ReplayChecker.lean).
+This must be a trusted executable accepting a path to a JSON certificate
+batch. Only the three diagonal term/type pairs may succeed. Each of the other
+six must return `TypeMismatch`. This checks the exported terms against the
+reference signatures under the supported translation. General soundness
+of that translation remains a separate obligation.
+
+For a Noesis consumer, migrate the old standalone example invocation to
+`verum-source-replay --modules-replay approved.json` with the same request
+bytes on stdin and the pinned `verum-proof` beside it. See the
+[CLI and size limits](../../crates/verum_source_proof/README.md#running-the-module-supervisor).
+Record the two binary digests, approved goal and exact input digest. A
+review proposal has no admission authority. Require a fresh complete
+replay before accepting a saved record. Preserve the outer goal outcome
+and inner input failure separately. An incomplete transport or a caller
+deadline cannot establish a refutation. A batch can use one source process
+and up to 32 sequential native processes, each with its own deadline.

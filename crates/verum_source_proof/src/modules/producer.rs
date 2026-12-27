@@ -3,7 +3,7 @@ use super::{
     Frame, Import, ModuleEvidence, ModuleFailure, ModuleRequest, PROFILE, WORKER_LIMITS,
     decode_request, diagnostic, elaborator_identity, graph, output_limit, protocol, sha256,
 };
-use crate::{SourceSpan, scoped};
+use crate::scoped;
 use std::io::{self, Write};
 use verum_common::List;
 use verum_proof::{
@@ -15,14 +15,7 @@ use verum_proof::{
 pub const WORKER: &str = "--internal-module-proof-worker";
 
 fn elaborate(request: ModuleRequest) -> Result<List<ModuleEvidence>, ModuleFailure> {
-    let nodes = graph::resolve(&request.modules, &request.root).map_err(|d| ModuleFailure {
-        outcome: match d.code.as_str() {
-            "module_limit" | "parser_limit" => ReplayOutcome::ResourceExhausted,
-            code if code.starts_with("unsupported_") => ReplayOutcome::Unsupported,
-            _ => ReplayOutcome::Rejected,
-        },
-        ..d.into()
-    })?;
+    let nodes = graph::resolve(&request.modules, &request.root)?;
     let mut evidence = List::<ModuleEvidence>::with_capacity(nodes.len());
     let mut remaining = WORKER_LIMITS.process.output_bytes;
     let linked = nodes.len() > 1;
@@ -37,14 +30,10 @@ fn elaborate(request: ModuleRequest) -> Result<List<ModuleEvidence>, ModuleFailu
             scoped::elaborate_importing(&node.theorem, PROFILE, &imports).map_err(|error| {
                 let span = error
                     .span
-                    .and_then(|span| {
-                        let exact = file.source.get(span.start as usize..span.end as usize)?;
-                        Some(SourceSpan {
-                            start: span.start,
-                            end: span.end,
-                            sha256: sha256(exact.as_bytes()),
-                        })
+                    .filter(|span| {
+                        node.theorem.span.start <= span.start && span.end <= node.theorem.span.end
                     })
+                    .and_then(|span| graph::source_span(file, node.index, span))
                     .or_else(|| node.binding.span.clone());
                 let (outcome, stage, code, message) = match error.error {
                     scoped::Error::Scope(m) => (
@@ -72,9 +61,25 @@ fn elaborate(request: ModuleRequest) -> Result<List<ModuleEvidence>, ModuleFailu
                         message,
                     ),
                 };
+                // A scoped diagnostic may include the Debug rendering of an
+                // entire expression or type, including literals and comments.
+                // Retain the kind of failure without exporting the syntax tree.
+                let reason = if message.starts_with("expression form outside pure Pi/Id profile:") {
+                    "The expression is outside the supported Pi/Id profile."
+                } else if message.starts_with("type form outside pure Pi/Id profile:") {
+                    "The type is outside the supported Pi/Id profile."
+                } else if message.len() > 512 || message.chars().any(char::is_control) {
+                    "See the indicated range in the declaration."
+                } else {
+                    message.as_str()
+                };
                 ModuleFailure {
                     outcome,
-                    diagnostic: diagnostic(stage, code, &message),
+                    diagnostic: diagnostic(
+                        stage,
+                        code,
+                        &format!("Proof {}. {reason}", node.theorem.name.name),
+                    ),
                     module: Some(file.name.clone()),
                     span,
                 }

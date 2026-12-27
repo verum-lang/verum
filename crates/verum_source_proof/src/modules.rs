@@ -2,8 +2,10 @@
 //! The caller pins both executables and reviews the entire goal out of band.
 //! A proposal or a retained transcript has no authority to admit a theorem.
 
+mod binding;
 mod graph;
 mod producer;
+pub use binding::decode_goal;
 #[doc(hidden)]
 pub use producer::{WORKER, worker};
 
@@ -95,6 +97,38 @@ pub struct ModuleFailure {
     pub span: Maybe<SourceSpan>,
 }
 
+/// An editor location for one submitted revision. The module is a logical
+/// name, not a file path. Compare the full source digest before highlighting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModuleLocation {
+    pub module: Text,
+    pub source_sha256: Text,
+    pub span: SourceSpan,
+}
+
+impl ModuleFailure {
+    /// Resolve a diagnostic against the submitted UTF-8 bytes. A location
+    /// identifies a fragment only, never an accepted proof or a complete file.
+    pub fn source_fragment<'a>(&self, request: &'a ModuleRequest) -> Maybe<&'a str> {
+        self.resolve_fragment(request).map(|(_, text)| text)
+    }
+
+    fn resolve_fragment<'a>(
+        &self,
+        request: &'a ModuleRequest,
+    ) -> Maybe<(&'a ModuleInput, &'a str)> {
+        let span = self.span.as_ref()?;
+        let name = self.module.as_ref()?;
+        let mut matching = request.modules.iter().filter(|file| file.name == *name);
+        let input = matching.next()?;
+        if matching.next().is_some() || span.start >= span.end {
+            return None;
+        }
+        let fragment = input.source.get(span.start as usize..span.end as usize)?;
+        (sha256(fragment.as_bytes()) == span.sha256).then_some((input, fragment))
+    }
+}
+
 impl From<Diagnostic> for ModuleFailure {
     fn from(d: Diagnostic) -> Self {
         Self {
@@ -124,8 +158,19 @@ pub struct ModuleReview {
 
 fn pin(request: &ModuleRequest, evidence: &[ModuleEvidence]) -> Result<ModuleGoal, Diagnostic> {
     if evidence.is_empty()
+        || evidence.len() > graph::MAX_MODULES
         || evidence.len() != request.modules.len()
         || evidence.last().is_none_or(|node| node.name != request.root)
+        || request
+            .modules
+            .iter()
+            .any(|item| item.source.len() > graph::MAX_FILE_BYTES)
+        || request
+            .modules
+            .iter()
+            .map(|item| item.source.len())
+            .sum::<usize>()
+            > graph::MAX_TOTAL_BYTES
     {
         return Err(protocol());
     }
@@ -137,19 +182,16 @@ fn pin(request: &ModuleRequest, evidence: &[ModuleEvidence]) -> Result<ModuleGoa
             .find(|item| item.name == node.name)
             .ok_or_else(protocol)?;
         let span = node.source.span.as_ref().ok_or_else(protocol)?;
-        let bytes = input.source.as_bytes();
-        let exact = bytes
+        let source = input.source.as_str();
+        let exact = source
             .get(span.start as usize..span.end as usize)
             .ok_or_else(protocol)?;
         if exact.is_empty()
-            || sha256(exact) != span.sha256
-            || sha256(bytes) != node.source.sha256
-            || nodes.iter().any(|other| other.name == node.name)
-            || node.imports.iter().any(|edge| {
-                !nodes
-                    .iter()
-                    .any(|dep| dep.name == edge.module && dep.declaration == edge.declaration)
-            })
+            || sha256(exact.as_bytes()) != span.sha256
+            || sha256(source.as_bytes()) != node.source.sha256
+            // With fewer than two mounts there is no permutation.
+            // For multiple mounts the producer owns the exact AST ranges.
+            || (node.imports.len() < 2 && node.canonical_sha256.as_str() != node.source.sha256)
             || node.judgment.profile != admission::PROFILE
             || node.judgment.certificate.claimed_type != node.judgment.statement
             || node.judgment.certificate.metadata.get("declaration")
@@ -171,7 +213,7 @@ fn pin(request: &ModuleRequest, evidence: &[ModuleEvidence]) -> Result<ModuleGoa
                 .into(),
         });
     }
-    Ok(ModuleGoal {
+    let goal = ModuleGoal {
         schema: GOAL_SCHEMA.into(),
         profile: PROFILE.into(),
         root: request.root.clone(),
@@ -179,7 +221,11 @@ fn pin(request: &ModuleRequest, evidence: &[ModuleEvidence]) -> Result<ModuleGoa
         native_profile: admission::PROFILE.into(),
         checker: admission::checker_identity().into(),
         nodes,
-    })
+    };
+    if !binding::well_formed(&goal) {
+        return Err(protocol());
+    }
+    Ok(goal)
 }
 
 fn unsupported() -> ModuleFailure {
@@ -265,10 +311,10 @@ fn produce(
         || Some(&frame.request_sha256) != receipt.request_sha256.as_ref()
         || frame.elaborator.as_str() != elaborator_identity()
         || frame.checker.as_str() != admission::checker_identity()
-        || frame
-            .result
-            .as_ref()
-            .is_err_and(|e| e.outcome == ReplayOutcome::Accepted)
+        || frame.result.as_ref().is_err_and(|e| {
+            e.outcome == ReplayOutcome::Accepted
+                || (e.span.is_some() && e.source_fragment(&request).is_none())
+        })
     {
         return Err(protocol().into());
     }
@@ -342,12 +388,7 @@ impl ModuleReceipt {
         bytes: &[u8],
         goal: &ModuleGoal,
     ) -> Result<(), ModuleFailure> {
-        if goal.schema.as_str() != GOAL_SCHEMA
-            || goal.profile.as_str() != PROFILE
-            || goal.native_profile.as_str() != admission::PROFILE
-        {
-            return Err(unsupported());
-        }
+        binding::check_profile(goal)?;
         let actual = produce(source, bytes, self)?;
         if &actual.goal != goal {
             let changed = actual

@@ -16,6 +16,7 @@ BASE_GST = "7b1d5d703d13322bfe841c62e3631bea93633962c463b0802e957314442b6ffb"
 PREDICATE_GST = "c55806a38a073e6891494a1657d79ddbe65b0baf681ed721a4ea6f4defcf69bc"
 TRANSPORT_GST = "6f89c0518452e578f833fa2775d688179419d1e0d89c67c862283da17b3863d0"
 GST = "92ffdd6b4b53730ea2415127cbfe8442fca6f5b088e5c71399b49fb42dfc8ea0"
+MODULE_GST = "f149e5eedb4a606500a895b24fdf99e83b021effbc163e0962b5133447c02481"
 # The mutation sites are data. Do not import or execute a corpus checkout.
 COMMON_MUTATIONS = {
     "factor_through_observed_class": ("rewrite(left_unit); exact(functorial);", "exact(functorial);"),
@@ -107,6 +108,9 @@ CORPORA = {
         "time_read_alternation": ("tail(odd(m), later_odd(m))", "tail(even(m), later_even(m))"),
     },
 }
+# The lock, all 189 inputs, toolchain and two finite answers are identical.
+# Module and projection judgments have separate checks outside this batch.
+CORPORA[MODULE_GST] = CORPORA[GST].copy()
 PI = "verum-source-pi-id/1"
 FINITE = "verum-source-finite/1"
 NATIVE = "verum-native/1"
@@ -153,6 +157,12 @@ CANDIDATES = {
         native_sha256="0c1c28414c9242119abd835d6b457adf521a791b8ab1976b845785f62b38738d",
         checker="53c3974f777420cffe589713fac26db4bf989c2329253b9a49088117f33d3869",
         elaborator="7b60ac1ffaaf64851adc7a92e62ceeb79a2400b137f1889072287e8064e96c2b",
+    ),
+    "T6611": dict(
+        source_sha256="ae3fd4983e3a7b2488367bd431276a39a91579da400b22bd38f2d303e12d3b78",
+        native_sha256="0c1c28414c9242119abd835d6b457adf521a791b8ab1976b845785f62b38738d",
+        checker="53c3974f777420cffe589713fac26db4bf989c2329253b9a49088117f33d3869",
+        elaborator="92ff0990f146e2c7cd060cb14566950e9cb7b82013daade75ca574d69d7a43e2",
     ),
 }
 

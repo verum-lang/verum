@@ -142,7 +142,8 @@ certificates because each certificate must stand alone.
    the host. The producer runs again with enforced process limits. The host
    compares the whole closure before sending any judgment to a separate
    native process. Each native invocation checks the exact typed judgment.
-3. Require `receipt.outcome() == ReplayOutcome::Accepted`. In the serialized
+3. Require `receipt.accepted_for(request, approved)` on the live receipt.
+   This checks the exact input bytes and the approved goal. In the serialized
    `verum-module-replay/1` result, `native[i]` checks `review.evidence[i]`,
    bound by `review.goal.nodes[i]`. The root comes last. Partial reports,
    the private producer frame, the proposal and saved unsigned receipts
@@ -179,25 +180,58 @@ contracts are admitted. Concrete universe levels are checked. The native
 checker verifies terms while the producer remains trusted for mapping
 source syntax to those terms.
 
-### Running the example host
+### Running the module supervisor
 
 Save the request above as `modules.json`. With the worker binaries built
 as above and a private Cargo target directory, run
 
 ```sh
-cargo build --locked -p verum_source_proof --example module_replay
 BIN="$CARGO_TARGET_DIR/debug"
-"$BIN/examples/module_replay" review "$BIN/verum-source-replay" < modules.json > proposal.json
+"$BIN/verum-source-replay" --modules-review < modules.json > proposal.json
 ```
 
-Inspect the independent specification and the proposal. After approval
-store the object at `Ok.goal` as `approved.json` under host control.
-Use the same immutable executables on the replay path.
+The `verum-module-review/1` envelope carries `request_sha256`, `status`,
+`review` and `failure`. A successful proposal has `status = candidate`,
+a goal and complete evidence in `review`, and a null failure. The review
+step does not start the separate native checker. A failed review has
+`status = failed`, a null review and a structured failure.
+
+Check the proposed statements and proofs against the independent
+specification. Only after approval, store the object at `review.goal`
+as `approved.json` under host control. Never derive approval automatically
+from the submission. The host must pin both executables and the approval
+file in immutable storage. The source executable locates its own worker
+and the adjacent `verum-proof` executable without a PATH search.
 
 ```sh
-"$BIN/examples/module_replay" replay "$BIN/verum-source-replay" "$BIN/verum-proof" approved.json < modules.json > receipt.json
+"$BIN/verum-source-replay" --modules-replay approved.json < modules.json > receipt.json
 ```
 
-The example exits successfully on a produced proposal in review mode or an
-accepted replay in replay mode. See the [GST exchange](../../scripts/gst/README.md)
-for the external composition and negative controls.
+The two module modes use the following exit contract.
+
+| Exit | Review | Replay |
+| --- | --- | --- |
+| 0 | Candidate for review only | Complete accepted replay for this input and goal |
+| 1 | Failed review or command failure | Unsuccessful replay or command failure |
+| 2 | Invalid command line | Invalid command line |
+
+An input, approval or encoding failure can return `verum-module-cli-error/1`
+with `outcome` and `diagnostic`. A signal, missing output, an unknown schema
+or a truncated envelope cannot establish a result. The supervisor limits
+the complete JSON output to 4 MiB or the inherited output ceiling, whichever
+is lower. The request and approval are separately limited to 1 MiB each.
+The approval decoder `modules::decode_goal` requires named records and a
+canonical connected graph. A syntactically valid pin still needs the
+host's approval and fresh replay.
+
+Module failure locations use byte offsets into the named module's original
+UTF-8 source. In a Rust host use `receipt.failure_location(request_bytes)`
+on the live result. This checks the entire request and returns the module,
+file digest and half-open span when the location is available. Invalidate
+diagnostics on changes to **any** input. Check the original buffer bytes,
+including CRLF, before converting offsets to editor positions.
+`ModuleFailure::source_fragment` alone checks only the indicated fragment.
+In particular the closing edge of a dependency cycle
+can be in a different file from the requested root. Keep the goal outcome
+separate from the input failure when rendering diagnostics.
+See the [GST exchange](../../scripts/gst/README.md) for negative controls.
