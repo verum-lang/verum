@@ -300,13 +300,13 @@ public type IoOp is
 
 /// I/O operation handle
 public type IoHandle is {
-    id: UInt64,
+    public id: UInt64,
 };
 
 /// I/O completion result
 public type IoCompletion is {
-    handle: IoHandle,
-    result: Result<Int, RuntimeIoError>,
+    public handle: IoHandle,
+    public result: Result<Int, RuntimeIoError>,
 };
 
 /// I/O error type

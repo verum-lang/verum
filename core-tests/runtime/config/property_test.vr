@@ -53,7 +53,8 @@ fn cfg_law_init_error_display_equals_message() {
         RuntimeInitError.IoDriverInitFailed("x"),
         RuntimeInitError.ExecutorInitFailed("y"),
     ];
-    for &e in errs.iter() {
+    for i in 0..errs.len() {
+        let e = errs[i];
         assert_eq(f"{e}", e.message());
     }
 }
@@ -102,7 +103,8 @@ fn cfg_law_io_error_eq_reflexive() {
         RuntimeIoError.NotConnected,
         RuntimeIoError.TimedOut,
     ];
-    for &e in errs.iter() {
+    for i in 0..errs.len() {
+        let e = errs[i];
         assert(e == e);
     }
 }

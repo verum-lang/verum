@@ -94,8 +94,8 @@ fn cfg_it_transient_io_errors_recognised_by_recovery() {
         RuntimeIoError.ConnectionReset,   // "connection reset"
         RuntimeIoError.TimedOut,          // "operation timed out"
     ];
-    for &e in transient.iter() {
-        let msg = f"{e}";
+    for i in 0..transient.len() {
+        let msg = f"{transient[i]}";
         assert(is_transient_error(&msg));
     }
 }
@@ -113,8 +113,8 @@ fn cfg_it_transient_contract_strings() {
         "connection reset",
         "operation timed out",
     ];
-    for &s in transient_displays.iter() {
-        assert(is_transient_error(&s));
+    for i in 0..transient_displays.len() {
+        assert(is_transient_error(&transient_displays[i]));
     }
 }
 
@@ -125,8 +125,8 @@ fn cfg_it_permanent_contract_strings() {
         "permission denied",
         "not connected",
     ];
-    for &s in permanent_displays.iter() {
-        assert(!is_transient_error(&s));
+    for i in 0..permanent_displays.len() {
+        assert(!is_transient_error(&permanent_displays[i]));
     }
 }
 
@@ -138,8 +138,8 @@ fn cfg_it_permanent_io_errors_not_transient() {
         RuntimeIoError.PermissionDenied, // "permission denied"
         RuntimeIoError.NotConnected,     // "not connected"
     ];
-    for &e in permanent.iter() {
-        let msg = f"{e}";
+    for i in 0..permanent.len() {
+        let msg = f"{permanent[i]}";
         assert(!is_transient_error(&msg));
     }
 }
