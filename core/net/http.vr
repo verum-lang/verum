@@ -524,11 +524,11 @@ implement Clone for Headers {
 ///  .build();
 /// ```
 public type Request is {
-    method: Method,
-    url: Text,
-    version: Version,
-    headers: Headers,
-    body: Maybe<List<Byte>>,
+    public method: Method,
+    public url: Text,
+    public version: Version,
+    public headers: Headers,
+    public body: Maybe<List<Byte>>,
 };
 
 implement Request {
@@ -1044,14 +1044,14 @@ implement Eq for HttpUrl {}
 ///  .with_http_only(true);
 /// ```
 public type Cookie is {
-    name: Text,
-    value: Text,
-    domain: Maybe<Text>,
-    path: Maybe<Text>,
-    max_age: Maybe<Int>,
-    secure: Bool,
-    http_only: Bool,
-    same_site: Maybe<SameSite>,
+    public name: Text,
+    public value: Text,
+    public domain: Maybe<Text>,
+    public path: Maybe<Text>,
+    public max_age: Maybe<Int>,
+    public secure: Bool,
+    public http_only: Bool,
+    public same_site: Maybe<SameSite>,
 };
 
 /// SameSite cookie attribute — the three values of RFC 6265bis §5.4.7.
