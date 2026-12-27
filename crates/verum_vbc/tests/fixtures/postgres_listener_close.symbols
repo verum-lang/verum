@@ -7,5 +7,5 @@ database/common/types.vr WireReader WireReadError WireReader.new WireReader.read
 collections/mod.vr List
 time/instant.vr Instant Instant.now
 text/text.vr Text Text.new Clone@Text.clone Text.from Text.from_utf8 Text.from_utf8_unchecked Utf8Error Utf8Error.new utf8_sequence utf8_valid_prefix_len
-intrinsics/runtime/text.vr text_adopt_owned text_copy text_byte_len text_as_bytes
+intrinsics/runtime/text.vr text_adopt_owned text_copy text_byte_len text_as_bytes text_capacity
 async/channel.vr RecvError OneshotInner OneshotSender OneshotReceiver close_oneshot oneshot OneshotSender<T>.send Drop@OneshotSender<T>.drop Drop@OneshotReceiver<T>.drop Future@OneshotReceiver<T>.poll

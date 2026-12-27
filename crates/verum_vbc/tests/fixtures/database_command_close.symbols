@@ -3,5 +3,5 @@ database/common/actor.vr ShutdownFailure ShutdownFailure.operation finish_shutdo
 async/channel.vr Receiver<T>.recv RecvError OneshotInner OneshotSender OneshotReceiver close_oneshot oneshot OneshotSender<T>.send Drop@OneshotSender<T>.drop Drop@OneshotReceiver<T>.drop Future@OneshotReceiver<T>.poll
 collections/mod.vr List
 text/text.vr Text Text.new Clone@Text.clone Text.from
-intrinsics/runtime/text.vr text_copy text_adopt_owned
+intrinsics/runtime/text.vr text_copy text_adopt_owned text_byte_len text_capacity text_as_bytes
 base/result.vr Result<T,E>.is_err
