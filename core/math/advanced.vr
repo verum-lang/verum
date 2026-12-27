@@ -213,6 +213,34 @@ public type KernelError is
     /// The returned tensor disagrees with the shape callback in rank or extent.
     | ShapeMismatch;
 
+implement Display for KernelError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            KernelError.InvalidName => f.write_str("kernel error: invalid name"),
+            KernelError.DuplicateName => f.write_str("kernel error: duplicate name"),
+            KernelError.UnknownName => f.write_str("kernel error: unknown name"),
+            KernelError.InvalidArity => f.write_str("kernel error: invalid arity"),
+            KernelError.UnsupportedVariant => f.write_str("kernel error: unsupported variant"),
+            KernelError.UnsupportedTensor => f.write_str("kernel error: unsupported tensor"),
+            KernelError.ShapeMismatch => f.write_str("kernel error: shape mismatch"),
+        }
+    }
+}
+
+implement Debug for KernelError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            KernelError.InvalidName => f.write_str("KernelError.InvalidName"),
+            KernelError.DuplicateName => f.write_str("KernelError.DuplicateName"),
+            KernelError.UnknownName => f.write_str("KernelError.UnknownName"),
+            KernelError.InvalidArity => f.write_str("KernelError.InvalidArity"),
+            KernelError.UnsupportedVariant => f.write_str("KernelError.UnsupportedVariant"),
+            KernelError.UnsupportedTensor => f.write_str("KernelError.UnsupportedTensor"),
+            KernelError.ShapeMismatch => f.write_str("KernelError.ShapeMismatch"),
+        }
+    }
+}
+
 implement KernelVariant {
     /// The direct callback is a host function. Its SIMD level is a minimum
     /// requirement checked against enabled target features.

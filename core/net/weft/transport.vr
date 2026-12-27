@@ -91,6 +91,34 @@ public type WeftReadError is
     | Cancelled(CancellationError)
     | TimedOut;
 
+implement Display for WeftReadError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            WeftReadError.Io(e) => f.write_str(f"weft read I/O error: {e}".as_str()),
+            WeftReadError.Cancelled(e) => f.write_str(f"weft read cancelled: {e}".as_str()),
+            WeftReadError.TimedOut => f.write_str("weft read timed out"),
+        }
+    }
+}
+
+implement Debug for WeftReadError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            WeftReadError.Io(e) => {
+                f.write_str("WeftReadError.Io(")?;
+                e.fmt_debug(f)?;
+                f.write_str(")")
+            }
+            WeftReadError.Cancelled(e) => {
+                f.write_str("WeftReadError.Cancelled(")?;
+                e.fmt_debug(f)?;
+                f.write_str(")")
+            }
+            WeftReadError.TimedOut => f.write_str("WeftReadError.TimedOut"),
+        }
+    }
+}
+
 /// A phase budget is created once, then shared by all reads in that phase.
 /// Zero disables the budget. A negative budget is also treated as disabled,
 /// matching ConnectionConfig's historical `> 0` enablement condition.

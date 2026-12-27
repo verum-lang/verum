@@ -43,6 +43,34 @@ public type MLIRBuildError is
     | OperandTypeMismatch
     | ResultTypeMismatch;
 
+implement Display for MLIRBuildError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            MLIRBuildError.InvalidSymbol => f.write_str("MLIR build: invalid symbol"),
+            MLIRBuildError.UnsupportedType => f.write_str("MLIR build: unsupported type"),
+            MLIRBuildError.InvalidParameter => f.write_str("MLIR build: invalid parameter"),
+            MLIRBuildError.ForeignValue => f.write_str("MLIR build: foreign value"),
+            MLIRBuildError.InvalidArity => f.write_str("MLIR build: invalid arity"),
+            MLIRBuildError.OperandTypeMismatch => f.write_str("MLIR build: operand type mismatch"),
+            MLIRBuildError.ResultTypeMismatch => f.write_str("MLIR build: result type mismatch"),
+        }
+    }
+}
+
+implement Debug for MLIRBuildError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            MLIRBuildError.InvalidSymbol => f.write_str("MLIRBuildError.InvalidSymbol"),
+            MLIRBuildError.UnsupportedType => f.write_str("MLIRBuildError.UnsupportedType"),
+            MLIRBuildError.InvalidParameter => f.write_str("MLIRBuildError.InvalidParameter"),
+            MLIRBuildError.ForeignValue => f.write_str("MLIRBuildError.ForeignValue"),
+            MLIRBuildError.InvalidArity => f.write_str("MLIRBuildError.InvalidArity"),
+            MLIRBuildError.OperandTypeMismatch => f.write_str("MLIRBuildError.OperandTypeMismatch"),
+            MLIRBuildError.ResultTypeMismatch => f.write_str("MLIRBuildError.ResultTypeMismatch"),
+        }
+    }
+}
+
 /// Each definition owns a fresh allocation. Keeping that allocation alive
 /// avoids address reuse while a handle exists. Copies of a builder share
 /// their common prefix, never independently appended values at the same slot.

@@ -244,6 +244,32 @@ const RUNTIME_SCOPE_SLOT: UInt8 = 12_u8;
 
 public type RuntimeScopeError is Initialization(RuntimeInitError) | Context(SysContextError);
 
+implement Display for RuntimeScopeError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            RuntimeScopeError.Initialization(e) => f.write_str(f"runtime initialization error: {e}".as_str()),
+            RuntimeScopeError.Context(e) => f.write_str(f"runtime context error: {e}".as_str()),
+        }
+    }
+}
+
+implement Debug for RuntimeScopeError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            RuntimeScopeError.Initialization(e) => {
+                f.write_str("RuntimeScopeError.Initialization(")?;
+                e.fmt_debug(f)?;
+                f.write_str(")")
+            }
+            RuntimeScopeError.Context(e) => {
+                f.write_str("RuntimeScopeError.Context(")?;
+                e.fmt_debug(f)?;
+                f.write_str(")")
+            }
+        }
+    }
+}
+
 type affine RuntimeFrame is {};
 
 implement RuntimeFrame {

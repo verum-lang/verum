@@ -147,6 +147,12 @@ implement Display for ProverError {
     }
 }
 
+implement Debug for ProverError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
+    }
+}
+
 // =============================================================================
 // Precompute
 // =============================================================================

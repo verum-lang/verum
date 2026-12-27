@@ -304,6 +304,21 @@ public type RecordCompareError is
       RcRecord(RecordError)
     | RcShortPayload(Text);
 
+implement Display for RecordCompareError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            RcRecord(e) => f.write_str(f"record compare: {e}".as_str()),
+            RcShortPayload(msg) => f.write_str(f"record compare: short payload ({msg})".as_str()),
+        }
+    }
+}
+
+implement Debug for RecordCompareError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
+    }
+}
+
 /// Column-aware record comparison.  Walks both records' headers in
 /// lockstep and dispatches per-column.  When the records have
 /// different column counts, the shorter is treated as "less" once

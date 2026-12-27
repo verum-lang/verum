@@ -509,6 +509,18 @@ implement MetaError {
     }
 }
 
+implement Display for MetaError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(self.message().as_str())
+    }
+}
+
+implement Debug for MetaError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(f"MetaError({self.message()})".as_str())
+    }
+}
+
 /// Result type for meta functions
 public type MetaResult<T> is Result<T, MetaError>;
 

@@ -383,6 +383,28 @@ public type FFIBindingError is
     | AmbiguousSymbol
     | InvalidArity;
 
+implement Display for FFIBindingError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            FFIBindingError.InvalidName => f.write_str("math FFI binding: invalid name"),
+            FFIBindingError.UnknownSymbol => f.write_str("math FFI binding: unknown symbol"),
+            FFIBindingError.AmbiguousSymbol => f.write_str("math FFI binding: ambiguous symbol"),
+            FFIBindingError.InvalidArity => f.write_str("math FFI binding: invalid arity"),
+        }
+    }
+}
+
+implement Debug for FFIBindingError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            FFIBindingError.InvalidName => f.write_str("FFIBindingError.InvalidName"),
+            FFIBindingError.UnknownSymbol => f.write_str("FFIBindingError.UnknownSymbol"),
+            FFIBindingError.AmbiguousSymbol => f.write_str("FFIBindingError.AmbiguousSymbol"),
+            FFIBindingError.InvalidArity => f.write_str("FFIBindingError.InvalidArity"),
+        }
+    }
+}
+
 fn valid_ffi_name(name: &Text) -> Bool {
     if name.is_empty() { return false; }
     for ch in name.chars() {

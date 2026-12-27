@@ -84,6 +84,12 @@ implement Display for SchemaRowError {
     }
 }
 
+implement Debug for SchemaRowError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
+    }
+}
+
 /// Decode a 5-element register list into a typed SchemaRow.
 /// Layout: [type, name, tbl_name, rootpage, sql].  Missing columns
 /// or wrong types return `Result.Err(SchemaRowError)`.

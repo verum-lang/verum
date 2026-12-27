@@ -179,3 +179,9 @@ implement Display for SrsError {
         }
     }
 }
+
+implement Debug for SrsError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
+    }
+}

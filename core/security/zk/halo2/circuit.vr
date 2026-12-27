@@ -607,3 +607,9 @@ implement Display for CircuitError {
         }
     }
 }
+
+implement Debug for CircuitError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
+    }
+}

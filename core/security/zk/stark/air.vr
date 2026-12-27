@@ -372,3 +372,9 @@ implement Display for AirError {
         }
     }
 }
+
+implement Debug for AirError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
+    }
+}

@@ -65,6 +65,12 @@ implement Display for VerifierError {
     }
 }
 
+implement Debug for VerifierError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
+    }
+}
+
 // =============================================================================
 // Verify
 // =============================================================================

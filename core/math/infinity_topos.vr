@@ -359,6 +359,28 @@ public type CechNerveError is
     | InvalidLevel { public requested: Int }
     | TooManyComponents { public level: Int, public limit: Int };
 
+implement Display for CechNerveError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            CechNerveError.InvalidLevel { requested } =>
+                f.write_str(f"cech nerve: invalid level {requested} (must be in 0..=5)".as_str()),
+            CechNerveError.TooManyComponents { level, limit } =>
+                f.write_str(f"cech nerve: level {level} exceeds component limit {limit}".as_str()),
+        }
+    }
+}
+
+implement Debug for CechNerveError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            CechNerveError.InvalidLevel { requested } =>
+                f.write_str(f"CechNerveError.InvalidLevel {{ requested: {requested} }}".as_str()),
+            CechNerveError.TooManyComponents { level, limit } =>
+                f.write_str(f"CechNerveError.TooManyComponents {{ level: {level}, limit: {limit} }}".as_str()),
+        }
+    }
+}
+
 /// Indices of a finite Čech nerve. A component at level k is an ordered
 /// (k + 1)-tuple of positions in the cover. The caller supplies the actual
 /// sections and restriction maps on the corresponding intersections.

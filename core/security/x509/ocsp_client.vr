@@ -301,7 +301,6 @@ public async fn fetch_ocsp_response<C: HttpClient>(
     }
 }
 
-@derive(Debug)
 public type FetchError is
     | Network(HttpError)
     | HttpStatus(StatusCode)
@@ -316,6 +315,12 @@ implement Display for FetchError {
             TooLarge { size, limit } => f.write_str(f"ocsp/fetch: response too large ({size} > {limit})".as_str()),
             WrongContentType(ct) => f.write_str(f"ocsp/fetch: wrong Content-Type ({ct})".as_str()),
         }
+    }
+}
+
+implement Debug for FetchError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
     }
 }
 

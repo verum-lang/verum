@@ -207,7 +207,6 @@ fn peek_tlv(der: &[Byte], off: Int) -> Maybe<(Byte, Int, Int, Int)> {
 // HTTP fetch
 // =============================================================================
 
-@derive(Debug)
 public type CrlFetchError is
     | Network(HttpError)
     | HttpStatus(StatusCode)
@@ -222,6 +221,12 @@ implement Display for CrlFetchError {
             TooLarge { size, limit }=> f.write_str(f"crl/fetch: response too large ({size} > {limit})".as_str()),
             WrongContentType(ct)    => f.write_str(f"crl/fetch: wrong Content-Type ({ct})".as_str()),
         }
+    }
+}
+
+implement Debug for CrlFetchError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
     }
 }
 

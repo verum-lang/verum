@@ -1047,6 +1047,28 @@ public type GraphRecordError is
     | OutputAlreadyBound(AutodiffTensorId)
     | OutputIsInput(AutodiffTensorId);
 
+implement Display for GraphRecordError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            GraphRecordError.OutputAlreadyBound(id) =>
+                f.write_str(f"autodiff graph: output tensor {id.0} is already bound".as_str()),
+            GraphRecordError.OutputIsInput(id) =>
+                f.write_str(f"autodiff graph: output tensor {id.0} is an external input".as_str()),
+        }
+    }
+}
+
+implement Debug for GraphRecordError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            GraphRecordError.OutputAlreadyBound(id) =>
+                f.write_str(f"GraphRecordError.OutputAlreadyBound({id.0})".as_str()),
+            GraphRecordError.OutputIsInput(id) =>
+                f.write_str(f"GraphRecordError.OutputIsInput({id.0})".as_str()),
+        }
+    }
+}
+
 // An append-only graph in evaluation order. Node zero is a real operation.
 public type ComputeGraph is {
     nodes: List<GraphNode>,
@@ -1166,6 +1188,50 @@ public type TensorTapeError is
     | NotSynchronized
     | AlreadySynchronized
     | GradientShapeMismatch;
+
+implement Display for TensorTapeError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            TensorTapeError.UnsupportedDevice => f.write_str("tensor tape: unsupported device"),
+            TensorTapeError.UnsupportedOperation => f.write_str("tensor tape: unsupported operation"),
+            TensorTapeError.IncompatibleShapes => f.write_str("tensor tape: incompatible shapes"),
+            TensorTapeError.InvalidArity => f.write_str("tensor tape: invalid arity"),
+            TensorTapeError.InvalidRuleName => f.write_str("tensor tape: invalid rule name"),
+            TensorTapeError.DuplicateRule => f.write_str("tensor tape: duplicate rule"),
+            TensorTapeError.MissingRule => f.write_str("tensor tape: missing rule"),
+            TensorTapeError.NotRecorded => f.write_str("tensor tape: tensor not recorded"),
+            TensorTapeError.AlreadyRecorded => f.write_str("tensor tape: tensor already recorded"),
+            TensorTapeError.NonScalarLoss => f.write_str("tensor tape: loss must be a scalar"),
+            TensorTapeError.InvalidStepCount => f.write_str("tensor tape: invalid step count"),
+            TensorTapeError.InvalidSync => f.write_str("tensor tape: invalid synchronization state"),
+            TensorTapeError.NotSynchronized => f.write_str("tensor tape: not synchronized"),
+            TensorTapeError.AlreadySynchronized => f.write_str("tensor tape: already synchronized"),
+            TensorTapeError.GradientShapeMismatch => f.write_str("tensor tape: gradient shape mismatch"),
+        }
+    }
+}
+
+implement Debug for TensorTapeError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            TensorTapeError.UnsupportedDevice => f.write_str("TensorTapeError.UnsupportedDevice"),
+            TensorTapeError.UnsupportedOperation => f.write_str("TensorTapeError.UnsupportedOperation"),
+            TensorTapeError.IncompatibleShapes => f.write_str("TensorTapeError.IncompatibleShapes"),
+            TensorTapeError.InvalidArity => f.write_str("TensorTapeError.InvalidArity"),
+            TensorTapeError.InvalidRuleName => f.write_str("TensorTapeError.InvalidRuleName"),
+            TensorTapeError.DuplicateRule => f.write_str("TensorTapeError.DuplicateRule"),
+            TensorTapeError.MissingRule => f.write_str("TensorTapeError.MissingRule"),
+            TensorTapeError.NotRecorded => f.write_str("TensorTapeError.NotRecorded"),
+            TensorTapeError.AlreadyRecorded => f.write_str("TensorTapeError.AlreadyRecorded"),
+            TensorTapeError.NonScalarLoss => f.write_str("TensorTapeError.NonScalarLoss"),
+            TensorTapeError.InvalidStepCount => f.write_str("TensorTapeError.InvalidStepCount"),
+            TensorTapeError.InvalidSync => f.write_str("TensorTapeError.InvalidSync"),
+            TensorTapeError.NotSynchronized => f.write_str("TensorTapeError.NotSynchronized"),
+            TensorTapeError.AlreadySynchronized => f.write_str("TensorTapeError.AlreadySynchronized"),
+            TensorTapeError.GradientShapeMismatch => f.write_str("TensorTapeError.GradientShapeMismatch"),
+        }
+    }
+}
 
 // Forward and pullback live together for the lifetime of the tape.
 // The Float parameter is constant with respect to the input tensor.

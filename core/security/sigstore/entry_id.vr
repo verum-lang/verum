@@ -42,11 +42,39 @@ public fn take_response_entry(
     Result.Err(RekorEnvelopeError.WrongEntryCount)
 }
 
-implement Debug for RekorEntryBodyError {
-    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+implement Display for RekorEntryBodyError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
             RekorEntryBodyError.InvalidBase64(error) => f.write_str(f"invalid Rekor body encoding: {error}".as_str()),
             RekorEntryBodyError.LeafMismatch => f.write_str("Rekor identifier and body hash differ"),
+        }
+    }
+}
+
+implement Debug for RekorEntryBodyError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
+    }
+}
+
+implement Display for RekorEnvelopeError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            RekorEnvelopeError.NotAnObject => f.write_str("Rekor response is not a JSON object"),
+            RekorEnvelopeError.WrongEntryCount => f.write_str("Rekor response must contain exactly one entry"),
+            RekorEnvelopeError.InvalidId => f.write_str("Rekor response key is not a valid entry identifier"),
+            RekorEnvelopeError.MismatchedId => f.write_str("Rekor response entry identifier does not match requested ID"),
+        }
+    }
+}
+
+implement Debug for RekorEnvelopeError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            RekorEnvelopeError.NotAnObject => f.write_str("RekorEnvelopeError.NotAnObject"),
+            RekorEnvelopeError.WrongEntryCount => f.write_str("RekorEnvelopeError.WrongEntryCount"),
+            RekorEnvelopeError.InvalidId => f.write_str("RekorEnvelopeError.InvalidId"),
+            RekorEnvelopeError.MismatchedId => f.write_str("RekorEnvelopeError.MismatchedId"),
         }
     }
 }

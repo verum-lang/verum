@@ -19,6 +19,32 @@ public type EmitError is
     | OperandTypeMismatch
     | RegisterLimit;
 
+implement Display for EmitError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            EmitError.UnsupportedOpcode => f.write_str("bytecode emit: unsupported opcode"),
+            EmitError.InvalidArity => f.write_str("bytecode emit: invalid arity"),
+            EmitError.InvalidParameter => f.write_str("bytecode emit: invalid parameter"),
+            EmitError.ForeignOperand => f.write_str("bytecode emit: foreign operand"),
+            EmitError.OperandTypeMismatch => f.write_str("bytecode emit: operand type mismatch"),
+            EmitError.RegisterLimit => f.write_str("bytecode emit: register limit exceeded"),
+        }
+    }
+}
+
+implement Debug for EmitError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            EmitError.UnsupportedOpcode => f.write_str("EmitError.UnsupportedOpcode"),
+            EmitError.InvalidArity => f.write_str("EmitError.InvalidArity"),
+            EmitError.InvalidParameter => f.write_str("EmitError.InvalidParameter"),
+            EmitError.ForeignOperand => f.write_str("EmitError.ForeignOperand"),
+            EmitError.OperandTypeMismatch => f.write_str("EmitError.OperandTypeMismatch"),
+            EmitError.RegisterLimit => f.write_str("EmitError.RegisterLimit"),
+        }
+    }
+}
+
 /// A register names a particular definition, even after a builder is copied.
 public type VbcOperand is {
     private index: USize,

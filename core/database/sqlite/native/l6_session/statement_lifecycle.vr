@@ -62,6 +62,12 @@ implement Display for LifecycleError {
     }
 }
 
+implement Debug for LifecycleError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
+    }
+}
+
 // -----------------------------------------------------------------------------
 // StepOutcome — the three terminal states of a step() call
 // -----------------------------------------------------------------------------
