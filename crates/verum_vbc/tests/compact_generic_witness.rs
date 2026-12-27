@@ -181,6 +181,8 @@ fn nested_call_resolves_the_callers_shadow_before_entering_the_callee() {
 
 #[test]
 fn method_sidecar_resolves_shadow_witnesses_inside_nested_types() {
+    use verum_vbc::interpreter::{DebugControl, DebugRunOutcome, dispatch_loop_debug};
+
     let mut module = VbcModule::new("sidecar_compact_witness".into());
     add_function(
         &mut module,
@@ -213,10 +215,27 @@ fn method_sidecar_resolves_shadow_witnesses_inside_nested_types() {
             Instruction::Ret { value: Reg(0) },
         ],
     );
+    let registers = module.functions[0].register_count;
     let mut interpreter = Interpreter::new(Arc::new(module));
-    interpreter.execute_function(FunctionId(0)).unwrap();
+    let state = &mut interpreter.state;
+    state
+        .call_stack
+        .push_frame(FunctionId(0), registers, 0, Reg(0))
+        .unwrap();
+    state.registers.try_push_frame(registers).unwrap();
+    // Stop at the first instruction after SetCallWitness, while the
+    // invocation that owns the sidecar and its shadow binding is live.
+    let staged = dispatch_loop_debug(state, |_, function, pc| {
+        if function == FunctionId(1) && pc != 0 {
+            DebugControl::Stop
+        } else {
+            DebugControl::Continue
+        }
+    })
+    .unwrap();
+    assert!(matches!(staged, DebugRunOutcome::Stopped { .. }));
     assert_eq!(
-        interpreter.state.pending_call_witness.as_deref(),
+        state.pending_call_witness.as_deref(),
         Some(
             [
                 TypeRef::Concrete(TypeId::BOOL),
@@ -228,6 +247,16 @@ fn method_sidecar_resolves_shadow_witnesses_inside_nested_types() {
             .as_slice()
         )
     );
+    // An unused sidecar must not reach even the first resumed caller opcode.
+    let done = dispatch_loop_debug(state, |s, function, _| {
+        if function == FunctionId(0) {
+            assert!(s.pending_call_witness.is_none());
+        }
+        DebugControl::Continue
+    })
+    .unwrap();
+    assert!(matches!(done, DebugRunOutcome::Terminated(_)));
+    assert!(state.pending_call_witness.is_none());
 }
 
 #[test]
