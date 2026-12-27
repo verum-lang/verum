@@ -63,6 +63,11 @@ fn finish_transient(
     }
     state.set_pc(window.end);
     state.global_instruction_count = window.due;
+    if let Some(edge) = window.edge
+        && let Some((_, value)) = window.projection
+    {
+        edge.resume(state, value);
+    }
     Ok(DispatchResult::Continue)
 }
 

@@ -2,16 +2,18 @@
 //! register address or dynamic witness lives beyond one execution. The
 //! enclosing scalar window still owns all ordinary and failed-guard paths.
 use super::{InterpreterState, Opcode, POLL_MASK, Reg, TypeId, TypeRef, Value, cbgr, float_arith};
+#[cfg(test)]
+use crate::module::FunctionId;
 use crate::{
+    encoding,
     instruction::ExtendedSubOpcode,
     interpreter::{RegisterFile, transient},
-    module::FunctionId,
+    module::{ConstId, Constant, VbcModule},
 };
 use smallvec::SmallVec;
 use verum_common::{Heap, List, Maybe};
 
 const STEPS: usize = 16;
-const SITES: usize = 32;
 const EMPTY: u8 = u8::MAX;
 const _: () = assert!(2 * STEPS < EMPTY as usize && 2 * STEPS <= POLL_MASK as usize);
 
@@ -83,20 +85,62 @@ impl Plan {
 }
 
 #[cold]
-fn prepare(code: &[u8], mut pc: usize, slots: u16) -> Maybe<Plan> {
+fn prepare(code: &[u8], pc: usize, slots: u16) -> Maybe<Plan> {
+    lower(code, pc, slots, None)
+}
+
+// A conversion continuation reads only the conversion and fresh literals.
+// Ordinary regions still load inputs from the caller's register file.
+#[cold]
+fn lower(
+    code: &[u8],
+    mut pc: usize,
+    slots: u16,
+    mut conversion: Maybe<(Reg, &mut List<ConstId>)>,
+) -> Maybe<Plan> {
     let mut plan = Plan::default();
     let mut locals = [EMPTY; 128];
     let mut writes = 0_u128;
     let valid = |reg: u8| reg < 128 && u16::from(reg) < slots;
+    if let Some((dst, _)) = &conversion {
+        if dst.0 >= slots || dst.0 >= 128 {
+            return None;
+        }
+        plan.inputs.push(*dst);
+        locals[usize::from(dst.0)] = 0;
+        writes |= 1u128 << dst.0;
+    }
     while usize::from(plan.steps) < STEPS && pc < code.len() {
         let op = Opcode::from_byte(code[pc])?;
         match op {
+            Opcode::LoadK if conversion.is_some() && plan.inputs.len() < STEPS => {
+                let dst = *code.get(pc + 1)?;
+                if !valid(dst) {
+                    return None;
+                }
+                pc += 2;
+                let id = ConstId(
+                    encoding::decode_varint(code, &mut pc)
+                        .ok()?
+                        .try_into()
+                        .ok()?,
+                );
+                conversion.as_mut()?.1.push(id);
+                locals[usize::from(dst)] = plan.inputs.len() as u8;
+                plan.inputs.push(Reg(dst.into()));
+                writes |= 1u128 << dst;
+            }
             Opcode::AddF | Opcode::SubF | Opcode::MulF | Opcode::DivF if plan.drops.is_empty() => {
                 let Some(&[dst, a, b]) = code.get(pc + 1..pc + 4) else {
                     return None;
                 };
                 if !(valid(dst) && valid(a) && valid(b)) {
                     return None;
+                }
+                if conversion.is_some()
+                    && (locals[usize::from(a)] == EMPTY || locals[usize::from(b)] == EMPTY)
+                {
+                    break;
                 }
                 let lhs = plan.read(&mut locals, a)?;
                 let rhs = plan.read(&mut locals, b)?;
@@ -115,14 +159,14 @@ fn prepare(code: &[u8], mut pc: usize, slots: u16) -> Maybe<Plan> {
                 let id = locals[usize::from(src)];
                 // Only forward a region-produced number. Never turn a move
                 // of an arbitrary incoming reference into a plain store.
-                if id == EMPTY || usize::from(id) < STEPS {
+                if id == EMPTY || (conversion.is_none() && usize::from(id) < STEPS) {
                     break;
                 }
                 locals[usize::from(dst)] = id;
                 writes |= 1_u128 << dst;
                 pc += 3;
             }
-            Opcode::Extended => {
+            Opcode::Extended if conversion.is_none() => {
                 // The first retirement seals the expression: the remaining
                 // suffix may only retire immediate slots and exit the block.
                 let Some(&[sub, src, tag, ty]) = code.get(pc + 1..pc + 5) else {
@@ -140,7 +184,7 @@ fn prepare(code: &[u8], mut pc: usize, slots: u16) -> Maybe<Plan> {
                 writes &= !(1_u128 << src);
                 pc += 5;
             }
-            Opcode::Jmp => {
+            Opcode::Jmp if conversion.is_none() => {
                 let mut next = pc + 1;
                 let delta = crate::bytecode::decode_branch_offset(code, &mut next).ok()?;
                 pc = next.checked_add_signed(delta as isize)?;
@@ -154,7 +198,7 @@ fn prepare(code: &[u8], mut pc: usize, slots: u16) -> Maybe<Plan> {
         }
         plan.steps += 1;
     }
-    if plan.operations.len() < 4 {
+    if conversion.is_none() && plan.operations.len() < 4 {
         return None;
     }
     while writes != 0 {
@@ -164,6 +208,55 @@ fn prepare(code: &[u8], mut pc: usize, slots: u16) -> Maybe<Plan> {
     }
     plan.resume = pc.try_into().ok()?;
     Some(plan)
+}
+
+pub(super) struct Conversion {
+    plan: Plan,
+    constants: List<ConstId>,
+}
+
+pub(super) struct Results([Value; 2 * STEPS]);
+
+impl Conversion {
+    pub(super) fn prepare(code: &[u8], pc: usize, slots: u16, dst: Reg) -> Maybe<Self> {
+        let mut constants = List::new();
+        let plan = lower(code, pc, slots, Some((dst, &mut constants)))?;
+        Some(Self { plan, constants })
+    }
+
+    pub(super) fn overwrites(&self, reg: Reg) -> bool {
+        self.plan.outputs.iter().any(|(dst, _)| *dst == reg)
+    }
+
+    pub(super) fn steps(&self) -> u64 {
+        1 + u64::from(self.plan.steps)
+    }
+
+    pub(super) fn evaluate(
+        &self,
+        module: &VbcModule,
+        cache: &[Maybe<Value>],
+        input: Value,
+    ) -> Maybe<Results> {
+        let mut values = [Value::unit(); 2 * STEPS];
+        values[0] = input;
+        for (slot, &id) in values[1..].iter_mut().zip(&self.constants) {
+            if matches!(cache.get(id.0 as usize), Some(Some(_))) {
+                return None;
+            }
+            let Constant::Float(n) = module.get_constant(id)? else {
+                return None;
+            };
+            *slot = Value::try_from_f64_bits(n.to_bits())?;
+        }
+        self.plan.evaluate(&mut values, STEPS)?;
+        Some(Results(values))
+    }
+
+    pub(super) fn publish(&self, registers: &mut RegisterFile, base: u32, values: &Results) -> u32 {
+        self.plan.publish(registers, base, &values.0);
+        self.plan.resume
+    }
 }
 
 /// Optional edge from an indexed read. No register snapshot or borrowed list
@@ -260,37 +353,8 @@ impl Continuation {
     }
 }
 
-struct Site {
-    function: FunctionId,
-    pc: usize,
-    plan: Maybe<Heap<Plan>>,
-}
-
-// Sites are cleared by transient::Sites::admit. Cache both outcomes and
-// decline collisions without repeating analysis or evicting warm sites.
 #[derive(Default)]
-pub(in crate::interpreter) struct Cache {
-    sites: List<Maybe<Site>>,
-}
-
-impl Cache {
-    #[inline]
-    fn find(&mut self, function: FunctionId, pc: usize, code: &[u8], slots: u16) -> Maybe<&Plan> {
-        if self.sites.is_empty() {
-            self.sites.resize_with(SITES, || None);
-        }
-        let index = ((function.0 as usize).wrapping_mul(31) ^ pc ^ (pc >> 5)) % SITES;
-        let site = self.sites[index].get_or_insert_with(|| Site {
-            function,
-            pc,
-            plan: prepare(code, pc, slots).map(Heap::new),
-        });
-        if site.function != function || site.pc != pc {
-            return None;
-        }
-        site.plan.as_deref()
-    }
-}
+pub(in crate::interpreter) struct Cache(super::SiteCache<Plan>);
 
 #[inline]
 pub(super) fn run(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) -> bool {
@@ -328,7 +392,8 @@ fn execute(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) ->
     let plan = state
         .transient
         .float_regions
-        .find(id, pc, code, frame.reg_count)?;
+        .0
+        .find(id, pc, || prepare(code, pc, frame.reg_count))?;
     let count = state.global_instruction_count;
     let extra = prefix + u64::from(plan.steps) - 1;
     let end = count.checked_add(extra)?;

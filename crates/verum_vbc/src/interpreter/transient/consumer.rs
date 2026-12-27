@@ -354,6 +354,95 @@ impl<'a> Body<'a> {
         end
     }
 
+    // A branch can bypass an arm containing an observer or an opaque call.
+    // Retain the actual object until this exact edge executes. The last
+    // tag test or projection installs the watch. A later visit to that
+    // instruction cancels it in consumed(), and a folded projection cannot
+    // run with a pending watch.
+    fn skip_observer(&self, entry: usize, start: usize, reg: Reg) -> Maybe<(u16, u16)> {
+        // Find a candidate on the ordinary continuation. For a known
+        // empty tag, start can be at the destination of the first JmpIf.
+        const LIMIT: usize = 96;
+        let mut cursor = start;
+        let mut branch = None;
+        loop {
+            if cursor.checked_sub(entry)? >= LIMIT {
+                return None;
+            }
+            let step = self.steps.get(cursor)?;
+            if step.operand(reg) || step.writes == Some(reg) || step.handler {
+                return None;
+            }
+            if matches!(step.prefix, Prefix::Observer) || step.args.is_some() {
+                break;
+            }
+            if let Some(target) = step.target {
+                if target <= cursor {
+                    return None;
+                }
+                if !step.fallthrough {
+                    cursor = target;
+                    continue;
+                }
+                branch = Some((cursor, target));
+            }
+            if !step.fallthrough {
+                return None;
+            }
+            cursor += 1;
+        }
+        let (guard, target) = branch?;
+        if target <= cursor {
+            return None;
+        }
+        // Mark every predecessor from which this guard can be reached on
+        // forward edges. Untaken arms and skipped cleanup blocks need no
+        // permission. A handler entry, back edge or outside jump into the
+        // marked set would bypass the watch or replay a stale one.
+        let mut reaches = [false; LIMIT];
+        for i in (entry..=guard).rev() {
+            let step = &self.steps[i];
+            let through = i == guard
+                || (step.fallthrough && reaches[i + 1 - entry])
+                || step
+                    .target
+                    .is_some_and(|to| to > i && to <= guard && reaches[to - entry]);
+            if through {
+                if step.reads_explicitly(reg)
+                    || step.writes == Some(reg)
+                    || step.args.is_some()
+                    || step.handler
+                {
+                    return None;
+                }
+                reaches[i - entry] = true;
+            }
+        }
+        if !reaches[0]
+            || self.steps.iter().enumerate().any(|(i, step)| {
+                step.target.is_some_and(|to| {
+                    (entry..=guard).contains(&to)
+                        && reaches[to - entry]
+                        && (step.handler || i < entry || i >= to)
+                })
+            })
+        {
+            return None;
+        }
+        // After the edge the slot must be dead on *every* path, including
+        // all handler roots. Only calls with fully resolved operands qualify.
+        self.walk(target, None, |step| {
+            if step.reads_explicitly(reg) || step.args.is_some() && step.exact_call.is_none() {
+                return None;
+            }
+            Some(step.writes != Some(reg))
+        })?;
+        Some((
+            self.steps[guard + 1].pc.try_into().ok()?,
+            self.steps[target].pc.try_into().ok()?,
+        ))
+    }
+
     // An unbound method might observe implicit operands. Keep the shell
     // until the *actual* dispatch of the last such call. Up to that point
     // require a forward-only region with no other calls, slot reuse or
@@ -512,17 +601,24 @@ pub(super) struct Consumption {
     pub absent_handler: Maybe<u16>,
 }
 
-// A previous use of the result slot as a receiver can leave an implicit
-// reference to the slot, even after the value has been overwritten. Admit
-// only calls to the very same, isolated body. enter_method_frame passes the
-// implicit borrow in r0. No instruction can publish it or pass it on.
+enum ReceiverHistory {
+    Isolated { absent: Maybe<usize> },
+    CheckFrame,
+}
+
+// A receiver can leave a reference to the slot across assignments. For a
+// bound producer, prove that its isolated body cannot publish r0. For a
+// plain unary method we cannot infer this from the selector. Require that
+// the actual frame never issued a borrow for this slot, without granting
+// an exception for any cleanup handler. Mixed cases retain the owner.
 fn receiver_cleanup(
     module: &VbcModule,
     body: &Body<'_>,
     producer: &Function,
     reg: Reg,
-) -> Maybe<Maybe<usize>> {
+) -> Maybe<ReceiverHistory> {
     let mut reused = false;
+    let mut plain = false;
     for step in &body.steps {
         // Check even unreachable instructions and earlier lifetimes of
         // the same physical slot. A later store does not revoke a borrow.
@@ -530,14 +626,23 @@ fn receiver_cleanup(
             return None;
         }
         if step.receiver == Some(reg) {
-            if step.exact_call != Some(producer.id) || step.args?.count != 0 {
+            if step.args?.count != 0 {
                 return None;
             }
-            reused = true;
+            if step.plain_method {
+                plain = true;
+            } else if step.exact_call == Some(producer.id) {
+                reused = true;
+            } else {
+                return None;
+            }
         }
     }
+    if plain {
+        return (!reused).then_some(ReceiverHistory::CheckFrame);
+    }
     if !reused {
-        return Some(None);
+        return Some(ReceiverHistory::Isolated { absent: None });
     }
     let [receiver] = producer.params.as_slice() else {
         return None;
@@ -565,11 +670,13 @@ fn receiver_cleanup(
             let mut pc = body.steps[target].pc;
             if matches!(decode_instruction(body.wire, &mut pc).ok()?, I::DropTyped { src, .. } if src == reg)
             {
-                return Some(Some(target));
+                return Some(ReceiverHistory::Isolated {
+                    absent: Some(target),
+                });
             }
         }
     }
-    Some(None)
+    Some(ReceiverHistory::Isolated { absent: None })
 }
 
 pub(super) fn last_use(
@@ -582,7 +689,11 @@ pub(super) fn last_use(
     arity: usize,
 ) -> Maybe<Consumption> {
     let body = Body::read(module, caller)?;
-    let absent = receiver_cleanup(module, &body, producer, reg)?;
+    let history = receiver_cleanup(module, &body, producer, reg)?;
+    let absent = match history {
+        ReceiverHistory::Isolated { absent } => absent,
+        ReceiverHistory::CheckFrame => None,
+    };
     let mut pc = return_pc;
     body.index(pc)?;
     let I::IsVar {
@@ -639,7 +750,7 @@ pub(super) fn last_use(
     let mut direct_operands = super::DirectOperands::default();
     let mut methods = super::MethodGuards::default();
     let mut nested = false;
-    body.walk(last, absent, |step| {
+    let ordinary = body.walk(last, absent, |step| {
         // Reads precede any destination store, including overlapping calls.
         if step.reads_explicitly(reg) {
             return None;
@@ -657,8 +768,15 @@ pub(super) fn last_use(
             }
         }
         Some(step.writes != Some(reg))
-    })?;
-    if body
+    });
+    if ordinary.is_none() {
+        // The alternative proof derives all its own obligations.
+        direct_operands = super::DirectOperands::default();
+        methods = super::MethodGuards {
+            skip_edge: Some(body.skip_observer(body.index(pc)?, last, reg)?),
+            ..Default::default()
+        };
+    } else if body
         .method_region(last, reg, absent, &mut methods)
         .is_none()
     {
@@ -672,10 +790,11 @@ pub(super) fn last_use(
         }
         methods.deferred = true;
     }
+    methods.check_receiver = matches!(history, ReceiverHistory::CheckFrame);
     Some(Consumption {
         end: pc.try_into().ok()?,
         reads: reads + (last - start) as u64,
-        foldable: last == start && methods.last().is_none(),
+        foldable: last == start && methods.last().is_none() && methods.skip_edge.is_none(),
         condition: dst,
         projection,
         direct_operands,

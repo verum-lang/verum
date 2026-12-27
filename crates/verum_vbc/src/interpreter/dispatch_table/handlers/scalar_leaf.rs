@@ -20,6 +20,8 @@ use crate::{
 use verum_common::{List, Maybe};
 
 mod region;
+mod terminal;
+pub(in super::super) use terminal::terminal_return;
 
 const SLOTS: usize = 8;
 const MAX_STEPS: usize = 16;
@@ -67,6 +69,7 @@ pub(in crate::interpreter) struct Cache {
     index: List<u16>,
     plans: List<Plan>,
     regions: region::Cache,
+    terminal: terminal::Cache,
 }
 
 impl Cache {

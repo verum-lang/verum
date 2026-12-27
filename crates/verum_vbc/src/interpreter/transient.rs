@@ -10,6 +10,7 @@ pub(super) use consumer::lists::ListPlan;
 pub(super) use deferred::Deferred;
 
 use super::{
+    dispatch_table::handlers::scalar_run::ProjectionEdge,
     heap::{OBJECT_HEADER_SIZE, Object},
     state::InterpreterState,
 };
@@ -40,7 +41,6 @@ struct Site {
     result: Reg,
 }
 
-#[derive(Clone, Copy)]
 struct Plan {
     payload: Maybe<Reg>,
     after_use: u32,
@@ -53,20 +53,22 @@ struct Plan {
 
 // Annotate a subset of the existing proof. Longer chains and other trivial
 // payloads remain eligible for ordinary materialization and early release.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Window {
     copies: [Reg; 4],
     count: u8,
     retirement: Maybe<Reg>,
     condition: Reg,
     projection: Maybe<Reg>,
+    edge: Maybe<ProjectionEdge>,
     producer_slots: u16,
     caller_slots: u16,
 }
 
 pub(super) struct Candidate {
-    site: Site,
-    plan: Plan,
+    // Plans and their site keys belong to the verified image. No dispatch
+    // or image replacement can intervene before commit or materialization.
+    slot: u8,
     payload: Maybe<Value>,
     due: u64,
     base: u32,
@@ -94,6 +96,8 @@ struct Ticket {
 struct MethodGuards {
     resumes: [u16; 2],
     deferred: bool,
+    // A plain method in an earlier lifetime could have exposed this slot.
+    check_receiver: bool,
     // Wire PC immediately after branch operands and its proven destination.
     skip_edge: Maybe<(u16, u16)>,
 }
@@ -164,6 +168,7 @@ pub(super) struct Sites {
     pub(super) indexed_reads: super::dispatch_table::handlers::scalar_run::ReadCache,
     pub(super) numeric_loops: super::dispatch_table::handlers::scalar_run::LoopCache,
     pub(super) float_regions: super::dispatch_table::handlers::scalar_run::FloatCache,
+    pub(super) integer_regions: super::dispatch_table::handlers::scalar_run::IntegerCache,
     pub(super) growth: Maybe<super::dispatch_table::handlers::memory_collections::Growth>,
     pub(super) local_lists: super::dispatch_table::handlers::memory_collections::Locals,
 }
@@ -177,6 +182,7 @@ impl Sites {
         self.indexed_reads = Default::default();
         self.numeric_loops = Default::default();
         self.float_regions = Default::default();
+        self.integer_regions = Default::default();
         self.local_lists = Default::default();
         self.module = Arc::downgrade(module);
         self.verified = verified;
@@ -202,6 +208,20 @@ impl Sites {
         self.growth = None;
     }
 
+    /// A branch inside a lowered region must not bypass a discharge hook.
+    #[inline]
+    pub(super) fn observes_branch(&self) -> bool {
+        self.watching.is_some()
+    }
+
+    /// The slot whose actual value and generation a numeric call must
+    /// preserve until its normal discharge check.
+    #[inline]
+    pub(super) fn watched_result(&self) -> Maybe<Reg> {
+        self.watching?;
+        Some(self.pending.as_ref()?.result)
+    }
+
     #[inline]
     pub(super) fn take_watch(&mut self) -> Maybe<Watch> {
         let slot = self.watching.take()?;
@@ -211,7 +231,7 @@ impl Sites {
         })
     }
 
-    fn plan(&mut self, module: &VbcModule, site: Site) -> Maybe<Plan> {
+    fn plan_slot(&mut self, module: &VbcModule, site: Site) -> Maybe<u8> {
         if site.producer.0 as usize >= self.verified || site.caller.0 as usize >= self.verified {
             return None;
         }
@@ -219,28 +239,46 @@ impl Sites {
         // must never evict each other and decode both bodies on every turn.
         // Bound cold analysis per image and probes per instruction. A full
         // cluster keeps normal heap ownership, with no further analysis.
-        const SLOTS: usize = 256;
+        const SLOTS: usize = u8::MAX as usize + 1;
         const PROBES: usize = 8;
         if self.cache.is_empty() {
-            self.cache.resize(SLOTS, None);
+            self.cache.resize_with(SLOTS, || None);
         }
         let hash = site.caller.0.wrapping_mul(31)
             ^ site.resume
             ^ site.producer.0.wrapping_mul(17)
             ^ site.after_make.rotate_left(3);
         for offset in 0..PROBES {
-            let slot = &mut self.cache[(hash as usize).wrapping_add(offset) % SLOTS];
+            let index = (hash as usize).wrapping_add(offset) % SLOTS;
+            let slot = &mut self.cache[index];
             match slot {
-                Some((key, plan)) if *key == site => return *plan,
+                Some((key, _)) if *key == site => return Some(index as u8),
                 Some(_) => continue,
                 None => {
-                    let plan = prove(module, site);
+                    let mut plan = prove(module, site);
+                    if let Some(plan) = &mut plan
+                        && let Some(window) = &mut plan.window
+                        && let Some(output) = window.projection
+                    {
+                        window.edge = self.indexed_reads.link_projection(
+                            module,
+                            site.caller,
+                            plan.after_use,
+                            output,
+                        );
+                    }
                     *slot = Some((site, plan));
-                    return plan;
+                    return Some(index as u8);
                 }
             }
         }
         None
+    }
+
+    #[inline]
+    fn selected(&self, slot: u8) -> Maybe<(&Site, &Plan)> {
+        let (key, plan) = self.cache.get(usize::from(slot))?.as_ref()?;
+        Some((key, plan.as_ref()?))
     }
 }
 
@@ -296,7 +334,11 @@ pub(super) fn prepare(
         resume: frame.return_pc,
         result: frame.return_reg,
     };
-    let plan = state.transient.plan(&state.module, key)?;
+    let slot = state.transient.plan_slot(&state.module, key)?;
+    let (_, plan) = state.transient.selected(slot)?;
+    if plan.methods.check_receiver && parent.receiver_may_be_borrowed(key.result) {
+        return None;
+    }
     if let Some(pc) = plan.absent_handler
         && !state.exception_handlers.excludes_target(
             &state.call_stack,
@@ -321,8 +363,7 @@ pub(super) fn prepare(
         None
     };
     Some(Candidate {
-        site: key,
-        plan,
+        slot,
         payload,
         due: state.global_instruction_count.checked_add(plan.distance)?,
         base: parent.reg_base,
@@ -332,13 +373,12 @@ pub(super) fn prepare(
 pub(super) fn produced(state: &mut InterpreterState, object: &Object, candidate: Maybe<Candidate>) {
     state.transient.cancel();
     let Some(Candidate {
-        site,
-        plan,
-        due,
-        base,
-        ..
+        slot, due, base, ..
     }) = candidate
     else {
+        return;
+    };
+    let Some((site, plan)) = state.transient.selected(slot) else {
         return;
     };
     state.transient.pending = Some(Ticket {
@@ -366,6 +406,7 @@ pub(super) struct Committed {
     pub retirement: Maybe<Reg>,
     pub condition: Reg,
     pub projection: Maybe<(Reg, Value)>,
+    pub edge: Maybe<ProjectionEdge>,
     pub end: u32,
     pub due: u64,
 }
@@ -376,7 +417,8 @@ impl Candidate {
     #[inline]
     pub(super) fn commit(&self, state: &mut InterpreterState, poll_mask: u64) -> Maybe<Committed> {
         use super::env_flags::{self, Flag};
-        let w = self.plan.window?;
+        let (site, plan) = state.transient.selected(self.slot)?;
+        let w = plan.window.as_ref()?;
         let limit = state.config.max_instructions;
         if self.due & !poll_mask != state.global_instruction_count & !poll_mask
             || (limit != 0 && self.due > limit)
@@ -409,10 +451,9 @@ impl Candidate {
         }
         // The folded suffix contains no intervening call. The same verdict
         // must already be live as would be required at ordinary consumption.
-        if !self
-            .plan
+        if !plan
             .direct_operands
-            .permitted(state, self.site.caller, parent.operand_end)
+            .permitted(state, site.caller, parent.operand_end)
         {
             return None;
         }
@@ -421,7 +462,7 @@ impl Candidate {
             (Some(value), Some(dst)) if value.is_inline_int() => Some((dst, value)),
             _ => return None,
         };
-        let bits = state.heap.transient_variant(self.site.arity, |addr| {
+        let bits = state.heap.transient_variant(site.arity, |addr| {
             !state.cbgr_mutable_ptrs.contains(&addr)
                 && !state.cbgr_allocations.contains(
                     &addr.wrapping_sub(verum_common::layout::ALLOCATION_HEADER_SIZE as usize),
@@ -434,7 +475,8 @@ impl Candidate {
             retirement: w.retirement,
             condition: w.condition,
             projection,
-            end: self.plan.after_use,
+            edge: w.edge,
+            end: plan.after_use,
             due: self.due,
         })
     }
@@ -475,7 +517,7 @@ pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, ari
         Deferred::observe(state, t);
         return;
     }
-    if t.methods.resumes[0] != 0 {
+    if t.methods.resumes[0] != 0 || t.methods.skip_edge.is_some() {
         if frame.operand_end == u32::MAX {
             state.transient.watching = Some(
                 state
@@ -493,7 +535,9 @@ pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, ari
 /// at entry to the selected frame or after the built-in projection has
 /// computed its complete result. No lookup or provisional selection.
 pub(super) fn selected_numeric(state: &mut InterpreterState, watch: &Watch) {
-    discharge(state, watch, watch.ticket.methods.resumes[0]);
+    if watch.ticket.methods.resumes[0] != 0 {
+        discharge(state, watch, watch.ticket.methods.resumes[0]);
+    }
 }
 
 /// A forward edge can skip a guarded call entirely. Require that exact
@@ -521,7 +565,7 @@ fn discharge(state: &mut InterpreterState, watch: &Watch, expected: u16) {
         || frame.reg_base != t.base
         || frame.operand_end != u32::MAX
         || frame.pc != u32::from(expected)
-        || t.methods.resumes[0] == 0
+        || (t.methods.check_receiver && frame.receiver_may_be_borrowed(t.result))
         || t.result.0 >= frame.reg_count
         || state
             .registers

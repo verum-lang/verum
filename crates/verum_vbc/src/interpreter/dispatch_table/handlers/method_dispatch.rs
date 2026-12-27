@@ -825,6 +825,11 @@ struct MethodOperands {
     args: RegRange,
 }
 
+struct PlainInteger<'a> {
+    pc: u32,
+    watch: Option<&'a crate::interpreter::transient::Watch>,
+}
+
 fn read_method_call(
     state: &mut InterpreterState,
     declared_receiver: Option<crate::types::TypeRef>,
@@ -862,7 +867,7 @@ fn read_method_call(
 /// Pass an existing place through, or borrow the actual caller slot holding
 /// the value. A Deref redispatch can supply a different place from that slot.
 fn borrow_method_receiver(
-    state: &InterpreterState, receiver: Value, register: Reg, mutable: bool,
+    state: &mut InterpreterState, receiver: Value, register: Reg, mutable: bool,
 ) -> InterpreterResult<Value> {
     use super::cbgr_helpers::{encode_cbgr_ref, encode_cbgr_ref_mut, strip_cbgr_ref_mutability};
     if is_cbgr_ref(&receiver) {
@@ -878,6 +883,9 @@ fn borrow_method_receiver(
     }
     let slot = state.registers.physical_slot(state.reg_base() + u32::from(register.0));
     let generation = state.registers.get_generation(slot);
+    // This is where dispatch actually forms a reference into the caller.
+    // Passing an existing place through above does not expose its slot.
+    state.call_stack.current_mut().ok_or(InterpreterError::StackUnderflow)?.borrow_receiver(register);
     Ok(if mutable { encode_cbgr_ref_mut(slot, generation) } else { encode_cbgr_ref(slot, generation) })
 }
 
@@ -2083,15 +2091,16 @@ fn execute_method_call(
 
     // Only the selected operation can certify a receiver-only access. An
     // empty argument range alone says nothing about implicit ABI operands.
-    let scalar_watch = watch.as_ref().filter(|_| {
-        site.is_some()
-            && declared_receiver.is_none()
-            && args.count == 0
-            && receiver.is_inline_int()
-            && receiver.to_bits() == dispatch_receiver.to_bits()
+    let scalar = (site.is_some()
+        && declared_receiver.is_none()
+        && args.count == 0
+        && receiver.is_inline_int()
+        && receiver.to_bits() == dispatch_receiver.to_bits()).then_some(PlainInteger {
+        pc: instruction_pc,
+        watch: watch.as_ref(),
     });
     if let Some(result) =
-        dispatch_primitive_method(state, &dispatch_receiver, &method_name, &args, scalar_watch)?
+        dispatch_primitive_method(state, &dispatch_receiver, &method_name, &args, scalar)?
     {
         tape_float_method(state, &method_name, &dispatch_receiver, &result, dst, receiver_reg);
         state.set_reg(dst, result);
@@ -5546,12 +5555,12 @@ pub(super) fn realtime_nanos_shared() -> i64 {
 /// `copy_slots` says how many backing Values are live (List copies
 /// `len`; Map/Set copy `cap*2` — hash positions must be preserved;
 /// Deque copies the whole ring).
-pub(super) fn dispatch_primitive_method(
+fn dispatch_primitive_method(
     state: &mut InterpreterState,
     receiver: &Value,
     method: &str,
     args: &RegRange,
-    scalar_watch: Option<&crate::interpreter::transient::Watch>,
+    scalar: Option<PlainInteger<'_>>,
 ) -> InterpreterResult<Option<Value>> {
     // (removed leftover debug eprintln! that flooded stderr on every method
     // dispatch in debug builds — that noise polluted test stdout/stderr and
@@ -6117,7 +6126,7 @@ pub(super) fn dispatch_primitive_method(
         // Conversions and bit projections below produce their entire
         // result from v. Never carry a watch through dynamic forwarding.
         let projected = |state: &mut InterpreterState, value: Value| {
-            if let Some(watch) = scalar_watch {
+            if let Some(watch) = scalar.as_ref().and_then(|s| s.watch) {
                 crate::interpreter::transient::selected_numeric(state, watch);
             }
             unary(state, value)
@@ -6279,7 +6288,12 @@ pub(super) fn dispatch_primitive_method(
                 let other = state.get_reg(Reg(args.start.0)).as_i64();
                 Value::from_i64(v.wrapping_mul(other))
             }
-            "to_float" | "to_f64" => projected(state, Value::from_f64(v as f64)),
+            "to_float" | "to_f64" => {
+                if let Some(plain) = &scalar {
+                    super::scalar_run::confirm_float_conversion(state, plain.pc);
+                }
+                projected(state, super::scalar_run::integer_to_float(v))
+            }
             "to_int" => projected(state, Value::from_i64(v)), // identity
             "count_ones" => projected(state, Value::from_i64(v.count_ones() as i64)),
             "count_zeros" => projected(state, Value::from_i64(v.count_zeros() as i64)),

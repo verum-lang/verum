@@ -78,6 +78,11 @@ pub struct CallFrame {
     /// The actual caller/callee ABI was checked before this frame executed.
     pub(crate) parameter_convention_checked: bool,
 
+    // The three padding bytes in the frame hold a monotone, lossy set of
+    // receiver slots borrowed by method dispatch. A collision can only
+    // disable retirement. Reassigning a register never clears this history.
+    borrowed_receivers: [u8; 3],
+
     /// Exclusive operand limit while executing a length-prefixed instruction.
     pub(crate) operand_end: u32,
 
@@ -111,6 +116,7 @@ impl CallFrame {
             function,
             pc: 0,
             parameter_convention_checked: false,
+            borrowed_receivers: [0; 3],
             operand_end: u32::MAX,
             reg_base,
             reg_count,
@@ -118,6 +124,18 @@ impl CallFrame {
             return_reg,
             caller_base,
         }
+    }
+
+    #[inline]
+    pub(super) fn borrow_receiver(&mut self, register: Reg) {
+        let bit = usize::from(register.0) % (8 * self.borrowed_receivers.len());
+        self.borrowed_receivers[bit / 8] |= 1 << (bit % 8);
+    }
+
+    #[inline]
+    pub(super) fn receiver_may_be_borrowed(&self, register: Reg) -> bool {
+        let bit = usize::from(register.0) % (8 * self.borrowed_receivers.len());
+        self.borrowed_receivers[bit / 8] & (1 << (bit % 8)) != 0
     }
 }
 

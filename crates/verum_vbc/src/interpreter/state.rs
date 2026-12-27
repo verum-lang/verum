@@ -783,7 +783,7 @@ pub struct InterpreterState {
     /// `load_module`, never stale (modules are Arc-shared immutable).
     pub protocol_name_index: std::collections::HashSet<String>,
 
-    /// Immutable Text and byte-slice literals, indexed by the module's constant pool.
+    /// Immutable Text, byte slices and boxed 64-bit integers, indexed by the constant pool.
     /// Each interpreter owns its own allocations for the lifetime of the module.
     pub literal_cache: Vec<Option<Value>>,
 

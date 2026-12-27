@@ -27,6 +27,7 @@ enum Path {
     TwoProjections,
     CopyBeforeProjection,
     Methods(Methods),
+    WideCast(CastTail),
     SingleGuard {
         arm: GuardArm,
         skip: bool,
@@ -69,6 +70,14 @@ enum GuardArm {
     Fallback,
     Reenter,
     HandlerRead,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CastTail {
+    Return,
+    OverwriteOwner,
+    SecondProjection,
+    SecondOpaque,
 }
 
 fn field(module: &mut VbcModule, name: &str, ty: TypeRef) -> FieldDescriptor {
@@ -338,6 +347,61 @@ fn fixture(path: Path) -> VbcModule {
         });
     }
     let mut numeric = None;
+    if let Path::WideCast(tail) = path {
+        // The first wide version dies at ModI. The second only dies if
+        // CallM really selects the primitive and discharges the projection.
+        present.extend([
+            I::LoadI {
+                dst: Reg(1),
+                value: 1 << 43,
+            },
+            I::BinaryI {
+                op: BinaryIntOp::Mul,
+                dst: Reg(3),
+                a: Reg(4),
+                b: Reg(1),
+            },
+            I::BinaryI {
+                op: BinaryIntOp::Add,
+                dst: Reg(5),
+                a: Reg(3),
+                b: Reg(4),
+            },
+            I::BinaryI {
+                op: BinaryIntOp::Mod,
+                dst: Reg(3),
+                a: Reg(5),
+                b: Reg(4),
+            },
+            I::CallM {
+                dst: Reg(5),
+                receiver: Reg(3),
+                method_id: m.intern_string("Int.to_f64").0,
+                args: RegRange::default(),
+            },
+        ]);
+        match tail {
+            CastTail::Return => {}
+            // The original owner must be checked before the destination
+            // of this float move can reuse its register.
+            CastTail::OverwriteOwner => present.push(I::Mov {
+                dst: Reg(2),
+                src: Reg(5),
+            }),
+            CastTail::SecondProjection | CastTail::SecondOpaque => present.push(I::CallM {
+                dst: Reg(1),
+                receiver: Reg(4),
+                method_id: m
+                    .intern_string(if tail == CastTail::SecondProjection {
+                        "count_ones"
+                    } else {
+                        "abs"
+                    })
+                    .0,
+                args: RegRange::default(),
+            }),
+        }
+    }
     if let Path::Methods(case) = path {
         let float = case == Methods::Float;
         let selector = m.intern_string(if float {
@@ -615,6 +679,53 @@ fn final_projection_retires_only_the_fresh_sum() {
     check(Path::Present, true, 73, 11, 1, 1);
 }
 
+fn check_cast(tail: CastTail, expected_frees: u64, warm_boxes: u64) {
+    use verum_vbc::Value;
+    let path = Path::WideCast(tail);
+    let steps = if tail == CastTail::Return { 16 } else { 17 };
+    let m = fixture(path);
+    let mut vm = InterpreterImage::decode(&serialize_module(&m).unwrap())
+        .unwrap()
+        .instantiate(InterpreterConfig::default())
+        .unwrap();
+    vm.state.config.count_instructions = false;
+    vm.run_global_ctors().unwrap();
+    for expected_boxes in [1, warm_boxes, warm_boxes] {
+        let before = Value::from_i64(i64::MAX).bits();
+        let frees = vm.state.heap.stats().total_frees;
+        let count = vm.state.global_instruction_count;
+        let value = vm.execute_function(FunctionId(0)).unwrap();
+        assert_eq!(value.try_as_i64(), Some(73));
+        assert_eq!(vm.state.global_instruction_count - count, steps, "{tail:?}");
+        assert_eq!(
+            vm.state.heap.stats().total_frees - frees,
+            expected_frees,
+            "{tail:?}"
+        );
+        assert_eq!(
+            Value::from_i64(i64::MAX).bits() - before,
+            expected_boxes + 1
+        );
+    }
+    check(path, false, 73, steps, 1, 0);
+}
+
+#[test]
+fn a_warm_cast_preserves_the_method_guard_and_retires_the_original_shell() {
+    check_cast(CastTail::Return, 1, 0);
+}
+
+#[test]
+fn a_float_suffix_overwriting_the_observed_owner_requires_separate_dispatch() {
+    check_cast(CastTail::OverwriteOwner, 1, 1);
+}
+
+#[test]
+fn a_warm_cast_cannot_discharge_a_second_pending_method_obligation() {
+    check_cast(CastTail::SecondProjection, 1, 0);
+    check_cast(CastTail::SecondOpaque, 0, 0);
+}
+
 #[test]
 fn prior_borrows_are_tracked_by_physical_slot_across_reuse() {
     for local in [false, true] {
@@ -622,6 +733,240 @@ fn prior_borrows_are_tracked_by_physical_slot_across_reuse() {
             let path = Path::Borrow { local, result_slot };
             check(path, true, 73, 13, 1, u64::from(!result_slot));
             check(path, false, 73, 13, 1, 0);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Observe {
+    Bypass,
+    ShortPath,
+    Borrowed,
+    Fallthrough,
+    Alias,
+    Incoming,
+}
+
+// A temporary numeric receiver and a later sum share r2. The hot edge
+// bypasses an observer. Forward branches may shorten the route to that
+// edge, but a jump back into the guarded prefix invalidates the proof.
+fn observer_edge(case: Observe) -> VbcModule {
+    use verum_vbc::types::{CbgrTier, Mutability};
+    let mut module = VbcModule::new("turn".into());
+    declarations(&mut module, Path::Present);
+    let mut main = FunctionDescriptor::new(module.intern_string("turn.main"));
+    main.return_type = INT;
+    let selector = module.intern_string("Int.inspect");
+    let mut ops = List::from_iter([
+        I::LoadI {
+            dst: Reg(0),
+            value: 73,
+        },
+        I::LoadI {
+            dst: Reg(2),
+            value: 11,
+        },
+        I::CallM {
+            dst: Reg(5),
+            receiver: Reg(2),
+            method_id: selector.0,
+            args: RegRange::default(),
+        },
+        I::Call {
+            dst: Reg(2),
+            func_id: 1,
+            args: RegRange::new(Reg(0), 1),
+        },
+        I::IsVar {
+            dst: Reg(3),
+            value: Reg(2),
+            tag: 0,
+        },
+        I::JmpIf {
+            cond: Reg(3),
+            offset: 6,
+        },
+        I::GetVariantData {
+            dst: Reg(4),
+            variant: Reg(2),
+            field: 0,
+        },
+        I::JmpIf {
+            cond: if case == Observe::ShortPath {
+                Reg(5)
+            } else {
+                Reg(3)
+            },
+            offset: 2,
+        },
+        I::LoadUnit { dst: Reg(5) },
+        if case == Observe::Fallthrough {
+            I::JmpIf {
+                cond: Reg(3),
+                offset: 2,
+            }
+        } else {
+            I::JmpNot {
+                cond: Reg(3),
+                offset: 2,
+            }
+        },
+        I::Not {
+            dst: Reg(5),
+            src: Reg(3),
+        },
+    ]);
+    match case {
+        Observe::Alias => ops.push(I::Mov {
+            dst: Reg(5),
+            src: Reg(2),
+        }),
+        Observe::Incoming => ops.push(I::JmpIf {
+            cond: Reg(3),
+            offset: -2,
+        }),
+        _ => {}
+    }
+    ops.push(I::Ret { value: Reg(4) });
+    add(&mut module, main, ops);
+    producer(&mut module, Path::Present);
+    let mut method = FunctionDescriptor::new(selector);
+    method.return_type = TypeRef::Concrete(TypeId::BOOL);
+    method.params.push(ParamDescriptor {
+        name: module.intern_string("self"),
+        type_ref: if case == Observe::Borrowed {
+            TypeRef::Reference {
+                inner: Box::new(INT),
+                tier: CbgrTier::Tier0,
+                mutability: Mutability::Immutable,
+            }
+        } else {
+            INT
+        },
+        ..Default::default()
+    });
+    add(
+        &mut module,
+        method,
+        List::from_iter([I::LoadTrue { dst: Reg(1) }, I::Ret { value: Reg(1) }]),
+    );
+    module
+}
+
+#[test]
+fn a_reused_receiver_needs_actual_borrow_history_and_the_observer_bypass() {
+    for case in [
+        Observe::Bypass,
+        Observe::ShortPath,
+        Observe::Borrowed,
+        Observe::Fallthrough,
+        Observe::Alias,
+        Observe::Incoming,
+    ] {
+        let module = observer_edge(case);
+        let bytes = serialize_module(&module).unwrap();
+        let mut reference = Interpreter::try_new(module.into()).unwrap();
+        reference.run_global_ctors().unwrap();
+        let start = reference.state.global_instruction_count;
+        let value = reference.execute_function(FunctionId(0)).unwrap();
+        let steps = reference.state.global_instruction_count - start;
+        assert_eq!(value.try_as_i64(), Some(73));
+        for count in [true, false] {
+            let image = InterpreterImage::decode(&bytes).unwrap();
+            let mut vm = image.instantiate(InterpreterConfig::default()).unwrap();
+            vm.run_global_ctors().unwrap();
+            vm.state.config.count_instructions = count;
+            for _ in 0..3 {
+                let start = vm.state.global_instruction_count;
+                let before = vm.state.heap.stats().clone();
+                let actual = vm.execute_function(FunctionId(0)).unwrap();
+                assert_eq!(actual.to_bits(), value.to_bits(), "{case:?}");
+                assert_eq!(vm.state.global_instruction_count - start, steps, "{case:?}");
+                let after = vm.state.heap.stats();
+                assert_eq!(after.total_allocs - before.total_allocs, 1);
+                assert_eq!(after.elided_allocs, before.elided_allocs);
+                let retired = matches!(case, Observe::Bypass | Observe::ShortPath);
+                assert_eq!(
+                    after.total_frees - before.total_frees,
+                    u64::from(retired),
+                    "{case:?} count={count}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_empty_iteration_needs_the_bypass_after_cleanup_without_another_handler_entry() {
+    for (rejoin, skip, retired) in [(false, true, 1), (false, false, 0), (true, true, 0)] {
+        let mut module = VbcModule::new("turn".into());
+        declarations(&mut module, Path::Empty);
+        let mut main = FunctionDescriptor::new(module.intern_string("turn.main"));
+        main.return_type = INT;
+        let ops = List::from_iter([
+            I::LoadI {
+                dst: Reg(0),
+                value: 73,
+            },
+            I::TryBegin { handler_offset: 8 },
+            I::Call {
+                dst: Reg(2),
+                func_id: 1,
+                args: RegRange::new(Reg(0), 1),
+            },
+            I::IsVar {
+                dst: Reg(3),
+                value: Reg(2),
+                tag: 0,
+            },
+            I::JmpIf {
+                cond: Reg(3),
+                offset: 3,
+            },
+            I::TryEnd,
+            I::Ret { value: Reg(0) },
+            I::TryEnd,
+            I::Jmp { offset: 3 },
+            I::GetException { dst: Reg(1) },
+            if rejoin {
+                I::Nop
+            } else {
+                I::Throw { error: Reg(1) }
+            },
+            if skip {
+                I::LoadFalse { dst: Reg(5) }
+            } else {
+                I::LoadTrue { dst: Reg(5) }
+            },
+            I::JmpNot {
+                cond: Reg(5),
+                offset: 2,
+            },
+            I::Not {
+                dst: Reg(5),
+                src: Reg(3),
+            },
+            I::Ret { value: Reg(0) },
+        ]);
+        add(&mut module, main, ops);
+        producer(&mut module, Path::Empty);
+        let bytes = serialize_module(&module).unwrap();
+        for count in [true, false] {
+            let image = InterpreterImage::decode(&bytes).unwrap();
+            let mut vm = image.instantiate(InterpreterConfig::default()).unwrap();
+            vm.run_global_ctors().unwrap();
+            vm.state.config.count_instructions = count;
+            let before = vm.state.heap.stats().clone();
+            let value = vm.execute_function(FunctionId(0)).unwrap();
+            assert_eq!(value.try_as_i64(), Some(73));
+            let after = vm.state.heap.stats();
+            assert_eq!(after.total_allocs - before.total_allocs, 1);
+            assert_eq!(after.elided_allocs, before.elided_allocs);
+            assert_eq!(
+                after.total_frees - before.total_frees,
+                retired,
+                "rejoin={rejoin} skip={skip} count={count}"
+            );
         }
     }
 }

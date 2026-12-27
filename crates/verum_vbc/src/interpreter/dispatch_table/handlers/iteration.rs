@@ -52,6 +52,22 @@ struct Store {
     result: Maybe<Constructor>,
 }
 
+/// The other arm can read a flag from the receiver, propagate that single
+/// version and branch on it before constructing an empty result. Compile
+/// each truth value independently. An effect on either path ends that proof.
+struct FlagExit {
+    field: u32,
+    paths: [Maybe<ExitPath>; 2],
+}
+
+struct ExitPath {
+    writes: [Reg; TAIL],
+    live: u8,
+    steps: u8,
+    site: u32,
+    result: Constructor,
+}
+
 // Only producer-local bytecode facts. The caller, permission to fold and
 // actual values must be checked afresh on every invocation.
 struct ReturnWrites {
@@ -73,6 +89,7 @@ struct Plan {
     writes: [(Reg, Input); TAIL + 4],
     returning: Maybe<ReturnWrites>,
     store: Maybe<Store>,
+    exit: Maybe<FlagExit>,
 }
 
 impl Plan {
@@ -258,6 +275,7 @@ fn prepare(code: &[u8], slots: u16) -> Maybe<Plan> {
         writes: [(Reg(0), Input::Left); TAIL + 4],
         returning: None,
         store: None,
+        exit: flag_exit(code, target, owner, slots),
     };
     result.bind(x, Input::Left);
     result.bind(y, Input::Right);
@@ -318,6 +336,69 @@ fn prepare(code: &[u8], slots: u16) -> Maybe<Plan> {
         result.bind(c.dst, Input::Computed);
     }
     (result.count != 0 || result.store.is_some()).then_some(result)
+}
+
+#[cold]
+fn flag_exit(code: &[u8], mut pc: usize, owner: Reg, slots: u16) -> Maybe<FlagExit> {
+    if *code.get(pc)? != Opcode::GetF as u8 {
+        return None;
+    }
+    let I::GetF {
+        dst,
+        obj,
+        field_idx,
+    } = decode_instruction(code, &mut pc).ok()?
+    else {
+        return None;
+    };
+    if obj != owner || dst == owner || dst.0 >= slots {
+        return None;
+    }
+    let path = |flag: bool| {
+        let mut at = pc;
+        let mut writes = [dst; TAIL];
+        let mut live = 1;
+        // Count the field read, then at most TAIL - 1 moves or branches.
+        // The existing preflight budget also covers the final constructor.
+        for steps in 1..=TAIL {
+            let op = Opcode::from_byte(*code.get(at)?)?;
+            if op == Opcode::Extended {
+                let result = constructor(code, at, slots)?;
+                return (result.fields == 0).then_some(ExitPath {
+                    writes,
+                    live: live as u8,
+                    steps: (steps + 1) as u8,
+                    site: at.try_into().ok()?,
+                    result,
+                });
+            }
+            if steps == TAIL || !matches!(op, Opcode::Mov | Opcode::JmpIf | Opcode::JmpNot) {
+                return None;
+            }
+            match decode_instruction(code, &mut at).ok()? {
+                I::Mov { dst, src }
+                    if dst != owner && dst.0 < slots && writes[..live].contains(&src) =>
+                {
+                    writes[live] = dst;
+                    live += 1;
+                }
+                I::JmpIf { cond, offset } | I::JmpNot { cond, offset }
+                    if offset >= 0 && writes[..live].contains(&cond) =>
+                {
+                    if flag == (op == Opcode::JmpIf) {
+                        at = at.checked_add(offset as usize)?;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+    let paths = [path(false), path(true)];
+    paths.iter().any(Option::is_some).then_some(FlagExit {
+        field: field_idx,
+        paths,
+    })
 }
 
 #[cold]
@@ -418,6 +499,7 @@ fn execute(state: &mut InterpreterState, id: FunctionId) -> Maybe<Step> {
         || state.config.typed_copy_limits.max_work == 0
         || state.task_may_suspend
         || state.turn_yielded
+        || state.transient.observes_branch()
         // verified_entry also excludes all recording modes where Mov,
         // LoadI, or CloneTyped would update differentiable slot bindings.
         || state.hessian_input.is_some()
@@ -456,6 +538,8 @@ fn execute(state: &mut InterpreterState, id: FunctionId) -> Maybe<Step> {
     }
     // Copy only bytecode facts before borrowing the VM exclusively. The
     // borrow checks the generation and live slot and rejects a second hop.
+    let plan = state.transient.iterations.selected(index);
+    let exit_field = plan.exit.as_ref().map(|exit| exit.field);
     let Plan {
         fields,
         relation,
@@ -463,7 +547,7 @@ fn execute(state: &mut InterpreterState, id: FunctionId) -> Maybe<Step> {
         jump_on,
         store: update,
         ..
-    } = *state.transient.iterations.selected(index);
+    } = *plan;
     let record = memory_collections::RecordUpdate::borrow(state, receiver)?;
     let left = record.field(fields[0] as usize)?;
     let right = record.field(fields[1] as usize)?;
@@ -475,11 +559,27 @@ fn execute(state: &mut InterpreterState, id: FunctionId) -> Maybe<Step> {
     let flag = scalar_run::binary(relation, a, b)?;
     let resume = (0, Opcode::GetF, Ok(DispatchResult::Continue));
     if flag.is_truthy() == jump_on {
+        let test = exit_field.and_then(|i| record.field(i as usize));
         let plan = state.transient.iterations.selected(index);
         for (dst, value) in plan.first.into_iter().zip([left, right, flag]) {
             state.registers.set(base, dst, value);
         }
         state.global_instruction_count += 3;
+        if let Some(value) = test.filter(|v| v.is_bool())
+            && let Some(exit) = &plan.exit
+            && let Some(path) = &exit.paths[usize::from(value.is_truthy())]
+        {
+            for &dst in &path.writes[..usize::from(path.live)] {
+                state.registers.set(base, dst, value);
+            }
+            let site = path.site as usize;
+            let sum = path.result;
+            state.global_instruction_count += u64::from(path.steps);
+            state.set_pc(sum.end);
+            let result =
+                extended::make_variant_typed(state, sum.dst, sum.type_id, sum.tag, sum.fields);
+            return Some((site, Opcode::Extended, result));
+        }
         state.call_stack.set_pc(plan.branch);
         return Some(resume);
     }

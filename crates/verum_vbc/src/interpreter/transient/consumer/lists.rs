@@ -102,7 +102,12 @@ impl ListPlan {
                     if !private_slots(module, target) {
                         return None;
                     }
-                    receiver_cleanup(module, body, target, slot)?;
+                    if !matches!(
+                        receiver_cleanup(module, body, target, slot)?,
+                        super::ReceiverHistory::Isolated { .. }
+                    ) {
+                        return None;
+                    }
                     break;
                 }
             }

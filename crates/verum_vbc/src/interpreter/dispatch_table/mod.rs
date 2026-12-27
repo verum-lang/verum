@@ -712,13 +712,27 @@ fn exact_f64(bits: u64, operation: &'static str) -> InterpreterResult<Value> {
     })
 }
 
+/// A boxed word indexes the executing thread's value table. Require the
+/// exact payload before sharing its immutable handle across literal reads.
+#[inline]
+fn matches_integer_literal(value: Value, constant: &Constant) -> bool {
+    matches!(constant, Constant::Int(n) if value.try_as_u64_bits() == Some(*n as u64))
+}
+
+#[cfg(test)]
+#[path = "../../../tests/interpreter/integer_literals.rs"]
+mod integer_literals;
+
 /// Load a constant from the constant pool and produce a Value.
 pub(crate) fn load_constant(
     state: &mut InterpreterState,
     const_id: ConstId,
 ) -> InterpreterResult<Value> {
     let index = const_id.0 as usize;
-    if let Some(Some(value)) = state.literal_cache.get(index) {
+    if let Some(Some(value)) = state.literal_cache.get(index)
+        && (!value.is_boxed_int()
+            || state.module.get_constant(const_id).is_some_and(|c| matches_integer_literal(*value, c)))
+    {
         return Ok(*value);
     }
     let constant = state.module.get_constant(const_id).ok_or_else(|| {
@@ -728,7 +742,13 @@ pub(crate) fn load_constant(
         }
     })?;
     let literal = match constant {
-        Constant::Int(i) => return Ok(Value::from_i64(*i)),
+        Constant::Int(i) => {
+            let word = Value::from_i64(*i);
+            if word.is_inline_int() {
+                return Ok(word);
+            }
+            word
+        }
         Constant::Int128 { raw, signed } => return Ok(Value::from_i128_raw_signed(*raw, *signed)),
         Constant::Float(f) => return exact_f64(f.to_bits(), "LoadConst"),
         Constant::String(id) => {
@@ -1492,6 +1512,9 @@ static SCALAR_START: [bool; 256] = {
     eligible[Opcode::Jmp as usize] = true;
     eligible[Opcode::GetF as usize] = true;
     eligible[Opcode::LoadI as usize] = true;
+    eligible[Opcode::MulI as usize] = true;
+    eligible[Opcode::AddI as usize] = true;
+    eligible[Opcode::SubI as usize] = true;
     eligible[Opcode::Extended as usize] = true;
     eligible[Opcode::AddF as usize] = true;
     eligible[Opcode::SubF as usize] = true;
@@ -1593,6 +1616,9 @@ fn dispatch_until_return_inner(
                     if pc == 0 && scalar_runs {
                         if let Some((site, opcode, result)) = handlers::iteration::run(state, func_id) {
                             break 'dispatch (site, opcode as u8, result);
+                        }
+                        if let Some((site, result)) = handlers::scalar_leaf::terminal_return(state, func_id) {
+                            break 'dispatch (site, crate::instruction::Opcode::Ret as u8, result);
                         }
                         if handlers::scalar_leaf::run(state, func_id) {
                             continue 'step;

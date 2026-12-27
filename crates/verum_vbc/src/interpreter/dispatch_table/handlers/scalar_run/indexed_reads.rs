@@ -15,7 +15,7 @@ use crate::{
     copy_plan::{self, CopyNode},
     instruction::{ExtendedSubOpcode, Instruction as I, Opcode, Reg},
     interpreter::transient,
-    module::FunctionId,
+    module::{FunctionId, VbcModule},
     types::{TypeId, TypeRef},
     value::{MAX_SMALL_INT, MIN_SMALL_INT, Value},
 };
@@ -385,7 +385,55 @@ pub(in crate::interpreter) struct Cache {
     sites: List<Maybe<(FunctionId, usize, Maybe<Plan>)>>,
 }
 
+/// A caller's first use of the private result. The edge carries neither the
+/// payload nor any receiver address. Read slots never move or get recycled
+/// independently of the return proofs in this image.
+#[derive(Clone, Copy)]
+pub(in crate::interpreter) struct ProjectionEdge {
+    dst: Reg,
+    next: u32,
+    reads: Maybe<u8>,
+}
+
 impl Cache {
+    /// Link once, while proving the actual consumer. An entry into the same
+    /// code from any other predecessor still reads ordinary register values.
+    #[cold]
+    pub(in crate::interpreter) fn link_projection(
+        &mut self,
+        module: &VbcModule,
+        caller: FunctionId,
+        end: u32,
+        output: Reg,
+    ) -> Maybe<ProjectionEdge> {
+        let f = module.get_function(caller)?;
+        let start = f.bytecode_offset as usize;
+        let code = module
+            .bytecode
+            .get(start..start.checked_add(f.bytecode_length as usize)?)?;
+        let mut pc = end as usize;
+        if *code.get(pc)? != Opcode::Mov as u8 {
+            return None;
+        }
+        let I::Mov { dst, src } = decode_instruction(code, &mut pc).ok()? else {
+            return None;
+        };
+        if src != output || dst.0 >= f.register_count || src.0 >= f.register_count {
+            return None;
+        }
+        let reads = match code.get(pc).and_then(|&b| Opcode::from_byte(b)) {
+            Some(Opcode::LoadI | Opcode::GetF) => self
+                .find(caller, code, pc, f.register_count)
+                .and_then(|slot| u8::try_from(slot).ok()),
+            _ => None,
+        };
+        Some(ProjectionEdge {
+            dst,
+            next: pc.try_into().ok()?,
+            reads,
+        })
+    }
+
     fn find(&mut self, id: FunctionId, code: &[u8], pc: usize, slots: u16) -> Maybe<usize> {
         const N: usize = 64;
         // Field accesses include many unrelated negative sites. Keep them
@@ -408,6 +456,32 @@ impl Cache {
             }
         }
         None
+    }
+}
+
+impl ProjectionEdge {
+    /// Only after a committed private return. Its guards cover both frames,
+    /// recording modes, tracing, and the projection, but no later instruction.
+    /// Publish each affordable prefix before trying the next. In particular,
+    /// a failed read resumes at the read region, never at the cursor update.
+    #[inline]
+    pub(in crate::interpreter) fn resume(self, state: &mut InterpreterState, value: Value) {
+        let count = state.global_instruction_count;
+        if count & POLL_MASK == POLL_MASK
+            || (state.config.max_instructions != 0 && count >= state.config.max_instructions)
+        {
+            return;
+        }
+        let base = state.reg_base();
+        state.registers.set(base, self.dst, value);
+        state.set_pc(self.next);
+        state.global_instruction_count = count + 1;
+        if let Some(slot) = self.reads
+            && state.config.typed_copy_limits.max_work != 0
+        {
+            // The move above was the only charged instruction in this prefix.
+            let _ = execute_slot(state, base, usize::from(slot), 1);
+        }
     }
 }
 
@@ -449,12 +523,16 @@ fn execute(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) ->
         .transient
         .indexed_reads
         .find(id, code, pc, frame.reg_count)?;
+    execute_slot(state, base, slot, prefix)
+}
+
+fn execute_slot(state: &mut InterpreterState, base: u32, slot: usize, prefix: u64) -> Maybe<()> {
     let plan = state.transient.indexed_reads.sites[slot]
         .as_ref()?
         .2
         .as_ref()?;
-    // The first opcode was charged in dispatch. No committed operation in the
-    // region (including an already completed prefix) can cross a poll or limit.
+    // One opcode has been charged by dispatch or a linked projection. No
+    // additional operation may cross a poll or a limit.
     let extra = prefix + u64::from(plan.steps) - 1;
     let count = state.global_instruction_count;
     let end = count.checked_add(extra)?;

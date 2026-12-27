@@ -8,16 +8,58 @@ use super::super::{InterpreterState, POLL_MASK};
 use super::{arith_helpers::inline_int_i64, cbgr, copy_typed, data_movement, float_arith};
 use crate::encoding;
 use crate::instruction::{ExtendedSubOpcode, Opcode, Reg};
+use crate::module::FunctionId;
 use crate::types::{TypeId, TypeRef};
-use crate::value::Value;
-use verum_common::Maybe;
+use crate::value::{MAX_SMALL_INT, MIN_SMALL_INT, Value};
+use verum_common::{Heap, List, Maybe};
 
 mod float_region;
 mod indexed_reads;
+mod integer_region;
 mod loop_region;
 pub(in crate::interpreter) use float_region::Cache as FloatCache;
-pub(in crate::interpreter) use indexed_reads::Cache as ReadCache;
+pub(in crate::interpreter) use indexed_reads::{Cache as ReadCache, ProjectionEdge};
+pub(in crate::interpreter) use integer_region::Cache as IntegerCache;
+pub(super) use integer_region::{confirm_float_conversion, integer_to_float};
 pub(in crate::interpreter) use loop_region::Cache as LoopCache;
+
+struct Site<P> {
+    function: FunctionId,
+    pc: usize,
+    plan: Maybe<Heap<P>>,
+}
+
+// Each region family has its own slots, cleared by transient::Sites::admit.
+// Remember negative decisions too. Collisions never evict a warm site.
+#[derive(Default)]
+struct SiteCache<P> {
+    sites: List<Maybe<Site<P>>>,
+}
+
+impl<P> SiteCache<P> {
+    #[inline]
+    fn find(
+        &mut self,
+        function: FunctionId,
+        pc: usize,
+        prepare: impl FnOnce() -> Maybe<P>,
+    ) -> Maybe<&P> {
+        const SITES: usize = 32;
+        if self.sites.is_empty() {
+            self.sites.resize_with(SITES, || None);
+        }
+        let index = ((function.0 as usize).wrapping_mul(31) ^ pc ^ (pc >> 5)) % SITES;
+        let site = self.sites[index].get_or_insert_with(|| Site {
+            function,
+            pc,
+            plan: prepare().map(Heap::new),
+        });
+        if site.function != function || site.pc != pc {
+            return None;
+        }
+        site.plan.as_deref()
+    }
+}
 
 #[inline(always)]
 pub(super) fn arithmetic(op: Opcode, a: i64, b: i64) -> Maybe<i64> {
@@ -56,14 +98,25 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
     // The dispatcher already charged the first opcode. Do not speculate
     // over an interrupt, an operand envelope, or an observable instruction.
     let count = state.global_instruction_count;
-    if count & POLL_MASK > POLL_MASK + 1 - WIDTH
-        || (state.config.max_instructions != 0
-            && state.config.max_instructions.saturating_sub(count) < WIDTH - 1)
-        || state.config.count_instructions
-        || state.cbgr_diagnostics.is_some()
-    {
+    if state.config.count_instructions || state.cbgr_diagnostics.is_some() {
         return false;
     }
+    let width = if count & POLL_MASK > POLL_MASK + 1 - WIDTH
+        || (state.config.max_instructions != 0
+            && state.config.max_instructions.saturating_sub(count) < WIDTH - 1)
+    {
+        // Only the charged opcode is safe here. A complete integer region
+        // independently checks its exact cost and any intervening poll.
+        if !matches!(
+            bytes.get(start).and_then(|b| Opcode::from_byte(*b)),
+            Some(Opcode::MulI | Opcode::AddI | Opcode::SubI)
+        ) {
+            return false;
+        }
+        1
+    } else {
+        WIDTH
+    };
     let frame = state
         .call_stack
         .current()
@@ -75,7 +128,7 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
     let mut completed = 0;
     let mut taken_end = None;
     let mut backedge = None;
-    while completed < WIDTH {
+    while completed < width {
         let Some(&byte) = code.get(cursor) else { break };
         let mut next = cursor + 1;
         let Some(op) = Opcode::from_byte(byte) else {
@@ -133,11 +186,24 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
                 if (dst | a | b) >= 128 || u16::from(dst.max(a).max(b)) >= slots {
                     break;
                 }
-                let Some(value) = binary(
-                    op,
-                    state.get_reg(Reg(a.into())),
-                    state.get_reg(Reg(b.into())),
-                ) else {
+                let a = state.get_reg(Reg(a.into()));
+                let b = state.get_reg(Reg(b.into()));
+                let value = if matches!(op, Opcode::MulI | Opcode::AddI | Opcode::SubI) {
+                    if !a.is_inline_int() || !b.is_inline_int() {
+                        break;
+                    }
+                    let Some(n) = arithmetic(op, inline_int_i64(a), inline_int_i64(b)) else {
+                        break;
+                    };
+                    if !(MIN_SMALL_INT..=MAX_SMALL_INT).contains(&n)
+                        && integer_region::run(state, code, cursor, completed, dst, n).is_some()
+                    {
+                        return true;
+                    }
+                    Value::from_i64(n)
+                } else if let Some(value) = binary(op, a, b) {
+                    value
+                } else {
                     break;
                 };
                 state.set_reg(Reg(dst.into()), value);

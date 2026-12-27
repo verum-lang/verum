@@ -27,6 +27,10 @@ fn step_with_flag(update: bool, flag: Reg) -> Interpreter {
 }
 
 fn step_with_store(update: bool, flag: Reg, field_idx: u32, value: Reg) -> Interpreter {
+    step_with_exit(update, flag, field_idx, value, &[])
+}
+
+fn step_with_exit(update: bool, flag: Reg, field_idx: u32, value: Reg, exit: &[I]) -> Interpreter {
     let mut module = VbcModule::new("window".into());
     let mut f = FunctionDescriptor::new(module.intern_string("inspect"));
     f.id = ID;
@@ -98,6 +102,8 @@ fn step_with_store(update: bool, flag: Reg, field_idx: u32, value: Reg) -> Inter
             ],
         );
     }
+    let branch = code.len() - 1;
+    code.splice(branch..branch, exit.iter().cloned());
     encode_instructions_with_fixup(&code, &mut module.bytecode);
     f.bytecode_length = module.bytecode.len() as u32;
     module.add_function(f);
@@ -215,6 +221,126 @@ fn pair(s: &mut InterpreterState, left: i64, right: i64) -> Value {
         })
         .unwrap();
     Value::from_ptr(o.as_ptr())
+}
+
+fn exhausted(tag_owner: TypeId, second: Reg) -> Interpreter {
+    step_with_exit(
+        false,
+        Reg(3),
+        0,
+        Reg(1),
+        &[
+            I::GetF {
+                dst: Reg(4),
+                obj: Reg(0),
+                field_idx: 2,
+            },
+            I::Mov {
+                dst: Reg(1),
+                src: Reg(4),
+            },
+            I::JmpNot {
+                cond: Reg(1),
+                offset: 2,
+            },
+            I::Ret { value: Reg(1) },
+            I::JmpNot {
+                cond: second,
+                offset: 2,
+            },
+            I::Ret { value: Reg(2) },
+            I::MakeVariantTyped {
+                dst: Reg(5),
+                type_id: tag_owner.0,
+                tag: 0,
+                field_count: 0,
+            },
+            I::Ret { value: Reg(5) },
+        ],
+    )
+}
+
+fn boundary(s: &mut InterpreterState, flag: Value) {
+    let fields = [Value::from_i64(13), Value::from_i64(11), flag];
+    let record = s
+        .heap
+        .alloc_with_init(TypeId(42_317), size_of_val(&fields), |bytes| {
+            for (slot, v) in bytes.chunks_exact_mut(size_of::<Value>()).zip(fields) {
+                slot.copy_from_slice(&v.bits().to_ne_bytes());
+            }
+        })
+        .unwrap();
+    s.set_reg(Reg(0), Value::from_ptr(record.as_ptr()));
+    s.set_pc(0);
+    s.global_instruction_count = 1;
+}
+
+#[test]
+fn exhausted_guard_rechecks_the_field_and_never_guesses_an_unknown_arm() {
+    for second in [Reg(4), Reg(2)] {
+        let mut vm = exhausted(TypeId::MAYBE, second);
+        let s = &mut vm.state;
+        for flag in [
+            Value::from_bool(false),
+            Value::from_bool(true),
+            Value::from_i64(0),
+        ] {
+            boundary(s, flag);
+            let before = s.heap.stats().total_allocs;
+            let (_, opcode, result) = run(s, ID).unwrap();
+            assert!(matches!(result, Ok(DispatchResult::Continue)));
+            let mut pc = s.pc() as usize;
+            let next = decode_instruction(&s.module.bytecode, &mut pc).unwrap();
+            if second == Reg(4) && flag.is_bool() && !flag.is_truthy() {
+                assert_eq!(opcode, Opcode::Extended);
+                assert_eq!(s.global_instruction_count, 9);
+                assert_eq!(s.get_reg(Reg(1)), flag);
+                assert_eq!(s.get_reg(Reg(4)), flag);
+                assert!(s.get_reg(Reg(5)).is_regular_ptr());
+                assert_eq!(s.heap.stats().total_allocs, before + 1);
+                assert!(matches!(next, I::Ret { value: Reg(5) }));
+            } else {
+                assert_eq!(s.global_instruction_count, 4);
+                assert_eq!(s.heap.stats().total_allocs, before);
+                assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(13));
+                assert!(matches!(next, I::GetF { field_idx: 2, .. }));
+            }
+        }
+    }
+}
+
+#[test]
+fn exhausted_constructor_keeps_the_exact_failing_pc_and_all_prior_versions() {
+    use crate::interpreter::dispatch_table::DISPATCH_TABLE;
+    let inspect = |lowered: bool| {
+        let mut vm = exhausted(TypeId(TypeId::FIRST_USER + 7), Reg(4));
+        let s = &mut vm.state;
+        boundary(s, Value::from_bool(false));
+        let (site, error) = if lowered {
+            let (site, _, result) = run(s, ID).unwrap();
+            (site, result.unwrap_err())
+        } else {
+            loop {
+                let pc = s.pc() as usize;
+                let opcode = s.module.bytecode[pc];
+                s.set_pc(pc as u32 + 1);
+                match DISPATCH_TABLE[opcode as usize](s) {
+                    Ok(DispatchResult::Continue) => s.global_instruction_count += 1,
+                    Ok(_) => panic!("unexpected control transfer"),
+                    Err(e) => break (pc, e),
+                }
+            }
+        };
+        let slots = std::array::from_fn::<_, 5, _>(|i| s.get_reg(Reg(i as u16 + 1)).bits());
+        (
+            site,
+            s.pc(),
+            s.global_instruction_count,
+            slots,
+            format!("{error:?}"),
+        )
+    };
+    assert_eq!(inspect(true), inspect(false));
 }
 
 #[test]
@@ -480,6 +606,10 @@ const SLOTS: u16 = 6;
 // two moves kill the literal and predicate, and DropTyped kills the payload.
 // One continuation consumes the result in place, another reads it twice.
 fn returning_frame(payload: Reg) -> Interpreter {
+    returning_into(payload, None)
+}
+
+fn returning_into(payload: Reg, consumer: verum_common::Maybe<&[I]>) -> Interpreter {
     use crate::types::{FieldDescriptor, TypeDescriptor, TypeKind, VariantDescriptor, VariantKind};
     let mut module = VbcModule::new("returning".into());
     let owner = TypeId(TypeId::FIRST_USER);
@@ -602,7 +732,7 @@ fn returning_frame(payload: Reg) -> Interpreter {
         "consume",
         CALLER,
         int,
-        &[
+        consumer.unwrap_or(&[
             I::IsVar {
                 dst: Reg(2),
                 value: Reg(1),
@@ -638,7 +768,7 @@ fn returning_frame(payload: Reg) -> Interpreter {
                 field: 0,
             },
             I::Ret { value: Reg(4) },
-        ],
+        ]),
     );
     module.header.function_table_count = 2;
     let mut vm = InterpreterImage::decode(&serialize_module(&module).unwrap())
@@ -665,6 +795,174 @@ fn enter(s: &mut InterpreterState, left: i64) -> Value {
     s.set_reg(Reg(0), Value::cbgr_regref(0, generation, true));
     s.global_instruction_count = 1;
     record
+}
+
+// The iterator payload overwrites the condition, then its use as the
+// first index is live only in the copy. The first read kills the projection.
+fn indexed_frame(src: Reg) -> Interpreter {
+    returning_into(
+        Reg(4),
+        Some(&[
+            I::IsVar {
+                dst: Reg(2),
+                value: Reg(1),
+                tag: 0,
+            },
+            I::JmpIf {
+                cond: Reg(2),
+                offset: 6,
+            },
+            I::GetVariantData {
+                dst: Reg(2),
+                variant: Reg(1),
+                field: 0,
+            },
+            I::Mov { dst: Reg(3), src },
+            I::LoadI {
+                dst: Reg(4),
+                value: 1,
+            },
+            I::GetE {
+                dst: Reg(2),
+                arr: Reg(5),
+                idx: Reg(3),
+            },
+            I::GetE {
+                dst: Reg(4),
+                arr: Reg(5),
+                idx: Reg(4),
+            },
+            I::Ret { value: Reg(4) },
+        ]),
+    )
+}
+
+fn list(s: &mut InterpreterState, len: i64, first: i64) -> Value {
+    let data = pair(s, first, first + 1);
+    let fields = [Value::from_i64(len), Value::from_i64(2), data];
+    let owner = s
+        .heap
+        .alloc_with_init(TypeId::LIST, size_of_val(&fields), |bytes| {
+            for (slot, v) in bytes.chunks_exact_mut(size_of::<Value>()).zip(fields) {
+                slot.copy_from_slice(&v.bits().to_ne_bytes());
+            }
+        })
+        .unwrap();
+    Value::from_ptr(owner.as_ptr())
+}
+
+fn next(s: &InterpreterState) -> I {
+    let mut pc = (s.module.get_function(CALLER).unwrap().bytecode_offset + s.pc()) as usize;
+    decode_instruction(&s.module.bytecode, &mut pc).unwrap()
+}
+
+#[test]
+fn return_edge_reuses_the_projected_integer_but_rechecks_every_list_and_budget() {
+    let mut vm = indexed_frame(Reg(2));
+    let s = &mut vm.state;
+    for (start, limit, cost, index, first) in [
+        (1, 21, 21, 0, 41),
+        (1, 17, 17, 1, 53),
+        (1, 20, 18, 0, 73),
+        (super::POLL_MASK - 16, 0, 17, 0, 83),
+        (super::POLL_MASK - 17, 0, 18, 1, 93),
+        (super::POLL_MASK - 20, 0, 21, 1, 103),
+    ] {
+        let values = list(s, 2, first);
+        s.set_reg(Reg(5), values);
+        s.set_reg(Reg(3), Value::unit());
+        s.set_reg(Reg(4), Value::unit());
+        let record = enter(s, index);
+        s.global_instruction_count = start;
+        s.config.max_instructions = limit;
+        assert!(matches!(
+            run(s, ID),
+            Some((_, _, Ok(DispatchResult::Continue)))
+        ));
+        assert_eq!(s.global_instruction_count, start + cost - 1);
+        assert_eq!(s.call_stack.depth(), 1);
+        assert_eq!(s.get_reg(Reg(1)), Value::unit());
+        assert_eq!(s.get_reg(Reg(5)), values);
+        assert_eq!(
+            super::memory_collections::direct_record(s, record)
+                .unwrap()
+                .field(0)
+                .unwrap()
+                .try_as_i64(),
+            Some(index + 2)
+        );
+        if cost == 21 {
+            assert!(matches!(next(s), I::Ret { value: Reg(4) }));
+            assert_eq!(s.get_reg(Reg(2)).try_as_i64(), Some(first + index));
+            assert_eq!(s.get_reg(Reg(3)).try_as_i64(), Some(index));
+            assert_eq!(s.get_reg(Reg(4)).try_as_i64(), Some(first + 1));
+        } else {
+            assert_eq!(s.get_reg(Reg(2)).try_as_i64(), Some(index));
+            assert_eq!(s.get_reg(Reg(4)), Value::unit());
+            if cost == 18 {
+                assert!(matches!(next(s), I::LoadI { .. }));
+                assert_eq!(s.get_reg(Reg(3)).try_as_i64(), Some(index));
+            } else {
+                assert!(matches!(next(s), I::Mov { .. }));
+                assert_eq!(s.get_reg(Reg(3)), Value::unit());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_late_bad_index_returns_to_dispatch_after_the_move_and_never_replays_the_store() {
+    use crate::interpreter::dispatch_table::DISPATCH_TABLE;
+    let mut vm = indexed_frame(Reg(2));
+    let s = &mut vm.state;
+    let full = list(s, 2, 19);
+    s.set_reg(Reg(5), full);
+    enter(s, 1);
+    run(s, ID).unwrap().2.unwrap();
+    assert_eq!(s.global_instruction_count, 21);
+    let short = list(s, 1, 47);
+    s.set_reg(Reg(5), short);
+    let record = enter(s, 0);
+    run(s, ID).unwrap().2.unwrap();
+    assert_eq!(s.global_instruction_count, 18);
+    assert!(matches!(next(s), I::LoadI { .. }));
+    assert_eq!(s.get_reg(Reg(2)).try_as_i64(), Some(0));
+    assert_eq!(s.get_reg(Reg(3)).try_as_i64(), Some(0));
+    assert_eq!(s.get_reg(Reg(4)).try_as_i64(), Some(20));
+    for i in 0..3 {
+        let pc = s.pc();
+        let start = s.module.get_function(CALLER).unwrap().bytecode_offset;
+        let opcode = s.module.bytecode[(start + pc) as usize];
+        s.set_pc(pc + 1);
+        s.global_instruction_count += 1;
+        let result = DISPATCH_TABLE[opcode as usize](s);
+        assert_eq!(result.is_err(), i == 2);
+    }
+    assert_eq!(s.get_reg(Reg(2)).try_as_i64(), Some(47));
+    assert_eq!(s.get_reg(Reg(4)).try_as_i64(), Some(1));
+    assert_eq!(
+        super::memory_collections::direct_record(s, record)
+            .unwrap()
+            .field(0)
+            .unwrap()
+            .try_as_i64(),
+        Some(2)
+    );
+}
+
+#[test]
+fn unrelated_source_does_not_receive_a_projected_index() {
+    let mut vm = indexed_frame(Reg(4));
+    let s = &mut vm.state;
+    let values = list(s, 2, 16);
+    s.set_reg(Reg(5), values);
+    s.set_reg(Reg(3), Value::unit());
+    s.set_reg(Reg(4), Value::from_i64(1));
+    enter(s, 0);
+    run(s, ID).unwrap().2.unwrap();
+    assert_eq!(s.global_instruction_count, 17);
+    assert!(matches!(next(s), I::Mov { src: Reg(4), .. }));
+    assert_eq!(s.get_reg(Reg(3)), Value::unit());
 }
 
 #[test]
@@ -831,6 +1129,41 @@ fn another_consumer_or_a_boxed_payload_keeps_the_real_result_after_a_fold() {
         assert_eq!(s.get_reg(Reg(1)), Value::unit());
         for dst in if twice { &[3, 4][..] } else { &[2][..] } {
             assert_eq!(s.get_reg(Reg(*dst)).bits(), updated.bits());
+        }
+    }
+}
+
+#[test]
+fn colliding_return_sites_share_no_authority_or_payload() {
+    use crate::interpreter::{dispatch_table::DISPATCH_TABLE, transient::Candidate};
+    const _: () = assert!(size_of::<Candidate>() <= 4 * size_of::<Value>());
+    let mut vm = returning_frame(Reg(4));
+    let s = &mut vm.state;
+    // Only the destination changes. These sites probe the same cluster, but
+    // only r1 is consumed by the caller's tag test and scalar projection.
+    for (left, dst) in [(37, 3), (-9, 4), (7, 1), (3, 2), (6, 1), (11, 3), (41, 1)] {
+        enter(s, left);
+        s.call_stack.current_mut().unwrap().return_reg = Reg(dst);
+        let before = s.heap.stats().elided_allocs;
+        run(s, ID).unwrap().2.unwrap();
+        if dst == 1 {
+            assert_eq!(s.call_stack.depth(), 1);
+            assert_eq!(s.heap.stats().elided_allocs, before + 1);
+            assert_eq!(s.get_reg(Reg(2)).try_as_i64(), Some(left));
+        } else {
+            assert_eq!(s.call_stack.depth(), 2);
+            assert_eq!(s.heap.stats().elided_allocs, before);
+            let object = s.get_reg(Reg(2));
+            assert!(object.is_regular_ptr());
+            for _ in 0..5 {
+                let pc = s.pc();
+                let opcode = s.module.bytecode[pc as usize];
+                s.set_pc(pc + 1);
+                s.global_instruction_count += 1;
+                DISPATCH_TABLE[opcode as usize](s).unwrap();
+            }
+            assert_eq!(s.call_stack.depth(), 1);
+            assert_eq!(s.get_reg(Reg(dst)).bits(), object.bits());
         }
     }
 }
