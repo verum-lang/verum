@@ -26842,6 +26842,18 @@ impl VbcCodegen {
         out
     }
 
+    /// A mounted placeholder cannot hide an executable archived target.
+    /// Both the band prepass and lifecycle slots use this precedence.
+    fn linked_archive_target(&self, name: &str) -> Option<FunctionId> {
+        let executable = |fid: &FunctionId| {
+            !crate::stub_ranges::is_stub_id(fid.0)
+                && !crate::stub_ranges::in_xmod_call_band(fid.0)
+        };
+        self.ctx.functions.get(name).map(|info| info.id)
+            .filter(executable)
+            .or_else(|| self.archive_func_name_to_fid.get(name).copied().filter(executable))
+    }
+
     /// Copies the baked archive's function bodies into the module
     /// under compilation, re-interning strings and remapping ids so
     /// interpreter dispatch sees ONE coherent function table (the
@@ -27051,12 +27063,12 @@ impl VbcCodegen {
         // id's name and re-resolve to the user-side function with the
         // same name via `self.ctx.functions`, recovering the correct
         // dispatch target without requiring a precompile rebuild.
-        let mut archive_id_to_name: HashMap<u32, String> = HashMap::with_capacity(
+        let mut archive_id_to_name: HashMap<u32, &str> = HashMap::with_capacity(
             archive_module.functions.len() + archive_module.external_function_names.len(),
         );
         for fn_desc in archive_module.functions.iter() {
             if let Some(name) = archive_module.strings.get(fn_desc.name) {
-                archive_id_to_name.insert(fn_desc.id.0, name.to_string());
+                archive_id_to_name.insert(fn_desc.id.0, name);
             }
         }
         // Merge the cross-module call name table (populated at
@@ -27095,16 +27107,12 @@ impl VbcCodegen {
         // the Tier-1 local remap restores interpreter/AOT parity (the
         // interpreter resolves the same id against its flat merged module
         // and reaches `realloc`).
-        let mut archive_external_id_to_name: HashMap<u32, String> =
+        let mut archive_external_id_to_name: HashMap<u32, &str> =
             HashMap::with_capacity(archive_module.external_function_names.len());
         for (fid, sid) in archive_module.external_function_names.iter() {
-            let nm = archive_module
-                .strings
-                .get(*sid)
-                .map(|s| s.to_string())
-                .unwrap_or_default();
+            let nm = archive_module.strings.get(*sid).unwrap_or_default();
             if !nm.is_empty() {
-                archive_external_id_to_name.insert(fid.0, nm.clone());
+                archive_external_id_to_name.insert(fid.0, nm);
             }
             archive_id_to_name.entry(fid.0).or_insert(nm);
         }
@@ -27114,27 +27122,15 @@ impl VbcCodegen {
                 archive_module.name,
                 archive_module.functions.len(),
                 archive_id_to_name.len(),
-                archive_id_to_name.iter().take(10).map(|(k, v)| (k, v.as_str())).collect::<Vec<_>>(),
+                archive_id_to_name.iter().take(10).collect::<Vec<_>>(),
             );
             // Sample max id
             let max_id = archive_module.functions.iter().map(|f| f.id.0).max().unwrap_or(0);
             eprintln!("[archive-funcs] max_archive_id={}", max_id);
         }
-        // Build user-side name → FunctionId index ONCE per merge call.
-        // Cloning the (name, id) pairs is cheap relative to the cost
-        // of allocating a HashMap-per-instruction fallback path.
-        let ctx_func_by_name: HashMap<String, crate::module::FunctionId> = self
-            .ctx
-            .functions
-            .iter()
-            .map(|(name, info)| (name.clone(), info.id))
-            .collect();
-        // Snapshot the archive-wide name index so it doesn't keep
-        // `self` borrowed across the body-rewrite loop below (which
-        // needs `&mut self` for `remap_archive_string_operands`).
-        let archive_func_by_name_snapshot: HashMap<String, crate::module::FunctionId> =
-            self.archive_func_name_to_fid.clone();
-
+        // Reuse the live registry (including overlay removals) and archive
+        // index. Neither is modified by operand relocation. Rebuilding both
+        // here used to copy the project-wide set of names once per member.
         // **XMOD-BAND-FREEZE-1 prepass (#54)**: pre-resolve EVERY
         // band-external of this module to a definitive user-side id
         // BEFORE the body walk.  Resolvable names take the real body
@@ -27149,22 +27145,8 @@ impl VbcCodegen {
         let mut band_redirect: HashMap<u32, crate::module::FunctionId> =
             HashMap::with_capacity(archive_external_id_to_name.len());
         {
-            let resolvable = |fid: crate::module::FunctionId| -> bool {
-                !crate::stub_ranges::is_stub_id(fid.0)
-                    && !crate::stub_ranges::in_xmod_call_band(fid.0)
-            };
-            for (&band_id, name) in archive_external_id_to_name.iter() {
-                let resolved = ctx_func_by_name
-                    .get(name)
-                    .copied()
-                    .filter(|&fid| resolvable(fid))
-                    .or_else(|| {
-                        archive_func_by_name_snapshot
-                            .get(name)
-                            .copied()
-                            .filter(|&fid| resolvable(fid))
-                    });
-                let target = match resolved {
+            for (&band_id, &name) in &archive_external_id_to_name {
+                let target = match self.linked_archive_target(name) {
                     Some(fid) => fid,
                     None => {
                         let fresh = match self.user_xmod_band_by_name.get(name) {
@@ -27194,7 +27176,7 @@ impl VbcCodegen {
                                         + crate::stub_ranges::XMOD_FRESH_BAND_WIDTH,
                                 );
                                 self.user_xmod_band_next += 1;
-                                self.user_xmod_band_by_name.insert(name.clone(), id);
+                                self.user_xmod_band_by_name.insert(name.to_owned(), id);
                                 id
                             }
                         };
@@ -27204,7 +27186,7 @@ impl VbcCodegen {
                         // the pair into `external_function_names` for
                         // the runtime lazy link.
                         if !self.user_xmod_carry.iter().any(|(f, _)| *f == fresh) {
-                            self.user_xmod_carry.push((fresh, name.clone()));
+                            self.user_xmod_carry.push((fresh, name.to_owned()));
                         }
                         crate::module::FunctionId(fresh)
                     }
@@ -27215,17 +27197,8 @@ impl VbcCodegen {
 
         // ----- Walk archive functions and copy bodies -----
 
-        let remap = ArchiveBodyRemap {
-            funcs: func_id_remap,
-            types: &type_id_remap,
-            consts: &const_id_remap,
-            archive_id_to_name: &archive_id_to_name,
-            archive_external_id_to_name: &archive_external_id_to_name,
-            band_redirect: &band_redirect,
-            ctx_func_by_name: &ctx_func_by_name,
-            archive_func_by_name: &archive_func_by_name_snapshot,
-            resolved_names: std::cell::RefCell::new(std::collections::HashMap::new()),
-        };
+        // Resolution facts are accumulated for the member, across all bodies.
+        let resolved_names = std::cell::RefCell::new(HashMap::new());
 
         // Type glue has the same source id space as this archive's calls.
         // Restore it only on the exact source nominal, including dependency
@@ -27241,11 +27214,8 @@ impl VbcCodegen {
                 continue;
             }
             let resolve = |id: u32| {
-                if let Some(name) = archive_external_id_to_name.get(&id) {
-                    ctx_func_by_name.get(name).or_else(|| archive_func_by_name_snapshot.get(name))
-                        .map(|id| id.0)
-                        .filter(|id| !crate::stub_ranges::is_stub_id(*id)
-                            && !crate::stub_ranges::in_xmod_call_band(*id))
+                if let Some(&name) = archive_external_id_to_name.get(&id) {
+                    self.linked_archive_target(name).map(|id| id.0)
                 } else {
                     func_id_remap.get(&id).map(|id| id.0)
                 }
@@ -27407,6 +27377,19 @@ impl VbcCodegen {
             }
             // SECOND PASS — function/type/const id remap via the
             // shared per-instruction helper.
+            // Restrict the shared borrows to this pass. String and FFI
+            // relocation on either side require exclusive codegen access.
+            let remap = ArchiveBodyRemap {
+                funcs: func_id_remap,
+                types: &type_id_remap,
+                consts: &const_id_remap,
+                archive_id_to_name: &archive_id_to_name,
+                archive_external_id_to_name: &archive_external_id_to_name,
+                band_redirect: &band_redirect,
+                ctx_func_by_name: &self.ctx.functions,
+                archive_func_by_name: &self.archive_func_name_to_fid,
+                resolved_names: &resolved_names,
+            };
             for instr in instructions.iter_mut() {
                 crate::bytecode_remap::rewrite_instruction_ids(instr, &remap);
             }
@@ -27620,8 +27603,8 @@ impl VbcCodegen {
         // `external_function_names` entry instead of poison.
         {
             let mut carry = self.ctx.resolved_name_by_id.borrow_mut();
-            for (fid, name) in remap.resolved_names.borrow().iter() {
-                carry.entry(*fid).or_insert_with(|| name.clone());
+            for (fid, name) in resolved_names.into_inner() {
+                carry.entry(fid).or_insert(name);
             }
         }
 
@@ -27849,7 +27832,7 @@ struct ArchiveBodyRemap<'a> {
     /// `archive_module.strings`). Populated for every entry in the
     /// archive module's `functions` table. Used by `map_function`'s
     /// name-based fallback when the per-module remap misses.
-    archive_id_to_name: &'a std::collections::HashMap<u32, String>,
+    archive_id_to_name: &'a std::collections::HashMap<u32, &'a str>,
     /// **Task #47** — external-ONLY id→qualified-name map (built from
     /// `archive_module.external_function_names`, no local-function
     /// entries). Consulted by `map_function` BEFORE the Tier-1 local
@@ -27857,11 +27840,11 @@ struct ArchiveBodyRemap<'a> {
     /// with a local function's archive id resolves to the real
     /// (cross-module) target by qualified name instead of the colliding
     /// local body.
-    archive_external_id_to_name: &'a std::collections::HashMap<u32, String>,
+    archive_external_id_to_name: &'a std::collections::HashMap<u32, &'a str>,
     /// User-codegen `ctx.functions` projected to name → FunctionId.
     /// Used by `map_function` to recover a cross-module Call target
     /// when the archive id isn't covered by the per-module remap.
-    ctx_func_by_name: &'a std::collections::HashMap<String, crate::module::FunctionId>,
+    ctx_func_by_name: &'a FunctionRegistry,
     /// **Archive-wide cross-module name → user_fid index** (task #12).
     /// Populated unconditionally by `archive_ctx_loader` for every
     /// archive function regardless of the user's mount set.  Acts as
@@ -27888,9 +27871,9 @@ struct ArchiveBodyRemap<'a> {
     /// re-registration of a merged stdlib module rebinds the name to a
     /// fresh id; the merged body still carries THIS id). Drained into
     /// `ctx.resolved_name_by_id` by the merge driver after the body
-    /// walk. Owned RefCell — `map_function` is `&self` via the
+    /// walk. Member-local RefCell — `map_function` is `&self` via the
     /// `IdRemap` trait; codegen is single-threaded.
-    resolved_names: std::cell::RefCell<std::collections::HashMap<u32, String>>,
+    resolved_names: &'a std::cell::RefCell<std::collections::HashMap<u32, String>>,
 }
 
 impl ArchiveBodyRemap<'_> {
@@ -27936,29 +27919,27 @@ impl ArchiveBodyRemap<'_> {
         // EXACT-key probes only at stripped levels (a stripped
         // spelling is less specific — it never enters the ranked
         // suffix scan); at least 2 segments remain.
-        let segs: Vec<&str> = name.split('.').collect();
-        for k in 1..segs.len().saturating_sub(1) {
-            if !segs[k - 1]
-                .chars()
-                .next()
-                .map(|c| c.is_ascii_lowercase())
-                .unwrap_or(false)
+        let mut tail = name;
+        while let Some((head, stripped)) = tail.split_once('.') {
+            if !head.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                || !stripped.contains('.')
             {
                 break;
             }
-            let stripped = segs[k..].join(".");
-            for index in [self.ctx_func_by_name, self.archive_func_by_name] {
-                if let Some(&fid) = index.get(&stripped)
-                    && !crate::stub_ranges::is_stub_id(fid.0)
-                {
-                    if std::env::var("VERUM_TRACE_REMAP_FALLBACK").is_ok() {
-                        eprintln!(
-                            "[remap-fallback] qualified-head-strip '{}' → '{}' → user_fid={}",
-                            name, stripped, fid.0
-                        );
-                    }
-                    return Some(fid);
+            tail = stripped;
+            let target = self.ctx_func_by_name.get(stripped).map(|info| info.id)
+                .filter(|fid| !crate::stub_ranges::is_stub_id(fid.0))
+                .or_else(|| self.archive_func_by_name.get(stripped).copied()
+                    .filter(|fid| !crate::stub_ranges::is_stub_id(fid.0)));
+            if let Some(fid) = target {
+                if std::env::var("VERUM_TRACE_REMAP_FALLBACK").is_ok() {
+                    eprintln!(
+                        "[remap-fallback] qualified-head-strip '{}' → '{}' → user_fid={}",
+                        name, stripped, fid.0
+                    );
                 }
+                self.note(fid, stripped);
+                return Some(fid);
             }
         }
         // Ranked suffix scan at the full spelling (`core.`-strip only —
@@ -27978,28 +27959,27 @@ impl ArchiveBodyRemap<'_> {
                     .unwrap_or(false)
         };
         let mut best: Option<(&str, crate::module::FunctionId)> = None;
-        for index in [self.ctx_func_by_name, self.archive_func_by_name] {
-            for (key, fid) in index.iter() {
-                if crate::stub_ranges::is_stub_id(fid.0) || !key.ends_with(&suffix) {
-                    continue;
+        let mounted = self.ctx_func_by_name.iter().map(|(key, info)| (key, &info.id));
+        for (key, fid) in mounted.chain(self.archive_func_by_name.iter()) {
+            if crate::stub_ranges::is_stub_id(fid.0) || !key.ends_with(&suffix) {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((bk, _)) => {
+                    let (da, db) =
+                        (key.matches('.').count(), bk.matches('.').count());
+                    da < db
+                        || (da == db
+                            && parent_is_module(key)
+                            && !parent_is_module(bk))
+                        || (da == db
+                            && parent_is_module(key) == parent_is_module(bk)
+                            && key.as_str() < bk)
                 }
-                let better = match best {
-                    None => true,
-                    Some((bk, _)) => {
-                        let (da, db) =
-                            (key.matches('.').count(), bk.matches('.').count());
-                        da < db
-                            || (da == db
-                                && parent_is_module(key)
-                                && !parent_is_module(bk))
-                            || (da == db
-                                && parent_is_module(key) == parent_is_module(bk)
-                                && key.as_str() < bk)
-                    }
-                };
-                if better {
-                    best = Some((key.as_str(), *fid));
-                }
+            };
+            if better {
+                best = Some((key.as_str(), *fid));
             }
         }
         best.map(|(key, fid)| {
@@ -28041,7 +28021,7 @@ impl crate::bytecode_remap::IdRemap for ArchiveBodyRemap<'_> {
         // body.
         if crate::stub_ranges::in_xmod_call_band(src.0) {
             if let Some(&fid) = self.band_redirect.get(&src.0) {
-                if let Some(name) = self.archive_external_id_to_name.get(&src.0) {
+                if let Some(&name) = self.archive_external_id_to_name.get(&src.0) {
                     self.note(fid, name);
                 }
                 return fid;
@@ -28077,8 +28057,8 @@ impl crate::bytecode_remap::IdRemap for ArchiveBodyRemap<'_> {
         // precompile only records ids it determined were cross-module
         // (its collection gate skips in-module ids), so this never
         // shadows a legitimate local call.
-        if let Some(name) = self.archive_external_id_to_name.get(&src.0) {
-            if let Some(&fid) = self.ctx_func_by_name.get(name) {
+        if let Some(&name) = self.archive_external_id_to_name.get(&src.0) {
+            if let Some(fid) = self.ctx_func_by_name.get(name).map(|info| info.id) {
                 if !is_stub_id(fid.0) {
                     if std::env::var("VERUM_TRACE_REMAP_FALLBACK").is_ok() {
                         eprintln!("[remap-fallback] tier0-xmod OK src={} → name={:?} → user_fid={} (ctx)", src.0, name, fid.0);
@@ -28129,8 +28109,8 @@ impl crate::bytecode_remap::IdRemap for ArchiveBodyRemap<'_> {
         // land the Call on whatever unrelated function happens to
         // occupy the raw archive id at user-side (live failure mode:
         // `Text.grow → alloc` dispatching to `Unfold.fuse`).
-        if let Some(name) = self.archive_id_to_name.get(&src.0) {
-            if let Some(&fid) = self.ctx_func_by_name.get(name) {
+        if let Some(&name) = self.archive_id_to_name.get(&src.0) {
+            if let Some(fid) = self.ctx_func_by_name.get(name).map(|info| info.id) {
                 // **Stub-id reject** (task #47 close-out): if the user-
                 // side ctx maps `name` to a stub-range id, the producing
                 // module's real body hasn't been merged yet. Skip Tier
