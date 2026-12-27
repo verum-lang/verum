@@ -10,6 +10,12 @@
 //! time used by all threads in this process. Neither compiler work nor the
 //! process lifecycle is timed.
 //!
+//! Use `--discard-image-facts` for a paired control. Both modes decode and
+//! strictly validate the same bytes. The control gives the VM just the same
+//! module, without the derived context slots or verified function prefix.
+//! It isolates the effect of retaining these facts, not the cost of compiling
+//! from source. Compare output, logical steps and budgets before timing.
+//!
 //! For a separate diagnostic run prepend `--profile-sites NEW_FILE` to the
 //! five arguments. Each JSONL row is [function index, name, register count,
 //! local byte PC, hits, wire opcode, decoded instruction]. The debug hook
@@ -48,7 +54,7 @@ use verum_vbc::{
 mod profile;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = "usage: measure_project_image [--profile-sites NEW_FILE | --entries N] COG.vbc BLAKE3_HEX VBC_LEN DECODED_LEN QUALIFIED_MAIN";
+const USAGE: &str = "usage: measure_project_image [--profile-sites NEW_FILE | --discard-image-facts | --entries N] COG.vbc BLAKE3_HEX VBC_LEN DECODED_LEN QUALIFIED_MAIN";
 const MAX_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_INSTRUCTIONS: u64 = 1_000_000_000;
 const TIMEOUT_MS: u64 = 300_000;
@@ -239,30 +245,38 @@ fn successful(value: Value) -> bool {
 
 struct Replay<'a> {
     profile: Option<&'a Path>,
+    discard_image_facts: bool,
     entries: u16,
     payload: &'a [std::ffi::OsString],
 }
 
 fn arguments(args: &[std::ffi::OsString]) -> Result<Replay<'_>> {
     let (options, payload) = args.split_at(args.len().checked_sub(5).ok_or(USAGE)?);
-    if payload[0] == "--entries" || payload[0] == "--profile-sites" {
+    if payload[0] == "--entries"
+        || payload[0] == "--profile-sites"
+        || payload[0] == "--discard-image-facts"
+    {
         return Err(USAGE.into());
     }
-    let (profile, entries) = match options {
-        [] => (None, 1),
-        [flag, file] if flag == "--profile-sites" && !file.is_empty() => (Some(Path::new(file)), 1),
+    let (profile, entries, discard_image_facts) = match options {
+        [] => (None, 1, false),
+        [flag] if flag == "--discard-image-facts" => (None, 1, true),
+        [flag, file] if flag == "--profile-sites" && !file.is_empty() => {
+            (Some(Path::new(file)), 1, false)
+        }
         [flag, count] if flag == "--entries" => {
             let n = count
                 .to_str()
                 .and_then(|s| s.parse::<u16>().ok())
                 .filter(|n| (1..=256).contains(n))
                 .ok_or(USAGE)?;
-            (None, n)
+            (None, n, false)
         }
         _ => return Err(USAGE.into()),
     };
     Ok(Replay {
         profile,
+        discard_image_facts,
         entries,
         payload,
     })
@@ -285,6 +299,7 @@ fn measure() -> Result<()> {
     let args: List<_> = std::env::args_os().skip(1).collect();
     let Replay {
         profile,
+        discard_image_facts,
         entries,
         payload: args,
     } = arguments(&args)?;
@@ -315,6 +330,11 @@ fn measure() -> Result<()> {
     } = payload.read(file)?;
     let decoded = Mark::now();
     let entry = entry_point(image.module(), name)?;
+    let image = if discard_image_facts {
+        InterpreterImage::from(image.module().clone())
+    } else {
+        image
+    };
     let mut vm = image.instantiate(InterpreterConfig {
         max_instructions: MAX_INSTRUCTIONS,
         timeout_ms: TIMEOUT_MS,
@@ -353,6 +373,7 @@ fn measure() -> Result<()> {
             "{}",
             serde_json::json!({
                 "payload_blake3": payload.digest.to_hex().as_str(),
+                "retained_image_facts": !discard_image_facts,
                 "vbc_len": payload.stored,
                 "decoded_len": payload.decoded,
                 "entry": name,

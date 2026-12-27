@@ -185,6 +185,16 @@ fn repeat_count_is_bounded_and_isolated_from_profiling() {
             .collect()
     };
     assert_eq!(arguments(&args(&[])).unwrap().entries, 1);
+    assert!(!arguments(&args(&[])).unwrap().discard_image_facts);
+    let control = args(&["--discard-image-facts"]);
+    let replay = arguments(&control).unwrap();
+    assert!(replay.discard_image_facts);
+    assert_eq!(replay.entries, 1);
+    assert!(replay.profile.is_none());
+    assert_eq!(replay.payload, args(&[]).as_slice());
+    assert!(arguments(&control.as_slice()[..5]).is_err());
+    assert!(arguments(&args(&["--discard-image-facts", "--entries", "2"])).is_err());
+    assert!(arguments(&args(&["--discard-image-facts", "--profile-sites", "file"])).is_err());
     assert_eq!(
         arguments(&args(&["--entries", "256"])).unwrap().entries,
         256
