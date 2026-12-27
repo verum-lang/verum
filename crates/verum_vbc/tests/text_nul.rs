@@ -1,19 +1,18 @@
 //! Short Text values must retain bytes which cannot fit the inline encoding.
 #![cfg(feature = "codegen")]
 use std::sync::Arc;
-use verum_fast_parser::Parser;
-use verum_vbc::codegen::{ItemFailurePolicy, VbcCodegen};
+#[path = "support/stdlib_client.rs"]
+mod stdlib_client;
 use verum_vbc::interpreter::Interpreter;
 
 #[test]
 fn nul_bytes_survive_literals_construction_and_text_operations() {
-    let text = Parser::new(include_str!("../../../core/text/text.vr"))
-        .parse_module().expect("Text grammar");
-    let maybe = Parser::new(include_str!("../../../core/base/maybe.vr"))
-        .parse_module().expect("Maybe grammar");
-    let result = Parser::new(include_str!("../../../core/base/result.vr"))
-        .parse_module().expect("Result grammar");
-    let caller = Parser::new(r#"
+    // Register each declaration once, in its source module. In particular,
+    // compiling Text with mounts and then re-registering List collides with
+    // the original descriptor. Both source and wire use checked providers.
+    let module = stdlib_client::module(
+        include_str!("fixtures/text_nul.symbols"),
+        r#"
 module text_nul;
 fn controls() -> Int {
     assert_eq("\0".len(), 1);
@@ -49,27 +48,16 @@ fn controls() -> Int {
     assert_eq(copied.as_bytes()[1], 0_u8);
     22
 }
-"#).parse_module().expect("NUL controls grammar");
-    let mut codegen = VbcCodegen::new();
-    codegen.compile_module_with_mounts(&text,
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../core/text/text.vr"),
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../core"))
-        .expect("production Text module");
-    // A mount brings the declaration into scope. Execution also needs List's destructor body.
-    let list = Parser::new(include_str!("../../../core/collections/list.vr"))
-        .parse_module().expect("List grammar");
-    let modules = [&list, &maybe, &result, &caller];
-    codegen.collect_unit_declarations(&modules).expect("declarations");
-    codegen.resolve_pending_imports();
-    codegen.compile_unit_items(&modules, ItemFailurePolicy::Strict).expect("bodies");
-    let mut module = codegen.finalize_module().expect("bytecode");
-    module.resolve_protocol_dispatch();
+"#,
+    );
     let wire = verum_vbc::deserialize::deserialize_module(
-        &verum_vbc::serialize::serialize_module(&module).expect("serialize"))
-        .expect("deserialize");
+        &verum_vbc::serialize::serialize_module(&module).expect("serialize"),
+    )
+    .expect("deserialize");
     for (route, module) in [("source", module), ("wire", wire)] {
         let entry = module.find_function_by_name("text_nul.controls").unwrap();
-        let actual = Interpreter::new(Arc::new(module)).execute_function(entry)
+        let actual = Interpreter::new(Arc::new(module))
+            .execute_function(entry)
             .unwrap_or_else(|error| panic!("{route}: {error:?}"));
         assert_eq!(actual.as_i64(), 22, "{route}");
     }

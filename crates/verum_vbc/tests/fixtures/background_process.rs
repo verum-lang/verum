@@ -1,3 +1,5 @@
+#[path = "../support/checked_stdlib.rs"]
+mod checked_stdlib;
 #[path = "../support/selected_stdlib.rs"]
 mod selected_stdlib;
 
@@ -25,6 +27,7 @@ pub fn module() -> verum_vbc::VbcModule {
         }
         units.push(unit);
     }
+    checked_stdlib::check_pure_declarations(&mut units);
     let config = CodegenConfig::new("").with_target(TargetConfig::macos_aarch64());
     let inputs: verum_common::List<_> = units.iter().collect();
     let mut compiler = VbcCodegen::with_config(config);

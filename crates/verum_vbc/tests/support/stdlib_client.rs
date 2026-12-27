@@ -15,7 +15,7 @@ pub fn module(symbols: &str, client: &str) -> verum_vbc::VbcModule {
         .lines()
         .enumerate()
         .map(|(index, line)| {
-            let (path, names) = line.split_once(' ').unwrap();
+            let (path, names) = line.split_once(' ').unwrap_or((line, ""));
             selected_stdlib::source_unit(path, names, index)
         })
         .collect();

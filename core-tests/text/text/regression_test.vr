@@ -834,11 +834,28 @@ fn regression_y_case_roundtrip_mixed_ascii_greek() {
 
 @test
 fn regression_y_slice_on_multibyte_boundaries() {
-    // slice() copies its byte range via push_byte — the first pushed
-    // byte of "ω" (0xCF) is a mid-sequence state.
     let s = Text.from("ω+1");
     assert_eq(s.slice(0, 2), Text.from("ω"));
     assert_eq(s.slice(2, 4), Text.from("+1"));
+}
+
+fn slice_from_local_text() -> Text {
+    let mut source = Text.with_capacity(32);
+    source.push_str(&"abω\0🙂zz");
+    let part = source.slice(2, 9);
+    source.clear();
+    source.push_str(&"replacement");
+    part
+}
+
+@test
+fn regression_slice_owns_bytes_across_source_mutation_and_return() {
+    let mut part = slice_from_local_text();
+    assert_eq(part.len(), 7);
+    assert_eq(part.as_bytes()[2], 0_u8);
+    assert_eq(part, "ω\0🙂");
+    part.push_str(&"!");
+    assert_eq(part, "ω\0🙂!");
 }
 
 @test

@@ -1,6 +1,9 @@
 //! Text replacement must reach the borrowed Value slot, not its temporary register.
 #![cfg(feature = "codegen")]
 
+#[allow(dead_code)]
+#[path = "support/checked_stdlib.rs"]
+mod checked_stdlib;
 #[path = "support/selected_stdlib.rs"]
 mod selected_stdlib;
 
@@ -170,12 +173,21 @@ fn check_with_declarations(declarations: &str, body: &str, expected: &str) {
     let consumer = FastParser::new()
         .parse_module_str(&source, FileId::new(10000))
         .expect("fixture grammar");
-    static PROVIDERS: OnceLock<Vec<Module>> = OnceLock::new();
+    static PROVIDERS: OnceLock<List<Module>> = OnceLock::new();
     let providers = PROVIDERS.get_or_init(|| {
-        include_str!("fixtures/text_mutation.symbols").lines().enumerate().map(|(index, line)| {
-            let (path, symbols) = line.split_once(' ').unwrap_or((line, ""));
-            selected_stdlib::source_unit(path, symbols, index)
-        }).collect()
+        let mut units: List<_> = include_str!("fixtures/text_mutation.symbols")
+            .lines()
+            .enumerate()
+            .map(|(index, line)| {
+                let (path, symbols) = line.split_once(' ').unwrap_or((line, ""));
+                selected_stdlib::source_unit(path, symbols, index)
+            })
+            .collect();
+        checked_stdlib::check_pure_declarations_for_target(
+            &mut units,
+            verum_ast::cfg::TargetConfig::host(),
+        );
+        units
     });
     let inputs: List<_> = providers.iter().chain(std::iter::once(&consumer)).collect();
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new(""));

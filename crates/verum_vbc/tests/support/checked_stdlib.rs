@@ -22,6 +22,15 @@ pub(super) fn check_pure_declarations_for_target(
     let cfg = CfgEvaluator::with_config(target.clone());
     let mut registry = ModuleRegistry::new();
     let mut selected = List::new();
+    let arithmetic: verum_common::Set<_> = units.iter()
+        .filter(|unit| unit.items.iter().any(|item| matches!(&item.kind,
+            ItemKind::Module(m) if m.items.is_none() && m.name.as_str() == "core.intrinsics.arithmetic")))
+        .flat_map(|unit| unit.items.iter())
+        .filter_map(|item| match &item.kind {
+            ItemKind::Function(f) if supplies_purity(f) => Some(f.name.as_str()),
+            _ => None,
+        })
+        .collect();
     for (index, unit) in units.iter().enumerate() {
         let Some(owner) = unit.items.iter().find_map(|item| match &item.kind {
             ItemKind::Module(m) if m.items.is_none() => Some(m.name.as_str()),
@@ -35,6 +44,7 @@ pub(super) fn check_pure_declarations_for_target(
             "core.base.protocols" => &["Clone"],
             "core.base.result" => &["Result"],
             "core.base.maybe" => &["Maybe"],
+            "core.base.primitives" | "core.intrinsics.arithmetic" => &[],
             "core.text.text" => &["Text"],
             "core.intrinsics.runtime.text" => &[],
             "core.collections.list" => &["List"],
@@ -75,6 +85,22 @@ pub(super) fn check_pure_declarations_for_target(
                         !decl.items.is_empty()
                     }
                     ItemKind::Mount(m) => {
+                        // Selected UInt64 methods call checked operations imported
+                        // together. Check only the actual selected suppliers.
+                        if owner == "core.base.primitives" {
+                            if let MountTreeKind::Nested { prefix, trees } = &mut m.tree.kind {
+                                if prefix.last_segment_name() == "arithmetic" {
+                                    trees.retain(|child| matches!(&child.kind,
+                                        MountTreeKind::Path(path) if arithmetic.contains(&path.last_segment_name())));
+                                    return !trees.is_empty();
+                                }
+                            }
+                            return false;
+                        }
+                        if owner == "core.intrinsics.arithmetic" {
+                            return matches!(&m.tree.kind,
+                                MountTreeKind::Path(path) if path.last_segment_name() == "Maybe");
+                        }
                         // [T].is_empty calls [T].len, whose pure body uses
                         // the slice_len intrinsic from the selected memory unit.
                         if owner == "core.collections.slice" {
@@ -132,7 +158,7 @@ pub(super) fn check_pure_declarations_for_target(
                     .expect("prelude protocol import");
                 projection.items.extend(header.items);
             }
-            if matches!(owner, "core.text.text" | "core.collections.list") {
+            if matches!(owner, "core.text.text" | "core.collections.list" | "core.base.primitives") {
                 let has_maybe_module = units.iter().any(|candidate| {
                     candidate.items.iter().any(|item| matches!(&item.kind,
                         ItemKind::Module(m) if m.items.is_none() && m.name.as_str() == "core.base.maybe"))
