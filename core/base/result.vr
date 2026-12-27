@@ -510,7 +510,7 @@ implement<T: Default, E> Default for Result<T, E> {
 
 /// An error whose message supplies both its display text and its equality comparison.
 public type Error is {
-    message: Text,
+    public message: Text,
 };
 
 implement Error {
@@ -838,11 +838,11 @@ public type Exit<E, A> is
 /// The constructors take a message and leave the backtrace empty.
 public type DefectInfo is {
     /// Description of the defect.
-    message: Text,
+    public message: Text,
     /// Optional location where defect occurred.
-    location: Maybe<Text>,
+    public location: Maybe<Text>,
     /// Optional stack trace.
-    backtrace: Maybe<Text>,
+    public backtrace: Maybe<Text>,
 };
 
 implement<E, A> Exit<E, A> {

@@ -39,11 +39,11 @@ public type RetryBackoff is
     /// No delay between retries.
     | None
     /// Constant delay between retries.
-    | Linear { delay_ms: Int }
+    | Linear { public delay_ms: Int }
     /// Exponential backoff: delay doubles each attempt.
-    | Exponential { initial_ms: Int, max_ms: Int, multiplier: Float }
+    | Exponential { public initial_ms: Int, public max_ms: Int, public multiplier: Float }
     /// Exponential with random jitter to prevent thundering herd.
-    | ExponentialJitter { initial_ms: Int, max_ms: Int, multiplier: Float, jitter_factor: Float }
+    | ExponentialJitter { public initial_ms: Int, public max_ms: Int, public multiplier: Float, public jitter_factor: Float }
     /// Convenience alias for `Linear { delay_ms: 0 }` — no wait between
     /// attempts.  Mirror of the `retry_immediate` free function.
     | Immediate
@@ -51,7 +51,7 @@ public type RetryBackoff is
     /// (e.g. Python's `tenacity`).  Equivalent to `ExponentialJitter`
     /// with `multiplier = 2.0` and `jitter_factor` derived from the
     /// `max_ms` cap.
-    | Jittered { base_ms: Int, max_ms: Int };
+    | Jittered { public base_ms: Int, public max_ms: Int };
 
 implement RetryBackoff {
     /// Calculate delay for the given attempt number (0-indexed).
@@ -88,11 +88,11 @@ implement RetryBackoff {
 /// Configuration for retry behavior.
 public type RetryOptions<E> is {
     /// Maximum number of attempts (including initial attempt).
-    max_attempts: Int,
+    public max_attempts: Int,
     /// Backoff strategy between attempts.
-    strategy: RetryBackoff,
+    public strategy: RetryBackoff,
     /// Predicate to determine if error is retryable.
-    should_retry: fn(&E) -> Bool,
+    public should_retry: fn(&E) -> Bool,
 };
 
 implement<E> RetryOptions<E> {
