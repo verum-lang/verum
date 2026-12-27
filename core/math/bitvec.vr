@@ -50,8 +50,8 @@ module core.math.bitvec;
 /// A fixed-width bit-vector. `width` is in [1, 64]; bits beyond
 /// the width must be zero (enforced by smart constructors).
 public type BitVec is {
-    bits: Int,
-    width: Int{>= 1, <= 64},
+    public bits: Int,
+    public width: Int{>= 1, <= 64},
 };
 
 // =============================================================================

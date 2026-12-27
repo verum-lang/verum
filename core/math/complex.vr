@@ -48,9 +48,9 @@ mount core.math.algebra.{Semiring, Ring, CommutativeRing, IntegralDomain, Field,
 /// Represents a complex number `re + im * i` where `i` is the imaginary unit.
 public type Complex<T> is {
     /// Real part.
-    re: T,
+    public re: T,
     /// Imaginary part.
-    im: T,
+    public im: T,
 };
 
 implement<T> Complex<T> {
