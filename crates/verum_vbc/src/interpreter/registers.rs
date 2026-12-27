@@ -204,6 +204,32 @@ impl RegisterFile {
         self.direct_access
     }
 
+    /// Account for complete, non-overlapping lifetimes immediately above the
+    /// current frame. A checked scalar region supplies one increment per push,
+    /// pop and typed retirement. No references, external addresses or pending
+    /// observers may cross these calls. Leave generation rollover (including
+    /// per-slot and global epochs), growth and paged storage to normal dispatch.
+    #[inline]
+    pub(super) fn try_retire_scalar_frames(&mut self, base: u32, increments: &[u16]) -> bool {
+        if !self.direct_access() || base as usize != self.top {
+            return false;
+        }
+        let end = self.top + increments.len();
+        if end > self.registers.len().min(MAX_SIZE) {
+            return false;
+        }
+        let generations = &mut self.slot_generations[self.top..end];
+        if generations.iter().zip(increments).any(|(&gen_id, &delta)| {
+            gen_id > GEN_MAX - u32::from(delta)
+        }) {
+            return false;
+        }
+        for (generation, &delta) in generations.iter_mut().zip(increments) {
+            *generation += u32::from(delta);
+        }
+        true
+    }
+
     /// Seed a direct call in already allocated, contiguous storage. Return
     /// false without changing the file if ordinary per-slot access is needed.
     #[inline]

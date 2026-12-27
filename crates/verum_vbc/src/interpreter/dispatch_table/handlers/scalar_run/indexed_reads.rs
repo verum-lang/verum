@@ -2,7 +2,7 @@
 //! (not registers) within a single straight-line entry. A branch to the middle
 //! starts with its own PC and its actual inputs, never a predecessor's values.
 use super::super::{cbgr_helpers, list_storage::DirectList, memory_collections::direct_record};
-use super::{InterpreterState, POLL_MASK, arithmetic, inline_int_i64};
+use super::{InterpreterState, POLL_MASK, arithmetic, float_region::Continuation, inline_int_i64};
 use crate::{
     bytecode::decode_instruction,
     copy_plan::{self, CopyNode},
@@ -12,7 +12,7 @@ use crate::{
     types::{TypeId, TypeRef},
     value::{MAX_SMALL_INT, MIN_SMALL_INT, Value},
 };
-use verum_common::{List, Maybe};
+use verum_common::{Heap, List, Maybe};
 
 const STEPS: usize = 32;
 const VALUES: usize = 2 * STEPS;
@@ -82,6 +82,7 @@ struct Plan {
     integer_reads: u64,
     steps: u8,
     resume: u32,
+    continuation: Maybe<Heap<Continuation>>,
 }
 
 impl Plan {
@@ -288,6 +289,7 @@ fn prepare(code: &[u8], start: usize, slots: u16) -> Maybe<Plan> {
         return None;
     }
     plan.resume = pc.try_into().ok()?;
+    plan.continuation = Continuation::link(code, pc, slots, &mut plan.outputs);
     Some(plan)
 }
 
@@ -334,6 +336,7 @@ fn execute(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) ->
     let id = frame.function;
     if !frame.parameter_convention_checked
         || frame.operand_end != u32::MAX
+        || prefix >= super::WIDTH
         || state.config.count_instructions
         || state.config.typed_copy_limits.max_work == 0
         || state.task_may_suspend
@@ -380,11 +383,30 @@ fn execute(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) ->
     plan.evaluate(state, &mut values)?;
     // No live storage borrows or fallible operations remain. In this mode
     // plain register writes have no observer, generation change, or AD hook.
+    let mut unlink = false;
+    if let Some(edge) = plan.continuation.as_deref()
+        && let Some(after) = end.checked_add(edge.steps())
+        && count & !POLL_MASK == after & !POLL_MASK
+        && (state.config.max_instructions == 0 || after <= state.config.max_instructions)
+    {
+        if let Some(resume) = edge.finish(&mut state.registers, base, &values, &plan.outputs) {
+            state.global_instruction_count = after;
+            state.set_pc(resume);
+            return Some(());
+        }
+        // A non-scalar or NaN consumer gets ordinary dispatch at its
+        // original entry. Do not keep retrying a failed speculative edge.
+        // A short budget or a poll above never invalidates a valid edge.
+        unlink = true;
+    }
     // Publish every final slot, including scratch registers read by successors.
     for &(dst, value) in &plan.outputs {
         state.registers.set(base, dst, values[value as usize]);
     }
     let resume = plan.resume;
+    if unlink && let Some((_, _, Some(entry))) = &mut state.transient.indexed_reads.sites[slot] {
+        entry.continuation = None;
+    }
     state.global_instruction_count = end;
     state.set_pc(resume);
     Some(())

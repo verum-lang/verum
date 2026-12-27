@@ -90,21 +90,24 @@ impl Sites {
         caller: FunctionId,
         operand_pc: u16,
     ) -> bool {
+        Self::plain_body(state, caller, operand_pc).is_some()
+    }
+
+    #[inline]
+    pub(super) fn plain_body(
+        state: &InterpreterState,
+        caller: FunctionId,
+        operand_pc: u16,
+    ) -> Maybe<Body> {
         let sites = &state.direct_calls;
-        sites.owner.as_ptr() == Arc::as_ptr(&state.module)
-            && !crate::interpreter::env_flags::is_set(
-                crate::interpreter::env_flags::Flag::TraceCalls,
-            )
-            && sites
-                .lookup(Site {
-                    caller,
-                    pc: u32::from(operand_pc),
-                    limit: u32::MAX,
-                })
-                .is_some_and(|body| {
-                    state.intercept_verdicts.get(body.target.0 as usize)
-                        == Some(&super::calls::IV_NONE)
-                })
+        if sites.owner.as_ptr() != Arc::as_ptr(&state.module)
+            || crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceCalls)
+        {
+            return None;
+        }
+        let body = sites.lookup(Site { caller, pc: u32::from(operand_pc), limit: u32::MAX })?;
+        (state.intercept_verdicts.get(body.target.0 as usize)
+            == Some(&super::calls::IV_NONE)).then_some(body)
     }
 
     pub(super) fn remember(&mut self, module: &VbcModule, site: Site, body: Body) {

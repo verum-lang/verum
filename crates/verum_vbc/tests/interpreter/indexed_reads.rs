@@ -168,6 +168,227 @@ fn refused(state: &mut InterpreterState) {
     assert_slots(state, &initial);
 }
 
+fn joined_reads() -> List<I> {
+    use crate::instruction::BinaryFloatOp::*;
+    let mut ops = code();
+    ops.pop();
+    let expr = |op, dst, a, b| I::BinaryF {
+        op,
+        dst: Reg(dst),
+        a: Reg(a),
+        b: Reg(b),
+    };
+    let retire = |src| I::DropTyped {
+        src: Reg(src),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+    };
+    ops.extend([
+        expr(Mul, 10, 10, 11),
+        expr(Sub, 14, 10, 12),
+        expr(Add, 15, 13, 17),
+        expr(Div, 15, 15, 14),
+        I::Mov {
+            dst: Reg(18),
+            src: Reg(15),
+        },
+        retire(11),
+        retire(11),
+        retire(13),
+        I::Jmp { offset: 2 },
+        I::LoadI {
+            dst: Reg(19),
+            value: 77,
+        },
+        I::Ret { value: Reg(18) },
+    ]);
+    ops
+}
+
+fn compare_joined(
+    actual: &mut InterpreterState,
+    ordinary_state: &mut InterpreterState,
+    count: u64,
+    limit: u64,
+    input: Value,
+    steps: u64,
+) {
+    for state in [&mut *actual, &mut *ordinary_state] {
+        state.set_pc(0);
+        state.global_instruction_count = count;
+        state.config.max_instructions = limit;
+        state.set_reg(Reg(17), input);
+    }
+    for _ in 0..steps {
+        ordinary(ordinary_state).unwrap();
+    }
+    let image = actual.module.clone();
+    assert!(super::super::run(actual, &image.bytecode, 0));
+    assert_eq!(actual.pc(), ordinary_state.pc());
+    assert_eq!(actual.global_instruction_count, count + (steps - 1));
+    for r in 0..SLOTS {
+        // The list owners in the two interpreter heaps have different addresses.
+        if r >= 2 {
+            assert_eq!(
+                actual.get_reg(Reg(r)).bits(),
+                ordinary_state.get_reg(Reg(r)).bits(),
+                "r{r}"
+            );
+        }
+        assert_eq!(
+            actual.registers.get_generation_epoch(u32::from(r)),
+            ordinary_state.registers.get_generation_epoch(u32::from(r)),
+            "retirement of r{r}"
+        );
+    }
+}
+
+#[test]
+fn read_results_feed_only_affordable_float_steps_preserving_every_retirement() {
+    let sequence = joined_reads();
+    let mut vm = frame(&sequence);
+    let mut reference = frame(&sequence);
+    let input = Value::from_f64(0.5);
+    let mut compare = |count, limit, steps| {
+        compare_joined(
+            &mut vm.state,
+            &mut reference.state,
+            count,
+            limit,
+            input,
+            steps,
+        )
+    };
+    for limit in 24..33 {
+        compare(1, limit, 24);
+    }
+    compare(224, 0, 24);
+    compare(u64::MAX - 23, 0, 24);
+    compare(223, 255, 33);
+    compare(1, 33, 33);
+    assert_eq!(vm.state.get_reg(Reg(18)).as_f64(), 20.5 / 254.);
+}
+
+#[test]
+fn failed_float_operand_exits_at_first_float_without_writing_or_retiring_any_suffix() {
+    let sequence = joined_reads();
+    for input in [
+        Value::from_i64(9),
+        Value::from_f64(f64::NAN),
+        Value::cbgr_regref(10, 0, false),
+    ] {
+        let mut vm = frame(&sequence);
+        let mut reference = frame(&sequence);
+        let s = &mut vm.state;
+        let r = &mut reference.state;
+        compare_joined(s, r, 1, 0, Value::from_f64(0.5), 33);
+        compare_joined(s, r, 1, 0, input, 24);
+        assert_eq!(s.get_reg(Reg(10)).as_f64(), 12.);
+        assert_eq!(s.get_reg(Reg(11)).as_f64(), 22.);
+        // A failed value guard only removes the continuation hint. The
+        // read plan stays warm, even after the input changes back.
+        compare_joined(s, r, 1, 0, Value::from_f64(0.5), 24);
+    }
+}
+
+#[test]
+fn a_live_float_reference_observes_the_write_after_the_indexed_exit() {
+    use crate::interpreter::dispatch_table::dispatch_loop_table;
+
+    let sequence = joined_reads();
+    let mut vm = frame(&sequence);
+    let mut reference = frame(&sequence);
+    let (s, r) = (&mut vm.state, &mut reference.state);
+    compare_joined(s, r, 1, 0, Value::from_f64(0.5), 33);
+    let generation = s.registers.get_generation(10);
+    assert_eq!(generation, r.registers.get_generation(10));
+    let alias = Value::cbgr_regref(10, generation, false);
+    compare_joined(s, r, 1, 0, alias, 24);
+    assert_eq!(s.get_reg(Reg(10)).as_f64(), 12.);
+    assert_eq!(s.registers.get_generation(10), generation);
+
+    // The reference remains live. MulF writes 12 * 22 into r10 before AddF
+    // dereferences r17. A snapshot at either entry would read a different value.
+    // Hand the manually stepped prefix back to the ordinary dispatch loop.
+    s.transient.leave(false);
+    r.transient.leave(false);
+    r.global_instruction_count = 24;
+    r.config.count_instructions = true;
+    let expected = dispatch_loop_table(r).unwrap();
+    let actual = dispatch_loop_table(s).unwrap();
+    assert_eq!(expected.as_f64(), (20. + 12. * 22.) / 254.);
+    assert_eq!(actual.bits(), expected.bits());
+    assert_eq!(s.global_instruction_count, 34);
+    assert_eq!(s.global_instruction_count, r.global_instruction_count);
+}
+
+#[test]
+fn a_direct_callback_ends_the_read_region_before_its_original_opcode() {
+    let mut sequence = joined_reads();
+    sequence.insert(
+        24,
+        I::Call {
+            dst: Reg(17),
+            func_id: ID.0,
+            args: crate::instruction::RegRange::new(Reg(0), 0),
+        },
+    );
+    let mut vm = frame(&sequence);
+    let s = &mut vm.state;
+    s.turn_yielded = true;
+    refused(s);
+    s.turn_yielded = false;
+    s.task_may_suspend = true;
+    refused(s);
+    s.task_may_suspend = false;
+    s.set_reg(Reg(17), Value::from_f64(0.5));
+    compare(s, 24);
+    assert_eq!(s.call_stack.depth(), 1);
+    let mut pc = s.pc() as usize;
+    assert!(matches!(
+        decode_instruction(&s.module.bytecode, &mut pc),
+        Ok(I::Call { .. })
+    ));
+}
+
+#[test]
+fn a_join_needs_a_value_edge_and_cannot_skip_an_intervening_store() {
+    let linked = |seq: &[I]| {
+        let mut bytes = Default::default();
+        encode_instructions_with_fixup(seq, &mut bytes);
+        prepare(&bytes, 0, SLOTS).unwrap().continuation.is_some()
+    };
+    let mut sequence = joined_reads();
+    assert!(linked(&sequence));
+    sequence.insert(
+        24,
+        I::SetE {
+            arr: Reg(0),
+            idx: Reg(2),
+            value: Reg(10),
+        },
+    );
+    assert!(!linked(&sequence));
+    sequence.remove(24);
+    for step in &mut sequence.as_mut_slice()[24..28] {
+        let I::BinaryF { a, b, .. } = step else {
+            unreachable!()
+        };
+        *a = Reg(16);
+        *b = Reg(17);
+    }
+    assert!(!linked(&sequence));
+    let mut vm = frame(&joined_reads());
+    let s = &mut vm.state;
+    s.grad_recording = true;
+    refused(s);
+    s.grad_recording = false;
+    s.config.count_instructions = true;
+    refused(s);
+    s.config.count_instructions = false;
+    s.config.typed_copy_limits.max_work = 0;
+    refused(s);
+}
+
 #[test]
 fn region_shares_addresses_and_live_lists_and_preserves_scratch_slots() {
     let mut vm = frame(&code());

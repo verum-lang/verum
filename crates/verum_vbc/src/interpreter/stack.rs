@@ -169,6 +169,11 @@ impl CallStack {
         }
     }
 
+    #[inline]
+    pub(super) fn can_push(&self) -> bool {
+        self.frames.len() < self.max_depth
+    }
+
     /// Pushes a new call frame.
     ///
     /// Returns the register base for the new frame.
@@ -179,7 +184,7 @@ impl CallStack {
         return_pc: u32,
         return_reg: Reg,
     ) -> InterpreterResult<u32> {
-        if self.frames.len() >= self.max_depth {
+        if !self.can_push() {
             return Err(InterpreterError::StackOverflow {
                 depth: self.frames.len(),
                 max_depth: self.max_depth,

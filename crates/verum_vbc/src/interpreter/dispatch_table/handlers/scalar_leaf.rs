@@ -19,6 +19,8 @@ use crate::{
 };
 use verum_common::{List, Maybe};
 
+mod region;
+
 const SLOTS: usize = 8;
 const MAX_STEPS: usize = 16;
 const MAX_BYTES: usize = 96;
@@ -64,6 +66,7 @@ struct Plan {
 pub(in crate::interpreter) struct Cache {
     index: List<u16>,
     plans: List<Plan>,
+    regions: region::Cache,
 }
 
 impl Cache {
@@ -375,12 +378,11 @@ pub(in super::super) fn run(state: &mut InterpreterState, id: FunctionId) -> boo
         || frame.function != id
         || frame.operand_end != u32::MAX
         || frame.pc != 0
-        || frame.reg_count as usize > SLOTS
     {
         return false;
     }
     let Some(key) = state.transient.leaves.lookup(&state.module, id) else {
-        return false;
+        return region::run(state, id);
     };
     let plan = &state.transient.leaves.plans[key];
     if plan.slots != frame.reg_count {

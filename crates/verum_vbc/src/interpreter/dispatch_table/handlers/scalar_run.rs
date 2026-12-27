@@ -18,7 +18,7 @@ pub(in crate::interpreter) use float_region::Cache as FloatCache;
 pub(in crate::interpreter) use indexed_reads::Cache as ReadCache;
 
 #[inline(always)]
-fn arithmetic(op: Opcode, a: i64, b: i64) -> Maybe<i64> {
+pub(super) fn arithmetic(op: Opcode, a: i64, b: i64) -> Maybe<i64> {
     Some(match op {
         Opcode::AddI => a.wrapping_add(b),
         Opcode::SubI => a.wrapping_sub(b),

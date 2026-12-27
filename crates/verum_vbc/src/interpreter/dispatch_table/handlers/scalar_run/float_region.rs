@@ -2,7 +2,11 @@
 //! register address or dynamic witness lives beyond one execution. The
 //! enclosing scalar window still owns all ordinary and failed-guard paths.
 use super::{InterpreterState, Opcode, POLL_MASK, Reg, TypeId, TypeRef, Value, cbgr, float_arith};
-use crate::{instruction::ExtendedSubOpcode, interpreter::transient, module::FunctionId};
+use crate::{
+    instruction::ExtendedSubOpcode,
+    interpreter::{RegisterFile, transient},
+    module::FunctionId,
+};
 use smallvec::SmallVec;
 use verum_common::{Heap, List, Maybe};
 
@@ -49,6 +53,32 @@ impl Plan {
             self.inputs.push(Reg(reg.into()));
         }
         Some(*slot)
+    }
+
+    // The first half contains the validated entry's input versions. Use the
+    // same rounded operations both after dispatch and after a preceding read.
+    #[inline]
+    fn evaluate(&self, values: &mut [Value; 2 * STEPS]) -> Maybe<()> {
+        for (i, step) in self.operations.iter().enumerate() {
+            values[STEPS + i] = float_arith::direct_binary(
+                step.op,
+                values[usize::from(step.lhs)],
+                values[usize::from(step.rhs)],
+            )?;
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn publish(&self, registers: &mut RegisterFile, base: u32, values: &[Value; 2 * STEPS]) {
+        // Every scratch slot remains observable on exit. Retirements keep
+        // their multiplicity and generation order.
+        for &(reg, id) in &self.outputs {
+            registers.set(base, reg, values[usize::from(id)]);
+        }
+        for &reg in &self.drops {
+            cbgr::retire_register(registers, base, reg);
+        }
     }
 }
 
@@ -136,6 +166,85 @@ fn prepare(code: &[u8], mut pc: usize, slots: u16) -> Maybe<Plan> {
     Some(plan)
 }
 
+/// Optional edge from an indexed read. No register snapshot or borrowed list
+/// survives the edge. The entry map is by value number, not by physical slot.
+pub(super) struct Continuation {
+    plan: Plan,
+    inputs: [u8; STEPS],
+    retained: usize,
+}
+
+impl Continuation {
+    #[cold]
+    pub(super) fn link(
+        code: &[u8],
+        pc: usize,
+        slots: u16,
+        outputs: &mut [(Reg, u8)],
+    ) -> Maybe<Heap<Self>> {
+        if !matches!(
+            code.get(pc).and_then(|&b| Opcode::from_byte(b)),
+            Some(Opcode::AddF | Opcode::SubF | Opcode::MulF | Opcode::DivF)
+        ) || !candidate(code, pc)
+        {
+            return None;
+        }
+        let plan = prepare(code, pc, slots)?;
+        let mut inputs = [EMPTY; STEPS];
+        for (source, reg) in inputs.iter_mut().zip(&plan.inputs) {
+            if let Some((_, id)) = outputs.iter().find(|(dst, _)| dst == reg) {
+                *source = *id;
+            }
+        }
+        if inputs.iter().all(|&id| id == EMPTY) {
+            return None;
+        }
+        // Prefix destinations are distinct. Partition once: a side exit
+        // publishes all of them, a completed suffix needs just the front.
+        let mut retained = 0;
+        for i in 0..outputs.len() {
+            let dst = outputs[i].0;
+            if !plan.outputs.iter().any(|(r, _)| *r == dst) && !plan.drops.contains(&dst) {
+                outputs.swap(retained, i);
+                retained += 1;
+            }
+        }
+        Some(Heap::new(Self {
+            plan,
+            inputs,
+            retained,
+        }))
+    }
+
+    pub(super) fn steps(&self) -> u64 {
+        u64::from(self.plan.steps)
+    }
+
+    // Keep this scratch array and all suffix work off the common no-edge path.
+    #[inline(never)]
+    pub(super) fn finish(
+        &self,
+        registers: &mut RegisterFile,
+        base: u32,
+        earlier: &[Value],
+        outputs: &[(Reg, u8)],
+    ) -> Maybe<u32> {
+        let mut values = [Value::unit(); 2 * STEPS];
+        for (i, &reg) in self.plan.inputs.iter().enumerate() {
+            values[i] = match self.inputs[i] {
+                EMPTY => registers.get(base, reg),
+                index => earlier[usize::from(index)],
+            };
+        }
+        self.plan.evaluate(&mut values)?;
+        for &(dst, id) in &outputs[..self.retained] {
+            registers.set(base, dst, earlier[usize::from(id)]);
+        }
+        self.plan.publish(registers, base, &values);
+        Some(self.plan.resume)
+    }
+}
+
 struct Site {
     function: FunctionId,
     pc: usize,
@@ -221,21 +330,8 @@ fn execute(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) ->
     for (v, &src) in values.iter_mut().zip(&plan.inputs) {
         *v = state.registers.get(base, src);
     }
-    for (i, step) in plan.operations.iter().enumerate() {
-        values[STEPS + i] = float_arith::direct_binary(
-            step.op,
-            values[usize::from(step.lhs)],
-            values[usize::from(step.rhs)],
-        )?;
-    }
-    // All final registers, even scratch slots, are observable to successors.
-    // Retirements remain in program order, including repeated generations.
-    for &(reg, id) in &plan.outputs {
-        state.registers.set(base, reg, values[usize::from(id)]);
-    }
-    for &reg in &plan.drops {
-        cbgr::retire_register(&mut state.registers, base, reg);
-    }
+    plan.evaluate(&mut values)?;
+    plan.publish(&mut state.registers, base, &values);
     let resume = plan.resume;
     state.global_instruction_count = end;
     state.set_pc(resume);
