@@ -256,19 +256,19 @@ public context BuildAssets {
 /// Asset metadata
 public type AssetMetadata is {
     /// File size in bytes
-    size: UInt64,
+    public size: UInt64,
 
     /// Modification timestamp (Unix epoch nanoseconds)
-    modified_ns: UInt64,
+    public modified_ns: UInt64,
 
     /// Whether this is a directory
-    is_directory: Bool,
+    public is_directory: Bool,
 
     /// Whether this is a regular file
-    is_file: Bool,
+    public is_file: Bool,
 
     /// Whether this is a symbolic link
-    is_symlink: Bool,
+    public is_symlink: Bool,
 };
 
 // =============================================================================
@@ -1070,17 +1070,17 @@ public type DiagnosticSeverity is
 
 /// MetaSpan with label for diagnostics
 public type SpanLabel is {
-    span: MetaSpan,
-    label: Text,
-    is_primary: Bool,
+    public span: MetaSpan,
+    public label: Text,
+    public is_primary: Bool,
 };
 
 /// Diagnostic suggestion
 public type Suggestion is {
-    kind: SuggestionKind,
-    message: Text,
-    span: Maybe<MetaSpan>,
-    replacement: Maybe<Text>,
+    public kind: SuggestionKind,
+    public message: Text,
+    public span: Maybe<MetaSpan>,
+    public replacement: Maybe<Text>,
 };
 
 /// Suggestion kind
@@ -1424,16 +1424,16 @@ public context MacroState {
 /// Cache statistics for debugging
 public type CacheStats is {
     /// Number of entries in cache
-    entry_count: Int,
+    public entry_count: Int,
 
     /// Number of cache hits
-    hits: Int,
+    public hits: Int,
 
     /// Number of cache misses
-    misses: Int,
+    public misses: Int,
 
     /// Approximate memory usage in bytes
-    memory_bytes: Int,
+    public memory_bytes: Int,
 };
 
 // =============================================================================
@@ -1595,58 +1595,58 @@ public context CodeSearch {
 /// Result of a function search
 public type FunctionSearchResult is {
     /// Fully qualified function name
-    name: Text,
+    public name: Text,
 
     /// Module containing the function
-    module: Text,
+    public module: Text,
 
     /// Function visibility
-    is_public: Bool,
+    public is_public: Bool,
 
     /// Source location
-    span: MetaSpan,
+    public span: MetaSpan,
 
     /// Attributes on the function
-    attributes: List<Attribute>,
+    public attributes: List<Attribute>,
 
     /// Function signature as text
-    signature: Text,
+    public signature: Text,
 };
 
 /// Result of a type search
 public type TypeSearchResult is {
     /// Fully qualified type name
-    name: Text,
+    public name: Text,
 
     /// Module containing the type
-    module: Text,
+    public module: Text,
 
     /// Type visibility
-    is_public: Bool,
+    public is_public: Bool,
 
     /// Source location
-    span: MetaSpan,
+    public span: MetaSpan,
 
     /// Attributes on the type
-    attributes: List<Attribute>,
+    public attributes: List<Attribute>,
 
     /// Type kind (struct, enum, protocol, etc.)
-    kind: TypeKind,
+    public kind: TypeKind,
 };
 
 /// Information about a code usage
 public type UsageInfo is {
     /// Location of the usage
-    span: MetaSpan,
+    public span: MetaSpan,
 
     /// Module containing the usage
-    module: Text,
+    public module: Text,
 
     /// Function containing the usage (if any)
-    containing_function: Maybe<Text>,
+    public containing_function: Maybe<Text>,
 
     /// Context of the usage (call, type annotation, etc.)
-    context: UsageContext,
+    public context: UsageContext,
 };
 
 /// Context in which a symbol is used
@@ -1661,28 +1661,28 @@ public type UsageContext is
 /// Result of pattern matching search
 public type PatternMatch is {
     /// Location of the match
-    span: MetaSpan,
+    public span: MetaSpan,
 
     /// Captured variables
-    captures: Map<Text, TokenStream>,
+    public captures: Map<Text, TokenStream>,
 
     /// Module containing the match
-    module: Text,
+    public module: Text,
 };
 
 /// Information about an item (function, type, const, etc.)
 public type ItemInfo is {
     /// Item name
-    name: Text,
+    public name: Text,
 
     /// Item kind
-    kind: ItemKind,
+    public kind: ItemKind,
 
     /// Source location
-    span: MetaSpan,
+    public span: MetaSpan,
 
     /// Documentation
-    doc: Maybe<Text>,
+    public doc: Maybe<Text>,
 };
 
 /// Kind of item
@@ -1835,16 +1835,16 @@ public context ProjectInfo {
 /// Dependency information
 public type DependencyInfo is {
     /// Dependency name
-    name: Text,
+    public name: Text,
 
     /// Version requirement
-    version: Text,
+    public version: Text,
 
     /// Whether it's optional
-    is_optional: Bool,
+    public is_optional: Bool,
 
     /// Enabled features
-    features: List<Text>,
+    public features: List<Text>,
 };
 
 // =============================================================================
@@ -1943,13 +1943,13 @@ public context SourceMap {
 /// Mapping between generated and source spans
 public type SpanMapping is {
     /// MetaSpan in generated code
-    generated: MetaSpan,
+    public generated: MetaSpan,
 
     /// MetaSpan in source (meta function)
-    source: MetaSpan,
+    public source: MetaSpan,
 
     /// Name of generator scope
-    scope: Text,
+    public scope: Text,
 };
 
 // =============================================================================
@@ -2356,8 +2356,8 @@ public context MetaBench {
 
 /// Benchmark timer handle
 public type BenchTimer is {
-    name: Text,
-    start_ns: UInt64,
+    public name: Text,
+    public start_ns: UInt64,
 };
 
 implement BenchTimer {
@@ -2371,34 +2371,34 @@ implement BenchTimer {
 /// Benchmark result
 public type BenchResult is {
     /// Benchmark name
-    name: Text,
+    public name: Text,
 
     /// Duration in nanoseconds
-    duration_ns: UInt64,
+    public duration_ns: UInt64,
 
     /// Optional context
-    context: Maybe<Text>,
+    public context: Maybe<Text>,
 
     /// Memory used (if tracked)
-    memory_bytes: Maybe<UInt64>,
+    public memory_bytes: Maybe<UInt64>,
 };
 
 /// Benchmark statistics
 public type BenchStats is {
     /// Number of samples
-    count: UInt64,
+    public count: UInt64,
 
     /// Total time in nanoseconds
-    total_ns: UInt64,
+    public total_ns: UInt64,
 
     /// Average time in nanoseconds
-    avg_ns: UInt64,
+    public avg_ns: UInt64,
 
     /// Minimum time
-    min_ns: UInt64,
+    public min_ns: UInt64,
 
     /// Maximum time
-    max_ns: UInt64,
+    public max_ns: UInt64,
 };
 
 // =============================================================================
@@ -2428,16 +2428,16 @@ public type BenchStats is {
 /// ```
 public type StageRecord is {
     /// The stage level at which this record was created
-    stage_level: UInt32,
+    public stage_level: UInt32,
 
     /// Source location where generation occurred
-    source_span: MetaSpan,
+    public source_span: MetaSpan,
 
     /// Name of the generating function
-    generator_name: Text,
+    public generator_name: Text,
 
     /// Timestamp in nanoseconds when this stage was executed
-    timestamp_ns: UInt64,
+    public timestamp_ns: UInt64,
 };
 
 /// Trace marker for debugging staged compilation
@@ -2467,16 +2467,16 @@ public type StageRecord is {
 /// ```
 public type TraceMarker is {
     /// Unique identifier for this marker
-    id: UInt64,
+    public id: UInt64,
 
     /// User-provided label for identification
-    label: Text,
+    public label: Text,
 
     /// Stage at which the marker was created
-    stage_level: UInt32,
+    public stage_level: UInt32,
 
     /// Timestamp in nanoseconds
-    timestamp_ns: UInt64,
+    public timestamp_ns: UInt64,
 };
 
 // =============================================================================
@@ -3152,7 +3152,7 @@ public context Hygiene {
 /// Can be converted to text for use in generated names.
 public type InvocationId is {
     /// Internal unique value
-    value: UInt64,
+    public value: UInt64,
 };
 
 implement InvocationId {
@@ -3549,16 +3549,16 @@ public type MetaBlock is ();
 /// Contains partial result along with any errors encountered.
 public type ParseResult<T> is {
     /// Parsed value (Maybe.None if parsing completely failed)
-    value: Maybe<T>,
+    public value: Maybe<T>,
 
     /// List of parse errors encountered
-    errors: List<MetaParseError>,
+    public errors: List<MetaParseError>,
 
     /// Recovered tokens that couldn't be parsed
-    remaining: TokenStream,
+    public remaining: TokenStream,
 
     /// Whether parsing completed successfully
-    success: Bool,
+    public success: Bool,
 };
 
 implement<T> ParseResult<T> {
@@ -3589,19 +3589,19 @@ implement<T> ParseResult<T> {
 /// Parse error information
 public type MetaParseError is {
     /// Error message
-    message: Text,
+    public message: Text,
 
     /// Error code
-    code: Maybe<Text>,
+    public code: Maybe<Text>,
 
     /// Location of error
-    span: MetaSpan,
+    public span: MetaSpan,
 
     /// Expected tokens/constructs
-    expected: List<Text>,
+    public expected: List<Text>,
 
     /// Found token/construct
-    found: Maybe<Text>,
+    public found: Maybe<Text>,
 };
 
 implement MetaParseError {
@@ -3637,22 +3637,22 @@ implement Debug for MetaParseError {
 /// Options for pretty printing
 public type FormatOptions is {
     /// Indentation width (spaces)
-    indent_width: Int,
+    public indent_width: Int,
 
     /// Maximum line width
-    max_width: Int,
+    public max_width: Int,
 
     /// Use tabs instead of spaces
-    use_tabs: Bool,
+    public use_tabs: Bool,
 
     /// Add trailing commas
-    trailing_commas: Bool,
+    public trailing_commas: Bool,
 
     /// Preserve blank lines
-    preserve_blank_lines: Bool,
+    public preserve_blank_lines: Bool,
 
     /// Single vs multi-line brace style
-    brace_style: BraceStyle,
+    public brace_style: BraceStyle,
 };
 
 implement FormatOptions {
