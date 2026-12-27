@@ -49,7 +49,7 @@ public type Quantity is
     | Zero
     | One
     | Many
-    | AtMost { n: Int{>= 0} };
+    | AtMost { public n: Int{>= 0} };
 
 /// Saturation threshold for AtMost. Beyond this, `add_quantity` and
 /// `mul_quantity` collapse to `Many` rather than computing a giant
@@ -245,12 +245,12 @@ public fn quantity_eq(a: Quantity, b: Quantity) -> Bool {
 // =============================================================================
 
 /// Observed usage count for a single binding.
-public type UsageCount is { runtime: Int{>= 0} };
+public type UsageCount is { public runtime: Int{>= 0} };
 
 /// A single usage-tracked binding and its declared quantity.
 public type TrackedBinding is {
-    name: Text,
-    declared: Quantity,
+    public name: Text,
+    public declared: Quantity,
 };
 
 /// An observation context: how many times each tracked binding has
@@ -259,7 +259,7 @@ public type TrackedBinding is {
 ///
 /// No `Display`/`Eq` impls: the map has no canonical entry order —
 /// compare through `usage_of`, render per-binding.
-public type UsageMap is { counts: Map<Text, Int> };
+public type UsageMap is { public counts: Map<Text, Int> };
 
 /// Empty observation context — no binding used yet.
 public fn usage_empty() -> UsageMap {
@@ -331,11 +331,11 @@ public fn merge_branches_max(a: &UsageMap, b: &UsageMap) -> UsageMap {
 /// times than its quantity allows.
 public type QttViolation is
     /// Used more times than allowed.
-    | OverUse { binding: Text, observed: Int, declared: Quantity }
+    | OverUse { public binding: Text, public observed: Int, public declared: Quantity }
     /// Linear binding used zero times (resource leak).
-    | UnderUse { binding: Text, declared: Quantity }
+    | UnderUse { public binding: Text, public declared: Quantity }
     /// Erased binding referenced at runtime.
-    | ErasedUsedAtRuntime { binding: Text };
+    | ErasedUsedAtRuntime { public binding: Text };
 
 /// Check a single binding against its observed usage. Normalises
 /// the declared quantity first so `AtMost(0)` collapses to the

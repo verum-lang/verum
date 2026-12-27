@@ -50,9 +50,9 @@ public type affine Kind is
     /// `Constraint` — the kind of typeclass constraints.
     | KConstraint
     /// `K₁ → K₂` — a type constructor's kind. Both children are immutable.
-    | KArrow { domain: Shared<Kind>, codomain: Shared<Kind> }
+    | KArrow { public domain: Shared<Kind>, public codomain: Shared<Kind> }
     /// `κ` — a kind variable, identified by name.
-    | KVar { name: Text };
+    | KVar { public name: Text };
 
 public fn k_type() -> Kind { Kind.KType }
 public fn k_constraint() -> Kind { Kind.KConstraint }
@@ -66,19 +66,19 @@ public fn k_var(name: Text) -> Kind { Kind.KVar { name } }
 /// for diagnostics goes through `Display`.
 public type KindError is
     /// Structural mismatch: the two kinds have incompatible heads.
-    | Mismatch { lhs: Kind, rhs: Kind }
+    | Mismatch { public lhs: Kind, public rhs: Kind }
     /// Occurs-check failure: binding `var ↦ in_kind` would build an
     /// infinite kind (`var` occurs free inside `in_kind`).
-    | OccursCheck { var: Text, in_kind: Kind }
+    | OccursCheck { public var: Text, public in_kind: Kind }
     /// A kind was applied to more arguments than its arrow spine has.
-    | OverApplication { kind: Kind, arg: Kind };
+    | OverApplication { public kind: Kind, public arg: Kind };
 
 // =============================================================================
 // 2. Substitution
 // =============================================================================
 
 /// A substitution from kind-variable names to their resolved kinds.
-public type KindSubst is { entries: Map<Text, Kind> };
+public type KindSubst is { public entries: Map<Text, Kind> };
 
 /// Empty substitution.
 public fn subst_empty() -> KindSubst {
@@ -244,8 +244,8 @@ fn bind_var(var_name: Text, k: &Kind) -> Result<KindSubst, KindError> {
 /// left after walking the arrow spine, plus the accumulated
 /// unifying substitution.
 public type KindApplication is {
-    result: Kind,
-    bindings: KindSubst,
+    public result: Kind,
+    public bindings: KindSubst,
 };
 
 /// Apply a kind to a list of argument kinds, walking the KArrow

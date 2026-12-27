@@ -60,8 +60,8 @@ public fn layer_mix_all(layers: List<Layer>) -> Layer {
 
 /// A stratified universe: a layer + a level (natural number).
 public type StratifiedUniverse is {
-    layer: Layer,
-    level: Int{>= 0},
+    public layer: Layer,
+    public level: Int{>= 0},
 };
 
 public fn stratified_fibrant(level: Int{>= 0}) -> StratifiedUniverse {
@@ -80,8 +80,8 @@ public fn universe_coerces_to(from: StratifiedUniverse, to: StratifiedUniverse) 
 /// Soundness gate: reject strict types in fibrant contexts.
 public type LayerVerdict is
     | LayerOk
-    | StrictInFibrant { universe: StratifiedUniverse }
-    | LevelMismatch { from_level: Int, to_level: Int };
+    | StrictInFibrant { public universe: StratifiedUniverse }
+    | LevelMismatch { public from_level: Int, public to_level: Int };
 
 public fn check_layer_flow(actual: StratifiedUniverse, expected: StratifiedUniverse) -> LayerVerdict {
     if actual.level != expected.level {

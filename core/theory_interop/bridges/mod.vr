@@ -86,11 +86,11 @@ public mount core.theory_interop.bridges.oc_dc_bridge;
 /// canonical value; the audit gate `verum audit --bridge-discharge`
 /// walks the registry uniformly.
 public type MoritaBridgePair is {
-    forward_framework: Text,
-    inverse_framework: Text,
-    verdict:           TranslationVerdict,
-    forward_markers:   Int,
-    inverse_markers:   Int,
+    public forward_framework: Text,
+    public inverse_framework: Text,
+    public verdict:           TranslationVerdict,
+    public forward_markers:   Int,
+    public inverse_markers:   Int,
 };
 
 /// True iff the bridge pair classifies as `Morita` — round-trip is
