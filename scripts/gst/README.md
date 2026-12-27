@@ -53,6 +53,8 @@ Select the corresponding label explicitly. T6156 identifies the closed-goal
 implementation at `d374d1a16` on the same host. Its executable hashes
 are specific to that build. Its native checker identity matches T6302,
 while its elaborator identity and the two file digests differ.
+T6157 identifies the bounded module producer at `c44e03429` on the same host.
+It shares T6156's native executable and needs its own source identity.
 The installed GST policy remains the default. Each binary must match
 the selected digest. T6295, T6297 and T6302 share a native binary and
 require different source executables.
@@ -73,6 +75,8 @@ python3 -B scripts/gst/check_replay.py "$GST" "$CANDIDATE/verum-source-replay" -
 | T6302 | verum-proof | `faa4aa7f202a7ba65bf00f0abdddd95ba1830ea695125318871ed7116f47937b` |
 | T6156 | verum-source-replay | `2b9a00991c67ef27bd31944fae3299dc2823326f1e6e99b9dbbb66e63b038b42` |
 | T6156 | verum-proof | `0c1c28414c9242119abd835d6b457adf521a791b8ab1976b845785f62b38738d` |
+| T6157 | verum-source-replay | `92eb94c5166fce55bddbc33e9c06a46097f083bf145c6853ba8e24ae41d0c0bd` |
+| T6157 | verum-proof | `0c1c28414c9242119abd835d6b457adf521a791b8ab1976b845785f62b38738d` |
 
 T6278 uses Verum `525be1b24ae0ee01680b28545d41c13ed08ef249`.
 T6295 was built from `14c895bcdcb8e5022434ec0ec063fff7979e676c` with
@@ -248,5 +252,45 @@ The candidate source supervisor requests 4 MiB. This exchange tests
 only the reviewed drafts, not adoption of the new envelope, durable
 storage or arbitrary larger replies. Require separate review of the
 consumer decoder, release artifacts and fixture identity changes before
-updating the GST pin. Independent AST extraction, import and axiom closure,
-source alignment and authenticated provenance remain open under T6156.
+updating the GST pin. The producer still owns AST extraction. General package import
+resolution, external axiom accounting, authenticated provenance and
+adoption of the new envelopes by Noesis require separate review.
+
+## External examples and module closure
+
+The T6157 pair reproduced all 150 pinned inputs at `92ffdd6b4b53` directly
+and under supervision, with the same source bindings and statuses. The Noesis
+draft agreed on all inputs and 77 native roles. This checks the existing
+single-file protocol. For multi-file replay use the separate
+[host contract](../../crates/verum_source_proof/README.md#closed-proofs-across-modules).
+
+The following files were supplied separately from the pinned Git tree.
+They do not contribute to the 150. The external gate requires their exact
+working-tree bytes.
+
+| File under the supplied GST root | Declaration | SHA-256 |
+| --- | --- | --- |
+| `examples/assignment/Fence.vr` | `excludes_prior` | `3e0586181c1044421312792b58c9d7bde9c76e1ff27d3c638ddb3faf5d93edae` |
+| `examples/judgment/Judgment.vr` | `judgment_conflict` | `9c192c4490ea40cd2459b713b6adabd4960ca5cd6559dc734a2ec3dfe59ec507` |
+
+Use an absolute GST path, the approved pair directory and a private
+`CARGO_TARGET_DIR`. Run from the Verum checkout matching the producer.
+
+```sh
+python3 -B scripts/gst/check_external.py "$GST" "$CANDIDATE/verum-source-replay" --candidate T6157
+VERUM_GST_ROOT="$GST" VERUM_NATIVE_WORKER="$CANDIDATE/verum-proof" \
+  cargo test --locked -p verum_source_proof --test module_gst -- --ignored --test-threads=1
+```
+
+The Python check constructs all three closed types independently, exercises
+six source mutations and swaps both input claims in the native checker.
+Its `composed_reference_type` is a reference for the Rust check. The Rust
+test builds a three-module graph with both original files unchanged.
+It specializes the rule interpretation to equality with the current epoch.
+If every active root is current and the goal has an earlier epoch, a
+derivation of that goal contradicts preservation by every rule. This is
+the conditional theorem `stale_derivation`. Its full statement digest is
+`efa696630f01bcf06e699f466b6a2b59c155dacb31890aeb9490f5e973bf6a7c`.
+Reversing the epoch order fails fresh elaboration. Reordering independent
+mounts and files succeeds on one approval. Even a newline added to the
+dependency needs new review. No scheduling or deployment guarantee follows.

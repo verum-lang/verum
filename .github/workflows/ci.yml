@@ -317,6 +317,7 @@ jobs:
         timeout-minutes: 2
         run: |
           python3 -B scripts/ci/tests/test_check_gst_replay.py
+          python3 -B scripts/ci/tests/test_gst_external.py
           python3 -B scripts/ci/tests/test_check_gst_grounding.py
 
       # verum_codegen + verum_integration_tests tier: measured green

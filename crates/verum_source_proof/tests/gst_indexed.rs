@@ -1,13 +1,16 @@
 //! Source proofs quantify over an induction principle and operations. Discharge
 //! those premises here with ordinary native declarations, including the actual
-//! four-state recurrence. No imports or correspondence with Lean are assumed.
+//! four-state recurrence. The imported case replays every dependency. No
+//! correspondence with Lean is assumed.
 mod gst_support;
 use gst_support::{check, reject_pi};
+use serde_json::json;
+use std::path::Path;
 use verum_proof::{
     admission::{self, Judgment, ReplayOutcome},
     proof_checker::{DataConstructor, DataField, Level, Term},
 };
-use verum_source_proof::{PROFILE, SourceOutcome};
+use verum_source_proof::{PROFILE, SourceOutcome, modules};
 
 const SOURCE: &str = include_str!("gst_indexed/phase.vr");
 const PERIOD: &str = include_str!("gst_port/period.vr");
@@ -252,6 +255,10 @@ fn the_fourth_edge_is_required_even_when_the_orbit_uses_the_changed_transition()
     let proof = check(PROFILE, "period", PERIOD, SourceOutcome::Verified)
         .judgment
         .unwrap();
+    check_four_edges(&proof);
+}
+
+fn check_four_edges(proof: &Judgment) {
     let period = |wrap| {
         let tick = tick(wrap);
         let args = [
@@ -270,7 +277,7 @@ fn the_fourth_edge_is_required_even_when_the_orbit_uses_the_changed_transition()
         let now = Term::app(orbit(&tick), Term::var(0));
         let later = Term::app(orbit(&tick), succ(succ(succ(succ(Term::var(0))))));
         specialize(
-            &proof,
+            proof,
             args,
             Term::pi(nat(), Term::id_ty(phases(), later, now)),
         )
@@ -283,4 +290,82 @@ fn the_fourth_edge_is_required_even_when_the_orbit_uses_the_changed_transition()
         valid.diagnostic
     );
     rejected(period(1), "domain_mismatch");
+}
+
+#[test]
+fn arbitrary_observations_inherit_the_period_and_identity_recovers_the_orbit() {
+    // The first complete theorem is the sole declaration in the leaf module.
+    // The recurrence proof and the concrete native specialization are shared
+    // with the direct check above.
+    let leaf = PERIOD
+        .split_once("// The parameters pair and joint")
+        .unwrap()
+        .0;
+    let observation = r#"
+mount timing.period;
+public theorem observed_period(
+    N:Type, z:N, s:fn(N)->N,
+    stock:Type, seed:stock, tick:fn(stock)->stock, orbit:fn(N)->stock,
+    start:Path<stock>(orbit(z),seed),
+    step:fn<n:meta N>()->Path<stock>(orbit(s(n)),tick(orbit(n))),
+    cycle:Path<stock>(tick(tick(tick(tick(seed)))),seed),
+    steps:fn<d:meta N,M:meta fn(N)->Type>(M(z),fn<k:meta N>(M(k))->M(s(k)))->M(d),
+    O:Type, observe:fn(stock)->O
+): forall d:N. observe(orbit(s(s(s(s(d)))))) == observe(orbit(d))
+proof {
+    intro(d);
+    rewrite(period(N,z,s,stock,seed,tick,orbit,start,step,cycle,steps,d));
+    reflexivity;
+}"#;
+    let root = r#"
+mount sensor.observed_period;
+public theorem full_period(
+    N:Type, z:N, s:fn(N)->N,
+    stock:Type, seed:stock, tick:fn(stock)->stock, orbit:fn(N)->stock,
+    start:Path<stock>(orbit(z),seed),
+    step:fn<n:meta N>()->Path<stock>(orbit(s(n)),tick(orbit(n))),
+    cycle:Path<stock>(tick(tick(tick(tick(seed)))),seed),
+    steps:fn<d:meta N,M:meta fn(N)->Type>(M(z),fn<k:meta N>(M(k))->M(s(k)))->M(d)
+): forall d:N. orbit(s(s(s(s(d))))) == orbit(d)
+proof {
+    intro(d);
+    exact(observed_period(N,z,s,stock,seed,tick,orbit,start,step,cycle,steps,stock,|x:stock| x,d));
+}"#;
+    let request = |claim: &str| {
+        serde_json::to_vec(&json!({
+            "schema": modules::REQUEST_SCHEMA, "profile": PROFILE, "root": "law",
+            "modules": [
+                {"name":"law","source":claim},
+                {"name":"sensor","source":observation},
+                {"name":"timing","source":leaf}
+            ]
+        }))
+        .unwrap()
+    };
+    let worker = Path::new(env!("CARGO_BIN_EXE_verum-source-replay"));
+    let bytes = request(root);
+    let goal = modules::review(worker, &bytes).unwrap().goal;
+    let receipt = modules::replay(worker, worker, &bytes, &goal);
+    assert_eq!(
+        receipt.outcome(),
+        ReplayOutcome::Accepted,
+        "{:?}",
+        receipt.diagnostic()
+    );
+    assert_eq!(receipt.native().len(), 3);
+    let [base, middle, derived] = receipt.review().unwrap().evidence.as_slice() else {
+        panic!("expected exactly the transitive proof closure");
+    };
+    assert!(base.imports.is_empty());
+    assert_eq!(middle.imports.len(), 1);
+    assert_eq!(derived.imports.len(), 1);
+    assert_eq!(middle.imports[0].module, base.name);
+    assert_eq!(derived.imports[0].module, middle.name);
+    assert_eq!(derived.judgment.statement, base.judgment.statement);
+    check_four_edges(&derived.judgment);
+
+    let shifted = request(&root.replace("|x:stock| x,d", "|x:stock| x,s(d)"));
+    let failure = modules::review(worker, &shifted).unwrap_err();
+    assert_eq!(failure.module.as_deref(), Some("law"));
+    assert_eq!(failure.diagnostic.code, "ill_typed_source");
 }
