@@ -97,7 +97,7 @@ type BarrierState is {
 /// threads have synchronized.
 public type BarrierWaitResult is {
     /// True if this thread is the leader
-    is_leader: Bool,
+    public is_leader: Bool,
 };
 
 implement Barrier {
