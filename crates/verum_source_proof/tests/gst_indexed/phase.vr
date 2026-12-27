@@ -1,0 +1,34 @@
+// Fin, its operations, and induction are parameters. For every delay d the
+// same index witnesses both its position in a prefix and its phase reading.
+public theorem indexed_phase(
+    N: Type, z: N, s: fn(N)->N,
+    Fin: fn(N)->Type, first: Fin(s(z)), next: fn<n:meta N>(Fin(n))->Fin(s(n)),
+    steps: fn<d:meta N,M:meta fn(N)->Type>(M(z),fn<k:meta N>(M(k))->M(s(k)))->M(d),
+    val: fn<n:meta N>(Fin(n))->N,
+    at_zero: Path<N>(val(s(z),first),z),
+    at_next: fn<n:meta N,i:meta Fin(n)>()->Path<N>(val(s(n),next(n,i)),s(val(n,i))),
+    P: Type, seed: P, tick: fn(P)->P, orbit: fn(N)->P,
+    start: Path<P>(orbit(z),seed),
+    advance: fn<n:meta N>()->Path<P>(orbit(s(n)),tick(orbit(n))),
+    readout: fn<n:meta N>(Fin(n))->P,
+    initial: Path<P>(readout(s(z),first),seed),
+    follow: fn<n:meta N,i:meta Fin(n)>()->Path<P>(readout(s(n),next(n,i)),tick(readout(n,i)))
+): forall d:N. exists i:Fin(s(d)). exists a:Path<N>(val(s(d),i),d).
+    readout(s(d),i) == orbit(d)
+proof {
+    intro(d);
+    have base: readout(s(z),first) == orbit(z)
+        by rewrite(start), exact(initial);
+    have position: forall n:N. forall i:Fin(s(n)). (val(s(n),i) == n) implies
+          (val(s(s(n)),next(s(n),i)) == s(n))
+        by intro(n,i,h), rewrite(at_next(s(n),i)), rewrite(h), reflexivity;
+    have phase: forall n:N. forall i:Fin(s(n)). (readout(s(n),i) == orbit(n)) implies
+          (readout(s(s(n)),next(s(n),i)) == orbit(s(n)))
+        by intro(n,i,h), rewrite(follow(s(n),i)), rewrite(advance(n)), rewrite(h), reflexivity;
+    have step: forall n:N.
+        (exists i:Fin(s(n)). exists a:Path<N>(val(s(n),i),n). readout(s(n),i) == orbit(n)) implies
+        (exists i:Fin(s(s(n))). exists a:Path<N>(val(s(s(n)),i),s(n)). readout(s(s(n)),i) == orbit(s(n)))
+        by intro(n,h), exact((next(s(n),h.0),(position(n,h.0,h.1.0),phase(n,h.0,h.1.1))));
+    exact(steps(d, |n:N| exists i:Fin(s(n)). exists a:Path<N>(val(s(n),i),n).
+        readout(s(n),i) == orbit(n), (first,(at_zero,base)), step));
+}
