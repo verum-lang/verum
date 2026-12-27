@@ -7,7 +7,7 @@
 // =============================================================================
 
 mount core.prelude.*;
-mount core.time.mod.{Time};
+mount core.time.{Time};
 mount core.time.duration.{Duration};
 
 // REGRESSION §A (2026-07-09): `Time.sleep(negative)` hung forever.

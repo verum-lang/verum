@@ -14,7 +14,7 @@
 // =============================================================================
 
 mount core.prelude.*;
-mount core.time.mod.{Time};
+mount core.time.{Time};
 mount core.time.duration.{Duration};
 mount core.time.instant.{Instant};
 mount core.time.system_time.{SystemTime, SystemTimeError};

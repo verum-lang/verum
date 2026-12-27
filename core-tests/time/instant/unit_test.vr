@@ -8,7 +8,7 @@
 mount core.prelude.*;
 mount core.time.instant.{Instant};
 mount core.time.duration.{Duration};
-mount core.time.mod.{Time};
+mount core.time.{Time};
 
 // =============================================================================
 // Section 1: now() returns a positive value
@@ -110,7 +110,7 @@ fn test_checked_sub_by_zero_stays_same() {
 @test
 fn test_add_duration_advances_instant() {
     let t = Instant.now();
-    let t2 = t + Duration.millis(100);
+    let t2: Instant = t + Duration.millis(100);
     assert(t2.as_nanos() >= t.as_nanos() + 100_000_000);
 }
 
