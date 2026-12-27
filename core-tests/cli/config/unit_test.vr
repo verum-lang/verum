@@ -115,8 +115,14 @@ fn test_config_source_default_source_disjoint() {
 fn test_resolved_config_borrows_the_entry_and_renders_its_provenance() {
     let cmd = CommandSpec.new("client".to_text(), "Database client".to_text())
         .add_flag(FlagSpec.value("host".to_text(), "Database host".to_text()));
-    let outcome = parse_argv(&cmd, ["client".to_text(), "--host".to_text(), "db".to_text()]).unwrap();
-    let config = ConfigResolver.new().add_source(ConfigSource.CliSource).resolve(&cmd, &outcome).unwrap();
+    let outcome = match parse_argv(&cmd, ["client".to_text(), "--host".to_text(), "db".to_text()]) {
+        Result.Ok(v) => v,
+        Result.Err(_) => panic("parse_argv failed"),
+    };
+    let config = match ConfigResolver.new().add_source(ConfigSource.CliSource).resolve(&cmd, &outcome) {
+        Result.Ok(v) => v,
+        Result.Err(_) => panic("resolve failed"),
+    };
     let key = "host".to_text();
     assert(config.get(&key) is Maybe.Some);
     assert_eq(config.get_text(&key), Maybe.Some("db".to_text()));

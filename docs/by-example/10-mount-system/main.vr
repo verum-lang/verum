@@ -30,7 +30,10 @@ fn main() {
     outln(&total);
 
     // Use a qualified path for a one-off — no need to mount.
-    let unique = core.collections.Set.from(names.clone());
+    let mut unique: core.collections.Set<Text> = core.collections.Set.new();
+    for name in names.iter() {
+        unique.insert(name.clone());
+    }
     outln(f"unique = {unique}");
 
     // Type-level mount: the static method comes with the type.
