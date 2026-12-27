@@ -79,7 +79,7 @@ public type Stdio is
 /// Exit status of a child process.
 public type ExitStatus is {
     /// POSIX wait status or Windows process exit code.
-    raw: Int,
+    public raw: Int,
 };
 
 implement ExitStatus {
@@ -186,11 +186,11 @@ implement Eq for ExitStatus {}
 /// Captured output from a child process.
 public type Output is {
     /// Exit status.
-    status: ExitStatus,
+    public status: ExitStatus,
     /// Captured stdout bytes.
-    stdout_bytes: List<Byte>,
+    public stdout_bytes: List<Byte>,
     /// Captured stderr bytes.
-    stderr_bytes: List<Byte>,
+    public stderr_bytes: List<Byte>,
 };
 
 implement Output {
