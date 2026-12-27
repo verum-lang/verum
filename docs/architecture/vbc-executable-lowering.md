@@ -855,6 +855,99 @@ loading alone cannot close the execution gap. First runs also remain
 expensive. The first process preparing the 129-document utility reached
 1,729 MiB peak RSS and took 10.97 seconds.
 
+### Register continuations and retained words (T6534, T6369)
+
+The interpreter links a successful iterator projection to an indexed read
+only when its move and the destination register are known. A diagnostic
+run on the M1 image counted 7,536,722 projections, 5,178,353 completed
+indexed continuations and 980,702 iterator exits. These are observations
+at those hooks. One visit can reach several hooks.
+
+[Integer regions](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/scalar_run/integer_region.rs)
+assign versions to intermediate words. A move preserves the version until
+the last alias dies. The ordinary dispatcher must first select a primitive
+conversion on that image at that call site. A subsequent call can stay
+in registers when the receiver and continuation qualify. Preserve the
+observed iterator slot through the floating-point suffix and discharge
+the ownership obligation at the actual call boundary. If a later observer
+can see an old word, publish it. Traps and insufficient budgets replay at
+the original instruction with the register state still intact. Separately,
+[T6539](../../crates/verum_vbc/tests/interpreter/arithmetic_references.rs)
+validates the live register scope and generation on ordinary numeric reads.
+
+The [array transfer](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/memory_collections/growth/locals/transfer.rs)
+requires exclusive ownership of the wrapper and backing allocation, an
+exact field layout, no live projections and a complete terminal cleanup
+sequence. It checks all fields before publishing the first one. It keeps
+logical allocation, generation, poll and failure boundaries. On the second
+M1 invocation this change alone avoided materializing 39,440 objects
+and 11,516,480 bytes. The returned record still retains the arrays.
+
+The [image replay tool](../../crates/verum_vbc/examples/measure_project_image.rs)
+now reports indexed thread storage separately from the guest heap.
+Capture `thread_value_tables` and `vm_heap` with `--entries 5` in a
+dedicated process. Compare successive entries without resetting tables
+or running constructors again. The counts include issued handles that
+might no longer be reachable. Capacity includes unused slots.
+
+#### Measurements on macOS arm64
+
+The source comparison is `60c8753b6` to `8558bdb71`. The VM library and
+replay executable were built with optimization level 3. The baseline
+includes a read-only census of the same four tables. Both consume the
+same previously compiled images. M1 uses the eight modules and 10,000
+states described above, with VBC file SHA-256
+`d0a441adb167a592db2775dfc16e1076f6714706cd5a60b3cab50aeed915519f`.
+Each result matched its reference bytes, image, constructor count and
+logical entry count. M1 took 555,047,650 logical steps per invocation.
+
+A separate control on the updated M1 executable used
+`--discard-image-facts`. It produced the same output, constructors and
+logical steps. It retained 480,675,253 guest bytes on return compared with
+15,001,517 with the facts available. This control removes the whole set
+of retained image facts, including pre-existing optimizations. Use the
+paired runs below to assess the incremental change.
+
+The following medians measure CPU milliseconds inside the entry point
+in four fresh processes per version, in ABBA BAAB order. CLI startup,
+compilation, loading and constructors are outside the interval. The
+first two utilities use the [mixed inputs](../../scripts/ci/mixed_workloads).
+The last four rows are synthetic controls. Small differences on this
+shared machine do not establish a speedup or a regression.
+
+| Workload | Before | After | Change |
+|---|---:|---:|---:|
+| M1 | 5,902.64 | 5,189.71 | -12.1% |
+| 19,321 paths | 6,043.41 | 5,936.09 | -1.8% |
+| 129 documents | 3,368.33 | 3,289.86 | -2.3% |
+| 302 paths | 113.11 | 112.64 | -0.4% |
+| 22 documents | 136.81 | 135.87 | -0.7% |
+| 96 modules with calls | 701.58 | 709.47 | +1.1% |
+| Inlined | 764.24 | 749.43 | -1.9% |
+| Euclidean algorithm | 23.99 | 24.34 | +1.5% |
+| Oscillator | 5.35 | 5.20 | -2.7% |
+
+A separate five-entry process measured the following cumulative values
+after each return. Each row is a fresh invocation on the same VM.
+
+| Entry | Guest bytes before | Guest bytes after | i64 entries before | i64 entries after |
+|---:|---:|---:|---:|---:|
+| 1 | 18,425,485 | 15,001,517 | 2,122,943 | 7 |
+| 2 | 36,843,541 | 29,995,605 | 4,245,886 | 7 |
+| 3 | 55,261,597 | 44,989,693 | 6,368,829 | 7 |
+| 4 | 73,679,653 | 59,983,781 | 8,491,772 | 7 |
+| 5 | 92,097,709 | 74,977,869 | 10,614,715 | 7 |
+
+Peak process RSS was 259.34 and 209.80 MiB, one observation each.
+The updated i64 table reserved 64 bytes throughout. No table was cleared.
+The guest heap still grew by 14,994,088 bytes and 78,922 objects per
+additional entry, down from 18,418,056 bytes and 168,421 objects. This
+fails the bounded-lifetime criterion. In particular, a caller can retain
+both the return register and a moved alias. Releasing returned arrays
+requires a proof covering both, including method receivers, handler edges
+and exits that occur before initialization. A typed drop alone cannot
+supply that proof.
+
 ## How to reject a design
 
 Measure a fresh CLI, a fresh process with an existing cache, one edited
