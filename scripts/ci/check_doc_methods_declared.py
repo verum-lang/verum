@@ -56,8 +56,12 @@ DOCS = Path(os.environ.get("VERUM_STDLIB_DOCS")
             or os.environ.get("VERUM_DOCS_DIR")
             or (REPO.parent / "website" / "docs"))
 CORE = REPO / "core"
-BASELINE = 2  # Lowered by FIXING, never by argument.
+BASELINE = 0  # Lowered by FIXING, never by argument.
 #
+# 2 -> 0 on 2026-12-27: eliminated the final two entries (`meta` declared via
+# inline `QueryHandle` protocol in `reference/builtins.md` across 16 locales,
+# Wave 22; `node_iter` recognized by extending `DECL` from `fn` to `fn*?` for
+# Verum generator methods per `grammar/verum.ebnf`).
 # 12 -> 2 on 2026-12-27: eliminated 10 example-helper names (`build_request`,
 # `fetch_or_load`, `find_user`, `first_order_holds`, `from_row`, `get_page`,
 # `get_profile`, `is_infinity_topos`, `take_request_info`, `to_canonical_sql`)
@@ -216,9 +220,7 @@ BASELINE = 2  # Lowered by FIXING, never by argument.
 # above the floor rather than in it.  That asymmetry is why the floor
 # predicate is `pages[n] <= self_declared[n]` and not `n in self_declared`
 # — the stricter reading drops `inv` and gives 43.
-KNOWN = {
-    "meta", "node_iter",
-}
+KNOWN: set[str] = set()
 assert BASELINE == len(KNOWN), (
     f"BASELINE says {BASELINE}, the roster holds {len(KNOWN)} — they are two "
     "spellings of one fact and must not drift"
@@ -320,7 +322,8 @@ def strip_comments(code: str) -> str:
         out.append(line)
     return "\n".join(out)
 # `[<(]` — a generic declaration has `<` where a plain one has `(`.
-DECL = re.compile(r"\bfn\s+([a-z_][a-z0-9_]*)\s*[<(]")
+# `\*?` — Verum generator functions/methods use `fn* name(...)` per grammar/verum.ebnf.
+DECL = re.compile(r"\bfn\*?\s+([a-z_][a-z0-9_]*)\s*[<(]")
 
 # Measured on 2026-09-08. Absent ones were removed from the docs the same
 # day; they stay here because a census with no known answer cannot be
