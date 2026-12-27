@@ -1,0 +1,348 @@
+# Decision record for lowering VBC to executable regions
+
+This is a proposed migration. The paired admission experiment is implemented.
+The region compiler, common admission and reclamation design below are work
+to be qualified. The reference dispatch loop remains the semantic oracle.
+
+## What a change has to explain
+
+The full arm64 macOS release at `46d09c2f4` includes the default host
+library, Studio and AOT. Tests used the interpreter. A new process ran each
+CLI sample. A clean run had a new application home. OS file caches stayed
+warm. Timings below are screening results on one machine.
+
+The eight-module scientific application at `0ac5735718` exercises 10,000
+states. Output SHA-256 was
+`2ad3212a223227bc9d857ad105b33b11317e3ae0d82f96763fc42256942329f7`.
+Four alternating process pairs against `e1202a55e` put its median at
+14.83 → 14.14 s with a new home and 8.07 → 7.37 s with a cache hit. Peak
+RSS on a hit was 449 → 347 MiB, with a clean home 1,730 → 1,690 MiB.
+These are cumulative changes. They leave three different critical paths.
+
+| Observation on the new release | What it isolates |
+| --- | --- |
+| Two separately traced source runs took 3.48–4.06 s from CLI main to entry and 9.81–9.99 s in the application | Both compilation and the execution mode selected by compilation matter |
+| The same strictly decoded image took 9.773 s of entry CPU with the derived facts discarded, 6.452 s with them retained | Recomputing program facts and materializing values inside execution is expensive |
+| The 96-module integer calibration recorded zero VM heap allocations in both replay arms and still took 4.183 and 3.118 s of entry CPU | Eliminating heap allocation alone cannot resolve the throughput gap |
+| A fresh 30-byte script spent 234–264 ms preparing imports, 0.035–0.075 ms in its body | The implicit prelude is work on the startup path |
+| A 154-byte script using arguments and gcd spent 2.31 s applying library modules on a traced miss. Its 16,204,947-byte decoded image took 131 ms to admit on traced hits, its body 0.33 ms | The archived unit of loading is too coarse for this import surface |
+| Across 24 warm pairs on the same earlier sources, median hello via posix_spawn was 23.69 ms with default features and 10.71 ms with the runtime profile | Test packaging and process costs independently. This comparison changes feature composition and linking together |
+
+Trace runs are separate from untraced timings. Project tracing changes
+[cache eligibility](../../crates/verum_cli/src/commands/run/project_cache.rs).
+A profile of a hit must verify the reported route. A replay times entry
+separately from load and constructors. Medians from different processes
+cannot be subtracted to infer an unmeasured phase.
+
+### Counterfactual on the same executable
+
+The [source pipeline](../../crates/verum_compiler/src/pipeline/interpreter.rs)
+hands an assembled module to [InterpreterImage](../../crates/verum_vbc/src/interpreter/image.rs).
+That constructor supplies an empty context directory and zero verified
+functions. Strict decode records both, and instantiation binds the verified
+prefix to the exact module. This gates the transient result, iteration,
+indexed read, scalar leaf and float plans. Existing-module validation and
+cache decode have different evidence and different synthetic wrappers.
+
+The [replay tool](../../crates/verum_vbc/examples/measure_project_image.rs)
+now has an explicit diagnostic control. Run the same binary in both orders,
+in the application directory, with the same checked inputs. Use only trusted
+local applications. Keep the external timeout on each process.
+
+```sh
+"$PROBE" "$FILE" "$BLAKE3" "$STORED" "$DECODED" "$ENTRY"
+"$PROBE" --discard-image-facts "$FILE" "$BLAKE3" "$STORED" "$DECODED" "$ENTRY"
+"$PROBE" --entries 2 "$FILE" "$BLAKE3" "$STORED" "$DECODED" "$ENTRY"
+"$PROBE" --profile-sites "$NEW_FILE" "$FILE" "$BLAKE3" "$STORED" "$DECODED" "$ENTRY"
+```
+
+The control drops the context slots and verified prefix **after** all
+checks, sharing the identical module. It cannot show how much each fact
+contributes individually. It does not simulate compiling from source.
+The measured module already contains linked code. The default replay
+and control must reject a changed payload digest before application output.
+
+Four pairs per workload used the full release VBC library in one harness.
+Both arms agreed on stdout, return status, constructors and logical fuel.
+Scientific payload BLAKE3 was
+`06190b2a9fb3566d8d475b5846017b3273041e20cdbca9fdf9f2d7389adcf0e6`.
+
+| Scientific entry | Facts discarded | Facts retained |
+| --- | ---: | ---: |
+| Logical instructions | 555,047,650 | 555,047,650 |
+| Logical allocations including constructors | 11,874,517 | 11,874,517 |
+| Published VM objects including constructors | 11,874,517 | 3,525,400 |
+| VM bytes still allocated at return | 480,675,253 | 141,780,125 |
+| Median load CPU including VM setup | 135.824 ms | 135.357 ms |
+
+No proposal may copy the function count into an unchecked module. Taking
+the entire measured CPU difference as expected product speedup would omit
+the cost of creating equivalent evidence on the fresh path.
+
+### Where the dynamic work is
+
+The debug site hook assigned 555,047,448 logical visits to 2,491 sites in
+40 functions. The remaining 202 are unassigned. Two functions accounted
+for 199,060,000 and 195,546,281 visits respectively, matrix construction
+and iterator advance. Across the program there were 95,446,122 moves,
+55,536,086 field reads, 29,750,360 element reads, 31,645,172 typed drops,
+26,403,989 typed clones and 10,562,699 variant constructions. Grouped
+execution already handles some of these in bulk. Logical counts are a
+semantic workload measure, never a CPU attribution.
+
+Separate macOS stack samples of the unstripped release used a 1 ms
+interval, the cached CLI route, unchanged output and the same executable
+UUID. Three windows contained 3,230, 3,242 and 3,238 dispatcher samples.
+One window of two samples was excluded by the 200-sample minimum in
+[the analyzer](../../scripts/ci/analyze_vbc_samples.py). Partitioning by
+the first visible frame below the innermost dispatcher gave the following
+disjoint counts. Code inlined into the dispatcher remains in its bucket.
+
+| Sample location | Stacks out of 9,710 |
+| --- | ---: |
+| Dispatcher itself | 2,172 |
+| Extended handler subtree | 1,275 |
+| Indexed read plan | 1,131 |
+| Field write | 500 |
+| Iterator prefix | 473 |
+| Two method call handlers combined | 829 |
+| Generic index read | 363 |
+| Float region | 251 |
+| Other subtrees | 2,716 |
+
+No isolated handler explains an order of magnitude. Extending each current
+recognizer independently adds guards and another potential slow path to
+every program. The [iterator prefix](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/iteration.rs)
+stops before writes. The [scalar leaf](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/scalar_leaf.rs)
+enters after frame setup. Neither can remove a whole loop-carried aggregate
+or its call convention.
+
+### Separate calls from general execution
+
+Run [compare_project_hosts.py](../../scripts/ci/compare_project_hosts.py)
+with `--channels 96 --modules 96 --stages 24 --samples 16384 --repeats 4 --include-node-jitless`,
+then with `--inline-stages` added. Supply the six path arguments from
+`--help`. Each version checks the output before and after an edit
+(332542 and 348926). The generator changes the stage uses on every host,
+keeping declarations and module edges. This is a calibration with
+37,748,736 stage evaluations. It is separate from the scientific program.
+
+| Host | Calls, ms | Expressions, ms | Calls, peak RSS MiB |
+| --- | ---: | ---: | ---: |
+| Verum 0.1.0 | 3,207.8 | 2,853.2 | 59.7 |
+| Python 3.12.8 | 1,841.8 | 1,098.7 | 15.3 |
+| Node 24.13.0 with --jitless | 814.6 | 377.8 | 47.3 |
+| Node 24.13.0 | 177.8 | 138.7 | 329.5 |
+| Deno 2.9.8 | 144.1 | 98.9 | 214.6 |
+| Bun 1.4.4 | 136.3 | 89.6 | 53.8 |
+
+Values are medians of four new-process hits. The source change also
+changes code layout and scheduling. This is not an estimate of the exact
+cost per call. The original arithmetic payload executed 381,361,166
+logical instructions, including 39,321,600 calls, 80,248,835 integer
+loads and 75,513,859 typed drops. Of 3,287 production stack samples, 1,371
+stopped at dispatch, 448 entered the ordinary call subtree and 498 the two
+return subtrees. Even the version with expressions remains slow.
+
+Use two distinct performance objectives. Compare the portable interpreter
+with [V8 in interpreter-only mode](https://v8.dev/blog/jitless) to examine
+the execution substrate. Also measure default user configurations including
+their adaptive execution tiers. [V8 describes its lowering and JIT tiers](https://v8.dev/blog/maglev)
+and [WebKit describes speculation and recovery in JavaScriptCore](https://webkit.org/blog/10308/speculation-in-javascriptcore/).
+These architectures motivate checking typed regions and recoverable exits.
+No tier selection in an individual competitor run was inferred from timing.
+
+## Proposed boundary between compilation and execution
+
+Keep the portable instruction definitions, the ownership and numeric
+semantics, the validator and the slow interpreter. Replace the use of the
+portable encoding as the primary representation of hot execution.
+The new layer is derived, immutable for a given image and discardable.
+There is no persistent machine pointer or mutable value in its cache.
+
+```text
+source → checked declarations → resolved bodies → linked executable projection
+                                                       ↓
+disk → strict decode and manifest checks → common image admission
+                                                       ↓
+                                    checked bodies and dependency identities
+                                         ↓                          ↓
+                               reference execution          bounded region builder
+                                         ↑                          ↓
+                               canonical side exits ← typed register operations
+```
+
+### 1. One admission contract (T6533)
+
+Move the distinction between a producer and an invocation into the type
+boundary. The compiler owns mutable source metadata and relocation work.
+The image owns the sealed instruction bytes, checked descriptors, callable
+and witness identities, context projection, wrapper origins and verified
+ranges. The invocation owns arguments, permissions, cancellation, relative
+FFI resolution, globals, constructors, mutable caches and heap.
+
+* First create an in-memory differential oracle using the exact
+  [cache projection](../../crates/verum_vbc/src/serialize/cache.rs), strict
+  decode and dispatch preparation before execution on a disposable copy.
+  Record the extra cost. Publish cache bytes only after the existing success
+  and source-stability checks. Run constructors once per invocation.
+* Build the same projection directly from linked values. Compare instruction
+  boundaries, descriptor tables, imported providers, synthetic ranges,
+  dispatch targets and context mappings with the oracle. A structured list
+  and encoded bytes must agree wherever either can affect execution.
+  The [validator](../../crates/verum_vbc/src/validate.rs) distinguishes
+  existing and decoded inputs. Reconcile these obligations before allowing
+  a structured producer to grant the same facts.
+* Bind every derived table to its image. A wrapper appended after validation
+  cannot inherit a verified body slot. Treat a modified module as a new
+  image. Unchecked embedding APIs retain conservative semantics. Invalid
+  checked images fail before any constructor or side effect.
+* Reject the change on differences in exit, output, diagnostics, observable
+  lifetimes, reflection, capability checks or cancellation. Also reject a
+  steady-state implementation which must serialize then decompress its own
+  output on every fresh run.
+
+### 2. Reduce the input reaching admission (T6227, T6394, T6419, T6436)
+
+Keep a compact immutable index of prelude names, owner identities,
+visibility, schemes, implementation headers and group boundaries in the
+SDK. A new checker creates a small overlay with fresh inference variables.
+Resolve local shadowing, conflicts, imports and configuration before binding
+a body. Never share the mutable checker across invocations.
+
+Today [archive loading](../../crates/verum_compiler/src/archive_ctx_loader.rs)
+can merge bodies in several waves. Generating the source can then introduce
+more demands. Separate declaration availability from required bodies.
+Use stable identities scoped by bake, member and declaration through
+type checking and generation. Start a bounded reachability queue with the
+entry, initialization, reflection requirements, drops, callbacks, witness
+providers and dynamic dispatch obligations. If resolution stays open,
+retain the admissible target set or report the unresolved obligation.
+Never infer absence from a missing profile hit.
+
+Commit numbering only once. Validate each selected member under the
+existing trust contract, including discarded bodies. Relocate retained
+bodies once. Preserve ownership, ABI, target, feature set, source and SDK
+identity in the cache key. Share immutable validated sections within their
+trust boundary. A checksum alone cannot establish a valid instruction
+stream. Measure required versus admitted functions, bytes decoded, repeated
+member visits, peak live compiler bytes and time to first output.
+
+For tiny hits use a small runtime host with version-bound compiler, Studio
+and AOT components. Keep one argument parser, one permission decision and
+one constructor sequence. Exercise upgrade skew, missing components,
+offline use and cross-target selection independently. Process startup,
+resident service throughput and repeated entry are separate metrics.
+
+### 3. Lower program regions instead of recognizing byte strings (T6534)
+
+There are already virtual registers. The missing step is to retain typed
+values across operations and control flow, including through a selected
+call. The generic [MIR optimization phase](../../crates/verum_compiler/src/phases/optimization.rs)
+counts inline decisions without splicing blocks at this revision. The
+interpreter path does not run that phase. Its statistics are not evidence
+of transformed interpreter code.
+
+1. Build a bounded, worklist-driven graph from checked instruction
+   boundaries. Split at branch targets, exception scopes, suspension,
+   debugger boundaries and operations with externally observable effects.
+   Version each write. At joins merge incoming versions explicitly and
+   retain the conservative representation on an incompatible incoming edge.
+   Track storage identities and memory dependencies separately from values.
+2. Infer representation from actual selected declarations and checked
+   operations. Distinguish immediate integers, overflow-capable integers,
+   floating-point lanes, tag and payload pairs, borrowed projections,
+   owning slots and opaque values. Retain exact wide-integer and NaN
+   behavior. A type name by itself never licenses a raw load.
+3. Propagate constants and direct destinations, eliminate redundant copies,
+   prove scalar cleanup, and fuse compare, branch and data movement in the
+   graph. Hoist invariant bounds or layout checks only across operations
+   that preserve the observed storage. Supply a limited inlining budget
+   based on code bytes, exit count, register pressure, call frequency and
+   compile time. Preserve argument evaluation, logical call depth, caller
+   cleanup, tracebacks, inout writes, dynamic witnesses and fallibility.
+4. Assign typed frame slots from live intervals and parallel edge moves.
+   Keep only used registers at recovery points. Treat a region as a bounded
+   sequence of directly indexed operations with a separate cold side table
+   for origin PCs, logical step counts, ownership actions and reconstruction
+   maps. Compare it to the compact reference stream on instruction-cache
+   pressure, allocation, compilation and entry CPU before selecting a layout.
+5. On a failed guard resume at the **first unexecuted** operation. Commit
+   observable writes once. At a partial fuel boundary, poll, throw, callback,
+   yield or debugger stop, reconstruct the logical frames and the exact
+   live values at that boundary. Fall back before entering an unsupported
+   region. Never repeat a destructor, write or permission check after it
+   ran. Count rejected plans and cap plan bytes per image.
+6. Start with a direct scalar call inside a loop, including both successors
+   of a comparison and a caller use. Then lower a general record cursor and
+   sum return consumed by a branch. A proven local result travels as
+   tag and payload. Materialize it before escape or an observable operation.
+   Neither optimization may depend on a library name, a workload, or a
+   specific nominal identifier. Replace subsumed recognizers after parity.
+
+A portable backend comes first. An optional native hot tier could use
+the same typed regions and exit maps where executable memory is available.
+It needs separate permission, startup, memory, portability and performance
+gates. Report it independently of interpreter-only and offline AOT results.
+
+### 4. Give storage its own lifetime (T6369, T5375, T6404)
+
+The [drop planner](../../crates/verum_vbc/src/drop_plan.rs) can classify
+an array of trivial elements as requiring no element cleanup. That fact
+says nothing about the lifetime of its backing store. The [heap threshold](../../crates/verum_vbc/src/interpreter/heap.rs)
+increases without tracing roots. CBGR checks use of a reference. It does
+not compute reachability.
+
+After constructors the full VM held 1,480 bytes. Consecutive entries in
+the same VM left 141,780,125 and 283,558,085 bytes. A separate instrumented
+replay attributed its matching first-entry net increase to variant storage
+(75,380,832 bytes), list objects and buffers (66,397,400) and strings (413).
+An allocation census alone cannot prove which objects remain reachable.
+An isolated replacement-buffer prototype recovered 22,038,912 bytes per
+entry. It is excluded from the release pending a proof of exclusive storage.
+
+Define two independent obligations for every creation and every exit.
+
+* **Semantic cleanup.** Move, copy, borrow, user drop, partial initialization
+  and unwinding each have an explicit owner. Emit exactly the required
+  destructors in source order, including through an exception or a callback.
+* **Physical lifetime.** Track allocation provenance, slot generation,
+  layout, initialized prefix, backing ownership, aliases and address export.
+  A proven local uses a frame slot or a bounded region. Transfer or promote
+  on escape. An unknown observer forces stable storage. A replacement is
+  published completely before the last unobservable old backing is retired.
+  Allocation failure must leave the original valid.
+
+Start in audit mode. Record the proposed retirement, the reason for retention
+and subsequent observations. Test aliasing, old addresses after growth,
+nontrivial destructors, callbacks, projection creation, address reuse,
+cancellation, unwinding, suspension and resume. Treat exported host values,
+temporary roots held during reentry, tasks, contexts, globals, TLS and
+pending drops as explicit roots. Address-exporting operations require pinning.
+Before any general collection, define physical pointer maps at allocation
+and a host root protocol. Scanning by nominal type ID alone is insufficient.
+A VM reset is not a substitute for correct repeated application entry.
+
+## How to reject a design
+
+Measure a fresh CLI, a fresh process with an existing cache, one edited
+dependency, and repeated invocation in one VM. Record startup until first
+output, compiler CPU, bytes read and decoded, time to prepare regions,
+VM entry CPU, host instructions, peak RSS and the slope of retained bytes
+after warm-up. Test fixed input and fixed output, then increase input size
+and number of dormant modules independently. Use at least two architectures
+before drawing platform-wide conclusions.
+
+* A candidate that only reduces logical instruction counts fails the
+  throughput gate. Count actual host work and time on both calibration
+  forms and independent applications.
+* A candidate with linearly growing unowned storage fails the lifetime
+  gate. Require a bounded plateau for workloads with bounded live state.
+  Distinguish intentional caches and retained application state from leaks.
+* A change that shifts costs to the first run must justify them with a
+  measured break-even point and preserve a cheap one-shot path. Report
+  peak compiler memory separately from retained VM memory.
+* Always include a cold, polymorphic or guard-missing case, negative
+  ownership cases and malformed inputs. A pass requires identical observable
+  results across reference, lowered and diagnostic modes. An optimization
+  must be removable without changing observable program semantics.

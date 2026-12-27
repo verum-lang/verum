@@ -1,5 +1,9 @@
 # VBC register placement, call resolution and scalar execution
 
+The [executable lowering decision record](vbc-executable-lowering.md)
+compares fresh and cached execution, measures the cost of dropping derived
+image facts and proposes a common representation for typed regions.
+
 See [what scales with a VBC program](vbc-execution-scaling.md) for
 controlled measurements of archive selection, strict image admission,
 call targets and repeated execution.
