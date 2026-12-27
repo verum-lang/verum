@@ -23,6 +23,10 @@ fn step_frame(update: bool) -> Interpreter {
 }
 
 fn step_with_flag(update: bool, flag: Reg) -> Interpreter {
+    step_with_store(update, flag, 0, Reg(1))
+}
+
+fn step_with_store(update: bool, flag: Reg, field_idx: u32, value: Reg) -> Interpreter {
     let mut module = VbcModule::new("window".into());
     let mut f = FunctionDescriptor::new(module.intern_string("inspect"));
     f.id = ID;
@@ -82,8 +86,8 @@ fn step_with_flag(update: bool, flag: Reg) -> Interpreter {
                 },
                 I::SetF {
                     obj: Reg(0),
-                    field_idx: 0,
-                    value: Reg(1),
+                    field_idx,
+                    value,
                 },
                 I::MakeVariantTyped {
                     dst: Reg(1),
@@ -362,5 +366,100 @@ fn a_store_checks_live_write_authority_then_commits_once_before_constructor_fail
         assert_eq!(actual.try_as_i64(), Some(if mutable { 96 } else { 7 }));
         assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(96));
         assert_eq!(s.get_reg(Reg(4)).try_as_i64(), Some(11));
+    }
+}
+
+#[test]
+fn direct_store_reborrows_the_current_record_and_its_write_authority() {
+    use super::memory_collections::{direct_record, try_store_scalar};
+    let mut vm = step_frame(true);
+    let s = &mut vm.state;
+    let old = pair(s, 7, 11);
+    let next = pair(s, 13, 17);
+    let field =
+        |s: &InterpreterState, v| direct_record(s, v).unwrap().field(0).unwrap().try_as_i64();
+    let value = Value::from_i64(23);
+    s.registers.set_absolute(0, old);
+    let generation = s.registers.get_generation(0);
+    let writable = Value::cbgr_regref(0, generation, true);
+    let shared = Value::cbgr_regref(0, generation, false);
+    assert!(!try_store_scalar(s, shared, 0, value));
+    assert!(!try_store_scalar(s, writable, usize::MAX, value));
+    assert!(!try_store_scalar(s, writable, 0, next));
+    assert_eq!(field(s, old), Some(7));
+    assert!(try_store_scalar(s, writable, 0, value));
+    assert_eq!(field(s, old), Some(23));
+
+    s.registers.set_absolute(0, next);
+    assert!(try_store_scalar(s, writable, 0, Value::from_i64(31)));
+    s.registers.bump_generation(0);
+    s.registers.set_absolute(0, next);
+    assert!(!try_store_scalar(s, writable, 0, value));
+    assert_eq!(field(s, old), Some(23));
+    assert_eq!(field(s, next), Some(31));
+    assert!(try_store_scalar(s, next, 0, value));
+    assert_eq!(field(s, next), Some(23));
+}
+
+#[test]
+fn forwarded_update_matches_dispatch_at_both_errors_and_with_an_unrelated_result() {
+    use crate::interpreter::dispatch_table::DISPATCH_TABLE;
+    for (field, src, mutable, expected) in [
+        (0, Reg(1), true, 96), // computed update, constructor fails
+        (0, Reg(4), true, 11), // SetF reads the saved field, not the subtraction
+        (0, Reg(1), false, 7), // read-only receiver
+        (2, Reg(1), true, 7),  // out-of-range field
+    ] {
+        let execute = |lowered: bool| {
+            let mut vm = step_with_store(true, Reg(3), field, src);
+            let s = &mut vm.state;
+            let record = pair(s, 7, 11);
+            s.registers.set_absolute(0, record);
+            let generation = s.registers.get_generation(0);
+            s.set_reg(Reg(0), Value::cbgr_regref(0, generation, mutable));
+            let (pc, err) = if lowered {
+                s.config.max_instructions = 12;
+                refused(s);
+                assert_eq!(
+                    super::memory_collections::direct_record(s, record)
+                        .unwrap()
+                        .field(0)
+                        .unwrap()
+                        .try_as_i64(),
+                    Some(7)
+                );
+                s.config.max_instructions = 13;
+                let (site, _, result) = run(s, ID).unwrap();
+                (site, result.unwrap_err())
+            } else {
+                loop {
+                    let pc = s.pc() as usize;
+                    let opcode = s.module.bytecode[pc];
+                    s.set_pc(pc as u32 + 1);
+                    match DISPATCH_TABLE[opcode as usize](s) {
+                        Ok(DispatchResult::Continue) => s.global_instruction_count += 1,
+                        Ok(_) => panic!("unexpected control transfer"),
+                        Err(e) => break (pc, e),
+                    }
+                }
+            };
+            assert_eq!(
+                super::memory_collections::direct_record(s, record)
+                    .unwrap()
+                    .field(0)
+                    .unwrap()
+                    .try_as_i64(),
+                Some(expected)
+            );
+            let slots = std::array::from_fn::<_, 6, _>(|i| s.get_reg(Reg(i as u16)).bits());
+            (
+                pc,
+                s.pc(),
+                s.global_instruction_count,
+                slots,
+                format!("{err:?}"),
+            )
+        };
+        assert_eq!(execute(true), execute(false));
     }
 }

@@ -1,6 +1,6 @@
 //! Lower a checked record step in its already selected frame. Each move
-//! forwards a version. A store or constructor publishes an exact PC and
-//! uses the ordinary operation, so failure can never repeat a write.
+//! forwards a version. A store or constructor publishes an exact PC.
+//! Once a store commits, no exit can repeat the write.
 use super::super::{DispatchResult, InterpreterState, POLL_MASK};
 use super::{cbgr_helpers, extended, memory_collections, scalar_run};
 use crate::{
@@ -444,11 +444,21 @@ fn execute(state: &mut InterpreterState, id: FunctionId) -> Maybe<Step> {
         state.set_reg(dst, value);
         state.global_instruction_count += 1;
     }
-    // From this point every exit is a dispatch result. The same SetF
-    // authority re-resolves the receiver and enforces write capability.
+    // A published definition cannot change the owner or its referent:
+    // the owner is never a destination, and a borrowed slot precedes the
+    // current frame. Forward the computed version only to its own store.
+    // All exits now return a dispatch result, including permission errors.
     state.global_instruction_count += 1;
     state.set_pc(update.end);
-    let stored = memory_collections::set_field(state, owner, update.field as usize, update.src);
+    let field = update.field as usize;
+    let stored = if let Some((dst, value)) = binary
+        && dst == update.src
+        && memory_collections::try_store_scalar(state, receiver, field, value)
+    {
+        Ok(DispatchResult::Continue)
+    } else {
+        memory_collections::set_field(state, owner, field, update.src)
+    };
     let Some(sum) = update
         .result
         .filter(|_| matches!(stored, Ok(DispatchResult::Continue)))
