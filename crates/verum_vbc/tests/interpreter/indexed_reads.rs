@@ -751,7 +751,7 @@ fn projected_regions_read_once_and_publish_both_operands_and_every_scratch_slot(
         assert_eq!(
             plan.values
                 .iter()
-                .filter(|v| matches!(v, ValueDef::Field))
+                .filter(|v| matches!(v, ValueDef::Field(_)))
                 .count(),
             1
         );
@@ -893,7 +893,65 @@ fn projected_misses_preserve_first_fault_and_all_observation_boundaries() {
 }
 
 #[test]
-fn changed_field_index_or_version_and_intervening_effects_are_not_repeated_reads() {
+fn distinct_index_versions_are_checked_independently_even_at_the_same_field() {
+    for (at, replacement) in [
+        (
+            6,
+            I::LoadI {
+                dst: Reg(7),
+                value: 3,
+            },
+        ),
+        (
+            7,
+            I::BinaryI {
+                op: BinaryIntOp::Mul,
+                dst: Reg(11),
+                a: Reg(2),
+                b: Reg(7),
+            },
+        ),
+        (
+            4,
+            I::GetE {
+                dst: Reg(2),
+                arr: Reg(4),
+                idx: Reg(5),
+            },
+        ),
+    ] {
+        let mut sequence = field_reads(true);
+        sequence[at] = replacement;
+        let mut vm = frame(&sequence);
+        let s = &mut vm.state;
+        let items = s.get_reg(Reg(0));
+        project(s, items);
+        let plan = prepare(&s.module.bytecode, 0, SLOTS).unwrap();
+        assert_eq!(
+            plan.values
+                .iter()
+                .filter(|d| matches!(d, ValueDef::Read(..)))
+                .count(),
+            2
+        );
+        match at {
+            4 => refused(s), // second index now depends on a Float
+            7 => refused(s), // second index is 1 * 2 + 1, out of bounds
+            _ => {
+                // Same runtime index for distinct computations on the first
+                // visit. Vary the multiplicand before reusing the warm site.
+                compare(s, 10);
+                s.set_pc(0);
+                s.set_reg(Reg(2), Value::from_i64(0));
+                s.set_reg(Reg(3), Value::from_i64(1));
+                refused(s);
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_carriers_and_intervening_effects_are_not_repeated_reads() {
     let original = field_reads(true);
     for (at, replacement) in [
         (
@@ -913,22 +971,6 @@ fn changed_field_index_or_version_and_intervening_effects_are_not_repeated_reads
             },
         ),
         (
-            6,
-            I::LoadI {
-                dst: Reg(7),
-                value: 3,
-            },
-        ),
-        (
-            7,
-            I::BinaryI {
-                op: BinaryIntOp::Mul,
-                dst: Reg(11),
-                a: Reg(2),
-                b: Reg(7),
-            },
-        ),
-        (
             7,
             I::LoadI {
                 dst: Reg(6),
@@ -939,14 +981,6 @@ fn changed_field_index_or_version_and_intervening_effects_are_not_repeated_reads
             4,
             I::GetE {
                 dst: Reg(0),
-                arr: Reg(4),
-                idx: Reg(5),
-            },
-        ),
-        (
-            4,
-            I::GetE {
-                dst: Reg(2),
                 arr: Reg(4),
                 idx: Reg(5),
             },
@@ -1076,7 +1110,32 @@ fn a_source_field_pair_keeps_both_reads_in_the_image_and_instrumented_dispatch()
             && super::field_candidate(code, start)
             && let Some(plan) = prepare(code, start, f.register_count)
         {
-            assert_eq!(plan.steps, 4);
+            // The two projections stay on the wire even when the transient
+            // plan also retires their product and the return transfer.
+            let mut end = start;
+            for _ in 0..2 {
+                let I::GetF { dst, .. } = decode_instruction(code, &mut end).unwrap() else {
+                    panic!("missing field projection")
+                };
+                assert!(matches!(
+                    decode_instruction(code, &mut end).unwrap(),
+                    I::GetE { arr, .. } if arr == dst
+                ));
+            }
+            assert!(matches!(
+                decode_instruction(code, &mut end).unwrap(),
+                I::BinaryF {
+                    op: crate::instruction::BinaryFloatOp::Mul,
+                    ..
+                }
+            ));
+            match decode_instruction(code, &mut end).unwrap() {
+                I::Mov { .. } => {}
+                I::Jmp { offset } => end = end.checked_add_signed(offset as isize).unwrap(),
+                other => panic!("unexpected return transfer: {other:?}"),
+            }
+            assert_eq!(plan.steps, 6);
+            assert_eq!(plan.resume as usize, end);
             pairs += 1;
         }
     }
@@ -1095,4 +1154,134 @@ fn a_source_field_pair_keeps_both_reads_in_the_image_and_instrumented_dispatch()
         vm.state.global_instruction_count
     };
     assert_eq!(run(false), run(true));
+}
+
+fn mixed_reads() -> List<I> {
+    use crate::instruction::BinaryFloatOp::*;
+    let field = |dst, field_idx| I::GetF {
+        dst: Reg(dst),
+        obj: Reg(0),
+        field_idx,
+    };
+    let read = |dst, arr, idx| I::GetE {
+        dst: Reg(dst),
+        arr: Reg(arr),
+        idx: Reg(idx),
+    };
+    let expr = |op, dst, a, b| I::BinaryF {
+        op,
+        dst: Reg(dst),
+        a: Reg(a),
+        b: Reg(b),
+    };
+    [
+        field(5, 0),
+        read(6, 5, 2),
+        field(5, 0),
+        read(7, 5, 3),
+        expr(Sub, 5, 6, 7),
+        field(7, 1),
+        read(6, 7, 3),
+        expr(Mul, 7, 5, 6),
+        field(5, 1),
+        read(6, 5, 3),
+        expr(Add, 6, 7, 6),
+        I::Mov {
+            dst: Reg(9),
+            src: Reg(6),
+        },
+        I::Jmp { offset: 2 },
+        I::LoadI {
+            dst: Reg(9),
+            value: -1,
+        },
+        I::Ret { value: Reg(9) },
+    ]
+    .into_iter()
+    .collect()
+}
+
+#[test]
+fn interleaved_fields_and_arithmetic_publish_each_last_version_at_the_branch() {
+    let mut vm = frame(&mixed_reads());
+    let s = &mut vm.state;
+    let plan = prepare(&s.module.bytecode, 0, SLOTS).unwrap();
+    assert_eq!(plan.steps, 13);
+    assert_eq!(plan.owners.len(), 2);
+    assert_eq!(
+        plan.values
+            .iter()
+            .filter(|d| matches!(d, ValueDef::Read(..)))
+            .count(),
+        3
+    );
+    let left = s.get_reg(Reg(0));
+    let right = s.get_reg(Reg(1));
+    let generation = s.registers.get_generation_epoch(6);
+    s.set_reg(Reg(12), Value::cbgr_regref(6, generation.0, false));
+    for (second, expected) in [(right, 40.), (left, 20.), (right, 40.)] {
+        let record = words(s, TypeId(4242), &[left, second]);
+        s.set_reg(Reg(0), record);
+        s.set_pc(0);
+        compare(s, 13);
+        assert_eq!(s.get_reg(Reg(9)).as_f64(), expected);
+        assert_eq!(s.get_reg(Reg(5)).bits(), second.bits());
+        assert_eq!(s.registers.get_generation_epoch(6), generation);
+    }
+}
+
+#[test]
+fn a_late_mixed_failure_leaves_the_whole_transaction_for_dispatch() {
+    let mut vm = frame(&mixed_reads());
+    let s = &mut vm.state;
+    let left = s.get_reg(Reg(0));
+    let right = s.get_reg(Reg(1));
+    let record = words(s, TypeId(4242), &[left, right]);
+    s.set_reg(Reg(0), record);
+    compare(s, 13);
+    s.set_pc(0);
+    s.global_instruction_count = 1;
+    for limit in 1..13 {
+        s.config.max_instructions = limit;
+        refused(s);
+    }
+    s.config.max_instructions = 13;
+    compare(s, 13);
+    s.set_pc(0);
+    s.config.max_instructions = 0;
+    s.global_instruction_count = super::POLL_MASK - 11;
+    refused(s);
+    s.global_instruction_count = 1;
+    s.set_reg(Reg(6), Value::unit());
+    let addr = right.as_ptr::<u8>() as usize;
+    s.cbgr_mutable_ptrs.insert(addr);
+    refused(s);
+    s.cbgr_mutable_ptrs.remove(&addr);
+    // Separate List headers over the same allocation may have different
+    // initialized lengths. The second owner must not inherit the first's.
+    let backing = words(s, TypeId::UNIT, &[Value::from_f64(3.), Value::from_f64(9.)]);
+    let make = |s: &mut InterpreterState, len| {
+        words(
+            s,
+            TypeId::LIST,
+            &[Value::from_i64(len), Value::from_i64(2), backing],
+        )
+    };
+    let long = make(s, 2);
+    let empty = make(s, 0);
+    let broken = words(s, TypeId(4242), &[long, empty]);
+    s.set_reg(Reg(0), broken);
+    refused(s);
+    for _ in 0..6 {
+        ordinary(s).unwrap();
+    }
+    assert_eq!(s.get_reg(Reg(5)).as_f64(), 6.);
+    assert_eq!(s.get_reg(Reg(7)).bits(), empty.bits());
+    assert!(matches!(
+        ordinary(s),
+        Err(InterpreterError::IndexOutOfBounds {
+            index: 0,
+            length: 0
+        })
+    ));
 }

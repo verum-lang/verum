@@ -58,9 +58,9 @@ impl Plan {
     // The first half contains the validated entry's input versions. Use the
     // same rounded operations both after dispatch and after a preceding read.
     #[inline]
-    fn evaluate(&self, values: &mut [Value; 2 * STEPS]) -> Maybe<()> {
+    fn evaluate(&self, values: &mut [Value], first: usize) -> Maybe<()> {
         for (i, step) in self.operations.iter().enumerate() {
-            values[STEPS + i] = float_arith::direct_binary(
+            values[first + i] = float_arith::direct_binary(
                 step.op,
                 values[usize::from(step.lhs)],
                 values[usize::from(step.rhs)],
@@ -70,7 +70,7 @@ impl Plan {
     }
 
     #[inline]
-    fn publish(&self, registers: &mut RegisterFile, base: u32, values: &[Value; 2 * STEPS]) {
+    fn publish(&self, registers: &mut RegisterFile, base: u32, values: &[Value]) {
         // Every scratch slot remains observable on exit. Retirements keep
         // their multiplicity and generation order.
         for &(reg, id) in &self.outputs {
@@ -170,17 +170,18 @@ fn prepare(code: &[u8], mut pc: usize, slots: u16) -> Maybe<Plan> {
 /// survives the edge. The entry map is by value number, not by physical slot.
 pub(super) struct Continuation {
     plan: Plan,
-    inputs: [u8; STEPS],
+    first_input: usize,
     retained: usize,
 }
 
 impl Continuation {
     #[cold]
-    pub(super) fn link(
+    pub(super) fn link<const LANES: usize>(
         code: &[u8],
         pc: usize,
         slots: u16,
         outputs: &mut [(Reg, u8)],
+        first_input: usize,
     ) -> Maybe<Heap<Self>> {
         if !matches!(
             code.get(pc).and_then(|&b| Opcode::from_byte(b)),
@@ -189,15 +190,33 @@ impl Continuation {
         {
             return None;
         }
-        let plan = prepare(code, pc, slots)?;
-        let mut inputs = [EMPTY; STEPS];
-        for (source, reg) in inputs.iter_mut().zip(&plan.inputs) {
-            if let Some((_, id)) = outputs.iter().find(|(dst, _)| dst == reg) {
-                *source = *id;
-            }
+        let mut plan = prepare(code, pc, slots)?;
+        // Rebase every operand into the caller's private lane file once.
+        // An existing version is read in place. Append new inputs and results
+        // strictly after the prefix so any failed operation leaves it intact.
+        let mut remap = [EMPTY; 2 * STEPS];
+        let mut next = first_input;
+        let mut fresh = SmallVec::new();
+        for (slot, &reg) in remap.iter_mut().zip(&plan.inputs) {
+            *slot = if let Some(&(_, id)) = outputs.iter().find(|(dst, _)| *dst == reg) {
+                id
+            } else {
+                fresh.push(reg);
+                next += 1;
+                u8::try_from(next - 1).ok()?
+            };
         }
-        if inputs.iter().all(|&id| id == EMPTY) {
+        if fresh.len() == plan.inputs.len() || next + plan.operations.len() > LANES {
             return None;
+        }
+        plan.inputs = fresh;
+        for (i, step) in plan.operations.iter_mut().enumerate() {
+            step.lhs = remap[usize::from(step.lhs)];
+            step.rhs = remap[usize::from(step.rhs)];
+            remap[STEPS + i] = u8::try_from(next + i).ok()?;
+        }
+        for (_, id) in &mut plan.outputs {
+            *id = remap[usize::from(*id)];
         }
         // Prefix destinations are distinct. Partition once: a side exit
         // publishes all of them, a completed suffix needs just the front.
@@ -211,7 +230,7 @@ impl Continuation {
         }
         Some(Heap::new(Self {
             plan,
-            inputs,
+            first_input,
             retained,
         }))
     }
@@ -220,27 +239,23 @@ impl Continuation {
         u64::from(self.plan.steps)
     }
 
-    // Keep this scratch array and all suffix work off the common no-edge path.
-    #[inline(never)]
+    #[inline]
     pub(super) fn finish(
         &self,
         registers: &mut RegisterFile,
         base: u32,
-        earlier: &[Value],
+        values: &mut [Value],
         outputs: &[(Reg, u8)],
     ) -> Maybe<u32> {
-        let mut values = [Value::unit(); 2 * STEPS];
-        for (i, &reg) in self.plan.inputs.iter().enumerate() {
-            values[i] = match self.inputs[i] {
-                EMPTY => registers.get(base, reg),
-                index => earlier[usize::from(index)],
-            };
+        for (slot, &reg) in values[self.first_input..].iter_mut().zip(&self.plan.inputs) {
+            *slot = registers.get(base, reg);
         }
-        self.plan.evaluate(&mut values)?;
+        self.plan
+            .evaluate(values, self.first_input + self.plan.inputs.len())?;
         for &(dst, id) in &outputs[..self.retained] {
-            registers.set(base, dst, earlier[usize::from(id)]);
+            registers.set(base, dst, values[usize::from(id)]);
         }
-        self.plan.publish(registers, base, &values);
+        self.plan.publish(registers, base, values);
         Some(self.plan.resume)
     }
 }
@@ -330,7 +345,7 @@ fn execute(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) ->
     for (v, &src) in values.iter_mut().zip(&plan.inputs) {
         *v = state.registers.get(base, src);
     }
-    plan.evaluate(&mut values)?;
+    plan.evaluate(&mut values, STEPS)?;
     plan.publish(&mut state.registers, base, &values);
     let resume = plan.resume;
     state.global_instruction_count = end;

@@ -1,8 +1,15 @@
 //! Short read-only regions over the unchanged wire image. Number scalar values
 //! (not registers) within a single straight-line entry. A branch to the middle
 //! starts with its own PC and its actual inputs, never a predecessor's values.
-use super::super::{cbgr_helpers, list_storage::DirectList, memory_collections::direct_record};
-use super::{InterpreterState, POLL_MASK, arithmetic, float_region::Continuation, inline_int_i64};
+use super::super::{
+    cbgr_helpers,
+    list_storage::DirectList,
+    memory_collections::{DirectRecord, direct_record},
+};
+use super::{
+    InterpreterState, POLL_MASK, arithmetic, float_arith, float_region::Continuation,
+    inline_int_i64,
+};
 use crate::{
     bytecode::decode_instruction,
     copy_plan::{self, CopyNode},
@@ -37,9 +44,10 @@ enum ValueDef {
     IntegerInput(Reg),
     Literal(i32),
     Arithmetic(Opcode, Integer, Integer),
-    // The same managed List is first materialized by GetF on each arm.
-    Field,
+    Field(u8),
     Read(u8, Integer),
+    FloatInput(Reg),
+    FloatArithmetic(Opcode, Id, Id),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -55,11 +63,8 @@ impl Owner {
         }
     }
 
-    fn resolve(self, state: &InterpreterState) -> Maybe<Value> {
+    fn record(self, state: &InterpreterState) -> Maybe<DirectRecord<'_>> {
         let receiver = state.get_reg(self.root());
-        let Self::Field(_, field) = self else {
-            return Some(receiver);
-        };
         // An earlier output could rebind the second receiver via a reference
         // to this frame. Only direct values and one hop to a previous frame
         // survive. direct_record checks the actual generation and lifetime.
@@ -69,7 +74,7 @@ impl Owner {
         {
             return None;
         }
-        direct_record(state, receiver)?.field(field as usize)
+        direct_record(state, receiver)
     }
 }
 
@@ -110,11 +115,23 @@ impl Plan {
             return self.intern(ValueDef::IntegerInput(reg)).map(Integer);
         };
         match self.values[id as usize] {
-            ValueDef::Field => return None, // always the List carrier
+            ValueDef::Field(_) | ValueDef::FloatInput(_) | ValueDef::FloatArithmetic(..) => {
+                return None;
+            }
             ValueDef::Read(..) => self.integer_reads |= 1u64 << id,
             ValueDef::IntegerInput(_) | ValueDef::Literal(_) | ValueDef::Arithmetic(..) => {}
         }
         Some(Integer(id))
+    }
+
+    fn float(&mut self, reg: Reg) -> Maybe<Id> {
+        match self.current(reg) {
+            Some(id) => match self.values[id as usize] {
+                ValueDef::Read(..) | ValueDef::FloatArithmetic(..) => Some(id),
+                _ => None,
+            },
+            None => self.intern(ValueDef::FloatInput(reg)),
+        }
     }
 
     fn owner(&mut self, owner: Owner) -> Maybe<u8> {
@@ -136,14 +153,32 @@ impl Plan {
     /// immediate representation: boxing one would mutate the global box table.
     fn evaluate(&self, state: &InterpreterState, values: &mut [Value; VALUES]) -> Maybe<()> {
         let mut lists = [const { None }; LISTS];
-        let mut field = Value::unit();
+        let mut fields = [Value::unit(); LISTS];
+        let mut sources = [0; LISTS];
+        let mut record: Maybe<(Reg, DirectRecord<'_>)> = None;
         for (slot, &owner) in self.owners.iter().enumerate() {
-            let value = owner.resolve(state)?;
-            lists[slot] = Some(DirectList::borrow(state, value)?);
-            if let Owner::Field(..) = owner {
-                // A projected region has exactly one owner.
-                field = value;
-            }
+            let value = match owner {
+                Owner::Register(reg) => state.get_reg(reg),
+                Owner::Field(reg, field) => {
+                    // Reuse the checked record only for the same unmodified
+                    // receiver. No borrow escapes this read-only evaluation.
+                    if !matches!(&record, Some((root, _)) if *root == reg) {
+                        record = Some((reg, owner.record(state)?));
+                    }
+                    record.as_ref()?.1.field(field as usize)?
+                }
+            };
+            // Distinct slots may refer to the very same List. Equality of
+            // backing addresses alone would not establish equal live lengths.
+            let source = fields[..slot].iter().position(|v| v.bits() == value.bits());
+            sources[slot] = match source {
+                Some(previous) => previous,
+                None => {
+                    lists[slot] = Some(DirectList::borrow(state, value)?);
+                    slot
+                }
+            };
+            fields[slot] = value;
         }
         for (i, &value) in self.values.iter().enumerate() {
             values[i] = match value {
@@ -154,7 +189,11 @@ impl Plan {
                     }
                     value
                 }
-                ValueDef::Field => field,
+                ValueDef::Field(owner) => fields[owner as usize],
+                ValueDef::FloatInput(reg) => state.get_reg(reg),
+                ValueDef::FloatArithmetic(op, a, b) => {
+                    float_arith::direct_binary(op, values[usize::from(a)], values[usize::from(b)])?
+                }
                 ValueDef::Literal(v) => Value::from_i64(i64::from(v)),
                 ValueDef::Arithmetic(op, a, b) => {
                     let n = arithmetic(op, a.get(values), b.get(values))?;
@@ -164,7 +203,9 @@ impl Plan {
                     Value::from_i64(n)
                 }
                 ValueDef::Read(owner, idx) => {
-                    let value = lists[owner as usize].as_ref()?.get(idx.get(values))?;
+                    let value = lists[sources[owner as usize]]
+                        .as_ref()?
+                        .get(idx.get(values))?;
                     if !value.is_inline_int()
                         && (self.integer_reads & (1u64 << i) != 0 || !value.is_float())
                     {
@@ -196,18 +237,28 @@ fn prepare(code: &[u8], start: usize, slots: u16) -> Maybe<Plan> {
     let mut reads = 0;
     let projected = code.get(start) == Some(&(Opcode::GetF as u8));
     let mut carrier = None;
-    let mut first_read = None;
+    let mut mixed = false;
     while usize::from(plan.steps) < STEPS && pc < code.len() {
         let op = Opcode::from_byte(code[pc])?;
-        // Projected arms are GetF, scalar index computation, GetE. End
-        // before the consumer so even identical inputs retain both uses.
-        if projected && carrier.is_none() && op != Opcode::GetF {
-            break;
-        }
+        // A field projection opens a single List read. Between reads we
+        // may consume prior versions, but never rewrite a pending carrier.
         match op {
             Opcode::GetF if projected && carrier.is_none() => {}
-            Opcode::LoadI | Opcode::AddI | Opcode::SubI | Opcode::MulI | Opcode::GetE => {}
-            Opcode::Mov if !projected => {}
+            Opcode::LoadI | Opcode::AddI | Opcode::SubI | Opcode::MulI | Opcode::GetE
+                if !projected || carrier.is_some() => {}
+            Opcode::AddF | Opcode::SubF | Opcode::MulF | Opcode::DivF
+                if projected && carrier.is_none() => {}
+            Opcode::Mov if !projected || mixed && carrier.is_none() => {}
+            Opcode::Jmp if mixed && carrier.is_none() => {
+                pc += 1;
+                let delta = crate::bytecode::decode_branch_offset(code, &mut pc).ok()?;
+                pc = pc.checked_add_signed(delta as isize)?;
+                if pc > code.len() {
+                    return None;
+                }
+                plan.steps += 1;
+                break;
+            }
             Opcode::Extended
                 if !projected
                     && code.get(pc + 1) == Some(&(ExtendedSubOpcode::CloneTyped as u8)) =>
@@ -222,19 +273,46 @@ fn prepare(code: &[u8], start: usize, slots: u16) -> Maybe<Plan> {
             }
             _ => break,
         }
+        let before = pc;
         let (dst, id) = match decode_instruction(code, &mut pc).ok()? {
             I::GetF {
                 dst,
                 obj,
                 field_idx,
             } if obj.0 < slots => {
-                // One root and one field across every arm. Rewriting the
-                // root is forbidden below, including through scratch slots.
-                if plan.owner(Owner::Field(obj, field_idx))? != 0 {
-                    return None;
+                let owner = plan.owner(Owner::Field(obj, field_idx))?;
+                carrier = Some((dst, owner));
+                (dst, plan.intern(ValueDef::Field(owner))?)
+            }
+            I::BinaryF { dst, a, b, .. } if a.0 < slots && b.0 < slots => {
+                // Keep a lone consumer at its own PC. Growing a guarded
+                // transaction for one instruction adds a new failure point
+                // without avoiding an intervening dispatch.
+                if !mixed
+                    && !matches!(
+                        code.get(pc).and_then(|&byte| Opcode::from_byte(byte)),
+                        Some(
+                            Opcode::GetF
+                                | Opcode::AddF
+                                | Opcode::SubF
+                                | Opcode::MulF
+                                | Opcode::DivF
+                                | Opcode::Mov
+                                | Opcode::Jmp
+                        )
+                    )
+                {
+                    // The wire decoder may have consumed multi-byte registers.
+                    pc = before;
+                    break;
                 }
-                carrier = Some(dst);
-                (dst, plan.intern(ValueDef::Field)?)
+                let left = plan.float(a)?;
+                let right = plan.float(b)?;
+                mixed = true;
+                (
+                    dst,
+                    plan.intern(ValueDef::FloatArithmetic(op, left, right))?,
+                )
             }
             I::LoadI { dst, value } => {
                 (dst, plan.intern(ValueDef::Literal(value.try_into().ok()?))?)
@@ -246,22 +324,26 @@ fn prepare(code: &[u8], start: usize, slots: u16) -> Maybe<Plan> {
             }
             I::GetE { dst, arr, idx } if arr.0 < slots && idx.0 < slots => {
                 let owner = if projected {
-                    if carrier.take()? != arr {
+                    let (pending, owner) = carrier.take()?;
+                    if pending != arr {
                         return None;
                     }
-                    0
+                    owner
                 } else {
                     plan.owner(Owner::Register(arr))?
                 };
                 let index = plan.integer(idx)?;
                 let read = plan.intern(ValueDef::Read(owner, index))?;
-                if projected && *first_read.get_or_insert(read) != read {
-                    return None;
-                }
                 reads += 1;
                 (dst, read)
             }
-            I::Mov { dst, src } => (dst, plan.current(src)?),
+            I::Mov { dst, src } => {
+                let id = plan.current(src)?;
+                if matches!(plan.values[id as usize], ValueDef::Field(_)) {
+                    return None;
+                }
+                (dst, id)
+            }
             I::CloneTyped { dst, src, type_ref }
                 if matches!(type_ref, TypeRef::Concrete(TypeId::INT | TypeId::FLOAT))
                     && matches!(copy_plan::direct_node(&type_ref), Some(CopyNode::Identity)) =>
@@ -274,7 +356,7 @@ fn prepare(code: &[u8], start: usize, slots: u16) -> Maybe<Plan> {
         // itself may write a projected carrier before its GetE.
         if dst.0 >= slots
             || plan.owners.iter().any(|owner| owner.root() == dst)
-            || (op != Opcode::GetF && carrier == Some(dst))
+            || (op != Opcode::GetF && carrier.is_some_and(|(pending, _)| pending == dst))
         {
             return None;
         }
@@ -285,11 +367,14 @@ fn prepare(code: &[u8], start: usize, slots: u16) -> Maybe<Plan> {
         }
         plan.steps += 1;
     }
-    if carrier.is_some() || reads <= plan.owners.len() {
+    if carrier.is_some() || reads < 2 || (!mixed && reads <= plan.owners.len()) {
         return None;
     }
     plan.resume = pc.try_into().ok()?;
-    plan.continuation = Continuation::link(code, pc, slots, &mut plan.outputs);
+    if !mixed {
+        plan.continuation =
+            Continuation::link::<VALUES>(code, pc, slots, &mut plan.outputs, plan.values.len());
+    }
     Some(plan)
 }
 
@@ -389,7 +474,7 @@ fn execute(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) ->
         && count & !POLL_MASK == after & !POLL_MASK
         && (state.config.max_instructions == 0 || after <= state.config.max_instructions)
     {
-        if let Some(resume) = edge.finish(&mut state.registers, base, &values, &plan.outputs) {
+        if let Some(resume) = edge.finish(&mut state.registers, base, &mut values, &plan.outputs) {
             state.global_instruction_count = after;
             state.set_pc(resume);
             return Some(());
