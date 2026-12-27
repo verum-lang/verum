@@ -4094,12 +4094,12 @@ implement FusedIterator for ByteIter {}
 
 /// UTF-8 validation error.
 public type Utf8Error is {
-    valid_up_to: Int,
+    public valid_up_to: Int,
 };
 
 implement Utf8Error {
     @inline(always)
-    fn new(valid_up_to: Int) -> Utf8Error {
+    public fn new(valid_up_to: Int) -> Utf8Error {
         Utf8Error { valid_up_to: valid_up_to }
     }
 

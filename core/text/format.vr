@@ -96,7 +96,7 @@ mount core.sys.windows.kernel32.{
 
 // Write error type.
 public type WriteError is {
-    kind: WriteErrorKind,
+    public kind: WriteErrorKind,
 };
 
 // Write error kinds.
