@@ -948,6 +948,179 @@ requires a proof covering both, including method receivers, handler edges
 and exits that occur before initialization. A typed drop alone cannot
 supply that proof.
 
+### Returning storage across ordinary calls (T6534, T6369, T6563, T6566)
+
+An allocation that survives a callee can still be private to its caller.
+Determine this from both functions and the actual call edge. The executable
+image and wire encoding stay unchanged. The following state belongs to
+one VM.
+
+* A producer can issue a receipt for a new fixed array and its storage.
+  Check both allocation identities, the register generation, the return
+  address, the binding and its cleanup. A nested consumer can suspend the
+  outer receipt. Limit the simultaneous depths to eight and decline
+  further candidates without discarding the parent.
+* A record assembled from distinct fresh arrays may lend a field to a
+  verified scalar reader. Follow the reader and its forwarded calls.
+  Check the actual call sites before publication and before retiring
+  children. Validate the entire set before freeing any backing storage.
+  An unexpected alias, projection, borrow, handler edge or write outside
+  the recognized subset keeps the ordinary lifetime.
+* A projected variant can stay materialized across a long continuation.
+  Walk the control-flow graph through loops and exception edges to every
+  overwrite or exit. Keep the value until actual replacement or return.
+  An unresolved direct call revokes the observation before an intercept
+  can read hidden operands. A plain method must select a proven numeric
+  path. A method name alone cannot establish the argument convention.
+* Scalar terminal plans read inputs into lanes before committing the
+  destination. Account for virtual frame capacity, slot generations and
+  logical steps. Preserve ordinary dispatch at cancellation or deadline
+  boundaries that require a poll. Numeric primitive arguments must lie
+  inside the declared window and live frame. Comparisons that receive a
+  register reference must also validate its lifetime.
+
+Build the measurement example with the optional `heap_census` feature
+to group surviving allocations by size, type, source location, producer
+and return PC. The observer records ownership reissues separately.
+Subtract snapshots from consecutive entries in the same VM. Reject a
+partial census for attribution, even if the published byte totals agree.
+Use the ordinary build for timing. The observer allocates host memory
+and records dispatch locations.
+
+#### Measurement scope
+
+These measurements on macOS arm64 use the same archived M1 and utility
+images as the preceding experiment. Baseline source is `857fa3979` and updated source is `0134f556f`.
+Both probes use optimized Rust and the same dependencies. Their scope
+starts with loading the VBC image. They omit source compilation, CLI
+startup and any changes in the current standard library sources. The
+checks compare image and payload digests, output bytes, constructors,
+logical entry steps and allocation balances. M1 executed 555,047,650
+logical steps in each invocation. The VM registered no generation,
+epoch or CBGR violations.
+
+The change in live guest storage from the first invocation to the second
+isolates the long-lived VM case. Intermediate probes are cumulative.
+
+| Last change included | Additional bytes | Additional objects |
+|---|---:|---:|
+| Baseline | 14,994,088 | 78,922 |
+| Private returned arrays | 12,994,288 | 58,924 |
+| Register calls | 12,994,288 | 58,924 |
+| Returned records and site collision handling | 1,475,440 | 19,394 |
+| Poll checks around the transfer | 718,576 | 16,802 |
+| Nested lifetimes and reference validation | 436,096 | 10,916 |
+| Independent register receipts | 26,336 | 672 |
+
+The optional census after the poll change accounted for all 718,576
+additional bytes. A single variant return site contributed 10,000
+objects of 40 bytes each. Another site held 2,940 pairs of array objects
+of 48 bytes each. The first ran out of space in the short continuation
+proof. The second lost ownership tracking when an outer array was still
+live. Testing only the first invocation missed another conflict between
+results in different registers after direct call sites warmed up.
+
+| M1 invocation | Baseline bytes | Updated bytes | Updated objects |
+|---:|---:|---:|---:|
+| 1 | 15,001,517 | 40,437 | 772 |
+| 2 | 29,995,605 | 66,773 | 1,444 |
+| 3 | 44,989,693 | 93,109 | 2,116 |
+| 4 | 59,983,781 | 119,445 | 2,788 |
+| 5 | 74,977,869 | 145,781 | 3,460 |
+
+Peak process RSS over the five entries was 215.50 MiB before
+and 151.30 MiB after, one observation per version. Live guest
+bytes exclude host allocations, page slack and the executable image.
+The positive slope still fails the bounded-lifetime criterion.
+
+Each of M1 entries 2–5 added exactly 26,336 bytes in 672 objects.
+A separate census reconciled the second entry against the allocator.
+Five hundred zero-payload variants accounted for 16,000 bytes. A second
+site retained 42 arrays and their backing storage (4,032 bytes). Another
+56 variants retained 2,184 bytes. The remaining sites held 4,120 bytes.
+These are deltas on the measured image. No instruction address or
+benchmark-specific method participates in the runtime rules.
+
+#### Why lower retention did not speed up execution
+
+The following counters include constructors and the first M1 entry.
+They count VM objects, including their headers. Host allocation traffic
+requires a separate measurement.
+
+| Counter | Baseline | Updated |
+|---|---:|---:|
+| Logical allocation bytes | 530,499,559 | 530,499,559 |
+| Bytes elided before publication | 344,548,928 | 345,271,920 |
+| Bytes published to the VM heap | 185,950,631 | 185,227,639 |
+| Objects published to the VM heap | 3,312,806 | 3,310,330 |
+| Bytes still live at return | 15,001,517 | 40,437 |
+
+Only 722,992 bytes of the 14,961,080 byte reduction in live storage came
+from lower publication volume. The other 14,238,088 bytes came from
+earlier retirement. The next experiment needs cumulative allocation
+counts by producer including objects already freed. A census at return
+can miss the busiest temporary allocations entirely.
+
+The other eight workloads had identical first-entry heap counters
+at every stage. The large path and document utilities retained
+51,795,398 and 33,405,848 bytes respectively. Separately, the large
+path utility held 733,602 entries in the indexed integer table. Check
+the table lifetime independently of heap ownership.
+
+#### Entry timings
+
+The table gives median entry CPU milliseconds from four fresh processes
+per version in ABBA BAAB order. Loading and constructors are outside
+the interval. The last four workloads are synthetic controls.
+
+| Workload | Baseline | Updated | Change |
+|---|---:|---:|---:|
+| M1 | 5,207.25 | 5,220.92 | +0.3% |
+| 19,321 paths | 5,790.13 | 5,848.30 | +1.0% |
+| 129 documents | 3,249.54 | 3,254.50 | +0.2% |
+| 302 paths | 109.19 | 109.80 | +0.6% |
+| 22 documents | 133.94 | 134.24 | +0.2% |
+| 96 modules | 702.74 | 710.67 | +1.1% |
+| Inline equivalent | 756.32 | 765.06 | +1.2% |
+| Divisors | 24.64 | 24.68 | +0.2% |
+| Oscillator | 5.24 | 5.23 | -0.3% |
+
+M1 CPU times ranged from 5,049 to 5,544 ms before and 5,103 to 5,370 ms
+after. The two ranges overlap. Median elapsed times were 5,380 and 5,636 ms
+respectively. These observations under shared system load do not establish
+an execution speedup. Separate measurements are needed for compiler
+throughput, end-to-end startup and performance against other runtimes.
+
+#### Separating image loading from entry execution
+
+A separate instrumented build ran each workload in three fresh processes.
+All 27 runs matched the ordinary probes on image, payload, output and
+logical steps. This experiment used the first revision of the socket
+selector checks, before final write authority checks. Its timings do not
+enter the comparison above.
+
+For M1, instrument both table readers, including the worker thread, and
+the separate implementation decoder. The input contained 2,269 types
+and 11,444 functions. Declaration records accounted for 3,063,652 bytes
+across 5,895 records. The 3,259 implementation records added 2,503,471
+bytes. Counting only the calling thread or only the declaration codec
+misses part of this work.
+
+| M1 phase | Median elapsed ms | Range in ms |
+|---|---:|---:|
+| Decode the in-memory image | 257.38 | 115.70–344.31 |
+| Read both tables within decode | 163.91 | 51.71–262.76 |
+| Wait for the function reader within the table phase | 9.12 | 0.03–17.68 |
+| Check callable identity within decode | 41.30 | 37.27–48.23 |
+| Validate the decoded image afterwards | 34.53 | 33.24–73.65 |
+
+The two readers overlap. Each row reports its own median. Adding the
+rows double counts nested phases. Repeating the same image under shared
+load produced large variation, so use paired processes to evaluate a
+change. Keep declaration authority, identity validation and binding
+checks in that comparison. Saving the entire load would still leave
+the entry execution interval measured above.
+
 ## How to reject a design
 
 Measure a fresh CLI, a fresh process with an existing cache, one edited
