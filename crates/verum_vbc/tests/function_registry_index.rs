@@ -411,8 +411,8 @@ fn collection_construction_clone_retain_and_extend_preserve_index() {
     .collect();
     assert_index(&from_iter);
     assert_eq!(from_iter.get("same.f").unwrap().id, FunctionId(6));
-    let readonly: &std::collections::HashMap<_, _> = &from_iter;
-    assert_eq!(readonly.len(), 2);
+    assert_eq!(from_iter.len(), 2);
+    assert_eq!(from_iter.to_map()["same.f"].id, FunctionId(6));
     let mut count = 0;
     for (name, value) in &from_iter {
         assert_eq!(from_iter.get(name).unwrap().id, value.id);
@@ -585,7 +585,10 @@ fn a_sparse_import_does_not_retain_unused_capacity() {
     snapshot.insert("a.δ".into(), info(13, 1));
     let mut local = CodegenContext::new();
     local.import_functions(&snapshot);
-    assert!(local.functions.capacity() < snapshot.capacity());
+    // A fresh context has no shared base. Its export clones the local
+    // table, so it must not carry the oversized allocation from the input.
+    assert_eq!(local.functions.local_iter().len(), 1);
+    assert!(local.export_functions().capacity() < snapshot.capacity());
     assert_eq!(local.functions.qualified_suffix_candidates("δ"), ["a.δ"]);
     assert_identity_updates(&mut local.functions, &[13]);
 }
