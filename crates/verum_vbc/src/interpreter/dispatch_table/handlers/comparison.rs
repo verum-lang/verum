@@ -7,7 +7,6 @@ use super::arith_helpers::{fast_as_f64, inline_int_i64, resolve_arith_value};
 use super::bytecode_io::*;
 use super::string_helpers::{deep_value_eq, extract_string, is_byte_slice_value};
 use crate::instruction::Reg;
-use crate::module::FunctionId;
 use crate::types::StringId;
 use crate::value::Value;
 
@@ -346,13 +345,8 @@ pub(in super::super) fn handle_eqg(
     // structural form.  Mirrors the architectural rule pinned for
     // Display dispatch (task #9/#10): the runtime must dispatch
     // through the concrete TypeId when the static path lost the type.
-    let resolved_type_name: Option<String> = if protocol_id > 0 {
-        let type_name_idx = protocol_id - 1;
-        state
-            .module
-            .strings
-            .get(StringId(type_name_idx))
-            .map(|s| s.to_string())
+    let resolved_type_name = if protocol_id > 0 {
+        Some(StringId(protocol_id - 1))
     } else {
         // Fall-back inspection of the receiver's runtime TypeId.
         // Only heap-allocated values carry an ObjectHeader → TypeId.
@@ -362,18 +356,8 @@ pub(in super::super) fn handle_eqg(
             .or_else(|| runtime_type_name_for_eq(&vb, state))
     };
 
-    if let Some(type_name) = resolved_type_name.as_deref() {
-        // Search for "<type_name>.eq" in the module without heap-allocating the key.
-        let mut found_func_id: Option<FunctionId> = None;
-        for func in &state.module.functions {
-            let func_name = state.module.strings.get(func.name).unwrap_or("");
-            if func_name.strip_suffix(".eq") == Some(type_name) {
-                found_func_id = Some(func.id);
-                break;
-            }
-        }
-
-        if let Some(func_id) = found_func_id
+    if let Some(type_name) = resolved_type_name {
+        if let Some(func_id) = state.equality_targets.lookup(&state.module, type_name)
             && let Some(func) = state.module.get_function(func_id)
         {
             let reg_count = func.register_count;
@@ -411,7 +395,7 @@ pub(in super::super) fn handle_eqg(
 /// `<RuntimeType>.eq` when the codegen-side type was lost (typical
 /// inside `<T: Eq>` blanket-impl bodies — see the dispatch-chain
 /// comment in `handle_eqg`).
-fn runtime_type_name_for_eq(v: &Value, state: &InterpreterState) -> Option<String> {
+fn runtime_type_name_for_eq(v: &Value, state: &InterpreterState) -> Option<StringId> {
     // ONE authority: `object_dispatch::runtime_type_for_dispatch` owns
     // the header-probe guards (raw-slice FatRef, BYTE_SLICE views,
     // `ref_or_stub` stubbing). The guards' rationale lives there; this
@@ -423,7 +407,7 @@ fn runtime_type_name_for_eq(v: &Value, state: &InterpreterState) -> Option<Strin
                 "[eq-runtime] raw_id={} (0x{:x}) name={} is_synthetic={} is_maybe={} is_result={}",
                 raw_id,
                 raw_id,
-                name,
+                state.module.get_string(*name).unwrap_or_default(),
                 verum_common::layout::is_synthetic_variant_type_id(*raw_id),
                 *raw_id == crate::types::TypeId::MAYBE.0,
                 *raw_id == crate::types::TypeId::RESULT.0,

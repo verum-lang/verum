@@ -463,6 +463,41 @@ pub(super) enum SourceHeapSlot {
     Shared(Option<crate::types::TypeRef>),
 }
 
+/// EqG selects the first exact owner in table order, including when
+/// equivalent names came through different interned string IDs. The
+/// general resolver's suffix search and body ranking do not apply here.
+#[derive(Default)]
+pub(super) struct EqualityTargets {
+    module: std::sync::Weak<VbcModule>,
+    methods: verum_common::Map<verum_common::Text, FunctionId>,
+}
+
+impl EqualityTargets {
+    pub(super) fn lookup(
+        &mut self,
+        module: &Arc<VbcModule>,
+        owner: crate::types::StringId,
+    ) -> Option<FunctionId> {
+        let name = module.get_string(owner)?;
+        // A Weak keeps the allocation identity unique across replacement
+        // and copy-on-write without retaining the old module's contents.
+        if self.module.as_ptr() != Arc::as_ptr(module) {
+            let mut methods = verum_common::Map::new();
+            for desc in &module.functions {
+                if let Some(prefix) = module
+                    .get_string(desc.name)
+                    .and_then(|s| s.strip_suffix(".eq"))
+                {
+                    methods.entry(verum_common::Text::from(prefix)).or_insert(desc.id);
+                }
+            }
+            self.methods = methods;
+            self.module = Arc::downgrade(module);
+        }
+        self.methods.get_borrowed(name).copied()
+    }
+}
+
 /// Mutable execution state of one interpreter instance: registers, frames, heap, contexts and the CBGR bookkeeping shared by every dispatch handler.
 pub struct InterpreterState {
     linux_signal_watches: super::linux_signal::OwnedWatches,
@@ -510,6 +545,7 @@ pub struct InterpreterState {
     /// values — evidence that looks authoritative and is not. Adjacency
     /// is exact and costs one `u32` compare.
     pub last_generic_eq: Option<(crate::instruction::Reg, Value, Value, u32)>,
+    pub(super) equality_targets: EqualityTargets,
 
     /// Host-provided global values, keyed by name — the data-exchange channel
     /// for the embedded scripting engine (`core.script`).  The engine seeds
@@ -3004,6 +3040,7 @@ impl InterpreterState {
             context_stack: ContextStack::new(),
             ctx_dense_slot_map: None,
             last_generic_eq: None,
+            equality_targets: EqualityTargets::default(),
             defer_stack: Vec::new(),
             open_files: std::collections::HashMap::new(),
             next_fd: 100,

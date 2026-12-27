@@ -34,7 +34,7 @@ use crate::module::FunctionId;
 use crate::value::Value;
 
 /// Read the runtime TypeId from a heap-allocated `Value`'s ObjectHeader
-/// and resolve it to the declared type name via `state.module.types`.
+/// and return it with the validated StringId of its declared type name.
 /// Returns `None` for primitives (NaN-boxed ints, bools, floats,
 /// pointers without a valid header) and for TypeIds that aren't
 /// registered in the module's type table.
@@ -49,9 +49,13 @@ use crate::value::Value;
 ///   INVALID → 0) for pointers failing the alignment/sentinel check, so
 ///   mis-tagged integers fall through to the caller's fallback arm
 ///   instead of faulting.
-pub(super) fn runtime_type_for_dispatch(v: &Value, state: &InterpreterState) -> Option<(u32, String)> {
+pub(super) fn runtime_type_for_dispatch(
+    v: &Value,
+    state: &InterpreterState,
+) -> Option<(u32, crate::types::StringId)> {
     let (id, owner) = heap_operator_owner(v, state)?;
-    Some((id.0, state.module.get_string(owner.name)?.into()))
+    state.module.get_string(owner.name)?;
+    Some((id.0, owner.name))
 }
 
 fn heap_operator_owner<'a>(
