@@ -42,15 +42,15 @@ mount core.cli.spec.{
 public type HelpStyle is {
     /// Whether to emit ANSI color escape codes. Use the spec's `ColorChoice`
     /// at construction time to fold this into a static Bool.
-    use_color:        Bool,
+    public use_color:        Bool,
     /// Indentation for nested sections.
-    indent:           Int,
+    public indent:           Int,
     /// Maximum width before wrapping (0 = no wrap).
-    max_width:        Int,
+    public max_width:        Int,
     /// Whether to render examples section.
-    show_examples:    Bool,
+    public show_examples:    Bool,
     /// Whether to render after-help epilogue.
-    show_after_help:  Bool,
+    public show_after_help:  Bool,
 };
 
 implement HelpStyle {
