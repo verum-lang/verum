@@ -10,12 +10,13 @@ python3 -B scripts/ci/tests/test_check_gst_replay.py
 python3 -B scripts/gst/check_replay.py "$GST" "$BIN/verum-source-replay"
 ```
 
-Both live scripts select the same 72 cases by default. To repeat an
+Both live scripts select the same 150 cases by default. To repeat an
 earlier set, pass `--gst-revision` with the full revision to both
 `check_replay.py` and `check_noesis.py`. Use the same toolchain for both reports.
 
 | Cases | GST revision | Last added proof and its mutation |
 | ---: | --- | --- |
+| 150 | `92ffdd6b4b53730ea2415127cbfe8442fca6f5b088e5c71399b49fb42dfc8ea0` | `time_read_alternation` |
 | 72 | `6f89c0518452e578f833fa2775d688179419d1e0d89c67c862283da17b3863d0` | `transport_reaches` |
 | 70 | `c55806a38a073e6891494a1657d79ddbe65b0baf681ed721a4ea6f4defcf69bc` | `missing_predicate` |
 | 68 | `7b1d5d703d13322bfe841c62e3631bea93633962c463b0802e957314442b6ffb` | `dialogue_transport` |
@@ -148,20 +149,24 @@ The pinned check prints one `verum-gst-qualification/1` JSON object. A refused
 control is expected. Any disagreement, timeout, signal or incomplete reply
 fails the command without emitting a successful qualification.
 
-* All 72 direct source reports must match the reviewed JSON fixtures,
-  including byte spans, context and expected elaborator. Thirty-five Pi/Id
-  proofs pass and 35 mutations fail with `ill_typed_source`. These include
+* All 150 direct source reports must match the reviewed JSON fixtures,
+  including byte spans, context and expected elaborator. Seventy-four Pi/Id
+  proofs pass and 74 mutations fail with `ill_typed_source`. These include
   `exact_profile`, `matrix_obstruction`, `point_diagonal` and
   `dialogue_transport`, `missing_predicate` and `transport_reaches`.
   In `tests/Axes.vr`, the last proof applies universal transport to a
   relation closed under a single step. Swapping `x` and `y` in
   `extend(x, y, h, e)` must fail during elaboration. The witness covers
   one implication. The equivalence with walks remains a separate goal.
+  A mutation is applied once inside the declared UTF-8 byte span. The
+  source and span digests must match before the edit. A duplicate in
+  another declaration stays intact. An ambiguous edit within this
+  declaration, an absent target or a no-op fails qualification.
   The two finite requests use
   `--check-requires`. The first verifies and the second fails with
   `type_mismatch`.
 * Each verified conclusion and telescope must reconstruct the exact closed
-  statement. The ordinary `verum-proof` command then replays 36 primary
+  statement. The ordinary `verum-proof` command then replays 75 primary
   judgments, one precondition witness and one counterexample. Accepting
   that counterexample leaves its source contract rejected.
 * The validator compares each native receipt with the requested policy
@@ -211,6 +216,15 @@ native judgments. The 70 shared cases retained their full Verum reports.
 The installed pair also reproduced both `transport_reaches` outcomes and
 the same accepted judgment in a separate check of the two new cases.
 The original policy refused each candidate.
+
+At `92ffdd6b4b53`, the reviewed T6302 pair matched all 150 inputs
+in the direct and supervised runs. The pinned pair matched the direct
+source reports. The Noesis draft check with T6302 agreed on all request
+digests, result statuses and 77 native roles, including the finite
+counterexample. A mismatched policy failed before dispatch. Neither the
+toolchain pin in GST nor the consumer changed in this check.
+These checks cover individual declarations. They do not establish a
+correspondence between an observer and a deployed scheduler.
 
 Noesis uses direct source replay and the installed native supervisor.
 The consumer must opt into retained-report rechecking separately.

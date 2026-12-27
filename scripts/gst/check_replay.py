@@ -14,7 +14,8 @@ import tempfile
 # Each reviewed revision binds the policy, request sources, mutation sites and answers.
 BASE_GST = "7b1d5d703d13322bfe841c62e3631bea93633962c463b0802e957314442b6ffb"
 PREDICATE_GST = "c55806a38a073e6891494a1657d79ddbe65b0baf681ed721a4ea6f4defcf69bc"
-GST = "6f89c0518452e578f833fa2775d688179419d1e0d89c67c862283da17b3863d0"
+TRANSPORT_GST = "6f89c0518452e578f833fa2775d688179419d1e0d89c67c862283da17b3863d0"
+GST = "92ffdd6b4b53730ea2415127cbfe8442fca6f5b088e5c71399b49fb42dfc8ea0"
 # The mutation sites are data. Do not import or execute a corpus checkout.
 COMMON_MUTATIONS = {
     "factor_through_observed_class": ("rewrite(left_unit); exact(functorial);", "exact(functorial);"),
@@ -55,12 +56,55 @@ PREDICATE_MUTATIONS = {
     **COMMON_MUTATIONS,
     "missing_predicate": ("(h: entry(j, j)). out", "(h: entry(j, j)). entry(j, j)"),
 }
+TRANSPORT_MUTATIONS = {
+    **PREDICATE_MUTATIONS,
+    "transport_reaches": ("extend(x, y, h, e)", "extend(y, x, h, e)"),
+}
 CORPORA = {
     BASE_GST: COMMON_MUTATIONS,
     PREDICATE_GST: PREDICATE_MUTATIONS,
+    TRANSPORT_GST: TRANSPORT_MUTATIONS,
     GST: {
-        **PREDICATE_MUTATIONS,
-        "transport_reaches": ("extend(x, y, h, e)", "extend(y, x, h, e)"),
+        **TRANSPORT_MUTATIONS,
+        "modal_compose": ("map_iter(n,y,it(m,z),g)", "map_iter(m,y,it(m,z),g)"),
+        "modal_four": ("box(z,plus(m,n)", "box(z,plus(n,m)"),
+        "modal_separation": ("eliminate(out,back(point))", "eliminate(out,point)"),
+        "modal_local": ("x,unit(x),y", "x,unit(y),y"),
+        "invariant_endpoint": ("sound(y, path(inv, advance, seed))", "sound(x, seed)"),
+        "finite_cover_stage": ("right(i, j, x, bound(x, q))", "right(j, i, x, bound(x, q))"),
+        "least_questions": ("same(a, q, yes(a, n))", "same(a, q, n)"),
+        "positive_projection": ("holds(a, h), inc(a), yes(a)", "holds(a, h), inc(a), holds(a)"),
+        "projection_necessary": ("exclusive(z, yes(f, p), yes(l, q))", "exclusive(z, yes(f, p), yes(f, p))"),
+        "negative_projection": ("inc(a, full(a, p))", "inc(a, p)"),
+        "proper_cover": ("right(a, b, transpose(b, proper(b)))", "right(a, b, transpose(a, proper(a)))"),
+        "old_overlap": ("second(x, y)", "first(x, y)"),
+        "schedule_cut": ("lower(i, x, h)", "h"),
+        "indispensable_role": ("at_key(i, e, a)", "a"),
+        "necessary_trace": ("left(ask(a), x(a), sound(", "right(ask(a), x(a), sound("),
+        "orbit_boundary": ("above(i),upper(succ(i))", "above(i),upper(i)"),
+        "zero_remainder": ("rev(a,c,ac)", "rev(c,a,ac)"),
+        "section_transport": ("forth(z,atzero)", "forth(d,atzero)"),
+        "joint_panel": ("same(a, q, yes(a, n))", "same(a, q, n)"),
+        "claim_transfer_sound": ("source(f(t), pull(t, h))", "source(f(t), h)"),
+        "claim_transfer_compose": ("push2(u, push1(g(u), p))", "push2(u, p)"),
+        "claim_transfer_missing": ("absent(out, target(x, h))", "absent(out, h)"),
+        "observation_transfer": ("before, step", "step, before"),
+        "horn_preserve": ("derived(|a: A| d(f(a)),", "derived(|a: A| d(f(x)),"),
+        "horn_necessity": ("preserve(|a: A| P(k, a),", "preserve(|a: A| P(k, q(k)),"),
+        "horn_compose": ("second(j, e, closed, args)", "second(j, e, closed, hs)"),
+        "review_clear": ("done(i, passed(i))", "none(i, passed(i))"),
+        "review_union": ("accept(i, right(i, y), h)", "accept(i, left(i, y), h)"),
+        "review_both": ("retain(b, ask)", "retain(a, bad)"),
+        "review_revision": ("keep(i,h)", "repair(i,h)"),
+        "review_coverage": ("|p: I| r,", "|p: I| p,"),
+        "review_sufficient": ("same(i,cover(i,h),full(i,h))", "same(i,h,full(i,h))"),
+        "review_opposed": ("transport(yes),no", "yes,no"),
+        "query_necessary": ("left(b,z), full, a,n", "left(b,z), inc, a,n"),
+        "query_sufficient": ("cover(x,valid,inc,full,a,n)", "cover(x,valid,inc,inc,a,n)"),
+        "retained_support": ("grow(a,cover(a,n))", "grow(a,inside(a,cover(a,n)))"),
+        "dialogue_divergence": ("tail(x,b,q,w)", "head(x,b,q,w)"),
+        "time_read_limit": ("approx(half(k), n, right(", "approx(k, n, right("),
+        "time_read_alternation": ("tail(odd(m), later_odd(m))", "tail(even(m), later_even(m))"),
     },
 }
 PI = "verum-source-pi-id/1"
@@ -180,6 +224,23 @@ def expected_report(fixture, pinned, candidate):
     return expected
 
 
+def mutate_declaration(body, name, binding, mutation):
+    """Apply exactly one reviewed edit inside this declaration's byte range."""
+    raw = body.encode()
+    old, new = (piece.encode() for piece in mutation)
+    span = binding["span"]
+    start, end = span["start"], span["end"]
+    require(binding["declaration"] == name and binding["sha256"] == sha(raw)
+            and type(start) is int and type(end) is int and 0 <= start < end <= len(raw)
+            and sha(raw[start:end]) == span["sha256"], f"invalid mutation binding in {name}")
+    section = raw[start:end]
+    pos = section.find(old)
+    require(old and new != old and pos >= 0 and section.find(old, pos + 1) == -1,
+            f"ambiguous or absent mutation in {name}")
+    offset = start + pos
+    return (raw[:offset] + new + raw[offset + len(old):]).decode()
+
+
 def vectors(root, policy, revision=GST):
     lock = decode(read(root, "canon/replay-lock.json", revision))
     mutations = CORPORA[revision]
@@ -195,13 +256,13 @@ def vectors(root, policy, revision=GST):
         inputs[path] = read(root, path, revision)
         require(sha(inputs[path]) == digest, f"replay input mismatch: {path}")
     sources = {sha(data): data.decode() for name, data in inputs.items() if name.endswith(".vr")}
-    for name, (old, new) in mutations.items():
+    for name, mutation in mutations.items():
         prefix = f"tests/fixtures/verum/{name}."
         original = decode(inputs[prefix + "original.json"])
         body = sources[original["source"]["sha256"]]
-        require(body.count(old) == 1, f"ambiguous mutation in {name}")
+        changed = mutate_declaration(body, name, original["source"], mutation)
         yield dict(profile=PI, declaration=name, source=body), original, True
-        yield (dict(profile=PI, declaration=name, source=body.replace(old, new)),
+        yield (dict(profile=PI, declaration=name, source=changed),
                decode(inputs[prefix + "mutant.json"]), False)
 
     for body in ("x", "false"):

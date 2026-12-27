@@ -45,6 +45,30 @@ def identity():
 
 
 class ReplayTests(unittest.TestCase):
+    def test_mutations_are_local_to_the_bound_declaration_in_utf8(self):
+        query, report = identity()
+        binding = report["source"]
+        body = query["source"] + "// proof = x;\n"
+        binding["sha256"] = gate.sha(body.encode())
+        edit = ("proof = x;", "proof = a;")
+        self.assertEqual(gate.mutate_declaration(body, "identity", binding, edit),
+                         body.replace(*edit, 1))
+        for wrong in (("доказательство", "premise"), ("x", "y"), ("x;", "x;"), ("", "x")):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                gate.mutate_declaration(body, "identity", binding, wrong)
+        for altered in (dict(binding, declaration="other"), dict(binding, sha256="a" * 64),
+                        dict(binding, span=dict(binding["span"], start=True)),
+                        dict(binding, span=dict(binding["span"], end=len(body.encode()) + 1))):
+            with self.assertRaises(ValueError):
+                gate.mutate_declaration(body, "identity", altered, edit)
+
+    def test_reviewed_revisions_preserve_existing_mutations(self):
+        older = gate.CORPORA[gate.TRANSPORT_GST]
+        current = gate.CORPORA[gate.GST]
+        self.assertLess(older.items(), current.items())
+        self.assertEqual(len(current), 74)
+        self.assertIn("time_read_alternation", current)
+
     def test_shared_native_checker_does_not_license_an_old_source_report(self):
         query, fixture = identity()
         fixture["elaborator"] = gate.GST_ELABORATOR
