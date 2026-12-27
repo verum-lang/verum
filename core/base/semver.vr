@@ -78,14 +78,14 @@ mount core.collections.list.{List};
 // =============================================================================
 
 public type SemVer is {
-    major:       UInt64,
-    minor:       UInt64,
-    patch:       UInt64,
+    public major:       UInt64,
+    public minor:       UInt64,
+    public patch:       UInt64,
     /// Dot-separated pre-release identifiers. Empty = release.
-    pre_release: List<Text>,
+    public pre_release: List<Text>,
     /// Dot-separated build metadata identifiers. Ignored by
     /// `cmp` per §10.
-    build_meta:  List<Text>,
+    public build_meta:  List<Text>,
 };
 
 public type SemVerError is
