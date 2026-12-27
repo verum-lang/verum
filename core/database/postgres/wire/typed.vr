@@ -115,45 +115,45 @@ public type TypedValue is
     | TvComposite(TypedComposite);
 
 public type TypedInet is {
-    family: Int,                // 2 = IPv4, 3 = IPv6
-    prefix_bits: Int,
-    is_cidr: Bool,
-    addr: List<Byte>,           // 4 or 16 bytes
+    public family: Int,                // 2 = IPv4, 3 = IPv6
+    public prefix_bits: Int,
+    public is_cidr: Bool,
+    public addr: List<Byte>,           // 4 or 16 bytes
 };
 
 public type TypedIntRange is {
-    flags: Int,                 // PG_RANGE_FLAG_*
-    lower: Maybe<Int>,
-    upper: Maybe<Int>,
+    public flags: Int,                 // PG_RANGE_FLAG_*
+    public lower: Maybe<Int>,
+    public upper: Maybe<Int>,
 };
 
 public type TypedTextRange is {
-    flags: Int,
-    lower: Maybe<Text>,
-    upper: Maybe<Text>,
+    public flags: Int,
+    public lower: Maybe<Text>,
+    public upper: Maybe<Text>,
 };
 
 public type TypedArray is {
-    element_oid: Int,
+    public element_oid: Int,
     /// Multi-dimensional layout flattened to row-major. A 1-D array
     /// has `dimensions = [N]` and `elements.len() = N`. NULL
     /// elements are `Maybe.None`.
-    dimensions: List<Int>,
-    elements: List<Maybe<TypedValue>>,
+    public dimensions: List<Int>,
+    public elements: List<Maybe<TypedValue>>,
 };
 
 public type TypedInterval is {
-    months: Int,
-    days: Int,
-    microseconds: Int,
+    public months: Int,
+    public days: Int,
+    public microseconds: Int,
 };
 
 /// One field of a composite/record value. `type_oid` carries the
 /// per-field PG OID (the wire is self-describing); `value` is
 /// `Maybe.None` for SQL NULL fields.
 public type TypedField is {
-    type_oid: Int,
-    value: Maybe<TypedValue>,
+    public type_oid: Int,
+    public value: Maybe<TypedValue>,
 };
 
 /// Composite / record value. Field positions are significant
@@ -161,7 +161,7 @@ public type TypedField is {
 /// V0 — callers using user-defined composite types pair positions
 /// with their own schema-aware accessor.
 public type TypedComposite is {
-    fields: List<TypedField>,
+    public fields: List<TypedField>,
 };
 
 implement TypedField {
