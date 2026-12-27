@@ -93,7 +93,7 @@ implement Styled for TextArea {
 // =============================================================================
 
 /// A cursor position — 0-based line index, byte offset within the line.
-public type Pos is { line: Int, col: Int };
+public type Pos is { public line: Int, public col: Int };
 
 implement Pos {
     public fn new(line: Int, col: Int) -> Pos { Pos { line: line, col: col } }

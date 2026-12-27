@@ -64,7 +64,7 @@ implement DialogButton {
 
 /// State for the dialog, tracking which button has focus.
 public type DialogState is {
-    focused_button: Int,
+    public focused_button: Int,
 };
 
 implement DialogState {

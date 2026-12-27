@@ -17,8 +17,8 @@ mount super.super.style.style.Style;
 
 /// State for a selectable list.
 public type ListState is {
-    selected: Maybe<Int>,
-    offset: Int,
+    public selected: Maybe<Int>,
+    public offset: Int,
 };
 
 implement ListState {

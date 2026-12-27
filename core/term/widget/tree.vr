@@ -54,9 +54,9 @@ implement<T> TreeItem<T> {
 /// TreeState maintains the interactive state of a Tree widget.
 /// Paths are represented as List<Int> — index at each level.
 public type TreeState is {
-    selected: Maybe<List<Int>>,   // Path to selected node
-    expanded: List<List<Int>>,    // Paths of expanded nodes
-    offset: Int,                  // Vertical scroll offset
+    public selected: Maybe<List<Int>>,   // Path to selected node
+    public expanded: List<List<Int>>,    // Paths of expanded nodes
+    public offset: Int,                  // Vertical scroll offset
 };
 
 implement TreeState {
