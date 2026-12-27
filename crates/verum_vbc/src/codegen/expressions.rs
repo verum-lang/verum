@@ -20589,6 +20589,8 @@ impl VbcCodegen {
         // object). By defining a named variable, the &mut self in next
         // correctly references the heap-allocated iterator object.
         let owns_cursor = converted.is_some();
+        let constructor = self.ctx.current_pc();
+        let conversion = converted.as_ref().filter(|_| bounded_step.is_none()).map(|(id, _)| *id);
         let (iter_val, iterator) = if let Some((id, cursor)) = converted {
             let function = self.ctx.lookup_function_by_id(id).cloned()
                 .or_internal("selected IntoIterator callable is missing")?;
@@ -20631,6 +20633,10 @@ impl VbcCodegen {
         self.ctx.free_temp(iter_val);
         let cursor_unwind = if owns_cursor && let Some(cursor) = &iterator {
             self.publish_resolved_binding_type("$for_iter", cursor);
+            if let (Some(conversion), Some(protocol), Some(item)) = (conversion, step_owner, item.as_ref())
+            {
+                self.record_cursor_site(constructor, conversion, iter_reg, cursor, protocol, item);
+            }
             self.declaration_requires_drop(cursor)
                 .then(|| self.begin_initialized_unwind([iter_reg].into_iter().collect()))
         } else {

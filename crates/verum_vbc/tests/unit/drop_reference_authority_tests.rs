@@ -15,6 +15,9 @@ use crate::{FunctionId, Reg, Value};
 use std::sync::Arc;
 use verum_common::List;
 
+#[path = "../interpreter/typed_drop_records.rs"]
+mod typed_drop_records;
+
 const VALUE_BYTES: usize = std::mem::size_of::<Value>();
 
 struct Fixture {

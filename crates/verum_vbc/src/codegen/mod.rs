@@ -142,6 +142,7 @@ mod parsed_field_types;
 mod associated_types;
 mod statements;
 mod value_uses;
+mod iteration_cursor_cleanup;
 mod place_copies;
 mod pattern_declarations;
 mod formal_parameters;
@@ -957,6 +958,8 @@ pub struct VbcCodegen {
 
     /// Generated functions.
     functions: Vec<VbcFunction>,
+    /// Private source sites awaiting the selected, possibly archived bodies.
+    cursor_sites: Map<FunctionId, iteration_cursor_cleanup::CursorSites>,
 
     /// Type descriptors.
     types: Vec<TypeDescriptor>,
@@ -2587,6 +2590,7 @@ impl VbcCodegen {
             ctx,
             config,
             functions: Vec::new(),
+            cursor_sites: Map::new(),
             types: Vec::new(),
             source_declaration_error: None,
             type_index: std::collections::HashMap::new(),
@@ -11878,7 +11882,7 @@ impl VbcCodegen {
     /// The post-pass dedup at `finalize_module` becomes a no-op
     /// for legitimate code paths but stays as a safety net for
     /// any push site that bypasses this helper (audit aid).
-    fn push_function_dedup(&mut self, vbc_func: VbcFunction) {
+    fn push_function_dedup(&mut self, vbc_func: VbcFunction) -> bool {
         let new_id = vbc_func.descriptor.id.0;
         // Task #16 reland blocker #2: filter EMPTY stage-1/2 stubs at
         // the codegen-emission boundary so they never enter
@@ -11906,7 +11910,7 @@ impl VbcCodegen {
         if (crate::stub_ranges::in_stage1(new_id) || crate::stub_ranges::in_stage2(new_id))
             && vbc_func.instructions.is_empty()
         {
-            return;
+            return false;
         }
         if let Some(existing_idx) = self.functions.iter().position(|f| f.descriptor.id.0 == new_id)
         {
@@ -11915,13 +11919,15 @@ impl VbcCodegen {
                 // new push.  Stdlib loading + protocol-impl path
                 // hit this branch (~25 collapses pre-fix that the
                 // post-pass dedup was cleaning up).
-                return;
+                return false;
             }
             // Last-wins: replace.  User-code compilation path.
+            self.cursor_sites.remove(&vbc_func.descriptor.id);
             self.functions[existing_idx] = vbc_func;
-            return;
+            return true;
         }
         self.functions.push(vbc_func);
+        true
     }
 
     /// Registers an FFI extern function for lookup WITHOUT consuming a function ID.
@@ -20302,6 +20308,7 @@ impl VbcCodegen {
         // debug info).
         let type_hints = self.ctx.collect_register_type_hints();
         let value_uses = self.ctx.registers.value_uses.uses.clone();
+        let cursor_sites = std::mem::take(&mut self.ctx.registers.value_uses.cursor_sites);
         let inferred_result = self.ctx.registers.source_returns.completed(&self.ctx.instructions);
         if let Some((handler, owners)) = parameter_unwind {
             self.ctx.unwind_cleanup_depth -= 1;
@@ -20660,9 +20667,12 @@ impl VbcCodegen {
             });
         }
         descriptor.value_uses = crate::value_use::ValueUsePlan::new(&instructions, value_uses, &descriptor);
+        let sites = iteration_cursor_cleanup::CursorSites::seal(&instructions, cursor_sites);
+        let id = descriptor.id;
         let vbc_func = VbcFunction::new(descriptor, instructions);
-
-        self.push_function_dedup(vbc_func);
+        if self.push_function_dedup(vbc_func) && let Some(sites) = sites {
+            self.cursor_sites.insert(id, sites);
+        }
         Ok(())
     }
 
@@ -25042,27 +25052,8 @@ impl VbcCodegen {
                 Ok(i)
             }).collect::<CodegenResult<_>>()?;
 
-            // Encode instructions to bytecode (with jump offset fixup)
-            let mut bytecode = Vec::new();
-            crate::bytecode::encode_instructions_with_fixup(&remapped_instructions, &mut bytecode);
-
-            // Record bytecode offset and length in descriptor
-            let bytecode_offset = module.append_bytecode(&bytecode);
-            let bytecode_length = bytecode.len() as u32;
-
-            // Create descriptor with bytecode location and remapped name_id + func_id
+            // Publish every relocated declaration before resolving any bound calls.
             let mut descriptor = func.descriptor.clone();
-            descriptor.bytecode_offset = bytecode_offset;
-            descriptor.bytecode_length = bytecode_length;
-            descriptor.value_uses = descriptor.value_uses.take()
-                .filter(|plan| plan.matches_body(&func.instructions)
-                    && plan.matches_signature(&func.descriptor))
-                .map(|mut plan| {
-                    // This map preserves instruction positions; only ID operands
-                    // and encoded widths change. Semantic types already use codegen IDs.
-                    plan.body_hash = *blake3::hash(&bytecode).as_bytes();
-                    plan
-                });
 
             // Remap function ID to contiguous 0-based index
             if let Some(&new_id) = func_id_remap.get(&descriptor.id.0) {
@@ -25214,6 +25205,31 @@ impl VbcCodegen {
             descriptor.instructions = Some(remapped_instructions);
 
             module.add_function(descriptor);
+        }
+
+        // The ordinary dispatch resolver needs the complete implementation set,
+        // including bodies later in the table. Encode each final body just once.
+        for (index, func) in self.functions.iter().enumerate() {
+            if let Some(sites) = self.cursor_sites.get(&func.descriptor.id) {
+                sites.apply(&mut module, func, index, |id| {
+                    func_id_remap.get(&id.0).copied().map(FunctionId)
+                });
+            }
+            let body = module.functions[index].instructions.as_deref().expect("relocated body");
+            let mut bytecode = Vec::new();
+            crate::bytecode::encode_instructions_with_fixup(body, &mut bytecode);
+            let offset = module.append_bytecode(&bytecode);
+            let descriptor = &mut module.functions[index];
+            descriptor.bytecode_offset = offset;
+            descriptor.bytecode_length = bytecode.len() as u32;
+            descriptor.value_uses = descriptor.value_uses.take()
+                .filter(|plan| plan.matches_body(&func.instructions)
+                    && plan.matches_signature(&func.descriptor))
+                .map(|mut plan| {
+                    // Relocation and cursor cleanup preserve instruction positions.
+                    plan.body_hash = *blake3::hash(&bytecode).as_bytes();
+                    plan
+                });
         }
 
         // Add constants, remapping string IDs through the same map

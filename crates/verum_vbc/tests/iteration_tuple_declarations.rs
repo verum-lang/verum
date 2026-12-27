@@ -145,21 +145,14 @@ fn collection_tuple_bindings_resolve_each_nominal_receiver() {
 
 #[test]
 fn a_source_collection_carries_its_tuple_items_into_value_arguments() {
-    use verum_ast::{FileId, ItemKind};
+    use verum_ast::FileId;
     use verum_fast_parser::FastParser;
     use verum_vbc::{
         codegen::ItemFailurePolicy, deserialize::deserialize_module, serialize::serialize_module,
     };
 
     let parser = FastParser::new();
-    let mut collection = parser.parse_module_str(
-        include_str!("../../../core/collections/list.vr"), FileId::new(1),
-    ).unwrap();
-    collection.items.retain(|entry| match &entry.kind {
-        ItemKind::Module(module) => module.items.is_none(),
-        ItemKind::Type(declaration) => declaration.name.as_str() == "List",
-        _ => false,
-    });
+    let collection = selected_stdlib::nominal_declaration("collections/list.vr", "List", 0);
     let source = r#"
         module consumer;
         mount core.collections.list.List;
@@ -197,6 +190,12 @@ mod selected_stdlib;
 const BOUNDED_CURSOR: &str = "Iterator Iterator#next once OnceIter Iterator@OnceIter<T>.next";
 
 fn cursor_module(source: &str, iterator_symbols: &str) -> verum_vbc::codegen::CodegenResult<verum_vbc::VbcModule> {
+    cursor_module_with(source, iterator_symbols, |_| {})
+}
+
+fn cursor_module_with(
+    source: &str, iterator_symbols: &str, edit: impl FnOnce(&mut verum_ast::Module),
+) -> verum_vbc::codegen::CodegenResult<verum_vbc::VbcModule> {
     use verum_vbc::codegen::ItemFailurePolicy;
     let providers = [
         ("base/iterator.vr", iterator_symbols),
@@ -205,6 +204,7 @@ fn cursor_module(source: &str, iterator_symbols: &str) -> verum_vbc::codegen::Co
     ];
     let mut units: verum_common::List<_> = providers.iter().enumerate()
         .map(|(index, (file, symbols))| selected_stdlib::source_unit(file, symbols, index)).collect();
+    edit(&mut units[0]);
     units.push(verum_fast_parser::FastParser::new()
         .parse_module_str(source, verum_ast::FileId::new(100)).unwrap());
     let inputs: verum_common::List<_> = units.iter().collect();
@@ -270,6 +270,9 @@ const RANGE_CURSORS: &str = concat!(
     "Iterator Iterator#next IntoIterator IntoIterator#into_iter Range range ",
     "Iterator@Range<Int>.next IntoIterator@Range<Int>.into_iter once OnceIter Iterator@OnceIter<T>.next",
 );
+
+#[path = "iteration_cursor_cleanup/cases.rs"]
+mod cursor_cleanup;
 
 fn check_conversion(source: &str, symbols: &str, entry: &str, owner: &str, expected_heads: &[&str]) {
     check_iterator_member(source, symbols, entry, owner, expected_heads, "core.base.iterator.IntoIterator", "into_iter");

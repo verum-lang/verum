@@ -52,6 +52,7 @@ pub(super) mod control_flow;
 pub(super) mod calls;
 pub(in crate::interpreter) mod direct_calls;
 pub(in crate::interpreter) mod typed_calls;
+pub(in crate::interpreter) mod flat_drop;
 
 // High-level Rust intercepts for shell-runtime calls (sh_check, sh).
 // Bypasses the libSystem FFI chain — see VBC-1 architecture notes.

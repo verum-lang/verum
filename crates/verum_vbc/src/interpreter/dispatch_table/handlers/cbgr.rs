@@ -1449,6 +1449,21 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
         retire_typed_slot(state, src);
         return Ok(DispatchResult::Continue);
     }
+    // A stored key has at most one level of concrete arguments. Only an
+    // identical closed type can match it without a frame substitution.
+    let budget = state.config.typed_copy_limits.max_work;
+    if state.current_exception.is_none()
+        && let Some(record) = state.flat_drop.as_deref()
+        && let Some(plan) = record.lookup(&state.module, &ty, budget)
+    {
+        let value = state.get_reg(src);
+        if value.is_unit() {
+            retire_typed_slot(state, src);
+            return Ok(DispatchResult::Continue);
+        }
+        let generation = flat_record_generation(state, value, plan)?;
+        return retire_flat_record(state, src, value, generation);
+    }
     let ty = state.resolve_generic_witness(&ty)?;
     let plan = crate::drop_plan::build(&state.module, &ty).map_err(|message| {
         InterpreterError::InvalidOperand {
@@ -1467,6 +1482,19 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
         retire_typed_slot(state, src);
         return Ok(DispatchResult::Continue);
     }
+    if state.current_exception.is_none()
+        && let Some(work) = super::flat_drop::Record::accepts(&state.module, &ty, &plan)
+        && work <= budget
+    {
+        let generation = flat_record_generation(state, value, &plan)?;
+        let prepared = super::flat_drop::Record::new(&state.module, ty, plan, work);
+        if let Some(slot) = state.flat_drop.as_deref_mut() {
+            *slot = prepared;
+        } else {
+            state.flat_drop = Some(Box::new(prepared));
+        }
+        return retire_flat_record(state, src, value, generation);
+    }
     validate_typed_drop(state, value, &plan)?;
     // Consume the owner before a destructor can reenter the interpreter.
     retire_typed_slot(state, src);
@@ -1476,6 +1504,27 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
     let pending = state.current_exception.take();
     let dropped = execute_drop_plan(state, value, &plan, pending.is_some());
     finish_drop_dispatch(state, pending, dropped)
+}
+
+/// Recheck the live owner and exact extent on every visit. Ignore children
+/// have no cleanup and there is no callback between validation and release,
+/// so no field or address needs to survive retirement.
+fn flat_record_generation(state: &InterpreterState, value: Value, plan: &crate::drop_plan::DropPlan)
+    -> InterpreterResult<u32>
+{
+    let Some(_) = typed_drop_fields(state, value, plan)? else {
+        return Err(InterpreterError::InvalidOperand { message: "missing record owner".into() });
+    };
+    // SAFETY: typed_drop_fields just checked this exact allocation and header.
+    Ok(unsafe { (*value.as_ptr::<heap::ObjectHeader>()).generation })
+}
+
+fn retire_flat_record(state: &mut InterpreterState, src: Reg, value: Value, generation: u32)
+    -> InterpreterResult<DispatchResult>
+{
+    retire_typed_slot(state, src);
+    release_drop_owner(state, value, generation)?;
+    Ok(DispatchResult::Continue)
 }
 
 pub(super) fn retire_typed_slot(state: &mut InterpreterState, src: Reg) {
