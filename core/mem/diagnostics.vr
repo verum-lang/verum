@@ -352,22 +352,22 @@ public fn live_allocation_count() -> Int {
 public type CallFrame is {
     /// Function name (mangled or human-readable depending on
     /// symbolication source). Empty when symbolication failed.
-    function: Text,
+    public function: Text,
 
     /// Source file path. Empty when source-map lookup failed.
-    file: Text,
+    public file: Text,
 
     /// Source line (1-indexed). `0` when unknown.
-    line: Int,
+    public line: Int,
 
     /// Source column (1-indexed). `0` when unknown.
-    column: Int,
+    public column: Int,
 
     /// Raw instruction-pointer (Tier-1 return address) or VBC
     /// instruction offset (Tier-0). Always non-zero for a real
     /// frame; observers can correlate frames with raw addresses
     /// when symbolication is partial.
-    instruction_pointer: UInt64,
+    public instruction_pointer: UInt64,
 };
 
 implement CallFrame {
