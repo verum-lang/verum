@@ -817,6 +817,138 @@ fn the_next_bound_method_overwrites_the_slot_on_the_back_edge() {
     check(Path::Loop, true, 73, 29, 3, 2);
 }
 
+// A second sum is constructed before the unary operation. The outer shell
+// must survive the inner construction, and the next outer value must survive
+// retirement of the preceding generation in the same result slot.
+fn nested_loop(method: &str, alias: bool) -> VbcModule {
+    let mut module = VbcModule::new("turn".into());
+    declarations(&mut module, Path::Method);
+    let mut main = FunctionDescriptor::new(module.intern_string("turn.main"));
+    main.return_type = INT;
+    let advance = module.intern_string("dyn:turn.Source.advance").0;
+    let binding = || I::BindMethodReceiver {
+        type_ref: TypeRef::Concrete(CELL),
+    };
+    let call = |dst| I::CallM {
+        dst,
+        receiver: Reg(1),
+        method_id: advance,
+        args: RegRange::default(),
+    };
+    let ops = List::from_iter([
+        I::LoadI {
+            dst: Reg(0),
+            value: 73,
+        },
+        I::New {
+            dst: Reg(1),
+            type_id: CELL.0,
+            field_count: 1,
+        },
+        I::SetF {
+            obj: Reg(1),
+            field_idx: 0,
+            value: Reg(0),
+        },
+        I::LoadTrue { dst: Reg(5) },
+        binding(),
+        call(Reg(2)),
+        I::IsVar {
+            dst: Reg(3),
+            value: Reg(2),
+            tag: 0,
+        },
+        I::JmpIf {
+            cond: Reg(3),
+            offset: 10,
+        },
+        I::GetVariantData {
+            dst: Reg(4),
+            variant: Reg(2),
+            field: 0,
+        },
+        binding(),
+        call(Reg(0)),
+        I::CallM {
+            dst: Reg(4),
+            receiver: Reg(4),
+            method_id: module.intern_string(method).0,
+            args: RegRange::default(),
+        },
+        I::Mov {
+            dst: Reg(3),
+            src: if alias { Reg(2) } else { Reg(4) },
+        },
+        I::JmpNot {
+            cond: Reg(5),
+            offset: 3,
+        },
+        I::LoadFalse { dst: Reg(5) },
+        I::Jmp { offset: -11 },
+        I::Ret { value: Reg(4) },
+        I::LoadI {
+            dst: Reg(4),
+            value: -17,
+        },
+        I::Ret { value: Reg(4) },
+    ]);
+    add(&mut module, main, ops);
+    producer(&mut module, Path::Method);
+    module
+}
+
+#[test]
+fn nested_dispatch_requires_a_private_slot_and_each_numeric_selection() {
+    for (method, alias, expected, frees) in [
+        ("count_ones", false, 3, 2),
+        ("count_ones", true, 3, 0),
+        ("signum", false, 1, 0),
+    ] {
+        let module = nested_loop(method, alias);
+        for (strict, mut vm) in [
+            (
+                true,
+                InterpreterImage::decode(&serialize_module(&module).unwrap())
+                    .unwrap()
+                    .instantiate(InterpreterConfig::default())
+                    .unwrap(),
+            ),
+            (false, Interpreter::try_new(module.clone().into()).unwrap()),
+        ] {
+            vm.run_global_ctors().unwrap();
+            for _ in 0..3 {
+                let before = vm.state.heap.stats().clone();
+                let value = vm.execute_function(FunctionId(0)).unwrap();
+                assert_eq!(value.try_as_i64(), Some(expected));
+                let stats = vm.state.heap.stats();
+                assert_eq!(stats.total_allocs - before.total_allocs, 5);
+                assert_eq!(
+                    stats.total_frees - before.total_frees,
+                    if strict { frees } else { 0 },
+                    "{method} alias={alias} strict={strict}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn stopping_after_an_inner_dispatch_keeps_the_outer_shell() {
+    let module = nested_loop("count_ones", false);
+    let bytes = serialize_module(&module).unwrap();
+    // The first outer projection completes at 14. The inner call returns
+    // at 21. No second outer result has been published at either boundary.
+    for fuel in 14..=23 {
+        let image = InterpreterImage::decode(&bytes).unwrap();
+        let mut vm = image.instantiate(InterpreterConfig::default()).unwrap();
+        vm.run_global_ctors().unwrap();
+        vm.state.config.max_instructions = fuel;
+        let before = vm.state.heap.stats().total_frees;
+        assert!(vm.execute_function(FunctionId(0)).is_err());
+        assert_eq!(vm.state.heap.stats().total_frees, before, "fuel={fuel}");
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Follow {
     Plain,

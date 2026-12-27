@@ -6,7 +6,7 @@ use super::{
     Allocation, FunctionId, Growth, InterpreterState, Maybe, OBJECT_HEADER_SIZE, Object, Reg,
     Value, eligible,
 };
-use crate::interpreter::transient::ListPlan;
+use crate::interpreter::transient::{Deferred, ListPlan};
 use verum_common::List;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -48,6 +48,7 @@ fn matches_frame(state: &InterpreterState, p: &Growth, binding: Reg) -> bool {
 
 #[derive(Default)]
 pub(in crate::interpreter) struct Locals {
+    pub(in crate::interpreter) deferred: Deferred,
     cache: List<Maybe<(Site, Maybe<ListPlan>)>>,
     depth: usize,
     active: List<Local>,
@@ -60,6 +61,7 @@ pub(in crate::interpreter) struct Locals {
 
 impl Locals {
     pub(in crate::interpreter) fn interrupt(&mut self) {
+        self.deferred = Deferred::default();
         self.active.clear();
         self.depth = 0;
         self.take_borrow();
@@ -74,6 +76,7 @@ impl Locals {
     // A zero-argument unbound CallM can still consume implicit operands.
     // Only the selected numeric branch can discharge this invocation.
     pub(in crate::interpreter) fn begin_method(&mut self, depth: usize, plain: bool) {
+        self.deferred.begin_method(depth, plain);
         if self.borrow_depth == depth {
             if plain && !self.awaiting_numeric {
                 self.awaiting_numeric = true;
@@ -84,12 +87,14 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn selected_numeric(&mut self, depth: usize) {
+        self.deferred.selected_numeric(depth);
         if self.borrow_depth == depth {
             self.awaiting_numeric = false;
         }
     }
 
     pub(in crate::interpreter) fn end_method(&mut self) {
+        self.deferred.end_method();
         if self.awaiting_numeric {
             self.take_borrow();
         }
@@ -181,7 +186,8 @@ impl Locals {
 
     #[inline]
     pub(in crate::interpreter) fn departing(&self, depth: usize) -> bool {
-        depth != 0 && (self.depth == depth || self.borrow_depth == depth)
+        depth != 0
+            && (self.depth == depth || self.borrow_depth == depth || self.deferred.depth == depth)
     }
 
     pub(in crate::interpreter) fn overwriting(state: &mut InterpreterState, dst: Reg) {
@@ -209,6 +215,9 @@ impl Locals {
 
     pub(in crate::interpreter) fn finish(state: &mut InterpreterState, result: Value) {
         let depth = state.call_stack.depth();
+        if state.transient.local_lists.deferred.depth == depth {
+            Deferred::finish(state, result);
+        }
         if state.transient.local_lists.borrow_depth == depth {
             Self::finish_borrow(state, result);
         }

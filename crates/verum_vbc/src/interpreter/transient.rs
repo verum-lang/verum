@@ -5,7 +5,9 @@
 //! within one uninterrupted dispatch, without publishing an object.
 
 mod consumer;
+mod deferred;
 pub(super) use consumer::lists::ListPlan;
+pub(super) use deferred::Deferred;
 
 use super::{
     heap::{OBJECT_HEADER_SIZE, Object},
@@ -91,6 +93,7 @@ struct Ticket {
 #[derive(Clone, Copy, Default)]
 struct MethodGuards {
     resumes: [u16; 2],
+    deferred: bool,
     // Wire PC immediately after branch operands and its proven destination.
     skip_edge: Maybe<(u16, u16)>,
 }
@@ -468,6 +471,10 @@ pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, ari
     {
         return;
     }
+    if t.methods.deferred {
+        Deferred::observe(state, t);
+        return;
+    }
     if t.methods.resumes[0] != 0 {
         if frame.operand_end == u32::MAX {
             state.transient.watching = Some(
@@ -564,7 +571,20 @@ fn release(state: &mut InterpreterState, t: Ticket, value: Value) {
     if object.generation() != t.generation || object.epoch() != t.epoch {
         return;
     }
-    state.set_reg(t.result, Value::unit());
+    if t.methods.deferred {
+        let h = object.header();
+        if h.flags != super::heap::ObjectFlags::VARIANT
+            || h.refcount != 1
+            || h.size as usize != 8 + t.arity as usize * size_of::<Value>()
+            || state.heap.has_projections(object.as_ptr().addr())
+        {
+            return;
+        }
+    }
+    // A deferred receipt can already have a different owner in its slot.
+    if !t.methods.deferred || state.get_reg(t.result).to_bits() == t.bits {
+        state.set_reg(t.result, Value::unit());
+    }
     // SAFETY: the producer only moves this fresh shell within its private,
     // now popped frame. The consumer proof excludes aliases and all further
     // reads of this slot. The selected branch owns no destructor or handle.

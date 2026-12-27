@@ -638,11 +638,13 @@ pub(super) fn last_use(
     }
     let mut direct_operands = super::DirectOperands::default();
     let mut methods = super::MethodGuards::default();
+    let mut nested = false;
     body.walk(last, absent, |step| {
         // Reads precede any destination store, including overlapping calls.
         if step.reads_explicitly(reg) {
             return None;
         }
+        nested |= step.exact_call.is_some() && step.writes != Some(reg);
         if step.args.is_some() && step.exact_call.is_none() {
             // Only Call and CallM have ranges in our closed vocabulary.
             if step.plain_method && step.args?.count == 0 && projection.is_some() {
@@ -656,7 +658,20 @@ pub(super) fn last_use(
         }
         Some(step.writes != Some(reg))
     })?;
-    body.method_region(last, reg, absent, &mut methods)?;
+    if body
+        .method_region(last, reg, absent, &mut methods)
+        .is_none()
+    {
+        // A nested traversal can issue any number of calls, including
+        // repeated visits to the same unary method. The walk still proved
+        // non-use through every overwrite. Keep the real value and check
+        // *every* dispatch until replacement or departure instead of
+        // inferring a last invocation from the order of PCs.
+        if !nested || absent.is_some() || body.steps.iter().any(|s| s.receiver == Some(reg)) {
+            return None;
+        }
+        methods.deferred = true;
+    }
     Some(Consumption {
         end: pc.try_into().ok()?,
         reads: reads + (last - start) as u64,
