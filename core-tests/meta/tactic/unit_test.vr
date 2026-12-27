@@ -18,6 +18,7 @@
 // references_elaborator recursion) live in property_test.vr.
 // =============================================================================
 
+mount core.base.memory.{Heap};
 mount core.meta.tactic.{
     MetaTerm,
     meta_quote, meta_splice, meta_reflect, meta_custom, meta_seq, meta_const,
@@ -273,8 +274,10 @@ fn test_meta_normalise_retains_stuck_sequence() {
     let s = meta_seq(meta_reflect("goal"), meta_const("keep"));
     match meta_normalise(s) {
         MetaTerm.Seq { first, second } => {
-            assert(first.as_ref() is MetaTerm.Reflect);
-            assert(second.as_ref() is MetaTerm.Const);
+            let f: Heap<MetaTerm> = first;
+            let s: Heap<MetaTerm> = second;
+            assert(*f is MetaTerm.Reflect);
+            assert(*s is MetaTerm.Const);
         },
         _ => panic("sequence lost its unresolved first term"),
     }
