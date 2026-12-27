@@ -68,16 +68,16 @@ mount core.sync.{AtomicU8, AtomicU16, AtomicU32, AtomicU64, MemoryOrdering};
 /// Retry configuration
 public type RuntimeRetryConfig is {
     /// Maximum number of retry attempts
-    max_attempts: Int,
+    public max_attempts: Int,
 
     /// Backoff strategy between retries
-    backoff: RecoveryBackoffStrategy,
+    public backoff: RecoveryBackoffStrategy,
 
     /// Jitter configuration
-    jitter: JitterConfig,
+    public jitter: JitterConfig,
 
     /// Which errors should trigger retry
-    retry_on: RetryPredicate,
+    public retry_on: RetryPredicate,
 };
 
 implement RuntimeRetryConfig {
@@ -107,16 +107,16 @@ public type RetryPredicate is
 /// Retry policy with runtime state
 public type RecoveryRetryPolicy is {
     /// Configuration
-    config: RuntimeRetryConfig,
+    public config: RuntimeRetryConfig,
 
     /// Current attempt number (1-indexed)
-    current_attempt: Int,
+    public current_attempt: Int,
 
     /// Total retries executed
-    total_retries: Int,
+    public total_retries: Int,
 
     /// Last error message (for diagnostics)
-    last_error: Maybe<Text>,
+    public last_error: Maybe<Text>,
 };
 
 
@@ -226,11 +226,11 @@ public async fn execute_with_retry<F: Future<Output = Result<T, E>>, T, E: Displ
 /// Backoff strategy for retry delays
 public type RecoveryBackoffStrategy is
     /// Fixed delay between retries
-    | Fixed { delay_ms: UInt64 }
+    | Fixed { public delay_ms: UInt64 }
     /// Linearly increasing delay
-    | Linear { base_ms: UInt64, increment_ms: UInt64, max_ms: UInt64 }
+    | Linear { public base_ms: UInt64, public increment_ms: UInt64, public max_ms: UInt64 }
     /// Exponentially increasing delay
-    | Exponential { base_ms: UInt64, max_ms: UInt64, multiplier: Int }
+    | Exponential { public base_ms: UInt64, public max_ms: UInt64, public multiplier: Int }
     /// No delay (immediate retry)
     | None;
 
@@ -390,16 +390,16 @@ implement RecoveryCircuitState {
 /// Circuit breaker configuration
 public type RecoveryCircuitBreakerConfig is {
     /// Number of failures before opening circuit
-    failure_threshold: UInt16,
+    public failure_threshold: UInt16,
 
     /// Number of successes required to close from HalfOpen
-    required_successes: UInt16,
+    public required_successes: UInt16,
 
     /// Timeout in milliseconds before transitioning Open → HalfOpen
-    timeout_ms: UInt32,
+    public timeout_ms: UInt32,
 
     /// Error predicate (which errors count as failures)
-    error_predicate: ErrorPredicate,
+    public error_predicate: ErrorPredicate,
 };
 
 implement RecoveryCircuitBreakerConfig {

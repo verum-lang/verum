@@ -31,8 +31,8 @@ mount core.runtime.recovery.{
 fn rcv_law_fixed_is_constant() {
     let s = RecoveryBackoffStrategy.Fixed { delay_ms: 250_u64 };
     let attempts = [0, 1, 2, 5, 10, 100, 1000];
-    for &a in attempts.iter() {
-        assert_eq(s.calculate_delay_ms(a), 250_u64);
+    for i in 0..attempts.len() {
+        assert_eq(s.calculate_delay_ms(attempts[i]), 250_u64);
     }
 }
 
@@ -40,8 +40,8 @@ fn rcv_law_fixed_is_constant() {
 fn rcv_law_none_is_zero() {
     let s = RecoveryBackoffStrategy.None;
     let attempts = [0, 1, 7, 42, 999];
-    for &a in attempts.iter() {
-        assert_eq(s.calculate_delay_ms(a), 0_u64);
+    for i in 0..attempts.len() {
+        assert_eq(s.calculate_delay_ms(attempts[i]), 0_u64);
     }
 }
 
@@ -166,7 +166,8 @@ fn rcv_law_exp_factory_multiplier_is_two() {
 fn rcv_law_jitter_none_identity() {
     let j = JitterConfig.None;
     let cases = [0_u64, 1_u64, 500_u64, 1_000_u64, 1_000_000_u64];
-    for &d in cases.iter() {
+    for i in 0..cases.len() {
+        let d = cases[i];
         assert_eq(j.apply(d), d);
     }
 }
@@ -220,8 +221,8 @@ fn rcv_law_transient_recognises_canonical_forms() {
         "operation interrupted",
         "try again later",
     ];
-    for &m in transient.iter() {
-        assert(is_transient_error(&m));
+    for i in 0..transient.len() {
+        assert(is_transient_error(&transient[i]));
     }
 }
 
@@ -242,8 +243,8 @@ fn rcv_law_transient_rejects_permanent() {
         "no such file or directory",
         "",
     ];
-    for &m in permanent.iter() {
-        assert(!is_transient_error(&m));
+    for i in 0..permanent.len() {
+        assert(!is_transient_error(&permanent[i]));
     }
 }
 
@@ -258,7 +259,8 @@ fn rcv_law_circuit_state_eq_reflexive() {
         RecoveryCircuitState.Open,
         RecoveryCircuitState.HalfOpen,
     ];
-    for &s in states.iter() {
+    for i in 0..states.len() {
+        let s = states[i];
         assert(s == s);
     }
 }
