@@ -292,8 +292,8 @@ implement<T> Drop for ThreadJoinHandle<T> {
 ///  })?;
 /// ```
 public type ThreadBuilder is {
-    name: Maybe<Text>,
-    stack_size: Maybe<Int>,
+    public name: Maybe<Text>,
+    public stack_size: Maybe<Int>,
 };
 
 implement ThreadBuilder {
