@@ -53,14 +53,14 @@ module core.security.regions;
 // until now (T0780 census).
 mount core.collections.list.{List};
 
-public type Lifetime is { name: Text };
+public type Lifetime is { public name: Text };
 
 public fn region(name: Text) -> Lifetime {
     Lifetime { name }
 }
 
 /// A set of regions (deterministic, encoded as a sorted list).
-public type LifetimeSet is { regions: List<Lifetime> };
+public type LifetimeSet is { public regions: List<Lifetime> };
 
 public fn region_set(regions: List<Lifetime>) -> LifetimeSet {
     LifetimeSet { regions }
@@ -113,7 +113,7 @@ public fn region_set_is_subset_of(a: LifetimeSet, b: LifetimeSet) -> Bool {
 // =============================================================================
 
 /// The regions in scope at a program point.
-public type LifetimeEnv is { in_scope: LifetimeSet };
+public type LifetimeEnv is { public in_scope: LifetimeSet };
 
 public fn region_env(regions: List<Lifetime>) -> LifetimeEnv {
     LifetimeEnv { in_scope: region_set(regions) }
@@ -138,8 +138,8 @@ public fn region_env_push(env: LifetimeEnv, r: Lifetime) -> LifetimeEnv {
 
 /// A type paired with the regions it depends on.
 public type LifetimeType is {
-    payload: Text,
-    regions: LifetimeSet,
+    public payload: Text,
+    public regions: LifetimeSet,
 };
 
 public fn region_type(payload: Text, regions: LifetimeSet) -> LifetimeType {
