@@ -74,6 +74,16 @@ able to replace both files can supply a new internally consistent pair.
 All instructions and retained witnesses still go through strict admission.
 A miss or rejection can lead to compilation only before execution begins.
 
+After reading the strings, the [table reader](../../crates/verum_vbc/src/deserialize/tables.rs)
+can overlap type and function decoding for a large linked image. Each
+stream has its own cursor and resource limits. One process-wide permit
+bounds additional readers. Small inputs, single-CPU hosts, a busy permit
+and a failed thread start all use the serial path. A failed type read
+cancels any remaining function rows and takes precedence over their error.
+Both readers finish before the module is published or its cross-table
+references are checked. [Boundary tests](../../crates/verum_vbc/tests/format/independent_tables.rs)
+exercise concurrent readers, nested operands and truncated sections.
+
 ## What can an ordinary call reuse?
 
 An ordinary [call site](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/direct_calls.rs)

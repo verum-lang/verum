@@ -4,7 +4,7 @@
 
 use super::{Interpreter, InterpreterConfig, InterpreterResult};
 use crate::{
-    deserialize::decode_verified,
+    deserialize::decode_interpreter_image,
     error::VbcResult,
     module::{ContextIds, VbcModule},
     validate::{ValidationOptions, validate_decoded_module},
@@ -44,7 +44,7 @@ impl InterpreterImage {
     pub fn decode(data: &[u8]) -> VbcResult<Self> {
         let mut contexts = ContextIds::default();
         let module = validate_decoded_module(
-            decode_verified(data)?,
+            decode_interpreter_image(data)?,
             &ValidationOptions::strict(),
             Some(&mut contexts),
         )?;

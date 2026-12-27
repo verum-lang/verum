@@ -7,6 +7,9 @@
 //! VBC files may be compressed using zstd or lz4. The deserializer automatically
 //! detects and decompresses compressed sections based on the compression header.
 
+mod tables;
+use tables::Input;
+
 use serde::Deserialize;
 use smallvec::SmallVec;
 
@@ -97,7 +100,7 @@ struct ExtensionsData {
 /// (archives shared across processes, network-loaded modules, files
 /// edited by hand).
 pub fn deserialize_module(data: &[u8]) -> VbcResult<VbcModule> {
- Ok(decode(data, None)?.0)
+ Ok(decode(data, Input::Module)?.0)
 }
 
 /// The private constructor binds callable and source type declaration
@@ -129,9 +132,9 @@ impl DecodedModule {
  }
 }
 
-fn decode(data: &[u8], batch: Option<&ArchiveMemberBatch<'_>>) -> VbcResult<DecodedModule> {
+fn decode(data: &[u8], input: Input<'_>) -> VbcResult<DecodedModule> {
  let mut deserializer = Deserializer::new(data);
- let mut module = deserializer.deserialize(batch)?;
+ let mut module = deserializer.deserialize(input)?;
  module.prepare_decoded_ids();
  crate::callable_identity::validate_module(&module)
      .map_err(|message| VbcError::Deserialization(message.into_string()))?;
@@ -195,17 +198,21 @@ pub(crate) fn deserialize_with_verified_hashes(data: &[u8]) -> VbcResult<VbcModu
 }
 
 pub(crate) fn decode_verified(data: &[u8]) -> VbcResult<DecodedModule> {
- decode_with_hashes(data, None)
+ decode_with_hashes(data, Input::Module)
 }
 
 pub(crate) fn deserialize_batch_member(
     data: &[u8], batch: &ArchiveMemberBatch<'_>,
 ) -> VbcResult<VbcModule> {
-    crate::validate::validate_archive_member(decode_with_hashes(data, Some(batch))?)
+    crate::validate::validate_archive_member(decode_with_hashes(data, Input::Archive(batch))?)
 }
 
-fn decode_with_hashes(data: &[u8], batch: Option<&ArchiveMemberBatch<'_>>) -> VbcResult<DecodedModule> {
- let decoded = decode(data, batch)?;
+pub(crate) fn decode_interpreter_image(data: &[u8]) -> VbcResult<DecodedModule> {
+    decode_with_hashes(data, Input::Interpreter)
+}
+
+fn decode_with_hashes(data: &[u8], input: Input<'_>) -> VbcResult<DecodedModule> {
+ let decoded = decode(data, input)?;
  verify_content_hash(data, decoded.module().header.content_hash)?;
  verify_dependency_hash(decoded.module())?;
  Ok(decoded)
@@ -234,7 +241,7 @@ pub fn deserialize_module_validated_with_options(
  options: &crate::validate::ValidationOptions,
 ) -> VbcResult<VbcModule> {
  let decoded = if options.skip_hash_check {
-  decode(data, None)?
+  decode(data, Input::Module)?
  } else {
   decode_verified(data)?
  };
@@ -441,11 +448,10 @@ impl<'a> Deserializer<'a> {
  }
 
  /// Deserializes a complete module.
- fn deserialize(&mut self, batch: Option<&ArchiveMemberBatch<'_>>) -> VbcResult<VbcModule> {
+ fn deserialize(&mut self, input: Input<'_>) -> VbcResult<VbcModule> {
  // 1. Parse and validate header
  let header = self.parse_header()?;
  self.header = Some(header.clone());
- let batch = batch.filter(|batch| batch.compatible(&header));
 
  // Memory-amplification defense: reject implausibly large
  // table-count fields before any allocation. See the
@@ -489,25 +495,8 @@ impl<'a> Deserializer<'a> {
  .unwrap_or("")
  .to_string();
 
- // 3. Parse type table
- self.offset = header.type_table_offset as usize;
- let mut types = Vec::with_capacity(header.type_table_count as usize);
- for _ in 0..header.type_table_count {
- let descriptor = self.parse_type_descriptor(&name, &strings, batch)?;
- crate::source_declaration_integrity::validate_decoded_type_descriptor(&descriptor, &strings)
-     .map_err(|message| VbcError::Deserialization(message.to_string()))?;
- types.push(descriptor.0);
- }
-
- // 4. Parse function table
- self.offset = header.function_table_offset as usize;
- let mut functions = Vec::with_capacity(header.function_table_count as usize);
- let mut signatures = crate::source_signature_codec::table::Reader::default();
- for _ in 0..header.function_table_count {
- let function = self.parse_function_descriptor(&mut signatures)?;
- functions.push(function);
- }
- drop(signatures);
+ // 3–4. Decode both declaration tables before any dependent section.
+ let (types, functions) = self.read_tables(&header, &name, &strings, input)?;
 
  // 5. Parse constant pool
  self.offset = header.constant_pool_offset as usize;
@@ -558,8 +547,8 @@ impl<'a> Deserializer<'a> {
  resolved_band_map: std::collections::HashMap::new(),
  resolved_protocol_dispatch: std::collections::HashMap::new(),
  clone_method_sid: verum_common::Maybe::None,
- types: types.into(),
- functions,
+ types,
+ functions: functions.into(),
  constants,
  bytecode,
  specializations,
