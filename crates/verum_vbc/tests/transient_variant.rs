@@ -817,10 +817,18 @@ fn the_next_bound_method_overwrites_the_slot_on_the_back_edge() {
     check(Path::Loop, true, 73, 29, 3, 2);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nested {
+    Plain,
+    Alias,
+    ChangeReceiver,
+    Replace,
+}
+
 // A second sum is constructed before the unary operation. The outer shell
 // must survive the inner construction, and the next outer value must survive
 // retirement of the preceding generation in the same result slot.
-fn nested_loop(method: &str, alias: bool) -> VbcModule {
+fn nested_loop(method: &str, case: Nested) -> VbcModule {
     let mut module = VbcModule::new("turn".into());
     declarations(&mut module, Path::Method);
     let mut main = FunctionDescriptor::new(module.intern_string("turn.main"));
@@ -835,7 +843,7 @@ fn nested_loop(method: &str, alias: bool) -> VbcModule {
         method_id: advance,
         args: RegRange::default(),
     };
-    let ops = List::from_iter([
+    let mut ops = List::from_iter([
         I::LoadI {
             dst: Reg(0),
             value: 73,
@@ -851,6 +859,9 @@ fn nested_loop(method: &str, alias: bool) -> VbcModule {
             value: Reg(0),
         },
         I::LoadTrue { dst: Reg(5) },
+    ]);
+    let head = ops.len();
+    ops.extend([
         binding(),
         call(Reg(2)),
         I::IsVar {
@@ -858,9 +869,12 @@ fn nested_loop(method: &str, alias: bool) -> VbcModule {
             value: Reg(2),
             tag: 0,
         },
+    ]);
+    let empty = ops.len();
+    ops.extend([
         I::JmpIf {
             cond: Reg(3),
-            offset: 10,
+            offset: 0,
         },
         I::GetVariantData {
             dst: Reg(4),
@@ -869,72 +883,140 @@ fn nested_loop(method: &str, alias: bool) -> VbcModule {
         },
         binding(),
         call(Reg(0)),
-        I::CallM {
+    ]);
+    if case == Nested::ChangeReceiver {
+        // The second visit to exactly the same CallM converts false.
+        ops.push(I::JmpIf {
+            cond: Reg(5),
+            offset: 2,
+        });
+        ops.push(I::LoadFalse { dst: Reg(4) });
+    }
+    ops.push(I::CallM {
+        dst: Reg(4),
+        receiver: Reg(4),
+        method_id: module.intern_string(method).0,
+        args: RegRange::default(),
+    });
+    if case == Nested::Replace {
+        // Plain assignment, no new IsVar/projection ticket for this slot.
+        ops.push(I::Mov {
+            dst: Reg(2),
+            src: Reg(0),
+        });
+        ops.push(I::GetVariantData {
             dst: Reg(4),
-            receiver: Reg(4),
-            method_id: module.intern_string(method).0,
-            args: RegRange::default(),
-        },
-        I::Mov {
+            variant: Reg(2),
+            field: 0,
+        });
+    } else {
+        ops.push(I::Mov {
             dst: Reg(3),
-            src: if alias { Reg(2) } else { Reg(4) },
-        },
-        I::JmpNot {
+            src: if case == Nested::Alias {
+                Reg(2)
+            } else {
+                Reg(4)
+            },
+        });
+        ops.push(I::JmpNot {
             cond: Reg(5),
             offset: 3,
-        },
-        I::LoadFalse { dst: Reg(5) },
-        I::Jmp { offset: -11 },
-        I::Ret { value: Reg(4) },
-        I::LoadI {
-            dst: Reg(4),
-            value: -17,
-        },
-        I::Ret { value: Reg(4) },
-    ]);
+        });
+        ops.push(I::LoadFalse { dst: Reg(5) });
+        let offset = head as i32 - ops.len() as i32;
+        ops.push(I::Jmp { offset });
+    }
+    ops.push(I::Ret { value: Reg(4) });
+    let offset = (ops.len() - empty) as i32;
+    ops[empty] = I::JmpIf {
+        cond: Reg(3),
+        offset,
+    };
+    ops.push(I::LoadI {
+        dst: Reg(4),
+        value: -17,
+    });
+    ops.push(I::Ret { value: Reg(4) });
     add(&mut module, main, ops);
     producer(&mut module, Path::Method);
     module
 }
 
-#[test]
-fn nested_dispatch_requires_a_private_slot_and_each_numeric_selection() {
-    for (method, alias, expected, frees) in [
-        ("count_ones", false, 3, 2),
-        ("count_ones", true, 3, 0),
-        ("signum", false, 1, 0),
+fn check_nested(
+    method: &str,
+    case: Nested,
+    expected: i64,
+    steps: u64,
+    allocations: u64,
+    frees: u64,
+) {
+    let module = nested_loop(method, case);
+    for (strict, mut vm) in [
+        (
+            true,
+            InterpreterImage::decode(&serialize_module(&module).unwrap())
+                .unwrap()
+                .instantiate(InterpreterConfig::default())
+                .unwrap(),
+        ),
+        (false, Interpreter::try_new(module.clone().into()).unwrap()),
     ] {
-        let module = nested_loop(method, alias);
-        for (strict, mut vm) in [
-            (
-                true,
-                InterpreterImage::decode(&serialize_module(&module).unwrap())
-                    .unwrap()
-                    .instantiate(InterpreterConfig::default())
-                    .unwrap(),
-            ),
-            (false, Interpreter::try_new(module.clone().into()).unwrap()),
-        ] {
-            vm.run_global_ctors().unwrap();
-            for _ in 0..3 {
-                let before = vm.state.heap.stats().clone();
-                let value = vm.execute_function(FunctionId(0)).unwrap();
-                assert_eq!(value.try_as_i64(), Some(expected));
-                let stats = vm.state.heap.stats();
-                assert_eq!(stats.total_allocs - before.total_allocs, 5);
-                assert_eq!(
-                    stats.total_frees - before.total_frees,
-                    if strict { frees } else { 0 },
-                    "{method} alias={alias} strict={strict}"
-                );
-            }
+        vm.run_global_ctors().unwrap();
+        for _ in 0..3 {
+            let before = vm.state.heap.stats().clone();
+            let count = vm.state.global_instruction_count;
+            let value = vm.execute_function(FunctionId(0)).unwrap();
+            assert_eq!(value.try_as_i64(), Some(expected));
+            assert_eq!(vm.state.global_instruction_count - count, steps, "{case:?}");
+            let stats = vm.state.heap.stats();
+            assert_eq!(stats.total_allocs - before.total_allocs, allocations);
+            assert_eq!(
+                stats.total_frees - before.total_frees,
+                if strict { frees } else { 0 },
+                "{method} {case:?} strict={strict}"
+            );
         }
     }
 }
 
 #[test]
+fn nested_dispatch_requires_a_private_slot_and_each_numeric_selection() {
+    check_nested("count_ones", Nested::Plain, 3, 47, 5, 2);
+    check_nested("count_ones", Nested::Alias, 3, 47, 5, 0);
+    check_nested("signum", Nested::Plain, 1, 47, 5, 0);
+}
+
+#[test]
+fn a_cached_numeric_selection_cannot_authorize_a_later_bool_receiver() {
+    // The first Int.to_int discharges its guard. Bool.to_int also returns
+    // normally, but revokes the second receipt before the frame departs.
+    check_nested("to_int", Nested::ChangeReceiver, 0, 50, 5, 1);
+}
+
+#[test]
+fn ordinary_overwrite_keeps_the_replacement_and_defers_retirement_until_return() {
+    check_nested("count_ones", Nested::Replace, 73, 25, 3, 1);
+    let module = nested_loop("count_ones", Nested::Replace);
+    let bytes = serialize_module(&module).unwrap();
+    // Stop after the assignment and after reading the new owner. Neither
+    // operation establishes the same evidence as a fresh producer ticket.
+    for fuel in [23, 24] {
+        let image = InterpreterImage::decode(&bytes).unwrap();
+        let mut vm = image.instantiate(InterpreterConfig::default()).unwrap();
+        vm.run_global_ctors().unwrap();
+        vm.state.config.max_instructions = fuel;
+        let before = vm.state.heap.stats().total_frees;
+        assert!(matches!(
+            vm.execute_function(FunctionId(0)),
+            Err(verum_vbc::interpreter::InterpreterError::InstructionLimitExceeded { .. })
+        ));
+        assert_eq!(vm.state.heap.stats().total_frees, before, "fuel={fuel}");
+    }
+}
+
+#[test]
 fn stopping_after_an_inner_dispatch_keeps_the_outer_shell() {
-    let module = nested_loop("count_ones", false);
+    let module = nested_loop("count_ones", Nested::Plain);
     let bytes = serialize_module(&module).unwrap();
     // The first outer projection completes at 14. The inner call returns
     // at 21. No second outer result has been published at either boundary.
