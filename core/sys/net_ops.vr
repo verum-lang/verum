@@ -70,12 +70,12 @@ mount core.intrinsics.runtime.os.{
 
 /// A TCP connection (raw FFI-only fallback — prefer `core.net.tcp.TcpStream`).
 public type RawTcpStream is {
-    fd: Int,
+    public fd: Int,
 };
 
 /// A TCP server socket (raw FFI-only fallback — prefer `core.net.tcp.TcpListener`).
 public type RawTcpListener is {
-    fd: Int,
+    public fd: Int,
 };
 
 implement RawTcpStream {

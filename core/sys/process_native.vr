@@ -92,10 +92,10 @@ const PIPE_CHUNK_SIZE: Int = 4096;
 // =============================================================================
 
 public type SpawnResult is {
-    public(in core) pid:       Int,
-    public(in core) stdin_fd:  Int,   // -1 if not piped
-    public(in core) stdout_fd: Int,   // -1 if not piped
-    public(in core) stderr_fd: Int,   // -1 if not piped
+    public pid:       Int,
+    public stdin_fd:  Int,   // -1 if not piped
+    public stdout_fd: Int,   // -1 if not piped
+    public stderr_fd: Int,   // -1 if not piped
 }
 
 // =============================================================================

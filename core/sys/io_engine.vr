@@ -89,8 +89,8 @@ public type RawSocketAddr is
 /// Timespec for precise timing
 @repr(C)
 public type TimeSpec is {
-    public(in core.sys) tv_sec: Int64,
-    public(in core.sys) tv_nsec: Int64,
+    public tv_sec: Int64,
+    public tv_nsec: Int64,
 };
 
 // IntCoercible (core.base.coercion) — TimeSpec is a POSIX

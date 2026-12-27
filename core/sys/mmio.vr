@@ -350,9 +350,9 @@ public type RegisterBlock is protocol {
 /// AOT-sound spelling: `MemoryRegion.contains` / `.end` already treat it as an
 /// integer address.)
 public type MemoryRegion is {
-    start: USize,
-    size: USize,
-    flags: MemoryFlags,
+    public start: USize,
+    public size: USize,
+    public flags: MemoryFlags,
 };
 
 /// Memory region flags (bitfield).

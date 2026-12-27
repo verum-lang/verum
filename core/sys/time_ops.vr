@@ -36,12 +36,12 @@ mount core.intrinsics.runtime.os.{
 
 /// A monotonic timestamp (nanoseconds since some fixed point).
 public type SysTimeOpsInstant is {
-    nanos: Int,
+    public nanos: Int,
 };
 
 /// A duration in nanoseconds.
 public type SysTimeOpsDuration is {
-    nanos: Int,
+    public nanos: Int,
 };
 
 implement SysTimeOpsInstant {

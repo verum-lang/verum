@@ -43,7 +43,7 @@ const DEFAULT_FILE_MODE: Int = 0o644;
 
 // Open mode flags (matching POSIX O_* values)
 public type OpenMode is {
-    flags: Int,
+    public flags: Int,
 };
 
 implement OpenMode {

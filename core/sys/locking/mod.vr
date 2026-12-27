@@ -62,8 +62,8 @@ public type FileLockKind is Shared | Exclusive;
 /// backend as the platform's "to EOF" sentinel — POSIX `l_len == 0`,
 /// Windows `bytes_high:bytes_low == MAXUINT64`).
 public type LockRegion is {
-    start: Int,
-    length: Int,
+    public start: Int,
+    public length: Int,
 };
 
 /// Errors from `try_lock` / `unlock`.

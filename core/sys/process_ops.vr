@@ -56,7 +56,7 @@ mount core.sys.process_native.{native_fd_read_chunk};
 
 /// Exit status from a child process.
 public type ProcessExitStatus is {
-    code: Int,
+    public code: Int,
 };
 
 implement ProcessExitStatus {
@@ -108,9 +108,9 @@ fn wait_status(pid: Int) -> ProcessExitStatus {
 // io/process, which also has three consumers in `core/shell` and a test
 // corpus of its own.
 public type SysChild is {
-    pid: Int,
-    stdout_fd: Int,
-    stderr_fd: Int,
+    public pid: Int,
+    public stdout_fd: Int,
+    public stderr_fd: Int,
 };
 
 implement SysChild {

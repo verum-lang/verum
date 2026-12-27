@@ -83,10 +83,10 @@ static mut INIT_FULLY_INITIALIZED: Bool = false;
 
 /// Initialization error types.
 public type InitError is
-    | TlsFailed { reason: Text }
-    | ContextFailed { reason: Text }
-    | AllocatorFailed { reason: Text }
-    | PanicHandlerFailed { reason: Text }
+    | TlsFailed { public reason: Text }
+    | ContextFailed { public reason: Text }
+    | AllocatorFailed { public reason: Text }
+    | PanicHandlerFailed { public reason: Text }
     | AlreadyInitialized
     | NotInitialized
     ;
