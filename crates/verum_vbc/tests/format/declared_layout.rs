@@ -18,6 +18,11 @@ fn reader(bytes: &[u8], minor: u16) -> Deserializer<'_> {
     reader
 }
 
+// The frozen rows carry no source implementations or enclosing archive.
+fn decode_row(reader: &mut Deserializer<'_>) -> VbcResult<DecodedTypeDescriptor> {
+    reader.parse_type_descriptor("layout", &StringTable::new(), None)
+}
+
 #[test]
 fn v216_descriptors_remain_unknown_without_consuming_the_next_descriptor() {
     let mut next = V216_RECORD;
@@ -25,7 +30,7 @@ fn v216_descriptors_remain_unknown_without_consuming_the_next_descriptor() {
     let bytes = [V216_RECORD, next].concat();
     let mut reader = reader(&bytes, 16);
     for (end, id) in [(28, 0x1122_3344), (56, 0x1234_5678)] {
-        let decoded = reader.parse_type_descriptor().unwrap();
+        let decoded = decode_row(&mut reader).unwrap();
         let record = decoded.descriptor();
         assert_eq!(record.id, TypeId(id));
         assert_eq!((record.size, record.alignment), (16, 8));
@@ -38,7 +43,7 @@ fn v216_descriptors_remain_unknown_without_consuming_the_next_descriptor() {
 fn v217_layout_tail_rejects_unknown_tags_and_truncation() {
     let mut bytes = V216_RECORD.to_vec();
     bytes.push(2);
-    assert!(matches!(reader(&bytes, 17).parse_type_descriptor(),
+    assert!(matches!(decode_row(&mut reader(&bytes, 17)),
         Err(VbcError::InvalidHeader { field: "declared_layout", .. })));
 
     *bytes.last_mut().unwrap() = 1;
@@ -46,16 +51,16 @@ fn v217_layout_tail_rejects_unknown_tags_and_truncation() {
     bytes.extend(32_u64.to_le_bytes());
     let boundary = bytes.len();
     for end in V216_RECORD.len()..boundary {
-        assert!(reader(&bytes[..end], 17).parse_type_descriptor().is_err(), "end={end}");
+        assert!(decode_row(&mut reader(&bytes[..end], 17)).is_err(), "end={end}");
     }
 
     bytes.extend(V216_RECORD);
     bytes.push(0); // next declaration has no known layout
     let mut reader = reader(&bytes, 17);
-    let layout = reader.parse_type_descriptor().unwrap().descriptor().declared_layout.unwrap();
+    let layout = decode_row(&mut reader).unwrap().descriptor().declared_layout.unwrap();
     assert_eq!((layout.size, layout.alignment), (64, 32));
     assert_eq!(reader.offset, boundary);
-    assert_eq!(reader.parse_type_descriptor().unwrap().descriptor().declared_layout, None);
+    assert_eq!(decode_row(&mut reader).unwrap().descriptor().declared_layout, None);
     assert_eq!(reader.offset, bytes.len());
 }
 
@@ -72,7 +77,7 @@ fn protocol_rows_remain_aligned_across_versions_279_and_280() {
         let bytes = [record.as_slice(), record.as_slice()].concat();
         let mut parser = reader(&bytes, minor);
         for boundary in [record.len(), bytes.len()] {
-            let decoded = parser.parse_type_descriptor().unwrap();
+            let decoded = decode_row(&mut parser).unwrap();
             let protocol = decoded.descriptor();
             assert_eq!(protocol.kind, TypeKind::Protocol);
             assert!(protocol.blanket_implementations.is_empty());
