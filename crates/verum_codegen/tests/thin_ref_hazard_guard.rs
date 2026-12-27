@@ -15,7 +15,7 @@ const HAZARD_THIN_REF_MANIFEST: &str = concat!(
     "base/result.vr Result Result<T,E>.is_ok Result<T,E>.is_err Result<T,E>.unwrap Result<T,E>.unwrap_err\n",
     "base/maybe.vr Maybe Maybe<T>.is_some Maybe<T>.is_none Maybe<T>.unwrap\n",
     "base/mod.vr Maybe Result\n",
-    "base/memory.vr Heap Heap<T>.new Heap<T>.try_new Heap<T>.as_ref Heap<T>.as_mut Heap<T>.into_raw Heap<T>.from_raw Heap<T>.into_inner Heap<T>.generation Heap<T>.epoch Heap<T>.capabilities Heap<T>.allocation_address Heap<T>.validate_cbgr Drop@Heap<T>.drop Deref@Heap<T>.deref DerefMut@Heap<T>.deref_mut ALLOC_HEADER_SIZE GEN_OFFSET EPOCH_CAPS_OFFSET alloc is_null null_ptr null_ptr_mut replace drop\n",
+    "base/memory.vr AllocError AllocError.message Heap Heap<T>.new Heap<T>.try_new Heap<T>.as_ref Heap<T>.as_mut Heap<T>.into_raw Heap<T>.from_raw Heap<T>.into_inner Heap<T>.generation Heap<T>.epoch Heap<T>.capabilities Heap<T>.allocation_address Heap<T>.validate_cbgr Drop@Heap<T>.drop Deref@Heap<T>.deref DerefMut@Heap<T>.deref_mut ALLOC_HEADER_SIZE GEN_OFFSET EPOCH_CAPS_OFFSET alloc is_null null_ptr null_ptr_mut replace drop\n",
     "base/primitives.vr Int.checked_mul PartialEq@Int.eq\n",
     "collections/list.vr List List<T>.new List<T>.push List<T>.len List<T>.contains List<T>.clear List<T>.truncate List<T>.free_buffer List<T>.next_cap List<T>.grow List<T>.resize_buffer List<T>.append_within_capacity list_max_len Drop@List<T>.drop\n",
     "collections/mod.vr List mount:List\n",
@@ -33,7 +33,7 @@ const HAZARD_THIN_REF_MANIFEST: &str = concat!(
     "mem/capability.vr CAP_READ CAP_WRITE CAP_EXECUTE CAP_DELEGATE CAP_REVOKE CAP_BORROWED CAP_MUTABLE CAP_NO_ESCAPE CAP_ALL CAP_READ_ONLY CAP_READ_WRITE CAP_OWNED has_capability validate_read validate_write pack_epoch_caps unpack_epoch unpack_caps\n",
     "mem/epoch.vr EpochCallback RevocationCallback CallbackEntry RevocationCallbackEntry EpochManager EpochManager.current_epoch GLOBAL_EPOCH\n",
     "mem/hazard.vr HAZARD_POINTERS_PER_THREAD RETIRED_THRESHOLD MAX_THREADS WORD_BYTES ROW_BYTES TABLE_BYTES REGISTERED TABLE RETIRED_HEAD RETIRED_COUNT DOMAIN_EPOCH THREAD_ROW current_table hazard_domain_active ensure_table register_thread slot_address is_hazard_protected HazardGuard HazardGuard.ptr HazardGuard.is_protecting HazardGuard.release HazardGuard.release_in_place Drop@HazardGuard.drop acquire_hazard scan_hazards noop_retired_drop RetiredNode enqueue retire_hazard retire_cbgr_raw retire_cbgr_with_drop force_reclaim_all HazardStats hazard_stats cleanup_thread_hazards\n",
-    "mem/allocator.vr AllocError AllocError.message cbgr_alloc cbgr_alloc_zeroed cbgr_dealloc\n",
+    "mem/allocator.vr cbgr_alloc cbgr_alloc_zeroed cbgr_dealloc\n",
     "mem/mod.vr CbgrTier CURRENT_TIER UseAfterFreeError UseAfterFreeError.null_pointer UseAfterFreeError.invalid_snapshot UseAfterFreeError.capability_violation UseAfterFreeError.missing_capability RevocationError get_execution_tier\n",
     "mem/thin_ref.vr ThinRef ThinRef<T>.new ThinRef<T>.is_null ThinRef<T>.as_ptr ThinRef<T>.generation ThinRef<T>.epoch ThinRef<T>.capabilities ThinRef<T>.has_capability ThinRef<T>.can_read ThinRef<T>.validate ThinRef<T>.validate_fast ThinRef<T>.is_valid ThinRef<T>.validate_for_tier ThinRef<T>.validate_tier0 ThinRef<T>.validate_tier1 ThinRef<T>.validate_tier2 ThinRef<T>.validate_tier3 ThinRef<T>.try_deref ThinRefGuard ThinRefGuard<T>.as_ref ThinRefGuard<T>.as_ptr ThinRefGuard<T>.release Deref@ThinRefGuard<T>.deref Drop@ThinRefGuard<T>.drop Copy@ThinRef<T> Clone@ThinRef<T>.clone thin_ref_from_heap deref_thin\n",
     "mod.vr\n"
