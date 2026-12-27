@@ -1,0 +1,16 @@
+fn main() {
+    let mut total = 0;
+    let mut i = 1;
+    while i <= 50000 {
+        let mut a = 65535;
+        let mut b = i;
+        while b > 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+        total += a;
+        i += 1;
+    }
+    print(total);
+}

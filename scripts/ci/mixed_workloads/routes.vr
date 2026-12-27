@@ -1,0 +1,47 @@
+mount core.prelude.*;
+mount core.io.file.{read_to_string};
+
+fn route(filename: Text) -> Text {
+    let parts = filename.split("/");
+    if parts.len() < 3 { return "other"; }
+    if parts[0] == "crates" && filename.ends_with(".rs") {
+        if parts[2] == "tests" { return "tests/" + parts[1]; }
+        if parts[2] == "benches" { return "benches/" + parts[1]; }
+        return "rust/" + parts[1];
+    }
+    if parts[0] == "vcs" && parts[1] == "specs" && filename.ends_with(".vr") {
+        return "conformance/" + parts[2];
+    }
+    if (parts[0] == "core" || parts[0] == "core-tests") && filename.ends_with(".vr") {
+        return "library/" + parts[1];
+    }
+    if parts[0] == "docs" && filename.ends_with(".md") { return "docs/" + parts[1]; }
+    "other"
+}
+
+fn main() {
+    let p = "input.txt".to_text();
+    let rows = read_to_string(&p).unwrap().split("\n");
+    let mut counts: Map<Text,Int> = Map.new();
+    let mut names: List<Text> = List.new();
+    let mut idx = 0;
+    while idx < rows.len() {
+        let filename = rows[idx];
+        if filename.len() > 0 {
+            let group = route(filename);
+            let prev = counts.get(&group).unwrap_or(0);
+            if prev == 0 { names.push(group); }
+            counts.insert(group, prev + 1);
+        }
+        idx = idx + 1;
+    }
+    let mut report: List<Text> = List.new();
+    let mut j = 0;
+    while j < names.len() {
+        let group = names[j];
+        let total = counts.get(&group).unwrap();
+        report.push(f"{group}\t{total}");
+        j = j + 1;
+    }
+    print(report.join("\n"));
+}

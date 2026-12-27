@@ -1,0 +1,13 @@
+fn main() {
+    let mut x = 1.0;
+    let mut v = 0.0;
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i < 100000 {
+        v = v - x * 0.003;
+        x = x + v * 0.003;
+        sum = sum + x * x;
+        i += 1;
+    }
+    print(sum);
+}
