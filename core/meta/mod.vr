@@ -447,31 +447,31 @@ public type MetaOutput is protocol {
 @repr(UInt8)
 public type MetaError is
     /// Asset not found
-    | AssetNotFound { path: Text }
+    | AssetNotFound { public path: Text }
     /// Asset read error
-    | AssetReadError { path: Text, reason: Text }
+    | AssetReadError { public path: Text, public reason: Text }
     /// Syntax error in AST manipulation
-    | SyntaxError { message: Text, span: MetaSpan }
+    | SyntaxError { public message: Text, public span: MetaSpan }
     /// Parse failed with multiple errors (from recovery parsing)
     | ParseFailed(List<ParseError>)
     /// Type error in reflection
-    | TypeError { expected: Text, found: Text }
+    | TypeError { public expected: Text, public found: Text }
     /// Recursion limit exceeded
-    | RecursionLimit { depth: Int, limit: Int }
+    | RecursionLimit { public depth: Int, public limit: Int }
     /// Iteration limit exceeded
-    | IterationLimit { count: Int, limit: Int }
+    | IterationLimit { public count: Int, public limit: Int }
     /// Memory limit exceeded
-    | MemoryLimit { used: Int, limit: Int }
+    | MemoryLimit { public used: Int, public limit: Int }
     /// Timeout exceeded
-    | Timeout { elapsed_ms: Int, limit_ms: Int }
+    | Timeout { public elapsed_ms: Int, public limit_ms: Int }
     /// Invalid operation for context
-    | InvalidOperation { operation: Text, reason: Text }
+    | InvalidOperation { public operation: Text, public reason: Text }
     /// Cache error
-    | CacheError { key: Text, reason: Text }
+    | CacheError { public key: Text, public reason: Text }
     /// Method not found
-    | MethodNotFound { type_name: Text, method_name: Text }
+    | MethodNotFound { public type_name: Text, public method_name: Text }
     /// Generic error with message
-    | Other { message: Text };
+    | Other { public message: Text };
 
 implement MetaError {
     /// Get human-readable error message

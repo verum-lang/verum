@@ -96,10 +96,10 @@ public fn severity_as_text(s: HygieneSeverity) -> Text {
 
 @derive(Clone)
 public type HygieneDiagnostic is {
-    rule:     Text,         // R1 / R2 / R3 / …
-    severity: HygieneSeverity,
-    message:  Text,
-    span:     MetaSpan,
+    public rule:     Text,         // R1 / R2 / R3 / …
+    public severity: HygieneSeverity,
+    public message:  Text,
+    public span:     MetaSpan,
 };
 
 public fn hygiene_diagnostic(
@@ -287,7 +287,7 @@ fn ordinal_char_admissible(ch: Char) -> Bool {
 /// foundational axioms describing the (Fw, ν, τ) coordinate system.
 @derive(Clone)
 public type MetaClassifierTally is {
-    candidates: List<Text>,    // framework names with ≥ 5 foundational axioms
+    public candidates: List<Text>,    // framework names with ≥ 5 foundational axioms
 };
 
 public fn meta_classifier_tally_new() -> MetaClassifierTally {

@@ -118,8 +118,8 @@ implement DiakrisisEffectKind {
 
 /// Validated `@effect(<kind>)` annotation.
 public type EffectAttr is {
-    kind: DiakrisisEffectKind,
-    span: MetaSpan,
+    public kind: DiakrisisEffectKind,
+    public span: MetaSpan,
 };
 
 implement EffectAttr {
@@ -171,8 +171,8 @@ implement InfinityLevel {
 
 /// Validated `@infinity_category(<level>)` annotation.
 public type InfinityCategoryAttr is {
-    level: InfinityLevel,
-    span: MetaSpan,
+    public level: InfinityLevel,
+    public span: MetaSpan,
 };
 
 implement InfinityCategoryAttr {
@@ -213,9 +213,9 @@ public fn parse_infinity_category(attr: &Attribute) -> Maybe<InfinityCategoryAtt
 
 /// Validated `@autopoietic(epsilon = "<ε>", depth = N)` annotation.
 public type AutopoieticAttr is {
-    epsilon: Text,
-    depth: Int,
-    span: MetaSpan,
+    public epsilon: Text,
+    public depth: Int,
+    public span: MetaSpan,
 };
 
 implement AutopoieticAttr {
@@ -257,7 +257,7 @@ public fn parse_autopoietic(attr: &Attribute) -> Maybe<AutopoieticAttr> {
 
 /// Validated `@ludic_design` annotation (zero-arg marker).
 public type LudicDesignAttr is {
-    span: MetaSpan,
+    public span: MetaSpan,
 };
 
 implement LudicDesignAttr {
@@ -282,8 +282,8 @@ public const CUT_ELIMINATION_DEFAULT_BOUND: Int = 1000;
 /// Validated `@cut_elimination[(bound = N)]` annotation. Bound is
 /// optional; default per `CUT_ELIMINATION_DEFAULT_BOUND`.
 public type CutEliminationAttr is {
-    bound: Int,
-    span: MetaSpan,
+    public bound: Int,
+    public span: MetaSpan,
 };
 
 implement CutEliminationAttr {

@@ -218,25 +218,25 @@ implement FieldInfo {
 /// Information about an enum variant
 public type VariantInfo is {
     /// Variant name
-    name: Text,
+    public name: Text,
 
     /// Variant index (discriminant)
-    index: Int,
+    public index: Int,
 
     /// Variant kind
-    kind: VariantKind,
+    public kind: VariantKind,
 
     /// Fields (for struct/tuple variants)
-    fields: List<FieldInfo>,
+    public fields: List<FieldInfo>,
 
     /// Variant attributes
-    attributes: List<Attribute>,
+    public attributes: List<Attribute>,
 
     /// Variant documentation
-    doc: Maybe<Text>,
+    public doc: Maybe<Text>,
 
     /// Source span of variant declaration
-    span: MetaSpan,
+    public span: MetaSpan,
 };
 
 implement VariantInfo {
@@ -316,22 +316,22 @@ public type VariantKind is
 /// Information about a generic type parameter
 public type GenericParam is {
     /// Parameter name
-    name: Text,
+    public name: Text,
 
     /// Parameter index
-    index: Int,
+    public index: Int,
 
     /// Parameter kind
-    kind: GenericParamKind,
+    public kind: GenericParamKind,
 
     /// Bounds on this parameter
-    bounds: List<Text>,
+    public bounds: List<Text>,
 
     /// Default value (if any)
-    default: Maybe<Text>,
+    public default: Maybe<Text>,
 
     /// Source span
-    span: MetaSpan,
+    public span: MetaSpan,
 };
 
 implement GenericParam {
@@ -384,34 +384,34 @@ public type GenericParamKind is
 /// Information about a protocol (trait)
 public type ProtocolInfo is {
     /// Protocol name
-    name: Text,
+    public name: Text,
 
     /// Full path
-    path: Text,
+    public path: Text,
 
     /// Generic parameters
-    generics: List<GenericParam>,
+    public generics: List<GenericParam>,
 
     /// Super protocols (bounds)
-    super_protocols: List<Text>,
+    public super_protocols: List<Text>,
 
     /// Associated types
-    associated_types: List<AssociatedTypeInfo>,
+    public associated_types: List<AssociatedTypeInfo>,
 
     /// Required methods
-    required_methods: List<FunctionInfo>,
+    public required_methods: List<FunctionInfo>,
 
     /// Provided methods (with default impl)
-    provided_methods: List<FunctionInfo>,
+    public provided_methods: List<FunctionInfo>,
 
     /// Protocol attributes
-    attributes: List<Attribute>,
+    public attributes: List<Attribute>,
 
     /// Protocol documentation
-    doc: Maybe<Text>,
+    public doc: Maybe<Text>,
 
     /// Source span
-    span: MetaSpan,
+    public span: MetaSpan,
 };
 
 implement ProtocolInfo {
@@ -455,19 +455,19 @@ implement ProtocolInfo {
 /// Associated type information
 public type AssociatedTypeInfo is {
     /// Associated type name
-    name: Text,
+    public name: Text,
 
     /// Bounds on the associated type
-    bounds: List<Text>,
+    public bounds: List<Text>,
 
     /// Default type (if any)
-    default: Maybe<Text>,
+    public default: Maybe<Text>,
 
     /// Documentation
-    doc: Maybe<Text>,
+    public doc: Maybe<Text>,
 
     /// Source span
-    span: MetaSpan,
+    public span: MetaSpan,
 };
 
 // =============================================================================
@@ -477,52 +477,52 @@ public type AssociatedTypeInfo is {
 /// Information about a function signature
 public type FunctionInfo is {
     /// Function name
-    name: Text,
+    public name: Text,
 
     /// Full path
-    path: Text,
+    public path: Text,
 
     /// Generic parameters
-    generics: List<GenericParam>,
+    public generics: List<GenericParam>,
 
     /// Function parameters
-    params: List<ParamInfo>,
+    public params: List<ParamInfo>,
 
     /// Return type name
-    return_type: Text,
+    public return_type: Text,
 
     /// Return type kind
-    return_kind: TypeKind,
+    public return_kind: TypeKind,
 
     /// Whether function is async
-    is_async: Bool,
+    public is_async: Bool,
 
     /// Whether function is const
-    is_const: Bool,
+    public is_const: Bool,
 
     /// Whether function is unsafe
-    is_unsafe: Bool,
+    public is_unsafe: Bool,
 
     /// Whether function is pure
-    is_pure: Bool,
+    public is_pure: Bool,
 
     /// Whether function is meta
-    is_meta: Bool,
+    public is_meta: Bool,
 
     /// Required contexts
-    contexts: List<Text>,
+    public contexts: List<Text>,
 
     /// Function attributes
-    attributes: List<Attribute>,
+    public attributes: List<Attribute>,
 
     /// Function documentation
-    doc: Maybe<Text>,
+    public doc: Maybe<Text>,
 
     /// Visibility
-    visibility: Visibility,
+    public visibility: Visibility,
 
     /// Source span
-    span: MetaSpan,
+    public span: MetaSpan,
 };
 
 implement FunctionInfo {
@@ -597,34 +597,34 @@ implement FunctionInfo {
 /// Function parameter information
 public type ParamInfo is {
     /// Parameter name
-    name: Text,
+    public name: Text,
 
     /// Parameter index
-    index: Int,
+    public index: Int,
 
     /// Parameter type name
-    type_name: Text,
+    public type_name: Text,
 
     /// Parameter type kind
-    type_kind: TypeKind,
+    public type_kind: TypeKind,
 
     /// Whether parameter is mutable
-    is_mut: Bool,
+    public is_mut: Bool,
 
     /// Whether this is self parameter
-    is_self_param: Bool,
+    public is_self_param: Bool,
 
     /// Self reference kind (if self parameter)
-    self_kind: Maybe<SelfKind>,
+    public self_kind: Maybe<SelfKind>,
 
     /// Default value (if any)
-    default: Maybe<Text>,
+    public default: Maybe<Text>,
 
     /// Parameter attributes
-    attributes: List<Attribute>,
+    public attributes: List<Attribute>,
 
     /// Source span
-    span: MetaSpan,
+    public span: MetaSpan,
 };
 
 implement ParamInfo {

@@ -3157,7 +3157,7 @@ public type InvocationId is {
 
 implement InvocationId {
     /// Convert to text representation
-    fn to_text(&self) -> Text {
+    public fn to_text(&self) -> Text {
         f"{self.value}"
     }
 }
