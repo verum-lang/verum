@@ -60,7 +60,7 @@ implement<F: Future> IntoFuture for F {
 
 // A future that is immediately ready with a value.
 public type ReadyFuture<T> is {
-    value: Maybe<T>,
+    public value: Maybe<T>,
 };
 
 implement<T: Send> Send for ReadyFuture<T> {}
@@ -110,7 +110,7 @@ public fn pending<T>() -> PendingFuture<T> {
 
 // A future created from a closure, called on first poll.
 public type Lazy<F, T> is {
-    f: Maybe<F>,
+    public f: Maybe<F>,
 };
 
 implement<F: fn() -> T, T> Future for Lazy<F, T> {
@@ -136,8 +136,8 @@ public fn lazy<F: fn() -> T, T>(f: F) -> Lazy<F, T> {
 
 // A future that maps the output of another future.
 public type MapFuture<Fut, F> is {
-    future: Fut,
-    f: Maybe<F>,
+    public future: Fut,
+    public f: Maybe<F>,
 };
 
 fn poll_mapped<Fut: Future, F: fn(Fut.Output) -> T, T>(
@@ -330,10 +330,10 @@ implement<F: Future> FutureExt for F {}
 
 // Join two futures, returning when both complete.
 public type Join2<Fut1: Future, Fut2: Future> is {
-    fut1: Maybe<Fut1>,
-    fut2: Maybe<Fut2>,
-    result1: Maybe<Fut1.Output>,
-    result2: Maybe<Fut2.Output>,
+    public fut1: Maybe<Fut1>,
+    public fut2: Maybe<Fut2>,
+    public result1: Maybe<Fut1.Output>,
+    public result2: Maybe<Fut2.Output>,
 };
 
 fn poll_join2<F1: Future, F2: Future>(
@@ -393,8 +393,8 @@ public type SelectResult<A, B> is
 
 // Select between two futures, returning the first to complete.
 public type Select2<Fut1: Future, Fut2: Future> is {
-    fut1: Maybe<Fut1>,
-    fut2: Maybe<Fut2>,
+    public fut1: Maybe<Fut1>,
+    public fut2: Maybe<Fut2>,
 };
 
 fn poll_select<F: Future, G: Future>(
