@@ -253,15 +253,21 @@ implement RecoveryBackoffStrategy {
             }
 
             Exponential { base_ms, max_ms, multiplier } => {
-                // base * multiplier^attempt, capped at max
+                // base * multiplier^attempt, capped at max without overflow
+                let cap: UInt64 = max_ms;
+                let mult: UInt64 = multiplier as UInt64;
                 let mut delay: UInt64 = base_ms;
-                for _ in 0..attempt {
-                    delay = delay * (multiplier as UInt64);
-                    if delay >= max_ms {
-                        return max_ms;
+                if delay >= cap {
+                    cap
+                } else {
+                    let mut i = 0;
+                    while i < attempt && delay < cap {
+                        let next = delay * mult;
+                        delay = if next >= cap || next < delay { cap } else { next };
+                        i = i + 1;
                     }
+                    delay
                 }
-                delay
             }
 
             None => 0,
@@ -751,29 +757,29 @@ fn record_breaker_outcome<T, E: Display>(
 @align(8)
 public type InlineCircuitBreaker is {
     /// Service name (24 bytes inline)
-    name: [Byte; 24],
-    name_len: UInt8,
+    public name: [Byte; 24],
+    public name_len: UInt8,
 
     /// State (Closed=0, Open=1, HalfOpen=2)
-    state: UInt8,
+    public state: UInt8,
 
     /// Failure count
-    failure_count: UInt16,
+    public failure_count: UInt16,
 
     /// Success count
-    success_count: UInt16,
+    public success_count: UInt16,
 
     /// Configuration: failure threshold
-    failure_threshold: UInt16,
+    public failure_threshold: UInt16,
 
     /// Configuration: required successes
-    required_successes: UInt16,
+    public required_successes: UInt16,
 
     /// Configuration: timeout in milliseconds
-    timeout_ms: UInt32,
+    public timeout_ms: UInt32,
 
     /// Last transition timestamp (truncated to ms since boot, ~49 days)
-    last_transition_ms: UInt32,
+    public last_transition_ms: UInt32,
 
     /// Padding to 64 bytes
     _padding: [Byte; 18],
@@ -850,28 +856,28 @@ implement InlineCircuitBreaker {
 @align(8)
 public type InlineRetryPolicy is {
     /// Type ID hash for matching
-    type_id_hash: UInt64,
+    public type_id_hash: UInt64,
 
     /// Max attempts
-    max_attempts: UInt16,
+    public max_attempts: UInt16,
 
     /// Current attempt
-    current_attempt: UInt16,
+    public current_attempt: UInt16,
 
     /// Backoff strategy (0=Fixed, 1=Linear, 2=Exponential, 3=None)
-    backoff_type: UInt8,
+    public backoff_type: UInt8,
 
     /// Backoff base delay (milliseconds, truncated to UInt16)
-    backoff_base_ms: UInt16,
+    public backoff_base_ms: UInt16,
 
     /// Backoff max delay (milliseconds, truncated to UInt16)
-    backoff_max_ms: UInt16,
+    public backoff_max_ms: UInt16,
 
     /// Jitter type (0=None, 1=Proportional, 2=Fixed, 3=Full)
-    jitter_type: UInt8,
+    public jitter_type: UInt8,
 
     /// Jitter value (percentage or fixed ms)
-    jitter_value: UInt8,
+    public jitter_value: UInt8,
 
     /// Padding to 32 bytes
     _padding: [Byte; 11],
