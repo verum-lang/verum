@@ -12818,6 +12818,25 @@ impl TypeChecker {
                         expr.span,
                     ));
                 }
+                CodegenStrategy::InlineSequence(
+                    InlineSequenceId::Memcpy | InlineSequenceId::Memmove | InlineSequenceId::Memset,
+                ) => {
+                    // A transfer writes through its destination. The source
+                    // wrapper may return that address separately. Inventing a
+                    // result variable here makes cleanup of the discarded
+                    // operation unknown, even in a synchronous callback.
+                    let operands = &args.as_slice()[1..];
+                    let expected = usize::from(operation.intrinsic.param_count);
+                    if operands.len() != expected {
+                        return Err(TypeError::wrong_arg_count(
+                            operation.intrinsic.name.into(), expected, operands.len(), expr.span,
+                        ));
+                    }
+                    for operand in operands {
+                        self.with_call_argument_context(|checker| checker.synth_expr(operand))?;
+                    }
+                    return Ok(Type::Unit);
+                }
                 CodegenStrategy::InlineSequence(InlineSequenceId::Forget) => {
                     return self.check_forgotten_operand(&args.as_slice()[1..], expr.span);
                 }
