@@ -28,19 +28,106 @@ module core.tracing.provider;
 
 mount base.{Text, Bool, Int, Maybe};
 mount collections.{List};
+mount core.sync.mutex.{Mutex};
 mount core.tracing.tracer.{TracerHandle, tracer_for_scope};
 mount core.tracing.data.Span;
 mount core.tracing.attribute.AttributeValue;
 mount core.tracing.context.{SpanContext};
 
+/// Interior-mutable LIFO stack of spans currently open on a `TracingTracer`.
+type SpanStack is {
+    spans: List<Span>,
+};
+
+type StackCell is
+    | Stack(SpanStack);
+
+fn top_context(open: &Mutex<StackCell>) -> SpanContext {
+    let guard = open.lock_recover();
+    let mut out = SpanContext.invalid();
+    match &*guard {
+        StackCell.Stack(st) => {
+            if st.spans.len() > 0 {
+                out = st.spans[st.spans.len() - 1].context();
+            }
+        }
+    }
+    out
+}
+
+fn push_span_copy(open: &Mutex<StackCell>, span: &Span) {
+    let mut guard = open.lock_recover();
+    match &mut *guard {
+        StackCell.Stack(st) => {
+            st.spans.push(span.clone());
+        }
+    }
+}
+
+fn end_and_pop_span(open: &Mutex<StackCell>, span: Span) {
+    span.end();
+    let target = span.context().span_id();
+    let mut guard = open.lock_recover();
+    match &mut *guard {
+        StackCell.Stack(st) => {
+            let mut i = st.spans.len();
+            while i > 0 {
+                i = i - 1;
+                if st.spans[i].context().span_id() == target {
+                    st.spans.remove(i);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn set_top_attribute(open: &Mutex<StackCell>, key: Text, value: Text) {
+    let mut guard = open.lock_recover();
+    match &mut *guard {
+        StackCell.Stack(st) => {
+            if st.spans.len() > 0 {
+                st.spans[st.spans.len() - 1]
+                    .set_attribute(key, AttributeValue.Text(value));
+            }
+        }
+    }
+}
+
+fn add_top_event(open: &Mutex<StackCell>, name: Text) {
+    let mut guard = open.lock_recover();
+    match &mut *guard {
+        StackCell.Stack(st) => {
+            if st.spans.len() > 0 {
+                st.spans[st.spans.len() - 1].add_event_now(name);
+            }
+        }
+    }
+}
+
+fn top_trace_id(open: &Mutex<StackCell>) -> Maybe<Text> {
+    let guard = open.lock_recover();
+    let mut out: Maybe<Text> = Maybe.None;
+    match &*guard {
+        StackCell.Stack(st) => {
+            if st.spans.len() > 0 {
+                out = Maybe.Some(
+                    st.spans[st.spans.len() - 1].context().trace_id().to_hex(),
+                );
+            }
+        }
+    }
+    out
+}
+
 /// Production `Tracer`-context provider delegating to `core.tracing`.
 public type TracingTracer is {
     /// Named tracer resolved through the global provider slot.
     handle: TracerHandle,
-    /// LIFO of spans started through this provider and not yet ended —
-    /// the top is the "current span" the context's attribute/event/id
-    /// operations address.
-    open: List<Span>,
+    /// Mutex-guarded LIFO of spans started through this provider and not
+    /// yet ended — interior mutability lets every `context Tracer` method
+    /// take `&self` as required by structural context dispatch.
+    open: Mutex<StackCell>,
 };
 
 implement TracingTracer {
@@ -49,65 +136,38 @@ implement TracingTracer {
     public fn new(name: Text, version: Text) -> TracingTracer {
         TracingTracer {
             handle: tracer_for_scope(name, version),
-            open: List.new(),
+            open: Mutex.new(StackCell.Stack(SpanStack { spans: List.new() })),
         }
     }
 
     /// Start a span, parented on the current top-of-stack span (or as a
     /// new root when none is open), and make it the current span.
-    public fn start_span(&mut self, name: Text) -> Span {
-        open_child_span(&self.handle, &mut self.open, name)
+    public fn start_span(&self, name: Text) -> Span {
+        let parent = top_context(&self.open);
+        let span = self.handle.start_owned_span(name, parent);
+        push_span_copy(&self.open, &span);
+        span
     }
 
     /// End a span and drop it from the open stack (innermost match —
     /// out-of-order ends of an outer span leave inner spans open, which
     /// is the honest OTel shape rather than a silent mass-close).
-    public fn end_span(&mut self, span: Span) {
-        span.end();
-        let target = span.context().span_id();
-        let mut i = self.open.len();
-        while i > 0 {
-            i = i - 1;
-            if self.open[i].context().span_id() == target {
-                self.open.remove(i);
-                return;
-            }
-        }
+    public fn end_span(&self, span: Span) {
+        end_and_pop_span(&self.open, span);
     }
 
     /// Set a string attribute on the current (innermost open) span.
-    public fn add_attribute(&mut self, key: Text, value: Text) {
-        if self.open.len() > 0 {
-            self.open[self.open.len() - 1]
-                .set_attribute(key, AttributeValue.Text(value));
-        }
+    public fn add_attribute(&self, key: Text, value: Text) {
+        set_top_attribute(&self.open, key, value);
     }
 
     /// Add a timestamped event to the current span.
-    public fn add_event(&mut self, name: Text) {
-        if self.open.len() > 0 {
-            self.open[self.open.len() - 1].add_event_now(name);
-        }
+    public fn add_event(&self, name: Text) {
+        add_top_event(&self.open, name);
     }
 
     /// W3C §2.2.2 32-hex trace id of the current span, when one is open.
     public fn current_trace_id(&self) -> Maybe<Text> {
-        if self.open.len() > 0 {
-            Maybe.Some(
-                self.open[self.open.len() - 1].context().trace_id().to_hex(),
-            )
-        } else {
-            Maybe.None
-        }
+        top_trace_id(&self.open)
     }
-}
-
-fn open_child_span(tracer: &TracerHandle, open: &mut List<Span>, name: Text) -> Span {
-    let parent = if open.len() > 0 {
-        open[open.len() - 1].context()
-    } else {
-        SpanContext.invalid()
-    };
-    open.push(tracer.start_owned_span(name, parent));
-    open[open.len() - 1].clone()
 }
