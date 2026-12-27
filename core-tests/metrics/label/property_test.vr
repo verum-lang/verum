@@ -12,7 +12,37 @@
 //   §6  Permutation breaks equality (insertion-order semantics)
 // =============================================================================
 
-mount core.metrics.label.{LabelSet};
+mount core.metrics.label.{LabelSet, LabelValue};
+
+fn list1(a: Text) -> List<LabelValue> {
+    let mut v: List<LabelValue> = List.new();
+    v.push(a);
+    v
+}
+
+fn list2(a: Text, b: Text) -> List<LabelValue> {
+    let mut v: List<LabelValue> = List.new();
+    v.push(a);
+    v.push(b);
+    v
+}
+
+fn list3(a: Text, b: Text, c: Text) -> List<LabelValue> {
+    let mut v: List<LabelValue> = List.new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v
+}
+
+fn list4(a: Text, b: Text, c: Text, d: Text) -> List<LabelValue> {
+    let mut v: List<LabelValue> = List.new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v.push(d);
+    v
+}
 
 // =============================================================================
 // §1 equals reflexive
@@ -26,13 +56,13 @@ fn property_equals_reflexive_empty() {
 
 @test
 fn property_equals_reflexive_one_value() {
-    let s = LabelSet { values: ["x".clone()] };
+    let s = LabelSet { values: list1("x".clone()) };
     assert(s.equals(&s));
 }
 
 @test
 fn property_equals_reflexive_multi_value() {
-    let s = LabelSet { values: ["a".clone(), "b".clone(), "c".clone()] };
+    let s = LabelSet { values: list3("a".clone(), "b".clone(), "c".clone()) };
     assert(s.equals(&s));
 }
 
@@ -42,24 +72,24 @@ fn property_equals_reflexive_multi_value() {
 
 @test
 fn property_equals_symmetric_equal_pair() {
-    let a = LabelSet { values: ["x".clone(), "y".clone()] };
-    let b = LabelSet { values: ["x".clone(), "y".clone()] };
+    let a = LabelSet { values: list2("x".clone(), "y".clone()) };
+    let b = LabelSet { values: list2("x".clone(), "y".clone()) };
     assert_eq(a.equals(&b), b.equals(&a));
     assert(a.equals(&b));
 }
 
 @test
 fn property_equals_symmetric_unequal_pair() {
-    let a = LabelSet { values: ["x".clone()] };
-    let b = LabelSet { values: ["y".clone()] };
+    let a = LabelSet { values: list1("x".clone()) };
+    let b = LabelSet { values: list1("y".clone()) };
     assert_eq(a.equals(&b), b.equals(&a));
     assert(!a.equals(&b));
 }
 
 @test
 fn property_equals_symmetric_different_lengths() {
-    let a = LabelSet { values: ["x".clone()] };
-    let b = LabelSet { values: ["x".clone(), "y".clone()] };
+    let a = LabelSet { values: list1("x".clone()) };
+    let b = LabelSet { values: list2("x".clone(), "y".clone()) };
     assert_eq(a.equals(&b), b.equals(&a));
     assert(!a.equals(&b));
 }
@@ -77,14 +107,14 @@ fn property_clone_equals_original_empty() {
 
 @test
 fn property_clone_equals_original_one_value() {
-    let a = LabelSet { values: ["sample".clone()] };
+    let a = LabelSet { values: list1("sample".clone()) };
     let b = a.clone();
     assert(a.equals(&b));
 }
 
 @test
 fn property_clone_equals_original_multi_value() {
-    let a = LabelSet { values: ["a".clone(), "b".clone(), "c".clone(), "d".clone()] };
+    let a = LabelSet { values: list4("a".clone(), "b".clone(), "c".clone(), "d".clone()) };
     let b = a.clone();
     assert(a.equals(&b));
     assert_eq(a.len(), b.len());
@@ -99,10 +129,10 @@ fn property_is_empty_iff_len_zero() {
     let e = LabelSet.new();
     assert_eq(e.is_empty(), e.len() == 0);
 
-    let o = LabelSet { values: ["x".clone()] };
+    let o = LabelSet { values: list1("x".clone()) };
     assert_eq(o.is_empty(), o.len() == 0);
 
-    let m = LabelSet { values: ["a".clone(), "b".clone()] };
+    let m = LabelSet { values: list2("a".clone(), "b".clone()) };
     assert_eq(m.is_empty(), m.len() == 0);
 }
 
@@ -113,8 +143,8 @@ fn property_is_empty_iff_len_zero() {
 @test
 fn property_length_non_negative_exhaustive() {
     assert(LabelSet.new().len() >= 0);
-    assert(LabelSet { values: ["x".clone()] }.len() >= 0);
-    assert(LabelSet { values: ["a".clone(), "b".clone()] }.len() >= 0);
+    assert(LabelSet { values: list1("x".clone()) }.len() >= 0);
+    assert(LabelSet { values: list2("a".clone(), "b".clone()) }.len() >= 0);
 }
 
 // =============================================================================
@@ -123,14 +153,14 @@ fn property_length_non_negative_exhaustive() {
 
 @test
 fn property_swap_breaks_equality() {
-    let original = LabelSet { values: ["a".clone(), "b".clone()] };
-    let swapped  = LabelSet { values: ["b".clone(), "a".clone()] };
+    let original = LabelSet { values: list2("a".clone(), "b".clone()) };
+    let swapped  = LabelSet { values: list2("b".clone(), "a".clone()) };
     assert(!original.equals(&swapped));
 }
 
 @test
 fn property_rotate_breaks_equality() {
-    let original = LabelSet { values: ["a".clone(), "b".clone(), "c".clone()] };
-    let rotated  = LabelSet { values: ["c".clone(), "a".clone(), "b".clone()] };
+    let original = LabelSet { values: list3("a".clone(), "b".clone(), "c".clone()) };
+    let rotated  = LabelSet { values: list3("c".clone(), "a".clone(), "b".clone()) };
     assert(!original.equals(&rotated));
 }

@@ -29,22 +29,25 @@ fn test_trace_id_invalid_is_all_zero() {
 
 @test
 fn test_trace_id_from_bytes_all_zero_is_invalid() {
-    let t = TraceId.from_bytes([0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
-                                 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8]);
+    let raw: [UInt8; 16] = [0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+                            0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8];
+    let t = TraceId.from_bytes(raw);
     assert(t.is_invalid());
 }
 
 @test
 fn test_trace_id_nonzero_is_not_invalid() {
-    let t = TraceId.from_bytes([1_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
-                                 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8]);
+    let raw: [UInt8; 16] = [1_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+                            0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8];
+    let t = TraceId.from_bytes(raw);
     assert(!t.is_invalid());
 }
 
 @test
 fn test_trace_id_last_byte_nonzero_is_not_invalid() {
-    let t = TraceId.from_bytes([0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
-                                 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 1_u8]);
+    let raw: [UInt8; 16] = [0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+                            0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 1_u8];
+    let t = TraceId.from_bytes(raw);
     assert(!t.is_invalid());
 }
 
@@ -103,19 +106,22 @@ fn test_span_id_invalid_is_all_zero() {
 
 @test
 fn test_span_id_from_bytes_all_zero_is_invalid() {
-    let s = SpanId.from_bytes([0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8]);
+    let raw: [UInt8; 8] = [0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8];
+    let s = SpanId.from_bytes(raw);
     assert(s.is_invalid());
 }
 
 @test
 fn test_span_id_nonzero_is_not_invalid() {
-    let s = SpanId.from_bytes([1_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8]);
+    let raw: [UInt8; 8] = [1_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8];
+    let s = SpanId.from_bytes(raw);
     assert(!s.is_invalid());
 }
 
 @test
 fn test_span_id_last_byte_nonzero_is_not_invalid() {
-    let s = SpanId.from_bytes([0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 1_u8]);
+    let raw: [UInt8; 8] = [0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 1_u8];
+    let s = SpanId.from_bytes(raw);
     assert(!s.is_invalid());
 }
 
