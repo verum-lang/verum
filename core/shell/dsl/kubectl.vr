@@ -148,14 +148,14 @@ implement KubeOutput {
 // =============================================================================
 
 public type KubectlCmd<R: KubeResource> is
-    | Apply       { manifest: PathBuf, namespace: Maybe<KubeNamespace>, dry_run: Bool, prune: Bool }
-    | Get         { name: Maybe<KubeName>, namespace: Maybe<KubeNamespace>, output: KubeOutput, all_namespaces: Bool }
-    | Describe    { name: KubeName, namespace: Maybe<KubeNamespace> }
-    | Delete      { name: KubeName, namespace: Maybe<KubeNamespace>, grace_period: Maybe<Int>, force: Bool }
-    | Logs        { pod: KubeName, namespace: Maybe<KubeNamespace>, container: Maybe<Text>, follow: Bool, tail: Maybe<Int>, since: Maybe<Text> }
-    | Exec        { pod: KubeName, namespace: Maybe<KubeNamespace>, container: Maybe<Text>, cmd: List<Text>, tty: Bool }
-    | RolloutStatus { name: KubeName, namespace: Maybe<KubeNamespace>, timeout_secs: Maybe<Int> }
-    | PortForward { name: KubeName, namespace: Maybe<KubeNamespace>, local_port: Int, remote_port: Int };
+    | Apply       { public manifest: PathBuf, public namespace: Maybe<KubeNamespace>, public dry_run: Bool, public prune: Bool }
+    | Get         { public name: Maybe<KubeName>, public namespace: Maybe<KubeNamespace>, public output: KubeOutput, public all_namespaces: Bool }
+    | Describe    { public name: KubeName, public namespace: Maybe<KubeNamespace> }
+    | Delete      { public name: KubeName, public namespace: Maybe<KubeNamespace>, public grace_period: Maybe<Int>, public force: Bool }
+    | Logs        { public pod: KubeName, public namespace: Maybe<KubeNamespace>, public container: Maybe<Text>, public follow: Bool, public tail: Maybe<Int>, public since: Maybe<Text> }
+    | Exec        { public pod: KubeName, public namespace: Maybe<KubeNamespace>, public container: Maybe<Text>, public cmd: List<Text>, public tty: Bool }
+    | RolloutStatus { public name: KubeName, public namespace: Maybe<KubeNamespace>, public timeout_secs: Maybe<Int> }
+    | PortForward { public name: KubeName, public namespace: Maybe<KubeNamespace>, public local_port: Int, public remote_port: Int };
 
 implement<R: KubeResource> KubectlCmd<R> {
     public fn render(&self) -> Text { self.render_for(default_flavour()) }

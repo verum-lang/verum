@@ -63,9 +63,9 @@ implement DockerTag {
 }
 
 public type PortMapping is {
-    host:      Int,
-    container: Int,
-    protocol:  Text,  // "tcp" | "udp"
+    public host:      Int,
+    public container: Int,
+    public protocol:  Text,  // "tcp" | "udp"
 }
 
 implement PortMapping {
@@ -79,9 +79,9 @@ implement PortMapping {
 }
 
 public type VolumeMount is {
-    host:      PathBuf,
-    container: PathBuf,
-    readonly:  Bool,
+    public host:      PathBuf,
+    public container: PathBuf,
+    public readonly:  Bool,
 }
 
 implement VolumeMount {
@@ -103,27 +103,27 @@ implement VolumeMount {
 
 public type DockerCmd is
     | Build {
-        context:    PathBuf,
-        tag:        DockerImage,
-        file:       Maybe<PathBuf>,
-        target:     Maybe<Text>,
-        no_cache:   Bool,
-        build_args: List<(Text, Text)>,
+        public context:    PathBuf,
+        public tag:        DockerImage,
+        public file:       Maybe<PathBuf>,
+        public target:     Maybe<Text>,
+        public no_cache:   Bool,
+        public build_args: List<(Text, Text)>,
     }
     | Run {
-        image:      DockerImage,
-        cmd:        List<Text>,
-        env:        List<(Text, Text)>,
-        volumes:    List<VolumeMount>,
-        ports:      List<PortMapping>,
-        rm:         Bool,
-        detach:     Bool,
-        name:       Maybe<Text>,
+        public image:      DockerImage,
+        public cmd:        List<Text>,
+        public env:        List<(Text, Text)>,
+        public volumes:    List<VolumeMount>,
+        public ports:      List<PortMapping>,
+        public rm:         Bool,
+        public detach:     Bool,
+        public name:       Maybe<Text>,
     }
-    | Push { image: DockerImage }
-    | Pull { image: DockerImage }
-    | Stop { name: Text, timeout: Maybe<Int> }
-    | Logs { name: Text, follow: Bool, tail: Maybe<Int> };
+    | Push { public image: DockerImage }
+    | Pull { public image: DockerImage }
+    | Stop { public name: Text, public timeout: Maybe<Int> }
+    | Logs { public name: Text, public follow: Bool, public tail: Maybe<Int> };
 
 implement DockerCmd {
     public fn render(&self) -> Text { self.render_for(default_flavour()) }

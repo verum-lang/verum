@@ -126,54 +126,54 @@ public type GitLogFormat is
 
 public type GitCmd is
     | Clone {
-        url:                GitUrl,
-        dest:               Maybe<PathBuf>,
-        depth:              Maybe<Int>,
-        branch:             Maybe<GitBranch>,
-        recurse_submodules: Bool,
+        public url:                GitUrl,
+        public dest:               Maybe<PathBuf>,
+        public depth:              Maybe<Int>,
+        public branch:             Maybe<GitBranch>,
+        public recurse_submodules: Bool,
     }
     | Commit {
-        message:    Text,
-        amend:      Bool,
-        sign:       Bool,
-        files:      List<PathBuf>,
-        all:        Bool,
+        public message:    Text,
+        public amend:      Bool,
+        public sign:       Bool,
+        public files:      List<PathBuf>,
+        public all:        Bool,
     }
     | Log {
-        format:     GitLogFormat,
-        max_count:  Maybe<Int>,
-        author:     Maybe<Text>,
-        since:      Maybe<Text>,
-        until:      Maybe<Text>,
-        path:       Maybe<PathBuf>,
+        public format:     GitLogFormat,
+        public max_count:  Maybe<Int>,
+        public author:     Maybe<Text>,
+        public since:      Maybe<Text>,
+        public until:      Maybe<Text>,
+        public path:       Maybe<PathBuf>,
     }
     | Push {
-        remote:     Text,
-        refspec:    GitRefspec,
-        force:      Maybe<ForceMode>,
-        dry_run:    Bool,
+        public remote:     Text,
+        public refspec:    GitRefspec,
+        public force:      Maybe<ForceMode>,
+        public dry_run:    Bool,
     }
     | Pull {
-        remote:     Text,
-        branch:     Maybe<GitBranch>,
-        rebase:     Bool,
+        public remote:     Text,
+        public branch:     Maybe<GitBranch>,
+        public rebase:     Bool,
     }
     | Checkout {
-        branch:     GitBranch,
-        create:     Bool,
+        public branch:     GitBranch,
+        public create:     Bool,
     }
     | Status {
-        short:      Bool,
-        porcelain:  Bool,
+        public short:      Bool,
+        public porcelain:  Bool,
     }
     | Add {
-        paths:      List<PathBuf>,
-        all:        Bool,
+        public paths:      List<PathBuf>,
+        public all:        Bool,
     }
     | Diff {
-        cached:     Bool,
-        name_only:  Bool,
-        target:     Maybe<Text>,
+        public cached:     Bool,
+        public name_only:  Bool,
+        public target:     Maybe<Text>,
     };
 
 implement GitCmd {
