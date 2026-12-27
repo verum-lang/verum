@@ -368,20 +368,6 @@ pub(super) fn saturating_mul(a: i64, b: i64, width: u8, signed: bool) -> i64 {
 // Operand reads
 // ============================================================================
 
-/// Read an arithmetic operand out of a register, resolving reference shapes.
-///
-/// Arithmetic operates on VALUES.  A register may hold a CBGR register-ref, a
-/// registered mutable pointer or a `ThinRef` — `&x` written by the user,
-/// or the `&T` an iterator yields — and every arithmetic handler must see
-/// through those before it computes.
-///
-/// This exists because for a long time exactly ONE handler did.  `handle_addi`
-/// carried the resolve inline (tagged `ADDI-RESOLVE-1`); its thirty siblings
-/// did not, so `r + 1` on a `&Int` answered 11 while `r * 2` answered
-/// -281470748852222 — `Value::as_integer_compatible` falls back to the raw
-/// PAYLOAD BITS for a pointer, which is an ADDRESS, so the wrong answer is
-/// silent and plausible rather than a crash.  Reading every operand through
-/// one function is what keeps the family from drifting apart again. (T0730)
 /// Sign-extend an inline 48-bit integer Value directly to `i64`.
 ///
 /// PRECONDITION: `v.is_inline_int()` MUST be true. Equivalent to the inline arm
@@ -405,8 +391,10 @@ pub(super) fn fast_as_f64(v: crate::value::Value) -> f64 {
     }
 }
 
-/// Resolve an already-loaded operand `Value` for arithmetic/comparison ops,
-/// short-circuiting inline integers (which are never references).
+/// Arithmetic and ordering read the current referent, including a write made
+/// by the preceding instruction. A register reference must still name a live
+/// slot in the issuing lifetime. The shared reader owns the generation policy
+/// and the distinct handling of projections, registered pointers and ThinRefs.
 #[inline(always)]
 pub(super) fn resolve_arith_value(
     state: &super::super::super::state::InterpreterState,
@@ -415,7 +403,7 @@ pub(super) fn resolve_arith_value(
     if val.is_inline_int() {
         return Ok(val);
     }
-    super::cbgr_helpers::resolve_arg_value(state, val)
+    super::cbgr_helpers::read_live_reference(state, val)
 }
 
 #[inline(always)]
@@ -425,3 +413,7 @@ pub(super) fn arith_operand(
 ) -> crate::interpreter::InterpreterResult<crate::value::Value> {
     resolve_arith_value(state, state.get_reg(reg))
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/interpreter/arithmetic_references.rs"]
+mod tests;

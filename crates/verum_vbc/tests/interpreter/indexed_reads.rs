@@ -322,6 +322,92 @@ fn a_live_float_reference_observes_the_write_after_the_indexed_exit() {
 }
 
 #[test]
+fn stale_reference_at_the_indexed_exit_preserves_the_wire_budget_and_first_fault() {
+    use crate::interpreter::{CbgrTarget, CbgrViolationKind, dispatch_table::dispatch_loop_table};
+
+    let mut sequence = List::from(vec![
+        I::LoadF {
+            dst: Reg(10),
+            value: 1.,
+        },
+        I::Ref {
+            dst: Reg(17),
+            src: Reg(10),
+        },
+        I::DropTyped {
+            src: Reg(10),
+            type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        },
+    ]);
+    sequence.extend(joined_reads());
+    // Three setup instructions, 24 indexed reads/transfers, then Mul and
+    // Sub. Add is the first instruction that actually reads the old borrow.
+    for limit in [29, 30, 0] {
+        for (warm, counted) in [(false, true), (false, false), (true, false)] {
+            let mut vm = frame(&sequence);
+            let s = &mut vm.state;
+            let module = s.module.clone();
+            let mut pc = 0;
+            for _ in 0..3 {
+                decode_instruction(&module.bytecode, &mut pc).unwrap();
+            }
+            let entry = pc;
+            if warm {
+                s.set_reg(Reg(17), Value::from_f64(0.5));
+                s.set_pc(entry as u32);
+                assert!(super::run(s, &module.bytecode, entry, 0));
+                assert_eq!(s.global_instruction_count, 33);
+            }
+            for _ in 0..26 {
+                decode_instruction(&module.bytecode, &mut pc).unwrap();
+            }
+            let add_pc = pc;
+            assert!(matches!(
+                decode_instruction(&module.bytecode, &mut pc).unwrap(),
+                I::BinaryF {
+                    op: crate::instruction::BinaryFloatOp::Add,
+                    ..
+                }
+            ));
+
+            s.transient.leave(false);
+            s.set_pc(0);
+            s.global_instruction_count = 0;
+            s.config.cbgr_enabled = true;
+            s.config.count_instructions = counted;
+            s.config.max_instructions = limit;
+            s.set_reg(Reg(15), Value::from_f64(99.));
+            let generation = s.registers.get_generation(10);
+            let error = dispatch_loop_table(s).unwrap_err();
+            if limit == 29 {
+                assert!(matches!(
+                    error,
+                    InterpreterError::InstructionLimitExceeded {
+                        count: 30,
+                        limit: 29
+                    }
+                ));
+                assert_eq!(s.pc() as usize, add_pc);
+            } else {
+                let InterpreterError::CbgrPanic { failure, .. } = error else {
+                    panic!("unexpected fault: {error:?}")
+                };
+                assert_eq!(failure.kind, CbgrViolationKind::GenerationMismatch);
+                assert_eq!(failure.target, CbgrTarget::Register(10));
+                assert_eq!(failure.expected, Some(u64::from(generation)));
+                assert_eq!(failure.actual, Some(u64::from(generation + 1)));
+                assert_eq!(s.pc() as usize, pc);
+            }
+            assert_eq!(s.global_instruction_count, 30);
+            assert_eq!(s.get_reg(Reg(10)).as_f64(), 264.);
+            assert_eq!(s.get_reg(Reg(14)).as_f64(), 254.);
+            assert_eq!(s.get_reg(Reg(15)).as_f64(), 99.);
+            assert_eq!(s.get_reg(Reg(11)).as_f64(), 22.);
+        }
+    }
+}
+
+#[test]
 fn a_direct_callback_ends_the_read_region_before_its_original_opcode() {
     let mut sequence = joined_reads();
     sequence.insert(

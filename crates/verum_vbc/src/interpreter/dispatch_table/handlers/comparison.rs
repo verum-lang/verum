@@ -50,19 +50,6 @@ pub(in super::super) fn handle_nei(
     Ok(DispatchResult::Continue)
 }
 
-/// Deref a scalar reference operand (CBGR register-ref, cbgr_mutable_ptr, or
-/// ThinRef) before an ordering comparison, so `x > 10` where `x: &Int`
-/// compares the POINTEE — not the reference's encoded bits (a CBGR negative
-/// sentinel or a raw heap address). The `==`/`!=` path already normalises
-/// refs via `deep_value_eq` (handle_eqi); ordering (`<`,`<=`,`>`,`>=`) needs
-/// the same. Root cause of `Maybe.filter(|x| x > 10)` misfiring: the
-/// predicate receives `&T` (from `Some(ref v)`), and `x > 10` compared the
-/// reference value instead of the pointee — deciding by address, not value.
-#[inline]
-fn ord_operand(state: &InterpreterState, reg: crate::instruction::Reg) -> crate::interpreter::InterpreterResult<Value> {
-    super::cbgr_helpers::resolve_arg_value(state, state.get_reg(reg))
-}
-
 /// T0272: true when either operand is a boxed Int128/UInt128, so the ordering
 /// must be decided at full 128-bit width rather than through the truncating
 /// `as_integer_compatible` (i64) window.
@@ -195,17 +182,28 @@ pub(in super::super) fn handle_nef(
     Ok(DispatchResult::Continue)
 }
 
+/// Resolve both operands before publishing the result, even when the
+/// destination aliases the right-hand reference.
+#[inline]
+fn float_ordering_operands(
+    state: &InterpreterState,
+    a: Value,
+    b: Value,
+) -> InterpreterResult<(f64, f64)> {
+    if a.is_float() && b.is_float() {
+        return Ok((fast_as_f64(a), fast_as_f64(b)));
+    }
+    Ok((
+        fast_as_f64(resolve_arith_value(state, a)?),
+        fast_as_f64(resolve_arith_value(state, b)?),
+    ))
+}
+
 pub(in super::super) fn handle_ltf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let (dst, a, b) = read_reg3(state)?;
-    let raw_a = state.get_reg(a);
-    let raw_b = state.get_reg(b);
-    let (av, bv) = if raw_a.is_float() && raw_b.is_float() {
-        (fast_as_f64(raw_a), fast_as_f64(raw_b))
-    } else {
-        (fast_as_f64(ord_operand(state, a)?), fast_as_f64(ord_operand(state, b)?))
-    };
+    let (av, bv) = float_ordering_operands(state, state.get_reg(a), state.get_reg(b))?;
     state.set_reg(dst, Value::from_bool(av < bv));
     Ok(DispatchResult::Continue)
 }
@@ -214,13 +212,7 @@ pub(in super::super) fn handle_lef(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let (dst, a, b) = read_reg3(state)?;
-    let raw_a = state.get_reg(a);
-    let raw_b = state.get_reg(b);
-    let (av, bv) = if raw_a.is_float() && raw_b.is_float() {
-        (fast_as_f64(raw_a), fast_as_f64(raw_b))
-    } else {
-        (fast_as_f64(ord_operand(state, a)?), fast_as_f64(ord_operand(state, b)?))
-    };
+    let (av, bv) = float_ordering_operands(state, state.get_reg(a), state.get_reg(b))?;
     state.set_reg(dst, Value::from_bool(av <= bv));
     Ok(DispatchResult::Continue)
 }
@@ -229,13 +221,7 @@ pub(in super::super) fn handle_gtf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let (dst, a, b) = read_reg3(state)?;
-    let raw_a = state.get_reg(a);
-    let raw_b = state.get_reg(b);
-    let (av, bv) = if raw_a.is_float() && raw_b.is_float() {
-        (fast_as_f64(raw_a), fast_as_f64(raw_b))
-    } else {
-        (fast_as_f64(ord_operand(state, a)?), fast_as_f64(ord_operand(state, b)?))
-    };
+    let (av, bv) = float_ordering_operands(state, state.get_reg(a), state.get_reg(b))?;
     state.set_reg(dst, Value::from_bool(av > bv));
     Ok(DispatchResult::Continue)
 }
@@ -244,13 +230,7 @@ pub(in super::super) fn handle_gef(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let (dst, a, b) = read_reg3(state)?;
-    let raw_a = state.get_reg(a);
-    let raw_b = state.get_reg(b);
-    let (av, bv) = if raw_a.is_float() && raw_b.is_float() {
-        (fast_as_f64(raw_a), fast_as_f64(raw_b))
-    } else {
-        (fast_as_f64(ord_operand(state, a)?), fast_as_f64(ord_operand(state, b)?))
-    };
+    let (av, bv) = float_ordering_operands(state, state.get_reg(a), state.get_reg(b))?;
     state.set_reg(dst, Value::from_bool(av >= bv));
     Ok(DispatchResult::Continue)
 }
