@@ -528,19 +528,19 @@ implement Default for Sign {
 // Formatting specification (parsed from format strings).
 public type FormatSpec is {
     // Fill character for padding
-    fill: Char,
+    public fill: Char,
     // TextAlignment mode
-    align: TextAlignment,
+    public align: TextAlignment,
     // Sign handling for numbers
-    sign: Sign,
+    public sign: Sign,
     // Minimum width
-    width: Maybe<Int>,
+    public width: Maybe<Int>,
     // Precision for floats/strings
-    precision: Maybe<Int>,
+    public precision: Maybe<Int>,
     // Use alternate form (e.g., 0x for hex)
-    alternate: Bool,
+    public alternate: Bool,
     // Type specifier (b=binary, o=octal, x=hex, X=HEX, e=exp, f=fixed)
-    format_type: Maybe<Char>,
+    public format_type: Maybe<Char>,
 };
 
 implement FormatSpec {
@@ -595,7 +595,7 @@ implement FormatSpec {
     }
 
     // Check if zero padding is enabled (fill='0' and right-aligned).
-    fn is_zero_padded(&self) -> Bool {
+    public fn is_zero_padded(&self) -> Bool {
         self.fill == '0' && self.align == Right
     }
 
@@ -1683,7 +1683,7 @@ public type FromStr is protocol {
 /// a failed parse has a reason, not just an absence).
 /// Parse error.
 public type ParseError is {
-    message: Text,
+    public message: Text,
 };
 
 implement ParseError {
