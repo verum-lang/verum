@@ -165,12 +165,12 @@ implement CloseCode {
 // =============================================================================
 
 public type WsFrame is {
-    fin: Bool,
-    rsv1: Bool,
-    rsv2: Bool,
-    rsv3: Bool,
-    opcode: WsOpcode,
-    payload: List<Byte>,
+    public fin: Bool,
+    public rsv1: Bool,
+    public rsv2: Bool,
+    public rsv3: Bool,
+    public opcode: WsOpcode,
+    public payload: List<Byte>,
 }
 
 implement WsFrame {
@@ -293,7 +293,7 @@ public type WebSocketDecodeError is
     | ControlFrameFragmented
     | ControlFramePayloadTooLong
     | ReservedBitsSet
-    | PayloadTooLong { limit: Int }
+    | PayloadTooLong { public limit: Int }
     | ExpectedMasked
     | UnexpectedlyMasked;
 
@@ -346,7 +346,7 @@ implement PartialEq for WebSocketDecodeError {
 implement Eq for WebSocketDecodeError {}
 
 public type WebSocketDecodeResult is
-    | Decoded { public(in core.net) frame: WsFrame, public(in core.net) consumed: Int }
+    | Decoded { public frame: WsFrame, public consumed: Int }
     | NeedMore
     | Err(WebSocketDecodeError);
 
