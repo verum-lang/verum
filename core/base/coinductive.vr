@@ -52,8 +52,8 @@ module core.base.coinductive;
 /// `guard_depth = 0` means the call is at the top of the body —
 /// unguarded, hence non-productive.
 public type CorecursiveCall is {
-    callee: Text,
-    guard_depth: Int{>= 0},
+    public callee: Text,
+    public guard_depth: Int{>= 0},
 };
 
 implement Clone for CorecursiveCall {
@@ -88,7 +88,7 @@ public type ProductivityResult is
     /// All recursive calls are guarded.
     | Productive
     /// At least one recursive call is unguarded.
-    | NonProductive { unguarded: List<Text> };
+    | NonProductive { public unguarded: List<Text> };
 
 /// Check productivity by examining all self-reference sites.
 public fn check_productivity(calls: List<CorecursiveCall>) -> ProductivityResult {
@@ -141,8 +141,8 @@ implement ProductivityResult {
 /// A single observation: which destructor was applied + payload.
 @derive(Clone)
 public type Observation is {
-    label: Text,
-    payload: Text,
+    public label: Text,
+    public payload: Text,
 };
 
 public fn observation(label: Text, payload: Text) -> Observation {
@@ -151,7 +151,7 @@ public fn observation(label: Text, payload: Text) -> Observation {
 
 /// A finite trace of observations on a coinductive value.
 @derive(Clone)
-public type ObservationTrace is { steps: List<Observation> };
+public type ObservationTrace is { public steps: List<Observation> };
 
 public fn trace(steps: List<Observation>) -> ObservationTrace {
     ObservationTrace { steps }
