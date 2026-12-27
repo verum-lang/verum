@@ -92,12 +92,19 @@ pub(in super::super) fn handle_lxor(
 // Handler Implementations - Jump/Branch Instructions
 // ============================================================================
 
+#[inline]
+fn commit_branch(state: &mut InterpreterState, offset: i32) {
+    let end = state.pc();
+    let target = end.wrapping_add_signed(offset);
+    state.set_pc(target);
+    crate::interpreter::transient::taken(state, end, target);
+}
+
 pub(in super::super) fn handle_jump(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let offset = read_branch_offset(state)?;
-    let new_pc = (state.pc() as i64 + offset as i64) as u32;
-    state.set_pc(new_pc);
+    state.set_pc(state.pc().wrapping_add_signed(offset));
     Ok(DispatchResult::Continue)
 }
 
@@ -107,8 +114,7 @@ pub(in super::super) fn handle_jump_if(
     let cond = read_reg(state)?;
     let offset = read_branch_offset(state)?;
     if state.get_reg(cond).is_truthy() {
-        let new_pc = (state.pc() as i64 + offset as i64) as u32;
-        state.set_pc(new_pc);
+        commit_branch(state, offset);
     }
     Ok(DispatchResult::Continue)
 }
@@ -120,8 +126,7 @@ pub(in super::super) fn handle_jump_if_not(
     let offset = read_branch_offset(state)?;
     let cond_val = state.get_reg(cond);
     if !cond_val.is_truthy() {
-        let new_pc = (state.pc() as i64 + offset as i64) as u32;
-        state.set_pc(new_pc);
+        commit_branch(state, offset);
     }
     Ok(DispatchResult::Continue)
 }

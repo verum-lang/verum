@@ -4,7 +4,7 @@ use verum_common::List;
 use verum_vbc::{
     FunctionDescriptor, FunctionId, VbcModule,
     bytecode::encode_instructions_with_fixup,
-    instruction::{BinaryIntOp, Instruction as I, Reg, RegRange},
+    instruction::{BinaryIntOp, CompareOp, Instruction as I, Reg, RegRange},
     interpreter::{Interpreter, InterpreterConfig, InterpreterImage},
     module::ParamDescriptor,
     serialize::serialize_module,
@@ -27,7 +27,19 @@ enum Path {
     TwoProjections,
     CopyBeforeProjection,
     Methods(Methods),
+    SingleGuard {
+        arm: GuardArm,
+        skip: bool,
+    },
     ConditionalRead,
+    Borrow {
+        local: bool,
+        result_slot: bool,
+    },
+    Formatting {
+        overwrite: bool,
+        operands: &'static [u8],
+    },
     HandlerRead,
     LexicalDrop,
     Escape,
@@ -42,9 +54,21 @@ enum Methods {
     SkipFirst,
     BuiltinFirst,
     BuiltinLast,
+    BitsFirst,
+    BitsLast,
+    ConvertLast,
+    SkippedBeforeBits,
     BackEdge,
     ReadAfter,
     Third,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardArm {
+    Bits,
+    Fallback,
+    Reenter,
+    HandlerRead,
 }
 
 fn field(module: &mut VbcModule, name: &str, ty: TypeRef) -> FieldDescriptor {
@@ -225,6 +249,18 @@ fn fixture(path: Path) -> VbcModule {
         dst: Reg(0),
         value: 73,
     });
+    if let Path::Borrow { local, result_slot } = path {
+        ops.push(I::LoadI {
+            dst: Reg(2),
+            value: 3,
+        });
+        let src = Reg(if result_slot { 2 } else { 0 });
+        ops.push(if local {
+            I::RefLocal { dst: Reg(5), src }
+        } else {
+            I::Ref { dst: Reg(5), src }
+        });
+    }
     if matches!(path, Path::Escape | Path::Method | Path::Loop) {
         ops.push(I::New {
             dst: Reg(1),
@@ -309,7 +345,11 @@ fn fixture(path: Path) -> VbcModule {
         } else {
             "Int.project"
         });
-        let builtin = m.intern_string("abs");
+        let builtin = m.intern_string(match case {
+            Methods::BitsFirst | Methods::BitsLast | Methods::SkippedBeforeBits => "count_ones",
+            Methods::ConvertLast => "to_f64",
+            _ => "abs",
+        });
         let mut method = FunctionDescriptor::new(selector);
         method.return_type = INT;
         method.params.push(ParamDescriptor {
@@ -342,20 +382,35 @@ fn fixture(path: Path) -> VbcModule {
         };
         // The live arm always has a false tag test. Both edges must be
         // checked even when they lead to the same method declaration.
-        present.push(if case == Methods::SkipFirst {
-            I::JmpNot {
-                cond: Reg(3),
-                offset: 2,
-            }
-        } else {
-            I::JmpIf {
-                cond: Reg(3),
-                offset: 2,
-            }
-        });
-        present.push(invoke(case == Methods::BuiltinFirst));
-        present.push(invoke(case == Methods::BuiltinLast));
+        present.push(
+            if matches!(case, Methods::SkipFirst | Methods::SkippedBeforeBits) {
+                I::JmpNot {
+                    cond: Reg(3),
+                    offset: 2,
+                }
+            } else {
+                I::JmpIf {
+                    cond: Reg(3),
+                    offset: 2,
+                }
+            },
+        );
+        present.push(invoke(matches!(
+            case,
+            Methods::BuiltinFirst | Methods::BitsFirst
+        )));
+        present.push(invoke(matches!(
+            case,
+            Methods::BuiltinLast
+                | Methods::BitsLast
+                | Methods::ConvertLast
+                | Methods::SkippedBeforeBits
+        )));
         match case {
+            Methods::ConvertLast => present.push(I::LoadI {
+                dst: Reg(4),
+                value: 123,
+            }),
             Methods::BackEdge => present.push(I::JmpIf {
                 cond: Reg(3),
                 offset: -1,
@@ -369,17 +424,98 @@ fn fixture(path: Path) -> VbcModule {
             _ => {}
         }
     }
+    if let Path::SingleGuard { arm, skip } = path {
+        // Load, compare and branch can run together or in the counting
+        // dispatcher. Only the edge actually taken may bypass the guard.
+        let fallback = arm == GuardArm::Fallback;
+        // Exercise both a join at the return PC and a disjoint tail that
+        // the ordinary method continuation cannot reach.
+        let separate_tail = arm != GuardArm::Bits;
+        let offset = if separate_tail { 3 } else { 2 };
+        present.extend([
+            I::LoadI {
+                dst: Reg(5),
+                value: if skip == fallback { 74 } else { 73 },
+            },
+            I::CmpI {
+                op: CompareOp::Lt,
+                dst: Reg(5),
+                a: Reg(4),
+                b: Reg(5),
+            },
+            if fallback {
+                I::JmpIf {
+                    cond: Reg(5),
+                    offset,
+                }
+            } else {
+                I::JmpNot {
+                    cond: Reg(5),
+                    offset,
+                }
+            },
+            I::CallM {
+                dst: Reg(4),
+                receiver: Reg(4),
+                method_id: m
+                    .intern_string(if fallback { "abs" } else { "count_ones" })
+                    .0,
+                args: RegRange::default(),
+            },
+        ]);
+        if separate_tail {
+            present.push(I::Ret { value: Reg(4) });
+        }
+        if arm == GuardArm::Reenter {
+            // The actual tag test is false, but a back edge can revisit
+            // the guarded call before a definite overwrite of the owner.
+            present.push(I::JmpIf {
+                cond: Reg(3),
+                offset: -2,
+            });
+        }
+    }
     if path == Path::LexicalDrop {
         present.push(I::DropTyped {
             src: Reg(2),
             type_ref: TypeRef::Concrete(STEP),
         });
     }
-    if matches!(path, Path::ConditionalRead | Path::HandlerRead) {
+    if let Path::Formatting {
+        overwrite,
+        operands,
+    } = path
+    {
+        // The untaken arm still participates in the proof. Its variable
+        // operand envelope is a barrier until an unconditional overwrite.
+        if overwrite {
+            present.push(I::LoadI {
+                dst: Reg(2),
+                value: 0,
+            });
+        }
+        present.push(I::JmpNot {
+            cond: Reg(3),
+            offset: 2,
+        });
+        present.push(I::TextExtended {
+            sub_op: verum_vbc::instruction::TextSubOpcode::IntToText as u8,
+            operands: operands.to_vec(),
+        });
+    }
+    let handler_read = matches!(
+        path,
+        Path::HandlerRead
+            | Path::SingleGuard {
+                arm: GuardArm::HandlerRead,
+                ..
+            }
+    );
+    if path == Path::ConditionalRead || handler_read {
         // The normal path does not take the alternate edge. Both destinations
         // contain only operations admitted by the liveness analysis.
         let mut normal = List::new();
-        if path == Path::HandlerRead {
+        if handler_read {
             normal.push(I::TryEnd);
         }
         normal.push(I::Ret { value: Reg(4) });
@@ -480,6 +616,42 @@ fn final_projection_retires_only_the_fresh_sum() {
 }
 
 #[test]
+fn prior_borrows_are_tracked_by_physical_slot_across_reuse() {
+    for local in [false, true] {
+        for result_slot in [false, true] {
+            let path = Path::Borrow { local, result_slot };
+            check(path, true, 73, 13, 1, u64::from(!result_slot));
+            check(path, false, 73, 13, 1, 0);
+        }
+    }
+}
+
+#[test]
+fn unrelated_formatting_can_only_follow_a_proven_overwrite() {
+    let valid = |overwrite| Path::Formatting {
+        overwrite,
+        operands: &[5, 2],
+    };
+    check(valid(false), true, 73, 12, 1, 0);
+    check(valid(true), true, 73, 13, 1, 1);
+    // Neither an out-of-frame source nor extra bytes in a variable
+    // operand envelope constitute evidence, even on the untaken arm.
+    for operands in [&[5, 6][..], &[6, 2], &[5, 2, 1]] {
+        check(
+            Path::Formatting {
+                overwrite: true,
+                operands,
+            },
+            true,
+            73,
+            13,
+            1,
+            0,
+        );
+    }
+}
+
+#[test]
 fn repeated_projections_keep_the_materialized_owner_until_the_final_read() {
     check(Path::TwoProjections, true, 146, 14, 1, 1);
     check(Path::TwoProjections, false, 146, 14, 1, 0);
@@ -504,6 +676,63 @@ fn unresolved_methods_wait_for_the_actual_last_numeric_selection() {
         let row = compare_suffix(Path::Methods(Methods::Integer), fuel, 0, false, false);
         assert_eq!(row.outcome.is_ok(), fuel == 16);
         assert_eq!(row.frees, u64::from(fuel >= 14), "fuel={fuel}");
+    }
+}
+
+#[test]
+fn actual_receiver_only_scalar_projections_discharge_a_guard_in_order() {
+    for (case, result, steps) in [
+        (Methods::BitsFirst, 3, 15),
+        (Methods::BitsLast, 3, 15),
+        (Methods::ConvertLast, 123, 16),
+    ] {
+        check(Path::Methods(case), true, result, steps, 1, 1);
+        check(Path::Methods(case), false, result, steps, 1, 0);
+    }
+    check(Path::Methods(Methods::SkippedBeforeBits), true, 3, 13, 1, 0);
+    for fuel in 10..=15 {
+        let row = compare_suffix(Path::Methods(Methods::BitsLast), fuel, 0, false, false);
+        assert_eq!(row.outcome.is_ok(), fuel == 15);
+        assert_eq!(row.frees, u64::from(fuel >= 14), "fuel={fuel}");
+    }
+}
+
+#[test]
+fn only_a_proven_taken_edge_can_bypass_the_single_method_guard() {
+    for (arm, skip, result, steps, frees) in [
+        (GuardArm::Bits, true, 73, 14, 1),
+        (GuardArm::Bits, false, 3, 15, 1),
+        (GuardArm::Fallback, true, 73, 14, 1),
+        (GuardArm::Fallback, false, 73, 15, 0),
+        (GuardArm::Reenter, true, 73, 15, 0),
+        (GuardArm::HandlerRead, true, 73, 16, 0),
+    ] {
+        let path = Path::SingleGuard { arm, skip };
+        check(path, true, result, steps, 1, frees);
+        check(path, false, result, steps, 1, 0);
+        let row = compare_suffix(path, 0, 0, false, false);
+        assert_eq!(row.outcome, Ok(result), "{path:?}");
+        assert_eq!(row.frees, frees, "{path:?}");
+    }
+}
+
+#[test]
+fn a_branch_budget_cannot_retire_a_guard_before_the_edge_executes() {
+    for arm in [GuardArm::Bits, GuardArm::Fallback] {
+        for skip in [false, true] {
+            let path = Path::SingleGuard { arm, skip };
+            // The projection is step 10, the branch 13, the optional call 14.
+            for limit in 10..=15 {
+                let row = compare_suffix(path, limit, 0, false, false);
+                let retired = if skip {
+                    limit >= 13
+                } else {
+                    arm == GuardArm::Bits && limit >= 14
+                };
+                assert_eq!(row.frees, u64::from(retired), "{path:?} limit={limit}");
+                assert_eq!(row.outcome.is_ok(), limit >= if skip { 14 } else { 15 });
+            }
+        }
     }
 }
 
@@ -896,7 +1125,11 @@ fn compare_suffix(
     let expected = run(cached(), true);
     let linked = InterpreterImage::from_linked(fixture(path).into()).unwrap();
     for image in [cached(), linked] {
-        assert_eq!(run(image, false), expected, "{path:?} limit={limit} start={start}");
+        assert_eq!(
+            run(image, false),
+            expected,
+            "{path:?} limit={limit} start={start}"
+        );
     }
     expected
 }

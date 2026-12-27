@@ -740,7 +740,7 @@ pub(in super::super) fn handle_call_method(
         if let Some(watch) = state.transient.take_watch()
             && plan.args.count == 0
         {
-            crate::interpreter::transient::selected_numeric(state, watch);
+            crate::interpreter::transient::selected_numeric(state, &watch);
         }
         let slot = state.registers.physical_slot(state.reg_base() + u32::from(plan.receiver.0));
         return enter_declared_numeric_method(
@@ -1376,7 +1376,7 @@ fn execute_method_call(
             && args.count == 0
             && (receiver.is_inline_int() || receiver.is_float())
         {
-            crate::interpreter::transient::selected_numeric(state, watch);
+            crate::interpreter::transient::selected_numeric(state, &watch);
         }
         let slot = state.registers.physical_slot(state.reg_base() + u32::from(receiver_reg.0));
         let receiver_slot = (!target.borrows_self).then_some(slot);
@@ -1442,7 +1442,7 @@ fn execute_method_call(
     if declared_numeric.is_none()
         && (is_cbgr_ref(&receiver)
             || (is_ref_metadata_method && receiver.is_ptr() && !receiver.is_nil()))
-        && let Some(result) = dispatch_primitive_method(state, &receiver, &method_name, &args)?
+        && let Some(result) = dispatch_primitive_method(state, &receiver, &method_name, &args, None)?
     {
         tape_float_method(state, &method_name, &receiver, &result, dst, receiver_reg);
         state.set_reg(dst, result);
@@ -2068,7 +2068,17 @@ fn execute_method_call(
         }
     }
 
-    if let Some(result) = dispatch_primitive_method(state, &dispatch_receiver, &method_name, &args)?
+    // Only the selected operation can certify a receiver-only access. An
+    // empty argument range alone says nothing about implicit ABI operands.
+    let scalar_watch = watch.as_ref().filter(|_| {
+        site.is_some()
+            && declared_receiver.is_none()
+            && args.count == 0
+            && receiver.is_inline_int()
+            && receiver.to_bits() == dispatch_receiver.to_bits()
+    });
+    if let Some(result) =
+        dispatch_primitive_method(state, &dispatch_receiver, &method_name, &args, scalar_watch)?
     {
         tape_float_method(state, &method_name, &dispatch_receiver, &result, dst, receiver_reg);
         state.set_reg(dst, result);
@@ -3310,7 +3320,7 @@ fn execute_method_call(
         // name-only fallback can select another type's implementation.
         if found_func_id.is_none() && method_name == "clone" && args.count == 0 {
             if let Some(result) = dispatch_primitive_method(
-                state, &classify_target, &method_name, &args,
+                state, &classify_target, &method_name, &args, None,
             )? {
                 state.set_reg(dst, result);
                 return Ok(DispatchResult::Continue);
@@ -5528,6 +5538,7 @@ pub(super) fn dispatch_primitive_method(
     receiver: &Value,
     method: &str,
     args: &RegRange,
+    scalar_watch: Option<&crate::interpreter::transient::Watch>,
 ) -> InterpreterResult<Option<Value>> {
     // (removed leftover debug eprintln! that flooded stderr on every method
     // dispatch in debug builds — that noise polluted test stdout/stderr and
@@ -5869,7 +5880,7 @@ pub(super) fn dispatch_primitive_method(
         }
         if inner_val.is_ptr() && !inner_val.is_nil() {
             // The inner value is a pointer - dispatch pointer methods on it
-            return dispatch_primitive_method(state, &inner_val, method, args);
+            return dispatch_primitive_method(state, &inner_val, method, args, None);
         }
         // **Task #23 §B — primitive-deref recursion for ref receivers**.
         //
@@ -5896,7 +5907,7 @@ pub(super) fn dispatch_primitive_method(
             || inner_val.try_as_f64().is_some()
             || inner_val.is_small_string()
         {
-            return dispatch_primitive_method(state, &inner_val, method, args);
+            return dispatch_primitive_method(state, &inner_val, method, args, None);
         }
     }
 
@@ -6084,6 +6095,14 @@ pub(super) fn dispatch_primitive_method(
     // Int methods
     if receiver.is_int() {
         let v = receiver.as_i64();
+        // Conversions and bit projections below produce their entire
+        // result from v. Never carry a watch through dynamic forwarding.
+        let projected = |state: &mut InterpreterState, value: Value| {
+            if let Some(watch) = scalar_watch {
+                crate::interpreter::transient::selected_numeric(state, watch);
+            }
+            value
+        };
         let ascii = || u8::try_from(v).ok();
         let result = match method {
             // Hash protocol — direct materialisation of the protocol's
@@ -6241,14 +6260,14 @@ pub(super) fn dispatch_primitive_method(
                 let other = state.get_reg(Reg(args.start.0)).as_i64();
                 Value::from_i64(v.wrapping_mul(other))
             }
-            "to_float" | "to_f64" => Value::from_f64(v as f64),
-            "to_int" => Value::from_i64(v), // identity
-            "count_ones" => Value::from_i64(v.count_ones() as i64),
-            "count_zeros" => Value::from_i64(v.count_zeros() as i64),
-            "leading_zeros" => Value::from_i64(v.leading_zeros() as i64),
-            "trailing_zeros" => Value::from_i64(v.trailing_zeros() as i64),
-            "reverse_bits" => Value::from_i64(v.reverse_bits()),
-            "swap_bytes" => Value::from_i64(v.swap_bytes()),
+            "to_float" | "to_f64" => projected(state, Value::from_f64(v as f64)),
+            "to_int" => projected(state, Value::from_i64(v)), // identity
+            "count_ones" => projected(state, Value::from_i64(v.count_ones() as i64)),
+            "count_zeros" => projected(state, Value::from_i64(v.count_zeros() as i64)),
+            "leading_zeros" => projected(state, Value::from_i64(v.leading_zeros() as i64)),
+            "trailing_zeros" => projected(state, Value::from_i64(v.trailing_zeros() as i64)),
+            "reverse_bits" => projected(state, Value::from_i64(v.reverse_bits())),
+            "swap_bytes" => projected(state, Value::from_i64(v.swap_bytes())),
             "rotate_left" => {
                 let n = state.get_reg(Reg(args.start.0)).as_i64();
                 Value::from_i64(v.rotate_left(n as u32))

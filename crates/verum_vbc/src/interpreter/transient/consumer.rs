@@ -3,7 +3,8 @@
 
 use crate::{
     bytecode::decode_instruction,
-    instruction::{Instruction as I, Reg, RegRange},
+    encoding::decode_reg,
+    instruction::{Instruction as I, Reg, RegRange, TextSubOpcode},
     iteration_step::isolated_step,
     module::{FunctionDescriptor as Function, FunctionId, VbcModule},
     types::{StringId, TypeRef},
@@ -22,6 +23,9 @@ enum Prefix {
     Scalar,
     Projection,
     Barrier,
+    // No address escapes. Check the register envelope, but require
+    // overwrite on every incoming path before any such operation.
+    Observer,
 }
 
 struct Step {
@@ -30,6 +34,7 @@ struct Step {
     reads: [Maybe<Reg>; 3],
     args: Maybe<RegRange>,
     receiver: Maybe<Reg>,
+    borrow: Maybe<Reg>,
     plain_method: bool,
     exact_call: Maybe<FunctionId>,
     writes: Maybe<Reg>,
@@ -39,8 +44,8 @@ struct Step {
 }
 
 impl Step {
-    // Closed vocabulary. In particular, no local-address, raw, FFI,
-    // deferred, closure or indirect operations, even on unreachable paths.
+    // Only operations with known control flow and address behavior. A
+    // borrow can outlive the slot's old contents across a loop back edge.
     fn decode(pc: usize, end: usize, op: &I, width: u16) -> Maybe<Self> {
         let mut step = Self {
             prefix: match op {
@@ -59,6 +64,7 @@ impl Step {
             reads: [None; 3],
             args: None,
             receiver: None,
+            borrow: None,
             plain_method: false,
             exact_call: None,
             writes: None,
@@ -85,6 +91,46 @@ impl Step {
             | I::NewList { dst, .. }
             | I::MakeVariantTyped { dst, .. }
             | I::GetException { dst } => Some(dst),
+            I::Ref { dst, src } | I::RefLocal { dst, src } => {
+                step.borrow = Some(src);
+                inputs(&[src]);
+                Some(dst)
+            }
+            I::TextExtended {
+                sub_op,
+                ref operands,
+            } => {
+                if !matches!(
+                    TextSubOpcode::from_byte(sub_op)?,
+                    TextSubOpcode::IntToText | TextSubOpcode::FloatToText
+                ) {
+                    return None;
+                }
+                let mut cursor = 0;
+                let dst = decode_reg(operands, &mut cursor).ok()?;
+                let src = decode_reg(operands, &mut cursor).ok()?;
+                if cursor != operands.len() {
+                    return None;
+                }
+                inputs(&[src]);
+                step.prefix = Prefix::Observer;
+                Some(dst)
+            }
+            I::DebugPrint { value } => {
+                inputs(&[value]);
+                step.prefix = Prefix::Observer;
+                None
+            }
+            I::Concat { dst, a, b } => {
+                inputs(&[a, b]);
+                step.prefix = Prefix::Observer;
+                Some(dst)
+            }
+            I::Len { dst, arr: src, .. } | I::Not { dst, src } => {
+                inputs(&[src]);
+                step.prefix = Prefix::Observer;
+                Some(dst)
+            }
             I::Mov { dst, src }
             | I::UnaryI { dst, src, .. }
             | I::UnaryF { dst, src, .. }
@@ -178,7 +224,8 @@ impl Step {
     }
 
     fn reads_explicitly(&self, reg: Reg) -> bool {
-        self.reads.contains(&Some(reg))
+        matches!(self.prefix, Prefix::Observer)
+            || self.reads.contains(&Some(reg))
             || self.args.is_some_and(|range| {
                 reg.0
                     .checked_sub(range.start.0)
@@ -303,13 +350,13 @@ impl<'a> Body<'a> {
     // An unbound method might observe implicit operands. Keep the shell
     // until the *actual* dispatch of the last such call. Up to that point
     // require a forward-only region with no other calls, slot reuse or
-    // newly installed handlers. A skipped guard never authorizes release.
+    // newly installed handlers. Skipping a call needs its own exit proof.
     fn method_region(
         &self,
         start: usize,
         reg: Reg,
         absent: Maybe<usize>,
-        guards: &super::MethodGuards,
+        guards: &mut super::MethodGuards,
     ) -> Maybe<()> {
         let Some(end) = guards.last() else {
             return Some(());
@@ -337,9 +384,27 @@ impl<'a> Body<'a> {
         // In particular, forbid running either guarded call *again* before
         // a definite overwrite. The initial walk has checked the reads,
         // ordinary calls and all handler edges of this suffix already.
-        self.walk(resume, absent, |step| {
-            (!step.plain_method).then_some(step.writes != Some(reg))
-        })
+        let suffix = |step: &Step| (!step.plain_method).then_some(step.writes != Some(reg));
+        self.walk(resume, absent, suffix)?;
+
+        // At most one additional walk. An edge past the only method may
+        // land on a different tail from ordinary return. Recheck it with
+        // the same handler roots, rejecting a path back to any method.
+        // Only conditional exits have matching edge notifications in
+        // both dispatch paths. Indexed regions can absorb an ordinary Jmp.
+        if guards.resumes[1] == 0
+            && let Some((index, target)) = (start..resume).find_map(|i| {
+                let target = self.steps[i].target?;
+                (self.steps[i].fallthrough && target >= resume).then_some((i, target))
+            })
+            && self.walk(target, absent, suffix).is_some()
+        {
+            guards.skip_edge = Some((
+                self.steps[index + 1].pc.try_into().ok()?,
+                self.steps[target].pc.try_into().ok()?,
+            ));
+        }
+        Some(())
     }
 
     // The predicate rejects an observation, continues on a live slot and
@@ -394,6 +459,9 @@ pub(super) fn private_slots(module: &VbcModule, f: &Function) -> bool {
     };
     let mut borrow = None;
     for (i, step) in body.steps.iter().enumerate() {
+        if step.borrow.is_some() || matches!(step.prefix, Prefix::Observer) {
+            return false;
+        }
         if step.args.is_some() {
             let Some(receiver) = step.receiver else {
                 return false;
@@ -435,6 +503,11 @@ fn receiver_cleanup(
 ) -> Maybe<Maybe<usize>> {
     let mut reused = false;
     for step in &body.steps {
+        // Check even unreachable instructions and earlier lifetimes of
+        // the same physical slot. A later store does not revoke a borrow.
+        if step.borrow == Some(reg) {
+            return None;
+        }
         if step.receiver == Some(reg) {
             if step.exact_call != Some(producer.id) || step.args?.count != 0 {
                 return None;
@@ -562,7 +635,7 @@ pub(super) fn last_use(
         }
         Some(step.writes != Some(reg))
     })?;
-    body.method_region(last, reg, absent, &methods)?;
+    body.method_region(last, reg, absent, &mut methods)?;
     Some(Consumption {
         end: pc.try_into().ok()?,
         reads: reads + (last - start) as u64,

@@ -71,6 +71,7 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
     let slots = frame.reg_count;
     let mut cursor = start;
     let mut completed = 0;
+    let mut taken_end = None;
     while completed < WIDTH {
         let Some(&byte) = code.get(cursor) else { break };
         let mut next = cursor + 1;
@@ -239,6 +240,7 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
                 }
                 let taken = condition
                     .is_none_or(|reg| state.get_reg(reg).is_truthy() == (op == Opcode::JmpIf));
+                taken_end = (taken && condition.is_some()).then_some(next);
                 cursor = if taken { target } else { next };
                 completed += 1;
                 break;
@@ -253,6 +255,9 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
     }
     state.set_pc(cursor as u32);
     state.global_instruction_count += completed - 1;
+    if let Some(end) = taken_end {
+        crate::interpreter::transient::taken(state, end as u32, cursor as u32);
+    }
     true
 }
 

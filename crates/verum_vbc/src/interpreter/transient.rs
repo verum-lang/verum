@@ -87,12 +87,16 @@ struct Ticket {
 // Resume PCs are strictly positive and fit in the bounded wire body.
 // Record the obligations in program order, independent of DFS order.
 #[derive(Clone, Copy, Default)]
-struct MethodGuards([u16; 2]);
+struct MethodGuards {
+    resumes: [u16; 2],
+    // Wire PC immediately after branch operands and its proven destination.
+    skip_edge: Maybe<(u16, u16)>,
+}
 
 impl MethodGuards {
     fn add(&mut self, resume: usize) -> Maybe<()> {
         let pc = NonZeroU16::new(resume.try_into().ok()?)?.get();
-        self.0 = match self.0 {
+        self.resumes = match self.resumes {
             [0, 0] => [pc, 0],
             [first, 0] => [first.min(pc), first.max(pc)],
             _ => return None,
@@ -101,13 +105,13 @@ impl MethodGuards {
     }
 
     fn last(self) -> Maybe<u16> {
-        NonZeroU16::new(self.0[1].max(self.0[0])).map(NonZeroU16::get)
+        NonZeroU16::new(self.resumes[1].max(self.resumes[0])).map(NonZeroU16::get)
     }
 }
 
 // Move this proof out on *every* unbound method dispatch. Only the selected
-// numeric-frame route can return it. Fallback, redispatch and failure thus
-// lose permission even if a later call uses the same declaration or PC.
+// numeric frame or receiver-only scalar operation can return it. Fallback,
+// redispatch and failure lose permission even on a later visit to this PC.
 pub(super) struct Watch {
     slot: (u32, u16),
     ticket: Ticket,
@@ -454,7 +458,7 @@ pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, ari
     {
         return;
     }
-    if t.methods.0[0] != 0 {
+    if t.methods.resumes[0] != 0 {
         if frame.operand_end == u32::MAX {
             state.transient.watching = Some(
                 state
@@ -469,8 +473,27 @@ pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, ari
 }
 
 /// This hook runs only on the raw numeric receiver path with no arguments,
-/// before entering the selected frame. No lookup or provisional selection.
-pub(super) fn selected_numeric(state: &mut InterpreterState, watch: Watch) {
+/// at entry to the selected frame or after the built-in projection has
+/// computed its complete result. No lookup or provisional selection.
+pub(super) fn selected_numeric(state: &mut InterpreterState, watch: &Watch) {
+    discharge(state, watch, watch.ticket.methods.resumes[0]);
+}
+
+/// A forward edge can skip a guarded call entirely. Require that exact
+/// edge, not just its destination, before consuming the evidence.
+#[inline]
+pub(super) fn taken(state: &mut InterpreterState, end: u32, target: u32) {
+    if state.transient.watching.is_some()
+        && let Some((from, to)) = state.transient.pending.as_ref().and_then(|t| t.methods.skip_edge)
+        && u32::from(from) == end
+        && u32::from(to) == target
+        && let Some(watch) = state.transient.take_watch()
+    {
+        discharge(state, &watch, to);
+    }
+}
+
+fn discharge(state: &mut InterpreterState, watch: &Watch, expected: u16) {
     let mut t = watch.ticket;
     let Some(frame) = state.call_stack.current() else {
         return;
@@ -480,8 +503,8 @@ pub(super) fn selected_numeric(state: &mut InterpreterState, watch: Watch) {
         || frame.function != t.caller
         || frame.reg_base != t.base
         || frame.operand_end != u32::MAX
-        || frame.pc != u32::from(t.methods.0[0])
-        || t.methods.0[0] == 0
+        || frame.pc != u32::from(expected)
+        || t.methods.resumes[0] == 0
         || t.result.0 >= frame.reg_count
         || state
             .registers
@@ -494,8 +517,8 @@ pub(super) fn selected_numeric(state: &mut InterpreterState, watch: Watch) {
     if value.to_bits() != t.bits {
         return;
     }
-    if t.methods.0[1] != 0 {
-        t.methods.0 = [t.methods.0[1], 0];
+    if t.methods.resumes[1] != 0 {
+        t.methods.resumes = [t.methods.resumes[1], 0];
         state.transient.pending = Some(t);
         state.transient.watching = Some(watch.slot);
         return;
