@@ -53,6 +53,17 @@ impl Page {
         PAGE_BYTES / self.stride()
     }
 
+    // A non-full page always has a free bit below its capacity, even if
+    // the final bitmap word also contains padding.
+    #[inline]
+    fn first_vacancy(&self) -> usize {
+        let mut word = self.first_free_word;
+        while self.live[word] == u64::MAX {
+            word += 1;
+        }
+        word * 64 + self.live[word].trailing_ones() as usize
+    }
+
     fn pointer(&self, slot: usize) -> NonNull<ObjectHeader> {
         debug_assert!(slot < self.capacity());
         // SAFETY: the complete aligned slot lies in the original page.
@@ -170,17 +181,43 @@ impl Objects {
             None => self.add_page(class)?,
         };
         let page = &mut self.pages[index];
-        // Only non-full pages can be selected, so the first free bit is
-        // below capacity even when the last word is partly padding.
-        while page.live[page.first_free_word] == u64::MAX {
-            page.first_free_word += 1;
-        }
-        let slot =
-            page.first_free_word * 64 + page.live[page.first_free_word].trailing_ones() as usize;
+        let slot = page.first_vacancy();
+        page.first_free_word = slot / 64;
         Some(Vacancy {
             ptr: page.pointer(slot),
             location: Location::Paged { index, slot },
         })
+    }
+
+    /// Fold a same-slot reserve, publish and immediate retirement without
+    /// making the slot live. The caller must have excluded all observers.
+    /// No page allocation, removal or change in the next issued slot.
+    pub(super) fn transient_slot<T>(
+        &mut self,
+        size: usize,
+        allow: impl FnOnce(usize) -> Option<T>,
+    ) -> Option<(usize, T)> {
+        let class = size / MIN_ALIGNMENT;
+        if class >= CLASSES || !size.is_multiple_of(MIN_ALIGNMENT) {
+            return None;
+        }
+        let available = &self.available[class];
+        let &index = available.last()?;
+        let page = &mut self.pages[index];
+        if page.count == 0 && available.len() > 1 {
+            // Ordinary retirement would remove this page and relocate another.
+            return None;
+        }
+        let slot = page.first_vacancy();
+        let address = page.pointer(slot).as_ptr().addr();
+        let accepted = allow(address)?;
+        // Even the last vacancy is safe: publish pops the last available
+        // index and retire pushes the same index back into that position.
+        // Neither operation changes the final bitmap or either count.
+        page.first_free_word = slot / 64;
+        let number = page.storage.base.as_ptr().addr() / PAGE_BYTES;
+        self.remember(number, index);
+        Some((address, accepted))
     }
 
     /// SAFETY: the caller has exclusively initialized the reserved header and

@@ -232,6 +232,29 @@ bytecode, compiled trace, speculative branch or cache of raw pointers here.
 Relevant controls cover [fallthrough and traps](../../crates/verum_vbc/tests/scalar_run.rs)
 and [outer dispatch and cancellation](../../crates/verum_vbc/tests/scalar_entry.rs).
 
+### When can the interpreter elide a returned variant?
+
+The [lifetime proof](../../crates/verum_vbc/src/interpreter/transient.rs)
+starts from the selected producer and the caller's return PC. The
+consumer must finish using the new value on every reachable successor.
+A field projection, a store through an alias and an implicit observer
+place different constraints on that proof.
+
+When the entire transfer fits in one dispatch, a tag with zero fields
+or a single inline integer can pass straight into the caller's registers.
+The allocator checks an existing vacancy, charges the logical allocation
+and retirement and advances the generation. It leaves the vacancy free.
+The private address bits never become a published object. The normal
+frame return still pops contexts and retires registers.
+
+At a poll, a budget boundary, an observable operation or a page transition,
+the interpreter constructs the object normally. A proven last use can
+still retire it early. The [heap tests](../../crates/verum_vbc/tests/interpreter/heap_transient.rs)
+check slot reuse and generation rollover. The [dispatch tests](../../crates/verum_vbc/tests/transient_variant.rs)
+compare fuel boundaries, aliasing and exceptions against individual steps.
+Heap accounting therefore measures logical work. Use independent allocation
+counters to determine how many objects actually reached storage.
+
 ### What can be prepared once for a verified body?
 
 The [entry planner](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/iteration.rs)

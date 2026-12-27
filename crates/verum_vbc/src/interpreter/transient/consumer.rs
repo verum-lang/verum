@@ -311,6 +311,14 @@ pub(super) fn private_slots(module: &VbcModule, f: &Function) -> bool {
     })
 }
 
+pub(super) struct Consumption {
+    pub end: u32,
+    pub reads: u64,
+    pub condition: Reg,
+    pub projection: Maybe<Reg>,
+    pub direct_operand: Maybe<u16>,
+}
+
 pub(super) fn last_use(
     module: &VbcModule,
     caller: &Function,
@@ -318,7 +326,7 @@ pub(super) fn last_use(
     reg: Reg,
     tag: u32,
     arity: usize,
-) -> Maybe<(usize, u64, Maybe<u16>)> {
+) -> Maybe<Consumption> {
     let body = Body::read(module, caller)?;
     if body.steps.iter().any(|step| step.receiver == Some(reg)) {
         return None;
@@ -340,7 +348,7 @@ pub(super) fn last_use(
     let mut next = pc;
     let jumps_on_test = matches!(decode_instruction(body.wire, &mut next).ok()?,
         I::JmpIf { cond, .. } if cond == dst);
-    let (start, count) = match arity {
+    let (start, reads, projection) = match arity {
         0 if tag == tested => {
             // Only this immediate decision has a known outcome. A later
             // visit to the same branch must explore both successors.
@@ -349,7 +357,7 @@ pub(super) fn last_use(
             } else {
                 branch
             };
-            (start, 1)
+            (start, 1, None)
         }
         1 if tag != tested && jumps_on_test => {
             pc = next;
@@ -364,7 +372,7 @@ pub(super) fn last_use(
             if variant != reg || dst == reg {
                 return None;
             }
-            (body.index(pc)?, 3)
+            (body.index(pc)?, 3, Some(dst))
         }
         _ => return None,
     };
@@ -386,5 +394,11 @@ pub(super) fn last_use(
         }
         Some(step.writes != Some(reg))
     })?;
-    Some((pc, count, direct_operand))
+    Some(Consumption {
+        end: pc.try_into().ok()?,
+        reads,
+        condition: dst,
+        projection,
+        direct_operand,
+    })
 }

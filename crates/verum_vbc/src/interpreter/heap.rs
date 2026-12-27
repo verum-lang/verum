@@ -1297,13 +1297,51 @@ impl Heap {
         // SAFETY: complete initialization, with exclusive heap access throughout.
         unsafe { self.objects.publish(vacancy) };
 
-        // Update stats
+        self.account_allocation(total_size);
+        Ok(Object { ptr: nn_ptr })
+    }
+
+    #[inline]
+    fn account_allocation(&mut self, total_size: usize) {
         self.allocated += total_size;
         self.stats.total_allocs += 1;
         self.stats.total_bytes += total_size as u64;
         self.stats.peak_bytes = self.stats.peak_bytes.max(self.allocated);
+    }
 
-        Ok(Object { ptr: nn_ptr })
+    /// Only for a fully proved and uninterruptible producer/consumer pair.
+    /// The returned bits identify the ordinary vacancy in retiring slots.
+    /// No object is constructed, published or available for dereference.
+    #[inline]
+    pub(super) fn transient_variant(
+        &mut self,
+        arity: u32,
+        allow: impl FnOnce(usize) -> bool,
+    ) -> Option<Value> {
+        if arity > 1 {
+            return None;
+        }
+        let size = 8 + arity as usize * std::mem::size_of::<Value>();
+        let total = OBJECT_HEADER_SIZE + size;
+        // Threshold growth and failing allocations stay with alloc_with_init.
+        if self.allocated.checked_add(total)? > self.threshold
+            || self.stats.total_allocs == u64::MAX
+            || self.stats.total_frees == u64::MAX
+            || self.stats.total_bytes.checked_add(total as u64).is_none()
+        {
+            return None;
+        }
+        let (address, bits) = self.objects.transient_slot(size, |addr| {
+            Value::from_exposed_address(addr as u128).filter(|v| {
+                v.is_regular_ptr() && v.as_ptr::<u8>().addr() == addr && allow(addr)
+            })
+        })?;
+        // The ordinary release consumes one generation, including rollover.
+        // No other guest allocation or callback can intervene in the window.
+        self.next_generation();
+        self.account_allocation(total);
+        self.account_retirement(address, total);
+        Some(bits)
     }
 
     /// Allocate a variant with an explicit representation marker (T1571).
@@ -1487,7 +1525,11 @@ impl Heap {
         let total_size = unsafe { self.objects.retire(obj.ptr) }
             .expect("free requires a live object from this heap");
 
-        // Update stats
+        self.account_retirement(address, total_size);
+    }
+
+    #[inline]
+    fn account_retirement(&mut self, address: usize, total_size: usize) {
         self.allocated = self.allocated.saturating_sub(total_size);
         self.stats.total_frees += 1;
 
@@ -2220,3 +2262,7 @@ mod backing_view_tests;
 #[cfg(test)]
 #[path = "../../tests/interpreter/heap_pages.rs"]
 mod page_tests;
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/heap_transient.rs"]
+mod transient_tests;

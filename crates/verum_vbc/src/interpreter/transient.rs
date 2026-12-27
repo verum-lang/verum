@@ -1,7 +1,8 @@
 //! A returned sum may die at the tag test or after one scalar extraction.
 //! This is a proof about *both* frames, never a property of the opcode alone.
-//! Plans cache only bytecode facts. Ownership starts with an actual successful
-//! allocation and never crosses a dispatch boundary or a fault.
+//! Plans cache only bytecode facts. The ordinary path retains a real object
+//! and a last-use ticket. A stronger proof can instead retire a private slot
+//! within one uninterrupted dispatch, without publishing an object.
 
 mod consumer;
 
@@ -39,6 +40,27 @@ struct Plan {
     after_use: u32,
     distance: u64,
     direct_operand: Maybe<u16>,
+    window: Maybe<Window>,
+}
+
+// Annotate a subset of the existing proof. Longer chains and other trivial
+// payloads remain eligible for ordinary materialization and early release.
+#[derive(Clone, Copy, Default)]
+struct Window {
+    copies: [Reg; 4],
+    count: u8,
+    retire_after: Maybe<u8>,
+    condition: Reg,
+    projection: Maybe<Reg>,
+    producer_slots: u16,
+    caller_slots: u16,
+}
+
+pub(super) struct Candidate {
+    site: Site,
+    plan: Plan,
+    due: u64,
+    base: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -69,6 +91,8 @@ pub(super) struct Sites {
 
 impl Sites {
     pub(super) fn admit(&mut self, module: &Arc<VbcModule>, verified: usize) {
+        self.cache.clear();
+        self.pending = None;
         self.leaves = Default::default();
         self.iterations = Default::default();
         self.indexed_reads = Default::default();
@@ -143,28 +167,27 @@ fn eligible(state: &InterpreterState) -> bool {
         && state.transient.module.as_ptr() == Arc::as_ptr(&state.module)
 }
 
-/// Called only from MakeVariantTyped, after initialization of the shell.
-pub(super) fn produced(
+/// MakeVariantTyped has validated its descriptor, tag and arity. No ticket
+/// is issued or cancelled until the operation succeeds.
+pub(super) fn prepare(
     state: &mut InterpreterState,
-    object: &Object,
     dst: Reg,
     owner: TypeId,
     tag: u32,
     arity: u32,
-) {
-    state.transient.cancel();
+) -> Maybe<Candidate> {
     if arity > 1 || !eligible(state) {
-        return;
+        return None;
     }
     let (Some(frame), Some(parent)) = (state.call_stack.current(), state.call_stack.parent())
     else {
-        return;
+        return None;
     };
     if frame.caller_base != parent.reg_base
         || frame.return_reg.0 >= parent.reg_count
         || parent.reg_base.checked_add(u32::from(parent.reg_count)) != Some(frame.reg_base)
     {
-        return;
+        return None;
     }
     let key = Site {
         producer: frame.function,
@@ -177,37 +200,141 @@ pub(super) fn produced(
         resume: frame.return_pc,
         result: frame.return_reg,
     };
-    let Some(plan) = state.transient.plan(&state.module, key) else {
-        return;
-    };
+    let plan = state.transient.plan(&state.module, key)?;
     if let Some(src) = plan.payload {
         if src.0 >= frame.reg_count {
-            return;
+            return None;
         }
         let value = state.get_reg(src);
         if !(value.is_int() || value.is_bool() || value.is_float() || value.is_unit()) {
-            return;
+            return None;
         }
     }
-    let Some(due) = state.global_instruction_count.checked_add(plan.distance) else {
+    Some(Candidate {
+        site: key,
+        plan,
+        due: state.global_instruction_count.checked_add(plan.distance)?,
+        base: parent.reg_base,
+    })
+}
+
+pub(super) fn produced(state: &mut InterpreterState, object: &Object, candidate: Maybe<Candidate>) {
+    state.transient.cancel();
+    let Some(Candidate {
+        site,
+        plan,
+        due,
+        base,
+    }) = candidate
+    else {
         return;
     };
-    let value = state.get_reg(dst);
     state.transient.pending = Some(Ticket {
-        bits: value.to_bits(),
+        bits: state.get_reg(site.dst).to_bits(),
         generation: object.generation(),
         epoch: object.epoch(),
-        base: parent.reg_base,
-        caller: key.caller,
-        result: key.result,
-        arity,
+        base,
+        caller: site.caller,
+        result: site.result,
+        arity: site.arity,
         after_use: plan.after_use,
         due,
         direct_operand: plan.direct_operand,
     });
 }
 
-/// This is the only release point. Until the final read has succeeded, the
+/// A committed window keeps the register bits of the real vacancy private
+/// to the departing frame. They are never dereferenced or returned.
+pub(super) struct Committed {
+    pub bits: Value,
+    pub copies: [Reg; 4],
+    pub count: u8,
+    pub retirement: Maybe<(u8, Reg)>,
+    pub condition: Reg,
+    pub projection: Maybe<(Reg, Value)>,
+    pub end: u32,
+    pub due: u64,
+}
+
+impl Candidate {
+    /// No guest code, allocation or dispatch occurs between prepare and this
+    /// decision. All rejections precede the allocator's atomic accounting.
+    #[inline]
+    pub(super) fn commit(&self, state: &mut InterpreterState, poll_mask: u64) -> Maybe<Committed> {
+        use super::env_flags::{self, Flag};
+        let w = self.plan.window?;
+        let limit = state.config.max_instructions;
+        if self.due & !poll_mask != state.global_instruction_count & !poll_mask
+            || (limit != 0 && self.due > limit)
+            || state.transient.pending.is_some()
+            || state.config.count_instructions
+            || state.config.trace_enabled
+            || state.hessian_input.is_some()
+            || state.task_may_suspend
+            || state.turn_yielded
+            || (w.retire_after.is_some() && state.config.typed_copy_limits.max_work == 0)
+            || env_flags::dispatch_trace_mask() != 0
+            || env_flags::is_set(Flag::TrapSelfref)
+            || env_flags::is_set(Flag::TraceMatchtag)
+            || env_flags::is_set(Flag::TraceGvd)
+        {
+            return None;
+        }
+        let frame = state.call_stack.current()?;
+        let parent = state.call_stack.parent()?;
+        if !frame.parameter_convention_checked
+            || !parent.parameter_convention_checked
+            || frame.reg_count != w.producer_slots
+            || parent.reg_count != w.caller_slots
+            || frame.operand_end != u32::MAX
+            || parent.operand_end != u32::MAX
+            || (frame.reg_base as usize).checked_add(frame.reg_count as usize)?
+                != state.registers.top()
+        {
+            return None;
+        }
+        // The folded suffix contains no intervening call. The same verdict
+        // must already be live as would be required at ordinary consumption.
+        if let Some(pc) = self.plan.direct_operand
+            && !super::dispatch_table::handlers::direct_calls::Sites::reads_only_arguments(
+                state,
+                self.site.caller,
+                pc,
+            )
+        {
+            return None;
+        }
+        let projection = match (self.plan.payload, w.projection) {
+            (None, None) => None,
+            (Some(src), Some(dst)) => {
+                let value = state.get_reg(src);
+                if !value.is_inline_int() {
+                    return None;
+                }
+                Some((dst, value))
+            }
+            _ => return None,
+        };
+        let bits = state.heap.transient_variant(self.site.arity, |addr| {
+            !state.cbgr_mutable_ptrs.contains(&addr)
+                && !state.cbgr_allocations.contains(
+                    &addr.wrapping_sub(verum_common::layout::ALLOCATION_HEADER_SIZE as usize),
+                )
+        })?;
+        Some(Committed {
+            bits,
+            copies: w.copies,
+            count: w.count,
+            retirement: w.retire_after.zip(self.plan.payload),
+            condition: w.condition,
+            projection,
+            end: self.plan.after_use,
+            due: self.due,
+        })
+    }
+}
+
+/// For materialized sums this is the only release point. Until the final read,
 /// original representation, error behavior and ownership all remain intact.
 #[inline]
 pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, arity: u32) {
@@ -288,6 +415,11 @@ fn prove(module: &VbcModule, site: Site) -> Maybe<Plan> {
     let mut pc = site.after_make as usize;
     let mut last = site.dst;
     let mut payload = None;
+    let mut window = Some(Window {
+        producer_slots: producer.register_count,
+        caller_slots: caller.register_count,
+        ..Window::default()
+    });
     // The one payload store must be the first instruction and use a
     // different slot. Thereafter the shell can only move or be returned.
     for distance in 1..=16u64 {
@@ -299,17 +431,36 @@ fn prove(module: &VbcModule, site: Site) -> Maybe<Plan> {
             } if distance == 1 && site.arity == 1 && variant == last && value != last => {
                 payload = Some(value);
             }
-            Instruction::Mov { dst, src } if src == last && Some(dst) != payload => last = dst,
+            Instruction::Mov { dst, src } if src == last && Some(dst) != payload => {
+                last = dst;
+                window = window.and_then(|mut w| {
+                    *w.copies.get_mut(w.count as usize)? = dst;
+                    w.count += 1;
+                    Some(w)
+                });
+            }
             Instruction::DropTyped {
                 src,
                 type_ref: TypeRef::Concrete(ty),
             } if Some(src) == payload
-                && matches!(ty, TypeId::INT | TypeId::BOOL | TypeId::F64 | TypeId::UNIT) => {}
+                && matches!(ty, TypeId::INT | TypeId::BOOL | TypeId::F64 | TypeId::UNIT) =>
+            {
+                window = window.and_then(|mut w| {
+                    if w.retire_after.is_some()
+                        || ty != TypeId::INT
+                        || !drop_plan::has_trivial_cleanup(&TypeRef::Concrete(ty))
+                    {
+                        return None;
+                    }
+                    w.retire_after = Some(w.count);
+                    Some(w)
+                });
+            }
             Instruction::Jmp { offset } if offset >= 0 => pc = pc.checked_add(offset as usize)?,
             Instruction::Ret { value }
                 if value == last && payload.is_some() == (site.arity == 1) =>
             {
-                let (end, reads, direct_operand) = consumer::last_use(
+                let usage = consumer::last_use(
                     module,
                     caller,
                     site.resume as usize,
@@ -319,9 +470,14 @@ fn prove(module: &VbcModule, site: Site) -> Maybe<Plan> {
                 )?;
                 return Some(Plan {
                     payload,
-                    after_use: u32::try_from(end).ok()?,
-                    distance: distance + reads,
-                    direct_operand,
+                    after_use: usage.end,
+                    distance: distance + usage.reads,
+                    direct_operand: usage.direct_operand,
+                    window: window.map(|w| Window {
+                        condition: usage.condition,
+                        projection: usage.projection,
+                        ..w
+                    }),
                 });
             }
             _ => return None,

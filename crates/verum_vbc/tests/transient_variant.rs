@@ -621,3 +621,133 @@ fn implicit_observers_and_escaping_arguments_keep_the_owner_even_when_warm() {
         }
     }
 }
+
+// T6397. Counting forces the ordinary handlers on the very same checked image.
+#[derive(Debug, PartialEq)]
+struct ObservedSuffix {
+    outcome: Result<i64, verum_common::Text>,
+    pc: List<(FunctionId, u32)>,
+    charged: u64,
+    top: usize,
+    slots: List<(u32, u16)>,
+    allocations: u64,
+    frees: u64,
+    live: usize,
+    bytes: usize,
+    peak: usize,
+    total_bytes: u64,
+    next_generation: u32,
+}
+
+fn compare_suffix(
+    path: Path,
+    limit: u64,
+    start: u64,
+    cancel: bool,
+    zero_work: bool,
+) -> ObservedSuffix {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let bytes = serialize_module(&fixture(path)).unwrap();
+    let run = |count| {
+        let mut vm = InterpreterImage::decode(&bytes)
+            .unwrap()
+            .instantiate(InterpreterConfig::default())
+            .unwrap();
+        vm.run_global_ctors().unwrap();
+        // Supply the same existing vacancy for both arities. Cold classes
+        // must take the allocating path even on a fully admitted image.
+        vm.state.heap.alloc(TypeId::U64, 8).unwrap();
+        vm.state.heap.alloc(TypeId::U64, 16).unwrap();
+        vm.state.config.count_instructions = count;
+        vm.state.config.max_instructions = limit;
+        vm.state.config.cancel_flag = Some(Arc::new(AtomicBool::new(cancel)));
+        if zero_work {
+            vm.state.config.typed_copy_limits.max_work = 0;
+        }
+        vm.state.global_instruction_count = start;
+        let outcome = vm
+            .execute_function(FunctionId(0))
+            .map(|v| v.try_as_i64().unwrap())
+            .map_err(|e| verum_common::Text::from(format!("{e:?}")));
+        let top = vm.state.registers.top();
+        // Both test frames have six slots. Compare retired generations only
+        // after making them live again, including the payload's typed drop.
+        if top < 12 {
+            vm.state
+                .registers
+                .try_push_frame((12 - top) as u16)
+                .unwrap();
+        }
+        let heap = &mut vm.state.heap;
+        ObservedSuffix {
+            outcome,
+            pc: vm
+                .state
+                .call_stack
+                .iter()
+                .map(|f| (f.function, f.pc))
+                .collect(),
+            charged: vm.state.global_instruction_count,
+            top,
+            slots: (0..12)
+                .map(|s| vm.state.registers.get_generation_epoch(s))
+                .collect(),
+            allocations: heap.stats().total_allocs,
+            frees: heap.stats().total_frees,
+            live: heap.object_count(),
+            bytes: heap.allocated(),
+            peak: heap.stats().peak_bytes,
+            total_bytes: heap.stats().total_bytes,
+            next_generation: heap.next_generation(),
+        }
+    };
+    let expected = run(true);
+    assert_eq!(run(false), expected, "{path:?} limit={limit} start={start}");
+    expected
+}
+
+#[test]
+fn suffix_fuel_edges_agree_with_the_counting_dispatcher() {
+    for (path, total) in [
+        (Path::Present, 11),
+        (Path::Empty, 8),
+        (Path::Method, 14),
+        (Path::Loop, 29),
+    ] {
+        for fuel in 1..=total {
+            let row = compare_suffix(path, fuel, 0, false, false);
+            assert_eq!(row.outcome.is_ok(), fuel == total);
+        }
+    }
+}
+
+#[test]
+fn suffix_never_consumes_across_cancellation_or_a_failed_drop() {
+    for (path, total) in [(Path::Present, 11), (Path::Empty, 8), (Path::Method, 14)] {
+        for remaining in 1..=total {
+            let row = compare_suffix(path, 0, 256 - remaining, true, false);
+            assert!(row.outcome.is_err());
+            assert_eq!(row.charged, 256);
+        }
+        let row = compare_suffix(path, 0, 255 - total, true, false);
+        assert!(row.outcome.is_ok());
+        assert_eq!(row.charged, 255);
+    }
+    let row = compare_suffix(Path::Present, 0, 0, false, true);
+    assert!(row.outcome.is_err());
+    assert_eq!(row.frees, 0);
+}
+
+#[test]
+fn alias_and_exception_observers_still_block_early_retirement() {
+    for path in [
+        Path::Escape,
+        Path::ReadAgain,
+        Path::HandlerRead,
+        Path::ConditionalRead,
+    ] {
+        let row = compare_suffix(path, 0, 0, false, false);
+        assert!(row.outcome.is_ok());
+        assert_eq!(row.frees, 0);
+    }
+}

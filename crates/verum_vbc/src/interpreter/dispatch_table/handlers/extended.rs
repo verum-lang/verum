@@ -16,6 +16,50 @@ use super::bytecode_io::*;
 use crate::instruction::{ExtendedSubOpcode, Opcode};
 use crate::types::{VariantDescriptor, VariantKind};
 
+/// Execute a proven private return through its immediate last read. Only
+/// ordinary slot writes, one optional trivial drop, and the real frame exit
+/// remain. Issuing the slot bits to an instruction or a caller is forbidden.
+#[inline]
+fn finish_transient(
+    state: &mut InterpreterState,
+    dst: crate::instruction::Reg,
+    window: crate::interpreter::transient::Committed,
+) -> InterpreterResult<DispatchResult> {
+    use crate::value::Value;
+    state.record_allocation();
+    // Preserve even the bits left behind in the popped register window.
+    // They name a vacant slot, never a live reference or heap object.
+    state.set_reg(dst, window.bits);
+    for i in 0..=window.count {
+        if let Some((at, src)) = window.retirement
+            && i == at
+        {
+            super::cbgr::retire_typed_slot(state, src);
+        }
+        if i < window.count {
+            state.set_reg(window.copies[i as usize], window.bits);
+        }
+    }
+
+    // Both frames are active, no recording, pending throw, suspension or
+    // callback is possible. Preserve the context pop and slot generations.
+    // The only reads before this slot is cleared are supplied below.
+    let result = super::super::do_return(state, Value::unit())?;
+    if !matches!(result, DispatchResult::Continue) {
+        return Ok(result);
+    }
+    state.set_reg(
+        window.condition,
+        Value::from_bool(window.projection.is_none()),
+    );
+    if let Some((out, value)) = window.projection {
+        state.set_reg(out, value);
+    }
+    state.set_pc(window.end);
+    state.global_instruction_count = window.due;
+    Ok(DispatchResult::Continue)
+}
+
 /// Compute the expected payload-field count for a declared variant.
 ///
 /// `MakeVariantTyped` Phase 3b validation cross-checks the bytecode
@@ -813,8 +857,8 @@ pub(in super::super) fn handle_extended(
             // lookup (Vec<TypeDescriptor> indexed by id); branchless
             // tag scan over the variant list (typically ≤ 8 entries
             // — Result/Maybe have 2, user enums rarely exceed 8).
-            // Single heap allocation matching `MakeVariant`'s
-            // footprint.
+            // One logical allocation. A private last-use proof can
+            // fold its physical construction and retirement.
             let dst_reg = super::bytecode_io::read_reg(state)?;
             let type_id_raw = super::bytecode_io::read_varint(state)? as u32;
             let tag = super::bytecode_io::read_varint(state)? as u32;
@@ -823,6 +867,14 @@ pub(in super::super) fn handle_extended(
 
             validate_make_variant_typed(&state.module, type_id, tag, field_count)?;
 
+            let candidate =
+                crate::interpreter::transient::prepare(state, dst_reg, type_id, tag, field_count);
+            if let Some(window) = candidate
+                .as_ref()
+                .and_then(|c| c.commit(state, super::super::POLL_MASK))
+            {
+                return finish_transient(state, dst_reg, window);
+            }
             let object = super::pattern_matching::alloc_variant_into_with_type_id(
                 state,
                 dst_reg,
@@ -830,7 +882,7 @@ pub(in super::super) fn handle_extended(
                 field_count,
                 type_id,
             )?;
-            crate::interpreter::transient::produced(state, &object, dst_reg, type_id, tag, field_count);
+            crate::interpreter::transient::produced(state, &object, candidate);
             Ok(DispatchResult::Continue)
         }
         Some(ExtendedSubOpcode::ProcessExit) => {
