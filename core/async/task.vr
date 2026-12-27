@@ -116,7 +116,7 @@ implement<T> TaskOutcome<T> {
 
 // Identifier for a spawned task.
 public type TaskId is {
-    id: Int,
+    public id: Int,
 };
 
 implement TaskId {
@@ -124,7 +124,7 @@ implement TaskId {
     @inline
     public fn as_int(&self) -> Int { self.id }
 
-    public(in super) fn new() -> TaskId {
+    public fn new() -> TaskId {
         static NEXT_ID: AtomicInt = AtomicInt.new(1);
         TaskId { id: NEXT_ID.fetch_add(1, MemoryOrdering.Relaxed) }
     }
