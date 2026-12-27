@@ -7,6 +7,8 @@ use std::ptr::NonNull;
 use verum_common::{List, Map};
 
 const PAGE_BYTES: usize = 16 * 1024;
+const HINTS: usize = 32;
+const _: () = assert!(HINTS.is_power_of_two());
 const CLASSES: usize = 9; // Exact payloads 0, 8, ..., 64.
 const WORDS: usize = (PAGE_BYTES / (OBJECT_HEADER_SIZE + MIN_ALIGNMENT)).div_ceil(64);
 const _: () = assert!(MIN_ALIGNMENT == 8 && OBJECT_HEADER_SIZE == 24);
@@ -98,12 +100,43 @@ enum Location {
 pub(super) struct Objects {
     pages: List<Page>,
     index: Map<usize, usize>,
+    // One-based dense indices only. Zero is a cold line. A hint never
+    // records an object, occupancy bit, pointer or permission.
+    hints: [u32; HINTS],
     available: [List<usize>; CLASSES],
     standalone: Map<usize, Storage>,
     count: usize,
 }
 
 impl Objects {
+    #[inline]
+    fn line(number: usize) -> usize {
+        (number ^ (number >> HINTS.ilog2())) & (HINTS - 1)
+    }
+
+    #[inline]
+    fn remember(&mut self, number: usize, index: usize) {
+        // Entries outside this compact range keep using the full directory.
+        self.hints[Self::line(number)] = u32::try_from(index + 1).unwrap_or(0);
+    }
+
+    #[inline]
+    fn page_index(&self, address: usize) -> Option<usize> {
+        let number = address / PAGE_BYTES;
+        let candidate = self.hints[Self::line(number)] as usize;
+        if candidate != 0 {
+            let index = candidate - 1;
+            // The owning allocation supplies the full key on every hit.
+            // Neither a collision nor a moved page can grant membership.
+            if let Some(page) = self.pages.get(index)
+                && page.storage.base.as_ptr().addr() / PAGE_BYTES == number
+            {
+                return Some(index);
+            }
+        }
+        self.index.get(&number).copied()
+    }
+
     #[cold]
     fn add_page(&mut self, class: usize) -> Option<usize> {
         let storage = Storage::new(Layout::from_size_align(PAGE_BYTES, PAGE_BYTES).ok()?)?;
@@ -161,6 +194,8 @@ impl Objects {
                 if page.count == page.capacity() {
                     self.available[page.class].pop();
                 }
+                let number = page.storage.base.as_ptr().addr() / PAGE_BYTES;
+                self.remember(number, index);
             }
             Location::Standalone(storage) => {
                 self.standalone.insert(vacancy.ptr.as_ptr().addr(), storage);
@@ -175,7 +210,7 @@ impl Objects {
 
     pub(super) fn get(&self, ptr: *const ObjectHeader) -> Option<NonNull<ObjectHeader>> {
         let address = ptr.addr();
-        if let Some(&index) = self.index.get(&(address / PAGE_BYTES)) {
+        if let Some(index) = self.page_index(address) {
             let page = &self.pages[index];
             return page.locate(address).map(|slot| page.pointer(slot));
         }
@@ -194,7 +229,7 @@ impl Objects {
     /// SAFETY: the caller has exclusive ownership of the retiring object.
     pub(super) unsafe fn retire(&mut self, ptr: NonNull<ObjectHeader>) -> Option<usize> {
         let address = ptr.as_ptr().addr();
-        if let Some(&index) = self.index.get(&(address / PAGE_BYTES)) {
+        if let Some(index) = self.page_index(address) {
             let page = &mut self.pages[index];
             let slot = page.locate(address)?;
             let object = Object {
@@ -238,8 +273,12 @@ impl Objects {
     fn remove_empty(&mut self, index: usize) {
         let page = &self.pages[index];
         let position = page.position;
-        self.index
-            .remove(&(page.storage.base.as_ptr().addr() / PAGE_BYTES));
+        let number = page.storage.base.as_ptr().addr() / PAGE_BYTES;
+        self.index.remove(&number);
+        let line = Self::line(number);
+        if self.hints[line] as usize == index + 1 {
+            self.hints[line] = 0;
+        }
         let available = &mut self.available[page.class];
         available.swap_remove(position);
         if let Some(&moved) = available.get(position) {
@@ -247,10 +286,15 @@ impl Objects {
         }
         self.pages.swap_remove(index);
         if let Some(moved) = self.pages.get(index) {
-            self.index
-                .insert(moved.storage.base.as_ptr().addr() / PAGE_BYTES, index);
+            let number = moved.storage.base.as_ptr().addr() / PAGE_BYTES;
+            self.index.insert(number, index);
             if moved.count < moved.capacity() {
                 self.available[moved.class][moved.position] = index;
+            }
+            // The former last page had index pages.len() after the removal.
+            // Keep an unrelated colliding hint warm.
+            if self.hints[Self::line(number)] as usize == self.pages.len() + 1 {
+                self.remember(number, index);
             }
         }
     }
@@ -264,3 +308,7 @@ impl Objects {
         *self = Self::default();
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/interpreter/heap_page_directory.rs"]
+mod directory_tests;

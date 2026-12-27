@@ -579,8 +579,12 @@ impl Heap {
     }
 
     pub(crate) fn revoke_projections(&mut self, owner: usize) {
-        self.projections.exposed_value_arrays.remove(&owner);
-        if let Some(slots) = self.projections.owners.remove(&owner) {
+        if !self.projections.exposed_value_arrays.is_empty() {
+            self.projections.exposed_value_arrays.remove(&owner);
+        }
+        if !self.projections.owners.is_empty()
+            && let Some(slots) = self.projections.owners.remove(&owner)
+        {
             for (target, grants) in slots.slots {
                 for (_, id) in grants {
                     self.projections.slots.remove(&id);

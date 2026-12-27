@@ -1491,8 +1491,14 @@ impl Heap {
         self.allocated = self.allocated.saturating_sub(total_size);
         self.stats.total_frees += 1;
 
-        self.callables.remove(&address);
-        self.owned_packets.remove(&address);
+        // Empty removal still computes a key hash. Check each independent
+        // receipt table, regardless of the retiring object's reported type.
+        if !self.callables.is_empty() {
+            self.callables.remove(&address);
+        }
+        if !self.owned_packets.is_empty() {
+            self.owned_packets.remove(&address);
+        }
         self.revoke_projections(address);
     }
 
