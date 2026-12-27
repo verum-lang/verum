@@ -125,6 +125,27 @@ took the early branch. The other 9,086,958 delegated the store and typed
 constructor to the standard handlers. These counts exclude failed probes
 and do not imply that every call or result allocation disappeared.
 
+### Passing a version to the cursor store
+
+At `69bda77a6` the successful arithmetic definition reaches its own
+`SetF` directly. The [cursor handler](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/iteration.rs)
+still publishes the definitions, charges the store and advances the PC.
+Only the value travels across this boundary. The store checks the owner,
+generation, write capability and layout again. A declined store delegates
+to the regular handler with the original operands. A failed constructor
+after a successful store cannot restart the cursor.
+
+A paired instrumented replay of the same scientific payload at `8ad39ca45`
+forced the ordinary field handler in one run and allowed forwarding in the
+other. The 9,086,958 writes eliminated exactly 18,173,916 relative reads
+(277,474,177 to 259,300,261 across the entry). Both paths performed
+27,775,940 absolute reads, 335,851,667 relative writes and 555,047,650
+logical steps. The additional reads and writes compared with the earlier
+experiment above include the checks and clearing of private array slots.
+Two independent uninstrumented replays per path, before changing the array
+lifetime, averaged 6,220 and 5,977 ms of entry CPU time. The count is
+reproducible on that payload. The time difference is a small sample.
+
 ### Application boundary
 
 A new process with a populated project cache took 7.809 s before and
@@ -141,9 +162,76 @@ Type checking took 8.139 s. VBC preparation took 3.470 s, including
 2.883 s applying lazy archive contents with types. All seven siblings
 contain theorem declarations, excluded by the [function-only prelude
 guard](../../crates/verum_types/src/infer/core/sibling_prelude.rs).
-The trace recorded zero prelude hits. It does not quantify potential
-savings. Reusing archive facts must preserve module-specific declarations,
-proof checking, import visibility and diagnostics.
+The trace recorded zero prelude hits. At `726c2111b` the guard also
+accepts specific theorem, constant and unit declarations. The first
+sibling prepares the imported names and six siblings reuse them. The
+consumer checks the registry and the injected import. Each file retains
+its own declarations, verification configuration and diagnostics.
+User mounts and unsupported declaration shapes still take the normal
+path. This reuse applies within one compilation. A source edit still
+invalidates the project cache.
+
+### Full release comparison
+
+The comparison from `46d09c2f4` to `8ad39ca45` includes all intervening
+changes. Both default arm64 macOS builds include the native backend and
+Studio. A fresh bake at the latter revision produced 587 modules and
+53,399 functions. The VBC archive matched the earlier one byte for byte.
+Relocation at `ff6748c89` borrows the linker's name indexes when merging
+function bodies. It still has to decode the required archive members
+and resolve ownership across waves.
+
+These measurements link the [replay tool](../../crates/verum_vbc/examples/measure_project_image.rs)
+against the VM from each full build. The two orders of execution are
+averaged. Each invocation runs in a new process on the same cached image
+as its counterpart. The timing is entry CPU only. Peak RSS covers the
+process, including loading. Other builds were active on the machine.
+
+| Input | Entry steps | CPU ms before | CPU ms after | RSS MiB before | RSS MiB after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Scientific | 555,047,650 | 6,887 | 6,043 | 300.5 | 198.9 |
+| 96 modules with calls | 381,361,166 | 3,366 | 744 | 43.5 | 44.3 |
+| 96 modules with inline arithmetic | 343,612,430 | 2,908 | 795 | 42.3 | 43.7 |
+
+The controls spend much more of their time on the supported scalar paths.
+In the scientific profile three straight-line cursor loops with complete
+caller bytecode account for 220,220,000 charged steps on successful
+iterations, including the observed producer path. The figure includes work
+already covered by smaller regions. It measures neither exclusive CPU time
+nor a projected speedup. Chaining any of these paths requires a recovery
+point after the cursor write and before the typed result construction.
+
+The corresponding packaged CLI measurements use eight source modules
+and the project manifest. Each run starts a new process. Fresh runs use a
+new home and project directory in each order. Five further launches use
+the populated cache. The harness requires `ProjectInterpreter` on the
+fresh directory, `ProjectCachedVbc` on reuse and identical output bytes
+throughout. It does not evict files from the OS cache.
+
+| Scientific input | Wall seconds | Process CPU seconds | Peak RSS MiB |
+| --- | ---: | ---: | ---: |
+| Previous, fresh mean | 15.806 | 14.229 | 1,652 |
+| Current, fresh mean | 10.481 | 8.963 | 1,327 |
+| Previous, cached median | 8.018 | 6.975 | 348 |
+| Current, cached median | 6.853 | 6.100 | 227 |
+
+Separate diagnostic runs with `VERUM_TRACE_PHASES=startup` and
+`VERUM_TRACE_LOADCOST=1` bypass the project cache. Report individual
+intervals rather than summing nested timers. Type checking took
+2,051 and 797 ms respectively. VBC preparation took 1,919 and 2,007 ms,
+including 760 and 765 ms decoding archive entries and additional owners.
+These samples do not establish a reduction in VBC preparation time.
+The unchanged project hit, a forced trace, a source edit and its repeat
+all produced the same payload when the edit added only a comment. The
+edit forced a miss and the repeat hit the newly published cache.
+
+Short-script controls remain important. A follow-up with six fresh
+directories per build and alternating order gave median wall times of
+505 and 468 ms for the minimal program and 4,189 and 3,327 ms for a
+packaged script with imports. For the latter, eight cached launches
+took 222 and 231 ms respectively, with 233 and 244 ms of process CPU.
+This small regression needs separate investigation. The scientific
+application speedup cannot be generalized to short scripts.
 
 ### Recovery after a committed prefix
 
@@ -478,11 +566,51 @@ by producer and size. No timing result uses the instrumented binary.
 | Variant shells | 240,345 | 9,453,728 |
 | Total | 410,486 | 53,812,216 |
 
-The first four rows cover 82% of the remaining increase. A final list
+The first four rows covered 82% of that increase. A final list
 owner and a value copy can have independent lifetimes even when the
 element drop plan is trivial. The next ownership proof must distinguish
 each backing transferred to a caller from each unobserved local. A source
 variable going out of scope alone cannot authorize either release.
+
+#### Frame-local numeric arrays
+
+At `8ad39ca45` a [bounded analysis](../../crates/verum_vbc/src/interpreter/transient/consumer/lists.rs)
+follows the producer and its single binding through ordinary continuation
+edges. It checks the array shape, call operands and address observations.
+At most eight candidates from one frame are tracked. A matching typed drop
+records the consumption of the binding. The original temporary can still
+be read at that point. Only a [checked frame departure](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/memory_collections/growth/locals.rs)
+can clear it and retire both allocations. This requires matching live slot
+and allocation identities, a consumed binding, no projections, no returned
+address and a final scan of at most 1,024 scalar elements. Interruptions
+invalidate the pending observations. Escaped and ambiguous objects retain
+their existing lifetime.
+
+On the same second invocation this discharged 41,016 pairs of allocations,
+each comprising a 48-byte header and a 536-byte backing. The reduction of
+23,953,344 bytes reconciles with the following separate producer census.
+
+| Still registered after the next entry | Additional objects | Additional bytes |
+| --- | ---: | ---: |
+| Typed list copies and backing storage | 42,032 | 12,273,344 |
+| Variant shells | 240,345 | 9,453,728 |
+| Replacement buffers | 10,000 | 5,360,000 |
+| Initial buffers | 13,039 | 1,665,976 |
+| Initial headers | 23,038 | 1,105,824 |
+| Total | 328,454 | 29,858,872 |
+
+This census matches the live counters after both entries. Reachability
+from guest and host roots is still unknown. In particular, a numeric array
+copied into a record can outlive the frame that constructed it. Its owner
+needs a transfer proof and a physical layout even when semantic element
+cleanup is empty.
+
+Six successive calls in the same release VM left 29,867,237, 59,726,109,
+89,584,981, 119,443,853, 149,302,725 and 179,161,597 bytes registered.
+The constant increment is evidence of linear growth on this interval.
+An independent ownership audit traced 21,016 array copies into 10,508
+records. At each observed owner drop an additional register still held
+the owner address. The audit granted no additional child retirements.
 
 Define two independent obligations for every creation and every exit.
 
