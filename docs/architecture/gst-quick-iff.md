@@ -1,0 +1,412 @@
+# GST partial events and the quick check
+
+GST asks when a fast check is equivalent to validity of an event. The
+[list proof](../../crates/verum_source_proof/tests/gst_quick/quick_iff.vr)
+answers that question for canonical lists under explicit local laws.
+The [owner proof](../../crates/verum_source_proof/tests/gst_anchor/segmented_iff.vr)
+relates a check on each merged slot to a global decision policy.
+[Coverage](../../crates/verum_source_proof/tests/gst_partition/partition_iff.vr)
+then lets us quantify over the local slots of each segment. Applying these
+results together requires identifying the lists, slots and segment
+predicates for the same event.
+
+## Reference
+
+The reference is GST revision
+`ec4632b6b9ffa040183ab80e29060126b60b0c4790ccc87db40d2cf51fef480b`.
+The two Lean files have identical bytes at
+`f149e5eedb4a606500a895b24fdf99e83b021effbc163e0962b5133447c02481` and
+`8181b98ee035aa449d89b62548a47250b2415b5aa02695fed0545ffca06fb6f3`.
+
+| File in GST | SHA-256 |
+| --- | --- |
+| `examples/partial-event/PartialEvent.lean` | `af945e23032dbfd611574fcdd98c9983e385876580c98a2d5cf7ded60ab0da8c` |
+| `examples/partial-event/Exact.lean` | `ffa404a2b87e54cd70c82468c69f9a7000ffab7319a8f2bf6ac13df19c7334b3` |
+| `examples/partial-event/fixture.json` | `5f5260eca8db1be23102dc63c464e500dd1e978a12568b329ae5781cc257b2e4` |
+| `tests/test_partial_event.py` | `c4b22f115708798291d1d9733f950f8efea3dcde645f02d93c600ffba60a6aab` |
+| `tools/check_partial_event.py` | `5d811043c18e5e2a118dd3de2f1f7919617b22475c9fb1cc0e615c0ed0ad9440` |
+
+The Verum tests use their own source fixtures. To check the original GST
+theorems separately, set `GST_ROOT` to the local GST repository with this
+commit. Read both files from the commit in order. `Exact.lean` uses the
+definitions in `PartialEvent.lean` in the same Lean input.
+
+```sh
+(
+  set -eu
+  rev=ec4632b6b9ffa040183ab80e29060126b60b0c4790ccc87db40d2cf51fef480b
+  lean="${GST_LEAN_BIN:-$(ELAN_TOOLCHAIN=leanprover/lean4:v4.35.0 elan which lean)}"
+  "$lean" --version | grep -F "4.35.0,"
+  law="$(git -C "$GST_ROOT" show "${rev}:examples/partial-event/PartialEvent.lean")"
+  exact="$(git -C "$GST_ROOT" show "${rev}:examples/partial-event/Exact.lean")"
+  printf '%s\n%s\n' "$law" "$exact" | "$lean" -DwarningAsError=true -j1 --stdin
+)
+```
+
+The expected axiom reports include `GST.PartialEvent.quickIff`, `accept`
+and `reject`, each with no axioms. This run checks the original Lean
+statements. The independent replay below checks Verum certificates.
+
+## List theorem
+
+Fix a candidate list `ps`, retained IDs `ids`, a key and a lower bound
+`lo`. GST uses natural IDs, `lo = 0`, and successor for the next bound.
+Write `kept(i)` for membership of an ID in the retained list and `fits(p)`
+for compatibility at this event. The two clauses of `Exact` are
+
+```text
+(∀ p ∈ ps, (∃ j ∈ ids, j = key(p)) ↔ fits(p))
+∧ (∀ i ∈ ids, ∃ q ∈ ps, key(q) = i).
+```
+
+The first clause permits a separate witness for each compatible candidate.
+The second rules out invented IDs. Membership alone cannot detect
+permutations or multiplicity. For example, [0, 1] and [1, 0] have the
+same members, as do [0] and [0, 0]. Both input lists must pass their own
+order check.
+
+[check_exact](../../crates/verum_source_proof/tests/gst_quick/check_exact.vr)
+proves `wanted(ps) = ids ↔ Exact` for arbitrary lengths. The proof uses
+these steps.
+
+1. Apply `strict_order` to candidates with their keys, and to IDs with
+   the identity key. The tail after a head with key `i` starts at
+   `next(i)`. The local bound rules and induction imply that this lower
+   bound holds for **every** tail member. Transitivity, `i ≤ next(i)`
+   and the impossibility of `next(i) ≤ i` give strict asymmetry.
+2. [exact_for_sorted](../../crates/verum_source_proof/tests/gst_unique_ids/exact_for_sorted.vr)
+   derives uniqueness on the candidate list and uses it to transport
+   compatibility between witnesses with the same key. Thus `Exact` is
+   equivalent to membership of an ID exactly when some compatible candidate
+   has that ID.
+3. The empty, keep and drop equations of `wanted` yield the same membership
+   characterization by induction. Replacing `ids` by `wanted(ps)` proves
+   the forward implication.
+4. In the reverse direction `wanted_increasing` gives the order of the
+   computed IDs. The two membership implications now let
+   `ordered_extensional` identify them with the submitted ordered list.
+
+The [quick_iff](../../crates/verum_source_proof/tests/gst_quick/quick_iff.vr)
+root takes the Boolean conjunction of the two order checks equal to the
+true bit. It derives both premises for `check_exact`. For candidates the
+proof needs only `bound` and `suffix` to extract consequences of successful
+ordering. For IDs it also uses `id_base` and `build` to construct an order
+proof for the computed list. A candidate order check that always fails
+would satisfy the two extraction laws vacuously. Applying the root requires
+an actual proof of canonicality. Relating this premise to GST requires
+the recursive order tests on the two inputs at lower bound zero.
+
+Options use a presence bit and a payload. For a false bit the payload is
+arbitrary. GST's `Event.observed` projects a present observation once.
+The Verum statement takes the original output as `observation` and applies
+the same `project` to it and to each candidate output.
+
+| Source expression | Verum interpretation |
+| --- | --- |
+| `Compatible` | `seen = yes → project(positions, out(p)) = project(positions, observation)` |
+| `Permitted` | `active = yes → seen = yes ∧ (∃ p ∈ ps, fits(p)) ∧ (∀ p ∈ ps, fits(p) → out(p) = decision)` |
+| Field-only rule | `field_only = yes → active = no` |
+| `Valid` | `Exact ∧ (Permitted ∧ field-only rule)` |
+
+Thus an absent observation makes every candidate compatible and precludes a
+confirmed output. An empty set of survivors cannot confirm by vacuous
+unanimity. Agreement concerns complete outputs even when eligibility depends
+on just a projection. A field-only event precludes a full decision even if
+all candidates agree.
+
+Let `A` be `wanted(ps) = ids`, `E` be `Exact`, and `S` be the conjunction
+of `Permitted` and the field-only rule. `D(P)` models a decision with a bit
+`read` and an eliminator. Its branches provide a proof of `P` together with
+the true tag, or a refutation of `P` together with the false tag.
+The result includes witnesses of both decision types and a law for
+**every** pair of decisions.
+
+```text
+(∃ d₀ ∈ D(A), ∃ g₀ ∈ D(S),
+  ∀ d ∈ D(A), ∀ g ∈ D(S),
+    (join(read(A,d), read(S,g)) = yes) ↔ (E ∧ S)).
+```
+
+Equality on ID lists supplies the first decision.
+[decide_rows](../../crates/verum_source_proof/tests/gst_quick/decide_rows.vr)
+builds existential and universal decisions by induction from pointwise
+decisions. [guard_decision](../../crates/verum_source_proof/tests/gst_quick/guard_decision.vr)
+uses these for existence and agreement, with separate checks for observation
+and field-only status. The root derives the pointwise compatibility decision
+from projection equality and the observation bit. The two Boolean equations
+for `join`, bit elimination and the distinct tags justify splitting and
+rebuilding the conjunction.
+
+## Why a single required slot suffices
+
+The [reducer](../../scripts/gst/reduction/README.md) merges the two ID
+lists. A retained ID with no candidate gets its own slot. For the entire
+merged domain let `K(i)` mean retained, `S(i)` mean present and compatible,
+and `F(i)` mean full output agreement. The domain has an anchor `a` satisfying
+
+```text
+(∃ i, K(i)) → K(a).
+```
+
+[Event::plan](../../scripts/gst/reduction/src/lib.rs) selects the first
+retained slot if there is one. Otherwise it takes slot zero. If both
+lists are empty, a sentinel with no owner keeps the domain inhabited.
+In the empty-retention case the displayed implication holds vacuously.
+It never establishes that an owner survives.
+
+Under `∀ i, K(i) ↔ S(i)`, [anchor_iff](../../crates/verum_source_proof/tests/gst_anchor/anchor_iff.vr)
+proves `(∃ i, S(i)) ↔ S(a)`. Transfer any witness to `K`, apply the
+selection condition and transfer back at the anchor. Conversely, the
+anchor itself supplies a witness. Without the selection condition,
+two slots with only the second retained and surviving would refute the
+forward implication at the first slot.
+
+The [encoder](../../scripts/gst/reduction/src/encode.rs) marks just the
+anchor as required, using its local index in the segment that contains it.
+The proposition corresponding to all slot checks is
+
+```text
+∀ i, (K(i) ↔ S(i)) ∧
+     (active = yes → seen = yes ∧ field_only = no ∧
+       (i = a → S(i)) ∧ (S(i) → F(i))).
+```
+
+The statement of `segmented_iff` equates this to the conjunction of
+
+- `∀ i, K(i) ↔ S(i)`,
+- `active = yes → seen = yes ∧ (∃ i, S(i)) ∧ (∀ i, S(i) → F(i))`,
+- `field_only = yes → active = no`.
+
+The forward implication reads the required test at the anchor and keeps
+full agreement quantified over all owners. The reverse implication uses
+`anchor_iff` to supply the local witness and transports it along the slot
+equality. Bit elimination justifies exchanging the field and decision
+conditions. The domain here spans **all** segments. Choosing a separate
+anchor per segment would impose a stronger and generally false condition.
+
+## Relating slots to the two lists
+
+Let `row(o)` be the candidate at global slot `o`, when present. For real
+slots the intended correspondence is
+
+```text
+K(o) ↔ id(o) ∈ ids
+S(o) ↔ ∃ p ∈ ps, key(p) = id(o) ∧ fits(p)
+S(o) → (F(o) ↔ out(row(o)) = decision)      when active = yes.
+```
+
+To move from `Exact` to the first conjunct of the global policy, use the
+second clause of `Exact` to obtain a candidate for a retained ID. The
+first clause then gives compatibility. Conversely a compatible candidate
+supplies a retained witness. For the reverse implication, every candidate
+and every retained ID needs a slot. At a retained candidate's slot the
+survivor witness may initially be a different candidate with the same key.
+Uniqueness from candidate ordering identifies them. It also transports
+full output equality back to **each** compatible candidate. An invented
+retained ID therefore has `K` true and `S` false. On the empty sentinel
+both are false and there is no ID or candidate to transport.
+
+These are the obligations for the merge. They explain why equality of
+outputs alone cannot identify owners and why membership equivalence
+without a link to candidate keys cannot establish `Permitted`.
+
+## From global rows to local judgments
+
+Let `P(o)` be the entire slot proposition in `segmented_iff`, including
+the test against the **global** anchor. For segment type `J`, local slot
+types `Kj(j)` and map `owner(j,k)`, `partition_iff` proves
+
+```text
+(∀ o, ∃ j : J, ∃ k : Kj(j), owner(j,k) = o)
+  → ((∀ o, P(o)) ↔ (∀ j, ∀ k : Kj(j), P(owner(j,k)))).
+```
+
+The forward direction specializes at the mapped slot. The reverse direction
+transports a local proof along the supplied equality. This works for
+overlapping blocks. It gives no count, disjointness or guarantee that a
+host-generated collection of intervals covers a particular input.
+The [partition test](../../crates/verum_source_proof/tests/gst_partition.rs)
+also supplies a concrete coverage term for blocks of widths two and one.
+Repeating a witness, changing blocks and shifting an in-range local index
+are separate negative controls.
+
+In the [finite reduction](../../scripts/gst/reduction/src/lib.rs), the
+intended global slot is `bounds[j].slots.start + k`, with
+`0 ≤ k < bounds[j].slots.len()`. A slot number need not equal its numeric
+ID. It is the index in the merged union. The producer needs to preserve
+the segment-specific owner type and show that its finite predicate at
+`k` expresses `P` at that global slot. A checked false instance at one
+local slot refutes the universal claim by specialization. Failure to
+type-check a proposed universal proof supplies no such instance.
+
+## One term over all segment carriers
+
+[`Plan::compose`](../../scripts/gst/reduction/src/compose.rs) replays a
+manifest against the plan and builds a distinct native judgment. Let
+`U` be the disjoint sum with one constructor `Cj : Owner_j → U` for
+each segment. The nominal name of `U` includes the manifest digest.
+The dispatch function `F` has defining branches
+`F(Cj(k)) = predicate_j(k)`, where each predicate is the unreduced
+contract in the corresponding segment statement.
+
+| Result of replay | Additional native claim | Evidence |
+| --- | --- | --- |
+| All segments valid | `∀ u : U, F(u) = true` | Eliminate the sum and use the checked universal proofs as cases. |
+| A segment refuted | `F(Cj(k)) = false` | Use the checked false instance for the first reported pair `(j,k)`. |
+
+Both statements include all predicate branches. In the negative case
+the proof needs only one local witness, even though the replay checks
+every segment. A successful call can therefore return an invalid event
+with an accepted certificate of falsity. Inspect `checked().verdict()`,
+`judgment()` and `native()` together. The joint term has its own admission
+budget and can exceed it even if every individual segment fits.
+
+The sum provides exactly one tag per submitted block. Its induction
+principle gives coverage of **that sum** directly. Identifying the sum
+with the complete merged ID domain is a separate step. The assembled
+term does not specialize `partition_iff`, `segmented_iff` or `quick_iff`
+at a GST event. The Rust interface binds the event and segment metadata.
+
+## Reproduce and check the boundaries
+
+From the Verum root on Unix, export `CARGO_TARGET_DIR` as an absolute
+private build directory. Use an executable temporary filesystem for the
+worker copies. The commands below share a shell and a reviewed checkout.
+
+```sh
+test -n "$CARGO_TARGET_DIR" || exit 2
+cargo build --locked -p verum_source_proof --bin verum-source-replay
+cargo build --locked -p verum_proof --features process --bin verum-proof
+export VERUM_NATIVE_WORKER="$CARGO_TARGET_DIR/debug/verum-proof"
+cargo test --locked -p verum_source_proof --test gst_quick --test gst_anchor \
+  --test gst_partition -- --test-threads=1
+```
+
+The [quick test](../../crates/verum_source_proof/tests/gst_quick.rs) checks
+16 modules. The anchor and segmented proofs form a separate two-module
+graph. These tests compare the imported declarations, edges and entire Pi types
+against [independent list statements](../../crates/verum_source_proof/tests/gst_quick/statement.rs),
+[dependency statements](../../crates/verum_source_proof/tests/gst_quick/dependencies.rs)
+and [owner statements](../../crates/verum_source_proof/tests/gst_anchor.rs).
+They require a bound module receipt and native acceptance of each node.
+The partition test checks a standalone source theorem and a native
+application to the two concrete blocks.
+Source mutations change witness scope, order, presence, nonemptiness,
+unanimity, the second decision, and the anchor premise. Separate native
+controls keep the proof term fixed while replacing both copies of its type.
+
+Build the [Lean reference checker](../../verification/external/lean/README.md)
+with its pinned toolchain and replay the general proofs.
+
+```sh
+(cd verification/external/lean && LEAN_NUM_THREADS=1 lake build verum_replay_checker)
+export VERUM_LEAN_REPLAY="$PWD/verification/external/lean/.lake/build/bin/verum_replay_checker"
+python3 -B scripts/gst/check_transfers.py "$CARGO_TARGET_DIR" "$VERUM_LEAN_REPLAY"
+```
+
+The required verdicts are acceptance of each original and `TypeMismatch`
+on its changed claim. Process failure, resource exhaustion or unsupported
+syntax leave the goal open. This checks the exported terms. Equivalence to
+Lean's source definitions remains a separate translation obligation.
+
+### Concrete finite judgments
+
+For local reproduction, record the SHA-256 digests of the two workers
+just built. A deployment needs independently trusted release digests.
+
+```sh
+export VERUM_SOURCE_REPLAY="$CARGO_TARGET_DIR/debug/verum-source-replay"
+export VERUM_SOURCE_SHA256="$(shasum -a 256 "$VERUM_SOURCE_REPLAY" | cut -d ' ' -f1)"
+export VERUM_NATIVE_SHA256="$(shasum -a 256 "$VERUM_NATIVE_WORKER" | cut -d ' ' -f1)"
+manifest=scripts/gst/reduction/Cargo.toml
+cargo test --locked --manifest-path "$manifest" --test gst_reduction -- --test-threads=1
+cargo test --locked --manifest-path "$manifest" --test lean_segments \
+  -- --ignored --test-threads=1 --nocapture
+```
+
+The [segment replay](../../scripts/gst/reduction/tests/lean_segments.rs)
+uses `Case::plan` and `Plan::evidence` on the three pinned inputs in the
+[reduction guide](../../scripts/gst/reduction/README.md). Each has 256
+candidates with the same output, an observation, a field-only projection
+and no decision. The retained names start in reverse order. The frontend
+interns the IDs and enumerates retained IDs in increasing numeric order
+before the canonical check.
+
+| Retained names | Half-open slot ranges | Universal proofs | Concrete false instances |
+| --- | --- | --- | --- |
+| All 256 | [0,96), [96,192), [192,256) | 3 | None |
+| Omit 117 | [0,96), [96,192), [192,256) | 2 | Segment 1, local 21 |
+| Omit 117 and add an unknown name | [0,96), [96,192), [192,257) | 1 | Segment 1, local 21 and segment 2, local 64 |
+
+Segment and local indices start at zero. Here the two offending IDs are
+117 and 256. Each row binds the exact JSON and interned event. Each segment
+binds the three index intervals, generated source, full statement and
+judgment. The [target reconstruction](../../scripts/gst/reduction/src/judgment.rs)
+checks the finite predicate independently of source elaboration. The
+[reference path](../../scripts/gst/reduction/src/reference.rs) sorts the
+union of IDs, uses ranks in both inputs to check the three ranges and
+rebuilds the columns from the event. It uses source hashes and declaration
+offsets to identify nominal types. These checks still depend on the
+interned input and on Rust code outside the proof kernel.
+The [worker adapter](../../scripts/gst/reduction/src/workers.rs)
+requires native acceptance of the selected judgment in both cases.
+For a refuted segment it selects the separate proof of `valid(k) = false`.
+Lean receives that proof or the universal proof, then the same term with
+only the final Boolean endpoint reversed.
+
+The same test then runs `Plan::compose` for each event. It compares all
+dispatch branches and the selected proof terms with their local
+fingerprints. It reconstructs the whole conclusion from the reviewed
+positions. Each sum has an opposite-endpoint control. For both refuted
+events two further controls move the witness from ID 117 to ID 118
+(same block, next local index) and ID 21 (previous block, same index).
+These positions are retained correctly. Across the local and combined
+judgments the expected Lean verdicts are 12 acceptances and 16
+`TypeMismatch` rejections.
+
+In the last event both 117 and 256 fail. The two claims of falsity
+can reduce to the same equality. The test checks syntactic identity of
+the requested position separately. A type checker accepting a true
+refutation does not establish that the position was the first reported
+one. The [other reducer tests](../../scripts/gst/reduction/tests/gst_reduction.rs)
+cover decisions, missing observations, sparse IDs and manifest tampering.
+
+For the verifier digests recorded in the reduction guide, the
+[`compose` command](../../scripts/gst/reduction/examples/partial_event.rs)
+produced the following closed native judgments. The hash covers the exact
+stdout bytes without a trailing newline. A different verifier pair
+changes the manifest digest and hence the nominal sum type.
+
+| Input | Bytes | SHA-256 of the judgment |
+| --- | ---: | --- |
+| All | 842025 | `5f494a57bf23dba3b9d131d88cb9b06ef9fb70e919cd8bd8e3cabf95ffd4df45` |
+| Omit 117 | 402707 | `13f230bbf2999aa9343e2fde979d4afcac16718aa56c30c634efdb271154e26f` |
+| Omit 117 and add an unknown name | 404003 | `15efd0483b98e13ce829c4c542dfe423ebc85a847dd24317aba6e46787e9624e` |
+
+## Remaining specialization work
+
+1. Instantiate the list, membership and order interfaces together on native
+   data. The [order tests](../../crates/verum_source_proof/tests/gst_bounds.rs)
+   isolate the successor and tail arguments. The composed root still
+   quantifies over the local laws. Prove the recursive equations for the
+   concrete filter and Boolean checks at the same event.
+2. Instantiate options, Booleans and decisions. Prove the tag and payload
+   interpretation, equality of complete lists, and `project` by mapping
+   positions to optional coordinates. A missing coordinate must remain
+   distinct from every atom. Include absent observations and empty outputs.
+3. Relate owner slots to candidate witnesses and retained IDs in both
+   directions, using uniqueness and the complete union of keys. Prove
+   preservation of all inputs by interning, retained-ID ordering, merging
+   and segment partitioning, including unknown IDs and the sentinel.
+4. Connect generated slot expressions and their finite certificates to the
+   predicates above. Prove that decoding, projection columns, padding for
+   full outputs, local indices, segment boundaries and the final receipt
+   preserve the exact event. A checked finite instance alone gives no
+   generic correctness theorem for the Rust producer.
+
+The [JSON frontend](../../scripts/gst/reduction/src/case.rs) accepts one
+non-service case within the reducer's bounds. A typed `Event` permits a
+wider range of inputs, including empty lists and missing coordinates.
+Neither route checks forecast provenance, authenticates observations,
+or covers the per-coordinate query and answer rules of GST's
+`Answer.lean`. Resource limits bound each finite replay separately.

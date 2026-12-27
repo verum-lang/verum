@@ -1,0 +1,235 @@
+# Checking a partial event in bounded segments
+
+The standalone Unix crate checks one event against the definitions in
+GST `f149e5ee`, `examples/partial-event/PartialEvent.lean` and
+`Exact.lean`. It uses `verum-source-finite/1` and the intensional
+`verum-native/1` checker. It does not modify either verifier.
+
+## Reproduce the wide case
+
+From the Verum checkout, use an absolute, private `CARGO_TARGET_DIR` and
+an executable temporary filesystem. The following commands qualify a
+fresh local pair from the same reviewed source tree. In a deployment,
+supply the two expected SHA-256 values from a trusted release independently
+of the executable paths, event and replay manifest.
+
+```sh
+test -n "$CARGO_TARGET_DIR" || exit 2
+cargo build --locked -p verum_source_proof --bin verum-source-replay
+cargo build --locked -p verum_proof --features process --bin verum-proof
+export VERUM_SOURCE_REPLAY="$CARGO_TARGET_DIR/debug/verum-source-replay"
+export VERUM_NATIVE_WORKER="$CARGO_TARGET_DIR/debug/verum-proof"
+export VERUM_SOURCE_SHA256="$(shasum -a 256 "$VERUM_SOURCE_REPLAY" | cut -d ' ' -f1)"
+export VERUM_NATIVE_SHA256="$(shasum -a 256 "$VERUM_NATIVE_WORKER" | cut -d ' ' -f1)"
+manifest=scripts/gst/reduction/Cargo.toml
+cargo test --locked --manifest-path "$manifest" --test gst_reduction -- --test-threads=1
+cargo build --locked --manifest-path "$manifest" --example partial_event
+exe="$CARGO_TARGET_DIR/debug/examples/partial_event"
+cases="$(mktemp -d)"
+```
+
+The generator reproduces `tests/test_partial_event.py`'s
+`test_wide_same_value_does_not_erase_owners` applied to the final case
+of GST's `examples/partial-event/fixture.json`. No GST checkout is needed.
+All 256 owners emit the same atom. The original retained list runs in
+reverse order. The second input removes owner 117. The third also adds
+the unknown ID, which receives label 256.
+
+```sh
+python3 -B - "$cases" <<'PY'
+import json, pathlib, sys
+ids = [f"owner-{i}" for i in range(256)]
+case = dict(id="coordinate", history="h", source="s", field="entry.name",
+            projection=[0], candidates=[dict(id=i, output=["v"]) for i in ids],
+            observation=["v"], retained=ids[::-1], decision=None)
+for name in ("all", "missing", "extra"):
+    if name == "missing":
+        case["retained"].remove("owner-117")
+    if name == "extra":
+        case["retained"].append("unknown")
+    data = json.dumps(case, sort_keys=True, separators=(",", ":")).encode()
+    (pathlib.Path(sys.argv[1]) / (name + ".json")).write_bytes(data)
+PY
+for name in all missing extra
+do
+    expected=1
+    if test "$name" = all
+    then
+        expected=0
+    fi
+    input="$cases/$name.json"
+    proof="$cases/$name.manifest"
+    status=0
+    "$exe" review < "$input" > "$proof" || status=$?
+    test "$status" = "$expected" || exit 2
+    status=0
+    "$exe" replay "$proof" < "$input" > "$proof.repeat" || status=$?
+    test "$status" = "$expected" || exit 2
+    cmp "$proof" "$proof.repeat" || exit 2
+    status=0
+    "$exe" compose "$proof" < "$input" > "$cases/$name.judgment" || status=$?
+    test "$status" = "$expected" || exit 2
+    test -s "$cases/$name.judgment" || exit 2
+done
+```
+
+| Input | SHA-256 of exact JSON bytes without final LF | Exit | Refuted IDs by segment |
+| --- | --- | --- | --- |
+| all | `398e9121683273ddb6d26694bff0b43be3259c196d6e05c753797e83fdf7f89a` | 0 | none |
+| missing | `b5991767034711a42ea71df21e169e9772465b29e4a4b291dc8b7b67ea30d6ac` | 1 | 117 |
+| extra | `acd12f28eeb2d33877ee5b7a331c7b5bc0a5142fa6642f7e074403ca52566927` | 1 | 117, 256 |
+
+The original interned event has SHA-256
+`ca47642e32e3936f91d168bba1e6af4a1dcfa4c190da3f23b08491ebee647d7f`.
+The three slot intervals start at 0, 96 and 192. Their last exclusive
+endpoint is 256, 256 or 257 respectively. ID 117 is local constructor
+21 in the second segment and ID 256 is constructor 64 in the third.
+A missing segment, a changed input byte or a mismatched verifier gives
+exit 2, with no verdict. A manifest records one witness per refuted
+segment. It need not enumerate every violation inside that segment.
+
+The reference replay used GST `8181b98ee035aa449d89b62548a47250b2415b5aa02695fed0545ffca06fb6f3`.
+The three events yielded 3, 2 and 1 accepted universal judgments and
+0, 1 and 2 accepted concrete false instances respectively. The `extra`
+input consumed the following half-open ranges.
+
+| Segment | Slot indices | Candidate indices | Retained indices | Counterexample |
+| --- | --- | --- | --- | --- |
+| 0 | [0, 96) | [0, 96) | [0, 96) | none |
+| 1 | [96, 192) | [96, 192) | [96, 191) | 21 |
+| 2 | [192, 257) | [192, 256) | [191, 256) | 64 |
+
+| GST reference file | SHA-256 |
+| --- | --- |
+| `examples/partial-event/PartialEvent.lean` | `af945e23032dbfd611574fcdd98c9983e385876580c98a2d5cf7ded60ab0da8c` |
+| `examples/partial-event/Exact.lean` | `ffa404a2b87e54cd70c82468c69f9a7000ffab7319a8f2bf6ac13df19c7334b3` |
+| `examples/partial-event/fixture.json` | `5f5260eca8db1be23102dc63c464e500dd1e978a12568b329ae5781cc257b2e4` |
+| `tests/test_partial_event.py` | `c4b22f115708798291d1d9733f950f8efea3dcde645f02d93c600ffba60a6aab` |
+| `tools/check_partial_event.py` | `5d811043c18e5e2a118dd3de2f1f7919617b22475c9fb1cc0e615c0ed0ad9440` |
+
+## Statement and trust boundary
+
+`Case::parse` reads one non-service JSON case. The required keys are
+`id`, `history`, `source`, `projection`, `candidates`, `observation`,
+`retained` and `decision`. The optional `field` selects field-only scope.
+Outputs are nonempty arrays of strings. Observation and decision may
+be null. A field event uses projection `[0]` and one-coordinate candidate
+outputs and observation. Input names and atoms never become program text.
+The decoder assigns candidate IDs in input order followed by new retained
+IDs, rejects duplicates and enumerates retained IDs in canonical order.
+Atoms use a separate dictionary. History and source bind the input bytes
+without breaking ties. The lower-level `Event::plan` accepts interned
+unsigned 64-bit values directly, including sparse IDs, missing coordinates,
+empty lists and repeated positions. Both ID lists must be strictly increasing.
+
+The planner merges the entire ID union in order. Every slot owns either
+one candidate or no candidate, and at most one retained ID. For each slot
+the generated Verum function computes
+
+```text
+survives = present && (!observed || projected_coordinates_agree)
+exact    = kept == survives
+allowed  = !decided || (observed && !field_only
+           && (!required || survives) && (!survives || full_outputs_agree))
+valid    = exact && allowed
+```
+
+Each coordinate is a table of atom constructors, with a distinct gap
+constructor. Verum matches the selected value against the observation
+or decision constructor. Full comparisons include padding to the longest
+candidate or decision, so a proper prefix cannot pass. An unknown retained
+ID has no candidate and violates `exact`. For a decision the required
+slot is the first retained owner, or the first slot if none was retained.
+Under `exact`, a compatible candidate exists precisely when some ID was
+retained. Checking that single owner therefore suffices for existence.
+Every survivor must still agree with the entire decision. A synthetic
+empty slot preserves the existence test when both lists are empty.
+
+For each segment the consumer rebuilds the complete closed target from
+the tables independently of source elaboration. This includes the carrier
+identities and constructor counts, function body, lexical bindings, contract
+and quantified owner index. The positive judgment proves the predicate
+equals true for every owner. A rejected universal proof alone is
+insufficient. A negative segment requires a separate admitted judgment
+that the same predicate equals false at an in-range owner. Both kinds of
+evidence pass an independent native process. `Plan::request` exposes the
+source, and `Plan::evidence` exposes the report, judgment or counterexample
+and actual worker ceilings for a single segment.
+
+## One closed statement for the whole event
+
+`compose MANIFEST` rereads the event on stdin, recomputes the complete
+manifest and submits a new closed judgment to the native worker. It
+writes that judgment to stdout after acceptance. For a valid input,
+this proves that the dispatched predicate holds for every value of the
+disjoint sum of segment types. For an invalid input it proves falsity
+at the first reported pair of segment and local index. The sum still
+contains the predicates of all segments. A consumer must check the
+actual type against the expected event before interpreting the result.
+A proof of falsity at one position does not establish the first such
+position without checking the manifest and the earlier evidence.
+
+The frontend also reconstructs the boundaries, owners and tables a
+second way from the input. This catches disagreements between the
+implementations. The Rust decoder and the correspondence between
+input, statement and GST specification remain trust boundaries. See
+[the separate parametric proof](../../../docs/architecture/gst-quick-iff.md).
+The finite check does not authenticate forecasts or cover service responses
+or compiled execution.
+
+`Composition::shared_predicates()` returns zero for the three reference
+cases above. If a positive judgment would exceed the 1 MiB admission limit,
+the producer first checks that each dispatch predicate is structurally
+identical to the definition in its local proof. It then binds each predicate
+once in an outer `let` and uses typed references in both places. Only the
+proof term changes. The statement, claimed type and manifest stay fixed.
+The 256-owner test with an observation and a decision shares four predicates
+across four 64-slot blocks. Redirecting one reference to an adjacent block
+fails native checking.
+
+The producer selects the encoding before the single global admission.
+The same byte, node, depth and process limits apply. Exhaustion yields no
+global verdict, even when all individual segments passed. Sharing does
+not guarantee a bound on normalization time in another checker.
+
+To independently check the segment proofs and target mutations, build
+[the Lean checker](../../../verification/external/lean/README.md) and
+retain the worker paths and hashes above.
+
+```sh
+export VERUM_LEAN_REPLAY="$PWD/verification/external/lean/.lake/build/bin/verum_replay_checker"
+cargo test --locked --manifest-path "$manifest" --test lean_segments -- --include-ignored --test-threads=1
+```
+
+## Replay and limits
+
+The untrusted `verum-gst-partial-event/1` manifest binds raw case bytes
+(when supplied), the interned event, worker digests, both profiles, the
+linked elaborator and checker, and an ordered segment list. Each segment
+contains half-open slot, candidate and retained intervals, ordinal,
+endpoint IDs, SHA-256 values for the exact source, request, statement and
+judgment, and an explicit null or local counterexample index. Replay
+derives all boundaries and targets afresh and reruns both workers for each
+segment. Only a complete match yields `Checked`. No stored verdict, progress
+counter or selected witness authorizes acceptance.
+
+Each executable is copied into a private directory and matched against its
+configured digest before execution. The linked elaborator and native checker
+identities must match the reports. These reference values identify the
+qualified development pair. Executable hashes vary by platform and build.
+
+| Component | Digest |
+| --- | --- |
+| Source worker SHA-256 | `ae3fd4983e3a7b2488367bd431276a39a91579da400b22bd38f2d303e12d3b78` |
+| Native worker SHA-256 | `0c1c28414c9242119abd835d6b457adf521a791b8ab1976b845785f62b38738d` |
+| Elaborator SHA-256 | `92ff0990f146e2c7cd060cb14566950e9cb7b82013daade75ca574d69d7a43e2` |
+| Checker BLAKE3 | `53c3974f777420cffe589713fac26db4bf989c2329253b9a49088117f33d3869` |
+
+The CLI bounds each input at 8 MiB. The planner allows 1,048,576 atoms
+in total, 32 positions and 32 comparison columns. Count projected columns
+when observed and full-width columns when a decision exists. Each segment
+uses at most 96 slots and at most 128 slot-column cells, with at most
+1,024 segments. The standard worker policies apply separately to every
+call, including a 1 MiB native admission budget, 65,536 nodes, depth 128,
+3 CPU seconds and 5 seconds wall time. A budget failure, absent witness,
+interrupted process or unsupported request yields no mathematical result.
