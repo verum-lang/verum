@@ -156,23 +156,23 @@ public type GitRevision is
 
 // Dependency source: registry / path / git / heap (workspace).
 public type DependencySource is
-      Registry { registry_url: Maybe<Text> }
-    | Path     { rel_path: Text }
-    | Git      { url: Text, revision: GitRevision }
+      Registry { public registry_url: Maybe<Text> }
+    | Path     { public rel_path: Text }
+    | Git      { public url: Text, public revision: GitRevision }
     | Workspace;
 
 public type DependencySpec is {
     /// Version constraint. `Maybe.None` for non-registry sources where the
     /// version is implicit (path, git, workspace).
-    constraint: Maybe<SemVerConstraint>,
+    public constraint: Maybe<SemVerConstraint>,
     /// Where to fetch this dependency from.
-    source: DependencySource,
+    public source: DependencySource,
     /// Feature flags to activate on the dependency.
-    features: List<Text>,
+    public features: List<Text>,
     /// Whether this dependency is optional (gated by a feature flag).
-    optional: Bool,
+    public optional: Bool,
     /// Whether default features should be enabled.
-    default_features: Bool,
+    public default_features: Bool,
 };
 
 // =============================================================================
@@ -181,40 +181,40 @@ public type DependencySpec is {
 
 public type CogManifest is {
     /// `[cog]` table.
-    cog: CogIdentity,
+    public cog: CogIdentity,
     /// `[language]` — profile selection.
-    language: LanguageConfig,
+    public language: LanguageConfig,
     /// `[dependencies]` — { name → spec }.
-    dependencies: Map<Text, DependencySpec>,
+    public dependencies: Map<Text, DependencySpec>,
     /// `[dev-dependencies]`.
-    dev_dependencies: Map<Text, DependencySpec>,
+    public dev_dependencies: Map<Text, DependencySpec>,
     /// `[build-dependencies]`.
-    build_dependencies: Map<Text, DependencySpec>,
+    public build_dependencies: Map<Text, DependencySpec>,
     /// `[features]` — { feature → implied features }.
-    features: Map<Text, List<Text>>,
+    public features: Map<Text, List<Text>>,
     /// `[default-features]` — features enabled by default.
-    default_features: List<Text>,
+    public default_features: List<Text>,
     /// Free-form custom metadata under `[meta]` for tools to attach
     /// vendor-specific data.
-    meta: ConfigValue,
+    public meta: ConfigValue,
 };
 
 public type CogIdentity is {
-    name: CogName,
-    version: SemVer,
-    authors: List<Text>,
-    description: Maybe<Text>,
-    license: Maybe<Text>,            // SPDX expression
-    repository: Maybe<Text>,
-    homepage: Maybe<Text>,
-    documentation: Maybe<Text>,
-    keywords: List<Text>,
-    categories: List<Text>,
-    edition: Text,                   // e.g. "2025"
+    public name: CogName,
+    public version: SemVer,
+    public authors: List<Text>,
+    public description: Maybe<Text>,
+    public license: Maybe<Text>,            // SPDX expression
+    public repository: Maybe<Text>,
+    public homepage: Maybe<Text>,
+    public documentation: Maybe<Text>,
+    public keywords: List<Text>,
+    public categories: List<Text>,
+    public edition: Text,                   // e.g. "2025"
 };
 
 public type LanguageConfig is {
-    profile: LanguageProfile,
+    public profile: LanguageProfile,
 };
 
 // =============================================================================
@@ -224,7 +224,7 @@ public type LanguageConfig is {
 public type ManifestError is
       InvalidToml(Text)
     | MissingField(Text)
-    | TypeMismatch { field: Text, expected: Text, found: Text }
+    | TypeMismatch { public field: Text, public expected: Text, public found: Text }
     | InvalidName(Text)
     | InvalidVersion(Text)
     | InvalidConstraint(Text)
