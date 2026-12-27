@@ -48,17 +48,17 @@ mount core.runtime.cbgr.{
 fn test_shim_allocate_nonzero_and_deallocate() {
     // Through `core.runtime.cbgr`, not `core.intrinsics.runtime.cbgr`:
     // a dead re-export would yield the default-zero stub here.
-    let p = cbgr_allocate(64, 8);
+    let p = unsafe { cbgr_allocate(64, 8) };
     assert(p != 0, "core.runtime.cbgr.cbgr_allocate resolved to a dead stub");
-    cbgr_deallocate(p);
+    unsafe { cbgr_deallocate(p); }
 }
 
 @test
 fn test_shim_realloc_resolves() {
-    let p = cbgr_allocate(8, 8);
-    let q = cbgr_realloc(p, 32);
+    let p = unsafe { cbgr_allocate(8, 8) };
+    let q = unsafe { cbgr_realloc(p, 32) };
     assert(q != 0, "core.runtime.cbgr.cbgr_realloc resolved to a dead stub");
-    cbgr_deallocate(q);
+    unsafe { cbgr_deallocate(q); }
 }
 
 // =============================================================================
@@ -119,10 +119,10 @@ fn test_invalidate_live_allocation_then_free() {
     // Invalidate bumps the allocation's generation (revoking existing
     // ThinRefs); the allocation itself stays owned and must still be
     // freeable without fault.
-    let p = cbgr_allocate(16, 8);
+    let p = unsafe { cbgr_allocate(16, 8) };
     assert(p != 0);
     unsafe { cbgr_invalidate(p); }
-    cbgr_deallocate(p);
+    unsafe { cbgr_deallocate(p); }
     assert(true);
 }
 
@@ -131,12 +131,12 @@ fn test_invalidate_is_per_allocation() {
     // Revoking allocation A must not disturb allocation B — pins the
     // isolation between allocation headers (a shared-state defect
     // here would poison every sibling reference on any scope exit).
-    let a = cbgr_allocate(16, 8);
-    let b = cbgr_allocate(16, 8);
+    let a = unsafe { cbgr_allocate(16, 8) };
+    let b = unsafe { cbgr_allocate(16, 8) };
     unsafe { cbgr_invalidate(a); }
     // B is untouched: still a live allocation, freeable.
-    cbgr_deallocate(b);
-    cbgr_deallocate(a);
+    unsafe { cbgr_deallocate(b); }
+    unsafe { cbgr_deallocate(a); }
     assert(true);
 }
 

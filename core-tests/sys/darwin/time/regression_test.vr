@@ -11,7 +11,9 @@ mount core.sys.darwin.time.{
     CLOCK_PROCESS_CPUTIME,
     CLOCK_THREAD_CPUTIME,
     DarwinDuration, DarwinInstant,
+    monotonic_nanos as darwin_time_monotonic_nanos,
 };
+mount core.sys.darwin.mach.{monotonic_nanos as darwin_mach_monotonic_nanos};
 
 // =============================================================================
 // REGRESSION 1: CLOCK_MONOTONIC = 6 on Darwin, NOT Linux's 1.
@@ -52,8 +54,8 @@ extern {
 @test
 fn mach_clock_uses_host_timebase() {
     let start = unsafe { clock_gettime_nsec_np(8_i32) };
-    let sample = core.sys.darwin.time.monotonic_nanos();
-    let mach_sample = core.sys.darwin.mach.monotonic_nanos();
+    let sample = darwin_time_monotonic_nanos();
+    let mach_sample = darwin_mach_monotonic_nanos();
     let stop = unsafe { clock_gettime_nsec_np(8_i32) };
     assert(start <= sample && sample <= mach_sample && mach_sample <= stop);
 

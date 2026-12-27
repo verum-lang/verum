@@ -20,8 +20,9 @@
 // =============================================================================
 
 mount core.math.distributed.{
-    CommBackend, ReduceOp,
+    CommBackend,
 };
+mount core.math.tensor.{ReduceOp};
 
 // =============================================================================
 // Section 1: CommBackend 3-variant — fully qualified

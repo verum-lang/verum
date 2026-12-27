@@ -132,6 +132,7 @@ fn regression_parse_rejects_short_input() {
         Err(e) => match e {
             UlidError.InvalidLength(n) => assert_eq(n, 1),
             UlidError.InvalidCharacter(_) => panic("expected InvalidLength"),
+            UlidError.Overflow => panic("expected InvalidLength"),
         },
         Ok(_) => panic("expected Err on length-1 input"),
     }

@@ -8,7 +8,7 @@
 //     LOSS_REDUCTION_FACTOR = 1/2 (RFC 9002 §7.2/§7.3.2).
 // =============================================================================
 
-mount core.net.quic.recovery.cc.mod.{
+mount core.net.quic.recovery.cc.{
     MAX_DATAGRAM_SIZE, INITIAL_WINDOW_BYTES, MIN_WINDOW_BYTES,
     LOSS_REDUCTION_FACTOR_NUM, LOSS_REDUCTION_FACTOR_DEN
 };

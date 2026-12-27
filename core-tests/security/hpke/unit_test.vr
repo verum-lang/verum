@@ -6,7 +6,7 @@
 // (RFC 9180).
 // =============================================================================
 
-mount core.security.hpke.mod.{
+mount core.security.hpke.{
     HPKE_KEM_X25519_SHA256, HPKE_KDF_HKDF_SHA256, HPKE_AEAD_CHACHA_POLY,
     HPKE_MODE_BASE, NH, NK, NN, NSECRET, NPK,
 };
