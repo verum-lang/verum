@@ -240,7 +240,10 @@ fn test_signal_eq_consistent_with_to_raw() {
 fn test_signal_error_uncatchable_construction() {
     let e = SignalError.Uncatchable(Signal.Kill);
     match e {
-        SignalError.Uncatchable(s) => assert(s.eq(&Signal.Kill)),
+        SignalError.Uncatchable(s) => {
+            let sig: Signal = s;
+            assert(sig.eq(&Signal.Kill));
+        },
         _ => assert(false),
     };
 }
@@ -268,7 +271,8 @@ fn test_signal_error_raise_failed_construction() {
     let e = SignalError.RaiseFailed(Signal.Term, 13);
     match e {
         SignalError.RaiseFailed(s, code) => {
-            assert(s.eq(&Signal.Term));
+            let sig: Signal = s;
+            assert(sig.eq(&Signal.Term));
             assert_eq(code, 13);
         },
         _ => assert(false),

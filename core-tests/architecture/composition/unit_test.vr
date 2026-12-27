@@ -58,9 +58,10 @@ fn test_composition_rejected_zero_violations_still_rejected() {
     // An empty rejection list is still a rejection — the parser may
     // produce an empty list when the composition fails for a
     // structural reason that doesn't cite a specific AP code.
-    let r: CompositionResult = CompositionResult.Rejected([]);
-    assert(composition_result_tag(r.clone()) == Text.from("rejected"));
-    assert(!composition_result_is_composed(r));
+    let r1: CompositionResult = CompositionResult.Rejected([]);
+    let r2: CompositionResult = CompositionResult.Rejected([]);
+    assert(composition_result_tag(r1) == Text.from("rejected"));
+    assert(!composition_result_is_composed(r2));
 }
 
 @test
