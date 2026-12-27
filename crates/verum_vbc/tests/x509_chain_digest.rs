@@ -43,9 +43,9 @@ fn each_rsa_digest_matches_the_sha2_answer_for_abc() {
         }
         "#,
         &[
-            ("security/x509/chain.vr", "hash_message mount:RsaHash mount:Sha256 mount:Sha384 mount:Sha512"),
+            ("security/x509/chain.vr", "hash_message mount:List mount:RsaHash mount:Sha256 mount:Sha384 mount:Sha512"),
             ("security/sig/rsa.vr", "RsaHash"),
-            ("hash/crypto/sha512.vr", "Sha512 Sha512.new Sha512.update Sha512.finalize Sha512.digest H_INIT"),
+            ("hash/crypto/sha512.vr", "Sha512 Sha512.new Sha512.update Sha512.finalize Sha512.digest H_INIT sha512_words_init Sha512.finalize_words words_to_bytes64"),
         ],
     );
     joined_task::check_both_images(module, "core.security.x509.chain.probe_chain_digests", 1);

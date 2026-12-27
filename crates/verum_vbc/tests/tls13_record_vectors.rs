@@ -31,7 +31,7 @@ fn probe_length_writer() -> Int {
         include_str!("fixtures/tls13_record_vectors.symbols"),
         "net/tls13/handshake/codec.vr",
         probe,
-        &[("net/tls13/handshake/codec.vr", "CodecError vec_u8 vec_u16 put_u8")],
+        &[("net/tls13/handshake/codec.vr", "CodecError TlsVectorPrefix TlsVectorPrefix.u8 TlsVectorPrefix.u16 TlsVectorPrefix.finish vec_u8 vec_u16 put_u8 put_u16")],
     );
     joined_task::check_both_images(module, "core.net.tls13.handshake.codec.probe_length_writer", 1);
 }
