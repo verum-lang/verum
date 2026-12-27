@@ -431,6 +431,7 @@ struct Deserializer<'a> {
     offset: usize,
     /// Parsed header.
     header: Option<VbcHeader>,
+    declarations: crate::source_signature_codec::Format,
     type_depth: usize,
     type_nodes_remaining: usize,
 }
@@ -442,6 +443,7 @@ impl<'a> Deserializer<'a> {
  data,
  offset: 0,
  header: None,
+ declarations: crate::source_signature_codec::Format::Module,
  type_depth: 0,
  type_nodes_remaining: 0,
  }
@@ -449,7 +451,13 @@ impl<'a> Deserializer<'a> {
 
  /// Deserializes a complete module.
  fn deserialize(&mut self, input: Input<'_>) -> VbcResult<VbcModule> {
- // 1. Parse and validate header
+ // Only the interpreter can admit a projected executable. Other readers
+ // continue to accept exactly the full VBC module format.
+ if matches!(input, Input::Interpreter)
+     && self.data.starts_with(&crate::source_signature_codec::CACHE_MAGIC)
+ {
+     self.declarations = crate::source_signature_codec::Format::Executable;
+ }
  let header = self.parse_header()?;
  self.header = Some(header.clone());
 
@@ -597,7 +605,7 @@ impl<'a> Deserializer<'a> {
  }
 
  let magic: [u8; 4] = self.data[0..4].try_into().unwrap();
- if magic != MAGIC {
+ if magic != self.declarations.magic() {
  return Err(VbcError::InvalidMagic(magic));
  }
 
@@ -674,7 +682,7 @@ impl<'a> Deserializer<'a> {
  }
 
  Ok(VbcHeader {
- magic,
+ magic: MAGIC,
  version_major,
  version_minor,
  flags,
@@ -1079,7 +1087,7 @@ impl<'a> Deserializer<'a> {
              let end = self.offset.checked_add(length as usize)
                  .filter(|end| *end <= self.data.len())
                  .ok_or_else(|| VbcError::Deserialization("truncated source type declaration".into()))?;
-             let declaration = crate::source_signature_codec::decode_type(&self.data[self.offset..end])?;
+             let declaration = crate::source_signature_codec::decode_type(&self.data[self.offset..end], self.declarations)?;
              self.offset = end;
              Some(declaration)
          }
@@ -1122,7 +1130,7 @@ impl<'a> Deserializer<'a> {
                  }
                  let data = self.data.get(self.offset..).and_then(|tail| tail.get(..bytes as usize))
                      .ok_or_else(|| VbcError::Deserialization("truncated structural context signature".into()))?;
-                 methods.push(crate::source_signature_codec::decode(data, true)?);
+                 methods.push(crate::source_signature_codec::decode(data, true, self.declarations)?.0);
                  self.offset += bytes as usize;
              }
              Some(methods)

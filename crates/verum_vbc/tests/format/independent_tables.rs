@@ -265,7 +265,9 @@ mod nested_rows {
             panic!("function")
         };
         let signature = capture_source_signature(&decl, false).unwrap();
-        let encoded = crate::source_signature_codec::encode(&signature, false).unwrap();
+        let (encoded, _) = crate::source_signature_codec::encode(
+            &signature, false, crate::source_signature_codec::Format::Module,
+        ).unwrap();
         let mut function = FunctionDescriptor::new(crate::types::StringId(0));
         function.return_type = TypeRef::Concrete(TypeId::INT);
         function.source_signature = Some(signature.into());

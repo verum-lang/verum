@@ -40,12 +40,20 @@ impl Budget {
 
 #[derive(Default)]
 pub(crate) struct Writer {
+    format: super::Format,
     // Borrow already-written bytes via offsets, even if the output relocates.
     entries: Map<(bool, blake3::Hash), (u32, Range<usize>)>,
     budget: Budget,
 }
 
 impl Writer {
+    pub(crate) fn new(format: super::Format) -> Self {
+        Self {
+            format,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn write(
         &mut self,
         output: &mut Vec<u8>,
@@ -60,9 +68,9 @@ impl Writer {
         if signature.params.len() != arity {
             return Err(VbcError::Serialization(ARITY.into()));
         }
-        let bytes = super::encode(signature, is_method)?;
+        let (bytes, charge) = super::encode(signature, is_method, self.format)?;
         self.budget
-            .charge(bytes.len())
+            .charge(charge)
             .map_err(|e| VbcError::Serialization(e.into()))?;
         let digest = blake3::hash(&bytes);
         let key = (is_method, digest);
@@ -77,7 +85,7 @@ impl Writer {
             encode_u32(*index, output);
             output.extend_from_slice(digest.as_bytes());
         } else {
-            // Each insertion charges a nonempty JSON document against the
+            // Each insertion charges a nonempty declaration against the
             // one-GiB budget, so both the index and length fit in u32.
             let index = self.entries.len() as u32;
             output.push(if is_method { METHOD } else { FREE });
@@ -99,6 +107,7 @@ struct Definition {
 
 #[derive(Default)]
 pub(crate) struct Reader {
+    format: super::Format,
     entries: List<Definition>,
     seen: Set<(bool, blake3::Hash)>,
     budget: Budget,
@@ -109,6 +118,13 @@ fn invalid(message: &str) -> VbcError {
 }
 
 impl Reader {
+    pub(crate) fn new(format: super::Format) -> Self {
+        Self {
+            format,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn read(
         &mut self,
         data: &[u8],
@@ -133,7 +149,9 @@ impl Reader {
                     .ok_or_else(|| invalid("truncated source signature"))?;
                 self.budget.charge(len).map_err(invalid)?;
                 let bytes = &data[*pos..end];
-                let decl = Arc::new(super::decode(bytes, is_method)?);
+                let (decl, charge) = super::decode(bytes, is_method, self.format)?;
+                self.budget.charge(charge - len).map_err(invalid)?;
+                let decl = Arc::new(decl);
                 if decl.params.len() != arity {
                     return Err(invalid(ARITY));
                 }
@@ -145,7 +163,7 @@ impl Reader {
                     decl: Arc::clone(&decl),
                     is_method,
                     digest,
-                    bytes: len,
+                    bytes: charge,
                 });
                 *pos = end;
                 decl

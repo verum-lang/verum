@@ -31,7 +31,7 @@ use crate::compression::{CompressionOptions, compress};
 use crate::encoding::*;
 use crate::error::{VbcError, VbcResult};
 use crate::format::{
-    CompressionAlgorithm, HEADER_SIZE, MAGIC, VERSION_MAJOR, VERSION_MINOR, VbcFlags, VbcHeader,
+    CompressionAlgorithm, HEADER_SIZE, VERSION_MAJOR, VERSION_MINOR, VbcFlags, VbcHeader,
 };
 use crate::module::{
     Constant, FfiLibrary, FfiStructLayout, FfiSymbol, FunctionDescriptor, SourceMap,
@@ -148,6 +148,11 @@ impl Serializer {
             .map_err(|message| VbcError::Serialization(message.into_string()))?;
         crate::declaration_bindings_codec::validate_module(module)
             .map_err(|message| VbcError::Serialization(message.into_string()))?;
+        let declarations = if cache.is_some() {
+            crate::source_signature_codec::Format::Executable
+        } else {
+            crate::source_signature_codec::Format::Module
+        };
         // Reserve space for header
         self.output.resize(HEADER_SIZE, 0);
 
@@ -161,14 +166,14 @@ impl Serializer {
         for type_desc in &module.types {
             crate::source_declaration_integrity::validate_type_descriptor(type_desc, &module.strings)
                 .map_err(|message| crate::VbcError::Serialization(message.to_string()))?;
-            self.serialize_type_descriptor(type_desc, cache)?;
+            self.serialize_type_descriptor(type_desc, cache, declarations)?;
         }
 
         // 3. Serialize function table
         let function_table_offset = self.output.len() as u32;
         let function_table_count = module.functions.len() as u32;
         let mut module_flags = module.header.flags;
-        let mut signatures = crate::source_signature_codec::table::Writer::default();
+        let mut signatures = crate::source_signature_codec::table::Writer::new(declarations);
         for func_desc in &module.functions {
             if func_desc.is_gpu_only {
                 crate::format::check_gpu_only_version(module.header.version_minor, true)
@@ -252,7 +257,7 @@ impl Serializer {
 
         // Build and write header
         let header = VbcHeader {
-            magic: MAGIC,
+            magic: declarations.magic(),
             version_major: VERSION_MAJOR,
             version_minor: VERSION_MINOR,
             flags: module_flags | extra_flags | compression_flag,
@@ -382,6 +387,7 @@ impl Serializer {
         &mut self,
         desc: &TypeDescriptor,
         cache: Option<&cache::ProviderSources<'_>>,
+        declarations: crate::source_signature_codec::Format,
     ) -> VbcResult<()> {
         encode_u32(desc.id.0, &mut self.output);
         encode_u32(desc.name.0, &mut self.output);
@@ -452,7 +458,7 @@ impl Serializer {
         self.output.push(desc.resource_discipline as u8);
         self.output.push(u8::from(desc.source_declaration.is_some()));
         if let Some(declaration) = &desc.source_declaration {
-            let bytes = crate::source_signature_codec::encode_type(declaration)?;
+            let bytes = crate::source_signature_codec::encode_type(declaration, declarations)?;
             encode_varint(bytes.len() as u64, &mut self.output);
             self.output.extend_from_slice(&bytes);
         }
@@ -468,7 +474,7 @@ impl Serializer {
             }
             encode_varint(methods.len() as u64, &mut self.output);
             for method in methods {
-                let bytes = crate::source_signature_codec::encode(method, true)?;
+                let (bytes, _) = crate::source_signature_codec::encode(method, true, declarations)?;
                 encode_varint(bytes.len() as u64, &mut self.output);
                 self.output.extend_from_slice(&bytes);
             }
@@ -1418,7 +1424,7 @@ mod tests {
         let bytes = serialize_module(&module).unwrap();
 
         // Check header
-        assert_eq!(&bytes[0..4], MAGIC);
+        assert_eq!(&bytes[0..4], crate::format::MAGIC);
         assert!(bytes.len() >= HEADER_SIZE);
     }
 

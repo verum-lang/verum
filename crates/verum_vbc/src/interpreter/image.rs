@@ -56,6 +56,16 @@ impl InterpreterImage {
         })
     }
 
+    /// Admit an interpreter cache entry. A valid general-purpose module
+    /// cannot substitute for the schema selected by the disk cache key.
+    pub fn decode_cache(data: &[u8]) -> VbcResult<Self> {
+        let magic = data.first_chunk::<4>().ok_or_else(|| crate::VbcError::eof(0, 4))?;
+        if *magic != crate::source_signature_codec::CACHE_MAGIC {
+            return Err(crate::VbcError::InvalidMagic(*magic));
+        }
+        Self::decode(data)
+    }
+
     pub(super) fn validated(module: Arc<VbcModule>, contexts: ContextIds) -> Self {
         Self {
             module,

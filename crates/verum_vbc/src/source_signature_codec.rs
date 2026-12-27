@@ -1,53 +1,18 @@
 //! Bounded declaration-only AST carriers for VBC 2.30 and 2.31.
 
+mod records;
 pub(crate) mod table;
+pub(crate) use records::{CACHE_MAGIC, Format};
 
 use crate::error::{VbcError, VbcResult};
-use serde::{Serialize, de::DeserializeOwned};
 use verum_ast::{FunctionDecl, TypeDecl};
-use verum_common::Text;
+use verum_common::{List, Text};
 
 pub(crate) const MAX_SOURCE_SIGNATURE_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_INHERENT_IMPLEMENTATIONS: usize = 4096;
 
-fn encode_payload<T: Serialize + DeserializeOwned>(
-    declaration: &T,
-    validate: impl Fn(&T) -> Result<(), Text> + Copy,
-) -> VbcResult<Vec<u8>> {
-    validate(declaration).map_err(|message| VbcError::Serialization(message.to_string()))?;
-    let bytes = serde_json::to_vec(declaration)
-        .map_err(|error| VbcError::Serialization(error.to_string()))?;
-    if bytes.len() > MAX_SOURCE_SIGNATURE_BYTES {
-        return Err(VbcError::Serialization(
-            "source declaration exceeds byte budget".into(),
-        ));
-    }
-    if !verum_ast::source_implementation::json_nesting_depth_within(&bytes, 128) {
-        return Err(VbcError::Serialization(
-            "source declaration exceeds JSON recursion limit".into(),
-        ));
-    }
-    Ok(bytes)
-}
-
-fn decode_payload<T: DeserializeOwned>(
-    bytes: &[u8],
-    validate: impl Fn(&T) -> Result<(), Text>,
-) -> VbcResult<T> {
-    if bytes.len() > MAX_SOURCE_SIGNATURE_BYTES {
-        return Err(VbcError::Deserialization(
-            "source declaration exceeds byte budget".into(),
-        ));
-    }
-    // Keep the JSON recursion limit enabled before constructing the typed AST.
-    let declaration = serde_json::from_slice(bytes)
-        .map_err(|error| VbcError::Deserialization(error.to_string()))?;
-    validate(&declaration).map_err(|message| VbcError::Deserialization(message.to_string()))?;
-    Ok(declaration)
-}
-
-pub(crate) fn encode(signature: &FunctionDecl, is_method: bool) -> VbcResult<Vec<u8>> {
-    encode_payload(signature, |signature| {
+pub(crate) fn encode(signature: &FunctionDecl, is_method: bool, format: Format) -> VbcResult<(List<u8>, usize)> {
+    format.encode(signature, |signature| {
         verum_ast::source_signature::validate_source_signature(signature, is_method)
     })
 }
@@ -259,8 +224,8 @@ fn check_constraint_version(
     Ok(())
 }
 
-pub(crate) fn decode(bytes: &[u8], is_method: bool) -> VbcResult<FunctionDecl> {
-    let signature = decode_payload(bytes, |signature| {
+pub(crate) fn decode(bytes: &[u8], is_method: bool, format: Format) -> VbcResult<(FunctionDecl, usize)> {
+    let (signature, charge) = format.decode(bytes, |signature| {
         verum_ast::source_signature::validate_source_signature(signature, is_method)
     })?;
     verum_ast::source_signature::check_pure_write_evidence(&signature, is_method)
@@ -274,18 +239,18 @@ pub(crate) fn decode(bytes: &[u8], is_method: bool) -> VbcResult<FunctionDecl> {
             ));
         }
     }
-    Ok(signature)
+    Ok((signature, charge))
 }
 
-pub(crate) fn encode_type(declaration: &TypeDecl) -> VbcResult<Vec<u8>> {
-    encode_payload(
+pub(crate) fn encode_type(declaration: &TypeDecl, format: Format) -> VbcResult<List<u8>> {
+    format.encode(
         declaration,
         verum_ast::source_signature::validate_source_type_declaration,
-    )
+    ).map(|(bytes, _)| bytes)
 }
 
-pub(crate) fn decode_type(bytes: &[u8]) -> VbcResult<TypeDecl> {
-    let declaration = decode_payload(
+pub(crate) fn decode_type(bytes: &[u8], format: Format) -> VbcResult<TypeDecl> {
+    let (declaration, _) = format.decode(
         bytes,
         verum_ast::source_signature::validate_source_type_declaration,
     )?;

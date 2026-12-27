@@ -1107,7 +1107,7 @@ pub(super) fn validated_cached_image(
     // instruction revisions and references before skipping dependency
     // resolution. No execution error can turn into a second invocation.
     match entry {
-        Ok(Some(entry)) => match verum_vbc::interpreter::InterpreterImage::decode(&entry.vbc) {
+        Ok(Some(entry)) => match verum_vbc::interpreter::InterpreterImage::decode_cache(&entry.vbc) {
             Ok(image) if image.module().header.flags.is_interpretable() => Some(image),
             Ok(_) => {
                 ui::warn("cached VBC is not interpretable; recompiling");

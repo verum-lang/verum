@@ -954,10 +954,9 @@ registry-server work and lands independently.
    single target but cross-target archives must agree on TypeId layout.
    Probably OK because TypeId is only meaningful inside a single VBC
    module, and runtime/user merge is per-binary-target.
-2. **Format-version bump**: existing `~/.verum/script-cache/` entries
-   serialised under old format must be invalidated. Use the existing
-   `compiler_version` axis in the cache key — bumping the version number
-   in `Cargo.toml` automatically invalidates.
+2. **Format changes** invalidate local execution caches through
+   `WIRE_SCHEMA_VERSION` and the compiler identity in the key. Archive
+   compatibility is checked separately by the archive reader.
 3. **Embedded-archive size budget**. Current source archive is 4.7 MB
    compressed. Runtime VBC archive is denser (no comments, no
    whitespace, no doc strings), expected ~500 KB compressed. Total
@@ -966,25 +965,18 @@ registry-server work and lands independently.
 
 ## Registry-distributed `.vbca` artifacts — same format, same loader
 
-The VBC archive format defined here is **not stdlib-specific**. It is the
-canonical compiled-cog format — the "Verum Bytecode Compiled Archive"
-(`.vbca`) — and serves *three* distribution channels under one trust
-model and one loader:
+The compiled-cog archive (`.vbca`) contains separately addressable modules.
+The proposed registry channel uses the same module format as the stdlib.
 
 | Channel | What | Producer | Consumer |
 |---------|------|----------|----------|
 | **Embedded stdlib** | `core` cog precompiled into VBC archive | `cargo xtask precompile-stdlib` (build-time) | `embedded_stdlib_vbc.rs`, included in binary |
-| **Script VBC cache** | User-script VBC after first cold compile | Compiler `phase_interpret` | `~/.verum/script-cache/<hash>/main.vbca` |
 | **Registry cog artifacts** | Third-party cogs precompiled by the registry | Registry build worker (server-side) | Client `verum cog install foo@1.2.3` |
 
-Symmetry of these three closes the user's question about
-**fastest-possible builds**: when a user runs `verum build` on a project
-with 20 dependencies, each dependency arrives over the wire as a
-`.vbca` ready to merge into the user's `VbcModule`. No client-side
-parse, typecheck, or codegen of cog sources. Per-cog cost goes from
-*seconds-to-minutes* (parse + typecheck + monomorphise + codegen the
-cog's source) to *milliseconds* (zstd decode + variant pick + ID
-remap during merge).
+Local script and project caches have a different lifetime. After linking,
+the CLI can publish one execution image (`cog.vbc`, magic `VEX1`) and a
+descriptor (`meta.toml`). Its key depends on the compiler and the inputs
+of that invocation. Only the interpreter consumes this projection.
 
 ### Registry build pipeline
 

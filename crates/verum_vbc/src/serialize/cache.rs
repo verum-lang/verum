@@ -13,8 +13,9 @@ use verum_common::{List, Set, Text};
 
 /// Write a linked program for strict interpreter replay. Applies
 /// `strip_compile_only_metadata` to the caller's disposable module. Only
-/// the output omits unneeded inherent declarations. The ordinary format,
-/// both hashes and all checks in `InterpreterImage::decode` still apply.
+/// the output omits unneeded inherent declarations. The executable uses
+/// bounded typed records and is admitted by `InterpreterImage::decode_cache`
+/// with both hashes and all ordinary declaration and instruction checks.
 /// The caller binds this image to the build and its source dependencies.
 pub fn serialize_interpreter_cache(module: &mut VbcModule) -> VbcResult<List<u8>> {
     if !module.header.is_magic_valid() {

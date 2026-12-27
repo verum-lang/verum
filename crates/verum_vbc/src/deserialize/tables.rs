@@ -90,6 +90,7 @@ impl Deserializer<'_> {
     ) -> Maybe<VbcResult<Tables>> {
         let mut reader = Deserializer::new(self.data);
         reader.header = Some(header.clone());
+        reader.declarations = self.declarations;
         let cancel = AtomicBool::new(false);
         std::thread::scope(|scope| {
             // Failure to allocate the worker leaves the main cursor untouched.
@@ -147,7 +148,7 @@ impl Deserializer<'_> {
             Some(_) => List::with_capacity(count.min(512)),
             None => List::with_capacity(count),
         };
-        let mut signatures = crate::source_signature_codec::table::Reader::default();
+        let mut signatures = crate::source_signature_codec::table::Reader::new(self.declarations);
         for _ in 0..header.function_table_count {
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 break;

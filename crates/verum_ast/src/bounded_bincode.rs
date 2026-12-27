@@ -2,7 +2,8 @@
 //!
 //! Enforces explicit recursion-depth and byte-budget guards BEFORE constructing
 //! AST nodes on ordinary thread stacks (never `stacker`), with deterministic
-//! fixint encoding and strict trailing-byte rejection.
+//! fixint encoding and strict trailing-byte rejection. The bounded entry points
+//! admit only finite source literals, even inside nested declaration fields.
 
 use bincode::Options;
 use serde::{
@@ -15,7 +16,10 @@ use serde::{
         SerializeTuple, SerializeTupleStruct, SerializeTupleVariant,
     },
 };
+use std::cell::Cell;
 use verum_common::Text;
+
+const NONFINITE: &str = "nonfinite source literal";
 
 /// Canonical deterministic bincode options shared by AST binary carriers.
 #[inline]
@@ -49,7 +53,18 @@ pub fn encode_bounded<T: Serialize>(
     Ok(buf)
 }
 
-/// Decode `T` from depth- and byte-bounded canonical bincode, rejecting trailing bytes.
+/// Decode a declaration from depth- and byte-bounded canonical bincode.
+///
+/// Each variable-length collection element (or map entry) in the declaration
+/// schema owns at least one distinct wire byte. For example, in `List<List<u8>>`
+/// each outer element owns the inner length prefix, even for an empty list.
+/// Each inner element owns its own byte. Tags, scalar fields and string lengths
+/// likewise occupy bytes separate from their children. Thus the *sum* of the
+/// counts cannot exceed the payload size. This also bounds work for zero-width
+/// elements, which are outside the declaration schema.
+///
+/// Only wire counts consume this shared budget. Fixed tuples and struct fields
+/// have schema-defined arities. Nesting depth is independent of sibling counts.
 pub fn decode_bounded<T: for<'de> Deserialize<'de>>(
     payload: &[u8],
     max_bytes: usize,
@@ -61,9 +76,13 @@ pub fn decode_bounded<T: for<'de> Deserialize<'de>>(
     }
     let mut cursor = Payload(payload);
     let mut de = bincode::Deserializer::with_bincode_read(&mut cursor, binary_options(max_bytes));
+    let entries = Cell::new(payload.len());
     let value = T::deserialize(DepthLimitedDeserializer {
         inner: &mut de,
-        remaining: max_depth,
+        remaining: ReadLimits {
+            depth: max_depth,
+            entries: &entries,
+        },
     })
     .map_err(|error| Text::from(format!("invalid {label}: {error}")))?;
     if !cursor.0.is_empty() {
@@ -125,26 +144,72 @@ impl<'de> bincode::BincodeRead<'de> for &mut Payload<'de> {
 // Bounded-Depth Binary Deserializer (checks nesting BEFORE AST construction)
 // ============================================================================
 
-struct DepthLimitedDeserializer<D> {
-    inner: D,
-    remaining: usize,
+#[derive(Clone, Copy)]
+struct ReadLimits<'a> {
+    depth: usize,
+    entries: &'a Cell<usize>,
 }
 
-impl<D> DepthLimitedDeserializer<D> {
-    #[inline]
-    fn enter<E: de::Error>(&self) -> Result<usize, E> {
-        self.remaining
-            .checked_sub(1)
-            .ok_or_else(|| E::custom("recursion limit exceeded"))
+// For bincode 1.x only these two visitors see an exact, wire-provided count.
+// Check it before the collection visitor can reserve storage or iterate.
+// Only a bounded, small sequence can expose a reservation hint.
+struct CollectionVisitor<'a, V>(DepthVisitor<'a, V>);
+
+impl<V> CollectionVisitor<'_, V> {
+    fn charge<E: de::Error>(&self, count: Option<usize>) -> Result<(), E> {
+        let entries = self.0.remaining.entries;
+        let left = count
+            .and_then(|n| entries.get().checked_sub(n))
+            .ok_or_else(|| E::custom("collection length exceeds declaration byte budget"))?;
+        entries.set(left);
+        Ok(())
     }
 }
 
-struct DepthVisitor<V> {
-    inner: V,
-    remaining: usize,
+impl<'de, V: Visitor<'de>> Visitor<'de> for CollectionVisitor<'_, V> {
+    type Value = V::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.expecting(f)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        self.charge(seq.size_hint())?;
+        self.0.visit_seq(seq)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        self.charge(map.size_hint())?;
+        self.0.visit_map(map)
+    }
 }
 
-impl<'de, V: Visitor<'de>> Visitor<'de> for DepthVisitor<V> {
+struct DepthLimitedDeserializer<'a, D> {
+    inner: D,
+    remaining: ReadLimits<'a>,
+}
+
+impl<'a, D> DepthLimitedDeserializer<'a, D> {
+    #[inline]
+    fn enter<E: de::Error>(&self) -> Result<ReadLimits<'a>, E> {
+        let depth = self
+            .remaining
+            .depth
+            .checked_sub(1)
+            .ok_or_else(|| E::custom("recursion limit exceeded"))?;
+        Ok(ReadLimits {
+            depth,
+            ..self.remaining
+        })
+    }
+}
+
+struct DepthVisitor<'a, V> {
+    inner: V,
+    remaining: ReadLimits<'a>,
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for DepthVisitor<'_, V> {
     type Value = V::Value;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -162,8 +227,18 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for DepthVisitor<V> {
     fn visit_u32<E: de::Error>(self, v: u32) -> Result<Self::Value, E> { self.inner.visit_u32(v) }
     fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> { self.inner.visit_u64(v) }
     fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> { self.inner.visit_u128(v) }
-    fn visit_f32<E: de::Error>(self, v: f32) -> Result<Self::Value, E> { self.inner.visit_f32(v) }
-    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> { self.inner.visit_f64(v) }
+    fn visit_f32<E: de::Error>(self, v: f32) -> Result<Self::Value, E> {
+        if !v.is_finite() {
+            return Err(E::custom(NONFINITE));
+        }
+        self.inner.visit_f32(v)
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        if !v.is_finite() {
+            return Err(E::custom(NONFINITE));
+        }
+        self.inner.visit_f64(v)
+    }
     fn visit_char<E: de::Error>(self, v: char) -> Result<Self::Value, E> { self.inner.visit_char(v) }
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> { self.inner.visit_str(v) }
     fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> { self.inner.visit_borrowed_str(v) }
@@ -210,12 +285,12 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for DepthVisitor<V> {
     }
 }
 
-struct DepthSeed<T> {
+struct DepthSeed<'a, T> {
     seed: T,
-    remaining: usize,
+    remaining: ReadLimits<'a>,
 }
 
-impl<'de, T: DeserializeSeed<'de>> DeserializeSeed<'de> for DepthSeed<T> {
+impl<'de, T: DeserializeSeed<'de>> DeserializeSeed<'de> for DepthSeed<'_, T> {
     type Value = T::Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
@@ -226,12 +301,12 @@ impl<'de, T: DeserializeSeed<'de>> DeserializeSeed<'de> for DepthSeed<T> {
     }
 }
 
-struct DepthSeqAccess<A> {
+struct DepthSeqAccess<'a, A> {
     inner: A,
-    remaining: usize,
+    remaining: ReadLimits<'a>,
 }
 
-impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for DepthSeqAccess<A> {
+impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for DepthSeqAccess<'_, A> {
     type Error = A::Error;
 
     fn next_element_seed<T: DeserializeSeed<'de>>(
@@ -244,17 +319,20 @@ impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for DepthSeqAccess<A> {
         })
     }
 
+    // Most argument and parameter lists are short and have large elements.
+    // Let them allocate exactly once, while bounding speculative reservation
+    // independently of the payload size. Larger lists grow as elements arrive.
     fn size_hint(&self) -> Option<usize> {
-        self.inner.size_hint()
+        self.inner.size_hint().filter(|&n| n <= 4)
     }
 }
 
-struct DepthMapAccess<A> {
+struct DepthMapAccess<'a, A> {
     inner: A,
-    remaining: usize,
+    remaining: ReadLimits<'a>,
 }
 
-impl<'de, A: MapAccess<'de>> MapAccess<'de> for DepthMapAccess<A> {
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for DepthMapAccess<'_, A> {
     type Error = A::Error;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(
@@ -276,20 +354,16 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for DepthMapAccess<A> {
             remaining: self.remaining,
         })
     }
-
-    fn size_hint(&self) -> Option<usize> {
-        self.inner.size_hint()
-    }
 }
 
-struct DepthEnumAccess<A> {
+struct DepthEnumAccess<'a, A> {
     inner: A,
-    remaining: usize,
+    remaining: ReadLimits<'a>,
 }
 
-impl<'de, A: EnumAccess<'de>> EnumAccess<'de> for DepthEnumAccess<A> {
+impl<'a, 'de, A: EnumAccess<'de>> EnumAccess<'de> for DepthEnumAccess<'a, A> {
     type Error = A::Error;
-    type Variant = DepthVariantAccess<A::Variant>;
+    type Variant = DepthVariantAccess<'a, A::Variant>;
 
     fn variant_seed<V: DeserializeSeed<'de>>(
         self,
@@ -309,12 +383,12 @@ impl<'de, A: EnumAccess<'de>> EnumAccess<'de> for DepthEnumAccess<A> {
     }
 }
 
-struct DepthVariantAccess<A> {
+struct DepthVariantAccess<'a, A> {
     inner: A,
-    remaining: usize,
+    remaining: ReadLimits<'a>,
 }
 
-impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for DepthVariantAccess<A> {
+impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for DepthVariantAccess<'_, A> {
     type Error = A::Error;
 
     fn unit_variant(self) -> Result<(), Self::Error> {
@@ -360,7 +434,7 @@ impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for DepthVariantAccess<A> {
     }
 }
 
-impl<'de, D: Deserializer<'de>> Deserializer<'de> for DepthLimitedDeserializer<D> {
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for DepthLimitedDeserializer<'_, D> {
     type Error = D::Error;
 
     fn is_human_readable(&self) -> bool {
@@ -382,8 +456,19 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for DepthLimitedDeserializer<D
     fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_u32(visitor) }
     fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_u64(visitor) }
     fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_u128(visitor) }
-    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_f32(visitor) }
-    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_f64(visitor) }
+    // Float leaves need validation but do not consume another nesting level.
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_f32(DepthVisitor {
+            inner: visitor,
+            remaining: self.remaining,
+        })
+    }
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_f64(DepthVisitor {
+            inner: visitor,
+            remaining: self.remaining,
+        })
+    }
     fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_char(visitor) }
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_str(visitor) }
     fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_string(visitor) }
@@ -417,7 +502,10 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for DepthLimitedDeserializer<D
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         let remaining = self.enter()?;
-        self.inner.deserialize_seq(DepthVisitor { inner: visitor, remaining })
+        self.inner.deserialize_seq(CollectionVisitor(DepthVisitor {
+            inner: visitor,
+            remaining,
+        }))
     }
 
     fn deserialize_tuple<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, Self::Error> {
@@ -437,7 +525,10 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for DepthLimitedDeserializer<D
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         let remaining = self.enter()?;
-        self.inner.deserialize_map(DepthVisitor { inner: visitor, remaining })
+        self.inner.deserialize_map(CollectionVisitor(DepthVisitor {
+            inner: visitor,
+            remaining,
+        }))
     }
 
     fn deserialize_struct<V: Visitor<'de>>(
@@ -587,8 +678,18 @@ impl<S: Serializer> Serializer for DepthLimitedSerializer<S> {
     fn serialize_u32(self, v: u32) -> Result<Self::Ok, Self::Error> { self.inner.serialize_u32(v) }
     fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> { self.inner.serialize_u64(v) }
     fn serialize_u128(self, v: u128) -> Result<Self::Ok, Self::Error> { self.inner.serialize_u128(v) }
-    fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> { self.inner.serialize_f32(v) }
-    fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> { self.inner.serialize_f64(v) }
+    fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
+        if !v.is_finite() {
+            return Err(ser::Error::custom(NONFINITE));
+        }
+        self.inner.serialize_f32(v)
+    }
+    fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
+        if !v.is_finite() {
+            return Err(ser::Error::custom(NONFINITE));
+        }
+        self.inner.serialize_f64(v)
+    }
     fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> { self.inner.serialize_char(v) }
     fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> { self.inner.serialize_str(v) }
     fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> { self.inner.serialize_bytes(v) }

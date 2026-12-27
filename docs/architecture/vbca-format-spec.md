@@ -17,9 +17,10 @@ for distribution.
    verum-lang/registry server. Clients fetch the archive instead of
    recompiling cog source on every install.
 
-The script cache stores a single executable image in `cog.vbc`.
-After cache decompression the image starts with the `VBC1` module header.
-It has no `VBCA` index.
+Script and project caches store one linked executable image in `cog.vbc`.
+After decompression this image starts with `VEX1` and has no archive index.
+Only the interpreter image reader accepts this encoding. The CLI requires it
+for cache schema 8. See [cache admission](vbc-execution-and-startup.md).
 
 ## Top-level layout
 

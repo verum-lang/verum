@@ -99,6 +99,22 @@ bytes to the descriptor across concurrent replacements. These checks detect
 staleness and corruption in the user's local cache. A writer with control of
 both files can create a matching digest.
 
+Schema 8 requires a single linked `VEX1` image for scripts and projects.
+The CLI checks the cache magic through `InterpreterImage::decode_cache`
+before validation. The general interpreter reader can also admit an
+ordinary `VBC1` module. Archive and compiler readers require `VBC1`.
+The image uses the module's section layout and instruction ABI. Type,
+function and structural context declarations use bounded binary records.
+An admitted image normalizes its in-memory module header to `VBC1`.
+
+Each binary declaration must satisfy both the binary and canonical JSON
+limits. The signature table charges the larger length on every use,
+including back references. A definition retains its validated charge so
+subsequent references need no extra serialization. The verifier still
+receives typed declarations for dispatch and generic witnesses. These
+checks run even on a hit with a matching digest. An invalid image cannot
+reach entry execution, and the CLI can recompile from the source snapshot.
+
 On a standalone hit, `Session::run_compiled_vbc` bypasses construction of
 the compilation pipeline. Project entries still need declaration resolution.
 A cold compilation also skips Git unless compile-time code requests the

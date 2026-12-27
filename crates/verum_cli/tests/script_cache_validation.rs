@@ -6,7 +6,8 @@ use verum_cli::script::cache::ScriptCache;
 use verum_vbc::{
     FunctionDescriptor, Instruction, Reg, VbcModule,
     bytecode::encode_instructions,
-    deserialize::{deserialize_module, deserialize_module_validated},
+    deserialize::deserialize_module_validated,
+    interpreter::InterpreterImage,
     format::CUBICAL_GLUE_VERSION,
     instruction::CubicalSubOpcode,
     serialize::serialize_module,
@@ -173,7 +174,8 @@ fn invalid_cache_recompiles_but_a_failure_after_start_does_not_replay() {
     let mut damaged = cache.lookup(*key).unwrap().unwrap().vbc;
     // Both methods execute on a hit. Only the structural provider still
     // needs its source implementation as an ownership witness.
-    let image = deserialize_module_validated(&damaged).expect("fresh cache entry must be reusable");
+    let admitted = InterpreterImage::decode_cache(&damaged).expect("fresh cache entry must be reusable");
+    let image = admitted.module();
     for (name, retained) in [("Offset", false), ("Cache", true)] {
         let descriptor = image
             .types
@@ -188,9 +190,8 @@ fn invalid_cache_recompiles_but_a_failure_after_start_does_not_replay() {
     }
     // The content hash follows the first 72 bytes of the fixed header.
     damaged[72] ^= 1;
-    deserialize_module(&damaged).unwrap();
     assert!(matches!(
-        deserialize_module_validated(&damaged),
+        InterpreterImage::decode_cache(&damaged),
         Err(verum_vbc::VbcError::ContentHashMismatch { .. })
     ));
     let old = previous_revision_with_new_operation();
@@ -210,7 +211,7 @@ fn invalid_cache_recompiles_but_a_failure_after_start_does_not_replay() {
             "invalid entry must be diagnosed before execution"
         );
         let repaired = cache.lookup(*key).unwrap().unwrap();
-        deserialize_module_validated(&repaired.vbc)
+        InterpreterImage::decode_cache(&repaired.vbc)
             .expect("ordinary compilation must repair the entry");
     }
     assert!(!run(true, true));

@@ -205,7 +205,7 @@ fn interpreter_cache_preserves_provider_ownership_even_without_instruction_trees
     assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(43));
 
     for change_owner in [false, true] {
-        let mut wrong = deserialize_module_validated(&cache).unwrap();
+        let mut wrong = InterpreterImage::decode_cache(&cache).unwrap().module().as_ref().clone();
         for ty in &mut wrong.types {
             for row in &mut ty.source_inherent_implementations {
                 let mut decl = row.declaration().unwrap();

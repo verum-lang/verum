@@ -132,9 +132,9 @@ impl std::fmt::Display for CacheKey {
 /// content-based compiler identity ([`verum_compiler::cache_identity::executable`]), so changed compiler
 /// bytes invalidate the cache even without a manual schema bump.
 ///
-/// Schema 7 binds both project and script entries to the linked interpreter
-/// projection. Ordinary module and archive writers keep the full evidence.
-pub const WIRE_SCHEMA_VERSION: u32 = 7;
+/// Schema 8 requires the typed executable projection in both caches.
+/// General modules and archives use their own declaration encoding.
+pub const WIRE_SCHEMA_VERSION: u32 = 8;
 
 pub fn key_for(source: &[u8], compiler_version: &str, flags: &[&str]) -> io::Result<CacheKey> {
     Ok(key_with_identity(
