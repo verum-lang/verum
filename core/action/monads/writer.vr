@@ -28,8 +28,8 @@ module core.action.monads.writer;
 
 @derive(Clone)
 public type Writer<W, A> is {
-    value: A,
-    output: W,
+    public value: A,
+    public output: W,
 };
 
 /// `pure : zero -> A -> Writer<W, A>` — wrap a value with the empty
@@ -113,7 +113,7 @@ public fn writer_censor<W, A>(f: fn(W) -> W, m: Writer<W, A>) -> Writer<W, A> {
 // extensional equality witness (Diakrisis A-1).
 
 /// Additive commutative-monoid `(Int, +, 0)` Writer model for decidable laws.
-public type WriterInt is { val: Int, log: Int };
+public type WriterInt is { public val: Int, public log: Int };
 
 public fn writer_int_unit(a: Int) -> WriterInt {
     WriterInt { val: a, log: 0 }

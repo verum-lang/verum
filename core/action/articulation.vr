@@ -36,9 +36,9 @@ mount core.base.protocols.{Hasher};
 
 @derive(Clone)
 public type Articulation is {
-    framework: Text,
-    citation:  Text,
-    lineage:   Text,
+    public framework: Text,
+    public citation:  Text,
+    public lineage:   Text,
 };
 
 implement Articulation {

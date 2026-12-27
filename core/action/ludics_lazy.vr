@@ -59,13 +59,13 @@ mount core.base.coinductive.{
 public type LazyDesign is {
     /// Source locus (positive / negative side; foundation-neutral
     /// label).
-    source_locus: Text,
+    public source_locus: Text,
     /// Target locus.
-    target_locus: Text,
+    public target_locus: Text,
     /// Productivity-witness corecursion site list (used by
     /// `check_productivity` to certify that every observation
     /// terminates in finite steps).
-    corec_calls: List<CorecursiveCall>,
+    public corec_calls: List<CorecursiveCall>,
 };
 
 public fn lazy_design(
@@ -104,7 +104,7 @@ public let CUT_ELIM_DEFAULT_DEPTH: Int = 1000;
 @derive(Clone)
 public type CutElimVerdict is
     /// Cut-elim reached normal form within the depth bound.
-    | Normalised { steps_taken: Int }
+    | Normalised { public steps_taken: Int }
     /// Depth bound exceeded; result is potentially divergent.
     | DepthExceeded
     /// Bisimulation ruled the two designs structurally
