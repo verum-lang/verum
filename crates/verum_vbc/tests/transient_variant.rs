@@ -758,6 +758,7 @@ enum Reuse {
     ActiveOnSecondVisit,
     Reinstalled,
     AliasingArm,
+    OtherBody,
     UnboundArm,
     ReadAgain,
 }
@@ -771,10 +772,27 @@ fn reused_slot(case: Reuse) -> VbcModule {
     let mut main = FunctionDescriptor::new(m.intern_string("turn.main"));
     main.return_type = INT;
     let method_id = m.intern_string("dyn:turn.Source.advance").0;
+    let first_id = if case == Reuse::OtherBody {
+        // Same owner, member spelling, arity and slot, distinct protocol
+        // implementations. Only the second body is isolated.
+        let mut other = m.get_type(SOURCE).unwrap().clone();
+        other.id = TypeId(SOURCE.0 + 1);
+        other.name = m.intern_string("Alternate");
+        let cell = m.types.iter_mut().find(|ty| ty.id == CELL).unwrap();
+        let mut row = cell.protocols[0].clone();
+        row.protocol = ProtocolId(other.id.0);
+        row.methods[0] = 2;
+        cell.protocols.push(row);
+        m.types.push(other);
+        m.header.type_table_count = m.types.len() as u32;
+        m.intern_string("dyn:turn.Alternate.advance").0
+    } else {
+        method_id
+    };
     let bind = || I::BindMethodReceiver {
         type_ref: TypeRef::Concrete(CELL),
     };
-    let advance = |receiver, dst| I::CallM {
+    let advance = |receiver, dst, method_id| I::CallM {
         dst,
         receiver,
         method_id,
@@ -808,7 +826,7 @@ fn reused_slot(case: Reuse) -> VbcModule {
         set(Reg(2)),
         I::TryBegin { handler_offset: 7 },
         bind(),
-        advance(Reg(2), Reg(4)),
+        advance(Reg(2), Reg(4), first_id),
         cleanup(),
         I::JmpIf {
             cond: Reg(5),
@@ -823,7 +841,7 @@ fn reused_slot(case: Reuse) -> VbcModule {
     if case == Reuse::UnboundArm {
         // Identical spelling but no binding. The call must block the proof
         // even though it is never taken on this particular run.
-        ops.extend([I::Jmp { offset: 2 }, advance(Reg(2), Reg(4))]);
+        ops.extend([I::Jmp { offset: 2 }, advance(Reg(2), Reg(4), method_id)]);
     }
     ops.extend([
         new(Reg(1)),
@@ -833,7 +851,7 @@ fn reused_slot(case: Reuse) -> VbcModule {
             src: Reg(0),
         },
         bind(),
-        advance(Reg(1), Reg(2)),
+        advance(Reg(1), Reg(2), method_id),
         I::IsVar {
             dst: Reg(3),
             value: Reg(2),
@@ -865,8 +883,18 @@ fn reused_slot(case: Reuse) -> VbcModule {
             ]);
         }
         Reuse::Reinstalled => {
+            // The normal path overwrites r2. A failed field access would
+            // dispatch to the newly installed cleanup before the write.
             let handler_offset = handler - ops.len() as i32;
-            ops.extend([I::TryBegin { handler_offset }, I::TryEnd]);
+            ops.extend([
+                I::TryBegin { handler_offset },
+                I::GetF {
+                    dst: Reg(2),
+                    obj: Reg(1),
+                    field_idx: 0,
+                },
+                I::TryEnd,
+            ]);
         }
         Reuse::ReadAgain => ops.push(I::GetVariantData {
             dst: Reg(4),
@@ -918,7 +946,31 @@ fn reused_slot(case: Reuse) -> VbcModule {
         },
         I::Ret { value: Reg(1) },
     ]);
-    add(&mut m, method, body);
+    if case == Reuse::OtherBody {
+        add(&mut m, method.clone(), body.clone());
+        method.name = m.intern_string("Alternate.advance");
+        body.insert(
+            0,
+            I::Mov {
+                dst: Reg(5),
+                src: Reg(0),
+            },
+        );
+        add(&mut m, method, body);
+        for (selector, expected) in [(first_id, 2), (method_id, 1)] {
+            let (id, _) = m
+                .try_bound_method(
+                    &TypeRef::Concrete(CELL),
+                    verum_vbc::types::StringId(selector),
+                    0,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(id, FunctionId(expected));
+        }
+    } else {
+        add(&mut m, method, body);
+    }
     m
 }
 
@@ -929,6 +981,7 @@ fn prior_receiver_requires_isolation_and_a_discharged_cleanup_on_every_visit() {
         Reuse::ActiveOnSecondVisit,
         Reuse::Reinstalled,
         Reuse::AliasingArm,
+        Reuse::OtherBody,
         Reuse::UnboundArm,
         Reuse::ReadAgain,
     ] {
