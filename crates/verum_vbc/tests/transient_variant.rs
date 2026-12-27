@@ -1385,6 +1385,8 @@ enum Follow {
     Second,
     Four,
     Five,
+    Observed,
+    ObservedIntercept,
     ColdBranch,
     SecondIntercept,
     Intercept,
@@ -1448,6 +1450,24 @@ fn across_call(follow: Follow, strict: bool) -> Interpreter {
     ops.push(invoke());
     match follow {
         Follow::Second => ops.push(invoke()),
+        Follow::Observed | Follow::ObservedIntercept => {
+            // Interleaving unrelated operations used to defeat the static
+            // short proof. No release is legal before the last actual call.
+            ops.push(I::Not {
+                dst: Reg(3),
+                src: Reg(3),
+            });
+            for _ in 0..4 {
+                ops.push(invoke());
+            }
+            if follow == Follow::ObservedIntercept {
+                ops.push(I::Call {
+                    dst: result,
+                    func_id: 3,
+                    args: RegRange::new(Reg(4), 1),
+                });
+            }
+        }
         Follow::Four | Follow::Five => {
             for _ in 1..if follow == Follow::Four { 4 } else { 5 } {
                 ops.push(invoke());
@@ -1513,7 +1533,7 @@ fn across_call(follow: Follow, strict: bool) -> Interpreter {
         });
     }
     body.push(I::Ret { value: Reg(0) });
-    if follow == Follow::SecondIntercept {
+    if matches!(follow, Follow::SecondIntercept | Follow::ObservedIntercept) {
         add(&mut module, callee.clone(), body.clone());
         callee.name = module.intern_string("Heap.into_raw");
     }
@@ -1553,6 +1573,8 @@ fn a_direct_call_needs_live_site_evidence_on_every_entry() {
         Follow::Overwrite,
         Follow::Second,
         Follow::Four,
+        Follow::Five,
+        Follow::Observed,
     ] {
         let mut strict = across_call(follow, true);
         let mut ordinary = across_call(follow, false);
@@ -1560,6 +1582,8 @@ fn a_direct_call_needs_live_site_evidence_on_every_entry() {
             Follow::Empty => (-17, 10),
             Follow::Second => (73, 16),
             Follow::Four => (73, 20),
+            Follow::Five => (73, 22),
+            Follow::Observed => (73, 23),
             _ => (73, 14),
         };
         for freed in [0, 1, 1] {
@@ -1585,7 +1609,7 @@ fn implicit_observers_and_escaping_arguments_keep_the_owner_even_when_warm() {
         (Follow::Overlap, 15),
         (Follow::ColdBranch, 15),
         (Follow::SecondIntercept, 16),
-        (Follow::Five, 22),
+        (Follow::ObservedIntercept, 25),
         (Follow::Intercept, 14),
         (Follow::Handler, 16),
     ] {
@@ -2011,6 +2035,89 @@ fn prior_receiver_requires_isolation_and_a_discharged_cleanup_on_every_visit() {
             let image = InterpreterImage::decode(&bytes).unwrap();
             let vm = image.instantiate(InterpreterConfig::default()).unwrap();
             assert_eq!(run(vm, count, true), base, "{case:?}");
+        }
+    }
+}
+
+#[test]
+fn projected_sums_in_distinct_registers_share_the_frame_without_sharing_permission() {
+    for intercept in [false, true] {
+        let mut m = VbcModule::new("multiple".into());
+        declarations(&mut m, Path::Present);
+        let mut main = FunctionDescriptor::new(m.intern_string("multiple.main"));
+        main.return_type = INT;
+        let mut ops = List::from_iter([I::LoadI {
+            dst: Reg(0),
+            value: 73,
+        }]);
+        for dst in [Reg(1), Reg(2)] {
+            ops.extend([
+                I::Call {
+                    dst,
+                    func_id: 1,
+                    args: RegRange::new(Reg(0), 1),
+                },
+                I::IsVar {
+                    dst: Reg(3),
+                    value: dst,
+                    tag: 0,
+                },
+                I::JmpIf {
+                    cond: Reg(3),
+                    offset: 2,
+                },
+                I::GetVariantData {
+                    dst: Reg(4),
+                    variant: dst,
+                    field: 0,
+                },
+            ]);
+        }
+        ops.extend([
+            I::Not {
+                dst: Reg(3),
+                src: Reg(3),
+            },
+            I::Call {
+                dst: Reg(5),
+                func_id: 2,
+                args: RegRange::new(Reg(4), 1),
+            },
+            I::Ret { value: Reg(5) },
+        ]);
+        add(&mut m, main, ops);
+        producer(&mut m, Path::Present);
+        let name = if intercept {
+            "Heap.into_raw"
+        } else {
+            "multiple.forward"
+        };
+        let mut f = FunctionDescriptor::new(m.intern_string(name));
+        f.return_type = INT;
+        f.params.push(ParamDescriptor {
+            name: m.intern_string("x"),
+            type_ref: INT,
+            ..Default::default()
+        });
+        add(&mut m, f, List::from_iter([I::Ret { value: Reg(0) }]));
+        let mut vm = InterpreterImage::decode(&serialize_module(&m).unwrap())
+            .unwrap()
+            .instantiate(InterpreterConfig::default())
+            .unwrap();
+        vm.run_global_ctors().unwrap();
+        // The last call is cold on entry 0. An intercept on the final
+        // edge must revoke both observations, including the older one.
+        for turn in 0..3 {
+            let before = vm.state.heap.stats().clone();
+            let value = vm.execute_function(FunctionId(0)).unwrap();
+            assert_eq!(value.try_as_i64(), Some(73));
+            let stats = vm.state.heap.stats();
+            assert_eq!(stats.total_allocs - before.total_allocs, 2);
+            assert_eq!(
+                stats.total_frees - before.total_frees,
+                if turn == 0 || intercept { 0 } else { 2 },
+                "intercept={intercept} turn={turn}"
+            );
         }
     }
 }

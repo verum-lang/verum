@@ -4,11 +4,13 @@
 
 use super::{
     Allocation, FunctionId, Growth, InterpreterState, Maybe, OBJECT_HEADER_SIZE, Object, Reg,
-    Value, eligible,
+    Value, eligible, slot_generation,
 };
 use crate::interpreter::transient::{Deferred, ListPlan};
 use verum_common::List;
 
+mod records;
+mod returns;
 mod transfer;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -51,7 +53,9 @@ fn matches_frame(state: &InterpreterState, p: &Growth, binding: Reg) -> bool {
 #[derive(Default)]
 pub(in crate::interpreter) struct Locals {
     pub(in crate::interpreter) deferred: Deferred,
+    records: records::Records,
     transfers: transfer::Cache,
+    returned: returns::Returns,
     cache: List<Maybe<(Site, Maybe<ListPlan>)>>,
     depth: usize,
     active: List<Local>,
@@ -69,6 +73,8 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn interrupt(&mut self) {
+        self.records.interrupt();
+        self.returned.interrupt();
         self.deferred = Deferred::default();
         self.active.clear();
         self.depth = 0;
@@ -84,6 +90,8 @@ impl Locals {
     // A zero-argument unbound CallM can still consume implicit operands.
     // Only the selected numeric branch can discharge this invocation.
     pub(in crate::interpreter) fn begin_method(&mut self, depth: usize, plain: bool) {
+        self.records.begin(depth, plain);
+        self.returned.begin(depth, plain);
         self.deferred.begin_method(depth, plain);
         if self.borrow_depth == depth {
             if plain && !self.awaiting_numeric {
@@ -95,6 +103,8 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn selected_numeric(&mut self, depth: usize) {
+        self.records.selected(depth);
+        self.returned.selected(depth);
         self.deferred.selected_numeric(depth);
         if self.borrow_depth == depth {
             self.awaiting_numeric = false;
@@ -102,6 +112,8 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn end_method(&mut self) {
+        self.records.end();
+        self.returned.end();
         self.deferred.end_method();
         if self.awaiting_numeric {
             self.take_borrow();
@@ -149,7 +161,9 @@ impl Locals {
             dropped: false,
         };
         if let Some(argument) = plan.argument() {
-            let slot = local.producer.base + u32::from(local.binding.0);
+            let slot = state
+                .registers
+                .physical_slot(local.producer.base + u32::from(local.binding.0));
             let reference = Value::cbgr_regref(slot, state.registers.get_generation(slot), false);
             let locals = &mut state.transient.local_lists;
             if locals.borrowed.is_none() {
@@ -174,6 +188,7 @@ impl Locals {
         value: Value,
         length: u64,
     ) {
+        self.returned.dropped(depth, src, value, length);
         let mark = |local: &mut Local| {
             if local.binding == src
                 && local.len as u64 == length
@@ -195,7 +210,11 @@ impl Locals {
     #[inline]
     pub(in crate::interpreter) fn departing(&self, depth: usize) -> bool {
         depth != 0
-            && (self.depth == depth || self.borrow_depth == depth || self.deferred.depth == depth)
+            && (self.depth == depth
+                || self.borrow_depth == depth
+                || self.deferred.depth == depth
+                || self.records.departing(depth)
+                || self.returned.departing(depth))
     }
 
     pub(in crate::interpreter) fn overwriting(state: &mut InterpreterState, dst: Reg) {
@@ -223,6 +242,10 @@ impl Locals {
 
     pub(in crate::interpreter) fn finish(state: &mut InterpreterState, result: Value) {
         let depth = state.call_stack.depth();
+        state.transient.local_lists.records.depart(depth);
+        if state.transient.local_lists.returned.departing(depth) {
+            returns::Returns::finish(state, depth, result);
+        }
         if state.transient.local_lists.deferred.depth == depth {
             Deferred::finish(state, result);
         }
@@ -261,49 +284,63 @@ impl Local {
         if !eligible(state, p.function) || !matches_frame(state, p, self.binding) {
             return None;
         }
-        let slot = p.base + u32::from(p.list.0);
         let value = state.get_reg(p.list);
-        if !state.registers.is_live_slot(slot)
-            || state.registers.get_generation_epoch(slot) != p.slot
-            || !value.is_regular_ptr()
-            || result.to_bits() == value.to_bits()
-            || state.heap.has_projections(p.owner.address)
-            || state.heap.has_projections(p.backing.address)
-        {
+        if slot_generation(state, p.base, p.list)? != p.slot {
             return None;
         }
-        let owner = p.owner.live(
-            state,
-            value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE),
-            3,
-        )?;
-        let bytes = owner.data_slice();
-        let field =
-            |i: usize| Value::from_bits(u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap()));
-        let address = field(16);
-        if field(0).try_as_i64()? != self.len as i64
-            || field(8).try_as_i64()? != p.capacity as i64
-            || !address.is_regular_ptr()
-            || result.to_bits() == address.to_bits()
-        {
-            return None;
-        }
-        let backing = p.backing.live(
-            state,
-            address.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE),
-            p.capacity,
-        )?;
-        // A nominal element declaration alone does not describe erased writes.
-        for slot in backing
-            .data_slice()
-            .chunks_exact(size_of::<Value>())
-            .take(self.len)
-        {
-            let value = Value::from_bits(u64::from_ne_bytes(slot.try_into().ok()?));
-            if !(value.is_float() || value.is_int() || value.is_bool()) {
-                return None;
-            }
-        }
-        Some((owner, backing))
+        live_array(
+            state, &p.owner, &p.backing, p.capacity, self.len, value, result,
+        )
     }
+}
+
+fn live_array(
+    state: &InterpreterState,
+    allocation: &Allocation,
+    buffer: &Allocation,
+    capacity: usize,
+    len: usize,
+    value: Value,
+    result: Value,
+) -> Maybe<(Object, Object)> {
+    if !value.is_regular_ptr()
+        || result.to_bits() == value.to_bits()
+        || state.heap.has_projections(allocation.address)
+        || state.heap.has_projections(buffer.address)
+    {
+        return None;
+    }
+    let owner = allocation.live(
+        state,
+        value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE),
+        3,
+    )?;
+    let bytes = owner.data_slice();
+    let field =
+        |i: usize| Value::from_bits(u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap()));
+    let address = field(16);
+    if field(0).try_as_i64()? != len as i64
+        || field(8).try_as_i64()? != capacity as i64
+        || !address.is_regular_ptr()
+        || result.to_bits() == address.to_bits()
+    {
+        return None;
+    }
+    let backing = buffer.live(
+        state,
+        address.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE),
+        capacity,
+    )?;
+    // A nominal element declaration alone does not describe erased writes.
+    for slot in backing
+        .data_slice()
+        .chunks_exact(size_of::<Value>())
+        .take(len)
+    {
+        let value = Value::from_bits(u64::from_ne_bytes(slot.try_into().ok()?));
+        if !(value.is_float() || value.is_int() || value.is_bool()) {
+            return None;
+        }
+    }
+    Some((owner, backing))
 }

@@ -10,6 +10,12 @@
 //! time used by all threads in this process. Neither compiler work nor the
 //! process lifecycle is timed.
 //!
+//! Enable the additional Cargo feature `heap_census` for allocation
+//! attribution. Each invocation then includes the live groups following
+//! construction and execution. Compare counts and byte deltas only for
+//! complete snapshots. The diagnostic ledger affects timing and RSS.
+//! Use the ordinary build for performance comparisons.
+//!
 //! Use `--discard-image-facts` for a paired control. Both modes decode and
 //! strictly validate the same bytes. The control gives the VM just the same
 //! module, without the derived context slots or verified function prefix.
@@ -350,6 +356,8 @@ fn measure() -> Result<()> {
     let ctor_steps = vm.state.global_instruction_count;
     let ctor_heap = HeapSnapshot::capture(&vm.state.heap);
     let ctor_tables = verum_vbc::value::ValueTableUsage::current_thread();
+    #[cfg(feature = "heap_census")]
+    let ctor_census = vm.state.heap.census();
     if let Some((file, image)) = profile {
         let summary = profile::record(&mut vm.state, &image, name, &payload, &ctor_heap, file)?;
         eprintln!("{summary}");
@@ -373,44 +381,51 @@ fn measure() -> Result<()> {
             .global_instruction_count
             .checked_sub(previous_steps)
             .ok_or("instruction counter reset during execution")?;
-        eprintln!(
-            "{}",
-            serde_json::json!({
-                "payload_blake3": payload.digest.to_hex().as_str(),
-                "retained_image_facts": !discard_image_facts,
-                "vbc_len": payload.stored,
-                "decoded_len": payload.decoded,
-                "entry": name,
-                "invocation": invocation,
-                "entries": entries,
-                "entry_index": entry.0,
-                "max_instructions": MAX_INSTRUCTIONS,
-                "cumulative_limit": vm.state.config.max_instructions,
-                "timeout_ms_per_invocation": TIMEOUT_MS,
-                "load_ns": loaded.wall.duration_since(begin.wall).as_nanos(),
-                "load_cpu_ns": cpu_ns(begin.cpu, loaded.cpu),
-                "load_phases": {
-                    "read_and_verify": begin.interval(verified),
-                    "decompress": verified.interval(unpacked),
-                    "decode_and_validate": unpacked.interval(decoded),
-                    "entry_and_vm": decoded.interval(loaded),
-                },
-                "ctors_ns": ready.wall.duration_since(loaded.wall).as_nanos(),
-                "execution_ns": finished.wall.duration_since(start.wall).as_nanos(),
-                "ctors_cpu_ns": cpu_ns(loaded.cpu, ready.cpu),
-                "execution_cpu_ns": cpu_ns(start.cpu, finished.cpu),
-                "ctor_instructions": ctor_steps,
-                "entry_instructions": steps,
-                "vm_heap": {
-                    "after_ctors": ctor_heap.json(),
-                    "after_entry": entry_heap.json(),
-                },
-                "thread_value_tables": {
-                    "after_ctors": ctor_tables,
-                    "after_entry": verum_vbc::value::ValueTableUsage::current_thread(),
-                },
-            })
-        );
+        let summary = serde_json::json!({
+            "payload_blake3": payload.digest.to_hex().as_str(),
+            "retained_image_facts": !discard_image_facts,
+            "vbc_len": payload.stored,
+            "decoded_len": payload.decoded,
+            "entry": name,
+            "invocation": invocation,
+            "entries": entries,
+            "entry_index": entry.0,
+            "max_instructions": MAX_INSTRUCTIONS,
+            "cumulative_limit": vm.state.config.max_instructions,
+            "timeout_ms_per_invocation": TIMEOUT_MS,
+            "load_ns": loaded.wall.duration_since(begin.wall).as_nanos(),
+            "load_cpu_ns": cpu_ns(begin.cpu, loaded.cpu),
+            "load_phases": {
+                "read_and_verify": begin.interval(verified),
+                "decompress": verified.interval(unpacked),
+                "decode_and_validate": unpacked.interval(decoded),
+                "entry_and_vm": decoded.interval(loaded),
+            },
+            "ctors_ns": ready.wall.duration_since(loaded.wall).as_nanos(),
+            "execution_ns": finished.wall.duration_since(start.wall).as_nanos(),
+            "ctors_cpu_ns": cpu_ns(loaded.cpu, ready.cpu),
+            "execution_cpu_ns": cpu_ns(start.cpu, finished.cpu),
+            "ctor_instructions": ctor_steps,
+            "entry_instructions": steps,
+            "vm_heap": {
+                "after_ctors": ctor_heap.json(),
+                "after_entry": entry_heap.json(),
+            },
+            "thread_value_tables": {
+                "after_ctors": ctor_tables,
+                "after_entry": verum_vbc::value::ValueTableUsage::current_thread(),
+            },
+        });
+        #[cfg(feature = "heap_census")]
+        let summary = {
+            let mut summary = summary;
+            summary["heap_census"] = serde_json::json!({
+                "after_ctors": &ctor_census,
+                "after_entry": vm.state.heap.census(),
+            });
+            summary
+        };
+        eprintln!("{summary}");
         previous_steps = vm.state.global_instruction_count;
     }
     Ok(())

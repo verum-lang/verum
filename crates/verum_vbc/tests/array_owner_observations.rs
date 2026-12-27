@@ -1020,6 +1020,481 @@ fn stopping_inside_record_initialization_keeps_independent_source_and_field_stor
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+enum ReturnedArray {
+    Plain,
+    ViaLocal,
+    Neighbor(u8),
+    ProducerAlias,
+    PriorAddress,
+    PriorBinding,
+    Rebind,
+    ThrowSecond,
+    CallerAlias,
+    OpaqueMethod,
+    Handler,
+    ReferenceAbi,
+    LaterRead,
+}
+
+fn returned_loop(case: ReturnedArray) -> [Interpreter; 3] {
+    let mut module = VbcModule::new("returned".into());
+    let mut caller = FunctionDescriptor::new(module.intern_string("read_arrays"));
+    caller.id = ID;
+    caller.register_count = 9;
+    caller.return_type = TypeRef::Concrete(TypeId::INT);
+    let mut ops = List::from(vec![
+        I::LoadI {
+            dst: Reg(5),
+            value: 0,
+        },
+        I::LoadI {
+            dst: Reg(6),
+            value: 3,
+        },
+    ]);
+    if matches!(
+        case,
+        ReturnedArray::PriorAddress | ReturnedArray::PriorBinding
+    ) {
+        ops.push(I::RefLocal {
+            dst: Reg(7),
+            src: if case == ReturnedArray::PriorAddress {
+                ARRAY
+            } else {
+                Reg(2)
+            },
+        });
+    }
+    if let ReturnedArray::Neighbor(padding) = case {
+        // The first call has no consuming Mov. The other call at the
+        // same destination must establish its own lifetime independently.
+        ops.push(I::Call {
+            dst: ARRAY,
+            func_id: 1,
+            args: RegRange::default(),
+        });
+        ops.extend((0..padding).map(|_| I::Nop));
+    }
+    let throwing = case == ReturnedArray::ThrowSecond;
+    if throwing {
+        ops.push(I::TryBegin { handler_offset: 0 });
+    }
+    let start = ops.len();
+    ops.extend([
+        I::Call {
+            dst: ARRAY,
+            func_id: 1,
+            args: if throwing {
+                RegRange::new(Reg(5), 1)
+            } else {
+                RegRange::default()
+            },
+        },
+        I::Mov {
+            dst: Reg(2),
+            src: ARRAY,
+        },
+        I::LoadI {
+            dst: Reg(0),
+            value: 0,
+        },
+        I::GetE {
+            dst: Reg(3),
+            arr: Reg(2),
+            idx: Reg(0),
+        },
+    ]);
+    match case {
+        ReturnedArray::Handler => ops.push(I::TryBegin { handler_offset: 4 }),
+        ReturnedArray::CallerAlias => ops.push(I::Mov {
+            dst: Reg(8),
+            src: Reg(2),
+        }),
+        ReturnedArray::OpaqueMethod => ops.push(I::CallM {
+            dst: Reg(4),
+            receiver: Reg(3),
+            method_id: module.intern_string("neg").0,
+            args: RegRange::new(Reg(0), 0),
+        }),
+        _ => {}
+    }
+    ops.push(I::DropTyped {
+        src: Reg(2),
+        type_ref: array_type(),
+    });
+    if case == ReturnedArray::Handler {
+        ops.extend([
+            I::TryEnd,
+            I::Jmp { offset: 4 },
+            I::GetException { dst: Reg(4) },
+            I::GetF {
+                dst: Reg(7),
+                obj: Reg(2),
+                field_idx: 2,
+            },
+            I::Throw { error: Reg(4) },
+        ]);
+    }
+    if case == ReturnedArray::LaterRead {
+        ops.push(I::GetF {
+            dst: Reg(7),
+            obj: ARRAY,
+            field_idx: 2,
+        });
+    }
+    ops.extend([
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: Reg(5),
+            src: Reg(5),
+        },
+        I::CmpI {
+            op: CompareOp::Lt,
+            dst: Reg(4),
+            a: Reg(5),
+            b: Reg(6),
+        },
+    ]);
+    ops.push(I::JmpIf {
+        cond: Reg(4),
+        offset: start as i32 - ops.len() as i32 + i32::from(case == ReturnedArray::Rebind),
+    });
+    if throwing {
+        ops.push(I::TryEnd);
+    }
+    ops.push(I::Ret { value: Reg(3) });
+    if throwing {
+        ops[start - 1] = I::TryBegin {
+            handler_offset: (ops.len() - start + 1) as i32,
+        };
+        ops.extend([
+            I::GetException { dst: Reg(4) },
+            I::GetF {
+                dst: Reg(7),
+                obj: ARRAY,
+                field_idx: 2,
+            },
+            I::Ret { value: Reg(7) },
+        ]);
+    }
+    caller.bytecode_length = encode_instructions_with_fixup(&ops, &mut module.bytecode) as u32;
+    module.add_function(caller);
+    let mut producer = FunctionDescriptor::new(module.intern_string("fresh"));
+    producer.id = FunctionId(1);
+    producer.register_count = 6;
+    producer.return_type = array_type();
+    if case == ReturnedArray::ReferenceAbi {
+        producer.semantic_return = Some(TypeRef::reference(
+            array_type(),
+            Mutability::Immutable,
+            CbgrTier::Tier0,
+        ));
+    }
+    let mut make = pair(false);
+    if throwing {
+        producer.params.push(ParamDescriptor {
+            name: module.intern_string("iteration"),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+        make.insert(
+            0,
+            I::Mov {
+                dst: Reg(5),
+                src: Reg(0),
+            },
+        );
+        make.extend([
+            I::CmpI {
+                op: CompareOp::Eq,
+                dst: Reg(4),
+                a: Reg(5),
+                b: Reg(0),
+            },
+            I::JmpIf {
+                cond: Reg(4),
+                offset: 2,
+            },
+            I::Throw { error: Reg(2) },
+        ]);
+    }
+    if case == ReturnedArray::ProducerAlias {
+        make.push(I::Mov {
+            dst: Reg(5),
+            src: ARRAY,
+        });
+    }
+    if case == ReturnedArray::ViaLocal {
+        make.extend([
+            I::Mov {
+                dst: Reg(4),
+                src: ARRAY,
+            },
+            I::SetE {
+                arr: Reg(4),
+                idx: Reg(0),
+                value: Reg(2),
+            },
+            I::Mov {
+                dst: Reg(3),
+                src: Reg(4),
+            },
+        ]);
+    } else {
+        make.push(I::Mov {
+            dst: Reg(3),
+            src: ARRAY,
+        });
+    }
+    make.push(I::Ret { value: Reg(3) });
+    producer.bytecode_offset = module.bytecode.len() as u32;
+    encode_instructions_with_fixup(&make, &mut module.bytecode);
+    producer.bytecode_length = module.bytecode.len() as u32 - producer.bytecode_offset;
+    module.add_function(producer);
+    module_machines(module)
+}
+
+#[test]
+fn a_returned_fixed_array_retires_at_the_next_result_or_caller_exit() {
+    for case in [ReturnedArray::Plain, ReturnedArray::ViaLocal] {
+        for (index, mut vm) in returned_loop(case).into_iter().enumerate() {
+            for _ in 0..2 {
+                let before = vm.state.heap.stats().clone();
+                let live = vm.state.heap.allocated();
+                assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(73));
+                let after = vm.state.heap.stats();
+                assert_eq!(after.total_allocs - before.total_allocs, 6);
+                assert_eq!(
+                    after.total_frees - before.total_frees,
+                    if index == 0 { 0 } else { 6 },
+                    "{case:?}"
+                );
+                assert_eq!(vm.state.heap.allocated() == live, index != 0);
+            }
+        }
+    }
+}
+
+// Every consumer receives its own array in the same register numbers. Its
+// last read occurs only after the entire inner call chain has returned.
+fn nested_returns(levels: u32, throwing: bool) -> [Interpreter; 3] {
+    let mut module = VbcModule::new("nested_returns".into());
+    for level in 0..=levels {
+        let mut function = FunctionDescriptor::new(module.intern_string(&format!("level_{level}")));
+        function.id = FunctionId(level);
+        function.register_count = 6;
+        let mut ops = List::new();
+        if level == levels {
+            function.return_type = array_type();
+            ops = pair(false);
+            ops.push(I::Mov {
+                dst: Reg(3),
+                src: ARRAY,
+            });
+        } else {
+            function.return_type = TypeRef::Concrete(TypeId::INT);
+            ops.extend([
+                I::Call {
+                    dst: ARRAY,
+                    func_id: levels,
+                    args: RegRange::default(),
+                },
+                I::Mov {
+                    dst: Reg(2),
+                    src: ARRAY,
+                },
+            ]);
+            if level + 1 < levels {
+                if level == 0 && throwing {
+                    ops.push(I::TryBegin { handler_offset: 4 });
+                }
+                ops.push(I::Call {
+                    dst: Reg(4),
+                    func_id: level + 1,
+                    args: RegRange::default(),
+                });
+                if level == 0 && throwing {
+                    ops.extend([
+                        I::TryEnd,
+                        I::Jmp { offset: 2 },
+                        I::GetException { dst: Reg(5) },
+                    ]);
+                }
+            }
+            ops.extend([
+                I::LoadI {
+                    dst: Reg(0),
+                    value: 0,
+                },
+                I::GetE {
+                    dst: Reg(3),
+                    arr: Reg(2),
+                    idx: Reg(0),
+                },
+                I::DropTyped {
+                    src: Reg(2),
+                    type_ref: array_type(),
+                },
+            ]);
+        }
+        ops.push(if throwing && level + 1 == levels {
+            I::Throw { error: Reg(3) }
+        } else {
+            I::Ret { value: Reg(3) }
+        });
+        function.bytecode_offset = module.bytecode.len() as u32;
+        encode_instructions_with_fixup(&ops, &mut module.bytecode);
+        function.bytecode_length = module.bytecode.len() as u32 - function.bytecode_offset;
+        module.add_function(function);
+    }
+    module_machines(module)
+}
+
+#[test]
+fn nested_consumers_restore_outer_arrays_and_bound_simultaneous_grants() {
+    for levels in [2u32, 3, 9] {
+        for (index, mut vm) in nested_returns(levels, false).into_iter().enumerate() {
+            // Each direct call must have actually selected its ordinary frame.
+            assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(73));
+            let before = vm.state.heap.stats().clone();
+            assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(73));
+            let after = vm.state.heap.stats();
+            assert_eq!(
+                after.total_allocs - before.total_allocs,
+                2 * u64::from(levels)
+            );
+            let expected = if index == 0 {
+                0
+            } else {
+                2 * u64::from(levels.min(8))
+            };
+            assert_eq!(
+                after.total_frees - before.total_frees,
+                expected,
+                "{index} {levels}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unwind_revokes_nested_returns_including_the_suspended_outer_frame() {
+    for mut vm in nested_returns(3, true) {
+        for _ in 0..2 {
+            let before = vm.state.heap.stats().total_frees;
+            assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(73));
+            assert_eq!(vm.state.heap.stats().total_frees, before);
+        }
+    }
+}
+
+#[test]
+fn resuming_after_an_inner_drop_cannot_retire_either_observed_pair() {
+    for mut vm in nested_returns(2, false) {
+        vm.execute_function(ID).unwrap();
+        // Outer delivery and Mov (10), Call (1), inner delivery and Mov
+        // (10), LoadI, GetE and DropTyped (3). Both temporaries are live.
+        let limit = vm.state.global_instruction_count + 24;
+        vm.state.config.max_instructions = limit;
+        assert!(matches!(vm.execute_function(ID),
+            Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == limit + 1));
+        let outer = backing_of(&vm, vm.state.registers.get(0, ARRAY), 2);
+        let inner = observe_backing(&vm, 2);
+        assert_ne!(inner, outer);
+        vm.state.config.max_instructions = 0;
+        vm.state.global_instruction_count = limit;
+        assert_eq!(
+            dispatch_loop_table(&mut vm.state).unwrap().try_as_i64(),
+            Some(73)
+        );
+        assert_contents(&vm, outer, 2, 2);
+        assert_contents(&vm, inner, 2, 2);
+    }
+}
+
+#[test]
+fn an_unproved_return_or_either_observable_frame_keeps_the_returned_storage() {
+    for case in [
+        ReturnedArray::ProducerAlias,
+        ReturnedArray::PriorAddress,
+        ReturnedArray::PriorBinding,
+        ReturnedArray::Rebind,
+        ReturnedArray::CallerAlias,
+        ReturnedArray::OpaqueMethod,
+        ReturnedArray::Handler,
+        ReturnedArray::ReferenceAbi,
+        ReturnedArray::LaterRead,
+    ] {
+        for mut vm in returned_loop(case) {
+            let before = vm.state.heap.stats().total_frees;
+            assert_eq!(
+                vm.execute_function(ID).unwrap().try_as_i64(),
+                Some(73),
+                "{case:?}"
+            );
+            assert_eq!(vm.state.heap.stats().total_frees, before, "{case:?}");
+        }
+    }
+}
+
+#[test]
+fn a_cached_negative_site_cannot_mask_a_neighboring_return() {
+    // The first resume PC is 11. At 43 its low five bits repeat, while
+    // 45 reaches the same first bucket in the mixed 32-site cache.
+    for padding in [27, 29] {
+        for (index, mut vm) in returned_loop(ReturnedArray::Neighbor(padding))
+            .into_iter()
+            .enumerate()
+        {
+            for _ in 0..2 {
+                let before = vm.state.heap.stats().clone();
+                assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(73));
+                let after = vm.state.heap.stats();
+                assert_eq!(after.total_allocs - before.total_allocs, 8);
+                assert_eq!(
+                    after.total_frees - before.total_frees,
+                    if index == 0 { 0 } else { 6 }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failed_second_call_does_not_retire_the_previous_result_visible_to_its_handler() {
+    for mut vm in returned_loop(ReturnedArray::ThrowSecond) {
+        let before = vm.state.heap.stats().clone();
+        let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+        assert_contents(&vm, data, 2, 2);
+        let after = vm.state.heap.stats();
+        assert_eq!(after.total_allocs - before.total_allocs, 4);
+        assert_eq!(after.total_frees, before.total_frees);
+    }
+}
+
+#[test]
+fn interruption_in_either_frame_revokes_returned_array_retirement() {
+    // The first pair is complete at instruction 8. It crosses Ret at 11
+    // and the caller drops its binding at 15, leaving the temporary live.
+    for limit in [8, 11, 15] {
+        for mut vm in returned_loop(ReturnedArray::Plain) {
+            vm.state.config.max_instructions = limit;
+            assert!(
+                matches!(vm.execute_function(ID), Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == limit+1)
+            );
+            let observed = observe_backing(&vm, 2);
+            vm.state.config.max_instructions = 0;
+            vm.state.global_instruction_count = limit;
+            assert_eq!(
+                dispatch_loop_table(&mut vm.state).unwrap().try_as_i64(),
+                Some(73)
+            );
+            assert_contents(&vm, observed, 2, 2);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum BorrowUse {
     Read,
     NestedArray,
@@ -1027,7 +1502,7 @@ enum BorrowUse {
     CallerAlias,
     Handler,
     Rethrow,
-    ImplicitOperand,
+    OpaqueMethod,
     LaterAddress,
 }
 
@@ -1051,8 +1526,8 @@ fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
     let mut fill = repeat_ops(49, 0);
     fill.truncate(11);
     ops.extend(fill);
-    let method = if usage == BorrowUse::ImplicitOperand {
-        "min"
+    let method = if usage == BorrowUse::OpaqueMethod {
+        "neg"
     } else {
         "to_f64"
     };
@@ -1104,8 +1579,8 @@ fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
             dst: Reg(4),
             src: Reg(6),
         },
-        // A zero-argument method can still read the first argument slot.
-        // A second, proved numeric dispatch must not reinstate a lost grant.
+        // Int.neg has no operand proof. A later proved numeric dispatch
+        // must not reinstate the revoked grant.
         I::CallM {
             dst: Reg(10),
             receiver: Reg(4),
@@ -1296,12 +1771,12 @@ fn interruption_after_the_read_and_drop_revokes_the_overwrite_grant() {
 }
 
 #[test]
-fn another_use_implicit_operand_or_handler_pins_each_borrowed_array() {
+fn another_use_opaque_method_or_handler_pins_each_borrowed_array() {
     for usage in [
         BorrowUse::CalleeAlias,
         BorrowUse::CallerAlias,
         BorrowUse::Handler,
-        BorrowUse::ImplicitOperand,
+        BorrowUse::OpaqueMethod,
         BorrowUse::LaterAddress,
     ] {
         for (index, mut vm) in borrowed_loop(usage).into_iter().enumerate() {

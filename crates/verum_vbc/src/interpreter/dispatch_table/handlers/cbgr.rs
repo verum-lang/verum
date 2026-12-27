@@ -1527,8 +1527,12 @@ fn flat_record_generation(state: &InterpreterState, value: Value, plan: &crate::
 fn retire_flat_record(state: &mut InterpreterState, src: Reg, value: Value, generation: u32)
     -> InterpreterResult<DispatchResult>
 {
+    let fields = super::memory_collections::Locals::retiring_record(state, src, value);
     retire_typed_slot(state, src);
     release_drop_owner(state, value, generation)?;
+    if let Some(fields) = fields {
+        fields.release(state);
+    }
     Ok(DispatchResult::Continue)
 }
 

@@ -9,13 +9,13 @@ use crate::{
     drop_plan::{self, DropPlan},
     instruction::{ExtendedSubOpcode, Instruction as I, Opcode},
     interpreter::{
-        dispatch_table::{POLL_MASK, handlers::cbgr},
+        dispatch_table::{handlers::cbgr, requires_wire_poll},
         heap::OBJECT_HEADER_SIZE,
     },
     types::{TypeId, TypeKind, TypeRef},
 };
 
-const MAX_FIELDS: usize = 4;
+pub(super) const MAX_FIELDS: usize = 4;
 const MAX_DROPS: usize = 16;
 const SITES: usize = 64;
 
@@ -249,9 +249,7 @@ impl Locals {
         let end = state
             .global_instruction_count
             .checked_add(charged + plan.remaining)?;
-        if end & !POLL_MASK != state.global_instruction_count & !POLL_MASK
-            || (state.config.max_instructions != 0 && end > state.config.max_instructions)
-        {
+        if state.config.max_instructions != 0 && end > state.config.max_instructions {
             return None;
         }
         let locals = &state.transient.local_lists;
@@ -294,7 +292,19 @@ impl Locals {
         // All source/backing identities come from distinct private NewList
         // grants. Reissue them in copy order, matching the ordinary backing
         // type. No borrow, captured address, or projected field can survive.
+        // A numeric array must not survive solely because its constructor
+        // straddled a poll with no pending observer. Keep the real wire
+        // continuation whenever cancellation or a timeout can be observed.
+        if requires_wire_poll(
+            state.global_instruction_count,
+            end,
+            state.config.cancel_flag.is_some(),
+            state.dispatch_deadline,
+        ) {
+            return None;
+        }
         let mut next = state.heap.transfer_budget(2 * count as u32, total)?;
+        let mut fields = [const { None }; MAX_FIELDS];
         for (index, ((mut owner, mut backing), root)) in pairs.into_iter().flatten().enumerate() {
             let value = state.get_reg(root);
             // SAFETY: exclusive live allocations from Local::storage, with
@@ -305,6 +315,16 @@ impl Locals {
                 backing.header_mut().type_id = TypeId::LIST;
                 record.data_ptr().cast::<Value>().add(index).write(value);
             }
+            #[cfg(feature = "heap_census")]
+            {
+                state.heap.census_reissue(&owner);
+                state.heap.census_reissue(&backing);
+            }
+            fields[index] = Some(super::records::Field::issued(
+                &owner,
+                &backing,
+                usize::from(plan.fields[index].length),
+            ));
             state.set_reg(root, Value::unit());
             next += 2;
         }
@@ -323,6 +343,7 @@ impl Locals {
         }
         state.set_pc(plan.resume);
         state.global_instruction_count += charged;
+        Self::transferred(state, &record, fields);
         Some(())
     }
 }

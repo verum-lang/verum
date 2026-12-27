@@ -1,0 +1,288 @@
+//! Optional, per-heap provenance of published objects. A missed sample
+//! never changes VM allocation, ownership, or the outcome of a dispatch.
+//! The table is indexed by addresses, but no pointer escapes the report.
+use super::{Heap, OBJECT_HEADER_SIZE, Object, TypeId};
+use crate::{FunctionId, interpreter::CallStack};
+use indexmap::IndexMap;
+use serde::Serialize;
+use std::panic::Location;
+use verum_common::{List, Maybe};
+
+const MAX_LIVE: usize = 262_144;
+
+/// Entry to a dispatch, before reading the opcode. PCs are function-relative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct HeapOrigin {
+    /// Function whose dispatch issued or transferred the object.
+    pub function_id: FunctionId,
+    /// Byte offset of the opcode at entry to the dispatch.
+    pub pc: u32,
+    /// Immediately enclosing VM function, absent for the entry frame.
+    pub caller: Maybe<FunctionId>,
+    /// Byte offset at which the enclosing function resumes.
+    pub return_pc: Maybe<u32>,
+}
+
+impl HeapOrigin {
+    fn key(self) -> (u32, u32, Maybe<u32>, Maybe<u32>) {
+        (
+            self.function_id.0,
+            self.pc,
+            self.caller.map(|f| f.0),
+            self.return_pc,
+        )
+    }
+}
+
+/// Objects with identical allocation and last transfer sites and size.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HeapCensusRow {
+    /// Live header type after any ownership transfer.
+    pub type_id: TypeId,
+    /// Total header and payload bytes for the group.
+    pub bytes: usize,
+    /// Header and payload bytes per member of this group.
+    pub object_bytes: usize,
+    /// Number of live allocations represented by the group.
+    pub objects: usize,
+    /// Allocation source relative to the VBC source root, or a host basename.
+    pub file: &'static str,
+    /// One-based line of the allocation site in the source file.
+    pub line: u32,
+    /// Original dispatch site, absent for allocations outside dispatch.
+    pub origin: Maybe<HeapOrigin>,
+    /// Most recent dispatch to issue a new generation in place.
+    pub reissued: Maybe<HeapOrigin>,
+}
+
+/// Physical heap at the observation point. Byte totals include headers,
+/// exclude page slack and ignore purely logical allocation charges.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HeapCensus {
+    /// True when sampling had no losses and both totals reconcile.
+    pub complete: bool,
+    /// Header and payload bytes reported by the allocator.
+    pub live_bytes: usize,
+    /// Occupied slots and standalone objects reported by the allocator.
+    pub live_objects: usize,
+    /// Bytes attributed to objects with a validated live identity.
+    pub tracked_bytes: usize,
+    /// Number of objects with a validated live identity.
+    pub tracked_objects: usize,
+    /// Missed samples since the last heap clear, including capacity misses.
+    pub dropped: u64,
+    /// Lifetime inconsistencies or invalid samples. Never count a stale row.
+    pub mismatches: u64,
+    /// In-place generation changes since clear, including retired objects.
+    pub reissues: u64,
+    /// Live allocation groups in decreasing byte order with stable tie breaks.
+    pub rows: List<HeapCensusRow>,
+}
+
+struct Issue {
+    generation: u32,
+    epoch: u16,
+    bytes: usize,
+    location: &'static Location<'static>,
+    origin: Maybe<HeapOrigin>,
+    reissued: Maybe<HeapOrigin>,
+}
+
+impl Issue {
+    fn matches(&self, object: &Object) -> bool {
+        self.generation == object.generation()
+            && self.epoch == object.epoch()
+            && self.bytes == OBJECT_HEADER_SIZE + object.size() as usize
+    }
+}
+
+pub(super) struct Ledger {
+    limit: usize,
+    live: IndexMap<usize, Issue>,
+    dropped: u64,
+    mismatches: u64,
+    reissues: u64,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self {
+            limit: MAX_LIVE,
+            live: IndexMap::new(),
+            dropped: 0,
+            mismatches: 0,
+            reissues: 0,
+        }
+    }
+}
+
+impl Ledger {
+    pub(super) fn clear(&mut self) {
+        *self = Self {
+            limit: self.limit,
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn issue(
+        &mut self,
+        object: &Object,
+        origin: Maybe<HeapOrigin>,
+        location: &'static Location<'static>,
+    ) {
+        if self.live.len() >= self.limit || self.live.try_reserve(1).is_err() {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        let issue = Issue {
+            generation: object.generation(),
+            epoch: object.epoch(),
+            bytes: OBJECT_HEADER_SIZE + object.size() as usize,
+            location,
+            origin,
+            reissued: None,
+        };
+        if self.live.insert(object.as_ptr().addr(), issue).is_some() {
+            self.mismatches = self.mismatches.saturating_add(1);
+        }
+    }
+
+    pub(super) fn retire(&mut self, object: &Object) {
+        let valid = self
+            .live
+            .swap_remove(&object.as_ptr().addr())
+            .map_or(self.dropped != 0, |issue| issue.matches(object));
+        if !valid {
+            self.mismatches = self.mismatches.saturating_add(1);
+        }
+    }
+}
+
+// Strip host directories at the boundary, including paths from remapped builds.
+fn source_file(file: &'static str) -> &'static str {
+    for marker in ["crates/verum_vbc/src/", "crates\\verum_vbc\\src\\"] {
+        if let Some((_, relative)) = file.rsplit_once(marker) {
+            return relative;
+        }
+    }
+    file.rsplit(['/', '\\']).next().unwrap_or("")
+}
+
+impl Heap {
+    /// Lower the census budget for this heap while empty. Clearing preserves
+    /// the configured limit. A full ledger retains existing live samples.
+    pub fn set_census_limit(&mut self, limit: usize) -> bool {
+        if self.object_count() != 0 || limit > MAX_LIVE {
+            return false;
+        }
+        self.census.limit = limit;
+        true
+    }
+
+    pub(in crate::interpreter) fn census_dispatch(&mut self, stack: &CallStack) {
+        self.census_origin = stack.current().map(|frame| {
+            let caller = stack.parent().map(|parent| parent.function);
+            HeapOrigin {
+                function_id: frame.function,
+                pc: frame.pc,
+                caller,
+                return_pc: caller.map(|_| frame.return_pc),
+            }
+        });
+    }
+
+    /// The validated ownership transfer keeps both allocations in place,
+    /// issuing fresh generations within the same heap epoch.
+    pub(in crate::interpreter) fn census_reissue(&mut self, object: &Object) {
+        let ledger = &mut self.census;
+        ledger.reissues = ledger.reissues.saturating_add(1);
+        let Some(issue) = ledger.live.get_mut(&object.as_ptr().addr()) else {
+            if ledger.dropped == 0 {
+                ledger.mismatches = ledger.mismatches.saturating_add(1);
+            }
+            return;
+        };
+        if issue.epoch != object.epoch()
+            || issue.generation == object.generation()
+            || issue.bytes != OBJECT_HEADER_SIZE + object.size() as usize
+        {
+            ledger.mismatches = ledger.mismatches.saturating_add(1);
+            return;
+        }
+        issue.generation = object.generation();
+        issue.reissued = self.census_origin;
+    }
+
+    /// Cross-check each tracked identity against allocator membership and
+    /// independently reconcile the total count and bytes with the live heap.
+    pub fn census(&self) -> HeapCensus {
+        let ledger = &self.census;
+        let mut report = HeapCensus {
+            complete: false,
+            live_bytes: self.allocated(),
+            live_objects: self.object_count(),
+            tracked_bytes: 0,
+            tracked_objects: 0,
+            dropped: ledger.dropped,
+            mismatches: ledger.mismatches,
+            reissues: ledger.reissues,
+            rows: List::new(),
+        };
+        if report.rows.try_reserve_exact(ledger.live.len()).is_err() {
+            report.dropped = report.dropped.saturating_add(ledger.live.len() as u64);
+            return report;
+        }
+        for (&address, issue) in &ledger.live {
+            let object = self
+                .objects
+                .get(std::ptr::without_provenance(address))
+                .map(|ptr| Object { ptr })
+                .filter(|o| issue.matches(o));
+            let Some(object) = object else {
+                report.mismatches = report.mismatches.saturating_add(1);
+                continue;
+            };
+            report.tracked_bytes = report.tracked_bytes.saturating_add(issue.bytes);
+            report.tracked_objects += 1;
+            report.rows.push(HeapCensusRow {
+                type_id: object.type_id(),
+                object_bytes: issue.bytes,
+                bytes: issue.bytes,
+                objects: 1,
+                file: source_file(issue.location.file()),
+                line: issue.location.line(),
+                origin: issue.origin,
+                reissued: issue.reissued,
+            });
+        }
+        report.complete = report.dropped == 0
+            && report.mismatches == 0
+            && report.tracked_bytes == report.live_bytes
+            && report.tracked_objects == report.live_objects;
+        // Use the already bounded report buffer for aggregation and ordering.
+        let key = |r: &HeapCensusRow| {
+            (
+                r.origin.map(HeapOrigin::key),
+                r.reissued.map(HeapOrigin::key),
+                r.type_id.0,
+                r.object_bytes,
+                r.file,
+                r.line,
+            )
+        };
+        report.rows.as_mut_slice().sort_unstable_by_key(key);
+        report.rows.dedup_by(|next, previous| {
+            if key(next) != key(previous) {
+                return false;
+            }
+            previous.bytes = previous.bytes.saturating_add(next.bytes);
+            previous.objects += next.objects;
+            true
+        });
+        report
+            .rows
+            .as_mut_slice()
+            .sort_unstable_by_key(|r| (std::cmp::Reverse(r.bytes), key(r)));
+        report
+    }
+}

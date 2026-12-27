@@ -32,7 +32,7 @@ impl Reader {
 // Every direct site must have selected a normal frame. Bound methods must
 // always resolve to an exact frame. Only the allocating frame has a live
 // dispatch guard for the remaining zero-argument calls.
-fn calls<const N: usize>(body: &Body<'_>, guarded: bool) -> Maybe<[u16; N]> {
+pub(in crate::interpreter::transient::consumer) fn calls<const N: usize>(body: &Body<'_>, guarded: bool) -> Maybe<[u16; N]> {
     let mut sites = [0; N];
     let mut next = sites.iter_mut();
     for step in &body.steps {

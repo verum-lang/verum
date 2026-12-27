@@ -1,0 +1,280 @@
+//! Check conservation of physical bytes and identities across VM lifetimes.
+#![cfg(feature = "heap_census")]
+
+use verum_vbc::{
+    FunctionDescriptor, FunctionId, Instruction as I, Reg, TypeId, TypeRef, VbcModule,
+    bytecode::{decode_instruction, encode_instructions_with_fixup},
+    instruction::{CompareOp, RegRange, UnaryIntOp},
+    interpreter::{Heap, HeapCensus, InterpreterConfig, InterpreterImage, OBJECT_HEADER_SIZE},
+    types::{FieldDescriptor, TypeDescriptor, TypeKind},
+};
+
+fn complete(heap: &Heap) -> HeapCensus {
+    let report = heap.census();
+    assert!(report.complete, "{report:?}");
+    assert_eq!((report.dropped, report.mismatches), (0, 0));
+    assert_eq!(report.live_objects, heap.object_count());
+    assert_eq!(report.live_bytes, heap.allocated());
+    assert_eq!(report.tracked_objects, report.live_objects);
+    assert_eq!(report.tracked_bytes, report.live_bytes);
+    assert_eq!(
+        report.rows.iter().map(|r| r.objects).sum::<usize>(),
+        report.live_objects
+    );
+    assert_eq!(
+        report.rows.iter().map(|r| r.bytes).sum::<usize>(),
+        report.live_bytes
+    );
+    assert!(
+        report
+            .rows
+            .iter()
+            .all(|r| r.bytes == r.object_bytes * r.objects)
+    );
+    report
+}
+
+#[test]
+fn census_budget_never_limits_guest_allocations_and_clear_starts_a_new_interval() {
+    let mut heap = Heap::new();
+    assert!(!heap.set_census_limit(usize::MAX));
+    assert!(heap.set_census_limit(1));
+    for _ in 0..2 {
+        let first = heap.alloc(TypeId::INT, 8).unwrap();
+        assert!(!heap.set_census_limit(2));
+        let other = heap.alloc(TypeId::FLOAT, 8).unwrap();
+        let report = heap.census();
+        assert!(!report.complete);
+        assert_eq!((report.dropped, report.mismatches), (1, 0));
+        assert_eq!((report.tracked_objects, report.live_objects), (1, 2));
+        assert_eq!(report.rows[0].type_id, TypeId::INT);
+        assert_eq!(report.tracked_bytes, OBJECT_HEADER_SIZE + 8);
+        // SAFETY: neither fresh object has escaped, both are retired once.
+        unsafe {
+            heap.free(other);
+            heap.free(first);
+        }
+        let retired = heap.census();
+        assert!(!retired.complete);
+        assert_eq!(
+            (retired.live_objects, retired.dropped, retired.mismatches),
+            (0, 1, 0)
+        );
+        // SAFETY: no outstanding allocation or external reference.
+        unsafe { heap.clear() };
+        assert!(complete(&heap).rows.is_empty());
+    }
+}
+
+#[test]
+fn address_reuse_replaces_the_old_site_and_generation() {
+    let mut heap = Heap::new();
+    let allocate = |heap: &mut Heap| heap.alloc(TypeId::INT, 8).unwrap();
+    let first = allocate(&mut heap);
+    let _keep_page_live = allocate(&mut heap);
+    let before = complete(&heap);
+    assert_eq!(before.rows.len(), 1);
+    let row = &before.rows[0];
+    assert_eq!(row.file, "heap_census.rs");
+    assert_eq!(row.objects, 2);
+    assert_eq!((row.origin, row.reissued), (None, None));
+    let slot = first.as_ptr().addr();
+    let generation = first.generation();
+    // SAFETY: the object is uniquely owned and no pointer is dereferenced after retirement.
+    unsafe { heap.free(first) };
+    let replacement = heap.alloc(TypeId::FLOAT, 8).unwrap();
+    assert_eq!(replacement.as_ptr().addr(), slot);
+    assert_ne!(replacement.generation(), generation);
+    let after = complete(&heap);
+    assert_eq!(after.live_bytes, before.live_bytes);
+    assert_eq!(after.rows.len(), 2);
+    assert!(
+        after
+            .rows
+            .iter()
+            .any(|r| r.type_id == TypeId::FLOAT && r.line != row.line)
+    );
+    assert!(
+        after
+            .rows
+            .iter()
+            .any(|r| r.type_id == TypeId::INT && r.line == row.line)
+    );
+}
+
+#[test]
+fn field_transfer_preserves_initial_sites_and_records_the_new_owner() {
+    const PACKET: TypeId = TypeId(TypeId::FIRST_USER);
+    const INT: TypeRef = TypeRef::Concrete(TypeId::INT);
+    let array = TypeRef::Array {
+        element: Box::new(INT),
+        length: 17,
+    };
+    let mut module = VbcModule::new("census".into());
+    let mut packet = TypeDescriptor {
+        id: PACKET,
+        name: module.intern_string("Packet"),
+        kind: TypeKind::Record,
+        ..Default::default()
+    };
+    packet.fields.push(FieldDescriptor {
+        name: module.intern_string("values"),
+        type_ref: array.clone(),
+        declaration_type: Some(array.clone()),
+        ..Default::default()
+    });
+    module.types.push(packet);
+    module.header.type_table_count = module.types.len() as u32;
+    for (name, code) in [
+        (
+            "entry",
+            &[
+                I::Call {
+                    dst: Reg(0),
+                    func_id: 1,
+                    args: RegRange::default(),
+                },
+                I::Ret { value: Reg(0) },
+            ][..],
+        ),
+        // Grow past the original capacity, then move both private allocations
+        // into a record that escapes. The replaced buffer must be absent.
+        (
+            "fresh",
+            &[
+                I::LoadI {
+                    dst: Reg(0),
+                    value: 17,
+                },
+                I::NewList {
+                    dst: Reg(1),
+                    capacity_hint: 0,
+                },
+                I::LoadI {
+                    dst: Reg(4),
+                    value: 73,
+                },
+                I::Mov {
+                    dst: Reg(2),
+                    src: Reg(4),
+                },
+                I::LoadI {
+                    dst: Reg(3),
+                    value: 0,
+                },
+                I::CmpI {
+                    op: CompareOp::Lt,
+                    dst: Reg(4),
+                    a: Reg(3),
+                    b: Reg(0),
+                },
+                I::JmpNot {
+                    cond: Reg(4),
+                    offset: 5,
+                },
+                I::CloneTyped {
+                    dst: Reg(4),
+                    src: Reg(2),
+                    type_ref: INT,
+                },
+                I::ListPush {
+                    list: Reg(1),
+                    val: Reg(4),
+                },
+                I::UnaryI {
+                    op: UnaryIntOp::Inc,
+                    dst: Reg(3),
+                    src: Reg(3),
+                },
+                I::Jmp { offset: -5 },
+                I::Mov {
+                    dst: Reg(5),
+                    src: Reg(1),
+                },
+                I::New {
+                    dst: Reg(3),
+                    type_id: PACKET.0,
+                    field_count: 1,
+                },
+                I::CloneTyped {
+                    dst: Reg(4),
+                    src: Reg(5),
+                    type_ref: array.clone(),
+                },
+                I::SetF {
+                    obj: Reg(3),
+                    field_idx: 0,
+                    value: Reg(4),
+                },
+                I::Mov {
+                    dst: Reg(4),
+                    src: Reg(3),
+                },
+                I::DropTyped {
+                    src: Reg(5),
+                    type_ref: array,
+                },
+                I::Ret { value: Reg(4) },
+            ][..],
+        ),
+    ] {
+        let mut f = FunctionDescriptor::new(module.intern_string(name));
+        f.id = FunctionId(module.functions.len() as u32);
+        f.register_count = 6;
+        f.return_type = TypeRef::Concrete(PACKET);
+        f.bytecode_offset = module.bytecode.len() as u32;
+        encode_instructions_with_fixup(code, &mut module.bytecode);
+        f.bytecode_length = module.bytecode.len() as u32 - f.bytecode_offset;
+        module.add_function(f);
+    }
+    module.header.function_table_count = 2;
+    let mut vm = InterpreterImage::from_linked(module.into())
+        .unwrap()
+        .instantiate(InterpreterConfig::default())
+        .unwrap();
+    vm.execute_function(FunctionId(0)).unwrap();
+    let report = complete(&vm.state.heap);
+    assert_eq!((report.live_objects, report.reissues), (3, 2), "{report:?}");
+    assert_eq!(vm.state.heap.stats().elided_allocs, 2);
+    let wire = &vm.module().bytecode;
+    let mut resume = 0;
+    assert!(matches!(
+        decode_instruction(wire, &mut resume).unwrap(),
+        I::Call { .. }
+    ));
+    let body = &wire[vm.module().functions[1].bytecode_offset as usize..];
+    let at = |pc: u32| decode_instruction(body, &mut (pc as usize)).unwrap();
+    let mut sites = [false; 3];
+    for row in &report.rows {
+        let origin = row.origin.unwrap();
+        assert_eq!(origin.function_id, FunctionId(1));
+        assert_eq!(origin.caller, Some(FunctionId(0)));
+        assert_eq!(origin.return_pc, Some(resume as u32));
+        match at(origin.pc) {
+            I::NewList { .. } => sites[0] = true,
+            I::ListPush { .. } => sites[1] = true,
+            I::New { .. } => sites[2] = true,
+            other => panic!("unexpected origin {other:?}"),
+        }
+        if row.type_id == TypeId::LIST {
+            let transfer = row.reissued.unwrap();
+            assert_eq!(transfer.function_id, origin.function_id);
+            assert!(matches!(at(transfer.pc), I::New { .. }));
+        } else {
+            assert_eq!(row.type_id, PACKET);
+            assert_eq!(row.reissued, None);
+        }
+    }
+    assert_eq!(sites, [true; 3]);
+    vm.state.heap.alloc(TypeId::UNIT, 0).unwrap();
+    assert!(
+        complete(&vm.state.heap)
+            .rows
+            .iter()
+            .any(|r| r.type_id == TypeId::UNIT && r.origin.is_none())
+    );
+    vm.reset();
+    let reset = complete(&vm.state.heap);
+    assert!(reset.rows.is_empty());
+    assert_eq!(reset.reissues, 0);
+}

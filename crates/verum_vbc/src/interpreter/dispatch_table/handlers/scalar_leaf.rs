@@ -21,6 +21,7 @@ use verum_common::{List, Maybe};
 
 mod region;
 mod terminal;
+pub(super) use terminal::selected_call;
 pub(in super::super) use terminal::terminal_return;
 
 const SLOTS: usize = 8;

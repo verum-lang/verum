@@ -2,7 +2,7 @@
 //! expression consumes it. Only a later definition of the same physical
 //! register can kill a version. A move keeps the old version alive, even if
 //! the moved-to register is only a scratch slot at the boundary.
-use super::{InterpreterState, Opcode, POLL_MASK, Reg, Value, arithmetic, encoding, float_region};
+use super::{InterpreterState, Opcode, Reg, Value, arithmetic, encoding, float_region};
 use crate::{
     interpreter::{
         bound_cache::prefix::Site,
@@ -321,12 +321,12 @@ pub(super) fn run(
             continuation = Some((cast, values));
         }
     }
-    if count & !POLL_MASK != end & !POLL_MASK
-        && (state.config.cancel_flag.is_some()
-            || state
-                .dispatch_deadline
-                .is_some_and(|d| std::time::Instant::now() >= d))
-    {
+    if crate::interpreter::dispatch_table::requires_wire_poll(
+        count,
+        end,
+        state.config.cancel_flag.is_some(),
+        state.dispatch_deadline,
+    ) {
         return None;
     }
     // No remaining exits. Share a single box between all surviving aliases of

@@ -49,6 +49,8 @@ use crate::types::TypeId;
 use crate::value::Value;
 
 mod pages;
+#[cfg(feature = "heap_census")]
+pub(super) mod census;
 mod projections;
 mod callables;
 mod owned_packets;
@@ -1115,6 +1117,10 @@ impl BackingView {
 /// Object lifetime is independent of storage. The threshold and statistics
 /// count logical object bytes, excluding slack and allocator metadata.
 pub struct Heap {
+    #[cfg(feature = "heap_census")]
+    census: census::Ledger,
+    #[cfg(feature = "heap_census")]
+    pub(super) census_origin: Option<census::HeapOrigin>,
     /// Clock shared by allocations and reference operations in this interpreter.
     epoch: u64,
 
@@ -1195,6 +1201,10 @@ impl Heap {
     /// Creates a new heap with the specified collection threshold.
     pub fn with_threshold(threshold: usize) -> Self {
         Self {
+            #[cfg(feature = "heap_census")]
+            census: Default::default(),
+            #[cfg(feature = "heap_census")]
+            census_origin: None,
             epoch: 1,
             generation: 1,
             objects: pages::Objects::default(),
@@ -1208,10 +1218,12 @@ impl Heap {
     }
 
     /// Allocates an object of the given type and size.
+    #[cfg_attr(feature = "heap_census", track_caller)]
     pub fn alloc(&mut self, type_id: TypeId, size: usize) -> InterpreterResult<Object> {
         self.alloc_with_init(type_id, size, |_| {})
     }
 
+    #[cfg_attr(feature = "heap_census", track_caller)]
     pub(crate) fn alloc_tensor(&mut self, tensor: super::tensor::TensorHandle) -> InterpreterResult<Object> {
         let bytes = std::mem::size_of::<super::tensor::TensorHandle>();
         let object = self.alloc_with_init(TypeId::TENSOR, bytes, |data| {
@@ -1236,6 +1248,7 @@ impl Heap {
     }
 
     /// Allocates an object with custom initialization.
+    #[cfg_attr(feature = "heap_census", track_caller)]
     pub fn alloc_with_init<F>(
         &mut self,
         type_id: TypeId,
@@ -1306,6 +1319,10 @@ impl Heap {
         unsafe { self.objects.publish(vacancy) };
 
         self.account_allocation(total_size);
+        #[cfg(feature = "heap_census")]
+        self.census.issue(
+            &Object { ptr: nn_ptr }, self.census_origin, std::panic::Location::caller(),
+        );
         Ok(Object { ptr: nn_ptr })
     }
 
@@ -1384,6 +1401,7 @@ impl Heap {
     /// Allocate a variant with an explicit representation marker (T1571).
     /// Numeric type IDs can coincide with legacy synthetic IDs; only the
     /// producer knows whether the allocation has a tag/count prefix.
+    #[cfg_attr(feature = "heap_census", track_caller)]
     pub fn alloc_variant(
         &mut self,
         type_id: TypeId,
@@ -1405,6 +1423,7 @@ impl Heap {
         Ok(object)
     }
 
+    #[cfg_attr(feature = "heap_census", track_caller)]
     pub(crate) fn alloc_native_iterator<const SLOTS: usize>(&mut self) -> InterpreterResult<Object> {
         let mut object = self.alloc(TypeId::UNIT, SLOTS * std::mem::size_of::<Value>())?;
         // SAFETY: sole fresh owner, with exactly SLOTS zeroed Value slots.
@@ -1414,6 +1433,7 @@ impl Heap {
 
     /// Allocate a flat Map/Set table of vacant key/value pairs. A stored
     /// Unit key is ordinary data and must remain distinguishable from vacancy.
+    #[cfg_attr(feature = "heap_census", track_caller)]
     pub(crate) fn alloc_hash_buckets(&mut self, capacity: usize) -> InterpreterResult<Object> {
         let bytes = capacity.checked_mul(std::mem::size_of::<[Value; 2]>())
             .ok_or(InterpreterError::AllocationTooLarge { requested: usize::MAX, max_allowed: MAX_ALLOCATION_SIZE })?;
@@ -1428,6 +1448,7 @@ impl Heap {
     }
 
     /// Allocates an array of values.
+    #[cfg_attr(feature = "heap_census", track_caller)]
     pub fn alloc_array(
         &mut self,
         element_type: TypeId,
@@ -1445,6 +1466,7 @@ impl Heap {
     ///
     /// A null `ptr` is normalized to [`empty_byte_slice_ptr`] with
     /// `len = 0` so the never-null contract holds at every producer.
+    #[cfg_attr(feature = "heap_census", track_caller)]
     pub fn alloc_byte_slice(&mut self, ptr: *mut u8, len: u64) -> InterpreterResult<Object> {
         let (ptr, len) = if ptr.is_null() {
             (empty_byte_slice_ptr(), 0)
@@ -1463,6 +1485,7 @@ impl Heap {
     }
 
     /// Materialize a byte literal and its slice descriptor in one stable allocation.
+    #[cfg_attr(feature = "heap_census", track_caller)]
     pub fn alloc_byte_literal(&mut self, bytes: &[u8]) -> InterpreterResult<Object> {
         self.alloc_with_init(TypeId::BYTE_SLICE, 16 + bytes.len(), |data| {
             let (descriptor, storage) = data.split_at_mut(16);
@@ -1485,6 +1508,7 @@ impl Heap {
     ///
     /// The single producer surface replacing every legacy
     /// `TypeId(0x0001)` `[len:u64][bytes…]` allocation.
+    #[cfg_attr(feature = "heap_census", track_caller)]
     pub fn alloc_text(&mut self, bytes: &[u8]) -> InterpreterResult<Object> {
         let len = bytes.len();
         let obj = self.alloc(TypeId::TEXT, TEXT_RECORD_SIZE + len)?;
@@ -1522,6 +1546,7 @@ impl Heap {
     /// eventually reallocates past `cap` its `dealloc` of the interior
     /// pointer is a Tier-0 no-op (`CbgrDealloc` intentional leak) and
     /// the inline storage goes dormant.
+    #[cfg_attr(feature = "heap_census", track_caller)]
     pub fn alloc_text_with_capacity(
         &mut self,
         bytes: &[u8],
@@ -1557,6 +1582,10 @@ impl Heap {
     /// accessed after freeing.
     pub unsafe fn free(&mut self, obj: Object) {
         let address = obj.ptr.as_ptr() as usize;
+        #[cfg(feature = "heap_census")]
+        if let Some(ptr) = self.objects.get(obj.ptr.as_ptr()) {
+            self.census.retire(&Object { ptr });
+        }
         // SAFETY: the caller transfers the live object exclusively. Retirement
         // checks exact membership before reading any header or dropping payloads.
         let total_size = unsafe { self.objects.retire(obj.ptr) }
@@ -1695,6 +1724,11 @@ impl Heap {
     pub unsafe fn clear(&mut self) {
         // SAFETY: the caller has invalidated every external reference.
         unsafe { self.objects.clear() };
+        #[cfg(feature = "heap_census")]
+        {
+            self.census.clear();
+            self.census_origin = None;
+        }
         self.callables.clear();
         self.owned_packets.clear();
         self.projections = Default::default();
@@ -1795,6 +1829,7 @@ impl Heap {
     /// # Performance
     ///
     /// O(n) where n = serialized data size. Just a single memcpy.
+    #[cfg_attr(feature = "heap_census", track_caller)]
     pub fn alloc_token_stream(&mut self, serialized_data: &[u8]) -> InterpreterResult<Object> {
         self.alloc_with_init(
             crate::types::TypeId::TOKEN_STREAM,

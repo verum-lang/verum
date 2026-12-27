@@ -1,12 +1,20 @@
-//! One outer sum can remain private across a nested traversal. Keep its
-//! receipt separate from the inner sums' immediate last-use tickets. All
-//! nonlocal exits revoke it through the frame-local interruption hooks.
-use super::{InterpreterState, Maybe, Ticket, Value, eligible};
+//! Track private sums by frame and register. Returning from an inner frame
+//! resumes the outer proof. Nonlocal exits revoke the entire stack through
+//! the frame-local interruption hooks.
+use super::{InterpreterState, List, Maybe, Ticket, Value, eligible};
+
+const MAX_PENDING: usize = 8;
+type Receipt = (Ticket, (u32, u16));
+
+struct Entry {
+    depth: usize,
+    pending: Receipt,
+}
 
 #[derive(Default)]
 pub(in crate::interpreter) struct Deferred {
     pub(in crate::interpreter) depth: usize,
-    pending: Maybe<(Ticket, (u32, u16))>,
+    entries: List<Entry>,
     awaiting_numeric: bool,
 }
 
@@ -22,6 +30,7 @@ impl Deferred {
             || frame.function != t.caller
             || frame.reg_base != t.base
             || t.result.0 >= frame.reg_count
+            || (t.methods.check_receiver && frame.receiver_may_be_borrowed(t.result))
             || frame.operand_end != u32::MAX
             || !t
                 .direct_operands
@@ -29,7 +38,11 @@ impl Deferred {
         {
             return None;
         }
-        let slot = t.base.checked_add(u32::from(t.result.0))?;
+        let logical = t.base.checked_add(u32::from(t.result.0))?;
+        if logical as usize >= state.registers.top() {
+            return None;
+        }
+        let slot = state.registers.physical_slot(logical);
         state
             .registers
             .is_live_slot(slot)
@@ -38,21 +51,66 @@ impl Deferred {
 
     pub(super) fn observe(state: &mut InterpreterState, ticket: Ticket) {
         let depth = state.call_stack.depth();
-        let active = &state.transient.local_lists.deferred;
-        if let Some((old, _)) = active.pending {
-            // Only a new, independently issued ticket in the same slot
-            // establishes actual replacement. Nested sites do not evict it.
-            if active.depth != depth || old.result != ticket.result || old.bits == ticket.bits {
+        let Some(slot) = Self::checked(state, ticket) else {
+            return;
+        };
+        let active = &mut state.transient.local_lists.deferred;
+        if depth == 0 || active.depth > depth {
+            *active = Self::default();
+            return;
+        }
+        if active.awaiting_numeric {
+            // A dispatch that re-enters before selection has not proved its
+            // operands. Never suspend that permission underneath a child.
+            active.unresolved_call(active.depth);
+            return;
+        }
+        // A frame can contain nested loops with different live results.
+        // Only another independently proven issue for the same register
+        // can witness replacement. All other receipts stay intact.
+        for entry in active
+            .entries
+            .iter_mut()
+            .rev()
+            .take_while(|e| e.depth == depth)
+        {
+            let old = entry.pending.0;
+            if old.bits == ticket.bits {
                 return;
             }
-            Self::finish(state, Value::from_bits(ticket.bits));
+            if old.result == ticket.result {
+                let old = std::mem::replace(&mut entry.pending, (ticket, slot));
+                Self::retire(state, old, Value::from_bits(ticket.bits));
+                return;
+            }
         }
-        if let Some(slot) = Self::checked(state, ticket) {
-            state.transient.local_lists.deferred = Self {
-                depth,
-                pending: Some((ticket, slot)),
-                awaiting_numeric: false,
-            };
+        if active.entries.len() == MAX_PENDING {
+            return;
+        }
+        if active.entries.is_empty() && active.entries.try_reserve_exact(MAX_PENDING).is_err() {
+            return;
+        }
+        active.entries.push(Entry {
+            depth,
+            pending: (ticket, slot),
+        });
+        active.depth = depth;
+    }
+
+    pub(in crate::interpreter) fn unresolved_call(&mut self, depth: usize) {
+        if self.depth == depth {
+            // An unknown implicit operand can observe any slot in the caller.
+            // Revoke all its permissions. Parent depths remain inaccessible
+            // until the matching frame is actually back on top.
+            while self
+                .entries
+                .last()
+                .is_some_and(|entry| entry.depth == depth)
+            {
+                self.entries.pop();
+            }
+            self.depth = self.entries.last().map_or(0, |entry| entry.depth);
+            self.awaiting_numeric = false;
         }
     }
 
@@ -61,7 +119,7 @@ impl Deferred {
             if plain && !self.awaiting_numeric {
                 self.awaiting_numeric = true;
             } else {
-                *self = Self::default();
+                self.unresolved_call(depth);
             }
         }
     }
@@ -74,20 +132,32 @@ impl Deferred {
 
     pub(in crate::interpreter) fn end_method(&mut self) {
         if self.awaiting_numeric {
-            *self = Self::default();
+            self.unresolved_call(self.depth);
         }
     }
 
     pub(in crate::interpreter) fn finish(state: &mut InterpreterState, result: Value) {
-        let active = std::mem::take(&mut state.transient.local_lists.deferred);
-        let Some((t, slot)) = active.pending else {
+        let depth = state.call_stack.depth();
+        let active = &mut state.transient.local_lists.deferred;
+        if active.depth != depth {
             return;
-        };
-        if !active.awaiting_numeric
-            && active.depth == state.call_stack.depth()
-            && result.to_bits() != t.bits
-            && Self::checked(state, t) == Some(slot)
-        {
+        }
+        if active.awaiting_numeric {
+            active.unresolved_call(depth);
+        }
+        while state.transient.local_lists.deferred.depth == depth && depth != 0 {
+            let active = &mut state.transient.local_lists.deferred;
+            let Some(entry) = active.entries.pop() else {
+                active.depth = 0;
+                break;
+            };
+            active.depth = active.entries.last().map_or(0, |item| item.depth);
+            Self::retire(state, entry.pending, result);
+        }
+    }
+
+    fn retire(state: &mut InterpreterState, (t, slot): Receipt, result: Value) {
+        if result.to_bits() != t.bits && Self::checked(state, t) == Some(slot) {
             super::release(state, t, Value::from_bits(t.bits));
         }
     }

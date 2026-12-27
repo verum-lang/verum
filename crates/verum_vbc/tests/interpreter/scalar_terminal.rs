@@ -2,15 +2,17 @@
 //! execution must expose exactly the same live frame as ordinary dispatch.
 use super::{
     ArithSubOpcode, BitwiseOp, Constant, FunctionDescriptor, FunctionId, I, InterpreterState,
-    Opcode, POLL_MASK, Reg, TypeId, TypeRef, Value, terminal_return,
+    Opcode, Reg, TypeId, TypeRef, Value, terminal_return,
 };
 use crate::{
     VbcModule,
     bytecode::encode_instructions_with_fixup,
-    instruction::RegRange,
+    instruction::{BinaryFloatOp, RegRange},
     interpreter::{
         Interpreter, InterpreterConfig, InterpreterError, InterpreterImage,
-        dispatch_table::{DISPATCH_TABLE, DispatchResult, validate_frame_parameter_convention},
+        dispatch_table::{
+            DISPATCH_TABLE, DispatchResult, POLL_MASK, validate_frame_parameter_convention,
+        },
     },
     module::ParamDescriptor,
     serialize::serialize_module,
@@ -35,7 +37,7 @@ fn function(m: &mut VbcModule, name: &str, arg: TypeId, result: TypeId, slots: u
     m.add_function(f);
 }
 
-fn machine(op: BitwiseOp, mask: u64) -> Interpreter {
+fn module(op: BitwiseOp, mask: u64) -> VbcModule {
     let mut m = VbcModule::new("roundtrip".into());
     m.add_constant(Constant::Int(mask as i64));
     function(
@@ -125,12 +127,25 @@ fn machine(op: BitwiseOp, mask: u64) -> Interpreter {
             ],
         );
     }
+    m
+}
+
+fn machine(op: BitwiseOp, mask: u64) -> Interpreter {
+    instantiate(module(op, mask))
+}
+
+fn cold(mut m: VbcModule) -> Interpreter {
     m.header.function_table_count = m.functions.len() as u32;
     let mut vm = InterpreterImage::decode(&serialize_module(&m).unwrap())
         .unwrap()
         .instantiate(InterpreterConfig::default())
         .unwrap();
     vm.state.config.count_instructions = false;
+    vm
+}
+
+fn instantiate(m: VbcModule) -> Interpreter {
+    let mut vm = cold(m);
     vm.execute_function_with_args(ROOT, &[Value::from_f64(-1.25)])
         .unwrap();
     vm
@@ -339,4 +354,285 @@ fn caller_gets_only_the_result_and_unchanged_live_operands_across_many_returns()
         assert!(s.context_stack.get(1).is_some());
     }
     assert_eq!(Value::from_i64(i64::MAX).bits(), marker + 1);
+}
+
+const CALLER: FunctionId = FunctionId(3);
+const CALLER_WIDTH: u16 = 2;
+
+fn edge(method: bool, counted: bool) -> Interpreter {
+    let mut m = module(BitwiseOp::Xor, SIGN);
+    let call = if method {
+        let selector = m.intern_string("Float.change_sign");
+        let param = m.intern_string("self");
+        m.functions[0].name = selector;
+        m.functions[0].params[0].name = param;
+        m.functions[0].has_source_body = true;
+        I::CallM {
+            dst: Reg(0),
+            receiver: Reg(0),
+            method_id: selector.0,
+            args: RegRange::default(),
+        }
+    } else {
+        I::Call {
+            dst: Reg(0),
+            func_id: ROOT.0,
+            args: RegRange::new(Reg(0), 1),
+        }
+    };
+    function(
+        &mut m,
+        "caller",
+        TypeId::FLOAT,
+        TypeId::FLOAT,
+        CALLER_WIDTH,
+        &[call, I::Ret { value: Reg(0) }],
+    );
+    let mut vm = instantiate(m);
+    vm.execute_function_with_args(ROOT, &[Value::from_f64(2.5)])
+        .unwrap();
+    assert_eq!(vm.state.transient.leaves.terminal.plans.len(), 1);
+    vm.state.config.count_instructions = counted;
+    vm
+}
+
+fn start_edge(vm: &mut Interpreter, caller: FunctionId, input: Value) -> &mut InterpreterState {
+    let state = &mut vm.state;
+    assert!(!state.transient.enter(0, &state.module));
+    state
+        .call_stack
+        .push_frame(caller, CALLER_WIDTH, 0, Reg(0))
+        .unwrap();
+    state.registers.push_frame(CALLER_WIDTH);
+    state.set_reg(Reg(0), input);
+    state.set_reg(Reg(1), Value::from_i64(17));
+    state.context_stack.provide(1, Value::unit(), 1);
+    state.context_stack.provide(2, Value::unit(), 2);
+    validate_frame_parameter_convention(state).unwrap();
+    state.global_instruction_count = 1;
+    state.set_pc(1);
+    state
+}
+
+#[test]
+fn selected_edges_consume_aliasing_operands_and_retire_both_physical_windows() {
+    for (method, opcode) in [(false, Opcode::Call), (true, Opcode::CallM)] {
+        let mut fast = edge(method, false);
+        let mut reference = edge(method, true);
+        let a = start_edge(&mut fast, CALLER, Value::from_f64(-3.25));
+        let b = start_edge(&mut reference, CALLER, Value::from_f64(-3.25));
+        let steps = u64::from(a.transient.leaves.terminal.plans[0].steps);
+        a.config.max_instructions = 1 + steps;
+        let marker = Value::from_i64(i64::MAX).bits();
+        assert!(matches!(
+            DISPATCH_TABLE[opcode as usize](a),
+            Ok(DispatchResult::Continue)
+        ));
+        assert_eq!(a.call_stack.depth(), 1);
+        assert_eq!(a.registers.top(), usize::from(CALLER_WIDTH));
+        assert_eq!(a.global_instruction_count, steps + 1);
+        assert_eq!(Value::from_i64(i64::MAX).bits(), marker + 1);
+        assert_eq!(a.get_reg(Reg(0)).try_as_f64(), Some(3.25));
+        assert_eq!(a.get_reg(Reg(1)).try_as_i64(), Some(17));
+        assert!(a.context_stack.get(1).is_some());
+        assert!(a.context_stack.get(2).is_none());
+        assert!(matches!(
+            DISPATCH_TABLE[opcode as usize](b),
+            Ok(DispatchResult::Continue)
+        ));
+        assert_eq!(b.call_stack.depth(), 2);
+        assert_eq!(b.call_stack.current().unwrap().return_pc, a.pc());
+        let (more, expected) = sequential(b);
+        let (last, actual) = sequential(a);
+        assert_eq!(more, steps + last);
+        assert_eq!(actual.bits(), expected.bits());
+        let width = CALLER_WIDTH + WIDTH + 3;
+        a.registers.push_frame(width);
+        b.registers.push_frame(width);
+        for slot in 0..u32::from(width) {
+            assert_eq!(
+                a.registers.get_generation_epoch(slot),
+                b.registers.get_generation_epoch(slot)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_selected_edge_cannot_hide_a_nested_stack_or_instruction_limit() {
+    for method in [false, true] {
+        let mut vm = edge(method, false);
+        vm.state.call_stack = crate::interpreter::CallStack::with_max_depth(2);
+        assert!(matches!(
+            vm.execute_function_with_args(CALLER, &[Value::from_f64(-3.25)]),
+            Err(InterpreterError::StackOverflow {
+                depth: 2,
+                max_depth: 2
+            })
+        ));
+        assert_eq!(vm.state.call_stack.current().unwrap().function, ROOT);
+        for limit in [1, 3, 7, 17, 18, 19] {
+            let mut fast = edge(method, false);
+            let mut reference = edge(method, true);
+            for vm in [&mut fast, &mut reference] {
+                vm.state.global_instruction_count = 0;
+                vm.state.config.max_instructions = limit;
+                assert!(
+                    matches!(vm.execute_function_with_args(CALLER, &[Value::from_f64(-3.25)]),
+                    Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == limit + 1)
+                );
+            }
+            let (a, b) = (&fast.state, &reference.state);
+            assert_eq!(a.pc(), b.pc());
+            assert_eq!(a.call_stack.depth(), b.call_stack.depth());
+            assert_eq!(
+                a.call_stack.current().unwrap().function,
+                b.call_stack.current().unwrap().function
+            );
+            assert_eq!(a.registers.top(), b.registers.top());
+            for i in 0..a.registers.top() as u32 {
+                let (lhs, rhs) = (a.registers.get_absolute(i), b.registers.get_absolute(i));
+                if lhs.is_int() {
+                    assert_eq!(lhs.try_as_u64_bits(), rhs.try_as_u64_bits());
+                } else {
+                    assert_eq!(lhs.bits(), rhs.bits());
+                }
+            }
+        }
+    }
+}
+
+const FLOAT_CALLER: FunctionId = FunctionId(1);
+
+fn float_module(op: BinaryFloatOp, literal: f64) -> VbcModule {
+    let mut module = VbcModule::new("floating_edge".into());
+    let constant = module.add_constant(Constant::Float(literal));
+    function(
+        &mut module,
+        "arithmetic",
+        TypeId::FLOAT,
+        TypeId::FLOAT,
+        3,
+        &[
+            I::LoadK {
+                dst: Reg(1),
+                const_id: constant.0,
+            },
+            I::BinaryF {
+                op,
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            I::DropTyped {
+                src: Reg(1),
+                type_ref: TypeRef::Concrete(TypeId::FLOAT),
+            },
+            I::Ret { value: Reg(2) },
+        ],
+    );
+    function(
+        &mut module,
+        "caller",
+        TypeId::FLOAT,
+        TypeId::FLOAT,
+        CALLER_WIDTH,
+        &[
+            I::Call {
+                dst: Reg(0),
+                func_id: ROOT.0,
+                args: RegRange::new(Reg(0), 1),
+            },
+            I::Ret { value: Reg(0) },
+        ],
+    );
+    module
+}
+
+#[test]
+fn float_literal_arithmetic_matches_counted_calls_bit_for_bit() {
+    use BinaryFloatOp::{Add, Div, Mul, Sub};
+    let boundary = (1u64 << 53) as f64;
+    for (op, input, literal, expected, direct) in [
+        (Mul, 3.0, -0.0, -0.0f64, true),
+        (Add, boundary, 1.0, boundary, true),
+        (Sub, boundary + 2.0, 1.0, boundary, true),
+        (Div, 0.0, 0.0, f64::NAN, true),
+        // A tagged quiet NaN is representable as a Value. Arithmetic on
+        // it requires the ordinary operand resolver, even in a hot region.
+        (Add, f64::NAN, 1.0, f64::NAN, false),
+        (Sub, 1.0, f64::NAN, f64::NAN, false),
+    ] {
+        let mut machines = [false, true].map(|counted| {
+            let mut vm = instantiate(float_module(op, literal));
+            vm.execute_function_with_args(ROOT, &[Value::from_f64(2.5)])
+                .unwrap();
+            assert_eq!(vm.state.transient.leaves.terminal.plans.len(), 1);
+            vm.state.config.count_instructions = counted;
+            vm
+        });
+        let [fast, counted] = &mut machines;
+        let input = Value::from_f64(input);
+        let a = start_edge(fast, FLOAT_CALLER, input);
+        let b = start_edge(counted, FLOAT_CALLER, input);
+        for (state, fused) in [(&mut *a, direct), (&mut *b, false)] {
+            assert!(matches!(
+                DISPATCH_TABLE[Opcode::Call as usize](state),
+                Ok(DispatchResult::Continue)
+            ));
+            assert_eq!(state.call_stack.depth(), if fused { 1 } else { 2 });
+            assert_eq!(state.global_instruction_count, if fused { 5 } else { 1 });
+            assert_eq!(state.registers.get_absolute(1).try_as_i64(), Some(17));
+            if !fused {
+                assert_eq!(state.registers.get_absolute(0).bits(), input.bits());
+            }
+        }
+        let (normal_steps, reference) = sequential(b);
+        let (remaining, result) = sequential(a);
+        assert_eq!(normal_steps + 1, a.global_instruction_count + remaining);
+        assert_eq!(result.bits(), reference.bits());
+        if expected.is_nan() {
+            assert!(result.try_as_f64().unwrap().is_nan());
+        } else {
+            assert_eq!(result.try_as_f64().unwrap().to_bits(), expected.to_bits());
+        }
+    }
+}
+
+#[test]
+fn unrepresentable_float_literal_fails_at_load_before_publishing_the_call_result() {
+    let literal = f64::from_bits(0x7ff9_0000_0000_0042);
+    assert!(Value::try_from_f64_bits(literal.to_bits()).is_none());
+    for counted in [false, true] {
+        let mut vm = cold(float_module(BinaryFloatOp::Add, literal));
+        let input = Value::from_f64(-0.0);
+        let state = start_edge(&mut vm, FLOAT_CALLER, input);
+        state.config.count_instructions = counted;
+        assert!(matches!(
+            DISPATCH_TABLE[Opcode::Call as usize](state),
+            Ok(DispatchResult::Continue)
+        ));
+        validate_frame_parameter_convention(state).unwrap();
+        state.global_instruction_count += 1;
+        // Force a second lookup at the same untouched PC. A real plan
+        // was built, but its literal cannot be put in an exact lane.
+        assert!(terminal_return(state, ROOT).is_none());
+        assert!(terminal_return(state, ROOT).is_none());
+        assert_eq!(
+            state.transient.leaves.terminal.plans.len(),
+            usize::from(!counted)
+        );
+        assert_eq!(state.pc(), 0);
+        assert_eq!(state.global_instruction_count, 2);
+        assert_eq!(state.call_stack.depth(), 2);
+        state.set_pc(1);
+        assert!(matches!(
+            DISPATCH_TABLE[Opcode::LoadK as usize](state),
+            Err(InterpreterError::UnsupportedRuntimeOperation { operation, .. }) if operation.as_str() == "LoadConst"
+        ));
+        assert_eq!(state.registers.get_absolute(0).bits(), input.bits());
+        assert_eq!(state.get_reg(Reg(0)).bits(), input.bits());
+        assert!(state.get_reg(Reg(1)).is_unit());
+        assert!(state.get_reg(Reg(2)).is_unit());
+    }
 }

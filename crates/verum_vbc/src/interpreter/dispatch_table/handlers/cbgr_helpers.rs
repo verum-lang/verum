@@ -149,9 +149,8 @@ pub(super) fn resolve_arg_value(
             state.heap.read_projected_element(val)
         };
     }
-    if is_cbgr_ref(&val) {
-        let (abs_index, _gen) = decode_cbgr_ref(val);
-        return Ok(state.registers.get_absolute(abs_index));
+    if let Some(index) = live_register_slot(state, val)? {
+        return Ok(state.registers.get_absolute(index));
     }
     if let Some(slot) = reference_value_slot(state, val)? {
         // SAFETY: the reference carrier establishes an initialized Value slot.
@@ -722,20 +721,10 @@ fn resolve_receiver_chain(
 pub(in crate::interpreter) fn resolve_comparison_operand(
     state: &super::super::super::state::InterpreterState,
     val: Value,
-) -> Value {
+) -> InterpreterResult<Value> {
     // Register-ref chains peel to a fixpoint: a reference forwarded
     // through nested frames can name another reference.
-    let mut v = val;
-    let mut hops = 0u8;
-    while hops < 8 && is_cbgr_ref(&v) {
-        let (abs_index, _gen) = decode_cbgr_ref(v);
-        let next = state.registers.get_absolute(abs_index);
-        if next.bits() == v.bits() {
-            break;
-        }
-        v = next;
-        hops += 1;
-    }
+    let v = resolve_register_chain(state, val)?;
     if v.is_ptr() && !v.is_nil() {
         let addr = v.as_ptr::<u8>() as usize;
         if state.cbgr_mutable_ptrs.contains(&addr)
@@ -767,11 +756,28 @@ pub(in crate::interpreter) fn resolve_comparison_operand(
             // the slot only when it holds a pointer, because it wants
             // an object; equality peels it only when it does not.
             if !slot.is_ptr() {
-                return slot;
+                return Ok(slot);
             }
         }
     }
-    v
+    Ok(v)
+}
+
+// Validate each hop before following another register reference. Pointer
+// interiors have different comparison and dispatch semantics below.
+#[inline]
+fn resolve_register_chain(state: &InterpreterState, val: Value) -> InterpreterResult<Value> {
+    let mut v = val;
+    let mut hops = 0u8;
+    while hops < 8 && is_cbgr_ref(&v) {
+        let next = resolve_arg_value(state, v)?;
+        if next.bits() == v.bits() {
+            break;
+        }
+        v = next;
+        hops += 1;
+    }
+    Ok(v)
 }
 
 pub(in crate::interpreter) fn resolve_receiver(
@@ -789,17 +795,7 @@ pub(in crate::interpreter) fn resolve_receiver(
     // computation `Int(1)` — the value of the very field it was trying
     // to address (measured verbatim: `[fieldaddr-ok] tag=Some(1)
     // is_int=true obj=0x1 field_addr=0x19 off=0`).
-    let mut v = val;
-    let mut hops = 0u8;
-    while hops < 8 && is_cbgr_ref(&v) {
-        let (abs_index, _gen) = decode_cbgr_ref(v);
-        let next = state.registers.get_absolute(abs_index);
-        if next.bits() == v.bits() {
-            break;
-        }
-        v = next;
-        hops += 1;
-    }
+    let v = resolve_register_chain(state, val)?;
     resolve_arg_value(state, v)
 }
 
@@ -931,8 +927,7 @@ pub(in super::super) fn write_through_ref(
     value: Value,
 ) -> InterpreterResult<bool> {
     require_reference_write(state, slot_val)?;
-    if is_cbgr_ref(&slot_val) {
-        let (abs_index, _gen) = decode_cbgr_ref(slot_val);
+    if let Some(abs_index) = live_register_slot(state, slot_val)? {
         state.registers.set_absolute(abs_index, value);
         return Ok(true);
     }

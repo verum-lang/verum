@@ -259,8 +259,8 @@ pub(in super::super) fn handle_eqg(
     // `ObjectHeader` — on a payload slot that fabricates a type and
     // dispatches somebody else's `eq`. See
     // `cbgr_helpers::resolve_comparison_operand` for the measurement.
-    let va = super::cbgr_helpers::resolve_comparison_operand(state, state.get_reg(a));
-    let vb = super::cbgr_helpers::resolve_comparison_operand(state, state.get_reg(b));
+    let va = super::cbgr_helpers::resolve_comparison_operand(state, state.get_reg(a))?;
+    let vb = super::cbgr_helpers::resolve_comparison_operand(state, state.get_reg(b))?;
 
     // Remember the operands for a failing `Assert` further down the
     // block (see `InterpreterState::last_generic_eq`). Recorded HERE, at
@@ -420,8 +420,8 @@ pub(in super::super) fn handle_cmpg(
     // binding or a `&local` is the identical question, and an
     // unresolved operand here reads a reference encoding as an
     // integer-like value.
-    let va = super::cbgr_helpers::resolve_comparison_operand(state, state.get_reg(a));
-    let vb = super::cbgr_helpers::resolve_comparison_operand(state, state.get_reg(b));
+    let va = super::cbgr_helpers::resolve_comparison_operand(state, state.get_reg(a))?;
+    let vb = super::cbgr_helpers::resolve_comparison_operand(state, state.get_reg(b))?;
 
     // Determine ordering based on value types
     // Bool values are treated as integers (false=0, true=1) for comparison

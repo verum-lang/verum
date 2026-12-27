@@ -500,6 +500,11 @@ fn enter_declared_numeric_method(
     dst: Reg,
     witnesses: Option<Box<[crate::types::TypeRef]>>,
 ) -> InterpreterResult<DispatchResult> {
+    if target.float_self && !target.borrows_self && witnesses.is_none()
+        && super::scalar_leaf::selected_call(state, target.function, Some(receiver), *args, dst)
+    {
+        return Ok(DispatchResult::Continue);
+    }
     let caller_base = state.reg_base();
     let return_pc = state.pc();
     let new_base = state.call_stack.push_frame(
@@ -915,7 +920,7 @@ fn enter_planned_method(
     )
 }
 
-/// Recheck the live receiver and install a fresh frame on every path.
+/// Recheck the live receiver before admitting a value call or installing a frame.
 fn enter_method_frame(
     state: &mut InterpreterState,
     target: FunctionId,
@@ -937,6 +942,11 @@ fn enter_method_frame(
             borrow_method_receiver(state, receiver, receiver_reg, shape == Receiver::Mutable)?,
         _ => receiver,
     };
+    if takes_self && witnesses.is_none() && self_value.is_float()
+        && super::scalar_leaf::selected_call(state, target, Some(self_value), args, dst)
+    {
+        return Ok(DispatchResult::Continue);
+    }
     let base = state.call_stack.push_frame(target, reg_count, state.pc(), dst)?;
     state.registers.push_frame(reg_count);
     if let Some(witnesses) = witnesses {
@@ -1390,7 +1400,11 @@ fn execute_method_call(
     if let Some(target) = declared_numeric
         && (target.borrows_self || !is_cbgr_ref(&receiver))
     {
-        state.transient.local_lists.selected_numeric(state.call_stack.depth());
+        // An implicit receiver borrow may outlive the number in this slot.
+        // A later write can put a private array at the same address.
+        if !target.borrows_self {
+            state.transient.local_lists.selected_numeric(state.call_stack.depth());
+        }
         if let Some(watch) = watch
             && site.is_some()
             && declared_receiver.is_none()
@@ -1498,10 +1512,7 @@ fn execute_method_call(
         // using the projection's encoding before either reaches dispatch.
         resolve_arg_value(state, receiver)?
     } else if is_cbgr_ref(&receiver) {
-        let slot_val = {
-            let (abs_index, _) = decode_cbgr_ref(receiver);
-            state.registers.get_absolute(abs_index)
-        };
+        let slot_val = resolve_arg_value(state, receiver)?;
         if slot_val.is_ptr()
             && !slot_val.is_nil()
             && state
@@ -1778,8 +1789,7 @@ fn execute_method_call(
         let arg_val_raw = state.registers.get(caller_base, Reg(args.start.0));
         // Deref CBGR ref for arg if present (covers `out.push_str(&body)`).
         let arg_val = if is_cbgr_ref(&arg_val_raw) {
-            let (abs_index, _) = decode_cbgr_ref(arg_val_raw);
-            state.registers.get_absolute(abs_index)
+            resolve_arg_value(state, arg_val_raw)?
         } else {
             arg_val_raw
         };
@@ -5545,6 +5555,115 @@ pub(super) fn realtime_nanos_shared() -> i64 {
         .as_nanos() as i64
 }
 
+/// A dynamic method has no fixed arity until dispatch selects its body.
+/// A zero-length wire range imposes no bound on its start, which may point
+/// into a retired frame. No operand can be read before checking the full
+/// range, even if it happens to be physically accessible.
+struct NumericArgs<'a> {
+    method: &'a str,
+    range: &'a RegRange,
+}
+
+impl NumericArgs<'_> {
+    #[inline]
+    fn checked_numeric_args<const N: usize>(
+        &self,
+        state: &InterpreterState,
+    ) -> InterpreterResult<[Value; N]> {
+        let args = self.range;
+        if usize::from(args.count) != N {
+            return Err(InterpreterError::InvalidOperand {
+                message: format!(
+                    "numeric {} expects {N} arguments, received {}",
+                    self.method, args.count
+                ),
+            });
+        }
+        let frame = state
+            .call_stack
+            .current()
+            .ok_or(InterpreterError::StackUnderflow)?;
+        let end = usize::from(args.start.0) + N;
+        if end > usize::from(frame.reg_count)
+            || end
+                > state
+                    .registers
+                    .top()
+                    .saturating_sub(frame.reg_base as usize)
+        {
+            return Err(InterpreterError::InvalidOperand {
+                message: format!(
+                    "numeric {} argument range exceeds the live frame",
+                    self.method
+                ),
+            });
+        }
+        Ok(std::array::from_fn(|i| {
+            state.get_reg(Reg(args.start.0 + i as u16))
+        }))
+    }
+
+    #[cold]
+    fn invalid(&self, index: usize) -> InterpreterError {
+        InterpreterError::InvalidOperand {
+            message: format!(
+                "numeric {} has an invalid operand at argument {index}",
+                self.method
+            ),
+        }
+    }
+
+    #[inline]
+    fn int(&self, state: &InterpreterState) -> InterpreterResult<i64> {
+        let [value] = self.checked_numeric_args::<1>(state)?;
+        value.try_as_i64().ok_or_else(|| self.invalid(1))
+    }
+
+    #[inline]
+    fn float(&self, state: &InterpreterState) -> InterpreterResult<f64> {
+        let [value] = self.checked_numeric_args::<1>(state)?;
+        widened_float(&value).ok_or_else(|| self.invalid(1))
+    }
+
+    fn pair<T>(
+        &self,
+        state: &InterpreterState,
+        convert: impl Fn(&Value) -> verum_common::Maybe<T>,
+    ) -> InterpreterResult<[T; 2]> {
+        let [a, b] = self.checked_numeric_args::<2>(state)?;
+        Ok([
+            convert(&a).ok_or_else(|| self.invalid(1))?,
+            convert(&b).ok_or_else(|| self.invalid(2))?,
+        ])
+    }
+
+    // Comparison protocols may borrow their operand through a CBGR reference.
+    fn comparison<T>(
+        &self,
+        state: &InterpreterState,
+        convert: impl Fn(&Value) -> verum_common::Maybe<T>,
+    ) -> InterpreterResult<T> {
+        let [raw] = self.checked_numeric_args::<1>(state)?;
+        convert(&super::cbgr_helpers::read_live_reference(state, raw)?)
+            .ok_or_else(|| self.invalid(1))
+    }
+
+    fn byte_container(&self, state: &InterpreterState) -> InterpreterResult<*mut u8> {
+        let [value] = self.checked_numeric_args::<1>(state)?;
+        if !value.is_regular_ptr() || !state.heap.contains(value.as_ptr()) {
+            return Err(self.invalid(1));
+        }
+        Ok(value.as_ptr())
+    }
+}
+
+// As with Value::as_f64, an integer argument to a float method widens.
+fn widened_float(value: &Value) -> verum_common::Maybe<f64> {
+    value
+        .try_as_f64()
+        .or_else(|| value.try_as_i64().map(|n| n as f64))
+}
+
 /// Dispatch built-in methods on primitive types (Int, Float, Bool, Char, Byte).
 
 /// ONE spine-clone authority for the builtin containers (T0499): copy a
@@ -5800,6 +5919,9 @@ fn dispatch_primitive_method(
                 return Ok(Some(Value::from_i64(generation as i64)));
             }
             "is_valid" => {
+                if !state.registers.is_live_slot(abs_index) {
+                    return Ok(Some(Value::from_bool(false)));
+                }
                 let current_gen = state.registers.get_generation(abs_index);
                 // T0367: register-refs carry a 22-bit generation, so compare via
                 // the SOLE modulo-2^22 authority (matches the deref validator).
@@ -5852,7 +5974,7 @@ fn dispatch_primitive_method(
             "clone" => {
                 // Clone on a reference should return a clone of the inner value
                 // This handles cases like ref_text.clone() where ref_text: &Text
-                let inner_val = state.registers.get_absolute(abs_index);
+                let inner_val = resolve_arg_value(state, *receiver)?;
                 // **SHARED-STRONGCOUNT-1 (ref-clone leg)**: when the
                 // referent is a `Shared<T>` runtime object, `clone`
                 // must bump the strong count — this arm previously
@@ -5889,7 +6011,7 @@ fn dispatch_primitive_method(
             _ => {}
         }
 
-        let inner_val = state.registers.get_absolute(abs_index);
+        let inner_val = resolve_arg_value(state, *receiver)?;
         // SELF-REFERENTIAL REF GUARD (#48 residual): a corrupted slot
         // holding a ref to ITSELF (observed on the DebugList path:
         // receiver bits == slot bits) recursed this dispatcher until the
@@ -6120,6 +6242,7 @@ fn dispatch_primitive_method(
         state.transient.local_lists.selected_numeric(state.call_stack.depth());
         value
     };
+    let operands = NumericArgs { method, range: args };
     // Int methods
     if receiver.is_int() {
         let v = receiver.as_i64();
@@ -6173,119 +6296,115 @@ fn dispatch_primitive_method(
             "is_positive" => Value::from_bool(v > 0),
             "is_negative" => Value::from_bool(v < 0),
             "is_zero" => Value::from_bool(v == 0),
-            "min" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
-                Value::from_i64(v.min(other))
-            }
-            "max" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
-                Value::from_i64(v.max(other))
+            "min" | "max" => {
+                let other = operands.int(state)?;
+                Value::from_i64(if method == "min" { v.min(other) } else { v.max(other) })
             }
             "clamp" => {
-                let lo = state.get_reg(Reg(args.start.0)).as_i64();
-                let hi = state.get_reg(Reg(args.start.0 + 1)).as_i64();
-                Value::from_i64(v.clamp(lo, hi))
+                let [lo, hi] = operands.pair(state, Value::try_as_i64)?;
+                // Int.clamp checks the lower bound first, even for reversed bounds.
+                Value::from_i64(if v < lo { lo } else if v > hi { hi } else { v })
             }
             "pow" => {
-                let exp = state.get_reg(Reg(args.start.0)).as_i64();
+                let exp = operands.int(state)?;
                 Value::from_i64(v.pow(exp as u32))
             }
             "checked_add" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 return Ok(Some(make_maybe_int(state, v.checked_add(other))?));
             }
             "checked_sub" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 return Ok(Some(make_maybe_int(state, v.checked_sub(other))?));
             }
             "checked_mul" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 return Ok(Some(make_maybe_int(state, v.checked_mul(other))?));
             }
             "checked_div" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 return Ok(Some(make_maybe_int(state, v.checked_div(other))?));
             }
             // UInt64-specific checked arithmetic (uses unsigned overflow detection)
             "checked_add_u64" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64() as u64;
+                let other = operands.int(state)? as u64;
                 let result = (v as u64).checked_add(other).map(|r| r as i64);
                 return Ok(Some(make_maybe_int(state, result)?));
             }
             "checked_sub_u64" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64() as u64;
+                let other = operands.int(state)? as u64;
                 let result = (v as u64).checked_sub(other).map(|r| r as i64);
                 return Ok(Some(make_maybe_int(state, result)?));
             }
             "checked_mul_u64" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64() as u64;
+                let other = operands.int(state)? as u64;
                 let result = (v as u64).checked_mul(other).map(|r| r as i64);
                 return Ok(Some(make_maybe_int(state, result)?));
             }
             // Byte-width (u8) arithmetic methods — emitted by codegen for Byte-typed variables
             "byte$saturating_add" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 Value::from_i64((v as u8).saturating_add(other as u8) as i64)
             }
             "byte$saturating_sub" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 Value::from_i64((v as u8).saturating_sub(other as u8) as i64)
             }
             "byte$wrapping_add" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 Value::from_i64((v as u8).wrapping_add(other as u8) as i64)
             }
             "byte$wrapping_sub" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 Value::from_i64((v as u8).wrapping_sub(other as u8) as i64)
             }
             "byte$wrapping_mul" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 Value::from_i64((v as u8).wrapping_mul(other as u8) as i64)
             }
             "byte$checked_add" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 return Ok(Some(make_maybe_int(
                     state,
                     (v as u8).checked_add(other as u8).map(|r| r as i64),
                 )?));
             }
             "byte$checked_sub" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 return Ok(Some(make_maybe_int(
                     state,
                     (v as u8).checked_sub(other as u8).map(|r| r as i64),
                 )?));
             }
             "byte$checked_mul" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 return Ok(Some(make_maybe_int(
                     state,
                     (v as u8).checked_mul(other as u8).map(|r| r as i64),
                 )?));
             }
             "saturating_add" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 Value::from_i64(v.saturating_add(other))
             }
             "saturating_sub" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 Value::from_i64(v.saturating_sub(other))
             }
             "saturating_mul" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 Value::from_i64(v.saturating_mul(other))
             }
             "wrapping_add" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 Value::from_i64(v.wrapping_add(other))
             }
             "wrapping_sub" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 Value::from_i64(v.wrapping_sub(other))
             }
             "wrapping_mul" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 Value::from_i64(v.wrapping_mul(other))
             }
             "to_float" | "to_f64" => {
@@ -6302,16 +6421,15 @@ fn dispatch_primitive_method(
             "reverse_bits" => projected(state, Value::from_i64(v.reverse_bits())),
             "swap_bytes" => projected(state, Value::from_i64(v.swap_bytes())),
             "rotate_left" => {
-                let n = state.get_reg(Reg(args.start.0)).as_i64();
+                let n = operands.int(state)?;
                 Value::from_i64(v.rotate_left(n as u32))
             }
             "rotate_right" => {
-                let n = state.get_reg(Reg(args.start.0)).as_i64();
+                let n = operands.int(state)?;
                 Value::from_i64(v.rotate_right(n as u32))
             }
             "in_range" => {
-                let lo = state.get_reg(Reg(args.start.0)).as_i64();
-                let hi = state.get_reg(Reg(args.start.0 + 1)).as_i64();
+                let [lo, hi] = operands.pair(state, Value::try_as_i64)?;
                 Value::from_bool(v >= lo && v < hi)
             }
             "max_value" => Value::from_i64(i64::MAX),
@@ -6433,7 +6551,7 @@ fn dispatch_primitive_method(
                 }
             }
             "to_digit" => {
-                let radix = state.get_reg(Reg(args.start.0)).as_i64() as u32;
+                let radix = operands.int(state)? as u32;
                 let digit_opt = char::from_u32(v as u32)
                     .and_then(|c| c.to_digit(radix))
                     .map(|d| d as i64);
@@ -6451,8 +6569,7 @@ fn dispatch_primitive_method(
                 // `.to_ascii_uppercase()` on the result.
                 // Pinned by `core-tests/text/char/regression_test.vr::
                 // regression_c_from_digit_hex_pinned`.
-                let digit = state.get_reg(Reg(args.start.0)).as_i64() as u32;
-                let radix = state.get_reg(Reg(args.start.0 + 1)).as_i64() as u32;
+                let [digit, radix] = operands.pair(state, Value::try_as_i64)?.map(|n| n as u32);
                 let ch_opt = char::from_digit(digit, radix).map(|c| c as i64);
                 return Ok(Some(make_maybe_int(state, ch_opt)?));
             }
@@ -6481,8 +6598,7 @@ fn dispatch_primitive_method(
             }
             "from_le_bytes" | "from_be_bytes" => {
                 // Static-style: Int.from_le_bytes(bytes_list)
-                let list_val = state.get_reg(Reg(args.start.0));
-                let list_ptr = list_val.as_ptr::<u8>();
+                let list_ptr = operands.byte_container(state)?;
                 let list_header = unsafe { heap::ObjectHeader::ref_or_stub(list_ptr) };
                 let mut byte_arr = [0u8; 8];
                 for (i, byte) in byte_arr.iter_mut().enumerate() {
@@ -6499,49 +6615,49 @@ fn dispatch_primitive_method(
             "int32$abs" => Value::from_i64((v as i32).wrapping_abs() as i64),
             "int32$signum" => Value::from_i64((v as i32).signum() as i64),
             "int32$checked_add" => {
-                let rhs = state.get_reg(Reg(args.start.0)).as_i64() as i32;
+                let rhs = operands.int(state)? as i32;
                 let result = (v as i32).checked_add(rhs).map(|r| r as i64);
                 return Ok(Some(make_maybe_int(state, result)?));
             }
             "int32$checked_sub" => {
-                let rhs = state.get_reg(Reg(args.start.0)).as_i64() as i32;
+                let rhs = operands.int(state)? as i32;
                 let result = (v as i32).checked_sub(rhs).map(|r| r as i64);
                 return Ok(Some(make_maybe_int(state, result)?));
             }
             "int32$checked_mul" => {
-                let rhs = state.get_reg(Reg(args.start.0)).as_i64() as i32;
+                let rhs = operands.int(state)? as i32;
                 let result = (v as i32).checked_mul(rhs).map(|r| r as i64);
                 return Ok(Some(make_maybe_int(state, result)?));
             }
             "int32$wrapping_add" => {
-                let rhs = state.get_reg(Reg(args.start.0)).as_i64() as i32;
+                let rhs = operands.int(state)? as i32;
                 Value::from_i64((v as i32).wrapping_add(rhs) as i64)
             }
             "int32$wrapping_sub" => {
-                let rhs = state.get_reg(Reg(args.start.0)).as_i64() as i32;
+                let rhs = operands.int(state)? as i32;
                 Value::from_i64((v as i32).wrapping_sub(rhs) as i64)
             }
             "int32$wrapping_mul" => {
-                let rhs = state.get_reg(Reg(args.start.0)).as_i64() as i32;
+                let rhs = operands.int(state)? as i32;
                 Value::from_i64((v as i32).wrapping_mul(rhs) as i64)
             }
             "int32$saturating_add" => {
-                let rhs = state.get_reg(Reg(args.start.0)).as_i64() as i32;
+                let rhs = operands.int(state)? as i32;
                 Value::from_i64((v as i32).saturating_add(rhs) as i64)
             }
             "int32$saturating_sub" => {
-                let rhs = state.get_reg(Reg(args.start.0)).as_i64() as i32;
+                let rhs = operands.int(state)? as i32;
                 Value::from_i64((v as i32).saturating_sub(rhs) as i64)
             }
             "int32$leading_zeros" => Value::from_i64((v as i32 as u32).leading_zeros() as i64),
             "int32$trailing_zeros" => Value::from_i64((v as i32 as u32).trailing_zeros() as i64),
             "int32$count_ones" => Value::from_i64((v as i32 as u32).count_ones() as i64),
             "int32$rotate_left" => {
-                let n = state.get_reg(Reg(args.start.0)).as_i64() as u32;
+                let n = operands.int(state)? as u32;
                 Value::from_i64((v as u32).rotate_left(n) as i32 as i64)
             }
             "int32$rotate_right" => {
-                let n = state.get_reg(Reg(args.start.0)).as_i64() as u32;
+                let n = operands.int(state)? as u32;
                 Value::from_i64((v as u32).rotate_right(n) as i32 as i64)
             }
             "int32$swap_bytes" => Value::from_i64((v as i32).swap_bytes() as i64),
@@ -6557,8 +6673,7 @@ fn dispatch_primitive_method(
                 return Ok(Some(super::heap_helpers::alloc_byte_array(state, &bytes)?));
             }
             "int32$from_le_bytes" | "int32$from_be_bytes" => {
-                let list_val = state.get_reg(Reg(args.start.0));
-                let list_ptr = list_val.as_ptr::<u8>();
+                let list_ptr = operands.byte_container(state)?;
                 let list_header = unsafe { heap::ObjectHeader::ref_or_stub(list_ptr) };
                 let mut byte_arr = [0u8; 4];
                 for (i, byte) in byte_arr.iter_mut().enumerate() {
@@ -6574,45 +6689,45 @@ fn dispatch_primitive_method(
 
             // ── UInt64 (u64-width) methods ──
             "uint64$checked_add" => {
-                let rhs = state.get_reg(Reg(args.start.0)).as_i64() as u64;
+                let rhs = operands.int(state)? as u64;
                 let result = (v as u64).checked_add(rhs).map(|r| r as i64);
                 return Ok(Some(make_maybe_int(state, result)?));
             }
             "uint64$checked_sub" => {
-                let rhs = state.get_reg(Reg(args.start.0)).as_i64() as u64;
+                let rhs = operands.int(state)? as u64;
                 let result = (v as u64).checked_sub(rhs).map(|r| r as i64);
                 return Ok(Some(make_maybe_int(state, result)?));
             }
             "uint64$checked_mul" => {
-                let rhs = state.get_reg(Reg(args.start.0)).as_i64() as u64;
+                let rhs = operands.int(state)? as u64;
                 let result = (v as u64).checked_mul(rhs).map(|r| r as i64);
                 return Ok(Some(make_maybe_int(state, result)?));
             }
             "uint64$wrapping_add" => {
-                let rhs = state.get_reg(Reg(args.start.0)).as_i64() as u64;
+                let rhs = operands.int(state)? as u64;
                 Value::from_i64((v as u64).wrapping_add(rhs) as i64)
             }
             "uint64$wrapping_sub" => {
-                let rhs = state.get_reg(Reg(args.start.0)).as_i64() as u64;
+                let rhs = operands.int(state)? as u64;
                 Value::from_i64((v as u64).wrapping_sub(rhs) as i64)
             }
             "uint64$saturating_add" => {
-                let rhs = state.get_reg(Reg(args.start.0)).as_i64() as u64;
+                let rhs = operands.int(state)? as u64;
                 Value::from_i64((v as u64).saturating_add(rhs) as i64)
             }
             "uint64$saturating_sub" => {
-                let rhs = state.get_reg(Reg(args.start.0)).as_i64() as u64;
+                let rhs = operands.int(state)? as u64;
                 Value::from_i64((v as u64).saturating_sub(rhs) as i64)
             }
             "uint64$leading_zeros" => Value::from_i64((v as u64).leading_zeros() as i64),
             "uint64$trailing_zeros" => Value::from_i64((v as u64).trailing_zeros() as i64),
             "uint64$count_ones" => Value::from_i64((v as u64).count_ones() as i64),
             "uint64$rotate_left" => {
-                let n = state.get_reg(Reg(args.start.0)).as_i64() as u32;
+                let n = operands.int(state)? as u32;
                 Value::from_i64((v as u64).rotate_left(n) as i64)
             }
             "uint64$rotate_right" => {
-                let n = state.get_reg(Reg(args.start.0)).as_i64() as u32;
+                let n = operands.int(state)? as u32;
                 Value::from_i64((v as u64).rotate_right(n) as i64)
             }
             "uint64$swap_bytes" => Value::from_i64((v as u64).swap_bytes() as i64),
@@ -6628,8 +6743,7 @@ fn dispatch_primitive_method(
                 return Ok(Some(super::heap_helpers::alloc_byte_array(state, &bytes)?));
             }
             "uint64$from_le_bytes" | "uint64$from_be_bytes" => {
-                let list_val = state.get_reg(Reg(args.start.0));
-                let list_ptr = list_val.as_ptr::<u8>();
+                let list_ptr = operands.byte_container(state)?;
                 let list_header = unsafe { heap::ObjectHeader::ref_or_stub(list_ptr) };
                 let mut byte_arr = [0u8; 8];
                 for (i, byte) in byte_arr.iter_mut().enumerate() {
@@ -6657,9 +6771,7 @@ fn dispatch_primitive_method(
             // `as_i64()` on the ref panics "Expected int" (the ref's tag).
             "uint64$eq" | "uint64$ne" | "uint64$lt" | "uint64$le"
             | "uint64$gt" | "uint64$ge" => {
-                let cb = state.reg_base();
-                let raw = state.registers.get(cb, Reg(args.start.0));
-                let rhs = resolve_arg_value(state, raw)?.as_i64() as u64;
+                let rhs = operands.comparison(state, Value::try_as_i64)? as u64;
                 let lhs = v as u64;
                 let result = match method {
                     "uint64$eq" => lhs == rhs,
@@ -6682,8 +6794,7 @@ fn dispatch_primitive_method(
                 return Ok(Some(super::heap_helpers::alloc_byte_array(state, &bytes)?));
             }
             "uint32$from_le_bytes" | "uint32$from_be_bytes" => {
-                let list_val = state.get_reg(Reg(args.start.0));
-                let list_ptr = list_val.as_ptr::<u8>();
+                let list_ptr = operands.byte_container(state)?;
                 let list_header = unsafe { heap::ObjectHeader::ref_or_stub(list_ptr) };
                 let mut byte_arr = [0u8; 4];
                 for (i, byte) in byte_arr.iter_mut().enumerate() {
@@ -6707,8 +6818,7 @@ fn dispatch_primitive_method(
                 return Ok(Some(super::heap_helpers::alloc_byte_array(state, &bytes)?));
             }
             "uint16$from_le_bytes" | "uint16$from_be_bytes" => {
-                let list_val = state.get_reg(Reg(args.start.0));
-                let list_ptr = list_val.as_ptr::<u8>();
+                let list_ptr = operands.byte_container(state)?;
                 let list_header = unsafe { heap::ObjectHeader::ref_or_stub(list_ptr) };
                 let mut byte_arr = [0u8; 2];
                 for (i, byte) in byte_arr.iter_mut().enumerate() {
@@ -6744,59 +6854,48 @@ fn dispatch_primitive_method(
 
             // Instant methods (Instant stored as nanoseconds since epoch in Int)
             "duration_since" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 Value::from_i64((v - other).max(0))
             }
             "elapsed" => Value::from_i64((monotonic_nanos_shared() - v).max(0)),
 
             // PerfCounter methods
             "elapsed_since" => {
-                let other = state.get_reg(Reg(args.start.0)).as_i64();
+                let other = operands.int(state)?;
                 Value::from_i64((v - other).max(0))
             }
 
             // Ordering comparison method (Ord protocol)
             "cmp" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                // Handle reference: the argument might be &Int (CBGR ref), need to deref
-                // Check CBGR ref FIRST since CBGR refs also pass is_int()
-                let other = resolve_arg_value(state, other_val)?.as_i64();
+                let other = operands.comparison(state, Value::try_as_i64)?;
                 return Ok(Some(make_ordering(state, v.cmp(&other))?));
             }
 
             // Eq protocol methods - handle eq/ne directly for primitives to avoid
             // incorrect dispatch to Maybe.eq or other imported type's eq methods
             "eq" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                // Handle CBGR reference: the argument might be &Int, need to deref
-                let other = resolve_arg_value(state, other_val)?.as_i64();
+                let other = operands.comparison(state, Value::try_as_i64)?;
                 Value::from_bool(v == other)
             }
             "ne" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                // Handle CBGR reference: the argument might be &Int, need to deref
-                let other = resolve_arg_value(state, other_val)?.as_i64();
+                let other = operands.comparison(state, Value::try_as_i64)?;
                 Value::from_bool(v != other)
             }
             // Ord protocol comparison methods - handle directly to avoid incorrect dispatch
             "lt" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                let other = resolve_arg_value(state, other_val)?.as_i64();
+                let other = operands.comparison(state, Value::try_as_i64)?;
                 Value::from_bool(v < other)
             }
             "le" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                let other = resolve_arg_value(state, other_val)?.as_i64();
+                let other = operands.comparison(state, Value::try_as_i64)?;
                 Value::from_bool(v <= other)
             }
             "gt" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                let other = resolve_arg_value(state, other_val)?.as_i64();
+                let other = operands.comparison(state, Value::try_as_i64)?;
                 Value::from_bool(v > other)
             }
             "ge" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                let other = resolve_arg_value(state, other_val)?.as_i64();
+                let other = operands.comparison(state, Value::try_as_i64)?;
                 Value::from_bool(v >= other)
             }
 
@@ -6855,14 +6954,14 @@ fn dispatch_primitive_method(
             "acos" => Value::from_f64(v.acos()),
             "atan" => Value::from_f64(v.atan()),
             "atan2" => {
-                let other = state.get_reg(Reg(args.start.0)).as_f64();
+                let other = operands.float(state)?;
                 Value::from_f64(v.atan2(other))
             }
             "ln" => Value::from_f64(v.ln()),
             "log2" => Value::from_f64(v.log2()),
             "log10" => Value::from_f64(v.log10()),
             "log" => {
-                let base = state.get_reg(Reg(args.start.0)).as_f64();
+                let base = operands.float(state)?;
                 Value::from_f64(v.log(base))
             }
             "exp" => Value::from_f64(v.exp()),
@@ -6888,29 +6987,25 @@ fn dispatch_primitive_method(
             "to_int" | "to_i64" => Value::from_i64(v as i64),
             "to_degrees" => Value::from_f64(v.to_degrees()),
             "to_radians" => Value::from_f64(v.to_radians()),
-            "min" => {
-                let other = state.get_reg(Reg(args.start.0)).as_f64();
-                Value::from_f64(v.min(other))
-            }
-            "max" => {
-                let other = state.get_reg(Reg(args.start.0)).as_f64();
-                Value::from_f64(v.max(other))
+            "min" | "max" => {
+                let other = operands.float(state)?;
+                Value::from_f64(if method == "min" { v.min(other) } else { v.max(other) })
             }
             "clamp" => {
-                let lo = state.get_reg(Reg(args.start.0)).as_f64();
-                let hi = state.get_reg(Reg(args.start.0 + 1)).as_f64();
-                Value::from_f64(v.clamp(lo, hi))
+                let [lo, hi] = operands.pair(state, widened_float)?;
+                // Float.clamp is minnum(maxnum(self, lo), hi), including NaNs.
+                Value::from_f64(v.max(lo).min(hi))
             }
             "pow" | "powi" => {
-                let exp = state.get_reg(Reg(args.start.0));
-                if exp.is_int() {
-                    Value::from_f64(v.powi(exp.as_i64() as i32))
+                let [exp] = operands.checked_numeric_args::<1>(state)?;
+                if let Some(integer) = exp.try_as_i64() {
+                    Value::from_f64(v.powi(integer as i32))
                 } else {
-                    Value::from_f64(v.powf(exp.as_f64()))
+                    Value::from_f64(v.powf(exp.try_as_f64().ok_or_else(|| operands.invalid(1))?))
                 }
             }
             "hypot" => {
-                let other = state.get_reg(Reg(args.start.0)).as_f64();
+                let other = operands.float(state)?;
                 Value::from_f64(v.hypot(other))
             }
             // Constants as methods
@@ -6932,8 +7027,7 @@ fn dispatch_primitive_method(
                 return Ok(Some(super::heap_helpers::alloc_byte_array(state, &bytes)?));
             }
             "from_le_bytes" | "from_be_bytes" => {
-                let list_val = state.get_reg(Reg(args.start.0));
-                let list_ptr = list_val.as_ptr::<u8>();
+                let list_ptr = operands.byte_container(state)?;
                 let list_header = unsafe { heap::ObjectHeader::ref_or_stub(list_ptr) };
                 let mut byte_arr = [0u8; 8];
                 for (i, byte) in byte_arr.iter_mut().enumerate() {
@@ -6948,16 +7042,12 @@ fn dispatch_primitive_method(
             }
             // Eq protocol methods - handle eq/ne directly for Float primitives
             "eq" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                // Handle CBGR reference: the argument might be &Float, need to deref
-                let other = resolve_arg_value(state, other_val)?.as_f64();
+                let other = operands.comparison(state, widened_float)?;
                 // Use partial equality for floats (NaN != NaN)
                 Value::from_bool(v == other)
             }
             "ne" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                // Handle CBGR reference: the argument might be &Float, need to deref
-                let other = resolve_arg_value(state, other_val)?.as_f64();
+                let other = operands.comparison(state, widened_float)?;
                 Value::from_bool(v != other)
             }
             // Ordering comparisons: lt/le/gt/ge/cmp/partial_cmp.
@@ -6967,23 +7057,19 @@ fn dispatch_primitive_method(
             // semantic that NaN ordering is a separate testable concern,
             // documented in core/base/ordering tests).
             "lt" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                let other = resolve_arg_value(state, other_val)?.as_f64();
+                let other = operands.comparison(state, widened_float)?;
                 Value::from_bool(v < other)
             }
             "le" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                let other = resolve_arg_value(state, other_val)?.as_f64();
+                let other = operands.comparison(state, widened_float)?;
                 Value::from_bool(v <= other)
             }
             "gt" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                let other = resolve_arg_value(state, other_val)?.as_f64();
+                let other = operands.comparison(state, widened_float)?;
                 Value::from_bool(v > other)
             }
             "ge" => {
-                let other_val = state.get_reg(Reg(args.start.0));
-                let other = resolve_arg_value(state, other_val)?.as_f64();
+                let other = operands.comparison(state, widened_float)?;
                 Value::from_bool(v >= other)
             }
             // FLOAT HAS NO TOTAL ORDER (T0833).
@@ -9914,7 +10000,7 @@ fn dispatch_primitive_method(
             // intercepts deliver the same observable semantics with one
             // Rust call.
             "strip_prefix" => {
-                let arg = deref_cbgr_for_string(state, state.get_reg(Reg(args.start.0)));
+                let arg = resolve_arg_value(state, state.get_reg(args.start))?;
                 let prefix = extract_string(&arg, state);
                 if let Some(rest) = text.strip_prefix(&*prefix) {
                     let v = alloc_string_value(state, rest)?;
@@ -9923,7 +10009,7 @@ fn dispatch_primitive_method(
                 return Ok(Some(make_none_value(state)?));
             }
             "strip_suffix" => {
-                let arg = deref_cbgr_for_string(state, state.get_reg(Reg(args.start.0)));
+                let arg = resolve_arg_value(state, state.get_reg(args.start))?;
                 let suffix = extract_string(&arg, state);
                 if let Some(rest) = text.strip_suffix(&*suffix) {
                     let v = alloc_string_value(state, rest)?;
@@ -9932,19 +10018,19 @@ fn dispatch_primitive_method(
                 return Ok(Some(make_none_value(state)?));
             }
             "remove_prefix" => {
-                let arg = deref_cbgr_for_string(state, state.get_reg(Reg(args.start.0)));
+                let arg = resolve_arg_value(state, state.get_reg(args.start))?;
                 let prefix = extract_string(&arg, state);
                 let result = text.strip_prefix(&*prefix).unwrap_or(&text);
                 return Ok(Some(alloc_string_value(state, result)?));
             }
             "remove_suffix" => {
-                let arg = deref_cbgr_for_string(state, state.get_reg(Reg(args.start.0)));
+                let arg = resolve_arg_value(state, state.get_reg(args.start))?;
                 let suffix = extract_string(&arg, state);
                 let result = text.strip_suffix(&*suffix).unwrap_or(&text);
                 return Ok(Some(alloc_string_value(state, result)?));
             }
             "trim_start_matches" => {
-                let arg = deref_cbgr_for_string(state, state.get_reg(Reg(args.start.0)));
+                let arg = resolve_arg_value(state, state.get_reg(args.start))?;
                 let pattern = extract_string(&arg, state);
                 if pattern.is_empty() {
                     return Ok(Some(alloc_string_value(state, &text)?));
@@ -9956,7 +10042,7 @@ fn dispatch_primitive_method(
                 return Ok(Some(alloc_string_value(state, s)?));
             }
             "trim_end_matches" => {
-                let arg = deref_cbgr_for_string(state, state.get_reg(Reg(args.start.0)));
+                let arg = resolve_arg_value(state, state.get_reg(args.start))?;
                 let pattern = extract_string(&arg, state);
                 if pattern.is_empty() {
                     return Ok(Some(alloc_string_value(state, &text)?));
@@ -9968,7 +10054,7 @@ fn dispatch_primitive_method(
                 return Ok(Some(alloc_string_value(state, s)?));
             }
             "trim_matches" => {
-                let arg = deref_cbgr_for_string(state, state.get_reg(Reg(args.start.0)));
+                let arg = resolve_arg_value(state, state.get_reg(args.start))?;
                 let pattern = extract_string(&arg, state);
                 if pattern.is_empty() {
                     return Ok(Some(alloc_string_value(state, &text)?));
@@ -10247,8 +10333,7 @@ fn dispatch_primitive_method(
                 let pad_char = if args.count > 1 {
                     let pad_arg = state.get_reg(Reg(args.start.0 + 1));
                     let arg = if is_cbgr_ref(&pad_arg) {
-                        let (abs_index, _) = decode_cbgr_ref(pad_arg);
-                        state.registers.get_absolute(abs_index)
+                        resolve_arg_value(state, pad_arg)?
                     } else {
                         pad_arg
                     };
@@ -10277,8 +10362,7 @@ fn dispatch_primitive_method(
                 let pad_char = if args.count > 1 {
                     let pad_arg = state.get_reg(Reg(args.start.0 + 1));
                     let arg = if is_cbgr_ref(&pad_arg) {
-                        let (abs_index, _) = decode_cbgr_ref(pad_arg);
-                        state.registers.get_absolute(abs_index)
+                        resolve_arg_value(state, pad_arg)?
                     } else {
                         pad_arg
                     };
@@ -10310,8 +10394,7 @@ fn dispatch_primitive_method(
                 let pad_char = if args.count > 1 {
                     let pad_arg = state.get_reg(Reg(args.start.0 + 1));
                     let arg = if is_cbgr_ref(&pad_arg) {
-                        let (abs_index, _) = decode_cbgr_ref(pad_arg);
-                        state.registers.get_absolute(abs_index)
+                        resolve_arg_value(state, pad_arg)?
                     } else {
                         pad_arg
                     };
@@ -10365,37 +10448,37 @@ fn dispatch_primitive_method(
                 return Ok(Some(alloc_string_value(state, &reversed)?));
             }
             "eq" => {
-                let arg = deref_cbgr_for_string(state, state.get_reg(Reg(args.start.0)));
+                let arg = resolve_arg_value(state, state.get_reg(args.start))?;
                 let other = extract_string(&arg, state);
                 return Ok(Some(Value::from_bool(text == other)));
             }
             "ne" => {
-                let arg = deref_cbgr_for_string(state, state.get_reg(Reg(args.start.0)));
+                let arg = resolve_arg_value(state, state.get_reg(args.start))?;
                 let other = extract_string(&arg, state);
                 return Ok(Some(Value::from_bool(text != other)));
             }
             "lt" => {
-                let arg = deref_cbgr_for_string(state, state.get_reg(Reg(args.start.0)));
+                let arg = resolve_arg_value(state, state.get_reg(args.start))?;
                 let other = extract_string(&arg, state);
                 return Ok(Some(Value::from_bool(text < other)));
             }
             "le" => {
-                let arg = deref_cbgr_for_string(state, state.get_reg(Reg(args.start.0)));
+                let arg = resolve_arg_value(state, state.get_reg(args.start))?;
                 let other = extract_string(&arg, state);
                 return Ok(Some(Value::from_bool(text <= other)));
             }
             "gt" => {
-                let arg = deref_cbgr_for_string(state, state.get_reg(Reg(args.start.0)));
+                let arg = resolve_arg_value(state, state.get_reg(args.start))?;
                 let other = extract_string(&arg, state);
                 return Ok(Some(Value::from_bool(text > other)));
             }
             "ge" => {
-                let arg = deref_cbgr_for_string(state, state.get_reg(Reg(args.start.0)));
+                let arg = resolve_arg_value(state, state.get_reg(args.start))?;
                 let other = extract_string(&arg, state);
                 return Ok(Some(Value::from_bool(text >= other)));
             }
             "cmp" => {
-                let arg = deref_cbgr_for_string(state, state.get_reg(Reg(args.start.0)));
+                let arg = resolve_arg_value(state, state.get_reg(args.start))?;
                 let other = extract_string(&arg, state);
                 return Ok(Some(make_ordering(state, text.cmp(&other))?));
             }
@@ -12147,62 +12230,6 @@ pub(super) fn alloc_unit_variant(
     Ok(Value::from_ptr(obj.as_ptr() as *mut u8))
 }
 
-/// Create an Ordering variant.
-///
-/// Variant tags are obtained from the canonical layout
-/// (`verum_common::well_known_types::ORDERING_VARIANT_LAYOUT`) — NOT
-/// from a local hardcode. Sibling consumer is the codegen builtin
-/// variant registry in `verum_vbc/src/codegen/mod.rs` (the `builtins`
-/// array near the `register_function` loop). Both consult the same
-/// constant, so if the layout in `core/base/ordering.vr` is reordered,
-/// both sides update at once.
-///
-/// Ordering variants are unit-shaped (no payload); routes through the
-/// shared [`alloc_unit_variant`] helper so the layout matches `MakeVariant`
-/// for unit variants exactly.
-/// Deref a CBGR register reference to its inner Value when the
-/// caller intends to interpret the result as a Text/String.
-///
-/// Text-method intrinsics (`Text.cmp`/`eq`/`lt`/...) take `&Text`
-/// arguments which the caller passes as CBGR register references
-/// — negative-i64-encoded `(abs_index, generation)` pairs. Without
-/// this deref, `extract_string` reads garbage bytes off the negative
-/// integer's pointer projection and produces nonsense — surfaces at
-/// runtime as `apple.cmp(&banana) != Less` returning the wrong
-/// Ordering despite both sides being valid Text values. The Int
-/// dispatcher follows the same shape (see line ~2658).
-#[inline]
-pub(super) fn deref_cbgr_for_string(
-    state: &InterpreterState,
-    v: Value,
-) -> Value {
-    if is_cbgr_ref(&v) {
-        let (abs_index, _) = decode_cbgr_ref(v);
-        return state.registers.get_absolute(abs_index);
-    }
-    // RefField / RefListElement heap-anchored interior pointer (from
-    // `&record.field` on a heap-typed field, or `&list[i]`): the addressed
-    // slot holds the field's `Value` (e.g. a Text pointer). This helper
-    // previously handled ONLY CBGR register-refs (`&var`), so a `&field`
-    // argument reached `extract_string` as the RAW slot pointer and compared
-    // garbage — e.g. `a.name.cmp(&b.name)` returned a wrong Ordering (T0403).
-    // Mirror the interior-pointer deref that RefField (cbgr.rs) and SetField
-    // already run.
-    if v.is_ptr() && !v.is_nil() {
-        let p = v.as_ptr::<u8>() as usize;
-        if p != 0
-            && p.is_multiple_of(std::mem::align_of::<Value>())
-            && state.cbgr_mutable_ptrs.contains(&p)
-        {
-            // SAFETY: `p` is a tracked live interior pointer into a heap
-            // object's data area (the same contract RefField/SetField rely
-            // on), Value-aligned and non-null.
-            return unsafe { *(v.as_ptr::<Value>()) };
-        }
-    }
-    v
-}
-
 /// Decode the result of a Verum comparator into a `std::cmp::Ordering`.
 ///
 /// **ORD-DECODE-1 (T0271)** — ONE authority for every intercept that
@@ -12256,6 +12283,19 @@ pub(super) fn decode_ordering_result(v: Value) -> InterpreterResult<std::cmp::Or
     })
 }
 
+/// Create an Ordering variant.
+///
+/// Variant tags are obtained from the canonical layout
+/// (`verum_common::well_known_types::ORDERING_VARIANT_LAYOUT`) — NOT
+/// from a local hardcode. Sibling consumer is the codegen builtin
+/// variant registry in `verum_vbc/src/codegen/mod.rs` (the `builtins`
+/// array near the `register_function` loop). Both consult the same
+/// constant, so if the layout in `core/base/ordering.vr` is reordered,
+/// both sides update at once.
+///
+/// Ordering variants are unit-shaped (no payload); routes through the
+/// shared [`alloc_unit_variant`] helper so the layout matches `MakeVariant`
+/// for unit variants exactly.
 pub(super) fn make_ordering(
     state: &mut InterpreterState,
     ord: std::cmp::Ordering,

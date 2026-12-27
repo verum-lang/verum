@@ -1360,7 +1360,11 @@ fn dispatch_loop_outcome(
     let may_suspend = state.task_may_suspend;
     if entry_depth > 0 { state.task_may_suspend = false; }
     let enabled = state.transient.enter(entry_depth, &state.module);
+    #[cfg(feature = "heap_census")]
+    let origin = state.heap.census_origin.take();
     let result = dispatch_until_return_inner(state, entry_depth, preserve_throw);
+    #[cfg(feature = "heap_census")]
+    { state.heap.census_origin = origin; }
     state.transient.leave(enabled);
     state.task_may_suspend = may_suspend;
     state.dispatch_deadline = saved;
@@ -1526,6 +1530,21 @@ static SCALAR_START: [bool; 256] = {
 /// The mask also bounds speculative runs between cancellation and deadline polls.
 const POLL_MASK: u64 = 0xff;
 
+/// Final guard for a bounded, callback-free region. A mutable cancel flag
+/// requires the real poll even when currently clear. With only a deadline,
+/// sample the clock immediately before commit on a crossing. Never reuse
+/// this permission for a subsequent region.
+#[inline]
+fn requires_wire_poll(
+    start: u64,
+    end: u64,
+    cancellable: bool,
+    deadline: verum_common::Maybe<std::time::Instant>,
+) -> bool {
+    start & !POLL_MASK != end & !POLL_MASK
+        && (cancellable || deadline.is_some_and(|d| std::time::Instant::now() >= d))
+}
+
 fn dispatch_until_return_inner(
     state: &mut InterpreterState,
     entry_depth: usize,
@@ -1605,6 +1624,8 @@ fn dispatch_until_return_inner(
                 Some(frame) => (frame.function, frame.pc as usize, frame.parameter_convention_checked),
                 None => return Ok(DispatchExit::Returned(Value::unit())),
             };
+            #[cfg(feature = "heap_census")]
+            state.heap.census_dispatch(&state.call_stack);
             let (pc, opcode_byte, dispatched) = 'dispatch: {
                 // Every selected frame, including dynamic methods and synchronous
                 // runtime callbacks, is checked before its first instruction executes.
@@ -1801,7 +1822,11 @@ where
         state.dispatch_deadline = std::time::Instant::now()
             .checked_add(std::time::Duration::from_millis(state.config.timeout_ms));
     }
+    #[cfg(feature = "heap_census")]
+    let origin = state.heap.census_origin.take();
     let result = dispatch_until_debug_stop(state, &mut on_instruction);
+    #[cfg(feature = "heap_census")]
+    { state.heap.census_origin = origin; }
     state.dispatch_deadline = saved;
     if result.is_err()
         && let Some(super::state::PendingException::RuntimePanic(_)) = &state.current_exception
@@ -1842,6 +1867,8 @@ where
                 ),
                 None => return Ok(DebugRunOutcome::Terminated(Value::unit())),
             };
+            #[cfg(feature = "heap_census")]
+            state.heap.census_dispatch(&state.call_stack);
             if !checked {
                 validate_frame_parameter_convention(state)?;
             }

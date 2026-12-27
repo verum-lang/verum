@@ -12,6 +12,8 @@ use crate::{
 use verum_common::{List, Maybe};
 
 pub(super) mod lists;
+pub(super) mod record_calls;
+pub(in crate::interpreter) mod record_readers;
 
 // A proof miss simply retains the allocation. Bound both decoding and the
 // size of the work list independently of VM execution limits.
@@ -508,6 +510,33 @@ impl<'a> Body<'a> {
     // Seed every handler except one checked absent on the live stack.
     // A subsequent TryBegin still enqueues BOTH successors below, even
     // when it installs that very handler again.
+    // When a large continuation cannot be certified for early release,
+    // keep the actual value in its register. Check every path for explicit
+    // uses and escapes, including catch edges and backedges. A plain Call
+    // that misses the ordinary frame cache revokes the receipt *before*
+    // any intercept can run. Plain methods need the same live numeric
+    // selection as the short proof. Neither guard depends on how many
+    // different sites or loop iterations execute.
+    fn deferred_calls(&self, start: usize, reg: Reg) -> Maybe<()> {
+        let mut direct = false;
+        self.walk(start, None, |step| {
+            if step.operand(reg) {
+                return None;
+            }
+            if let Some(args) = step.args
+                && step.exact_call.is_none()
+            {
+                if step.receiver.is_none() {
+                    direct = true;
+                } else if !step.plain_method || args.count != 0 {
+                    return None;
+                }
+            }
+            Some(step.writes != Some(reg))
+        })?;
+        direct.then_some(())
+    }
+
     fn walk(
         &self,
         start: usize,
@@ -772,10 +801,18 @@ pub(super) fn last_use(
     if ordinary.is_none() {
         // The alternative proof derives all its own obligations.
         direct_operands = super::DirectOperands::default();
-        methods = super::MethodGuards {
-            skip_edge: Some(body.skip_observer(body.index(pc)?, last, reg)?),
-            ..Default::default()
-        };
+        methods = super::MethodGuards::default();
+        if let Some(edge) = body.skip_observer(body.index(pc)?, last, reg) {
+            methods.skip_edge = Some(edge);
+        } else {
+            // No handler exemptions or virtual object. A successful
+            // replacement in the same slot or frame exit ends ownership.
+            if absent.is_some() || projection.is_none() {
+                return None;
+            }
+            body.deferred_calls(last, reg)?;
+            methods.deferred = true;
+        }
     } else if body
         .method_region(last, reg, absent, &mut methods)
         .is_none()
@@ -794,7 +831,10 @@ pub(super) fn last_use(
     Some(Consumption {
         end: pc.try_into().ok()?,
         reads: reads + (last - start) as u64,
-        foldable: last == start && methods.last().is_none() && methods.skip_edge.is_none(),
+        foldable: !methods.deferred
+            && last == start
+            && methods.last().is_none()
+            && methods.skip_edge.is_none(),
         condition: dst,
         projection,
         direct_operands,

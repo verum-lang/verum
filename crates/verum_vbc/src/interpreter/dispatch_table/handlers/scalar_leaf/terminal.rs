@@ -6,11 +6,11 @@
 use super::super::super::{DispatchResult, do_return};
 use super::super::direct_calls::Sites;
 use super::{
-    ArithSubOpcode, Flag, FunctionId, I, InterpreterState, List, Maybe, Opcode, POLL_MASK, Reg,
-    TypeId, TypeRef, Value, cbgr, decode_instruction, encoding, env_flags, transient,
+    ArithSubOpcode, Flag, FunctionId, I, InterpreterState, List, Maybe, Opcode, Reg, TypeId,
+    TypeRef, Value, cbgr, decode_instruction, encoding, env_flags, transient,
 };
 use crate::{
-    instruction::BitwiseOp,
+    instruction::{BitwiseOp, RegRange},
     interpreter::InterpreterResult,
     module::{ConstId, Constant, FunctionDescriptor},
     parameter_convention::ParameterConvention,
@@ -66,6 +66,8 @@ impl Lane {
 
 enum Op {
     Constant(ConstId),
+    FloatConstant(ConstId),
+    Binary(Opcode, u8, u8),
     Literal(u64),
     Bitwise(BitwiseOp, u8, u8),
     ExactFloat(u8),
@@ -74,12 +76,15 @@ enum Op {
 #[derive(Default)]
 struct Plan {
     inputs: u8,
+    width: u16,
     steps: u8,
     output: u8,
     return_pc: u32,
     end: u32,
     ops: List<Op>,
     calls: List<(u16, FunctionId)>,
+    // The outer lifetime followed by the sum of the (sequential)
+    // children. An already entered outer frame retires only the suffix.
     increments: List<u16>,
     drops: List<Reg>,
 }
@@ -173,6 +178,10 @@ impl Plan {
                 }
                 Opcode::LoadK
                 | Opcode::LoadI
+                | Opcode::AddF
+                | Opcode::SubF
+                | Opcode::MulF
+                | Opcode::DivF
                 | Opcode::Band
                 | Opcode::Bor
                 | Opcode::Bxor
@@ -184,12 +193,19 @@ impl Plan {
                 I::Mov { dst, src } => (dst, frame.get(src)?),
                 I::LoadK { dst, const_id } => {
                     let id = ConstId(const_id);
-                    if !matches!(state.module.get_constant(id)?, Constant::Int(_)) {
-                        return None;
-                    }
-                    (dst, Lane::Word(self.emit(Op::Constant(id))))
+                    let lane = match state.module.get_constant(id)? {
+                        Constant::Int(_) => Lane::Word(self.emit(Op::Constant(id))),
+                        Constant::Float(_) => Lane::Float(self.emit(Op::FloatConstant(id))),
+                        _ => return None,
+                    };
+                    (dst, lane)
                 }
                 I::LoadI { dst, value } => (dst, Lane::Word(self.emit(Op::Literal(value as u64)))),
+                I::BinaryF { dst, a, b, .. } => {
+                    let left = frame.get(a)?.float()?;
+                    let right = frame.get(b)?.float()?;
+                    (dst, Lane::Float(self.emit(Op::Binary(op, left, right))))
+                }
                 I::Bitwise { dst, op, a, b } => {
                     let left = frame.get(a)?.word()?;
                     let right = frame.get(b)?.word()?;
@@ -220,8 +236,9 @@ impl Plan {
                     frame.set(src, None)?;
                     if outer {
                         self.drops.push(src);
-                    } else {
                         self.increments[usize::from(src.0)] += 1;
+                    } else {
+                        self.increments[usize::from(self.width + src.0)] += 1;
                     }
                     continue;
                 }
@@ -254,11 +271,12 @@ impl Plan {
                         next.slots[i] = Some(lane);
                     }
                     self.calls.push((operand, target));
-                    let width = usize::from(next.width);
-                    if self.increments.len() < width {
-                        self.increments.resize(width, 0);
+                    let start = usize::from(self.width);
+                    let end = start + usize::from(next.width);
+                    if self.increments.len() < end {
+                        self.increments.resize(end, 0);
                     }
-                    for delta in &mut self.increments.as_mut_slice()[..width] {
+                    for delta in &mut self.increments.as_mut_slice()[start..end] {
                         *delta += 2;
                     }
                     (dst, self.lower(state, child, next, false)?)
@@ -286,6 +304,8 @@ impl Plan {
         let frame = Frame::new(f)?;
         let mut plan = Self {
             inputs: f.arity() as u8,
+            width: frame.width,
+            increments: List::from_elem(2, usize::from(frame.width)),
             ..Self::default()
         };
         if !f
@@ -296,14 +316,14 @@ impl Plan {
             return None;
         }
         plan.output = plan.lower(state, f, frame, true)?.float()?;
-        (!plan.ops.is_empty() && !plan.calls.is_empty()).then_some(plan)
+        (!plan.ops.is_empty()).then_some(plan)
     }
 
     // Validate every conversion, even when a later Mov discards it.
-    fn evaluate(&self, state: &InterpreterState) -> Maybe<Value> {
+    fn evaluate(&self, state: &InterpreterState, input: impl Fn(u16) -> Value) -> Maybe<Value> {
         let mut lanes = [0u64; LANES];
         for i in 0..self.inputs {
-            lanes[usize::from(i)] = state.get_reg(Reg(u16::from(i))).try_as_f64()?.to_bits();
+            lanes[usize::from(i)] = input(u16::from(i)).try_as_f64()?.to_bits();
         }
         for (index, op) in self.ops.iter().enumerate() {
             lanes[usize::from(self.inputs) + index] = match *op {
@@ -321,6 +341,22 @@ impl Plan {
                     *n as u64
                 }
                 Op::Literal(n) => n,
+                Op::FloatConstant(id) => {
+                    if matches!(state.literal_cache.get(id.0 as usize), Some(Some(_))) {
+                        return None;
+                    }
+                    let Constant::Float(n) = state.module.get_constant(id)? else {
+                        return None;
+                    };
+                    Value::try_from_f64_bits(n.to_bits())?;
+                    n.to_bits()
+                }
+                Op::Binary(op, a, b) => {
+                    let value = |i: u8| Value::try_from_f64_bits(lanes[usize::from(i)]);
+                    super::super::float_arith::direct_binary(op, value(a)?, value(b)?)?
+                        .try_as_f64()?
+                        .to_bits()
+                }
                 Op::Bitwise(op, a, b) => {
                     let (a, b) = (lanes[usize::from(a)], lanes[usize::from(b)]);
                     match op {
@@ -373,19 +409,136 @@ fn lookup(state: &mut InterpreterState, id: FunctionId) -> Maybe<usize> {
     }
 }
 
+#[inline]
+fn eligible(state: &InterpreterState, id: FunctionId) -> bool {
+    transient::verified_entry(state, id)
+        && !state.config.count_instructions
+        && !state.config.trace_enabled
+        && !state.task_may_suspend
+        && !state.turn_yielded
+        && state.hessian_input.is_none()
+        && state.config.typed_copy_limits.max_work != 0
+        && !env_flags::is_set(Flag::TraceExceptions)
+}
+
+impl Plan {
+    // 'entered' says whether the outer frame is real, with its first
+    // instruction already charged. Otherwise only Call itself was charged.
+    fn complete(
+        &self,
+        state: &InterpreterState,
+        id: FunctionId,
+        entered: bool,
+        input: impl Fn(u16) -> Value,
+    ) -> Maybe<(Value, u64)> {
+        let count = state.global_instruction_count;
+        let end = count.checked_add(u64::from(self.steps) - u64::from(entered))?;
+        let depth = state.call_stack.depth();
+        let outer = depth + usize::from(!entered);
+        if !state
+            .call_stack
+            .can_push_frames(usize::from(!entered) + usize::from(!self.calls.is_empty()))
+            || state.pending_call_witness.is_some()
+            || state
+                .exception_handlers
+                .peek()
+                .is_some_and(|h| h.stack_depth > depth)
+            || state.transient.local_lists.departing(outer)
+            || state.transient.local_lists.departing(outer + 1)
+            || (state.config.max_instructions != 0 && end > state.config.max_instructions)
+            || self.calls.iter().any(|&(pc, target)| {
+                Sites::plain_body(state, id, pc).is_none_or(|body| body.target != target)
+            })
+        {
+            return None;
+        }
+        let value = self.evaluate(state, input)?;
+        // Never skip a mutable cancellation poll. An expired deadline
+        // replays at its precise wire instruction.
+        if crate::interpreter::dispatch_table::requires_wire_poll(
+            count,
+            end,
+            state.config.cancel_flag.is_some(),
+            state.dispatch_deadline,
+        ) {
+            return None;
+        }
+        Some((value, end))
+    }
+}
+
+/// The handler selected a body and consumed its operands. Read the actual
+/// receiver and argument window before publishing anything, even when the
+/// destination aliases an input. Only normally validated hot declarations
+/// have plans. Cold, generic and observable calls still push a real frame.
+#[inline]
+pub(in crate::interpreter::dispatch_table::handlers) fn selected_call(
+    state: &mut InterpreterState,
+    id: FunctionId,
+    receiver: Maybe<Value>,
+    args: RegRange,
+    dst: Reg,
+) -> bool {
+    let cache = &state.transient.leaves.terminal;
+    let Some(&slot) = cache.index.get(id.0 as usize) else {
+        return false;
+    };
+    let Some(plan) = cache.plans.get(usize::from(slot.wrapping_sub(1))) else {
+        return false;
+    };
+    let Some(caller) = state.call_stack.current() else {
+        return false;
+    };
+    let has_receiver = u16::from(receiver.is_some());
+    let base = caller.reg_base + u32::from(caller.reg_count);
+    if !eligible(state, id)
+        || !transient::verified_entry(state, caller.function)
+        || !caller.parameter_convention_checked
+        || caller.operand_end != u32::MAX
+        || base as usize != state.registers.top()
+        || dst.0 >= caller.reg_count
+        || u16::from(args.count) + has_receiver != u16::from(plan.inputs)
+        || (args.count != 0
+            && u32::from(args.start.0) + u32::from(args.count) > u32::from(caller.reg_count))
+        || state.pending_deref_receiver.is_some()
+        || state.method_profile.is_some()
+        || env_flags::dispatch_trace_mask() != 0
+        || env_flags::is_set(Flag::TrapSelfref)
+        || env_flags::is_set(Flag::TraceCalls)
+        || !state
+            .conventions
+            .checked_value_edge(&state.module, caller.function, id)
+    {
+        return false;
+    }
+    let read = |i: u16| {
+        if i == 0
+            && let Some(value) = receiver
+        {
+            return value;
+        }
+        state.get_reg(Reg(args.start.0 + (i - has_receiver)))
+    };
+    let Some((value, end)) = plan.complete(state, id, false, read) else {
+        return false;
+    };
+    if !state
+        .registers
+        .try_retire_scalar_frames(base, &plan.increments)
+    {
+        return false;
+    }
+    state.context_stack.end_scope(state.call_stack.depth() + 1);
+    state.global_instruction_count = end;
+    state.set_reg(dst, value);
+    true
+}
+
 pub(in crate::interpreter::dispatch_table) fn terminal_return(
     state: &mut InterpreterState,
     id: FunctionId,
 ) -> Maybe<(usize, InterpreterResult<DispatchResult>)> {
-    if !transient::verified_entry(state, id)
-        || state.config.count_instructions
-        || state.config.trace_enabled
-        || state.task_may_suspend
-        || state.turn_yielded
-        || state.hessian_input.is_some()
-        || state.config.typed_copy_limits.max_work == 0
-        || env_flags::is_set(Flag::TraceExceptions)
-    {
+    if !eligible(state, id) {
         return None;
     }
     let key = lookup(state, id)?;
@@ -394,12 +547,10 @@ pub(in crate::interpreter::dispatch_table) fn terminal_return(
     let base = frame.reg_base;
     let child = base.checked_add(u32::from(frame.reg_count))?;
     let depth = state.call_stack.depth();
-    let count = state.global_instruction_count;
-    let end = count.checked_add(u64::from(plan.steps) - 1)?;
     if !frame.parameter_convention_checked
         || frame.pc != 0
         || frame.function != id
-        || frame.reg_count != state.module.get_function(id)?.register_count
+        || frame.reg_count != plan.width
         || frame.operand_end != u32::MAX
         || child as usize != state.registers.top()
         || state.call_stack.parent().is_some_and(|caller| {
@@ -408,37 +559,14 @@ pub(in crate::interpreter::dispatch_table) fn terminal_return(
                 || frame.return_reg.0 >= caller.reg_count
         })
         || state.call_stack.current_generic_witnesses().is_some()
-        || !state.call_stack.can_push()
-        || state.pending_call_witness.is_some()
-        || state
-            .exception_handlers
-            .peek()
-            .is_some_and(|h| h.stack_depth > depth)
-        || state.transient.local_lists.departing(depth)
-        || state.transient.local_lists.departing(depth + 1)
-        || (state.config.max_instructions != 0 && end > state.config.max_instructions)
-        || plan.calls.iter().any(|&(pc, target)| {
-            Sites::plain_body(state, id, pc).is_none_or(|body| body.target != target)
-        })
     {
         return None;
     }
-    let value = plan.evaluate(state)?;
-    // Never skip a mutable cancellation poll. A monotone deadline still
-    // ahead after pure evaluation was also ahead at every earlier poll.
-    // An expired deadline replays at its precise wire instruction.
-    if count & !POLL_MASK != end & !POLL_MASK
-        && (state.config.cancel_flag.is_some()
-            || state
-                .dispatch_deadline
-                .is_some_and(|d| std::time::Instant::now() >= d))
-    {
-        return None;
-    }
-    if !state
-        .registers
-        .try_retire_scalar_frames(child, &plan.increments)
-    {
+    let (value, end) = plan.complete(state, id, true, |i| state.get_reg(Reg(i)))?;
+    if !state.registers.try_retire_scalar_frames(
+        child,
+        &plan.increments.as_slice()[usize::from(plan.width)..],
+    ) {
         return None;
     }
     // Both frames are private until retirement. No register address can

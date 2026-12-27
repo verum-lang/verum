@@ -1,0 +1,317 @@
+//! Wire-level grant tests. The caller and producer still own dynamic checks.
+use super::*;
+use crate::{
+    bytecode::encode_instructions_with_fixup,
+    instruction::RegRange,
+    module::{FunctionDescriptor, ParamDescriptor},
+    types::{FieldDescriptor, TypeDescriptor},
+};
+
+const RECORD: TypeId = TypeId(TypeId::FIRST_USER);
+const ROOT: Reg = Reg(0);
+const FIELD: Reg = Reg(1);
+const INDEX: Reg = Reg(2);
+const VALUE: Reg = Reg(3);
+
+fn fixture() -> VbcModule {
+    let mut module = VbcModule::new("readers".into());
+    let mut ty = TypeDescriptor {
+        id: RECORD,
+        name: module.intern_string("Row"),
+        kind: TypeKind::Record,
+        ..Default::default()
+    };
+    let array = TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(TypeId::INT)),
+        length: 2,
+    };
+    ty.fields.push(FieldDescriptor {
+        name: module.intern_string("cells"),
+        declaration_type: Some(array.clone()),
+        type_ref: array,
+        ..Default::default()
+    });
+    module.types.push(ty);
+    module
+}
+
+fn reader(module: &mut VbcModule, mode: Mutability, ops: &[I]) -> FunctionId {
+    let mut f = FunctionDescriptor::new(module.intern_string("reader"));
+    f.id = FunctionId(module.functions.len() as u32);
+    f.register_count = 8;
+    let declared = TypeRef::reference(TypeRef::Concrete(RECORD), mode, CbgrTier::Tier0);
+    f.params.push(ParamDescriptor {
+        name: module.intern_string("input"),
+        type_ref: if mode == Mutability::Mutable {
+            TypeRef::Concrete(RECORD)
+        } else {
+            declared.clone()
+        },
+        ..Default::default()
+    });
+    f.semantic_params = Some(List::from(vec![Some(declared)]));
+    f.bytecode_offset = module.bytecode.len() as u32;
+    f.bytecode_length = encode_instructions_with_fixup(ops, &mut module.bytecode) as u32;
+    module.add_function(f)
+}
+
+fn project() -> I {
+    I::GetF {
+        obj: ROOT,
+        dst: FIELD,
+        field_idx: 0,
+    }
+}
+
+fn read() -> I {
+    I::GetE {
+        arr: FIELD,
+        idx: INDEX,
+        dst: VALUE,
+    }
+}
+
+fn store() -> I {
+    I::SetE {
+        arr: FIELD,
+        idx: INDEX,
+        value: VALUE,
+    }
+}
+
+fn allows(mode: Mutability, ops: &[I], mutable: bool) -> bool {
+    let mut module = fixture();
+    let f = reader(&mut module, mode, ops);
+    RecordReaders::default()
+        .add(&module, f, ROOT, RECORD, mutable)
+        .is_some()
+}
+
+#[test]
+fn extraction_can_feed_a_separate_result_but_the_field_cannot() {
+    for src in [VALUE, FIELD, ROOT] {
+        let ops = [
+            I::LoadI {
+                dst: INDEX,
+                value: 0,
+            },
+            project(),
+            read(),
+            I::Mov { dst: Reg(4), src },
+            I::Ret { value: Reg(4) },
+        ];
+        assert_eq!(allows(Mutability::Immutable, &ops, false), src == VALUE);
+    }
+}
+
+#[test]
+fn numeric_store_needs_both_permissions_and_a_dominating_scalar() {
+    let mut ops = [
+        I::LoadI {
+            dst: INDEX,
+            value: 0,
+        },
+        project(),
+        I::Nop,
+        I::LoadI {
+            dst: VALUE,
+            value: 17,
+        },
+        store(),
+        I::RetV,
+    ];
+    assert!(allows(Mutability::Mutable, &ops, true));
+    assert!(!allows(Mutability::Immutable, &ops, true));
+    assert!(!allows(Mutability::Mutable, &ops, false));
+    ops[2] = I::JmpIf {
+        cond: Reg(5),
+        offset: 2,
+    };
+    assert!(!allows(Mutability::Mutable, &ops, true));
+    ops[2] = I::Nop;
+    ops[3] = I::Mov {
+        dst: VALUE,
+        src: Reg(5),
+    };
+    assert!(!allows(Mutability::Mutable, &ops, true));
+}
+
+#[test]
+fn overwritten_aliases_are_live_on_handlers_and_loop_entries() {
+    let handler = [
+        I::TryBegin { handler_offset: 5 },
+        project(),
+        read(),
+        I::LoadUnit { dst: FIELD },
+        I::TryEnd,
+        I::Ret { value: FIELD },
+    ];
+    assert!(!allows(Mutability::Immutable, &handler, false));
+    let backedge = [
+        I::Jmp { offset: 2 },
+        I::Ret { value: FIELD },
+        project(),
+        read(),
+        I::JmpIf {
+            cond: Reg(4),
+            offset: -3,
+        },
+        I::LoadUnit { dst: FIELD },
+        I::RetV,
+    ];
+    assert!(!allows(Mutability::Immutable, &backedge, false));
+}
+
+#[test]
+fn unbound_methods_must_not_observe_an_alias() {
+    let mut ops = [
+        project(),
+        I::Nop,
+        I::CallM {
+            dst: VALUE,
+            receiver: FIELD,
+            method_id: 0,
+            args: RegRange::new(ROOT, 0),
+        },
+        I::RetV,
+    ];
+    assert!(!allows(Mutability::Immutable, &ops, false));
+    ops[1] = I::LoadI {
+        dst: FIELD,
+        value: 0,
+    };
+    assert!(allows(Mutability::Immutable, &ops, false));
+    ops[2] = I::CallM {
+        dst: VALUE,
+        receiver: Reg(6),
+        method_id: 0,
+        args: RegRange::new(FIELD, 1),
+    };
+    assert!(!allows(Mutability::Immutable, &ops, false));
+    ops[2] = I::Ref {
+        dst: Reg(7),
+        src: FIELD,
+    };
+    assert!(!allows(Mutability::Immutable, &ops, false));
+}
+
+#[test]
+fn forwarded_loan_requires_the_full_reader_graph_and_rolls_back_on_miss() {
+    let mut module = fixture();
+    let mode = Mutability::Immutable;
+    let mut proofs = RecordReaders::default();
+    for result in [FIELD, VALUE] {
+        let leaf = reader(
+            &mut module,
+            mode,
+            &[project(), read(), I::Ret { value: result }],
+        );
+        let mut target = leaf;
+        for _ in 0..2 {
+            target = reader(
+                &mut module,
+                mode,
+                &[
+                    I::Mov {
+                        src: ROOT,
+                        dst: FIELD,
+                    },
+                    I::Call {
+                        dst: VALUE,
+                        func_id: target.0,
+                        args: RegRange::new(FIELD, 1),
+                    },
+                    I::Ret { value: VALUE },
+                ],
+            );
+        }
+        for _ in 0..2 {
+            let ok = proofs.add(&module, target, ROOT, RECORD, false).is_some();
+            assert_eq!(ok, result == VALUE);
+            assert_eq!(proofs.readers.len(), if ok { 3 } else { 0 });
+            assert_eq!(proofs.sites.len(), if ok { 2 } else { 0 });
+        }
+    }
+}
+
+fn safe_failure(ops: &[I], loan: usize) -> bool {
+    let mut module = fixture();
+    let f = reader(&mut module, Mutability::Immutable, ops);
+    let body = Body::read(&module, module.get_function(f).unwrap()).unwrap();
+    overwritten_on_success(&body, FIELD, loan).is_some()
+}
+
+#[test]
+fn earlier_cleanup_must_have_closed_on_every_path_to_the_loan() {
+    let mut ops = [
+        I::TryBegin { handler_offset: 4 },
+        I::Nop,
+        I::TryEnd,
+        I::Jmp { offset: 3 },
+        I::DropTyped {
+            src: FIELD,
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        },
+        I::RethrowException,
+        I::Nop,
+        I::Ref {
+            src: ROOT,
+            dst: FIELD,
+        },
+        I::Mov {
+            src: FIELD,
+            dst: Reg(4),
+        },
+        I::Call {
+            dst: FIELD,
+            func_id: 1,
+            args: RegRange::new(Reg(4), 1),
+        },
+        I::Ret { value: FIELD },
+    ];
+    assert!(safe_failure(&ops, 7));
+    // An exit from the loop bypasses TryEnd.
+    ops[1] = I::JmpIf {
+        cond: Reg(5),
+        offset: 5,
+    };
+    assert!(!safe_failure(&ops, 7));
+    // TryEnd would only pop the inner handler.
+    ops[1] = I::TryBegin { handler_offset: 4 };
+    assert!(!safe_failure(&ops, 7));
+    // A different registration shares exactly the same target.
+    ops[1] = I::Nop;
+    ops[6] = I::TryBegin { handler_offset: -2 };
+    assert!(!safe_failure(&ops, 7));
+}
+
+#[test]
+fn excluded_cleanup_is_still_reachable_from_an_outer_handler() {
+    let mut ops = [
+        I::TryBegin { handler_offset: 10 },
+        I::TryBegin { handler_offset: 3 },
+        I::TryEnd,
+        I::Jmp { offset: 3 },
+        I::Ret { value: FIELD },
+        I::RethrowException,
+        I::RefLocal {
+            src: ROOT,
+            dst: FIELD,
+        },
+        I::Mov {
+            src: FIELD,
+            dst: Reg(4),
+        },
+        I::Call {
+            dst: FIELD,
+            func_id: 1,
+            args: RegRange::new(Reg(4), 1),
+        },
+        I::Ret { value: FIELD },
+        I::LoadUnit { dst: FIELD },
+        I::Jmp { offset: -7 },
+    ];
+    assert!(safe_failure(&ops, 6));
+    ops[10] = I::Nop;
+    assert!(!safe_failure(&ops, 6));
+}

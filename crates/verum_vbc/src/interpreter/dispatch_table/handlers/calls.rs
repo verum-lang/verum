@@ -78,6 +78,9 @@ pub(in super::super) fn handle_call(
         state.set_pc(body.resume);
         return enter_body(state, body);
     }
+    // Only the resolved frame above is known to use exactly its
+    // declared argument range. Revoke before trying implicit intercepts.
+    state.transient.local_lists.deferred.unresolved_call(state.call_stack.depth());
     resolve_call(state, site, trace)
 }
 
@@ -607,10 +610,13 @@ fn resolve_call(
     Ok(result)
 }
 
-/// Both routes push an unchecked frame. Convention checks still run at
-/// the first instruction, even if the caller's values changed since decode.
+/// A prepared terminal edge can read caller arguments directly. Other
+/// calls push an unchecked frame and validate at the first instruction.
 #[inline]
 fn enter_body(state: &mut InterpreterState, body: Body) -> InterpreterResult<DispatchResult> {
+    if super::scalar_leaf::selected_call(state, body.target, None, body.args, body.dst) {
+        return Ok(DispatchResult::Continue);
+    }
     let caller_base = state.reg_base();
     let new_base = state.call_stack.push_frame(body.target, body.registers, body.resume, body.dst)?;
     push_function_arguments(state, caller_base, new_base, body.registers, body.args);

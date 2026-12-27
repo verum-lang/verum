@@ -125,6 +125,8 @@ verum_lexer = { workspace = true }
 # Embedded / minimal builds that don't want MLIR can opt out via
 # `--no-default-features --features compression,table_dispatch`.
 default = ["compression", "table_dispatch", "mlir-jit"]
+# Bounded live-object provenance for diagnostic builds only.
+heap_census = []
 compression = ["dep:zstd", "dep:lz4_flex"]
 computed_goto = [] # Enable computed goto dispatch (platform-specific)
 table_dispatch = [] # Function table dispatch (~40% faster) - ALWAYS USED

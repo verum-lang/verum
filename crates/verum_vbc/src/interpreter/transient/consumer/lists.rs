@@ -7,7 +7,9 @@ use super::{
     receiver_cleanup,
 };
 use crate::interpreter::{InterpreterState, dispatch_table::handlers::direct_calls};
-mod borrowed;
+pub(super) mod borrowed;
+mod returns;
+pub(in crate::interpreter) use returns::ReturnPlan;
 
 pub(in crate::interpreter) struct ListPlan {
     pub(in crate::interpreter) binding: Reg,

@@ -1,0 +1,423 @@
+//! A field transfer at construction and retirement in a different frame
+//! are independent. In particular, a successfully moved field can escape
+//! through the caller even when its producer has no surviving references.
+use verum_common::{List, Maybe};
+use verum_vbc::{
+    FunctionDescriptor, FunctionId, Instruction as I, Reg, TypeId, TypeRef, Value, VbcModule,
+    bytecode::encode_instructions_with_fixup,
+    instruction::{CompareOp, RegRange, UnaryIntOp},
+    interpreter::{Interpreter, InterpreterConfig, InterpreterImage, OBJECT_HEADER_SIZE},
+    module::ParamDescriptor,
+    serialize::serialize_module,
+    types::{CbgrTier, FieldDescriptor, Mutability, TypeDescriptor, TypeKind},
+};
+
+const ENTRY: FunctionId = FunctionId(0);
+const PACKET: TypeId = TypeId(TypeId::FIRST_USER);
+const INT: TypeRef = TypeRef::Concrete(TypeId::INT);
+const OWNER: TypeRef = TypeRef::Concrete(PACKET);
+const OUTPUT: Reg = Reg(1);
+const BINDING: Reg = Reg(2);
+const TEMP: Reg = Reg(3);
+const ARG: Reg = Reg(4);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Use {
+    Drop,
+    Read,
+    NumericSelf(Maybe<Mutability>),
+    Alias,
+    ExportField,
+}
+
+fn append(module: &mut VbcModule, mut f: FunctionDescriptor, ops: &[I]) {
+    f.id = FunctionId(module.functions.len() as u32);
+    f.bytecode_offset = module.bytecode.len() as u32;
+    encode_instructions_with_fixup(ops, &mut module.bytecode);
+    f.bytecode_length = module.bytecode.len() as u32 - f.bytecode_offset;
+    module.add_function(f);
+}
+
+fn producer(module: &mut VbcModule, fields: usize) {
+    let mut packet = TypeDescriptor {
+        id: PACKET,
+        name: module.intern_string("Packet"),
+        kind: TypeKind::Record,
+        ..Default::default()
+    };
+    let mut ops = List::new();
+    let mut install = List::new();
+    let mut drops = List::new();
+    let buffers = [("left", Reg(6), Reg(7), 17), ("right", Reg(1), Reg(5), 49)];
+    for (i, &(name, list, local, len)) in buffers[..fields].iter().enumerate() {
+        let ty = TypeRef::Array {
+            element: Box::new(INT),
+            length: len,
+        };
+        packet.fields.push(FieldDescriptor {
+            name: module.intern_string(name),
+            type_ref: ty.clone(),
+            declaration_type: Some(ty.clone()),
+            offset: (i * size_of::<Value>()) as u32,
+            ..Default::default()
+        });
+        // Grow independently so the two backing allocations have different
+        // sizes, contents and replacement histories.
+        ops.extend([
+            I::LoadI {
+                dst: Reg(0),
+                value: len as i64,
+            },
+            I::NewList {
+                dst: list,
+                capacity_hint: 0,
+            },
+            I::LoadI {
+                dst: Reg(4),
+                value: 73 + i as i64,
+            },
+            I::Mov {
+                dst: Reg(2),
+                src: Reg(4),
+            },
+            I::LoadI {
+                dst: Reg(3),
+                value: 0,
+            },
+            I::CmpI {
+                op: CompareOp::Lt,
+                dst: Reg(4),
+                a: Reg(3),
+                b: Reg(0),
+            },
+            I::JmpNot {
+                cond: Reg(4),
+                offset: 5,
+            },
+            I::CloneTyped {
+                dst: Reg(4),
+                src: Reg(2),
+                type_ref: INT,
+            },
+            I::ListPush { list, val: Reg(4) },
+            I::UnaryI {
+                op: UnaryIntOp::Inc,
+                dst: Reg(3),
+                src: Reg(3),
+            },
+            I::Jmp { offset: -5 },
+            I::Mov {
+                dst: local,
+                src: list,
+            },
+        ]);
+        install.extend([
+            I::CloneTyped {
+                dst: Reg(4),
+                src: local,
+                type_ref: ty.clone(),
+            },
+            I::SetF {
+                obj: Reg(3),
+                field_idx: i as u32,
+                value: Reg(4),
+            },
+        ]);
+        drops.push(I::DropTyped {
+            src: local,
+            type_ref: ty,
+        });
+    }
+    module.types.push(packet);
+    module.header.type_table_count = module.types.len() as u32;
+    ops.push(I::New {
+        dst: Reg(3),
+        type_id: PACKET.0,
+        field_count: fields as u32,
+    });
+    ops.extend(install);
+    ops.push(I::Mov {
+        dst: Reg(4),
+        src: Reg(3),
+    });
+    ops.extend(drops);
+    ops.push(I::Ret { value: Reg(4) });
+    let mut f = FunctionDescriptor::new(module.intern_string("fresh"));
+    f.register_count = 8;
+    f.return_type = OWNER;
+    append(module, f, &ops);
+}
+
+fn fixture(fields: usize, usage: Use) -> [Interpreter; 2] {
+    let mut module = VbcModule::new("returned_record".into());
+    let mut caller = FunctionDescriptor::new(module.intern_string("consume"));
+    caller.return_type = INT;
+    caller.register_count = 6;
+    let mut ops = List::from(vec![
+        I::Call {
+            dst: OUTPUT,
+            func_id: 1,
+            args: RegRange::default(),
+        },
+        I::Mov {
+            dst: BINDING,
+            src: OUTPUT,
+        },
+    ]);
+    let last = (fields - 1) as u32;
+    let index = if fields == 1 { 16 } else { 48 };
+    match usage {
+        Use::Drop => ops.push(I::LoadI {
+            dst: TEMP,
+            value: 0,
+        }),
+        Use::Alias => ops.extend([
+            I::Mov {
+                dst: ARG,
+                src: BINDING,
+            },
+            I::GetF {
+                dst: TEMP,
+                obj: ARG,
+                field_idx: last,
+            },
+        ]),
+        Use::Read | Use::NumericSelf(_) | Use::ExportField => ops.extend([
+            I::Ref {
+                dst: TEMP,
+                src: BINDING,
+            },
+            I::Mov {
+                dst: ARG,
+                src: TEMP,
+            },
+            I::Call {
+                dst: TEMP,
+                func_id: 2,
+                args: RegRange::new(ARG, 1),
+            },
+        ]),
+    }
+    ops.extend([
+        I::DropTyped {
+            src: BINDING,
+            type_ref: OWNER,
+        },
+        I::LoadUnit { dst: BINDING },
+    ]);
+    if matches!(usage, Use::Alias | Use::ExportField) {
+        // The record itself is gone. Its exported field must still work.
+        ops.extend([
+            I::LoadI {
+                dst: Reg(5),
+                value: index,
+            },
+            I::GetE {
+                dst: TEMP,
+                arr: TEMP,
+                idx: Reg(5),
+            },
+        ]);
+    }
+    ops.push(I::Ret { value: TEMP });
+    append(&mut module, caller, &ops);
+    producer(&mut module, fields);
+    if matches!(usage, Use::Read | Use::NumericSelf(_) | Use::ExportField) {
+        let mut f = FunctionDescriptor::new(module.intern_string("read"));
+        f.register_count = 4;
+        f.params.push(ParamDescriptor {
+            name: module.intern_string("packet"),
+            type_ref: TypeRef::reference(OWNER, Mutability::Immutable, CbgrTier::Tier0),
+            ..Default::default()
+        });
+        let mut body = List::new();
+        if let Use::NumericSelf(_) = usage {
+            // This numeric slot becomes the projected field immediately
+            // after dispatch. The index depends on the selected method.
+            body.extend([
+                I::LoadI {
+                    dst: Reg(1),
+                    value: 100,
+                },
+                I::CallM {
+                    dst: Reg(2),
+                    receiver: Reg(1),
+                    method_id: module.intern_string("Int.record_index").0,
+                    args: RegRange::default(),
+                },
+            ]);
+        }
+        body.push(I::GetF {
+            dst: Reg(1),
+            obj: Reg(0),
+            field_idx: last,
+        });
+        if usage == Use::Read {
+            body.push(I::LoadI {
+                dst: Reg(2),
+                value: index,
+            });
+        }
+        if usage != Use::ExportField {
+            f.return_type = INT;
+            body.extend([
+                I::GetE {
+                    dst: Reg(3),
+                    arr: Reg(1),
+                    idx: Reg(2),
+                },
+                I::Ret { value: Reg(3) },
+            ]);
+        } else {
+            f.return_type = TypeRef::Array {
+                element: Box::new(INT),
+                length: (index + 1) as u64,
+            };
+            body.push(I::Ret { value: Reg(1) });
+        }
+        append(&mut module, f, &body);
+    }
+    if let Use::NumericSelf(borrow) = usage {
+        let mut method = FunctionDescriptor::new(module.intern_string("Int.record_index"));
+        method.register_count = 2;
+        method.has_source_body = true;
+        method.return_type = INT;
+        method.params.push(ParamDescriptor {
+            name: module.intern_string("self"),
+            type_ref: borrow.map_or(INT, |mode| TypeRef::reference(INT, mode, CbgrTier::Tier0)),
+            ..Default::default()
+        });
+        append(
+            &mut module,
+            method,
+            &[
+                I::LoadI {
+                    dst: Reg(1),
+                    value: index,
+                },
+                I::Ret { value: Reg(1) },
+            ],
+        );
+    }
+    module.header.function_table_count = module.functions.len() as u32;
+    let wire = serialize_module(&module).unwrap();
+    [
+        InterpreterImage::from_linked(module.into()).unwrap(),
+        InterpreterImage::decode(&wire).unwrap(),
+    ]
+    .map(|image| image.instantiate(InterpreterConfig::default()).unwrap())
+}
+
+fn check(usage: Use, retained: bool) {
+    for fields in [1usize, 2] {
+        for mut vm in fixture(fields, usage) {
+            let expected = if usage == Use::Drop {
+                0
+            } else {
+                72 + fields as i64
+            };
+            // Populate the verified direct-call sites before testing reuse.
+            assert_eq!(
+                vm.execute_function(ENTRY).unwrap().try_as_i64(),
+                Some(expected)
+            );
+            let before = vm.state.heap.stats().clone();
+            let live = vm.state.heap.allocated();
+            assert_eq!(
+                vm.execute_function(ENTRY).unwrap().try_as_i64(),
+                Some(expected)
+            );
+            let heap = &vm.state.heap;
+            let after = heap.stats();
+            let allocations = if fields == 1 { 6 } else { 12 };
+            let pairs = 2 * fields as u64;
+            assert_eq!(
+                after.total_allocs - before.total_allocs,
+                allocations,
+                "{usage:?}"
+            );
+            assert_eq!(
+                after.elided_allocs - before.elided_allocs,
+                pairs,
+                "{usage:?}"
+            );
+            assert_eq!(
+                after.total_frees - before.total_frees,
+                allocations - if retained { pairs } else { 0 },
+                "{usage:?}"
+            );
+            let bytes = [32, 64][..fields]
+                .iter()
+                .map(|&cap| 2 * OBJECT_HEADER_SIZE + (3 + cap) * size_of::<Value>())
+                .sum::<usize>();
+            assert_eq!(
+                heap.allocated() - live,
+                if retained { bytes } else { 0 },
+                "{usage:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_transferred_record_retires_each_field_at_its_callers_drop() {
+    check(Use::Drop, false);
+}
+
+#[test]
+fn a_scalar_return_ends_the_borrow_before_the_record_is_dropped() {
+    check(Use::Read, false);
+}
+
+#[test]
+fn a_numeric_method_may_only_discharge_the_readers_guard_for_by_value_self() {
+    check(Use::NumericSelf(None), false);
+    check(Use::NumericSelf(Some(Mutability::Immutable)), true);
+    check(Use::NumericSelf(Some(Mutability::Mutable)), true);
+}
+
+#[test]
+fn a_caller_alias_or_exporting_reader_preserves_the_field_after_drop() {
+    check(Use::Alias, true);
+    check(Use::ExportField, true);
+}
+
+#[test]
+fn a_poll_without_a_pending_observer_cannot_change_array_ownership() {
+    // The same constructor may straddle a poll at a different instruction
+    // each iteration. Check every alignment of one poll interval.
+    for mut vm in fixture(1, Use::Drop) {
+        vm.execute_function(ENTRY).unwrap();
+        let baseline = vm.state.heap.allocated();
+        for start in 0..256 {
+            vm.state.global_instruction_count = start;
+            let before = vm.state.heap.stats().elided_allocs;
+            assert_eq!(vm.execute_function(ENTRY).unwrap().try_as_i64(), Some(0));
+            assert_eq!(vm.state.heap.stats().elided_allocs - before, 2, "{start}");
+            assert_eq!(vm.state.heap.allocated(), baseline, "{start}");
+        }
+    }
+}
+
+#[test]
+fn a_poll_inside_a_transfer_replays_the_precise_instruction_on_cancel() {
+    use std::sync::atomic::AtomicBool;
+    // Call + five initializers + 17 six-op iterations + final comparison
+    // and branch + Mov + New = 112. Poll before the first CloneTyped.
+    let mut observations = List::new();
+    for count_instructions in [true, false] {
+        let mut vm = fixture(1, Use::Drop).into_iter().next().unwrap();
+        vm.execute_function(ENTRY).unwrap();
+        vm.state.global_instruction_count = 255 - 112;
+        vm.state.config.count_instructions = count_instructions;
+        vm.state.config.cancel_flag = Some(AtomicBool::new(true).into());
+        let before = vm.state.heap.stats().elided_allocs;
+        let error = vm.execute_function(ENTRY).unwrap_err();
+        assert_eq!(vm.state.global_instruction_count, 256);
+        assert_eq!(vm.state.heap.stats().elided_allocs, before);
+        let frame = vm.state.call_stack.current().unwrap();
+        assert_eq!(frame.function, FunctionId(1));
+        observations.push((error.to_string(), frame.pc));
+    }
+    assert_eq!(observations[0], observations[1]);
+}

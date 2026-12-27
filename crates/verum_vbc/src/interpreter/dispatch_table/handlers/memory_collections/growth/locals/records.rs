@@ -1,0 +1,250 @@
+//! Proof-carrying ownership for the arrays moved by a terminal constructor.
+//! Store allocation identities, never pointers to a stack frame. A missed
+//! check retains storage and cannot change ordinary typed destruction.
+use super::super::super::direct_record;
+use super::{
+    Allocation, FunctionId, InterpreterState, List, Locals, Maybe, OBJECT_HEADER_SIZE, Object, Reg,
+    Value, eligible, live_array, slot_generation, transfer::MAX_FIELDS,
+};
+use crate::{TypeId, interpreter::transient::RecordPlan};
+
+const MAX_SITES: usize = 32;
+const MAX_LIVE: usize = 8;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Site {
+    caller: FunctionId,
+    producer: FunctionId,
+    resume: u32,
+    output: Reg,
+    kind: TypeId,
+}
+
+pub(super) struct Field {
+    owner: Allocation,
+    backing: Allocation,
+    capacity: usize,
+    length: usize,
+}
+
+impl Field {
+    pub(super) fn issued(owner: &Object, backing: &Object, length: usize) -> Self {
+        Self {
+            owner: Allocation::issued(owner),
+            backing: Allocation::issued(backing),
+            capacity: backing.header().size as usize / size_of::<Value>(),
+            length,
+        }
+    }
+}
+
+struct Ticket {
+    index: usize,
+    record: Allocation,
+    depth: usize,
+    base: u32,
+    binding: Reg,
+    generation: (u32, u16),
+    fields: [Maybe<Field>; MAX_FIELDS],
+}
+
+#[derive(Default)]
+pub(super) struct Records {
+    // Bounded, append-only within one verified image. An active index can
+    // never be rebound to another consumer or another function.
+    plans: List<(Site, Maybe<RecordPlan>)>,
+    active: List<Ticket>,
+    awaiting: Maybe<usize>,
+}
+
+impl Records {
+    pub(super) fn interrupt(&mut self) {
+        self.active.clear();
+        self.awaiting = None;
+    }
+
+    pub(super) fn departing(&self, depth: usize) -> bool {
+        self.active.last().is_some_and(|t| t.depth >= depth)
+    }
+
+    pub(super) fn depart(&mut self, depth: usize) {
+        if self.departing(depth) {
+            self.active.retain(|t| t.depth < depth);
+        }
+    }
+
+    // A name-based intercept can read implicit operands. Require the
+    // actual numeric selection, including within forwarded readers.
+    pub(super) fn begin(&mut self, depth: usize, plain: bool) {
+        if !self.active.is_empty() && (!plain || self.awaiting.replace(depth).is_some()) {
+            self.interrupt();
+        }
+    }
+
+    pub(super) fn selected(&mut self, depth: usize) {
+        if self.awaiting == Some(depth) {
+            self.awaiting = None;
+        }
+    }
+
+    pub(super) fn end(&mut self) {
+        if self.awaiting.is_some() {
+            self.interrupt();
+        }
+    }
+}
+
+impl Locals {
+    pub(super) fn transferred(
+        state: &mut InterpreterState,
+        record: &Object,
+        fields: [Maybe<Field>; MAX_FIELDS],
+    ) -> Maybe<()> {
+        let frame = state.call_stack.current()?;
+        let parent = state.call_stack.parent()?;
+        let depth = state.call_stack.depth().checked_sub(1)?;
+        let site = Site {
+            caller: parent.function,
+            producer: frame.function,
+            resume: frame.return_pc,
+            output: frame.return_reg,
+            kind: record.type_id(),
+        };
+        if !eligible(state, site.caller)
+            || !frame.parameter_convention_checked
+            || !parent.parameter_convention_checked
+            || frame.operand_end != u32::MAX
+            || parent.operand_end != u32::MAX
+            || frame.caller_base != parent.reg_base
+            || parent.pc != site.resume
+            || parent.reg_count != state.module.get_function(site.caller)?.register_count
+            || parent.reg_base.checked_add(u32::from(parent.reg_count))? != frame.reg_base
+            || site.output.0 >= parent.reg_count
+        {
+            return None;
+        }
+        let records = &mut state.transient.local_lists.records;
+        if records.active.len() >= MAX_LIVE || records.awaiting.is_some() {
+            return None;
+        }
+        let index = match records.plans.iter().position(|(key, _)| *key == site) {
+            Some(i) => i,
+            None if records.plans.len() < MAX_SITES => {
+                let i = records.plans.len();
+                records.plans.push((
+                    site,
+                    RecordPlan::prove(
+                        &state.module,
+                        site.producer,
+                        site.caller,
+                        site.resume,
+                        site.output,
+                        site.kind,
+                    ),
+                ));
+                i
+            }
+            _ => return None,
+        };
+        let plan = state.transient.local_lists.records.plans[index]
+            .1
+            .as_ref()?;
+        if !plan.private(parent) {
+            return None;
+        }
+        // A verdict warmed by a later visit cannot justify an earlier
+        // intercept. Establish the ordinary argument ABI before publication.
+        if !plan.permitted(state, site.caller) {
+            return None;
+        }
+        let binding = plan.binding;
+        let base = parent.reg_base;
+        let generation = slot_generation(state, base, binding)?;
+        let active = &mut state.transient.local_lists.records.active;
+        // Re-entry at the same store can abandon an older aggregate but
+        // cannot transfer its ownership proof to the new one.
+        active.retain(|t| t.depth != depth || t.binding != binding);
+        active.push(Ticket {
+            index,
+            depth,
+            base,
+            binding,
+            generation,
+            fields,
+            record: Allocation::issued(record),
+        });
+        Some(())
+    }
+
+    pub(in crate::interpreter) fn retiring_record(
+        state: &mut InterpreterState,
+        src: Reg,
+        value: Value,
+    ) -> Maybe<Retired> {
+        let records = &mut state.transient.local_lists.records;
+        if records.active.is_empty() || records.awaiting.is_some() {
+            return None;
+        }
+        let depth = state.call_stack.depth();
+        let index = records
+            .active
+            .iter()
+            .position(|t| t.depth == depth && t.binding == src)?;
+        let ticket = records.active.remove(index);
+        let (site, plan) = &state.transient.local_lists.records.plans[ticket.index];
+        let frame = state.call_stack.current()?;
+        if !value.is_regular_ptr()
+            || frame.reg_base != ticket.base
+            || frame.function != site.caller
+            || !eligible(state, site.caller)
+            || !frame.parameter_convention_checked
+            || frame.operand_end != u32::MAX
+            || ticket.generation != slot_generation(state, ticket.base, src)?
+            || ticket.record.epoch != state.heap.current_epoch()
+            || state.heap.has_projections(ticket.record.address)
+            || !plan.as_ref()?.permitted(state, site.caller)
+        {
+            return None;
+        }
+        let count = ticket.fields.iter().flatten().count();
+        ticket.record.live(
+            state,
+            value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE),
+            count,
+        )?;
+        let object = direct_record(state, value)?;
+        let mut retired = Retired([const { None }; MAX_FIELDS]);
+        for (i, field) in ticket.fields.iter().flatten().enumerate() {
+            let child = object.field(i)?;
+            let pair = live_array(
+                state,
+                &field.owner,
+                &field.backing,
+                field.capacity,
+                field.length,
+                child,
+                value,
+            )?;
+            direct_record(state, child)?;
+            direct_record(state, Value::from_ptr(pair.1.as_ptr().cast::<u8>()))?;
+            retired.0[i] = Some(pair);
+        }
+        Some(retired)
+    }
+}
+
+pub(in crate::interpreter) struct Retired([Maybe<(Object, Object)>; MAX_FIELDS]);
+
+impl Retired {
+    pub(in crate::interpreter) fn release(self, state: &mut InterpreterState) {
+        for (owner, backing) in self.0.into_iter().rev().flatten() {
+            // SAFETY: exclusive, disjoint identities issued by transfer_fields
+            // and just revalidated. Only callback-free owner retirement ran
+            // since the final validation. No reader exposes either address.
+            unsafe {
+                state.heap.free(backing);
+                state.heap.free(owner);
+            }
+        }
+    }
+}

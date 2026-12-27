@@ -80,6 +80,21 @@ fn eligible(state: &InterpreterState, function: FunctionId) -> bool {
         && !env_flags::is_set(env_flags::Flag::TraceListrepr)
 }
 
+// Frame offsets are logical. CBGR generations belong to the active
+// task's physical slots, even after a switch back to a plain call.
+#[inline]
+fn slot_generation(state: &InterpreterState, base: u32, reg: Reg) -> Maybe<(u32, u16)> {
+    let logical = base.checked_add(u32::from(reg.0))?;
+    if logical as usize >= state.registers.top() {
+        return None;
+    }
+    let slot = state.registers.physical_slot(logical);
+    state
+        .registers
+        .is_live_slot(slot)
+        .then(|| state.registers.get_generation_epoch(slot))
+}
+
 // Decode only fixed-arity instructions and concrete, numeric identity
 // copies. Never speculatively expand nested types or variable payloads.
 fn next(code: &[u8], pc: &mut usize) -> Maybe<I> {
@@ -271,9 +286,7 @@ impl Growth {
             visit: schedule(state, list, 0, capacity)?,
             function: frame.function,
             base: frame.reg_base,
-            slot: state
-                .registers
-                .get_generation_epoch(frame.reg_base + u32::from(list.0)),
+            slot: slot_generation(state, frame.reg_base, list)?,
             list,
             capacity,
             owner: Allocation::issued(owner),
@@ -291,7 +304,6 @@ impl Growth {
         new: &Object,
     ) -> Maybe<Self> {
         let frame = state.call_stack.current()?;
-        let slot = self.base + u32::from(self.list.0);
         let next_cap = cap.checked_mul(2)?;
         if self.visit.due != state.global_instruction_count
             || self.visit.after_push != frame.pc
@@ -302,8 +314,7 @@ impl Growth {
             || self.base != frame.reg_base
             || frame.operand_end != u32::MAX
             || !eligible(state, self.function)
-            || !state.registers.is_live_slot(slot)
-            || self.slot != state.registers.get_generation_epoch(slot)
+            || self.slot != slot_generation(state, self.base, self.list)?
             || self.owner.address == self.backing.address
             || new.as_ptr().addr() == self.backing.address
             || new.as_ptr().addr() == self.owner.address

@@ -190,6 +190,25 @@ impl Conventions {
         Ok(plan)
     }
 
+    /// A prepared scalar call can omit its frame only if both exact
+    /// declarations passed normal validation in this image. On a miss let
+    /// frame entry own the error, including its PC and stack depth.
+    #[inline]
+    pub(super) fn checked_value_edge(
+        &self,
+        module: &Arc<VbcModule>,
+        caller: FunctionId,
+        callee: FunctionId,
+    ) -> bool {
+        let plan = |id: FunctionId| self.plans.get(id.0 as usize).and_then(|s| s.plan);
+        let (Some(from), Some(to)) = (plan(caller), plan(callee)) else {
+            return false;
+        };
+        self.owner.as_ptr() == Arc::as_ptr(module)
+            && to.references == 0
+            && to.convention.accepts(from.convention)
+    }
+
     #[inline]
     fn validate(
         &mut self,

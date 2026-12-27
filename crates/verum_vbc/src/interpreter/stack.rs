@@ -192,6 +192,11 @@ impl CallStack {
         self.frames.len() < self.max_depth
     }
 
+    #[inline]
+    pub(super) fn can_push_frames(&self, count: usize) -> bool {
+        count <= self.max_depth.saturating_sub(self.frames.len())
+    }
+
     /// Pushes a new call frame.
     ///
     /// Returns the register base for the new frame.
