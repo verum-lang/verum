@@ -1,13 +1,15 @@
 //! Observable rights on array storage across replacement and typed cleanup.
 //! A dead register alone cannot identify the lifetime of the backing.
+use std::sync::atomic::AtomicBool;
 use verum_common::List;
 use verum_vbc::{
     FunctionDescriptor, FunctionId, Instruction as I, Reg, TypeId, TypeRef, Value, VbcModule,
-    bytecode::encode_instructions,
-    instruction::MemSubOpcode as Mem,
+    bytecode::encode_instructions_with_fixup,
+    instruction::{CompareOp, MemSubOpcode as Mem, UnaryIntOp},
     interpreter::{
-        CbgrTarget, CbgrViolationKind, Interpreter, InterpreterConfig, InterpreterError,
-        InterpreterImage,
+        CbgrTarget, CbgrViolationKind, DebugControl, DebugRunOutcome, Interpreter,
+        InterpreterConfig, InterpreterError, InterpreterImage, OBJECT_HEADER_SIZE,
+        dispatch_loop_debug, dispatch_loop_table,
     },
     serialize::serialize_module,
 };
@@ -22,18 +24,24 @@ fn array_type() -> TypeRef {
     }
 }
 
-fn machines(ops: &[I], result: TypeId) -> [Interpreter; 2] {
+fn machines(ops: &[I], result: TypeId) -> [Interpreter; 3] {
     let mut m = VbcModule::new("owners".into());
     let mut f = FunctionDescriptor::new(m.intern_string("observe"));
     f.id = ID;
     f.register_count = 6;
     f.return_type = TypeRef::Concrete(result);
-    f.bytecode_length = encode_instructions(ops, &mut m.bytecode) as u32;
+    f.bytecode_length = encode_instructions_with_fixup(ops, &mut m.bytecode) as u32;
     m.add_function(f);
     m.header.function_table_count = 1;
     let wire = serialize_module(&m).unwrap();
     [
-        Interpreter::try_new_validated(m.into()).unwrap(),
+        // Assembly validates operands, but only the two image paths below
+        // establish one verified execution view for early retirement.
+        Interpreter::try_new_validated(m.clone().into()).unwrap(),
+        InterpreterImage::from_linked(m.into())
+            .unwrap()
+            .instantiate(InterpreterConfig::default())
+            .unwrap(),
         InterpreterImage::decode(&wire)
             .unwrap()
             .instantiate(InterpreterConfig::default())
@@ -228,5 +236,335 @@ fn typed_copy_remains_independent_after_update_and_cleanup() {
         for mut vm in machines(&v, TypeId::INT) {
             assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(54));
         }
+    }
+}
+
+fn repeated() -> List<I> {
+    repeat_ops(9, 2)
+}
+
+fn repeat_ops(count: i64, capacity_hint: u16) -> List<I> {
+    List::from(vec![
+        I::LoadI {
+            dst: Reg(0),
+            value: count,
+        },
+        I::NewList {
+            dst: ARRAY,
+            capacity_hint,
+        },
+        I::LoadI {
+            dst: Reg(4),
+            value: 73,
+        },
+        I::Mov {
+            dst: Reg(2),
+            src: Reg(4),
+        },
+        I::LoadI {
+            dst: Reg(3),
+            value: 0,
+        },
+        I::CmpI {
+            op: CompareOp::Lt,
+            dst: Reg(4),
+            a: Reg(3),
+            b: Reg(0),
+        },
+        I::JmpNot {
+            cond: Reg(4),
+            offset: 5,
+        },
+        I::CloneTyped {
+            dst: Reg(4),
+            src: Reg(2),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        },
+        I::ListPush {
+            list: ARRAY,
+            val: Reg(4),
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: Reg(3),
+            src: Reg(3),
+        },
+        I::Jmp { offset: -5 },
+        I::GetF {
+            dst: Reg(5),
+            obj: ARRAY,
+            field_idx: 2,
+        },
+        I::Ret { value: Reg(5) },
+    ])
+}
+
+fn assert_contents(vm: &Interpreter, data: *mut u8, capacity: usize, count: usize) {
+    let buffer = vm.state.heap.get_object(data).expect("live list data");
+    assert_eq!(buffer.size() as usize, capacity * size_of::<Value>());
+    for slot in buffer
+        .data_slice()
+        .chunks_exact(size_of::<Value>())
+        .take(count)
+    {
+        assert_eq!(slot, Value::from_i64(73).to_bits().to_ne_bytes());
+    }
+}
+
+fn observe_backing(vm: &Interpreter, expected_len: i64) -> *mut u8 {
+    let owner = vm
+        .state
+        .get_reg(ARRAY)
+        .as_ptr::<u8>()
+        .wrapping_add(OBJECT_HEADER_SIZE);
+    let header = vm.state.heap.get_object(owner).unwrap();
+    let bytes = header.data_slice();
+    let len = Value::from_bits(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
+    assert_eq!(len.try_as_i64(), Some(expected_len));
+    Value::from_bits(u64::from_ne_bytes(bytes[16..24].try_into().unwrap()))
+        .as_ptr::<u8>()
+        .wrapping_add(OBJECT_HEADER_SIZE)
+}
+
+#[test]
+fn private_growth_preserves_charges_and_only_retires_superseded_storage() {
+    let mut straight = pair(false);
+    for _ in 2..9 {
+        straight.push(I::ListPush {
+            list: ARRAY,
+            val: Reg(2),
+        });
+    }
+    straight.extend([
+        I::GetF {
+            dst: Reg(5),
+            obj: ARRAY,
+            field_idx: 2,
+        },
+        I::Ret { value: Reg(5) },
+    ]);
+    for (ops, steps) in [(repeated(), 63), (straight, 15)] {
+        for (index, mut vm) in machines(&ops, TypeId::INT).into_iter().enumerate() {
+            let mut previous = None;
+            for counted in [false, true] {
+                vm.state.config.count_instructions = counted;
+                let before = vm.state.heap.stats().clone();
+                let live = vm.state.heap.allocated();
+                let start = vm.state.global_instruction_count;
+                let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+                assert_contents(&vm, data, 16, 9);
+                if let Some(old) = previous {
+                    assert_contents(&vm, old, 16, 9);
+                }
+                previous = Some(data);
+                let heap = &vm.state.heap;
+                let charged = 5 * OBJECT_HEADER_SIZE + (3 + 2 + 4 + 8 + 16) * size_of::<Value>();
+                let retained = if index == 0 {
+                    charged
+                } else {
+                    2 * OBJECT_HEADER_SIZE + 19 * size_of::<Value>()
+                };
+                assert_eq!(heap.stats().total_allocs - before.total_allocs, 5);
+                assert_eq!(
+                    heap.stats().total_bytes - before.total_bytes,
+                    charged as u64
+                );
+                assert_eq!(
+                    heap.stats().total_frees - before.total_frees,
+                    if index == 0 { 0 } else { 3 }
+                );
+                assert_eq!(heap.allocated() - live, retained);
+                assert_eq!(vm.state.global_instruction_count - start, steps);
+            }
+        }
+    }
+}
+
+#[test]
+fn default_capacity_growth_retires_private_standalone_buffers() {
+    // Array repetition emits a zero hint. The initial 16 slots and every
+    // replacement exceed the heap's largest fixed-stride page class.
+    let ops = repeat_ops(65, 0);
+    for (index, mut vm) in machines(&ops, TypeId::INT).into_iter().enumerate() {
+        let before = vm.state.heap.stats().clone();
+        let live = vm.state.heap.allocated();
+        let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+        assert_contents(&vm, data, 128, 65);
+        let heap = &vm.state.heap;
+        let charged = 5 * OBJECT_HEADER_SIZE + (3 + 16 + 32 + 64 + 128) * size_of::<Value>();
+        let retained = if index == 0 {
+            charged
+        } else {
+            2 * OBJECT_HEADER_SIZE + (3 + 128) * size_of::<Value>()
+        };
+        assert_eq!(heap.stats().total_allocs - before.total_allocs, 5);
+        assert_eq!(
+            heap.stats().total_bytes - before.total_bytes,
+            charged as u64
+        );
+        assert_eq!(
+            heap.stats().total_frees - before.total_frees,
+            if index == 0 { 0 } else { 3 }
+        );
+        assert_eq!(heap.allocated() - live, retained);
+        assert_eq!(vm.state.global_instruction_count, 399);
+    }
+}
+
+#[test]
+fn cancellation_after_two_growths_preserves_the_observed_buffer_on_resume() {
+    let ops = repeat_ops(65, 0);
+    for (index, mut vm) in machines(&ops, TypeId::INT).into_iter().enumerate() {
+        let before = vm.state.heap.stats().total_frees;
+        vm.state.config.cancel_flag = Some(AtomicBool::new(true).into());
+        // Growth at steps 105 and 201 installed the 64-slot buffer.
+        // The first cancellation poll precedes the increment after push 42.
+        assert!(matches!(
+            vm.execute_function(ID),
+            Err(InterpreterError::InstructionLimitExceeded {
+                count: 256,
+                limit: 0
+            })
+        ));
+        let stopped = vm.state.heap.stats().total_frees;
+        assert_eq!(stopped - before, if index == 0 { 0 } else { 2 });
+        let observed = observe_backing(&vm, 42);
+        assert_contents(&vm, observed, 64, 42);
+
+        // Restoring the exact cost makes push 65 land at step 393 again.
+        // The host observed the buffer, so the old permission must be gone.
+        vm.state.config.cancel_flag = None;
+        vm.state.global_instruction_count = 255;
+        let data = dispatch_loop_table(&mut vm.state)
+            .unwrap()
+            .try_as_i64()
+            .unwrap() as *mut u8;
+        assert_contents(&vm, data, 128, 65);
+        assert_contents(&vm, observed, 64, 64);
+        assert_eq!(vm.state.heap.stats().total_frees, stopped);
+        assert_eq!(vm.state.global_instruction_count, 399);
+    }
+}
+
+#[test]
+fn observing_a_later_buffer_through_an_alias_stops_the_chain() {
+    let mut ops = pair(false);
+    let push = || I::ListPush {
+        list: ARRAY,
+        val: Reg(2),
+    };
+    ops.extend([
+        push(),
+        I::Mov {
+            dst: Reg(3),
+            src: ARRAY,
+        },
+        I::GetF {
+            dst: Reg(5),
+            obj: Reg(3),
+            field_idx: 2,
+        },
+        push(),
+        push(),
+        I::Ret { value: Reg(5) },
+    ]);
+    for (index, mut vm) in machines(&ops, TypeId::INT).into_iter().enumerate() {
+        let before = vm.state.heap.stats().total_frees;
+        let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+        assert_contents(&vm, data, 4, 4);
+        assert_eq!(
+            vm.state.heap.stats().total_frees - before,
+            u64::from(index != 0)
+        );
+    }
+}
+
+#[test]
+fn an_observer_inside_the_counted_loop_preserves_each_prior_buffer() {
+    let mut ops = repeated();
+    // Keep the instruction count and the two branches unchanged. Each
+    // iteration observes the backing just before the push, including #9.
+    ops[7] = I::GetF {
+        dst: Reg(5),
+        obj: ARRAY,
+        field_idx: 2,
+    };
+    ops[8] = I::ListPush {
+        list: ARRAY,
+        val: Reg(2),
+    };
+    ops[11] = I::Mov {
+        dst: Reg(4),
+        src: Reg(5),
+    };
+    for mut vm in machines(&ops, TypeId::INT) {
+        let before = vm.state.heap.stats().total_frees;
+        let data = vm.execute_function(ID).unwrap().try_as_i64().unwrap() as *mut u8;
+        assert_contents(&vm, data, 8, 8);
+        assert_eq!(vm.state.heap.stats().total_frees, before);
+        assert_eq!(vm.state.global_instruction_count, 63);
+    }
+}
+
+#[test]
+fn interruption_before_growth_revokes_even_a_resumed_visit_at_the_same_step() {
+    for debug in [false, true] {
+        for mut vm in machines(&repeated(), TypeId::INT) {
+            let before = vm.state.heap.stats().total_frees;
+            // The 21st charged instruction would push the third value.
+            if debug {
+                vm.state.call_stack.push_frame(ID, 6, 0, Reg(0)).unwrap();
+                vm.state.registers.push_frame(6);
+                let result = dispatch_loop_debug(&mut vm.state, |s, _, _| {
+                    if s.global_instruction_count == 20 {
+                        DebugControl::Stop
+                    } else {
+                        DebugControl::Continue
+                    }
+                })
+                .unwrap();
+                assert!(matches!(result, DebugRunOutcome::Stopped { .. }));
+            } else {
+                vm.state.config.max_instructions = 20;
+                assert!(matches!(
+                    vm.execute_function(ID),
+                    Err(InterpreterError::InstructionLimitExceeded {
+                        count: 21,
+                        limit: 20
+                    })
+                ));
+            }
+            assert_eq!(vm.state.heap.stats().total_frees, before);
+            let observed = observe_backing(&vm, 2);
+            assert_contents(&vm, observed, 2, 2);
+
+            // The host can observe storage and reset its instruction budget.
+            // Even matching the original PC, slot generation and cost is insufficient.
+            vm.state.config.max_instructions = 0;
+            vm.state.global_instruction_count = 20;
+            let data = dispatch_loop_table(&mut vm.state)
+                .unwrap()
+                .try_as_i64()
+                .unwrap() as *mut u8;
+            assert_contents(&vm, data, 16, 9);
+            assert_contents(&vm, observed, 2, 2);
+            assert_eq!(vm.state.heap.stats().total_frees, before);
+        }
+    }
+}
+
+#[test]
+fn failed_scalar_copy_preserves_initial_allocations() {
+    for mut vm in machines(&repeated(), TypeId::INT) {
+        vm.state.config.typed_copy_limits.max_work = 0;
+        let before = vm.state.heap.stats().clone();
+        assert!(matches!(
+            vm.execute_function(ID),
+            Err(InterpreterError::InvalidOperand { message })
+                if message == verum_vbc::copy_plan::CopyFailure::WorkLimit.message()
+        ));
+        assert_eq!(vm.state.heap.stats().total_allocs - before.total_allocs, 2);
+        assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
+        assert_eq!(vm.state.global_instruction_count, 8);
     }
 }

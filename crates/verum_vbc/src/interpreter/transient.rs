@@ -154,6 +154,7 @@ pub(super) struct Sites {
     pub(super) iterations: super::dispatch_table::handlers::iteration::Cache,
     pub(super) indexed_reads: super::dispatch_table::handlers::scalar_run::ReadCache,
     pub(super) float_regions: super::dispatch_table::handlers::scalar_run::FloatCache,
+    pub(super) growth: Maybe<super::dispatch_table::handlers::memory_collections::Growth>,
 }
 
 impl Sites {
@@ -183,6 +184,7 @@ impl Sites {
     pub(super) fn cancel(&mut self) {
         self.pending = None;
         self.watching = None;
+        self.growth = None;
     }
 
     #[inline]

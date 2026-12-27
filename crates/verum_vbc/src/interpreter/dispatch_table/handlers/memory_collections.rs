@@ -2110,6 +2110,9 @@ pub(in super::super) fn handle_new_generic(
     Ok(DispatchResult::Continue)
 }
 
+mod growth;
+pub(in crate::interpreter) use growth::Growth;
+
 /// NewList (0x68) - Create new list
 pub(in super::super) fn handle_new_list(
     state: &mut InterpreterState,
@@ -2140,6 +2143,7 @@ pub(in super::super) fn handle_new_list(
     }
 
     state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
+    state.transient.growth = Growth::issue(state, dst, cap, &obj, &backing);
     Ok(DispatchResult::Continue)
 }
 
@@ -2205,6 +2209,7 @@ pub(in super::super) fn handle_list_push(
         .backing_view(value_as_addr(unsafe { *data_ptr.add(2) }) as *mut u8)
         .data;
 
+    let mut replacement = None;
     if len >= cap {
         // Grow list: double capacity (minimum 16)
         let new_cap = if cap == 0 { 16 } else { cap * 2 };
@@ -2236,6 +2241,9 @@ pub(in super::super) fn handle_list_push(
             *data_ptr.add(2) = Value::from_ptr(new_backing_ptr);
         }
 
+        if !is_byte_list {
+            replacement = Some((backing_ptr, new_backing));
+        }
         backing_ptr = unsafe { new_backing_ptr.add(heap::OBJECT_HEADER_SIZE) };
     }
 
@@ -2253,6 +2261,14 @@ pub(in super::super) fn handle_list_push(
 
     // Update length
     unsafe { *data_ptr = Value::from_i64((len + 1) as i64) };
+
+    // The normal allocation, copy, element store and both header updates
+    // have all committed. A fault before this point cannot retire storage.
+    if let Some((old, new)) = replacement
+        && let Some(permit) = state.transient.growth.take()
+    {
+        state.transient.growth = permit.replaced(state, list_reg, len, cap, old, &new);
+    }
 
     Ok(DispatchResult::Continue)
 }
