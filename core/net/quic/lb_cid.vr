@@ -319,9 +319,9 @@ implement CidDecoder {
 // =============================================================================
 
 public type LbCidError is
-      InvalidServerIdLen { expected: Int, actual: Int }
+      InvalidServerIdLen { public expected: Int, public actual: Int }
     | InvalidConfigByte
-    | LengthMismatch { expected: Int, actual: Int }
+    | LengthMismatch { public expected: Int, public actual: Int }
     | NoMatchingKey;
 
 implement Display for LbCidError {
