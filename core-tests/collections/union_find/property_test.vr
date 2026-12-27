@@ -31,7 +31,7 @@ mount core.collections.union_find.{UnionFindInt, UnionFind};
 // Helper: run `body` over every (i,j) pair in [0..n).
 // -----------------------------------------------------------------------------
 
-fn for_pairs<F: Fn(Int, Int)>(n: Int, body: F) {
+fn for_pairs<F: fn(Int, Int)>(n: Int, body: F) {
     let mut i = 0;
     while i < n {
         let mut j = 0;
