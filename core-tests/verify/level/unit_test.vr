@@ -244,8 +244,13 @@ fn test_allows_runtime_fallback_runtime_yes() {
 }
 
 @test
-fn test_allows_runtime_fallback_fast_yes() {
-    assert(allows_runtime_fallback(VerificationLevel.Fast));
+fn test_allows_runtime_fallback_static_yes() {
+    assert(allows_runtime_fallback(VerificationLevel.Static));
+}
+
+@test
+fn test_allows_runtime_fallback_fast_no() {
+    assert(!allows_runtime_fallback(VerificationLevel.Fast));
 }
 
 @test
