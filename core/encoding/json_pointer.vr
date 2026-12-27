@@ -69,13 +69,13 @@ mount core.encoding.json.{JsonValue};
 
 public type JsonPointer is {
     /// Unescaped tokens. Empty list = root pointer.
-    tokens: List<Text>,
+    public tokens: List<Text>,
 };
 
 public type JsonPointerError is
       Malformed(Text)
     | InvalidEscape(Text)
-    | PointerTooLong { limit_bytes: Int };
+    | PointerTooLong { public limit_bytes: Int };
 
 implement Display for JsonPointerError {
     /// Qualify variants (task #17/#39 workaround).
