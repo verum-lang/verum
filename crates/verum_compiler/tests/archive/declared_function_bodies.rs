@@ -10,9 +10,16 @@ use verum_vbc::{
 
 #[path = "../../../verum_vbc/tests/fixtures/body_presence_v223.rs"]
 mod legacy;
+#[path = "../../../verum_vbc/tests/support/wire_version.rs"]
+mod wire_version;
 
 #[test]
-fn full_and_filtered_archive_imports_preserve_source_and_legacy_body_presence() {
+fn retired_body_descriptors_cannot_be_registered() {
+    wire_version::assert_retired(&legacy::module_bytes());
+}
+
+#[test]
+fn full_and_filtered_archive_imports_preserve_body_presence_without_inferring_it_from_code() {
     let ast = Parser::new(
         "public fn empty() -> Unit {} public fn forward() -> Unit; \
          implement USize { public fn empty(self) -> Unit {} \
@@ -23,20 +30,25 @@ fn full_and_filtered_archive_imports_preserve_source_and_legacy_body_presence() 
     let source = VbcCodegen::with_config(CodegenConfig::new("body_archive"))
         .compile_module(&ast)
         .expect("body declaration compilation");
-    for legacy in [false, true] {
-        let bytes = if legacy {
-            self::legacy::module_bytes().into()
-        } else {
-            serialize_module(&source).expect("encode source bodies")
-        };
-        let module = deserialize_module(&bytes).expect("decode source or legacy descriptors");
+    for explicit in [true, false] {
+        let mut input = source.clone();
+        if !explicit {
+            // A synthetic function can have executable bytes without an AST body.
+            for function in &mut input.functions {
+                function.has_source_body = false;
+                function.owned_value_parameters = false;
+                function.source_definition = None;
+            }
+        }
+        let bytes = serialize_module(&input).expect("encode current descriptors");
+        let module = deserialize_module(&bytes).expect("decode current descriptors");
         assert_eq!(
             module
                 .functions
                 .iter()
                 .filter(|function| function.has_source_body)
                 .count(),
-            if legacy { 0 } else { 2 }
+            if explicit { 2 } else { 0 }
         );
         let mut builder = ArchiveBuilder::new();
         builder.add_module_data("body_archive", bytes, &[]).unwrap();
@@ -62,8 +74,8 @@ fn full_and_filtered_archive_imports_preserve_source_and_legacy_body_presence() 
                 let info = context.lookup_qualified_function(name).expect(name);
                 assert_eq!(
                     info.has_source_body,
-                    !legacy && has_body,
-                    "{name}, legacy={legacy}"
+                    explicit && has_body,
+                    "{name}, explicit={explicit}"
                 );
             }
         }
