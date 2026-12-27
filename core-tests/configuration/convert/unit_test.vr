@@ -103,7 +103,8 @@ fn test_conversion_warning_field_independence() {
 
 @test
 fn test_bytes_convert_to_padded_base64_with_a_loss_warning() {
-    let value = ConfigValue.ConfigBytes([0xFB_u8, 0xFF_u8]);
+    let raw: List<Byte> = [0xFB_u8, 0xFF_u8];
+    let value = ConfigValue.ConfigBytes(raw);
     let format = json_format();
     match convert_value_to_text(&value, &format, LossPolicy.AcceptWithWarnings) {
         Result.Ok(document) => {
@@ -126,7 +127,12 @@ fn test_bytes_convert_to_padded_base64_with_a_loss_warning() {
 
 @test
 fn nested_bytes_report_the_full_source_path() {
-    let value = ConfigValue.ConfigArray([ConfigValue.ConfigArray([ConfigValue.ConfigBytes([102_u8])])]);
+    let raw_one: List<Byte> = [102_u8];
+    let mut inner_arr: List<ConfigValue> = List.new();
+    inner_arr.push(ConfigValue.ConfigBytes(raw_one));
+    let mut outer_arr: List<ConfigValue> = List.new();
+    outer_arr.push(ConfigValue.ConfigArray(inner_arr));
+    let value = ConfigValue.ConfigArray(outer_arr);
     let format = json_format();
     match convert_value_to_text(&value, &format, LossPolicy.AcceptWithWarnings) {
         Result.Ok(document) => {
