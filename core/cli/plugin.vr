@@ -39,13 +39,13 @@ mount core.cli.spec.CommandSpec;
 
 public type PluginManifest is {
     /// Plugin package identifier (e.g. "github.com/foo/mytool-extra").
-    name:        Text,
+    public name:        Text,
     /// Plugin semver.
-    version:     Text,
+    public version:     Text,
     /// Required parent CLI version range.
-    requires:    Maybe<Text>,
+    public requires:    Maybe<Text>,
     /// Subcommand specs the plugin contributes when loaded.
-    commands:    List<CommandSpec>,
+    public commands:    List<CommandSpec>,
 };
 
 implement PluginManifest {
@@ -64,7 +64,7 @@ implement PluginManifest {
 // =============================================================================
 
 public type PluginRegistry is {
-    plugins: List<PluginManifest>,
+    public plugins: List<PluginManifest>,
 };
 
 implement PluginRegistry {
