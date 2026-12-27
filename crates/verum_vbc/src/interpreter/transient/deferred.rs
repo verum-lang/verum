@@ -1,7 +1,7 @@
 //! Track private sums by frame and register. Returning from an inner frame
 //! resumes the outer proof. Nonlocal exits revoke the entire stack through
 //! the frame-local interruption hooks.
-use super::{InterpreterState, List, Maybe, Ticket, Value, eligible};
+use super::{InterpreterState, List, Maybe, Ticket, Value, Watch, eligible};
 
 const MAX_PENDING: usize = 8;
 type Receipt = (Ticket, (u32, u16));
@@ -50,10 +50,26 @@ impl Deferred {
     }
 
     pub(super) fn observe(state: &mut InterpreterState, ticket: Ticket) {
-        let depth = state.call_stack.depth();
         let Some(slot) = Self::checked(state, ticket) else {
             return;
         };
+        Self::register(state, ticket, slot);
+    }
+
+    pub(super) fn begin_arm(state: &mut InterpreterState, watch: Watch, end: u32) {
+        let mut ticket = watch.ticket;
+        if state.pc() != end
+            || Self::checked(state, ticket) != Some(watch.slot)
+            || state.get_reg(ticket.result).to_bits() != ticket.bits
+        {
+            return;
+        }
+        ticket.methods.deferred = true;
+        Self::register(state, ticket, watch.slot);
+    }
+
+    fn register(state: &mut InterpreterState, ticket: Ticket, slot: (u32, u16)) {
+        let depth = state.call_stack.depth();
         let active = &mut state.transient.local_lists.deferred;
         if depth == 0 || active.depth > depth {
             *active = Self::default();
@@ -133,6 +149,49 @@ impl Deferred {
     pub(in crate::interpreter) fn end_method(&mut self) {
         if self.awaiting_numeric {
             self.unresolved_call(self.depth);
+        }
+    }
+
+    // Only successful TryEnd dispatches reach this point. A catch or
+    // interruption revokes the receipts before any handler can run.
+    #[inline]
+    pub(in crate::interpreter) fn try_end(state: &mut InterpreterState) {
+        let depth = state.transient.local_lists.deferred.depth;
+        if depth != 0 && state.call_stack.depth() == depth {
+            Self::complete_arms(state, depth);
+        }
+    }
+
+    fn complete_arms(state: &mut InterpreterState, depth: usize) {
+        let pc = state.pc();
+        let active = &mut state.transient.local_lists.deferred;
+        if active.awaiting_numeric {
+            active.unresolved_call(depth);
+            return;
+        }
+        // Preserve unrelated permissions, including suspended parents.
+        // Iterate backwards so removal never changes an unvisited index.
+        for i in (0..active.entries.len()).rev() {
+            let active = &mut state.transient.local_lists.deferred;
+            let entry = &active.entries[i];
+            if entry.depth != depth {
+                break;
+            }
+            let (ticket, slot) = entry.pending;
+            if !ticket
+                .methods
+                .after_try
+                .is_some_and(|end| u32::from(end.get()) == pc)
+            {
+                continue;
+            }
+            active.entries.remove(i);
+            active.depth = active.entries.last().map_or(0, |item| item.depth);
+            if Self::checked(state, ticket) == Some(slot)
+                && state.get_reg(ticket.result).to_bits() == ticket.bits
+            {
+                super::release(state, ticket, Value::from_bits(ticket.bits));
+            }
         }
     }
 

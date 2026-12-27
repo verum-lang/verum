@@ -19,6 +19,9 @@ const CELL: TypeId = TypeId(TypeId::FIRST_USER + 1);
 const SOURCE: TypeId = TypeId(TypeId::FIRST_USER + 2);
 const INT: TypeRef = TypeRef::Concrete(TypeId::INT);
 
+#[path = "transient_variant/empty_arm.rs"]
+mod empty_arm;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Path {
     Present,

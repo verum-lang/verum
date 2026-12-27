@@ -320,6 +320,7 @@ pub(in super::super) fn handle_try_end(
         });
     }
     state.exception_handlers.pop();
+    crate::interpreter::transient::Deferred::try_end(state);
     Ok(DispatchResult::Continue)
 }
 

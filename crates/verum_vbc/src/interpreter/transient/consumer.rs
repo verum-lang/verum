@@ -4,7 +4,7 @@
 use crate::{
     bytecode::decode_instruction,
     encoding::decode_reg,
-    instruction::{Instruction as I, Reg, RegRange, TextSubOpcode},
+    instruction::{Instruction as I, Opcode, Reg, RegRange, TextSubOpcode},
     iteration_step::isolated_step,
     module::{FunctionDescriptor as Function, FunctionId, VbcModule},
     types::{StringId, TypeRef},
@@ -431,18 +431,43 @@ impl<'a> Body<'a> {
         {
             return None;
         }
-        // After the edge the slot must be dead on *every* path, including
-        // all handler roots. Only calls with fully resolved operands qualify.
-        self.walk(target, None, |step| {
-            if step.reads_explicitly(reg) || step.args.is_some() && step.exact_call.is_none() {
-                return None;
-            }
-            Some(step.writes != Some(reg))
-        })?;
+        self.dead_suffix(target, reg)?;
         Some((
             self.steps[guard + 1].pc.try_into().ok()?,
             self.steps[target].pc.try_into().ok()?,
         ))
+    }
+
+    // The untaken arm can contain unbound calls and branches. Keep the real
+    // value across it and guard every actual dispatch. Pick at most one
+    // normal TryEnd as a release point. Its lexical position is only a
+    // candidate: both the arm and the entire suffix need independent CFG
+    // proofs, including every handler root. A missed checkpoint grants
+    // no early release.
+    fn guarded_arm(&self, edge: (u16, u16), reg: Reg) -> Maybe<super::NonZeroU16> {
+        let start = self.index(usize::from(edge.0))?;
+        let end = self.index(usize::from(edge.1))?;
+        let offset = self
+            .steps
+            .as_slice()
+            .get(start..end)?
+            .iter()
+            .rposition(|step| self.wire[step.pc] == Opcode::TryEnd as u8)?;
+        let resume = start + offset + 1;
+        self.deferred_calls(start, reg)?;
+        self.dead_suffix(resume, reg)?;
+        super::NonZeroU16::new(self.steps[resume].pc.try_into().ok()?)
+    }
+
+    // The slot must be dead on every path after release, including all
+    // handler roots. Only calls with fully resolved operands qualify.
+    fn dead_suffix(&self, start: usize, reg: Reg) -> Maybe<()> {
+        self.walk(start, None, |step| {
+            if step.reads_explicitly(reg) || step.args.is_some() && step.exact_call.is_none() {
+                return None;
+            }
+            Some(step.writes != Some(reg))
+        })
     }
 
     // An unbound method might observe implicit operands. Keep the shell
@@ -804,6 +829,9 @@ pub(super) fn last_use(
         methods = super::MethodGuards::default();
         if let Some(edge) = body.skip_observer(body.index(pc)?, last, reg) {
             methods.skip_edge = Some(edge);
+            if projection.is_none() && jumps_on_test && absent.is_none() {
+                methods.after_try = body.guarded_arm(edge, reg);
+            }
         } else {
             // No handler exemptions or virtual object. A successful
             // replacement in the same slot or frame exit ends ownership.

@@ -101,6 +101,8 @@ struct MethodGuards {
     check_receiver: bool,
     // Wire PC immediately after branch operands and its proven destination.
     skip_edge: Maybe<(u16, u16)>,
+    // Optional normal completion of the arm skipped by that branch.
+    after_try: Maybe<NonZeroU16>,
 }
 
 impl MethodGuards {
@@ -541,17 +543,26 @@ pub(super) fn selected_numeric(state: &mut InterpreterState, watch: &Watch) {
     }
 }
 
-/// A forward edge can skip a guarded call entirely. Require that exact
-/// edge, not just its destination, before consuming the evidence.
+/// The two successors have different proofs. A taken edge can skip an
+/// observer entirely. On fallthrough only a proved arm may transfer the
+/// watch to the frame's guarded receipts, without releasing the object.
 #[inline]
-pub(super) fn taken(state: &mut InterpreterState, end: u32, target: u32) {
+pub(super) fn conditional_edge(state: &mut InterpreterState, end: u32, next: u32) {
     if state.transient.watching.is_some()
-        && let Some((from, to)) = state.transient.pending.as_ref().and_then(|t| t.methods.skip_edge)
+        && let Some(ticket) = state.transient.pending.as_ref()
+        && let Some((from, to)) = ticket.methods.skip_edge
         && u32::from(from) == end
-        && u32::from(to) == target
-        && let Some(watch) = state.transient.take_watch()
     {
-        discharge(state, &watch, to);
+        if u32::from(to) == next {
+            if let Some(watch) = state.transient.take_watch() {
+                discharge(state, &watch, to);
+            }
+        } else if next == end
+            && ticket.methods.after_try.is_some()
+            && let Some(watch) = state.transient.take_watch()
+        {
+            Deferred::begin_arm(state, watch, end);
+        }
     }
 }
 

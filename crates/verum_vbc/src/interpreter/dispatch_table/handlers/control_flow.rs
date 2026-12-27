@@ -93,11 +93,16 @@ pub(in super::super) fn handle_lxor(
 // ============================================================================
 
 #[inline]
-fn commit_branch(state: &mut InterpreterState, offset: i32) {
+fn commit_branch(state: &mut InterpreterState, offset: i32, taken: bool) {
     let end = state.pc();
-    let target = end.wrapping_add_signed(offset);
-    state.set_pc(target);
-    crate::interpreter::transient::taken(state, end, target);
+    let next = if taken {
+        let target = end.wrapping_add_signed(offset);
+        state.set_pc(target);
+        target
+    } else {
+        end
+    };
+    crate::interpreter::transient::conditional_edge(state, end, next);
 }
 
 pub(in super::super) fn handle_jump(
@@ -113,9 +118,8 @@ pub(in super::super) fn handle_jump_if(
 ) -> InterpreterResult<DispatchResult> {
     let cond = read_reg(state)?;
     let offset = read_branch_offset(state)?;
-    if state.get_reg(cond).is_truthy() {
-        commit_branch(state, offset);
-    }
+    let taken = state.get_reg(cond).is_truthy();
+    commit_branch(state, offset, taken);
     Ok(DispatchResult::Continue)
 }
 
@@ -124,10 +128,8 @@ pub(in super::super) fn handle_jump_if_not(
 ) -> InterpreterResult<DispatchResult> {
     let cond = read_reg(state)?;
     let offset = read_branch_offset(state)?;
-    let cond_val = state.get_reg(cond);
-    if !cond_val.is_truthy() {
-        commit_branch(state, offset);
-    }
+    let taken = !state.get_reg(cond).is_truthy();
+    commit_branch(state, offset, taken);
     Ok(DispatchResult::Continue)
 }
 
