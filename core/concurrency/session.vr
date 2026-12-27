@@ -188,6 +188,30 @@ implement PartialEq for Protocol {
 
 implement Eq for Protocol {}
 
+implement Clone for Protocol {
+    fn clone(@noescape &self) -> Protocol {
+        match self {
+            Protocol.Send { payload, rest } => Protocol.Send {
+                payload: payload.clone(),
+                rest: Heap.new(rest.as_ref().clone()),
+            },
+            Protocol.Recv { payload, rest } => Protocol.Recv {
+                payload: payload.clone(),
+                rest: Heap.new(rest.as_ref().clone()),
+            },
+            Protocol.Offer { left, right } => Protocol.Offer {
+                left: Heap.new(left.as_ref().clone()),
+                right: Heap.new(right.as_ref().clone()),
+            },
+            Protocol.Select { left, right } => Protocol.Select {
+                left: Heap.new(left.as_ref().clone()),
+                right: Heap.new(right.as_ref().clone()),
+            },
+            Protocol.End => Protocol.End,
+        }
+    }
+}
+
 implement Display for Protocol {
     /// Renders a session-type protocol in the standard notation:
     ///  `Send { payload, rest }` → `!payload.<rest>`

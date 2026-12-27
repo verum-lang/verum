@@ -43,7 +43,7 @@ public type ImageFormat is Png | Jpeg | Rgb24 | Rgba32;
 /// implementation encodes image data in the appropriate escape format.
 public type GraphicsRenderer is protocol {
     /// Render image data in the given format into the specified area.
-    fn render_image(&mut self, data: &[Byte], format: ImageFormat, area: Rect) -> IoResult<()>;
+    fn render_image(&mut self, @noescape data: &[Byte], format: ImageFormat, area: Rect) -> IoResult<()>;
 
     /// Clear any images rendered in the specified area.
     fn clear_images(&mut self, area: Rect) -> IoResult<()>;
@@ -67,7 +67,7 @@ implement KittyGraphics {
 }
 
 implement GraphicsRenderer for KittyGraphics {
-    fn render_image(&mut self, data: &[Byte], format: ImageFormat, area: Rect) -> IoResult<()> {
+    fn render_image(&mut self, @noescape data: &[Byte], format: ImageFormat, area: Rect) -> IoResult<()> {
         let output = &mut *self.writer;
         // Kitty uses APC: ESC _ G <key>=<value>,... ; <base64 data> ESC \
         let fmt_char = match format {
@@ -108,7 +108,7 @@ implement SixelGraphics {
 }
 
 implement GraphicsRenderer for SixelGraphics {
-    fn render_image(&mut self, data: &[Byte], format: ImageFormat, area: Rect) -> IoResult<()> {
+    fn render_image(&mut self, @noescape data: &[Byte], format: ImageFormat, area: Rect) -> IoResult<()> {
         let output = &mut *self.writer;
         // Sixel encoding: DCS P0;P1;P2 q <data> ST
         // P0=0 (aspect 2:1), P1=1 (no bg), P2=0 (default grid)
@@ -235,7 +235,7 @@ implement ItermGraphics {
 }
 
 implement GraphicsRenderer for ItermGraphics {
-    fn render_image(&mut self, data: &[Byte], format: ImageFormat, area: Rect) -> IoResult<()> {
+    fn render_image(&mut self, @noescape data: &[Byte], format: ImageFormat, area: Rect) -> IoResult<()> {
         let output = &mut *self.writer;
         // OSC 1337 ; File=inline=1;width=Xpx;height=Ypx:<base64> ST
         let encoded = encode_base64(data);
@@ -269,7 +269,7 @@ implement BrailleGraphics {
 }
 
 implement GraphicsRenderer for BrailleGraphics {
-    fn render_image(&mut self, data: &[Byte], format: ImageFormat, area: Rect) -> IoResult<()> {
+    fn render_image(&mut self, @noescape data: &[Byte], format: ImageFormat, area: Rect) -> IoResult<()> {
         let output = &mut *self.writer;
         // Each braille character is 2 columns x 4 rows of dots (U+2800..U+28FF)
         // Braille dot positions:

@@ -76,11 +76,11 @@ public type Signal is
 
 // Reverse the target-specific entries through the same ABI mapping as to_raw.
 @inline(always)
-fn has_raw_number(signal: Signal, number: Int) -> Bool { signal.to_raw() == number }
+pure fn has_raw_number(signal: Signal, number: Int) -> Bool { signal.to_raw() == number }
 
 implement Signal {
     /// Convert to the platform-specific signal number.
-    public fn to_raw(&self) -> Int {
+    public pure fn to_raw(&self) -> Int {
         @cfg(any(target_os = "linux", target_os = "macos"))
         {
             return match self {
@@ -136,7 +136,7 @@ implement Signal {
     }
 
     /// Convert from a platform-specific signal number.
-    public fn from_raw(signum: Int) -> Maybe<Signal> {
+    public pure fn from_raw(signum: Int) -> Maybe<Signal> {
         @cfg(any(target_os = "linux", target_os = "macos"))
         {
             return match signum {
@@ -173,7 +173,7 @@ implement Signal {
     }
 
     /// Get the signal name as a string.
-    public fn name(&self) -> Text {
+    public pure fn name(&self) -> Text {
         // Qualified `Signal.<Variant>` patterns (BAREVAR-ADT discipline): bare
         // variant names in a `match self` over an archive-loaded ADT drift to
         // the wrong tag under AOT (and `Int` collides with the primitive type),
@@ -201,7 +201,7 @@ implement Signal {
     }
 
     /// Check if this signal can be caught/handled.
-    public fn is_catchable(&self) -> Bool {
+    public pure fn is_catchable(&self) -> Bool {
         match self {
             Signal.Kill | Signal.Stop => false,
             _ => true,
@@ -230,7 +230,7 @@ implement PartialEq for Signal {
 implement Eq for Signal {}
 
 implement Clone for Signal {
-    fn clone(&self) -> Signal { *self }
+    fn clone(@noescape &self) -> Signal { *self }
 }
 
 implement Copy for Signal {}

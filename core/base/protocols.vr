@@ -55,6 +55,22 @@ implement<A: PartialEq, B: PartialEq> PartialEq for (A, B) {
 
 implement<A: Eq, B: Eq> Eq for (A, B) {}
 
+implement<A: PartialEq, B: PartialEq, C: PartialEq> PartialEq for (A, B, C) {
+    fn eq(&self, other: &Self) -> Bool {
+        self.0.eq(&other.0) && self.1.eq(&other.1) && self.2.eq(&other.2)
+    }
+}
+
+implement<A: Eq, B: Eq, C: Eq> Eq for (A, B, C) {}
+
+implement<A: PartialEq, B: PartialEq, C: PartialEq, D: PartialEq> PartialEq for (A, B, C, D) {
+    fn eq(&self, other: &Self) -> Bool {
+        self.0.eq(&other.0) && self.1.eq(&other.1) && self.2.eq(&other.2) && self.3.eq(&other.3)
+    }
+}
+
+implement<A: Eq, B: Eq, C: Eq, D: Eq> Eq for (A, B, C, D) {}
+
 /// Compare lengths first, then call each element's equality from left to right.
 /// The first mismatch ends the comparison.
 public fn equal_elements<T: PartialEq>(left: &[T], right: &[T]) -> Bool {
@@ -279,6 +295,14 @@ public type Clone is protocol {
 
 implement<A: Clone, B: Clone> Clone for (A, B) {
     fn clone(@noescape &self) -> Self { (self.0.clone(), self.1.clone()) }
+}
+
+implement<A: Clone, B: Clone, C: Clone> Clone for (A, B, C) {
+    fn clone(@noescape &self) -> Self { (self.0.clone(), self.1.clone(), self.2.clone()) }
+}
+
+implement<A: Clone, B: Clone, C: Clone, D: Clone> Clone for (A, B, C, D) {
+    fn clone(@noescape &self) -> Self { (self.0.clone(), self.1.clone(), self.2.clone(), self.3.clone()) }
 }
 
 implement<T: Clone, const N: Int> Clone for [T; N] {

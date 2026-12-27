@@ -275,7 +275,7 @@ public async fn read_archive(path: &Path) -> Result<CogArchive, ArchiveError> {
 
 /// Lookup a module by fully-qualified name. O(N) scan; archives are
 /// typically <500 modules, well below the cost of indexing infra.
-public fn find_module<'a>(archive: &'a CogArchive, name: &Text) -> Maybe<&'a ModuleEntry> {
+public fn find_module<'a>(archive: &'a CogArchive, @noescape name: &Text) -> Maybe<&'a ModuleEntry> {
     let mut i: Int = 0;
     while i < archive.modules.len() {
         if archive.modules[i].name == *name {
@@ -287,7 +287,7 @@ public fn find_module<'a>(archive: &'a CogArchive, name: &Text) -> Maybe<&'a Mod
 }
 
 /// Borrow a module's raw bytecode payload by name.
-public fn module_bytes<'a>(archive: &'a CogArchive, name: &Text) -> Maybe<&'a List<Byte>> {
+public fn module_bytes<'a>(archive: &'a CogArchive, @noescape name: &Text) -> Maybe<&'a List<Byte>> {
     let mut i: Int = 0;
     while i < archive.modules.len() {
         if archive.modules[i].name == *name {
