@@ -1114,8 +1114,8 @@ implement<A, S: Stream<Item = A>, Fut: Future, F: fn(A) -> Fut> Stream for Strea
 
 /// Filter combinator.
 public type StreamFilter<S, F> is {
-    stream: S,
-    pred: F,
+    public stream: S,
+    public pred: F,
 };
 
 fn accepts_item<A, P: fn(&A) -> Bool>(predicate: &P, item: &A) -> Bool {
@@ -1142,8 +1142,8 @@ implement<A, S: Stream<Item = A>, F: fn(&A) -> Bool> Stream for StreamFilter<S, 
 
 /// FilterMap combinator.
 public type StreamFilterMap<S, F> is {
-    stream: S,
-    f: F,
+    public stream: S,
+    public f: F,
 };
 
 implement<S: Stream, B, F: fn(S.Item) -> Maybe<B>> Stream for StreamFilterMap<S, F> {
@@ -1354,8 +1354,8 @@ implement<S1: Stream, S2: Stream> Stream for StreamZip<S1, S2> {
 
 /// Enumerate combinator.
 public type StreamEnumerate<S> is {
-    stream: S,
-    index: Int,
+    public stream: S,
+    public index: Int,
 };
 
 implement<S: Stream> Stream for StreamEnumerate<S> {
