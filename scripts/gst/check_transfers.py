@@ -39,8 +39,15 @@ TESTS = {
     "anchor_iff": "gst_anchor",
     "segmented_iff": "gst_anchor",
     "partition_iff": "gst_partition",
+    "check_exact_kept": "gst_instance",
+    "check_exact_missing_extra": "gst_instance",
 }
-SPECIALIZATIONS = {"strict_order_nat": "strict_order", "strict_asym_nat": "strict_asym"}
+SPECIALIZATIONS = {
+    "strict_order_nat": "strict_order",
+    "strict_asym_nat": "strict_asym",
+    "check_exact_kept": "check_exact",
+    "check_exact_missing_extra": "check_exact",
+}
 CASES = ("original", "substitution")
 
 

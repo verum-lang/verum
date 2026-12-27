@@ -27,7 +27,8 @@ NAMES = ("exact_membership", "compose_descents", "no_common_source",
          "connected_coherence", "issued_sender", "ordered_extensional",
          "unique_ids", "exact_for_sorted", "filter_member", "wanted_increasing",
          "strict_order", "strict_asym", "strict_order_nat", "strict_asym_nat",
-         "check_exact", "quick_iff", "anchor_iff", "segmented_iff", "partition_iff")
+         "check_exact", "quick_iff", "anchor_iff", "segmented_iff", "partition_iff",
+         "check_exact_kept", "check_exact_missing_extra")
 
 
 def exports():
@@ -36,9 +37,9 @@ def exports():
         universe = {"Universe": {"Concrete": level}}
         term = {"Lam": [universe, {"Var": 0}]}
         profile = wire.PI
-        if name.endswith("_nat"):
+        if name.endswith("_nat") or name in {"check_exact_kept", "check_exact_missing_extra"}:
             profile = wire.NATIVE
-            source = pairs[name.removesuffix("_nat")]["original"]
+            source = pairs[name.removesuffix("_nat") if name.endswith("_nat") else "check_exact"]["original"]
             term = {"App": [{"Lam": [source["statement"], term]}, source["certificate"]["term"]]}
         pairs[name] = {}
         for index, case in enumerate(("original", "substitution")):
@@ -90,6 +91,7 @@ class TransferTests(unittest.TestCase):
                 "--test", "gst_transitions", "--test", "gst_ordered",
                 "--test", "gst_unique_ids", "--test", "gst_filter_member",
                 "--test", "gst_increasing", "--test", "gst_bounds", "--test", "gst_quick", "--test", "gst_anchor", "--test", "gst_partition",
+                "--test", "gst_instance",
                 "--", "--test-threads=1"])
             self.assertEqual(env["CARGO_TARGET_DIR"], str(target))
             self.assertEqual(env["VERUM_NATIVE_WORKER"], str(native))
@@ -157,7 +159,8 @@ class TransferTests(unittest.TestCase):
             gate.collect(self.root)
 
     def test_native_specializations_use_the_same_full_source_proof_and_type(self):
-        for name, other in (("strict_order_nat", "strict_asym"), ("strict_asym_nat", "strict_order")):
+        for name, other in (("strict_order_nat", "strict_asym"), ("strict_asym_nat", "strict_order"),
+                            ("check_exact_kept", "quick_iff"), ("check_exact_missing_extra", "exact_membership")):
             for edit in ("term", "domain", "profile", "app", "lambda"):
                 pairs = exports()
                 # Tamper identically in both halves. Comparing them only to

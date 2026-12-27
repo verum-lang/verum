@@ -7,6 +7,8 @@
 mod gst_support;
 #[path = "gst_support/lists.rs"]
 mod lists;
+#[path = "gst_support/nat.rs"]
+mod nat;
 #[path = "gst_bounds/native.rs"]
 mod native;
 #[path = "gst_support/relabel.rs"]

@@ -1,72 +1,13 @@
 //! Discharge the abstract list interface by native dependent elimination.
 //! The element types remain arbitrary. All later premises, including the laws
 //! of membership and order, remain quantified over the concrete lists.
+#[path = "list_terms.rs"]
+mod list_terms;
 use super::relabel::assert_native;
-use verum_proof::{
-    admission::ReplayOutcome,
-    proof_checker::{DataField, Level, Term},
-};
+use list_terms::recursor;
+pub(super) use list_terms::{cons, induction, list, nil};
+use verum_proof::{admission::ReplayOutcome, proof_checker::Term};
 use verum_source_proof::SourceReport;
-
-// The element type I is bound outside the declaration at offset `id`.
-pub(super) fn list(id: usize) -> Term {
-    Term::Data {
-        name: "List".into(),
-        level: Level::Concrete(0),
-        indices: vec![],
-        constructors: vec![
-            vec![].into(),
-            vec![
-                DataField::Value(Box::new(Term::var(id))),
-                DataField::Recursive,
-            ]
-            .into(),
-        ],
-    }
-}
-
-pub(super) fn nil(id: usize) -> Term {
-    Term::Construct {
-        data: Box::new(list(id)),
-        constructor: 0,
-        args: vec![],
-    }
-}
-
-pub(super) fn cons(id: usize, head: Term, tail: Term) -> Term {
-    Term::Construct {
-        data: Box::new(list(id)),
-        constructor: 1,
-        args: vec![head, tail],
-    }
-}
-
-// Bind P, base, step and xs. The recursive hypothesis in step refers to
-// the tail, and its result refers to the constructed list.
-fn recursor(id: usize, body: Term) -> Term {
-    let (v, pi, app, lam) = (Term::var, Term::pi, Term::app, Term::lam);
-    let motive = pi(list(id), Term::universe(0));
-    let base = app(v(0), nil(id + 1));
-    let step = pi(
-        v(id + 2),
-        pi(
-            list(id + 3),
-            pi(app(v(3), v(0)), app(v(4), cons(id + 5, v(2), v(1)))),
-        ),
-    );
-    lam(motive, lam(base, lam(step, lam(list(id + 3), body))))
-}
-
-pub(super) fn induction(id: usize) -> Term {
-    recursor(
-        id,
-        Term::Induct {
-            scrutinee: Box::new(Term::var(0)),
-            motive: Box::new(Term::var(3)),
-            cases: vec![Term::var(2), Term::var(1)],
-        },
-    )
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Implementation {

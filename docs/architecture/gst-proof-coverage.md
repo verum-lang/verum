@@ -311,6 +311,13 @@ cargo test --locked -p verum_source_proof --test gst_indexed --test module_witne
 нужен хотя бы один совместимый владелец во всём событии. Локальное
 согласие пустой части само по себе ничего не разрешает.
 
+В [замкнутом приложении](../../crates/verum_source_proof/tests/gst_instance.rs)
+используется тот же терм `check_exact`. Из кандидатов с идентификаторами
+0, 1, 2 первый не проходит наблюдение. Для списка [1, 2] получается
+`Exact`, для [1, 3] — `Exact → Void`. Во втором списке порядок строгий,
+но один допустимый владелец потерян и один идентификатор добавлен без
+кандидата. Экземпляр относится к одной координате.
+
 [Лемма о покрытии](../../crates/verum_source_proof/tests/gst_partition/partition_iff.vr)
 переносит поточечное условие между всеми владельцами и всеми позициями
 всех частей при явном свидетельстве покрытия. Она допускает пересечения.
@@ -346,13 +353,13 @@ VERUM_NATIVE_WORKER="$CARGO_TARGET_DIR/debug/verum-proof" \
   --test gst_transitions --test gst_finite_models --test gst_partial_event \
   --test gst_exact_membership --test gst_descent --test gst_analysis_boundary \
   --test gst_ordered --test gst_unique_ids --test gst_filter_member --test gst_increasing \
-  --test gst_bounds --test gst_quick --test gst_anchor --test gst_partition
+  --test gst_bounds --test gst_quick --test gst_anchor --test gst_partition --test gst_instance
 ```
 
 ### Независимая проверка исходных и подменённых целей
 
 [Проверка переноса](../../scripts/gst/check_transfers.py) заново получает
-19 термов из исходных доказательств. Для каждого терма проверяются
+21 терм из исходных доказательств. Для каждого терма проверяются
 исходный тип и осмысленно изменённый тип. В отрицательном примере обе
 копии типа меняются согласованно. Терм остаётся прежним. Например, у
 суждения о композиции спусков обращается направление равенства, а у
@@ -367,7 +374,7 @@ python3 -B scripts/gst/check_transfers.py "$CARGO_TARGET_DIR" \
   verification/external/lean/.lake/build/bin/verum_replay_checker
 ```
 
-Все 38 суждений проходят через нативный процесс и через реализацию
+Все 42 суждения проходят через нативный процесс и через реализацию
 проверяющего на Lean для `verum-native/1`. Для каждой подмены обязателен
 ответ об ошибке типа. Прерывание процесса, неподдерживаемый профиль и
 неполный ответ не проходят проверку. В результате сохранены хеши термов
