@@ -44,7 +44,10 @@ fn law_signal_to_raw_is_non_negative() {
 @test
 fn law_signal_to_raw_pairwise_distinct() {
     let signals = all_signals();
-    let raws: List<Int> = signals.iter().map(|s| (*s).to_raw()).collect();
+    let mut raws: List<Int> = List.new();
+    for s in &signals {
+        raws.push((*s).to_raw());
+    }
     let n = raws.len();
     let mut i: Int = 0;
     while i < n {
@@ -128,7 +131,10 @@ fn law_signal_name_starts_with_sig() {
 @test
 fn law_signal_names_pairwise_distinct() {
     let signals = all_signals();
-    let names: List<Text> = signals.iter().map(|s| (*s).name()).collect();
+    let mut names: List<Text> = List.new();
+    for s in &signals {
+        names.push((*s).name());
+    }
     let n = names.len();
     let mut i: Int = 0;
     while i < n {
@@ -171,6 +177,7 @@ fn law_signal_error_eq_reflexive_per_variant() {
             SignalError.RegistrationFailed(n) => SignalError.RegistrationFailed(n),
             SignalError.RaiseFailed(s, code) => SignalError.RaiseFailed(s, code),
             SignalError.Unsupported(s) => SignalError.Unsupported(s),
+            SignalError.RequiresOwnedRegistration(s) => SignalError.RequiresOwnedRegistration(s),
         };
         assert((*v).eq(&copy));
     }
