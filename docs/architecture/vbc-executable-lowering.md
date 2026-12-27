@@ -634,6 +634,74 @@ Before any general collection, define physical pointer maps at allocation
 and a host root protocol. Scanning by nominal type ID alone is insufficient.
 A VM reset is not a substitute for correct repeated application entry.
 
+## Separate dispatch cost from the number of guest operations
+
+Use the mixed workload [runner and corpus preparation](../../scripts/ci/mixed_workloads/README.md)
+for process measurements. Generate input from tree `24f8f01c2`. For an
+execution comparison, run the same verified image through
+`measure_project_image` on both sides, alternating order. Require the same
+payload digest, logical instruction count, output and generation checks.
+Profile in a separate invocation. A change to the source library needs a
+second comparison with the VM held fixed, since the image itself changes.
+
+### Exact equality lookup (T6551)
+
+On macOS arm64, a sample of the large path workload found `handle_eqg` on
+2,042 of 2,966 main-thread stacks. Each nominal equality operation scanned
+up to 19,133 function descriptors. The nominal dispatch contract chooses
+the first exact owner in table order, including when different string IDs
+encode the same owner. The general resolver also searches qualified suffixes
+and ranks bodies, so it cannot answer this query. The VM now indexes only
+owners of exact `.eq` methods on first use. A weak module identity invalidates
+both hits and misses on replacement or copy-on-write. Byte slices keep
+structural equality and unresolved names keep their previous fallback.
+
+The following entry CPU medians use two runs per variant in reverse order
+between pairs. Both use the library from `34b8a16ba`. The VM revisions are
+`522b38687` and `9bab3e797`. Loading, constructors, compilation and process
+startup are excluded.
+
+| Workload | Logical operations | Before (ms) | After (ms) |
+|---|---:|---:|---:|
+| 302 paths | 2,988,280 | 387.60 | 115.86 |
+| 19,321 paths | 176,567,819 | 24,039.56 | 6,187.85 |
+| Outline of 22 documents | 6,839,472 | 187.23 | 185.21 |
+| Outline of 129 documents | 281,789,133 | 5,894.44 | 5,820.45 |
+
+The repeated profile of the large path input found two `handle_eqg` stacks
+in 1,353 observations. These are partial samples. The outline had little
+change. Loading its image alone still took about 231 ms of CPU. On the
+small outline, replacing per-byte string construction removed 160,708
+`Text.push_byte` entries, yet the interpreter body of `memcpy_addr` still
+executed 2,623,651 logical operations (T6547, T6550).
+
+### Numeric cycles and array loans (T6534, T6369)
+
+The scalar loop plan assigns each definition its own lane. Two alternating
+banks preserve the last complete round on guard failure. A complete round
+must fit before the next cancellation poll and within the instruction
+budget. Commit physical slot retirements in order even if later writes
+reuse the same register. A borrowed array may retire only when the frame
+and reader proofs hold. The proof follows every handler edge until a
+definite overwrite of the temporary used for the loan. An observer on any
+of those paths prevents early retirement.
+
+On unchanged images, four paired observations of entry CPU gave 13.99 to
+5.13 ms for the oscillator and 41.43 to 22.69 ms for Euclid's algorithm.
+The eight-module numerical application still took about 5.94 seconds.
+The two calibration variants rose from 678.34 to 695.21 ms and from
+727.65 to 743.12 ms. A pair of scalar
+benchmarks is insufficient evidence for an application throughput claim.
+
+Five calls of the numerical application in one updated VM retained
+24,028,405, 48,047,861, 72,067,317, 96,086,773 and 120,106,229 bytes.
+The increment fell from 29,858,872 to 24,019,456 bytes and from 328,454
+to 308,456 objects per call. Lifetime qualification still fails. The
+increment is constant over the four observed intervals. The next question
+is whether a record returned across frames transfers its backing storage
+when a caller still has multiple register aliases. The previous ownership
+census cannot by itself establish that any of these aliases is dead.
+
 ## How to reject a design
 
 Measure a fresh CLI, a fresh process with an existing cache, one edited
