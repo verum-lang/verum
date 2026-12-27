@@ -76,7 +76,10 @@ fn test_flag_parser_preserves_attached_values_and_leaves_mismatches_in_place() {
     assert(mode.parse(input, 4) is ParseStep.Mismatch(_));
     assert(model.parse(input, 4) is ParseStep.Matched { value: "z", next: 5 });
     match mode.parse(input, 5) {
-        ParseStep.Failed(error) => assert_eq(*error.message(), "flag 'mode' requires a value"),
+        ParseStep.Failed(raw) => {
+            let error: ParseError = raw;
+            assert_eq(*error.message(), "flag 'mode' requires a value");
+        }
         _ => panic("expected a missing value for the matched flag"),
     };
 
@@ -161,7 +164,10 @@ fn test_many_terminates_on_absence_and_propagates_committed_failure() {
         _ => panic("expected an empty repetition at end of input"),
     }
     match repeated.parse(tokens.as_slice(), 0) {
-        ParseStep.Failed(error) => assert_eq(*error.message(), "invalid token"),
+        ParseStep.Failed(raw) => {
+            let error: ParseError = raw;
+            assert_eq(*error.message(), "invalid token");
+        }
         _ => panic("expected the diagnostic from the second token"),
     };
 }
