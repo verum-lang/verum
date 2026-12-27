@@ -8,7 +8,7 @@
 module core.database.postgres.tests.backend;
 
 mount core.base.maybe.Maybe;
-mount collections.List;
+mount core.collections.list.List;
 mount core.database.common.types.WireBuf;
 mount core.database.postgres.row.PgRow;
 mount core.database.postgres.wire.backend.{
