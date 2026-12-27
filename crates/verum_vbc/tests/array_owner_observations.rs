@@ -609,6 +609,7 @@ enum BorrowUse {
     CalleeAlias,
     CallerAlias,
     Handler,
+    Rethrow,
     ImplicitOperand,
     LaterAddress,
 }
@@ -653,10 +654,12 @@ fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
             value: Reg(8),
         },
     ]);
-    if usage == BorrowUse::Handler {
-        // Cover the loan and its call with an exceptional edge. Even a
-        // successful call must use the conservative lifetime in this frame.
-        ops.push(I::TryBegin { handler_offset: 5 });
+    if matches!(usage, BorrowUse::Handler | BorrowUse::Rethrow) {
+        // Handler reads the call temporary via Mov. Rethrow exits without
+        // reading that register. Normal execution is identical in both.
+        ops.push(I::TryBegin {
+            handler_offset: if usage == BorrowUse::Rethrow { 6 } else { 5 },
+        });
     }
     ops.extend([
         I::Ref {
@@ -673,8 +676,11 @@ fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
             args: RegRange::new(Reg(7), 1),
         },
     ]);
-    if usage == BorrowUse::Handler {
+    if matches!(usage, BorrowUse::Handler | BorrowUse::Rethrow) {
         ops.push(I::TryEnd);
+    }
+    if usage == BorrowUse::Rethrow {
+        ops.extend([I::Jmp { offset: 2 }, I::RethrowException]);
     }
     ops.extend([
         I::Mov {
@@ -797,14 +803,18 @@ fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
 
 #[test]
 fn a_read_only_call_allows_retirement_at_the_next_constructor_and_exit() {
-    for usage in [BorrowUse::Read, BorrowUse::NestedArray] {
+    for usage in [BorrowUse::Read, BorrowUse::NestedArray, BorrowUse::Rethrow] {
         for (index, mut vm) in borrowed_loop(usage).into_iter().enumerate() {
             for cold in [true, false] {
                 let before = vm.state.heap.stats().clone();
                 let live = vm.state.heap.allocated();
                 assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(2));
                 let heap = &vm.state.heap;
-                let allocated = if usage == BorrowUse::Read { 12 } else { 24 };
+                let allocated = if usage == BorrowUse::NestedArray {
+                    24
+                } else {
+                    12
+                };
                 assert_eq!(heap.stats().total_allocs - before.total_allocs, allocated);
                 // A cold site lacks an ordinary direct-call witness until
                 // after the first completed invocation.

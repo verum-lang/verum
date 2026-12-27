@@ -55,12 +55,6 @@ pub(super) fn prove(
     let mut binding = None;
     let mut constructor = false;
     for step in &body.steps {
-        // A caught failure can resume before Call has replaced the temporary
-        // holding the loan. Until handler edges carry separate register
-        // versions, retain normal ownership for the entire caller.
-        if step.handler {
-            return None;
-        }
         if step.writes != Some(root) && !step.operand(root) {
             continue;
         }
@@ -111,6 +105,19 @@ pub(super) fn prove(
     // Call overwrites the temporary with the result. The only residual
     // reference must still name the consumed binding at physical release.
     let (index, temp) = borrow?;
+    // Call kills the temporary only on success. A handler could otherwise
+    // keep that loan across the next construction in this frame. One
+    // bounded walk seeds every handler, including handlers of handlers.
+    // Stop a path at the first definite overwrite. Treat calls as observers
+    // even when the operand window does not name the temporary.
+    if let Some(handler) = body.steps.iter().find(|step| step.handler) {
+        body.walk(handler.target?, None, |step| {
+            if step.reads_explicitly(temp) || step.args.is_some() {
+                return None;
+            }
+            Some(step.writes != Some(temp))
+        })?;
+    }
     let mut pc = body.steps.get(index + 1)?.pc;
     let I::Mov { src, dst: argument } = decode_instruction(body.wire, &mut pc).ok()? else {
         return None;
