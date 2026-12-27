@@ -102,12 +102,12 @@ public type JsonbValue is {
     /// Version byte from the wire. Always 1 for current Postgres.
     /// Carried so future-version JSONBs surface as a clean
     /// `JbeUnsupportedVersion` rather than corrupting decoded text.
-    version: Int,
+    public version: Int,
     /// UTF-8 JSON text payload (after the version byte was
     /// stripped). The application either re-parses this through
     /// `core.encoding.json.parse` or hands it back to the database
     /// via `->`/`->>` operators.
-    json_text: Text,
+    public json_text: Text,
 };
 
 implement JsonbValue {
