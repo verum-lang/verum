@@ -119,8 +119,8 @@ public fn report_zero(dialect: Text) -> RunReport {
 // -----------------------------------------------------------------------------
 
 public type MigrationRunner is {
-    mode: RunMode,
-    auto_rollback: Bool,
+    public mode: RunMode,
+    public auto_rollback: Bool,
 };
 
 public fn runner_new(mode: RunMode) -> MigrationRunner {

@@ -188,8 +188,8 @@ implement RowSchema {
 public type WireValue is
       WvNull
     | WvPresent {
-        public(in core.database) bytes: List<Byte>,
-        public(in core.database) format: WireFormat,
+        public bytes: List<Byte>,
+        public format: WireFormat,
     };
 
 public type WireRow is {
@@ -253,7 +253,7 @@ implement WireRow {
 /// SQLite's adapter swaps on encode at the boundary to its native
 /// little-endian record format.
 public type WireBuf is {
-    bytes: List<Byte>,
+    public bytes: List<Byte>,
 };
 
 implement WireBuf {
@@ -348,7 +348,7 @@ public type WireReader is {
 };
 
 public type WireReadError is
-      WrShortRead { wanted: Int, available: Int }
+      WrShortRead { public wanted: Int, public available: Int }
     | WrInvalidUtf8;
 
 implement Display for WireReadError {
