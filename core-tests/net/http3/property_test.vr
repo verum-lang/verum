@@ -174,18 +174,24 @@ fn prop_http3_frame_type_reserved_round_trip_unknown_id() {
 
 @test
 fn prop_http3_setting_qpack_max_vs_max_field_section_disjoint() {
-    assert(!(H3_SETTINGS_QPACK_MAX_TABLE_CAPACITY == H3_SETTINGS_MAX_FIELD_SECTION_SIZE));
+    let qpack_max: UInt64 = H3_SETTINGS_QPACK_MAX_TABLE_CAPACITY;
+    let max_field: UInt64 = H3_SETTINGS_MAX_FIELD_SECTION_SIZE;
+    assert(!(qpack_max == max_field));
 }
 
 @test
 fn prop_http3_setting_max_field_section_vs_blocked_streams_disjoint() {
     // MAX_FIELD_SECTION_SIZE=0x06 vs QPACK_BLOCKED_STREAMS=0x07 — adjacent.
-    assert(!(H3_SETTINGS_MAX_FIELD_SECTION_SIZE == H3_SETTINGS_QPACK_BLOCKED_STREAMS));
+    let max_field: UInt64 = H3_SETTINGS_MAX_FIELD_SECTION_SIZE;
+    let blocked: UInt64 = H3_SETTINGS_QPACK_BLOCKED_STREAMS;
+    assert(!(max_field == blocked));
 }
 
 @test
 fn prop_http3_setting_qpack_max_vs_blocked_streams_disjoint() {
-    assert(!(H3_SETTINGS_QPACK_MAX_TABLE_CAPACITY == H3_SETTINGS_QPACK_BLOCKED_STREAMS));
+    let qpack_max: UInt64 = H3_SETTINGS_QPACK_MAX_TABLE_CAPACITY;
+    let blocked: UInt64 = H3_SETTINGS_QPACK_BLOCKED_STREAMS;
+    assert(!(qpack_max == blocked));
 }
 
 // =============================================================================

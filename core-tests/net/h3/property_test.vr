@@ -46,35 +46,50 @@ mount core.net.h3.error.{H3ErrorCode};
 @test
 fn prop_h3_ft_data_vs_headers_disjoint() {
     // RFC 9114 §11.2.1: DATA=0x00 vs HEADERS=0x01.
-    assert(!(FT_DATA == FT_HEADERS));
+    let ft_data: UInt64 = FT_DATA;
+    let ft_headers: UInt64 = FT_HEADERS;
+    assert(!(ft_data == ft_headers));
 }
 
 @test
 fn prop_h3_ft_headers_vs_cancel_push_disjoint() {
-    assert(!(FT_HEADERS == FT_CANCEL_PUSH));
+    let ft_headers: UInt64 = FT_HEADERS;
+    let ft_cancel_push: UInt64 = FT_CANCEL_PUSH;
+    assert(!(ft_headers == ft_cancel_push));
 }
 
 @test
 fn prop_h3_ft_settings_vs_push_promise_disjoint() {
     // SETTINGS=0x04 vs PUSH_PROMISE=0x05 — adjacent values, must stay distinct.
-    assert(!(FT_SETTINGS == FT_PUSH_PROMISE));
+    let ft_settings: UInt64 = FT_SETTINGS;
+    let ft_push_promise: UInt64 = FT_PUSH_PROMISE;
+    assert(!(ft_settings == ft_push_promise));
 }
 
 @test
 fn prop_h3_ft_goaway_vs_max_push_id_disjoint() {
     // GOAWAY=0x07 vs MAX_PUSH_ID=0x0D.
-    assert(!(FT_GOAWAY == FT_MAX_PUSH_ID));
+    let ft_goaway: UInt64 = FT_GOAWAY;
+    let ft_max_push_id: UInt64 = FT_MAX_PUSH_ID;
+    assert(!(ft_goaway == ft_max_push_id));
 }
 
 @test
 fn prop_h3_ft_data_disjoint_from_all_nonzero() {
     // DATA=0x00 sentinel — must not equal any other frame type.
-    assert(!(FT_DATA == FT_HEADERS));
-    assert(!(FT_DATA == FT_CANCEL_PUSH));
-    assert(!(FT_DATA == FT_SETTINGS));
-    assert(!(FT_DATA == FT_PUSH_PROMISE));
-    assert(!(FT_DATA == FT_GOAWAY));
-    assert(!(FT_DATA == FT_MAX_PUSH_ID));
+    let ft_data: UInt64 = FT_DATA;
+    let ft_headers: UInt64 = FT_HEADERS;
+    let ft_cancel_push: UInt64 = FT_CANCEL_PUSH;
+    let ft_settings: UInt64 = FT_SETTINGS;
+    let ft_push_promise: UInt64 = FT_PUSH_PROMISE;
+    let ft_goaway: UInt64 = FT_GOAWAY;
+    let ft_max_push_id: UInt64 = FT_MAX_PUSH_ID;
+    assert(!(ft_data == ft_headers));
+    assert(!(ft_data == ft_cancel_push));
+    assert(!(ft_data == ft_settings));
+    assert(!(ft_data == ft_push_promise));
+    assert(!(ft_data == ft_goaway));
+    assert(!(ft_data == ft_max_push_id));
 }
 
 // =============================================================================
@@ -84,23 +99,32 @@ fn prop_h3_ft_data_disjoint_from_all_nonzero() {
 @test
 fn prop_h3_setting_qpack_max_vs_blocked_streams_disjoint() {
     // QPACK_MAX_TABLE_CAPACITY=0x01 vs QPACK_BLOCKED_STREAMS=0x07.
-    assert(!(SETTING_QPACK_MAX_TABLE_CAPACITY == SETTING_QPACK_BLOCKED_STREAMS));
+    let qpack_max: UInt64 = SETTING_QPACK_MAX_TABLE_CAPACITY;
+    let blocked: UInt64 = SETTING_QPACK_BLOCKED_STREAMS;
+    assert(!(qpack_max == blocked));
 }
 
 @test
 fn prop_h3_setting_max_field_section_vs_enable_connect_disjoint() {
     // MAX_FIELD_SECTION_SIZE=0x06 vs ENABLE_CONNECT_PROTOCOL=0x08.
-    assert(!(SETTING_MAX_FIELD_SECTION_SIZE == SETTING_ENABLE_CONNECT_PROTOCOL));
+    let max_field: UInt64 = SETTING_MAX_FIELD_SECTION_SIZE;
+    let enable_connect: UInt64 = SETTING_ENABLE_CONNECT_PROTOCOL;
+    assert(!(max_field == enable_connect));
 }
 
 @test
 fn prop_h3_setting_h3_datagram_disjoint_from_all() {
     // RFC 9297 H3_DATAGRAM=0x33 — far in the catalogue, must not collide
     // with any §7.2.4.1 well-known parameter ID.
-    assert(!(SETTING_H3_DATAGRAM == SETTING_QPACK_MAX_TABLE_CAPACITY));
-    assert(!(SETTING_H3_DATAGRAM == SETTING_MAX_FIELD_SECTION_SIZE));
-    assert(!(SETTING_H3_DATAGRAM == SETTING_QPACK_BLOCKED_STREAMS));
-    assert(!(SETTING_H3_DATAGRAM == SETTING_ENABLE_CONNECT_PROTOCOL));
+    let datagram: UInt64 = SETTING_H3_DATAGRAM;
+    let qpack_max: UInt64 = SETTING_QPACK_MAX_TABLE_CAPACITY;
+    let max_field: UInt64 = SETTING_MAX_FIELD_SECTION_SIZE;
+    let blocked: UInt64 = SETTING_QPACK_BLOCKED_STREAMS;
+    let enable_connect: UInt64 = SETTING_ENABLE_CONNECT_PROTOCOL;
+    assert(!(datagram == qpack_max));
+    assert(!(datagram == max_field));
+    assert(!(datagram == blocked));
+    assert(!(datagram == enable_connect));
 }
 
 // =============================================================================
@@ -110,12 +134,16 @@ fn prop_h3_setting_h3_datagram_disjoint_from_all() {
 @test
 fn prop_h3_stream_types_pairwise_disjoint_full_matrix() {
     // RFC 9114 §6.2.2: all four well-known stream types pairwise distinct.
-    assert(!(STREAM_TYPE_CONTROL == STREAM_TYPE_PUSH));
-    assert(!(STREAM_TYPE_CONTROL == STREAM_TYPE_QPACK_ENCODER));
-    assert(!(STREAM_TYPE_CONTROL == STREAM_TYPE_QPACK_DECODER));
-    assert(!(STREAM_TYPE_PUSH == STREAM_TYPE_QPACK_ENCODER));
-    assert(!(STREAM_TYPE_PUSH == STREAM_TYPE_QPACK_DECODER));
-    assert(!(STREAM_TYPE_QPACK_ENCODER == STREAM_TYPE_QPACK_DECODER));
+    let ctrl: UInt64 = STREAM_TYPE_CONTROL;
+    let push: UInt64 = STREAM_TYPE_PUSH;
+    let enc: UInt64 = STREAM_TYPE_QPACK_ENCODER;
+    let dec: UInt64 = STREAM_TYPE_QPACK_DECODER;
+    assert(!(ctrl == push));
+    assert(!(ctrl == enc));
+    assert(!(ctrl == dec));
+    assert(!(push == enc));
+    assert(!(push == dec));
+    assert(!(enc == dec));
 }
 
 // =============================================================================
@@ -134,15 +162,20 @@ fn prop_h3_ft_headers_numerically_aliases_setting_qpack_max() {
     // HEADERS=0x01 and QPACK_MAX_TABLE_CAPACITY=0x01 share a numeric value
     // but live in disjoint namespaces. The constants must compare equal
     // as raw u64 (intentional aliasing pinned for documentation).
-    assert_eq(FT_HEADERS, SETTING_QPACK_MAX_TABLE_CAPACITY);
+    let ft_headers: UInt64 = FT_HEADERS;
+    let qpack_max: UInt64 = SETTING_QPACK_MAX_TABLE_CAPACITY;
+    assert_eq(ft_headers, qpack_max);
 }
 
 @test
 fn prop_h3_setting_h3_datagram_outside_frame_type_space() {
     // SETTING_H3_DATAGRAM=0x33 must not collide with any frame type ID,
     // which is bounded by FT_MAX_PUSH_ID=0x0D in v1.
-    assert(!(SETTING_H3_DATAGRAM == FT_DATA));
-    assert(!(SETTING_H3_DATAGRAM == FT_MAX_PUSH_ID));
+    let datagram: UInt64 = SETTING_H3_DATAGRAM;
+    let ft_data: UInt64 = FT_DATA;
+    let ft_max_push_id: UInt64 = FT_MAX_PUSH_ID;
+    assert(!(datagram == ft_data));
+    assert(!(datagram == ft_max_push_id));
 }
 
 // =============================================================================
