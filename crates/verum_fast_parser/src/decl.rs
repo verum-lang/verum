@@ -183,10 +183,12 @@ impl<'a> RecursiveParser<'a> {
         // If aborted due to safety limit, return the recorded error with its
         // original source span rather than synthesizing a zero-span error.
         if self.is_aborted() {
-            if let Some(last) = self.errors.pop() {
-                return Err(last);
+            if let Some(i) = self.errors.iter().rposition(|error| error.kind.is_resource_limit()) {
+                return Err(self.errors.remove(i));
             }
-            return Err(ParseError::invalid_syntax(
+            // An unrelated, earlier syntax error cannot explain an aborted
+            // parse. Keep it in the diagnostics and report the limit as well.
+            return Err(ParseError::resource_limit(
                 "parsing aborted due to safety limit (possible infinite loop)",
                 self.stream.current_span(),
             ));

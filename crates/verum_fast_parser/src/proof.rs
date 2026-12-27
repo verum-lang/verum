@@ -192,7 +192,17 @@ impl<'a> RecursiveParser<'a> {
 
         // Optional parameters: (x: Nat, y: Nat)
         let params = if self.stream.check(&TokenKind::LParen) {
-            self.parse_parameter_list()?.0
+            let start = self.stream.position();
+            let (params, is_variadic) = self.parse_parameter_list()?;
+            // Only function declarations can carry the variadic marker.
+            // Dropping it here would prove a different, fixed telescope.
+            if is_variadic {
+                return Err(ParseError::invalid_theorem(
+                    "proof declarations cannot have variadic parameters",
+                    self.stream.make_span(start),
+                ));
+            }
+            params
         } else {
             Vec::new()
         };

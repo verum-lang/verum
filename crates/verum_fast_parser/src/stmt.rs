@@ -532,7 +532,7 @@ impl<'a> RecursiveParser<'a> {
     }
 
     fn err_aborted_block(&self) -> ParseResult<BraceOutcome> {
-        Err(ParseError::invalid_syntax(
+        Err(ParseError::resource_limit(
             "parsing aborted due to safety limit",
             self.stream.current_span(),
         ))

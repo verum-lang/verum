@@ -23,6 +23,29 @@ use verum_fast_parser::error::*;
 use verum_lexer::TokenKind;
 
 #[test]
+fn parser_budget_exhaustion_is_distinct_from_identically_worded_syntax_errors() {
+    let file = FileId::new(103);
+    let source = format!(
+        "public theorem t(T:Type,x:T):T proof={}x{};",
+        "(".repeat(129),
+        ")".repeat(129)
+    );
+    let errors = verum_fast_parser::FastParser::new()
+        .parse_module_str(&source, file)
+        .expect_err("the parser must enforce its nesting budget");
+    let limit = errors
+        .iter()
+        .find(|error| error.kind.is_resource_limit())
+        .expect("missing typed resource diagnostic");
+    assert_eq!(limit.span.file_id, file);
+    assert!(limit.kind.to_string().contains("Maximum nesting depth"));
+    let syntax = ParseError::invalid_syntax(limit.kind.to_string(), limit.span);
+    assert_eq!(syntax.kind.to_string(), limit.kind.to_string());
+    assert_eq!(syntax.code, limit.code);
+    assert!(!syntax.kind.is_resource_limit());
+}
+
+#[test]
 fn test_error_display() {
     let error = ParseError::new(
         ParseErrorKind::UnexpectedToken {

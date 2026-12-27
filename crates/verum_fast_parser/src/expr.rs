@@ -4438,7 +4438,7 @@ impl<'a> RecursiveParser<'a> {
             self.stream.advance(); // consume 'for'
             let clauses = self.parse_brace_comprehension_clauses()?;
             if self.is_aborted() {
-                return Err(ParseError::invalid_syntax(
+                return Err(ParseError::resource_limit(
                     "parsing aborted due to safety limit",
                     self.stream.current_span(),
                 ));
@@ -4481,7 +4481,7 @@ impl<'a> RecursiveParser<'a> {
         }
 
         if self.is_aborted() {
-            return Err(ParseError::invalid_syntax(
+            return Err(ParseError::resource_limit(
                 "parsing aborted due to safety limit",
                 self.stream.current_span(),
             ));
@@ -4525,7 +4525,7 @@ impl<'a> RecursiveParser<'a> {
         }
 
         if self.is_aborted() {
-            return Err(ParseError::invalid_syntax(
+            return Err(ParseError::resource_limit(
                 "parsing aborted due to safety limit",
                 self.stream.current_span(),
             ));
@@ -4670,7 +4670,7 @@ impl<'a> RecursiveParser<'a> {
         let mut branches: Vec<(usize, IfCondition, Block)> = Vec::new();
         let else_branch = loop {
             if !self.tick() || self.is_aborted() {
-                return Err(ParseError::invalid_syntax(
+                return Err(ParseError::resource_limit(
                     "parsing aborted due to safety limit",
                     self.stream.current_span(),
                 ));

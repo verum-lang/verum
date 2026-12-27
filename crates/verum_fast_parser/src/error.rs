@@ -819,6 +819,12 @@ impl ParseError {
         )
     }
 
+    /// The parser ran out of its nesting or operation budget. Preserve the
+    /// human diagnostic without classifying the input as malformed syntax.
+    pub(crate) fn resource_limit(message: impl Into<Text>, span: Span) -> Self {
+        Self::new(ParseErrorKind::ResourceLimit { message: message.into() }, span)
+    }
+
     /// Create a mismatched delimiters error.
     pub fn mismatched_delimiters(open: TokenKind, close: TokenKind, span: Span) -> Self {
         Self::with_error_code(
@@ -2845,6 +2851,8 @@ pub enum ParseErrorKind {
     UnexpectedEof { expected: List<TokenKind> },
     /// Invalid syntax with a custom message.
     InvalidSyntax { message: Text },
+    /// The parser reached its nesting or operation limit.
+    ResourceLimit { message: Text },
     /// Mismatched delimiters (e.g., opening `{` but closing `)`).
     MismatchedDelimiters { open: TokenKind, close: TokenKind },
     /// Invalid literal (e.g., malformed number or string).
@@ -2862,6 +2870,11 @@ pub enum ParseErrorKind {
 }
 
 impl ParseErrorKind {
+    /// Whether the parser exhausted its budget before deciding validity.
+    pub fn is_resource_limit(&self) -> bool {
+        matches!(self, Self::ResourceLimit { .. })
+    }
+
     /// Get the standard error code for this error kind.
     /// Returns a default code based on the error variant.
     /// More specific codes should be set via ParseError::with_code().
@@ -2869,7 +2882,9 @@ impl ParseErrorKind {
         match self {
             ParseErrorKind::UnexpectedToken { .. } => ErrorCode::UnexpectedToken.as_str(),
             ParseErrorKind::UnexpectedEof { .. } => ErrorCode::MissingBlock.as_str(),
-            ParseErrorKind::InvalidSyntax { .. } => ErrorCode::UnexpectedToken.as_str(),
+            ParseErrorKind::InvalidSyntax { .. } | ParseErrorKind::ResourceLimit { .. } => {
+                ErrorCode::UnexpectedToken.as_str()
+            }
             ParseErrorKind::MismatchedDelimiters { .. } => ErrorCode::UnclosedAttribute.as_str(),
             ParseErrorKind::InvalidLiteral { .. } => ErrorCode::InvalidNumber.as_str(),
             ParseErrorKind::DuplicateModifier { .. } => ErrorCode::DuplicateFnModifier.as_str(),
@@ -2912,7 +2927,7 @@ impl fmt::Display for ParseErrorKind {
                 }
                 Ok(())
             }
-            ParseErrorKind::InvalidSyntax { message } => {
+            ParseErrorKind::InvalidSyntax { message } | ParseErrorKind::ResourceLimit { message } => {
                 write!(f, "{}", message)
             }
             ParseErrorKind::MismatchedDelimiters { open, close } => {

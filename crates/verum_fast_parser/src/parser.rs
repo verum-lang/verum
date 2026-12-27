@@ -515,7 +515,7 @@ impl<'a> RecursiveParser<'a> {
         if self.recursion_depth >= MAX_RECURSION_DEPTH {
             self.aborted = true;
             let span = self.stream.current_span();
-            return Err(ParseError::invalid_syntax(
+            return Err(ParseError::resource_limit(
                 format!("Maximum nesting depth ({MAX_RECURSION_DEPTH}) exceeded"),
                 span,
             ));
