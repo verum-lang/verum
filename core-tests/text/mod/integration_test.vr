@@ -34,9 +34,11 @@ fn integration_umbrella_fold_build_format_pipeline() {
     assert_eq(dotted, "mixed.case.line.");
 
     let mut buf = Text.new();
-    let mut f = Formatter.new(&mut buf);
-    let r = f.write_str(&dotted);
-    assert(r is Ok);
+    {
+        let mut f = Formatter.new(&mut buf);
+        let r = f.write_str(&dotted);
+        assert(r is Ok);
+    }
     assert_eq(buf, "mixed.case.line.");
 }
 

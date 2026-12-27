@@ -113,9 +113,11 @@ fn test_umbrella_char_range_matches() {
 @test
 fn test_umbrella_formatter_write_str() {
     let mut buf = Text.new();
-    let mut f = Formatter.new(&mut buf);
-    let r = f.write_str(&"via umbrella");
-    assert(r is Ok);
+    {
+        let mut f = Formatter.new(&mut buf);
+        let r = f.write_str(&"via umbrella");
+        assert(r is Ok);
+    }
     assert_eq(buf, "via umbrella");
 }
 
