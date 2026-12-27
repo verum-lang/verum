@@ -56,7 +56,10 @@ DOCS = Path(os.environ.get("VERUM_STDLIB_DOCS")
             or os.environ.get("VERUM_DOCS_DIR")
             or (REPO.parent / "website" / "docs"))
 CORE = REPO / "core"
-BASELINE = 13  # Lowered by FIXING, never by argument.
+BASELINE = 12  # Lowered by FIXING, never by argument.
+#
+# 13 -> 12 on 2026-12-27: eliminated `widget` by defining `CounterModel.widget()`
+# inline in `website/docs/stdlib/term/guides/testing-tui.md` (Wave 17).
 #
 # 43 -> 13 on 2026-12-26: 30 names eliminated across the 374-page portal
 # overhaul and stdlib alignment (`absent`, `as_symbol`, `buffer_unordered`,
@@ -211,7 +214,7 @@ BASELINE = 13  # Lowered by FIXING, never by argument.
 KNOWN = {
     "build_request", "fetch_or_load", "find_user", "first_order_holds",
     "from_row", "get_page", "get_profile", "is_infinity_topos",
-    "meta", "node_iter", "take_request_info", "to_canonical_sql", "widget",
+    "meta", "node_iter", "take_request_info", "to_canonical_sql",
 }
 assert BASELINE == len(KNOWN), (
     f"BASELINE says {BASELINE}, the roster holds {len(KNOWN)} — they are two "
