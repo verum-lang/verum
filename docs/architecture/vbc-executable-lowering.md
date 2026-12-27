@@ -702,6 +702,159 @@ is whether a record returned across frames transfers its backing storage
 when a caller still has multiple register aliases. The previous ownership
 census cannot by itself establish that any of these aliases is dead.
 
+### A guarded append in a register loop (T6534)
+
+[The executable loop](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/scalar_run/loop_region.rs)
+records the definition reaching a push, including when a later operation
+overwrites that source register. Only the execution attempt borrows the
+current backing store. The plan retains neither its address nor its capacity.
+Every scalar guard for a round runs before the append becomes visible.
+A capacity miss returns to ordinary execution with the original growth
+and ownership semantics. A failed round charges no extra instructions.
+
+A diagnostic build on the eight-module M1 image counted 4,453,191 attempts
+to repeat a loop from a back edge. The first filter declined 4,218,140.
+Of 22 plan constructions, 14 succeeded. The loop handler committed
+2,349,718 rounds with a push, or 14,098,308 of 555,047,650 logical
+instructions. This measures one handler. Other handlers for index reads,
+iteration and floating-point expressions also use registers. Neither
+96-module calibration completed a round through this particular handler.
+
+Four runs per variant on identical images produced these median CPU times
+in milliseconds inside the entry point. Each row preserved its output
+and logical step count. The four columns use `ec18c7e41`, `ca2df377d`,
+`84f00beab` and `8c7264aec` respectively. The images predate the new
+library, so this comparison isolates changes in execution. Some samples
+overlapped compilation on the same machine.
+
+| Workload | Original | Byte operations | Register push | Deferred release |
+|---|---:|---:|---:|---:|
+| M1 | 5,999.52 | 6,046.06 | 5,881.30 | 5,835.27 |
+| 96 modules with calls | 709.40 | 711.11 | 715.82 | 725.52 |
+| Inlined calibration | 800.92 | 783.39 | 819.35 | 785.50 |
+| Oscillator | 6.06 | 5.34 | 5.86 | 5.93 |
+| Euclidean algorithm | 23.49 | 24.23 | 25.02 | 25.82 |
+| 302 paths | 178.80 | 187.46 | 181.81 | 172.76 |
+| 22 documents | 524.96 | 531.95 | 539.21 | 532.24 |
+
+A continuation after a call needs the actual return PC, the exact
+outstanding instruction charge and a frame map for every exit. In
+particular, a decline after a cursor store must never repeat the store.
+A loop plan cannot infer a receiver or skip a callback from frequency.
+
+### Accounting for retained storage (T6369)
+
+The [deferred variant check](../../crates/verum_vbc/src/interpreter/transient/deferred.rs)
+keeps the original object available through a nested traversal. It needs
+a verified consumer, the actual numeric method selections and the same
+frame and slot identity on replacement or departure. An ambiguous
+selection invalidates the permission to release. The semantic drop plan
+and permission to reclaim physical storage are separate decisions.
+
+On five successive invocations of the same M1 image, retained bytes rose
+by 18,418,056 per interval, down from 24,019,456. The object count still
+grew by 168,421 per interval, down from 308,456. A separate diagnostic
+replay tracked each issued object until retirement, checking generation,
+epoch and size at reuse. There were 31 objects and 1,480 bytes after
+initializers. The next two calls ended at 168,458 and 336,879 objects,
+or 18,425,485 and 36,843,541 bytes. The complete second increment was
+accounted for at these allocation sites.
+
+| Origin | Objects | Bytes |
+|---|---:|---:|
+| Typed copies of arrays and their backing | 42,032 | 12,273,344 |
+| Iterator result variants | 100,310 | 3,852,328 |
+| List creation and growth | 26,079 | 2,292,384 |
+
+Two 49-element float array copies per state in the Cholesky constructor
+alone account for 11,680,000 bytes. The caller moves a returned record
+between registers, leaving another copy of the address. A physical
+retirement plan needs to transfer fresh child identities through field
+stores and the return, account for both registers, and prove that every
+borrow ends on every path. The trivial element destructor supplies none
+of this evidence. An independent plan trace also identified a prior
+method receiver in the slot used for 80,000 iterator results. The same
+slot number in a later iteration cannot prove that a previous borrow
+expired. The repeated-entry memory criterion remains open.
+
+### Byte transfers in the precompiled library (T6550)
+
+The raw address functions retain their signed length guards and return
+the destination. A positive transfer goes through the registry to one
+[span operation](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/byte_span.rs).
+It checks both operands and the overlap contract before writing. Integer
+addresses alone do not establish packed storage. An unproven layout
+retains checked word access. Native lowering emits LLVM memory operations
+behind its guards. The source transfer itself has type Unit. Unknown
+cleanup of an invented return value had blocked the synchronous callbacks
+in two stdlib modules even after the operation was marked synchronous.
+The type checker still checks every argument, including calls that may
+suspend.
+
+The same VM replayed the same programs against the previous archive
+from `34b8a16ba` and the new one from `8e8369820`. Both include the
+earlier Text changes. The order was ABBA BAAB, with the newer archive
+first. All 32 entry results matched the expected bytes. The table gives
+median entry CPU and logical steps, excluding the instrumented runs.
+Concurrent compilation varied across the sequence, so use the change
+in instruction count as the more reproducible result.
+
+| Input | Earlier steps | New steps | Earlier ms | New ms |
+|---|---:|---:|---:|---:|
+| 302 paths | 2,988,280 | 2,222,240 | 128.79 | 116.87 |
+| 19,321 paths | 176,567,819 | 133,582,117 | 6,892.55 | 6,355.36 |
+| 22 documents | 6,839,472 | 3,149,805 | 190.00 | 146.35 |
+| 129 documents | 281,789,133 | 96,442,058 | 6,245.54 | 3,454.06 |
+
+In a separate profile the small outline executed 4,382 copies and 4,376
+fills at the transfer instruction, with no calls to either old per-byte
+helper. The live object byte totals at exit were unchanged on all four
+inputs. Internal host work can still scale with the number of bytes
+even when the VBC instruction count stays constant.
+
+### Full host run after the transfer changes (T6534, T6369, T6550)
+
+The macOS arm64 build of `8e8369820` used LLVM 23.1.8, the default
+embedded AOT and Studio components, and a fresh precompile of the host
+library. The producer emitted 53,405 functions in 587 modules. Both
+archive scans decoded every module. The diagnostic gate found zero
+field guesses, generated panic stubs and explicitly unavailable sites.
+These checks do not cover arbitrary source-level refusals (T6065).
+The packaged executable measured 347,456,560 bytes.
+
+The [mixed workload driver](../../scripts/ci/compare_mixed_hosts.py)
+ran on inputs generated from `24f8f01c2`. A separate driver ran the
+eight-module numerical M1 self-test from SYNARC-Omega `0ac573571`.
+The ports process 10,000 states and check 31 numbers including seven
+exact aggregates. A fresh home and five subsequent processes sharing
+that home were used per case and engine. The table gives the median
+wall time in milliseconds of the five subsequent processes. CPython
+3.14.3, Node 24.13.0, Bun 1.4.4 and Deno 2.9.8 ran on the same host.
+The first two file workloads run independent utilities on the same
+inputs and verify the output bytes. The calibration is synthetic.
+
+| Workload | Verum | CPython | Node --jitless | Node | Bun | Deno |
+|---|---:|---:|---:|---:|---:|---:|
+| M1 | 6,633.71 | 1,059.19 | 751.65 | 73.12 | 55.56 | 138.66 |
+| 19,321 paths | 7,486.43 | 43.18 | 65.65 | 55.16 | 32.20 | 51.38 |
+| 129 documents | 3,987.19 | 43.44 | 59.92 | 49.79 | 25.75 | 53.27 |
+| 96 modules with calls | 711.30 | 1,760.44 | 835.98 | 182.92 | 141.63 | 158.24 |
+| One line | 33.44 | 28.18 | 36.89 | 33.05 | 11.95 | 15.62 |
+
+The M1 process ranged from 5.98 to 8.88 seconds under concurrent system
+load. A further eight runs alternated the packaged builds from `8ad39ca45`
+and `8e8369820` in ABBA BAAB order. The corresponding median CPU times
+were 5,823.30 and 5,699.55 ms, with wall times of 6,158.27 and 5,958.94 ms.
+Four samples per build give limited precision.
+
+Replaying the new CLI image with the same release VM libraries took
+143.50 ms of CPU for loading and a median 5,473.28 ms per entry over
+five invocations. The output matched on every invocation. The observed
+retained increment remained 18,418,056 bytes. Improving cached image
+loading alone cannot close the execution gap. First runs also remain
+expensive. The first process preparing the 129-document utility reached
+1,729 MiB peak RSS and took 10.97 seconds.
+
 ## How to reject a design
 
 Measure a fresh CLI, a fresh process with an existing cache, one edited
