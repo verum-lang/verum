@@ -323,3 +323,68 @@ fn damaged_payload_is_replaced_before_the_next_hit() {
     expect(&run(root), COLD, b"94\n");
     expect(&run(root), HIT, b"94\n");
 }
+
+// T6538. Project keys include path identity, but independent builds of this
+// source roster must assign the same nominal IDs and publish identical VBC.
+#[test]
+fn project_type_ids_follow_module_keys_then_source_order() {
+    use verum_cli::script::cache::ScriptCache;
+    use verum_vbc::interpreter::InterpreterImage;
+
+    let publish = |reverse: bool| {
+        let temp = project();
+        let root = temp.path();
+        let mut siblings = [
+            (
+                "alpha.vr",
+                "public type ZedUnit is ();\npublic type AshUnit is ();\n",
+            ),
+            ("delta.vr", "public type DewUnit is ();\n"),
+            ("gamma.vr", "public type GemUnit is ();\n"),
+            ("zebra.vr", "public type InkUnit is ();\n"),
+        ];
+        if reverse {
+            siblings.reverse();
+        }
+        for (file, source) in siblings {
+            fs::write(root.join("src").join(file), source).unwrap();
+        }
+
+        expect(&run(root), COLD, b"94\n");
+        expect(&run(root), HIT, b"94\n");
+        let cache = ScriptCache::at(root.join("home/.verum/script-cache")).unwrap();
+        let entries = cache.list().unwrap();
+        assert_eq!(entries.len(), 1);
+        let bytes = cache.lookup(entries[0].0).unwrap().unwrap().vbc;
+        let image = InterpreterImage::decode_cache(&bytes).unwrap();
+        let module = image.module();
+        let ids = [
+            ("calibration.alpha", "ZedUnit"),
+            ("calibration.alpha", "AshUnit"),
+            ("calibration.delta", "DewUnit"),
+            ("calibration.gamma", "GemUnit"),
+            ("calibration.zebra", "InkUnit"),
+        ]
+        .map(|(owner, name)| {
+            let mut rows = module.types.iter().filter(|ty| {
+                module.get_string(ty.name) == Some(name)
+                    && ty.origin_module.and_then(|id| module.get_string(id)) == Some(owner)
+            });
+            let id = rows
+                .next()
+                .unwrap_or_else(|| panic!("missing {owner}.{name}"))
+                .id;
+            assert!(rows.next().is_none(), "duplicate {owner}.{name}");
+            id.0
+        });
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+        bytes
+    };
+
+    let first = publish(false);
+    let second = publish(true);
+    assert!(
+        first == second,
+        "project bytecode changed across fresh homes"
+    );
+}

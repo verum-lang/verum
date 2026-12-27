@@ -116,8 +116,15 @@ impl<'s> CompilationPipeline<'s> {
             self.session.get_source(entry.file_id).map(|source| source.name.to_string()).unwrap_or_else(|| "entry source".into()),
             entry.clone(),
         )];
-        for (owner, module) in &self.project_modules {
-            if module.file_id == entry.file_id { continue; }
+        // Checked siblings are collected in module-key order. Carry that order
+        // into both declaration prepasses and body emission: the first claim
+        // of a user type allocates its ID. Keep the entry first and sort only
+        // borrowed map entries, never the modules or their source items.
+        let mut siblings: List<_> = self.project_modules.iter()
+            .filter(|(_, module)| module.file_id != entry.file_id)
+            .collect();
+        siblings.sort_unstable_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        for (owner, module) in siblings {
             let body = match &mut inputs {
                 CodegenInputs::Project(checked) => checked.take(owner, module)?,
                 CodegenInputs::TestUnit(_) => module.as_ref().clone(),
