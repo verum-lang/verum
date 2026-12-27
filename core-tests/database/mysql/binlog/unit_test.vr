@@ -182,7 +182,7 @@ fn test_json_diff_vector_rejects_malformed_fields() {
 fn main() {}
 
 mount core.database.mysql.binlog_rows.{
-    DecodedRows, RowEventKind, RowValue,
+    DecodedRow, DecodedRows, RowEventKind, RowValue,
     decode_rows_event_body, decode_table_map_body, decode_with_table_map,
 };
 
@@ -197,7 +197,8 @@ fn row_event_header_length_includes_its_own_two_bytes() {
         match decode_with_table_map(&event, &table).unwrap() {
             DecodedRows.DrSimple(rows) => {
                 assert_eq(rows.len(), 1);
-                assert(&rows[0].as_slice()[0] is RowValue.RvInt(4660));
+                let first: &DecodedRow = &rows[0];
+                assert(&first.as_slice()[0] is RowValue.RvInt(4660));
             }
             _ => panic("expected one write image"),
         }
