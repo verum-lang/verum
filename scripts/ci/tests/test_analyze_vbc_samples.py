@@ -27,6 +27,28 @@ Binary Images:
        0x100000 - 0x200000 +verum (0) <01234567-1234-5678-9012-123456789ABC> /usr/bin/verum
 """
 
+UUID = "01234567-1234-5678-9012-123456789ABC"
+PROBE = (TREE.replace("sampling verum", "sampling scoped")
+         .replace("Process: verum", "Process: scoped [112]")
+         .replace("+verum", "+scoped").replace("(in verum)", "(in scoped)"))
+
+
+def graph(*rows):
+    # The isolated thread wrapper has one observation outside the outcome.
+    total = sum(weight for depth, weight, _ in rows if not depth) + 1
+    lines = [f"    {total} Thread_1",
+             f"      {total} verum_vbc::dispatch_loop_table_with_entry_depth  (in verum)"]
+    for depth, weight, name in rows:
+        symbol = name if name.startswith("_R") else f"verum_vbc::interpreter::{name}"
+        lines.append(f"{'  ' * (depth + 4)}{weight} {symbol}  (in verum)")
+    return "\nCall graph:\n" + "\n".join(lines) + "\nBinary Images:\n"
+
+
+LOOP = "dispatch_table::dispatch_loop_outcome"
+SELECT = "iteration::execute_selected"
+VARIANT = "extended::make_variant_with"
+SLOT = "scalar_run::indexed_reads::execute_slot"
+
 
 class SampleTest(unittest.TestCase):
     def test_inclusive_deduplicates_recursion_and_ignores_waiter_and_totals(self):
@@ -52,16 +74,129 @@ class SampleTest(unittest.TestCase):
                      TREE.replace("+ !   4", "+ !     4"), TREE.replace("verum_vbc", "other"),
                      TREE.replace("verum_vbc::bound_protocol_method", "???"),
                      TREE.replace("1000 __ulock_wait  (in libsystem_kernel.dylib)", "1000 ???  (in verum)"),
+                     TREE.replace("Thread_2", "Thread_bad"),
                      TREE.replace("1000 __ulock_wait", "1000 Thread_3"),
                      TREE.replace("+ 2 verum", "+ 6 verum")):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 scan(data)
 
     def test_multiple_vms_and_independent_threads(self):
-        tree = TREE.replace("1000 __ulock_wait", "1000 verum_vbc::dispatch_loop_outcome")
+        tree = TREE.replace("__ulock_wait  (in libsystem_kernel.dylib)",
+                            "verum_vbc::dispatch_loop_outcome  (in verum)")
         row = scan(tree)
         self.assertEqual(row["stacks"], 1010)
         self.assertEqual(row["dispatcher_leaf"], 1003)
+        self.assertEqual(row["outcome"]["stacks"], 1010)
+        self.assertEqual(row["outcome"]["nested_stacks"], 1)
+
+    def test_overlapping_branches_repetitions_and_sibling_residuals(self):
+        data = graph(
+            (0, 31, LOOP),
+            (1, 16, SELECT),
+            (2, 14, VARIANT),
+            (3, 11, VARIANT),
+            (4, 8, SLOT),
+            (5, 5, SLOT),
+            (2, 1, SLOT),
+            (1, 5, "extended::make_variant_typed"),
+            (2, 3, "extended::finish_transient"),
+            (3, 2, SLOT),
+            (1, 7, "iteration::cycle::batch::run"),
+            (2, 4, SLOT),
+        )
+        row = scan(data)
+        self.assertEqual(row["stacks"], 32)
+        self.assertEqual(sum(row["deepest"].values()), 32)
+        outcome = row["outcome"]
+        self.assertEqual(outcome["stacks"], 31)
+        self.assertEqual(outcome["intersections"], {
+            "execute_selected": 16, "make_variant": 19, "execute_slot": 15,
+            "execute_selected+make_variant": 14, "make_variant+execute_slot": 10,
+            "execute_selected+execute_slot": 9, "execute_selected+make_variant+execute_slot": 8,
+        })
+        self.assertEqual(outcome["exclusive"], {
+            "execute_selected": 1, "make_variant": 3, "execute_slot": 4,
+            "execute_selected+make_variant": 6, "make_variant+execute_slot": 2,
+            "execute_selected+execute_slot": 1, "execute_selected+make_variant+execute_slot": 8,
+            "none": 6,
+        })
+        self.assertEqual(sum(outcome["exclusive"].values()), 31)
+        self.assertEqual(sum(outcome["paths"].values()), 31)
+        self.assertEqual(outcome["paths"]["batch_run>execute_slot"], 4)
+        self.assertEqual(outcome["paths"]["make_variant_typed>finish_transient>execute_slot"], 2)
+
+    def test_innermost_outcome_never_joins_an_outer_selection_to_inner_reads(self):
+        row = scan(graph((0, 11, LOOP), (1, 10, SELECT), (2, 9, LOOP), (3, 8, LOOP),
+                         (4, 7, SLOT), (2, 1, VARIANT)))
+        self.assertEqual(row["inclusive"]["execute_selected"], 10)
+        outcome = row["outcome"]
+        self.assertEqual(outcome["stacks"], 11)
+        self.assertEqual(outcome["nested_stacks"], 9)
+        self.assertEqual(outcome["intersections"]["execute_selected+execute_slot"], 0)
+        self.assertEqual(outcome["paths"], {
+            "none": 3, "execute_slot": 7, "execute_selected>make_variant_with": 1,
+        })
+
+    def test_raw_and_demangled_symbols_ignore_generic_arguments_closures_and_prefixes(self):
+        prefix = "_RNvNtNtNtNtCs2LE17cmsqJe_9verum_vbc11interpreter14dispatch_table8handlers"
+        raw = graph(
+            (0, 9, LOOP),
+            (1, 7, prefix.replace("_RN", "_RIN") +
+             "8extended17make_variant_withNCNvNtB4_9iteration16execute_selecteds6_0NCB1E_s7_0EBa_"),
+            (1, 1, prefix.replace("_RN", "_RNCN") + "9iteration16execute_selecteds6_0Bb_"),
+            (1, 1, prefix + "8extended27validate_make_variant_typed"),
+        )
+        readable = graph((0, 9, LOOP), (1, 7, VARIANT + "::<" + SELECT + "::{closure#8}>"),
+                         (1, 1, SELECT + "::{closure#8}"),
+                         (1, 1, "extended::validate_make_variant_typed"))
+        self.assertEqual(scan(raw), scan(readable))
+        self.assertEqual(scan(raw)["outcome"]["paths"], {"make_variant_with": 7, "none": 2})
+        other = graph((0, 4, LOOP), (1, 2, "unrelated::execute_slot"),
+                      (1, 1, SELECT + "_helper"), (1, 1, "transient::prepare::<" + SELECT + ">"))
+        self.assertEqual(scan(other)["outcome"]["exclusive"]["none"], 4)
+
+    def test_only_selected_image_counts_and_deduplicated_frames_are_visible(self):
+        foreign = TREE.replace("::handle_call  (in verum)", "::handle_call  (in plugin)")
+        self.assertNotIn("call", scan(foreign)["inclusive"])
+        opaque = TREE.replace("verum_vbc::bound_protocol_method", "<deduplicated_symbol>")
+        self.assertEqual(scan(opaque)["deduplicated_stacks"], 5)
+        for bad in ("missing-image", "???  (in verum)", "0xdead  (in verum)"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                scan(TREE.replace("verum_vbc::handle_call  (in verum)", bad))
+
+    def test_candidate_lookup_and_planning_are_separate_from_consumption(self):
+        row = scan(graph((0, 7, LOOP), (1, 4, "iteration::prepare_entry"),
+                         (1, 2, "scalar_run::indexed_reads::field_candidate"),
+                         (1, 1, "scalar_run::indexed_reads::execute")))
+        self.assertEqual(row["outcome"]["paths"], {
+            "prepare_entry": 4, "indexed_field_candidate": 2, "indexed_execute": 1,
+        })
+        self.assertEqual(row["outcome"]["exclusive"]["none"], 7)
+
+    def test_probes_require_explicit_process_and_uuid_even_if_below_threshold(self):
+        with tempfile.TemporaryDirectory() as temp:
+            first, short = (Path(temp) / name for name in ("first", "short"))
+            first.write_text(PROBE)
+            short.write_text(PROBE.replace("10 _RN", "8 _RN"))
+            options = dict(probe_image="scoped", image_uuid=UUID.lower())
+            report = summarize([first, short], 9, **options)
+            self.assertEqual((report["image"], report["role"]), ("scoped", "probe"))
+            self.assertEqual(report["combined"]["outcome"], report["windows"][0]["outcome"])
+            combined = summarize([first, short], 1, **options)["combined"]
+            self.assertEqual(combined["outcome"]["stacks"], 18)
+            self.assertEqual(combined["outcome"]["paths"], {"none": 18})
+            self.assertEqual(combined["outcome"]["nested_stacks"], 2)
+            for invalid in ({}, {"probe_image": "scoped"}, {"image_uuid": UUID},
+                            {"probe_image": "scoped", "image_uuid": "ffff" + UUID[4:]}):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    summarize([first], 1, **invalid)
+            for old, new in (("sampling scoped", "sampling verum"), ("[112]", "[113]"),
+                             ("+scoped", "+verum"), ("Process: scoped", "Process: other"),
+                             (UUID, UUID.replace("1", "2")), (UUID, "broken"),
+                             ("(in scoped)", "(in verum)"), ("verum_vbc::handle_call  ", "???  ")):
+                with self.subTest(old=old, new=new), self.assertRaises(ValueError):
+                    short.write_text(PROBE.replace("10 _RN", "8 _RN").replace(old, new))
+                    summarize([first, short], 9, **options)
 
     def test_incompatible_windows_cannot_enter_pool_even_if_short(self):
         with tempfile.TemporaryDirectory() as temp:
