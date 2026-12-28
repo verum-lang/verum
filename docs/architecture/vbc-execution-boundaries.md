@@ -68,6 +68,69 @@ generation 469 ms in one trace. Instrument checker creation, declarations,
 body checking and destruction independently. A prelude cache hit says
 nothing about the cost of copying its contents.
 
+### Replaying a provider in the project's local ID space
+
+The decoder records each instruction boundary before remapping. The
+[relocation writer](../../crates/verum_vbc/src/bytecode/relocation.rs)
+emits non-control operands once and leaves one byte per
+displacement. Expanding a site can only increase the magnitude of the
+displacements spanning it. After the widths stabilize, the writer moves
+the intervening runs backwards within the output buffer. This permits
+the linker to append a body without allocating a second output buffer.
+A declared nonempty range outside the input fails linking. Empty forward
+declarations remain valid.
+
+A separate [replay probe](../../crates/verum_vbc/tests/unit/archive_body_links.rs)
+measures the possible saving in a project cache. Use the runtime archive
+that supplied the application images. Pass an OS path list of the actual
+cache entries, including an application with no mounts. The test accepts
+uncompressed VEX1 and length-prefixed LZ4, and independently validates
+each image before comparing bodies.
+
+```sh
+VERUM_TEST_ARCHIVE="$archive" VERUM_TEST_PROJECT_IMAGES="$images" \
+  cargo test --locked -p verum_vbc --no-default-features \
+  --features compression,table_dispatch,ffi,codegen,heap_census \
+  --lib archive_body_links -- --include-ignored --nocapture
+```
+
+First locate a unique provider by versioned definition digest, implementation
+scope, owner, spelling and frame shape. These filters only nominate bodies.
+Walk corresponding instructions with the linker's visitors for named operands
+and typed IDs. Each provider member has distinct string, function, constant,
+protocol and type namespaces. Even a numerically unchanged operand constrains
+the rest of that member. Reject conflicting proposals without modifying the
+accepted map. Accept a candidate for counting only when canonical encoding
+under this map exactly reproduces its entire linked byte range, including
+branch offsets. Each accepted range is disjoint. This greedy selection runs
+in project slot order and makes no assertion of optimality.
+
+For an arm64 macOS run, the archive contained 587 modules and 53,424
+nonempty bodies. The application images below came from the release CLI
+at `d95e6bfb3`. The fresh archive from `8491c033e` was byte-identical.
+Each of the routes and outline scripts mounts the prelude and a file reader.
+A larger data file did not change either count.
+
+| Input | Nonempty bodies | Identical | Rebased | Instruction bytes | Model bytes | Saving in decoded image |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| No imports | 1 | 0 | 0 | 11 | 11 | 0% |
+| Routes | 19,195 | 1,150 | 17,464 | 3,446,021 | 219,202 | 14.42% |
+| Outlines | 19,209 | 1,151 | 17,478 | 3,448,253 | 218,814 | 14.32% |
+| UHM, eight modules | 11,486 | 549 | 10,514 | 2,068,456 | 109,763 | 14.43% |
+| Calibration, 96 modules with calls | 2,401 | 0 | 0 | 108,859 | 108,859 | 0% |
+| Calibration, 96 modules inlined | 2,401 | 0 | 0 | 175,796 | 175,796 | 0% |
+
+Model bytes include all remaining local bodies, a varint triple per reference
+(destination slot, provider member and source slot), and changed translations
+per member (member, count, then pool tag and two varints per pair). For routes
+these parts cost 56,007, 94,109 and 69,086 bytes. The model excludes outer
+framing, archive and ABI commitments, compression, and lookup structures.
+The application still contains full bodies. The probe infers the mapping
+from two validated programs. Production must instead obtain it from the
+compiler, check signatures and initialization order, and pin the provider
+before admitting a reference. Reusing bodies alone leaves most of the
+descriptor decoding cost and the entire no-import path untouched.
+
 ## Loop continuation instead of individual calls
 
 On the eight-module UHM workload, the entry retired 555,047,650 logical

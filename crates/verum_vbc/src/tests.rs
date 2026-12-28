@@ -1372,3 +1372,7 @@ fn test_cbgr_optimization_rate() {
     stats.record_deref(CbgrTier::Tier1);
     assert_eq!(stats.optimization_rate(), 0.5);
 }
+
+#[cfg(feature = "compression")]
+#[path = "../tests/unit/archive_body_links.rs"]
+mod archive_body_links;
