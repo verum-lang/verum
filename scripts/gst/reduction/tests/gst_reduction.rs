@@ -5,6 +5,8 @@
 use serde_json::json;
 #[path = "support/fixture.rs"]
 mod fixture;
+#[path = "support/mixed.rs"]
+mod mixed;
 use fixture::{config, owners, pair, reject_native, wide_inputs};
 use verum_common::List;
 use verum_gst_reduction::Case;
@@ -320,11 +322,7 @@ fn repeated_cells_share_values_without_merging_owner_arms() {
 #[test]
 fn compact_tables_preserve_distinct_repeated_cells_and_the_last_refutation() {
     let pair = pair();
-    let mut event = owners(768);
-    for row in event.candidates.iter_mut().step_by(2) {
-        row.output[0] = 8;
-    }
-    event.retained.retain(|id| id % 2 == 1 && *id != 767);
+    let event = mixed::missing_last(768);
     let plan = event.plan().unwrap();
     let review = plan.review(&pair).unwrap();
     let composition = plan.compose(&pair, review.manifest()).unwrap();

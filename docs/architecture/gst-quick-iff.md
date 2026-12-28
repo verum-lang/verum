@@ -572,6 +572,15 @@ the compact global term and rejects its opposite endpoint. The
 This digest is for the test's interned event with atom 9. A JSON case
 binds its original byte string and has a different nominal sum type.
 
+The [mixed cases](../../scripts/gst/reduction/tests/support/mixed.rs)
+alternate the output and omit just the last surviving owner. For
+768 and 1,024 owners, replay checks the original tables and the
+refutations at global indices 767 and 1,023. The preceding slot and
+the same slot one block earlier satisfy the predicate. Both kernels
+reject those substitutions and the opposite endpoint with the same
+proof term. This checks indexing across the block boundary as well
+as within the final block.
+
 The sum provides exactly one tag per submitted block. Its induction
 principle gives coverage of **that sum** directly. Identifying the sum
 with the complete merged ID domain is a separate step. The assembled

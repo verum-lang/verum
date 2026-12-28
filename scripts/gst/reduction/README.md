@@ -309,8 +309,13 @@ With 1,024 owners it occupies 982,190 bytes. The independent replay
 expands the shared domains and 80 tables in the larger case, then
 checks all 5,120 cells against the original segment judgments. Lean
 checks both sums and rejects both opposite claims. A second test
-alternates two values and removes the last owner. Its refutation at
-segment 11, index 63 fails when redirected to index 62. The same
+alternates two values and removes the final surviving owner from the
+retained list. For 768 and 1,024 owners the only counterexamples are
+respectively (11, 63) and (15, 63), using zero-based block and slot
+numbers. The test reconstructs 3,840 and 5,120 table cells. Both
+checkers must accept the counterexample and reject the same term
+at slot 62, at slot 63 in the preceding block and with the result
+reversed. Each of those controls requires a type mismatch. The same
 one-coordinate decision with 1,536 equal owners fits the individual
 checks but exceeds the global byte limit. These sizes depend on
 the inputs, alphabet and evidence shape.

@@ -4,20 +4,21 @@
 //! segment tables and GST's lists remain outside these judgments.
 #![cfg(unix)]
 
+#[path = "support/fixture.rs"]
+mod fixture;
 #[path = "support/lean.rs"]
 mod lean;
+#[path = "support/mixed.rs"]
+mod mixed;
 use lean::replay;
 use serde::Serialize;
-use serde_json::json;
 use std::{
     env,
     ops::Range,
     path::{Path, PathBuf},
 };
 use verum_common::{List, Maybe, Text};
-use verum_gst_reduction::{
-    Bounds, Candidate, Case, Event, Evidence, Manifest, Pair, Pin, Plan, SCHEMA, Verdict,
-};
+use verum_gst_reduction::{Bounds, Case, Evidence, Manifest, Pair, Plan, SCHEMA, Verdict};
 use verum_proof::{
     admission::{self, Judgment, ReplayOutcome},
     proof_checker::{DataField, Level, Term},
@@ -457,20 +458,9 @@ fn replay_sum(
 }
 
 fn workers() -> (PathBuf, Pair) {
-    let path = |key| PathBuf::from(env::var_os(key).expect(key));
-    let hash = |key| Text::from(env::var(key).expect(key));
-    let lean = path("VERUM_LEAN_REPLAY");
+    let lean = PathBuf::from(env::var_os("VERUM_LEAN_REPLAY").expect("VERUM_LEAN_REPLAY"));
     assert!(lean.is_file());
-    let pair = Pair::open(
-        &path("VERUM_SOURCE_REPLAY"),
-        &path("VERUM_NATIVE_WORKER"),
-        Pin {
-            source_sha256: hash("VERUM_SOURCE_SHA256"),
-            native_sha256: hash("VERUM_NATIVE_SHA256"),
-        },
-    )
-    .expect("independently pinned verifier pair");
-    (lean, pair)
+    (lean, fixture::pair())
 }
 
 fn manifest(pair: &Pair, case_sha256: Maybe<Text>, event_sha256: Text) -> Manifest {
@@ -491,24 +481,8 @@ fn manifest(pair: &Pair, case_sha256: Maybe<Text>, event_sha256: Text) -> Manife
 #[ignore = "requires VERUM_LEAN_REPLAY and the independently pinned source and native workers"]
 fn independent_lean_replays_all_nine_segments_and_three_sums() {
     let (lean, pair) = workers();
-    let mut names: List<_> = (0..256).map(|i| format!("owner-{i}")).collect();
-    let candidates: List<_> = names
-        .iter()
-        .map(|name| json!({"id":name,"output":["v"]}))
-        .collect();
-    names.as_mut_slice().reverse();
     let mut counts = [0; 2];
-    for pin in CASES {
-        match pin.label {
-            "all" => {}
-            "missing" => names.retain(|id| id != "owner-117"),
-            "extra" => names.push("unknown".into()),
-            _ => unreachable!(),
-        }
-        let bytes = serde_json::to_vec(&json!({
-            "id":"coordinate","history":"h","source":"s","field":"entry.name",
-            "projection":[0],"candidates":candidates,"observation":["v"],"retained":names,"decision":null
-        })).unwrap();
+    for (pin, bytes) in CASES.into_iter().zip(fixture::wide_inputs()) {
         assert_eq!(sha256(&bytes), pin.input);
         let case = Case::parse(&bytes).unwrap();
         assert_eq!(digest(case.event()).as_str(), pin.event);
@@ -571,14 +545,36 @@ fn require_enum(term: &Term, width: usize) {
     );
 }
 
-// This vector has precisely one repeated nullary constructor per table.
-// Only the owner is free in the eliminator apart from the local constant.
-// Undo that single binding without reducing any other let or induction.
-fn expand_table(table: &Term, owner: &Term, segment: usize, column: usize) -> Term {
-    let Term::Let { value, body } = table else {
-        panic!("missing local constant in segment {segment} column {column}")
+// Check the repeated constructors and each original arm independently of
+// the compact encoder. Mixed inputs have two bindings in the retained and
+// comparison tables. The required anchor is still a singleton literal.
+fn expand_table(
+    table: &Term,
+    owner: &Term,
+    segment: usize,
+    column: usize,
+    missing: Maybe<usize>,
+) -> Term {
+    let mixed = missing.is_some();
+    let repeated: &[usize] = match column {
+        0 => &[1],
+        1 if mixed => &[0, 1],
+        1 => &[1],
+        2 => &[0],
+        3 | 4 if mixed => &[2, 3], // Gap, T0, T8, T9
+        3 | 4 => &[2],             // Gap, T0, T9
+        _ => panic!("unexpected table"),
     };
-    let mut restored = body.as_ref().clone();
+    let mut values = List::new();
+    let mut inner = table;
+    for _ in repeated {
+        let Term::Let { value, body } = inner else {
+            panic!("missing local constant in segment {segment} column {column}")
+        };
+        values.push(value.as_ref());
+        inner = body;
+    }
+    let mut restored = inner.clone();
     let Term::Induct {
         scrutinee,
         motive,
@@ -590,35 +586,39 @@ fn expand_table(table: &Term, owner: &Term, segment: usize, column: usize) -> Te
     let Term::Lam(domain, codomain) = motive.as_mut() else {
         panic!("unsupported table motive")
     };
-    assert_eq!(domain.as_ref(), &Term::var(column + 2));
+    assert_eq!(domain.as_ref(), &Term::var(column + 1 + repeated.len()));
     **domain = owner.clone();
-    let repeated = match column {
-        0 | 1 => 1, // Every owner is present and retained.
-        2 => 0,     // Only the first owner is required.
-        3 | 4 => 2, // Both comparison alphabets are Gap, T0, T9.
-        _ => panic!("unexpected table"),
-    };
     if column < 3 {
         assert_eq!(codomain.as_ref(), &finite::boolean());
     } else {
-        require_enum(codomain, 3);
+        require_enum(codomain, if mixed { 4 } else { 3 });
     }
-    assert_eq!(value.as_ref(), &tag(codomain, repeated));
-    assert_eq!(scrutinee.as_ref(), &Term::var(column + 1));
+    for (&value, &index) in values.iter().zip(repeated) {
+        assert_eq!(value, &tag(codomain, index));
+    }
+    assert_eq!(scrutinee.as_ref(), &Term::var(column + repeated.len()));
     **scrutinee = Term::var(column);
     assert_eq!(cases.len(), 64);
     for (slot, arm) in cases.iter_mut().enumerate() {
-        if column == 2 && segment == 0 && slot == 0 {
-            assert_eq!(arm, &tag(codomain, 1));
+        let id = 64 * segment + slot;
+        let expected = match column {
+            0 => 1,
+            1 => usize::from(!mixed || (id % 2 == 1 && Some(id) != missing)),
+            2 => usize::from(id == usize::from(mixed)),
+            3 | 4 => 2 + usize::from(mixed && id % 2 == 1),
+            _ => unreachable!(),
+        };
+        if let Some(index) = repeated.iter().position(|&v| v == expected) {
+            assert_eq!(arm, &Term::var(repeated.len() - 1 - index));
+            *arm = values[index].clone();
         } else {
-            assert_eq!(arm, &Term::var(0));
-            *arm = value.as_ref().clone();
+            assert_eq!(arm, &tag(codomain, expected));
         }
     }
     restored
 }
 
-fn expand_predicate(predicate: &Term, segment: usize) -> Term {
+fn expand_predicate(predicate: &Term, segment: usize, missing: Maybe<usize>) -> Term {
     let Term::Let { value: owner, body } = predicate else {
         panic!("missing shared owner type")
     };
@@ -650,10 +650,14 @@ fn expand_predicate(predicate: &Term, segment: usize) -> Term {
                 panic!("missing observation or decision comparison")
             };
             let bit = finite::boolean();
-            assert_eq!(cases.as_slice(), [tag(&bit, 0), tag(&bit, 0), tag(&bit, 1)]);
+            let target = if missing.is_some() { 3 } else { 2 };
+            assert_eq!(cases.len(), target + 1);
+            for (index, arm) in cases.iter().enumerate() {
+                assert_eq!(arm, &tag(&bit, usize::from(index == target)));
+            }
             scrutinee.as_mut()
         };
-        *table = expand_table(table, owner, segment, column);
+        *table = expand_table(table, owner, segment, column, missing);
         locals = body.as_mut();
     }
     restored
@@ -663,25 +667,26 @@ fn expand_predicate(predicate: &Term, segment: usize) -> Term {
 #[ignore = "requires VERUM_LEAN_REPLAY and the independently pinned source and native workers"]
 fn independent_lean_replays_compact_sums_for_768_and_1024_deciding_owners() {
     for segments in [12, 16] {
-        check_compact_sum(segments);
+        check_compact_sum(segments, false);
     }
 }
 
-fn check_compact_sum(segments: usize) {
+#[test]
+#[ignore = "requires VERUM_LEAN_REPLAY and the independently pinned source and native workers"]
+fn independent_lean_replays_compact_mixed_tail() {
+    for segments in [12, 16] {
+        check_compact_sum(segments, true);
+    }
+}
+
+fn check_compact_sum(segments: usize, mixed: bool) {
     let count = (segments * 64) as u64;
     let (lean, pair) = workers();
-    let event = Event {
-        field_only: false,
-        positions: [0].into_iter().collect(),
-        candidates: (0..count)
-            .map(|id| Candidate {
-                id,
-                output: [9].into_iter().collect(),
-            })
-            .collect(),
-        observation: Some([9].into_iter().collect()),
-        retained: (0..count).collect(),
-        decision: Some([9].into_iter().collect()),
+    let missing = mixed.then_some(count as usize - 1);
+    let event = if mixed {
+        mixed::missing_last(count)
+    } else {
+        fixture::owners(count)
     };
     let plan = event.plan().unwrap();
     assert_eq!(plan.bounds().len(), segments);
@@ -691,20 +696,43 @@ fn check_compact_sum(segments: usize) {
         let evidence = plan.evidence(&pair, ordinal).unwrap();
         let start = ordinal * 64;
         let range = start..start + 64;
+        let last = mixed && ordinal + 1 == segments;
+        let retained = if mixed {
+            start / 2..start / 2 + 32 - usize::from(last)
+        } else {
+            range.clone()
+        };
         assert_eq!(
             evidence.segment.bounds,
             Bounds {
                 ordinal,
                 slots: range.clone(),
-                candidates: range.clone(),
-                retained: range,
+                candidates: range,
+                retained,
                 first_id: Some(start as u64),
                 last_id: Some((start + 63) as u64),
             }
         );
-        assert_eq!(evidence.segment.counterexample, None);
+        assert_eq!(evidence.segment.counterexample, last.then_some(63));
         assert_eq!(evidence.native.outcome, ReplayOutcome::Accepted);
-        let original = evidence.report.judgment.expect("universal segment");
+        let original = if last {
+            assert_eq!(evidence.report.status, "rejected");
+            assert_eq!(
+                evidence.report.native.unwrap().outcome,
+                ReplayOutcome::Rejected
+            );
+            assert_eq!(evidence.report.diagnostic.unwrap().code, "type_mismatch");
+            let witness = evidence
+                .report
+                .counterexample
+                .expect("concrete false instance");
+            assert_eq!(witness.native.outcome, ReplayOutcome::Accepted);
+            assert_eq!(witness.arguments.len(), 1);
+            assert_eq!(witness.arguments[0].as_str(), "Owner[63]");
+            witness.judgment
+        } else {
+            evidence.report.judgment.expect("universal segment")
+        };
         assert_eq!(digest(&original), evidence.segment.judgment_sha256);
         assert_eq!(original.statement, original.certificate.claimed_type);
         originals.push(original);
@@ -715,12 +743,71 @@ fn check_compact_sum(segments: usize) {
         .compose(&pair, &manifest)
         .expect("compact global judgment");
     assert_eq!(result.checked().manifest(), &manifest);
-    assert_eq!(result.checked().verdict(), &Verdict::Valid);
     assert_eq!(result.native().outcome, ReplayOutcome::Accepted);
     assert!(result.native().worker.as_ref().unwrap().installed.is_some());
-    assert_eq!(result.shared_predicates(), originals.len());
     let j = result.judgment();
     let (dispatch, _, predicates) = dispatch_cases(j, &manifest);
+    for (i, predicate) in predicates.iter().enumerate() {
+        let restored = expand_predicate(predicate, i, missing);
+        if mixed && i + 1 == segments {
+            let Term::Lam(owner, _) = &restored else {
+                panic!("missing restored owner domain")
+            };
+            let call = Term::app(Term::var(0), tag(owner, 63));
+            let lhs = Term::Let {
+                value: Box::new(restored),
+                body: Box::new(call),
+            };
+            let bit = finite::boolean();
+            assert_eq!(
+                originals[i].statement,
+                Term::id_ty(bit.clone(), lhs, tag(&bit, 0))
+            );
+        } else {
+            assert_eq!(originals[i].statement, sum_claim(&restored, None, true));
+        }
+    }
+    if let Some(id) = missing {
+        let ordinal = segments - 1;
+        let witness = Some((ordinal, 63));
+        assert_eq!(
+            result.checked().verdict(),
+            &Verdict::Invalid {
+                ordinal,
+                local: 63,
+                id: Some(id as u64)
+            }
+        );
+        assert_eq!(j.certificate.term, originals[ordinal].certificate.term);
+        assert_eq!(j.statement, sum_claim(dispatch, witness, false));
+        // The preceding even owner is incompatible and correctly omitted.
+        // The last owner of the preceding segment is correctly retained.
+        let changes = [
+            ("opposite", sum_claim(dispatch, witness, true)),
+            (
+                "previous-owner",
+                sum_claim(dispatch, Some((ordinal, 62)), false),
+            ),
+            (
+                "previous-block",
+                sum_claim(dispatch, Some((ordinal - 1, 63)), false),
+            ),
+        ];
+        for (_, claim) in &changes {
+            let mut changed = j.clone();
+            changed.statement = claim.clone();
+            changed.certificate.claimed_type = claim.clone();
+            fixture::reject_native(&changed, "type_mismatch");
+        }
+        replay(&lean, &format!("owners-{count}/missing-last"), j, &changes);
+        eprintln!(
+            "owners-{count}/missing-last owner={id} judgment={} Lean accepted, 3 TypeMismatch",
+            digest(j)
+        );
+        return;
+    }
+    assert_eq!(result.checked().verdict(), &Verdict::Valid);
+    assert_eq!(result.shared_predicates(), originals.len());
     assert_eq!(j.statement, sum_claim(dispatch, None, true));
     let mut proof = &j.certificate.term;
     for (i, predicate) in predicates.iter().enumerate() {
@@ -728,8 +815,6 @@ fn check_compact_sum(segments: usize) {
             panic!("missing definition for segment {i}")
         };
         assert_eq!(value.as_ref(), predicate);
-        let restored = expand_predicate(predicate, i);
-        assert_eq!(originals[i].statement, sum_claim(&restored, None, true));
         proof = body;
     }
 
