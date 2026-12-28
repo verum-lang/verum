@@ -1233,6 +1233,7 @@ enum Nested {
     Alias,
     ChangeReceiver,
     Replace,
+    Scope { replace: bool, alias: bool },
 }
 
 // A second sum is constructed before the unary operation. The outer shell
@@ -1308,7 +1309,44 @@ fn nested_loop(method: &str, case: Nested) -> VbcModule {
         method_id: module.intern_string(method).0,
         args: RegRange::default(),
     });
-    if case == Nested::Replace {
+    if let Nested::Scope { replace, alias } = case {
+        // Exiting a scope after an ordinary replacement should retire the
+        // earlier result even if the next call revokes deferred grants.
+        // A copy to an unrelated register still pins the first shell.
+        ops.extend([
+            I::TryBegin { handler_offset: 5 },
+            if alias {
+                I::Mov {
+                    dst: Reg(3),
+                    src: Reg(2),
+                }
+            } else {
+                I::Nop
+            },
+            if replace {
+                I::Mov {
+                    dst: Reg(2),
+                    src: Reg(0),
+                }
+            } else {
+                I::Nop
+            },
+            I::TryEnd,
+            I::Jmp { offset: 2 },
+            I::RethrowException,
+            I::CallM {
+                dst: Reg(4),
+                receiver: Reg(5),
+                method_id: module.intern_string("to_int").0,
+                args: RegRange::default(),
+            },
+            I::GetVariantData {
+                dst: Reg(4),
+                variant: if alias { Reg(3) } else { Reg(2) },
+                field: 0,
+            },
+        ]);
+    } else if case == Nested::Replace {
         // Plain assignment, no new IsVar/projection ticket for this slot.
         ops.push(I::Mov {
             dst: Reg(2),
@@ -1401,6 +1439,20 @@ fn a_cached_numeric_selection_cannot_authorize_a_later_bool_receiver() {
     // The first Int.to_int discharges its guard. Bool.to_int also returns
     // normally, but revokes the second receipt before the frame departs.
     check_nested("to_int", Nested::ChangeReceiver, 0, 50, 5, 1);
+}
+
+#[test]
+fn scope_exit_witnesses_replacement_before_an_unrelated_opaque_dispatch() {
+    for (replace, alias, frees) in [(true, false, 1), (true, true, 0), (false, false, 0)] {
+        check_nested(
+            "count_ones",
+            Nested::Scope { replace, alias },
+            73,
+            30,
+            3,
+            frees,
+        );
+    }
 }
 
 #[test]

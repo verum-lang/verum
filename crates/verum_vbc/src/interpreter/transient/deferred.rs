@@ -178,24 +178,36 @@ impl Deferred {
                 break;
             }
             let (ticket, slot) = entry.pending;
-            if !ticket
-                .methods
-                .after_try
-                .is_some_and(|end| u32::from(end.get()) == pc)
-            {
+            let exact_arm = ticket.methods.after_try;
+            if exact_arm.is_some_and(|end| u32::from(end.get()) != pc) {
                 continue;
             }
+            let checked = Self::checked(state, ticket) == Some(slot);
+            let matches = checked && {
+                let current = state.get_reg(ticket.result);
+                if exact_arm.is_some() {
+                    if ticket.methods.replaced_with_unit {
+                        current.is_unit()
+                    } else {
+                        current.to_bits() == ticket.bits
+                    }
+                } else {
+                    // The ordinary deferred proof excludes every observation
+                    // until definite overwrite, including exception handlers.
+                    // The replacement need not produce a ticket of its own
+                    // (e.g. an iterator's empty result). Scope exit can witness
+                    // overwrite before unrelated user cleanup revokes grants.
+                    ticket.methods.skip_edge.is_none() && current.to_bits() != ticket.bits
+                }
+            };
+            // The conditional arm consumes its permission here even on a
+            // failed check. A still-live ordinary value awaits a later exit.
+            if !matches && exact_arm.is_none() {
+                continue;
+            }
+            let active = &mut state.transient.local_lists.deferred;
             active.entries.remove(i);
             active.depth = active.entries.last().map_or(0, |item| item.depth);
-            if Self::checked(state, ticket) != Some(slot) {
-                continue;
-            }
-            let current = state.get_reg(ticket.result);
-            let matches = if ticket.methods.replaced_with_unit {
-                current.is_unit()
-            } else {
-                current.to_bits() == ticket.bits
-            };
             if matches {
                 super::release(state, ticket, Value::from_bits(ticket.bits));
             }
