@@ -3894,7 +3894,17 @@ fn lower_instruction_impl<'ctx>(
             Ok(())
         }
 
-        Instruction::Call { dst, func_id, args } => lower_call(ctx, *dst, *func_id, args),
+        Instruction::Call { dst, func_id, args } => {
+            if !ctx.array_storage.copy_slots.is_empty() {
+                let pc = ctx.current_vbc_instr_idx();
+                for reg in args.iter() {
+                    if ctx.array_storage.copy_slots.contains(&(pc, reg)) {
+                        observe_call_input(ctx, reg);
+                    }
+                }
+            }
+            lower_call(ctx, *dst, *func_id, args)
+        }
 
         Instruction::TailCall { func_id, args } => {
             let vbc_mod = ctx.vbc_module().or_internal("TailCall requires VBC module for function resolution")?;
@@ -15268,6 +15278,18 @@ fn missing_method_specialization(
     ))
 }
 
+/// Capture the entry cell before a call can write its result back to
+/// the same register. Native call verification checks the final uses.
+fn observe_call_input<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, register: Reg) {
+    if let Some(slot) = ctx.get_alloca_ptr(register.0) {
+        use verum_llvm::values::BasicValue as _;
+        ctx.record_reference_site_at(
+            super::native_call::ReferenceSiteKind::CallInputSlot(register.0),
+            slot.as_instruction_value(),
+        );
+    }
+}
+
 fn lower_call_method<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     dst: Reg,
@@ -15278,15 +15300,10 @@ fn lower_call_method<'ctx>(
     // A later local List loan can be discovered only after native calls
     // have been selected. Capture the cell now, before dispatch can write
     // the result back to the same register. This emits no IR.
-    if (ctx.array_storage.has_byte_lists || ctx.array_storage.has_projection_slots
-        || !ctx.array_storage.copy_reads.is_empty())
-        && let Some(slot) = ctx.get_alloca_ptr(receiver.0)
+    if ctx.array_storage.has_byte_lists || ctx.array_storage.has_projection_slots
+        || !ctx.array_storage.copy_reads.is_empty()
     {
-        use verum_llvm::values::BasicValue as _;
-        ctx.record_reference_site_at(
-            super::native_call::ReferenceSiteKind::MethodReceiverSlot(receiver.0),
-            slot.as_instruction_value(),
-        );
+        observe_call_input(ctx, receiver);
     }
     // #24 CALLM-WITNESS-CONSUME-1: consume the staged generic-call
     // witness EXACTLY once per CallM.  VBC emits `SetCallWitness` only

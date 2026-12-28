@@ -9,14 +9,13 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         &mut self,
         function: FunctionValue<'ctx>,
         reads: Set<Read>,
-        mut receivers: Set<(usize, verum_vbc::Reg)>,
+        call_slots: Set<(usize, verum_vbc::Reg)>,
         projections: Map<usize, (verum_vbc::Reg, verum_vbc::FunctionId)>,
     ) {
-        if !reads.is_empty() || !receivers.is_empty() || !projections.is_empty() {
-            receivers.extend(reads.iter().filter_map(|read| read.receiver));
+        if !reads.is_empty() || !call_slots.is_empty() || !projections.is_empty() {
             let name: Text = function.get_name().to_string_lossy().as_ref().into();
             self.byte_copies
-                .push((name, self.next_instance, reads, receivers, projections));
+                .push((name, self.next_instance, reads, call_slots, projections));
         }
     }
 
@@ -35,7 +34,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
             .map(|body| (body.instance, body))
             .collect();
         let mut remaining = 262_144usize;
-        for (name, instance, uses, receivers, projections) in &self.byte_copies {
+        for (name, instance, uses, call_slots, projections) in &self.byte_copies {
             // A projection can name a wrapper. Every direct edge must
             // still return the exact call word after runtime selection and
             // reference adaptation. A missing or ambiguous edge is opaque.
@@ -70,7 +69,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     }
                     if let Some((site, reg)) = proof.receiver {
                         let live = sites.get(id).ok_or_else(fail)?;
-                        Self::private_receiver_slot(target.function, live, site, reg, &mut remaining)
+                        Self::private_call_slot(target.function, live, site, reg, &mut remaining)
                             .map_err(|_| fail())?;
                     }
                     let Some(next) = proof.edge else { break };
@@ -78,7 +77,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     required = next;
                 }
             }
-            for &(pc, register) in receivers {
+            for &(pc, register) in call_slots {
                 let fail = |why: &str| {
                     LlvmLoweringError::UnprovenArrayStorage(
                     format!("{name} at VBC instruction {pc}: reused byte-array slot r{} is not private ({why})", register.0).into()
@@ -92,7 +91,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 let live = sites
                     .get(instance)
                     .ok_or_else(|| fail("missing observations"))?;
-                Self::private_receiver_slot(caller.function, live, pc, register, &mut remaining)
+                Self::private_call_slot(caller.function, live, pc, register, &mut remaining)
                     .map_err(fail)?;
             }
             for read in uses {

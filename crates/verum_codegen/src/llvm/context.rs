@@ -3406,7 +3406,19 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         self.array_storage.check_parameters_in(self.vbc_module(), parameters, || report.describe(body, inputs))
             .map_err(|error| self.array_storage_error(error, None))?;
         self.array_storage.preflight_allocations(flow, body)
-            .map_err(|(pc, error)| self.array_storage_error(error, Some(pc)))
+            .map_err(|(pc, error)| {
+                // Preserve the producer PC and distinguish it from the later
+                // operand that required the storage proof. Render only on failure.
+                let error = match error {
+                    LlvmLoweringError::UnprovenArrayStorage(reason) => {
+                        LlvmLoweringError::UnprovenArrayStorage(
+                            format!("{reason}{}", report.describe(body, inputs)).into(),
+                        )
+                    }
+                    other => other,
+                };
+                self.array_storage_error(error, Some(pc))
+            })
     }
 
     pub(in crate::llvm) fn array_returns(&self) -> &super::array_storage::ArrayReturns<'ctx> {
@@ -4130,6 +4142,16 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                     .unwrap_or(BasicTypeEnum::IntType(i64_ty));
                 match existing_ty {
                     BasicTypeEnum::PointerType(_ptr_ty) => {
+                        // The alloca observation must cover the entire
+                        // lifetime of a reused call slot. Do not let the
+                        // pointer-to-word repair below split that proof.
+                        if self.array_storage.copy_slots.iter().any(|(_, slot)| slot.0 == reg) {
+                            self.register_write_error = Some(LlvmLoweringError::UnprovenArrayStorage(
+                                format!("{} at VBC instruction {}: replacement of checked call slot r{reg}",
+                                    self.function_name(), self.current_vbc_instr_idx()).into(),
+                            ));
+                            return;
+                        }
                         // The register previously held a POINTER (a variant /
                         // heap object / list / text) but is now being reused
                         // for a genuine i64 SCALAR — e.g. an `Int` return

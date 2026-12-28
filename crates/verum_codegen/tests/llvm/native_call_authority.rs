@@ -1077,10 +1077,10 @@ fn prior_receiver_requires_a_unique_private_live_register_cell() {
     builder.build_store(slot, value).unwrap();
     let site = ReferenceSite {
         instruction: 4,
-        kind: ReferenceSiteKind::MethodReceiverSlot(3),
+        kind: ReferenceSiteKind::CallInputSlot(3),
         anchor: slot.as_instruction_value(),
     };
-    let prove = NativeCallAuthority::private_receiver_slot;
+    let prove = NativeCallAuthority::private_call_slot;
     let sites = std::slice::from_ref(&site);
     assert!(prove(f, sites, 4, Reg(3), &mut 64).is_ok());
     assert!(prove(f, sites, 4, Reg(3), &mut 1).is_err());

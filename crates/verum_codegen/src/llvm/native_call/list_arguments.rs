@@ -363,11 +363,11 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         }
     }
 
-    /// A method may retain the old *value* without gaining access to
+    /// A callee may retain the old *value* without gaining access to
     /// future contents of its register. Validate the physical cell after
     /// argument adaptations. A direct load/store is the only use that
     /// cannot expose the cell's address. Never follow a stale anchor.
-    pub(in crate::llvm) fn private_receiver_slot(
+    pub(in crate::llvm) fn private_call_slot(
         function: FunctionValue<'ctx>,
         sites: &[ReferenceSite<'ctx>],
         pc: usize,
@@ -376,22 +376,22 @@ impl<'ctx> NativeCallAuthority<'ctx> {
     ) -> Result<(), &'static str> {
         use verum_llvm::values::{AnyValueEnum, BasicValue, BasicValueEnum, InstructionOpcode as Op};
         let mut charge = |n| {
-            *budget = budget.checked_sub(n).ok_or("receiver observation limit")?;
+            *budget = budget.checked_sub(n).ok_or("call input observation limit")?;
             Ok::<_, &'static str>(())
         };
         charge(sites.len())?;
         let mut matches = sites.iter().filter(|site| {
-            site.instruction == pc && site.kind == ReferenceSiteKind::MethodReceiverSlot(register.0)
+            site.instruction == pc && site.kind == ReferenceSiteKind::CallInputSlot(register.0)
         });
-        let anchor = matches.next().and_then(|site| site.anchor).ok_or("missing receiver slot")?;
+        let anchor = matches.next().and_then(|site| site.anchor).ok_or("missing call input slot")?;
         if matches.next().is_some() {
-            return Err("ambiguous receiver slot");
+            return Err("ambiguous call input slot");
         }
         let entry = function.get_first_basic_block().ok_or("missing entry")?;
         let mut instructions = entry.get_instructions();
         let slot = loop {
             charge(1)?;
-            let inst = instructions.next().ok_or("stale receiver slot")?;
+            let inst = instructions.next().ok_or("stale call input slot")?;
             if inst.as_value_ref() == anchor.as_value_ref() {
                 break inst;
             }
@@ -407,10 +407,10 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 AnyValueEnum::InstructionValue(inst) => inst,
                 value => BasicValueEnum::try_from(value).ok()
                     .and_then(|value| value.as_instruction_value())
-                    .ok_or("unknown receiver slot use")?,
+                    .ok_or("unknown call input slot use")?,
             };
             if user.get_parent().and_then(|block| block.get_parent()) != Some(function) {
-                return Err("foreign receiver slot use");
+                return Err("foreign call input slot use");
             }
             let operand = |index| user.get_operand(index).and_then(|op| op.value())
                 .map(|value| value.as_value_ref());
@@ -420,11 +420,11 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                     && operand(0) == address => read = true,
                 Op::Store if user.get_volatile().ok() == Some(false)
                     && operand(1) == address && operand(0).is_some() && operand(0) != address => written = true,
-                _ => return Err("receiver slot address exposed"),
+                _ => return Err("call input slot address exposed"),
             }
             usage = u.get_next_use();
         }
-        (read && written).then_some(()).ok_or("incomplete receiver slot")
+        (read && written).then_some(()).ok_or("incomplete call input slot")
     }
 
     pub(in crate::llvm) fn verify_list_uses(
@@ -600,7 +600,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                                 return Err(fail("wrong prior receiver"));
                             }
                             let recorded = sites.get(&id).ok_or_else(|| fail("missing body"))?;
-                            Self::private_receiver_slot(
+                            Self::private_call_slot(
                                 body.function, recorded, pc, reg, &mut observation_budget,
                             ).map_err(fail)?;
                             continue;

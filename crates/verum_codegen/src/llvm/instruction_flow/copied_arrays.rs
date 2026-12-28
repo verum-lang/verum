@@ -25,9 +25,15 @@ pub(in crate::llvm) struct Read {
     pub dst: Reg,
     pub copy: ByteCopy,
     pub projection: Maybe<(usize, Reg)>,
-    /// A slot reused from a method receiver must remain a private alloca
-    /// after all call adaptations. The actual allocation is checked once.
-    pub receiver: Maybe<(usize, Reg)>,
+}
+
+/// Copies still require proof about their selected native call and payload.
+/// Each reused input register additionally needs one physical slot check,
+/// covering *all* uses of its address in the final caller, across every path.
+pub(in crate::llvm) struct CopyInputs {
+    pub inputs: ContainerInputs,
+    pub reads: Set<Read>,
+    pub call_slots: Set<(usize, Reg)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,13 +77,12 @@ impl State {
                 dst,
                 copy,
                 projection: None,
-                receiver: None,
             },
             aliases,
         }
     }
 
-    fn step(&mut self, pc: usize, body: &[I], incoming: &[u8], slots: &Slots<'_>) -> Maybe<()> {
+    fn step(&mut self, pc: usize, body: &[I], incoming: &[u8], slots: &mut Slots<'_>) -> Maybe<()> {
         let op = &body[pc];
         let tracked = |reg: &Reg| self.aliases.contains_key(reg);
         let mut issued = None;
@@ -168,13 +173,11 @@ impl State {
                 if let I::DropTyped { type_ref, .. } = op {
                     slots.record_shell_only(type_ref)?;
                 }
+                // The obligation set is monotone across all reachable
+                // paths. Rebinding a register cannot revoke an address.
                 for reg in self.aliases.keys() {
-                    if let Some(&site) = slots.receivers.get(reg) {
-                        let cell = (site, *reg);
-                        if self.read.receiver.is_some_and(|old| old != cell) {
-                            return None;
-                        }
-                        self.read.receiver = Some(cell);
+                    if let Some(&site) = slots.call_inputs.get(reg) {
+                        slots.required.insert((site, *reg));
                     }
                 }
                 match roles.assignment {
@@ -202,7 +205,8 @@ impl State {
 #[derive(Default)]
 struct Slots<'module> {
     module: Maybe<&'module VbcModule>,
-    receivers: Map<Reg, usize>,
+    call_inputs: Map<Reg, usize>,
+    required: Set<(usize, Reg)>,
     exposed: Set<Reg>,
 }
 
@@ -224,11 +228,24 @@ impl<'module> Slots<'module> {
             .then_some(())
     }
 
-    fn of(body: &[I], module: Maybe<&'module VbcModule>) -> Maybe<Self> {
+    fn of(flow: &InstructionFlow, body: &[I], module: Maybe<&'module VbcModule>) -> Maybe<Self> {
         let mut slots = Self { module, ..Self::default() };
         for (pc, op) in body.iter().enumerate() {
-            if let I::CallM { receiver, args, .. } = op {
-                slots.receivers.entry(*receiver).or_insert(pc);
+            // The emitter skips unreachable instructions. They cannot
+            // provide an anchor for a later use of the same register.
+            if !*flow.reachable.get(pc)? {
+                continue;
+            }
+            if let I::Call { args, .. } = op {
+                // A direct argument, like a method receiver, may pass
+                // only its value. Require the emitted alloca proof. A
+                // call consuming the live alias still fails in step().
+                args.start.0.checked_add(u16::from(args.count.saturating_sub(1)))?;
+                for reg in args.iter() {
+                    slots.call_inputs.entry(reg).or_insert(pc);
+                }
+            } else if let I::CallM { receiver, args, .. } = op {
+                slots.call_inputs.entry(*receiver).or_insert(pc);
                 // A receiver also appearing in the argument range is exposed.
                 args.start
                     .0
@@ -250,7 +267,7 @@ impl InstructionFlow {
         body: &[I],
         module: Maybe<&VbcModule>,
         selected: impl Fn(u32, u8) -> Maybe<SelectedContainer>,
-    ) -> Result<Maybe<(ContainerInputs, Set<Read>)>> {
+    ) -> Result<Maybe<CopyInputs>> {
         if body.len() > 4096 || !body.iter().any(|op| matches!(op, I::GetE { .. })) {
             return Ok(None);
         }
@@ -268,7 +285,7 @@ impl InstructionFlow {
         if copies.is_empty() {
             return Ok(None);
         }
-        let Some(slots) = Slots::of(body, module) else {
+        let Some(mut slots) = Slots::of(self, body, module) else {
             return Ok(None);
         };
         let mut incoming = List::new();
@@ -296,7 +313,7 @@ impl InstructionFlow {
                     }
                     let access = matches!(op, I::GetE { .. } | I::SetE { .. } | I::Len { .. });
                     if let Some(active) = state.as_mut()
-                        && active.step(pc, body, &incoming, &slots).is_some()
+                        && active.step(pc, body, &incoming, &mut slots).is_some()
                     {
                         if let I::GetE { arr, .. } = op {
                             inputs.insert(pc, (*arr, Some(active.read.copy.fact())));
@@ -318,6 +335,10 @@ impl InstructionFlow {
                 false
             },
         )?;
-        Ok((proven && !reads.is_empty()).then_some((inputs, reads)))
+        Ok((proven && !reads.is_empty()).then_some(CopyInputs {
+            inputs,
+            reads,
+            call_slots: slots.required,
+        }))
     }
 }

@@ -1861,11 +1861,84 @@ fn shared_byte_copy_has_one_borrowed_input_and_one_owned_result() {
     }
 }
 
+fn inspect_copied_bytes(
+    body: &[verum_vbc::Instruction],
+) -> Maybe<crate::llvm::vbc_lowering::instruction_flow::copied_arrays::CopyInputs> {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::FunctionId;
+    let module = VbcModule::new("copy_joins".into());
+    let flow = InstructionFlow::build(&module, body).unwrap();
+    flow.copied_byte_inputs(body, Some(&module), |id, argc| {
+        (id < 2 && argc == 1).then_some(SelectedContainer::ByteCopy(byte_copies::ByteCopy {
+            target: FunctionId(id),
+            count: 4,
+            source: byte_copies::CopySource::Shared,
+            source_pc: 1,
+            guarded: false,
+            raw: Reg(1),
+            output: Reg(2),
+            variant: None,
+        }))
+    })
+    .unwrap()
+}
+
+#[test]
+fn reused_call_arguments_require_their_own_physical_cell_proofs() {
+    use verum_vbc::{Instruction as I, instruction::RegRange};
+    let call = |func_id, dst, input| I::Call {
+        func_id,
+        dst: Reg(dst),
+        args: RegRange::new(Reg(input), 1),
+    };
+    // The direct call reuses its argument as its output. The subsequent
+    // copy and alias reuse both input slots across an independent allocation.
+    let mut body = [
+        call(2, 1, 1),
+        call(0, 1, 0),
+        I::Mov { dst: Reg(5), src: Reg(1) },
+        I::New { dst: Reg(6), type_id: 3, field_count: 1 },
+        I::GetE { dst: Reg(3), arr: Reg(5), idx: Reg(4) },
+        I::LoadI { dst: Reg(5), value: 1 },
+        call(2, 5, 5),
+        I::Ret { value: Reg(3) },
+    ];
+    let proof = inspect_copied_bytes(&body).expect("conditional on both private slots");
+    assert_eq!(proof.call_slots.len(), 2);
+    assert!(proof.call_slots.contains(&(0, Reg(1))));
+    assert!(proof.call_slots.contains(&(6, Reg(5))));
+    assert_eq!(proof.inputs[&4].0, Reg(5));
+    let mut prefixed = verum_common::List::from_iter([I::Jmp { offset: 2 }, call(2, 1, 1)]);
+    prefixed.extend(body.iter().cloned());
+    let proof = inspect_copied_bytes(&prefixed).expect("only emitted calls have anchors");
+    assert_eq!(proof.call_slots.len(), 2);
+    assert!(proof.call_slots.contains(&(2, Reg(1))));
+    assert!(proof.call_slots.contains(&(8, Reg(5))));
+    // A later method use of the same cell is covered by the all-uses
+    // check at the first live site. It cannot supersede that anchor.
+    prefixed.push(I::Ret { value: Reg(3) });
+    prefixed[9] = I::CallM {
+        dst: Reg(6),
+        receiver: Reg(1),
+        method_id: 0,
+        args: RegRange::new(Reg(0), 0),
+    };
+    let proof = inspect_copied_bytes(&prefixed).expect("reuse of a single cell");
+    assert_eq!(proof.call_slots.len(), 2);
+    assert!(proof.call_slots.contains(&(2, Reg(1))));
+    // A private cell does not authorize passing the live value itself.
+    for input in [1, 5] {
+        body[3] = call(2, 6, input);
+        assert!(inspect_copied_bytes(&body).is_none());
+    }
+    body[3] = I::New { dst: Reg(6), type_id: 3, field_count: 1 };
+    body[0] = I::RefMut { dst: Reg(7), src: Reg(1) };
+    assert!(inspect_copied_bytes(&body).is_none(), "a prior explicit address survives overwrite");
+}
+
 #[test]
 fn copied_byte_inputs_do_not_merge_equal_layouts_from_distinct_owners() {
-    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
-    use verum_vbc::{FunctionId, Instruction as I, instruction::RegRange};
-    let module = VbcModule::new("copy_joins".into());
+    use verum_vbc::{Instruction as I, instruction::RegRange};
     let call = |func_id| I::Call {
         func_id,
         dst: Reg(1),
@@ -1874,22 +1947,7 @@ fn copied_byte_inputs_do_not_merge_equal_layouts_from_distinct_owners() {
             count: 1,
         },
     };
-    let inspect = |body: &[I]| {
-        let flow = InstructionFlow::build(&module, body).unwrap();
-        flow.copied_byte_inputs(body, Some(&module), |id, argc| {
-            (id < 2 && argc == 1).then_some(SelectedContainer::ByteCopy(byte_copies::ByteCopy {
-                target: FunctionId(id),
-                count: 4,
-                source: byte_copies::CopySource::Shared,
-                source_pc: 1,
-                guarded: false,
-                raw: Reg(1),
-                output: Reg(2),
-                variant: None,
-            }))
-        })
-        .unwrap()
-    };
+    let inspect = inspect_copied_bytes;
     let mut body = [
         call(0),
         I::Mov {
@@ -1908,7 +1966,9 @@ fn copied_byte_inputs_do_not_merge_equal_layouts_from_distinct_owners() {
         },
         I::Ret { value: Reg(3) },
     ];
-    let (inputs, reads) = inspect(&body).expect("same owner on both paths");
+    let accepted = inspect(&body).expect("same owner on both paths");
+    assert!(accepted.call_slots.is_empty());
+    let (inputs, reads) = (accepted.inputs, accepted.reads);
     assert_eq!(reads.len(), 1);
     assert_eq!(
         inputs[&4],

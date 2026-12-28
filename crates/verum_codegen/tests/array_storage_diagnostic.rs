@@ -237,6 +237,11 @@ fn incompatible_storage_at_a_join_names_the_active_producer_instruction() {
             detail.starts_with(&format!("choose at VBC instruction {index}: {reason}")),
             "{detail}"
         );
+        if reason.starts_with("NewByteArray") {
+            let access = body.iter().position(|op| matches!(op, Instruction::GetE { .. })).unwrap();
+            assert!(detail.contains("GetE r"), "{detail}");
+            assert!(detail.contains(&format!("at VBC ordinal {access}")), "{detail}");
+        }
         assert_eq!(detail.matches("at VBC instruction").count(), 1);
     }
 }

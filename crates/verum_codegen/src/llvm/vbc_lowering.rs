@@ -3223,7 +3223,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 vbc_module, declaration, &vbc_func.instructions, &flow, &mut field_inputs,
             )
         ).unwrap_or_default();
-        let (mut packed_projections, projection_slots) =
+        let (mut packed_projections, mut projection_slots) =
             flow.packed_projections(&vbc_func.instructions, &field_inputs)?;
         // The two maps describe disjoint instructions: CloneTyped and RefSlice.
         packed_projections.extend(field_inputs);
@@ -5308,6 +5308,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             llvm_fn,
             std::mem::take(&mut ctx.array_storage.verified_reader_calls),
         );
+        projection_slots.extend(ctx.array_storage.copy_slots.drain());
         self.native_calls.require_byte_copies(
             llvm_fn, std::mem::take(&mut ctx.array_storage.copy_reads), projection_slots,
             std::mem::take(&mut ctx.array_storage.projection_calls),

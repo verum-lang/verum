@@ -134,8 +134,8 @@ pub(crate) enum ReferenceSiteKind {
     /// Emitted only after allocating and copying the actual packed bytes.
     OwnedByteCopy(super::array_storage::byte_copies::ByteCopy),
     ListSlotAppend(u16, bool),
-    /// Actual register cell before method dispatch, independent of its selector.
-    MethodReceiverSlot(u16),
+    /// Actual register cell before direct or method call adaptation.
+    CallInputSlot(u16),
     /// A physical call to declaration-selected Drop glue with the checked
     /// byte List object. This consumes the owner, never a borrowed slot.
     OwnedByteListDrop { owner: verum_vbc::TypeId, target: verum_vbc::FunctionId },

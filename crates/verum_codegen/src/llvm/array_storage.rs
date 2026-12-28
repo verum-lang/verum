@@ -107,7 +107,7 @@ fn generic_container(instruction: &Instruction) -> Maybe<Reg> {
     }
 }
 
-/// A parameter can block admission because of an unrelated, unproved
+/// A parameter or a local allocation can block admission because of an unrelated, unproved
 /// local access. These are decoded ordinals, never active execution PCs.
 /// Keep this temporary witness off the persistent FunctionContext.
 #[derive(Default)]
@@ -117,7 +117,7 @@ pub(super) struct AccessReport {
 }
 
 impl AccessReport {
-    pub(super) fn describe(self, body: &[Instruction], inputs: &ContainerInputs) -> verum_common::Text {
+    pub(super) fn describe(&self, body: &[Instruction], inputs: &ContainerInputs) -> verum_common::Text {
         let site = |pc: usize| {
             let Some((op, register)) = body.get(pc)
                 .and_then(|op| generic_container(op).map(|reg| (op, reg)))
@@ -565,6 +565,7 @@ pub(super) struct ArrayStorage {
     pub(super) has_copy_returns: bool,
     /// Index register and allocation extent at each private table access.
     pub(super) table_bounds: Map<usize, (Reg, u64)>,
+    pub(super) copy_slots: Set<(usize, Reg)>,
     pub(super) copy_reads: Set<super::vbc_lowering::instruction_flow::copied_arrays::Read>,
     pub(super) byte_views: Map<Reg, ByteView>,
     /// A sealed no-argument array result during the setup of its bounds.
@@ -728,10 +729,11 @@ impl ArrayStorage {
             self.has_generic_access = false;
         } else if self.has_generic_access && !self.straight_line
             && self.has_copy_returns
-            && let Some((proven, reads)) = flow.copied_byte_inputs(body, module, &selected)?
+            && let Some(proven) = flow.copied_byte_inputs(body, module, &selected)?
         {
-            inputs.extend(proven);
-            self.copy_reads = reads;
+            inputs.extend(proven.inputs);
+            self.copy_reads = proven.reads;
+            self.copy_slots = proven.call_slots;
             self.has_generic_access = false;
         } else if self.has_generic_access && !self.straight_line
             && let Some((proven, required)) = flow.byte_list_inputs(body)?
