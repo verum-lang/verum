@@ -26,7 +26,7 @@ fn project(tag: &str) -> (TempDir, PathBuf) {
     (temp, dir)
 }
 
-fn write_manifest(dir: &PathBuf, extra: &str) {
+fn write_manifest(dir: &Path, extra: &str) {
     let body = format!(
         "[cog]\nname = \"gate-test\"\nversion = \"0.1.0\"\n\n\
          [language]\nprofile = \"application\"\n\n\
@@ -52,10 +52,15 @@ fn stderr(out: &Output) -> String {
 }
 
 fn check_source(policy: &str, source: &str) -> Output {
-    let (_temp, dir) = project("source-policy");
-    write_manifest(&dir, policy);
-    let core = dir.join("core");
-    fs::create_dir(&core).unwrap();
+    let (temp, dir) = project("source-policy");
+    // A root-level script sees sibling modules. Its external standard library
+    // must not also appear as a submodule of the fixture's own cog.
+    check_policy_fixture(&dir, &temp.path().join("core"), policy, source)
+}
+
+fn check_policy_fixture(dir: &Path, core: &Path, policy: &str, source: &str) -> Output {
+    write_manifest(dir, policy);
+    fs::create_dir(core).unwrap();
     fs::write(core.join("mod.vr"), "module core; public module prelude {}").unwrap();
     let entry = dir.join("main.vr");
     fs::write(
@@ -63,7 +68,18 @@ fn check_source(policy: &str, source: &str) -> Output {
         format!("@no_implicit_prelude\nmodule app.main;\n{source}"),
     )
     .unwrap();
-    check_file(&entry, &dir, &core, &[])
+    check_file(&entry, dir, core, &[])
+}
+
+#[test]
+fn local_core_and_external_stdlib_cannot_claim_the_same_source() {
+    let (_temp, dir) = project("ambiguous-owner");
+    let out = check_policy_fixture(&dir, &dir.join("core"), "", "fn main() {}");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        stderr(&out).contains("conflicting source snapshots or owners for gate_test.core"),
+        "{out:?}"
+    );
 }
 
 fn check_file(entry: &Path, cwd: &Path, core: &Path, overrides: &[&str]) -> Output {
