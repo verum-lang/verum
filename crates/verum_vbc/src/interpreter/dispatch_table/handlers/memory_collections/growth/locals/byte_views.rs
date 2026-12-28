@@ -1,5 +1,5 @@
-//! A ticket owns only a fresh descriptor and (for an inline string) its
-//! private copy. It never owns the source Text, borrowed or sliced storage.
+//! A ticket owns one fresh descriptor, including its optional inline bytes.
+//! It never owns the source Text, borrowed or sliced storage.
 //! Issuance, errors and scalar execution remain on the ordinary VM path.
 
 use super::super::super::direct_record;
@@ -17,7 +17,7 @@ const MAX_PLANS: usize = 64;
 struct Issue {
     pc: u16,
     descriptor: Allocation,
-    copy: Maybe<Allocation>,
+    bytes: usize,
     ptr: usize,
     len: u64,
 }
@@ -61,7 +61,6 @@ impl Locals {
         state: &mut InterpreterState,
         dst: Reg,
         descriptor: &Object,
-        copy: Maybe<&Object>,
     ) {
         // A negative verdict is as stable as a positive one for the life
         // of this admitted image. Do not move the ownership ledger or
@@ -73,7 +72,7 @@ impl Locals {
             return;
         };
         let mut views = std::mem::take(&mut state.transient.local_lists.views);
-        if views.issue(state, index, dst, descriptor, copy).is_none() {
+        if views.issue(state, index, dst, descriptor).is_none() {
             views.interrupt();
         }
         state.transient.local_lists.views = views;
@@ -175,7 +174,6 @@ impl Views {
         index: usize,
         dst: Reg,
         descriptor: &Object,
-        copy: Maybe<&Object>,
     ) -> Maybe<()> {
         let frame = state.call_stack.current()?;
         let plan = self.plans[index].1.as_ref()?;
@@ -232,12 +230,12 @@ impl Views {
             }
             self.current.active = Some(key);
         }
-        // SAFETY: just issued by alloc_byte_slice with both words initialized.
+        // SAFETY: fresh BYTE_SLICE descriptor with both words initialized.
         let (ptr, len) = unsafe { heap::byte_slice_payload(descriptor.as_ptr().cast()) };
         self.current.issued.push(Issue {
             pc: u16::try_from(frame.pc).ok()?,
             descriptor: Allocation::issued(descriptor),
-            copy: copy.map(Allocation::issued),
+            bytes: descriptor.size() as usize,
             ptr: ptr.addr(),
             len,
         });
@@ -338,15 +336,12 @@ impl Views {
                 state.set_reg(reg, Value::unit());
             }
         }
-        for (descriptor, copy) in owners.into_iter().flatten().rev() {
+        for descriptor in owners.into_iter().flatten().rev() {
             // SAFETY: disjoint allocations issued by this frame, identities
             // checked above. All copies were confined and cleared. Nothing
             // can observe the storage between here and pop_frame.
             unsafe {
                 state.heap.free(descriptor);
-                if let Some(copy) = copy {
-                    state.heap.free(copy);
-                }
             }
         }
         Some(())
@@ -370,34 +365,32 @@ fn checked_frame(state: &InterpreterState, function: FunctionId) -> bool {
 }
 
 impl Issue {
-    fn validate(&self, state: &InterpreterState) -> Maybe<(Object, Maybe<Object>)> {
-        let checked = |allocation: &Allocation, kind, bytes| {
-            let data = (allocation.address as *mut u8).wrapping_add(OBJECT_HEADER_SIZE);
-            let object = allocation.live_bytes(state, data, bytes)?;
-            if object.type_id() != kind
-                || state.heap.has_projections(allocation.address)
-                || state.cbgr_mutable_ptrs.contains(&data.addr())
-            {
-                return None;
-            }
-            direct_record(state, Value::from_ptr(object.as_ptr()))?;
-            Some(object)
-        };
-        let descriptor = checked(&self.descriptor, TypeId::BYTE_SLICE, 16)?;
-        // SAFETY: exact live BYTE_SLICE allocation with both words present.
+    fn validate(&self, state: &InterpreterState) -> Maybe<Object> {
+        let base = self.descriptor.address;
+        let data = (base as *mut u8).wrapping_add(OBJECT_HEADER_SIZE);
+        let descriptor = self.descriptor.live_bytes(state, data, self.bytes)?;
+        if descriptor.type_id() != TypeId::BYTE_SLICE
+            || self.bytes < 16
+            || state.heap.has_projections(base)
+            || state.cbgr_mutable_ptrs.contains(&data.addr())
+        {
+            return None;
+        }
+        direct_record(state, Value::from_ptr(descriptor.as_ptr()))?;
+        // SAFETY: the exact allocation still contains the original two words.
         let (ptr, len) = unsafe { heap::byte_slice_payload(descriptor.as_ptr().cast()) };
         if (ptr.addr(), len) != (self.ptr, self.len) {
             return None;
         }
-        let copy = if let Some(allocation) = &self.copy {
-            let owner = checked(allocation, TypeId::U8, usize::try_from(len).ok()?)?;
-            if owner.data_ptr() != ptr {
-                return None;
-            }
-            Some(owner)
-        } else {
-            None
-        };
-        Some((descriptor, copy))
+        // An out-of-line view borrows external storage. Only an inline
+        // payload belongs to this object and must end exactly at its end.
+        if self.bytes > 16
+            && (ptr != data.wrapping_add(16)
+                || len != (self.bytes - 16) as u64
+                || state.cbgr_mutable_ptrs.contains(&ptr.addr()))
+        {
+            return None;
+        }
+        Some(descriptor)
     }
 }

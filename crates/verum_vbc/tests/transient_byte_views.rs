@@ -141,14 +141,16 @@ fn arg(vm: &mut Interpreter, text: &str) -> Value {
 
 #[test]
 fn simultaneous_loans_retire_only_their_own_storage() {
-    for (a, b, expected, allocations) in [
-        ("", "", 0, 2),
-        ("é\0", "é\0", 3, 2),
-        ("é\0", "éx", 2, 3),
-        ("éx", "éy", 2, 4),
-        ("a long text", "a short text", 2, 2),
-        ("abc", "abcdefgh", 3, 3),
+    for (a, b, expected) in [
+        ("", "", 0),
+        ("é\0", "é\0", 3),
+        ("é\0", "éx", 2),
+        ("éx", "éy", 2),
+        ("a long text", "a short text", 2),
+        ("abc", "abcdefgh", 3),
     ] {
+        // One descriptor per AsBytes, independent of source representation.
+        let allocations = 2;
         let mut ordinary = machine(&reader(), INT, false);
         let mut checked = machine(&reader(), INT, true);
         for count in [true, false] {
@@ -209,7 +211,7 @@ fn cancellation_at_the_poll_boundary_exposes_both_live_copies() {
         let pc = vm.state.pc();
         let aliases = [vm.state.get_reg(Reg(4)), vm.state.get_reg(Reg(6))];
         assert_ne!(aliases[0].to_bits(), aliases[1].to_bits());
-        assert_eq!(vm.state.heap.stats().total_allocs - before.total_allocs, 4);
+        assert_eq!(vm.state.heap.stats().total_allocs - before.total_allocs, 2);
         assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
         vm.state.config.cancel_flag = None;
         assert_eq!(
@@ -261,7 +263,7 @@ fn diagnostics_leave_allocations_observable() {
             .try_as_i64(),
         Some(2)
     );
-    assert_eq!(vm.state.heap.stats().total_allocs - before.total_allocs, 4);
+    assert_eq!(vm.state.heap.stats().total_allocs - before.total_allocs, 2);
     assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
 }
 
@@ -388,7 +390,7 @@ fn invalid_text_address_traps_before_reusing_a_view_destination() {
             assert_eq!(vm.state.get_reg(Reg(1)).bits(), invalid.bits());
             let earlier = vm.state.get_reg(Reg(3));
             assert_eq!(vm.state.read_text(earlier).as_deref(), Some("abc"));
-            assert_eq!(vm.state.heap.stats().total_allocs - before.total_allocs, 2);
+            assert_eq!(vm.state.heap.stats().total_allocs - before.total_allocs, 1);
             assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
         }
     }
@@ -425,7 +427,7 @@ fn incoming_register_aliases_and_untaken_observers_forbid_retirement() {
         vm.state.heap.stats().total_frees - before
     };
     let inert = Value::from_small_string("abc").unwrap();
-    assert_eq!(run(&code, inert), 2);
+    assert_eq!(run(&code, inert), 1);
     for mutable in [false, true] {
         for gen_id in [0, 2, 0x7ffe] {
             assert_eq!(run(&code, Value::cbgr_regref(3, gen_id, mutable)), 0);
@@ -543,7 +545,7 @@ fn boxed_integer_slow_path_and_drop_budget_use_the_original_handlers() {
             assert_eq!(answer.is_ok(), budget != 0);
             assert_eq!(
                 vm.state.heap.stats().total_frees - before,
-                if verified && budget != 0 { 2 } else { 0 }
+                if verified && budget != 0 { 1 } else { 0 }
             );
             (answer, vm.state.global_instruction_count, vm.state.pc())
         };
@@ -607,7 +609,7 @@ fn resumed_frame_cannot_trust_a_previously_computed_integer_index() {
         assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
         assert_eq!(
             vm.state.heap.stats().total_allocs - before.total_allocs,
-            if limit == 1 { 3 } else { 1 }
+            if limit == 1 { 2 } else { 1 }
         );
         // A later, fresh dispatch can once again rely on LoadI.
         assert_eq!(
@@ -616,7 +618,7 @@ fn resumed_frame_cannot_trust_a_previously_computed_integer_index() {
                 .try_as_i64(),
             Some(73)
         );
-        assert_eq!(vm.state.heap.stats().total_frees - before.total_frees, 2);
+        assert_eq!(vm.state.heap.stats().total_frees - before.total_frees, 1);
     }
 }
 
@@ -963,7 +965,7 @@ fn temporary_descriptor_can_cross_exact_length_readers() {
                     } else {
                         assert_eq!(out.to_bits(), source.to_bits())
                     }
-                    let allocated = if source.is_small_string() { 2 } else { 1 };
+                    let allocated = 1;
                     let after = vm.state.heap.stats();
                     assert_eq!(after.total_allocs - before.total_allocs, allocated);
                     assert_eq!(
@@ -1055,10 +1057,10 @@ fn nested_unrelated_producers_keep_separate_descriptors_and_inline_copies() {
             .unwrap();
         assert_eq!(out.try_as_i64(), Some(0xce));
         let stats = vm.state.heap.stats();
-        assert_eq!(stats.total_allocs - before.total_allocs, 4);
+        assert_eq!(stats.total_allocs - before.total_allocs, 2);
         assert_eq!(
             stats.total_frees - before.total_frees,
-            if turn == 0 { 2 } else { 4 }
+            if turn == 0 { 1 } else { 2 }
         );
     }
 }
@@ -1123,7 +1125,7 @@ fn suspending_a_nested_reader_exposes_both_owners() {
     ));
     let owners = [vm.state.registers.get(0, Reg(2)), vm.state.get_reg(Reg(1))];
     assert_ne!(owners[0].to_bits(), owners[1].to_bits());
-    assert_eq!(vm.state.heap.stats().total_allocs - before.total_allocs, 4);
+    assert_eq!(vm.state.heap.stats().total_allocs - before.total_allocs, 2);
     vm.state.config.cancel_flag = None;
     assert_eq!(
         dispatch_loop_table(&mut vm.state).unwrap().try_as_i64(),
@@ -1133,5 +1135,36 @@ fn suspending_a_nested_reader_exposes_both_owners() {
     for owner in owners {
         assert!(vm.state.heap.contains(owner.as_ptr()));
         assert_eq!(vm.state.read_text(owner).as_deref(), Some("Ω"));
+    }
+}
+
+#[test]
+fn inline_views_own_their_bytes_across_returns_and_register_reuse() {
+    let code = [text(TextSubOpcode::AsBytes, 2, 0), I::Ret { value: Reg(2) }];
+    for verified in [false, true] {
+        let mut vm = machine(&code, borrowed(), verified);
+        let mut views = List::new();
+        for sample in ["a", "é", "☃", "abcde", "abcdef"] {
+            let input = Value::from_small_string(sample).unwrap();
+            let before = vm.state.heap.stats().total_allocs;
+            let view = vm
+                .execute_function_with_args(FunctionId(0), &[input, input])
+                .unwrap();
+            assert_eq!(vm.state.heap.stats().total_allocs - before, 1);
+            views.push((sample, view));
+        }
+        for (sample, view) in views {
+            let (ptr, len) = value_as_byte_slice(&view).unwrap();
+            let payload = view
+                .as_ptr::<u8>()
+                .wrapping_add(std::mem::size_of::<verum_vbc::interpreter::ObjectHeader>());
+            assert_eq!(ptr, payload.wrapping_add(16));
+            assert_eq!(len as usize, sample.len());
+            assert_eq!(
+                vm.state.heap.get_object(payload).unwrap().size() as usize,
+                16 + sample.len()
+            );
+            assert_eq!(vm.state.read_text(view).as_deref(), Some(sample));
+        }
     }
 }

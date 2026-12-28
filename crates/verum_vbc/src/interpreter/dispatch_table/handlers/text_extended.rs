@@ -206,7 +206,6 @@ fn text_extended_body(
             // deref to reach the underlying Text value.
             let text_reg = read_reg(state)?;
             use super::super::super::heap;
-            use crate::types::TypeId;
 
             // A tracked &list[i] names a Value slot, whereas a borrow of
             // an object may already name the Text header. Never peel the
@@ -225,48 +224,35 @@ fn text_extended_body(
             // A normal successor always sees a freshly written BYTE_SLICE.
             // In particular, an invalid address must trap before publication,
             // never let an old value in dst masquerade as a view.
-            let mut owned_copy = None;
-            let (ptr, len) = if text.is_small_string() {
-                let ss = text.as_small_string();
-                let bytes = ss.as_bytes();
-                if bytes.is_empty() {
-                    (std::ptr::null_mut(), 0)
+            // Inline Text has no address that can outlive its register.
+            // Give the descriptor its bytes in the same stable allocation
+            // as a byte literal. Empty views keep the canonical sentinel.
+            let obj = if text.is_small_string() {
+                let inline = text.as_small_string();
+                if inline.as_bytes().is_empty() {
+                    state.heap.alloc_byte_slice(std::ptr::null_mut(), 0)?
                 } else {
-                    let obj = state.heap.alloc(TypeId::U8, bytes.len())?;
-                    let data_ptr = obj.data_ptr();
-                    // SAFETY: fresh, disjoint allocation of exactly bytes.len().
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data_ptr, bytes.len());
-                    }
-                    owned_copy = Some(obj);
-                    (data_ptr, bytes.len() as u64)
+                    state.heap.alloc_byte_literal(inline.as_bytes())?
                 }
-            } else if text.is_fat_ref() {
-                // A raw slice from slice_from_raw_parts.
-                let fr = text.as_fat_ref();
-                (fr.ptr(), fr.len())
-            } else if text.is_regular_ptr()
-                && state.heap.contains(text.as_ptr())
-                && let Some(view) = heap::value_as_byte_slice(&text)
-            {
-                view
             } else {
-                let storage = super::text_storage::TextStorage::checked(state, text)?;
-                (storage.data.cast_mut(), storage.len as u64)
+                let (ptr, len) = if text.is_fat_ref() {
+                    // A raw slice from slice_from_raw_parts.
+                    let fr = text.as_fat_ref();
+                    (fr.ptr(), fr.len())
+                } else if text.is_regular_ptr()
+                    && state.heap.contains(text.as_ptr())
+                    && let Some(view) = heap::value_as_byte_slice(&text)
+                {
+                    view
+                } else {
+                    let storage = super::text_storage::TextStorage::checked(state, text)?;
+                    (storage.data.cast_mut(), storage.len as u64)
+                };
+                state.heap.alloc_byte_slice(ptr, len)?
             };
-
-            // ARCH-P5: materialize the byte view as a BYTE_SLICE (528)
-            // heap object — `[ObjectHeader][ptr: i64][len: i64]`, raw
-            // slots, bit-identical to the Tier-1 AsBytes Pack — instead
-            // of a bare `FatRef { reserved = 1 }`.  This is the typed
-            // producer that retires the `len <= 1_000_000`
-            // FatRef-as-Text heuristic at every consumer.  Null/empty
-            // ptr is normalized to a static empty buffer inside
-            // `alloc_byte_slice` (never-null contract).
-            let obj = state.heap.alloc_byte_slice(ptr, len)?;
             state.record_allocation();
             state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
-            super::memory_collections::Locals::track_view(state, dst, &obj, owned_copy.as_ref());
+            super::memory_collections::Locals::track_view(state, dst, &obj);
         }
         None => {
             return Err(InterpreterError::InvalidBytecode {
