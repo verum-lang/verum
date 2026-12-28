@@ -21,8 +21,9 @@ The reference is GST revision
 `ec4632b6b9ffa040183ab80e29060126b60b0c4790ccc87db40d2cf51fef480b`.
 The two Lean files have identical bytes at
 `f149e5eedb4a606500a895b24fdf99e83b021effbc163e0962b5133447c02481`,
-`8181b98ee035aa449d89b62548a47250b2415b5aa02695fed0545ffca06fb6f3`
-and `6b3a4c5e4a47abb811f610df0f8553fd2024c2cc6127e52c95c949924bbfc6fc`.
+`8181b98ee035aa449d89b62548a47250b2415b5aa02695fed0545ffca06fb6f3`,
+`6b3a4c5e4a47abb811f610df0f8553fd2024c2cc6127e52c95c949924bbfc6fc`
+and `59916793f592bfe9b915abd9bbafc46db081269b8bb8827f2e07f3e05bed17a9`.
 
 | File in GST | SHA-256 |
 | --- | --- |
@@ -262,6 +263,37 @@ repeated parameters. The [head reducer](../../crates/verum_proof/src/proof_check
 charges for extra copies at substitution. Serialized size alone does
 not predict this cost. These examples leave open arbitrary list lengths,
 positions and output families.
+
+## When padded columns determine a complete output
+
+For an active decision [the planner](../../scripts/gst/reduction/src/lib.rs)
+uses a common width covering every candidate output and the proposed
+decision. At a missing coordinate it records a gap. For example, at width
+two the outputs `[7]` and `[7,0]` give `[7,gap]` and `[7,present(0)]`.
+They agree on the first column but cannot support the same full decision.
+
+[padded_iff](../../crates/verum_source_proof/tests/gst_padded/padded_iff.vr)
+proves the following equivalence for arbitrary lists of atoms.
+
+```text
+length(xs) ≤ width ∧ length(ys) ≤ width
+  → ((∀ i < width, coordinate(i,xs) = coordinate(i,ys)) ↔ xs = ys).
+```
+
+The proof first compares the two lists at every index in the left list
+and separately at every index in the right list. An empty list facing a
+nonempty one gives a gap against a present atom at zero. For two nonempty
+lists, injectivity of the presence constructor identifies the heads.
+The successor equation for lookup gives both comparisons on the tails.
+List induction now yields equality. The common bound implies both directed
+comparisons by transitivity. Equality implies agreement by substitution.
+
+The [test](../../crates/verum_source_proof/tests/gst_padded.rs) checks the
+full type and applies the proof to native lists. The local laws of length,
+order, presence and lookup stay explicit. The transfer to Lean removes
+the last column by changing `i + 1 ≤ width` to `i + 2 ≤ width`. Separate
+controls remove each bound, change the missing or present coordinate
+rules, skip a tail cell or compare different indices.
 
 ## Why a single required slot suffices
 
@@ -600,7 +632,7 @@ cargo build --locked -p verum_proof --features process --bin verum-proof
 export VERUM_NATIVE_WORKER="$CARGO_TARGET_DIR/debug/verum-proof"
 cargo test --locked -p verum_source_proof --test gst_quick --test gst_anchor \
   --test gst_partition --test gst_instance --test gst_bounds --test gst_merged \
-  --test gst_first_retained --test gst_scan_anchor --test gst_scan_survival \
+  --test gst_first_retained --test gst_scan_anchor --test gst_scan_survival --test gst_padded \
   -- --test-threads=1
 ```
 
@@ -633,7 +665,7 @@ export VERUM_LEAN_REPLAY="$PWD/verification/external/lean/.lake/build/bin/verum_
 python3 -B scripts/gst/check_transfers.py "$CARGO_TARGET_DIR" "$VERUM_LEAN_REPLAY"
 ```
 
-The 38 pairs each require acceptance of the original and `TypeMismatch`
+The 39 pairs each require acceptance of the original and `TypeMismatch`
 on its changed claim. Process failure, resource exhaustion or unsupported
 syntax leave the goal open. This checks the exported terms. Equivalence to
 Lean's source definitions remains a separate translation obligation.
@@ -729,10 +761,11 @@ changes the manifest digest and hence the nominal sum type.
    by interning, retained-ID ordering, merging and segment partitioning.
 4. Take the checked local rows back to the original input lists and
    discharge the remaining event premises of `failed_event` and `post_iff`.
-   Prove that decoding, projection columns,
-   padding for full outputs, local indices, segment boundaries and the
-   final receipt preserve the exact event. A checked finite instance alone
-   gives no generic correctness theorem for the Rust producer.
+   Verify both length bounds and the lookup equations of `padded_iff` on
+   the encoded columns. Prove that decoding, projection columns, local
+   indices, segment boundaries and the final receipt preserve the exact
+   event. A checked finite instance alone gives no generic correctness
+   theorem for the Rust producer.
 
 The [JSON frontend](../../scripts/gst/reduction/src/case.rs) accepts one
 non-service case within the reducer's bounds. A typed `Event` permits a

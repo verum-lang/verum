@@ -1,0 +1,110 @@
+// Complete output comparison, including absent coordinates past either end.
+// The width need only bound the two lengths, so a batch can use one width.
+public theorem padded_iff(
+    A:Type, L:Type, nil:L, cons:fn(A,L)->L,
+    lists:fn<pred:meta fn(L)->Type>(
+        pred(nil),fn<x:meta A,xs:meta L>(pred(xs))->pred(cons(x,xs))
+    )->fn<xs:meta L>()->pred(xs),
+    N:Type, zero:N, succ:fn(N)->N, le:fn(N,N)->Type,
+    least:fn<i:meta N>()->le(zero,i),
+    up:fn<i:meta N,j:meta N>(le(i,j))->le(succ(i),succ(j)),
+    trans:fn<i:meta N,j:meta N,k:meta N>(le(i,j),le(j,k))->le(i,k),
+    size:fn(L)->N,
+    longer:fn<x:meta A,xs:meta L>()->Path<N>(size(cons(x,xs)),succ(size(xs))),
+    O:Type, gap:O, present:fn(A)->O, void:Type,
+    absurd:fn<t:meta Type>(void)->t,
+    disjoint:fn<x:meta A>(Path<O>(present(x),gap))->void,
+    distinct:fn<x:meta A,y:meta A>(Path<O>(present(x),present(y)))->Path<A>(x,y),
+    at:fn(N,L)->O,
+    empty:fn<i:meta N>()->Path<O>(at(i,nil),gap),
+    first:fn<x:meta A,xs:meta L>()->Path<O>(at(zero,cons(x,xs)),present(x)),
+    later:fn<i:meta N,x:meta A,xs:meta L>()->Path<O>(at(succ(i),cons(x,xs)),at(i,xs))
+): forall width:N. forall xs:L. forall ys:L.
+    le(size(xs),width) implies le(size(ys),width) implies
+    (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)(
+        (forall i:N. le(succ(i),width) implies at(i,xs) == at(i,ys)),(xs == ys))
+proof {
+    have split: forall pred:fn(L)->Type. pred(nil) implies
+        (forall x:A. forall xs:L. pred(cons(x,xs))) implies forall ys:L. pred(ys)
+        by intro(pred,b,h), exact(lists(pred,b,|x:A| |xs:L| |ih:pred(xs)| h(x,xs)));
+    have front: forall x:A. forall xs:L. le(succ(zero),size(cons(x,xs)))
+        by intro(x,xs), rewrite(longer(x,xs)), exact(up(zero,size(xs),least(size(xs))));
+    have shift: forall x:A. forall xs:L. forall i:N. le(succ(i),size(xs)) implies
+        le(succ(succ(i)),size(cons(x,xs)))
+        by intro(x,xs,i,h), rewrite(longer(x,xs)), exact(up(succ(i),size(xs),h));
+    have gap_hit: forall x:A. forall xs:L.
+        (forall i:N. le(succ(i),size(cons(x,xs))) implies at(i,cons(x,xs)) == at(i,nil)) implies present(x) == gap
+        by intro(x,xs,h), rewrite < first(x,xs), rewrite < empty(zero),
+            exact(h(zero,front(x,xs)));
+    have head: forall x:A. forall xs:L. forall y:A. forall ys:L.
+        (forall i:N. le(succ(i),size(cons(x,xs))) implies at(i,cons(x,xs)) == at(i,cons(y,ys))) implies
+        present(x) == present(y)
+        by intro(x,xs,y,ys,h), rewrite < first(x,xs), rewrite < first(y,ys),
+            exact(h(zero,front(x,xs)));
+    have tail: forall x:A. forall xs:L. forall y:A. forall ys:L.
+        (forall i:N. le(succ(i),size(cons(x,xs))) implies at(i,cons(x,xs)) == at(i,cons(y,ys))) implies
+        forall i:N. le(succ(i),size(xs)) implies at(i,xs) == at(i,ys)
+        by intro(x,xs,y,ys,h,i,u), rewrite < later(i,x,xs), rewrite < later(i,y,ys),
+            exact(h(succ(i),shift(x,xs,i,u)));
+    have join: forall x:A. forall xs:L. forall y:A. forall ys:L.
+        (x == y) implies (xs == ys) implies cons(x,xs) == cons(y,ys)
+        by intro(x,xs,y,ys,e,d), rewrite(e), rewrite(d), exact(@builtin_refl(cons(y,ys)));
+
+    // The two directed comparisons need no predecessor operation on width.
+    have both_empty:
+        (forall i:N. le(succ(i),size(nil)) implies at(i,nil) == at(i,nil)) implies
+        (forall i:N. le(succ(i),size(nil)) implies at(i,nil) == at(i,nil)) implies nil == nil
+        by intro(a,b), exact(@builtin_refl(nil));
+    have right_only: forall y:A. forall ys:L.
+        (forall i:N. le(succ(i),size(nil)) implies at(i,nil) == at(i,cons(y,ys))) implies
+        (forall i:N. le(succ(i),size(cons(y,ys))) implies at(i,cons(y,ys)) == at(i,nil)) implies nil == cons(y,ys)
+        by intro(y,ys,a,b), exact(absurd((nil == cons(y,ys)),disjoint(y,gap_hit(y,ys,b))));
+    have base: forall ys:L.
+        (forall i:N. le(succ(i),size(nil)) implies at(i,nil) == at(i,ys)) implies
+        (forall i:N. le(succ(i),size(ys)) implies at(i,ys) == at(i,nil)) implies nil == ys
+        by exact(split(|ys:L|
+            (forall i:N. le(succ(i),size(nil)) implies at(i,nil) == at(i,ys)) implies
+            (forall i:N. le(succ(i),size(ys)) implies at(i,ys) == at(i,nil)) implies nil == ys,
+            both_empty,right_only));
+    have left_only: forall x:A. forall xs:L.
+        (forall i:N. le(succ(i),size(cons(x,xs))) implies at(i,cons(x,xs)) == at(i,nil)) implies
+        (forall i:N. le(succ(i),size(nil)) implies at(i,nil) == at(i,cons(x,xs))) implies cons(x,xs) == nil
+        by intro(x,xs,a,b), exact(absurd((cons(x,xs) == nil),disjoint(x,gap_hit(x,xs,a))));
+    have both: forall x:A. forall xs:L.
+        (forall ys:L.
+            (forall i:N. le(succ(i),size(xs)) implies at(i,xs) == at(i,ys)) implies
+            (forall i:N. le(succ(i),size(ys)) implies at(i,ys) == at(i,xs)) implies xs == ys) implies
+        forall y:A. forall ys:L.
+            (forall i:N. le(succ(i),size(cons(x,xs))) implies at(i,cons(x,xs)) == at(i,cons(y,ys))) implies
+            (forall i:N. le(succ(i),size(cons(y,ys))) implies at(i,cons(y,ys)) == at(i,cons(x,xs))) implies
+            cons(x,xs) == cons(y,ys)
+        by intro(x,xs,ih,y,ys,a,b), exact(join(x,xs,y,ys,distinct(x,y,head(x,xs,y,ys,a)),
+            ih(ys,tail(x,xs,y,ys,a),tail(y,ys,x,xs,b))));
+    have step: forall x:A. forall xs:L.
+        (forall ys:L.
+            (forall i:N. le(succ(i),size(xs)) implies at(i,xs) == at(i,ys)) implies
+            (forall i:N. le(succ(i),size(ys)) implies at(i,ys) == at(i,xs)) implies xs == ys) implies
+        forall ys:L.
+            (forall i:N. le(succ(i),size(cons(x,xs))) implies at(i,cons(x,xs)) == at(i,ys)) implies
+            (forall i:N. le(succ(i),size(ys)) implies at(i,ys) == at(i,cons(x,xs))) implies cons(x,xs) == ys
+        by intro(x,xs,ih), exact(split(|ys:L|
+            (forall i:N. le(succ(i),size(cons(x,xs))) implies at(i,cons(x,xs)) == at(i,ys)) implies
+            (forall i:N. le(succ(i),size(ys)) implies at(i,ys) == at(i,cons(x,xs))) implies cons(x,xs) == ys,
+            left_only(x,xs),both(x,xs,ih)));
+    have equal: forall xs:L. forall ys:L.
+        (forall i:N. le(succ(i),size(xs)) implies at(i,xs) == at(i,ys)) implies
+        (forall i:N. le(succ(i),size(ys)) implies at(i,ys) == at(i,xs)) implies xs == ys
+        by exact(lists(|xs:L| forall ys:L.
+            (forall i:N. le(succ(i),size(xs)) implies at(i,xs) == at(i,ys)) implies
+            (forall i:N. le(succ(i),size(ys)) implies at(i,ys) == at(i,xs)) implies xs == ys,base,step));
+    have reverse: forall a:O. forall b:O. (a == b) implies b == a
+        by intro(a,b,e), rewrite(e), exact(@builtin_refl(b));
+    intro(width,xs,ys,r,s);
+    have complete: (forall i:N. le(succ(i),width) implies at(i,xs) == at(i,ys)) implies xs == ys
+        by intro(h), exact(equal(xs,ys,
+            |i:N| |u:le(succ(i),size(xs))| h(i,trans(succ(i),size(xs),width,u,r)),
+            |i:N| |u:le(succ(i),size(ys))| reverse(at(i,xs),at(i,ys),h(i,trans(succ(i),size(ys),width,u,s)))));
+    have sound: (xs == ys) implies forall i:N. le(succ(i),width) implies at(i,xs) == at(i,ys)
+        by intro(e,i,u), rewrite(e), exact(@builtin_refl(at(i,ys)));
+    exact((complete,sound));
+}
