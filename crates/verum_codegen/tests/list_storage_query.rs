@@ -7,7 +7,7 @@ use verum_llvm::{
     context::Context,
     memory_buffer::MemoryBuffer,
     targets::{InitializationConfig, Target},
-    values::{AnyValue, AsValueRef, CallSiteValue},
+    values::{AnyValue, AsValueRef, BasicValue, BasicValueEnum, CallSiteValue},
 };
 
 thread_local! {
@@ -88,6 +88,43 @@ fn with_methods(
     let mut todo = List::new();
     todo.push(pop);
     todo.extend(vbc.functions.iter().filter_map(|function| lower.get_function_by_id(function.id.0)));
+    // The host probes call these definitions directly, including when the
+    // Verum program only receives a List and never constructs one itself.
+    let word = context.i64_type();
+    for (name, abi) in [
+        (
+            "verum_list_allocate_storage",
+            pointer.fn_type(&[word.into(), context.i32_type().into()], false),
+        ),
+        (
+            "verum_list_storage_read",
+            word.fn_type(&[pointer.into(), word.into()], false),
+        ),
+        (
+            "verum_list_storage_write",
+            context
+                .void_type()
+                .fn_type(&[pointer.into(), word.into(), word.into()], false),
+        ),
+    ] {
+        let function = lower.module().get_function(name).expect(name);
+        assert_eq!(function.get_type(), abi, "{name} host probe ABI");
+        assert!(
+            function.count_basic_blocks() > 0,
+            "missing definition of {name}"
+        );
+        todo.push(function);
+    }
+    // We retain global initializers below. Their closure entry points can
+    // occur in nested constants with no direct instruction operand at all.
+    for function in lower.module().get_functions() {
+        let first = function.as_global_value().get_first_use();
+        if std::iter::successors(first, |site| site.get_next_use())
+            .any(|site| BasicValueEnum::try_from(site.get_user()).is_ok_and(|v| v.is_const()))
+        {
+            todo.push(function);
+        }
+    }
     let functions: Map<_, _> = lower
         .module()
         .get_functions()
