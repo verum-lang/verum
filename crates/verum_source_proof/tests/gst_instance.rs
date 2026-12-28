@@ -8,10 +8,14 @@
 //! leave the external event parser and correspondence with GST open.
 #[path = "gst_bounds/source.rs"]
 mod bounds;
+#[path = "gst_instance/cases.rs"]
+mod cases;
 #[path = "gst_instance/decision.rs"]
 mod decision;
 #[path = "gst_instance/equality.rs"]
 mod equality;
+#[path = "gst_instance/event.rs"]
+mod event;
 #[path = "gst_support/exact.rs"]
 mod exact;
 #[path = "gst_instance/filter.rs"]

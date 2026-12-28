@@ -22,7 +22,10 @@ def load(name):
 wire = load("check_replay")
 with patch.dict(sys.modules, {"check_replay": wire}):
     gate = load("check_transfers")
+    corpus = load("check_events")
 
+EVENTS = ("quick_iff_ambiguity", "quick_iff_shared_output", "quick_iff_missing",
+          "quick_iff_disjoint", "quick_iff_coordinate", "quick_iff_conflict")
 NAMES = ("exact_membership", "compose_descents", "no_common_source",
          "connected_coherence", "issued_sender", "ordered_extensional",
          "unique_ids", "exact_for_sorted", "filter_member", "wanted_increasing",
@@ -32,6 +35,7 @@ NAMES = ("exact_membership", "compose_descents", "no_common_source",
          "quick_iff_kept", "quick_iff_forbidden",
          "quick_iff_agreement", "quick_iff_disagreement",
          "quick_iff_shared_agreement", "quick_iff_shared_disagreement",
+         "quick_iff_event", *EVENTS,
          "merged_iff", "covered_iff", "false_row", "failed_event", "true_row", "post_iff",
          "first_retained", "scan_anchor", "scan_survival", "scan_fold", "fold_survival",
          "padded_iff", "columns_iff")
@@ -48,7 +52,41 @@ INSTANCES = {
     "quick_iff_disagreement": "quick_iff",
     "quick_iff_shared_agreement": "quick_iff",
     "quick_iff_shared_disagreement": "quick_iff",
+    "quick_iff_event": "quick_iff",
+    **dict.fromkeys(EVENTS, "quick_iff"),
 }
+
+
+def event(name, source, universe):
+    def local(value, body):
+        return {"Let": {"value": value, "body": body}}
+
+    def imported(body):
+        return {"App": [{"Lam": [source["statement"], body]}, source["certificate"]["term"]]}
+
+    stub = {"Universe": {"Concrete": NAMES.index("quick_iff_agreement")}}
+    variables = {51: 2, 52: 9, 53: 2, 55: 2, 56: 8, 57: 7, 58: 6, 59: 5, 60: 4, 61: 3}
+    args = [({"Var": variables[i]} if i in variables else stub) for i in range(67)]
+    args[62] = {"App": [{"App": [stub, {"Var": 1}]}, {"Var": 0}]}
+    proof = {"Var": 10}
+    for arg in args:
+        proof = {"App": [proof, arg]}
+    if name in EVENTS:
+        fields, inputs = gate.native_inputs(name)
+        for value in inputs:
+            proof = {"App": [proof, value]}
+        negative = name == "quick_iff_conflict"
+        q = {"Var": int(negative)}
+        law = {"App": [{"App": [{"Snd": {"Snd": q}}, {"Fst": q}]}, {"Fst": {"Snd": q}}]}
+        if negative:
+            result = {"Lam": [stub, {"App": [stub, {"App": [{"Snd": law}, {"Var": 0}]}]}]}
+        else:
+            result = {"App": [{"Fst": law}, stub]}
+        proof = local(proof, result)
+    proof = local({"Var": 5}, local(stub, local(stub, proof)))
+    for value in reversed(fields if name in EVENTS else [universe] * 7):
+        proof = local(value, proof) if name in EVENTS else {"Lam": [value, proof]}
+    return local(imported({"Var": 0}), proof) if name in EVENTS else imported(proof)
 
 
 def exports():
@@ -57,7 +95,10 @@ def exports():
         universe = {"Universe": {"Concrete": level}}
         term = {"Lam": [universe, {"Var": 0}]}
         profile = wire.PI
-        if name in INSTANCES:
+        if name == "quick_iff_event" or name in EVENTS:
+            profile = wire.NATIVE
+            term = event(name, pairs["quick_iff"]["original"], universe)
+        elif name in INSTANCES:
             profile = wire.NATIVE
             source = pairs[INSTANCES[name]]["original"]
             body = term
@@ -251,6 +292,42 @@ class TransferTests(unittest.TestCase):
             with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, name):
                 gate.collect(self.root)
 
+    def test_event_specialization_uses_the_actual_program_and_returned_decisions(self):
+        for edit in ("id", "comparator", "projection", "wanted", "decision", "negative",
+                     "table", "retained"):
+            name = "quick_iff_conflict" if edit == "negative" else "quick_iff_shared_output"
+            pairs = exports()
+            for row in pairs[name].values():
+                root = row["certificate"]["term"]["Let"]
+                cursor = root["body"]
+                for _ in range(7):
+                    cursor = cursor["Let"]["body"]
+                layer = cursor["Let"]
+                for _ in range(3):
+                    cursor = cursor["Let"]["body"]
+                final = cursor["Let"]
+                if edit == "id":
+                    root["value"]["App"][0]["Lam"][1] = {"Var": 1}
+                elif edit == "table":
+                    root["body"]["Let"]["value"] = gate.native_inputs("quick_iff_conflict")[0][0]
+                elif edit == "retained":
+                    final["value"]["App"][0]["App"][1] = gate.native_inputs("quick_iff_disjoint")[1][1]
+                elif edit == "comparator":
+                    layer["value"] = {"Var": 0}
+                elif edit == "negative":
+                    final["body"]["Lam"][1]["App"][1]["App"][1] = {"Var": 1}
+                elif edit == "decision":
+                    final["body"]["App"][0]["Fst"]["App"][1] = {"Var": 0}
+                else:
+                    index = 54 if edit == "projection" else 62
+                    app = final["value"]
+                    for _ in range(69 - index):
+                        app = app["App"][0]
+                    app["App"][1] = {"Var": 3}
+            write(self.root, pairs)
+            with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, name):
+                gate.collect(self.root)
+
     def test_fold_uses_the_bound_theorem_and_the_same_predicate_and_decision(self):
         name = "check_exact_fold"
         for edit in ("unused", "partial", "predicate", "decision", "filter"):
@@ -361,6 +438,46 @@ class TransferTests(unittest.TestCase):
                 with (patch.object(subprocess, "check_output", return_value=wire.encode(result)),
                       self.assertRaisesRegex(ValueError, "Lean transfer verdicts")):
                     gate.replay("checker", Path(temp))
+
+
+class EventComparison(unittest.TestCase):
+    def test_wrong_input_digest_stops_before_review(self):
+        with self.assertRaisesRegex(ValueError, "fixture source digest"):
+            list(corpus.vectors(b"{}", []))
+
+    def test_refutation_requires_the_same_event_and_checked_position(self):
+        inputs = wire.decode(corpus.EVENTS.read_bytes())
+        extra = inputs[0]
+        extra["retained"].append(2)
+        pin = {"source_sha256": "a" * 64, "native_sha256": "b" * 64}
+        original = dict(schema="verum-gst-partial-event/1", profile="verum-source-finite/1",
+                        native_profile="verum-native/1", case_sha256=wire.sha(wire.encode({})),
+                        event_sha256=wire.sha(wire.encode(extra)), pin=pin,
+                        segments=[dict(bounds=dict(ordinal=0, slots=dict(start=0, end=3)),
+                                       counterexample=2)])
+
+        def invoke(path, first, second, rc=1):
+            results = [subprocess.CompletedProcess([], rc, wire.encode(x), b"")
+                       for x in (first, second)]
+            with patch.object(subprocess, "run", side_effect=results):
+                return corpus.check("reducer", "ambiguity/extra", {}, extra, False, path, pin)
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "manifest.json"
+            self.assertEqual(invoke(path, original, original)["counterexample"], 2)
+            for rc in (0, 2, -24):
+                with self.subTest(rc=rc), self.assertRaisesRegex(ValueError, "exit"):
+                    invoke(path, original, original, rc)
+            for edit in ("pin", "event_sha256", "segments", None, 1, True):
+                bad = deepcopy(original)
+                if isinstance(edit, str):
+                    bad[edit] = []
+                else:
+                    bad["segments"][0]["counterexample"] = edit
+                with self.subTest(edit=edit), self.assertRaises(ValueError):
+                    invoke(path, bad, bad)
+                with self.subTest(replay=edit), self.assertRaisesRegex(ValueError, "replay"):
+                    invoke(path, original, bad)
 
 
 if __name__ == "__main__":

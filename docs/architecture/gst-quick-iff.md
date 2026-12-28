@@ -167,6 +167,56 @@ all skipped, all retained and `[2,1,0,1,3,2] → [1,0,1]`. The last input
 exercises order and multiplicity in the fold alone. It does not meet the
 order premises of the equivalence.
 
+## Projected decisions for arbitrary key tables
+
+[quick_iff_event](../../crates/verum_source_proof/tests/gst_instance/event.rs)
+applies the imported `quick_iff` term at a table of type
+`Nat → List Nat`, a list of positions, an optional observation, an optional
+decision and a field-only bit. Each optional list has a presence bit and
+a payload. Absence makes the payload irrelevant. Candidate keys and
+retained IDs are arbitrary lists with evidence of strict order from zero.
+The table is read on candidate keys, so a retained ID outside that list
+still violates the origin clause.
+
+For a key `p`, compatibility means that presence of the observation
+implies equality between the two projections at the supplied positions.
+An absent observation makes every candidate compatible. A present one
+uses a list equality decision on the projections. A missing coordinate
+projects to zero and an atom `x` to its successor. The fold consumes
+these decisions directly. The proof supplies the filter equations and
+returns both the retained-list decision and the decision about permission
+and policy. Their conjunction is equivalent to the three conditions below.
+
+* Every candidate is retained iff compatible, and every retained key has
+  a candidate.
+* An active decision requires an observation, a compatible candidate and
+  agreement of **all full compatible outputs** with the decision.
+* Field-only input forbids an active decision.
+
+The independent type spells out both projections in the first clause.
+Prepending position zero to the observation side alone changes that type
+and invalidates the same term.
+
+The [closed applications](../../crates/verum_source_proof/tests/gst_instance/cases.rs)
+specialize this program to the [numeric inputs](../../crates/verum_source_proof/tests/gst_instance/events.json)
+of the five GST cases. They reduce both returned decisions. Each proof
+checks against an independently constructed validity type. Adding an
+owner with no candidate to the retained list in the claim is rejected.
+In `shared-output`, changing only candidate 1's hidden coordinate to
+the observation's hidden atom preserves compatibility but breaks full
+agreement. A sixth term proves invalidity of the changed event. Giving
+it the type that denies the unchanged event fails.
+
+The [transfer check](../../scripts/gst/check_transfers.py) independently
+rebuilds the seven native input literals, both key lists and the order
+witness from the pinned numeric file. It compares them to the arguments
+in each exported proof. It also compares the filtering definitions and
+the first 67 arguments with those of `quick_iff_event`. The digest of
+the numeric file must be
+`53f7cf7ad2ebc1bee0102e4ce3b541ae6543df7ba32e85195485b03fd8a929c9`.
+The fixture comparison below checks how the actual reducer derives these
+inputs from the external JSON.
+
 ## Four closed applications to one projected event
 
 The [concrete test](../../crates/verum_source_proof/tests/gst_instance.rs)
@@ -714,7 +764,7 @@ export VERUM_LEAN_REPLAY="$PWD/verification/external/lean/.lake/build/bin/verum_
 python3 -B scripts/gst/check_transfers.py "$CARGO_TARGET_DIR" "$VERUM_LEAN_REPLAY"
 ```
 
-The 41 pairs each require acceptance of the original and `TypeMismatch`
+The 48 pairs each require acceptance of the original and `TypeMismatch`
 on its changed claim. Process failure, resource exhaustion or unsupported
 syntax leave the goal open. This checks the exported terms. Equivalence to
 Lean's source definitions remains a separate translation obligation.
@@ -729,12 +779,23 @@ export VERUM_SOURCE_REPLAY="$CARGO_TARGET_DIR/debug/verum-source-replay"
 export VERUM_SOURCE_SHA256="$(shasum -a 256 "$VERUM_SOURCE_REPLAY" | cut -d ' ' -f1)"
 export VERUM_NATIVE_SHA256="$(shasum -a 256 "$VERUM_NATIVE_WORKER" | cut -d ' ' -f1)"
 manifest=scripts/gst/reduction/Cargo.toml
+cargo build --locked --manifest-path "$manifest" --example partial_event
+python3 -B scripts/gst/check_events.py "$GST_ROOT/examples/partial-event/fixture.json" \
+  "$CARGO_TARGET_DIR/debug/examples/partial_event"
 cargo test --locked --manifest-path "$manifest" --test gst_reduction -- --test-threads=1
 cargo test --locked --manifest-path "$manifest" --test lean_segments \
   -- --ignored --test-threads=1 --nocapture
 cargo test --locked --manifest-path "$manifest" --test rows \
   -- --include-ignored --test-threads=1
 ```
+
+The [fixture comparison](../../scripts/gst/check_events.py) pins the GST
+file by SHA-256 and submits each case separately through `review` and
+`replay`. The reducer must reproduce the numeric event digest, including
+the ordering of retained IDs and label assignment, on all five inputs
+and six changes. Each change requires a false instance at the expected
+merged slot with the same worker digests. This is a cross-check of the
+encoder on these inputs. It supplies no general proof of the Rust merge.
 
 The [segment replay](../../scripts/gst/reduction/tests/lean_segments.rs)
 uses `Case::plan` and `Plan::evidence` on the three pinned inputs in the
@@ -797,14 +858,11 @@ changes the manifest digest and hence the nominal sum type.
 
 ## Remaining specialization work
 
-1. Generalize the closed `check_exact` and `quick_iff` applications to
-   candidates with arbitrary list outputs. The [order tests](../../crates/verum_source_proof/tests/gst_bounds.rs)
-   isolate the successor and tail arguments. The general `quick_iff` root
-   still quantifies over the local laws. Prove the recursive equations for
-   the filter on full candidate records and the Boolean checks at the
-   same event. The natural-key fold takes the compatibility decision as
-   input. Deriving this decision from projections of arbitrary outputs
-   remains open.
+1. Relate the GST list of candidate records to the ordered keys and total
+   output table in `quick_iff_event`. Show that the record filter yields
+   exactly the same keys and that all tests on full outputs are preserved.
+   In particular prove that values assigned outside the candidate list
+   cannot affect either decision.
 2. Prove that the option codes, recursive map and equality decisions
    implement the GST definitions for arbitrary positions and outputs.
    Include absent observations and empty outputs.

@@ -96,7 +96,7 @@ fn selection_law(keep: bool) -> Term {
     )
 }
 
-fn wanted() -> Term {
+pub(super) fn wanted() -> Term {
     // Under P, decide, input, p, tail, IH. Preserve the original key
     // and the entire filtered tail. The empty case computes directly.
     let step = lam(
@@ -117,26 +117,28 @@ fn wanted() -> Term {
     )
 }
 
+// In a context ending in P and its decider.
+pub(super) fn equation(keep: bool) -> Term {
+    let tail = apply(wanted(), [v(3), v(2), v(0)]);
+    lam(
+        [nat(), items()],
+        apply(
+            selection_law(keep),
+            [
+                Term::app(v(3), v(1)),
+                push(v(1), tail.clone()),
+                tail,
+                Term::app(v(2), v(1)),
+            ],
+        ),
+    )
+}
+
 // Under P and decide, discharge the remaining check_exact prefix up to
 // lower bound zero. The checker reduces the filter on cons when matching
 // the selection law against the expected recursive equation.
 fn application() -> Term {
     let mut args = check_prefix();
-    let equation = |keep| {
-        let tail = apply(wanted(), [v(3), v(2), v(0)]);
-        lam(
-            [nat(), items()],
-            apply(
-                selection_law(keep),
-                [
-                    Term::app(v(3), v(1)),
-                    push(v(1), tail.clone()),
-                    tail,
-                    Term::app(v(2), v(1)),
-                ],
-            ),
-        )
-    };
     args.extend([
         v(1),
         apply(wanted(), [v(1), v(0)]),

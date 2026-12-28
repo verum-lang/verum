@@ -19,6 +19,8 @@ from check_replay import ADMISSION, NATIVE, PI, decode, encode, require, same, s
 
 
 ROOT = Path(__file__).resolve().parents[2]
+EVENTS = ("quick_iff_ambiguity", "quick_iff_shared_output", "quick_iff_missing",
+          "quick_iff_disjoint", "quick_iff_coordinate", "quick_iff_conflict")
 TESTS = {
     "exact_membership": "gst_exact_membership",
     "compose_descents": "gst_descent",
@@ -48,6 +50,8 @@ TESTS = {
     "quick_iff_disagreement": "gst_instance",
     "quick_iff_shared_agreement": "gst_instance",
     "quick_iff_shared_disagreement": "gst_instance",
+    "quick_iff_event": "gst_instance",
+    **dict.fromkeys(EVENTS, "gst_instance"),
     "merged_iff": "gst_merged",
     "covered_iff": "gst_merged",
     "false_row": "gst_merged",
@@ -74,6 +78,8 @@ SPECIALIZATIONS = {
     "quick_iff_disagreement": "quick_iff",
     "quick_iff_shared_agreement": "quick_iff",
     "quick_iff_shared_disagreement": "quick_iff",
+    "quick_iff_event": "quick_iff",
+    **dict.fromkeys(EVENTS, "quick_iff"),
 }
 SHARED = {
     "quick_iff_shared_agreement": "quick_iff_agreement",
@@ -107,6 +113,100 @@ def proof_arguments(applied, name, arity, binder):
         args.append(argument)
     same(applied, {"Var": binder}, f"{name}: expected all arguments of the bound proof")
     return args[::-1]
+
+
+def native_inputs(name):
+    """Reconstruct only the input literals, independently of the proof generator."""
+    path = ROOT / "crates/verum_source_proof/tests/gst_instance/events.json"
+    raw = path.read_bytes()
+    same(sha(raw), "53f7cf7ad2ebc1bee0102e4ce3b541ae6543df7ba32e85195485b03fd8a929c9",
+         "numeric GST fixture digest")
+    inputs = decode(raw)
+    same(len(inputs), len(EVENTS) - 1, "numeric event count")
+    if name == "quick_iff_conflict":
+        event = inputs[1]
+        event["candidates"][1]["output"][1] = event["observation"][1]
+    else:
+        event = inputs[EVENTS.index(name)]
+
+    def data(label, constructors):
+        return dict(Data=dict(name=label, level=dict(Concrete=0), constructors=constructors))
+
+    def construct(domain, tag, *args):
+        return dict(Construct=dict(data=domain, constructor=tag, args=list(args)))
+
+    nat = data("Nat", [[], ["Recursive"]])
+    boolean = data("verum-source-finite/1:Bool", [[], []])
+    family = data("List", [[], [dict(Value=dict(Var=0)), "Recursive"]])
+    items = dict(App=[dict(Lam=[dict(Universe=dict(Concrete=0)), family]), nat])
+
+    def literal(values):
+        result = construct(items, 0)
+        for n in reversed(values):
+            require(type(n) is int and n >= 0, f"{name}: expected natural number")
+            head = construct(nat, 0)
+            for _ in range(n):
+                head = construct(nat, 1, head)
+            result = construct(items, 1, head, result)
+        return result
+
+    rows = event["candidates"]
+    table = dict(Lam=[nat, literal([])])
+    for row in reversed(rows):
+        tail = dict(App=[table, dict(Var=1)])
+        step = dict(Lam=[nat, dict(Lam=[items, tail])])
+        cases = [literal(row["output"]), step]
+        lookup = dict(Induct=dict(scrutinee=dict(Var=0), motive=dict(Lam=[nat, items]), cases=cases))
+        table = dict(Lam=[nat, lookup])
+    fields = [table, literal(event["positions"])]
+    for choice in (event["observation"], event["decision"]):
+        fields.extend([construct(boolean, int(choice is not None)), literal(choice or [])])
+    fields.append(construct(boolean, int(event["field_only"])))
+    ids = literal([row["id"] for row in rows])
+    return fields, [ids, literal(event["retained"]), dict(Refl=construct(boolean, 1))]
+
+
+def event_fields(term, name):
+    # The open proof abstracts seven fields; its closed instances share
+    # those inputs via local definitions. Keep the complete filter and the
+    # 67-argument application identical, including the projection function.
+    fields = []
+    for _ in range(7):
+        value, term = (operands(term, "Lam", name) if name == "quick_iff_event"
+                       else binding(term, name))
+        fields.append(value)
+    definitions = []
+    for _ in range(3):
+        value, term = binding(term, name)
+        definitions.append(value)
+    if name in EVENTS:
+        term, result = binding(term, name)
+        # Candidates, submitted IDs and canonicality are the final inputs.
+        actual = []
+        for _ in range(3):
+            term, value = operands(term, "App", name)
+            actual.append(value)
+        same([fields, actual[::-1]], native_inputs(name), f"{name}: canonical inputs")
+        negative = name == "quick_iff_conflict"
+        if negative:
+            _, contradiction = operands(result, "Lam", name)
+            _, argument = operands(contradiction, "App", name)
+            use, premise = operands(argument, "App", name)
+            same(premise, {"Var": 0}, f"{name}: refutation premise")
+        else:
+            use, _ = operands(result, "App", name)
+        q = {"Var": int(negative)}
+        # Apply the equivalence to the two decisions returned in q itself.
+        rule = {"App": [{"App": [{"Snd": {"Snd": q}}, {"Fst": q}]}, {"Fst": {"Snd": q}}]}
+        same(use, {"Snd" if negative else "Fst": rule}, f"{name}: returned decisions")
+    args = proof_arguments(term, name, 67, 10)
+    for index, var in enumerate((2, 9, 2, None, 2, 8, 7, 6, 5, 4, 3), start=51):
+        if var is not None:
+            same(args[index], {"Var": var}, f"{name}: event argument {index}")
+    partial, decide = operands(args[62], "App", name)
+    _, predicate = operands(partial, "App", name)
+    same([predicate, decide], [{"Var": 1}, {"Var": 0}], f"{name}: filter bindings")
+    return definitions, args
 
 
 def collect(directory):
@@ -155,14 +255,23 @@ def collect(directory):
         term = originals[name]["certificate"]["term"]
         if name in SHARED:
             comparators[name], term = binding(term, name)
-        if source == "quick_iff":
+        if name in EVENTS:
+            term, fields = binding(term, name)
+        elif source == "quick_iff" and name != "quick_iff_event":
             # Share the computed decision pair. The body consumes it to prove
             # validity or its negation. Never search arbitrary subterms for a
             # copy of the theorem that could be unrelated to that decision.
             term, _ = binding(term, name)
         function, proof = operands(term, "App", name)
         domain, applied = operands(function, "Lam", name)
-        if source == "quick_iff":
+        if name == "quick_iff_event":
+            program = event_fields(applied, name)
+            same(program[0][0], applications["quick_iff_agreement"][51], f"{name}: comparator")
+            same(program[1][54], applications["quick_iff_agreement"][54], f"{name}: projection")
+        elif name in EVENTS:
+            same(applied, {"Var": 0}, f"{name}: bound theorem")
+            same(event_fields(fields, name), program, f"{name}: specialized event")
+        elif source == "quick_iff":
             applications[name] = proof_arguments(applied, name, 70, 0)
         elif name == "check_exact_fold":
             # Under the predicate and its decision procedure, the application

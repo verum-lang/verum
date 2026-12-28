@@ -20,7 +20,7 @@ fn lookup() -> Term {
     )
 }
 
-fn project() -> Term {
+pub(super) fn project() -> Term {
     // Under positions, output, position, remaining positions, mapped tail.
     let atom = apply(lookup(), [v(3), v(2)]);
     let step = lam([nat(), items(), items()], push(atom, v(0)));

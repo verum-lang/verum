@@ -35,6 +35,52 @@ fn compatible(payload: Payload, p_under_presence: Term) -> Term {
     Term::pi(holds(yes()), payload.projected_fit(p_under_presence))
 }
 
+// Structural laws are shared by concrete events and the universal proof.
+pub(super) fn prefix(output: Term, view: Term) -> List<Term> {
+    let mut args = spines();
+    args.extend([
+        boolean(),
+        Term::lam(universe(), decision(v(0))),
+        output,
+        view,
+        identity(),
+        Term::lam(nat(), succ(v(0))),
+        comparison(),
+        rise(),
+        transitivity(),
+        yes(),
+        no(),
+        void(),
+        absurd(),
+        clash(),
+        bits(),
+        join(),
+        Term::lam(boolean(), Term::refl(v(0))),
+        Term::lam(boolean(), Term::refl(no())),
+        ordered_bit(),
+        ordered_bit(),
+        law(Law::Bound),
+        law(Law::Suffix),
+        Term::lam(nat(), Term::refl(yes())),
+        law(Law::Bound),
+        law(Law::Suffix),
+        law(Law::Build),
+        at_nat(membership(0)),
+        at_nat(membership(0)),
+    ]);
+    args.extend(member_laws());
+    args.extend(member_laws());
+    args.extend([
+        no_back(),
+        read(),
+        branch(),
+        lam([universe(), v(0)], pos(v(1), v(0))),
+        lam([universe(), denial(v(0))], neg(v(1), v(0))),
+    ]);
+    assert_eq!(args.len(), 51);
+    args
+}
+
 fn arguments(event: Event, list_equality: Term) -> List<Term> {
     let Event {
         payload,
@@ -73,45 +119,8 @@ fn arguments(event: Event, list_equality: Term) -> List<Term> {
             ],
         ),
     );
-    let mut args = spines();
+    let mut args = prefix(payload.carrier(), payload.carrier());
     args.extend([
-        boolean(),
-        Term::lam(universe(), decision(v(0))),
-        payload.carrier(),
-        payload.carrier(),
-        identity(),
-        Term::lam(nat(), succ(v(0))),
-        comparison(),
-        rise(),
-        transitivity(),
-        yes(),
-        no(),
-        void(),
-        absurd(),
-        clash(),
-        bits(),
-        join(),
-        Term::lam(boolean(), Term::refl(v(0))),
-        Term::lam(boolean(), Term::refl(no())),
-        ordered_bit(),
-        ordered_bit(),
-        law(Law::Bound),
-        law(Law::Suffix),
-        Term::lam(nat(), Term::refl(yes())),
-        law(Law::Bound),
-        law(Law::Suffix),
-        law(Law::Build),
-        at_nat(membership(0)),
-        at_nat(membership(0)),
-    ]);
-    args.extend(member_laws());
-    args.extend(member_laws());
-    args.extend([
-        no_back(),
-        read(),
-        branch(),
-        lam([universe(), v(0)], pos(v(1), v(0))),
-        lam([universe(), denial(v(0))], neg(v(1), v(0))),
         list_equality.clone(),
         Term::lam(nat(), payload.emit(v(0))),
         payload.compare(&list_equality),
@@ -174,6 +183,13 @@ enum Direction {
     Reverse,
 }
 
+pub(super) fn decision_rule(q: Term) -> Term {
+    apply(
+        Term::snd(Term::snd(q.clone())),
+        [Term::fst(q.clone()), Term::fst(Term::snd(q))],
+    )
+}
+
 fn close(
     proof: &Judgment,
     event: Event,
@@ -198,10 +214,7 @@ fn close(
     // Use d₀ and g₀, including the computed guard, with no asserted tags.
     let refute = matches!(using, Reverse);
     let q = v(usize::from(refute));
-    let rule = apply(
-        Term::snd(Term::snd(q.clone())),
-        [Term::fst(q.clone()), Term::fst(Term::snd(q))],
-    );
+    let rule = decision_rule(q);
     let (body, goal) = if refute {
         let tag = Term::app(Term::snd(rule), v(0));
         (

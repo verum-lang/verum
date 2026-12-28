@@ -1,0 +1,27 @@
+[
+  {
+    "field_only": false, "positions": [0],
+    "candidates": [{"id": 0, "output": [0, 1]}, {"id": 1, "output": [0, 2]}],
+    "observation": [0, 3], "retained": [0, 1], "decision": null
+  },
+  {
+    "field_only": false, "positions": [0],
+    "candidates": [{"id": 0, "output": [0, 1]}, {"id": 1, "output": [0, 1]}],
+    "observation": [0, 2], "retained": [0, 1], "decision": [0, 1]
+  },
+  {
+    "field_only": false, "positions": [0],
+    "candidates": [{"id": 0, "output": [0, 1]}],
+    "observation": null, "retained": [0], "decision": null
+  },
+  {
+    "field_only": false, "positions": [1, 0],
+    "candidates": [{"id": 0, "output": [0, 1]}],
+    "observation": [0, 2], "retained": [], "decision": null
+  },
+  {
+    "field_only": true, "positions": [0],
+    "candidates": [{"id": 0, "output": [0]}, {"id": 1, "output": [0]}],
+    "observation": [0], "retained": [0, 1], "decision": null
+  }
+]
