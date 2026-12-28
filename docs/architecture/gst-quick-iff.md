@@ -295,6 +295,31 @@ the last column by changing `i + 1 ≤ width` to `i + 2 ≤ width`. Separate
 controls remove each bound, change the missing or present coordinate
 rules, skip a tail cell or compare different indices.
 
+### From column tags to output equality
+
+The [encoder](../../scripts/gst/reduction/src/encode.rs) builds each
+column's dictionary from that column's values, its target, a gap and a
+present zero. A tag number can therefore denote different atoms in two
+columns. [columns_iff](../../crates/verum_source_proof/tests/gst_columns/columns_iff.vr)
+uses a family of types `cell(i)` indexed by position. It requires
+`decode(i,encode(i,a)) = a` only when `known(i,a)` holds. Applying
+`decode(i,·)` to an equality of tags recovers equality of the two
+represented values. Conversely, equal values produce equal tags.
+
+For an active decision and a present candidate, the inputs must bound both
+output lengths, establish dictionary membership at each compared position,
+and identify the row and target tags with their encoded coordinates.
+The proof transports every column comparison through this local law and
+applies `padded_iff` to obtain agreement on complete outputs in both
+directions. A gap in every column can also come from an absent candidate.
+This is why the presence premise matters even at width zero.
+
+The [two-module test](../../crates/verum_source_proof/tests/gst_columns.rs)
+checks the import, both full types and both native proofs. The changed
+claim sent to Lean uses membership in the next dictionary to justify decoding
+in the current one. Other controls replace either represented value or tag,
+remove the candidate or decision guard, or skip the last comparison.
+
 ## Why a single required slot suffices
 
 The [reducer](../../scripts/gst/reduction/README.md) merges the two ID
@@ -632,7 +657,8 @@ cargo build --locked -p verum_proof --features process --bin verum-proof
 export VERUM_NATIVE_WORKER="$CARGO_TARGET_DIR/debug/verum-proof"
 cargo test --locked -p verum_source_proof --test gst_quick --test gst_anchor \
   --test gst_partition --test gst_instance --test gst_bounds --test gst_merged \
-  --test gst_first_retained --test gst_scan_anchor --test gst_scan_survival --test gst_padded \
+  --test gst_first_retained --test gst_scan_anchor --test gst_scan_survival \
+  --test gst_padded --test gst_columns \
   -- --test-threads=1
 ```
 
@@ -665,7 +691,7 @@ export VERUM_LEAN_REPLAY="$PWD/verification/external/lean/.lake/build/bin/verum_
 python3 -B scripts/gst/check_transfers.py "$CARGO_TARGET_DIR" "$VERUM_LEAN_REPLAY"
 ```
 
-The 39 pairs each require acceptance of the original and `TypeMismatch`
+The 40 pairs each require acceptance of the original and `TypeMismatch`
 on its changed claim. Process failure, resource exhaustion or unsupported
 syntax leave the goal open. This checks the exported terms. Equivalence to
 Lean's source definitions remains a separate translation obligation.
@@ -761,8 +787,9 @@ changes the manifest digest and hence the nominal sum type.
    by interning, retained-ID ordering, merging and segment partitioning.
 4. Take the checked local rows back to the original input lists and
    discharge the remaining event premises of `failed_event` and `post_iff`.
-   Verify both length bounds and the lookup equations of `padded_iff` on
-   the encoded columns. Prove that decoding, projection columns, local
+   Discharge the length bounds, lookup equations, dictionary and tag
+   premises of `columns_iff` for the actual encoder. Prove that decoding,
+   projection columns, local
    indices, segment boundaries and the final receipt preserve the exact
    event. A checked finite instance alone gives no generic correctness
    theorem for the Rust producer.

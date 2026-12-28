@@ -59,6 +59,7 @@ TESTS = {
     "scan_fold": "gst_scan_survival",
     "fold_survival": "gst_scan_survival",
     "padded_iff": "gst_padded",
+    "columns_iff": "gst_columns",
 }
 SPECIALIZATIONS = {
     "strict_order_nat": "strict_order",

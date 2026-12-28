@@ -34,7 +34,7 @@ NAMES = ("exact_membership", "compose_descents", "no_common_source",
          "quick_iff_shared_agreement", "quick_iff_shared_disagreement",
          "merged_iff", "covered_iff", "false_row", "failed_event", "true_row", "post_iff",
          "first_retained", "scan_anchor", "scan_survival", "scan_fold", "fold_survival",
-         "padded_iff")
+         "padded_iff", "columns_iff")
 
 INSTANCES = {
     "strict_order_nat": "strict_order",
@@ -123,7 +123,7 @@ class TransferTests(unittest.TestCase):
                 "--test", "gst_increasing", "--test", "gst_bounds", "--test", "gst_quick", "--test", "gst_anchor", "--test", "gst_partition",
                 "--test", "gst_instance", "--test", "gst_merged",
                 "--test", "gst_first_retained", "--test", "gst_scan_anchor",
-                "--test", "gst_scan_survival", "--test", "gst_padded",
+                "--test", "gst_scan_survival", "--test", "gst_padded", "--test", "gst_columns",
                 "--", "--test-threads=1"])
             self.assertEqual(env["CARGO_TARGET_DIR"], str(target))
             self.assertEqual(env["VERUM_NATIVE_WORKER"], str(native))

@@ -1,0 +1,64 @@
+// Each comparison column has its own cell type. Require decoding to undo
+// encoding only for values in that column's dictionary. A slot without
+// a candidate has no output, even if all its stored tags are gaps.
+mount gst.padded.padded_iff;
+
+public theorem columns_iff(
+    A:Type, L:Type, nil:L, cons:fn(A,L)->L,
+    lists:fn<pred:meta fn(L)->Type>(
+        pred(nil),fn<x:meta A,xs:meta L>(pred(xs))->pred(cons(x,xs))
+    )->fn<xs:meta L>()->pred(xs),
+    N:Type, zero:N, succ:fn(N)->N, le:fn(N,N)->Type,
+    least:fn<i:meta N>()->le(zero,i),
+    up:fn<i:meta N,j:meta N>(le(i,j))->le(succ(i),succ(j)),
+    trans:fn<i:meta N,j:meta N,k:meta N>(le(i,j),le(j,k))->le(i,k),
+    size:fn(L)->N,
+    longer:fn<x:meta A,xs:meta L>()->Path<N>(size(cons(x,xs)),succ(size(xs))),
+    O:Type, gap:O, present:fn(A)->O, void:Type,
+    absurd:fn<t:meta Type>(void)->t,
+    disjoint:fn<x:meta A>(Path<O>(present(x),gap))->void,
+    distinct:fn<x:meta A,y:meta A>(Path<O>(present(x),present(y)))->Path<A>(x,y),
+    at:fn(N,L)->O,
+    empty:fn<i:meta N>()->Path<O>(at(i,nil),gap),
+    first:fn<x:meta A,xs:meta L>()->Path<O>(at(zero,cons(x,xs)),present(x)),
+    later:fn<i:meta N,x:meta A,xs:meta L>()->Path<O>(at(succ(i),cons(x,xs)),at(i,xs)),
+    cell:fn(N)->Type, known:fn(N,O)->Type,
+    encode:fn<i:meta N>(O)->cell(i), decode:fn<i:meta N>(cell(i))->O,
+    inverse:fn<i:meta N,a:meta O>(known(i,a))->Path<O>(decode(i,encode(i,a)),a),
+    width:N, xs:L, ys:L, active:Type, candidate:Type,
+    left:fn(active,candidate)->le(size(xs),width),
+    right:fn(active)->le(size(ys),width),
+    row:fn<i:meta N>()->cell(i), target:fn<i:meta N>()->cell(i),
+    stored:fn<i:meta N>(active,candidate,le(succ(i),width))->known(i,at(i,xs)),
+    proposed:fn<i:meta N>(active,le(succ(i),width))->known(i,at(i,ys)),
+    read:fn<i:meta N>(active,candidate,le(succ(i),width))->Path<cell(i)>(row(i),encode(i,at(i,xs))),
+    choice:fn<i:meta N>(active,le(succ(i),width))->Path<cell(i)>(target(i),encode(i,at(i,ys)))
+): active implies candidate implies
+    (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)(
+        (forall i:N. le(succ(i),width) implies row(i) == target(i)),(xs == ys))
+proof {
+    have faithful: forall i:N. forall a:O. forall b:O. known(i,a) implies known(i,b) implies
+        (encode(i,a) == encode(i,b)) implies a == b
+        by intro(i,a,b,h,k,e), rewrite < inverse(i,a,h), rewrite < inverse(i,b,k),
+            rewrite(e), exact(@builtin_refl(decode(i,encode(i,b))));
+    have respect: forall i:N. forall a:O. forall b:O.
+        (a == b) implies encode(i,a) == encode(i,b)
+        by intro(i,a,b,e), rewrite(e), exact(@builtin_refl(encode(i,b)));
+    intro(d,c);
+    have point: forall i:N. le(succ(i),width) implies
+        (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)(
+            (row(i) == target(i)),(at(i,xs) == at(i,ys)))
+        by intro(i,u), rewrite(read(i,d,c,u)), rewrite(choice(i,d,u)),
+            exact((faithful(i,at(i,xs),at(i,ys),stored(i,d,c,u),proposed(i,d,u)),
+                respect(i,at(i,xs),at(i,ys))));
+    have full: (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)(
+        (forall i:N. le(succ(i),width) implies at(i,xs) == at(i,ys)),(xs == ys))
+        by exact(padded_iff(A,L,nil,cons,lists,N,zero,succ,le,least,up,trans,size,longer,
+            O,gap,present,void,absurd,disjoint,distinct,at,empty,first,later,width,xs,ys,
+            left(d,c),right(d)));
+    have forward: (forall i:N. le(succ(i),width) implies row(i) == target(i)) implies xs == ys
+        by intro(h), exact(full.0(|i:N| |u:le(succ(i),width)| point(i,u).0(h(i,u))));
+    have backward: (xs == ys) implies forall i:N. le(succ(i),width) implies row(i) == target(i)
+        by intro(e,i,u), exact(point(i,u).1(full.1(e,i,u)));
+    exact((forward,backward));
+}
