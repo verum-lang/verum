@@ -229,13 +229,51 @@ fn directory_and_missing_parent_never_report_a_successful_write() {
 #[cfg(unix)]
 #[test]
 fn non_utf8_output_is_respected_without_falling_back_to_a_default_file() {
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+    use verum_codegen::mlir::MlirError;
+
     let owner = MlirContext::new().unwrap();
     let module = Module::parse(owner.context(), IDENTITY).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join(OsStr::from_bytes(b"identity-\xff.o"));
     let compiler = AotCompiler::new(&owner, AotConfig::new());
-    compiler.compile_to_object(&module, &path).unwrap();
-    assert!(path.metadata().unwrap().len() > 0);
-    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    let verify = |output: &Path| {
+        let result = compiler.compile_to_object(&module, output).unwrap();
+        assert_eq!(result.output_path, output);
+        let bytes = fs::read(output).unwrap();
+        let buffer = MemoryBuffer::create_from_memory_range_copy(&bytes, "identity.o");
+        let object = buffer.create_object_file().expect("LLVM object file");
+        native_symbols::checked_imports(&object, &["verum_identity"]);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    };
+
+    // Probe publication on the actual volume. Some Unix filesystems reject
+    // invalid UTF-8 on creation even though a metadata lookup reports ENOENT.
+    // The lossy spelling itself must be a usable, distinct output name.
+    let valid = temp.path().join("identity-\u{fffd}.o");
+    verify(&valid);
+    match fs::rename(&valid, &path) {
+        Ok(()) => {
+            fs::remove_file(&path).unwrap();
+            verify(&path);
+        }
+        Err(expected) => {
+            let create = fs::File::create_new(&path).unwrap_err();
+            assert!(expected.raw_os_error().is_some());
+            assert_eq!(create.raw_os_error(), expected.raw_os_error());
+            // Exclude a general write or rename failure in the directory.
+            let control = temp.path().join("control.o");
+            fs::rename(&valid, &control).unwrap();
+            fs::remove_file(&control).unwrap();
+            let error = compiler.compile_to_object(&module, &path).unwrap_err();
+            let MlirError::AotError { message } = error else {
+                panic!("expected an object publication error, got {error}");
+            };
+            assert_eq!(
+                message.as_str(),
+                format!("cannot write Object to {}: {expected}", path.display())
+            );
+            assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+        }
+    }
 }
