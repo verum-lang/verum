@@ -234,7 +234,8 @@ impl Views {
             }
             std::mem::swap(&mut self.current, &mut self.parked);
         }
-        if !plan.producer(frame.pc, dst)
+        if plan.builder && state.transient.local_lists.append.depth != depth
+            || !plan.producer(frame.pc, dst)
             || self.current.issued.len() >= ViewPlan::MAX_ISSUES
             || self
                 .current
@@ -313,7 +314,8 @@ impl Views {
             || frame.operand_end != u32::MAX
             || !checked_frame(state, *function)
             || plan.lends_method() && self.current.method_window == 0
-            || !(result.is_bool()
+            || !(plan.builder
+                || result.is_bool()
                 || result.is_int()
                 || result.is_unit()
                 || plan.arguments.is_some()
@@ -325,6 +327,13 @@ impl Views {
                                 .is_some_and(|obj| obj.type_id() == TypeId::TEXT)))
         {
             return None;
+        }
+        if plan.builder {
+            state
+                .transient
+                .local_lists
+                .append
+                .returning(state, result)?;
         }
         // Verify every live copy and every dropped binding before modifying
         // anything. The ordinary DropTyped has bumped the latter exactly once.
@@ -369,14 +378,13 @@ impl Views {
         // Leave unrelated values and all generations untouched.
         let window = plan.reader_window.max(self.current.method_window);
         if window != 0 {
-            let [loan] = self.current.issued.as_slice() else {
-                return None;
-            };
             let start = u32::try_from(state.registers.top()).ok()?;
-            let ptr = Value::from_ptr(loan.descriptor.address as *mut u8);
-            for i in 0..window {
-                if state.registers.get(start, Reg(i)).to_bits() == ptr.to_bits() {
-                    state.registers.set(start, Reg(i), Value::unit());
+            for loan in &self.current.issued {
+                let ptr = Value::from_ptr(loan.descriptor.address as *mut u8);
+                for i in 0..window {
+                    if state.registers.get(start, Reg(i)).to_bits() == ptr.to_bits() {
+                        state.registers.set(start, Reg(i), Value::unit());
+                    }
                 }
             }
         }

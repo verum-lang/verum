@@ -180,3 +180,28 @@ fn suspension_inside_selected_body_revokes_its_loan() {
     assert!(vm.state.heap.contains(descriptor.as_ptr()));
     assert_eq!(vm.state.read_text(descriptor).as_deref(), Some("preserved"));
 }
+
+#[test]
+fn replacing_the_image_never_reuses_a_grant_for_the_same_method_id() {
+    let (mut vm, owner) = fixture(true, false);
+    let (other, _) = fixture(true, true);
+    let original = vm.state.module.clone();
+    let source = arg(&mut vm, "image");
+    for (image, publishes) in [
+        (original.clone(), false),
+        (other.state.module.clone(), true),
+        (original, false),
+        (other.state.module.clone(), true),
+    ] {
+        vm.state.module = image;
+        let before = vm.state.heap.stats().total_frees;
+        vm.execute_function_with_args(FunctionId(0), &[source, owner])
+            .unwrap();
+        if publishes {
+            let value = vm.state.registers.get(5, Reg(1));
+            assert_eq!(vm.state.heap.stats().total_frees, before);
+            assert!(vm.state.heap.contains(value.as_ptr()));
+            assert_eq!(vm.state.read_text(value).as_deref(), Some("image"));
+        }
+    }
+}

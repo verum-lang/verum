@@ -355,11 +355,13 @@ impl Locals {
 
     pub(in crate::interpreter) fn finish(state: &mut InterpreterState, result: Value) {
         let depth = state.call_stack.depth();
-        if state.transient.local_lists.append.depth == depth {
-            state.transient.local_lists.append.clear();
-        }
+        // A byte reader may depend on the authenticated append history.
+        // Consume its loan before discarding this frame's builder receipt.
         if state.transient.local_lists.views.departing(depth) {
             byte_views::Views::finish(state, result);
+        }
+        if state.transient.local_lists.append.depth == depth {
+            state.transient.local_lists.append.clear();
         }
         state.transient.local_lists.records.depart(depth);
         if state.transient.local_lists.returned.departing(depth) {

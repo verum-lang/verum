@@ -8,10 +8,10 @@ pub(in crate::interpreter) struct AppendPlan {
     pub sites: List<(u32, u32)>,
 }
 
-struct Node {
-    step: Step,
+pub(super) struct Node {
+    pub(super) step: Step,
     // At a folded borrow + append, the receiver slot remains a reference.
-    borrow: Maybe<Reg>,
+    pub(super) borrow: Maybe<Reg>,
     copy: bool,
 }
 
@@ -78,6 +78,17 @@ fn closed_operands(m: &VbcModule, op: &I) -> bool {
 
 impl AppendPlan {
     pub fn prove(m: &VbcModule, f: &Function, root: Reg, after: u32) -> Maybe<Self> {
+        Self::graph(m, f, root, after).map(|(plan, _)| plan)
+    }
+
+    // Also used by descriptor retirement. Reuse the *same* branch boundaries,
+    // paired appends, closed-operand checks and rethrow-only handlers.
+    pub(super) fn graph(
+        m: &VbcModule,
+        f: &Function,
+        root: Reg,
+        after: u32,
+    ) -> Maybe<(Self, List<Node>)> {
         let width = f.register_count;
         if width > 64
             || root.0 >= width
@@ -239,6 +250,6 @@ impl AppendPlan {
                 }
             }
         }
-        Some(Self { binding, sites })
+        Some((Self { binding, sites }, nodes))
     }
 }

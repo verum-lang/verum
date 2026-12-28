@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod borrowed;
+mod builder;
 mod method;
 mod scans;
 
@@ -69,6 +70,8 @@ enum Transfer {
     Not,
     DropByte,
     DropChar,
+    Append(Reg),
+    Blocked,
 }
 
 #[derive(Default)]
@@ -148,6 +151,7 @@ pub(in crate::interpreter) struct ViewPlan {
     pub reader_window: u16,
     pub reader_depth: u8,
     loan: Maybe<method::Loan>,
+    pub builder: bool,
     producers: List<(u16, Reg)>,
     exits: List<(u16, Row)>,
 }
@@ -195,6 +199,7 @@ impl ViewPlan {
             reader_window: 0,
             reader_depth: 0,
             loan: None,
+            builder: false,
             producers: List::new(),
             exits: List::new(),
         };
@@ -220,11 +225,17 @@ impl ViewPlan {
             return None;
         }
         let mut analysis = Analysis::default();
-        let body = Body::read_with(module, f, Some(&mut analysis))?;
+        let builder = frame.depth == 0 && builder::candidate(module, f);
+        let body = if builder {
+            self.builder = true;
+            builder::graph(module, f, &mut analysis)?
+        } else {
+            Body::read_with(module, f, Some(&mut analysis))?
+        };
         let ops = analysis.0;
         let plan = self;
         let scanning = frame.depth != 0;
-        let lender = !scanning && method::lender(f, &ops);
+        let lender = !builder && !scanning && method::lender(f, &ops);
         if !scanning {
             for (step, &(op, end)) in body.steps.iter().zip(&ops) {
                 if matches!(op, Transfer::Bytes) {
@@ -235,7 +246,8 @@ impl ViewPlan {
                 return None;
             }
 
-            if !lender
+            if !builder
+                && !lender
                 && ops.iter().any(|(op, _)| {
                     matches!(
                         op,
@@ -274,6 +286,29 @@ impl ViewPlan {
             let mut row = rows[index]?;
             let read = |index: usize| step.reads[index].map(|src| row[src.0 as usize]);
             let output = match op {
+                Transfer::Blocked => continue,
+                Transfer::Method | Transfer::Append(_) if builder => {
+                    // RefLocal is folded with append in the builder graph,
+                    // and writes a second destination before the call.
+                    if row
+                        .iter()
+                        .enumerate()
+                        .any(|(i, fact)| fact.owned() && step.operand(Reg(i as u16)))
+                    {
+                        return None;
+                    }
+                    if let Transfer::Append(slot) = op {
+                        if row[slot.0 as usize].owned() {
+                            return None;
+                        }
+                        row[slot.0 as usize] = Fact::Unknown;
+                    } else if read(0)? != Fact::Input
+                        || usize::from(step.receiver?.0) >= f.params.len()
+                    {
+                        return None;
+                    }
+                    Fact::Unknown
+                }
                 Transfer::Direct(target) => {
                     readers.call(module, frame, plan, target, step, &row)?
                 }
@@ -314,14 +349,14 @@ impl ViewPlan {
                     }
                     Fact::Unknown
                 }
-                Transfer::CloneByte if scanning && read(0)? == Fact::Int => Fact::Int,
+                Transfer::CloneByte if (scanning || builder) && read(0)? == Fact::Int => Fact::Int,
                 Transfer::Decode
                     if scanning && matches!(read(0)?, Fact::View(_)) && read(1)? == Fact::Int =>
                 {
                     Fact::Char
                 }
                 Transfer::Not if scanning && !read(0)?.owned() => Fact::Bool,
-                Transfer::DropByte if scanning && read(0)? == Fact::Int => {
+                Transfer::DropByte if (scanning || builder) && read(0)? == Fact::Int => {
                     row[step.reads[0]?.0 as usize] = Fact::Unit;
                     Fact::Unit
                 }
@@ -407,7 +442,9 @@ impl ViewPlan {
                     continue;
                 }
                 Transfer::Return | Transfer::ReturnUnit if scanning => return None,
-                Transfer::Return if plan.arguments.is_some() && !read(0)?.owned() => continue,
+                Transfer::Return if (builder || plan.arguments.is_some()) && !read(0)?.owned() => {
+                    continue;
+                }
                 Transfer::Jump => Fact::Unit,
                 Transfer::Return if matches!(read(0)?, Fact::Bool | Fact::Int | Fact::Unit) => {
                     continue;

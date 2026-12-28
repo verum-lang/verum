@@ -32,6 +32,36 @@ struct Builder {
 }
 
 impl Builders {
+    // This is evidence of the exact frame and of *every* selected call,
+    // not a test on the result's nominal type. Nothing is retired here.
+    pub(super) fn returning(&self, state: &InterpreterState, result: Value) -> Maybe<()> {
+        let b = self.active.as_ref()?;
+        let &(function, root, _) = self.cache.selected(b.site)?.0;
+        let frame = state.call_stack.current()?;
+        if self.depth != state.call_stack.depth()
+            || self.awaiting
+            || b.pending.is_some()
+            || frame.function != function
+            || frame.reg_base != b.base
+            || !result.is_regular_ptr()
+            || result.as_ptr::<u8>().addr() != b.owner.address
+            || state.get_reg(root).to_bits() != result.to_bits()
+            || state.get_reg(b.binding).to_bits() != result.to_bits()
+            || slot_generation(state, b.base, root)? != b.root_slot
+            || slot_generation(state, b.base, b.binding)? != b.binding_slot
+            || state.heap.has_projections(b.owner.address)
+            || state.heap.has_projections(b.buffer.address)
+        {
+            return None;
+        }
+        b.owner.live(
+            state,
+            result.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE),
+            3,
+        )?;
+        Some(())
+    }
+
     pub(super) fn clear(&mut self) {
         self.depth = 0;
         self.active = None;
