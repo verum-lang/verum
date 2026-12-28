@@ -53,6 +53,15 @@ fn can_overlap(header: &VbcHeader, bytes: usize) -> bool {
 
 type Tables = (TypeTable, List<FunctionDescriptor>);
 
+/// Choose the first block by halving the target instead of repeatedly
+/// doubling a fixed seed beyond the end of a large descriptor table. Only
+/// the first block can be allocated before any rows have been decoded.
+fn speculative_seed(count: usize) -> usize {
+    const LIMIT: usize = 512;
+    let blocks = count.div_ceil(LIMIT).next_power_of_two();
+    count.div_ceil(blocks)
+}
+
 #[cfg(test)]
 #[path = "../../tests/format/independent_tables.rs"]
 mod tests;
@@ -143,17 +152,32 @@ impl Deserializer<'_> {
         // only after successfully decoding rows. The serial path has
         // already admitted the types and keeps its exact reservation.
         let count = header.function_table_count as usize;
-        let mut functions = match cancel {
+        let initial = match cancel {
             Some(flag) if flag.load(Ordering::Relaxed) => return Ok(List::new()),
-            Some(_) => List::with_capacity(count.min(512)),
-            None => List::with_capacity(count),
+            Some(_) => speculative_seed(count),
+            None => count,
         };
+        let mut functions = List::new();
+        let reserve_error =
+            |_| VbcError::Deserialization("function table allocation failed".into());
+        functions
+            .try_reserve_exact(initial)
+            .map_err(reserve_error)?;
         let mut signatures = crate::source_signature_codec::table::Reader::new(self.declarations);
         for _ in 0..header.function_table_count {
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 break;
             }
-            functions.push(self.parse_function_descriptor(&mut signatures)?);
+            let descriptor = self.parse_function_descriptor(&mut signatures)?;
+            let len = functions.len();
+            if len == functions.capacity() {
+                // A refill requires a decoded row. Never ask for more than
+                // the verified prefix again or more than the remaining rows.
+                functions
+                    .try_reserve_exact(len.min(count - len))
+                    .map_err(reserve_error)?;
+            }
+            functions.push(descriptor);
         }
         Ok(functions)
     }

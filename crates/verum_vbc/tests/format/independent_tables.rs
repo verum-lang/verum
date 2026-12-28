@@ -61,6 +61,56 @@ fn independent_cursors_decode_identical_rows_and_preserve_first_failure() {
 }
 
 #[test]
+fn speculative_growth_is_bounded_at_both_ends() {
+    for count in 0..=65_536 {
+        let mut capacity = speculative_seed(count);
+        assert!(capacity <= count.min(512));
+        assert!(capacity != 0 || count == 0);
+        let mut requested = capacity;
+        while capacity < count {
+            capacity += capacity.min(count - capacity);
+            requested += capacity;
+        }
+        assert_eq!(capacity, count);
+        // Includes every resize, even when the allocator can extend in place.
+        assert!(requested <= count * 2);
+    }
+    assert!(speculative_seed(u32::MAX as usize) <= 512);
+}
+
+#[test]
+fn speculative_growth_preserves_rows_and_rejects_cuts_across_refills() {
+    let bytes = fixture();
+    let mut header = Deserializer::new(&bytes).parse_header().unwrap();
+    let pair = &bytes.as_slice()
+        [header.function_table_offset as usize..header.constant_pool_offset as usize];
+    let rows = pair.repeat(513);
+    header.function_table_offset = 0;
+    header.function_table_count = 1026;
+    let read = |len: usize, flag: Maybe<&AtomicBool>| {
+        let mut reader = Deserializer::new(&rows[..len]);
+        reader.header = Some(header.clone());
+        reader.function_rows(&header, flag)
+    };
+    let active = AtomicBool::new(false);
+    let parallel = read(rows.len(), Some(&active)).unwrap();
+    let serial = read(rows.len(), None).unwrap();
+    assert_eq!(parallel.len(), 1026);
+    assert_eq!(parallel.capacity(), serial.capacity());
+    assert_eq!(
+        serde_json::to_vec(&parallel).unwrap(),
+        serde_json::to_vec(&serial).unwrap()
+    );
+    for pairs in [128, 129, 257, 258, 513] {
+        let cut = pairs * pair.len() - 1;
+        assert_eq!(
+            read(cut, Some(&active)).unwrap_err().to_string(),
+            read(cut, None).unwrap_err().to_string()
+        );
+    }
+}
+
+#[test]
 fn concurrent_invocations_share_only_the_worker_permit() {
     let bytes = fixture();
     let header = Deserializer::new(&bytes).parse_header().unwrap();
