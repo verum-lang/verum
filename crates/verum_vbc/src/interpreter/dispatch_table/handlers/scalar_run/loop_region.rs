@@ -3,6 +3,7 @@
 //! the closing jump. On exit the table executes the first unfinished round
 //! from its original PC, with exactly the previous round's register file.
 mod storage;
+mod words;
 use super::{
     InterpreterState, Opcode, POLL_MASK, Reg, TypeId, TypeRef, Value, cbgr, encoding, float_arith,
     inline_int_i64,
@@ -48,6 +49,8 @@ struct Plan {
     reads: List<Reg>,
     typed_copy: bool,
     count: u8,
+    // Solved once for the whole cyclic dataflow, never for a sampled input.
+    words: Maybe<words::Layout>,
 }
 
 #[inline]
@@ -130,6 +133,7 @@ impl Builder {
                 .push((Reg(dst as u16), self.current[dst as usize]));
             self.writes &= self.writes - 1;
         }
+        self.plan.words = words::Layout::infer(&self.plan);
         Some(self.plan)
     }
 }
@@ -333,10 +337,34 @@ fn prepare(module: &VbcModule, code: &[u8], head: usize, end: usize, slots: u16)
     None
 }
 
-impl Plan {
+// The version graph, storage leases, cancellation boundaries and commit
+// protocol are identical for both register representations.
+trait Lane: Copy {
+    const EMPTY: Self;
+    fn input(raw: Value) -> Maybe<Self>;
+    fn literal(raw: Value) -> Self;
+    fn publish(self, id: u8, plan: &Plan) -> Value;
+    fn evaluate(plan: &Plan, v: &mut [Self; LANES], storage: &Storage<'_>) -> Maybe<()>;
+}
+
+impl Lane for Value {
+    const EMPTY: Self = Value::unit();
+
     #[inline]
-    fn evaluate(&self, v: &mut [Value; LANES], storage: &Storage<'_>) -> Maybe<()> {
-        for step in &self.steps {
+    fn input(raw: Value) -> Maybe<Self> {
+        (raw.is_inline_int() || raw.is_float() || raw.is_bool()).then_some(raw)
+    }
+    #[inline]
+    fn literal(raw: Value) -> Self {
+        raw
+    }
+    #[inline]
+    fn publish(self, _: u8, _: &Plan) -> Value {
+        self
+    }
+    #[inline]
+    fn evaluate(plan: &Plan, v: &mut [Value; LANES], storage: &Storage<'_>) -> Maybe<()> {
+        for step in &plan.steps {
             let lhs = v[step.lhs as usize];
             // The index of a read-only owner uses the rhs lane field.
             let rhs = v[step.rhs as usize];
@@ -378,22 +406,30 @@ impl Plan {
         }
         Some(())
     }
+}
+impl Plan {
+    fn execute(&self, state: &mut InterpreterState, base: u32, rounds: u64) -> u64 {
+        if self.words.is_some() {
+            // A miss before the loan is harmless. A side exit after entry
+            // always resumes the table at the first uncommitted round.
+            if let Some(charged) = self.run::<i64>(state, base, rounds) {
+                return charged;
+            }
+        }
+        self.run::<Value>(state, base, rounds).unwrap_or(0)
+    }
 
     #[inline(never)]
-    fn execute(&self, state: &mut InterpreterState, base: u32, rounds: u64) -> u64 {
-        let mut first = [Value::unit(); LANES];
+    fn run<T: Lane>(&self, state: &mut InterpreterState, base: u32, rounds: u64) -> Maybe<u64> {
+        let mut first = [T::EMPTY; LANES];
         for &(reg, id) in &self.inputs {
-            let raw = state.registers.get(base, reg);
-            if !raw.is_inline_int() && !raw.is_float() && !raw.is_bool() {
-                return 0;
-            }
-            first[id as usize] = raw;
+            first[id as usize] = T::input(state.registers.get(base, reg))?;
         }
         for &(id, literal) in &self.literals {
-            first[id as usize] = literal;
+            first[id as usize] = T::literal(literal);
         }
         let Some(mut storage) = Storage::borrow(state, base, self) else {
-            return 0;
+            return Some(0);
         };
         let mut second = first;
         let (mut committed, mut trial) = (&mut first, &mut second);
@@ -406,13 +442,13 @@ impl Plan {
                     trial[dst as usize] = committed[src as usize];
                 }
             }
-            if self.evaluate(trial, &storage).is_none() {
+            if T::evaluate(self, trial, &storage).is_none() {
                 break;
             }
             // All guards (including those after the store) have passed.
             // Growth and its ownership ticket stay at the ordinary opcode.
             if let Storage::Append(window, lane) = &mut storage
-                && !window.push(trial[*lane as usize])
+                && !window.push(trial[*lane as usize].publish(*lane, self))
             {
                 break;
             }
@@ -430,10 +466,10 @@ impl Plan {
                 }
             }
             for &(reg, id) in &self.outputs {
-                registers.set(base, reg, committed[id as usize]);
+                registers.set(base, reg, committed[id as usize].publish(id, self));
             }
         }
-        completed * u64::from(self.count)
+        Some(completed * u64::from(self.count))
     }
 }
 

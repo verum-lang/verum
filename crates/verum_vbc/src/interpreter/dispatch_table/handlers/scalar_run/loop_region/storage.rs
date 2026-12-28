@@ -42,14 +42,27 @@ impl<'a> Storage<'a> {
 
     #[inline]
     pub(super) fn read(&self, id: u8, index: i64) -> Maybe<Value> {
+        self.read_as(id, index, super::Lane::input, Value::from_i64)
+    }
+
+    #[inline]
+    pub(super) fn read_int(&self, id: u8, index: i64) -> Maybe<i64> {
+        self.read_as(id, index, super::Lane::input, |n| n)
+    }
+
+    #[inline]
+    fn read_as<T>(
+        &self,
+        id: u8,
+        index: i64,
+        unpack: impl FnOnce(Value) -> Maybe<T>,
+        byte: impl FnOnce(i64) -> T,
+    ) -> Maybe<T> {
         let Self::Reads(readers) = self else {
             return None;
         };
         match readers[usize::from(id)].as_ref()? {
-            Reader::Values(list) => {
-                let value = list.get(index)?;
-                (value.is_inline_int() || value.is_float() || value.is_bool()).then_some(value)
-            }
+            Reader::Values(list) => unpack(list.get(index)?),
             Reader::Bytes { data, len, .. } => {
                 let index = usize::try_from(index).ok()?;
                 if index >= *len {
@@ -59,9 +72,7 @@ impl<'a> Storage<'a> {
                 // validated on entry. Read only the selected byte after all
                 // preceding guards. The immutable loan excludes relocation,
                 // release and mutation until the last read of this visit.
-                Some(Value::from_i64(i64::from(unsafe {
-                    data.as_ptr().add(index).read()
-                })))
+                Some(byte(i64::from(unsafe { data.as_ptr().add(index).read() })))
             }
         }
     }

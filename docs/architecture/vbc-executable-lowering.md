@@ -1381,6 +1381,22 @@ and 1,984 bytes. Fewer survivors do not establish low allocation traffic.
 The large route and outline entries retained 51,795,398 and 33,405,848
 bytes respectively in both builds. Each peak RSS comes from one process.
 
+## Register representation across a back edge
+
+The loop builder infers an integer layout from definitions and parallel
+copies on the back edge. The layout records comparison results and dropped
+slots separately so an exit reconstructs Bool and Unit exactly. Reads used
+only for truthiness or publication can hold mixed elements and keep the
+tagged layout. Each entry checks every input before borrowing storage.
+
+The integer layout uses two untagged banks. One holds the last committed
+round while the other evaluates the next round. Guards, checked arithmetic,
+element access and the inline integer range must succeed before an append
+and bank exchange. On exit only committed rounds are charged and published.
+The table resumes at the first uncommitted round, including when there is
+no space for the append. This keeps growth, diagnostics and ownership
+changes at the same logical instruction as ordinary execution.
+
 ## How to reject a design
 
 Measure a fresh CLI, a fresh process with an existing cache, one edited

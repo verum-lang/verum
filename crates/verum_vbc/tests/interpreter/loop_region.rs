@@ -876,3 +876,156 @@ fn retired_raw_bytes_stop_the_cached_cycle_and_fail_at_the_original_gete() {
     assert_eq!(s.get_reg(Reg(4)).to_bits(), previous);
     cbgr_user_deallocate(s, base);
 }
+
+#[test]
+fn untagged_rounds_restore_all_tags_and_stop_before_overflow_or_zero_division() {
+    // The last trial has already changed r0, r5 and r6 when r2 fails.
+    // Do not publish any of those writes, even to dead temporaries.
+    for (op, start, delta, expected) in [
+        (BinaryIntOp::Add, MAX_SMALL_INT - 2, 1, MAX_SMALL_INT),
+        (BinaryIntOp::Sub, MIN_SMALL_INT + 2, 1, MIN_SMALL_INT),
+        (BinaryIntOp::Mul, 1 << 44, 2, 1 << 46),
+        (BinaryIntOp::Mod, -17, 0, -17),
+    ] {
+        let seq = [
+            I::CmpI {
+                op: CompareOp::Lt,
+                dst: Reg(6),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            I::JmpNot {
+                cond: Reg(6),
+                offset: 6,
+            },
+            I::LoadI {
+                dst: Reg(5),
+                value: 1,
+            },
+            I::BinaryI {
+                op: BinaryIntOp::Add,
+                dst: Reg(0),
+                a: Reg(0),
+                b: Reg(5),
+            },
+            I::DropTyped {
+                src: Reg(5),
+                type_ref: TypeRef::Concrete(TypeId::INT),
+            },
+            I::BinaryI {
+                op,
+                dst: Reg(2),
+                a: Reg(2),
+                b: Reg(3),
+            },
+            I::Jmp { offset: -6 },
+            I::Ret { value: Reg(2) },
+        ];
+        let init = || {
+            let (mut vm, _, end) = frame(&seq, 0);
+            for (reg, n) in [(1, 7), (2, start), (3, delta)] {
+                vm.state.set_reg(Reg(reg), Value::from_i64(n));
+            }
+            (vm, end)
+        };
+        let (mut fast, end) = init();
+        let (mut reference, _) = init();
+        let image = fast.state.module.clone();
+        let plan = prepare(&image, &image.bytecode, 0, end, SLOTS).unwrap();
+        assert!(plan.words.is_some());
+        let steps = if delta == 0 { 0 } else { 14 };
+        assert_eq!(plan.run::<i64>(&mut fast.state, 0, 7), Some(steps));
+        fast.state.global_instruction_count += steps;
+        ordinary(&mut reference.state, steps);
+        assert_eq!(snapshot(&fast.state), snapshot(&reference.state));
+        assert_eq!(fast.state.get_reg(Reg(2)).as_i64(), expected);
+        if steps > 0 {
+            assert!(fast.state.get_reg(Reg(5)).is_unit());
+            assert!(fast.state.get_reg(Reg(6)).is_bool());
+        }
+    }
+}
+
+#[test]
+fn cyclic_type_proof_excludes_a_boolean_or_dropped_carry_and_rechecks_every_entry() {
+    let mut seq = matching_prefix();
+    for src in [Reg(6), Reg(7)] {
+        seq[9] = I::Mov { dst: Reg(0), src };
+        let (vm, _, end) = frame(&seq, 0);
+        let m = &vm.state.module;
+        let plan = prepare(m, &m.bytecode, 0, end, SLOTS).unwrap();
+        assert!(plan.words.is_none());
+    }
+
+    let (mut vm, _, end) = frame(&matching_prefix(), 0);
+    let image = vm.state.module.clone();
+    let plan = prepare(&image, &image.bytecode, 0, end, SLOTS).unwrap();
+    assert!(plan.words.is_some());
+    let s = &mut vm.state;
+    install_bytes(s, Reg(2), b"abc");
+    install_bytes(s, Reg(3), b"abc");
+    s.set_reg(Reg(1), Value::from_i64(3));
+    assert_eq!(plan.run::<i64>(s, 0, 1), Some(10));
+    for value in [
+        Value::unit(),
+        Value::from_bool(true),
+        Value::from_f64(1.0),
+        Value::from_i64(MAX_SMALL_INT + 1),
+    ] {
+        s.set_reg(Reg(0), value);
+        let before = snapshot(s);
+        assert_eq!(plan.run::<i64>(s, 0, 1), None);
+        assert_eq!(snapshot(s), before);
+    }
+}
+
+#[test]
+fn mixed_element_truthiness_keeps_the_tagged_plan_for_the_whole_cycle() {
+    // The source of the branch can change type between iterations. No
+    // arithmetic instruction constrains that lane, even on the backedge.
+    let seq = [
+        I::GetE {
+            dst: Reg(4),
+            arr: Reg(2),
+            idx: Reg(0),
+        },
+        I::JmpNot {
+            cond: Reg(4),
+            offset: 4,
+        },
+        I::LoadI {
+            dst: Reg(5),
+            value: 1,
+        },
+        I::BinaryI {
+            op: BinaryIntOp::Add,
+            dst: Reg(0),
+            a: Reg(0),
+            b: Reg(5),
+        },
+        I::Jmp { offset: -4 },
+        I::Ret { value: Reg(4) },
+    ];
+    let (mut vm, _, end) = frame(&seq, 0);
+    let values = vm
+        .alloc_list(&[
+            Value::from_i64(9),
+            Value::from_bool(true),
+            Value::from_f64(1.5),
+            Value::from_bool(false),
+        ])
+        .unwrap();
+    let s = &mut vm.state;
+    s.set_reg(Reg(2), values);
+    let image = s.module.clone();
+    let plan = prepare(&image, &image.bytecode, 0, end, SLOTS).unwrap();
+    assert!(plan.words.is_none());
+    s.config.max_instructions = 6;
+    repeat(s, &image.bytecode, 0, end).unwrap();
+    assert_eq!(s.get_reg(Reg(4)).to_bits(), Value::from_i64(9).to_bits());
+    s.config.max_instructions = 0;
+    repeat(s, &image.bytecode, 0, end).unwrap();
+    assert_eq!(s.global_instruction_count, 16);
+    assert_eq!(s.get_reg(Reg(0)).as_i64(), 3);
+    assert_eq!(s.get_reg(Reg(4)).to_bits(), Value::from_f64(1.5).to_bits());
+}
