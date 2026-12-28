@@ -28,7 +28,7 @@ NAMES = ("exact_membership", "compose_descents", "no_common_source",
          "unique_ids", "exact_for_sorted", "filter_member", "wanted_increasing",
          "strict_order", "strict_asym", "strict_order_nat", "strict_asym_nat",
          "check_exact", "quick_iff", "anchor_iff", "segmented_iff", "partition_iff",
-         "check_exact_kept", "check_exact_missing_extra",
+         "check_exact_kept", "check_exact_missing_extra", "check_exact_fold",
          "quick_iff_kept", "quick_iff_forbidden",
          "quick_iff_agreement", "quick_iff_disagreement",
          "quick_iff_shared_agreement", "quick_iff_shared_disagreement",
@@ -41,6 +41,7 @@ INSTANCES = {
     "strict_asym_nat": "strict_asym",
     "check_exact_kept": "check_exact",
     "check_exact_missing_extra": "check_exact",
+    "check_exact_fold": "check_exact",
     "quick_iff_kept": "quick_iff",
     "quick_iff_forbidden": "quick_iff",
     "quick_iff_agreement": "quick_iff",
@@ -60,6 +61,15 @@ def exports():
             profile = wire.NATIVE
             source = pairs[INSTANCES[name]]["original"]
             body = term
+            if name == "check_exact_fold":
+                pred, decide = {"Var": 1}, {"Var": 0}
+                args = [universe] * 43
+                args[36] = pred
+                args[37] = {"App": [{"App": [term, pred]}, decide]}
+                body = {"Var": 2}
+                for argument in args:
+                    body = {"App": [body, argument]}
+                body = {"Lam": [universe, {"Lam": [universe, body]}]}
             if INSTANCES[name] == "quick_iff":
                 body = {"Var": 0}
                 shared = name.startswith("quick_iff_shared_")
@@ -193,6 +203,7 @@ class TransferTests(unittest.TestCase):
     def test_native_specializations_use_the_same_full_source_proof_and_type(self):
         for name, other in (("strict_order_nat", "strict_asym"), ("strict_asym_nat", "strict_order"),
                             ("check_exact_kept", "quick_iff"), ("check_exact_missing_extra", "exact_membership"),
+                            ("check_exact_fold", "exact_membership"),
                             ("quick_iff_kept", "check_exact"), ("quick_iff_forbidden", "anchor_iff"),
                             ("quick_iff_agreement", "strict_order"), ("quick_iff_disagreement", "exact_membership")):
             for edit in ("term", "domain", "profile", "app", "lambda"):
@@ -236,6 +247,31 @@ class TransferTests(unittest.TestCase):
                     for _ in range(70):
                         spine = spine["App"][0]
                     spine["Var"] = 1
+            write(self.root, pairs)
+            with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, name):
+                gate.collect(self.root)
+
+    def test_fold_uses_the_bound_theorem_and_the_same_predicate_and_decision(self):
+        name = "check_exact_fold"
+        for edit in ("unused", "partial", "predicate", "decision", "filter"):
+            pairs = exports()
+            for row in pairs[name].values():
+                inner = row["certificate"]["term"]["App"][0]["Lam"][1]["Lam"][1]["Lam"]
+                spine = inner[1]
+                args = []
+                for _ in range(43):
+                    args.insert(0, spine["App"])
+                    spine = spine["App"][0]
+                if edit == "unused":
+                    spine["Var"] = 1
+                elif edit == "partial":
+                    inner[1] = inner[1]["App"][0]
+                elif edit == "predicate":
+                    args[36][1] = {"Var": 0}
+                elif edit == "decision":
+                    args[37][1]["App"][1] = {"Var": 1}
+                else:
+                    args[37][1]["App"][0]["App"][1] = {"Var": 0}
             write(self.root, pairs)
             with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, name):
                 gate.collect(self.root)

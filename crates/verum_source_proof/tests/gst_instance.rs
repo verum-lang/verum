@@ -18,6 +18,8 @@ mod exact;
 mod filter;
 #[path = "gst_support/filter_member.rs"]
 mod filter_member;
+#[path = "gst_instance/fold.rs"]
+mod fold;
 #[path = "gst_support/list_terms.rs"]
 mod lists;
 #[path = "gst_support/nat.rs"]

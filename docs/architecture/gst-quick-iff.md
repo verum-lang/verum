@@ -144,6 +144,29 @@ from projection equality and the observation bit. The two Boolean equations
 for `join`, bit elimination and the distinct tags justify splitting and
 rebuilding the conjunction.
 
+## Filtering arbitrary lists of natural keys
+
+[check_exact_fold](../../crates/verum_source_proof/tests/gst_instance/fold.rs)
+specializes the proof of `check_exact` from the module graph. Each candidate
+is its own natural key. For any predicate `P` on keys, a decision at `p`
+carries either evidence of `P(p)` or a refutation `P(p) → Void`. A native
+right fold retains the head in the first case and skips it in the second.
+Elimination of the same decision proves both recursive equations. The
+empty case follows by reduction.
+
+The application supplies 43 of the 47 arguments. It leaves the two lists
+and their proofs of strict order from lower bound zero universally
+quantified. For every such input, equality of the folded list to the
+submitted IDs is equivalent to both clauses of `Exact` with the identity
+key. Changing `P(p)` to `P(S p)` in the first clause alone invalidates
+the proof. The independent type includes the second clause ruling out
+invented IDs.
+
+A separate reduction test filters by `p ≤ 1`. It checks empty input,
+all skipped, all retained and `[2,1,0,1,3,2] → [1,0,1]`. The last input
+exercises order and multiplicity in the fold alone. It does not meet the
+order premises of the equivalence.
+
 ## Four closed applications to one projected event
 
 The [concrete test](../../crates/verum_source_proof/tests/gst_instance.rs)
@@ -691,7 +714,7 @@ export VERUM_LEAN_REPLAY="$PWD/verification/external/lean/.lake/build/bin/verum_
 python3 -B scripts/gst/check_transfers.py "$CARGO_TARGET_DIR" "$VERUM_LEAN_REPLAY"
 ```
 
-The 40 pairs each require acceptance of the original and `TypeMismatch`
+The 41 pairs each require acceptance of the original and `TypeMismatch`
 on its changed claim. Process failure, resource exhaustion or unsupported
 syntax leave the goal open. This checks the exported terms. Equivalence to
 Lean's source definitions remains a separate translation obligation.
@@ -778,7 +801,10 @@ changes the manifest digest and hence the nominal sum type.
    candidates with arbitrary list outputs. The [order tests](../../crates/verum_source_proof/tests/gst_bounds.rs)
    isolate the successor and tail arguments. The general `quick_iff` root
    still quantifies over the local laws. Prove the recursive equations for
-   the general filter and Boolean checks at the same event.
+   the filter on full candidate records and the Boolean checks at the
+   same event. The natural-key fold takes the compatibility decision as
+   input. Deriving this decision from projections of arbitrary outputs
+   remains open.
 2. Prove that the option codes, recursive map and equality decisions
    implement the GST definitions for arbitrary positions and outputs.
    Include absent observations and empty outputs.

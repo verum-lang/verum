@@ -45,7 +45,7 @@ pub(super) fn member(xs: Term, p: Term) -> Term {
     apply(at_nat(membership(0)), [xs, p])
 }
 
-fn order(lo: Term, xs: Term) -> Term {
+pub(super) fn order(lo: Term, xs: Term) -> Term {
     apply(at_key(ordered(1, succ)), [lo, xs])
 }
 
@@ -198,7 +198,8 @@ pub(super) fn spines() -> List<Term> {
     args
 }
 
-pub(super) fn arguments(ids: &[usize]) -> List<Term> {
+// All 36 structural arguments up to and including the strict Nat bound.
+pub(super) fn check_prefix() -> List<Term> {
     let mut args = spines();
     let build = lam(
         [
@@ -231,9 +232,15 @@ pub(super) fn arguments(ids: &[usize]) -> List<Term> {
     ]);
     args.extend(member_laws());
     args.extend(member_laws());
+    args.push(no_back());
+    assert_eq!(args.len(), 36);
+    args
+}
+
+pub(super) fn arguments(ids: &[usize]) -> List<Term> {
+    let mut args = check_prefix();
     let ps = [0, 1, 2];
     args.extend([
-        no_back(),
         Term::lam(nat(), fits(v(0))),
         filter(),
         Term::refl(empty()),

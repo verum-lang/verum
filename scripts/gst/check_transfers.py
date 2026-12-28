@@ -41,6 +41,7 @@ TESTS = {
     "partition_iff": "gst_partition",
     "check_exact_kept": "gst_instance",
     "check_exact_missing_extra": "gst_instance",
+    "check_exact_fold": "gst_instance",
     "quick_iff_kept": "gst_instance",
     "quick_iff_forbidden": "gst_instance",
     "quick_iff_agreement": "gst_instance",
@@ -66,6 +67,7 @@ SPECIALIZATIONS = {
     "strict_asym_nat": "strict_asym",
     "check_exact_kept": "check_exact",
     "check_exact_missing_extra": "check_exact",
+    "check_exact_fold": "check_exact",
     "quick_iff_kept": "quick_iff",
     "quick_iff_forbidden": "quick_iff",
     "quick_iff_agreement": "quick_iff",
@@ -98,12 +100,12 @@ def binding(term, name):
     return term["Let"]["value"], term["Let"]["body"]
 
 
-def quick_arguments(applied, name):
+def proof_arguments(applied, name, arity, binder):
     args = []
-    for _ in range(70):
+    for _ in range(arity):
         applied, argument = operands(applied, "App", name)
         args.append(argument)
-    same(applied, {"Var": 0}, f"{name}: expected all arguments of the bound proof")
+    same(applied, {"Var": binder}, f"{name}: expected all arguments of the bound proof")
     return args[::-1]
 
 
@@ -161,7 +163,18 @@ def collect(directory):
         function, proof = operands(term, "App", name)
         domain, applied = operands(function, "Lam", name)
         if source == "quick_iff":
-            applications[name] = quick_arguments(applied, name)
+            applications[name] = proof_arguments(applied, name, 70, 0)
+        elif name == "check_exact_fold":
+            # Under the predicate and its decision procedure, the application
+            # must consume the imported theorem, not merely bind its term.
+            _, under_predicate = operands(applied, "Lam", name)
+            _, body = operands(under_predicate, "Lam", name)
+            args = proof_arguments(body, name, 43, 2)
+            same(args[36], {"Var": 1}, f"{name}: predicate")
+            partial, decide = operands(args[37], "App", name)
+            _, predicate = operands(partial, "App", name)
+            same(predicate, args[36], f"{name}: filter predicate")
+            same(decide, {"Var": 0}, f"{name}: filter decision")
         same(proof, originals[source]["certificate"]["term"], f"{name}: source term")
         same(domain, originals[source]["statement"], f"{name}: source statement")
     # In the three-owner specialization list equality is bound outside the

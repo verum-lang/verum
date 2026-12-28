@@ -7,7 +7,7 @@ use super::{
 use verum_proof::proof_checker::Term;
 
 // S i ≤ S j reduces to i ≤ j. Keep the evidence in both outcomes.
-fn decide_le() -> Term {
+pub(super) fn decide_le() -> Term {
     let at_i = Term::pi(nat(), decision(le(v(1), v(0))));
     let at_j = decision(le(succ(v(3)), v(0)));
     let base = Term::lam(nat(), pos(unit(), star()));
