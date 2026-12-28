@@ -1,0 +1,245 @@
+//! Whole-frame proof for temporary byte descriptors. A descriptor can be
+//! copied, indexed by an integer or dropped. No slot carrying one can be
+//! addressed, passed to a call, stored or returned, even on a cold branch.
+//! In particular a GetE with a range could produce an escaping subview.
+
+use super::{Body, FunctionId, I, List, Maybe, Reg, TextSubOpcode, TypeRef, VbcModule};
+use crate::{
+    drop_plan::has_trivial_cleanup,
+    types::{CbgrTier, Mutability, TypeId},
+};
+
+const WIDTH: usize = 64;
+const MAX_STEPS: usize = 256;
+const MAX_WORK: usize = 2048;
+const MAX_SLOTS: usize = 16;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fact {
+    Unknown,
+    Input,
+    Int,
+    Bool,
+    Unit,
+    View(u16),
+    Dropped(u16),
+}
+
+impl Fact {
+    fn owned(self) -> bool {
+        matches!(self, Self::View(_) | Self::Dropped(_))
+    }
+}
+
+type Row = [Fact; WIDTH];
+
+// Keep only the transfer and the end PC. Body owns bounds, operands and
+// both successors. Stop at the first unsupported instruction, including
+// dead branches, before attempting any dynamic method resolution.
+#[derive(Clone, Copy)]
+enum Transfer {
+    Copy,
+    Constant(Fact),
+    Bytes,
+    Length,
+    Arithmetic,
+    Comparison,
+    Index,
+    DropInt,
+    DropView,
+    Jump,
+    Branch,
+    Return,
+    ReturnUnit,
+}
+
+#[derive(Default)]
+pub(super) struct Analysis(List<(Transfer, u16)>);
+
+impl Analysis {
+    pub(super) fn record(&mut self, op: &I, end: usize) -> Maybe<()> {
+        if self.0.len() == MAX_STEPS {
+            return None;
+        }
+        let transfer = match op {
+            I::TextExtended { sub_op, .. } => match TextSubOpcode::from_byte(*sub_op)? {
+                TextSubOpcode::AsBytes => Transfer::Bytes,
+                TextSubOpcode::ByteLen => Transfer::Length,
+                _ => return None,
+            },
+            I::Mov { .. } => Transfer::Copy,
+            I::LoadI { .. } => Transfer::Constant(Fact::Int),
+            I::LoadTrue { .. } | I::LoadFalse { .. } => Transfer::Constant(Fact::Bool),
+            I::LoadUnit { .. } => Transfer::Constant(Fact::Unit),
+            I::BinaryI { .. } => Transfer::Arithmetic,
+            I::CmpI { .. } => Transfer::Comparison,
+            I::GetE { .. } => Transfer::Index,
+            I::DropTyped { type_ref, .. } if has_trivial_cleanup(type_ref) => match type_ref {
+                TypeRef::Concrete(TypeId::INT) => Transfer::DropInt,
+                TypeRef::Reference {
+                    inner,
+                    tier: CbgrTier::Tier0,
+                    mutability: Mutability::Immutable,
+                } if matches!(inner.as_ref(),TypeRef::Slice(el) if el.as_ref() == &TypeRef::Concrete(TypeId::U8)) => {
+                    Transfer::DropView
+                }
+                _ => return None,
+            },
+            I::Jmp { .. } => Transfer::Jump,
+            I::JmpIf { .. } | I::JmpNot { .. } => Transfer::Branch,
+            I::Ret { .. } => Transfer::Return,
+            I::RetV => Transfer::ReturnUnit,
+            _ => return None,
+        };
+        self.0.push((transfer, u16::try_from(end).ok()?));
+        Some(())
+    }
+}
+
+pub(in crate::interpreter) struct ViewPlan {
+    pub slots: List<Reg>,
+    producers: List<(u16, Reg)>,
+    exits: List<(u16, Row)>,
+}
+
+impl ViewPlan {
+    pub const MAX_ISSUES: usize = MAX_SLOTS;
+
+    pub fn producer(&self, pc: u32, dst: Reg) -> bool {
+        u16::try_from(pc).is_ok_and(|at| self.producers.contains(&(at, dst)))
+    }
+
+    /// End-PC of the issuing AsBytes and whether this copy has already
+    /// undergone a typed drop. An early return need not have a drop.
+    pub fn at_return(&self, pc: u32, reg: Reg) -> Maybe<(u16, bool)> {
+        let (_, row) = self.exits.iter().find(|(end, _)| u32::from(*end) == pc)?;
+        match row[reg.0 as usize] {
+            Fact::View(site) => Some((site, false)),
+            Fact::Dropped(site) => Some((site, true)),
+            _ => None,
+        }
+    }
+
+    pub fn prove(module: &VbcModule, id: FunctionId) -> Maybe<Self> {
+        let f = module.get_function(id)?;
+        if f.register_count as usize > WIDTH || f.params.len() > f.register_count as usize {
+            return None;
+        }
+        let mut analysis = Analysis::default();
+        let body = Body::read_with(module, f, Some(&mut analysis))?;
+        let ops = analysis.0;
+        let mut plan = Self {
+            slots: List::new(),
+            producers: List::new(),
+            exits: List::new(),
+        };
+        for (step, &(op, end)) in body.steps.iter().zip(&ops) {
+            if matches!(op, Transfer::Bytes) {
+                plan.producers.push((end, step.writes?));
+            }
+        }
+        if plan.producers.is_empty() || plan.producers.len() > MAX_SLOTS {
+            return None;
+        }
+
+        // A join may forget a scalar fact. It must never forget an owner,
+        // confuse two origins or combine dropped and live slots.
+        let mut rows = List::new();
+        rows.resize_with(ops.len(), || None);
+        let mut args = [Fact::Unknown; WIDTH];
+        args[..f.params.len()].fill(Fact::Input);
+        rows[0] = Some(args);
+        let mut work = List::new();
+        work.push(0);
+        let mut budget = MAX_WORK;
+        while let Some(index) = work.pop() {
+            budget = budget.checked_sub(1)?;
+            let step = &body.steps[index];
+            let (op, end) = ops[index];
+            let mut row = rows[index]?;
+            let read = |index: usize| step.reads[index].map(|src| row[src.0 as usize]);
+            let output = match op {
+                Transfer::Copy => read(0)?,
+                Transfer::Constant(fact) => fact,
+                Transfer::Bytes if read(0)? == Fact::Input => Fact::View(end),
+                Transfer::Length if read(0)? == Fact::Input => Fact::Int,
+                // Polymorphic integer handlers can invoke user operators on
+                // object inputs. Here both operands are produced by scalar
+                // operations, never by a parameter type hint. Boxed i64 is
+                // also disjoint from the object dispatch tag.
+                Transfer::Arithmetic if read(0)? == Fact::Int && read(1)? == Fact::Int => Fact::Int,
+                Transfer::Comparison if read(0)? == Fact::Int && read(1)? == Fact::Int => {
+                    Fact::Bool
+                }
+                Transfer::Index if matches!(read(0)?, Fact::View(_)) && read(1)? == Fact::Int => {
+                    Fact::Int
+                }
+                Transfer::DropInt if read(0)? == Fact::Int => {
+                    row[step.reads[0]?.0 as usize] = Fact::Unit;
+                    Fact::Unit
+                }
+                Transfer::DropView => {
+                    let Fact::View(site) = read(0)? else {
+                        return None;
+                    };
+                    row[step.reads[0]?.0 as usize] = Fact::Dropped(site);
+                    Fact::Unit
+                }
+                Transfer::Branch if read(0)? == Fact::Bool => Fact::Unit,
+                Transfer::Jump => Fact::Unit,
+                Transfer::Return if matches!(read(0)?, Fact::Bool | Fact::Int | Fact::Unit) => {
+                    continue;
+                }
+                Transfer::ReturnUnit => continue,
+                _ => return None,
+            };
+            if let Some(dst) = step.writes {
+                // No reuse, including re-execution of an allocation on a
+                // back edge. Ordinary scalar loop variables can be reused.
+                if row[dst.0 as usize].owned() || matches!(output, Fact::Dropped(_)) {
+                    return None;
+                }
+                if output.owned() && !plan.slots.contains(&dst) {
+                    if plan.slots.len() == MAX_SLOTS || (dst.0 as usize) < f.params.len() {
+                        return None;
+                    }
+                    plan.slots.push(dst);
+                }
+                row[dst.0 as usize] = output;
+            }
+            for next in [step.target, step.fallthrough.then_some(index + 1)]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(old) = &mut rows[next] {
+                    let mut changed = false;
+                    for (a, &b) in old.iter_mut().zip(&row) {
+                        if *a != b {
+                            if a.owned() || b.owned() {
+                                return None;
+                            }
+                            if *a != Fact::Unknown {
+                                *a = Fact::Unknown;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if !changed {
+                        continue;
+                    }
+                } else {
+                    rows[next] = Some(row);
+                }
+                work.push(next);
+            }
+        }
+        for ((op, pc), row) in ops.into_iter().zip(rows) {
+            if matches!(op, Transfer::Return | Transfer::ReturnUnit)
+                && let Some(row) = row
+            {
+                plan.exits.push((pc, row));
+            }
+        }
+        (!plan.exits.is_empty()).then_some(plan)
+    }
+}

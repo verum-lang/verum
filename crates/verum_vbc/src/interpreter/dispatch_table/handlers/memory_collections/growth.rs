@@ -40,13 +40,17 @@ impl Allocation {
     }
 
     fn live(&self, state: &InterpreterState, data: *mut u8, slots: usize) -> Maybe<Object> {
+        self.live_bytes(state, data, slots.checked_mul(size_of::<Value>())?)
+    }
+
+    fn live_bytes(&self, state: &InterpreterState, data: *mut u8, bytes: usize) -> Maybe<Object> {
         let object = state.heap.get_object(data)?;
         let h = object.header();
         (object.as_ptr().addr() == self.address
             && h.generation == self.generation
             && h.epoch == self.epoch
             && h.type_id == self.kind
-            && h.size as usize == slots.checked_mul(size_of::<Value>())?
+            && h.size as usize == bytes
             && h.flags.is_empty()
             && h.refcount == 1)
             .then_some(object)

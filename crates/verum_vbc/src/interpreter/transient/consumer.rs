@@ -11,6 +11,7 @@ use crate::{
 };
 use verum_common::{List, Maybe};
 
+pub(super) mod byte_views;
 pub(super) mod lists;
 pub(super) mod record_calls;
 pub(in crate::interpreter) mod record_readers;
@@ -50,7 +51,7 @@ struct Step {
 impl Step {
     // Only operations with known control flow and address behavior. A
     // borrow can outlive the slot's old contents across a loop back edge.
-    fn decode(pc: usize, end: usize, op: &I, width: u16) -> Maybe<Self> {
+    fn decode(pc: usize, end: usize, op: &I, width: u16, views: bool) -> Maybe<Self> {
         let mut step = Self {
             prefix: match op {
                 I::GetVariantData { field: 0, .. } => Prefix::Projection,
@@ -104,10 +105,10 @@ impl Step {
                 sub_op,
                 ref operands,
             } => {
-                if !matches!(
-                    TextSubOpcode::from_byte(sub_op)?,
-                    TextSubOpcode::IntToText | TextSubOpcode::FloatToText
-                ) {
+                let sub = TextSubOpcode::from_byte(sub_op)?;
+                if !(matches!(sub, TextSubOpcode::IntToText | TextSubOpcode::FloatToText)
+                    || views && matches!(sub, TextSubOpcode::ByteLen | TextSubOpcode::AsBytes))
+                {
                     return None;
                 }
                 let mut cursor = 0;
@@ -278,6 +279,16 @@ struct Body<'a> {
 
 impl<'a> Body<'a> {
     fn read(module: &'a VbcModule, f: &Function) -> Maybe<Self> {
+        Self::read_with(module, f, None)
+    }
+
+    // View producers are outside the vocabulary of the earlier ownership
+    // analyses. Only a reader that resolves each view provenance may opt in.
+    fn read_with(
+        module: &'a VbcModule,
+        f: &Function,
+        mut views: Maybe<&mut byte_views::Analysis>,
+    ) -> Maybe<Self> {
         let start = f.bytecode_offset as usize;
         let len = f.bytecode_length as usize;
         if !(1..=MAX_BYTES).contains(&len) {
@@ -292,6 +303,9 @@ impl<'a> Body<'a> {
             }
             let at = pc;
             let op = decode_instruction(wire, &mut pc).ok()?;
+            if let Some(analysis) = views.as_deref_mut() {
+                analysis.record(&op, pc)?;
+            }
             let step = if let I::BindMethodReceiver { type_ref } = op {
                 // The interpreter consumes both opcodes in one dispatch.
                 // Recording just the prefix PC also rejects every jump or
@@ -303,12 +317,12 @@ impl<'a> Body<'a> {
                 else {
                     return None;
                 };
-                let mut step = Step::decode(at, pc, &call, f.register_count)?;
+                let mut step = Step::decode(at, pc, &call, f.register_count, false)?;
                 step.plain_method = false;
                 step.exact_call = frame_target(module, &type_ref, StringId(method_id), args.count);
                 step
             } else {
-                Step::decode(at, pc, &op, f.register_count)?
+                Step::decode(at, pc, &op, f.register_count, views.is_some())?
             };
             if pc <= at || pc > len {
                 return None;

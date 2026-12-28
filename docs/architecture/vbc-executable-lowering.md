@@ -1397,6 +1397,22 @@ The table resumes at the first uncommitted round, including when there is
 no space for the append. This keeps growth, diagnostics and ownership
 changes at the same logical instruction as ordinary execution.
 
+## Temporary byte views
+
+The text handler validates its input before publishing a byte descriptor.
+Only the new descriptor and an inline string's private backing copy can
+belong to the reader frame. The reader never owns a borrowed Text buffer.
+Both allocations remain visible to the ordinary heap and its limits.
+
+The ownership analysis tracks descriptor aliases on every branch, including
+untaken branches. It bounds the frame at 64 registers, the body at 256
+instructions and the dataflow at 2048 visits, with at most 16 tracked slots.
+An unknown observer, an ambiguous merge or a possible escape prevents early
+release. At return the VM checks the actual exit, generations, drop state,
+allocation identities and payloads before clearing any aliases. A suspended
+frame cannot reuse facts that a host might have invalidated. An invalid
+address reports an operand error before the destination can be reused.
+
 ## How to reject a design
 
 Measure a fresh CLI, a fresh process with an existing cache, one edited

@@ -9,6 +9,7 @@ use super::{
 use crate::interpreter::transient::{Deferred, ListPlan};
 use verum_common::List;
 
+mod byte_views;
 mod records;
 mod returns;
 mod transfer;
@@ -70,6 +71,7 @@ fn no_slot_ref(state: &InterpreterState, root: Reg) -> bool {
 #[derive(Default)]
 pub(in crate::interpreter) struct Locals {
     pub(in crate::interpreter) deferred: Deferred,
+    views: byte_views::Views,
     records: records::Records,
     transfers: transfer::Cache,
     returned: returns::Returns,
@@ -90,6 +92,7 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn interrupt(&mut self) {
+        self.views.interrupt();
         self.records.interrupt();
         self.returned.interrupt();
         self.deferred = Deferred::default();
@@ -234,6 +237,7 @@ impl Locals {
     pub(in crate::interpreter) fn departing(&self, depth: usize) -> bool {
         depth != 0
             && (self.depth == depth
+                || self.views.departing(depth)
                 || self.borrow_depth == depth
                 || self.deferred.depth == depth
                 || self.records.departing(depth)
@@ -307,6 +311,9 @@ impl Locals {
 
     pub(in crate::interpreter) fn finish(state: &mut InterpreterState, result: Value) {
         let depth = state.call_stack.depth();
+        if state.transient.local_lists.views.departing(depth) {
+            byte_views::Views::finish(state, result);
+        }
         state.transient.local_lists.records.depart(depth);
         if state.transient.local_lists.returned.departing(depth) {
             returns::Returns::finish(state, depth, result);

@@ -1,0 +1,285 @@
+//! A ticket owns only a fresh descriptor and (for an inline string) its
+//! private copy. It never owns the source Text, borrowed or sliced storage.
+//! Issuance, errors and scalar execution remain on the ordinary VM path.
+
+use super::super::super::direct_record;
+use super::{
+    Allocation, FunctionId, InterpreterState, List, Locals, Maybe, OBJECT_HEADER_SIZE, Object, Reg,
+    Value, eligible, slot_generation,
+};
+use crate::{
+    TypeId,
+    interpreter::{heap, transient::ViewPlan},
+};
+
+const MAX_PLANS: usize = 64;
+
+struct Issue {
+    pc: u16,
+    descriptor: Allocation,
+    copy: Maybe<Allocation>,
+    ptr: usize,
+    len: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Views {
+    // At most one active frame. Its proof excludes all calls and callbacks.
+    plans: List<(FunctionId, Maybe<ViewPlan>)>,
+    exposed_depth: usize,
+    active: Maybe<(usize, u32, usize)>,
+    generations: List<(u32, u16)>,
+    issued: List<Issue>,
+}
+
+impl Locals {
+    /// A host can inspect or replace live registers at any suspension,
+    /// including *before* the first AsBytes. The facts inferred from an
+    /// earlier instruction (e.g. an integer index) no longer certify such
+    /// a frame. Only grant ownership to a fresh entry or a later callee.
+    /// Nested dispatch disables transient ownership and leaves this floor
+    /// intact. On revisiting an exposed depth we conservatively decline.
+    pub(in crate::interpreter) fn begin_dispatch(state: &mut InterpreterState) {
+        let fresh = state
+            .call_stack
+            .current()
+            .is_some_and(|frame| frame.pc == 0 && !frame.parameter_convention_checked);
+        state.transient.local_lists.views.exposed_depth =
+            state.call_stack.depth().saturating_sub(usize::from(fresh));
+    }
+
+    pub(in crate::interpreter) fn track_view(
+        state: &mut InterpreterState,
+        dst: Reg,
+        descriptor: &Object,
+        copy: Maybe<&Object>,
+    ) {
+        // A negative verdict is as stable as a positive one for the life
+        // of this admitted image. Do not move the ownership ledger or
+        // rebuild the CFG for a view passed to an opaque consumer.
+        let Some(index) = Views::plan(state) else {
+            if state.transient.local_lists.views.active.is_some() {
+                state.transient.local_lists.views.interrupt();
+            }
+            return;
+        };
+        let mut views = std::mem::take(&mut state.transient.local_lists.views);
+        if views.issue(state, index, dst, descriptor, copy).is_none() {
+            views.interrupt();
+        }
+        state.transient.local_lists.views = views;
+    }
+}
+
+impl Views {
+    pub(super) fn interrupt(&mut self) {
+        self.active = None;
+        self.generations.clear();
+        self.issued.clear();
+    }
+
+    pub(super) fn departing(&self, depth: usize) -> bool {
+        self.active.is_some_and(|(d, _, _)| d == depth)
+    }
+
+    fn plan(state: &mut InterpreterState) -> Maybe<usize> {
+        let frame = state.call_stack.current()?;
+        // The text handler still owns the length-prefixed operand envelope.
+        if state.call_stack.depth() <= state.transient.local_lists.views.exposed_depth
+            || frame.pc != frame.operand_end
+            || !checked_frame(state, frame.function)
+        {
+            return None;
+        }
+        let plans = &mut state.transient.local_lists.views.plans;
+        let index = match plans.iter().position(|(id, _)| *id == frame.function) {
+            Some(index) => index,
+            None if plans.len() < MAX_PLANS => {
+                let index = plans.len();
+                plans.push((
+                    frame.function,
+                    ViewPlan::prove(&state.module, frame.function),
+                ));
+                index
+            }
+            _ => return None,
+        };
+        plans[index].1.is_some().then_some(index)
+    }
+
+    fn issue(
+        &mut self,
+        state: &InterpreterState,
+        index: usize,
+        dst: Reg,
+        descriptor: &Object,
+        copy: Maybe<&Object>,
+    ) -> Maybe<()> {
+        let frame = state.call_stack.current()?;
+        let plan = self.plans[index].1.as_ref()?;
+        let depth = state.call_stack.depth();
+        let key = (depth, frame.reg_base, index);
+        if !plan.producer(frame.pc, dst)
+            || self.issued.len() >= ViewPlan::MAX_ISSUES
+            || self
+                .issued
+                .iter()
+                .any(|issue| u32::from(issue.pc) == frame.pc)
+            || self.active.is_some_and(|current| current != key)
+        {
+            return None;
+        }
+        if self.active.is_none() {
+            // No address of a local slot can be made in this body. Even
+            // stale incoming references to physical frame slots disqualify
+            // it. direct_access guarantees unmapped register indices.
+            let top = state.registers.top();
+            if top > 1024
+                || (0..top as u32).any(|slot| {
+                    let v = state.registers.get_absolute(slot);
+                    v.is_cbgr_regref() && v.cbgr_regref_abs() >= frame.reg_base
+                })
+            {
+                return None;
+            }
+            for &reg in &plan.slots {
+                if frame.receiver_may_be_borrowed(reg) {
+                    return None;
+                }
+                self.generations
+                    .push(slot_generation(state, frame.reg_base, reg)?);
+            }
+            self.active = Some(key);
+        }
+        // SAFETY: just issued by alloc_byte_slice with both words initialized.
+        let (ptr, len) = unsafe { heap::byte_slice_payload(descriptor.as_ptr().cast()) };
+        self.issued.push(Issue {
+            pc: u16::try_from(frame.pc).ok()?,
+            descriptor: Allocation::issued(descriptor),
+            copy: copy.map(Allocation::issued),
+            ptr: ptr.addr(),
+            len,
+        });
+        Some(())
+    }
+
+    pub(super) fn finish(state: &mut InterpreterState, result: Value) {
+        let mut views = std::mem::take(&mut state.transient.local_lists.views);
+        views.release(state, result);
+        views.interrupt();
+        state.transient.local_lists.views = views;
+    }
+
+    fn release(&self, state: &mut InterpreterState, result: Value) -> Maybe<()> {
+        let (depth, base, index) = self.active?;
+        let (function, Some(plan)) = self.plans.get(index)? else {
+            return None;
+        };
+        let frame = state.call_stack.current()?;
+        if depth != state.call_stack.depth()
+            || frame.reg_base != base
+            || frame.operand_end != u32::MAX
+            || !checked_frame(state, *function)
+            || !(result.is_bool() || result.is_int() || result.is_unit())
+        {
+            return None;
+        }
+        // Verify every live copy and every dropped binding before modifying
+        // anything. The ordinary DropTyped has bumped the latter exactly once.
+        let pc = frame.pc;
+        let mut seen = 0u32;
+        for (&reg, &(generation, epoch)) in plan.slots.iter().zip(&self.generations) {
+            let Some((site, dropped)) = plan.at_return(pc, reg) else {
+                continue;
+            };
+            let pos = self.issued.iter().position(|issue| issue.pc == site)?;
+            seen |= 1 << pos;
+            let value = state.get_reg(reg);
+            if frame.receiver_may_be_borrowed(reg)
+                || slot_generation(state, base, reg)?
+                    != (generation.checked_add(u32::from(dropped))?, epoch)
+                || if dropped {
+                    !value.is_unit()
+                } else {
+                    !value.is_regular_ptr()
+                        || value.as_ptr::<u8>().addr() != self.issued[pos].descriptor.address
+                }
+            {
+                return None;
+            }
+        }
+        if seen.count_ones() as usize != self.issued.len() {
+            return None;
+        }
+        let mut owners = [const { None }; ViewPlan::MAX_ISSUES];
+        for (issue, dst) in self.issued.iter().zip(owners.iter_mut()) {
+            *dst = Some(issue.validate(state)?);
+        }
+        for &reg in &plan.slots {
+            if matches!(plan.at_return(pc, reg), Some((_, false))) {
+                state.set_reg(reg, Value::unit());
+            }
+        }
+        for (descriptor, copy) in owners.into_iter().flatten().rev() {
+            // SAFETY: disjoint allocations issued by this frame, identities
+            // checked above. All copies were confined and cleared. Nothing
+            // can observe the storage between here and pop_frame.
+            unsafe {
+                state.heap.free(descriptor);
+                if let Some(copy) = copy {
+                    state.heap.free(copy);
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+fn checked_frame(state: &InterpreterState, function: FunctionId) -> bool {
+    state.call_stack.current().is_some_and(|f| {
+        f.function == function
+            && f.parameter_convention_checked
+            && eligible(state, function)
+            && state
+                .module
+                .get_function(function)
+                .is_some_and(|body| f.reg_count == body.register_count)
+            && f.reg_base
+                .checked_add(u32::from(f.reg_count))
+                .map(|n| n as usize)
+                == Some(state.registers.top())
+    })
+}
+
+impl Issue {
+    fn validate(&self, state: &InterpreterState) -> Maybe<(Object, Maybe<Object>)> {
+        let checked = |allocation: &Allocation, kind, bytes| {
+            let data = (allocation.address as *mut u8).wrapping_add(OBJECT_HEADER_SIZE);
+            let object = allocation.live_bytes(state, data, bytes)?;
+            if object.type_id() != kind
+                || state.heap.has_projections(allocation.address)
+                || state.cbgr_mutable_ptrs.contains(&data.addr())
+            {
+                return None;
+            }
+            direct_record(state, Value::from_ptr(object.as_ptr()))?;
+            Some(object)
+        };
+        let descriptor = checked(&self.descriptor, TypeId::BYTE_SLICE, 16)?;
+        // SAFETY: exact live BYTE_SLICE allocation with both words present.
+        let (ptr, len) = unsafe { heap::byte_slice_payload(descriptor.as_ptr().cast()) };
+        if (ptr.addr(), len) != (self.ptr, self.len) {
+            return None;
+        }
+        let copy = if let Some(allocation) = &self.copy {
+            let owner = checked(allocation, TypeId::U8, usize::try_from(len).ok()?)?;
+            if owner.data_ptr() != ptr {
+                return None;
+            }
+            Some(owner)
+        } else {
+            None
+        };
+        Some((descriptor, copy))
+    }
+}

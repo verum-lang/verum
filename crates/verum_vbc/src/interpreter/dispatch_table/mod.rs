@@ -1360,6 +1360,9 @@ fn dispatch_loop_outcome(
     let may_suspend = state.task_may_suspend;
     if entry_depth > 0 { state.task_may_suspend = false; }
     let enabled = state.transient.enter(entry_depth, &state.module);
+    if entry_depth == 0 && !enabled {
+        handlers::memory_collections::Locals::begin_dispatch(state);
+    }
     #[cfg(feature = "heap_census")]
     let origin = state.heap.census_origin.take();
     let result = dispatch_until_return_inner(state, entry_depth, preserve_throw);

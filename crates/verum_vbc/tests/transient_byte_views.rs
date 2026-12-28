@@ -1,0 +1,621 @@
+//! Check the same byte readers in a verified wire image and in ordinary
+//! dispatch. Neither proof discovery nor retirement executes guest code.
+use verum_common::List;
+use verum_vbc::{
+    FunctionDescriptor, FunctionId, Value, VbcModule,
+    bytecode::encode_instructions_with_fixup,
+    instruction::{BinaryIntOp, CbgrSubOpcode, CompareOp, Instruction as I, Reg, TextSubOpcode},
+    interpreter::{Interpreter, InterpreterConfig, InterpreterImage, value_as_byte_slice},
+    module::ParamDescriptor,
+    serialize::serialize_module,
+    types::{CbgrTier, Mutability, TypeId, TypeRef},
+};
+
+const INT: TypeRef = TypeRef::Concrete(TypeId::INT);
+const TEXT: TypeRef = TypeRef::Concrete(TypeId::TEXT);
+
+fn borrowed() -> TypeRef {
+    TypeRef::Reference {
+        tier: CbgrTier::Tier0,
+        mutability: Mutability::Immutable,
+        inner: Box::new(TypeRef::Slice(Box::new(TypeRef::Concrete(TypeId::U8)))),
+    }
+}
+
+fn text(op: TextSubOpcode, dst: u8, src: u8) -> I {
+    I::TextExtended {
+        sub_op: op as u8,
+        operands: vec![dst, src],
+    }
+}
+
+fn machine(code: &[I], result: TypeRef, verified: bool) -> Interpreter {
+    let mut m = VbcModule::new("borrowed".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("borrowed.reader"));
+    f.id = FunctionId(0);
+    f.register_count = 10;
+    f.has_source_body = true;
+    f.return_type = result.clone();
+    f.semantic_return = Some(result);
+    for name in ["left", "right"] {
+        f.params.push(ParamDescriptor {
+            name: m.intern_string(name),
+            type_ref: TEXT,
+            ..Default::default()
+        });
+    }
+    f.semantic_params = Some(f.params.iter().map(|_| Some(TEXT)).collect());
+    encode_instructions_with_fixup(code, &mut m.bytecode);
+    f.bytecode_length = m.bytecode.len() as u32;
+    m.add_function(f);
+    m.header.function_table_count = 1;
+    let mut vm = if verified {
+        let mut image = InterpreterImage::decode(&serialize_module(&m).unwrap()).unwrap();
+        image.prepare_dispatch();
+        image.instantiate(InterpreterConfig::default()).unwrap()
+    } else {
+        Interpreter::try_new(m.into()).unwrap()
+    };
+    vm.run_global_ctors().unwrap();
+    vm
+}
+
+fn reader() -> List<I> {
+    // Loop over two views. On a mismatch return before typed cleanup.
+    List::from(vec![
+        text(TextSubOpcode::ByteLen, 2, 0),
+        text(TextSubOpcode::AsBytes, 3, 0),
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+        text(TextSubOpcode::AsBytes, 5, 1),
+        I::Mov {
+            dst: Reg(6),
+            src: Reg(5),
+        },
+        I::LoadI {
+            dst: Reg(7),
+            value: 0,
+        },
+        I::LoadI {
+            dst: Reg(8),
+            value: 1,
+        },
+        I::CmpI {
+            op: CompareOp::Lt,
+            dst: Reg(9),
+            a: Reg(7),
+            b: Reg(2),
+        },
+        I::JmpNot {
+            cond: Reg(9),
+            offset: 7,
+        }, // 8 -> 15
+        I::GetE {
+            dst: Reg(9),
+            arr: Reg(4),
+            idx: Reg(7),
+        },
+        I::GetE {
+            dst: Reg(1),
+            arr: Reg(6),
+            idx: Reg(7),
+        },
+        I::CmpI {
+            op: CompareOp::Eq,
+            dst: Reg(9),
+            a: Reg(9),
+            b: Reg(1),
+        },
+        I::JmpNot {
+            cond: Reg(9),
+            offset: 6,
+        }, // 12 -> 18
+        I::BinaryI {
+            op: BinaryIntOp::Add,
+            dst: Reg(7),
+            a: Reg(7),
+            b: Reg(8),
+        },
+        I::Jmp { offset: -7 },
+        I::DropTyped {
+            src: Reg(4),
+            type_ref: borrowed(),
+        },
+        I::DropTyped {
+            src: Reg(6),
+            type_ref: borrowed(),
+        },
+        I::Ret { value: Reg(7) },
+        I::Ret { value: Reg(7) },
+    ])
+}
+
+fn arg(vm: &mut Interpreter, text: &str) -> Value {
+    Value::from_small_string(text).unwrap_or_else(|| {
+        let source = vm.state.heap.alloc_text(text.as_bytes()).unwrap();
+        Value::from_ptr(source.as_ptr())
+    })
+}
+
+#[test]
+fn simultaneous_loans_retire_only_their_own_storage() {
+    for (a, b, expected, allocations) in [
+        ("", "", 0, 2),
+        ("é\0", "é\0", 3, 2),
+        ("é\0", "éx", 2, 3),
+        ("éx", "éy", 2, 4),
+        ("a long text", "a short text", 2, 2),
+        ("abc", "abcdefgh", 3, 3),
+    ] {
+        let mut ordinary = machine(&reader(), INT, false);
+        let mut checked = machine(&reader(), INT, true);
+        for count in [true, false] {
+            let mut steps = None;
+            let mut generations = None;
+            for (vm, should_retire) in [(&mut ordinary, false), (&mut checked, true)] {
+                vm.state.config.count_instructions = count;
+                let args = [arg(vm, a), arg(vm, b)];
+                let before = vm.state.heap.stats().clone();
+                let live = vm.state.heap.object_count();
+                let start = vm.state.global_instruction_count;
+                let answer = vm.execute_function_with_args(FunctionId(0), &args).unwrap();
+                assert_eq!(answer.try_as_i64(), Some(expected));
+                let delta = vm.state.global_instruction_count - start;
+                assert_eq!(*steps.get_or_insert(delta), delta);
+                let heap = &vm.state.heap;
+                assert_eq!(heap.stats().total_allocs - before.total_allocs, allocations);
+                let frees = if should_retire { allocations } else { 0 };
+                assert_eq!(
+                    heap.stats().total_frees - before.total_frees,
+                    frees,
+                    "{a:?} / {b:?}"
+                );
+                assert_eq!(heap.object_count(), live + (allocations - frees) as usize);
+                // Inspect only live slots. Both VMs must retire exactly the
+                // same bindings, even when the mismatch skipped both drops.
+                let slots = &mut vm.state.registers;
+                let base = slots.try_push_frame(10).unwrap();
+                let actual: [(u32, u16); 10] =
+                    std::array::from_fn(|offset| slots.get_generation_epoch(base + offset as u32));
+                slots.pop_frame(base);
+                assert_eq!(*generations.get_or_insert(actual), actual);
+            }
+        }
+    }
+}
+
+#[test]
+fn cancellation_at_the_poll_boundary_exposes_both_live_copies() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    use verum_vbc::interpreter::{InterpreterError, dispatch_loop_table};
+
+    let stopped = |verified| {
+        let mut vm = machine(&reader(), INT, verified);
+        let args = [arg(&mut vm, "abc"); 2];
+        let before = vm.state.heap.stats().clone();
+        // Five instructions publish two descriptors and their aliases.
+        // Poll 256 must stop before LoadI, without executing the loop.
+        vm.state.global_instruction_count = 250;
+        vm.state.config.cancel_flag = Some(Arc::new(AtomicBool::new(true)));
+        assert!(matches!(
+            vm.execute_function_with_args(FunctionId(0), &args),
+            Err(InterpreterError::InstructionLimitExceeded {
+                count: 256,
+                limit: 0
+            })
+        ));
+        let pc = vm.state.pc();
+        let aliases = [vm.state.get_reg(Reg(4)), vm.state.get_reg(Reg(6))];
+        assert_ne!(aliases[0].to_bits(), aliases[1].to_bits());
+        assert_eq!(vm.state.heap.stats().total_allocs - before.total_allocs, 4);
+        assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
+        vm.state.config.cancel_flag = None;
+        assert_eq!(
+            dispatch_loop_table(&mut vm.state).unwrap().try_as_i64(),
+            Some(3)
+        );
+        assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
+        for alias in aliases {
+            assert!(vm.state.heap.contains(alias.as_ptr()));
+            assert_eq!(vm.state.read_text(alias).as_deref(), Some("abc"));
+        }
+        (pc, vm.state.global_instruction_count)
+    };
+    assert_eq!(stopped(true), stopped(false));
+}
+
+#[test]
+fn cold_branch_that_can_publish_a_copy_disqualifies_the_whole_reader() {
+    let mut code = reader();
+    code[18] = I::Ret { value: Reg(4) };
+    code[17] = I::Ret { value: Reg(3) };
+    let mut vm = machine(&code, borrowed(), true);
+    let mut saved = List::new();
+    for (a, b) in [("abc", "abc"), ("é", "xx"), ("other", "other")] {
+        let args = [arg(&mut vm, a), arg(&mut vm, b)];
+        let before = vm.state.heap.stats().total_frees;
+        let value = vm.execute_function_with_args(FunctionId(0), &args).unwrap();
+        assert_eq!(vm.state.heap.stats().total_frees, before);
+        saved.push((a, value));
+    }
+    for (expected, value) in saved {
+        let (ptr, len) = value_as_byte_slice(&value).unwrap();
+        // SAFETY: returned descriptors and their private byte buffers remain
+        // owned by the VM throughout the test. No allocations were retired.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+        assert_eq!(bytes, expected.as_bytes());
+    }
+}
+
+#[test]
+fn diagnostics_leave_allocations_observable() {
+    let mut vm = machine(&reader(), INT, true);
+    vm.state.enable_cbgr_diagnostics(1).unwrap();
+    let args = [arg(&mut vm, "ab"); 2];
+    let before = vm.state.heap.stats().clone();
+    assert_eq!(
+        vm.execute_function_with_args(FunctionId(0), &args)
+            .unwrap()
+            .try_as_i64(),
+        Some(2)
+    );
+    assert_eq!(vm.state.heap.stats().total_allocs - before.total_allocs, 4);
+    assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
+}
+
+#[test]
+fn failing_reads_and_interrupted_loops_retain_the_ordinary_error_state() {
+    for limit in [0, 5, 13] {
+        let measure = |verified| {
+            let mut vm = machine(&reader(), INT, verified);
+            vm.state.config.max_instructions = limit;
+            let args = [arg(&mut vm, "ab"), arg(&mut vm, "a")];
+            let before = vm.state.heap.stats().clone();
+            let error = vm
+                .execute_function_with_args(FunctionId(0), &args)
+                .unwrap_err();
+            let heap = &vm.state.heap;
+            assert_eq!(heap.stats().total_frees, before.total_frees);
+            (
+                format!("{error:?}"),
+                vm.state.global_instruction_count,
+                vm.state.pc(),
+                heap.stats().total_allocs - before.total_allocs,
+                heap.object_count(),
+            )
+        };
+        assert_eq!(measure(true), measure(false));
+    }
+}
+
+#[test]
+fn byte_views_read_the_borrowed_list_element_and_object_field() {
+    // Select slot 1 through the VM's actual projection producers. The
+    // owner, its first field and the address of the slot are not the Text.
+    let element = [
+        I::NewList {
+            dst: Reg(2),
+            capacity_hint: 2,
+        },
+        I::ListPush {
+            list: Reg(2),
+            val: Reg(0),
+        },
+        I::ListPush {
+            list: Reg(2),
+            val: Reg(1),
+        },
+        I::LoadI {
+            dst: Reg(3),
+            value: 1,
+        },
+        I::CbgrExtended {
+            sub_op: CbgrSubOpcode::RefListElement as u8,
+            operands: vec![4, 2, 3, 1],
+        },
+    ];
+    let field = [
+        I::Pack {
+            dst: Reg(2),
+            src_start: Reg(0),
+            count: 2,
+        },
+        I::CbgrExtended {
+            sub_op: CbgrSubOpcode::RefField as u8,
+            operands: vec![4, 2, 1],
+        },
+    ];
+    for projection in [element.as_slice(), field.as_slice()] {
+        for forwarded in [false, true] {
+            let mut code: List<I> = projection.iter().cloned().collect();
+            if forwarded {
+                code.push(I::Ref {
+                    dst: Reg(5),
+                    src: Reg(4),
+                });
+            }
+            code.push(text(
+                TextSubOpcode::AsBytes,
+                6,
+                if forwarded { 5 } else { 4 },
+            ));
+            code.push(I::Ret { value: Reg(6) });
+            for verified in [false, true] {
+                let mut vm = machine(&code, borrowed(), verified);
+                for expected in ["éx", "a longer word", "b\0c"] {
+                    let args = [arg(&mut vm, "other"), arg(&mut vm, expected)];
+                    let view = vm.execute_function_with_args(FunctionId(0), &args).unwrap();
+                    assert_eq!(vm.state.read_text(view).as_deref(), Some(expected));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_text_address_traps_before_reusing_a_view_destination() {
+    use verum_vbc::interpreter::InterpreterError;
+
+    let code = [
+        text(TextSubOpcode::AsBytes, 3, 0),
+        I::LoadI {
+            dst: Reg(4),
+            value: 73,
+        },
+        text(TextSubOpcode::AsBytes, 4, 1),
+        I::LoadI {
+            dst: Reg(5),
+            value: 0,
+        },
+        I::Ret { value: Reg(5) },
+    ];
+    // Both addresses are live for this test, but neither denotes a VM
+    // object. Alignment alone must not authorize a header read.
+    let mut words = [0_u64; 8];
+    for offset in [0, 1] {
+        let invalid = Value::from_ptr(words.as_mut_ptr().cast::<u8>().wrapping_add(offset));
+        for verified in [false, true] {
+            let mut vm = machine(&code, INT, verified);
+            let args = [arg(&mut vm, "abc"), invalid];
+            let before = vm.state.heap.stats().clone();
+            assert!(matches!(
+                vm.execute_function_with_args(FunctionId(0), &args),
+                Err(InterpreterError::InvalidOperand { .. })
+            ));
+            assert_eq!(vm.state.get_reg(Reg(4)).try_as_i64(), Some(73));
+            assert_eq!(vm.state.get_reg(Reg(1)).bits(), invalid.bits());
+            let earlier = vm.state.get_reg(Reg(3));
+            assert_eq!(vm.state.read_text(earlier).as_deref(), Some("abc"));
+            assert_eq!(vm.state.heap.stats().total_allocs - before.total_allocs, 2);
+            assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
+        }
+    }
+}
+
+#[test]
+fn incoming_register_aliases_and_untaken_observers_forbid_retirement() {
+    use verum_vbc::instruction::RegRange;
+    let code = [
+        text(TextSubOpcode::AsBytes, 3, 0),
+        I::LoadI {
+            dst: Reg(4),
+            value: 0,
+        },
+        I::GetE {
+            dst: Reg(5),
+            arr: Reg(3),
+            idx: Reg(4),
+        },
+        I::LoadTrue { dst: Reg(6) },
+        I::JmpIf {
+            cond: Reg(6),
+            offset: 2,
+        },
+        I::LoadUnit { dst: Reg(7) },
+        I::Ret { value: Reg(5) },
+    ];
+    let run = |ops: &[I], unused: Value| {
+        let mut vm = machine(ops, INT, true);
+        let args = [arg(&mut vm, "abc"), unused];
+        let before = vm.state.heap.stats().total_frees;
+        let byte = vm.execute_function_with_args(FunctionId(0), &args).unwrap();
+        assert_eq!(byte.try_as_i64(), Some(97));
+        vm.state.heap.stats().total_frees - before
+    };
+    let inert = Value::from_small_string("abc").unwrap();
+    assert_eq!(run(&code, inert), 2);
+    for mutable in [false, true] {
+        for gen_id in [0, 2, 0x7ffe] {
+            assert_eq!(run(&code, Value::cbgr_regref(3, gen_id, mutable)), 0);
+        }
+    }
+    let mut code = code;
+    for observer in [
+        I::Ref {
+            dst: Reg(7),
+            src: Reg(3),
+        },
+        I::Call {
+            dst: Reg(7),
+            func_id: 0,
+            args: RegRange::new(Reg(0), 2),
+        },
+        I::GetE {
+            dst: Reg(7),
+            arr: Reg(3),
+            idx: Reg(1),
+        },
+        I::SetF {
+            obj: Reg(1),
+            field_idx: 0,
+            value: Reg(3),
+        },
+        I::Jmp { offset: -5 },
+    ] {
+        code[5] = observer;
+        assert_eq!(run(&code, inert), 0);
+    }
+}
+
+#[test]
+fn try_handler_preserves_a_view_after_a_failed_index() {
+    let code = [
+        I::TryBegin { handler_offset: 6 },
+        text(TextSubOpcode::AsBytes, 3, 0),
+        I::LoadI {
+            dst: Reg(4),
+            value: 2,
+        },
+        I::GetE {
+            dst: Reg(5),
+            arr: Reg(3),
+            idx: Reg(4),
+        },
+        I::TryEnd,
+        I::Ret { value: Reg(5) },
+        I::GetException { dst: Reg(6) },
+        I::LoadI {
+            dst: Reg(4),
+            value: 0,
+        },
+        I::GetE {
+            dst: Reg(5),
+            arr: Reg(3),
+            idx: Reg(4),
+        },
+        I::Ret { value: Reg(5) },
+    ];
+    for (s, byte) in [("a", 97), ("abc", 99)] {
+        let mut vm = machine(&code, INT, true);
+        let args = [arg(&mut vm, s); 2];
+        let before = vm.state.heap.stats().total_frees;
+        assert_eq!(
+            vm.execute_function_with_args(FunctionId(0), &args)
+                .unwrap()
+                .try_as_i64(),
+            Some(byte)
+        );
+        assert_eq!(vm.state.heap.stats().total_frees, before);
+    }
+}
+
+#[test]
+fn boxed_integer_slow_path_and_drop_budget_use_the_original_handlers() {
+    let code = [
+        text(TextSubOpcode::AsBytes, 3, 0),
+        I::LoadI {
+            dst: Reg(4),
+            value: 1 << 54,
+        },
+        I::LoadI {
+            dst: Reg(5),
+            value: 1 << 54,
+        },
+        I::BinaryI {
+            op: BinaryIntOp::Sub,
+            dst: Reg(6),
+            a: Reg(4),
+            b: Reg(5),
+        },
+        I::GetE {
+            dst: Reg(7),
+            arr: Reg(3),
+            idx: Reg(6),
+        },
+        I::DropTyped {
+            src: Reg(6),
+            type_ref: INT,
+        },
+        I::Ret { value: Reg(7) },
+    ];
+    for budget in [0, 1] {
+        let run = |verified| {
+            let mut vm = machine(&code, INT, verified);
+            let args = [arg(&mut vm, "v"); 2];
+            vm.state.config.typed_copy_limits.max_work = budget;
+            let before = vm.state.heap.stats().total_frees;
+            let answer = vm
+                .execute_function_with_args(FunctionId(0), &args)
+                .map(|v| v.try_as_i64().unwrap())
+                .map_err(|e| format!("{e:?}"));
+            assert_eq!(answer.is_ok(), budget != 0);
+            assert_eq!(
+                vm.state.heap.stats().total_frees - before,
+                if verified && budget != 0 { 2 } else { 0 }
+            );
+            (answer, vm.state.global_instruction_count, vm.state.pc())
+        };
+        assert_eq!(run(true), run(false));
+    }
+}
+
+#[test]
+fn resumed_frame_cannot_trust_a_previously_computed_integer_index() {
+    use verum_vbc::interpreter::{InterpreterError, dispatch_loop_table};
+    let code = [
+        I::LoadI {
+            dst: Reg(2),
+            value: 0,
+        },
+        text(TextSubOpcode::AsBytes, 3, 0),
+        I::GetE {
+            dst: Reg(4),
+            arr: Reg(3),
+            idx: Reg(2),
+        },
+        I::LoadI {
+            dst: Reg(5),
+            value: 73,
+        },
+        I::Ret { value: Reg(5) },
+    ];
+    // Interrupt before and after issuance. Replacing the index with 0..1
+    // makes GetE materialize a new view of the still-owned inline copy.
+    for limit in [1, 2] {
+        let mut vm = machine(&code, INT, true);
+        let args = [arg(&mut vm, "abc"); 2];
+        vm.state.config.max_instructions = limit;
+        assert!(matches!(
+            vm.execute_function_with_args(FunctionId(0), &args),
+            Err(InterpreterError::InstructionLimitExceeded { .. })
+        ));
+        let range = vm
+            .state
+            .heap
+            .alloc_with_init(TypeId::RANGE, 24, |buf| {
+                let fields = [
+                    Value::from_i64(0),
+                    Value::from_i64(1),
+                    Value::from_bool(false),
+                ];
+                for (slot, value) in buf.chunks_exact_mut(8).zip(fields) {
+                    slot.copy_from_slice(&value.to_bits().to_ne_bytes());
+                }
+            })
+            .unwrap();
+        vm.state
+            .registers
+            .set(0, Reg(2), Value::from_ptr(range.as_ptr()));
+        vm.state.config.max_instructions = 0;
+        let before = vm.state.heap.stats().clone();
+        assert_eq!(
+            dispatch_loop_table(&mut vm.state).unwrap().try_as_i64(),
+            Some(73)
+        );
+        assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
+        assert_eq!(
+            vm.state.heap.stats().total_allocs - before.total_allocs,
+            if limit == 1 { 3 } else { 1 }
+        );
+        // A later, fresh dispatch can once again rely on LoadI.
+        assert_eq!(
+            vm.execute_function_with_args(FunctionId(0), &args)
+                .unwrap()
+                .try_as_i64(),
+            Some(73)
+        );
+        assert_eq!(vm.state.heap.stats().total_frees - before.total_frees, 2);
+    }
+}

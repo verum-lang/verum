@@ -205,116 +205,54 @@ fn text_extended_body(
             // materialise the byte view here. References (`&Text`) first
             // deref to reach the underlying Text value.
             let text_reg = read_reg(state)?;
-            let mut text = state.get_reg(text_reg);
             use super::super::super::heap;
             use crate::types::TypeId;
 
-            // A stale borrow must not expose a replacement Text in the same slot.
-            if let Some(abs_index) = super::cbgr_helpers::live_register_slot(state, text)? {
-                text = state.registers.get_absolute(abs_index);
-            }
-            if text.is_thin_ref() {
-                let tr = state.heap.thin_ref(text)?;
-                if !tr.ptr.is_null() {
-                    text = unsafe { *(tr.ptr as *const Value) };
-                }
-            }
-            // A `cbgr_mutable_ptr` interior reference — what `&list[i]`
-            // produces for a `List<Text>` element passed as a `&Text` fn
-            // argument — is a POINTER to the SLOT holding the Text. Without
-            // dereferencing it the handler read the slot address as a Text
-            // header and returned a zero-length byte view (`fn f(s:&Text){
-            // s.as_bytes() }` called `f(&offers[i])` gave len 0, breaking
-            // text_eq / split_media_type / select_best_media). Deref it —
-            // but ONLY when the result is itself a Text: a `cbgr_mutable_ptr`
-            // that already points AT the Text (some `&local` forms, cidr
-            // `set.add_text(&s)`) must NOT be over-dereferenced into its
-            // buffer pointer.
-            if text.is_ptr() && !text.is_nil() {
-                let addr = text.as_ptr::<u8>() as usize;
-                if state.cbgr_mutable_ptrs.contains(&addr) {
-                    let derefed = unsafe { *(addr as *const Value) };
-                    let yields_text = derefed.is_small_string()
-                        || derefed.is_fat_ref()
-                        || (derefed.is_ptr()
-                            && !derefed.is_nil()
-                            && matches!(
-                                unsafe {
-                                    heap::ObjectHeader::try_type_id(derefed.as_ptr::<u8>())
-                                },
-                                Some(TypeId::TEXT)
-                            ));
-                    if yields_text {
-                        text = derefed;
-                    }
-                }
+            // A tracked &list[i] names a Value slot, whereas a borrow of
+            // an object may already name the Text header. Never peel the
+            // latter as a slot, or inspect an unregistered address as a
+            // header. Validate forwarded register borrows at every hop.
+            let mut text = super::cbgr_helpers::require_register_value(state, state.get_reg(text_reg))?;
+            if text.is_thin_ref()
+                || text.is_projected_slot()
+                || (text.is_regular_ptr()
+                    && state.cbgr_mutable_ptrs.contains(&text.as_ptr::<u8>().addr())
+                    && !state.heap.contains(text.as_ptr()))
+            {
+                text = super::cbgr_helpers::read_live_reference(state, text)?;
             }
 
-            // Defensive input arms for values that are ALREADY byte
-            // views: a BYTE_SLICE object (a view of a view shares the
-            // same `(ptr, len)`) and the legacy raw-slice FatRef shape
-            // (generic `slice_from_raw_parts` output).  Since the
-            // BYTE_SLICE migration (ARCH-P5) no Text VALUE is
-            // FatRef-encoded — `Text.from_utf8_unchecked` and the
-            // struct-literal builders all produce Text-shaped heap
-            // records — so the FatRef arm only normalizes stray byte
-            // slices, it no longer carries the Text representation.
-            let (ptr, len): (*mut u8, u64) = if let Some((p, l)) =
-                heap::value_as_byte_slice(&text)
-            {
-                (p, l)
-            } else if text.is_fat_ref() {
-                let fr = text.as_fat_ref();
-                (fr.ptr(), fr.len())
-            } else if text.is_small_string() {
-                // Small string: copy the inline bytes into a fresh heap
-                // buffer so the returned FatRef has a stable address for
-                // the full lifetime of the Value.
+            // A normal successor always sees a freshly written BYTE_SLICE.
+            // In particular, an invalid address must trap before publication,
+            // never let an old value in dst masquerade as a view.
+            let mut owned_copy = None;
+            let (ptr, len) = if text.is_small_string() {
                 let ss = text.as_small_string();
                 let bytes = ss.as_bytes();
-                let n = bytes.len();
-                if n == 0 {
+                if bytes.is_empty() {
                     (std::ptr::null_mut(), 0)
                 } else {
-                    let obj = state.heap.alloc(TypeId::U8, n)?;
+                    let obj = state.heap.alloc(TypeId::U8, bytes.len())?;
                     let data_ptr = obj.data_ptr();
+                    // SAFETY: fresh, disjoint allocation of exactly bytes.len().
                     unsafe {
-                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data_ptr, n);
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data_ptr, bytes.len());
                     }
-                    (data_ptr, n as u64)
+                    owned_copy = Some(obj);
+                    (data_ptr, bytes.len() as u64)
                 }
-            } else if text.is_ptr() && !text.is_nil() {
-                let base = text.as_ptr::<u8>();
-                let header = match unsafe { heap::ObjectHeader::try_from_ptr(base) } {
-                    Some(h) => h,
-                    // Misaligned / null base means we can't read the
-                    // Text shape — fall through to the as_bytes_arg
-                    // empty-byte-slice failure path.
-                    None => return Ok(DispatchResult::Continue),
-                };
-                if header.type_id == TypeId::TEXT {
-                    // Canonical heap Text record `{ptr, len, cap}` —
-                    // ARCH-P5 final leg: every producer (runtime AND
-                    // struct-literal codegen) emits the record, so the
-                    // former `[len:u64][bytes…]` dual-layout branches
-                    // are retired.  `text_record_payload` carries the
-                    // field-0 encoding tolerance (NaN-boxed ptr / Nil /
-                    // Int-boxed address / raw pointer bits — the
-                    // `Text.from_utf8_unchecked` struct-literal path).
-                    //
-                    // SAFETY: TEXT header established via try_from_ptr;
-                    // producers guarantee the record payload contract.
-                    match unsafe { heap::text_record_payload(base) } {
-                        Some((p, l)) => (p as *mut u8, l as u64),
-                        None => (std::ptr::null_mut(), 0),
-                    }
-                } else {
-                    // Unknown pointer type — return empty slice rather than
-                    // corrupt memory.
-                    (std::ptr::null_mut(), 0)
-                }
+            } else if text.is_fat_ref() {
+                // A raw slice from slice_from_raw_parts.
+                let fr = text.as_fat_ref();
+                (fr.ptr(), fr.len())
+            } else if text.is_regular_ptr()
+                && state.heap.contains(text.as_ptr())
+                && let Some(view) = heap::value_as_byte_slice(&text)
+            {
+                view
             } else {
-                (std::ptr::null_mut(), 0)
+                let storage = super::text_storage::TextStorage::checked(state, text)?;
+                (storage.data.cast_mut(), storage.len as u64)
             };
 
             // ARCH-P5: materialize the byte view as a BYTE_SLICE (528)
@@ -328,6 +266,7 @@ fn text_extended_body(
             let obj = state.heap.alloc_byte_slice(ptr, len)?;
             state.record_allocation();
             state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
+            super::memory_collections::Locals::track_view(state, dst, &obj, owned_copy.as_ref());
         }
         None => {
             return Err(InterpreterError::InvalidBytecode {
