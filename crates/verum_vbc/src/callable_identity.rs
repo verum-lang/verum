@@ -1,6 +1,45 @@
 //! Source callable ownership, independent of linkage names and bytecode bases.
-use crate::module::{FunctionDescriptor, VbcModule};
+use crate::module::{FunctionDescriptor, FunctionId, VbcModule};
 use verum_common::{Map, Text};
+
+/// Linked images normally store functions in consecutive ID order. Prove that
+/// property from all descriptors before using the slice as its own index.
+/// Unlinked, sparse and reordered tables still use their absolute IDs.
+enum CallableIndex<'a> {
+    Consecutive {
+        first: u32,
+        functions: &'a [FunctionDescriptor],
+    },
+    Sparse(Map<u32, &'a FunctionDescriptor>),
+}
+
+impl<'a> CallableIndex<'a> {
+    fn new(functions: &'a [FunctionDescriptor]) -> Result<Self, Text> {
+        let first = functions.first().map_or(0, |function| function.id.0);
+        if functions.iter().enumerate().all(|(slot, function)| {
+            function.id.0.checked_sub(first).map(|id| id as usize) == Some(slot)
+        }) {
+            return Ok(Self::Consecutive { first, functions });
+        }
+
+        let mut by_id = Map::new();
+        for function in functions {
+            if let Some(previous) = by_id.insert(function.id.0, function)
+                && (previous.declaration_identity.is_some() || function.declaration_identity.is_some())
+            {
+                return Err("duplicate callable ID in declaration graph".into());
+            }
+        }
+        Ok(Self::Sparse(by_id))
+    }
+
+    fn get(&self, id: FunctionId) -> Option<&'a FunctionDescriptor> {
+        match self {
+            Self::Consecutive { first, functions } => functions.get(id.0.checked_sub(*first)? as usize),
+            Self::Sparse(by_id) => by_id.get(&id.0).copied(),
+        }
+    }
+}
 
 /// Validate the typed lexical graph. Legacy descriptors without this carrier do
 /// not acquire source identity from their linkage spelling. Parent IDs are
@@ -61,14 +100,7 @@ pub fn validate_module(module: &VbcModule) -> Result<(), Text> {
             }
         }
     }
-    let mut functions: Map<u32, &FunctionDescriptor> = Map::new();
-    for function in &module.functions {
-        if let Some(previous) = functions.insert(function.id.0, function)
-            && (previous.declaration_identity.is_some() || function.declaration_identity.is_some())
-        {
-            return Err("duplicate callable ID in declaration graph".into());
-        }
-    }
+    let functions = CallableIndex::new(&module.functions)?;
     for function in &module.functions {
         if function.optimization_hints.is_pure && !function.source_signature.as_ref().is_some_and(|signature|
             signature.is_pure && verum_ast::source_signature::pure_write_evidence(signature)
@@ -76,7 +108,8 @@ pub fn validate_module(module: &VbcModule) -> Result<(), Text> {
             return Err("a pure optimization hint lacks checked pure write evidence; rebuild from source".into());
         }
         if let Some(signature) = function.source_signature.as_deref() {
-            let abstract_requirement = function.parent_type.and_then(|id| module.get_type(id))
+            let parent_type = function.parent_type.and_then(|id| module.get_type(id));
+            let abstract_requirement = parent_type
                 .and_then(|ty| ty.source_declaration.as_ref())
                 .is_some_and(|ty| {
                     use verum_ast::decl::{ProtocolItemKind, TypeDeclBody};
@@ -85,11 +118,12 @@ pub fn validate_module(module: &VbcModule) -> Result<(), Text> {
                         matches!(&item.kind, ProtocolItemKind::Function { decl, .. } if decl == signature))
                 });
             verum_ast::source_signature::check_pure_write_evidence(signature, abstract_requirement)?;
-            let receiver = function.parent_type.and_then(|id| module.get_type(id)).and_then(|ty| {
+            let receiver = || {
+                let ty = parent_type?;
                 let owner = crate::module::declaration_origin(&module.name, ty.origin_module, |id| module.strings.get(id)).ok()?;
                 Some(verum_common::qualified_name::qualify_module_name(owner, module.strings.get(ty.name)?))
-            });
-            pure_outputs.check(declaring_module(module, function)?, signature, receiver.as_ref().map(Text::as_str), abstract_requirement)?;
+            };
+            pure_outputs.check_with_receiver(declaring_module(module, function)?, signature, receiver, abstract_requirement)?;
         }
         let Some(identity) = &function.declaration_identity else { continue; };
         let signature = function.source_signature.as_ref()
@@ -109,7 +143,7 @@ pub fn validate_module(module: &VbcModule) -> Result<(), Text> {
             if depth > 128 || id == function.id {
                 return Err("cyclic or excessive callable lexical scope".into());
             }
-            let ancestor = functions.get(&id.0)
+            let ancestor = functions.get(id)
                 .ok_or_else(|| Text::from("dangling callable lexical parent"))?;
             if declaring_module(module, ancestor)? != owner {
                 return Err("callable lexical parent belongs to another source module".into());

@@ -356,6 +356,19 @@ impl<'a> NominalPureOutputs<'a> {
         receiver: Option<&str>,
         protocol: bool,
     ) -> super::Result<()> {
+        self.check_with_receiver(owner, function, || receiver.map(Text::from), protocol)
+    }
+
+    /// Resolve the receiver only when following an actual `Self` path.
+    /// A decoded descriptor can supply its qualified key directly, without
+    /// constructing a temporary name for every method in the module.
+    pub fn check_with_receiver(
+        &self,
+        owner: &str,
+        function: &FunctionDecl,
+        receiver: impl Fn() -> Option<Text>,
+        protocol: bool,
+    ) -> super::Result<()> {
         use super::{PureWriteEvidence, pure_write_evidence};
         if let Some(receipt) = pure_write_evidence(function) {
             if receipt != PureWriteEvidence::Protocol || protocol {
@@ -372,7 +385,7 @@ impl<'a> NominalPureOutputs<'a> {
             |scope, name, position| {
                 let binding = self.bindings.get(scope).and_then(|names| names.get(name));
                 let key = match (name.as_str(), binding) {
-                    ("Self", _) => receiver?.into(),
+                    ("Self", _) => receiver()?,
                     (_, Some(Some(qualified))) => qualified.clone(),
                     (_, Some(None)) => return None,
                     _ if name.contains(".") => name.clone(),

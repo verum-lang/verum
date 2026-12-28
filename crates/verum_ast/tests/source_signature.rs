@@ -1166,6 +1166,15 @@ fn nominal_shapes_preserve_direction_scope_and_receiver_on_reuse() {
     )));
     let mut receiver = function();
     receiver.return_type = Some(path("Self"));
+    catalog
+        .check_with_receiver("scalar", &output, || panic!("no Self path"), false)
+        .unwrap();
+    // Self can first occur inside a stored representation. Reusing its
+    // shape must still consult the receiver of this particular call.
+    let indirect = type_declaration(TypeDeclBody::Alias(path("Self")));
+    catalog.add("client.Indirect".into(), &indirect);
+    let mut wrapped = function();
+    wrapped.return_type = Some(path("Indirect"));
     for _ in 0..2 {
         catalog.check("client", &input, None, false).unwrap();
         assert!(catalog.check("client", &output, None, false).is_err());
@@ -1174,6 +1183,14 @@ fn nominal_shapes_preserve_direction_scope_and_receiver_on_reuse() {
         catalog.check("blocked", &output, None, false).unwrap();
         catalog.check("client", &receiver, Some("other.Carrier"), false).unwrap();
         assert!(catalog.check("client", &receiver, Some("lib.Carrier"), false).is_err());
+        for (target, accepted) in [("other.Carrier", true), ("lib.Carrier", false)] {
+            assert_eq!(
+                catalog
+                    .check_with_receiver("client", &wrapped, || Some(target.into()), false)
+                    .is_ok(),
+                accepted
+            );
+        }
     }
 
     // Publishing a new declaration invalidates precisely its local shape.

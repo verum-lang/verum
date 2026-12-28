@@ -15,7 +15,7 @@ use verum_vbc::{
         CallableDeclarationIdentity, FunctionDescriptor, FunctionId, VbcModule,
         XMOD_CALL_ID_BAND_BASE as BAND,
     },
-    serialize::serialize_module,
+    serialize::{serialize_interpreter_cache, serialize_module},
     stub_ranges::{REMAP_POISON_ID, STAGE1_BASE, STAGE5_BASE, XMOD_FRESH_BAND_BASE},
     types::{TypeDescriptor, TypeId, TypeKind, TypeRef},
     validate::{ValidationOptions, validate_module, validate_module_with_options},
@@ -82,6 +82,100 @@ fn assert_identity_error(error: VbcError) {
         if message.contains("callable declaration identity disagrees with source signature")),
         "{error:?}"
     );
+}
+
+fn nested(parent: u32, child: u32) -> VbcModule {
+    let mut module = fixture("callee", Reg(0));
+    module.functions[0].id = FunctionId(parent);
+    module.functions[1].id = FunctionId(child);
+    // Equal signatures do not identify the parent. Only its absolute ID does.
+    module.functions[0].source_signature = module.functions[1].source_signature.clone();
+    module.functions[0].declaration_identity = module.functions[1].declaration_identity.clone();
+    module.functions[1]
+        .declaration_identity
+        .as_mut()
+        .unwrap()
+        .lexical_parent = Some(FunctionId(parent));
+    module
+}
+
+#[test]
+fn cache_checks_parent_ids_before_accepting_even_an_ordered_table() {
+    let mut cache = serialize_interpreter_cache(&mut nested(0, 1)).unwrap();
+    let image = InterpreterImage::decode_cache(&cache).unwrap();
+    let offset = image.module().header.function_table_offset as usize;
+    assert_eq!(&cache.as_slice()[offset..offset + 4], &0u32.to_le_bytes());
+    // Only the first ID changes. A lookup by position alone would mask both
+    // errors until the later hash check.
+    for (id, expected) in [
+        (1u32, "duplicate callable ID in declaration graph"),
+        (u32::MAX, "dangling callable lexical parent"),
+    ] {
+        cache.as_mut_slice()[offset..offset + 4].copy_from_slice(&id.to_le_bytes());
+        assert!(matches!(
+            InterpreterImage::decode_cache(&cache),
+            Err(VbcError::Deserialization(message)) if message == expected
+        ));
+    }
+}
+
+#[test]
+fn lexical_parents_use_absolute_ids_across_offsets_gaps_and_reordering() {
+    use verum_vbc::callable_identity::validate_module as check;
+
+    for (parent, child) in [
+        (0, 1),
+        (70, 71),
+        (u32::MAX - 1, u32::MAX),
+        (11, 27),
+        (1, 0),
+        (u32::MAX, 0),
+    ] {
+        let mut module = nested(parent, child);
+        module.functions[1].func_id_base = 42;
+        check(&module).unwrap();
+        let foreign = module.intern_string("foreign");
+        module.functions[0].origin_module = Some(foreign);
+        assert_eq!(
+            check(&module).unwrap_err().as_str(),
+            "callable lexical parent belongs to another source module"
+        );
+        module.functions[0].origin_module = None;
+        let edge = |module: &mut VbcModule, id| {
+            module.functions[1]
+                .declaration_identity
+                .as_mut()
+                .unwrap()
+                .lexical_parent = Some(FunctionId(id));
+        };
+        edge(&mut module, child);
+        assert_eq!(
+            check(&module).unwrap_err().as_str(),
+            "cyclic or excessive callable lexical scope"
+        );
+        edge(&mut module, if parent > 1 { parent - 1 } else { 2 });
+        assert_eq!(
+            check(&module).unwrap_err().as_str(),
+            "dangling callable lexical parent"
+        );
+    }
+}
+
+#[test]
+fn duplicate_legacy_ids_are_allowed_only_without_source_identity() {
+    let mut module = fixture("callee", Reg(0));
+    module.functions[0].id = FunctionId(1);
+    for _ in 0..2 {
+        assert_eq!(
+            verum_vbc::callable_identity::validate_module(&module)
+                .unwrap_err()
+                .as_str(),
+            "duplicate callable ID in declaration graph"
+        );
+        module.functions.swap(0, 1);
+    }
+    module.functions[1].declaration_identity = None;
+    verum_vbc::callable_identity::validate_module(&module).unwrap();
 }
 
 #[test]
