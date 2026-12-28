@@ -1664,14 +1664,14 @@ fn typed_drop_fields(state: &InterpreterState, value: Value, plan: &CleanupPlan)
     Ok(Some(DropFields { payload, variant, count }))
 }
 
-/// Keep the declaration borrowed across both walks. A plan recovered from a
-/// runtime container or closure instead belongs to its queued work. Only these
-/// plans need shared ownership. Their paths index immutable declaration data,
-/// never live payloads (a destructor can mutate or retire the latter).
+mod owned_plan;
+
+/// Borrow declarations from the caller when possible. Synthesized plans
+/// for runtime containers and closure captures live as long as their work.
 #[derive(Clone)]
 enum WorkPlan<'a> {
     Borrowed(&'a CleanupPlan),
-    Generated(verum_common::Shared<CleanupPlan>, smallvec::SmallVec<[(usize, usize); 1]>),
+    Generated(owned_plan::OwnedPlan),
 }
 
 impl<'a> WorkPlan<'a> {
@@ -1680,16 +1680,14 @@ impl<'a> WorkPlan<'a> {
             CleanupPlan::Ignore => Self::Borrowed(&CleanupPlan::Ignore),
             CleanupPlan::Text => Self::Borrowed(&CleanupPlan::Text),
             CleanupPlan::TensorStorage => Self::Borrowed(&CleanupPlan::TensorStorage),
-            _ => Self::Generated(verum_common::Shared::new(plan), Default::default()),
+            _ => Self::Generated(owned_plan::OwnedPlan::new(plan)),
         }
     }
 
     fn plan(&self) -> &CleanupPlan {
         match self {
             Self::Borrowed(plan) => plan,
-            Self::Generated(root, path) => path.iter().fold(&**root, |plan, &(variant, index)| {
-                Self::at(plan, variant, index)
-            }),
+            Self::Generated(cursor) => cursor.plan(),
         }
     }
 
@@ -1714,11 +1712,7 @@ impl<'a> WorkPlan<'a> {
     fn child(&self, variant: usize, index: usize) -> Self {
         match self {
             Self::Borrowed(plan) => Self::Borrowed(Self::at(plan, variant, index)),
-            Self::Generated(root, path) => {
-                let mut next = path.clone();
-                next.push((variant, index));
-                Self::Generated(root.clone(), next)
-            }
+            Self::Generated(cursor) => Self::Generated(cursor.child(variant, index)),
         }
     }
 }

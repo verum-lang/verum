@@ -156,3 +156,33 @@ fn reused_sum_plan_selects_the_live_tag_and_refuses_a_changed_payload() {
         assert_eq!(state.heap.stats().total_frees, before);
     }
 }
+
+#[test]
+fn queued_generated_elements_hold_one_cursor_independent_of_depth() {
+    use std::mem::size_of;
+    assert!(size_of::<super::owned_plan::OwnedPlan>() <= 2 * size_of::<usize>());
+    let mut plan = choice();
+    for _ in 0..32 {
+        plan = CleanupPlan::SequenceStorage {
+            fixed_length: None,
+            element_type: TypeRef::Concrete(TypeId::TUPLE),
+            element: verum_common::Heap::new(plan),
+        };
+    }
+    let mut cursor = WorkPlan::generated(plan);
+    for _ in 0..32 {
+        cursor = cursor.child(0, 0);
+    }
+    let selected = cursor.child(1, 0).child(0, 1);
+    let mut queued = verum_common::List::new();
+    for _ in 0..1024 {
+        queued.push(selected.clone());
+    }
+    drop(cursor);
+    drop(selected);
+    let last = queued.pop().unwrap();
+    assert!(matches!(last.plan(), CleanupPlan::Text));
+    for element in queued {
+        assert!(std::ptr::eq(last.plan(), element.plan()));
+    }
+}
