@@ -1,6 +1,6 @@
 //! Read one GST event object on stdin. Produce a replayable manifest, or
 //! compare the entire supplied manifest with a fresh pair of live replays.
-//! The compose operation writes only the checked, closed native judgment.
+//! Both composition modes write only the checked, closed native judgment.
 //! Exit 0 = Valid, 1 = checked counterexample, 2 = no verdict.
 use std::{
     env,
@@ -35,13 +35,13 @@ fn run() -> Result<ExitCode, Error> {
         .ok_or_else(|| Error::Interrupted("missing command".into()))?;
     let supplied = match (command.to_str(), args.next(), args.next()) {
         (Some("review"), None, None) => None,
-        (Some("replay" | "compose"), Some(path), None) => {
+        (Some("replay" | "compose" | "compose-rows"), Some(path), None) => {
             let bytes = read(File::open(path).map_err(interrupted)?)?;
             Some(Manifest::parse(bytes.as_slice())?)
         }
         _ => {
             return Err(Error::Interrupted(
-                "expected review, replay MANIFEST, or compose MANIFEST".into(),
+                "expected review or {replay|compose|compose-rows} MANIFEST".into(),
             ));
         }
     };
@@ -73,6 +73,10 @@ fn run() -> Result<ExitCode, Error> {
         Some(manifest) if command == "compose" => {
             let result = plan.compose(&pair, &manifest)?;
             emit(result.judgment(), result.checked().verdict())
+        }
+        Some(manifest) if command == "compose-rows" => {
+            let result = plan.compose_rows(&pair, &manifest, verum_proof::admission::MAX_BYTES)?;
+            emit(result.judgment(), result.composition().checked().verdict())
         }
         Some(manifest) => {
             let checked = plan.replay(&pair, &manifest)?;

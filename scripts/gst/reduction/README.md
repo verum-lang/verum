@@ -71,6 +71,10 @@ do
     "$exe" compose "$proof" < "$input" > "$cases/$name.judgment" || status=$?
     test "$status" = "$expected" || exit 2
     test -s "$cases/$name.judgment" || exit 2
+    status=0
+    "$exe" compose-rows "$proof" < "$input" > "$cases/$name.logical" || status=$?
+    test "$status" = "$expected" || exit 2
+    test -s "$cases/$name.logical" || exit 2
 done
 ```
 
@@ -331,7 +335,12 @@ cargo test --locked --manifest-path "$manifest" --test lean_segments -- --includ
 on the entire input and the supplied manifest. It embeds that exact
 closed proof and its complete type as an argument of a second proof.
 The result exposes both judgments and both native reports through
-`RowComposition`. The CLI continues to export the Boolean composition.
+`RowComposition`. The example's `compose` command exports the Boolean
+judgment. Use `compose-rows MANIFEST` with the same input bytes and worker
+pins to export its logical consequence. It repeats the entire admission
+and emits the stronger judgment only after native checking. Exit 1 carries
+a checked refutation. Exit 2 means no verdict, even if the smaller
+Boolean judgment passed separately. Discard any output on exit 2.
 
 For the manifest-specific sum type `U`, the function `R : U → Type`
 eliminates each injection `C_j(k)` to the proposition `Row(k)` over
