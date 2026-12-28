@@ -24,13 +24,69 @@ use crate::{
     types::{TypeId, TypeRef},
     value::Value,
 };
+use indexmap::IndexMap;
 use std::{
+    hash::Hash,
     num::NonZeroU16,
     sync::{Arc, Weak},
 };
 use verum_common::{List, Maybe};
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+/// Append-only for one admitted image. A ticket can keep its small index
+/// across hash table growth. Both outcomes occupy a site until the image
+/// changes, so a cold rejection never causes repeated proof work.
+pub(super) struct ProofSlots<K, P, const LIMIT: usize> {
+    facts: IndexMap<K, Maybe<P>>,
+    // Only a prediction. Aliasing two hints cannot suppress a proof, and
+    // replacing a hint cannot invalidate an outstanding return ticket.
+    hints: List<u8>,
+}
+
+impl<K, P, const LIMIT: usize> Default for ProofSlots<K, P, LIMIT> {
+    fn default() -> Self {
+        const { assert!(LIMIT.is_power_of_two() && LIMIT <= u8::MAX as usize + 1) };
+        Self {
+            facts: IndexMap::new(),
+            hints: List::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash, P, const LIMIT: usize> ProofSlots<K, P, LIMIT> {
+    #[inline]
+    pub(super) fn slot(
+        &mut self,
+        hint: u32,
+        key: K,
+        prove: impl FnOnce() -> Maybe<P>,
+    ) -> Maybe<u8> {
+        let bucket = hint as usize & (LIMIT - 1);
+        if let Some(&slot) = self.hints.get(bucket)
+            && let Some((saved, _)) = self.facts.get_index(usize::from(slot))
+            && *saved == key
+        {
+            return Some(slot);
+        }
+        let index = match self.facts.get_index_of(&key) {
+            Some(index) => index,
+            None if self.facts.len() < LIMIT => self.facts.insert_full(key, prove()).0,
+            None => return None,
+        };
+        if self.hints.is_empty() {
+            self.hints.resize(LIMIT, 0);
+        }
+        self.hints[bucket] = index as u8;
+        Some(index as u8)
+    }
+
+    #[inline]
+    pub(super) fn selected(&self, slot: u8) -> Maybe<(&K, &P)> {
+        let (key, plan) = self.facts.get_index(usize::from(slot))?;
+        Some((key, plan.as_ref()?))
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
 struct Site {
     producer: FunctionId,
     after_make: u32,
@@ -166,7 +222,7 @@ pub(super) struct Sites {
     module: Weak<VbcModule>,
     verified: usize,
     active: bool,
-    cache: List<Maybe<(Site, Maybe<Plan>)>>,
+    cache: ProofSlots<Site, Plan, 256>,
     pending: Maybe<Ticket>,
     watching: Maybe<(u32, u16)>,
     pub(super) leaves: super::dispatch_table::handlers::scalar_leaf::Cache,
@@ -181,7 +237,7 @@ pub(super) struct Sites {
 
 impl Sites {
     pub(super) fn admit(&mut self, module: &Arc<VbcModule>, verified: usize) {
-        self.cache.clear();
+        self.cache = Default::default();
         self.cancel();
         self.leaves = Default::default();
         self.iterations = Default::default();
@@ -241,50 +297,23 @@ impl Sites {
         if site.producer.0 as usize >= self.verified || site.caller.0 as usize >= self.verified {
             return None;
         }
-        // Keep negative proofs as well as positive ones. Colliding hot sites
-        // must never evict each other and decode both bodies on every turn.
-        // Bound cold analysis per image and probes per instruction. A full
-        // cluster keeps normal heap ownership, with no further analysis.
-        const SLOTS: usize = u8::MAX as usize + 1;
-        const PROBES: usize = 8;
-        if self.cache.is_empty() {
-            self.cache.resize_with(SLOTS, || None);
-        }
-        let hash = site.caller.0.wrapping_mul(31)
-            ^ site.resume
-            ^ site.producer.0.wrapping_mul(17)
-            ^ site.after_make.rotate_left(3);
-        for offset in 0..PROBES {
-            let index = (hash as usize).wrapping_add(offset) % SLOTS;
-            let slot = &mut self.cache[index];
-            match slot {
-                Some((key, _)) if *key == site => return Some(index as u8),
-                Some(_) => continue,
-                None => {
-                    let mut plan = prove(module, site);
-                    if let Some(plan) = &mut plan
-                        && let Some(window) = &mut plan.window
-                        && let Some(output) = window.projection
-                    {
-                        window.edge = self.indexed_reads.link_projection(
-                            module,
-                            site.caller,
-                            plan.after_use,
-                            output,
-                        );
-                    }
-                    *slot = Some((site, plan));
-                    return Some(index as u8);
-                }
+        let hint = site.caller.0.wrapping_mul(31) ^ site.resume ^ site.after_make.rotate_left(3);
+        self.cache.slot(hint, site, || {
+            let mut plan = prove(module, site)?;
+            if let Some(window) = &mut plan.window
+                && let Some(output) = window.projection
+            {
+                window.edge =
+                    self.indexed_reads
+                        .link_projection(module, site.caller, plan.after_use, output);
             }
-        }
-        None
+            Some(plan)
+        })
     }
 
     #[inline]
     fn selected(&self, slot: u8) -> Maybe<(&Site, &Plan)> {
-        let (key, plan) = self.cache.get(usize::from(slot))?.as_ref()?;
-        Some((key, plan.as_ref()?))
+        self.cache.selected(slot)
     }
 }
 

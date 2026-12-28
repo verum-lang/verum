@@ -5,9 +5,12 @@ use super::{
     Allocation, FunctionId, InterpreterState, List, Locals, Maybe, Object, Reg, Value, eligible,
     live_array, slot_generation,
 };
-use crate::{TypeId, TypeRef, interpreter::transient::ReturnPlan};
+use crate::{
+    TypeId, TypeRef,
+    interpreter::transient::{ProofSlots, ReturnPlan},
+};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
 struct Site {
     producer: FunctionId,
     root: Reg,
@@ -20,25 +23,6 @@ struct Site {
 const SITES: usize = 32;
 // Deeper consumers still execute normally without early retirement.
 const MAX_HELD: usize = 8;
-
-impl Site {
-    // A producer can have many callers with identical low PC bits. Cache
-    // negative proofs as well, without letting one obscure an adjacent site.
-    fn index(self, cache: &[Maybe<(Site, Maybe<ReturnPlan>)>]) -> Maybe<usize> {
-        let key = self.producer.0.rotate_left(11)
-            ^ self.caller.0.rotate_left(23)
-            ^ self.after_new.rotate_left(7)
-            ^ self.resume
-            ^ u32::from(self.root.0).rotate_left(16)
-            ^ u32::from(self.output.0);
-        let first = key.wrapping_mul(0x9e37_79b9) >> (u32::BITS - SITES.ilog2());
-        (0..4).map(|i| (first as usize + i) % SITES).find(|&index| {
-            cache[index]
-                .as_ref()
-                .is_none_or(|(saved, _)| *saved == self)
-        })
-    }
-}
 
 struct Ticket {
     site: Site,
@@ -58,7 +42,7 @@ struct Ticket {
 
 #[derive(Default)]
 pub(super) struct Returns {
-    cache: List<Maybe<(Site, Maybe<ReturnPlan>)>>,
+    cache: ProofSlots<Site, ReturnPlan, SITES>,
     building: usize,
     pending: Maybe<Ticket>,
     depth: usize,
@@ -116,26 +100,19 @@ impl Locals {
         if active.pending.is_some() || active.awaiting || active.depth > depth - 1 {
             return None;
         }
-        if active.cache.is_empty() {
-            active.cache.resize_with(SITES, || None);
-        }
-        let index = site.index(active.cache.as_slice())?;
-        active.cache[index].get_or_insert_with(|| {
-            (
-                site,
-                ReturnPlan::prove(
-                    &state.module,
-                    site.producer,
-                    root,
-                    site.after_new,
-                    site.caller,
-                    site.resume,
-                    site.output,
-                ),
+        let hint = site.caller.0.wrapping_mul(31) ^ site.resume ^ site.after_new.rotate_left(3);
+        let index = active.cache.slot(hint, site, || {
+            ReturnPlan::prove(
+                &state.module,
+                site.producer,
+                root,
+                site.after_new,
+                site.caller,
+                site.resume,
+                site.output,
             )
-        });
-        let (saved, plan) = state.transient.local_lists.returned.cache[index].as_ref()?;
-        let plan = plan.as_ref()?;
+        })?;
+        let (saved, plan) = state.transient.local_lists.returned.cache.selected(index)?;
         if *saved != site
             || plan.binding.0 >= parent.reg_count
             || !plan.permitted(state, site.caller, site.producer)
@@ -328,7 +305,8 @@ impl Ticket {
         (0..slots.top() as u32).all(|i| {
             let value = slots.get_absolute(i);
             !value.is_regular_ptr()
-                || ![self.owner.address, self.backing.address].contains(&value.as_ptr::<u8>().addr())
+                || ![self.owner.address, self.backing.address]
+                    .contains(&value.as_ptr::<u8>().addr())
         })
     }
 

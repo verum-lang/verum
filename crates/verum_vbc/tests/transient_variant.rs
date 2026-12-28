@@ -682,6 +682,68 @@ fn final_projection_retires_only_the_fresh_sum() {
     check(Path::Present, true, 73, 11, 1, 1);
 }
 
+#[test]
+fn rejected_callers_cannot_hide_a_private_projection_before_the_image_limit() {
+    let present = fixture(Path::Present);
+    let observed = fixture(Path::ReadAgain);
+    let mut module = present.clone();
+    // Keep the same producer (1), tag, registers and encoded consumer
+    // bodies. The first nine callers share the previous eight probes:
+    // (caller * 31) XOR resume has the same low byte in all nine cases.
+    for id in 2..=258u32 {
+        let source = if id < 10 { &observed } else { &present };
+        let mut caller = source.get_function(FunctionId(0)).unwrap().clone();
+        let body = &source.bytecode[..caller.bytecode_length as usize];
+        let mut resume = 0;
+        loop {
+            let op = verum_vbc::bytecode::decode_instruction(body, &mut resume).unwrap();
+            if matches!(op, I::Call { .. }) {
+                break;
+            }
+        }
+        let gap = if id <= 10 {
+            ((id as usize * 31) & 255).wrapping_sub(resume) & 255
+        } else {
+            0
+        };
+        caller.id = FunctionId(id);
+        caller.name = module.intern_string(&format!("turn.call_{id}"));
+        caller.bytecode_offset = module.bytecode.len() as u32;
+        module.bytecode.extend(std::iter::repeat_n(
+            verum_vbc::instruction::Opcode::Nop.to_byte(),
+            gap,
+        ));
+        module.bytecode.extend_from_slice(body);
+        caller.bytecode_length += gap as u32;
+        assert_eq!(module.add_function(caller), FunctionId(id));
+    }
+    module.header.function_table_count = module.functions.len() as u32;
+    let wire = serialize_module(&module).unwrap();
+    for reverse in [false, true] {
+        for image in [
+            InterpreterImage::from_linked(module.clone().into()).unwrap(),
+            InterpreterImage::decode(&wire).unwrap(),
+        ] {
+            let mut vm = image.instantiate(InterpreterConfig::default()).unwrap();
+            // Count negative sites too. Slot 255 must remain usable and
+            // the next distinct site must take ordinary ownership.
+            for id in (2..=258).chain([2, 10, 257, 258]) {
+                let id = if reverse && id <= 10 { 12 - id } else { id };
+                let before = vm.state.heap.stats().clone();
+                let value = vm.execute_function(FunctionId(id)).unwrap();
+                assert_eq!(value.try_as_i64(), Some(if id < 10 { 1 } else { 73 }));
+                let after = vm.state.heap.stats();
+                assert_eq!(after.total_allocs - before.total_allocs, 1);
+                assert_eq!(
+                    after.total_frees - before.total_frees,
+                    u64::from((10..=257).contains(&id)),
+                    "id={id} reverse={reverse}"
+                );
+            }
+        }
+    }
+}
+
 fn check_cast(tail: CastTail, expected_frees: u64, warm_boxes: u64) {
     use verum_vbc::Value;
     let path = Path::WideCast(tail);

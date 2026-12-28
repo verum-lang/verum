@@ -1160,7 +1160,7 @@ enum ReturnedArray {
     ScalarCleanup,
     Destructor,
     HandlerDestructor,
-    Neighbor(u8),
+    Neighbor(&'static [u8]),
     ProducerAlias,
     PriorAddress,
     PriorBinding,
@@ -1214,15 +1214,17 @@ fn returned_loop(case: ReturnedArray) -> [Interpreter; 3] {
             },
         });
     }
-    if let ReturnedArray::Neighbor(padding) = case {
-        // The first call has no consuming Mov. The other call at the
-        // same destination must establish its own lifetime independently.
-        ops.push(I::Call {
-            dst: ARRAY,
-            func_id: 1,
-            args: RegRange::default(),
-        });
-        ops.extend((0..padding).map(|_| I::Nop));
+    if let ReturnedArray::Neighbor(gaps) = case {
+        // No consuming Mov on these calls. The final call at the same
+        // destination must establish its own lifetime independently.
+        for &padding in gaps {
+            ops.push(I::Call {
+                dst: ARRAY,
+                func_id: 1,
+                args: RegRange::default(),
+            });
+            ops.extend((0..padding).map(|_| I::Nop));
+        }
     }
     let throwing = case == ReturnedArray::ThrowSecond;
     if throwing {
@@ -1794,10 +1796,11 @@ fn an_unproved_return_or_either_observable_frame_keeps_the_returned_storage() {
 
 #[test]
 fn a_cached_negative_site_cannot_mask_a_neighboring_return() {
-    // The first resume PC is 11. At 43 its low five bits repeat, while
-    // 45 reaches the same first bucket in the mixed 32-site cache.
-    for padding in [27, 29] {
-        for (index, mut vm) in returned_loop(ReturnedArray::Neighbor(padding))
+    // From resume PC 11, PC 43 repeats its low five bits. PCs 11, 45,
+    // 79, 98 and 132 all addressed the same four-slot probe sequence.
+    const GAPS: &[&[u8]] = &[&[27], &[29], &[29, 29, 14, 29]];
+    for &gaps in GAPS {
+        for (index, mut vm) in returned_loop(ReturnedArray::Neighbor(gaps))
             .into_iter()
             .enumerate()
         {
@@ -1805,7 +1808,10 @@ fn a_cached_negative_site_cannot_mask_a_neighboring_return() {
                 let before = vm.state.heap.stats().clone();
                 assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(73));
                 let after = vm.state.heap.stats();
-                assert_eq!(after.total_allocs - before.total_allocs, 8);
+                assert_eq!(
+                    after.total_allocs - before.total_allocs,
+                    2 * (3 + gaps.len() as u64)
+                );
                 assert_eq!(
                     after.total_frees - before.total_frees,
                     if index == 0 { 0 } else { 6 }
