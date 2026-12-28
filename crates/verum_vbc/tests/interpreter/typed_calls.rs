@@ -214,6 +214,10 @@ fn more_sites_than_slots_rotate_without_reusing_an_evicted_result() {
     m.functions[0].bytecode_length = m.bytecode.len() as u32 - offset;
     let mut s = InterpreterState::new(Arc::new(m));
     frame(&mut s, 0);
+    // The VM already tracks its bound image. The typed dispatch table must
+    // add exactly one weak handle for the whole window, never one per site.
+    assert!(s.typed_call.is_none());
+    let bound_handles = Arc::weak_count(&s.module);
     for (index, &(pc, end, pass, fail)) in positions
         .iter()
         .cycle()
@@ -247,12 +251,12 @@ fn more_sites_than_slots_rotate_without_reusing_an_evicted_result() {
             assert_eq!(plan.checked().len(), (index + 1).min(CAPACITY));
             assert_eq!(usize::from(plan.next), (index + 1) % CAPACITY);
             assert_eq!(plan.entries[index % CAPACITY].resume, end);
-            assert_eq!(Arc::weak_count(&s.module), 1);
+            assert_eq!(Arc::weak_count(&s.module), bound_handles + 1);
         }
     }
     s.reset();
     assert!(s.typed_call.is_none());
-    assert_eq!(Arc::weak_count(&s.module), 0);
+    assert_eq!(Arc::weak_count(&s.module), bound_handles);
 }
 
 #[test]
