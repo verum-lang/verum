@@ -8,7 +8,8 @@
 //! Project entry points still require an explicit qualified name.
 //! Run in the project's working directory and compare stdout byte for byte
 //! with a reference run. The last stderr line on success is a JSON record.
-//! Loading includes validation and VM setup. Constructor and entry timings
+//! Loading includes cache validation, dispatch preparation and VM setup.
+//! Constructor and entry timings
 //! are separate. Each phase reports elapsed time and, when available, CPU
 //! time used by all threads in this process. Neither compiler work nor the
 //! process lifecycle is timed.
@@ -203,6 +204,21 @@ struct DecodedPayload {
     unpacked: Mark,
 }
 
+impl DecodedPayload {
+    fn prepare(mut self, discard_image_facts: bool) -> (InterpreterImage, Mark) {
+        // Keep the CLI ordering. Discarding facts first changes which
+        // wrappers are synthesized and no longer controls for just the facts.
+        self.image.prepare_dispatch();
+        let prepared = Mark::now();
+        let image = if discard_image_facts {
+            InterpreterImage::from(self.image.module().clone())
+        } else {
+            self.image
+        };
+        (image, prepared)
+    }
+}
+
 struct Payload {
     digest: blake3::Hash,
     stored: u32,
@@ -233,7 +249,7 @@ impl Payload {
             compression::decompress(bytes.as_slice(), CompressionAlgorithm::Lz4, self.decoded)?;
         let unpacked = Mark::now();
         Ok(DecodedPayload {
-            image: InterpreterImage::decode(&data)?,
+            image: InterpreterImage::decode_cache(&data)?,
             verified,
             unpacked,
         })
@@ -355,18 +371,11 @@ fn measure() -> Result<()> {
     if !meta.is_file() || meta.len() != u64::from(payload.stored) {
         return Err("expected a regular file of exactly vbc_len bytes".into());
     }
-    let DecodedPayload {
-        image,
-        verified,
-        unpacked,
-    } = payload.read(file)?;
+    let payload_image = payload.read(file)?;
     let decoded = Mark::now();
+    let (verified, unpacked) = (payload_image.verified, payload_image.unpacked);
+    let (image, prepared) = payload_image.prepare(discard_image_facts);
     let entry = entry_point(image.module(), name)?;
-    let image = if discard_image_facts {
-        InterpreterImage::from(image.module().clone())
-    } else {
-        image
-    };
     let mut vm = image.instantiate(InterpreterConfig {
         max_instructions: MAX_INSTRUCTIONS,
         timeout_ms: TIMEOUT_MS,
@@ -424,7 +433,8 @@ fn measure() -> Result<()> {
                 "read_and_verify": begin.interval(verified),
                 "decompress": verified.interval(unpacked),
                 "decode_and_validate": unpacked.interval(decoded),
-                "entry_and_vm": decoded.interval(loaded),
+                "prepare_dispatch": decoded.interval(prepared),
+                "entry_and_vm": prepared.interval(loaded),
             },
             "ctors_ns": ready.wall.duration_since(loaded.wall).as_nanos(),
             "execution_ns": finished.wall.duration_since(start.wall).as_nanos(),

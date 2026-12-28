@@ -170,10 +170,19 @@ fn only_unit_and_an_exact_integer_zero_are_successful() {
 
 #[test]
 fn correct_lz4_metadata_cannot_authorize_invalid_bytecode() {
-    use verum_vbc::{compression::CompressionOptions, serialize::serialize_module};
+    use verum_vbc::{
+        compression::CompressionOptions,
+        module::XMOD_CALL_ID_BAND_BASE,
+        serialize::{serialize_interpreter_cache, serialize_module},
+    };
     let mut image = VbcModule::new("probe".into());
     add_entry(&mut image, "probe.main");
-    let bytes = serialize_module(&image).unwrap();
+    let general = serialize_module(&image).unwrap();
+    let eq = image.intern_string("core.base.primitives.eq");
+    image
+        .external_function_names
+        .push((FunctionId(XMOD_CALL_ID_BAND_BASE), eq));
+    let bytes = serialize_interpreter_cache(&mut image).unwrap();
     let load = |data: &[u8]| {
         let options = CompressionOptions {
             min_size: 0,
@@ -182,10 +191,17 @@ fn correct_lz4_metadata_cannot_authorize_invalid_bytecode() {
         let (packed, _) = compression::compress(data, &options).unwrap().unwrap();
         payload(&packed, data.len() as u32).read(&packed[..])
     };
-    let loaded = load(&bytes).unwrap().image;
-    let entry = entry_point(loaded.module(), "probe.main").unwrap();
-    let mut vm = loaded.instantiate(InterpreterConfig::default()).unwrap();
-    assert!(vm.execute_function(entry).unwrap().is_unit());
+    for discard in [false, true] {
+        let (loaded, _) = load(&bytes).unwrap().prepare(discard);
+        assert_eq!(
+            loaded.module().resolve_band_id(XMOD_CALL_ID_BAND_BASE),
+            Some(FunctionId(1))
+        );
+        let entry = entry_point(loaded.module(), "probe.main").unwrap();
+        let mut vm = loaded.instantiate(InterpreterConfig::default()).unwrap();
+        assert!(vm.execute_function(entry).unwrap().is_unit());
+    }
+    assert!(load(&general).is_err());
     assert!(load(&[0; 1024]).is_err());
 }
 

@@ -447,11 +447,16 @@ Use an independent scheduler trace or runnable-time counter to distinguish
 them. On a parallel workload, CPU times add across threads and can exceed
 elapsed time. Do not interpret their difference as a wait measurement.
 
-The four entries under `load_phases` partition the same load interval, each
+The five entries under `load_phases` partition the same load interval, each
 with `elapsed_ns` and `cpu_ns`. `read_and_verify` includes opening the image,
 the length checks, BLAKE3 and the LZ4 prefix check. `decompress` covers the
-LZ4 expansion. `decode_and_validate` includes strict deserialization and the
-release of the temporary buffers. `entry_and_vm` selects the entry point
+LZ4 expansion. `decode_and_validate` checks the interpreter cache schema,
+deserializes the module and releases the temporary buffers. A general VBC
+file with valid compression and digest fails the cache check.
+`prepare_dispatch` synthesizes import wrappers and resolves protocol
+dispatch before either arm selects the entry. Earlier four-phase measurements
+omitted this work and must be kept separate. `entry_and_vm` includes the
+optional discard of derived facts, selects the entry point
 and constructs the interpreter. Compare sums within a single run before
 aggregating. Missing CPU measurements remain null. No reporting or
 serialization runs between these boundaries.
