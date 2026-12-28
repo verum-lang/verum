@@ -286,3 +286,85 @@ fn an_erased_parameter_keeps_only_the_declared_auxiliary_slot_including_defaults
     assert_eq!(keep["sample"], expected);
     assert!(keep["other"].is_empty());
 }
+
+#[test]
+fn inline_allocation_keeps_all_exact_result_declarations_without_a_call_id() {
+    use verum_vbc::instruction::CbgrSubOpcode as C;
+    for (opcode, marker) in [
+        (C::Alloc, "cbgr_alloc"),
+        (C::AllocZeroed, "cbgr_alloc_zeroed"),
+        (C::ReallocInternal, "cbgr_realloc"),
+    ] {
+        let mut caller = VbcModule::new("caller".to_owned());
+        caller.functions.push(FunctionDescriptor {
+            id: FunctionId(0),
+            name: caller.strings.intern("client"),
+            instructions: Some(vec![
+                Instruction::CbgrExtended {
+                    sub_op: opcode.to_byte(),
+                    operands: if opcode == C::ReallocInternal {
+                        vec![0, 1, 2, 3, 4]
+                    } else {
+                        vec![0, 1, 2]
+                    },
+                },
+                Instruction::RetV,
+            ]),
+            ..Default::default()
+        });
+        let mut provider = VbcModule::new("provider".to_owned());
+        for (name, intrinsic) in [
+            ("first", Some(marker)),
+            ("second", Some(marker)),
+            (marker, None),
+            ("other", Some("cbgr_allocate")),
+        ] {
+            let id = FunctionId(provider.functions.len() as u32);
+            provider.functions.push(FunctionDescriptor {
+                id,
+                name: provider.strings.intern(name),
+                intrinsic_name: intrinsic.map(|s| provider.strings.intern(s)),
+                instructions: Some(vec![Instruction::RetV]),
+                ..Default::default()
+            });
+        }
+        let decoded = [("caller".to_owned(), caller), ("provider".to_owned(), provider)];
+        let registered = HashMap::from([("caller".to_owned(), HashSet::from([0]))]);
+        let mut owners = RequiredArchiveOwners::default();
+        // The provider has not been decoded yet. A demand for a new wave
+        // must exist even if the local declaration index is still empty.
+        compute_merge_keep_sets(
+            &decoded[..1],
+            &registered,
+            &HashSet::new(),
+            &HashSet::new(),
+            &mut owners,
+            1,
+            false,
+        );
+        assert!(owners.calls.contains(&Text::from(format!("core.mem.allocator.{marker}"))));
+        let kept = compute_merge_keep_sets(
+            &decoded,
+            &registered,
+            &HashSet::new(),
+            &HashSet::new(),
+            &mut owners,
+            1,
+            false,
+        );
+        assert_eq!(kept["provider"], HashSet::from([0, 1]));
+        // An unreachable instruction must not retain a declaration.
+        let mut owners = RequiredArchiveOwners::default();
+        let kept = compute_merge_keep_sets(
+            &decoded,
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &mut owners,
+            1,
+            false,
+        );
+        assert!(owners.calls.is_empty());
+        assert!(kept["provider"].is_empty());
+    }
+}

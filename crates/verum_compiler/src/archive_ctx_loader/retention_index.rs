@@ -5,6 +5,7 @@
 use super::{List, Map, Maybe, SymbolGraph, Text, TypeId, VbcModule};
 use std::{borrow::Cow, cell::OnceCell};
 use verum_common::qualified_name::qualify_module_name;
+use verum_vbc::intrinsics::registry::AllocationIntrinsic;
 use verum_vbc::{module::FunctionDescriptor, types::TypeDescriptor};
 
 type Location = (usize, u32);
@@ -58,6 +59,7 @@ pub(super) struct RetentionIndex<'m> {
     pub methods_by_suffix2: Map<&'m str, List<Location>>,
     pub methods_by_bare: Map<&'m str, List<Location>>,
     pub auxiliary_methods: Map<&'m str, List<Location>>,
+    pub allocations: Map<AllocationIntrinsic, List<Location>>,
     pub witnesses: Map<([u8; 32], Text), List<Location>>,
     pub open_members: Map<Text, List<Location>>,
     // Only synthesized rooted spellings require owned storage.
@@ -156,6 +158,12 @@ impl<'m> RetentionIndex<'m> {
         for f in &module.functions {
             let id = f.id.0;
             entry.desc_by_id.insert(id, f);
+            if let Some(operation) = f.intrinsic_name
+                .and_then(|id| module.get_string(id))
+                .and_then(AllocationIntrinsic::from_marker)
+            {
+                self.allocations.entry(operation).or_default().push((idx, id));
+            }
             let Some(raw) = module.get_string(f.name) else {
                 continue;
             };

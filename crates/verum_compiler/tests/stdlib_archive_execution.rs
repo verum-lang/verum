@@ -1208,3 +1208,43 @@ fn write_future_handles_tcp_await_direct_poll_short_writes_empty_and_write_zero(
     "#;
     assert_eq!(execute_from_archive(source), 73);
 }
+
+#[test]
+fn inline_allocation_uses_the_relocated_result_without_mounting_the_intrinsic() {
+    use verum_vbc::allocation_result::{AllocatingOperation, AllocationFailure, error_variant};
+    use verum_vbc::{TypeId, TypeRef};
+    // Mount only the *caller*. A direct import of cbgr_alloc could hide
+    // a missing edge between the retained body and its error declaration.
+    let module = compile_from_archive(r#"
+        module app;
+        mount core.base.memory.{AllocError, try_alloc};
+        mount core.base.result.Result;
+        fn main() -> Int {
+            let invalid = match try_alloc(-13, 8) {
+                Result.Err(AllocError.InvalidSize { size }) => size,
+                _ => 0,
+            };
+            let refused = match try_alloc(19, 8) {
+                Result.Err(AllocError.OutOfMemory { requested }) => requested,
+                _ => 0,
+            };
+            if invalid == -13 && refused == 19 { 73 } else { 0 }
+        }
+    "#);
+    let caller = module.functions.iter().find(|desc|
+        module.get_string(desc.name) == Some("core.base.memory.try_alloc")
+    ).expect("retained caller");
+    let TypeRef::Instantiated { base: TypeId::RESULT, args } = &caller.return_type else {
+        panic!("missing Result return signature")
+    };
+    let op = AllocatingOperation::Intrinsic("cbgr_alloc");
+    for failure in [AllocationFailure::InvalidSize, AllocationFailure::OutOfMemory] {
+        let (id, _) = error_variant(&module, op, failure).unwrap();
+        assert_eq!(args.get(1), Some(&TypeRef::Concrete(id)));
+    }
+    let main = module.find_function_by_name("app.main").unwrap();
+    let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+    vm.run_global_ctors().unwrap();
+    vm.state.cbgr_generation_counter = u64::from(verum_common::cbgr::GEN_MAX);
+    assert_eq!(vm.execute_function(main).unwrap().try_as_i64(), Some(73));
+}

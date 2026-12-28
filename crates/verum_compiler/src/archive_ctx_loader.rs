@@ -4440,6 +4440,9 @@ impl RequiredArchiveOwners {
 ///     `external_function_names` → exact-name resolution against the
 ///     other decoded entries (mirrors the merge's Tier-2b exact-string
 ///     discipline; deliberately NO leaf/suffix fanning).
+///     Inlined fallible allocations have no call ID. Their Result.Err
+///     constructors depend on the declarations carrying that operation's
+///     intrinsic marker, even when no user import names the allocator.
 ///  5. **Type surface of wanted/constructed types** — runtime method
 ///     dispatch (`find_method_by_receiver_type`) resolves bare `CallM`
 ///     names against the merged table by receiver type, and the
@@ -4701,6 +4704,7 @@ fn compute_merge_keep_sets_with_graph(
     // resolution. Only immutable declaration facts survive a wave.
     let mut static_requests = verum_common::Set::new();
     let mut requested_members = verum_common::Set::new();
+    let mut requested_allocations = verum_common::Set::new();
 
     // ---- seeds ----
     let mut tls_seeded: Vec<bool> = (0..aux.len()).map(|i| i < primary || keep_all).collect();
@@ -4995,6 +4999,21 @@ fn compute_merge_keep_sets_with_graph(
         }
         for edge in &body.edges {
             match edge {
+                Edge::Allocation(operation) => {
+                    let marker = operation.marker();
+                    // The qualified path is only a request for the next decode
+                    // wave. An ordinary declaration of that name proves nothing.
+                    if requested_allocations.insert(*operation) {
+                        owners.require_call(&format!("core.mem.allocator.{marker}"));
+                    }
+                    // Keep all actual candidates. Only the common Result
+                    // resolver may decide whether their relocated owners agree.
+                    if let Some(matches) = declarations.allocations.get(operation) {
+                        for &(entry, declaration) in matches {
+                            push_fn!(entry, declaration, Node::F(idx, fid), "allocation.result", marker);
+                        }
+                    }
+                }
                 Edge::Direct(func_id, kind) => {
                     if let Some(needle) = trace_needle.as_deref() {
                         let callee_desc = aux[idx]

@@ -42,6 +42,54 @@ use crate::instruction::{
 /// Thread-safe lazy initialization ensures the registry is built exactly once.
 pub static INTRINSIC_REGISTRY: LazyLock<IntrinsicRegistry> = LazyLock::new(IntrinsicRegistry::new);
 
+const CBGR_ALLOC: &str = "cbgr_alloc";
+const CBGR_ALLOC_ZEROED: &str = "cbgr_alloc_zeroed";
+const CBGR_REALLOC: &str = "cbgr_realloc";
+
+/// Inline instructions which still need a declaration to construct Result.Err.
+/// User-pointer operations in the same opcode family do not return Result.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AllocationIntrinsic {
+    /// Allocate writable storage.
+    Alloc,
+    /// Allocate zero-initialized storage.
+    AllocZeroed,
+    /// Resize an owned allocation.
+    Realloc,
+}
+
+impl AllocationIntrinsic {
+    /// Decode only the operations which return a nominal allocation error.
+    pub fn from_cbgr(sub_op: u8) -> Option<Self> {
+        use crate::instruction::CbgrSubOpcode as C;
+        match C::from_byte(sub_op)? {
+            C::Alloc => Some(Self::Alloc),
+            C::AllocZeroed => Some(Self::AllocZeroed),
+            C::ReallocInternal => Some(Self::Realloc),
+            _ => None,
+        }
+    }
+
+    /// Resolve an explicit intrinsic marker. Function spellings are not keys.
+    pub fn from_marker(marker: &str) -> Option<Self> {
+        match marker {
+            CBGR_ALLOC => Some(Self::Alloc),
+            CBGR_ALLOC_ZEROED => Some(Self::AllocZeroed),
+            CBGR_REALLOC => Some(Self::Realloc),
+            _ => None,
+        }
+    }
+
+    /// The same key used to select the inline lowering.
+    pub const fn marker(self) -> &'static str {
+        match self {
+            Self::Alloc => CBGR_ALLOC,
+            Self::AllocZeroed => CBGR_ALLOC_ZEROED,
+            Self::Realloc => CBGR_REALLOC,
+        }
+    }
+}
+
 /// Dynamic collection members that append an entire argument without observing or
 /// mutating its contents. Both execution tiers dispatch the same member.
 pub fn appends_owned_element(
@@ -13812,7 +13860,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         doc: "Snapshot managed, checked and unsafe reference instruction counts as a tuple of three U64 values",
     },
     Intrinsic {
-        name: "cbgr_alloc",
+        name: CBGR_ALLOC,
         category: IntrinsicCategory::Cbgr,
         hints: &[IntrinsicHint::Alloc, IntrinsicHint::SideEffect],
         param_count: 2,  // size, align
@@ -13822,7 +13870,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         doc: "Allocate memory with CBGR tracking",
     },
     Intrinsic {
-        name: "cbgr_alloc_zeroed",
+        name: CBGR_ALLOC_ZEROED,
         category: IntrinsicCategory::Cbgr,
         hints: &[IntrinsicHint::Alloc, IntrinsicHint::SideEffect],
         param_count: 2,  // size, align
@@ -13842,7 +13890,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         doc: "Internal 3-arg dealloc arm (ptr, size, align). The .vr cbgr_dealloc is 1-arg and routes through the cbgr_deallocate bridge instead (T0463) - do NOT put @intrinsic(cbgr_dealloc) on it; the arity mismatch under-reads the operand stream",
     },
     Intrinsic {
-        name: "cbgr_realloc",
+        name: CBGR_REALLOC,
         category: IntrinsicCategory::Cbgr,
         hints: &[IntrinsicHint::Alloc, IntrinsicHint::SideEffect],
         param_count: 4,  // ptr, old_size, new_size, align

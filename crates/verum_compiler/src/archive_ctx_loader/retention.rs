@@ -2,6 +2,7 @@
 //! adjacency of method witnesses belong to the bytecode. Resolving any of
 //! these edges belongs to a particular owner wave, and must be repeated.
 use super::{CtxLoadError, Instruction, List, Map, Maybe, StringId, TypeId, TypeRef, VbcModule};
+use verum_vbc::intrinsics::registry::AllocationIntrinsic;
 use verum_vbc::{VbcError, instruction::HeapSlotAction, module::FunctionDescriptor};
 
 /// Diagnostic provenance only. The VBC operand visitor remains the sole
@@ -21,6 +22,9 @@ pub(super) enum Callable {
 #[derive(Clone)]
 pub(super) enum Edge {
     Direct(u32, Callable),
+    /// Inline allocation carries only register operands. Its Result still
+    /// needs the selected intrinsic declaration after archive relocation.
+    Allocation(AllocationIntrinsic),
     Construct(u32),
     Lifecycle(u32),
     Tls,
@@ -108,6 +112,11 @@ impl Body {
                 facts.edges.push(Edge::Direct(*id, kind));
             }
             match instruction {
+                Instruction::CbgrExtended { sub_op, .. } => {
+                    if let Some(operation) = AllocationIntrinsic::from_cbgr(*sub_op) {
+                        facts.edges.push(Edge::Allocation(operation));
+                    }
+                }
                 Instruction::New { type_id, .. }
                 | Instruction::NewG { type_id, .. }
                 | Instruction::MakeVariantTyped { type_id, .. } => {

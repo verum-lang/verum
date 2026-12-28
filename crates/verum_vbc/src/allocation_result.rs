@@ -1,7 +1,7 @@
 //! Nominal error payloads of the fallible allocation operations.
 use crate::module::VbcModule;
 use crate::types::{TypeId, TypeKind, TypeRef, VariantKind};
-use verum_common::{Text, well_known_types::WellKnownType};
+use verum_common::{Maybe, Text, well_known_types::WellKnownType};
 
 /// Semantic failure reported by allocation and reallocation.
 #[derive(Clone, Copy, Debug)]
@@ -21,6 +21,97 @@ pub enum AllocatingOperation<'a> {
     MapMethod(&'a str),
 }
 
+fn result_owner(result: &TypeRef) -> Maybe<TypeId> {
+    let TypeRef::Instantiated {
+        base: TypeId::RESULT,
+        args,
+    } = result
+    else {
+        return None;
+    };
+    let [_, TypeRef::Concrete(owner)] = args.as_slice() else {
+        return None;
+    };
+    Some(*owner)
+}
+
+/// Compare only relocated IDs in the consuming module. A malformed declaration
+/// with the same intrinsic marker cannot be masked by another valid candidate.
+fn unique_owner(module: &VbcModule, operation: AllocatingOperation<'_>) -> Result<TypeId, Text> {
+    let mut owner = None;
+    let mut matched = false;
+    for function in &module.functions {
+        let marker = match operation {
+            AllocatingOperation::Intrinsic(name) => {
+                function.intrinsic_name.and_then(|id| module.get_string(id)) == Some(name)
+            }
+            AllocatingOperation::MapMethod(method) => {
+                if module
+                    .get_string(function.name)
+                    .and_then(|s| s.rsplit('.').next())
+                    != Some(method)
+                {
+                    continue;
+                }
+                let Some(parent) = function.parent_type.and_then(|id| module.get_type(id)) else {
+                    continue;
+                };
+                let Some(name) = module.get_string(parent.name) else {
+                    continue;
+                };
+                let origin = parent
+                    .origin_module
+                    .and_then(|id| module.get_string(id))
+                    .unwrap_or(&module.name);
+                WellKnownType::from_declaration(name, origin) == Some(WellKnownType::Map)
+            }
+        };
+        if !marker {
+            continue;
+        }
+        matched = true;
+        let Some(candidate) = result_owner(&function.return_type) else {
+            if matches!(operation, AllocatingOperation::MapMethod(_)) {
+                continue;
+            }
+            return Err(format!(
+                "{operation:?} lacks a concrete Result error in ABI #{}",
+                function.id.0
+            )
+            .into());
+        };
+        // The success tuple can legitimately carry a pointer where the
+        // source declares a reference. Only compare the nominal error.
+        if matches!(operation, AllocatingOperation::Intrinsic(_))
+            && let Some(semantic) = &function.semantic_return
+            && result_owner(semantic) != Some(candidate)
+        {
+            return Err(format!(
+                "{operation:?} has inconsistent Result source and ABI error owners in #{}",
+                function.id.0
+            )
+            .into());
+        }
+        if let Some(prior) = owner
+            && prior != candidate
+        {
+            return Err(format!(
+                "{operation:?} has conflicting Result error owners {prior:?} and {candidate:?}"
+            )
+            .into());
+        }
+        owner = Some(candidate);
+    }
+    owner.ok_or_else(|| {
+        let reason = if matched {
+            "no concrete Result error"
+        } else {
+            "no retained declaration"
+        };
+        Text::from(format!("{operation:?} has {reason}"))
+    })
+}
+
 /// Resolve E and its discriminant from the selected operation's Result<_, E>.
 pub fn error_variant(
     module: &VbcModule,
@@ -31,54 +122,20 @@ pub fn error_variant(
         AllocationFailure::InvalidSize => ("InvalidSize", "size"),
         AllocationFailure::OutOfMemory => ("OutOfMemory", "requested"),
     };
-    let mut owners = module.functions.iter().filter_map(|function| {
-        match operation {
-            AllocatingOperation::Intrinsic(name) => {
-                if function.intrinsic_name.and_then(|id| module.get_string(id)) != Some(name) {
-                    return None;
-                }
-            }
-            AllocatingOperation::MapMethod(method) => {
-                if module.get_string(function.name)?.rsplit('.').next()? != method {
-                    return None;
-                }
-                let parent = module.get_type(function.parent_type?)?;
-                let owner = parent
-                    .origin_module
-                    .and_then(|id| module.get_string(id))
-                    .unwrap_or(&module.name);
-                if WellKnownType::from_declaration(module.get_string(parent.name)?, owner)
-                    != Some(WellKnownType::Map)
-                {
-                    return None;
-                }
-            }
-        }
-        let TypeRef::Instantiated {
-            base: TypeId::RESULT,
-            args,
-        } = &function.return_type
-        else {
-            return None;
-        };
-        let [_, TypeRef::Concrete(owner)] = args.as_slice() else {
-            return None;
-        };
-        Some(*owner)
-    });
+    let owner = unique_owner(module, operation)?;
     let invalid = || {
         Text::from(format!(
-            "{operation:?} has no unique Result error declaring {variant} {{ {field}: Int }}"
+            "{operation:?} error {owner:?} lacks a unique {variant} {{ {field}: Int }}"
         ))
     };
-    let owner = owners.next().ok_or_else(invalid)?;
-    if owners.any(|id| id != owner) {
-        return Err(invalid());
+    let declaration = module.get_type(owner).ok_or_else(|| {
+        Text::from(format!(
+            "{operation:?} has missing Result error owner {owner:?}"
+        ))
+    })?;
+    if declaration.kind != TypeKind::Sum {
+        return Err(format!("{operation:?} Result error owner {owner:?} is not a sum").into());
     }
-    let declaration = module
-        .get_type(owner)
-        .filter(|ty| ty.kind == TypeKind::Sum)
-        .ok_or_else(invalid)?;
     let mut cases = declaration
         .variants
         .iter()
