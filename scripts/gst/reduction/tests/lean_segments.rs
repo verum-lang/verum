@@ -1,5 +1,5 @@
 //! Independent transfer of six universal certificates, three concrete
-//! refutations, three sums and a compact sum over 768 deciding owners.
+//! refutations, three sums and compact sums over 768 and 1024 deciding owners.
 //! Lean checks the closed terms. The codec and correspondence between
 //! segment tables and GST's lists remain outside these judgments.
 #![cfg(unix)]
@@ -420,8 +420,13 @@ fn dispatch_cases<'a>(j: &'a Judgment, manifest: &Manifest) -> (&'a Term, &'a Te
     assert_eq!(cases.len(), manifest.segments.len());
     assert_eq!(constructors.len(), cases.len());
     for (i, predicate) in cases.iter().enumerate() {
-        let Term::Lam(domain, _) = predicate else {
-            panic!("missing predicate argument")
+        let domain = match predicate {
+            Term::Lam(domain, _) => domain,
+            Term::Let { value, body } => {
+                assert!(matches!(body.as_ref(), Term::Lam(d, _) if d.as_ref() == &Term::var(0)));
+                value
+            }
+            _ => panic!("missing predicate argument"),
         };
         let c = &constructors[i];
         assert!(c.indices.is_empty());
@@ -645,10 +650,11 @@ fn expand_table(table: &Term, owner: &Term, segment: usize, column: usize) -> Te
     else {
         panic!("unsupported table body")
     };
-    let Term::Lam(domain, codomain) = motive.as_ref() else {
+    let Term::Lam(domain, codomain) = motive.as_mut() else {
         panic!("unsupported table motive")
     };
-    assert_eq!(domain.as_ref(), owner);
+    assert_eq!(domain.as_ref(), &Term::var(column + 2));
+    **domain = owner.clone();
     let repeated = match column {
         0 | 1 => 1, // Every owner is present and retained.
         2 => 0,     // Only the first owner is required.
@@ -676,11 +682,16 @@ fn expand_table(table: &Term, owner: &Term, segment: usize, column: usize) -> Te
 }
 
 fn expand_predicate(predicate: &Term, segment: usize) -> Term {
-    let mut restored = predicate.clone();
-    let Term::Lam(owner, contract) = &mut restored else {
-        panic!("missing owner")
+    let Term::Let { value: owner, body } = predicate else {
+        panic!("missing shared owner type")
     };
     require_enum(owner, 64);
+    let mut restored = body.as_ref().clone();
+    let Term::Lam(domain, contract) = &mut restored else {
+        panic!("missing owner")
+    };
+    assert_eq!(domain.as_ref(), &Term::var(0));
+    **domain = owner.as_ref().clone();
     let Term::Induct { cases, .. } = contract.as_mut() else {
         panic!("missing contract")
     };
@@ -713,26 +724,33 @@ fn expand_predicate(predicate: &Term, segment: usize) -> Term {
 
 #[test]
 #[ignore = "requires VERUM_LEAN_REPLAY and the independently pinned source and native workers"]
-fn independent_lean_replays_compact_sum_for_768_deciding_owners() {
+fn independent_lean_replays_compact_sums_for_768_and_1024_deciding_owners() {
+    for segments in [12, 16] {
+        check_compact_sum(segments);
+    }
+}
+
+fn check_compact_sum(segments: usize) {
+    let count = (segments * 64) as u64;
     let (lean, pair) = workers();
     let event = Event {
         field_only: false,
         positions: [0].into_iter().collect(),
-        candidates: (0..768)
+        candidates: (0..count)
             .map(|id| Candidate {
                 id,
                 output: [9].into_iter().collect(),
             })
             .collect(),
         observation: Some([9].into_iter().collect()),
-        retained: (0..768).collect(),
+        retained: (0..count).collect(),
         decision: Some([9].into_iter().collect()),
     };
     let plan = event.plan().unwrap();
-    assert_eq!(plan.bounds().len(), 12);
+    assert_eq!(plan.bounds().len(), segments);
     let mut manifest = manifest(&pair, None, digest(&event));
     let mut originals = List::new();
-    for ordinal in 0..12 {
+    for ordinal in 0..segments {
         let evidence = plan.evidence(&pair, ordinal).unwrap();
         let start = ordinal * 64;
         let range = start..start + 64;
@@ -811,12 +829,12 @@ fn independent_lean_replays_compact_sum_for_768_deciding_owners() {
     // Send exactly the admitted compact proof, including both layers of sharing.
     replay(
         &lean,
-        "owners-768/sum",
+        &format!("owners-{count}/sum"),
         j,
         &[("opposite", sum_claim(dispatch, None, false))],
     );
     eprintln!(
-        "owners-768/sum judgment={} Lean accepted, opposite TypeMismatch",
+        "owners-{count}/sum judgment={} Lean accepted, opposite TypeMismatch",
         digest(j)
     );
 }

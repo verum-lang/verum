@@ -6,6 +6,9 @@
 mod gst_support;
 #[path = "gst_support/relabel.rs"]
 mod relabel;
+#[path = "gst_support/owner.rs"]
+mod statements;
+use statements::iff;
 
 use gst_support::{check, reject_pi};
 use verum_proof::{
@@ -17,43 +20,12 @@ use verum_source_proof::{PROFILE, SourceOutcome};
 const NAME: &str = "partition_iff";
 const SOURCE: &str = include_str!("gst_partition/partition_iff.vr");
 
-fn iff(a: Term, b: Term) -> Term {
-    let (v, pi, lam, app) = (Term::var, Term::pi, Term::lam, Term::app);
-    let u = || Term::universe(0);
-    let body = Term::sigma(pi(v(1), v(1)), pi(v(1), v(3)));
-    app(app(lam(u(), lam(u(), body)), a), b)
-}
-
-fn statement(skip_owner: bool) -> Term {
-    let (v, pi, app, sigma) = (Term::var, Term::pi, Term::app, Term::sigma);
-    let u = || Term::universe(0);
-    // Context after the five parameters: P 0, owner 1, K 2, J 3, Owner 4.
-    // Binding o, j, k shifts owner to 4 and o to 2. A reflexivity witness
-    // for o alone would not link the returned slot to the requested owner.
-    let at = || app(app(v(4), v(1)), v(0));
-    let path = Term::id_ty(v(7), if skip_owner { v(2) } else { at() }, v(2));
-    let cover = pi(v(4), sigma(v(4), sigma(app(v(4), v(0)), path)));
-    let global = pi(v(5), app(v(2), v(0)));
-    let local = pi(v(4), pi(app(v(4), v(0)), app(v(3), at())));
-    [
-        u(),
-        u(),
-        pi(v(0), u()),
-        pi(v(1), pi(app(v(1), v(0)), v(4))),
-        pi(v(3), u()),
-        cover,
-    ]
-    .into_iter()
-    .rev()
-    .fold(iff(global, local), |body, ty| pi(ty, body))
-}
-
 #[test]
 fn every_global_owner_must_have_a_matching_local_slot() {
     let report = check(PROFILE, NAME, SOURCE, SourceOutcome::Verified);
     let proof = report.judgment.unwrap();
-    assert_eq!(proof.statement, statement(false));
-    relabel::check(NAME, &proof, statement(true));
+    assert_eq!(proof.statement, statements::expected(NAME, false));
+    relabel::check(NAME, &proof, statements::expected(NAME, true));
     verify_two_blocks(&proof);
 }
 

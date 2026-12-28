@@ -47,6 +47,8 @@ TESTS = {
     "quick_iff_disagreement": "gst_instance",
     "quick_iff_shared_agreement": "gst_instance",
     "quick_iff_shared_disagreement": "gst_instance",
+    "merged_iff": "gst_merged",
+    "covered_iff": "gst_merged",
 }
 SPECIALIZATIONS = {
     "strict_order_nat": "strict_order",

@@ -6,17 +6,20 @@ answers that question for canonical lists under explicit local laws.
 The [owner proof](../../crates/verum_source_proof/tests/gst_anchor/segmented_iff.vr)
 relates a check on each merged slot to a global decision policy.
 [Coverage](../../crates/verum_source_proof/tests/gst_partition/partition_iff.vr)
-then lets us quantify over the local slots of each segment. Applying these
-results together requires identifying the lists, slots and segment
-predicates for the same event.
+then lets us quantify over the local slots of each segment. The
+[merge proof](../../crates/verum_source_proof/tests/gst_merged/source.rs)
+relates these rows to candidate-level validity given an explicit slot
+relation. Applying it to generated certificates still requires evidence
+about the particular merge and its encoded predicates.
 
 ## Reference
 
 The reference is GST revision
 `ec4632b6b9ffa040183ab80e29060126b60b0c4790ccc87db40d2cf51fef480b`.
 The two Lean files have identical bytes at
-`f149e5eedb4a606500a895b24fdf99e83b021effbc163e0962b5133447c02481` and
-`8181b98ee035aa449d89b62548a47250b2415b5aa02695fed0545ffca06fb6f3`.
+`f149e5eedb4a606500a895b24fdf99e83b021effbc163e0962b5133447c02481`,
+`8181b98ee035aa449d89b62548a47250b2415b5aa02695fed0545ffca06fb6f3`
+and `6b3a4c5e4a47abb811f610df0f8553fd2024c2cc6127e52c95c949924bbfc6fc`.
 
 | File in GST | SHA-256 |
 | --- | --- |
@@ -306,29 +309,36 @@ anchor per segment would impose a stronger and generally false condition.
 
 ## Relating slots to the two lists
 
-Let `row(o)` be the candidate at global slot `o`, when present. For real
-slots the intended correspondence is
+The [merged_iff proof](../../crates/verum_source_proof/tests/gst_merged/source.rs)
+uses a relation `slot(o,i)` between a global slot and an ID. Each slot
+carries at most one ID. Each candidate key and each retained ID must
+have a slot. Equal keys identify candidates in the candidate list. These
+premises allow several slots with the same key and an unlabelled sentinel.
+The proof takes candidate membership, retained membership, compatibility
+and full agreement as independent predicates. It defines
 
 ```text
-K(o) ↔ id(o) ∈ ids
-S(o) ↔ ∃ p ∈ ps, key(p) = id(o) ∧ fits(p)
-S(o) → (F(o) ↔ out(row(o)) = decision)      when active = yes.
+K(o) := ∃ i, slot(o,i) ∧ i ∈ ids
+S(o) := ∃ p ∈ ps, slot(o,key(p)) ∧ compatible(p)
+F(o) := ∃ p ∈ ps, slot(o,key(p)) ∧ agrees(p).
 ```
 
-To move from `Exact` to the first conjunct of the global policy, use the
-second clause of `Exact` to obtain a candidate for a retained ID. The
-first clause then gives compatibility. Conversely a compatible candidate
-supplies a retained witness. For the reverse implication, every candidate
-and every retained ID needs a slot. At a retained candidate's slot the
-survivor witness may initially be a different candidate with the same key.
-Uniqueness from candidate ordering identifies them. It also transports
-full output equality back to **each** compatible candidate. An invented
-retained ID therefore has `K` true and `S` false. On the empty sentinel
-both are false and there is no ID or candidate to transport.
+Three equivalences follow under the same premises.
 
-These are the obligations for the merge. They explain why equality of
-outputs alone cannot identify owners and why membership equivalence
-without a link to candidate keys cannot establish `Permitted`.
+| Slot formulation | Candidate formulation |
+| --- | --- |
+| `∀ o, K(o) ↔ S(o)` | Both clauses of `Exact` |
+| `∃ o, S(o)` | `∃ p ∈ ps, compatible(p)` |
+| `∀ o, S(o) → F(o)` | `∀ p ∈ ps, compatible(p) → agrees(p)` |
+
+For the first equivalence the proof imports `exact_membership` and
+transports the slot witnesses to the corresponding keys. Coverage of
+retained IDs makes an invented key observable even when no candidate
+has that key. Candidate coverage suffices to carry a survivor into a
+slot. For the last equivalence, witnesses to `S(o)` and `F(o)` can be
+different terms. The single-ID premise identifies their keys and
+candidate uniqueness transports agreement back to the requested row.
+The sentinel has no witness to any of the three predicates.
 
 ## From global rows to local judgments
 
@@ -349,6 +359,24 @@ The [partition test](../../crates/verum_source_proof/tests/gst_partition.rs)
 also supplies a concrete coverage term for blocks of widths two and one.
 Repeating a witness, changing blocks and shifting an in-range local index
 are separate negative controls.
+
+[covered_iff](../../crates/verum_source_proof/tests/gst_merged.rs)
+applies `partition_iff`, `segmented_iff` and `merged_iff` to the same
+predicates. Under their coverage, uniqueness, bit and anchor premises
+it gives both a global equivalence and a pointwise refutation rule.
+
+```text
+(∀ j, ∀ k : Kj(j), P(owner(j,k))) ↔ Valid
+∀ j, ∀ k : Kj(j), (P(owner(j,k)) → Void) → Valid → Void
+```
+
+Here `Valid` has the candidate clauses and bit implications above, with
+`compatible` and `agrees` still supplied by the caller. The second rule
+applies the reverse implication at exactly the refuted index. Absence of
+a survivor there fails to establish a refutation. A filtered-out candidate
+can occur in a valid event. The proof requires neither a decision procedure
+for arbitrary predicates nor the ability to extract a counterexample
+from every failure of a universal proof.
 
 In the [finite reduction](../../scripts/gst/reduction/src/lib.rs), the
 intended global slot is `bounds[j].slots.start + k`, with
@@ -381,15 +409,16 @@ with an accepted certificate of falsity. Inspect `checked().verdict()`,
 `judgment()` and `native()` together. The joint term has its own admission
 budget and can exceed it even if every individual segment fits.
 
-The larger encoding shares repeated constructor values inside a lookup
-table using transparent local definitions. If a table binds `k` values,
-its open owner index increases by `k`. Its closed enumeration motive,
-arm order and multiplicities stay fixed. The Verum test for 768 deciding
-owners has twelve segments of 64 owners. The independent reconstruction
-expands all 60 tables and compares their 3,840 arms to the checked local
-predicates. Lean accepts the compact global term and rejects its opposite
-endpoint. The 794,558-byte typed judgment has SHA-256
-`ae88e54485a6bedcf440679c3c093c8a806ef83b4d68345ddf13d10a78bf91c5`.
+The larger encoding shares the closed owner enumeration inside each
+predicate and repeated constructor values inside a lookup table. If a
+table binds `k` values, its open owner index increases by `k`. The
+motive refers to the owner type above the predicate lambda. Arm order
+and multiplicities stay fixed. For 1,024 deciding owners in sixteen
+segments, the independent reconstruction expands all 80 tables and
+compares all 5,120 arms to the checked local predicates. Lean accepts
+the compact global term and rejects its opposite endpoint. The
+982,190-byte typed judgment has SHA-256
+`e098cf7ea2aff7c773c22790d2cd6bcad9904d4c189f948eb0ffe9587f9694b4`.
 This digest is for the test's interned event with atom 9. A JSON case
 binds its original byte string and has a different nominal sum type.
 
@@ -411,7 +440,8 @@ cargo build --locked -p verum_source_proof --bin verum-source-replay
 cargo build --locked -p verum_proof --features process --bin verum-proof
 export VERUM_NATIVE_WORKER="$CARGO_TARGET_DIR/debug/verum-proof"
 cargo test --locked -p verum_source_proof --test gst_quick --test gst_anchor \
-  --test gst_partition --test gst_instance --test gst_bounds -- --test-threads=1
+  --test gst_partition --test gst_instance --test gst_bounds --test gst_merged \
+  -- --test-threads=1
 ```
 
 The [quick test](../../crates/verum_source_proof/tests/gst_quick.rs) checks
@@ -419,10 +449,13 @@ The [quick test](../../crates/verum_source_proof/tests/gst_quick.rs) checks
 graph. These tests compare the imported declarations, edges and entire Pi types
 against [independent list statements](../../crates/verum_source_proof/tests/gst_quick/statement.rs),
 [dependency statements](../../crates/verum_source_proof/tests/gst_quick/dependencies.rs)
-and [owner statements](../../crates/verum_source_proof/tests/gst_anchor.rs).
+and [owner statements](../../crates/verum_source_proof/tests/gst_support/owner.rs).
 They require a bound module receipt and native acceptance of each node.
 The partition test checks a standalone source theorem and a native
 application to the two concrete blocks.
+The six-module merge test independently constructs the
+[two composite statements](../../crates/verum_source_proof/tests/gst_merged/statement.rs)
+and repeats the checks for all four imports in their dependency graph.
 Source mutations change witness scope, order, presence, nonemptiness,
 unanimity, the second decision, and the anchor premise. Separate native
 controls keep the proof term fixed while replacing both copies of its type.
@@ -525,10 +558,9 @@ changes the manifest digest and hence the nominal sum type.
 2. Prove that the option codes, recursive map and equality decisions
    implement the GST definitions for arbitrary positions and outputs.
    Include absent observations and empty outputs.
-3. Relate owner slots to candidate witnesses and retained IDs in both
-   directions, using uniqueness and the complete union of keys. Prove
-   preservation of all inputs by interning, retained-ID ordering, merging
-   and segment partitioning, including unknown IDs and the sentinel.
+3. Discharge the premises of `covered_iff` for the actual union of keys,
+   including unknown IDs and the sentinel. Prove preservation of all inputs
+   by interning, retained-ID ordering, merging and segment partitioning.
 4. Connect generated slot expressions and their finite certificates to the
    predicates above. Prove that decoding, projection columns, padding for
    full outputs, local indices, segment boundaries and the final receipt

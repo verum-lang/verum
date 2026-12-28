@@ -10,7 +10,7 @@ fn enumeration(term: &Term) -> bool {
         if indices.is_empty() && constructors.iter().all(|c| c.fields.is_empty() && c.indices.is_empty()))
 }
 
-fn table(term: &mut Term) -> bool {
+fn table(term: &mut Term, owner_type: &Term, depth: usize) -> bool {
     let Term::Induct {
         scrutinee,
         motive,
@@ -19,7 +19,7 @@ fn table(term: &mut Term) -> bool {
     else {
         return false;
     };
-    let (Term::Var(owner), Term::Lam(domain, codomain)) = (scrutinee.as_mut(), motive.as_ref())
+    let (Term::Var(owner), Term::Lam(domain, codomain)) = (scrutinee.as_mut(), motive.as_mut())
     else {
         return false;
     };
@@ -47,6 +47,12 @@ fn table(term: &mut Term) -> bool {
     // Only the scrutinee is open. Inserting k bindings shifts it by k.
     // A binding is introduced for each repeated constructor in tag order.
     let k = counts.iter().filter(|&&n| n > 1).count();
+    // The outer let names the closed domain of this predicate. The
+    // motive's domain is outside its own lambda and below the k local
+    // cell definitions. No constructor, owner argument or branch moves.
+    if domain.as_ref() == owner_type {
+        **domain = Term::var(depth + k);
+    }
     if k == 0 {
         return true;
     }
@@ -89,27 +95,39 @@ pub(super) fn share(predicate: &mut Term, proof: &mut Term) -> Result<()> {
     }
     // These nodes come from the independently reconstructed finite goal.
     // Visit only the predicate grammar. Never descend into a data type.
+    let Term::Lam(domain, contract) = predicate else {
+        return Err(Error::EvidenceMismatch);
+    };
+    if !enumeration(domain) {
+        return Err(Error::EvidenceMismatch);
+    }
+    // Repeating an enumeration at each occurrence costs one admission node
+    // per constructor. Only hoist the closed owner domain. All existing
+    // indices stay local to the original, independently checked lambda.
+    let owner_type = std::mem::replace(domain.as_mut(), Term::var(0));
     let mut pending = List::new();
-    pending.push(&mut *predicate);
-    while let Some(node) = pending.pop() {
-        if table(node) {
+    pending.push((contract.as_mut(), 1usize));
+    while let Some((node, depth)) = pending.pop() {
+        if table(node, &owner_type, depth) {
             continue;
         }
         match node {
-            Term::Lam(_, body) => pending.push(body.as_mut()),
+            Term::Lam(_, body) => pending.push((body.as_mut(), depth + 1)),
             Term::Let { value, body } => {
-                pending.push(body.as_mut());
-                pending.push(value.as_mut());
+                pending.push((body.as_mut(), depth + 1));
+                pending.push((value.as_mut(), depth));
             }
             Term::Induct {
                 scrutinee, cases, ..
             } => {
-                pending.push(scrutinee.as_mut());
-                pending.extend(cases.iter_mut());
+                pending.push((scrutinee.as_mut(), depth));
+                pending.extend(cases.iter_mut().map(|case| (case, depth)));
             }
             _ => {}
         }
     }
+    let original = std::mem::replace(predicate, Term::var(0));
+    *predicate = bind(owner_type, original);
     if let Term::Let { value, .. } = proof {
         **value = predicate.clone();
     }

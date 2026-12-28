@@ -201,14 +201,21 @@ stay literal. Each owner still has a separate arm in its original position.
 Here the statement and claimed type both use the compact table syntax.
 The manifest and each original segment judgment are unchanged.
 
-The test with 768 owners, one projected coordinate and one full-output
-decision uses twelve segments. Its global judgment has 794,558 bytes
-with the pinned pair. The independent replay test expands 60 tables and
-checks all 3,840 cells against the original segment judgments. A second
-test alternates two values and removes the last owner. Its refutation
-at segment 11, index 63 fails when redirected to index 62. The same
-one-coordinate decision with 1,024 equal owners fits the individual
-checks but still exceeds the global byte limit. These sizes depend on
+Each compact predicate names its closed owner enumeration once. Its
+parameter and table motives refer back to the same type. A motive
+beneath `d` binders and `k` new cell bindings uses index `d+k`. All
+the previous variables stay inside their original predicate lambda.
+
+The typed tests use one projected coordinate and one full-output
+decision. With 768 owners the global judgment occupies 737,498 bytes.
+With 1,024 owners it occupies 982,190 bytes. The independent replay
+expands the shared domains and 80 tables in the larger case, then
+checks all 5,120 cells against the original segment judgments. Lean
+checks both sums and rejects both opposite claims. A second test
+alternates two values and removes the last owner. Its refutation at
+segment 11, index 63 fails when redirected to index 62. The same
+one-coordinate decision with 1,536 equal owners fits the individual
+checks but exceeds the global byte limit. These sizes depend on
 the inputs, alphabet and evidence shape.
 
 The producer selects the encoding before the single global admission.

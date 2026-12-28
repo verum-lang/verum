@@ -301,7 +301,7 @@ fn repeated_cells_share_values_without_merging_owner_arms() {
     let pair = pair();
     // The shorter input exceeds the cap when assembled. The larger one
     // already exceeds it while accumulating the literal predicate tables.
-    for count in [320, 768] {
+    for count in [320, 768, 1024] {
         let event = owners(count);
         let plan = event.plan().unwrap();
         let review = plan.review(&pair).unwrap();
@@ -395,11 +395,11 @@ fn compact_tables_preserve_distinct_repeated_cells_and_the_last_refutation() {
 #[test]
 fn composition_byte_exhaustion_is_not_a_verdict_or_a_segmented_fallback() {
     let pair = pair();
-    let event = owners(1024);
+    let event = owners(1536);
     let plan = event.plan().unwrap();
     let review = plan.review(&pair).unwrap();
     assert_eq!(review.verdict(), &Verdict::Valid);
-    assert_eq!(review.manifest().segments.len(), 16);
+    assert_eq!(review.manifest().segments.len(), 24);
     assert_eq!(
         plan.compose(&pair, review.manifest()).unwrap_err(),
         Error::Exhausted("composition_bytes".into()),
@@ -902,5 +902,154 @@ fn integer_negative_zero_preserves_the_event_and_binds_the_original_bytes() {
             matches!(Case::parse(bytes.as_bytes()), Err(Error::InvalidCase)),
             "{token}"
         );
+    }
+}
+
+#[test]
+fn compact_mixed_tables_round_trip_every_owner() {
+    // Compare the entire predicate with the literal source judgment. Resolve
+    // closed definitions by looking up each variable in its lexical scope.
+    // None is an original binder, retained on both sides of the comparison.
+    fn check_expansion(compact: &Term, literal: &Term) {
+        let mut pending = List::new();
+        pending.push((compact, literal, List::<verum_common::Maybe<&Term>>::new()));
+        while let Some((node, original, mut scope)) = pending.pop() {
+            match (node, original) {
+                (Term::Let { value, body }, _)
+                    if matches!(value.as_ref(), Term::Data { .. } | Term::Construct { .. }) =>
+                {
+                    scope.push(Some(value.as_ref()));
+                    pending.push((body, original, scope));
+                }
+                (Term::Var(i), _) => {
+                    let mut binders = scope.iter().rev();
+                    let kept = binders.by_ref().take(*i).filter(|b| b.is_none()).count();
+                    match binders.next().expect("closed predicate") {
+                        Some(definition) => assert_eq!(*definition, original),
+                        None => assert_eq!(original, &Term::var(kept)),
+                    }
+                }
+                (Term::Lam(a, b), Term::Lam(c, d))
+                | (Term::Let { value: a, body: b }, Term::Let { value: c, body: d }) => {
+                    pending.push((a, c, scope.clone()));
+                    scope.push(None);
+                    pending.push((b, d, scope));
+                }
+                (
+                    Term::Induct {
+                        scrutinee: a,
+                        motive: b,
+                        cases,
+                    },
+                    Term::Induct {
+                        scrutinee: c,
+                        motive: d,
+                        cases: arms,
+                    },
+                ) => {
+                    assert_eq!(cases.len(), arms.len());
+                    pending.push((a, c, scope.clone()));
+                    pending.push((b, d, scope.clone()));
+                    for (case, arm) in cases.iter().zip(arms) {
+                        pending.push((case, arm, scope.clone()));
+                    }
+                }
+                _ => assert_eq!(node, original),
+            }
+        }
+    }
+
+    fn binding(term: &mut Term) -> (&mut Term, &mut Term) {
+        let Term::Let { value, body } = term else {
+            panic!("expected let")
+        };
+        (value, body)
+    }
+
+    // Select the observation lookup, leaving the decision column untouched.
+    fn observation(predicate: &mut Term) -> &mut [Term] {
+        let (_, body) = binding(predicate);
+        let Term::Lam(_, contract) = body else {
+            panic!("owner")
+        };
+        let Term::Induct { cases, .. } = contract.as_mut() else {
+            panic!("contract")
+        };
+        let (mut local, _) = binding(&mut cases[1]);
+        for _ in 0..3 {
+            local = binding(local).1;
+        }
+        let Term::Induct { scrutinee, .. } = binding(local).0 else {
+            panic!("comparison")
+        };
+        let mut lookup = scrutinee.as_mut();
+        while let Term::Let { body, .. } = lookup {
+            lookup = body.as_mut();
+        }
+        let Term::Induct { cases, .. } = lookup else {
+            panic!("column")
+        };
+        cases.as_mut_slice()
+    }
+
+    let pair = pair();
+    let mut event = owners(322);
+    let outside = |i: u64| !(64..320).contains(&i) && i.is_multiple_of(2);
+    for row in &mut event.candidates {
+        if outside(row.id) {
+            row.output[0] = 8;
+        }
+    }
+    event.retained.retain(|id| !outside(*id));
+    let plan = event.plan().unwrap();
+    let checked = plan.review(&pair).unwrap();
+    assert_eq!(checked.verdict(), &Verdict::Valid);
+    let result = plan.compose(&pair, checked.manifest()).unwrap();
+    assert_eq!(result.native().outcome, ReplayOutcome::Accepted);
+    assert_eq!(result.shared_predicates(), 6);
+    let judgment = result.judgment();
+    let Term::Let { value, .. } = &judgment.statement else {
+        panic!("dispatch")
+    };
+    let Term::Lam(_, dispatch) = value.as_ref() else {
+        panic!("sum")
+    };
+    let Term::Induct { cases, .. } = dispatch.as_ref() else {
+        panic!("predicates")
+    };
+    assert_eq!(cases.len(), 6);
+    let mut proof = judgment.certificate.term.clone();
+    let mut definition = &mut proof;
+    for (index, predicate) in cases.iter().enumerate() {
+        let evidence = plan.evidence(&pair, index).unwrap();
+        assert_eq!(evidence.segment, checked.manifest().segments[index]);
+        let original = evidence.report.judgment.unwrap();
+        let Term::Let { value, .. } = &original.statement else {
+            panic!("literal predicate")
+        };
+        check_expansion(predicate, value);
+        let (value, body) = binding(definition);
+        assert_eq!(&*value, predicate);
+        let rows = observation(value);
+        assert_eq!(rows.len(), if index == 5 { 2 } else { 64 });
+        match index {
+            0 => assert_eq!(&rows[..2], &[Term::var(1), Term::var(0)]),
+            5 => assert!(rows.iter().all(|row| matches!(row, Term::Construct { .. }))),
+            _ => assert!(rows.iter().all(|row| row == &Term::var(0))),
+        }
+        definition = body;
+    }
+    // Confuse two well-typed repeated values, then two distinct singletons.
+    // Each mutation changes only one row on the proof side.
+    for index in [0, 5] {
+        let mut changed = judgment.clone();
+        let mut definition = &mut changed.certificate.term;
+        for _ in 0..index {
+            definition = binding(definition).1;
+        }
+        let rows = observation(binding(definition).0);
+        assert_ne!(rows[0], rows[1]);
+        rows[0] = rows[1].clone();
+        reject_native(&changed, "type_mismatch");
     }
 }
