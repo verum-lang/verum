@@ -1,15 +1,9 @@
-//! Post-specialization bytecode optimization.
-//!
-//! Implements industrial-grade optimization passes for specialized bytecode:
-//! 1. Constant folding - evaluate compile-time constants
-//! 2. Dead code elimination - remove unreachable code
-//! 3. Peephole optimization - local instruction patterns
-//! 4. Copy propagation - eliminate redundant moves
-//!
-//! Runs after specialization to optimize the monomorphized bytecode before merging
-//! into the final module.
+//! Fold integer constants in specialized bodies before the native merge.
+//! Each replacement keeps its instruction index but may change its wire width.
 
+use super::SpecializationError;
 use crate::instruction::{BinaryIntOp, Instruction};
+use verum_common::Map;
 
 /// Fold a constant integer binary op.  Returns None for ops we don't fold
 /// (division/modulo by zero, or ops with non-trivial semantics we skip:
@@ -26,11 +20,6 @@ fn fold_int_binop(op: BinaryIntOp, a: i64, b: i64) -> Option<i64> {
 }
 
 /// Post-specialization bytecode optimizer.
-///
-/// Applies optimization passes to specialized bytecode:
-/// 1. Constant folding - evaluate compile-time constants
-/// 2. Dead code elimination - remove unreachable code
-/// 3. Peephole optimization - local instruction patterns
 pub struct SpecializationOptimizer {
     /// Whether to enable constant folding.
     pub constant_fold: bool,
@@ -88,140 +77,51 @@ impl SpecializationOptimizer {
         }
     }
 
-    /// Optimizes specialized bytecode.
-    ///
-    /// Runs optimization passes iteratively until no more changes occur
-    /// or max_iterations is reached.
-    pub fn optimize(&mut self, bytecode: Vec<u8>) -> Vec<u8> {
-        // Operate on the DECODED instruction stream — never raw bytes. The
-        // previous byte-by-byte scanner mis-read operand bytes as opcodes and
-        // rewrote the stream in place, corrupting it (a correct 95-byte body
-        // became 91 bytes of unrelated opcodes).  Jumps decode with
-        // BYTE-relative offsets; we normalize them to INSTRUCTION-relative so a
-        // size-changing fold stays valid, run the passes, then re-encode with
-        // `encode_instructions_with_fixup`, which recomputes byte offsets.
-        let Some((mut instrs, positions)) = Self::decode_with_positions(&bytecode) else {
-            return bytecode; // undecodable → pass through unchanged
-        };
-        if !Self::normalize_jump_targets(&mut instrs, &positions, bytecode.len()) {
-            return bytecode; // a jump target didn't land on an instruction boundary
+    /// Validate all destinations, including when transformations are disabled.
+    /// A fold can change the byte width of an instruction between a branch and
+    /// its target. Work in instruction indices until the final encoding.
+    pub fn optimize(&mut self, mut bytecode: Vec<u8>) -> Result<Vec<u8>, SpecializationError> {
+        let mut instrs = crate::bytecode::decode_relocatable(&bytecode).map_err(|error| {
+            let (offset, message) = match error {
+                crate::VbcError::InvalidInstructionEncoding { offset, reason } => (offset, reason),
+                other => (0, other.to_string()),
+            };
+            SpecializationError::InvalidBytecode { offset, message }
+        })?;
+        if !self.constant_fold || self.max_iterations == 0 {
+            return Ok(bytecode);
         }
 
+        // A fold is one-for-one, so the same set of join points is valid
+        // throughout. Never import constants from only one predecessor.
+        let entries = super::resource_branches::entry_points(&mut instrs);
+        let initial = self.stats.constants_folded;
         for iteration in 0..self.max_iterations {
             self.stats.iterations = iteration + 1;
-            let folded_before = self.stats.constants_folded;
-            if self.constant_fold {
-                self.fold_constants(&mut instrs);
-            }
-            if self.stats.constants_folded == folded_before {
-                break; // fixpoint — nothing more folded this round
+            let before = self.stats.constants_folded;
+            self.fold_constants(&mut instrs, &entries);
+            if self.stats.constants_folded == before {
+                break;
             }
         }
 
-        let mut out = Vec::with_capacity(bytecode.len());
-        crate::bytecode::encode_instructions_with_fixup(&instrs, &mut out);
-        out
-    }
-
-    /// Decode the whole stream, recording each instruction's start byte offset.
-    /// Returns None if any instruction fails to decode (caller passes the
-    /// bytecode through unchanged).
-    fn decode_with_positions(bytecode: &[u8]) -> Option<(Vec<Instruction>, Vec<usize>)> {
-        let mut instrs = Vec::new();
-        let mut positions = Vec::new();
-        let mut pc = 0usize;
-        while pc < bytecode.len() {
-            positions.push(pc);
-            match crate::bytecode::decode_instruction(bytecode, &mut pc) {
-                Ok(i) => instrs.push(i),
-                Err(_) => return None,
+        if self.stats.constants_folded != initial {
+            bytecode.clear();
+            if !crate::bytecode::RelocationLayout::default().append(&instrs, &mut bytecode) {
+                return Err(SpecializationError::InvalidBytecode {
+                    offset: 0,
+                    message: "unrepresentable control target after constant folding".into(),
+                });
             }
         }
-        Some((instrs, positions))
+        Ok(bytecode)
     }
 
-    /// Rewrite jump offsets from byte-relative (as decoded) to
-    /// instruction-relative (what `encode_instructions_with_fixup` expects).
-    /// The encoder stores `target_byte - instr_end_byte`, so the target byte is
-    /// `(start + size) + byte_offset`; map that byte to its instruction index
-    /// and store `target_idx - jump_idx`. Returns false on a malformed target.
-    fn normalize_jump_targets(
-        instrs: &mut [Instruction],
-        positions: &[usize],
-        total_len: usize,
-    ) -> bool {
-        use std::collections::HashMap;
-        let mut byte_to_idx: HashMap<usize, i32> = HashMap::with_capacity(positions.len() + 1);
-        for (i, &p) in positions.iter().enumerate() {
-            byte_to_idx.insert(p, i as i32);
-        }
-        byte_to_idx.insert(total_len, positions.len() as i32); // one-past-end target
-        for i in 0..instrs.len() {
-            let Some(byte_off) = Self::jump_byte_offset(&instrs[i]) else {
-                continue;
-            };
-            let end = if i + 1 < positions.len() {
-                positions[i + 1]
-            } else {
-                total_len
-            };
-            let target_byte = end as i64 + byte_off as i64;
-            if target_byte < 0 {
-                return false;
-            }
-            let Some(&target_idx) = byte_to_idx.get(&(target_byte as usize)) else {
-                return false;
-            };
-            Self::set_jump_offset(&mut instrs[i], target_idx - i as i32);
-        }
-        true
-    }
-
-    /// The byte/instruction-relative offset field of a control-flow
-    /// instruction, if any.  Mirrors the jump set handled by
-    /// `bytecode::fixup_jump_offsets`.
-    fn jump_byte_offset(instr: &Instruction) -> Option<i32> {
-        match instr {
-            Instruction::Jmp { offset }
-            | Instruction::JmpIf { offset, .. }
-            | Instruction::JmpNot { offset, .. }
-            | Instruction::JmpCmp { offset, .. } => Some(*offset),
-            Instruction::CtxProvide { body_offset, .. } | Instruction::ProvideContextMethods { body_offset, .. } => Some(*body_offset),
-            Instruction::TryBegin { handler_offset } => Some(*handler_offset),
-            _ => None,
-        }
-    }
-
-    /// Set the (now instruction-relative) offset on a control-flow instruction.
-    fn set_jump_offset(instr: &mut Instruction, new: i32) {
-        match instr {
-            Instruction::Jmp { offset }
-            | Instruction::JmpIf { offset, .. }
-            | Instruction::JmpNot { offset, .. }
-            | Instruction::JmpCmp { offset, .. } => *offset = new,
-            Instruction::CtxProvide { body_offset, .. } | Instruction::ProvideContextMethods { body_offset, .. } => *body_offset = new,
-            Instruction::TryBegin { handler_offset } => *handler_offset = new,
-            _ => {}
-        }
-    }
-
-    /// Constant-folding pass over the decoded stream.  Tracks registers whose
-    /// value is a known integer constant (LoadI / LoadSmallI) within a basic
-    /// block and folds an integer `BinaryI` whose two operands are both known
-    /// into a single `LoadI`.  Any control-flow instruction (basic-block
-    /// boundary) or an instruction that may write an un-modelled register
-    /// clears the tracked constants — over-invalidation only misses folds, it
-    /// never produces a wrong one.  `BinaryI -> LoadI` is 1→1, so the
-    /// instruction COUNT (and thus every instruction-relative jump offset) is
-    /// preserved.
-    fn fold_constants(&mut self, instrs: &mut [Instruction]) {
-        let mut consts: std::collections::HashMap<u16, i64> = std::collections::HashMap::new();
-        for instr in instrs.iter_mut() {
-            if Self::jump_byte_offset(instr).is_some()
-                || matches!(instr, Instruction::Ret { .. } | Instruction::RetV)
-            {
+    fn fold_constants(&mut self, instrs: &mut [Instruction], entries: &[bool]) {
+        let mut consts = Map::new();
+        for (instr, &entry) in instrs.iter_mut().zip(entries) {
+            if entry {
                 consts.clear();
-                continue;
             }
             match instr {
                 Instruction::LoadI { dst, value } => {
@@ -253,10 +153,6 @@ impl SpecializationOptimizer {
         }
     }
 
-    /// Dead code elimination pass.
-    ///
-    /// Peephole optimization pass.
-    ///
     /// Returns the optimization statistics.
     pub fn stats(&self) -> &OptimizationStats {
         &self.stats
@@ -313,7 +209,7 @@ mod tests {
         crate::bytecode::encode_instructions_with_fixup(&instrs, &mut bytecode);
 
         let mut opt = SpecializationOptimizer::new();
-        let out = opt.optimize(bytecode);
+        let out = opt.optimize(bytecode).unwrap();
         let decoded = crate::bytecode::decode_instructions(&out).expect("valid bytecode");
 
         assert!(
@@ -364,19 +260,13 @@ mod tests {
         crate::bytecode::encode_instructions_with_fixup(&instrs, &mut bytecode);
 
         let mut opt = SpecializationOptimizer::new();
-        let out = opt.optimize(bytecode);
+        let out = opt.optimize(bytecode).unwrap();
         let decoded = crate::bytecode::decode_instructions(&out).expect("valid bytecode");
 
         // Re-normalize the output's jump to an instruction index and confirm it
         // still targets the RetV (index of RetV in the decoded stream), not the
         // skipped LoadI r3=999.
-        let (mut norm, positions) =
-            SpecializationOptimizer::decode_with_positions(&out).expect("decode");
-        assert!(SpecializationOptimizer::normalize_jump_targets(
-            &mut norm,
-            &positions,
-            out.len()
-        ));
+        let norm = crate::bytecode::decode_relocatable(&out).expect("valid jump");
         let jmp_idx = norm
             .iter()
             .position(|i| matches!(i, Instruction::Jmp { .. }))
@@ -409,7 +299,7 @@ mod tests {
         crate::bytecode::encode_instructions_with_fixup(&instrs, &mut bytecode);
 
         let mut opt = SpecializationOptimizer::disabled();
-        let out = opt.optimize(bytecode.clone());
+        let out = opt.optimize(bytecode.clone()).unwrap();
         // decode→(no fold)→encode must reproduce the same instruction stream.
         let a = crate::bytecode::decode_instructions(&bytecode).unwrap();
         let b = crate::bytecode::decode_instructions(&out).unwrap();

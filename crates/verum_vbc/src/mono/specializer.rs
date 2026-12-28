@@ -445,10 +445,12 @@ impl<'a> BytecodeSpecializer<'a> {
         // the structural pipeline makes the 1→7 instruction expansion
         // legal (jump index offsets are remapped around insertions).
         let extra_regs = self.expand_display_tostrings(&mut instrs, func)?;
-        crate::bytecode::fixup_jump_offsets(&mut instrs);
         let mut output: Vec<u8> = Vec::with_capacity(bytecode.len() + 16);
-        for instr in instrs.iter() {
-            crate::bytecode::encode_instruction(instr, &mut output);
+        if !crate::bytecode::RelocationLayout::default().append(&instrs, &mut output) {
+            return Err(SpecializationError::InvalidBytecode {
+                offset: start,
+                message: "invalid control target after specialization".into(),
+            });
         }
 
         self.stats.bytes_output = output.len();

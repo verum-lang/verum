@@ -199,6 +199,6 @@ fn unmatched_specialization_receipt_does_not_survive_reencoding() {
         bytecode_length: 3,
         register_count: 1,
     });
-    ModuleMerger::reencode_bytecode(&mut module);
+    ModuleMerger::reencode_bytecode(&mut module, &[]).unwrap();
     assert!(module.specializations.is_empty());
 }

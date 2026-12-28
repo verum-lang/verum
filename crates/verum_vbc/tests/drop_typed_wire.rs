@@ -392,7 +392,7 @@ fn destruction_is_a_mutating_optimizer_boundary_and_call_like_escape() {
         Instruction::RetV,
     ];
     let module = module(&instructions, 2);
-    let optimized = SpecializationOptimizer::new().optimize(module.bytecode);
+    let optimized = SpecializationOptimizer::new().optimize(module.bytecode).unwrap();
     assert_eq!(decode_instructions(&optimized).unwrap(), instructions);
 
     let mut descriptor = FunctionDescriptor::new(Default::default());

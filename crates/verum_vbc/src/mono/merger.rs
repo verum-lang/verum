@@ -72,6 +72,8 @@ pub enum MergeError {
         length: u32,
         module_size: usize,
     },
+    /// A body could not be decoded or relocated during the merge.
+    InvalidFunctionBody { function_id: FunctionId, reason: verum_common::Text },
     /// String table conflict.
     StringTableConflict(String),
     /// Declared associated-type evidence could not be resolved safely.
@@ -111,6 +113,9 @@ impl std::fmt::Display for MergeError {
                     offset + length,
                     module_size
                 )
+            }
+            MergeError::InvalidFunctionBody { function_id, reason } => {
+                write!(f, "Invalid body for {function_id:?}: {reason}")
             }
             MergeError::StringTableConflict(msg) => {
                 write!(f, "String table conflict: {}", msg)
@@ -329,7 +334,7 @@ impl ModuleMerger {
 
         // Step 5: Re-encode only modified/new functions; copy untouched
         // function bytes verbatim from the input blob (T5583 / M3B-1B).
-        Self::reencode_bytecode_with_modified(&mut output, &modified);
+        Self::reencode_bytecode(&mut output, &modified)?;
 
         // The string table is shared. Validate remapped local IDs against
         // the final function table, preserving unresolved cross-entry intent.
@@ -513,7 +518,7 @@ impl ModuleMerger {
             // real body can't satisfy (the callee reads argument registers that
             // were never passed → garbage/crash).  Only the identity-, name-,
             // location- and size-fields are overridden; `instructions` is
-            // decoded below (`decode_spec_body`) and rewritten in place by
+            // decoded below and rewritten in place by
             // `rewrite_references`.
             let base_desc = self
                 .user_module
@@ -538,13 +543,15 @@ impl ModuleMerger {
             new_func.invocation_type_params = 0;
             // Specialized bodies carry normalized merged-table IDs.
             new_func.func_id_base = 0;
-            // Decode the specialized body NOW, from its own coherent byte
-            // stream (jump offsets converted BYTE→INSTRUCTION form — the
-            // representation the AOT body-lowering consumes). The id
-            // rewrite pass operates on these decoded instructions
-            // directly; an undecodable body stays forward-declared,
-            // exactly as before.
-            new_func.instructions = Self::decode_spec_body(&specialized.bytecode);
+            // AOT consumes this view directly. Validate before rewriting any
+            // IDs, while all branch deltas still refer to the producer's wire.
+            new_func.instructions = Some(
+                crate::bytecode::decode_relocatable(&specialized.bytecode)
+                    .map_err(|error| MergeError::InvalidFunctionBody {
+                        function_id: request.function_id,
+                        reason: error.to_string().into(),
+                    })?,
+            );
             // Layer main's #39/#35 + #41 onto the branch's inherit-from-generic
             // base: float-marking needs the SUBSTITUTED concrete return type
             // (not the generic `T`, which can't be float-classified), and AOT
@@ -590,85 +597,6 @@ impl ModuleMerger {
         }
 
         Ok(())
-    }
-
-    /// Decode `instructions` for the functions in `[first_new_spec, len)` from
-    /// the (already fixed-up) module bytecode.  Required so the AOT lowers
-    /// their bodies (its body work-list filters on `instructions.is_some()`).
-    /// A function whose byte range fails to decode cleanly is left as-is (it
-    /// will simply be forward-declared, as before) rather than aborting merge.
-    /// Convert BYTE-relative jump offsets (as produced by the bytecode decoder)
-    /// to INSTRUCTION-relative offsets (`target_index - this_index`), which is
-    /// what the AOT body-lowering consumes. `positions[i]` is the start byte of
-    /// instruction `i` (relative to the function); the target byte of a jump is
-    /// `(end of this instruction) + byte_offset`.
-    fn convert_jump_offsets_byte_to_instr(
-        instrs: &mut [crate::instruction::Instruction],
-        positions: &[usize],
-        total_len: usize,
-    ) {
-        use crate::instruction::Instruction;
-        use std::collections::HashMap;
-        let byte_to_idx: HashMap<usize, i32> = positions
-            .iter()
-            .enumerate()
-            .map(|(i, &p)| (p, i as i32))
-            .collect();
-        for i in 0..instrs.len() {
-            let end = if i + 1 < positions.len() {
-                positions[i + 1]
-            } else {
-                total_len
-            };
-            let to_instr = |off: i32| -> Option<i32> {
-                let target_byte = end as i64 + off as i64;
-                if target_byte < 0 {
-                    return None;
-                }
-                byte_to_idx
-                    .get(&(target_byte as usize))
-                    .map(|&j| j - i as i32)
-            };
-            match &mut instrs[i] {
-                Instruction::Jmp { offset }
-                | Instruction::JmpNot { offset, .. }
-                | Instruction::JmpIf { offset, .. }
-                | Instruction::JmpCmp { offset, .. } => {
-                    if let Some(o) = to_instr(*offset) {
-                        *offset = o;
-                    }
-                }
-                Instruction::CtxProvide { body_offset, .. } | Instruction::ProvideContextMethods { body_offset, .. } => {
-                    if let Some(o) = to_instr(*body_offset) {
-                        *body_offset = o;
-                    }
-                }
-                Instruction::TryBegin { handler_offset } => {
-                    if let Some(o) = to_instr(*handler_offset) {
-                        *handler_offset = o;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Decode one specialized function body from its own byte stream,
-    /// converting the decoder's BYTE-relative jump offsets to the
-    /// INSTRUCTION-relative offsets the AOT body-lowering expects.
-    fn decode_spec_body(bytes: &[u8]) -> Option<Vec<crate::instruction::Instruction>> {
-        let mut instrs = Vec::new();
-        let mut positions = Vec::new();
-        let mut pc = 0usize;
-        while pc < bytes.len() {
-            positions.push(pc);
-            match crate::bytecode::decode_instruction(bytes, &mut pc) {
-                Ok(i) => instrs.push(i),
-                Err(_) => return None,
-            }
-        }
-        Self::convert_jump_offsets_byte_to_instr(&mut instrs, &positions, bytes.len());
-        Some(instrs)
     }
 
     /// Rewrites id references on every function's DECODED instruction
@@ -811,14 +739,10 @@ impl ModuleMerger {
     /// descriptors that still reference a raw byte range (FFI / forward
     /// declarations) have their bytes carried over verbatim so descriptors and
     /// bytes stay coherent for every consumer of the merged module.
-    #[allow(dead_code)]
-    fn reencode_bytecode(output: &mut VbcModule) {
-        Self::reencode_bytecode_with_modified(output, &[]);
-    }
-
-    fn reencode_bytecode_with_modified(output: &mut VbcModule, modified: &[bool]) {
+    fn reencode_bytecode(output: &mut VbcModule, modified: &[bool]) -> Result<(), MergeError> {
         let old_blob = std::mem::take(&mut output.bytecode);
         let mut blob: Vec<u8> = Vec::with_capacity(old_blob.len());
+        let mut layout = crate::bytecode::RelocationLayout::default();
         // Receipts identify concrete bodies by their exact pre-encoding extent.
         // Routing CallG to Call can change both a body's size and every later
         // offset. Keep the association while those old extents still exist.
@@ -836,9 +760,17 @@ impl ModuleMerger {
                 blob.extend_from_slice(&old_blob[s..e]);
                 f.bytecode_offset = new_off;
             } else if let Some(instrs) = f.instructions.as_deref() {
-                let n = crate::bytecode::encode_instructions_with_fixup(instrs, &mut blob);
+                // An invalid instruction index can coincide with a legal
+                // byte delta. Reject it before publishing the rewritten view.
+                let start = blob.len();
+                if !layout.append(instrs, &mut blob) {
+                    return Err(MergeError::InvalidFunctionBody {
+                        function_id: f.id,
+                        reason: "invalid control target after rewriting references".into(),
+                    });
+                }
                 f.bytecode_offset = new_off;
-                f.bytecode_length = n as u32;
+                f.bytecode_length = (blob.len() - start) as u32;
             } else if f.bytecode_length > 0 {
                 let s = f.bytecode_offset as usize;
                 let e = s + f.bytecode_length as usize;
@@ -875,6 +807,7 @@ impl ModuleMerger {
             true
         });
         output.bytecode = blob;
+        Ok(())
     }
 
     /// Returns the function mapping.
