@@ -32,7 +32,7 @@ NAMES = ("exact_membership", "compose_descents", "no_common_source",
          "quick_iff_kept", "quick_iff_forbidden",
          "quick_iff_agreement", "quick_iff_disagreement",
          "quick_iff_shared_agreement", "quick_iff_shared_disagreement",
-         "merged_iff", "covered_iff", "false_row", "failed_event")
+         "merged_iff", "covered_iff", "false_row", "failed_event", "true_row", "post_iff")
 
 INSTANCES = {
     "strict_order_nat": "strict_order",

@@ -51,6 +51,8 @@ TESTS = {
     "covered_iff": "gst_merged",
     "false_row": "gst_merged",
     "failed_event": "gst_merged",
+    "true_row": "gst_merged",
+    "post_iff": "gst_merged",
 }
 SPECIALIZATIONS = {
     "strict_order_nat": "strict_order",

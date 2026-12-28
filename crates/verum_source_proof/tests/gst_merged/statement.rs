@@ -131,30 +131,32 @@ fn selector(s: &mut Scope) {
 // Reconstruct the exact left-associated decision tree, including both
 // postcondition guards. Keeping the guards matters for abstract selectors
 // whose equations hold propositionally rather than by computation.
-fn post(s: &Scope, live: Term, compared: Term) -> Term {
+fn post(s: &Scope, live: Term, compared: Term, read: impl Fn(&str) -> Term) -> Term {
     let choose = |b, x, y| Term::app(Term::app(Term::app(s.var("sel"), b), x), y);
     let neg = |b| choose(b, s.var("no"), s.var("yes"));
     let and = |x, y| choose(x, y, s.var("no"));
     let implies = |x, y| choose(neg(x), s.var("yes"), y);
-    let exact = choose(s.var("kept"), compared.clone(), neg(compared));
+    let exact = choose(read("kept"), compared.clone(), neg(compared));
     let decision = and(
         and(
             and(s.var("seen"), neg(s.var("field_only"))),
-            implies(s.var("required"), live.clone()),
+            implies(read("required"), live.clone()),
         ),
-        implies(live, s.var("full")),
+        implies(live, read("full")),
     );
     let result = and(exact, implies(s.var("active"), decision));
     choose(s.var("yes"), and(s.var("yes"), result), s.var("yes"))
 }
 
-fn row_post(s: &Scope) -> Term {
+fn false_row_post(s: &Scope) -> Term {
     // Comparing retained membership to the anchor flag would invalidate
     // a correct event with more than one surviving owner.
-    post(s, s.var("live"), t!(s; (control live required)))
+    post(s, s.var("live"), t!(s; (control live required)), |n| {
+        s.var(n)
+    })
 }
 
-pub(super) fn false_row(negative: bool) -> Term {
+fn row_inputs(negative: bool) -> Scope {
     let mut s = Scope {
         negative,
         ..Default::default()
@@ -173,10 +175,17 @@ pub(super) fn false_row(negative: bool) -> Term {
         make_k:(pi h:Kept; (eq B kept yes)),
         read_s:(pi h:(eq B live yes); Survives),
         make_s:(pi h:Survives; (eq B live yes)),
+    );
+    s
+}
+
+pub(super) fn false_row(negative: bool) -> Term {
+    let mut s = row_inputs(negative);
+    bind!(s;
         required_if:(pi h:(eq B required yes); Required),
         full_if:(pi d:(eq B active yes),f:Survives,g:Agrees; (eq B full yes)),
     );
-    let goal = t!(s;(pi failed:(eq B {row_post} no),
+    let goal = t!(s;(pi failed:(eq B {false_row_post} no),
         r:(both (iff Kept Survives)
             (pi d:(eq B active yes); (both (eq B seen yes)
                 (both (eq B field_only no)
@@ -190,7 +199,7 @@ fn live(s: &Scope) -> Term {
 }
 
 fn event_post(s: &Scope) -> Term {
-    post(s, live(s), live(s))
+    post(s, live(s), live(s), |n| s.var(n))
 }
 
 pub(super) fn failed_event(negative: bool) -> Term {
@@ -211,5 +220,69 @@ pub(super) fn failed_event(negative: bool) -> Term {
     // A non-surviving owner may simply be absent from both lists.
     let goal = t!(s;(pi failed:(eq B (control {event_post} {live}) no),
                         event:{valid}; void));
+    s.close(goal, Term::pi)
+}
+
+pub(super) fn true_row(negative: bool) -> Term {
+    let mut s = row_inputs(negative);
+    bind!(s;
+        mark:(pi d:(eq B active yes),h:Required; (eq B required yes)),
+        compare:(pi d:(eq B active yes),f:Survives,g:(eq B full yes); Agrees),
+    );
+    // Only the anchor is obliged to survive under an active decision.
+    // Other rows can be present but incompatible with the observation.
+    let goal = t!(s;(pi success:(eq B {true_row_post} yes);
+        (both (iff Kept Survives)
+            (pi d:(eq B active yes); (both (eq B seen yes)
+                (both (eq B field_only no)
+                    (both (control (pi p:Required; Survives) Survives)
+                          (pi q:Survives; Agrees))))))));
+    s.close(goal, Term::pi)
+}
+
+fn true_row_post(s: &Scope) -> Term {
+    post(s, s.var("live"), s.var("live"), |n| s.var(n))
+}
+
+fn local_live(s: &Scope) -> Term {
+    t!(s;(sel (present j k) (sel (sel seen no yes) yes (matched j k)) no))
+}
+
+fn local_post(s: &Scope) -> Term {
+    post(s, local_live(s), local_live(s), |name| {
+        Term::app(Term::app(s.var(name), s.var("j")), s.var("k"))
+    })
+}
+
+pub(super) fn post_iff(negative: bool) -> Term {
+    let mut s = covered_inputs(negative);
+    selector(&mut s);
+    bind!(s;
+        kept:(pi j:J,k:(K j); B),
+        present:(pi j:J,k:(K j); B),
+        matched:(pi j:J,k:(K j); B),
+        required:(pi j:J,k:(K j); B),
+        full:(pi j:J,k:(K j); B),
+        read_k:(pi j:J,k:(K j),h:(eq B (kept j k) yes); ((lam o:O; {kept}) (owner j k))),
+        make_k:(pi j:J,k:(K j),h:((lam o:O; {kept}) (owner j k)); (eq B (kept j k) yes)),
+        read_s:(pi j:J,k:(K j),h:(eq B {local_live} yes); ((lam o:O; {survives}) (owner j k))),
+        make_s:(pi j:J,k:(K j),h:((lam o:O; {survives}) (owner j k)); (eq B {local_live} yes)),
+        mark:(pi j:J,k:(K j),d:(eq B active yes),h:(eq O (owner j k) anchor);
+            (eq B (required j k) yes)),
+        required_if:(pi j:J,k:(K j),d:(eq B active yes),h:(eq B (required j k) yes);
+            (eq O (owner j k) anchor)),
+        compare:(pi j:J,k:(K j),d:(eq B active yes),
+            f:((lam o:O; {survives}) (owner j k)),g:(eq B (full j k) yes);
+            ((lam o:O; {full}) (owner j k))),
+        full_if:(pi j:J,k:(K j),d:(eq B active yes),
+            f:((lam o:O; {survives}) (owner j k)),
+            g:((lam o:O; {full}) (owner j k)); (eq B (full j k) yes)),
+    );
+    // One successful position per segment can mask a failed position.
+    let goal = t!(s;(iff
+        (pi j:J; (control
+            (pi k:(K j); (eq B {local_post} yes))
+            (sigma k:(K j); (eq B {local_post} yes))))
+        {valid}));
     s.close(goal, Term::pi)
 }

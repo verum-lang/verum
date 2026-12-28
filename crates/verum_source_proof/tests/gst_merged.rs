@@ -5,7 +5,7 @@
 //! The caller still owes coverage of both inputs, unique candidate keys,
 //! selection of the global anchor, and coverage by the actual blocks.
 //! Compatibility and complete-output agreement are independent predicates.
-//! The failed row supplies explicit links from its actual lookup bits to
+//! Each row supplies explicit links from its actual lookup bits to
 //! these same predicates. Proving the links for an encoder is a separate task.
 #[path = "gst_support/exact.rs"]
 mod exact;
@@ -37,7 +37,7 @@ struct Node {
     imports: &'static [&'static str],
 }
 
-fn nodes() -> [Node; 8] {
+fn nodes() -> [Node; 10] {
     [
         Node {
             name: "gst.anchor",
@@ -87,6 +87,18 @@ fn nodes() -> [Node; 8] {
             source: include_str!("gst_merged/failed_event.vr").into(),
             imports: &["gst.covered", "gst.falsebit"],
         },
+        Node {
+            name: "gst.truebit",
+            symbol: "true_row",
+            source: include_str!("gst_merged/true_row.vr").into(),
+            imports: &[],
+        },
+        Node {
+            name: "gst.posts",
+            symbol: "post_iff",
+            source: source::post_iff(),
+            imports: &["gst.covered", "gst.failure", "gst.truebit"],
+        },
     ]
 }
 
@@ -94,7 +106,7 @@ fn request(nodes: &[Node]) -> ModuleRequest {
     ModuleRequest {
         schema: modules::REQUEST_SCHEMA.into(),
         profile: PROFILE.into(),
-        root: "gst.failure".into(),
+        root: "gst.posts".into(),
         modules: nodes
             .iter()
             .map(|n| ModuleInput {
@@ -111,6 +123,8 @@ fn expected(symbol: &str) -> Term {
         "covered_iff" => statement::covered_iff(false),
         "false_row" => statement::false_row(false),
         "failed_event" => statement::failed_event(false),
+        "true_row" => statement::true_row(false),
+        "post_iff" => statement::post_iff(false),
         "exact_membership" => exact::statement(false),
         _ => owner::expected(symbol, false),
     }
@@ -125,7 +139,7 @@ fn coverage_transports_both_directions_and_a_local_refutation() {
     let nodes = nodes();
     let bytes = serde_json::to_vec(&request(&nodes)).unwrap();
     let review = modules::review(source, &bytes).unwrap();
-    assert_eq!(review.goal.root, "gst.failure");
+    assert_eq!(review.goal.root, "gst.posts");
     assert_eq!(review.evidence.len(), nodes.len());
     for spec in &nodes {
         let node = review
@@ -162,6 +176,8 @@ fn coverage_transports_both_directions_and_a_local_refutation() {
         ("covered_iff", statement::covered_iff(true)),
         ("false_row", statement::false_row(true)),
         ("failed_event", statement::failed_event(true)),
+        ("true_row", statement::true_row(true)),
+        ("post_iff", statement::post_iff(true)),
     ] {
         let node = review
             .evidence
@@ -289,4 +305,68 @@ fn a_false_bit_requires_the_actual_decision_tree_and_slot() {
             ("pick,cover).1(j,k,", "pick,cover).1(j,shift(j,k),"),
         ],
     );
+}
+
+#[test]
+fn a_true_bit_retains_exactness_and_the_active_guards() {
+    for change in [
+        ("sel(kept,live,", "sel(live,live,"),
+        (
+            "read_s:fn(Path<B>(live,yes))",
+            "read_s:fn(Path<B>(required,yes))",
+        ),
+        ("read_k(right(kept,live,make_s(h),checks.0))", "h"),
+        ("arrow(active,", "arrow(seen,"),
+        ("neg(field_only,allowed(d).1)", "allowed(d).0"),
+        ("mark(d,h)", "h"),
+        ("compare(d,h,arrow(live,full,make_s(h),decided(d).1))", "h"),
+    ] {
+        reject("gst.truebit", &[change]);
+    }
+}
+
+#[test]
+fn success_quantifies_over_every_index_including_a_possible_sentinel() {
+    for change in [
+        // Marking only retained anchors loses the empty-retention case.
+        (
+            "(owner(j,k) == anchor) implies required(j,k) == yes",
+            "(owner(j,k) == anchor) implies (kept(j,k) == yes) implies required(j,k) == yes",
+        ),
+        (
+            "(required(j,k) == yes) implies owner(j,k) == anchor",
+            "(required(j,k) == yes) implies owner(j,k) == owner(j,k)",
+        ),
+        (
+            "(full(j,k) == yes) implies",
+            "(matched(j,k) == yes) implies",
+        ),
+        (
+            "sel(present(j,k),sel(sel(seen,no,yes),yes,matched(j,k)),no)",
+            "sel(present(j,k),matched(j,k),no)",
+        ),
+        (
+            "(forall j:J. forall k:K(j). sel(yes,",
+            "(forall j:J. exists k:K(j). sel(yes,",
+        ),
+        ("inactive(active,", "inactive(seen,"),
+        ("reject(j,k,no,", "reject(j,k,required(j,k),"),
+    ] {
+        reject("gst.posts", &[change]);
+    }
+    for change in [
+        ("posts(j,k)", "posts(j,shift(j,k))"),
+        ("reject_bit(j,k)", "reject_bit(j,shift(j,k))"),
+    ] {
+        reject(
+            "gst.posts",
+            &[
+                (
+                    "owner:fn<j:meta J>(K(j))->O",
+                    "owner:fn<j:meta J>(K(j))->O, shift:fn<j:meta J>(K(j))->K(j)",
+                ),
+                change,
+            ],
+        );
+    }
 }

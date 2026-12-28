@@ -10,8 +10,10 @@ then lets us quantify over the local slots of each segment. The
 [merge proof](../../crates/verum_source_proof/tests/gst_merged/source.rs)
 relates these rows to candidate-level validity given an explicit slot
 relation. A [refutation](../../crates/verum_source_proof/tests/gst_merged/failed_event.vr)
-uses the failing bit at one local index. Applying it to generated certificates
-still requires evidence about the particular merge and its encoded predicates.
+uses the failing bit at one local index. The same graph relates success
+at every position to validity in both directions. Applying these rules
+to generated certificates still requires evidence about the particular
+merge and its encoded predicates.
 
 ## Reference
 
@@ -429,12 +431,53 @@ instantiates that result with the displayed definition of `live` and
 applies `covered_iff` at the same `j,k`. Under its global premises and
 the local links, it establishes `post = no → Valid → Void`.
 
-This proves the refutation direction. Turning a true bit into a row
-proof would require additional evidence, including that the actual
-anchor is marked and that a successful comparison on a surviving row
-under an active decision implies full agreement. The theorem still
-needs an interpretation of the particular table reads. It does not
-identify a local failure with the Lean function `quick e` returning false.
+## When all postconditions hold
+
+[true_row](../../crates/verum_source_proof/tests/gst_merged/true_row.vr)
+recovers the row proposition from `post = yes`. It eliminates the two
+postcondition guards, obtains both implications of exactness from the
+bit comparison, then opens the permission branch only when a decision
+is present. The anchor and full comparison links run in the opposite
+direction to the ones in `false_row`.
+
+The [post_iff proof](../../crates/verum_source_proof/tests/gst_merged/source.rs)
+takes five tables `kept`, `present`, `matched`, `required` and `full`, each
+indexed by a segment `j` and an element `k : Kj(j)`. It expands the selector
+tree above with the corresponding entries. In addition to the global
+premises of `covered_iff`, assume these links for every pair `j,k`, writing
+`o = owner(j,k)` and omitting the table indices.
+
+```text
+kept = yes ↔ K(o)
+live = yes ↔ S(o)
+active = yes → (required = yes ↔ o = a)
+active = yes → S(o) → (full = yes ↔ F(o))
+```
+
+The resulting statement is
+
+```text
+(∀ j, ∀ k : Kj(j), post(j,k) = yes) ↔ Valid.
+```
+
+The forward direction uses `true_row` at every position and applies
+`covered_iff`. One positive witness per segment would miss errors at
+other positions. Even with no decision, the retention and survival
+bits must agree everywhere. For two empty lists, the sentinel can
+satisfy exactness. Under an active decision, the sentinel is the
+anchor and would have to survive, which it cannot do.
+
+In the reverse direction, a false bit at any chosen position would
+contradict `Valid` by `failed_event`. When the decision is absent,
+the proof first shows that replacing the entire guarded expression
+preserves falsity. It can therefore use a marker set to `no` without
+assuming anything about the actual inactive marker. Exhaustiveness of
+the bits then yields `post(j,k) = yes` at that same position.
+
+These implications leave open the interpretation of concrete table
+reads and the identification of the generated check with Lean's
+`quick e`. In particular, a host Boolean outcome supplies none of the
+table links or proofs of the postconditions.
 
 ## One term over all segment carriers
 
@@ -502,11 +545,13 @@ and [owner statements](../../crates/verum_source_proof/tests/gst_support/owner.r
 They require a bound module receipt and native acceptance of each node.
 The partition test checks a standalone source theorem and a native
 application to the two concrete blocks.
-The eight-module merge test independently constructs the
-[four statements](../../crates/verum_source_proof/tests/gst_merged/statement.rs)
-for `merged_iff`, `covered_iff`, `false_row` and `failed_event` and checks
-the four other dependencies. It shifts a failed index within the same
-segment and changes the anchor, observation and full comparison separately.
+The ten-module merge test independently constructs the
+[six statements](../../crates/verum_source_proof/tests/gst_merged/statement.rs)
+for `merged_iff`, `covered_iff`, `false_row`, `failed_event`, `true_row`
+and `post_iff` and checks the four other dependencies. It shifts an
+index within the same segment in each direction and changes the anchor,
+observation and full comparison separately. One native substitution
+replaces the universal local quantifier with an existential one.
 Source mutations change witness scope, order, presence, nonemptiness,
 unanimity, the second decision, and the anchor premise. Separate native
 controls keep the proof term fixed while replacing both copies of its type.
@@ -520,7 +565,7 @@ export VERUM_LEAN_REPLAY="$PWD/verification/external/lean/.lake/build/bin/verum_
 python3 -B scripts/gst/check_transfers.py "$CARGO_TARGET_DIR" "$VERUM_LEAN_REPLAY"
 ```
 
-The 31 pairs each require acceptance of the original and `TypeMismatch`
+The 33 pairs each require acceptance of the original and `TypeMismatch`
 on its changed claim. Process failure, resource exhaustion or unsupported
 syntax leave the goal open. This checks the exported terms. Equivalence to
 Lean's source definitions remains a separate translation obligation.
@@ -612,9 +657,9 @@ changes the manifest digest and hence the nominal sum type.
 3. Discharge the premises of `covered_iff` for the actual union of keys,
    including unknown IDs and the sentinel. Prove preservation of all inputs
    by interning, retained-ID ordering, merging and segment partitioning.
-4. Supply the local links of `failed_event` for generated table reads and
-   prove the converse links needed for successful rows. Connect finite
-   certificates to both rules. Prove that decoding, projection columns,
+4. Supply the local links of `failed_event` and `post_iff` for generated
+   table reads. Connect finite certificates to both rules. Prove that
+   decoding, projection columns,
    padding for full outputs, local indices, segment boundaries and the
    final receipt preserve the exact event. A checked finite instance alone
    gives no generic correctness theorem for the Rust producer.

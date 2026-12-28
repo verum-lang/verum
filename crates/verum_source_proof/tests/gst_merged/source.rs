@@ -118,27 +118,34 @@ proof {{
 }}"#).into()
 }
 
+fn row_formula() -> Text {
+    format!(
+        r#"{BOTH}({IFF}({KEPT},{SURVIVES}),
+        ((active == yes) implies {BOTH}((seen == yes),
+            {BOTH}((field_only == no),{BOTH}(
+                ((o == anchor) implies {SURVIVES}),({SURVIVES} implies {FULL}))))))"#
+    )
+    .into()
+}
+
+fn policy(exactness: &str, some: &str, agreement: &str) -> Text {
+    format!(
+        r#"{BOTH}({exactness},{BOTH}(
+        ((active == yes) implies {BOTH}((seen == yes),{BOTH}({some},{agreement}))),
+        ((field_only == yes) implies active == no)))"#
+    )
+    .into()
+}
+
 pub(super) fn covered() -> Text {
     let exact = exact();
     let rows = correspondence();
     let all = slot_agreement();
     let merged = bridge();
-    let row = format!(
-        r#"{BOTH}({IFF}({KEPT},{SURVIVES}),
-        ((active == yes) implies {BOTH}((seen == yes),
-            {BOTH}((field_only == no),{BOTH}(
-                ((o == anchor) implies {SURVIVES}),({SURVIVES} implies {FULL}))))))"#
-    );
+    let row = row_formula();
     let global = format!("(forall o:O. {row})");
     let at = format!("(|o:O| {row})(owner(j,k))");
     let local = format!("(forall j:J. forall k:K(j). {at})");
-    let policy = |exactness: &str, some: &str, agreement: &str| {
-        format!(
-            r#"{BOTH}({exactness},{BOTH}(
-        ((active == yes) implies {BOTH}((seen == yes),{BOTH}({some},{agreement}))),
-        ((field_only == yes) implies active == no)))"#
-        )
-    };
     let owner_policy = policy(&rows, &format!("(exists o:O. {SURVIVES})"), &all);
     let valid = policy(&exact, SOME, ALL);
     let negative =
@@ -188,6 +195,110 @@ proof {{
     have reject: {negative}
         by intro(j,k,deny,event), exact(deny(backward(event,j,k)));
     exact(((forward,backward),reject));
+}}"#
+    )
+    .into()
+}
+
+// The predicates below are evaluated at each actual local index. In
+// particular the backward proof cannot replace the postcondition with
+// an uninterpreted table of verdicts.
+pub(super) fn post_iff() -> Text {
+    let exact = exact();
+    let valid = policy(&exact, SOME, ALL);
+    let row = row_formula();
+    let kept = format!("(|o:O| {KEPT})(owner(j,k))");
+    let survives = format!("(|o:O| {SURVIVES})(owner(j,k))");
+    let full = format!("(|o:O| {FULL})(owner(j,k))");
+    let at = "forall j:J. forall k:K(j).";
+    let live = "sel(present(j,k),sel(sel(seen,no,yes),yes,matched(j,k)),no)";
+    let same = format!("sel(kept(j,k),{live},sel({live},no,yes))");
+    let branch = |marker: &str| {
+        format!(
+            r#"sel(
+        sel(sel(seen,sel(field_only,no,yes),no),sel(sel({marker},no,yes),yes,{live}),no),
+        sel(sel({live},no,yes),yes,full(j,k)),no)"#
+        )
+    };
+    let predicate = |payload: &str| {
+        format!("sel(yes,sel(yes,sel({same},sel(sel(active,no,yes),yes,{payload}),no),no),yes)")
+    };
+    let controls = branch("required(j,k)");
+    let idle = branch("no");
+    let post = predicate(&controls);
+    let test = predicate(&branch("marker"));
+    let success = format!("({at} {post} == yes)");
+    let args = r#"C,I,O,key,candidate,compatible,retained,agrees,slot,unique,single,anchor,
+            B,yes,no,void,absurd,clash,bits,seen,active,field_only,J,K,owner,locate,locate_id,pick,cover"#;
+    let table = "fn<j:meta J>(K(j))->B";
+    format!(
+        r#"mount gst.covered.covered_iff;
+mount gst.failure.failed_event;
+mount gst.truebit.true_row;
+
+public theorem post_iff(
+    {INPUT},
+    anchor:O, B:Type, yes:B, no:B, void:Type, absurd:fn<t:meta Type>(void)->t,
+    clash:fn(Path<B>(no,yes))->void,
+    bits:fn<x:meta B,t:meta Type>(fn(Path<B>(x,yes))->t,fn(Path<B>(x,no))->t)->t,
+    seen:B, active:B, field_only:B, J:Type, K:fn(J)->Type,
+    owner:fn<j:meta J>(K(j))->O
+): {COVER}
+    ((exists o:O. {KEPT}) implies (|o:O| {KEPT})(anchor)) implies
+    (forall o:O. exists j:J. exists k:K(j). owner(j,k) == o) implies
+    forall sel:fn(B,B,B)->B.
+    forall on:fn<x:meta B,y:meta B>()->Path<B>(sel(yes,x,y),x).
+    forall off:fn<x:meta B,y:meta B>()->Path<B>(sel(no,x,y),y).
+    forall kept:{table}. forall present:{table}. forall matched:{table}.
+    forall required:{table}. forall full:{table}.
+    ({at} (kept(j,k) == yes) implies {kept}) implies
+    ({at} {kept} implies kept(j,k) == yes) implies
+    ({at} ({live} == yes) implies {survives}) implies
+    ({at} {survives} implies {live} == yes) implies
+    ({at} (active == yes) implies (owner(j,k) == anchor) implies required(j,k) == yes) implies
+    ({at} (active == yes) implies (required(j,k) == yes) implies owner(j,k) == anchor) implies
+    ({at} (active == yes) implies {survives} implies (full(j,k) == yes) implies {full}) implies
+    ({at} (active == yes) implies {survives} implies {full} implies full(j,k) == yes) implies
+    {IFF}({success},{valid})
+proof {{
+    intro(locate,locate_id,pick,cover,sel,on,off,kept,present,matched,required,full,
+        read_k,make_k,read_s,make_s,mark,required_if,compare,full_if);
+    have rows: {success} implies {at} (|o:O| {row})(owner(j,k))
+        by intro(posts,j,k), exact(true_row(B,yes,no,void,absurd,clash,bits,sel,on,off,
+            {kept},{survives},(owner(j,k) == anchor),{full},
+            kept(j,k),{live},required(j,k),full(j,k),seen,active,field_only,
+            read_k(j,k),make_k(j,k),read_s(j,k),make_s(j,k),mark(j,k),compare(j,k),posts(j,k)));
+    have forward: {success} implies {valid}
+        by intro(posts), exact(covered_iff({args}).0.0(rows(posts)));
+
+    // If the decision is absent, changing its entire payload cannot
+    // change the result. In particular the marker can be set to no.
+    have inactive: forall a:B. forall b:B. forall x:B. forall y:B. (a == no) implies
+        (sel(yes,sel(yes,sel(b,sel(sel(a,no,yes),yes,x),no),no),yes) == no) implies
+        (sel(yes,sel(yes,sel(b,sel(sel(a,no,yes),yes,y),no),no),yes) == no)
+        by intro(a,b,x,y,e), rewrite(e), rewrite(off(no,yes)), rewrite(on(yes,x)),
+            rewrite(on(yes,y)), intro(h), exact(h);
+    have reject: {at} forall marker:B.
+        ((marker == yes) implies owner(j,k) == anchor) implies
+        ({test} == no) implies {valid} implies void
+        by intro(j,k,marker,placed), exact(failed_event({args},j,k,sel,on,off,
+            kept(j,k),present(j,k),matched(j,k),marker,full(j,k),
+            read_k(j,k),make_k(j,k),read_s(j,k),make_s(j,k),placed,full_if(j,k)));
+    have idle: {at} (active == no) implies ({post} == no) implies {valid} implies void
+        by intro(j,k,e,h), exact(reject(j,k,no,
+            |p:Path<B>(no,yes)| absurd((owner(j,k) == anchor),clash(p)),
+            inactive(active,{same},{controls},{idle},e,h)));
+    have reject_bit: {at} ({post} == no) implies {valid} implies void
+        by intro(j,k,h,g), exact(bits(active,void,
+            |d:Path<B>(active,yes)| reject(j,k,required(j,k),required_if(j,k,d),h,g),
+            |e:Path<B>(active,no)| idle(j,k,e,h,g)));
+    have must: forall b:B. forall p:Type.
+        ((b == no) implies p implies void) implies p implies b == yes
+        by intro(b,p,deny,g), exact(bits(b,(b == yes),|h:Path<B>(b,yes)| h,
+            |h:Path<B>(b,no)| absurd((b == yes),deny(h,g))));
+    have backward: {valid} implies {success}
+        by intro(g,j,k), exact(must({post},{valid},reject_bit(j,k),g));
+    exact((forward,backward));
 }}"#
     )
     .into()
