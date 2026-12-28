@@ -129,6 +129,9 @@ pub(super) struct RetiringVariantField {
 pub(super) struct BindingFact {
     pub id: BindingId,
     pub declaration_type: Maybe<TypeRef>,
+    /// The emitter projected a slot from a resolved variant declaration.
+    /// A type reconstructed from a display hint cannot establish this fact.
+    pub(super) declared_variant_slot: bool,
     /// Physical access to a refinement's base does not establish its predicate.
     pub(super) refinement_storage: Maybe<verum_common::Shared<TypeRef>>,
     pub discipline: ResourceDiscipline,
@@ -198,6 +201,7 @@ impl ValueUseRecorder {
     pub(super) fn set_refinement_storage(&mut self, reg: Reg, storage: TypeRef, discipline: ResourceDiscipline) {
         if let Some(fact) = self.active.get_mut(&reg) {
             fact.declaration_type = None;
+            fact.declared_variant_slot = false;
             fact.refinement_storage = Some(verum_common::Shared::new(storage));
             fact.discipline = discipline;
         }
@@ -217,6 +221,7 @@ impl ValueUseRecorder {
             BindingFact {
                 id,
                 declaration_type: None,
+                declared_variant_slot: false,
                 refinement_storage: None,
                 discipline: ResourceDiscipline::Unknown,
                 retiring_variant_field: None,
@@ -232,6 +237,7 @@ impl ValueUseRecorder {
     pub fn set_type(&mut self, reg: Reg, ty: TypeRef, discipline: ResourceDiscipline) {
         if let Some(fact) = self.active.get_mut(&reg) {
             fact.declaration_type = Some(ty);
+            fact.declared_variant_slot = false;
             fact.refinement_storage = None;
             fact.discipline = discipline;
         }

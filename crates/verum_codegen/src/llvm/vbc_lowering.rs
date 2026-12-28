@@ -3205,6 +3205,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // decoded instruction offsets, including recovery and comparison branches.
         let flow = InstructionFlow::build(vbc_module, &vbc_func.instructions)?;
         flow.check_context_scopes(&vbc_func.instructions)?;
+        flow.check_variant_borrows(vbc_module, &vbc_func.instructions)?;
         // CallR and Call have identical CFG edges. Resolve the private decoded
         // copy before frame, ownership and physical argument analysis.
         let bare_sites = flow.resolve_bare_calls(&ctx, &mut vbc_func.instructions)?;

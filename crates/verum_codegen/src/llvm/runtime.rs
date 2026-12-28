@@ -2012,6 +2012,9 @@ impl<'ctx> RuntimeLowering<'ctx> {
         field_idx: u32,
     ) -> Result<PointerValue<'ctx>> {
         let field_offset = Self::VARIANT_PAYLOAD_OFFSET + (field_idx as u64 * VALUE_SIZE);
+        // No admitted native aggregate can hold a field beyond this bound.
+        // This excludes an impossible index, not a proof of the actual extent.
+        super::object_storage::check_extent(field_offset + VALUE_SIZE)?;
         self.addr_i64_at_offset(builder, variant_ptr, field_offset, "variant_field")
     }
 

@@ -200,6 +200,15 @@ impl CallInstantiation {
     }
 }
 
+/// What the producer actually placed in the register of a pattern leaf.
+/// A nested pattern must establish its own projection for each new binding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatternInput {
+    Ordinary,
+    IntegerCall,
+    VariantSlot,
+}
+
 /// The borrow belongs to this pattern binding, never to expressions in its body.
 /// Tuple expressions may mix owned values and references.
 #[derive(Clone, Default)]
@@ -208,20 +217,33 @@ enum PatternBindingMode {
     Value,
     /// The binding reads the scrutinee's slot. The scrutinee still owns it.
     Observed,
-    Borrowed(crate::types::Mutability, CbgrTier),
+    Borrowed {
+        mutability: crate::types::Mutability,
+        tier: CbgrTier,
+        /// Projection eligibility is monotone along one destructuring path.
+        /// It does not alter the reference's declared tier or ownership.
+        managed_path: bool,
+    },
     Tuple(verum_common::List<PatternBindingMode>),
 }
 
 impl PatternBindingMode {
+    fn borrowed(mutability: crate::types::Mutability, tier: CbgrTier) -> Self {
+        Self::Borrowed {
+            mutability, tier,
+            managed_path: matches!(tier, CbgrTier::Tier0 | CbgrTier::Tier1),
+        }
+    }
+
     fn is_borrowed(&self) -> bool {
-        matches!(self, Self::Borrowed(..))
+        matches!(self, Self::Borrowed { .. })
     }
 
     fn alias(&self) -> Option<super::registers::PatternAlias> {
         use super::registers::PatternAlias;
         match self {
             Self::Observed => Some(PatternAlias::Scrutinee),
-            Self::Borrowed(..) => Some(PatternAlias::Explicit),
+            Self::Borrowed { .. } => Some(PatternAlias::Explicit),
             Self::Value | Self::Tuple(_) => None,
         }
     }
@@ -1131,6 +1153,41 @@ impl VbcCodegen {
             }
         }
         dotted
+    }
+
+    /// A resolved sum owns both the index used to read the field and the
+    /// declaration used to interpret it. An unrelated record layout or
+    /// constructor cache cannot supply a missing field in this sum.
+    fn named_variant_pattern_slot(
+        &mut self, declaration: Option<&crate::types::TypeRef>, path: &str,
+        layout_hint: &str, field: &str,
+    ) -> CodegenResult<u32> {
+        let owner = match declaration {
+            Some(ty) => ty.base_type_id().and_then(|id| self.type_by_id(id))
+                .filter(|owner| owner.kind == crate::types::TypeKind::Sum),
+            None => self.scrutinee_sum_descriptor(),
+        };
+        let Some(owner) = owner else {
+            return Ok(self.resolve_field_index(Some(layout_hint), field));
+        };
+        let dotted = self.resolve_variant_path_alias(&path.replace("::", "."));
+        let invalid = || CodegenError::unsupported_expr(format!(
+            "variant pattern {path}.{field} has no unique field in the scrutinee declaration"
+        ));
+        let Some(variant) = self.scrutinee_variant(owner, &dotted) else {
+            return Err(invalid());
+        };
+        if variant.kind != crate::types::VariantKind::Record
+            || owner.variants.iter().filter(|v| v.tag == variant.tag || v.name == variant.name).count() != 1
+        {
+            return Err(invalid());
+        }
+        let mut slots = variant.fields.iter().enumerate().filter(|(_, member)| {
+            self.ctx.strings.get(member.name.0 as usize).is_some_and(|name| name == field)
+        });
+        let Some((index, _)) = slots.next() else { return Err(invalid()); };
+        if slots.next().is_some() { return Err(invalid()); }
+        u32::try_from(index).map_err(|_| invalid())
     }
 
     pub(super) fn find_variant_in_type_descriptors(
@@ -20752,7 +20809,7 @@ impl VbcCodegen {
             _ => (item, implicit_borrow.map(|mutability| (mutability, CbgrTier::Tier0))),
         };
         let mode = borrow.map_or(PatternBindingMode::Value, |(mutability, tier)| {
-            PatternBindingMode::Borrowed(mutability, tier)
+            PatternBindingMode::borrowed(mutability, tier)
         });
         self.compile_pattern_bind_mode(pattern, reg, &mode, Some(pointee))?;
         self.bind_pattern_declaration(pattern, pointee, borrow);
@@ -22232,7 +22289,9 @@ impl VbcCodegen {
                                         Some(fname) => {
                                             let field_key = self
                                                 .variant_pattern_field_type_key(&variant_name);
-                                            self.resolve_field_index(Some(&field_key), fname)
+                                            self.named_variant_pattern_slot(
+                                                None, &variant_name, &field_key, fname,
+                                            )?
                                         }
                                         None => i as u32,
                                     };
@@ -22555,8 +22614,9 @@ impl VbcCodegen {
                                     continue;
                                 }
                                 let field_reg = self.ctx.alloc_temp();
-                                let field_idx =
-                                    self.resolve_field_index(Some(&field_key), &field.name.name);
+                                let field_idx = self.named_variant_pattern_slot(
+                                    None, &type_name, &field_key, &field.name.name,
+                                )?;
                                 self.ctx.emit(Instruction::GetVariantData {
                                     dst: field_reg,
                                     variant: scrutinee,
@@ -23328,13 +23388,13 @@ impl VbcCodegen {
                     .collect(),
             ),
             ExprKind::Unary { op, .. } => match op {
-                UnOp::Ref => PatternBindingMode::Borrowed(Mutability::Immutable, CbgrTier::Tier0),
-                UnOp::RefMut => PatternBindingMode::Borrowed(Mutability::Mutable, CbgrTier::Tier0),
+                UnOp::Ref => PatternBindingMode::borrowed(Mutability::Immutable, CbgrTier::Tier0),
+                UnOp::RefMut => PatternBindingMode::borrowed(Mutability::Mutable, CbgrTier::Tier0),
                 UnOp::RefChecked => {
-                    PatternBindingMode::Borrowed(Mutability::Immutable, CbgrTier::Tier1)
+                    PatternBindingMode::borrowed(Mutability::Immutable, CbgrTier::Tier1)
                 }
                 UnOp::RefCheckedMut => {
-                    PatternBindingMode::Borrowed(Mutability::Mutable, CbgrTier::Tier1)
+                    PatternBindingMode::borrowed(Mutability::Mutable, CbgrTier::Tier1)
                 }
                 _ => PatternBindingMode::Observed,
             },
@@ -23358,11 +23418,15 @@ impl VbcCodegen {
                     mutability, tier, ..
                 }) = ty
                 {
-                    PatternBindingMode::Borrowed(mutability, tier)
+                    PatternBindingMode::borrowed(mutability, tier)
                 } else if self.is_reference_binding_operand(expression) {
                     // Legacy generic parameters still carry reference provenance
                     // in the function's declaration registry.
-                    PatternBindingMode::Borrowed(Mutability::Immutable, CbgrTier::Tier0)
+                    PatternBindingMode::Borrowed {
+                        mutability: Mutability::Immutable,
+                        tier: CbgrTier::Tier0,
+                        managed_path: false,
+                    }
                 } else {
                     PatternBindingMode::Observed
                 }
@@ -23376,12 +23440,13 @@ impl VbcCodegen {
         mode: &PatternBindingMode,
         type_name: Option<&str>,
         declaration: Option<&crate::types::TypeRef>,
+        input: PatternInput,
     ) {
         let Some(inner) = declaration.cloned().or_else(||
             type_name.and_then(|name| self.semantic_type_in_current_scope(name)))
         else { return; };
         let ty = match mode {
-            PatternBindingMode::Borrowed(mutability, tier) => crate::types::TypeRef::Reference {
+            PatternBindingMode::Borrowed { mutability, tier, .. } => crate::types::TypeRef::Reference {
                 inner: Box::new(inner), mutability: *mutability, tier: *tier,
             },
             PatternBindingMode::Value | PatternBindingMode::Observed => inner,
@@ -23389,6 +23454,13 @@ impl VbcCodegen {
         };
         let discipline = self.value_resource_discipline(&ty);
         self.ctx.registers.value_uses.set_type(reg, ty, discipline);
+        if input == PatternInput::VariantSlot
+            && matches!(mode, PatternBindingMode::Borrowed { managed_path: true, .. })
+            && declaration.is_some()
+            && let Some(fact) = self.ctx.registers.value_uses.active.get_mut(&reg)
+        {
+            fact.declared_variant_slot = true;
+        }
     }
 
     /// Preserve the scrutinee's borrow while destructuring its payloads.
@@ -23401,11 +23473,11 @@ impl VbcCodegen {
     ) -> CodegenResult<()> {
         let mode = match declaration {
             Some(crate::TypeRef::Reference { mutability, tier, .. }) =>
-                PatternBindingMode::Borrowed(*mutability, *tier),
+                PatternBindingMode::borrowed(*mutability, *tier),
             _ => self.pattern_binding_mode(expression),
         };
         let declaration = match (&mode, declaration) {
-            (PatternBindingMode::Borrowed(..), Some(crate::types::TypeRef::Reference { inner, .. })) => Some(inner.as_ref()),
+            (PatternBindingMode::Borrowed { .. }, Some(crate::types::TypeRef::Reference { inner, .. })) => Some(inner.as_ref()),
             (_, declaration) => declaration,
         };
         self.compile_pattern_bind_mode(pattern, scrutinee, &mode, declaration)
@@ -23491,7 +23563,7 @@ impl VbcCodegen {
         use verum_ast::PatternKind;
 
         if !matches!(pattern.kind, PatternKind::Variant { .. } | PatternKind::Record { .. } | PatternKind::Tuple(_)) {
-            return self.bind_pattern_contents(pattern, scrutinee, mode, declaration, false);
+            return self.bind_pattern_contents(pattern, scrutinee, mode, declaration, PatternInput::Ordinary);
         }
 
         // A borrowed field is a reference to the slot containing its payload.
@@ -23504,7 +23576,7 @@ impl VbcCodegen {
             use crate::types::Mutability;
             let enclosing = projected_mode.as_ref().unwrap_or(mode);
             let access = match enclosing {
-                PatternBindingMode::Borrowed(Mutability::Immutable, _) => Mutability::Immutable,
+                PatternBindingMode::Borrowed { mutability: Mutability::Immutable, .. } => Mutability::Immutable,
                 _ => *mutability,
             };
             if enclosing.is_borrowed() {
@@ -23512,11 +23584,16 @@ impl VbcCodegen {
                 self.ctx.emit(Instruction::Deref { dst: value, ref_reg: register });
                 register = value;
             }
-            projected_mode = Some(PatternBindingMode::Borrowed(access, *tier));
+            projected_mode = Some(PatternBindingMode::Borrowed {
+                mutability: access,
+                tier: *tier,
+                managed_path: !matches!(enclosing, PatternBindingMode::Borrowed { managed_path: false, .. })
+                    && matches!(*tier, CbgrTier::Tier0 | CbgrTier::Tier1),
+            });
             declaration = Some(inner);
         }
         let result = self.bind_pattern_contents(
-            pattern, register, projected_mode.as_ref().unwrap_or(mode), declaration, false,
+            pattern, register, projected_mode.as_ref().unwrap_or(mode), declaration, PatternInput::Ordinary,
         );
         if let Some(slot) = slot {
             self.ctx.free_temp(slot);
@@ -23527,7 +23604,23 @@ impl VbcCodegen {
     pub(super) fn bind_integer_call_result(
         &mut self, pattern: &verum_ast::Pattern, reg: Reg,
     ) -> CodegenResult<()> {
-        self.bind_pattern_contents(pattern, reg, &PatternBindingMode::Value, None, true)
+        self.bind_pattern_contents(pattern, reg, &PatternBindingMode::Value, None, PatternInput::IntegerCall)
+    }
+
+    fn bind_projected_field(
+        &mut self, pattern: &verum_ast::Pattern, field: Reg, mode: &PatternBindingMode,
+        declaration: Option<&crate::types::TypeRef>, variant_slot: bool,
+    ) -> CodegenResult<()> {
+        // Only the inherited declaration proves the access tier. An explicit
+        // ref pattern creates a separate local type below (always Tier0).
+        // A mutable name can later receive a different carrier altogether.
+        if variant_slot && matches!(pattern.kind, verum_ast::PatternKind::Ident {
+            by_ref: false, mutable: false, subpattern: None, ..
+        }) {
+            self.bind_pattern_contents(pattern, field, mode, declaration, PatternInput::VariantSlot)
+        } else {
+            self.compile_pattern_bind_mode(pattern, field, mode, declaration)
+        }
     }
 
     fn bind_pattern_contents(
@@ -23536,7 +23629,7 @@ impl VbcCodegen {
         scrutinee: Reg,
         mode: &PatternBindingMode,
         declaration: Option<&crate::types::TypeRef>,
-        direct_integer_call: bool,
+        input: PatternInput,
     ) -> CodegenResult<()> {
         use verum_ast::PatternKind;
 
@@ -23579,7 +23672,7 @@ impl VbcCodegen {
                         Some(super::registers::PatternAlias::Explicit)
                     } else { mode.alias() };
                 }
-                let explicit_mode = PatternBindingMode::Borrowed(
+                let explicit_mode = PatternBindingMode::borrowed(
                     if *mutable {
                         crate::types::Mutability::Mutable
                     } else {
@@ -23589,14 +23682,14 @@ impl VbcCodegen {
                 );
                 let binding_mode = if *by_ref { &explicit_mode } else { mode };
                 let binding_type = self.ctx.match_scrutinee_type.clone();
-                self.record_pattern_type(var_reg, binding_mode, binding_type.as_deref(), declaration);
+                self.record_pattern_type(var_reg, binding_mode, binding_type.as_deref(), declaration, input);
                 // A fresh declaration must not inherit a shadowed array's
                 // count. T1615 keys this by binding identity so the outer
                 // declaration's facts survive its temporary shadow.
                 self.ctx.forget_fixed_array_count(&name.name);
                 // A matched payload stays in its scrutinee until an owning
                 // use receives it. Explicit references carry the slot address.
-                if !direct_integer_call || !self.place_integer_result(scrutinee, var_reg, true) {
+                if input != PatternInput::IntegerCall || !self.place_integer_result(scrutinee, var_reg, true) {
                     self.ctx.emit(Instruction::Mov { dst: var_reg, src: scrutinee });
                 }
                 // Propagate raw pointer status from source to destination.
@@ -23656,7 +23749,7 @@ impl VbcCodegen {
                         // reference mode. An inherited tuple borrow instead
                         // borrows the field itself, including a reference field.
                         let element_type = match (mode, element_mode, element_type) {
-                            (PatternBindingMode::Tuple(_), PatternBindingMode::Borrowed(..),
+                            (PatternBindingMode::Tuple(_), PatternBindingMode::Borrowed { .. },
                                 Some(crate::types::TypeRef::Reference { inner, .. })) => Some(inner.as_ref()),
                             _ => element_type,
                         };
@@ -24024,8 +24117,8 @@ impl VbcCodegen {
                                     );
                                     let field_declaration = self.pattern_variant_payload_declaration(
                                         declaration, &variant_name, i as u32)?;
-                                    let bind_result = self.compile_pattern_bind_mode(
-                                        pat, field_reg, mode, field_declaration.as_ref());
+                                    let bind_result = self.bind_projected_field(
+                                        pat, field_reg, mode, field_declaration.as_ref(), needs_ref);
                                     self.ctx.match_scrutinee_type = previous_scrutinee_type;
                                     bind_result?;
 
@@ -24079,8 +24172,9 @@ impl VbcCodegen {
                                 let field_reg = self.ctx.alloc_temp();
 
                                 // Resolve actual field position from type layout
-                                let field_idx =
-                                    self.resolve_field_index(Some(&field_key), &field_name);
+                                let field_idx = self.named_variant_pattern_slot(
+                                    declaration, &variant_name, &field_key, &field_name,
+                                )?;
 
                                 // RECORD-VARIANT-REF-BINDING-PARITY-1 (T1334):
                                 // a `ref`/`ref mut` binding gets the field's
@@ -24138,7 +24232,9 @@ impl VbcCodegen {
                                 {
                                     let field_declaration = self.pattern_variant_payload_declaration(
                                         declaration, &variant_name, field_idx)?;
-                                    self.compile_pattern_bind_mode(inner_pattern, field_reg, mode, field_declaration.as_ref())?;
+                                    self.bind_projected_field(
+                                        inner_pattern, field_reg, mode, field_declaration.as_ref(), field_needs_ref,
+                                    )?;
                                     // Track type for inner pattern if it's an identifier
                                     if let Some(ref types) = payload_types
                                         && let Some(type_name) = types.get(field_idx as usize)
@@ -24156,7 +24252,10 @@ impl VbcCodegen {
                                     let var_reg = self.ctx.define_var(&field_name, false);
                                     let field_declaration = self.pattern_variant_payload_declaration(
                                         declaration, &variant_name, field_idx)?;
-                                    self.record_pattern_type(var_reg, mode, field_type.as_deref(), field_declaration.as_ref());
+                                    self.record_pattern_type(
+                                        var_reg, mode, field_type.as_deref(), field_declaration.as_ref(),
+                                        if field_needs_ref { PatternInput::VariantSlot } else { PatternInput::Ordinary },
+                                    );
                                     if let Some(binding) = self.ctx.lookup_var_mut(&field_name) {
                                         binding.pattern_alias = mode.alias();
                                     }
@@ -24288,6 +24387,8 @@ impl VbcCodegen {
                             .and_then(|index| u32::try_from(index).ok())
                             .ok_or_else(|| CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
                                 format!("unknown record field {type_name}.{field_name}").into()), pattern.span))?
+                    } else if is_variant {
+                        self.named_variant_pattern_slot(declaration, &type_name, &field_key, &field_name)?
                     } else {
                         self.resolve_field_index(Some(&field_key), &field_name)
                     };
@@ -24347,7 +24448,9 @@ impl VbcCodegen {
                         declaration.and_then(|ty| self.projected_field_declaration(ty.clone(), &field_name))
                     };
                     if let verum_common::Maybe::Some(ref inner_pattern) = field.pattern {
-                        self.compile_pattern_bind_mode(inner_pattern, field_reg, mode, field_declaration.as_ref())?;
+                        self.bind_projected_field(
+                            inner_pattern, field_reg, mode, field_declaration.as_ref(), is_variant && needs_ref,
+                        )?;
                         // Track type for inner pattern if it's an identifier
                         if let Some(ref ft) = field_type_name
                             && let PatternKind::Ident { name, .. } = &inner_pattern.kind
@@ -24361,7 +24464,10 @@ impl VbcCodegen {
                     } else {
                         // Shorthand: { x } means bind x to the field value
                         let var_reg = self.ctx.define_var(&field_name, false);
-                        self.record_pattern_type(var_reg, mode, field_type_name.as_deref(), field_declaration.as_ref());
+                        self.record_pattern_type(
+                            var_reg, mode, field_type_name.as_deref(), field_declaration.as_ref(),
+                            if is_variant && needs_ref { PatternInput::VariantSlot } else { PatternInput::Ordinary },
+                        );
                         if let Some(binding) = self.ctx.lookup_var_mut(&field_name) {
                             binding.pattern_alias = mode.alias();
                         }
@@ -46850,6 +46956,33 @@ impl VbcCodegen {
         declared: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<TextConversion> {
         use crate::types::{TypeId, TypeRef};
+        // A projected numeric payload is still a borrow. Read its declared
+        // slot with the normal CBGR operation, preserving the original binding.
+        // An expression-level type alone cannot distinguish it from a preloaded
+        // operand or a recycled register. Both shared and exclusive grants read.
+        let integer = TypeRef::Concrete(TypeId::INT);
+        let read = if let Some(ty @ TypeRef::Reference { tier, inner, .. }) = declared
+            && matches!(tier, CbgrTier::Tier0 | CbgrTier::Tier1)
+            && inner.as_ref() == &integer
+            && !self.ctx.is_raw_pointer(expr_reg)
+            && let Some(name) = Self::named_place_binding(expr)
+            && let Some(binding) = self.ctx.lookup_var(name)
+            && binding.reg == expr_reg && !binding.is_cell && !binding.is_mutable
+            && binding.pattern_alias == Some(super::registers::PatternAlias::Explicit)
+            && let Some(fact) = self.ctx.registers.value_uses.active.get(&expr_reg)
+            && fact.id == binding.binding_id && fact.declared_variant_slot
+            && fact.declaration_type.as_ref() == Some(ty)
+        {
+            let value = self.ctx.alloc_temp();
+            self.emit_declared_reference_load(value, expr_reg, inner, *tier);
+            Some(value)
+        } else {
+            None
+        };
+        let (expr_reg, declared) = match read {
+            Some(reg) => (reg, Some(&integer)),
+            None => (expr_reg, declared),
+        };
         // The produced value retains the scalar identity across dereferences,
         // module qualification and aliases. A user-defined nominal type keeps
         // its own Display implementation even if its leaf name is numeric.
@@ -46888,6 +47021,9 @@ impl VbcCodegen {
             || !self.try_emit_display_dispatch(expr, expr_reg, str_reg)?
         {
             self.ctx.emit(Instruction::ToString { dst: str_reg, src: expr_reg });
+        }
+        if let Some(word) = read {
+            self.ctx.free_temp(word);
         }
         Ok(TextConversion::Owned(str_reg))
     }

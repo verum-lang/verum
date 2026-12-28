@@ -142,18 +142,17 @@ impl VbcCodegen {
                         binding_error(alternative, format!("missing or-pattern binding '{name}'"))
                     })?;
                     let reg = info.reg;
-                    let ty = self
-                        .ctx
-                        .registers
-                        .value_uses
-                        .active
-                        .get(&reg)
-                        .and_then(|fact| fact.declaration_type.clone());
+                    let fact = self.ctx.registers.value_uses.active.get(&reg);
+                    let ty = fact.and_then(|fact| fact.declaration_type.clone());
+                    let slot = fact.is_some_and(|fact| {
+                        fact.id == info.binding_id && fact.declared_variant_slot
+                    });
                     let contract = (ty, info.is_mutable, info.pattern_alias);
                     if index == 0 {
-                        destinations.push((reg, contract));
+                        destinations.push((reg, contract, slot));
                     } else {
-                        let (destination, established) = &destinations[position];
+                        let (destination, established, common_slot) = &mut destinations[position];
+                        *common_slot &= slot;
                         if *established != contract {
                             return Err(binding_error(
                                 alternative,
@@ -179,6 +178,13 @@ impl VbcCodegen {
             }
         }
         self.ctx.define_label(&end);
+        // The temporary scope restores the first arm's active binding.
+        // Its projection is a fact at the join only if every arm supplied it.
+        for (reg, _, common_slot) in destinations {
+            if !common_slot && let Some(fact) = self.ctx.registers.value_uses.active.get_mut(&reg) {
+                fact.declared_variant_slot = false;
+            }
+        }
         self.ctx.free_temp(expected);
         self.ctx.free_temp(matches);
         Ok(())

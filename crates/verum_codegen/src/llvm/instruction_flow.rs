@@ -27,6 +27,8 @@ mod packed;
 pub(in crate::llvm) mod byte_lists;
 #[path = "instruction_flow/foreign.rs"]
 pub(in crate::llvm) mod foreign;
+#[path = "instruction_flow/variant_borrows.rs"]
+mod variant_borrows;
 #[path = "instruction_flow/integer.rs"]
 mod integer;
 #[path = "instruction_flow/scalars.rs"]

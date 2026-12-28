@@ -7896,6 +7896,16 @@ fn lower_instruction_impl<'ctx>(
             let variant_value = ctx.reference_value_view(variant.0, variant_value)?;
             let variant_ptr = as_ptr(ctx, variant_value, "variant_ptr")?;
             let runtime = RuntimeLowering::new(ctx.llvm_context());
+            // A unit may use the zero sentinel in tag tests. It cannot lend a
+            // payload slot. Refuse before any pointer arithmetic or header read.
+            let absent = ctx.builder().build_is_null(variant_ptr, "variant_slot_absent").or_llvm_err()?;
+            let reject = ctx.llvm_context().append_basic_block(ctx.function(), "variant_slot_reject");
+            let project = ctx.llvm_context().append_basic_block(ctx.function(), "variant_slot_project");
+            ctx.builder().build_conditional_branch(absent, reject, project).or_llvm_err()?;
+            ctx.builder().position_at_end(reject);
+            emit_runtime_abort(ctx, "null variant has no addressable payload", "variant_slot_null")?;
+            ctx.builder().build_unreachable().or_llvm_err()?;
+            ctx.builder().position_at_end(project);
             let addr =
                 runtime.lower_get_variant_data_addr(ctx.builder(), variant_ptr, *field)?;
             let as_int = ctx
