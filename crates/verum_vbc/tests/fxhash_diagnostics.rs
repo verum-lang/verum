@@ -31,12 +31,21 @@ fn folds(module: &VbcModule, name: &str) -> usize {
 
 #[test]
 fn direct_arity_is_checked_before_arguments_are_emitted() {
-    for (call, expected, found) in [
-        (r#"@intrinsic("fxhash_bytes")"#, 2, 0),
-        (r#"@intrinsic("fxhash_bytes", 17)"#, 2, 1),
-        (r#"@intrinsic("fxhash_bytes", 17, b"a", missing)"#, 2, 3),
-        (r#"@vbc(fxhash_bytes, 17)"#, 2, 1),
-        (r#"@intrinsic("clamp", 17, 1)"#, 3, 2),
+    for (call, function, expected, found) in [
+        (r#"@intrinsic("fxhash_bytes")"#, "fxhash_bytes", 2, 0),
+        (r#"@intrinsic("fxhash_bytes", 17)"#, "fxhash_bytes", 2, 1),
+        (
+            r#"@intrinsic("fxhash_bytes", 17, b"a", missing)"#,
+            "fxhash_bytes",
+            2,
+            3,
+        ),
+        ("@vbc(fxhash_bytes, 17)", "fxhash_bytes", 2, 1),
+        (r#"@intrinsic("clamp", 17, 1)"#, "clamp", 3, 2),
+        (r#"@intrinsic("zeroed", missing)"#, "zeroed", 0, 1),
+        (r#"@intrinsic("uninit", missing)"#, "uninit", 0, 1),
+        ("@vbc(zeroed, missing)", "zeroed", 0, 1),
+        ("@vbc(uninit, missing)", "uninit", 0, 1),
     ] {
         let source = format!("fn f() -> Int {{ {call} }}");
         let parsed = Parser::new(&source).parse_module().unwrap();
@@ -49,15 +58,10 @@ fn direct_arity_is_checked_before_arguments_are_emitted() {
                 codegen.compile_module(&parsed).unwrap_err()
             };
             assert_eq!(error.skip_class(), SkipClass::Fatal);
-            let function = if call.contains("clamp") {
-                "clamp"
-            } else {
-                "fxhash_bytes"
-            };
+            let diagnostic = format!("{function} expected {expected} operands, found {found}");
             assert!(
                 matches!(&error.kind, CodegenErrorKind::InvalidSourceSignature(message)
-                if message.contains(function) && message.contains(&format!("expected {expected}"))
-                && message.contains(&format!("found {found}"))),
+                    if message == &diagnostic),
                 "{call}: {error}"
             );
             let span = error.span.unwrap();

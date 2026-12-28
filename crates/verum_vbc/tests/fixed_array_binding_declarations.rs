@@ -129,23 +129,20 @@ fn byte_array_storage_follows_the_selected_registry_operation() {
 
 #[test]
 fn byte_array_intrinsic_cannot_discard_an_extra_argument() {
-    use verum_vbc::codegen::CodegenErrorKind;
-    let error = compile(
-        r#"fn invalid() -> [Byte; 2] { @intrinsic("zeroed", 1) }
-           fn main() -> Int { 73 }"#,
-    )
-    .expect_err("a zero-operand initializer cannot discard an argument");
+    use verum_vbc::codegen::{CodegenErrorKind, SkipClass};
+    let call = r#"@intrinsic("zeroed", 1)"#;
+    let body = format!("fn invalid() -> [Byte; 2] {{ {call} }} fn main() -> Int {{ 73 }}");
+    let error = compile(&body).expect_err("a zero-operand initializer cannot discard an argument");
+    assert_eq!(error.skip_class(), SkipClass::Fatal);
     assert!(
-        matches!(
-            error.kind,
-            CodegenErrorKind::WrongArgumentCount {
-                expected: 0,
-                found: 1,
-                ..
-            }
-        ),
+        matches!(&error.kind, CodegenErrorKind::InvalidSourceSignature(reason)
+            if reason == "zeroed expected 0 operands, found 1"),
         "{error}"
     );
+    let source = format!("module app; {body}");
+    let span = error.span.expect("locate the invalid initializer");
+    assert_eq!(span.file_id, FileId::new(2));
+    assert_eq!(&source[span.start as usize..span.end as usize], call);
 }
 
 #[test]
