@@ -669,7 +669,7 @@ fn a_scalar_read_requires_the_shared_load_on_every_incoming_path() {
 }
 
 #[test]
-fn tuple_and_packed_array_operations_observe_their_actual_inputs() {
+fn formatting_tuple_and_packed_array_operations_observe_their_actual_inputs() {
     let ast = verum_fast_parser::Parser::new(
         "type Cell is { value: Int }; fn probe(input: &mut Cell, count: Int, fill: Byte) -> Int { input.value }"
     ).parse_module().unwrap();
@@ -681,6 +681,9 @@ fn tuple_and_packed_array_operations_observe_their_actual_inputs() {
     let memory = |operation: Mem, operands| I::MemExtended { sub_op: operation.to_byte(), operands };
     let pack = |start| I::Pack { dst: Reg(4), src_start: Reg(start), count: 2 };
     for (operation, sees_receiver) in [
+        (I::ToString { dst: Reg(3), src: Reg(1) }, false),
+        (I::ToString { dst: Reg(3), src: Reg(0) }, true),
+        (I::ToString { dst: Reg(1), src: Reg(1) }, false),
         (memory(Mem::NewByteArray, vec![3, 1, 2]), false),
         (memory(Mem::NewTypedArray, vec![3, 1, 4, 2]), false),
         (memory(Mem::ByteArrayStore, vec![3, 1, 2]), false),
@@ -2460,5 +2463,199 @@ fn a_function_provider_preserves_selected_local_borrows_without_exposing_the_pro
             assert_eq!(facts.parameter_uses.as_slice(), [4]);
             assert!(facts.may_write);
         }
+    }
+}
+
+#[test]
+fn to_string_distinguishes_the_selected_call_spill_from_the_borrowed_payload() {
+    use crate::llvm::native_call::NativeArgument;
+    use verum_llvm::context::Context;
+    use verum_vbc::instruction::RegRange;
+
+    let ast = verum_fast_parser::Parser::new(
+        "type Packet is Data { amount: Int } | Empty;
+         fn render(item: &Packet) -> Text { \"\" }
+         fn forward(item: Packet) -> Text { \"\" }",
+    )
+    .parse_module()
+    .unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    let render = module.find_function_by_name("render").unwrap();
+    let forward = module.find_function_by_name("forward").unwrap();
+    let parent = module.get_function_mut(forward).unwrap();
+    parent.register_count = 4;
+    parent.instructions = Some(vec![
+        I::Ref {
+            dst: Reg(1),
+            src: Reg(0),
+        },
+        I::Mov {
+            dst: Reg(2),
+            src: Reg(1),
+        },
+        I::Call {
+            dst: Reg(3),
+            func_id: render.0,
+            args: RegRange::new(Reg(2), 1),
+        },
+        I::Ret { value: Reg(3) },
+    ]);
+
+    // Check the plan for the actual argument of a native call. The separate
+    // address projected inside render must never acquire a load from this.
+    let context = Context::create();
+    let native = context.create_module("format_receipts");
+    let word = context.i64_type();
+    let signature = word.fn_type(&[word.into()], false);
+    let read = native.add_function("render", signature, None);
+    let outer = native.add_function("forward", signature, None);
+    let builder = context.create_builder();
+    builder.position_at_end(context.append_basic_block(outer, "entry"));
+    let cell = builder.build_alloca(word, "private").unwrap();
+    builder
+        .build_store(cell, outer.get_nth_param(0).unwrap())
+        .unwrap();
+    let value = builder
+        .build_ptr_to_int(cell, word, "cell_word")
+        .unwrap()
+        .into();
+    let call = builder.build_call(read, &[value], "result").unwrap();
+    builder.build_unreachable().unwrap();
+    native.verify().unwrap();
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Case {
+        Exact,
+        OldSpill,
+        Adapted,
+        RawParameter,
+        RawAlias,
+        MutableParameter,
+        InPlace,
+        MissingField,
+        MissingSharedType,
+    }
+    use Case::*;
+    let original = module.get_function(render).unwrap().semantic_params.clone();
+    for (case, want_object) in [
+        (Exact, true),
+        (OldSpill, false),
+        (Adapted, false),
+        (RawParameter, false),
+        (RawAlias, false),
+        (MutableParameter, false),
+        (InPlace, true),
+        (MissingField, true),
+        (MissingSharedType, false),
+    ] {
+        let child = module.get_function_mut(render).unwrap();
+        child.semantic_params = if case == MissingSharedType {
+            None
+        } else {
+            original.clone()
+        };
+        if case == MutableParameter {
+            let formal = child.semantic_params.as_mut().unwrap()[0].as_mut().unwrap();
+            let TypeRef::Reference { mutability, .. } = formal else {
+                panic!("expected a reference parameter");
+            };
+            *mutability = verum_vbc::types::Mutability::Mutable;
+        }
+        let formatted = if matches!(case, InPlace | RawAlias) { Reg(2) } else { Reg(3) };
+        child.register_count = 5;
+        child.instructions = Some(vec![
+            I::IsVar {
+                dst: Reg(1),
+                value: Reg(0),
+                tag: 0,
+            },
+            I::JmpNot {
+                cond: Reg(1),
+                offset: 7,
+            },
+            I::GetVariantDataRef {
+                dst: Reg(1),
+                variant: Reg(0),
+                field: 0,
+            },
+            I::Mov {
+                dst: Reg(2),
+                src: if case == RawAlias { Reg(0) } else { Reg(1) },
+            },
+            I::ToString {
+                dst: formatted,
+                src: if case == RawParameter { Reg(0) } else { Reg(2) },
+            },
+            I::Concat {
+                dst: Reg(4),
+                a: formatted,
+                b: formatted,
+            },
+            I::DropTyped {
+                src: formatted,
+                type_ref: TypeRef::Concrete(TypeId::TEXT),
+            },
+            I::Ret { value: Reg(4) },
+            I::Panic { message_id: 0 },
+        ]);
+        let view = if case == Adapted {
+            ArgumentView::Adjusted(2)
+        } else {
+            ArgumentView::Register(2)
+        };
+        let edge = NativeCallReceipt {
+            instruction: 2,
+            destination: 3,
+            call,
+            arguments: List::from_iter([NativeArgument { view, value }]),
+            result: None,
+            result_view: ResultView::Opaque,
+        };
+        let calls = Map::from_iter([
+            (forward.0, List::from_iter([(render.0, edge)])),
+            (render.0, List::new()),
+        ]);
+        let site = |instruction, kind| ReferenceSite {
+            instruction,
+            kind,
+            anchor: None,
+        };
+        let spill = if case == OldSpill {
+            ReferenceSiteKind::SlotOutput(1)
+        } else {
+            ReferenceSiteKind::FreshSharedSpill(1)
+        };
+        let mut field = List::new();
+        if case != MissingField {
+            field.push(site(2, ReferenceSiteKind::SlotOutput(1)));
+        }
+        field.push(site(4, ReferenceSiteKind::ValueInput(2)));
+        let sites = Map::from_iter([
+            (forward.0, List::from_iter([site(0, spill)])),
+            (render.0, field),
+        ]);
+        let mut analysis = Analysis::new(&module, &calls, &sites);
+        let caller = analysis.body(forward);
+        let callee = analysis.body(render);
+        assert!(
+            callee.may_write,
+            "nontrivial cleanup must demand a private spill"
+        );
+        let demand = if matches!(case, RawParameter | RawAlias) { 9 } else { 1 };
+        assert_eq!(callee.parameter_uses.as_slice(), [demand], "{case:?}");
+        let object = caller
+            .call_inputs
+            .get(&2)
+            .and_then(|targets| targets.get(&render.0))
+            .and_then(|arguments| arguments.get(&0))
+            .copied();
+        assert_eq!(
+            object,
+            want_object.then_some(false),
+            "call operand {case:?}"
+        );
+        assert!(!callee.value_inputs.contains_key(&4), "formatter operand {case:?}");
     }
 }

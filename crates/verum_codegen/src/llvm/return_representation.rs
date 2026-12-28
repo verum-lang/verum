@@ -1751,6 +1751,13 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     use_input(*b, 8, &state);
                     write = Some((*dst, R::Value));
                 }
+                I::ToString { dst, src } => {
+                    // Formatting observes the source word and produces separate Text.
+                    // A projected field does not expose the enclosing variant or peers.
+                    // This alone proves nothing about the layout of the field.
+                    use_input(*src, 8, &state);
+                    write = Some((*dst, R::Value));
+                }
                 I::GetVariantDataRef { dst, variant, .. } => {
                     use_input(*variant, 1, &state);
                     write = Some((
