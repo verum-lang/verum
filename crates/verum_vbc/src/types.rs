@@ -1525,6 +1525,11 @@ pub struct DeclaredTypeLayout {
     pub alignment: u64,
 }
 
+/// Ordered layout evidence for a record or one sum payload. Each field
+/// carries both runtime and declaration types. Empty rows must not reserve
+/// either type on every descriptor or on each unit variant.
+pub type DescriptorFields = SmallVec<[FieldDescriptor; 0]>;
+
 /// Type descriptor in the type table.
 ///
 /// Contains all metadata about a type including generic parameters,
@@ -1540,10 +1545,8 @@ pub struct TypeDescriptor {
     /// Generic type parameters (empty for concrete types).
     pub type_params: SmallVec<[TypeParamDescriptor; 2]>,
     /// Fields (for record types).
-    pub fields: SmallVec<[FieldDescriptor; 4]>,
+    pub fields: DescriptorFields,
     /// Variants (for sum types).
-    /// A variant itself holds inline fields. Keep this list out of line so
-    /// records, aliases and primitives do not reserve four full payloads.
     pub variants: SmallVec<[VariantDescriptor; 0]>,
     /// Size in bytes (0 for generic types - computed at instantiation).
     pub size: u32,
@@ -2056,7 +2059,7 @@ pub struct VariantDescriptor {
     pub arity: u8,
     /// Named record fields or positional tuple payload fields (`_0`, `_1`, …).
     /// Legacy tuple descriptors may omit these and carry only `arity`.
-    pub fields: SmallVec<[FieldDescriptor; 4]>,
+    pub fields: DescriptorFields,
 }
 
 impl Default for VariantDescriptor {

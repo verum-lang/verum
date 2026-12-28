@@ -954,19 +954,7 @@ impl<'a> Deserializer<'a> {
  type_params.push(self.parse_type_param()?);
  }
 
- // Fields
- let fields_count = decode_varint(self.data, &mut self.offset)? as usize;
- if fields_count > MAX_FIELDS_PER_DESCRIPTOR {
- return Err(VbcError::TableTooLarge {
- field: "fields_count",
- count: fields_count.min(u32::MAX as usize) as u32,
- max: MAX_FIELDS_PER_DESCRIPTOR as u32,
- });
- }
- let mut fields = SmallVec::with_capacity(fields_count);
- for _ in 0..fields_count {
- fields.push(self.parse_field()?);
- }
+ let fields = self.parse_fields("fields_count", MAX_FIELDS_PER_DESCRIPTOR)?;
 
  // Variants
  let variants_count = decode_varint(self.data, &mut self.offset)?;
@@ -1400,6 +1388,25 @@ impl<'a> Deserializer<'a> {
  })
  }
 
+    /// Records and sum payloads use the same rows with different limits.
+    /// Check the original u64 before narrowing, including on 32-bit hosts.
+    fn parse_fields(&mut self, field: &'static str, limit: usize) -> VbcResult<crate::types::DescriptorFields> {
+        let count = self.parse_type_count(field, limit)?;
+        let mut fields = crate::types::DescriptorFields::new();
+        if count != 0 {
+            // At least a name, a type tag, an offset and a visibility tag.
+            // Bound only the reservation. Parse in order so a malformed first
+            // field is still reported even when later fields cannot fit.
+            let possible = self.data.len().saturating_sub(self.offset) / (4 + 1 + 4 + 1);
+            fields.try_reserve_exact(count.min(possible))
+                .map_err(|_| VbcError::Deserialization("field table allocation failed".into()))?;
+            for _ in 0..count {
+                fields.push(self.parse_field()?);
+            }
+        }
+        Ok(fields)
+    }
+
  /// Parses a field descriptor.
  fn parse_field(&mut self) -> VbcResult<FieldDescriptor> {
  let name = StringId(decode_u32(self.data, &mut self.offset)?);
@@ -1494,19 +1501,7 @@ impl<'a> Deserializer<'a> {
  None
  };
 
- // Fields
- let fields_count = decode_varint(self.data, &mut self.offset)? as usize;
- if fields_count > MAX_FIELDS_PER_VARIANT {
- return Err(VbcError::TableTooLarge {
- field: "variant_fields_count",
- count: fields_count.min(u32::MAX as usize) as u32,
- max: MAX_FIELDS_PER_VARIANT as u32,
- });
- }
- let mut fields = SmallVec::with_capacity(fields_count);
- for _ in 0..fields_count {
- fields.push(self.parse_field()?);
- }
+ let fields = self.parse_fields("variant_fields_count", MAX_FIELDS_PER_VARIANT)?;
 
  let method_dispatch = if self.header.as_ref().is_some_and(|h| h.version_minor >= 33) {
      use verum_ast::method_dispatch::{MethodDispatch, ReceiverKind};

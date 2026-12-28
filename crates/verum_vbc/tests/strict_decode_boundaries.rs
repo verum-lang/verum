@@ -322,7 +322,7 @@ fn excessive_variant_counts_are_rejected_before_narrowing() {
     let mut encoded = verum_common::List::new();
     verum_vbc::encoding::write_varint(4096, &mut encoded).unwrap();
     let row = at + encoded.len();
-    short[at..row].copy_from_slice(&encoded);
+    short.as_mut_slice()[at..row].copy_from_slice(&encoded);
     short[row + 8] = u8::MAX;
     assert!(matches!(
         deserialize_module_validated(&short),
@@ -331,4 +331,145 @@ fn excessive_variant_counts_are_rejected_before_narrowing() {
             ..
         })
     ));
+}
+
+fn field_image(payload: bool, count: usize) -> VbcModule {
+    use verum_vbc::types::{
+        DeclaredFieldVisibility, FieldDescriptor, VariantDescriptor, VariantKind,
+    };
+
+    let mut module = VbcModule::new("field_layout".into());
+    let mut ty = TypeDescriptor {
+        id: TypeId(TypeId::FIRST_USER),
+        name: module.intern_string("Layout"),
+        kind: if payload {
+            TypeKind::Sum
+        } else {
+            TypeKind::Record
+        },
+        ..Default::default()
+    };
+    let fields = if payload {
+        ty.variants.push(VariantDescriptor {
+            name: module.intern_string("Data"),
+            kind: VariantKind::Record,
+            ..Default::default()
+        });
+        &mut ty.variants[0].fields
+    } else {
+        &mut ty.fields
+    };
+    for i in 0..count {
+        fields.push(FieldDescriptor {
+            name: module.intern_string(&format!("f{i}")),
+            offset: (8 * i) as u32,
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            declaration_type: Some(TypeRef::Concrete(TypeId::INT)),
+            declared_visibility: Some(DeclaredFieldVisibility::Public),
+            ..Default::default()
+        });
+    }
+    module.add_type(ty);
+    module
+}
+
+#[test]
+fn field_storage_preserves_both_layouts_and_exact_wire_order() {
+    use verum_vbc::{interpreter::InterpreterImage, serialize::serialize_interpreter_cache};
+
+    for (payload, limit) in [(false, 4096), (true, 1024)] {
+        for count in [0, 1, 4, 5, limit] {
+            let mut module = field_image(payload, count);
+            let wire = serialize_module(&module).unwrap();
+            let decoded = deserialize_module_validated(&wire).unwrap();
+            let desc = &decoded.types[0];
+            let fields = if payload {
+                &desc.variants[0].fields
+            } else {
+                &desc.fields
+            };
+            assert_eq!(fields.len(), count);
+            assert_eq!(fields.capacity(), count);
+            assert_eq!(desc, &module.types[0]);
+            assert_eq!(serialize_module(&decoded).unwrap(), wire);
+
+            let cache = serialize_interpreter_cache(&mut module).unwrap();
+            let image = InterpreterImage::decode_cache(&cache).unwrap();
+            assert_eq!(&image.module().types[0], desc);
+            if count == 1 {
+                // A concrete Int, public visibility, no refinement or spelling,
+                // explicit declaration type and declared public visibility.
+                let mut row = verum_common::List::new();
+                row.push(1u8);
+                row.extend_from_slice(&fields[0].name.0.to_le_bytes());
+                row.push(1);
+                row.extend_from_slice(&TypeId::INT.0.to_le_bytes());
+                row.extend_from_slice(&0u32.to_le_bytes());
+                row.push(1);
+                row.extend_from_slice(&[0; 12]);
+                row.extend_from_slice(&[1, 1]);
+                row.extend_from_slice(&TypeId::INT.0.to_le_bytes());
+                row.push(2);
+                let at = decoded.header.type_table_offset as usize + if payload { 32 } else { 19 };
+                for bytes in [wire.as_slice(), cache.as_slice()] {
+                    assert_eq!(&bytes[at..at + row.len()], row.as_slice());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn field_counts_are_bounded_before_narrowing_without_masking_the_first_error() {
+    use verum_vbc::{
+        encoding::write_varint, interpreter::InterpreterImage,
+        serialize::serialize_interpreter_cache,
+    };
+
+    for (payload, field, limit) in [
+        (false, "fields_count", 4096u32),
+        (true, "variant_fields_count", 1024),
+    ] {
+        let mut module = field_image(payload, 1);
+        let wire = serialize_module(&module).unwrap();
+        let start = deserialize_module_validated(&wire)
+            .unwrap()
+            .header
+            .type_table_offset as usize;
+        // Descriptor prefix through the empty type parameter count. Sum types
+        // also have an empty field count and a single bare variant prefix.
+        let at = start + if payload { 32 } else { 19 };
+        let cache = serialize_interpreter_cache(&mut module).unwrap();
+        for (bytes, executable) in [(wire.as_slice(), false), (cache.as_slice(), true)] {
+            let failure = |bytes: &[u8]| {
+                if executable {
+                    InterpreterImage::decode_cache(bytes)
+                        .err()
+                        .expect("malformed VEX1")
+                } else {
+                    deserialize_module_validated(bytes).unwrap_err()
+                }
+            };
+            assert_eq!(bytes[at], 1);
+            for count in [u64::from(limit) + 1, 1 << 32, u64::MAX] {
+                let mut bad = verum_common::List::from(bytes);
+                let mut encoded = verum_common::List::new();
+                write_varint(count, &mut encoded).unwrap();
+                bad.as_mut_slice()[at..at + encoded.len()].copy_from_slice(&encoded);
+                assert!(matches!(failure(&bad),
+                    VbcError::TableTooLarge { field: key, count: observed, max }
+                        if key == field && max == limit && observed == count.min(u64::from(u32::MAX)) as u32));
+            }
+
+            let mut short = verum_common::List::from(bytes);
+            let mut encoded = verum_common::List::new();
+            write_varint(u64::from(limit), &mut encoded).unwrap();
+            let row = at + encoded.len();
+            short.copy_within(at + 1..at + 15, row);
+            short.as_mut_slice()[at..row].copy_from_slice(&encoded);
+            short[row + 13] = u8::MAX;
+            assert!(matches!(failure(&short),
+                VbcError::InvalidHeader { field: "field_visibility", offset } if offset == row + 14));
+        }
+    }
 }

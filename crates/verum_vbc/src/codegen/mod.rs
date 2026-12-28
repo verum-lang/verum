@@ -16192,7 +16192,7 @@ impl VbcCodegen {
                     let (kind, arity, fields_desc): (
                         crate::types::VariantKind,
                         u8,
-                        smallvec::SmallVec<[crate::types::FieldDescriptor; 4]>,
+                        crate::types::DescriptorFields,
                     ) = match &variant.data {
                         verum_common::Maybe::None => (
                             crate::types::VariantKind::Unit,
@@ -16230,7 +16230,7 @@ impl VbcCodegen {
                                 // params land as
                                 // `TypeRef::Generic(idx)` keyed by the
                                 // parent's positional generic params.
-                                let fds: smallvec::SmallVec<[crate::types::FieldDescriptor; 4]> =
+                                let fds: crate::types::DescriptorFields =
                                     types
                                         .iter()
                                         .enumerate()
@@ -16273,7 +16273,7 @@ impl VbcCodegen {
                             // ("variant is Record but also reports
                             // arity=N"). Keep arity=0 here so the
                             // descriptor is internally consistent.
-                            let fds: smallvec::SmallVec<[crate::types::FieldDescriptor; 4]> =
+                            let fds: crate::types::DescriptorFields =
                                 fields
                                     .iter()
                                     .map(|f| {
@@ -25891,8 +25891,7 @@ impl VbcCodegen {
         }
 
         // Record fields
-        let mut new_fields: smallvec::SmallVec<[crate::types::FieldDescriptor; 4]> =
-            smallvec::SmallVec::new();
+        let mut new_fields = crate::types::DescriptorFields::with_capacity(ty.fields.len());
         for fd in ty.fields.iter() {
             new_fields.push(crate::types::FieldDescriptor {
                 name: intern(self, fd.name),
@@ -25917,8 +25916,7 @@ impl VbcCodegen {
         // here; applying a source TypeId map again would corrupt bootstrap.
         let mut new_variants = smallvec::SmallVec::with_capacity(ty.variants.len());
         for v in ty.variants.iter() {
-            let mut v_fields: smallvec::SmallVec<[crate::types::FieldDescriptor; 4]> =
-                smallvec::SmallVec::new();
+            let mut v_fields = crate::types::DescriptorFields::with_capacity(v.fields.len());
             for fd in v.fields.iter() {
                 v_fields.push(crate::types::FieldDescriptor {
                     name: intern(self, fd.name),

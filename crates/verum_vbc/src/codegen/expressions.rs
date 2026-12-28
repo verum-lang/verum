@@ -28482,7 +28482,7 @@ impl VbcCodegen {
                     let new_id = self.alloc_user_type_id();
                     let name_sid =
                         crate::types::StringId(self.ctx.intern_string_raw(&base_name));
-                    let fields: smallvec::SmallVec<[crate::types::FieldDescriptor; 4]> =
+                    let fields: crate::types::DescriptorFields =
                         field_names
                             .iter()
                             .map(|fname| crate::types::FieldDescriptor {
