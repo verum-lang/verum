@@ -4,6 +4,31 @@ use super::super::tests::cycle::{Loop, ROUND, enter_cycle, fixture};
 use super::{Edge, FunctionId, InterpreterState, Opcode, Reg, Site, batch};
 use crate::{Instruction, bytecode::decode_instruction, value::Value};
 
+#[cfg(feature = "heap_census")]
+fn assert_three_returns(s: &InterpreterState, requested: u16, full: u16) {
+    let report = s.heap.census();
+    assert!(report.complete);
+    assert_eq!(report.iteration_losses, 0);
+    assert_eq!(report.iteration_runs.len(), 1);
+    let (run, n) = report.iteration_runs[0];
+    assert_eq!(n, 1);
+    assert_eq!((run.caller, run.header), (FunctionId(1), 0));
+    assert_eq!(run.target, FunctionId(0));
+    let start = s.module.get_function(run.caller).unwrap().bytecode_offset;
+    let mut pc = (start + run.return_pc) as usize;
+    assert!(matches!(
+        decode_instruction(&s.module.bytecode, &mut pc).unwrap(),
+        Instruction::IsVar { .. }
+    ));
+    assert!(!run.bind_paid);
+    assert_eq!(run.requested_turns, requested);
+    assert_eq!(run.projected_turns, 3);
+    assert_eq!(run.full_turns, full);
+    assert_eq!(run.exit_pc, s.pc());
+    assert_eq!(run.scheduled_steps, ROUND);
+    assert_eq!(run.charged_steps, s.global_instruction_count - ROUND);
+}
+
 fn first_turn(s: &mut InterpreterState) -> (Edge, usize) {
     s.config.max_instructions = ROUND;
     enter_cycle(s);
@@ -130,6 +155,8 @@ fn repeated_reads_recheck_each_index_and_leave_the_exact_unpaid_prefix_on_miss()
         .unwrap()
         .expect("two completed reads followed by an out-of-bounds projection");
     assert_eq!(s.global_instruction_count, 4 * ROUND - 9);
+    #[cfg(feature = "heap_census")]
+    assert_three_returns(s, 4, 2);
     assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(6));
     // Last complete turn used values 5 and 2. Its final r3 is
     // (5 + 2) + (((5 + 2) + 5) + 2).
@@ -226,6 +253,8 @@ fn protected_vacancy_materializes_at_uncharged_constructor_after_one_store() {
         assert_eq!(census.iteration_batches, 0);
         assert_eq!(census.elided_method_frames, 0);
         assert_eq!(census.materialized_method_frames, 1);
+        assert!(census.iteration_runs.is_empty());
+        assert_eq!(census.iteration_losses, 0);
     }
     assert_eq!(s.heap.stats().total_allocs, before);
     assert_eq!(s.call_stack.depth(), 2);
@@ -286,6 +315,7 @@ fn ordinary_entry_counts_private_turns_but_not_the_first_real_call() {
     assert_eq!(census.iteration_batches, 1);
     assert_eq!(census.elided_method_frames, 3);
     assert_eq!(census.materialized_method_frames, 0);
+    assert_three_returns(s, 3, 3);
 }
 
 const WARM: u64 = 4 * ROUND;
@@ -330,6 +360,17 @@ fn warm_bind_counts_the_paid_instruction_once_and_skips_the_first_frame() {
             assert_eq!(census.iteration_batches, 2);
             assert_eq!(census.elided_method_frames, 3 + turns);
             assert_eq!(census.materialized_method_frames, 0);
+            assert_eq!(census.iteration_runs.len(), 2);
+            let (warm, count) = census
+                .iteration_runs
+                .iter()
+                .find(|(run, _)| run.bind_paid)
+                .unwrap();
+            assert_eq!(*count, 1);
+            assert_eq!(u64::from(warm.requested_turns), turns);
+            assert_eq!(u64::from(warm.projected_turns), turns);
+            assert_eq!(u64::from(warm.full_turns), turns);
+            assert_eq!(warm.charged_steps, turns * ROUND - 1);
         }
     }
 }

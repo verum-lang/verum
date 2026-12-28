@@ -16,6 +16,7 @@ pub(super) const MAX_LIVE: usize = 3 * 1024 * 1024;
 const MAX_GROUPS: usize = 262_144;
 const MAX_SITES: usize = 65_536;
 const MAX_VARIANTS: usize = 4096;
+const MAX_ITERATION_RUNS: usize = 4096;
 // Preserve the difference between a dispatch-free transfer and an unknown site.
 const LOST_TRANSFER: NonZeroU16 = NonZeroU16::MAX;
 
@@ -207,6 +208,36 @@ pub struct VariantDecline {
     pub decision: VariantDecision,
 }
 
+/// One nonempty batch in a single verified image. The last private return
+/// can leave a prefix in the caller without completing another backedge.
+/// Each occurrence therefore contains `full_turns.saturating_sub(1)`
+/// transitions between complete turns.
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Serialize)]
+pub struct IterationRun {
+    /// Enclosing function in the verified image.
+    pub caller: FunctionId,
+    /// Function-relative byte PC of the binding at the loop header.
+    pub header: u32,
+    /// Selected method in the same image.
+    pub target: FunctionId,
+    /// Function-relative byte PC where the caller resumes after the method.
+    pub return_pc: u32,
+    /// A warm entry has already charged the first binding.
+    pub bind_paid: bool,
+    /// Reservation after the fuel and poll constraints.
+    pub requested_turns: u16,
+    /// Private projections committed, including any short last turn.
+    pub projected_turns: u16,
+    /// Consecutive returns to the header at the expected logical cost.
+    pub full_turns: u16,
+    /// Caller PC after the last projection, before any materialization.
+    pub exit_pc: u32,
+    /// Expected cost of one complete turn including its binding.
+    pub scheduled_steps: u64,
+    /// Actual cost of the projected turns excluding any prepaid binding.
+    pub charged_steps: u64,
+}
+
 /// Physical heap at the observation point. Byte totals include headers,
 /// exclude page slack and ignore purely logical allocation charges.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -233,6 +264,10 @@ pub struct HeapCensus {
     pub elided_method_frames: u64,
     /// Private prefixes resumed in a physical frame after the cursor write.
     pub materialized_method_frames: u64,
+    /// Cumulative lengths and exits by bound call site, one sample per batch.
+    pub iteration_runs: List<(IterationRun, u64)>,
+    /// Lost batch samples disqualify site attribution.
+    pub iteration_losses: u64,
     /// Live allocation groups in decreasing byte order with stable tie breaks.
     pub rows: List<HeapCensusRow>,
     /// Publication and retirement volume sorted by descending published bytes.
@@ -299,6 +334,8 @@ pub(super) struct Ledger {
     iteration_batches: u64,
     elided_method_frames: u64,
     materialized_method_frames: u64,
+    iteration_runs: IndexMap<IterationRun, u64>,
+    iteration_losses: u64,
 }
 
 impl Default for Ledger {
@@ -318,6 +355,8 @@ impl Default for Ledger {
             iteration_batches: 0,
             elided_method_frames: 0,
             materialized_method_frames: 0,
+            iteration_runs: IndexMap::new(),
+            iteration_losses: 0,
         }
     }
 }
@@ -514,11 +553,31 @@ impl Heap {
         l.variant_losses = l.variant_losses.saturating_add(1);
     }
 
-    pub(in crate::interpreter) fn census_iteration_batch(&mut self, turns: u16) {
+    pub(in crate::interpreter) fn census_iteration_batch(&mut self, turns: u16, run: IterationRun) {
         debug_assert_ne!(turns, 0);
         let ledger = &mut self.census;
         ledger.iteration_batches = ledger.iteration_batches.saturating_add(1);
         ledger.elided_method_frames = ledger.elided_method_frames.saturating_add(u64::from(turns));
+        if run.projected_turns != turns
+            || run.full_turns > turns
+            || turns - run.full_turns > 1
+            || turns > run.requested_turns
+        {
+            ledger.iteration_losses = ledger.iteration_losses.saturating_add(1);
+            return;
+        }
+        if let Some(count) = ledger.iteration_runs.get_mut(&run) {
+            if let Some(next) = count.checked_add(1) {
+                *count = next;
+                return;
+            }
+        } else if ledger.iteration_runs.len() < MAX_ITERATION_RUNS
+            && ledger.iteration_runs.try_reserve(1).is_ok()
+        {
+            ledger.iteration_runs.insert(run, 1);
+            return;
+        }
+        ledger.iteration_losses = ledger.iteration_losses.saturating_add(1);
     }
 
     pub(in crate::interpreter) fn census_materialized_method(&mut self) {
@@ -600,11 +659,24 @@ impl Heap {
             iteration_batches: ledger.iteration_batches,
             elided_method_frames: ledger.elided_method_frames,
             materialized_method_frames: ledger.materialized_method_frames,
+            iteration_runs: List::new(),
+            iteration_losses: ledger.iteration_losses,
             rows: List::new(),
             traffic: List::new(),
             variant_declines: List::new(),
             variant_losses: ledger.variant_losses,
         };
+        if report
+            .iteration_runs
+            .try_reserve_exact(ledger.iteration_runs.len())
+            .is_ok()
+        {
+            report
+                .iteration_runs
+                .extend(ledger.iteration_runs.iter().map(|(k, n)| (*k, *n)));
+        } else {
+            report.iteration_losses = u64::MAX;
+        }
         if report
             .variant_declines
             .try_reserve_exact(ledger.variants.len())
@@ -714,6 +786,7 @@ impl Heap {
         let stats = Totals::physical(&self.stats);
         let base = &ledger.baseline;
         report.complete = report.dropped == 0
+            && report.iteration_losses == 0
             && report.variant_losses == 0
             && stats.objects.checked_sub(base.objects) == Some(total.objects)
             && stats.bytes.checked_sub(base.bytes) == Some(total.bytes)

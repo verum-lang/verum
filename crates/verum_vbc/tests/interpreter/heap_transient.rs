@@ -71,6 +71,60 @@ fn rejected_transient_reservations_do_not_touch_the_heap() {
 
 #[cfg(feature = "heap_census")]
 #[test]
+fn iteration_census_caps_distinct_runs_and_preserves_global_totals() {
+    use crate::FunctionId;
+    let mut heap = Heap::new();
+    let run = census::IterationRun {
+        caller: FunctionId(0),
+        header: 0,
+        target: FunctionId(17),
+        return_pc: 12,
+        bind_paid: false,
+        requested_turns: 3,
+        projected_turns: 3,
+        full_turns: 3,
+        exit_pc: 0,
+        scheduled_steps: 28,
+        charged_steps: 84,
+    };
+    for caller in 0..4096 {
+        heap.census_iteration_batch(
+            3,
+            census::IterationRun {
+                caller: FunctionId(caller),
+                ..run
+            },
+        );
+    }
+    let full = heap.census();
+    assert!(full.complete);
+    assert_eq!(full.iteration_runs.len(), 4096);
+    heap.census_iteration_batch(
+        3,
+        census::IterationRun {
+            caller: FunctionId(4096),
+            ..run
+        },
+    );
+    heap.census_iteration_batch(3, run);
+    let lost = heap.census();
+    assert!(!lost.complete);
+    assert_eq!(lost.iteration_losses, 1);
+    assert_eq!(lost.iteration_runs.len(), 4096);
+    assert_eq!(lost.iteration_runs[0], (run, 2));
+    assert_eq!(lost.iteration_batches, 4098);
+    assert_eq!(lost.elided_method_frames, 3 * 4098);
+
+    // SAFETY: Only diagnostic counters exist, no heap values or active frames.
+    unsafe { heap.clear() };
+    let cleared = heap.census();
+    assert!(cleared.complete && cleared.iteration_runs.is_empty());
+    assert_eq!(cleared.iteration_losses, 0);
+    assert_eq!(cleared.iteration_batches, 0);
+}
+
+#[cfg(feature = "heap_census")]
+#[test]
 fn variant_census_bounds_distinct_publications_and_marks_missing_evidence() {
     let mut heap = Heap::new();
     heap.variant_begin();

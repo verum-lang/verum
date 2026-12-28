@@ -14,6 +14,19 @@ fn complete(heap: &Heap) -> HeapCensus {
     let report = heap.census();
     assert!(report.complete, "{report:?}");
     assert_eq!((report.dropped, report.mismatches), (0, 0));
+    assert_eq!(report.iteration_losses, 0);
+    assert_eq!(
+        report.iteration_runs.iter().map(|(_, n)| *n).sum::<u64>(),
+        report.iteration_batches
+    );
+    assert_eq!(
+        report
+            .iteration_runs
+            .iter()
+            .map(|(run, n)| u64::from(run.projected_turns) * n)
+            .sum::<u64>(),
+        report.elided_method_frames
+    );
     assert_eq!(report.live_objects, heap.object_count());
     assert_eq!(report.live_bytes, heap.allocated());
     assert_eq!(report.tracked_objects, report.live_objects);

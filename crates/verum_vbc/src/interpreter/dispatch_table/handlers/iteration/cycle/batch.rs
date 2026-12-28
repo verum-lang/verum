@@ -29,6 +29,8 @@ struct Batch {
     payload: Input,
     projection: transient::RepeatedReturn,
     prefix: u64,
+    #[cfg(feature = "heap_census")]
+    run: crate::interpreter::IterationRun,
 }
 
 #[derive(Clone, Copy)]
@@ -63,6 +65,8 @@ impl Batch {
     ) -> Maybe<Self> {
         let call = &edge.call;
         let parent = state.call_stack.current()?;
+        #[cfg(feature = "heap_census")]
+        let caller = parent.function;
         let width = call.registers;
         let base = parent.reg_base.checked_add(u32::from(parent.reg_count))?;
         let depth = state.call_stack.depth();
@@ -125,6 +129,20 @@ impl Batch {
             payload,
             projection,
             prefix,
+            #[cfg(feature = "heap_census")]
+            run: crate::interpreter::IterationRun {
+                caller,
+                header: edge.header,
+                target: call.target,
+                return_pc: call.resume,
+                bind_paid: false,
+                requested_turns: turns,
+                projected_turns: 0,
+                full_turns: 0,
+                exit_pc: edge.header,
+                scheduled_steps: cost,
+                charged_steps: 0,
+            },
         })
     }
 
@@ -192,7 +210,7 @@ impl Batch {
         }
         state.context_stack.end_scope(state.call_stack.depth() + 1);
         #[cfg(feature = "heap_census")]
-        state.heap.census_iteration_batch(turns);
+        state.heap.census_iteration_batch(turns, self.run);
     }
 
     #[cold]
@@ -230,6 +248,8 @@ pub(super) fn run(
     let Some(batch) = Batch::link(state, edge, slot, turns, cost) else {
         return Ok(None);
     };
+    #[cfg(feature = "heap_census")]
+    let mut batch = batch;
     // The producer body can only write one inline integer. The consumer can
     // read its owner through other roots, so publish *every* SetF. Forward
     // its value to all matching reads, retaining the pre-store SSA versions
@@ -278,8 +298,21 @@ pub(super) fn run(
         };
         last = Some((i + 1, values, window));
         let (pc, end) = record.position();
+        // Only accumulate scalars under the exclusive storage loan. Finish
+        // records one sample after the loan ends, even on later deopt.
+        #[cfg(feature = "heap_census")]
+        {
+            batch.run.bind_paid = bind_paid;
+            batch.run.projected_turns = i + 1;
+            batch.run.exit_pc = pc;
+            batch.run.charged_steps += end - start;
+        }
         if pc != edge.header || end - start + paid != cost {
             break;
+        }
+        #[cfg(feature = "heap_census")]
+        {
+            batch.run.full_turns = i + 1;
         }
         for (input, field) in inputs.iter_mut().zip(batch.fields) {
             if field == batch.update.field {
