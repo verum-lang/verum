@@ -22,7 +22,7 @@
 
 // Submodules:
 //  * `cipher` — PageCipher protocol + 3 built-in impls
-//  * `kdf` — KeyDerivation protocol + PBKDF2 / Argon2-like
+//  * `kdf` — KeyDerivation protocol + RawKey / Pbkdf2Sha256 (supported) and ScryptSimple (explicitly unsupported)
 //  * `key_ring` — per-SqliteNativeConnection key management
 //  * `policy` — per-page policy (encrypt all / encrypt user
 //  pages only / null cipher for testing)

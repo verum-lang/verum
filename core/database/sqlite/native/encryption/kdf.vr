@@ -7,14 +7,13 @@
 // Derives a per-database master key from caller-supplied secret
 // material. Three impls:
 //
-
-//  * `RawKey` — pass-through: caller already has a 32-byte
-//  key, no KDF needed
-//  * `Pbkdf2Sha256` — PBKDF2-HMAC-SHA256 (matches SQLCipher v3
-//  default)
-//  * `ScryptSimple` — scrypt with caller-controlled cost params
+//  * `RawKey` — supported pass-through: caller already has a 32-byte
+//    key, no KDF needed
+//  * `Pbkdf2Sha256` — supported PBKDF2-HMAC-SHA256 (matches SQLCipher v3/v4)
+//  * `ScryptSimple` — explicitly unsupported until RFC 7914 scrypt lands
+//    in `core.security.kdf`; `capability()` reports `KdfCapability.Unsupported`
+//    and `derive()` returns `KdfError.KeUnsupported` without silent fallback
 //
-
 // `KdfParams` carries the salt + iteration count and is persisted in
 // the file's reserved-space header so reopening a database can
 // re-derive without storing the key.
@@ -74,6 +73,78 @@ implement PartialEq for KdfError {
 implement Eq for KdfError {}
 
 // -----------------------------------------------------------------------------
+// KdfCapability — explicit semantic availability separate from archive health
+// -----------------------------------------------------------------------------
+
+/// Reports whether a `KeyDerivation` implementation is backed by a real
+/// cryptographic derivation primitive on this build.
+public type KdfCapability is
+      Supported
+    | Unsupported(Text);
+
+implement KdfCapability {
+    public fn is_supported(&self) -> Bool {
+        match self {
+            KdfCapability.Supported => true,
+            KdfCapability.Unsupported(_) => false,
+        }
+    }
+}
+
+implement Display for KdfCapability {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            KdfCapability.Supported => f.write_str("supported"),
+            KdfCapability.Unsupported(reason) => f.write_str(f"unsupported: {reason}".as_str()),
+        }
+    }
+}
+
+implement Debug for KdfCapability {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            KdfCapability.Supported => f.write_str("Supported"),
+            KdfCapability.Unsupported(reason) => f.write_str(f"Unsupported({reason})".as_str()),
+        }
+    }
+}
+
+implement PartialEq for KdfCapability {
+    fn eq(&self, other: &KdfCapability) -> Bool {
+        match (self, other) {
+            (KdfCapability.Supported, KdfCapability.Supported) => true,
+            (KdfCapability.Unsupported(a), KdfCapability.Unsupported(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for KdfCapability {}
+
+const SCRYPT_UNSUPPORTED_REASON: Text =
+    "scrypt is not yet implemented in core.security.kdf — use Pbkdf2Sha256";
+
+/// Canonical names of SQLite encryption KDFs that are implemented and supported.
+/// Does not include `"scrypt"`, which reports `KdfCapability.Unsupported`.
+public fn supported_kdf_names() -> List<Text> {
+    let mut names: List<Text> = List.new();
+    names.push("raw".clone());
+    names.push("pbkdf2-sha256".clone());
+    names
+}
+
+/// Query KDF support by canonical algorithm name without invoking `derive`.
+public fn kdf_capability_by_name(name: &Text) -> KdfCapability {
+    if *name == "raw" || *name == "pbkdf2-sha256" {
+        KdfCapability.Supported
+    } else if *name == "scrypt" {
+        KdfCapability.Unsupported(SCRYPT_UNSUPPORTED_REASON.clone())
+    } else {
+        KdfCapability.Unsupported(f"unknown SQLite KDF algorithm: {name}")
+    }
+}
+
+// -----------------------------------------------------------------------------
 // KdfParams
 // -----------------------------------------------------------------------------
 
@@ -102,6 +173,10 @@ fn zero_bytes(n: Int) -> List<Byte> {
 }
 
 implement KdfParams {
+    public fn salt(&self) -> &List<Byte> { &self.salt }
+    public fn cost(&self) -> Int { self.cost }
+    public fn key_len(&self) -> Int { self.key_len }
+
     public fn with_salt(mut self, salt: List<Byte>) -> KdfParams {
         self.salt = salt;
         self
@@ -122,6 +197,10 @@ implement KdfParams {
 
 public type KeyDerivation is protocol {
     fn name(&self) -> Text;
+    fn capability(&self) -> KdfCapability;
+    fn is_supported(&self) -> Bool {
+        self.capability().is_supported()
+    }
     fn derive(
         &self,
         secret: &List<Byte>,
@@ -138,6 +217,7 @@ public fn raw_key() -> RawKey { RawKey { unit: true } }
 
 implement KeyDerivation for RawKey {
     fn name(&self) -> Text { "raw".clone() }
+    fn capability(&self) -> KdfCapability { KdfCapability.Supported }
     fn derive(&self, secret: &List<Byte>, params: &KdfParams) -> Result<List<Byte>, KdfError> {
         if secret.len() != params.key_len {
             return Result.Err(KeBadParams("raw key length mismatch".clone()));
@@ -157,6 +237,7 @@ public fn pbkdf2_sha256() -> Pbkdf2Sha256 { Pbkdf2Sha256 { unit: true } }
 
 implement KeyDerivation for Pbkdf2Sha256 {
     fn name(&self) -> Text { "pbkdf2-sha256".clone() }
+    fn capability(&self) -> KdfCapability { KdfCapability.Supported }
     fn derive(&self, secret: &List<Byte>, params: &KdfParams) -> Result<List<Byte>, KdfError> {
         if params.cost < 1000 { return Result.Err(KeBadParams("PBKDF2 iteration count < 1000".clone())); }
         if params.key_len <= 0 { return Result.Err(KeBadParams("zero key_len".clone())); }
@@ -188,6 +269,9 @@ public fn scrypt_simple() -> ScryptSimple { ScryptSimple { unit: true } }
 
 implement KeyDerivation for ScryptSimple {
     fn name(&self) -> Text { "scrypt".clone() }
+    fn capability(&self) -> KdfCapability {
+        KdfCapability.Unsupported(SCRYPT_UNSUPPORTED_REASON.clone())
+    }
     fn derive(&self, _secret: &List<Byte>, params: &KdfParams) -> Result<List<Byte>, KdfError> {
         if params.cost < 16 { return Result.Err(KeBadParams("scrypt N too small".clone())); }
         if params.key_len <= 0 { return Result.Err(KeBadParams("zero key_len".clone())); }
@@ -200,8 +284,6 @@ implement KeyDerivation for ScryptSimple {
         // call instead until a real scrypt lands; downstream callers
         // either fall back to PBKDF2 (which IS correctly wired) or
         // surface the unsupported-algorithm error to the user.
-        Result.Err(KeUnsupported(
-            "scrypt is not yet implemented in core.security.kdf — use Pbkdf2Sha256".clone()
-        ))
+        Result.Err(KeUnsupported(SCRYPT_UNSUPPORTED_REASON.clone()))
     }
 }

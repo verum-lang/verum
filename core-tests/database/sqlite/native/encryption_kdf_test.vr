@@ -1,0 +1,152 @@
+// =============================================================================
+// core-tests/database/sqlite/native/encryption_kdf_test.vr
+// =============================================================================
+// Verifies SQLite native encryption KeyDerivation capability reporting and
+// supported vs unsupported derivation outcomes (T6632):
+//   * RawKey and Pbkdf2Sha256 report KdfCapability.Supported and derive keys.
+//   * ScryptSimple reports KdfCapability.Unsupported and returns
+//     KdfError.KeUnsupported on valid inputs without silently falling back.
+// =============================================================================
+
+mount core.collections.list.List;
+mount core.database.sqlite.native.encryption.kdf.{
+    KdfCapability, KdfError, KdfParams, KeyDerivation,
+    Pbkdf2Sha256, RawKey, ScryptSimple,
+    kdf_capability_by_name, params_default, pbkdf2_sha256, raw_key,
+    scrypt_simple, supported_kdf_names,
+};
+
+fn make_bytes(len: Int, seed: Int) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(len);
+    let mut i: Int = 0;
+    while i < len {
+        out.push(((seed + i) % 256) as Byte);
+        i = i + 1;
+    }
+    out
+}
+
+@test
+fn test_supported_kdf_capabilities_explicit() {
+    let raw = raw_key();
+    let pbkdf2 = pbkdf2_sha256();
+    let scrypt = scrypt_simple();
+
+    assert_eq(raw.name(), "raw");
+    assert(raw.is_supported());
+    assert_eq(raw.capability(), KdfCapability.Supported);
+
+    assert_eq(pbkdf2.name(), "pbkdf2-sha256");
+    assert(pbkdf2.is_supported());
+    assert_eq(pbkdf2.capability(), KdfCapability.Supported);
+
+    assert_eq(scrypt.name(), "scrypt");
+    assert(!scrypt.is_supported());
+    assert(scrypt.capability() is KdfCapability.Unsupported(_));
+
+    let names = supported_kdf_names();
+    assert_eq(names.len(), 2);
+    assert_eq(names[0], "raw");
+    assert_eq(names[1], "pbkdf2-sha256");
+
+    assert_eq(kdf_capability_by_name(&"raw"), KdfCapability.Supported);
+    assert_eq(kdf_capability_by_name(&"pbkdf2-sha256"), KdfCapability.Supported);
+    assert(kdf_capability_by_name(&"scrypt") is KdfCapability.Unsupported(_));
+    assert(kdf_capability_by_name(&"unknown-kdf") is KdfCapability.Unsupported(_));
+}
+
+@test
+fn test_raw_key_supported_and_length_validation() {
+    let raw = raw_key();
+    let secret = make_bytes(32, 7);
+    let params = params_default().with_key_len(32);
+
+    let derived = match raw.derive(&secret, &params) {
+        Result.Ok(bytes) => bytes,
+        Result.Err(_) => panic("RawKey should derive matching 32-byte key"),
+    };
+    assert_eq(derived.len(), 32);
+    assert_eq(derived[0], 7 as Byte);
+    assert_eq(derived[31], 38 as Byte);
+
+    let short_secret = make_bytes(16, 1);
+    match raw.derive(&short_secret, &params) {
+        Result.Err(KdfError.KeBadParams(_)) => (),
+        _ => panic("RawKey must reject mismatched length with KeBadParams"),
+    }
+}
+
+@test
+fn test_pbkdf2_sha256_derives_deterministically_and_validates_params() {
+    let kdf = pbkdf2_sha256();
+    let secret = make_bytes(12, 65);
+    let salt_a = make_bytes(16, 10);
+    let salt_b = make_bytes(16, 99);
+
+    let params_a = params_default().with_salt(salt_a).with_cost(1000).with_key_len(32);
+    let params_b = params_default().with_salt(salt_b).with_cost(1000).with_key_len(32);
+    assert_eq(params_a.cost(), 1000);
+    assert_eq(params_a.key_len(), 32);
+    assert_eq(params_a.salt().len(), 16);
+
+    let key1 = match kdf.derive(&secret, &params_a) {
+        Result.Ok(bytes) => bytes,
+        Result.Err(_) => panic("Pbkdf2Sha256 should succeed for cost=1000, key_len=32"),
+    };
+    let key2 = match kdf.derive(&secret, &params_a) {
+        Result.Ok(bytes) => bytes,
+        Result.Err(_) => panic("Pbkdf2Sha256 repeat derivation should succeed"),
+    };
+    let key_diff_salt = match kdf.derive(&secret, &params_b) {
+        Result.Ok(bytes) => bytes,
+        Result.Err(_) => panic("Pbkdf2Sha256 with distinct salt should succeed"),
+    };
+
+    assert_eq(key1.len(), 32);
+    assert_eq(key1, key2);
+    assert(key1 != key_diff_salt);
+
+    let weak_cost = params_default().with_cost(999).with_key_len(32);
+    match kdf.derive(&secret, &weak_cost) {
+        Result.Err(KdfError.KeBadParams(_)) => (),
+        _ => panic("Pbkdf2Sha256 must reject cost < 1000"),
+    }
+
+    let zero_len = params_default().with_cost(1000).with_key_len(0);
+    match kdf.derive(&secret, &zero_len) {
+        Result.Err(KdfError.KeBadParams(_)) => (),
+        _ => panic("Pbkdf2Sha256 must reject key_len <= 0"),
+    }
+}
+
+@test
+fn test_scrypt_simple_rejects_without_silent_fallback() {
+    let scrypt = scrypt_simple();
+    let secret = make_bytes(16, 42);
+    let valid_params = params_default()
+        .with_salt(make_bytes(16, 3))
+        .with_cost(16384)
+        .with_key_len(32);
+
+    // Valid scrypt parameters must report KeUnsupported, never silently fall back to PBKDF2.
+    match scrypt.derive(&secret, &valid_params) {
+        Result.Err(KdfError.KeUnsupported(_)) => (),
+        Result.Ok(_) => panic("ScryptSimple must not silently fall back to another algorithm"),
+        Result.Err(_) => panic("ScryptSimple must return KeUnsupported for valid inputs"),
+    }
+
+    // Invalid parameters are still rejected as KeBadParams before capability error.
+    let small_n = params_default().with_cost(8).with_key_len(32);
+    match scrypt.derive(&secret, &small_n) {
+        Result.Err(KdfError.KeBadParams(_)) => (),
+        _ => panic("ScryptSimple must reject cost < 16 with KeBadParams"),
+    }
+
+    let zero_len = params_default().with_cost(16384).with_key_len(0);
+    match scrypt.derive(&secret, &zero_len) {
+        Result.Err(KdfError.KeBadParams(_)) => (),
+        _ => panic("ScryptSimple must reject key_len <= 0 with KeBadParams"),
+    }
+}
+
+fn main() {}
