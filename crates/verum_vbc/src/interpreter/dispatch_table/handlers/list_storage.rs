@@ -278,19 +278,19 @@ pub(super) fn project_element(
 }
 
 /// An initialized native List prefix with the element destructor from its source declaration.
-pub(super) struct OwnedElements<'heap> {
+pub(super) struct OwnedElements<'heap, 'plan> {
     _heap: std::marker::PhantomData<&'heap heap::Heap>,
     storage: Storage,
     owner: *mut Value,
     len: usize,
-    pub(super) element: crate::drop_plan::DropPlan,
+    pub(super) element: std::borrow::Cow<'plan, crate::drop_plan::DropPlan>,
 }
 
-impl<'heap> OwnedElements<'heap> {
+impl<'heap, 'plan> OwnedElements<'heap, 'plan> {
     pub(super) fn resolve(
         state: &'heap InterpreterState,
         value: Value,
-        plan: &crate::drop_plan::DropPlan,
+        plan: &'plan crate::drop_plan::DropPlan,
     ) -> InterpreterResult<Option<Self>> {
         use crate::{
             drop_plan,
@@ -348,11 +348,11 @@ impl<'heap> OwnedElements<'heap> {
                         "fixed array extent mismatch during destruction: expected {expected} elements, found {len}"
                     )));
                 }
-                (**element).clone()
+                std::borrow::Cow::Borrowed(&**element)
             }
-            _ => drop_plan::build(&state.module, element).map_err(invalid)?,
+            _ => std::borrow::Cow::Owned(drop_plan::build(&state.module, element).map_err(invalid)?),
         };
-        if !matches!(element, drop_plan::DropPlan::Ignore) && storage.encoding != TypeId::LIST {
+        if !matches!(&*element, drop_plan::DropPlan::Ignore) && storage.encoding != TypeId::LIST {
             return Err(invalid("owned sequence elements require managed value slots"));
         }
         Ok(Some(Self {
@@ -364,26 +364,30 @@ impl<'heap> OwnedElements<'heap> {
         }))
     }
 
-    pub(super) fn values(&self) -> impl DoubleEndedIterator<Item = Value> + '_ {
+    // The checked allocation is owned by the borrowed heap, not this
+    // descriptor. The iterator keeps the heap loan even if the caller moves
+    // the element plan out of the descriptor before walking the prefix.
+    pub(super) fn values(&self) -> impl DoubleEndedIterator<Item = Value> + 'heap + use<'heap> {
         // A packed Byte or a trivial element has no component destructor.
-        let count = if matches!(self.element, crate::drop_plan::DropPlan::Ignore) {
+        let count = if matches!(&*self.element, crate::drop_plan::DropPlan::Ignore) {
             0
         } else {
             self.len
         };
+        let data = self.storage.data;
         (0..count).map(move |i| {
             // SAFETY: a nontrivial element requires a Value slot; the entire prefix was checked.
-            unsafe { self.storage.data.cast::<Value>().add(i).read_unaligned() }
+            unsafe { data.cast::<Value>().add(i).read_unaligned() }
         })
     }
 }
 
 /// Detach before invoking user Drop. Reverse order matches List.clear's pop loop.
-pub(super) fn take_owned_elements(
+pub(super) fn take_owned_elements<'plan>(
     state: &mut InterpreterState,
     value: Value,
-    plan: &crate::drop_plan::DropPlan,
-) -> InterpreterResult<Option<(crate::drop_plan::DropPlan, Vec<Value>)>> {
+    plan: &'plan crate::drop_plan::DropPlan,
+) -> InterpreterResult<Option<(std::borrow::Cow<'plan, crate::drop_plan::DropPlan>, verum_common::List<Value>)>> {
     if matches!(plan, crate::drop_plan::DropPlan::Glue { .. }) {
         return Ok(None);
     }

@@ -1571,8 +1571,25 @@ fn empty_drop(value: Value, plan: &crate::drop_plan::DropPlan) -> bool {
     value.is_unit() || matches!(plan, crate::drop_plan::DropPlan::Ignore)
 }
 
-fn typed_drop_fields<'a>(state: &InterpreterState, value: Value, plan: &'a crate::drop_plan::DropPlan)
-    -> InterpreterResult<Option<(*mut Value, &'a [crate::drop_plan::DropPlan])>>
+use crate::drop_plan::DropPlan as CleanupPlan;
+
+/// Keep the declaration index selected while validating the tag. Tags need
+/// not be contiguous and empty alternatives have no unique slice address.
+fn drop_variant(variants: &[(u32, verum_common::List<CleanupPlan>)], tag: u32)
+    -> InterpreterResult<usize>
+{
+    variants.iter().position(|(declared, _)| *declared == tag)
+        .ok_or_else(|| InterpreterError::Panic { message: "typed destruction sum tag is not declared".into() })
+}
+
+struct DropFields {
+    payload: *mut Value,
+    variant: usize,
+    count: usize,
+}
+
+fn typed_drop_fields(state: &InterpreterState, value: Value, plan: &CleanupPlan)
+    -> InterpreterResult<Option<DropFields>>
 {
     use crate::drop_plan::DropPlan;
     if empty_drop(value, plan) { return Ok(None); }
@@ -1629,27 +1646,90 @@ fn typed_drop_fields<'a>(state: &InterpreterState, value: Value, plan: &'a crate
         return Ok(None);
     }
     let mut offset = heap::OBJECT_HEADER_SIZE;
-    let fields = if let Some(variants) = variants {
+    let (variant, count) = if let Some(variants) = variants {
         if header.size < 8 { return Err(InterpreterError::Panic { message: "typed destruction sum is truncated".into() }); }
         let tag = unsafe { heap::variant_tag(pointer.cast()) };
         offset += 8;
-        variants.iter().find(|(declared, _)| *declared == tag).map(|(_, fields)| fields.as_slice())
-            .ok_or_else(|| InterpreterError::Panic { message: "typed destruction sum tag is not declared".into() })?
-    } else if let Some(fields) = record { fields } else { return Ok(None); };
+        let variant = drop_variant(variants.as_slice(), tag)?;
+        (variant, variants[variant].1.len())
+    } else if let Some(fields) = record { (0, fields.len()) } else { return Ok(None); };
     let slots = if matches!(plan, DropPlan::Record { .. }) && owner != TypeId::TUPLE {
-        fields.len().max(1)
-    } else { fields.len() };
+        count.max(1)
+    } else { count };
     if header.size as usize != offset - heap::OBJECT_HEADER_SIZE + slots * std::mem::size_of::<Value>() {
         return Err(InterpreterError::Panic { message: "typed destruction payload extent does not match its declaration".into() });
     }
-    Ok(Some((unsafe { pointer.cast::<u8>().add(offset).cast() }, fields)))
+    // SAFETY: the checked owner covers the declared payload, including the tag if present.
+    let payload = unsafe { pointer.cast::<u8>().add(offset).cast() };
+    Ok(Some(DropFields { payload, variant, count }))
 }
+
+/// Keep the declaration borrowed across both walks. A plan recovered from a
+/// runtime container or closure instead belongs to its queued work. Only these
+/// plans need shared ownership. Their paths index immutable declaration data,
+/// never live payloads (a destructor can mutate or retire the latter).
+#[derive(Clone)]
+enum WorkPlan<'a> {
+    Borrowed(&'a CleanupPlan),
+    Generated(verum_common::Shared<CleanupPlan>, smallvec::SmallVec<[(usize, usize); 1]>),
+}
+
+impl<'a> WorkPlan<'a> {
+    fn generated(plan: CleanupPlan) -> Self {
+        match plan {
+            CleanupPlan::Ignore => Self::Borrowed(&CleanupPlan::Ignore),
+            CleanupPlan::Text => Self::Borrowed(&CleanupPlan::Text),
+            CleanupPlan::TensorStorage => Self::Borrowed(&CleanupPlan::TensorStorage),
+            _ => Self::Generated(verum_common::Shared::new(plan), Default::default()),
+        }
+    }
+
+    fn plan(&self) -> &CleanupPlan {
+        match self {
+            Self::Borrowed(plan) => plan,
+            Self::Generated(root, path) => path.iter().fold(&**root, |plan, &(variant, index)| {
+                Self::at(plan, variant, index)
+            }),
+        }
+    }
+
+    fn at(plan: &CleanupPlan, variant: usize, index: usize) -> &CleanupPlan {
+        match plan {
+            CleanupPlan::SequenceStorage { element, .. } => element,
+            CleanupPlan::Record { fields, .. } => &fields[index],
+            CleanupPlan::Sum { variants, .. } => &variants[variant].1[index],
+            _ => unreachable!("only a checked composite has payload fields"),
+        }
+    }
+
+    // A borrowed sequence element is the one in the current declaration.
+    // A List resolved from concrete type arguments owns its newly built plan.
+    fn element(&self, element: std::borrow::Cow<'_, CleanupPlan>) -> Self {
+        match element {
+            std::borrow::Cow::Borrowed(_) => self.child(0, 0),
+            std::borrow::Cow::Owned(plan) => Self::generated(plan),
+        }
+    }
+
+    fn child(&self, variant: usize, index: usize) -> Self {
+        match self {
+            Self::Borrowed(plan) => Self::Borrowed(Self::at(plan, variant, index)),
+            Self::Generated(root, path) => {
+                let mut next = path.clone();
+                next.push((variant, index));
+                Self::Generated(root.clone(), next)
+            }
+        }
+    }
+}
+
+type DropStack<'a> = smallvec::SmallVec<[DropWork<'a>; 2]>;
 
 /// Runtime ownership graphs can be deeper than their finite declaration plans.
 /// Both phases traverse them with a bounded work list on the ordinary stack.
-enum DropWork {
-    Value(Value, crate::drop_plan::DropPlan),
-    Field { owner: Value, generation: u32, offset: usize, plan: crate::drop_plan::DropPlan },
+enum DropWork<'a> {
+    Value(Value, WorkPlan<'a>),
+    Field { owner: Value, generation: u32, offset: usize, plan: WorkPlan<'a> },
     Free { owner: Value, generation: u32 },
 }
 
@@ -1682,7 +1762,7 @@ fn release_drop_owner(state: &mut InterpreterState, owner: Value, generation: u3
     Ok(())
 }
 
-fn push_drop_work(work: &mut verum_common::List<DropWork>, item: DropWork, budget: &mut usize)
+fn push_drop_work<'a>(work: &mut DropStack<'a>, item: DropWork<'a>, budget: &mut usize)
     -> InterpreterResult<()>
 {
     *budget = budget.checked_sub(1).ok_or_else(|| InterpreterError::InvalidOperand {
@@ -1717,35 +1797,38 @@ pub(super) fn validate_typed_drop(state: &InterpreterState, value: Value, plan: 
     -> InterpreterResult<()>
 {
     use crate::drop_plan::DropPlan;
-    let mut work = verum_common::List::new();
+    let mut work = DropStack::new();
     let mut budget = state.config.typed_copy_limits.max_work;
+    push_drop_work(&mut work, DropWork::Value(value, WorkPlan::Borrowed(plan)), &mut budget)?;
+    // Charge even a no-op root before taking this exit.
+    if empty_drop(value, plan) { return Ok(()); }
     let mut cells = verum_common::Set::new();
     let mut callables = verum_common::Set::new();
-    push_drop_work(&mut work, DropWork::Value(value, plan.clone()), &mut budget)?;
-    while let Some(DropWork::Value(value, plan)) = work.pop() {
-        if empty_drop(value, &plan) { continue; }
-        if let DropPlan::Callable { signature } = &plan {
+    while let Some(DropWork::Value(value, binding)) = work.pop() {
+        let plan = binding.plan();
+        if empty_drop(value, plan) { continue; }
+        if let DropPlan::Callable { signature } = plan {
             if let Some(owner) = state.heap.validate_callable(&state.module, value, signature)? {
                 // Multiple handles share one environment. Its capture storage
                 // is checked once; execution releases each handle separately.
                 if callables.insert(owner) {
                     for (value, plan) in callable_drop_values(state, owner)?.into_iter().rev() {
-                        push_drop_work(&mut work, DropWork::Value(value, plan), &mut budget)?;
+                        push_drop_work(&mut work, DropWork::Value(value, WorkPlan::generated(plan)), &mut budget)?;
                     }
                 }
             }
             continue;
         }
-        if let Some((payload, element)) = super::wrapper_runtime::cell_drop_payload(state, value, &plan)? {
+        if let Some((payload, element)) = super::wrapper_runtime::cell_drop_payload(state, value, plan)? {
             if !cells.insert(value.as_ptr::<Value>() as usize) {
                 return Err(InterpreterError::InvalidOperand {
                     message: "two exclusive owners refer to one Heap cell".into(),
                 });
             }
-            push_drop_work(&mut work, DropWork::Value(payload, element), &mut budget)?;
+            push_drop_work(&mut work, DropWork::Value(payload, WorkPlan::generated(element)), &mut budget)?;
             continue;
         }
-        if let Some(list) = super::list_storage::OwnedElements::resolve(state, value, &plan)? {
+        if let Some(list) = super::list_storage::OwnedElements::resolve(state, value, plan)? {
             if !cells.insert(value.as_ptr::<Value>() as usize) {
                 return Err(InterpreterError::InvalidOperand {
                     message: "two exclusive owners refer to one List storage allocation".into(),
@@ -1755,14 +1838,17 @@ pub(super) fn validate_typed_drop(state: &InterpreterState, value: Value, plan: 
             budget = budget.checked_sub(1).ok_or_else(|| InterpreterError::InvalidOperand {
                 message: "typed destruction exceeds its runtime work budget".into(),
             })?;
-            for value in list.values() {
-                push_drop_work(&mut work, DropWork::Value(value, list.element.clone()), &mut budget)?;
+            let values = list.values();
+            let element = binding.element(list.element);
+            for value in values {
+                push_drop_work(&mut work, DropWork::Value(value, element.clone()), &mut budget)?;
             }
             continue;
         }
-        if let Some(entry) = super::flat_map::entry_plans(state, value, &plan)? {
+        if let Some(entry) = super::flat_map::entry_plans(state, value, plan)? {
             let table = super::flat_map::FlatMap::checked(state, value)?;
             let mut occupied = 0;
+            let entry = entry.map(WorkPlan::generated);
             for pair in table.occupied() {
                 for (element, declared) in pair.into_iter().zip(entry.iter()) {
                     push_drop_work(&mut work, DropWork::Value(element, declared.clone()), &mut budget)?;
@@ -1774,16 +1860,16 @@ pub(super) fn validate_typed_drop(state: &InterpreterState, value: Value, plan: 
             }
             continue;
         }
-        if let Some((payload, fields)) = typed_drop_fields(state, value, &plan)? {
+        if let Some(DropFields { payload, variant, count }) = typed_drop_fields(state, value, plan)? {
             // Execution needs one final owner-release work item in addition to
             // its field visits. Refuse the same budget before consuming input.
             budget = budget.checked_sub(1).ok_or_else(|| InterpreterError::InvalidOperand {
                 message: "typed destruction exceeds its runtime work budget".into(),
             })?;
-            for (index, field) in fields.iter().enumerate().rev() {
+            for index in (0..count).rev() {
                 // SAFETY: typed_drop_fields checked the complete declared extent.
                 let component = unsafe { payload.add(index).read() };
-                push_drop_work(&mut work, DropWork::Value(component, field.clone()), &mut budget)?;
+                push_drop_work(&mut work, DropWork::Value(component, binding.child(variant, index)), &mut budget)?;
             }
         }
     }
@@ -1846,12 +1932,12 @@ fn execute_drop_plan(
     unwinding: bool,
 ) -> InterpreterResult<Option<DropFailure>> {
     use crate::drop_plan::DropPlan;
-    let mut work = verum_common::List::new();
+    let mut work = DropStack::new();
     let mut budget = state.config.typed_copy_limits.max_work;
     let mut first_failure: Option<DropFailure> = None;
-    push_drop_work(&mut work, DropWork::Value(value, plan.clone()), &mut budget)?;
+    push_drop_work(&mut work, DropWork::Value(value, WorkPlan::Borrowed(plan)), &mut budget)?;
     while let Some(item) = work.pop() {
-        let (value, plan) = match item {
+        let (value, binding) = match item {
             DropWork::Value(value, plan) => (value, plan),
             DropWork::Field { owner, generation, offset, plan } => {
                 let pointer = live_drop_owner(state, owner, generation)?;
@@ -1874,7 +1960,8 @@ fn execute_drop_plan(
                 continue;
             }
         };
-        if empty_drop(value, &plan) { continue; }
+        let plan = binding.plan();
+        if empty_drop(value, plan) { continue; }
         if matches!(plan, DropPlan::TensorStorage) {
             let owner = state.heap.tensor_owner(value)?;
             // SAFETY: this slot transfers the validated tensor lease to its destructor.
@@ -1887,12 +1974,12 @@ fn execute_drop_plan(
             }
             continue;
         }
-        if let DropPlan::Callable { signature } = &plan {
+        if let DropPlan::Callable { signature } = plan {
             if let Some(owner) = state.heap.validate_callable(&state.module, value, signature)? {
                 if state.heap.callable_is_last_owner(owner)? {
                     let fields = callable_drop_values(state, owner)?;
                     for (value, plan) in fields.into_iter().rev() {
-                        push_drop_work(&mut work, DropWork::Value(value, plan), &mut budget)?;
+                        push_drop_work(&mut work, DropWork::Value(value, WorkPlan::generated(plan)), &mut budget)?;
                     }
                 }
                 // Captured owners have been transferred to the explicit work
@@ -1901,24 +1988,26 @@ fn execute_drop_plan(
             }
             continue;
         }
-        if let Some((payload, element)) = super::wrapper_runtime::cell_drop_payload(state, value, &plan)? {
+        if let Some((payload, element)) = super::wrapper_runtime::cell_drop_payload(state, value, plan)? {
             // Retire all borrows before invoking the payload's destructor.
             super::ffi_extended::cbgr_user_deallocate(state, value.as_ptr::<Value>() as i64);
-            push_drop_work(&mut work, DropWork::Value(payload, element), &mut budget)?;
+            push_drop_work(&mut work, DropWork::Value(payload, WorkPlan::generated(element)), &mut budget)?;
             continue;
         }
-        if let Some((plan, elements)) = super::list_storage::take_owned_elements(state, value, &plan)? {
+        if let Some((plan, elements)) = super::list_storage::take_owned_elements(state, value, plan)? {
             // SAFETY: take_owned_elements validated the owner and detached its initialized prefix.
             let generation = unsafe { (*value.as_ptr::<heap::ObjectHeader>()).generation };
             push_drop_work(&mut work, DropWork::Free { owner: value, generation }, &mut budget)?;
+            let plan = binding.element(plan);
             for value in elements.into_iter().rev() {
                 push_drop_work(&mut work, DropWork::Value(value, plan.clone()), &mut budget)?;
             }
             continue;
         }
-        if let Some(entry) = super::flat_map::entry_plans(state, value, &plan)? {
+        if let Some(entry) = super::flat_map::entry_plans(state, value, plan)? {
             let retain = entry.iter().any(|plan| !matches!(plan, DropPlan::Ignore));
             let entries = super::flat_map::take_entries(state, value, retain)?;
+            let entry = entry.map(WorkPlan::generated);
             for pair in entries.into_iter().rev() {
                 for (element, declared) in pair.into_iter().zip(entry.iter()).rev() {
                     push_drop_work(&mut work, DropWork::Value(element, declared.clone()), &mut budget)?;
@@ -1926,8 +2015,8 @@ fn execute_drop_plan(
             }
             continue;
         }
-        if let DropPlan::Glue { owner, function, type_args, .. } = &plan {
-            typed_drop_fields(state, value, &plan)?;
+        if let DropPlan::Glue { owner, function, type_args, .. } = plan {
+            typed_drop_fields(state, value, plan)?;
             // SAFETY: the declared receiver and its complete extent were validated above.
             let generation = unsafe { (*value.as_ptr::<heap::ObjectHeader>()).generation };
             let result = super::super::call_function_sync_preserving_throw(
@@ -1968,22 +2057,27 @@ fn execute_drop_plan(
                     ));
                 }
             }
-        } else if let Some((payload, fields)) = typed_drop_fields(state, value, &plan)? {
+        } else if let Some(DropFields { payload, variant, count }) = typed_drop_fields(state, value, plan)? {
             let pointer = value.as_ptr::<heap::ObjectHeader>();
             // SAFETY: typed_drop_fields established this complete live owner.
             let generation = unsafe { (*pointer).generation };
             let offset = payload as usize - pointer as usize - heap::OBJECT_HEADER_SIZE;
             push_drop_work(&mut work, DropWork::Free { owner: value, generation }, &mut budget)?;
-            for (index, field) in fields.iter().enumerate().rev() {
+            for index in (0..count).rev() {
                 // Move a field only when its own destructor starts. Earlier
                 // fields may still observe later siblings through live borrows.
                 push_drop_work(&mut work, DropWork::Field { owner: value, generation,
-                    offset: offset + index * std::mem::size_of::<Value>(), plan: field.clone() }, &mut budget)?;
+                    offset: offset + index * std::mem::size_of::<Value>(), plan: binding.child(variant, index) }, &mut budget)?;
             }
         }
     }
     Ok(first_failure)
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/interpreter/drop_work.rs"]
+mod drop_work;
+
 /// DropRef (0x77) - Drop a value/reference.
 ///
 /// If the value has a user-defined Drop implementation, calls the drop method first.
