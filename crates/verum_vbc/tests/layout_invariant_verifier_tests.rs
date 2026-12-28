@@ -25,7 +25,6 @@ fn make_type_with_variants(name_idx: u32, variants: Vec<VariantDescriptor>) -> T
 }
 
 fn unit_variant(tag: u32, name_idx: u32) -> VariantDescriptor {
-    method_dispatch: None,
     VariantDescriptor {
         method_dispatch: None,
         name: StringId(name_idx),
@@ -38,7 +37,6 @@ fn unit_variant(tag: u32, name_idx: u32) -> VariantDescriptor {
 }
 
 fn tuple_variant(tag: u32, name_idx: u32, arity: u8) -> VariantDescriptor {
-    method_dispatch: None,
     VariantDescriptor {
         method_dispatch: None,
         name: StringId(name_idx),
@@ -51,7 +49,6 @@ fn tuple_variant(tag: u32, name_idx: u32, arity: u8) -> VariantDescriptor {
 }
 
 fn record_variant(tag: u32, name_idx: u32, fields: Vec<FieldDescriptor>) -> VariantDescriptor {
-    method_dispatch: None,
     VariantDescriptor {
         method_dispatch: None,
         name: StringId(name_idx),
