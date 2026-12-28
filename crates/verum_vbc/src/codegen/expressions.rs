@@ -24217,7 +24217,13 @@ impl VbcCodegen {
 
             PatternKind::Record { path, fields, .. } => {
                 let type_name = path.to_string();
-                let is_variant = self.pattern_variant_tag(&type_name).is_some();
+                // A declared nominal record takes precedence over bare variant
+                // lookup, including constructors on the surrounding method's Self.
+                let record = declaration.and_then(|ty| ty.base_type_id()).filter(|&id| {
+                    self.type_by_id(id).is_some_and(|owner| owner.kind == crate::types::TypeKind::Record)
+                        && self.nominal_type_id(&type_name) == Some(id)
+                });
+                let is_variant = record.is_none() && self.pattern_variant_tag(&type_name).is_some();
 
                 // Look up payload types for type registration (mirrors VariantPatternData::Record)
                 let payload_types: Option<Vec<String>> = if is_variant {
@@ -24262,13 +24268,21 @@ impl VbcCodegen {
 
                 for field in fields.iter() {
                     let field_name = field.name.name.to_string();
+                    let field_idx = if let Some(id) = record {
+                        self.type_by_id(id)
+                            .and_then(|owner| self.record_pattern_ordinal(owner, &field_name))
+                            .and_then(|index| u32::try_from(index).ok())
+                            .ok_or_else(|| CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                                format!("unknown record field {type_name}.{field_name}").into()), pattern.span))?
+                    } else {
+                        self.resolve_field_index(Some(&field_key), &field_name)
+                    };
                     let field_reg = self.ctx.alloc_temp();
 
                     let needs_ref = mode.is_borrowed()
                         || field.pattern.as_ref().is_some_and(Self::pattern_needs_ref);
                     if is_variant {
                         // Record variant: resolve actual field position from type layout
-                        let field_idx = self.resolve_field_index(Some(&field_key), &field_name);
                         self.ctx.emit(if needs_ref {
                             Instruction::GetVariantDataRef {
                                 dst: field_reg,
@@ -24284,7 +24298,6 @@ impl VbcCodegen {
                         });
                     } else {
                         // Plain record: extract field by type-specific position
-                        let field_idx = self.resolve_field_index(Some(&field_key), &field_name);
                         if needs_ref {
                             self.emit_field_reference(field_reg, scrutinee, field_idx);
                         } else {
@@ -24299,7 +24312,6 @@ impl VbcCodegen {
                     // Determine field type for type registration
                     let field_type_name: Option<String> = if is_variant {
                         // Variant record: resolve by field name from type layout
-                        let field_idx = self.resolve_field_index(Some(&field_key), &field_name);
                         payload_types
                             .as_ref()
                             .and_then(|types| types.get(field_idx as usize).cloned())
@@ -24314,8 +24326,9 @@ impl VbcCodegen {
                         field_type_name.clone(),
                     );
                     let field_declaration = if is_variant {
-                        let field_idx = self.resolve_field_index(Some(&field_key), &field_name);
                         self.pattern_variant_payload_declaration(declaration, &type_name, field_idx)?
+                    } else if record.is_some() {
+                        declaration.and_then(|ty| self.declared_field_at(ty, field_idx as usize))
                     } else {
                         declaration.and_then(|ty| self.projected_field_declaration(ty.clone(), &field_name))
                     };

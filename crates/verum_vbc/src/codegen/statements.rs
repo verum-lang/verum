@@ -500,6 +500,67 @@ impl VbcCodegen {
         Some((root, steps))
     }
 
+    /// A record pattern must read and detach the same physical slot, even
+    /// when an unrelated constructor in scope has the record's name.
+    pub(super) fn record_pattern_ordinal(
+        &self, owner: &crate::types::TypeDescriptor, name: &str,
+    ) -> Option<usize> {
+        owner.fields.iter().position(|member|
+            self.ctx.strings.get(member.name.0 as usize).is_some_and(|field| field == name))
+    }
+
+    /// A by-value call result has its own storage even when its fields are
+    /// copyable, or a caller witness will decide whether a field may be copied.
+    /// Do not infer ownership from a pattern annotation or the shape of a
+    /// register. Require the producer's exact record and its lexical binders.
+    fn owns_record_call(
+        &self,
+        pattern: &verum_ast::Pattern,
+        value: &verum_ast::Expr,
+        declaration: &crate::types::TypeRef,
+        inferred: Option<&crate::types::TypeRef>,
+    ) -> bool {
+        use crate::types::TypeRef;
+        use verum_ast::{ExprKind, PatternKind};
+        let PatternKind::Record { path, fields, .. } = &pattern.kind else { return false };
+        let mut result = Self::normalized_place(value);
+        while let ExprKind::Block(block) | ExprKind::Unsafe(block) = &result.kind {
+            let Some(tail) = block.expr.as_deref().filter(|_| block.stmts.is_empty()) else {
+                return false;
+            };
+            result = Self::normalized_place(tail);
+        }
+        let (id, arity) = match declaration {
+            TypeRef::Concrete(id) => (*id, 0),
+            TypeRef::Instantiated { base, args } => (*base, args.len()),
+            _ => return false,
+        };
+        if !matches!(result.kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. })
+            || inferred != Some(declaration)
+            || !self.declared_type_in_scope(declaration)
+            || self.nominal_type_id(&path.to_string()) != Some(id)
+            || id.is_builtin() || id.is_semantic_type()
+            || self.declared_runtime_carrier(id).is_some()
+            || !self.can_extract_record_field(declaration)
+        {
+            return false;
+        }
+        let Some(owner) = self.type_by_id(id) else { return false };
+        // Skipped fields stay with the subject. Their full declarations
+        // matter just as much as the types of the extracted bindings.
+        if owner.type_params.len() != arity || !(0..owner.fields.len()).all(|ordinal| {
+            self.declared_field_at(declaration, ordinal).is_some_and(|ty| self.declared_type_in_scope(&ty))
+        }) {
+            return false;
+        }
+        let mut selected = verum_common::Set::new();
+        fields.iter().all(|field| {
+            selected.insert(field.name.as_str())
+                && matches!(field.pattern.as_ref().map(|p| &p.kind),
+                    None | Some(PatternKind::Wildcard | PatternKind::Ident { by_ref: false, subpattern: None, .. }))
+        })
+    }
+
     /// Compute the field paths before emitting mutations. Each frame borrows one
     /// record pattern in the AST, so nesting adds work to this list, not the stack.
     fn owned_record_pattern(
@@ -508,17 +569,23 @@ impl VbcCodegen {
         value: &verum_ast::Expr,
         reg: Reg,
         declaration: &crate::types::TypeRef,
+        inferred: Option<&crate::types::TypeRef>,
     ) -> Option<(Reg, verum_common::List<RecordFieldTransfer>)> {
         use crate::types::{TypeKind, TypeRef};
         use verum_ast::PatternKind;
         use verum_common::{List, ResourceDiscipline};
 
         let PatternKind::Record { fields, .. } = &pattern.kind else { return None };
-        if !matches!(self.value_resource_discipline(declaration), ResourceDiscipline::Affine | ResourceDiscipline::Linear) {
+        let temporary = self.observation_owns_temporary(value, reg);
+        let restricted = matches!(self.value_resource_discipline(declaration),
+            ResourceDiscipline::Affine | ResourceDiscipline::Linear);
+        if temporary {
+            if !restricted && !self.owns_record_call(pattern, value, declaration, inferred) {
+                return None;
+            }
+        } else if !restricted || !self.consumes_named_place(value, reg) {
             return None;
         }
-        let temporary = self.observation_owns_temporary(value, reg);
-        if !temporary && !self.consumes_named_place(value, reg) { return None }
 
         let record_layout = |ty: &TypeRef| {
             if matches!(ty, TypeRef::Reference { .. }) { return None }
@@ -545,8 +612,7 @@ impl VbcCodegen {
             if matches!(binding, Some(PatternKind::Wildcard | PatternKind::Ident { by_ref: true, subpattern: None, .. })) {
                 continue;
             }
-            let ordinal = owner.fields.iter().position(|member|
-                self.ctx.strings.get(member.name.0 as usize).is_some_and(|name| name == field.name.as_str()))?;
+            let ordinal = self.record_pattern_ordinal(owner, field.name.as_str())?;
             let field_ty = self.declared_field_at(ty, ordinal)?;
             let slot = u32::try_from(ordinal).ok()?;
             match binding {
@@ -1618,7 +1684,7 @@ impl VbcCodegen {
                 {
                     return Some(tuple);
                 }
-                self.owned_record_pattern(pattern, expr, reg, declaration)
+                self.owned_record_pattern(pattern, expr, reg, declaration, inferred_copy_type.as_ref())
             });
             let generic = value.and_then(|expr| self.generic_named_place(expr, reg));
             let bound = if let Some((owner, _)) = &aggregate {

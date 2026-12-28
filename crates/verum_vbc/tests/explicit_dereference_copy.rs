@@ -1017,3 +1017,79 @@ fn owned_call_results_are_values_and_borrowed_call_results_still_load() {
         73,
     );
 }
+
+// T6650: inspect the actual generic bodies, not just an application which
+// could select the separate VM table representation.
+#[test]
+fn map_decomposition_retires_the_old_slot_with_both_witnesses() {
+    let images = resource_images(r#"
+fn probe() -> Int {
+    let mut items: Map<Int, Int> = Map.new();
+    items.insert(1, 7);
+    let prior = match items.insert(1, 9) { Maybe.Some(value) => value, Maybe.None => 0 };
+    let current = match items.get(1) { Maybe.Some(value) => value, Maybe.None => 0 };
+    prior * 10 + current
+}
+"#);
+    for (route, m) in images {
+        let method = |name: &str| {
+            let id = m.find_function_by_name(&format!("core.collections.map.Map.{name}"))
+                .unwrap_or_else(|| panic!("{route}: missing Map.{name}"));
+            m.get_function(id).unwrap()
+        };
+        let producer = method("take_slot_at");
+        let TypeRef::Instantiated { base, .. } = &producer.return_type else {
+            panic!("{route}: erased Map slot result: {:?}", producer.return_type);
+        };
+        for name in ["insert_internal", "advance_bucket", "swap_in_table"] {
+            let f = method(name);
+            let TypeRef::Reference { inner, .. } = &f.params[0].type_ref else {
+                panic!("{route} {name}: missing receiver");
+            };
+            let TypeRef::Instantiated { args, .. } = inner.as_ref() else {
+                panic!("{route} {name}: erased receiver");
+            };
+            assert!(matches!(args.as_slice(), [TypeRef::Generic(k), TypeRef::Generic(v)] if k != v));
+            let slot = TypeRef::Instantiated { base: *base, args: args.clone() };
+            let start = f.bytecode_offset as usize;
+            let ops = decode_instructions(&m.bytecode[start..start + f.bytecode_length as usize]).unwrap();
+            let root = ops.iter().find_map(|op| match op {
+                Instruction::DropTyped { src, type_ref } if type_ref == &slot => Some(*src),
+                _ => None,
+            }).unwrap_or_else(|| panic!("{route} {name}: lost slot cleanup {slot:?}: {ops:?}"));
+            let mut detached = Set::new();
+            for (pc, op) in ops.iter().enumerate() {
+                if let Instruction::SetF { obj, field_idx, value } = op && *obj == root {
+                    assert!(ops[..pc].iter().any(|op| matches!(op,
+                        Instruction::LoadUnit { dst } if dst == value)));
+                    assert!(detached.insert(*field_idx), "{route} {name}: double transfer");
+                }
+            }
+            assert_eq!(detached, [0, 1].into_iter().collect(), "{route} {name}: {ops:?}");
+        }
+        #[cfg(feature = "heap_census")]
+        let (slot, take) = (*base, producer.id);
+        let probe = m.find_function_by_name("explicit_copy.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(m.into()).expect("validated map client");
+        vm.run_global_ctors().expect("module initialization");
+        let actual = vm.execute_function(probe).expect("replace an existing key");
+        assert!(actual.is_int() && actual.as_i64() == 79, "{route}: {actual:?}");
+        #[cfg(feature = "heap_census")]
+        {
+            // Retiring the distinct replacement slot in write_vacant is
+            // insufficient: the slot returned by take_slot_at must retire too.
+            let census = vm.state.heap.census();
+            assert!(census.complete, "{route}: incomplete allocation history");
+            let mut issued = 0;
+            for row in &census.traffic {
+                if row.type_id == slot && row.origin.is_some_and(|site| site.function_id == take) {
+                    issued += row.objects;
+                    assert_eq!(row.retired_objects, row.objects, "{route}: {row:?}");
+                    assert_eq!(row.retired_bytes, row.bytes, "{route}: {row:?}");
+                }
+            }
+            assert!(issued > 0, "{route}: replacement bypassed the source Slot producer");
+            assert!(census.rows.iter().all(|row| row.type_id != slot), "{route}: live Slot");
+        }
+    }
+}
