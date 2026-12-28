@@ -1,15 +1,22 @@
 //! Optional, per-heap provenance of published objects. A missed sample
 //! never changes VM allocation, ownership, or the outcome of a dispatch.
-//! The table is indexed by addresses, but no pointer escapes the report.
-use super::{Heap, OBJECT_HEADER_SIZE, Object, TypeId};
+//! Page slots own compact issue records. No pointer escapes the report.
+use super::{Heap, OBJECT_HEADER_SIZE, Object, TypeId, pages::Objects};
 use crate::{FunctionId, interpreter::CallStack};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::Serialize;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::panic::Location;
 use verum_common::{List, Maybe};
 
-const MAX_LIVE: usize = 262_144;
+// At most 48 MiB of occupied issue records; page slack has a separate
+// bound in Objects. Distinct producer, transfer and report keys have their
+// own bounds and are never reserved in proportion to the live population.
+pub(super) const MAX_LIVE: usize = 3 * 1024 * 1024;
+const MAX_GROUPS: usize = 262_144;
 const MAX_SITES: usize = 65_536;
+// Preserve the difference between a dispatch-free transfer and an unknown site.
+const LOST_TRANSFER: NonZeroU16 = NonZeroU16::MAX;
 
 /// Entry to a dispatch, before reading the opcode. PCs are function-relative.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -121,23 +128,37 @@ pub struct HeapCensus {
     pub traffic: List<HeapTrafficRow>,
 }
 
-struct Issue {
-    // Stable until clear: only the live address table removes entries.
-    site: usize,
+// Producer IDs are one-based so an empty slot costs no extra discriminant.
+// Only the mutable identity and two stable IDs are repeated per live object.
+#[derive(Clone, Copy)]
+pub(super) struct Issue {
+    site: NonZeroU32,
     generation: u32,
+    size: u32,
     epoch: u16,
-    bytes: usize,
-    location: &'static Location<'static>,
-    origin: Maybe<HeapOrigin>,
-    reissued: Maybe<HeapOrigin>,
+    transfer: Maybe<NonZeroU16>,
 }
+
+const _: () = assert!(std::mem::size_of::<Maybe<Issue>>() == 16);
 
 impl Issue {
     fn matches(&self, object: &Object) -> bool {
         self.generation == object.generation()
             && self.epoch == object.epoch()
-            && self.bytes == OBJECT_HEADER_SIZE + object.size() as usize
+            && self.size == object.size()
     }
+
+    fn site_index(self) -> usize {
+        self.site.get() as usize - 1
+    }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct Group {
+    site: NonZeroU32,
+    transfer: Maybe<NonZeroU16>,
+    type_id: TypeId,
+    size: u32,
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -152,7 +173,8 @@ pub(super) struct Ledger {
     sites: IndexMap<Producer, HeapTrafficRow>,
     baseline: Totals,
     limit: usize,
-    live: IndexMap<usize, Issue>,
+    transfers: IndexSet<HeapOrigin>,
+    live: usize,
     dropped: u64,
     mismatches: u64,
     reissues: u64,
@@ -164,7 +186,8 @@ impl Default for Ledger {
             sites: IndexMap::new(),
             baseline: Totals::default(),
             limit: MAX_LIVE,
-            live: IndexMap::new(),
+            transfers: IndexSet::new(),
+            live: 0,
             dropped: 0,
             mismatches: 0,
             reissues: 0,
@@ -184,11 +207,12 @@ impl Ledger {
 
     pub(super) fn issue(
         &mut self,
+        objects: &mut Objects,
         object: &Object,
         origin: Maybe<HeapOrigin>,
         location: &'static Location<'static>,
     ) {
-        if self.live.len() >= self.limit || self.live.try_reserve(1).is_err() {
+        if self.live >= self.limit {
             self.dropped = self.dropped.saturating_add(1);
             return;
         }
@@ -198,59 +222,99 @@ impl Ledger {
             file: location.file(),
             line: location.line(),
         };
-        let bytes = OBJECT_HEADER_SIZE + object.size() as usize;
-        let site = if let Some((index, _, row)) = self.sites.get_full_mut(&key) {
-            row.objects += 1;
-            row.bytes += bytes as u64;
-            index
-        } else {
-            if self.sites.len() >= MAX_SITES.min(self.limit) || self.sites.try_reserve(1).is_err() {
-                self.dropped = self.dropped.saturating_add(1);
-                return;
-            }
+        let site = self.sites.get_index_of(&key);
+        if site.is_none()
+            && (self.sites.len() >= MAX_SITES.min(self.limit) || self.sites.try_reserve(1).is_err())
+        {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        let Some(slot) = objects.census_slot(object.as_ptr(), true) else {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        };
+        if slot.is_some() {
+            self.mismatches = self.mismatches.saturating_add(1);
+            return;
+        }
+        let index = site.unwrap_or_else(|| {
             let row = HeapTrafficRow {
                 type_id: key.type_id,
                 file: source_file(key.file),
                 line: key.line,
                 origin,
-                objects: 1,
-                bytes: bytes as u64,
+                objects: 0,
+                bytes: 0,
                 retired_objects: 0,
                 retired_bytes: 0,
             };
             self.sites.insert_full(key, row).0
+        });
+        let (_, row) = self
+            .sites
+            .get_index_mut(index)
+            .expect("append-only producer table");
+        let bytes = OBJECT_HEADER_SIZE as u64 + u64::from(object.size());
+        let (Some(count), Some(total)) = (row.objects.checked_add(1), row.bytes.checked_add(bytes))
+        else {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
         };
-        let issue = Issue {
-            site,
+        row.objects = count;
+        row.bytes = total;
+        *slot = Some(Issue {
+            site: NonZeroU32::new((index + 1) as u32).expect("bounded producer index"),
             generation: object.generation(),
             epoch: object.epoch(),
-            bytes,
-            location,
-            origin,
-            reissued: None,
-        };
-        if self.live.insert(object.as_ptr().addr(), issue).is_some() {
-            self.mismatches = self.mismatches.saturating_add(1);
-        }
+            size: object.size(),
+            transfer: None,
+        });
+        self.live += 1;
     }
 
-    pub(super) fn retire(&mut self, object: &Object) {
-        let Some(issue) = self.live.swap_remove(&object.as_ptr().addr()) else {
+    pub(super) fn retire(&mut self, objects: &mut Objects, object: &Object) {
+        let Some(issue) = objects
+            .census_slot(object.as_ptr(), false)
+            .and_then(Option::take)
+        else {
             if self.dropped == 0 {
                 self.mismatches = self.mismatches.saturating_add(1);
             }
             return;
         };
+        self.live -= 1;
         if !issue.matches(object) {
             self.mismatches = self.mismatches.saturating_add(1);
             return;
         }
         let (_, row) = self
             .sites
-            .get_index_mut(issue.site)
+            .get_index_mut(issue.site_index())
             .expect("append-only producer table");
-        row.retired_objects += 1;
-        row.retired_bytes += issue.bytes as u64;
+        let bytes = OBJECT_HEADER_SIZE as u64 + u64::from(issue.size);
+        let (Some(count), Some(total)) = (
+            row.retired_objects.checked_add(1),
+            row.retired_bytes.checked_add(bytes),
+        ) else {
+            self.mismatches = self.mismatches.saturating_add(1);
+            return;
+        };
+        row.retired_objects = count;
+        row.retired_bytes = total;
+    }
+
+    fn transfer(&mut self, origin: HeapOrigin) -> Maybe<NonZeroU16> {
+        let index = if let Some(i) = self.transfers.get_index_of(&origin) {
+            i
+        } else {
+            if self.transfers.len() >= self.limit.min(u16::MAX as usize - 1)
+                || self.transfers.try_reserve(1).is_err()
+            {
+                return None;
+            }
+            self.transfers.insert_full(origin).0
+        };
+        NonZeroU16::new((index + 1) as u16)
     }
 }
 
@@ -291,8 +355,16 @@ impl Heap {
     /// issuing fresh generations within the same heap epoch.
     pub(in crate::interpreter) fn census_reissue(&mut self, object: &Object) {
         let ledger = &mut self.census;
-        ledger.reissues = ledger.reissues.saturating_add(1);
-        let Some(issue) = ledger.live.get_mut(&object.as_ptr().addr()) else {
+        if let Some(next) = ledger.reissues.checked_add(1) {
+            ledger.reissues = next;
+        } else {
+            ledger.dropped = ledger.dropped.saturating_add(1);
+        }
+        let Some(issue) = self
+            .objects
+            .census_slot(object.as_ptr(), false)
+            .and_then(Option::as_mut)
+        else {
             if ledger.dropped == 0 {
                 ledger.mismatches = ledger.mismatches.saturating_add(1);
             }
@@ -300,13 +372,19 @@ impl Heap {
         };
         if issue.epoch != object.epoch()
             || issue.generation == object.generation()
-            || issue.bytes != OBJECT_HEADER_SIZE + object.size() as usize
+            || issue.size != object.size()
         {
             ledger.mismatches = ledger.mismatches.saturating_add(1);
             return;
         }
         issue.generation = object.generation();
-        issue.reissued = self.census_origin;
+        issue.transfer = self
+            .census_origin
+            .and_then(|origin| ledger.transfer(origin));
+        if self.census_origin.is_some() && issue.transfer.is_none() {
+            issue.transfer = Some(LOST_TRANSFER);
+            ledger.dropped = ledger.dropped.saturating_add(1);
+        }
     }
 
     /// Cross-check each tracked identity against allocator membership and
@@ -325,31 +403,62 @@ impl Heap {
             rows: List::new(),
             traffic: List::new(),
         };
-        if report.rows.try_reserve_exact(ledger.live.len()).is_err() {
-            report.dropped = report.dropped.saturating_add(ledger.live.len() as u64);
-            return report;
-        }
-        for (&address, issue) in &ledger.live {
-            let object = self
-                .objects
-                .get(std::ptr::without_provenance(address))
-                .map(|ptr| Object { ptr })
-                .filter(|o| issue.matches(o));
-            let Some(object) = object else {
+        let mut groups = IndexMap::<Group, usize>::new();
+        for (object, issue) in self.objects.issued() {
+            if !issue.matches(&object) {
                 report.mismatches = report.mismatches.saturating_add(1);
                 continue;
-            };
-            report.tracked_bytes = report.tracked_bytes.saturating_add(issue.bytes);
-            report.tracked_objects += 1;
-            report.rows.push(HeapCensusRow {
+            }
+            if issue.transfer == Some(LOST_TRANSFER) {
+                // Already counted as dropped at transfer time. Keep the
+                // producer for retirement but never claim a live origin.
+                continue;
+            }
+            let key = Group {
+                site: issue.site,
+                transfer: issue.transfer,
                 type_id: object.type_id(),
-                object_bytes: issue.bytes,
-                bytes: issue.bytes,
-                objects: 1,
-                file: source_file(issue.location.file()),
-                line: issue.location.line(),
-                origin: issue.origin,
-                reissued: issue.reissued,
+                size: issue.size,
+            };
+            if let Some(count) = groups.get_mut(&key) {
+                *count += 1;
+            } else if groups.len() < MAX_GROUPS && groups.try_reserve(1).is_ok() {
+                groups.insert(key, 1);
+            } else {
+                report.dropped = report.dropped.saturating_add(1);
+                continue;
+            }
+            // A subset of the live registry, already bounded by heap size.
+            report.tracked_bytes += OBJECT_HEADER_SIZE + issue.size as usize;
+            report.tracked_objects += 1;
+        }
+        if report.rows.try_reserve_exact(groups.len()).is_err() {
+            report.dropped = report.dropped.saturating_add(report.tracked_objects as u64);
+            report.tracked_objects = 0;
+            report.tracked_bytes = 0;
+            return report;
+        }
+        for (group, count) in groups {
+            let (_, producer) = ledger
+                .sites
+                .get_index(group.site.get() as usize - 1)
+                .expect("append-only producer table");
+            let reissued = group.transfer.map(|id| {
+                *ledger
+                    .transfers
+                    .get_index(id.get() as usize - 1)
+                    .expect("append-only transfer table")
+            });
+            let object_bytes = OBJECT_HEADER_SIZE + group.size as usize;
+            report.rows.push(HeapCensusRow {
+                type_id: group.type_id,
+                object_bytes,
+                bytes: object_bytes * count,
+                objects: count,
+                file: producer.file,
+                line: producer.line,
+                origin: producer.origin,
+                reissued,
             });
         }
         if report
@@ -361,12 +470,23 @@ impl Heap {
             return report;
         }
         let mut total = Totals::default();
-        let mut retired_bytes = 0;
+        let mut retired_bytes = 0u64;
         for row in ledger.sites.values() {
-            total.objects += row.objects;
-            total.bytes += row.bytes;
-            total.retired += row.retired_objects;
-            retired_bytes += row.retired_bytes;
+            let (Some(objects), Some(bytes), Some(retired), Some(freed)) = (
+                total.objects.checked_add(row.objects),
+                total.bytes.checked_add(row.bytes),
+                total.retired.checked_add(row.retired_objects),
+                retired_bytes.checked_add(row.retired_bytes),
+            ) else {
+                report.mismatches = report.mismatches.saturating_add(1);
+                return report;
+            };
+            total = Totals {
+                objects,
+                bytes,
+                retired,
+            };
+            retired_bytes = freed;
             report.traffic.push(row.clone());
         }
         report.traffic.as_mut_slice().sort_unstable_by_key(|r| {
@@ -388,8 +508,10 @@ impl Heap {
             && total.bytes.checked_sub(retired_bytes) == Some(report.live_bytes as u64)
             && report.mismatches == 0
             && report.tracked_bytes == report.live_bytes
-            && report.tracked_objects == report.live_objects;
-        // Use the already bounded report buffer for aggregation and ordering.
+            && report.tracked_objects == report.live_objects
+            && ledger.live == report.live_objects;
+        // Distinct allocation types can converge on the same live type
+        // after a transfer. Merge these groups using the public identity.
         let key = |r: &HeapCensusRow| {
             (
                 r.origin.map(HeapOrigin::key),

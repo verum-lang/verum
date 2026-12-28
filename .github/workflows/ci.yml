@@ -224,6 +224,12 @@ jobs:
           cargo test --locked -p verum_vbc --lib --features codegen
           -- --skip codegen::test_params
 
+      - name: Reconcile allocator ownership and optional heap census
+        timeout-minutes: 15
+        run: >
+          cargo test --locked -p verum_vbc --no-default-features
+          --features compression,table_dispatch,heap_census --test heap_census
+
   integration:
     name: Integration tests (tests/ gate, pure tier)
     runs-on: ubuntu-latest

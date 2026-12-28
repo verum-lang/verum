@@ -1,6 +1,8 @@
 //! Small, fixed-stride allocations. The address index selects a page;
 //! its occupancy bitmap alone grants access to an individual slot. All
 //! pointers come from the owning allocation, never from an integer key.
+#[cfg(feature = "heap_census")]
+use super::census::{Issue, MAX_LIVE};
 use super::{MIN_ALIGNMENT, OBJECT_HEADER_SIZE, Object, ObjectFlags, ObjectHeader};
 use crate::types::TypeId;
 use std::alloc::{Layout, alloc, dealloc};
@@ -42,6 +44,10 @@ struct Page {
     first_free_word: usize,
     // Index in the class's non-full list. Ignored for full pages.
     position: usize,
+    // Moves together with storage on swap_remove. Indexed by the same slot
+    // as the occupancy bitmap; no second table of guest addresses.
+    #[cfg(feature = "heap_census")]
+    issues: List<Option<Issue>>,
 }
 
 impl Page {
@@ -117,6 +123,10 @@ pub(super) struct Objects {
     hints: [u32; HINTS],
     available: [List<usize>; CLASSES],
     standalone: Map<usize, Storage>,
+    #[cfg(feature = "heap_census")]
+    standalone_issues: indexmap::IndexMap<usize, Option<Issue>>,
+    #[cfg(feature = "heap_census")]
+    issue_slots: usize,
     // Index only independently allocated byte payloads. The key is their
     // last address. Queries still verify the owner and the logical extent.
     byte_ends: OrderedMap<usize, usize>,
@@ -211,6 +221,8 @@ impl Objects {
             live: [0; WORDS],
             first_free_word: 0,
             position: self.available[class].len(),
+            #[cfg(feature = "heap_census")]
+            issues: List::new(),
         });
         self.available[class].push(index);
         Some(index)
@@ -319,6 +331,64 @@ impl Objects {
             .chain(self.standalone.values().map(|storage| storage.base.cast()))
     }
 
+    /// Look up a diagnostic slot only for an exact, occupied object address.
+    /// A failed reservation loses a sample, never a guest allocation.
+    #[cfg(feature = "heap_census")]
+    pub(super) fn census_slot(
+        &mut self,
+        ptr: *const ObjectHeader,
+        publish: bool,
+    ) -> Option<&mut Option<Issue>> {
+        let address = ptr.addr();
+        if let Some(index) = self.page_index(address) {
+            let page = &mut self.pages[index];
+            let slot = page.locate(address)?;
+            if publish && page.issues.is_empty() {
+                // Sparse occupancy cannot reserve unbounded side tables.
+                // Allow one partially filled page per size class.
+                let capacity = page.capacity();
+                let slots = self.issue_slots.checked_add(capacity)?;
+                if slots > MAX_LIVE + CLASSES * WORDS * 64 {
+                    return None;
+                }
+                page.issues.try_reserve_exact(capacity).ok()?;
+                page.issues.resize(capacity, None);
+                self.issue_slots = slots;
+            }
+            return page.issues.get_mut(slot);
+        }
+        self.standalone.get(&address)?;
+        if publish {
+            self.standalone_issues.try_reserve(1).ok()?;
+            Some(self.standalone_issues.entry(address).or_default())
+        } else {
+            self.standalone_issues.get_mut(&address)
+        }
+    }
+
+    /// Derive pointers from the live allocator, never from a diagnostic key.
+    #[cfg(feature = "heap_census")]
+    pub(super) fn issued(&self) -> impl Iterator<Item = (Object, &Issue)> + '_ {
+        let paged = self
+            .pages
+            .iter()
+            .filter(|page| !page.issues.is_empty())
+            .flat_map(|page| {
+                page.iter().filter_map(move |ptr| {
+                    let slot = ptr.as_ptr().addr() % PAGE_BYTES / page.stride();
+                    Some((Object { ptr }, page.issues.get(slot)?.as_ref()?))
+                })
+            });
+        let standalone = self
+            .standalone_issues
+            .iter()
+            .filter_map(|(address, issue)| {
+                let ptr = self.standalone.get(address)?.base.cast();
+                Some((Object { ptr }, issue.as_ref()?))
+            });
+        paged.chain(standalone)
+    }
+
     /// SAFETY: the caller has exclusive ownership of the retiring object.
     pub(super) unsafe fn retire(&mut self, ptr: NonNull<ObjectHeader>) -> Option<usize> {
         let address = ptr.as_ptr().addr();
@@ -348,6 +418,8 @@ impl Objects {
             Some(size)
         } else {
             let storage = self.standalone.remove(&address)?;
+            #[cfg(feature = "heap_census")]
+            self.standalone_issues.swap_remove(&address);
             self.byte_ends
                 .remove(&(address + storage.layout.size() - 1));
             let object = Object {
@@ -367,6 +439,10 @@ impl Objects {
     // the allocations. Repair the two dense indices after their swap-removes.
     fn remove_empty(&mut self, index: usize) {
         let page = &self.pages[index];
+        #[cfg(feature = "heap_census")]
+        {
+            self.issue_slots -= page.issues.len();
+        }
         let position = page.position;
         let number = page.storage.base.as_ptr().addr() / PAGE_BYTES;
         self.index.remove(&number);

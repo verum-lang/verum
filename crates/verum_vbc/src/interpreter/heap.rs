@@ -1326,7 +1326,7 @@ impl Heap {
         self.account_allocation(total_size);
         #[cfg(feature = "heap_census")]
         self.census.issue(
-            &Object { ptr: nn_ptr }, self.census_origin, std::panic::Location::caller(),
+            &mut self.objects, &Object { ptr: nn_ptr }, self.census_origin, std::panic::Location::caller(),
         );
         Ok(Object { ptr: nn_ptr })
     }
@@ -1589,7 +1589,7 @@ impl Heap {
         let address = obj.ptr.as_ptr() as usize;
         #[cfg(feature = "heap_census")]
         if let Some(ptr) = self.objects.get(obj.ptr.as_ptr()) {
-            self.census.retire(&Object { ptr });
+            self.census.retire(&mut self.objects, &Object { ptr });
         }
         // SAFETY: the caller transfers the live object exclusively. Retirement
         // checks exact membership before reading any header or dropping payloads.

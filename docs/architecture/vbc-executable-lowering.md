@@ -1183,8 +1183,16 @@ the last clear. Each issue carries the index of an append-only producer
 record. Retiring an object charges the original producer even after
 a change of generation. Keys include the dispatch origin, caller,
 type and allocation site. Compare origins only within a fixed image.
-The caps are 262,144 tracked live objects and 65,536 producers. An
-incomplete snapshot cannot support conclusions about total traffic.
+Each tracked slot uses 16 bytes for its producer index, generation,
+size, epoch and last transfer index. Paged objects carry the records
+alongside the occupancy bitmap. Only standalone allocations need a
+separate address index. A snapshot walks occupied slots and aggregates
+matching groups before allocating the output rows. The observer caps
+live records at 3,145,728, producers at 65,536, transfers at 65,534
+distinct sites and report groups at 262,144. Page slack, indexes and
+the report consume memory in addition to the live records. Hitting a
+cap marks the snapshot incomplete and leaves guest execution unchanged.
+An incomplete snapshot cannot support conclusions about total traffic.
 A complete snapshot must reconcile both publication totals with the
 allocator and the difference between issued and retired totals with
 the current live count and bytes. Logical elisions never enter this

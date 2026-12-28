@@ -1,6 +1,7 @@
 //! Check conservation of physical bytes and identities across VM lifetimes.
 #![cfg(feature = "heap_census")]
 
+use verum_common::List;
 use verum_vbc::{
     FunctionDescriptor, FunctionId, Instruction as I, Reg, TypeId, TypeRef, VbcModule,
     bytecode::{decode_instruction, encode_instructions_with_fixup},
@@ -48,6 +49,98 @@ fn complete(heap: &Heap) -> HeapCensus {
             .all(|r| r.bytes == r.object_bytes * r.objects)
     );
     report
+}
+
+#[test]
+fn a_large_uniform_population_reports_one_group_and_obeys_the_exact_limit() {
+    const LIVE: usize = 262_145;
+    let mut heap = Heap::new();
+    assert!(heap.set_census_limit(2_300_000));
+    assert!(heap.set_census_limit(LIVE));
+    let allocate = |h: &mut Heap| h.alloc(TypeId::INT, 8).unwrap();
+    for _ in 0..LIVE {
+        allocate(&mut heap);
+    }
+    let before = complete(&heap);
+    assert_eq!(before.rows.len(), 1);
+    assert_eq!(before.rows[0].objects, LIVE);
+    assert_eq!(before.traffic.len(), 1);
+    let extra = allocate(&mut heap);
+    let partial = heap.census();
+    assert!(!partial.complete);
+    assert_eq!(partial.live_objects, LIVE + 1);
+    assert_eq!(partial.tracked_objects, LIVE);
+    assert_eq!((partial.dropped, partial.mismatches), (1, 0));
+    assert_eq!(partial.rows, before.rows);
+    // SAFETY: extra is unique and no handles to the other objects were saved.
+    unsafe {
+        heap.free(extra);
+        heap.clear();
+    }
+    assert!(complete(&heap).traffic.is_empty());
+    assert!(heap.set_census_limit(1));
+    allocate(&mut heap);
+    assert_eq!(complete(&heap).tracked_objects, 1);
+}
+
+#[test]
+fn moving_page_metadata_keeps_the_surviving_site_and_standalone_owners() {
+    let mut heap = Heap::new();
+    // A full first page and one live slot of the next. Emptying the first
+    // relocates the second page's metadata into the first directory position.
+    let mut first = List::new();
+    for _ in 0..(16 * 1024 / (OBJECT_HEADER_SIZE + 8)) {
+        first.push(heap.alloc(TypeId::INT, 8).unwrap());
+    }
+    let survivor = heap.alloc(TypeId::FLOAT, 8).unwrap();
+    let odd = heap.alloc(TypeId::U8, 3).unwrap();
+    let large = heap.alloc(TypeId::U8, 80).unwrap();
+    let before = complete(&heap);
+    for obj in first {
+        // SAFETY: these independent objects have no other owners.
+        unsafe { heap.free(obj) };
+    }
+    // SAFETY: the first standalone allocation is unique.
+    unsafe { heap.free(odd) };
+    let after = complete(&heap);
+    assert_eq!(after.live_objects, 2);
+    assert_eq!(after.live_bytes, OBJECT_HEADER_SIZE * 2 + 88);
+    assert_eq!(after.rows.len(), 2);
+    assert!(after.rows.iter().all(|r| before.rows.contains(r)));
+    // SAFETY: both remaining objects are uniquely owned.
+    unsafe {
+        heap.free(survivor);
+        heap.free(large);
+    }
+    assert!(complete(&heap).rows.is_empty());
+}
+
+#[test]
+fn stale_generation_epoch_or_payload_size_is_excluded_from_live_groups() {
+    for size in [8, 75] {
+        let mut heap = Heap::new();
+        let mut obj = heap.alloc(TypeId::U8, size).unwrap();
+        let original = *obj.header();
+        for field in 0..3 {
+            // SAFETY: the allocation is live and exclusive. Only the census
+            // reads its header until restoration. No references exist, the
+            // payload is plain bytes and the declared length only shrinks.
+            let header = unsafe { obj.header_mut() };
+            match field {
+                0 => header.generation += 1,
+                1 => header.epoch += 1,
+                _ => header.size -= 1,
+            }
+            let stale = heap.census();
+            assert!(!stale.complete);
+            assert_eq!((stale.mismatches, stale.dropped), (1, 0));
+            assert_eq!((stale.tracked_objects, stale.tracked_bytes), (0, 0));
+            assert!(stale.rows.is_empty());
+            // SAFETY: no header borrow remains and the object is still unique.
+            unsafe { *obj.header_mut() = original };
+            assert_eq!(complete(&heap).tracked_objects, 1);
+        }
+    }
 }
 
 #[test]
