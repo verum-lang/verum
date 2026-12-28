@@ -552,14 +552,12 @@ fn execute_slot(
         .as_ref()?
         .2
         .as_ref()?;
-    // One opcode has been charged by dispatch or a linked projection. No
-    // additional operation may cross a poll or a limit.
+    // Dispatch or a linked projection charged the first opcode. Check
+    // exact fuel before evaluation and poll before publishing each exit.
     let extra = prefix + u64::from(plan.steps) - 1;
     let count = state.global_instruction_count;
     let end = count.checked_add(extra)?;
-    if count & POLL_MASK > POLL_MASK - extra
-        || (state.config.max_instructions != 0 && end > state.config.max_instructions)
-    {
+    if state.config.max_instructions != 0 && end > state.config.max_instructions {
         return None;
     }
 
@@ -570,18 +568,24 @@ fn execute_slot(
     let mut unlink = false;
     if let Some(edge) = plan.continuation.as_deref()
         && let Some(after) = end.checked_add(edge.steps())
-        && count & !POLL_MASK == after & !POLL_MASK
         && (state.config.max_instructions == 0 || after <= state.config.max_instructions)
     {
-        if let Some(resume) = edge.finish(&mut state.registers, base, &mut values, &plan.outputs) {
-            state.global_instruction_count = after;
-            state.set_pc(resume);
-            return Some(());
+        if edge.evaluate(&state.registers, base, &mut values).is_some() {
+            if super::may_publish(&state.config, state.dispatch_deadline, count, after) {
+                let resume = edge.publish(&mut state.registers, base, &values, &plan.outputs);
+                state.global_instruction_count = after;
+                state.set_pc(resume);
+                return Some(());
+            }
+        } else {
+            // Only a dynamic operand miss invalidates the continuation.
+            unlink = true;
         }
-        // A non-scalar or NaN consumer gets ordinary dispatch at its
-        // original entry. Do not keep retrying a failed speculative edge.
-        // A short budget or a poll above never invalidates a valid edge.
-        unlink = true;
+    }
+    // A refused suffix leaves every prefix lane intact. Publish the
+    // prefix alone if its own poll and fuel still permit it.
+    if !super::may_publish(&state.config, state.dispatch_deadline, count, end) {
+        return None;
     }
     // Publish every final slot, including scratch registers read by successors.
     for &(dst, value) in &plan.outputs {

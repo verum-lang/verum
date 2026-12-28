@@ -333,23 +333,32 @@ impl Continuation {
     }
 
     #[inline]
-    pub(super) fn finish(
+    pub(super) fn evaluate(
         &self,
-        registers: &mut RegisterFile,
+        registers: &RegisterFile,
         base: u32,
         values: &mut [Value],
-        outputs: &[(Reg, u8)],
-    ) -> Maybe<u32> {
+    ) -> Maybe<()> {
         for (slot, &reg) in values[self.first_input..].iter_mut().zip(&self.plan.inputs) {
             *slot = registers.get(base, reg);
         }
         self.plan
-            .evaluate(values, self.first_input + self.plan.inputs.len())?;
+            .evaluate(values, self.first_input + self.plan.inputs.len())
+    }
+
+    #[inline]
+    pub(super) fn publish(
+        &self,
+        registers: &mut RegisterFile,
+        base: u32,
+        values: &[Value],
+        outputs: &[(Reg, u8)],
+    ) -> u32 {
         for &(dst, id) in &outputs[..self.retained] {
             registers.set(base, dst, values[usize::from(id)]);
         }
         self.plan.publish(registers, base, values);
-        Some(self.plan.resume)
+        self.plan.resume
     }
 }
 
@@ -397,8 +406,7 @@ fn execute(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) ->
     let count = state.global_instruction_count;
     let extra = prefix + u64::from(plan.steps) - 1;
     let end = count.checked_add(extra)?;
-    if count & POLL_MASK > POLL_MASK - extra
-        || (state.config.max_instructions != 0 && end > state.config.max_instructions)
+    if (state.config.max_instructions != 0 && end > state.config.max_instructions)
         || (!plan.drops.is_empty() && state.config.typed_copy_limits.max_work == 0)
     {
         return None;
@@ -411,6 +419,9 @@ fn execute(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) ->
         *v = state.registers.get(base, src);
     }
     plan.evaluate(&mut values, STEPS)?;
+    if !super::may_publish(&state.config, state.dispatch_deadline, count, end) {
+        return None;
+    }
     plan.publish(&mut state.registers, base, &values);
     let resume = plan.resume;
     state.global_instruction_count = end;

@@ -268,3 +268,37 @@ fn malformed_or_unproved_operations_cannot_extend_a_short_prefix() {
     encode_instructions_with_fixup(&code, &mut bytes);
     assert!(prepare(&bytes, 0, SLOTS).is_none());
 }
+
+#[test]
+fn floating_region_checks_the_live_poll_before_retiring_slots() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    use std::time::{Duration, Instant};
+    let mut vm = frame(&body());
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    let live = Instant::now() + Duration::from_secs(60);
+    for offset in 1..STEPS {
+        reset(s, [2., 3., 4.]);
+        s.global_instruction_count = 256 - offset;
+        s.dispatch_deadline = Some(Instant::now());
+        refused(s);
+        s.dispatch_deadline = Some(live);
+        s.config.cancel_flag = Some(Arc::new(AtomicBool::new(false)));
+        refused(s);
+        s.config.cancel_flag = None;
+        let mut oracle = frame(&body());
+        oracle.state.global_instruction_count = s.global_instruction_count;
+        ordinary(&mut oracle.state, STEPS);
+        let before = s.registers.get_generation(2);
+        assert!(run(s, &image.bytecode, 0, 0));
+        assert_eq!(s.pc(), oracle.state.pc());
+        assert_eq!(s.global_instruction_count, 256 - offset + STEPS - 1);
+        assert_eq!(s.registers.get_generation(2), before + 1);
+        for reg in 0..SLOTS {
+            assert_eq!(
+                s.get_reg(Reg(reg)).bits(),
+                oracle.state.get_reg(Reg(reg)).bits()
+            );
+        }
+    }
+}

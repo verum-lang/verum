@@ -1371,3 +1371,36 @@ fn a_late_mixed_failure_leaves_the_whole_transaction_for_dispatch() {
         })
     ));
 }
+
+#[test]
+fn read_and_float_publication_observe_only_their_own_crossing() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    use std::time::{Duration, Instant};
+    let sequence = joined_reads();
+    let mut vm = frame(&sequence);
+    let mut reference = frame(&sequence);
+    let input = Value::from_f64(0.5);
+    let s = &mut vm.state;
+    let live = Instant::now() + Duration::from_secs(60);
+    for stop in [None, Some(false), Some(true)] {
+        s.dispatch_deadline = Some(if stop.is_none() { Instant::now() } else { live });
+        s.config.cancel_flag = stop.map(|v| Arc::new(AtomicBool::new(v)));
+        // The read itself reaches instruction 256. Even a clear external
+        // cancellation token requires a dispatch at the exact poll site.
+        s.set_pc(0);
+        s.global_instruction_count = 233;
+        refused(s);
+        // Only the dependent suffix reaches the poll. The prefix remains
+        // committed, including scratch slots used on the ordinary path.
+        compare_joined(s, &mut reference.state, 224, 0, input, 24);
+    }
+    s.dispatch_deadline = Some(live);
+    s.config.cancel_flag = None;
+    for count in 224..=248 {
+        compare_joined(s, &mut reference.state, count, count + 32, input, 33);
+    }
+    // One unit of fuel short must still exit at the prefix. Neither this
+    // case nor a stop above may invalidate the linked read continuation.
+    compare_joined(s, &mut reference.state, 233, 264, input, 24);
+    compare_joined(s, &mut reference.state, 233, 265, input, 33);
+}
