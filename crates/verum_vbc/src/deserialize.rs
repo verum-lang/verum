@@ -1379,15 +1379,13 @@ impl<'a> Deserializer<'a> {
  .as_ref()
  .map_or(false, |h| h.version_minor >= 11)
  {
- let tb_count = decode_varint(self.data, &mut self.offset)? as usize;
- if tb_count > MAX_BOUNDS_PER_TYPE_PARAM {
- return Err(VbcError::TableTooLarge {
- field: "type_param_type_bounds_count",
- count: tb_count.min(u32::MAX as usize) as u32,
- max: MAX_BOUNDS_PER_TYPE_PARAM as u32,
- });
- }
- let mut tbs = SmallVec::with_capacity(tb_count);
+ let tb_count = self.parse_type_count("type_param_type_bounds_count", MAX_BOUNDS_PER_TYPE_PARAM)?;
+ // Each bound needs at least a tag. Parse every entry below, even on
+ // truncated input, so the first malformed reference retains its error.
+ let available = self.data.len().saturating_sub(self.offset);
+ let mut tbs = SmallVec::new();
+ tbs.try_reserve_exact(tb_count.min(available))
+     .map_err(|_| VbcError::Deserialization("type bound allocation failed".into()))?;
  for _ in 0..tb_count {
  tbs.push(self.parse_type_ref()?);
  }

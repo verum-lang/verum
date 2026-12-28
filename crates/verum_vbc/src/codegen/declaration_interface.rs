@@ -601,11 +601,6 @@ impl VbcCodegen {
                 })
                 .collect::<CodegenResult<_>>()?;
             for (gname, pid, tb) in rendered {
-                let mut type_bounds: smallvec::SmallVec<[TypeRef; 1]> =
-                    smallvec::SmallVec::new();
-                if let Some(tb) = tb {
-                    type_bounds.push(tb);
-                }
                 let name_id = StringId(self.intern_string(&gname));
                 parameters.push(crate::types::TypeParamDescriptor {
                         name: name_id,
@@ -613,7 +608,7 @@ impl VbcCodegen {
                         bounds: smallvec::SmallVec::new(),
                         default: None,
                         variance: crate::types::Variance::Invariant,
-                        type_bounds,
+                        type_bounds: tb.into_iter().collect(),
                     });
             }
         Ok(parameters)

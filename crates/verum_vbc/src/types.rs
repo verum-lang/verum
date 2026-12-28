@@ -1894,8 +1894,11 @@ pub struct TypeParamDescriptor {
     /// — the canonical `Backend.None` / `Maybe.None` collision
     /// surfaces at every test site of the form
     /// `from_fn(|| if cond { Some(x) } else { None })`.
+    ///
+    /// Keep structural bounds out of line. Both function and type descriptors
+    /// reserve space for generic parameters even when no constraint exists.
     #[serde(default)]
-    pub type_bounds: SmallVec<[TypeRef; 1]>,
+    pub type_bounds: SmallVec<[TypeRef; 0]>,
 }
 
 impl Default for TypeParamDescriptor {
