@@ -357,6 +357,88 @@ fn stale_argument_still_reports_the_callee_and_original_caller_slot() {
 }
 
 #[test]
+fn filesystem_probe_only_consumes_arguments_of_selected_path_operations() {
+    use verum_vbc::{
+        interpreter::{CbgrTarget, CbgrViolationKind},
+        types::{CbgrTier, Mutability},
+    };
+    // Passing a stale reference is observable only when something reads it.
+    // These VBC bodies deliberately ignore all arguments, including read(&Int).
+    for (owner, name, ty, count, consumes_path) in [
+        ("app", "read", TypeId::INT, 1, false),
+        ("app", "read", TypeId::TEXT, 1, false),
+        ("app", "ignore", TypeId::INT, 1, false),
+        ("core.io.file", "read", TypeId::INT, 1, false),
+        ("core.io.file", "ignore", TypeId::TEXT, 1, false),
+        ("core.io.file", "write", TypeId::TEXT, 1, false),
+        ("core.io.file", "read", TypeId::TEXT, 0, false),
+        ("core.io.file", "read", TypeId::TEXT, 1, true),
+        ("core.io.file", "core.io.file.read", TypeId::TEXT, 1, true),
+    ] {
+        let mut m = VbcModule::new("probe".into());
+        function(
+            &mut m,
+            "caller",
+            2,
+            1,
+            &[
+                Instruction::Ref { dst: Reg(1), src: Reg(0) },
+                Instruction::DropRef { src: Reg(0) },
+                Instruction::Call {
+                    dst: Reg(0),
+                    func_id: 1,
+                    args: RegRange::new(Reg(1), count),
+                },
+                Instruction::Ret { value: Reg(0) },
+            ],
+        );
+        m.functions[0].params[0].type_ref = TypeRef::Concrete(ty);
+        function(
+            &mut m,
+            name,
+            2,
+            count,
+            &[
+                Instruction::LoadSmallI { dst: Reg(1), value: 23 },
+                Instruction::Ret { value: Reg(1) },
+            ],
+        );
+        let origin = m.intern_string(owner);
+        m.functions[1].origin_module = Some(origin);
+        if let Some(first) = m.functions[1].params.first_mut() {
+            first.type_ref = TypeRef::reference(
+                TypeRef::Concrete(ty),
+                Mutability::Immutable,
+                CbgrTier::Tier0,
+            );
+        }
+        let input = if ty == TypeId::INT {
+            Value::from_i64(7)
+        } else {
+            Value::from_small_string("a").unwrap()
+        };
+        let mut vm = Interpreter::try_new_validated(m.into()).unwrap();
+        vm.state.enable_cbgr_diagnostics(1).unwrap();
+        for _ in 0..2 {
+            let result = vm.execute_function_with_args(FunctionId(0), &[input]);
+            let report = vm.state.cbgr_report().unwrap();
+            if consumes_path {
+                let Err(InterpreterError::CbgrPanic { failure, .. }) = result else {
+                    panic!("expected stale path for {name}, got {result:?}");
+                };
+                assert_eq!(failure.kind, CbgrViolationKind::GenerationMismatch);
+                assert!(matches!(failure.target, CbgrTarget::Register(0)));
+                assert_eq!(report.events.len(), 1);
+                assert_eq!((report.events[0].function_id, report.events[0].pc), (Some(0), 5));
+                break;
+            }
+            assert_eq!(result.unwrap().try_as_i64(), Some(23), "{owner} {name}");
+            assert!(report.events.is_empty());
+        }
+    }
+}
+
+#[test]
 fn recursive_call_hits_depth_limit_before_allocating_an_extra_frame() {
     use verum_vbc::interpreter::InterpreterConfig;
     let mut m = VbcModule::new("recursion".into());

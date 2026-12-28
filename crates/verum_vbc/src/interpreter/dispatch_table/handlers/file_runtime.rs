@@ -69,161 +69,122 @@ use super::string_helpers::{alloc_string_value, extract_string};
 use crate::interpreter::heap;
 use crate::interpreter::permission::{PermissionDecision, PermissionScope};
 use crate::interpreter::state::InterpreterState;
-use crate::types::TypeId;
+use crate::module::{FunctionId, VbcModule};
+use crate::types::{TypeId, TypeRef};
 use crate::value::Value;
+use verum_common::Maybe;
 
-/// Try to intercept a file-I/O runtime call. Returns `Some(value)`
-/// when the interception fires, `None` otherwise (caller falls through
-/// to normal bytecode dispatch).
-///
-/// Hot-path miss: one string-suffix compare + return None.
+type FileOperation = fn(&mut InterpreterState, u16, u32) -> InterpreterResult<Maybe<Value>>;
+
+// This is the dispatch table as well as the arity check. A miss must not
+// even look at the argument window (which may be empty).
+fn file_operation(name: &str, count: u8) -> Maybe<FileOperation> {
+    Some(match (name, count) {
+        ("read_to_string", 1) => intercept_read_to_string,
+        ("read", 1) => intercept_read_bytes,
+        ("write", 2) => intercept_write_dispatch,
+        ("write_bytes", 2) => intercept_write_bytes,
+        ("write_str", 2) => intercept_write_text,
+        ("exists" | "path_exists", 1) => intercept_exists,
+        ("is_file", 1) => |s, r, b| intercept_metadata_pred(s, r, b, MetaPred::File),
+        ("is_dir", 1) => |s, r, b| intercept_metadata_pred(s, r, b, MetaPred::Dir),
+        ("is_symlink", 1) => |s, r, b| intercept_metadata_pred(s, r, b, MetaPred::Symlink),
+        ("metadata", 1) => |s, r, b| intercept_metadata(s, r, b, std::fs::metadata),
+        ("symlink_metadata", 1) => |s, r, b| intercept_metadata(s, r, b, std::fs::symlink_metadata),
+        ("file_size", 1) => intercept_file_size,
+        // The shell builtins use the same path and permission checks.
+        ("create_dir" | "mkdir", 1) => |s, r, b| intercept_unit_op(s, r, b, FsUnitOp::CreateDir),
+        ("create_dir_all" | "mkdir_p", 1) => |s, r, b| intercept_unit_op(s, r, b, FsUnitOp::CreateDirAll),
+        ("remove_file", 1) => |s, r, b| intercept_unit_op(s, r, b, FsUnitOp::RemoveFile),
+        ("remove_dir", 1) => |s, r, b| intercept_unit_op(s, r, b, FsUnitOp::RemoveDir),
+        ("remove_dir_all", 1) => |s, r, b| intercept_unit_op(s, r, b, FsUnitOp::RemoveDirAll),
+        ("rm", 1) => |s, r, b| intercept_rm_smart(s, r, b, false),
+        ("rm_rf", 1) => |s, r, b| intercept_rm_smart(s, r, b, true),
+        ("rename" | "mv", 2) => intercept_rename,
+        ("copy" | "cp", 2) => intercept_copy,
+        ("which", 1) => intercept_which,
+        ("command_exists", 1) => intercept_command_exists,
+        _ => return None,
+    })
+}
+
+// Checking a register-backed path is a real dereference. A cold probe must
+// first establish that the selected declaration consumes a path. In
+// particular, read(&Int) and File.write(&mut self, buf) belong to VBC.
+fn declares_path(module: &VbcModule, id: FunctionId, qualifier: &str, count: u8) -> bool {
+    let Some(f) = module.get_function(id) else {
+        return false;
+    };
+    if f.id != id || f.params.len() != usize::from(count) {
+        return false;
+    }
+    let owner = match f.origin_module {
+        Some(origin) => module.get_string(origin),
+        None => Some(match qualifier {
+            "core.io.file" | "core.io.fs" => qualifier,
+            "core.io.path.Path" | "core.io.path.PathBuf" => "core.io.path",
+            _ => &module.name,
+        }),
+    };
+    let path_method = matches!(qualifier, "Path" | "PathBuf" | "core.io.path.Path" | "core.io.path.PathBuf");
+    let selected = match owner {
+        Some("core.io.file" | "core.io.fs") => qualifier.is_empty() || Some(qualifier) == owner,
+        Some("core.io.path") => path_method,
+        Some("core.io") => qualifier.is_empty() || path_method || matches!(qualifier, "core.io.file" | "core.io.fs"),
+        Some("core.shell" | "core.shell.builtins") => qualifier.is_empty(),
+        _ => false,
+    };
+    if !selected || (!path_method && f.parent_type.is_some()) {
+        return false;
+    }
+    let Some(first) = f.params.first() else {
+        return false;
+    };
+    let ty = f.semantic_params.as_ref()
+        .and_then(|params| params.first())
+        .and_then(Option::as_ref)
+        .unwrap_or(&first.type_ref);
+    let ty = match ty {
+        TypeRef::Reference { inner, .. } => inner.as_ref(),
+        _ => ty,
+    };
+    match ty {
+        TypeRef::Concrete(TypeId::TEXT) => true,
+        // A cross-module parameter can be ABI-erased. Its declaration
+        // retains the source type spelling.
+        TypeRef::Concrete(TypeId::PTR) => matches!(
+            module.get_string(first.type_name),
+            Some("&Text" | "&Path" | "&PathBuf" | "&core.io.path.Path" | "&core.io.path.PathBuf")
+        ) || path_method && module.get_string(first.type_name) == Some("&Self"),
+        TypeRef::Concrete(id) => matches!(
+            module.get_type(*id).and_then(|ty| module.get_string(ty.name)),
+            Some("Path" | "PathBuf" | "core.io.path.Path" | "core.io.path.PathBuf")
+        ),
+        _ => false,
+    }
+}
+
+/// Resolve the operation without reading through any argument. Once selected,
+/// the usual path recognizer validates the actual carrier and propagates CBGR
+/// errors, including a stale path in the caller's register window.
 pub(in super::super) fn try_intercept_file_runtime(
     state: &mut InterpreterState,
+    func_id: FunctionId,
     func_name: &str,
     args_start_reg: u16,
     arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    let bare = func_name.rsplit('.').next().unwrap_or(func_name);
-    // Qualifier gate — the bare names match too aggressively
-    // (`write` / `read` / `len` / `exists` / etc. are widely used
-    // method names that surface on `DefaultHasher`, `TextBuilder`,
-    // `Channel`, and other unrelated types).  Match only when the
-    // bare name is preceded by a known io.fs / io.file qualifier so
-    // the intercept fires exclusively on canonical filesystem call
-    // sites.  Pre-fix, every `DefaultHasher.write` call landed at
-    // the FS `intercept_write_dispatch` and returned garbage —
-    // closes task #11 + the hasher cross-tier defect.
-    let qualifier_ok = func_name == bare
-        || func_name.starts_with("File.")
-        || func_name.starts_with("Path.")
-        || func_name.starts_with("PathBuf.")
-        || func_name.contains(".io.file.")
-        || func_name.contains(".io.fs.")
-        || func_name.contains(".File.")
-        || func_name.contains(".Path.")
-        || func_name.contains(".PathBuf.");
-    if !qualifier_ok {
+    let (qualifier, bare) = func_name.rsplit_once('.').unwrap_or(("", func_name));
+    let Some(operation) = file_operation(bare, arg_count) else {
+        return Ok(None);
+    };
+    if !declares_path(&state.module, func_id, qualifier, arg_count)
+        || try_extract_path_arg(state, args_start_reg, caller_base)?.is_none()
+    {
         return Ok(None);
     }
-    // T1437 — THE NAME AND ARITY ARE NOT ENOUGH, and the module guard above
-    // does not separate them either. `core/io/file.vr` declares BOTH
-    //
-    //     public fn write(path: &Text, contents: &Text)     :491
-    //     implement Write for File { fn write(&mut self, buf: &[Byte]) }  :373
-    //
-    // and counting `self` both are arity 2 in the same module. Intercepting
-    // the method took its RECEIVER for a path, found none, and wrote to the
-    // empty string — so `file.write(bytes)` from user code created the file
-    // and left it at zero length, reporting Err. Measured at tier 0.
-    //
-    // Every arm below takes its path as the FIRST argument (the two-path
-    // arms, `rename` and `copy`, read the second at +1), so one question
-    // settles all of them: if argument zero is not a path, this is not the
-    // free function being intercepted — decline, and let the real callee
-    // run. Declining is also the safe direction: the worst case is that a
-    // genuine file call is executed by the stdlib instead of by the host.
-    if try_extract_path_arg(state, args_start_reg, caller_base)?.is_none() {
-        return Ok(None);
-    }
-    match bare {
-        // Reads — both io.file (Text) and io.fs (Path) flavours.
-        "read_to_string" if arg_count == 1 => {
-            intercept_read_to_string(state, args_start_reg, arg_count, caller_base)
-        }
-        "read" if arg_count == 1 => {
-            intercept_read_bytes(state, args_start_reg, arg_count, caller_base)
-        }
-        // Writes — io.file uses (path, &Text); io.fs uses (path, &[Byte])
-        // for `write` and (path, &Text) for `write_str`. The two-arg
-        // signature is preserved; we dispatch on whether the second
-        // arg is a Text or a List<Byte> by trying Text extraction
-        // first, then byte-list extraction.
-        "write" if arg_count == 2 => intercept_write_dispatch(state, args_start_reg, caller_base),
-        "write_bytes" if arg_count == 2 => {
-            intercept_write_bytes(state, args_start_reg, arg_count, caller_base)
-        }
-        "write_str" if arg_count == 2 => {
-            intercept_write_text(state, args_start_reg, arg_count, caller_base)
-        }
-        // Existence + type predicates — bool returns, no permission gate
-        // (read-only metadata).
-        "exists" if arg_count == 1 => {
-            intercept_exists(state, args_start_reg, arg_count, caller_base)
-        }
-        // `path_exists` is core.shell.builtins's wrapper around
-        // `fs_metadata(p).is_ok()` — same semantics as fs.exists.
-        // Bypasses the metadata-allocation chain that crashes when
-        // the inner stub returns Unit.
-        "path_exists" if arg_count == 1 => {
-            intercept_exists(state, args_start_reg, arg_count, caller_base)
-        }
-        "is_file" if arg_count == 1 => {
-            intercept_metadata_pred(state, args_start_reg, caller_base, MetaPred::File)
-        }
-        "is_dir" if arg_count == 1 => {
-            intercept_metadata_pred(state, args_start_reg, caller_base, MetaPred::Dir)
-        }
-        "is_symlink" if arg_count == 1 => {
-            intercept_metadata_pred(state, args_start_reg, caller_base, MetaPred::Symlink)
-        }
-        "metadata" if arg_count == 1 => {
-            intercept_metadata(state, args_start_reg, caller_base, std::fs::metadata)
-        }
-        "symlink_metadata" if arg_count == 1 => {
-            intercept_metadata(state, args_start_reg, caller_base, std::fs::symlink_metadata)
-        }
-        // `core.io.fs.file_size(&Path) -> IoResult<Int>` — convenience
-        // path-shaped wrapper around metadata().len().
-        "file_size" if arg_count == 1 => {
-            intercept_file_size(state, args_start_reg, caller_base)
-        }
-        // Mutations — gated on FileSystem write permission.
-        "create_dir" if arg_count == 1 => {
-            intercept_unit_op(state, args_start_reg, caller_base, FsUnitOp::CreateDir)
-        }
-        "create_dir_all" if arg_count == 1 => {
-            intercept_unit_op(state, args_start_reg, caller_base, FsUnitOp::CreateDirAll)
-        }
-        // `mkdir_p` and `mkdir` are core.shell.builtins's path-typed
-        // mkdir wrappers — semantics: mkdir_p creates all parents
-        // (idempotent), mkdir creates one level.
-        "mkdir_p" if arg_count == 1 => {
-            intercept_unit_op(state, args_start_reg, caller_base, FsUnitOp::CreateDirAll)
-        }
-        "mkdir" if arg_count == 1 => {
-            intercept_unit_op(state, args_start_reg, caller_base, FsUnitOp::CreateDir)
-        }
-        "remove_file" if arg_count == 1 => {
-            intercept_unit_op(state, args_start_reg, caller_base, FsUnitOp::RemoveFile)
-        }
-        "remove_dir" if arg_count == 1 => {
-            intercept_unit_op(state, args_start_reg, caller_base, FsUnitOp::RemoveDir)
-        }
-        "remove_dir_all" if arg_count == 1 => {
-            intercept_unit_op(state, args_start_reg, caller_base, FsUnitOp::RemoveDirAll)
-        }
-        // `rm` and `rm_rf` are core.shell.builtins's wrappers.
-        // `rm` removes a file (or empty dir); `rm_rf` removes a path
-        // recursively (file or dir tree).
-        "rm" if arg_count == 1 => {
-            intercept_rm_smart(state, args_start_reg, caller_base, false)
-        }
-        "rm_rf" if arg_count == 1 => {
-            intercept_rm_smart(state, args_start_reg, caller_base, true)
-        }
-        "rename" if arg_count == 2 => intercept_rename(state, args_start_reg, caller_base),
-        "mv" if arg_count == 2 => intercept_rename(state, args_start_reg, caller_base),
-        "copy" if arg_count == 2 => intercept_copy(state, args_start_reg, caller_base),
-        "cp" if arg_count == 2 => intercept_copy(state, args_start_reg, caller_base),
-        // `which(name: &Text) -> Maybe<Path>` — searches PATH.
-        "which" if arg_count == 1 => intercept_which(state, args_start_reg, caller_base),
-        // `command_exists(name: &Text) -> Bool` — `which.is_some()`.
-        "command_exists" if arg_count == 1 => {
-            intercept_command_exists(state, args_start_reg, caller_base)
-        }
-        _ => Ok(None),
-    }
+    operation(state, args_start_reg, caller_base)
 }
 
 #[derive(Copy, Clone)]
@@ -249,12 +210,8 @@ enum FsUnitOp {
 fn intercept_read_to_string(
     state: &mut InterpreterState,
     args_start_reg: u16,
-    arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
-    if arg_count == 0 {
-        return Ok(None);
-    }
     let path = extract_path_arg(state, args_start_reg, caller_base)?;
     if let Some(denied) = check_fs_permission(state, "read", &path) {
         return Ok(Some(denied));
@@ -271,7 +228,6 @@ fn intercept_read_to_string(
 fn intercept_read_bytes(
     state: &mut InterpreterState,
     args_start_reg: u16,
-    _arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
     let path = extract_path_arg(state, args_start_reg, caller_base)?;
@@ -313,7 +269,6 @@ fn intercept_read_bytes(
 fn intercept_write_text(
     state: &mut InterpreterState,
     args_start_reg: u16,
-    _arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
     let path = extract_path_arg(state, args_start_reg, caller_base)?;
@@ -333,7 +288,6 @@ fn intercept_write_text(
 fn intercept_write_bytes(
     state: &mut InterpreterState,
     args_start_reg: u16,
-    _arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
     let path = extract_path_arg(state, args_start_reg, caller_base)?;
@@ -353,7 +307,6 @@ fn intercept_write_bytes(
 fn intercept_exists(
     state: &mut InterpreterState,
     args_start_reg: u16,
-    _arg_count: u8,
     caller_base: u32,
 ) -> InterpreterResult<Option<Value>> {
     let path = extract_path_arg(state, args_start_reg, caller_base)?;

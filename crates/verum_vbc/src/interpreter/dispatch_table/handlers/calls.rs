@@ -388,6 +388,7 @@ fn resolve_call(
             }
             if let Some(result) = super::file_runtime::try_intercept_file_runtime(
                 state,
+                func_id,
                 &func_name,
                 args.start.0,
                 args.count,
