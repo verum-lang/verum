@@ -1742,6 +1742,12 @@ impl Heap {
         self.epoch = 1;
     }
 
+    /// A view can start inside the bytes of its live source. Neither the
+    /// descriptor nor the object header belongs to that readable interval.
+    pub(crate) fn covers_byte_view(&self, data: *mut u8, count: usize) -> bool {
+        self.objects.covers_byte_view(data.addr(), count)
+    }
+
     /// Resolve an owned allocation base or its exact data address. An empty
     /// address and an untracked raw allocation remain unchanged.
     pub(crate) fn backing_view(&self, address: *mut u8) -> BackingView {

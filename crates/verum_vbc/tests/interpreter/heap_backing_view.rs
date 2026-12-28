@@ -176,3 +176,52 @@ fn flat_bucket_grants_conflict_only_on_the_same_live_cell() {
             Err(InterpreterError::CbgrViolation { kind: CbgrViolationKind::UseAfterFree, .. })));
     }
 }
+
+#[test]
+fn interior_byte_loans_end_at_the_last_initialized_byte_and_expire_on_retirement() {
+    let mut heap = Heap::new();
+    for size in [1, 8, 24, 37, 48, 64, 65, 8_193] {
+        let raw = List::from(vec![0u8; size]);
+        for (object, metadata) in [
+            (heap.alloc(TypeId::U8, size).unwrap(), 0),
+            (heap.alloc_text(&raw).unwrap(), TEXT_RECORD_SIZE),
+            (heap.alloc_byte_literal(&raw).unwrap(), 16),
+        ] {
+            let first = object.data_ptr().wrapping_add(metadata);
+            let last = first.wrapping_add(size - 1);
+            assert!(heap.covers_byte_view(first, size));
+            assert!(heap.covers_byte_view(last, 1));
+            assert!(!heap.covers_byte_view(last, 2));
+            assert!(!heap.covers_byte_view(first.wrapping_sub(1), 1));
+            assert!(!heap.covers_byte_view(first, usize::MAX));
+            // SAFETY: the owner is unique. Neither address is dereferenced after free.
+            unsafe { heap.free(object) };
+            assert!(!heap.covers_byte_view(first, 1));
+            assert!(!heap.covers_byte_view(last, 1));
+        }
+    }
+}
+
+#[test]
+fn neighboring_objects_and_page_reuse_do_not_grant_readable_bytes() {
+    let mut heap = Heap::new();
+    let objects: List<_> = (0..700)
+        .map(|_| heap.alloc(TypeId::U8, 64).unwrap())
+        .collect();
+    let addresses: List<_> = objects
+        .iter()
+        .map(|o| o.data_ptr().wrapping_add(63))
+        .collect();
+    for (i, obj) in objects.into_iter().enumerate() {
+        let last = addresses[i];
+        assert!(heap.covers_byte_view(last, 1));
+        assert!(!heap.covers_byte_view(last, 2));
+        // SAFETY: each entry owns a distinct allocation and is retired once.
+        unsafe { heap.free(obj) };
+        assert!(!heap.covers_byte_view(last, 1));
+    }
+    for n in [64, 65] {
+        let unrelated = heap.alloc(TypeId::LIST, n).unwrap();
+        assert!(!heap.covers_byte_view(unrelated.data_ptr(), 1));
+    }
+}

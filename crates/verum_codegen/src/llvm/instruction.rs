@@ -10,6 +10,7 @@ mod x25519;
 mod structural_context;
 mod control_hint;
 mod byte_span;
+mod fxhash;
 mod io_readiness;
 mod ranked_closure;
 mod indexed_callback;
@@ -21878,6 +21879,7 @@ fn lower_arith_extended<'ctx>(
 
     // Most ArithExtended ops: operands[0]=dst, operands[1]=a, operands[2]=b (or just src)
     match sub {
+        Some(ArithSubOpcode::FxHashBytes) => fxhash::lower(ctx, operands),
         // ==== Checked Arithmetic: produces `Maybe<Int>` heap variant ====
         // Each arm calls the LLVM `*.with.overflow.i64` intrinsic to
         // get a `(value, overflow_flag)` pair, then wraps via
@@ -31338,7 +31340,7 @@ fn build_binary_intrinsic_f64<'ctx>(
 /// an i64 result.  Used by the FunnelShiftLeft / FunnelShiftRight VBC
 /// opcodes — the rotate operations are degenerate cases of these.
 fn build_ternary_intrinsic<'ctx>(
-    ctx: &mut FunctionContext<'_, 'ctx>,
+    ctx: &FunctionContext<'_, 'ctx>,
     intrinsic_name: &str,
     a: verum_llvm::values::IntValue<'ctx>,
     b: verum_llvm::values::IntValue<'ctx>,

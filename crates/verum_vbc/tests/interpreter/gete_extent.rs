@@ -497,3 +497,159 @@ fn short_shared_owners_and_unbounded_nesting_are_rejected() {
         Err(InterpreterError::InvalidOperand { .. })
     ));
 }
+
+fn raw_view(ptr: *mut u8, len: u64, format: u32) -> Value {
+    let mut view = crate::FatRef::slice(ptr, 0, 0, crate::Capabilities::READ_ONLY, len);
+    view.reserved = format;
+    Value::from_fat_ref(view)
+}
+
+#[test]
+fn raw_gete_and_reslicing_reject_retirement_before_bridge_release() {
+    use super::super::ffi_extended::{
+        cbgr_user_allocate, cbgr_user_deallocate, cbgr_user_invalidate,
+    };
+
+    for borrowed in [false, true] {
+        let mut vm = reader(borrowed);
+        let base = cbgr_user_allocate(&mut vm.state, 16, 8);
+        assert_ne!(base, 0);
+        let tail = (base + 8) as *mut u8;
+        let bytes = vm.state.heap.alloc_byte_slice(tail, 8).unwrap();
+        let whole = Value::from_ptr(bytes.as_ptr());
+        let range = slots(
+            &mut vm,
+            TypeId::RANGE,
+            &[
+                Value::from_i64(1),
+                Value::from_i64(4),
+                Value::from_bool(false),
+            ],
+        );
+        let part = vm
+            .execute_function_with_args(FunctionId(0), &[whole, range])
+            .unwrap();
+        let views = [
+            (whole, 8),
+            (part, 3),
+            (raw_view(base as *mut u8, 16, 1), 16),
+            (raw_view(tail, 8, 1), 8),
+            (raw_view(tail, 4, 2), 4),
+        ];
+        for (view, len) in views {
+            assert_eq!(read(&mut vm, view, len - 1).unwrap().try_as_i64(), Some(0));
+            assert!(matches!(
+                read(&mut vm, view, len),
+                Err(InterpreterError::Panic { .. })
+            ));
+        }
+        cbgr_user_invalidate(&mut vm.state, base).unwrap();
+        assert_eq!(
+            vm.state.cbgr_bridge_extents.get(&(base as usize)),
+            Some(&16)
+        );
+        for (view, _) in views {
+            assert!(matches!(
+                read(&mut vm, view, 0),
+                Err(InterpreterError::InvalidOperand { message }) if message.contains("retired bridge allocation")
+            ));
+        }
+        assert!(matches!(
+            vm.execute_function_with_args(FunctionId(0), &[whole, range]),
+            Err(InterpreterError::InvalidOperand { message }) if message.contains("retired bridge allocation")
+        ));
+        cbgr_user_deallocate(&mut vm.state, base);
+    }
+}
+
+#[test]
+fn raw_gete_checks_the_whole_registered_view_in_physical_bytes() {
+    let mut storage = [Value::from_i64(19), Value::from_i64(31)];
+    let mut vm = reader(false);
+    let base = storage.as_mut_ptr().cast::<u8>();
+    let tail = base.wrapping_add(size_of::<Value>());
+    let bytes = vm.state.heap.alloc_byte_slice(tail, 9).unwrap();
+    vm.state
+        .cbgr_bridge_extents
+        .insert(base.addr(), size_of_val(&storage));
+    for malformed in [
+        Value::from_ptr(bytes.as_ptr()),
+        raw_view(tail, 9, 1),
+        raw_view(tail, 5, 2),
+        raw_view(tail, 3, 4),
+        raw_view(tail, 2, 8),
+        raw_view(tail, 3, 0x84),
+        raw_view(tail, 2, 0x88),
+        raw_view(tail, 2, 0),
+        raw_view(tail, 2, 3),
+    ] {
+        assert!(matches!(
+            read(&mut vm, malformed, 0),
+            Err(InterpreterError::InvalidOperand { message }) if message.contains("bridge allocation extent")
+        ));
+    }
+    assert!(matches!(
+        read(&mut vm, raw_view(tail, u64::MAX, 0), 0),
+        Err(InterpreterError::InvalidOperand { message }) if message.contains("extent overflow")
+    ));
+    assert!(matches!(
+        read(&mut vm, raw_view(tail.wrapping_add(1), 1, 0), 0),
+        Err(InterpreterError::InvalidOperand { message }) if message.contains("aligned Value")
+    ));
+    assert!(matches!(
+        read(&mut vm, raw_view(tail, 0, 1), 0),
+        Err(InterpreterError::Panic { .. })
+    ));
+    let word = raw_view(tail, 1, 0);
+    assert_eq!(read(&mut vm, word, 0).unwrap().try_as_i64(), Some(31));
+    vm.state.cbgr_bridge_extents.remove(&base.addr());
+    // Caller-owned, unregistered raw views keep their original contract.
+    assert_eq!(read(&mut vm, word, 0).unwrap().try_as_i64(), Some(31));
+
+    // Supply actual packed floats. The upper word of a tagged Int can be a NaN.
+    let mut floats = [1.0f32, 2.0, 3.0, -4.25];
+    let first = floats.as_mut_ptr();
+    vm.state
+        .cbgr_bridge_extents
+        .insert(first.addr(), size_of_val(&floats));
+    let span = raw_view(first.wrapping_add(2).cast(), 2, 0x84);
+    let last = read(&mut vm, span, 1).unwrap();
+    assert!(last.is_float());
+    assert_eq!(last.try_as_f64(), Some(-4.25));
+    vm.state.cbgr_bridge_extents.remove(&first.addr());
+}
+
+#[test]
+fn raw_gete_checks_do_not_replace_the_array_incarnation_check() {
+    let mut vm = reader(true);
+    let array = vm
+        .state
+        .heap
+        .alloc_with_init(TypeId::U16, 4, |data| {
+            data[2..].copy_from_slice(&0x7fa1u16.to_ne_bytes());
+        })
+        .unwrap();
+    let mut view = crate::FatRef::slice(
+        array.data_ptr().wrapping_add(2),
+        array.generation(),
+        array.epoch(),
+        crate::Capabilities::READ_ONLY,
+        1,
+    );
+    view.offset = crate::interpreter::heap::OBJECT_HEADER_SIZE as u32 + 2;
+    view.reserved = 2;
+    assert_eq!(
+        read(&mut vm, Value::from_fat_ref(view), 0)
+            .unwrap()
+            .try_as_i64(),
+        Some(0x7fa1)
+    );
+    view.thin.generation ^= 1;
+    assert!(matches!(
+        read(&mut vm, Value::from_fat_ref(view), 0),
+        Err(InterpreterError::CbgrViolation {
+            kind: crate::interpreter::CbgrViolationKind::UseAfterFree,
+            ..
+        })
+    ));
+}

@@ -6495,6 +6495,10 @@ pub enum ArithSubOpcode {
     /// returns the low 64 bits.  Symmetric counterpart to `FunnelShiftLeft`.
     FunnelShiftRight = 0x58,
 
+    /// Fold an immutable byte slice into a wrapping 64-bit FxHash accumulator.
+    /// Format: `dst:reg, seed:reg, bytes:reg`. The empty slice is the identity.
+    FxHashBytes = 0x59,
+
     // ========================================================================
     // Binary Float Operations (0x60-0x6F) - Two-argument float functions
     // ========================================================================
@@ -6783,6 +6787,7 @@ impl ArithSubOpcode {
             0x56 => Some(Self::RotateRight),
             0x57 => Some(Self::FunnelShiftLeft),
             0x58 => Some(Self::FunnelShiftRight),
+            0x59 => Some(Self::FxHashBytes),
             // Binary Float Operations
             0x60 => Some(Self::Atan2),
             0x61 => Some(Self::Hypot),
@@ -6910,6 +6915,7 @@ impl ArithSubOpcode {
             Self::RotateLeft        => m!("ROTATE_LEFT",        BitCounting,           ck=false, ov=false, poly=false, bf=false, oc=2),
             Self::RotateRight       => m!("ROTATE_RIGHT",       BitCounting,           ck=false, ov=false, poly=false, bf=false, oc=2),
             Self::FunnelShiftLeft   => m!("FUNNEL_SHIFT_LEFT",  BitCounting,           ck=false, ov=false, poly=false, bf=false, oc=3),
+            Self::FxHashBytes       => m!("FXHASH_BYTES",       BitCounting,           ck=false, ov=false, poly=false, bf=false, oc=2),
             Self::FunnelShiftRight  => m!("FUNNEL_SHIFT_RIGHT", BitCounting,           ck=false, ov=false, poly=false, bf=false, oc=3),
 
             // ===== Binary Float (0x60-0x6F) =====
@@ -9930,6 +9936,16 @@ pub struct TextOpMeta {
 }
 
 impl TextSubOpcode {
+    /// The borrowing result of AsBytes is known before instruction emission.
+    pub(crate) fn as_bytes_result() -> TypeRef {
+        use crate::types::{CbgrTier, Mutability, TypeId};
+        TypeRef::reference(
+            TypeRef::Slice(verum_common::Heap::new(TypeRef::Concrete(TypeId::BYTE))),
+            Mutability::Immutable,
+            CbgrTier::Tier0,
+        )
+    }
+
     /// Creates a Text sub-opcode from a byte value.
     pub fn from_byte(byte: u8) -> Option<Self> {
         match byte {
@@ -14600,6 +14616,19 @@ impl Instruction {
     pub fn intrinsic_result_type(&self) -> Option<(Reg, TypeRef)> {
         let (destination, ty) = match self {
             Self::Len { dst, .. } => (*dst, crate::types::TypeId::I64),
+            Self::TextExtended { sub_op, operands }
+                if TextSubOpcode::from_byte(*sub_op) == Some(TextSubOpcode::AsBytes) =>
+            {
+                let mut cursor = 0;
+                let dst = crate::encoding::decode_reg(operands, &mut cursor).ok()?;
+                let src = crate::encoding::decode_reg(operands, &mut cursor).ok()?;
+                if cursor != operands.len() || dst.0 > Reg::MAX || src.0 > Reg::MAX
+                    || cursor != crate::encoding::reg_size(dst) + crate::encoding::reg_size(src)
+                {
+                    return None;
+                }
+                return Some((dst, TextSubOpcode::as_bytes_result()));
+            }
             Self::Extended { sub_op, operands } => {
                 let (inputs, ty) = ExtendedSubOpcode::from_byte(*sub_op)?.script_value_signature()?;
                 let mut cursor = 0;
@@ -17865,11 +17894,11 @@ mod tests {
     }
 
     #[test]
-    fn arith_meta_count_pinned_at_fifty_eight() {
+    fn arith_meta_count_matches_allocated_operations() {
         let mut count = 0;
         for_every_arith_sub_opcode(|_| count += 1);
-        assert_eq!(count, 63,
-            "ArithSubOpcode variant count drift: expected 63, got {}", count);
+        assert_eq!(count, 64,
+            "ArithSubOpcode variant count drift: expected 64, got {}", count);
     }
 
     #[test]
@@ -18042,14 +18071,14 @@ mod tests {
 
     #[test]
     fn arith_meta_mnemonic_uniqueness() {
-        let mut seen: Vec<&'static str> = Vec::with_capacity(58);
+        let mut seen = verum_common::List::with_capacity(64);
         for_every_arith_sub_opcode(|op| {
             let m = op.mnemonic();
             assert!(!seen.contains(&m),
                 "duplicate mnemonic {:?} on variant {:?}", m, op);
             seen.push(m);
         });
-        assert_eq!(seen.len(), 63);
+        assert_eq!(seen.len(), 64);
     }
 
     // ========================================================================

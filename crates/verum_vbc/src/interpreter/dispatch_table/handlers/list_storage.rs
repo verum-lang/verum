@@ -528,6 +528,20 @@ impl<'a> DirectAppend<'a> {
     }
 }
 
+/// Visit initialized elements with the same backing and live-length
+/// validation as indexing. The visitor cannot mutate interpreter storage.
+pub(super) fn visit_live_elements(
+    state: &InterpreterState,
+    owner: Value,
+    mut visit: impl FnMut(Value) -> InterpreterResult<()>,
+) -> InterpreterResult<()> {
+    let storage = Storage::from_owner(state, owner, Extent::LiveRead)?;
+    for i in 0..storage.len {
+        visit(storage.read(i as i64)?)?;
+    }
+    Ok(())
+}
+
 /// GetE reads the initialized prefix. The storage intrinsic below may also
 /// read a slot initialized by its caller above the owner's current length.
 pub(super) fn get_index(

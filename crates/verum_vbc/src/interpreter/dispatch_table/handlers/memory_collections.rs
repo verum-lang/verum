@@ -1204,7 +1204,7 @@ pub(in super::super) fn fat_ref_write_element(
 /// GetE may encounter references on either side of a Shared carrier.
 /// Re-resolve each exposed value with the ordinary read authority. Do not
 /// re-read a register after checking it or reuse a borrow across instructions.
-fn index_receiver(state: &InterpreterState, mut value: Value) -> InterpreterResult<Value> {
+pub(super) fn index_receiver(state: &InterpreterState, mut value: Value) -> InterpreterResult<Value> {
     for depth in 0..=16 {
         value = super::cbgr_helpers::resolve_receiver_place(state, value)?.value;
         if !value.is_regular_ptr() {
@@ -1289,6 +1289,41 @@ fn shared_index_value(
     Ok(unsafe { payload.read() })
 }
 
+/// Raw views may refer to caller-owned storage outside the interpreter.
+/// When the bridge knows the allocation, its live generation and remaining
+/// physical extent constrain the whole view, including interior pointers.
+#[inline]
+fn check_raw_index_view(
+    state: &InterpreterState,
+    data: *mut u8,
+    len: u64,
+    stride: usize,
+) -> InterpreterResult<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    if data.is_null() {
+        return Err(InterpreterError::NullPointer);
+    }
+    let address = data.addr();
+    let bytes = usize::try_from(len)
+        .ok()
+        .and_then(|n| n.checked_mul(stride))
+        .filter(|&n| n <= isize::MAX as usize && address.checked_add(n).is_some())
+        .ok_or_else(|| InterpreterError::InvalidOperand {
+            message: "GetE slice byte extent overflow".into(),
+        })?;
+    if !state.cbgr_bridge_extents.is_empty()
+        && let Some((base, size)) = super::cbgr::bridge_projection_extent(state, address)?
+        && bytes > size - (address - base)
+    {
+        return Err(InterpreterError::InvalidOperand {
+            message: "GetE slice exceeds its bridge allocation extent".into(),
+        });
+    }
+    Ok(())
+}
+
 /// GetE (0x64) - Get element: dst = arr[idx]
 pub(in super::super) fn handle_get_index(
     state: &mut InterpreterState,
@@ -1330,6 +1365,22 @@ pub(in super::super) fn handle_get_index(
         if base_ptr.is_null() {
             return Err(InterpreterError::NullPointer);
         }
+        if fat_ref.offset == 0 {
+            // Unknown format tags have the same Value fallback as
+            // fat_ref_read_element. They cannot claim a shorter stride.
+            let stride = match fat_ref.reserved {
+                1 | 2 | 4 | 8 | 0x84 | 0x88 => fat_ref.slice_element_size(),
+                _ => {
+                    if !base_ptr.addr().is_multiple_of(align_of::<Value>()) {
+                        return Err(InterpreterError::InvalidOperand {
+                            message: "GetE requires aligned Value slots".into(),
+                        });
+                    }
+                    size_of::<Value>()
+                }
+            };
+            check_raw_index_view(state, base_ptr, fat_ref.len(), stride)?;
+        }
 
         // Element read via the ONE FatRef element authority (shared
         // with IterNext's FATREF_SLICE arm — index and iteration paths
@@ -1360,6 +1411,7 @@ pub(in super::super) fn handle_get_index(
                     ),
                 });
             }
+            check_raw_index_view(state, base, len, 1)?;
             // SAFETY: bounds-checked above; the view addresses `len`
             // bytes at `base` (never-null producer contract).
             let byte = unsafe { *base.add(idx_val as usize) };
@@ -1386,6 +1438,7 @@ pub(in super::super) fn handle_get_index(
                         ),
                     });
                 }
+                check_raw_index_view(state, base, len, 1)?;
                 // SAFETY: `start <= len` verified above.
                 let new_ptr = unsafe { base.add(start as usize) };
                 let obj = state.heap.alloc_byte_slice(new_ptr, end - start)?;

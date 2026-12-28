@@ -163,8 +163,9 @@ struct CallInstantiation {
     rejection: Option<CodegenError>,
 }
 
+#[derive(Clone, Copy)]
 enum IntrinsicOperands {
-    Opcode,
+    Opcode(verum_ast::Span, ResultDemand),
     Call,
 }
 
@@ -14488,6 +14489,26 @@ impl VbcCodegen {
         dst
     }
 
+    /// Selection and argument checking need the same receiver authority even
+    /// when the caller has no mounted declaration for Text.as_bytes.
+    pub(super) fn is_text_projection_receiver(
+        &self, receiver: &Expr, declaration: Option<&crate::types::TypeRef>,
+    ) -> bool {
+        use crate::types::TypeRef;
+        if let Some(declared) = declaration {
+            let Some(owner) = self.expand_declared_alias(declared.clone()) else { return false; };
+            let value = match &owner {
+                TypeRef::Reference { inner, tier: CbgrTier::Tier0, .. } => inner.as_ref(),
+                other => other,
+            };
+            return matches!(value, TypeRef::Concrete(id) if self.declared_runtime_carrier(*id) == Some(WKT::Text));
+        }
+        // Legacy receiver hints include the language alias str. A resolved
+        // declaration above always takes priority over such a hint.
+        matches!(self.extract_expr_type_name(receiver).as_deref(),
+            Some("Text" | "&Text" | "&mut Text" | "str" | "&str"))
+    }
+
     fn compile_method_call(
         &mut self,
         receiver: &Expr,
@@ -16503,53 +16524,20 @@ impl VbcCodegen {
             }
         }
 
-        // Intercept `Text.as_bytes()` — the stdlib implementation reads
-        // `self.ptr` via GetF, but the runtime representation of Text
-        // (NaN-boxed small string or heap `[header][len:u64][bytes...]`)
-        // does not match that struct layout. Route straight through
-        // TextExtended::AsBytes, which materialises a proper byte-slice
-        // FatRef regardless of representation.
-        if method.name == "as_bytes" && args.is_empty() {
-            let receiver_type = self
-                .extract_expr_type_name(receiver)
-                .as_deref()
-                .map(VbcCodegen::strip_generic_args)
-                .map(str::to_string);
-            // `str` is a pure alias for `Text` in this language (verum_types
-            // maps `str` → Type::Text at infer/env.rs). A `&str` receiver
-            // (e.g. `find_rel(rel: &str)` calling `rel.as_bytes()`) shares
-            // Text's runtime representation, but the dispatch key stayed
-            // "str"/"&str" so `str.as_bytes` missed the intercept and fell
-            // through to a non-existent method → "method 'str.as_bytes' not
-            // found on receiver of runtime kind Text<small>". Accept the
-            // `str` spellings here, matching the sibling `Text.from`
-            // intercept. (find_rel BLOCKER — str→Text non-canonicalisation.)
-            let is_text = receiver_type
-                .as_deref()
-                .map(|t| {
-                    t == "Text" || t == "&Text" || t == "&mut Text" || t == "str" || t == "&str"
-                })
-                .unwrap_or(false);
-            if is_text {
-                let result = self.ctx.alloc_temp();
-                let mut operands = Vec::with_capacity(4);
-                let push_reg = |operands: &mut Vec<u8>, r: Reg| {
-                    if r.is_short() {
-                        operands.push(r.0 as u8);
-                    } else {
-                        operands.push(0x80 | ((r.0 >> 8) as u8));
-                        operands.push(r.0 as u8);
-                    }
-                };
-                push_reg(&mut operands, result);
-                push_reg(&mut operands, receiver_reg);
-                self.ctx.emit(Instruction::TextExtended {
-                    sub_op: crate::instruction::TextSubOpcode::AsBytes as u8,
-                    operands,
-                });
-                self.ctx.free_temp(receiver_reg);
-                return Ok(Some(result));
-            }
+        // AsBytes produces the same declared byte view for inline and heap Text.
+        if method.name == "as_bytes" && args.is_empty() && type_args.is_empty()
+            && self.is_text_projection_receiver(receiver, receiver_result_declaration.as_ref())
+        {
+            let result = self.ctx.alloc_temp();
+            let mut operands = Vec::with_capacity(4);
+            crate::encoding::encode_reg(result, &mut operands);
+            crate::encoding::encode_reg(receiver_reg, &mut operands);
+            self.ctx.emit(Instruction::TextExtended {
+                sub_op: crate::instruction::TextSubOpcode::AsBytes as u8,
+                operands,
+            });
+            self.ctx.free_temp(receiver_reg);
+            return Ok(Some(result));
         }
 
         // Use the same declared carrier for both size queries. A structural
@@ -38574,7 +38562,9 @@ impl VbcCodegen {
             return self.compile_retain_copy(&args.as_slice()[1..], dest);
         }
 
-        let arg_regs = self.compile_intrinsic_operands(&intrinsic_info, &args.as_slice()[1..], IntrinsicOperands::Opcode)?;
+        let arg_regs = self.compile_intrinsic_operands(
+            &intrinsic_info, &args.as_slice()[1..], IntrinsicOperands::Opcode(expr_span, demand),
+        )?;
 
         // Emit instructions based on codegen strategy.  For `@intrinsic`
         // form args[0] is the name literal and args[1] (when present) is
@@ -38741,7 +38731,9 @@ impl VbcCodegen {
             return Ok(Some(dest));
         }
 
-        let arg_regs = self.compile_intrinsic_operands(&intrinsic_info, &args.as_slice()[1..], IntrinsicOperands::Opcode)?;
+        let arg_regs = self.compile_intrinsic_operands(
+            &intrinsic_info, &args.as_slice()[1..], IntrinsicOperands::Opcode(expr_span, demand),
+        )?;
 
         // Emit instructions based on codegen strategy.  args[1] (when
         // present) is the pointer operand for a ptr-arithmetic intrinsic.
@@ -39098,6 +39090,7 @@ impl VbcCodegen {
         // resolve straight through `lookup_intrinsic` without one, so
         // nothing compared the CALL to the registry.
         if args.len() != info.intrinsic.param_count as usize {
+            Self::check_opcode_arity(info, args.len())?;
             return Err(CodegenError::internal(format!(
                 "intrinsic `{}` takes {} argument(s), called with {} —                  the operand stream an intrinsic emits is fixed by its                  registry arity, and a short call produces bytecode the                  AOT lowering cannot decode",
                 info.intrinsic.name,
@@ -39150,26 +39143,50 @@ impl VbcCodegen {
         Ok(Some(dest))
     }
 
-    fn compile_intrinsic_operands(
-        &mut self, info: &crate::intrinsics::IntrinsicInfo, args: &[Expr], mode: IntrinsicOperands,
-    ) -> CodegenResult<verum_common::List<Reg>> {
-        use crate::intrinsics::registry::OpcodeType::Scalar;
-        use crate::types::TypeRef;
-        let mut registers = verum_common::List::with_capacity(args.len());
+    /// Return whether this operation has a fixed operand layout. A violation
+    /// must also fail imported units compiled under the recovery policy.
+    fn check_opcode_arity(info: &IntrinsicInfo, found: usize) -> CodegenResult<bool> {
         use crate::intrinsics::registry::CodegenStrategy;
-        if matches!(info.intrinsic.strategy, CodegenStrategy::Rdtscp
-            | CodegenStrategy::InitMemory { .. })
-            && !args.is_empty()
-        {
-            return Err(CodegenError::new(CodegenErrorKind::WrongArgumentCount {
-                expected: 0, found: args.len(), function: info.intrinsic.name.into(),
-            }));
+        let arity = match info.intrinsic.strategy {
+            CodegenStrategy::ArithExtendedOpcode(op) => Some(op.operand_count()),
+            CodegenStrategy::InitMemory { .. } => Some(0),
+            _ => info.intrinsic.opcode_signature().map(|(inputs, _)| inputs.len()),
+        };
+        if let Some(expected) = arity && found != expected {
+            return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+                format!("{} expected {expected} operands, found {found}", info.intrinsic.name),
+            )));
         }
+        Ok(arity.is_some())
+    }
+
+    fn compile_intrinsic_operands(
+        &mut self, info: &IntrinsicInfo, args: &[Expr], mode: IntrinsicOperands,
+    ) -> CodegenResult<List<Reg>> {
+        use crate::intrinsics::registry::{CodegenStrategy, OpcodeType::Scalar, SignaturePart};
+        use crate::types::TypeRef;
+        let fixed = Self::check_opcode_arity(info, args.len())?;
+        let signature = info.intrinsic.opcode_signature();
+        // Fixed arithmetic operations consume exactly the declared operands.
+        // Polymorphic arithmetic has no fixed source signature. Its dispatch
+        // remains value-directed, even when the result has a known destination.
+        let result = match (&info.intrinsic.strategy, signature) {
+            (CodegenStrategy::ArithExtendedOpcode(_), Some((_, Scalar(id)))) =>
+                Some(TypeRef::Concrete(id)),
+            _ => None,
+        };
+        let mut actual = List::new();
+        let mut registers = List::with_capacity(args.len());
         let stored = info.intrinsic.stored_value_operand();
         for (index, arg) in args.iter().enumerate() {
             let start = self.ctx.instructions.len();
             let enum_code = info.intrinsic.enum_code_operand(index);
             let Some(value) = self.compile_expr(arg)? else {
+                if fixed {
+                    return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                        format!("{} requires a value for operand {}", info.intrinsic.name, index + 1),
+                    ), arg.span));
+                }
                 if let Some(owner) = enum_code {
                     return Err(CodegenError::unsupported_expr(format!("expected {owner} or an integer operation code")));
                 }
@@ -39178,6 +39195,14 @@ impl VbcCodegen {
                 }
                 continue;
             };
+            if result.is_some() {
+                // Preserve each producer's own evidence before the next
+                // argument can overwrite its register or its local binding.
+                let ty = self.copy_source_type(arg, value, start, self.ctx.instructions.len())
+                    .or_else(|| self.source_expression_declaration(arg, None, 0))
+                    .and_then(|ty| self.expand_declared_alias(ty));
+                actual.push(ty);
+            }
             if index == 0 && matches!(
                 info.intrinsic.strategy,
                 CodegenStrategy::TensorExtendedOpcode(
@@ -39192,7 +39217,7 @@ impl VbcCodegen {
                 self.receive_owned_place(arg, value, declared.as_ref(), ResultDemand::Used)?
             } else if let Some(owner) = enum_code {
                 self.compile_enum_code_operand(arg, value, start, owner)?
-            } else if let Some(([Scalar(input)], Scalar(output))) = info.intrinsic.opcode_signature()
+            } else if let Some(([Scalar(input)], Scalar(output))) = signature
                 && (input.is_float() || output.is_float())
                 && let Some(actual @ TypeRef::Reference { .. }) = self
                     .copy_source_type(arg, value, start, self.ctx.instructions.len())
@@ -39203,7 +39228,7 @@ impl VbcCodegen {
                 // Never guess a reference from the register's machine width.
                 let destination = TypeRef::Concrete(*input);
                 let loaded = match mode {
-                    IntrinsicOperands::Opcode => None,
+                    IntrinsicOperands::Opcode(..) => None,
                     IntrinsicOperands::Call => self.receive_borrowed_pointee(
                         value, Some(&actual), Some(&destination), arg.span,
                     )?,
@@ -39217,6 +39242,30 @@ impl VbcCodegen {
             } else { value };
             if received != value { self.ctx.free_temp(value); }
             registers.push(received);
+        }
+        if let Some(produced) = result {
+            let assigned = match mode {
+                IntrinsicOperands::Opcode(span, demand) => self.result_declaration(span, demand)
+                    .and_then(|ty| self.expand_declared_alias(ty)),
+                IntrinsicOperands::Call => None,
+            };
+            if let Some((part, message)) = info.intrinsic.opcode_signature_mismatch(
+                actual.iter().map(Option::as_ref), Some(assigned.as_ref().unwrap_or(&produced)),
+                |id| self.declared_runtime_carrier(id),
+            ) {
+                let (detail, span) = match part {
+                    SignaturePart::Parameter(index) => (format!("invalid operand {}", index + 1), Some(args[index].span)),
+                    SignaturePart::Result => ("invalid result".into(), None),
+                    SignaturePart::Arity => ("invalid arity".into(), None),
+                };
+                let error = CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+                    format!("{message}, {detail}"),
+                ));
+                return Err(match span { Some(span) => error.at_source(span), None => error });
+            }
+            if let IntrinsicOperands::Opcode(span, _) = mode && span.start < span.end {
+                self.ctx.declared_result_types.insert(span, Some(produced));
+            }
         }
         Ok(registers)
     }
@@ -40259,6 +40308,7 @@ impl VbcCodegen {
                 self.ctx.emit(Instruction::TargetHasFeature { dst: dest, feature: *feature });
             }
             CodegenStrategy::ArithExtendedOpcode(sub_op) => {
+                Self::check_opcode_arity(info, args.len())?;
                 self.emit_intrinsic_arith_extended(*sub_op, args, dest);
             }
             CodegenStrategy::WrappingOpcode(sub_op, width, signed) => {
@@ -44445,223 +44495,23 @@ impl VbcCodegen {
         Ok(())
     }
 
-    /// Emits ArithExtended opcode for checked, overflowing, and polymorphic arithmetic operations.
-    fn emit_intrinsic_arith_extended(
-        &mut self,
-        sub_op: crate::instruction::ArithSubOpcode,
-        args: &[Reg],
-        dest: Reg,
-    ) {
-        use crate::instruction::ArithSubOpcode;
-
-        // Helper to encode registers as bytes for ArithExtended operands
-        // Format: [dst:1-2 bytes] [arg0:1-2 bytes] [arg1:1-2 bytes] ...
-        fn encode_regs_to_bytes(dest: Reg, args: &[Reg]) -> Vec<u8> {
-            let mut bytes = Vec::with_capacity(4 + args.len() * 2);
-            // Encode destination register (1 or 2 bytes)
-            if dest.is_short() {
-                bytes.push(dest.0 as u8);
-            } else {
-                bytes.push(0x80 | ((dest.0 >> 8) as u8));
-                bytes.push(dest.0 as u8);
-            }
-            // Encode argument registers
-            for arg in args {
-                if arg.is_short() {
-                    bytes.push(arg.0 as u8);
-                } else {
-                    bytes.push(0x80 | ((arg.0 >> 8) as u8));
-                    bytes.push(arg.0 as u8);
-                }
-            }
-            bytes
+    /// Emit the exact register sequence, preserving the signed Int defaults
+    /// of the generic width-bearing operations. Type-specific intrinsics
+    /// carry their own width through the wrapping and saturating strategies.
+    fn emit_intrinsic_arith_extended(&mut self, sub_op: ArithSubOpcode, args: &[Reg], dest: Reg) {
+        use crate::instruction::ArithCategory;
+        let mut operands = vec![];
+        crate::encoding::encode_reg(dest, &mut operands);
+        for &arg in args {
+            crate::encoding::encode_reg(arg, &mut operands);
         }
-
-        // Emit ArithExtended instruction with appropriate sub-opcode
-        // The interpreter will dispatch based on operand type at runtime
-        match sub_op {
-            // Polymorphic binary operations
-            ArithSubOpcode::PolyAdd
-            | ArithSubOpcode::PolySub
-            | ArithSubOpcode::PolyMul
-            | ArithSubOpcode::PolyDiv
-            | ArithSubOpcode::PolyRem => {
-                if args.len() >= 2 {
-                    self.ctx.emit(Instruction::ArithExtended {
-                        sub_op: sub_op as u8,
-                        operands: encode_regs_to_bytes(dest, &[args[0], args[1]]),
-                    });
-                } else {
-                    self.ctx.emit(Instruction::LoadNil { dst: dest });
-                }
-            }
-            // Polymorphic unary operations
-            ArithSubOpcode::PolyNeg => {
-                if !args.is_empty() {
-                    self.ctx.emit(Instruction::ArithExtended {
-                        sub_op: sub_op as u8,
-                        operands: encode_regs_to_bytes(dest, &[args[0]]),
-                    });
-                } else {
-                    self.ctx.emit(Instruction::LoadNil { dst: dest });
-                }
-            }
-            // Checked arithmetic (returns Maybe<T>)
-            ArithSubOpcode::CheckedAddI
-            | ArithSubOpcode::CheckedSubI
-            | ArithSubOpcode::CheckedMulI
-            | ArithSubOpcode::CheckedDivI => {
-                if args.len() >= 2 {
-                    self.ctx.emit(Instruction::ArithExtended {
-                        sub_op: sub_op as u8,
-                        operands: encode_regs_to_bytes(dest, &[args[0], args[1]]),
-                    });
-                } else {
-                    self.ctx.emit(Instruction::LoadNil { dst: dest });
-                }
-            }
-            // Overflowing arithmetic (returns tuple)
-            ArithSubOpcode::OverflowingAddI
-            | ArithSubOpcode::OverflowingSubI
-            | ArithSubOpcode::OverflowingMulI => {
-                if args.len() >= 2 {
-                    self.ctx.emit(Instruction::ArithExtended {
-                        sub_op: sub_op as u8,
-                        operands: encode_regs_to_bytes(dest, &[args[0], args[1]]),
-                    });
-                } else {
-                    self.ctx.emit(Instruction::LoadNil { dst: dest });
-                }
-            }
-            // Polymorphic unary operations (abs, signum)
-            ArithSubOpcode::PolyAbs | ArithSubOpcode::PolySignum => {
-                if !args.is_empty() {
-                    self.ctx.emit(Instruction::ArithExtended {
-                        sub_op: sub_op as u8,
-                        operands: encode_regs_to_bytes(dest, &[args[0]]),
-                    });
-                } else {
-                    self.ctx.emit(Instruction::LoadNil { dst: dest });
-                }
-            }
-            // Polymorphic binary operations (min, max)
-            ArithSubOpcode::PolyMin | ArithSubOpcode::PolyMax => {
-                if args.len() >= 2 {
-                    self.ctx.emit(Instruction::ArithExtended {
-                        sub_op: sub_op as u8,
-                        operands: encode_regs_to_bytes(dest, &[args[0], args[1]]),
-                    });
-                } else {
-                    self.ctx.emit(Instruction::LoadNil { dst: dest });
-                }
-            }
-            // Polymorphic ternary operation (clamp)
-            ArithSubOpcode::PolyClamp => {
-                if args.len() >= 3 {
-                    self.ctx.emit(Instruction::ArithExtended {
-                        sub_op: sub_op as u8,
-                        operands: encode_regs_to_bytes(dest, &[args[0], args[1], args[2]]),
-                    });
-                } else {
-                    self.ctx.emit(Instruction::LoadNil { dst: dest });
-                }
-            }
-            // Checked unary signed (checked_neg / checked_abs) — these read
-            // `dst, src, width:u8, signed:u8` in the interpreter
-            // (`arith_extended.rs::CheckedNeg/CheckedAbs`).  Without an
-            // explicit arm they fell through to the generic `_` fallback,
-            // which emitted only `[dst, src]` and left the interpreter
-            // reading the NEXT instruction's bytes as `width`/`signed` —
-            // producing a garbage width so `checked_neg(Int.MIN)` returned
-            // `Some` instead of `None`.  Match the documented generic
-            // contract: the bodyless generic form is 64-bit signed (`Int`);
-            // narrow widths route through the type-specific intrinsics.
-            ArithSubOpcode::CheckedNeg
-            | ArithSubOpcode::CheckedAbs
-            | ArithSubOpcode::SaturatingNeg
-            | ArithSubOpcode::SaturatingAbs
-            | ArithSubOpcode::WrappingAbs => {
-                if !args.is_empty() {
-                    let mut operands = encode_regs_to_bytes(dest, &[args[0]]);
-                    operands.push(64); // width: 64-bit (generic Int default)
-                    operands.push(1); // signed: true
-                    self.ctx.emit(Instruction::ArithExtended {
-                        sub_op: sub_op as u8,
-                        operands,
-                    });
-                } else {
-                    self.ctx.emit(Instruction::LoadNil { dst: dest });
-                }
-            }
-            // Saturating operations - need width/signed bytes in the encoding
-            ArithSubOpcode::SaturatingAdd
-            | ArithSubOpcode::SaturatingSub
-            | ArithSubOpcode::SaturatingMul => {
-                // When reaching here through ArithExtendedOpcode (generic path),
-                // we need to emit with width/signed bytes that the interpreter expects.
-                // Default to 64-bit signed (matches Int which is the most common case).
-                if args.len() >= 2 {
-                    let mut operands = encode_regs_to_bytes(dest, &[args[0], args[1]]);
-                    operands.push(64); // width: 64-bit
-                    operands.push(1); // signed: true
-                    self.ctx.emit(Instruction::ArithExtended {
-                        sub_op: sub_op as u8,
-                        operands,
-                    });
-                } else {
-                    self.ctx.emit(Instruction::LoadNil { dst: dest });
-                }
-            }
-            // Wrapping operations - also need width/signed bytes
-            ArithSubOpcode::WrappingAdd
-            | ArithSubOpcode::WrappingSub
-            | ArithSubOpcode::WrappingMul
-            | ArithSubOpcode::WrappingNeg
-            | ArithSubOpcode::WrappingShl
-            | ArithSubOpcode::WrappingShr
-            | ArithSubOpcode::WrappingDiv
-            | ArithSubOpcode::WrappingRem => {
-                // Default to 64-bit signed for generic wrapping operations
-                if args.len() >= 2 {
-                    let mut operands = encode_regs_to_bytes(dest, &[args[0], args[1]]);
-                    operands.push(64); // width: 64-bit
-                    operands.push(1); // signed: true
-                    self.ctx.emit(Instruction::ArithExtended {
-                        sub_op: sub_op as u8,
-                        operands,
-                    });
-                } else if !args.is_empty() {
-                    // Unary operation (WrappingNeg)
-                    let mut operands = encode_regs_to_bytes(dest, &[args[0]]);
-                    operands.push(64); // width: 64-bit
-                    operands.push(1); // signed: true
-                    self.ctx.emit(Instruction::ArithExtended {
-                        sub_op: sub_op as u8,
-                        operands,
-                    });
-                } else {
-                    self.ctx.emit(Instruction::LoadNil { dst: dest });
-                }
-            }
-            // Bit counting operations and other sub-opcodes
-            // These are handled via emit_arith_extended_unary/binary in InlineSequence
-            _ => {
-                // Generic fallback - emit as-is with variable arity
-                if args.len() >= 2 {
-                    self.ctx.emit(Instruction::ArithExtended {
-                        sub_op: sub_op as u8,
-                        operands: encode_regs_to_bytes(dest, &[args[0], args[1]]),
-                    });
-                } else if !args.is_empty() {
-                    self.ctx.emit(Instruction::ArithExtended {
-                        sub_op: sub_op as u8,
-                        operands: encode_regs_to_bytes(dest, &[args[0]]),
-                    });
-                } else {
-                    self.ctx.emit(Instruction::LoadNil { dst: dest });
-                }
-            }
+        if matches!(sub_op.meta().category,
+            ArithCategory::SaturatingArithmetic | ArithCategory::WrappingArithmetic)
+            || matches!(sub_op, ArithSubOpcode::CheckedNeg | ArithSubOpcode::CheckedAbs)
+        {
+            operands.extend_from_slice(&[64, 1]);
         }
+        self.ctx.emit(Instruction::ArithExtended { sub_op: sub_op.to_byte(), operands });
     }
 
     /// Emits type-aware wrapping arithmetic instruction.

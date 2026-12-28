@@ -2227,7 +2227,9 @@ fn execute_method_call(
     if dispatch_receiver.is_ptr()
         && !dispatch_receiver.is_nil()
         && let Some(result) =
-            dispatch_array_method(state, dispatch_receiver, &bare_method_name, &args, list_read_element.as_ref())?
+            dispatch_array_method(
+                state, dispatch_receiver, receiver, &bare_method_name, &args, list_read_element.as_ref(),
+            )?
     {
         state.set_reg(dst, result);
         return Ok(DispatchResult::Continue);
@@ -5401,13 +5403,12 @@ fn text_padding_width(value: Value) -> InterpreterResult<usize> {
 
 #[inline]
 pub(super) fn fxhash_bytes(seed: i64, bytes: &[u8]) -> i64 {
-    let mut state: i64 = seed;
-    for &byte in bytes {
-        let rotated = state.rotate_left(5);
-        let mixed = rotated ^ (byte as i64);
-        state = mixed.wrapping_mul(0x517cc1b727220a95_u64 as i64);
-    }
-    state
+    bytes.iter().copied().fold(seed, fxhash_byte)
+}
+
+#[inline]
+pub(super) fn fxhash_byte(seed: i64, byte: u8) -> i64 {
+    (seed.rotate_left(5) ^ i64::from(byte)).wrapping_mul(0x517cc1b727220a95)
 }
 
 /// Compute `Int.hash_value()` for an i64 receiver.  Mirrors the
@@ -9823,6 +9824,11 @@ fn dispatch_primitive_method(
 
     // Text/String methods
     if receiver.is_small_string() || is_heap_string(receiver) {
+        // Hash.hash borrows the caller's hasher. Only the selected protocol
+        // implementation can observe its seed and implement its byte policy.
+        if method == "hash" {
+            return Ok(None);
+        }
         if matches!(method, "len" | "is_empty" | "capacity") {
             let (len, capacity) = super::text_storage::extents(state, *receiver)?;
             return Ok(Some(match method {
@@ -10364,13 +10370,6 @@ fn dispatch_primitive_method(
                 let arg = resolve_arg_value(state, state.get_reg(args.start))?;
                 let other = extract_string(&arg, state);
                 return Ok(Some(make_ordering(state, text.cmp(&other))?));
-            }
-            "hash" => {
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                text.hash(&mut hasher);
-                let hash_val = hasher.finish() as i64;
-                return Ok(Some(Value::from_i64(hash_val)));
             }
             "clone" => {
                 return Ok(Some(alloc_string_value(state, &text)?));
@@ -11038,6 +11037,7 @@ pub(super) fn dispatch_variant_method(
 pub(super) fn dispatch_array_method(
     state: &mut InterpreterState,
     receiver: Value,
+    original_receiver: Value,
     method: &str,
     args: &RegRange,
     list_read_element: Option<&crate::types::TypeRef>,
@@ -11077,6 +11077,23 @@ pub(super) fn dispatch_array_method(
     }
 
     if matches!(method, "as_slice" | "as_mut_slice") {
+        if header.type_id.is_list_like() {
+            // Dispatch peeled the reference to classify this container. Recover
+            // its rights and use the same revocable backing link as RefSlice.
+            let mut place = resolve_receiver_place(state, original_receiver)?;
+            if place.value.to_bits() != receiver.to_bits() {
+                return Err(InterpreterError::InvalidOperand {
+                    message: "List slice receiver differs from its borrow".into(),
+                });
+            }
+            if method == "as_mut_slice" {
+                place.require_write()?;
+                place.capabilities = place.field_capabilities();
+            } else {
+                place.capabilities = place.capabilities.intersect(&Capabilities::READ_ONLY);
+            }
+            return super::list_storage::project_view(state, &place, 0, None);
+        }
         return Ok(super::cbgr::container_to_slice_fat_ref(state, receiver));
     }
 

@@ -1848,6 +1848,7 @@ impl Intrinsic {
             CodegenStrategy::SystemRegisters(SysSubOpcode::ContextSlotSetPointer) => Some((&[INT, RawBytePointer], INT)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::ContextFramePush | SysSubOpcode::ContextFramePop
                 | SysSubOpcode::ArgumentCount) => Some((&[], INT)),
+            CodegenStrategy::ArithExtendedOpcode(ArithSubOpcode::FxHashBytes) => Some((&[INT, ByteSlice], INT)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::ArgumentBytes) => Some((&[INT], ByteSlice)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::EnvironmentBytes) => Some((&[], ByteList)),
             CodegenStrategy::Rdtscp => Some((&[], OpcodeType::RdtscpPair)),
@@ -5392,6 +5393,16 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::DirectOpcode(Opcode::Shr),
         mlir_op: Some("arith.shrsi"),
         doc: "Wrapping shift right",
+    },
+    Intrinsic {
+        name: "fxhash_bytes",
+        category: IntrinsicCategory::Wrapping,
+        hints: &[IntrinsicHint::Pure, IntrinsicHint::Inline],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::ArithExtendedOpcode(ArithSubOpcode::FxHashBytes),
+        mlir_op: None,
+        doc: "Fold bytes in slice order into the supplied 64-bit FxHash state",
     },
     // --- wrapping div / rem / abs (ARITH-MISSING-INTRINSICS-1 §3.2) ----------
     // Width-aware ArithExtended ops: panic on `b == 0`, but `T::MIN / -1`

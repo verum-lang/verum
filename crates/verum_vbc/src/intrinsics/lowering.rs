@@ -4201,6 +4201,9 @@ impl IntrinsicLowering {
         operands: &[usize],
     ) -> Option<usize> {
         match sub_op {
+            // The VBC backend owns byte views and their representations.
+            // This cannot use the generic unary ctlz fallback.
+            ArithSubOpcode::FxHashBytes => None,
             // Polymorphic arithmetic - MLIR uses arith dialect with type-specific ops
             ArithSubOpcode::PolyAdd => self.emit(MlirOp {
                 name: intrinsic.mlir_op.unwrap_or("arith.addi").to_string(),

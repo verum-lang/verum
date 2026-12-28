@@ -450,6 +450,13 @@ impl VbcCodegen {
                     }
                     return Some(carrier);
                 }
+                // Slice parameters require the element declaration before
+                // emitting their operands, including in protocol calls.
+                if method.name == "as_bytes" && args.is_empty() && type_args.is_empty()
+                    && self.is_text_projection_receiver(receiver, nested(receiver, None).as_ref())
+                {
+                    return Some(crate::instruction::TextSubOpcode::as_bytes_result());
+                }
                 // A structural length has an Int result when queried before
                 // emission as well as after selecting Len, SliceLen or LoadI.
                 if method.name == "len" && args.is_empty() && type_args.is_empty()

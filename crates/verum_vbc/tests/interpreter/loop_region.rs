@@ -839,3 +839,40 @@ fn an_exposed_destination_disables_the_cached_cycle() {
     assert_eq!(s.get_reg(Reg(0)).as_i64(), 2);
     assert_eq!(s.get_reg(Reg(4)).as_i64(), i64::from(b'y'));
 }
+
+#[test]
+fn retired_raw_bytes_stop_the_cached_cycle_and_fail_at_the_original_gete() {
+    use super::super::super::ffi_extended::{
+        cbgr_user_allocate, cbgr_user_deallocate, cbgr_user_invalidate,
+    };
+    let (mut vm, _, end) = frame(&matching_prefix(), 0);
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    let base = cbgr_user_allocate(s, 16, 8);
+    assert_ne!(base, 0);
+    let view = s.heap.alloc_byte_slice((base + 8) as *mut u8, 2).unwrap();
+    s.set_reg(Reg(1), Value::from_i64(1));
+    s.set_reg(Reg(2), Value::from_ptr(view.as_ptr()));
+    install_bytes(s, Reg(3), &[0, 0]);
+    repeat(s, &image.bytecode, 0, end).unwrap();
+    assert_eq!(s.get_reg(Reg(0)).as_i64(), 1);
+    cbgr_user_invalidate(s, base).unwrap();
+    s.set_reg(Reg(1), Value::from_i64(2));
+    let before = snapshot(s);
+    repeat(s, &image.bytecode, 0, end).unwrap();
+    assert_eq!(before, snapshot(s));
+
+    ordinary(s, 2);
+    let op = image.bytecode[s.pc() as usize];
+    assert_eq!(op, Opcode::GetE as u8);
+    let previous = s.get_reg(Reg(4)).to_bits();
+    s.global_instruction_count += 1;
+    s.set_pc(s.pc() + 1);
+    assert!(matches!(
+        DISPATCH_TABLE[usize::from(op)](s),
+        Err(crate::interpreter::InterpreterError::InvalidOperand { message })
+            if message.contains("retired bridge allocation")
+    ));
+    assert_eq!(s.get_reg(Reg(4)).to_bits(), previous);
+    cbgr_user_deallocate(s, base);
+}

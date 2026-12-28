@@ -2,9 +2,10 @@
 //! its occupancy bitmap alone grants access to an individual slot. All
 //! pointers come from the owning allocation, never from an integer key.
 use super::{MIN_ALIGNMENT, OBJECT_HEADER_SIZE, Object, ObjectFlags, ObjectHeader};
+use crate::types::TypeId;
 use std::alloc::{Layout, alloc, dealloc};
 use std::ptr::NonNull;
-use verum_common::{List, Map};
+use verum_common::{List, Map, OrderedMap};
 
 const PAGE_BYTES: usize = 16 * 1024;
 const HINTS: usize = 32;
@@ -116,10 +117,59 @@ pub(super) struct Objects {
     hints: [u32; HINTS],
     available: [List<usize>; CLASSES],
     standalone: Map<usize, Storage>,
+    // Index only independently allocated byte payloads. The key is their
+    // last address. Queries still verify the owner and the logical extent.
+    byte_ends: OrderedMap<usize, usize>,
     count: usize,
 }
 
+fn byte_offset(ty: TypeId) -> Option<usize> {
+    match ty {
+        TypeId::U8 => Some(0),
+        TypeId::TEXT => Some(super::TEXT_RECORD_SIZE),
+        TypeId::BYTE_SLICE => Some(16),
+        _ => None,
+    }
+}
+
 impl Objects {
+    /// Check interior bounds without turning an interior pointer into an
+    /// object handle. Page lookup is constant time. The successor search
+    /// for standalone objects does not visit unrelated live objects.
+    pub(super) fn covers_byte_view(&self, address: usize, count: usize) -> bool {
+        let (base, bytes) = if let Some(index) = self.page_index(address) {
+            let page = &self.pages[index];
+            let stride = page.stride();
+            let start = address - address % PAGE_BYTES % stride;
+            let Some(slot) = page.locate(start) else {
+                return false;
+            };
+            (page.pointer(slot), page.class * MIN_ALIGNMENT)
+        } else {
+            let Some((_, owner)) = self.byte_ends.range(address..).next() else {
+                return false;
+            };
+            let Some(storage) = self.standalone.get(owner) else {
+                return false;
+            };
+            (
+                storage.base.cast::<ObjectHeader>(),
+                storage.layout.size() - OBJECT_HEADER_SIZE,
+            )
+        };
+        let payload = base.as_ptr().addr() + OBJECT_HEADER_SIZE;
+        let Some(pos) = address.checked_sub(payload) else {
+            return false;
+        };
+        // SAFETY: exact live standalone entry or occupied page slot.
+        let header = unsafe { base.as_ref() };
+        let Some(start) = byte_offset(header.type_id) else {
+            return false;
+        };
+        let size = bytes.min(header.size as usize);
+        pos >= start && size.checked_sub(pos).is_some_and(|room| count <= room)
+    }
+
     #[inline]
     fn line(number: usize) -> usize {
         (number ^ (number >> HINTS.ilog2())) & (HINTS - 1)
@@ -235,7 +285,13 @@ impl Objects {
                 self.remember(number, index);
             }
             Location::Standalone(storage) => {
-                self.standalone.insert(vacancy.ptr.as_ptr().addr(), storage);
+                let address = vacancy.ptr.as_ptr().addr();
+                // SAFETY: publish requires a fully initialized object.
+                if byte_offset(unsafe { vacancy.ptr.as_ref() }.type_id).is_some() {
+                    self.byte_ends
+                        .insert(address + storage.layout.size() - 1, address);
+                }
+                self.standalone.insert(address, storage);
             }
         }
         self.count += 1;
@@ -292,6 +348,8 @@ impl Objects {
             Some(size)
         } else {
             let storage = self.standalone.remove(&address)?;
+            self.byte_ends
+                .remove(&(address + storage.layout.size() - 1));
             let object = Object {
                 ptr: storage.base.cast(),
             };

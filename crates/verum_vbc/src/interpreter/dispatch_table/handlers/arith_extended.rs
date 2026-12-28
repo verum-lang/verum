@@ -4,6 +4,8 @@ use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
 use super::arith_helpers::*;
+
+mod byte_fold;
 use super::bytecode_io::*;
 use super::envelope::dispatch_enveloped;
 use crate::instruction::ArithSubOpcode;
@@ -44,6 +46,7 @@ fn arith_extended_body(
     let sub_op = ArithSubOpcode::from_byte(sub_op_byte);
 
     match sub_op {
+        Some(ArithSubOpcode::FxHashBytes) => byte_fold::execute(state),
         // ================================================================
         // Checked Arithmetic (0x00-0x03) - Returns Maybe<Int>
         // ================================================================

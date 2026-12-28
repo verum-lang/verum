@@ -3,7 +3,7 @@
 //! No address is part of a cached executable plan.
 use super::super::super::list_storage::{DirectAppend, DirectList};
 use super::{InterpreterState, Plan, Value, cbgr};
-use crate::interpreter::heap::{self, OBJECT_HEADER_SIZE, TEXT_RECORD_SIZE};
+use crate::interpreter::heap::{self, OBJECT_HEADER_SIZE};
 use crate::types::TypeId;
 use verum_common::Maybe;
 
@@ -93,27 +93,14 @@ impl<'a> Reader<'a> {
         // A raw descriptor alone proves no backing extent. Accept a live
         // bridge allocation, the stable U8 buffer of inline text, or
         // storage inside a managed text or byte literal.
-        let room = if let Some((base, size)) =
-            cbgr::bridge_projection_extent(state, data.as_ptr() as usize).ok()?
+        let covered = if let Some((base, size)) =
+            cbgr::bridge_projection_extent(state, data.as_ptr().addr()).ok()?
         {
-            size.checked_sub(data.as_ptr() as usize - base)?
+            size.checked_sub(data.as_ptr().addr() - base)? >= len
         } else {
-            let mut available = None;
-            for (ty, offset) in [
-                (TypeId::U8, 0),
-                (TypeId::TEXT, TEXT_RECORD_SIZE),
-                (TypeId::BYTE_SLICE, 16),
-            ] {
-                if let Some(storage) = state.heap.get_object(data.as_ptr().wrapping_sub(offset))
-                    && storage.type_id() == ty
-                {
-                    available = (storage.size() as usize).checked_sub(offset);
-                    break;
-                }
-            }
-            available?
+            state.heap.covers_byte_view(data.as_ptr(), len)
         };
-        (len <= room && len <= isize::MAX as usize).then_some(Self::Bytes {
+        (covered && len <= isize::MAX as usize).then_some(Self::Bytes {
             data,
             len,
             loan: std::marker::PhantomData,

@@ -272,6 +272,12 @@ implement DefaultHasher {
 }
 
 implement Hasher for DefaultHasher {
+    // Only the concrete implementation may fold the stream. The protocol
+    // default must invoke each custom implementation's write_byte in order.
+    fn write(&mut self, bytes: &[Byte]) {
+        self.state = @intrinsic("fxhash_bytes", self.state, bytes);
+    }
+
     @inline(always)
     fn write_byte(&mut self, byte: Byte) {
         let mixed = self.state.rotate_left(5) ^ (byte as Int);
