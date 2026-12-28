@@ -1,6 +1,8 @@
 //! Provenance of fresh packed allocations at a range projection. An element
 //! view can modify the elements but cannot replace the source array's storage.
 use super::InstructionFlow;
+#[path = "fixed_lists.rs"]
+mod fixed_lists;
 use crate::llvm::array_storage::{ContainerInputs, SelectedContainer, SelectedInputs};
 use crate::llvm::Result;
 use crate::llvm::array_storage::operands::{Assignment, Operands};
@@ -28,6 +30,9 @@ struct FlowState {
     // Populated only by LocalListReads. A producer bit names the current
     // allocation, not the register through which a push happened.
     initialized: Map<u64, usize>,
+    // Subset of the initialized prefixes proved by a completed repetition.
+    // Unlike capacity, these extents can guard a dynamic index.
+    repeated: u64,
     indices: Map<Reg, usize>,
 }
 
@@ -120,6 +125,9 @@ fn merge(previous: &mut Slots, incoming: &Slots) -> bool {
 
 fn merge_state(previous: &mut FlowState, incoming: &FlowState) -> bool {
     let mut changed = merge(&mut previous.slots, &incoming.slots);
+    let repeated = previous.repeated & incoming.repeated;
+    changed |= repeated != previous.repeated;
+    previous.repeated = repeated;
     // Only the common initialized prefix and identical index literals
     // survive a join. A smaller bound must revisit even a known origin.
     let before = (previous.initialized.len(), previous.indices.len());
@@ -144,16 +152,17 @@ fn merge_state(previous: &mut FlowState, incoming: &FlowState) -> bool {
 #[derive(Default)]
 struct PackedTrace {
     pub inputs: ContainerInputs,
+    bounds: Map<usize, (Reg, u64)>,
     pub slots: Set<(usize, Reg)>,
     pub projections: Map<usize, (Reg, usize)>,
     pub closed_borrows: Set<usize>,
     pub returned: Maybe<(usize, Maybe<ArrayResultFact>, Maybe<(usize, Reg)>)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TraceKind {
+#[derive(Clone, Copy)]
+enum TraceKind<'a> {
     Local,
-    LocalListReads,
+    LocalLists(Maybe<&'a verum_vbc::VbcModule>),
     Return,
     Call,
     Method,
@@ -175,13 +184,24 @@ impl InstructionFlow {
     /// can survive passing an element view through a call. Track the actual
     /// allocation separately so unrelated Lists never consume the bounded
     /// producer bits used to validate packed projections.
-    pub(in crate::llvm) fn local_list_reads(&self, body: &[I]) -> Result<ContainerInputs> {
-        if !body.iter().any(|op| matches!(op, I::GetE { .. }))
+    pub(in crate::llvm) fn local_list_inputs(
+        &self, body: &[I], module: Maybe<&verum_vbc::VbcModule>,
+        inputs: &mut ContainerInputs, bounds: &mut Map<usize, (Reg, u64)>,
+    ) -> Result<()> {
+        if !body.iter().any(|op| matches!(op, I::GetE { .. } | I::SetE { .. }))
             || !body.iter().any(|op| matches!(op, I::NewList { .. }))
         {
-            return Ok(ContainerInputs::new());
+            return Ok(());
         }
-        Ok(self.trace_packed(body, TraceKind::LocalListReads, None, None)?.inputs)
+        let trace = self.trace_packed(body, TraceKind::LocalLists(module), None, None)?;
+        for (pc, read) in trace.inputs {
+            if inputs.contains_key(&pc) || bounds.contains_key(&pc) { continue; }
+            if let Some(&guard) = trace.bounds.get(&pc) {
+                bounds.insert(pc, guard);
+            }
+            inputs.insert(pc, read);
+        }
+        Ok(())
     }
 
     pub(in crate::llvm) fn returned_word(
@@ -218,14 +238,14 @@ impl InstructionFlow {
     fn trace_packed(
         &self,
         body: &[I],
-        kind: TraceKind,
+        kind: TraceKind<'_>,
         field_inputs: Maybe<&ContainerInputs>,
         safe_borrows: Maybe<&Set<usize>>,
     ) -> Result<PackedTrace> {
-        let list_reads = kind == TraceKind::LocalListReads;
-        let include_calls = !matches!(kind, TraceKind::Local | TraceKind::LocalListReads);
-        let track_return = kind == TraceKind::Return;
-        let track_local_lists = list_reads || kind == TraceKind::Local
+        let list_reads = matches!(kind, TraceKind::LocalLists(_));
+        let include_calls = !matches!(kind, TraceKind::Local | TraceKind::LocalLists(_));
+        let track_return = matches!(kind, TraceKind::Return);
+        let track_local_lists = list_reads || matches!(kind, TraceKind::Local)
             && body.iter().any(|op| {
                 matches!(
                     op,
@@ -239,7 +259,7 @@ impl InstructionFlow {
         if body.len() > 4096 || body.is_empty() {
             return Ok(trace);
         }
-        if kind == TraceKind::Local
+        if matches!(kind, TraceKind::Local)
             && (!body.iter().any(|op| {
                 matches!(op, I::CbgrExtended { sub_op, .. }
                     if CbgrSubOpcode::from_byte(*sub_op) == Some(CbgrSubOpcode::RefSlice))
@@ -359,13 +379,12 @@ impl InstructionFlow {
                     if !shared { operands.escapes.push(source); }
                 }
                 if let Some(base) = operands.packed_base { operands.escapes.push(base); }
-                if let I::SetE { arr, .. } = op { operands.escapes.push(*arr); }
             }
             if list_reads && let Assignment::Allocate(dst) = operands.assignment {
                 // Packed storage kills the previous occupant of the slot.
                 // Only NewList below can introduce a List producer.
                 operands.assignment = Assignment::Overwrite(dst);
-            } else if kind == TraceKind::Method {
+            } else if matches!(kind, TraceKind::Method) {
                 // Spend the bounded origin bits only on method sites. Other
                 // allocations overwrite destinations and cannot justify a read.
                 if let I::CallM { dst, .. } = op {
@@ -402,12 +421,17 @@ impl InstructionFlow {
             }
             operations.push(Some(operands));
         }
+        let repetitions = match kind {
+            TraceKind::LocalLists(Some(module)) => fixed_lists::repetitions(body, module, &allocations)?,
+            _ => Map::new(),
+        };
         self.propagate(
             body,
             Some(FlowState::default()),
             &None,
             |block, state| {
                 for pc in block {
+                    if list_reads { trace.bounds.remove(&pc); }
                     // A new predecessor can invalidate a tentative use.
                     if include_calls {
                         trace.projections.remove(&pc);
@@ -431,7 +455,13 @@ impl InstructionFlow {
                         // On a newly discovered predecessor, revoke the
                         // previous read before rechecking its live prefix.
                         inputs.remove(&pc);
-                        if let Some(arr) = flow_state.local_list_read(&body[pc]) {
+                        if let Some(repeat) = repetitions.get(&pc) {
+                            flow_state.complete_repeat(repeat);
+                        }
+                        if let Some((arr, index, length)) = flow_state.fixed_list_access(&body[pc]) {
+                            inputs.insert(pc, (arr, Some(ArrayResultFact::List)));
+                            trace.bounds.insert(pc, (index, length));
+                        } else if let Some(arr) = flow_state.local_list_read(&body[pc]) {
                             inputs.insert(pc, (arr, Some(ArrayResultFact::List)));
                         }
                         flow_state.update_index(&body[pc], op.assignment);
@@ -462,7 +492,7 @@ impl InstructionFlow {
                         } else {
                             inputs.remove(&pc);
                         }
-                    } else if kind == TraceKind::Local
+                    } else if matches!(kind, TraceKind::Local)
                         && let I::CloneTyped {
                             src,
                             type_ref: verum_vbc::types::TypeRef::Array { .. },
@@ -498,7 +528,7 @@ impl InstructionFlow {
                             }
                         }
                     } else {
-                        let released = if let I::ListPush { list, val } = &body[pc]
+                        let mut released = if let I::ListPush { list, val } = &body[pc]
                             && track_local_lists
                             && val != list
                             && slots
@@ -513,6 +543,7 @@ impl InstructionFlow {
                                 // on its normal continuation. A self-alias in
                                 // val still retires the owner below.
                                 *flow_state.initialized.entry(slots[list].exact).or_default() += 1;
+                                flow_state.repeated &= !slots[list].exact;
                             }
                             slots.get(val).map_or(0, |origin| origin.possible)
                         } else {
@@ -521,6 +552,13 @@ impl InstructionFlow {
                                 .filter_map(|r| slots.get(r))
                                 .fold(0, |mask, origin| mask | origin.possible)
                         };
+                        // Only a guarded element write preserves the initialized
+                        // prefix. Its index and value still escape as usual.
+                        if list_reads && let I::SetE { arr, .. } = &body[pc]
+                            && !trace.bounds.contains_key(&pc)
+                        {
+                            released |= slots.get(arr).map_or(0, |origin| origin.possible);
+                        }
                         if check_reads {
                             // A typed drop ends liveness. Keep its possible bit:
                             // a subsequent read of any stale alias must reject
@@ -540,7 +578,7 @@ impl InstructionFlow {
                                             // The method fact arrives during emission, not in
                                             // a summary. No earlier PC may consume it, even
                                             // when an out-of-order jump dominates that read.
-                                            if kind == TraceKind::Method && producer >= pc {
+                                            if matches!(kind, TraceKind::Method) && producer >= pc {
                                                 rejected |= origin.possible;
                                             } else if matches!(body[producer], I::Call { .. } | I::CallM { .. }) {
                                                 trace.projections.insert(pc, (arr, producer));
@@ -596,7 +634,10 @@ impl InstructionFlow {
                         }
                         Assignment::Allocate(dst) => {
                             let bit = allocations[&pc];
-                            if list_reads { flow_state.initialized.remove(&bit); }
+                            if list_reads {
+                                flow_state.initialized.remove(&bit);
+                                flow_state.repeated &= !bit;
+                            }
                             // A loop can execute this site again. Only the new
                             // handle is definitely the current live incarnation.
                             invalidate(slots, bit);

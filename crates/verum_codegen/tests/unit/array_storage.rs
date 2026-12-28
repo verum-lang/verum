@@ -676,6 +676,99 @@ fn scalar_initializer_preserves_only_disjoint_local_list_headers() {
 }
 
 #[test]
+fn repeated_list_access_requires_the_complete_loop_and_live_origin() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::{
+        Instruction as I, TypeId, bytecode,
+        instruction::{CompareOp, RegRange, UnaryIntOp},
+        module::{Constant, ParamDescriptor},
+        types::StringId,
+    };
+    let mut module = VbcModule::new("local_repeat".into());
+    module.constants.push(Constant::Float(-0.0));
+    module.constants.push(Constant::Int(0));
+    let params = [ParamDescriptor {
+        name: StringId(0),
+        type_ref: TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(TypeId::FLOAT)),
+            length: 5,
+        },
+        is_mut: false,
+        default: None,
+        type_name: StringId(0),
+    }];
+    let body = [
+        I::LoadI { dst: Reg(1), value: 5 },
+        I::NewList { dst: Reg(2), capacity_hint: 17 },
+        I::LoadK { dst: Reg(3), const_id: 0 },
+        I::Mov { dst: Reg(4), src: Reg(3) },
+        I::LoadI { dst: Reg(3), value: 0 },
+        I::CmpI { op: CompareOp::Lt, dst: Reg(5), a: Reg(3), b: Reg(1) },
+        I::JmpNot { cond: Reg(5), offset: 5 },
+        I::CloneTyped { dst: Reg(5), src: Reg(4), type_ref: TypeRef::Concrete(TypeId::FLOAT) },
+        I::ListPush { list: Reg(2), val: Reg(5) },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(3), src: Reg(3) },
+        I::Jmp { offset: -5 },
+        I::DropTyped { src: Reg(4), type_ref: TypeRef::Concrete(TypeId::FLOAT) },
+        I::Mov { dst: Reg(6), src: Reg(2) },
+        I::Nop,
+        I::GetE { dst: Reg(3), arr: Reg(0), idx: Reg(1) },
+        I::Call { func_id: 7, dst: Reg(8), args: RegRange::new(Reg(3), 1) },
+        I::SetE { arr: Reg(6), idx: Reg(7), value: Reg(8) },
+        I::GetE { dst: Reg(9), arr: Reg(6), idx: Reg(7) },
+        I::Nop,
+        I::JmpIf { cond: Reg(10), offset: -5 },
+        I::RetV,
+    ];
+    let inspect = |ops: &[I], expected: bool| {
+        let mut wire = Default::default();
+        bytecode::encode_instructions_with_fixup(ops, &mut wire);
+        let decoded = bytecode::decode_relocatable(&wire).unwrap();
+        for body in [ops, decoded.as_slice()] {
+            let flow = InstructionFlow::build(&module, body).unwrap();
+            let mut storage = ArrayStorage::for_body_in(Some(&module), body, &params);
+            let mut inputs = ContainerInputs::new();
+            storage.classify_inputs(&flow, body, &params, &mut inputs, Some(&module), |_, _| None)
+                .unwrap();
+            for pc in [16, 17] {
+                assert_eq!(storage.table_bounds.get(&pc).copied(), expected.then_some((Reg(7), 5)),
+                    "site {pc} in {body:?}");
+                assert_eq!(inputs.get(&pc).copied(), expected.then_some((Reg(6), Some(ArrayResultFact::List))));
+            }
+            // A proved local cannot certify the separate reference arriving in r0.
+            assert!(!inputs.contains_key(&14));
+            let report = storage.discharge_proved_generic_accesses(&flow, body, &params, &inputs);
+            assert!(storage.check_parameters(&params).is_err());
+            if expected {
+                assert!(report.describe(body, &inputs).contains("GetE r0 at VBC ordinal 14"));
+            }
+        }
+    };
+    inspect(&body, true);
+    for (pc, mutation) in [
+        (2, I::LoadK { dst: Reg(3), const_id: 1 }),
+        (4, I::LoadI { dst: Reg(3), value: 1 }),
+        (6, I::JmpNot { cond: Reg(5), offset: 6 }),
+        (7, I::CloneTyped { dst: Reg(5), src: Reg(4), type_ref: TypeRef::Concrete(TypeId::INT) }),
+        (8, I::Nop),
+        (9, I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(1), src: Reg(3) }),
+        (10, I::Jmp { offset: -6 }),
+        (13, I::RefMut { src: Reg(2), dst: Reg(11) }),
+        (13, I::ListPush { list: Reg(6), val: Reg(4) }),
+        (15, I::Call { func_id: 7, dst: Reg(8), args: RegRange::new(Reg(6), 1) }),
+        (16, I::SetE { arr: Reg(6), idx: Reg(7), value: Reg(2) }),
+        (18, I::LoadUnit { dst: Reg(6) }),
+        (18, I::DropRef { src: Reg(2) }),
+        // An additional entry to the handoff bypasses the induction proof.
+        (18, I::JmpIf { cond: Reg(10), offset: -6 }),
+    ] {
+        let mut changed = body.clone();
+        changed[pc] = mutation;
+        inspect(&changed, false);
+    }
+}
+
+#[test]
 fn parameter_admission_distinguishes_deferred_reads_from_unproved_local_stores() {
     use crate::llvm::{FunctionContext, vbc_lowering::instruction_flow::InstructionFlow};
     use verum_common::Shared;

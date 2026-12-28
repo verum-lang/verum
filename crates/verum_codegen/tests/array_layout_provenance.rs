@@ -265,3 +265,79 @@ fn a_disjoint_float_loop_preserves_the_array_layout_for_record_copy() {
 fn the_float_array_in_the_record_is_independent_after_reload() {
     source_image::run(FLOAT_ARRAY_SOURCE);
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn native_repeated_list_guards_the_initialized_extent_on_write_and_read() {
+    use verum_llvm::values::AnyValue;
+
+    // A packed producer in this same body prevents blanket admission of
+    // generic accesses. The repeat loop must establish the word list's length.
+    const PROBE: &str = r#"
+        fn guarded_samples(write_at: Int, read_at: Int) -> Int {
+            let mut samples = [0.0; 5];
+            samples[write_at] = 3.5;
+            let sample = samples[read_at];
+            let codes: [Byte; 2] = [7, 73];
+            assert_eq(sample, 3.5);
+            codes[1] as Int
+        }
+    "#;
+    for (write_at, read_at) in [(4, 4), (-1, 4), (5, 4), (4, -1), (4, 5)] {
+        let wire = source_image::module(&format!(
+            "{PROBE} fn main() -> Int {{ guarded_samples({write_at}, {read_at}) }}"
+        ));
+        let selected = source_image::specialize(wire.clone());
+        let id = selected.find_function_by_name("guarded_samples").unwrap();
+        let body = selected
+            .get_function(id)
+            .unwrap()
+            .instructions
+            .as_deref()
+            .unwrap();
+        assert!(body.iter().any(|op| matches!(op, I::ListPush { .. })));
+        assert!(
+            body.iter()
+                .any(|op| matches!(op, I::MemExtended { sub_op, .. }
+            if *sub_op == MemSubOpcode::NewByteArray.to_byte()))
+        );
+        let (store, owner) = body
+            .iter()
+            .enumerate()
+            .find_map(|(pc, op)| match op {
+                I::SetE { arr, .. } => Some((pc, *arr)),
+                _ => None,
+            })
+            .expect("generic store into the repeated list");
+        assert!(
+            body[store + 1..]
+                .iter()
+                .any(|op| matches!(op, I::GetE { arr, .. }
+            if *arr == owner))
+        );
+
+        let out = source_image::execute_module(wire, |native| {
+            let ir = native
+                .get_function("guarded_samples")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            let guards = ir.lines().filter(|line| {
+                line.contains("array_storage_in_bounds")
+                    && line.contains("icmp ult i64")
+                    && line.trim_end().ends_with(", 5")
+            });
+            assert_eq!(guards.count(), 2, "{ir}");
+        });
+        if (write_at, read_at) == (4, 4) {
+            assert_eq!(out.status.code(), Some(73), "{out:?}");
+        } else {
+            assert!(!out.status.success());
+            assert!(
+                verum_common::Text::from_utf8_lossy(&out.stderr)
+                    .contains("Array index out of bounds"),
+                "write={write_at}, read={read_at}: {out:?}"
+            );
+        }
+    }
+}

@@ -37313,7 +37313,7 @@ fn lower_get_element<'ctx>(
     let container = ctx.get_register(arr.0)?;
     let container = ctx.reference_value_view(arr.0, container)?;
     let arr_ptr = as_ptr(ctx, container, "arr_ptr")?;
-    let index = as_i64(ctx, ctx.get_register(idx.0)?, "index")?;
+    let index = typed_array_index(ctx, idx, "index")?;
     let element = ctx.get_generic_type_args(arr.0).and_then(|args| args.first().cloned());
     let tag = if ctx.is_slice_register(arr.0) { "getem" } else { "geteu" };
     let loaded = indexed_storage_access(ctx, arr_ptr, index, None, tag)?
@@ -37356,7 +37356,7 @@ fn lower_set_element<'ctx>(
     let container = ctx.get_register(arr.0)?;
     let container = ctx.reference_value_view(arr.0, container)?;
     let arr_ptr = as_ptr(ctx, container, "arr_ptr")?;
-    let index = as_i64(ctx, ctx.get_register(idx.0)?, "index")?;
+    let index = typed_array_index(ctx, idx, "index")?;
     let val = ctx.get_register(value.0)?;
     let val_i64 = as_i64(ctx, val, "sete_val")?;
     let tag = if ctx.is_slice_register(arr.0) && std::env::var_os("VERUM_SETE_LEGACY").is_none() {

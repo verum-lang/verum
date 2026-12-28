@@ -563,7 +563,7 @@ pub(super) struct ArrayStorage {
     pub(super) list_borrows: Map<usize, (Reg, ByteView)>,
     pub(super) byte_copy: Maybe<byte_copies::ByteCopy>,
     pub(super) has_copy_returns: bool,
-    /// Index register and allocation extent at each private table access.
+    /// Index register and initialized extent at each guarded table or List access.
     pub(super) table_bounds: Map<usize, (Reg, u64)>,
     pub(super) copy_slots: Set<(usize, Reg)>,
     pub(super) copy_reads: Set<super::vbc_lowering::instruction_flow::copied_arrays::Read>,
@@ -741,12 +741,17 @@ impl ArrayStorage {
             inputs.extend(proven);
             self.list_uses = required;
             self.has_generic_access = false;
-        } else if self.has_generic_access && !self.straight_line && self.first_packed.is_some() {
+        } else if self.has_generic_access && !self.straight_line
+            && (self.first_packed.is_some() || parameters.iter().any(|p| {
+                let mut ty = &p.type_ref;
+                while let TypeRef::Reference { inner, .. } = ty { ty = inner; }
+                matches!(ty, TypeRef::Array { .. })
+            }))
+        {
             // Keep the barrier until discharge_proved_generic_accesses
-            // checks every reachable operand, including any unproved store.
-            for (pc, read) in flow.local_list_reads(body)? {
-                inputs.entry(pc).or_insert(read);
-            }
+            // checks every reachable operand. A checked local access does
+            // not authorize even one access through an incoming reference.
+            flow.local_list_inputs(body, module, inputs, &mut self.table_bounds)?;
         }
         Ok(())
     }
