@@ -39,6 +39,7 @@ use super::well_known_types::{WellKnownType as WKT, WellKnownTypeExt};
 use verum_common::well_known_types::type_names as tn;
 
 mod allocation_result;
+mod unary_float;
 mod drop_typed;
 pub(super) mod dispatch_obligation;
 mod heap_slot;
@@ -3378,13 +3379,7 @@ fn lower_instruction_impl<'ctx>(
                     // here). (FLOAT-AOT-FNEG-1)
                     build_round_intrinsic(ctx, "llvm.fabs.f64", "fabs", src_val)?
                 }
-                _ => {
-                    // Other float unary ops (sqrt, sin, cos, etc.) require intrinsics
-                    return Err(LlvmLoweringError::internal(format!(
-                        "Float unary op {:?} requires intrinsic",
-                        op
-                    )));
-                }
+                _ => unary_float::lower(ctx, *op, src_val)?,
             };
 
             ctx.set_register(dst.0, result.into());

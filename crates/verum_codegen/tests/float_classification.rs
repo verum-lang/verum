@@ -1,4 +1,4 @@
-//! Classification interprets the opcode's precision, independently of its f64 carrier.
+//! Floating-point operations preserve their wire semantics through native lowering.
 use std::sync::Arc;
 use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
 use verum_common::{List, Text};
@@ -17,7 +17,7 @@ use verum_vbc::{
     codegen::VbcCodegen,
     deserialize::deserialize_module,
     encoding::encode_reg,
-    instruction::{Instruction, MathSubOpcode, Reg},
+    instruction::{Instruction, MathSubOpcode, Reg, UnaryFloatOp},
     interpreter::Interpreter,
     module::{FunctionDescriptor, ParamDescriptor, VbcModule},
     serialize::serialize_module,
@@ -26,6 +26,8 @@ use verum_vbc::{
     value::Value,
 };
 
+#[path = "support/native_symbols.rs"]
+mod native_symbols;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
 #[path = "support/source_image.rs"]
@@ -120,16 +122,12 @@ fn values() -> [f64; 27] {
     ]
 }
 
-fn with_native(
+fn scalar_ir<'ctx>(
+    context: &'ctx Context,
     module: &VbcModule,
-    check: impl FnOnce(&verum_llvm::execution_engine::ExecutionEngine),
-) {
-    Target::initialize_native(&InitializationConfig::default()).expect("native target");
-    let context = Context::create();
-    let mut lowering = VbcToLlvmLowering::new(
-        &context,
-        LoweringConfig::debug("classification").with_debug_info(false),
-    );
+    config: LoweringConfig,
+) -> verum_llvm::module::Module<'ctx> {
+    let mut lowering = VbcToLlvmLowering::new(context, config);
     lowering.lower_module(module).expect("lower real VBC");
     lowering.module().verify().expect("complete valid IR");
     // These scalar functions have no runtime dependencies. Retain their exact
@@ -161,10 +159,245 @@ fn with_native(
         ))
         .expect("exact scalar IR");
     executable.verify().expect("valid scalar IR");
+    executable
+}
+
+fn with_native(
+    module: &VbcModule,
+    check: impl FnOnce(&verum_llvm::execution_engine::ExecutionEngine),
+) {
+    Target::initialize_native(&InitializationConfig::default()).expect("native target");
+    let context = Context::create();
+    let executable = scalar_ir(
+        &context,
+        module,
+        LoweringConfig::debug("classification").with_debug_info(false),
+    );
     let engine = executable
         .create_jit_execution_engine(OptimizationLevel::None)
         .expect("JIT");
     check(&engine);
+}
+
+type UnaryReference = fn(f64) -> f64;
+const UNARY_CASES: [(UnaryFloatOp, UnaryReference); 7] = [
+    (UnaryFloatOp::Floor, f64::floor),
+    (UnaryFloatOp::Ceil, f64::ceil),
+    (UnaryFloatOp::Round, f64::round),
+    (UnaryFloatOp::Trunc, f64::trunc),
+    (UnaryFloatOp::Fract, f64::fract),
+    (UnaryFloatOp::Recip, f64::recip),
+    (UnaryFloatOp::Signum, f64::signum),
+];
+
+fn unary_probe(op: UnaryFloatOp) -> VbcModule {
+    let body = [
+        Instruction::UnaryF {
+            op,
+            dst: Reg(1),
+            src: Reg(0),
+        },
+        Instruction::Ret { value: Reg(1) },
+    ];
+    let wire = scalar_probe(TypeId::FLOAT, 2, &body);
+    assert_eq!(
+        wire.functions[0].instructions.as_deref(),
+        Some(body.as_slice())
+    );
+    wire
+}
+
+fn unary_inputs() -> impl Iterator<Item = f64> {
+    // Both sides of a tie, the last half-integer below 2^52, and magnitudes
+    // outside signed conversion range catch narrowing and add-0.5 shortcuts.
+    let edges = [
+        f64::from_bits(1),
+        f64::MIN_POSITIVE.next_down(),
+        0.25,
+        0.5_f64.next_down(),
+        0.5,
+        0.5_f64.next_up(),
+        3.75,
+        4_503_599_627_370_496.0_f64.next_down(),
+        4_503_599_627_370_496.0,
+        9_223_372_036_854_775_808.0,
+        f64::from_bits(0x7fff_ffff_ffff_ffff),
+    ];
+    // Exercise every exponent at which a binary64 can still carry a half
+    // above an integer, from 1.5 through 2^51 + 0.5.
+    let ties = (0..52).flat_map(|exp| {
+        let half = (1_u64 << exp) as f64 + 0.5;
+        [half.next_down(), half, half.next_up()]
+    });
+    values()
+        .into_iter()
+        .chain(edges.into_iter().chain(ties).flat_map(|x| [x, -x]))
+}
+
+fn check_unary_result(tier: &str, op: UnaryFloatOp, x: f64, actual: f64, expected: f64) {
+    // A boxed NaN may lose payload bits. For all other results compare
+    // exact IEEE bits, including the sign of zero.
+    if expected.is_nan() {
+        assert!(actual.is_nan(), "{tier} {op:?}({x:?}) = {actual:?}");
+    } else {
+        assert_eq!(
+            actual.to_bits(),
+            expected.to_bits(),
+            "{tier} {op:?}({x:?}) = {actual:?}, expected {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn unary_float_wire_vm_and_jit_match_including_signed_zero() {
+    for (op, reference) in UNARY_CASES {
+        let module = unary_probe(op);
+        let id = module.find_function_by_name("probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(module.clone())).unwrap();
+        with_native(&module, |engine| {
+            // SAFETY: unary_probe declares exactly (Float) -> Float.
+            let native =
+                unsafe { engine.get_function::<unsafe extern "C" fn(f64) -> f64>("probe") }
+                    .unwrap();
+            for x in unary_inputs() {
+                let interpreted = vm
+                    .execute_function_with_args(id, &[Value::from_f64(x)])
+                    .unwrap()
+                    .try_as_f64()
+                    .expect("VM returned a Float");
+                // SAFETY: the argument has the declared ABI and the engine is live.
+                let compiled = unsafe { native.call(x) };
+                let expected = reference(x);
+                check_unary_result("VM", op, x, interpreted, expected);
+                check_unary_result("JIT", op, x, compiled, expected);
+            }
+        });
+    }
+}
+
+// Exercise both lowering decisions on any host. Only the host JIT executes
+// code here. Object emission below uses the untouched Linux module.
+fn replay_unary_ir_on_host(
+    ir: &verum_llvm::module::Module<'_>,
+    host: &verum_llvm::targets::TargetMachine,
+    op: UnaryFloatOp,
+    reference: UnaryReference,
+) {
+    use verum_llvm::{attributes::AttributeLoc, values::CallSiteValue};
+
+    let triple = ir.get_triple();
+    let target = triple.as_str().to_str().unwrap();
+    let probe = ir.get_function("probe").unwrap();
+    let float = ir.get_context().f64_type();
+    assert_eq!(probe.get_type(), float.fn_type(&[float.into()], false));
+    assert_eq!(probe.get_call_conventions(), 0);
+    for attr in ["target-cpu", "target-features", "tune-cpu", "target-abi"] {
+        assert!(
+            probe
+                .get_string_attribute(AttributeLoc::Function, attr)
+                .is_none(),
+            "{target} {attr}"
+        );
+    }
+    // No inline assembly, external helpers or machine-specific intrinsics
+    // may cross targets. Baseline x86-64 must use the portable arithmetic.
+    for block in probe.get_basic_blocks() {
+        for instruction in block.get_instructions() {
+            if let Ok(call) = CallSiteValue::try_from(instruction) {
+                let callee = call.get_called_fn_value().expect("direct intrinsic");
+                let name = callee.get_name().to_str().unwrap();
+                assert!(
+                    target.starts_with("aarch64-")
+                        && matches!(
+                            name,
+                            "llvm.floor.f64"
+                                | "llvm.ceil.f64"
+                                | "llvm.trunc.f64"
+                                | "llvm.round.f64"
+                        ),
+                    "{target} {op:?} unexpected call to {name}"
+                );
+            }
+        }
+    }
+    let replay = ir.clone();
+    replay.set_triple(&host.get_triple());
+    replay.set_data_layout(&host.get_target_data().get_data_layout());
+    replay.verify().unwrap();
+    let engine = replay
+        .create_jit_execution_engine(OptimizationLevel::None)
+        .unwrap();
+    // SAFETY: the scalar signature and C calling convention were checked above.
+    let native =
+        unsafe { engine.get_function::<unsafe extern "C" fn(f64) -> f64>("probe") }.unwrap();
+    for x in unary_inputs() {
+        // SAFETY: replay has the host triple and layout, and the engine is live.
+        let actual = unsafe { native.call(x) };
+        check_unary_result(target, op, x, actual, reference(x));
+    }
+}
+
+#[test]
+fn unary_float_linux_ir_matches_on_host_and_objects_have_no_imports() {
+    use verum_codegen::llvm::target_settings::TargetSettings;
+    use verum_llvm::targets::FileType;
+
+    let host = TargetSettings::resolve(None, None, None)
+        .unwrap()
+        .machine()
+        .unwrap();
+    for (triple, machine_id) in [
+        ("x86_64-unknown-linux-gnu", 62_u16),
+        ("aarch64-unknown-linux-gnu", 183_u16),
+    ] {
+        // An explicit target avoids borrowing the host's SIMD features.
+        let machine = TargetSettings::resolve(Some(triple), None, None)
+            .unwrap()
+            .machine()
+            .unwrap();
+        for (op, reference) in UNARY_CASES {
+            let context = Context::create();
+            let ir = scalar_ir(
+                &context,
+                &unary_probe(op),
+                LoweringConfig::debug("unary")
+                    .with_debug_info(false)
+                    .with_target(triple),
+            );
+            replay_unary_ir_on_host(&ir, &host, op, reference);
+            // Intrinsics can acquire libm dependencies during instruction selection.
+            let bytes = machine
+                .write_to_memory_buffer(&ir, FileType::Object)
+                .unwrap();
+            assert_eq!(&bytes.as_slice()[..4], b"\x7fELF");
+            assert_eq!(
+                &bytes.as_slice()[18..20],
+                &machine_id.to_le_bytes(),
+                "{triple}"
+            );
+            let object = bytes.create_object_file().unwrap();
+            let imports = native_symbols::checked_imports(&object, &["probe"]);
+            assert!(imports.is_empty(), "{triple} {op:?} imports {imports:?}");
+        }
+    }
+}
+
+#[test]
+fn unary_float_exp_remains_exp_in_the_vm_and_is_rejected_by_native_lowering() {
+    let module = unary_probe(UnaryFloatOp::Exp);
+    let id = module.find_function_by_name("probe").unwrap();
+    let mut vm = Interpreter::try_new_validated(Arc::new(module.clone())).unwrap();
+    let value = vm
+        .execute_function_with_args(id, &[Value::from_f64(0.0)])
+        .unwrap();
+    assert_eq!(value.try_as_f64(), Some(1.0));
+    let context = Context::create();
+    let mut lowering = VbcToLlvmLowering::new(
+        &context,
+        LoweringConfig::debug("unary_exp").with_debug_info(false),
+    );
+    let error = lowering.lower_module(&module).expect_err("unsupported Exp");
+    assert!(error.to_string().contains("Exp"), "{error}");
 }
 
 fn check(op: MathSubOpcode, wide: bool, expected: impl Fn(f64) -> bool) {
