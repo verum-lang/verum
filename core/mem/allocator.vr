@@ -452,8 +452,10 @@ implement AllocPageHeader {
     /// Borrow the slot metadata bytes immediately following the page header.
     @inline
     public fn slot_metadata(&self) -> &[UInt8] {
-        let count = self.slot_count as USize;
+        // The page starts with the declared C header, followed by one byte
+        // per slot. Read the length and the tail from that same page.
         unsafe {
+            let count = (*(self as *const AllocPageHeader)).slot_count as USize;
             let ptr = ptr_offset(self as &unsafe UInt8, PAGE_HEADER_SIZE as ISize);
             slice_from_raw_parts(ptr, count)
         }
@@ -462,8 +464,9 @@ implement AllocPageHeader {
     /// Borrow the slot metadata bytes for in-place updates.
     @inline
     public fn slot_metadata_mut(&mut self) -> &mut [UInt8] {
-        let count = self.slot_count as USize;
+        // Only the metadata tail needs write access.
         unsafe {
+            let count = (*(self as *const AllocPageHeader)).slot_count as USize;
             let ptr = ptr_offset_mut(self as &unsafe mut UInt8, PAGE_HEADER_SIZE as ISize);
             slice_from_raw_parts_mut(ptr, count)
         }

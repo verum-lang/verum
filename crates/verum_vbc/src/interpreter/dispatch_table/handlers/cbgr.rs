@@ -3204,7 +3204,11 @@ fn cbgr_extended_body(
         Some(CbgrSubOpcode::RefSliceRaw) => {
             let view = super::bytecode_io::read_operand(state, crate::encoding::RawSliceOperands::decode)?;
             let ptr_val = state.get_reg(view.ptr);
-            let len = state.get_reg(view.len).as_i64() as u64;
+            let len = state.get_reg(view.len).try_as_i64().ok_or_else(|| {
+                InterpreterError::InvalidOperand {
+                    message: "raw slice length must be an integer".into(),
+                }
+            })? as u64;
             let elem = view.stride();
 
             let raw_ptr = if ptr_val.is_thin_ref() {

@@ -224,6 +224,11 @@ fn raw_scalar_fields_round_trip_in_foreign_storage_and_in_managed_slots() {
         assert_eq!(vm.execute_function_with_args(direct, &[bridge]).unwrap().try_as_i64(), Some(73));
         assert_eq!(vm.execute_function_with_args(reborrow, &[bridge]).unwrap().try_as_i64(), Some(73));
         assert_eq!(slots.map(|v| v.as_i64()), [73, -87, 31]);
+        // Allocator pages are zero-filled before their first typed store.
+        // Reading the slot must leave it byte-for-byte unchanged.
+        slots[2] = Value::from_bits(0);
+        assert_eq!(vm.execute_function_with_args(wide, &[bridge]).unwrap().try_as_i64(), Some(0));
+        assert_eq!(slots[2].bits(), 0);
         vm.state.cbgr_bridge_extents.insert(address.addr(), std::mem::size_of_val(&slots) - 1);
         assert!(vm.execute_function_with_args(wide, &[bridge]).is_err());
         vm.state.cbgr_bridge_extents.remove(&address.addr());
@@ -273,6 +278,23 @@ fn foreign_field_scalar_types_preserve_native_values_and_validate_characters() {
         fields.letter = 0xd800;
         assert!(vm.execute_function_with_args(letter, &[p]).is_err());
         assert_eq!(fields.letter, 0xd800);
+
+        let mut slots = [Value::from_bits(0); 5];
+        let address = slots.as_mut_ptr();
+        vm.state.cbgr_bridge_extents.insert(address.addr(), std::mem::size_of_val(&slots));
+        let bridge = Value::from_ptr(address);
+        assert_eq!(vm.execute_function_with_args(flag, &[bridge]).unwrap().try_as_bool(), Some(false));
+        for id in [weight, count] {
+            assert_eq!(vm.execute_function_with_args(id, &[bridge]).unwrap().as_f64().to_bits(), 0);
+        }
+        assert!(vm.execute_function_with_args(target, &[bridge]).unwrap().as_ptr::<u8>().is_null());
+        assert_eq!(vm.execute_function_with_args(letter, &[bridge]).unwrap().as_char(), '\0');
+        assert!(slots.iter().all(|word| word.bits() == 0));
+        slots[2] = Value::from_f64(-0.0);
+        let signed = vm.execute_function_with_args(count, &[bridge]).unwrap();
+        assert_eq!(signed.as_f64().to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(slots[2].bits(), signed.bits());
+        vm.state.cbgr_bridge_extents.remove(&address.addr());
     }
 }
 

@@ -9,15 +9,16 @@ use verum_vbc::{
 
 #[test]
 fn page_metadata_uses_packed_bytes_on_both_sides_of_the_sqlite_decoder() {
-    let source = page_metadata::module();
-    let loaded = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
-    for module in [source, loaded] {
-        let entry = module
-            .find_function_by_name("core.mem.allocator.main")
-            .unwrap();
-        let mut vm = Interpreter::new(module.into());
-        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
-        assert!(vm.state.cbgr_allocations.is_empty());
+    for (source, expected) in page_metadata::cases() {
+        let loaded = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+        for module in [source, loaded] {
+            let entry = module
+                .find_function_by_name("core.mem.allocator.main")
+                .unwrap();
+            let mut vm = Interpreter::new(module.into());
+            assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(i64::from(expected)));
+            assert!(vm.state.cbgr_allocations.is_empty());
+        }
     }
 }
 

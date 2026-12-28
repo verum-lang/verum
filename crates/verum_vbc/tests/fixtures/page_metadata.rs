@@ -6,7 +6,28 @@ use verum_common::List;
 use verum_fast_parser::FastParser;
 use verum_vbc::codegen::{ItemFailurePolicy, VbcCodegen};
 
+const CLIENT: &str = concat!(
+    include_str!("../../../../core-tests/mem/allocator/page_metadata_test.vr"),
+    "\nfn main() -> Int { metadata_control() }",
+);
+
 pub fn module() -> verum_vbc::VbcModule {
+    compile(CLIENT)
+}
+
+/// Change both the second byte and the raw-byte witness. The decoder alone
+/// should reject the old number, then accept the new one on the same input.
+pub fn cases() -> impl Iterator<Item = (verum_vbc::VbcModule, i32)> {
+    assert_eq!(CLIENT.matches("0x02").count(), 2);
+    assert_eq!(CLIENT.matches("130_i64").count(), 1);
+    let changed = CLIENT.replace("0x02", "0x03");
+    let corrected = changed.replace("130_i64", "131_i64");
+    std::iter::once_with(|| (module(), 73))
+        .chain(std::iter::once_with(move || (compile(&changed), 0)))
+        .chain(std::iter::once_with(move || (compile(&corrected), 73)))
+}
+
+fn compile(source: &str) -> verum_vbc::VbcModule {
     let selection = [
         ("mod.vr", ""),
         ("base/mod.vr", "Result Ok Err"),
@@ -47,13 +68,7 @@ pub fn module() -> verum_vbc::VbcModule {
         "AllocPageHeader AllocPageHeader.slot_metadata AllocPageHeader.slot_metadata_mut PAGE_HEADER_SIZE cbgr_alloc_zeroed",
         41,
     );
-    let client = parse(
-        concat!(
-            include_str!("../../../../core-tests/mem/allocator/page_metadata_test.vr"),
-            "\nfn main() -> Int { metadata_control() }",
-        ),
-        43,
-    );
+    let client = parse(source, 43);
     allocator.items.extend(
         client
             .items

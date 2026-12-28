@@ -8,9 +8,14 @@ mod source_image;
 #[test]
 #[cfg(target_os = "macos")]
 fn page_metadata_uses_packed_bytes_in_the_native_sqlite_decoder() {
-    let bytes = verum_vbc::serialize::serialize_module(&page_metadata::module()).unwrap();
-    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
-    source_image::run_module(wire, |_| {});
+    for (source, expected) in page_metadata::cases() {
+        let bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        for module in [source, wire] {
+            let run = source_image::execute_module(module, |_| {});
+            assert_eq!(run.status.code(), Some(expected), "{run:?}");
+        }
+    }
 }
 
 // Build the executable link unit from the operation declarations used by this

@@ -94,6 +94,24 @@ fn incomplete_operands_fail_inside_the_envelope() {
 }
 
 #[test]
+fn raw_slice_requires_an_integer_even_when_the_length_bits_are_zero() {
+    use verum_vbc::encoding::RawSliceOperands;
+    let view = RawSliceOperands::new(Reg(2), Reg(0), Reg(1), 1).unwrap();
+    let instructions = [
+        Instruction::LoadI { dst: view.ptr, value: 0 },
+        Instruction::LoadF { dst: view.len, value: 0.0 },
+        view.instruction(),
+        Instruction::RetV,
+    ];
+    let mut bytes = Default::default();
+    bytecode::encode_instructions(&instructions, &mut bytes);
+    let mut vm = Interpreter::new(create_module(bytes, 3));
+    let error = vm.execute_function(FunctionId(0)).unwrap_err();
+    assert!(matches!(error, InterpreterError::InvalidOperand { message }
+        if message.contains("raw slice length")));
+}
+
+#[test]
 fn raw_slice_uses_its_exact_operand_envelope_and_element_width() {
     use verum_vbc::{encoding::RawSliceOperands, instruction::CbgrSubOpcode};
     for stride in [1, 2, 4, 8] {

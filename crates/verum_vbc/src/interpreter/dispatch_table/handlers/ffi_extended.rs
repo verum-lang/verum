@@ -546,7 +546,8 @@ fn ffi_extended_body(
             let owner = obj_ptr as usize;
             let offset = usize::from(field_offset);
             let slot_size = if scalar.is_some() { size_of::<Value>() } else { 1 };
-            let (field_addr, managed_slot) = if let Some(room) = super::cbgr::bridge_extent_room(state, owner) {
+            let bridge_room = super::cbgr::bridge_extent_room(state, owner);
+            let (field_addr, managed_slot) = if let Some(room) = bridge_room {
                 if offset + slot_size > room || (scalar.is_some() && !owner.is_multiple_of(align_of::<Value>())) {
                     return Err(InterpreterError::InvalidOperand {
                         message: format!("StructFieldAddr: offset {offset} exceeds {room} bytes of raw storage"),
@@ -606,7 +607,23 @@ fn ffi_extended_body(
                     let slot = field_addr.cast::<Value>();
                     if op == SystemSubOpcode::StructFieldLoad {
                         // SAFETY: the live aligned slot and its full extent were checked above.
-                        state.set_reg(dst, unsafe { slot.read() });
+                        let word = unsafe { slot.read() };
+                        // A zero-filled bridge has no Value tag until the first store.
+                        // In a typed scalar projection those bits mean the field's
+                        // zero, not necessarily a floating point zero. Never write
+                        // the decoded value back through a shared borrow.
+                        let value = if word.bits() == 0 && bridge_room.is_some() {
+                            let zeros = [0_u8; size_of::<Value>()];
+                            field.kind.host_scalar_size()
+                                .and_then(|width| zeros.get(..width))
+                                .and_then(|bytes| crate::ffi::read_native_scalar(field.kind, bytes))
+                                .ok_or_else(|| InterpreterError::InvalidOperand {
+                                    message: "invalid zero-filled scalar field".into(),
+                                })?
+                        } else {
+                            word
+                        };
+                        state.set_reg(dst, value);
                     } else {
                         // SAFETY: the receiver grants write access to this complete scalar slot.
                         unsafe { slot.write(state.get_reg(dst)); }
