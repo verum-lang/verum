@@ -2249,6 +2249,18 @@ impl VbcModule {
         argc: u8,
         witness: &[TypeRef],
     ) -> Result<Option<(FunctionId, Vec<TypeRef>)>, String> {
+        let Some((id, function)) = self.witnessed_source_declaration(method, argc)
+            .map_err(Text::into_string)? else { return Ok(None); };
+        Ok(crate::mono::canonical_type_args(function, witness).map(|args| (id, args)))
+    }
+
+    /// Resolve only facts fixed by this linked image. Ambiguity is an error
+    /// even when this invocation carries an incomplete or empty witness.
+    pub(crate) fn witnessed_source_declaration(
+        &self,
+        method: StringId,
+        argc: u8,
+    ) -> Result<verum_common::Maybe<(FunctionId, &FunctionDescriptor)>, Text> {
         let Some(name) = self.get_string(method).filter(|name| name.contains('.')) else {
             return Ok(None);
         };
@@ -2279,12 +2291,12 @@ impl VbcModule {
         if let Some((_, other)) = declarations.next() {
             let instance = |f: &FunctionDescriptor| f.params.first().and_then(|p| self.get_string(p.name)) == Some("self");
             let kind = if instance(function) && instance(other) { "instance" } else { "source method" };
-            return Err(format!("call witness for `{name}` has competing {kind} declarations"));
+            return Err(format!("call witness for `{name}` has competing {kind} declarations").into());
         }
         if function.type_params.is_empty() {
             return Ok(None);
         }
-        Ok(crate::mono::canonical_type_args(function, witness).map(|args| (id, args)))
+        Ok(Some((id, function)))
     }
 
     /// A named protocol reference (&P) emits a qualified dynamic selector

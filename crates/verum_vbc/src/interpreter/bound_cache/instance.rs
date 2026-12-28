@@ -3,6 +3,7 @@
 //! overloads) only disables the declared-body route, never other dispatch.
 use super::{Arc, BoundCache, FunctionId, Maybe, SLOTS, StringId, VbcModule};
 use crate::module::FunctionDescriptor;
+use verum_common::{List, Text};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Instance {
@@ -17,6 +18,28 @@ impl Instance {
         let key = selector.0.wrapping_mul(0x85eb_ca77) ^ u32::from(arity);
         (key ^ (key >> 16)) as usize & (SLOTS - 1)
     }
+
+    #[inline]
+    fn lookup(slots: &[Maybe<Self>], selector: StringId, arity: u8) -> Maybe<Self> {
+        let hit = (*slots.get(Self::slot(selector, arity))?)?;
+        (hit.selector == selector && hit.arity == arity).then_some(hit)
+    }
+
+    fn record(
+        slots: &mut List<Maybe<Self>>,
+        selector: StringId,
+        arity: u8,
+        target: Maybe<FunctionId>,
+    ) {
+        if slots.is_empty() {
+            slots.resize(SLOTS, None);
+        }
+        slots[Self::slot(selector, arity)] = Some(Self {
+            selector,
+            arity,
+            target,
+        });
+    }
 }
 
 impl BoundCache {
@@ -29,27 +52,44 @@ impl BoundCache {
         selector: StringId,
         arity: u8,
     ) -> Maybe<(FunctionId, &'m FunctionDescriptor)> {
-        let index = Instance::slot(selector, arity);
         let target = if self.owner.as_ptr() == Arc::as_ptr(module)
-            && let Some(Some(hit)) = self.instances.get(index)
-            && hit.selector == selector
-            && hit.arity == arity
+            && let Some(hit) = Instance::lookup(self.instances.as_slice(), selector, arity)
         {
             hit.target
         } else {
             let target = find_instance(module, selector, arity);
             self.prepare(module);
-            if self.instances.is_empty() {
-                self.instances.resize(SLOTS, None);
-            }
-            self.instances[index] = Some(Instance {
-                selector,
-                arity,
-                target,
-            });
+            Instance::record(&mut self.instances, selector, arity, target);
             target
         }?;
         Some((target, module.get_function(target)?))
+    }
+
+    /// A qualified witness requires an exact source declaration. Its search
+    /// cannot share answers with the instance route, which includes local
+    /// aliases and resolves competing declarations differently. Cache clean
+    /// misses but never convert an ambiguity into a miss. Actual type arguments
+    /// and receiver admission remain properties of the current call.
+    #[inline]
+    pub(in crate::interpreter) fn witnessed_declaration<'m>(
+        &mut self,
+        module: &'m Arc<VbcModule>,
+        selector: StringId,
+        arity: u8,
+    ) -> Result<Maybe<(FunctionId, &'m FunctionDescriptor)>, Text> {
+        if self.owner.as_ptr() == Arc::as_ptr(module)
+            && let Some(hit) = Instance::lookup(self.witnessed.as_slice(), selector, arity)
+        {
+            return Ok(hit.target.and_then(|id| module.get_function(id).map(|f| (id, f))));
+        }
+        #[cfg(test)]
+        {
+            self.witness_scans += 1;
+        }
+        let selected = module.witnessed_source_declaration(selector, arity)?;
+        self.prepare(module);
+        Instance::record(&mut self.witnessed, selector, arity, selected.map(|(id, _)| id));
+        Ok(selected)
     }
 }
 
@@ -91,3 +131,7 @@ fn find_instance(module: &VbcModule, selector: StringId, argument_count: u8) -> 
     }
     (module.get_string(function.params.first()?.name) == Some("self")).then_some(fid)
 }
+
+#[cfg(test)]
+#[path = "../../../tests/interpreter/witnessed_source.rs"]
+mod witnessed_source;

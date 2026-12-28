@@ -326,3 +326,53 @@ fn tail_replacement_never_borrows_the_previous_declarations_witnesses() {
         }
     }
 }
+
+#[test]
+fn canonical_compact_witnesses_agree_with_substitution_by_binder() {
+    use verum_vbc::mono::{TypeSubstitution, canonical_type_args};
+
+    // Complete compact witnesses are in declaration order even when the
+    // actual binder IDs live in separate scopes. Out-of-order and repeated
+    // IDs exercise the fallback instead of proving the identity shortcut.
+    let args = [
+        TypeRef::Concrete(TypeId::INT),
+        TypeRef::instantiated(TypeId::LIST, [TypeRef::Concrete(TypeId::BOOL)]),
+    ];
+    for ids in [[0, 1], [7, SHADOW], [SHADOW, u16::MAX], [7, 2], [1, 1]] {
+        let mut module = VbcModule::new("compact".into());
+        add_function(&mut module, &ids, &returning(generic(ids[0])));
+        let function = &module.functions[0];
+        let bindings = TypeSubstitution::from_function(function, &args).unwrap();
+        let expected = ids.map(|id| bindings.get(TypeParamId(id)).unwrap().clone());
+        assert_eq!(
+            canonical_type_args(function, &args).unwrap().as_slice(),
+            expected.as_slice(),
+            "binder IDs {ids:?}"
+        );
+    }
+}
+
+#[test]
+fn canonical_compact_witnesses_preserve_bounds_and_require_closed_arguments() {
+    use verum_vbc::mono::canonical_type_args;
+    use verum_vbc::types::MAX_TYPE_REF_DEPTH;
+
+    let mut module = VbcModule::new("bounded".into());
+    add_function(&mut module, &[1, SHADOW], &returning(generic(1)));
+    let function = &module.functions[0];
+    let first = TypeRef::Concrete(TypeId::INT);
+    assert!(canonical_type_args(function, &[]).is_none());
+    assert!(canonical_type_args(function, std::slice::from_ref(&first)).is_none());
+    let mut nested = TypeRef::Concrete(TypeId::BOOL);
+    for _ in 1..MAX_TYPE_REF_DEPTH {
+        nested = TypeRef::Slice(verum_common::Heap::new(nested));
+    }
+    assert!(canonical_type_args(function, &[first.clone(), nested.clone()]).is_some());
+    for invalid in [
+        generic(SHADOW),
+        TypeRef::instantiated(TypeId::LIST, [generic(1)]),
+        TypeRef::Slice(verum_common::Heap::new(nested)),
+    ] {
+        assert!(canonical_type_args(function, &[first.clone(), invalid]).is_none());
+    }
+}

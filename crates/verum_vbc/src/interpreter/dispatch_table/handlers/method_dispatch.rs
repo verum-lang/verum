@@ -1065,10 +1065,13 @@ fn execute_method_call(
         }
     }
     if let Some(witness) = call_witness_sidecar.as_deref()
-        && let Some((target, arguments)) = state.module
-            .witnessed_source_method(StringId(method_id), args.count, witness)
-            .map_err(|message| InterpreterError::Panic { message })?
+        && let Some((target, function)) = state.bound_cache
+            .witnessed_declaration(&state.module, StringId(method_id), args.count)
+            .map_err(|message| InterpreterError::Panic { message: message.into_string() })?
         && state.conventions.receiver(&state.module, target).is_some_and(|shape| !shape.named())
+        // An instance continues to normal receiver dispatch with the original
+        // sidecar. Only static entry needs a canonical argument vector here.
+        && let Some(arguments) = crate::mono::canonical_type_args(function, witness)
     {
         // The bytecode selected a complete static source body. Its receiver
         // identifies the type and contributes no runtime argument.

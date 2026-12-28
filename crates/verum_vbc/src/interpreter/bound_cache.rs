@@ -72,6 +72,9 @@ pub(super) struct BoundCache {
     members: List<Maybe<Member>>,
     applications: List<Maybe<Specialization>>,
     instances: List<Maybe<instance::Instance>>,
+    witnessed: List<Maybe<instance::Instance>>,
+    #[cfg(test)]
+    witness_scans: usize,
     prefixes: List<Maybe<(prefix::Site, prefix::Plan)>>,
     #[cfg(test)]
     application_hits: usize,
@@ -97,6 +100,7 @@ impl BoundCache {
             self.members.clear();
             self.applications.clear();
             self.instances.clear();
+            self.witnessed.clear();
             self.prefixes.clear();
             self.owner = Arc::downgrade(module);
         }

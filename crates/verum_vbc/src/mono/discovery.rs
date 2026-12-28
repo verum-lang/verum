@@ -142,7 +142,14 @@ pub fn canonical_type_args(func: &FunctionDescriptor, args: &[TypeRef]) -> Optio
     if args.is_empty() {
         return None;
     }
-    if func.type_params.is_empty() {
+    // A full compact vector binds by declaration order. Strictly
+    // increasing IDs prove uniqueness, even for sparse shadow parameters.
+    // Looking up those IDs in that same order would reproduce the input.
+    // All other layouts keep substitution and its duplicate-ID semantics.
+    if func.type_params.is_empty()
+        || (args.len() == func.type_params.len()
+            && func.type_params.windows(2).all(|pair| pair[0].id.0 < pair[1].id.0))
+    {
         return args.iter().all(concrete).then(|| args.to_vec());
     }
     if args.len() > func.type_params.len() {
