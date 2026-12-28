@@ -294,3 +294,66 @@ fn plan_retention_bounds_include_empty_variants_and_witness_width() {
     prepared.ty = TypeRef::Generic(TypeParamId(0));
     assert!(!prepared.reusable());
 }
+
+#[test]
+fn warm_generic_site_checks_projection_and_survives_plan_eviction() {
+    let key = TypeRef::Concrete(RECORD);
+    let mut f = prepare_generic_drop(Value::unit(), Some(key.clone()), 5);
+    declare_record(&mut f, INT);
+    let first = triple(&mut f, RECORD, Value::from_i64(3));
+    run(&mut f, first, 5).unwrap();
+    let lookup = |f: &Fixture| {
+        f.state
+            .drop_plans
+            .as_deref()
+            .unwrap()
+            .find(&f.state.module, &key)
+    };
+    let held = lookup(&f).unwrap();
+
+    // A new witness supplied by the same generic frame still needs its
+    // receiver before the VM may consume the operand, even for Unit.
+    let projection = TypeRef::RecordFieldProjection {
+        owner: RECORD,
+        ordinal: 0,
+    };
+    f.state
+        .call_stack
+        .set_generic_witnesses(Box::new([TypeRef::Tuple(vec![projection])]));
+    assert!(matches!(
+        run(&mut f, Value::unit(), 5),
+        Err(InterpreterError::InvalidBytecode { message, .. })
+        if message.contains("requires its receiver witness")
+    ));
+    assert!(std::ptr::eq(&*held, &*lookup(&f).unwrap()));
+
+    // Replace the whole 16-slot ring. Keep the first declaration live as
+    // a nested destructor would, while never mutating the module.
+    for ordinal in 0..16 {
+        let args = (0..4)
+            .map(|bit| {
+                if ordinal & (1 << bit) == 0 {
+                    INT
+                } else {
+                    TypeRef::Concrete(TypeId::BOOL)
+                }
+            })
+            .collect();
+        f.state
+            .call_stack
+            .set_generic_witnesses(Box::new([TypeRef::Tuple(args)]));
+        run(&mut f, Value::unit(), 1).unwrap();
+    }
+    assert!(lookup(&f).is_none());
+    assert_eq!(held.ty, key);
+    assert!(
+        matches!(&held.plan, crate::drop_plan::DropPlan::Record { owner, .. } if *owner == RECORD)
+    );
+    f.state
+        .call_stack
+        .set_generic_witnesses(Box::new([key.clone()]));
+    let next = triple(&mut f, RECORD, Value::from_i64(4));
+    budget_error(run(&mut f, next, 4));
+    run(&mut f, next, 5).unwrap();
+    assert!(!std::ptr::eq(&*held, &*lookup(&f).unwrap()));
+}
