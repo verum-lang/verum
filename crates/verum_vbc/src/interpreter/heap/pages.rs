@@ -324,6 +324,42 @@ impl Objects {
             .map(|storage| storage.base.cast())
     }
 
+    /// Return the allocation's own header and physical payload bound. A
+    /// container may store either the header or its first data byte. A page
+    /// owns both addresses even for its zero-size class (see Page::stride).
+    /// The requested span selects lookup order only; an overstated capacity
+    /// must still resolve a small managed buffer, never a raw address.
+    #[inline]
+    pub(super) fn backing(
+        &self,
+        address: usize,
+        requested: usize,
+    ) -> Option<(NonNull<ObjectHeader>, usize)> {
+        let large = requested > (CLASSES - 1) * MIN_ALIGNMENT;
+        if large && let Some(hit) = self.standalone_backing(address) {
+            return Some(hit);
+        }
+        if let Some(index) = self.page_index(address) {
+            let page = &self.pages[index];
+            let slot = page.locate(address).or_else(|| {
+                // locate uses a page-relative offset. Do not wrap a candidate
+                // from before this page into one of its last live slots.
+                let offset = (address % PAGE_BYTES).checked_sub(OBJECT_HEADER_SIZE)?;
+                page.locate(offset)
+            })?;
+            return Some((page.pointer(slot), page.class * MIN_ALIGNMENT));
+        }
+        if large { None } else { self.standalone_backing(address) }
+    }
+
+    #[inline]
+    fn standalone_backing(&self, address: usize) -> Option<(NonNull<ObjectHeader>, usize)> {
+        let storage = self.standalone.get(&address).or_else(|| {
+            self.standalone.get(&address.checked_sub(OBJECT_HEADER_SIZE)?)
+        })?;
+        Some((storage.base.cast(), storage.layout.size() - OBJECT_HEADER_SIZE))
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = NonNull<ObjectHeader>> + '_ {
         self.pages
             .iter()

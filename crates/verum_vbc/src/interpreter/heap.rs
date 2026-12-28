@@ -1785,28 +1785,33 @@ impl Heap {
     /// Resolve an owned allocation base or its exact data address. An empty
     /// address and an untracked raw allocation remain unchanged.
     pub(crate) fn backing_view(&self, address: *mut u8) -> BackingView {
-        let owner = if let Some(base) = self.objects.get(address.cast()) {
-            Some(base.as_ptr().cast::<u8>())
-        } else {
-            self.get_object(address)
-                .map(|object| object.as_ptr() as *mut u8)
+        self.backing_view_for(address, 0)
+    }
+
+    /// The hint is untrusted. The returned length is bounded by both the
+    /// allocator and the object's declared size, independently of the hint.
+    #[inline]
+    pub(crate) fn backing_view_for(&self, address: *mut u8, requested: usize) -> BackingView {
+        let raw = BackingView {
+            data: address,
+            owner: None,
+            payload_size: None,
         };
-        match owner {
-            Some(base) => {
-                // SAFETY: exact membership above proves this header and its
-                // data allocation are live members of this interpreter heap.
-                let header = unsafe { &*(base as *const ObjectHeader) };
-                BackingView {
-                    data: unsafe { base.add(OBJECT_HEADER_SIZE) },
-                    owner: Some(base),
-                    payload_size: Some(header.size as usize),
-                }
-            }
-            None => BackingView {
-                data: address,
-                owner: None,
-                payload_size: None,
-            },
+        let Some((ptr, physical)) = self.objects.backing(address.addr(), requested) else {
+            return raw;
+        };
+        let base = ptr.as_ptr().cast::<u8>();
+        // SAFETY: backing supplies the original pointer of an occupied slot
+        // or a live standalone allocation containing a complete header.
+        let header = unsafe { ptr.as_ref() };
+        if address != base && (!header.is_valid() || header.generation == 0) {
+            return raw;
+        }
+        BackingView {
+            // SAFETY: the payload starts immediately after that header.
+            data: unsafe { base.add(OBJECT_HEADER_SIZE) },
+            owner: Some(base),
+            payload_size: Some(physical.min(header.size as usize)),
         }
     }
 

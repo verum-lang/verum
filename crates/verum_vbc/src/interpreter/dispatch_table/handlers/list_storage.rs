@@ -106,7 +106,6 @@ impl Storage {
         } else {
             std::ptr::null_mut()
         };
-        let backing = state.heap.backing_view(data);
         if capacity == 0 && data.is_null() {
             return Ok(Self {
                 data,
@@ -118,6 +117,8 @@ impl Storage {
                 len,
             });
         }
+        let required = capacity.checked_mul(width);
+        let backing = state.heap.backing_view_for(data, required.unwrap_or(0));
         let extent = match (backing.payload_size, extent) {
             (Some(bytes), _) => Some(bytes),
             (None, Extent::ManagedRead) => None,
@@ -127,8 +128,7 @@ impl Storage {
             (None, Extent::LiveRead) => super::cbgr::bridge_projection_extent(state, data as usize)?
                 .map(|(base, bytes)| bytes - (data as usize - base)),
         }.ok_or_else(|| invalid("List storage backing has no live allocation extent"))?;
-        let required = capacity
-            .checked_mul(width)
+        let required = required
             .ok_or_else(|| invalid("List storage capacity byte extent overflow"))?;
         if required > extent {
             return Err(invalid(

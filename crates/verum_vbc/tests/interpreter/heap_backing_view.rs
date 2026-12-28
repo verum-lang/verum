@@ -225,3 +225,65 @@ fn neighboring_objects_and_page_reuse_do_not_grant_readable_bytes() {
         assert!(!heap.covers_byte_view(unrelated.data_ptr(), 1));
     }
 }
+
+#[test]
+fn lookup_hint_never_supplies_membership_or_length() {
+    let mut heap = Heap::new();
+    let other = Heap::new();
+    for len in [0, 8, 63, 64, 65, 72, 392] {
+        let mut obj = heap.alloc(TypeId::UNIT, len).unwrap();
+        let base = obj.as_ptr().cast::<u8>();
+        let data = obj.data_ptr();
+        for hint in [0, 8, len, 64, 65, usize::MAX] {
+            for address in [base, data] {
+                let view = heap.backing_view_for(address, hint);
+                assert_eq!(view.owner, Some(base));
+                assert_eq!(view.data, data);
+                assert_eq!(view.payload_size, Some(len));
+                assert_eq!(other.backing_view_for(address, hint).owner, None);
+            }
+            for address in [base.wrapping_add(8), data.wrapping_add(1), std::ptr::null_mut()] {
+                let view = heap.backing_view_for(address, hint);
+                assert_eq!(view.owner, None);
+                assert_eq!(view.payload_size, None);
+                assert_eq!(view.data, address);
+            }
+        }
+        let generation = obj.header().generation;
+        // SAFETY: exclusive, unpublished test object. The invalid generation
+        // must not grant a data-pointer lookup under either search order.
+        unsafe { obj.header_mut().generation = 0 };
+        for hint in [8, 392] {
+            assert!(heap.get_object(data).is_none());
+            assert!(heap.backing_view_for(data, hint).owner.is_none());
+        }
+        // SAFETY: restore the generation before any lifetime operation.
+        unsafe { obj.header_mut().generation = generation };
+        // SAFETY: exclusive access to this live test object. No payload
+        // access occurs through the forged length. Restore before retirement.
+        unsafe { obj.header_mut().size = u32::MAX };
+        assert_eq!(heap.backing_view_for(data, 392).payload_size, Some(len));
+        // SAFETY: same exclusive object, restoring its original size.
+        unsafe { obj.header_mut().size = len as u32 };
+        // SAFETY: the sole owner retires it once. Later queries use keys only.
+        unsafe { heap.free(obj) };
+        for address in [base, data] {
+            assert_eq!(heap.backing_view_for(address, 392).owner, None);
+        }
+    }
+}
+
+#[test]
+fn data_candidates_cannot_wrap_into_an_occupied_page_tail() {
+    let mut heap = Heap::new();
+    // Fill a page of 32-byte slots. Subtracting a header from an
+    // interior address in slot zero must stop at the page boundary.
+    let first = heap.alloc(TypeId::UNIT, 8).unwrap();
+    for _ in 1..512 {
+        heap.alloc(TypeId::UNIT, 8).unwrap();
+    }
+    let interior = first.as_ptr().cast::<u8>().wrapping_add(16);
+    for hint in [8, 72] {
+        assert_eq!(heap.backing_view_for(interior, hint).owner, None);
+    }
+}
