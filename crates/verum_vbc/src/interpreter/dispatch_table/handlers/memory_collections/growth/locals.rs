@@ -114,6 +114,9 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn unresolved_call(&mut self, depth: usize) {
+        if self.append.depth == depth {
+            self.append.clear();
+        }
         self.views.unresolved_call(depth);
         self.returned.unresolved_call(depth);
         self.deferred.unresolved_call(depth);
@@ -122,6 +125,7 @@ impl Locals {
     // A zero-argument unbound CallM can still consume implicit operands.
     // Only the selected numeric branch can discharge this invocation.
     pub(in crate::interpreter) fn begin_method(&mut self, depth: usize, plain: bool) {
+        self.append.begin_method(depth, plain);
         self.views.begin_method(depth, plain);
         self.records.begin(depth, plain);
         self.returned.begin(depth, plain);
@@ -135,9 +139,10 @@ impl Locals {
         }
     }
 
-    // Discharge only the byte-view guard. A source method is not a
-    // numeric selection for other ownership proofs.
+    // This entry transfers just the receiver and declared argument range.
+    // It cannot certify a numeric selection for other ownership proofs.
     pub(in crate::interpreter) fn selected_view_receiver(&mut self, depth: usize, shared: bool) {
+        self.append.selected_frame(depth);
         if !shared || self.views.departing(depth) {
             self.views.selected(depth);
         }
@@ -154,6 +159,7 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn end_method(&mut self) {
+        self.append.end_method();
         self.views.end_method();
         self.end_numeric_method();
     }

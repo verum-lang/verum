@@ -19,6 +19,63 @@ fn bit(reg: Reg) -> u64 {
     1u64 << reg.0
 }
 
+// The shared decoder also supports instructions whose handlers can consult
+// implicit registers or dispatch through wrappers. Admit only operations
+// with a closed set of inputs. The paired RefLocal + append is handled
+// separately and still needs the built-in's completion at the recorded PC.
+fn closed_operands(m: &VbcModule, op: &I) -> bool {
+    match op {
+        I::Nop
+        | I::Mov { .. }
+        | I::LoadI { .. }
+        | I::LoadF { .. }
+        | I::LoadNil { .. }
+        | I::LoadTrue { .. }
+        | I::LoadFalse { .. }
+        | I::LoadUnit { .. }
+        | I::BinaryI { .. }
+        | I::CmpI { .. }
+        | I::Ref { .. }
+        | I::GetE { .. }
+        | I::DropTyped { .. }
+        | I::Jmp { .. }
+        | I::JmpIf { .. }
+        | I::JmpNot { .. }
+        | I::TryBegin { .. }
+        | I::TryEnd
+        | I::RethrowException
+        | I::Ret { .. }
+        | I::RetV => true,
+        I::TextExtended { sub_op, .. } => matches!(
+            super::TextSubOpcode::from_byte(*sub_op),
+            Some(super::TextSubOpcode::AsBytes | super::TextSubOpcode::ByteLen)
+        ),
+        I::CloneTyped { type_ref, .. } => *type_ref == crate::TypeRef::Concrete(crate::TypeId::U8),
+        // A cache miss for Call and *every* unmatched method selection
+        // revoke retirement before the next growth. CallG has no such
+        // hook: require an exact, non-interceptible body on both paths.
+        I::Call { .. } | I::CallM { .. } => true,
+        I::CallG { func_id, args, .. } => {
+            let id = m
+                .resolve_band_id(*func_id)
+                .unwrap_or(crate::FunctionId(*func_id));
+            m.get_function(id).is_some_and(|f| {
+                f.id == id
+                    && f.bytecode_length != 0
+                    && !f.requires_intrinsic_implementation()
+                    && !f.is_generator
+                    && f.closure_capture_count.is_none()
+                    && f.contexts.is_empty()
+                    && f.params.len() == usize::from(args.count)
+                    && m.strings.get(f.name).is_some_and(|name| {
+                        !crate::interpreter::dispatch_table::handlers::wrapper_name_matches(name)
+                    })
+            })
+        }
+        _ => false,
+    }
+}
+
 impl AppendPlan {
     pub fn prove(m: &VbcModule, f: &Function, root: Reg, after: u32) -> Maybe<Self> {
         let width = f.register_count;
@@ -95,9 +152,11 @@ impl AppendPlan {
                 sites.push((from as u32, pc as u32));
                 (step, Some(dst))
             } else {
+                if !closed_operands(m, &op) {
+                    return None;
+                }
                 let other = Step::decode(at, pc, &op, width, true)?;
-                // A reference to an unrelated value may outlive it. In
-                // particular an ordinary CallM may borrow its receiver.
+                // A reference to an unrelated value may outlive it.
                 if let Some(reg) = other.borrow.or(other.receiver) {
                     addressed |= bit(reg);
                 }

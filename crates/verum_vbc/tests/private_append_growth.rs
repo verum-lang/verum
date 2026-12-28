@@ -19,6 +19,7 @@ enum Observation {
     HeaderCopy,
     ReferenceCopy,
     AddressedReceiver,
+    UnresolvedMethod,
 }
 
 fn machine(mode: Observation, witness: bool, verified: bool) -> Interpreter {
@@ -54,6 +55,17 @@ fn machine(mode: Observation, witness: bool, verified: bool) -> Interpreter {
     }
     for value in 1..=9 {
         ops.push(I::LoadI { dst: Reg(3), value });
+        if value == 1 && matches!(mode, Observation::UnresolvedMethod) {
+            // Zero explicit arguments do not certify an empty read set.
+            // The range starts on the owner. This harmless unbound call
+            // must not give a general permission to all runtime methods.
+            ops.push(I::CallM {
+                dst: Reg(5),
+                receiver: Reg(3),
+                method_id: m.intern_string("to_text").0,
+                args: RegRange::new(Reg(0), 0),
+            });
+        }
         ops.push(I::RefLocal {
             dst: Reg(2),
             src: Reg(1),
@@ -87,7 +99,12 @@ fn machine(mode: Observation, witness: bool, verified: bool) -> Interpreter {
     }
     ops.push(I::Ret {
         value: Reg(
-            if matches!(mode, Observation::Private | Observation::AddressedReceiver) {
+            if matches!(
+                mode,
+                Observation::Private
+                    | Observation::AddressedReceiver
+                    | Observation::UnresolvedMethod
+            ) {
                 1
             } else {
                 6
@@ -200,4 +217,114 @@ fn cancellation_between_borrow_and_append_revokes_retirement() {
     check_result(&vm, result);
     assert_eq!(word(&vm, original, 0).try_as_i64(), Some(1));
     assert_eq!(vm.state.heap.stats().total_frees, before);
+}
+
+#[test]
+fn an_unrelated_dynamic_call_cannot_authorize_retirement_from_an_empty_range() {
+    for witness in [false, true] {
+        let mut vm = machine(Observation::UnresolvedMethod, witness, true);
+        let before = vm.state.heap.stats().total_frees;
+        let list = vm.execute_function(FunctionId(0)).unwrap();
+        check_result(&vm, list);
+        assert_eq!(vm.state.heap.stats().total_frees, before);
+    }
+}
+
+#[test]
+fn an_unselected_branch_cannot_revoke_or_extend_the_next_builders_grant() {
+    use verum_vbc::module::ParamDescriptor;
+
+    let mut m = VbcModule::new("branch".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("make"));
+    f.id = FunctionId(0);
+    f.register_count = 8;
+    f.return_type = TypeRef::Concrete(TypeId::LIST);
+    f.has_source_body = true;
+    f.params.push(ParamDescriptor {
+        name: m.intern_string("observe"),
+        type_ref: TypeRef::Concrete(TypeId::BOOL),
+        ..Default::default()
+    });
+    let push = m.intern_string("push").0;
+    let mut ops = List::from(vec![
+        I::NewList {
+            dst: Reg(1),
+            capacity_hint: 1,
+        },
+        I::Mov {
+            dst: Reg(2),
+            src: Reg(1),
+        },
+    ]);
+    for value in 1..=9 {
+        ops.push(I::LoadI { dst: Reg(3), value });
+        // This exact concrete source body has no intercept. Its argument
+        // range stops before any alias and the result feeds the append.
+        ops.push(I::CallG {
+            dst: Reg(4),
+            func_id: 1,
+            type_args: vec![],
+            args: RegRange::new(Reg(3), 1),
+        });
+        if value == 2 {
+            ops.push(I::JmpNot {
+                cond: Reg(0),
+                offset: 2,
+            });
+            // A disjoint non-empty range alone is not evidence either.
+            // This runtime builtin never enters a source frame.
+            ops.push(I::CallM {
+                dst: Reg(7),
+                receiver: Reg(3),
+                method_id: m.intern_string("max").0,
+                args: RegRange::new(Reg(4), 1),
+            });
+        }
+        ops.push(I::RefLocal {
+            dst: Reg(5),
+            src: Reg(2),
+        });
+        ops.push(I::CallM {
+            dst: Reg(6),
+            receiver: Reg(5),
+            method_id: push,
+            args: RegRange::new(Reg(4), 1),
+        });
+    }
+    ops.push(I::Ret { value: Reg(2) });
+    f.bytecode_length = encode_instructions_with_fixup(&ops, &mut m.bytecode) as u32;
+    m.add_function(f);
+
+    let mut read = FunctionDescriptor::new(m.intern_string("identity"));
+    read.id = FunctionId(1);
+    read.register_count = 1;
+    read.return_type = TypeRef::Concrete(TypeId::INT);
+    read.has_source_body = true;
+    read.params.push(ParamDescriptor {
+        name: m.intern_string("n"),
+        type_ref: TypeRef::Concrete(TypeId::INT),
+        ..Default::default()
+    });
+    read.bytecode_offset = m.bytecode.len() as u32;
+    read.bytecode_length =
+        encode_instructions_with_fixup(&[I::Ret { value: Reg(0) }], &mut m.bytecode) as u32;
+    m.add_function(read);
+    m.header.function_table_count = 2;
+    let mut vm = InterpreterImage::decode(&serialize_module(&m).unwrap())
+        .unwrap()
+        .instantiate(InterpreterConfig::default())
+        .unwrap();
+    vm.run_global_ctors().unwrap();
+
+    for observe in [false, true, true, false] {
+        let before = vm.state.heap.stats().total_frees;
+        let list = vm
+            .execute_function_with_args(FunctionId(0), &[Value::from_bool(observe)])
+            .unwrap();
+        check_result(&vm, list);
+        assert_eq!(
+            vm.state.heap.stats().total_frees - before,
+            if observe { 0 } else { 2 }
+        );
+    }
 }

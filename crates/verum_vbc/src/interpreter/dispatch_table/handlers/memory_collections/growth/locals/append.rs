@@ -15,6 +15,7 @@ pub(super) struct Builders {
     cache: ProofSlots<(FunctionId, Reg, u32), AppendPlan, 64>,
     pub depth: usize,
     active: Maybe<Builder>,
+    awaiting: bool,
 }
 
 struct Builder {
@@ -34,6 +35,36 @@ impl Builders {
     pub(super) fn clear(&mut self) {
         self.depth = 0;
         self.active = None;
+        self.awaiting = false;
+    }
+
+    // Arm *before* trying intercepts, including zero-argument methods.
+    // A declared frame consumes only the decoded range. For a paired
+    // borrow, only the actual push on this header can complete the call.
+    #[inline]
+    pub(super) fn begin_method(&mut self, depth: usize, plain: bool) {
+        if self.depth == depth {
+            if self.awaiting || (!plain && self.active.as_ref().is_none_or(|b| b.pending.is_none()))
+            {
+                self.clear();
+            } else {
+                self.awaiting = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn selected_frame(&mut self, depth: usize) {
+        if self.depth == depth && self.active.as_ref().is_some_and(|b| b.pending.is_none()) {
+            self.awaiting = false;
+        }
+    }
+
+    #[inline]
+    pub(super) fn end_method(&mut self) {
+        if self.awaiting {
+            self.clear();
+        }
     }
 }
 
@@ -148,9 +179,10 @@ impl Locals {
         if !owner.is_regular_ptr() || owner.as_ptr::<u8>().addr() != b.owner.address {
             return;
         }
-        if b.pending
-            .take()
-            .is_none_or(|p| !state.call_stack.current().is_some_and(|f| f.pc == p))
+        if !ledger.awaiting
+            || b.pending
+                .take()
+                .is_none_or(|p| !state.call_stack.current().is_some_and(|f| f.pc == p))
             || b.count != count
             || b.capacity != capacity
             || b.buffer.address.checked_add(OBJECT_HEADER_SIZE) != Some(old.addr())
@@ -158,6 +190,7 @@ impl Locals {
             ledger.clear();
             return;
         }
+        ledger.awaiting = false;
         b.count += 1;
         if let Some((new, cap)) = next
             && Self::replaced_buffer(state, owner, old, new, cap).is_none()
