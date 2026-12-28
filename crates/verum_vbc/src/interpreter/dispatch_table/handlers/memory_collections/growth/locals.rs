@@ -15,6 +15,7 @@ mod detach;
 mod records;
 mod returns;
 mod terminal;
+mod temporary_text;
 mod transfer;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -78,6 +79,7 @@ pub(in crate::interpreter) struct Locals {
     append: append::Builders,
     detach: detach::Detach,
     views: byte_views::Views,
+    text: temporary_text::Owners,
     records: records::Records,
     transfers: transfer::Cache,
     returned: returns::Returns,
@@ -102,6 +104,7 @@ impl Locals {
         self.detach.cancel();
         self.append.clear();
         self.views.interrupt();
+        self.text.cancel();
         self.records.interrupt();
         self.returned.interrupt();
         self.deferred = Deferred::default();
@@ -132,6 +135,7 @@ impl Locals {
         self.detach.begin(depth, plain);
         self.append.begin_method(depth, plain);
         self.views.begin_method(depth, plain);
+        self.text.begin(depth);
         self.records.begin(depth, plain);
         self.returned.begin(depth, plain);
         self.deferred.begin_method(depth, plain);
@@ -167,6 +171,7 @@ impl Locals {
         self.detach.end();
         self.append.end_method();
         self.views.end_method();
+        self.text.end();
         self.end_numeric_method();
     }
 
@@ -279,6 +284,7 @@ impl Locals {
                 || self.detach.departing(depth)
                 || self.append.depth == depth
                 || self.views.departing(depth)
+                || self.text.departing(depth)
                 || self.borrow_depth == depth
                 || self.deferred.depth == depth
                 || self.records.departing(depth)
@@ -286,6 +292,9 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn overwriting(state: &mut InterpreterState, dst: Reg) {
+        if state.call_stack.depth() == 1 && state.transient.local_lists.text.departing(1) {
+            Self::replacing_text(state, dst);
+        }
         let locals = &state.transient.local_lists;
         if locals.borrow_depth == state.call_stack.depth()
             && locals
@@ -364,8 +373,10 @@ impl Locals {
         let depth = state.call_stack.depth();
         // A byte reader may depend on the authenticated append history.
         // Consume its loan before discarding this frame's builder receipt.
-        if state.transient.local_lists.views.departing(depth) {
-            byte_views::Views::finish(state, result);
+        let released = state.transient.local_lists.views.departing(depth)
+            && byte_views::Views::finish(state, result);
+        if state.transient.local_lists.text.departing(depth) {
+            Self::finish_text(state, result, released);
         }
         if state.transient.local_lists.detach.departing(depth) {
             state.transient.local_lists.detach.cancel();

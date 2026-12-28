@@ -67,6 +67,16 @@ const IV_WRAPPER_ONLY: u8 = 2;
 pub(in super::super) fn handle_call(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
+    let depth = state.call_stack.depth();
+    if state.transient.local_lists.check_text_call(depth) {
+        let result = direct_call(state)?;
+        super::memory_collections::Locals::entered_text_call(state, depth, false);
+        return Ok(result);
+    }
+    direct_call(state)
+}
+
+fn direct_call(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
     // A sidecar belongs only to the immediately following method call.
     state.pending_call_witness = None;
     let site = Sites::current(state);
@@ -795,6 +805,16 @@ pub(in super::super) fn handle_call_indirect(
 pub(in super::super) fn handle_call_generic(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
+    let depth = state.call_stack.depth();
+    if state.transient.local_lists.check_text_call(depth) {
+        let result = generic_call(state)?;
+        super::memory_collections::Locals::entered_text_call(state, depth, true);
+        return Ok(result);
+    }
+    generic_call(state)
+}
+
+fn generic_call(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
     // CallG supplies its own witnesses; never leak a method sidecar onward.
     state.pending_call_witness = None;
     let trace = crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceCalls);

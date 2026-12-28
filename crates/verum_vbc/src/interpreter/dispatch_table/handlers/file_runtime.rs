@@ -219,7 +219,9 @@ fn intercept_read_to_string(
     match std::fs::read_to_string(&path) {
         Ok(s) => {
             let text = alloc_string_value(state, &s)?;
-            Ok(Some(wrap_in_variant(state, "Result", 0, &[text])?))
+            let result = wrap_in_variant(state, "Result", 0, &[text])?;
+            super::memory_collections::Locals::fresh_text_variant(state, result, text);
+            Ok(Some(result))
         }
         Err(e) => Ok(Some(build_io_err(state, &e)?)),
     }

@@ -1360,6 +1360,7 @@ fn dispatch_loop_outcome(
     }
     let may_suspend = state.task_may_suspend;
     if entry_depth > 0 { state.task_may_suspend = false; }
+    let origin_before_call = handlers::memory_collections::Locals::suspended_origin(state, entry_depth);
     let enabled = state.transient.enter(entry_depth, &state.module);
     if entry_depth == 0 && !enabled {
         handlers::memory_collections::Locals::begin_dispatch(state);
@@ -1370,6 +1371,11 @@ fn dispatch_loop_outcome(
     #[cfg(feature = "heap_census")]
     { state.heap.census_origin = origin; }
     state.transient.leave(enabled);
+    if let Some(frame) = origin_before_call
+        && matches!(result, Ok(DispatchExit::Returned(_)))
+    {
+        handlers::memory_collections::Locals::resume_origin(state, entry_depth, frame);
+    }
     state.task_may_suspend = may_suspend;
     state.dispatch_deadline = saved;
     // A fault can leave a handler's frame without executing a Return.

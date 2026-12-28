@@ -168,6 +168,11 @@ pub(in crate::interpreter) struct ViewPlan {
     loan: Maybe<method::Loan>,
     pub builder: bool,
     pub length_only: bool,
+    // An optional stronger proof about the *source*, independent of
+    // retiring the descriptors. End PC identifies the one forwarding
+    // edge that needs a selected, checked byte-copy body.
+    pub confined_receiver: bool,
+    pub forwarded_receiver: Maybe<u16>,
     producers: List<(u16, Reg)>,
     exits: List<(u16, Row)>,
 }
@@ -225,6 +230,8 @@ impl ViewPlan {
             loan: None,
             builder: false,
             length_only: false,
+            confined_receiver: false,
+            forwarded_receiver: None,
             producers: List::new(),
             exits: List::new(),
         };
@@ -573,6 +580,12 @@ impl ViewPlan {
             return None;
         }
         borrowed::check_unwind(&body.steps, &ops, plan)?;
+        if (builder || plan.arguments == Some(Reg(0)))
+            && let Some(forward) = confined_receiver(&body, &ops, builder)
+        {
+            plan.confined_receiver = true;
+            plan.forwarded_receiver = forward;
+        }
         for ((op, pc), row) in ops.into_iter().zip(rows) {
             if matches!(op, Transfer::Return | Transfer::ReturnUnit)
                 && let Some(row) = row
@@ -582,4 +595,50 @@ impl ViewPlan {
         }
         Some(())
     }
+}
+
+// Parameter zero is immutable throughout both kinds of body. The builder
+// can only lend it at a dynamically guarded receiver call. A projection
+// may copy it once into a fixed argument slot, never into another object.
+// The builder graph poisons all exits reachable from a blocked instruction.
+fn confined_receiver(
+    body: &Body<'_>,
+    ops: &[(Transfer, u16)],
+    builder: bool,
+) -> Maybe<Maybe<u16>> {
+    let root = Reg(0);
+    let mut forwarded = None;
+    for (step, (op, _)) in body.steps.iter().zip(ops) {
+        if matches!(op, Transfer::Blocked) {
+            continue;
+        }
+        if step.writes == Some(root) {
+            return None;
+        }
+        if !step.operand(root) {
+            continue;
+        }
+        match op {
+            Transfer::Bytes | Transfer::Length => {}
+            Transfer::Method if builder && step.receiver == Some(root)
+                && (step.args?.count == 0 || step.args?.start != root) => {}
+            Transfer::Copy if !builder && forwarded.is_none() => forwarded = Some(step.writes?),
+            _ => return None,
+        }
+    }
+    let Some(alias) = forwarded else {
+        return Some(None);
+    };
+    let mut call = None;
+    for (step, (op, end)) in body.steps.iter().zip(ops) {
+        if step.operand(alias) {
+            if !matches!(op, Transfer::Direct(_)) || call.is_some()
+                || step.args?.count != 5 || step.args?.start.0.checked_add(2)? != alias.0
+            {
+                return None;
+            }
+            call = Some(*end);
+        }
+    }
+    Some(Some(call?))
 }

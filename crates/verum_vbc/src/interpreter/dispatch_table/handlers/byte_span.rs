@@ -194,6 +194,9 @@ pub(super) fn execute(
     {
         return Err(invalid("CMemcpy requires non-overlapping byte spans"));
     }
+    if op == CMemcpy && let Some(src) = source.as_ref() {
+        super::memory_collections::Locals::text_copied(state, src.address, dst.address, count);
+    }
     if dst.packed && source.as_ref().is_none_or(|src| src.packed) {
         // SAFETY: both complete byte ranges have been validated with their
         // respective permissions. No call or allocation can retire either

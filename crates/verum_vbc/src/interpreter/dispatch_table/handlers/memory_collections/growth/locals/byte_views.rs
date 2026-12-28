@@ -305,17 +305,29 @@ impl Views {
         Some(())
     }
 
-    pub(super) fn finish(state: &mut InterpreterState, result: Value) {
+    pub(super) fn forwarding(&self, depth:usize, caller:FunctionId)->Maybe<Maybe<u16>> {
+        let (d,_,i)=self.current.active?;
+        let (id,Some(plan))=self.plans.get(i)? else{return None};
+        (d==depth && *id==caller && plan.confined_receiver).then_some(plan.forwarded_receiver)
+    }
+
+    pub(super) fn finish(state: &mut InterpreterState, result: Value) -> bool {
         let mut views = std::mem::take(&mut state.transient.local_lists.views);
+        let mut released = false;
         if views.awaiting_method != 0 || views.release(state, result).is_none() {
             views.interrupt();
         } else {
+            released = views.current.active.is_some_and(|(d,_,i)| {
+                views.plans[i].1.as_ref().is_some_and(|plan|plan.confined_receiver &&
+                    (d==2 && plan.builder || d==3 && plan.arguments==Some(Reg(0))))
+            });
             views.current.clear();
             if views.parked.active.is_some() {
                 std::mem::swap(&mut views.current, &mut views.parked);
             }
         }
         state.transient.local_lists.views = views;
+        released
     }
 
     fn release(&self, state: &mut InterpreterState, result: Value) -> Maybe<()> {

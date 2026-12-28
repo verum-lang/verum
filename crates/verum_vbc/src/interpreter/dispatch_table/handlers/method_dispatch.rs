@@ -965,6 +965,9 @@ fn enter_method_frame(
             borrow_method_receiver(state, receiver, receiver_reg, shape == Receiver::Mutable)?,
         _ => receiver,
     };
+    super::memory_collections::Locals::selected_text_receiver(
+        state, target, shape, receiver_reg, self_value, args, dst,
+    );
     if takes_self && witnesses.is_none() && self_value.is_float()
         && super::scalar_leaf::selected_call(state, target, Some(self_value), args, dst)
     {
