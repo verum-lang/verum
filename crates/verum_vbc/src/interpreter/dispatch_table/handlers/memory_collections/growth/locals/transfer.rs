@@ -2,7 +2,7 @@
 //! a fresh record. The destination storage is still private at New. All
 //! guards precede every field write and the first change to an allocation.
 //! The cache holds only declaration and wire facts, never an object or slot.
-use super::{FunctionId, InterpreterState, List, Locals, Maybe, Object, Reg, Value, eligible};
+use super::{FunctionId, InterpreterState, Locals, Map, Maybe, Object, Reg, Value, eligible};
 use crate::{
     bytecode::decode_instruction,
     copy_plan::{CopyNode, direct_node},
@@ -19,7 +19,7 @@ pub(super) const MAX_FIELDS: usize = 4;
 const MAX_DROPS: usize = 16;
 const SITES: usize = 64;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Site {
     function: FunctionId,
     pc: u32,
@@ -47,7 +47,7 @@ struct Plan {
 }
 
 #[derive(Default)]
-pub(super) struct Cache(List<Maybe<(Site, Maybe<Plan>)>>);
+pub(super) struct Cache(Map<Site, Maybe<Plan>>);
 
 impl Plan {
     fn lower(state: &InterpreterState, site: Site) -> Maybe<Self> {
@@ -217,19 +217,15 @@ impl Locals {
             kind: record.type_id(),
             count: count as u8,
         };
-        let index = (frame.function.0.wrapping_mul(31) ^ frame.pc) as usize % SITES;
-        let cache = &mut state.transient.local_lists.transfers.0;
-        if cache.is_empty() {
-            cache.resize(SITES, None);
-        }
-        let plan = match cache[index] {
-            Some((saved, plan)) if saved == site => plan?,
-            Some(_) => return None,
-            None => {
+        let cache = &locals.transfers.0;
+        let plan = match cache.get(&site) {
+            Some(plan) => (*plan)?,
+            None if cache.len() < SITES => {
                 let plan = Plan::lower(state, site);
-                state.transient.local_lists.transfers.0[index] = Some((site, plan));
+                state.transient.local_lists.transfers.0.insert(site, plan);
                 plan?
             }
+            None => return None,
         };
         let depth = state.call_stack.depth();
         let active_handler = state

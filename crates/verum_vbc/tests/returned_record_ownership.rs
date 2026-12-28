@@ -38,7 +38,7 @@ fn append(module: &mut VbcModule, mut f: FunctionDescriptor, ops: &[I]) {
     module.add_function(f);
 }
 
-fn producer(module: &mut VbcModule, fields: usize) {
+fn producer_body(module: &mut VbcModule, fields: usize) -> List<I> {
     let mut packet = TypeDescriptor {
         id: PACKET,
         name: module.intern_string("Packet"),
@@ -142,6 +142,11 @@ fn producer(module: &mut VbcModule, fields: usize) {
     });
     ops.extend(drops);
     ops.push(I::Ret { value: Reg(4) });
+    ops
+}
+
+fn producer(module: &mut VbcModule, fields: usize) {
+    let ops = producer_body(module, fields);
     let mut f = FunctionDescriptor::new(module.intern_string("fresh"));
     f.register_count = 8;
     f.return_type = OWNER;
@@ -365,6 +370,159 @@ fn check(usage: Use, retained: bool) {
 #[test]
 fn a_transferred_record_retires_each_field_at_its_callers_drop() {
     check(Use::Drop, false);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Collision {
+    Array,
+    Transfer,
+}
+
+fn check_collision(site: Collision) {
+    use verum_vbc::bytecode::decode_instruction;
+
+    let mut module = VbcModule::new("colliding_arrays".into());
+    let body = producer_body(&mut module, 2);
+    let after_site = |bytes: &[u8]| {
+        let mut pc = 0;
+        loop {
+            let op = decode_instruction(bytes, &mut pc).unwrap();
+            if matches!(
+                (site, op),
+                (Collision::Array, I::ListPush { .. }) | (Collision::Transfer, I::New { .. })
+            ) {
+                return pc;
+            }
+        }
+    };
+    let mut encoded = Default::default();
+    encode_instructions_with_fixup(&body, &mut encoded);
+    let original = after_site(&encoded);
+    let (bucket, slots) = match site {
+        Collision::Array => (96, 256),
+        Collision::Transfer => (0, 64),
+    };
+    for (id, name) in ["first", "aliased", "last"].into_iter().enumerate() {
+        // The first constructor in all three functions occupied the same
+        // direct-mapped slot, even though the function and wire PC differ.
+        let target = match site {
+            Collision::Array => 96 ^ (id * 31),
+            Collision::Transfer => 192 ^ (id * 31),
+        };
+        let mut ops = List::new();
+        if site == Collision::Array {
+            ops.extend(std::iter::repeat_n(I::Nop, target - original));
+        }
+        for op in &body {
+            if matches!(op, I::New { .. }) {
+                if site == Collision::Transfer {
+                    // Both ListPush PCs stay unchanged. Only the New sites
+                    // collide, isolating the second proof cache.
+                    ops.extend(std::iter::repeat_n(I::Nop, target - original));
+                } else if id == 1 {
+                    // This producer cannot retire the first array.
+                    ops.push(I::Mov {
+                        dst: Reg(8),
+                        src: Reg(6),
+                    });
+                }
+            }
+            ops.push(op.clone());
+            if site == Collision::Transfer && id == 1 && matches!(op, I::SetF { field_idx: 0, .. })
+            {
+                // An alias of a partially initialized record prevents the
+                // transfer, but both source arrays are still private.
+                ops.push(I::Mov {
+                    dst: Reg(8),
+                    src: Reg(3),
+                });
+            }
+        }
+        let mut f = FunctionDescriptor::new(module.intern_string(name));
+        f.register_count = 9;
+        f.return_type = OWNER;
+        let start = module.bytecode.len();
+        append(&mut module, f, &ops);
+        assert_eq!(
+            ((id * 31) ^ after_site(&module.bytecode[start..])) % slots,
+            bucket
+        );
+    }
+    for (id, name) in ["use_first", "use_alias", "use_last"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut caller = FunctionDescriptor::new(module.intern_string(name));
+        caller.register_count = 4;
+        caller.return_type = INT;
+        append(
+            &mut module,
+            caller,
+            &[
+                I::Call {
+                    dst: OUTPUT,
+                    func_id: id as u32,
+                    args: RegRange::default(),
+                },
+                I::Mov {
+                    dst: BINDING,
+                    src: OUTPUT,
+                },
+                I::LoadI {
+                    dst: TEMP,
+                    value: id as i64,
+                },
+                I::DropTyped {
+                    src: BINDING,
+                    type_ref: OWNER,
+                },
+                I::Ret { value: TEMP },
+            ],
+        );
+    }
+    module.header.function_table_count = module.functions.len() as u32;
+    let wire = serialize_module(&module).unwrap();
+    for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+        for image in [
+            InterpreterImage::from_linked(module.clone().into()).unwrap(),
+            InterpreterImage::decode(&wire).unwrap(),
+        ] {
+            let mut vm = image.instantiate(InterpreterConfig::default()).unwrap();
+            for id in order.into_iter().cycle().take(6) {
+                let before = vm.state.heap.stats().clone();
+                let value = vm.execute_function(FunctionId(id + 3)).unwrap();
+                assert_eq!(value.try_as_i64(), Some(i64::from(id)));
+                let after = vm.state.heap.stats();
+                // One skipped growth in every case. Only an exclusive
+                // producer transfers both header/backing pairs to the caller.
+                assert_eq!(
+                    after.elided_allocs - before.elided_allocs,
+                    if id == 1 { 1 } else { 5 }
+                );
+                assert_eq!(after.total_allocs - before.total_allocs, 12);
+                let frees = match (id, site) {
+                    (1, Collision::Array) => 6,
+                    (1, Collision::Transfer) => 8,
+                    _ => 12,
+                };
+                assert_eq!(
+                    after.total_frees - before.total_frees,
+                    frees,
+                    "{site:?} {id}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn colliding_array_sites_keep_positive_and_negative_ownership_plans_separate() {
+    check_collision(Collision::Array);
+}
+
+#[test]
+fn colliding_record_constructors_preserve_independent_transfer_decisions() {
+    check_collision(Collision::Transfer);
 }
 
 #[test]

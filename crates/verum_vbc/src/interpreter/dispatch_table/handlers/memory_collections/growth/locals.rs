@@ -7,14 +7,14 @@ use super::{
     Value, eligible, slot_generation,
 };
 use crate::interpreter::transient::{Deferred, ListPlan};
-use verum_common::List;
+use verum_common::{List, Map};
 
 mod byte_views;
 mod records;
 mod returns;
 mod transfer;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Site(FunctionId, Reg, u32);
 
 struct Local {
@@ -75,7 +75,7 @@ pub(in crate::interpreter) struct Locals {
     records: records::Records,
     transfers: transfer::Cache,
     returned: returns::Returns,
-    cache: List<Maybe<(Site, Maybe<ListPlan>)>>,
+    cache: Map<Site, Maybe<ListPlan>>,
     depth: usize,
     active: List<Local>,
     // One outer borrow can survive a call into a frame with its own
@@ -152,27 +152,32 @@ impl Locals {
         capacity: usize,
         len: usize,
     ) {
-        // A cache collision must not trigger repeated analysis.
+        // Bound the number of distinct analyses, including rejections.
+        // A partially tracked constructor cannot transfer its fields, so
+        // every site must be independently reachable up to this limit.
         const SITES: usize = 256;
         let depth = state.call_stack.depth();
-        let locals = &mut state.transient.local_lists;
+        let locals = &state.transient.local_lists;
         // The final scalar-carrier check must stay bounded even for a large
         // guest array. Larger values retain normal lifetime.
         if len > 1024 || (locals.depth != 0 && locals.depth != depth) || locals.active.len() >= 8 {
             return;
         }
         let key = Site(producer.function, producer.list, producer.visit.after_push);
-        if locals.cache.is_empty() {
-            locals.cache.resize_with(SITES, || None);
-        }
-        let index = (key.0.0.wrapping_mul(31) ^ key.2) as usize % SITES;
-        locals.cache[index]
-            .get_or_insert_with(|| (key, ListPlan::prove(&state.module, key.0, key.1, key.2)));
-        let Some((saved, Some(plan))) = &state.transient.local_lists.cache[index] else {
-            return;
+        let plan = match locals.cache.get(&key) {
+            Some(Some(plan)) => plan,
+            Some(None) => return,
+            None if locals.cache.len() < SITES => {
+                let plan = ListPlan::prove(&state.module, key.0, key.1, key.2);
+                state.transient.local_lists.cache.insert(key, plan);
+                let Some(Some(plan)) = state.transient.local_lists.cache.get(&key) else {
+                    return;
+                };
+                plan
+            }
+            None => return,
         };
-        if *saved != key
-            || !matches_frame(state, &producer, plan.binding)
+        if !matches_frame(state, &producer, plan.binding)
             || !plan.permitted(state, producer.function, len)
         {
             return;
