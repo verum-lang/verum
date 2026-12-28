@@ -31,6 +31,54 @@ object and linking builds must report the requested pipeline. This control
 leaves source-level assertions, the linker profile and machine settings
 unchanged. Omit the override to test the compiler's own profile selection.
 
+## Holding the LLVM input fixed
+
+Run the following commands on the host with the compiler's LLVM SDK. The
+directory must also provide `llc`. No cross-target result can be inferred
+from this experiment.
+
+```sh
+python3 -B scripts/ci/measure_native_project.py --llvm-bin "$LLVM_BIN" \
+    --compare-machine "$AFTER" > emission-calls.jsonl
+python3 -B scripts/ci/measure_native_project.py --llvm-bin "$LLVM_BIN" \
+    --compare-machine --inline-stages "$AFTER" > emission-expressions.jsonl
+```
+
+The harness captures the project's LLVM IR dump and passes the same bytes
+to four independent `llc -mcpu=native` processes in O2, O3, O3, O2 order.
+The two observations at each level must reproduce the object, including
+its symbol and relocation records. The host triple must match. Each
+observation includes elapsed process time, including IR parsing and I/O.
+The object build now includes diagnostic IR output, so compare its time
+only to other runs using this flag.
+
+Check `machine.default_matches_cli` **first**. A false value means the
+standalone replay at O2 failed to reproduce the compiler's disassembly
+with relocations, executable sections or imports. In this case the
+comparison applies only to the two standalone emissions. Matching CPU
+names alone cannot establish that two target machines have identical
+features. `machine.same_machine_output` compares these observations
+between O2 and O3. The object digest separately covers all bytes.
+The harness never runs either replay object. Execution samples from
+`--runs` always belong to the linked program built by the Verum CLI.
+
+### When a textual replay differs
+
+Parsing printed IR can produce a different object even when LLVM prints
+the same IR again. Keep that result in the record. For a stronger control,
+capture both dumps with `VERUM_DUMP_PRE_PASS=1` and `VERUM_DUMP_IR=1` in
+a separate clean build. Recreate the compiler's bitcode round trip and
+run the traced passes with the original target settings, including the
+optimization level of the machine used for those passes.
+
+For each emission, start fresh from the pre-pass input. Compare the full
+optimized IR bytes to the CLI dump and pass the live module directly to
+the emitter. Vary only the machine used for that last step. Require the
+control object to match the CLI object byte for byte, including all
+relocations. If it matches, link both variants identically, verify imports
+and outputs, and alternate the run order. Report the linker and target
+environment of that experiment separately from normal CLI builds.
+
 ## What the records measure
 
 * `pipelines` comes from the pass manager trace for a fresh project build.

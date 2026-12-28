@@ -98,5 +98,65 @@ class NativeProject(unittest.TestCase):
                                    {"pipelines": ["O3"], "override": None}, 10, 1)
 
 
+    def test_machine_replay_shares_ir_and_separates_the_cli_from_the_backend(self):
+        for mode in ("equal", "different_backend", "different_cli", "changed_import", "unstable",
+                     "wrong_host", "no_dump", "two_dumps", "diagnostic", "empty"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "llc").write_bytes(b"tool")
+                (root / "image.o").write_bytes(b"cli")
+                build = root / "target/build"
+                build.mkdir(parents=True)
+                ir = b'target triple = "arm64-test"\n'
+                if mode != "no_dump":
+                    (build / "app.ll").write_bytes(ir)
+                if mode == "two_dumps":
+                    (build / "other.ll").write_bytes(ir)
+                host = b"other" if mode == "wrong_host" else b"arm64-test"
+                version = b"LLVM version test\n  Default target: " + host + b"\n"
+                levels = []
+
+                def run(cmd, input, **kwargs):
+                    self.assertEqual(input, ir)
+                    levels.append(cmd[1])
+                    data = b"changed" if mode == "unstable" and len(levels) == 4 else cmd[1].encode()
+                    return subprocess.CompletedProcess(
+                        cmd, 0, b"" if mode == "empty" else data, b"warning" if mode == "diagnostic" else b"")
+
+                def inspect(image, *_):
+                    changed = (image == b"changed" or (mode == "different_cli" and image == b"cli")
+                               or (mode == "different_backend" and image == b"-O3"))
+                    return dict(listing_sha256="b" if changed else "a", sections=["text"],
+                                undefined=["new"] if mode == "changed_import" and image == b"-O3" else [])
+
+                with patch.object(native.subprocess, "run", side_effect=run), \
+                        patch.object(native.subprocess, "check_output", return_value=version), \
+                        patch.object(native, "machine_snapshot", side_effect=inspect):
+                    def compare():
+                        return native.replay_machine(root, root / "image.o", root, 5)
+                    if mode in ("equal", "different_backend", "different_cli", "changed_import"):
+                        row = compare()
+                        self.assertEqual(levels, ["-O2", "-O3", "-O3", "-O2"])
+                        self.assertEqual(row["default_matches_cli"], mode != "different_cli")
+                        self.assertEqual(row["same_machine_output"], mode in ("equal", "different_cli"))
+                    else:
+                        with self.assertRaises((ValueError, RuntimeError)):
+                            compare()
+
+    def test_listing_needs_instructions_in_addition_to_text_headers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for text in (b"no decoded instructions", b"  0: d65f03c0   ret"):
+                with patch.object(native.subprocess, "check_output",
+                                  side_effect=[HEADERS.encode(), text, b"entry\n"]):
+                    if text.startswith(b"no"):
+                        with self.assertRaises(ValueError):
+                            native.machine_snapshot(bytes(100), root, root, 5)
+                    else:
+                        snap = native.machine_snapshot(bytes(100), root, root, 5)
+                        self.assertEqual(snap["code_bytes"], 26)
+                        self.assertEqual(snap["undefined"], ["entry"])
+
+
 if __name__ == "__main__":
     unittest.main()
