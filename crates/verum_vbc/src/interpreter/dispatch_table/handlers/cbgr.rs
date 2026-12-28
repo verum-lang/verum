@@ -3435,6 +3435,7 @@ fn cbgr_extended_body(
                 let fat_ref = slice.as_fat_ref();
                 let len = fat_ref.len() as usize;
                 if index < len {
+                    super::memory_collections::check_raw_fat_view(state, &fat_ref, "SliceGet")?;
                     let base = fat_ref.ptr();
                     match fat_ref.reserved {
                         0 => unsafe { *(base as *const Value).add(index) },
@@ -3461,6 +3462,7 @@ fn cbgr_extended_body(
                 // BYTE_SLICE byte view (ARCH-P5): bounds-checked raw
                 // byte read, zero-extended into the Int NaN-box.
                 if (index as u64) < len {
+                    super::memory_collections::check_raw_index_view(state, base, len, 1, "SliceGet")?;
                     Value::from_i64(unsafe { *base.add(index) } as i64)
                 } else {
                     return Err(crate::interpreter::InterpreterError::IndexOutOfBounds {
@@ -3494,6 +3496,7 @@ fn cbgr_extended_body(
 
             let value = if slice.is_fat_ref() {
                 let fat_ref = slice.as_fat_ref();
+                super::memory_collections::check_raw_fat_view(state, &fat_ref, "SliceGetUnchecked")?;
                 let base = fat_ref.ptr();
                 match fat_ref.reserved {
                     0 => unsafe { *(base as *const Value).add(index) },
@@ -3510,8 +3513,9 @@ fn cbgr_extended_body(
                     0x84 | 0x88 => super::memory_collections::fat_ref_read_element(&fat_ref, index),
                     _ => unsafe { *(base as *const Value).add(index) },
                 }
-            } else if let Some((base, _len)) = heap::value_as_byte_slice(&slice) {
+            } else if let Some((base, len)) = heap::value_as_byte_slice(&slice) {
                 // BYTE_SLICE byte view (ARCH-P5): unchecked raw byte read.
+                super::memory_collections::check_raw_index_view(state, base, len, 1, "SliceGetUnchecked")?;
                 Value::from_i64(unsafe { *base.add(index) } as i64)
             } else {
                 Value::nil()

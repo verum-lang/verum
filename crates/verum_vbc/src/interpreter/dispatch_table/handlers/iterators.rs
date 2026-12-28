@@ -437,9 +437,7 @@ pub(in super::super) fn handle_iter_next(
             state.set_reg(has_next_dst, Value::from_bool(false));
             return Ok(DispatchResult::Continue);
         }
-        if fat_ref.ptr().is_null() {
-            return Err(InterpreterError::NullPointer);
-        }
+        super::memory_collections::check_raw_fat_view(state, &fat_ref, "IterNext")?;
         let element =
             super::memory_collections::fat_ref_read_element(&fat_ref, current_idx);
         unsafe {
@@ -543,8 +541,8 @@ pub(in super::super) fn handle_iter_next(
                 return Ok(DispatchResult::Continue);
             }
 
-            // SAFETY: bounds-checked above; the view addresses `len`
-            // bytes at `base` (never-null producer contract).
+            super::memory_collections::check_raw_index_view(state, base, len, 1, "IterNext")?;
+            // SAFETY: index checked above, backing checked for this step.
             let byte_value = unsafe { *base.add(current_idx) };
 
             unsafe {

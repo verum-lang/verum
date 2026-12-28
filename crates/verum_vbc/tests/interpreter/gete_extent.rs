@@ -653,3 +653,168 @@ fn raw_gete_checks_do_not_replace_the_array_incarnation_check() {
         })
     ));
 }
+
+const START: FunctionId = FunctionId(0);
+const NEXT: FunctionId = FunctionId(1);
+const GET: FunctionId = FunctionId(2);
+const UNCHECKED: FunctionId = FunctionId(3);
+const FROM_SLICE: FunctionId = FunctionId(4);
+
+fn slice_readers() -> Interpreter {
+    use crate::instruction::{CbgrSubOpcode, TensorSubOpcode};
+    let mut module = VbcModule::new("slice_readers".into());
+    let dst = Reg(3);
+    for (id, op) in [
+        (
+            START,
+            Instruction::IterNew {
+                dst,
+                iterable: Reg(0),
+            },
+        ),
+        (
+            NEXT,
+            Instruction::IterNext {
+                dst,
+                has_next: Reg(2),
+                iter: Reg(0),
+            },
+        ),
+        (
+            GET,
+            Instruction::CbgrExtended {
+                sub_op: CbgrSubOpcode::SliceGet as u8,
+                operands: [3, 0, 1].into(),
+            },
+        ),
+        (
+            UNCHECKED,
+            Instruction::CbgrExtended {
+                sub_op: CbgrSubOpcode::SliceGetUnchecked as u8,
+                operands: [3, 0, 1].into(),
+            },
+        ),
+        (
+            FROM_SLICE,
+            Instruction::TensorExtended {
+                sub_op: TensorSubOpcode::FromSliceArgs as u8,
+                operands: [3, 0, 1, 2].into(),
+            },
+        ),
+    ] {
+        let mut entry = FunctionDescriptor::new(module.intern_string("probe"));
+        entry.id = id;
+        entry.register_count = 4;
+        entry.bytecode_offset = module.bytecode.len() as u32;
+        encode_instruction(&op, &mut module.bytecode);
+        encode_instruction(&Instruction::Ret { value: dst }, &mut module.bytecode);
+        entry.bytecode_length = module.bytecode.len() as u32 - entry.bytecode_offset;
+        module.functions.push(entry);
+    }
+    Interpreter::new(module.into())
+}
+
+#[test]
+fn raw_slice_readers_recheck_a_live_bridge_after_retirement() {
+    use super::super::ffi_extended::{
+        cbgr_user_allocate, cbgr_user_deallocate, cbgr_user_invalidate,
+    };
+    let mut vm = slice_readers();
+    let base = cbgr_user_allocate(&mut vm.state, 16, 8);
+    assert_ne!(base, 0);
+    let tail = (base + 8) as *mut u8;
+    let bytes = Value::from_ptr(vm.state.heap.alloc_byte_slice(tail, 2).unwrap().as_ptr());
+    let fat = raw_view(tail, 2, 4);
+    let tensor = [
+        fat,
+        Value::from_i64(2),
+        Value::from_i64(crate::dtype::DType::F64 as i64),
+    ];
+    let live = vm.execute_function_with_args(FROM_SLICE, &tensor).unwrap();
+    vm.state.heap.tensor_owner(live).unwrap();
+    let views = [bytes, fat, raw_view(base as *mut u8, 2, 8)];
+    let cursors = views.map(|view| {
+        for op in [GET, UNCHECKED] {
+            let last = vm
+                .execute_function_with_args(op, &[view, Value::from_i64(1)])
+                .unwrap();
+            assert_eq!(last.try_as_i64(), Some(0));
+        }
+        let iter = vm.execute_function_with_args(START, &[view]).unwrap();
+        assert_eq!(
+            vm.execute_function_with_args(NEXT, &[iter])
+                .unwrap()
+                .try_as_i64(),
+            Some(0)
+        );
+        iter
+    });
+    cbgr_user_invalidate(&mut vm.state, base).unwrap();
+    assert_eq!(
+        vm.state.cbgr_bridge_extents.get(&(base as usize)),
+        Some(&16)
+    );
+    let retired = |result| {
+        assert!(
+            matches!(result,
+                Err(InterpreterError::InvalidOperand { ref message }) if message.contains("retired bridge allocation")
+            ),
+            "{result:?}"
+        )
+    };
+    retired(vm.execute_function_with_args(FROM_SLICE, &tensor));
+    for (view, cursor) in views.into_iter().zip(cursors) {
+        for op in [GET, UNCHECKED] {
+            retired(vm.execute_function_with_args(op, &[view, Value::from_i64(1)]));
+        }
+        // A failed read cannot consume the second element.
+        for _ in 0..2 {
+            retired(vm.execute_function_with_args(NEXT, &[cursor]));
+        }
+        assert!(matches!(
+            vm.execute_function_with_args(GET, &[view, Value::from_i64(2)]),
+            Err(InterpreterError::IndexOutOfBounds {
+                index: 2,
+                length: 2
+            })
+        ));
+    }
+    cbgr_user_deallocate(&mut vm.state, base);
+}
+
+#[test]
+fn raw_slice_readers_require_the_complete_registered_extent() {
+    let mut vm = slice_readers();
+    // Even a regression would read initialized host memory. Only the first
+    // four floats are registered, leaving two visible floats from the tail.
+    let mut host = [1.0f32, 2.0, 3.0, 4.0, 5.0];
+    let ptr = host.as_mut_ptr();
+    let tail = ptr.wrapping_add(2).cast();
+    vm.state.cbgr_bridge_extents.insert(ptr.addr(), 16);
+    let fat = raw_view(tail, 3, 0x84);
+    let bytes = Value::from_ptr(vm.state.heap.alloc_byte_slice(tail, 9).unwrap().as_ptr());
+    let truncated = |result| {
+        assert!(
+            matches!(result,
+                Err(InterpreterError::InvalidOperand { ref message }) if message.contains("bridge allocation extent")
+            ),
+            "{result:?}"
+        )
+    };
+    for view in [fat, bytes] {
+        let cursor = vm.execute_function_with_args(START, &[view]).unwrap();
+        truncated(vm.execute_function_with_args(NEXT, &[cursor]));
+        for op in [GET, UNCHECKED] {
+            truncated(vm.execute_function_with_args(op, &[view, Value::from_i64(0)]));
+        }
+    }
+    let tensor = [
+        fat,
+        Value::from_i64(3),
+        Value::from_i64(crate::dtype::DType::F64 as i64),
+    ];
+    truncated(vm.execute_function_with_args(FROM_SLICE, &tensor));
+    vm.state.cbgr_bridge_extents.remove(&ptr.addr());
+    let live = vm.execute_function_with_args(FROM_SLICE, &tensor).unwrap();
+    vm.state.heap.tensor_owner(live).unwrap();
+}

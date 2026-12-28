@@ -308,9 +308,7 @@ pub(super) fn read_tensor_sequence<T>(
             message: "tensor sequence length exceeds addressable storage".into(),
         })?;
         check_length(len)?;
-        if len != 0 && slice.ptr().is_null() {
-            return Err(InterpreterError::NullPointer);
-        }
+        memory_collections::check_raw_fat_view(state, &slice, "tensor sequence")?;
         return (0..len)
             .map(|index| element(memory_collections::fat_ref_read_element(&slice, index)))
             .collect();
