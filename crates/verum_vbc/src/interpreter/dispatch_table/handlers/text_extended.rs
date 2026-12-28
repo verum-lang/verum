@@ -207,12 +207,10 @@ fn text_extended_body(
             let text_reg = read_reg(state)?;
             let mut text = state.get_reg(text_reg);
             use super::super::super::heap;
-            use super::super::handlers::cbgr_helpers::{decode_cbgr_ref, is_cbgr_ref};
             use crate::types::TypeId;
 
-            // Auto-deref: CBGR register-ref → absolute register, ThinRef → pointee.
-            if is_cbgr_ref(&text) {
-                let (abs_index, _gen) = decode_cbgr_ref(text);
+            // A stale borrow must not expose a replacement Text in the same slot.
+            if let Some(abs_index) = super::cbgr_helpers::live_register_slot(state, text)? {
                 text = state.registers.get_absolute(abs_index);
             }
             if text.is_thin_ref() {

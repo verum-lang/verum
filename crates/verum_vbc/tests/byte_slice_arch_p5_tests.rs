@@ -20,10 +20,12 @@
 
 use std::sync::Arc;
 use verum_vbc::bytecode;
-use verum_vbc::instruction::{CompareOp, Instruction, Reg, TextSubOpcode};
-use verum_vbc::interpreter::{Interpreter, value_as_byte_slice};
+use verum_vbc::instruction::{CompareOp, Instruction, Opcode, Reg, TextSubOpcode};
+use verum_vbc::interpreter::{
+    CbgrTarget, CbgrViolationKind, Interpreter, InterpreterError, value_as_byte_slice,
+};
 use verum_vbc::module::{Constant, FunctionDescriptor, FunctionId, VbcModule};
-use verum_vbc::types::{StringId, TypeId};
+use verum_vbc::types::{StringId, TypeId, TypeRef};
 use verum_vbc::value::Value;
 
 // =============================================================================
@@ -93,6 +95,86 @@ const HEAP_STR: &str = "hello world, byte view";
 // =============================================================================
 // Producer: object form
 // =============================================================================
+
+#[test]
+fn as_bytes_distinguishes_a_live_text_write_from_register_reuse() {
+    let args = [
+        Value::from_small_string("old").unwrap(),
+        Value::from_small_string("new").unwrap(),
+    ];
+    for (retire, checked) in [(false, true), (true, true), (true, false)] {
+        let mut code = encode(&[Instruction::Ref {
+            dst: Reg(2),
+            src: Reg(0),
+        }]);
+        if retire {
+            bytecode::encode_instruction(
+                &Instruction::DropTyped {
+                    src: Reg(0),
+                    type_ref: TypeRef::Concrete(TypeId::TEXT),
+                },
+                &mut code,
+            );
+        }
+        bytecode::encode_instruction(
+            &Instruction::Mov {
+                dst: Reg(0),
+                src: Reg(1),
+            },
+            &mut code,
+        );
+        let pc = code.len() as u32;
+        // The destination aliases the borrow, so a failure must preserve it.
+        bytecode::encode_instruction(&as_bytes_instr(2, 2), &mut code);
+        bytecode::encode_instruction(&Instruction::Ret { value: Reg(2) }, &mut code);
+        let mut vm = Interpreter::new(create_module(code, &[]));
+        vm.state.config.cbgr_enabled = checked;
+        vm.state.enable_cbgr_diagnostics(1).unwrap();
+        let allocations = vm.state.heap.stats().total_allocs;
+        let result = vm.execute_function_with_args(FunctionId(0), &args);
+        if !retire || !checked {
+            let view = result.unwrap();
+            assert_eq!(vm.state.read_text(view).as_deref(), Some("new"));
+            continue;
+        }
+
+        let InterpreterError::CbgrPanic { failure, .. } = result.unwrap_err() else {
+            panic!("stale Text borrow did not report a CBGR violation")
+        };
+        assert_eq!(failure.kind, CbgrViolationKind::GenerationMismatch);
+        assert_eq!(failure.target, CbgrTarget::Register(0));
+        let borrow = vm.state.get_reg(Reg(2));
+        assert!(borrow.is_cbgr_regref());
+        assert_eq!(borrow.cbgr_regref_abs(), 0);
+        let generation = u64::from(borrow.cbgr_regref_generation());
+        assert_eq!(failure.expected, Some(generation));
+        assert_eq!(failure.actual, Some(generation + 1));
+        assert_eq!(vm.state.heap.stats().total_allocs, allocations);
+        let report = vm.state.cbgr_report().unwrap();
+        assert_eq!(report.events.len(), 1);
+        assert_eq!(report.events[0].pc, pc);
+        assert_eq!(report.events[0].opcode, Opcode::TextExtended as u8);
+    }
+}
+
+#[test]
+fn as_bytes_requires_a_live_register_even_when_generation_checks_are_disabled() {
+    let code = encode(&[as_bytes_instr(0, 0), Instruction::Ret { value: Reg(0) }]);
+    let module = create_module(code, &[]);
+    let outside = Value::cbgr_regref(u32::from(module.functions[0].register_count), 1, false);
+    for checked in [true, false] {
+        let mut vm = Interpreter::new(module.clone());
+        vm.state.config.cbgr_enabled = checked;
+        let allocations = vm.state.heap.stats().total_allocs;
+        let error = vm
+            .execute_function_with_args(FunctionId(0), &[outside])
+            .unwrap_err();
+        assert!(matches!(error, InterpreterError::InvalidOperand { message }
+            if message == "reference is outside its register scope"));
+        assert_eq!(vm.state.get_reg(Reg(0)).bits(), outside.bits());
+        assert_eq!(vm.state.heap.stats().total_allocs, allocations);
+    }
+}
 
 #[test]
 fn as_bytes_returns_byte_slice_stamped_object() {
