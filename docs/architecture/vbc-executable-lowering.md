@@ -6,6 +6,8 @@ proofs the current interpreter consumes and where it still needs dispatch.
 
 See the [native tier decision](vbc-baseline-execution.md) for the proposed
 region interface, deployment boundaries and measurement criteria.
+The [execution boundary audit](vbc-execution-boundaries.md) separates
+import admission, loop dispatch, storage and scalar publication costs.
 
 ## Implemented boundaries
 
