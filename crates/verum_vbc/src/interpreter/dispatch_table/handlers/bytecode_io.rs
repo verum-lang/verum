@@ -109,33 +109,69 @@ pub(super) fn read_reg2(state: &mut InterpreterState) -> InterpreterResult<(Reg,
     Ok((r0, r1))
 }
 
-/// Reads three consecutive register indices with a single cached-slice check.
-///
-/// Fast-paths 1-byte register indices (`r0..r127`) and falls back to `read_reg`
-/// for 2-byte registers or boundary/error cases (preserving exact error PCs).
+/// The first operand is always a register. Keep these decoders independent
+/// of the frame so a prepared instruction can use the same bounded slice.
+#[inline(always)]
+fn decode_triple<B, C>(
+    bytes: &[u8],
+    next: &mut usize,
+    operand_pc: &mut usize,
+    second: impl FnOnce(&[u8], &mut usize) -> VbcResult<B>,
+    third: impl FnOnce(&[u8], &mut usize) -> VbcResult<C>,
+) -> VbcResult<(Reg, B, C)> {
+    *operand_pc = *next;
+    let a = encoding::decode_reg(bytes, next)?;
+    *operand_pc = *next;
+    let b = second(bytes, next)?;
+    *operand_pc = *next;
+    let c = third(bytes, next)?;
+    Ok((a, b, c))
+}
+
+#[inline]
+pub(super) fn decode_get_field(
+    bytes: &[u8],
+    next: &mut usize,
+    operand_pc: &mut usize,
+) -> VbcResult<(Reg, Reg, usize)> {
+    let (dst, obj, field) = decode_triple(
+        bytes, next, operand_pc, encoding::decode_reg, crate::bytecode::decode_field_index,
+    )?;
+    Ok((dst, obj, field as usize))
+}
+
+#[inline]
+pub(super) fn decode_set_field(
+    bytes: &[u8],
+    next: &mut usize,
+    operand_pc: &mut usize,
+) -> VbcResult<(Reg, usize, Reg)> {
+    let (obj, field, value) = decode_triple(
+        bytes, next, operand_pc, crate::bytecode::decode_field_index, encoding::decode_reg,
+    )?;
+    Ok((obj, field as usize, value))
+}
+
+/// The short form needs one bounds check. A wide or incomplete triple
+/// still reports the start of the exact operand that failed.
+#[inline(always)]
+pub(super) fn decode_reg3(
+    bytes: &[u8],
+    next: &mut usize,
+    operand_pc: &mut usize,
+) -> VbcResult<(Reg, Reg, Reg)> {
+    if let Some(&[a, b, c]) = bytes.get(*next..).and_then(|tail| tail.first_chunk::<3>())
+        && (a | b | c) & 0x80 == 0
+    {
+        *next += 3;
+        return Ok((Reg(a.into()), Reg(b.into()), Reg(c.into())));
+    }
+    decode_triple(bytes, next, operand_pc, encoding::decode_reg, encoding::decode_reg)
+}
+
 #[inline(always)]
 pub(super) fn read_reg3(state: &mut InterpreterState) -> InterpreterResult<(Reg, Reg, Reg)> {
-    if let Some(frame) = state.call_stack.current() {
-        let func_id = frame.function;
-        let pc = frame.pc as usize;
-        let operand_end = frame.operand_end as usize;
-        if let Some(bytes) = state.cached_function_bytecode(func_id) {
-            let limit = operand_end.min(bytes.len());
-            if pc + 3 <= limit {
-                let b0 = bytes[pc];
-                let b1 = bytes[pc + 1];
-                let b2 = bytes[pc + 2];
-                if (b0 | b1 | b2) & 0x80 == 0 {
-                    state.call_stack.set_pc((pc + 3) as u32);
-                    return Ok((Reg(b0 as u16), Reg(b1 as u16), Reg(b2 as u16)));
-                }
-            }
-        }
-    }
-    let r0 = read_reg(state)?;
-    let r1 = read_reg(state)?;
-    let r2 = read_reg(state)?;
-    Ok((r0, r1, r2))
+    read_operand_group(state, decode_reg3)
 }
 
 /// Reads a register index from bytecode.

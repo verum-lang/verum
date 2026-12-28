@@ -7,6 +7,7 @@ use super::super::DispatchResult;
 use super::bytecode_io::*;
 use super::ffi_extended::value_as_addr;
 use super::cbgr_helpers::{decode_cbgr_ref, is_cbgr_ref, peel_heap_cell};
+use crate::instruction::Reg;
 use crate::types::TypeId;
 use crate::value::Value;
 use verum_common::Maybe;
@@ -429,10 +430,16 @@ mod repeated_update {
 pub(in super::super) fn handle_get_field(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let obj = read_reg(state)?;
-    let field_idx = read_operand(state, crate::bytecode::decode_field_index)? as usize;
+    let (dst, obj, field_idx) = read_operand_group(state, decode_get_field)?;
+    get_field(state, dst, obj, field_idx)
+}
 
+pub(super) fn get_field(
+    state: &mut InterpreterState,
+    dst: Reg,
+    obj: Reg,
+    field_idx: usize,
+) -> InterpreterResult<DispatchResult> {
     let receiver = state.get_reg(obj);
     if let Some(value) = direct_record(state, receiver).and_then(|record| record.field(field_idx)) {
         state.set_reg(dst, value);
@@ -1125,9 +1132,7 @@ pub(super) unsafe fn shared_cell_inner_value(ptr: *const u8) -> Value {
 pub(in super::super) fn handle_set_field(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let obj = read_reg(state)?;
-    let field_idx = read_operand(state, crate::bytecode::decode_field_index)? as usize;
-    let val = read_reg(state)?;
+    let (obj, field_idx, val) = read_operand_group(state, decode_set_field)?;
     set_field(state, obj, field_idx, val)
 }
 
@@ -1135,9 +1140,9 @@ pub(in super::super) fn handle_set_field(
 /// publishes the end of the operands before the first failure is possible.
 pub(super) fn set_field(
     state: &mut InterpreterState,
-    obj: crate::instruction::Reg,
+    obj: Reg,
     field_idx: usize,
-    val: crate::instruction::Reg,
+    val: Reg,
 ) -> InterpreterResult<DispatchResult> {
     super::super::super::autodiff_record::reject_hessian_store(state, val);
 
@@ -1510,10 +1515,16 @@ pub(super) fn check_raw_fat_view(
 pub(in super::super) fn handle_get_index(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let arr = read_reg(state)?;
-    let idx = read_reg(state)?;
+    let (dst, arr, idx) = read_reg3(state)?;
+    get_index(state, dst, arr, idx)
+}
 
+pub(super) fn get_index(
+    state: &mut InterpreterState,
+    dst: Reg,
+    arr: Reg,
+    idx: Reg,
+) -> InterpreterResult<DispatchResult> {
     let arr_val = index_receiver(state, state.get_reg(arr))?;
     if state.heap.projection_len(arr_val)?.is_some() {
         let value = state
@@ -1885,9 +1896,16 @@ pub(in super::super) fn handle_get_index(
 pub(in super::super) fn handle_set_index(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let arr = read_reg(state)?;
-    let idx = read_reg(state)?;
-    let val = read_reg(state)?;
+    let (arr, idx, val) = read_reg3(state)?;
+    set_index(state, arr, idx, val)
+}
+
+pub(super) fn set_index(
+    state: &mut InterpreterState,
+    arr: Reg,
+    idx: Reg,
+    val: Reg,
+) -> InterpreterResult<DispatchResult> {
     super::super::super::autodiff_record::reject_hessian_store(state, val);
 
     let place = super::cbgr_helpers::resolve_receiver_place(state, state.get_reg(arr))?;

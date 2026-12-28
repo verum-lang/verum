@@ -232,6 +232,7 @@ pub(super) struct Sites {
     pub(super) numeric_loops: super::dispatch_table::handlers::scalar_run::LoopCache,
     pub(super) float_regions: super::dispatch_table::handlers::scalar_run::FloatCache,
     pub(super) integer_regions: super::dispatch_table::handlers::scalar_run::IntegerCache,
+    pub(super) typed: super::dispatch_table::handlers::typed_sites::Table,
     pub(super) growth: Maybe<super::dispatch_table::handlers::memory_collections::Growth>,
     pub(super) local_lists: super::dispatch_table::handlers::memory_collections::Locals,
 }
@@ -246,6 +247,7 @@ impl Sites {
         self.numeric_loops = Default::default();
         self.float_regions = Default::default();
         self.integer_regions = Default::default();
+        self.typed = Default::default();
         self.local_lists = Default::default();
         self.module = Arc::downgrade(module);
         self.verified = verified;

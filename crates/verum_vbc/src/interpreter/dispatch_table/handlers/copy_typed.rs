@@ -1194,12 +1194,28 @@ pub(super) fn copy_captures(
 }
 
 pub(in super::super) fn handle(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+    use super::typed_sites::{Action, Site};
+    let site = Site::current(state);
+    if let Some((next, src, Action::Copy { dst, plan })) = site.and_then(|s| s.lookup(state)) {
+        state.set_pc(next);
+        let source = state.get_reg(src);
+        let limits = state.config.typed_copy_limits;
+        let result = if source.is_small_string() && matches!(plan.nodes.first(), Some(CopyNode::Text)) {
+            Budget::new(limits).step()?;
+            source
+        } else {
+            execute(state, source, &plan, limits)?
+        };
+        publish_copy(state, dst, src, result);
+        return Ok(DispatchResult::Continue);
+    }
     let dst = read_reg(state)?;
     let src = read_reg(state)?;
     let declared = read_type_ref(state)?;
+    let site = site.filter(|_| super::flat_drop::simple(&declared));
     let declared = state.resolve_generic_witness(&declared)?;
     let source = state.get_reg(src);
-    let result = copy_declared(state, source, &declared)?;
+    let result = copy_declared_at(state, source, &declared, site.map(|s| (s, dst, src)))?;
     publish_copy(state, dst, src, result);
     Ok(DispatchResult::Continue)
 }
@@ -1242,6 +1258,15 @@ fn direct_identity(declared: &TypeRef, source: Value) -> bool {
 
 pub(super) fn copy_declared(state: &mut InterpreterState, source: Value, declared: &TypeRef)
     -> InterpreterResult<Value> {
+    copy_declared_at(state, source, declared, None)
+}
+
+fn copy_declared_at(
+    state: &mut InterpreterState,
+    source: Value,
+    declared: &TypeRef,
+    site: Option<(super::typed_sites::Site, Reg, Reg)>,
+) -> InterpreterResult<Value> {
     let limits = state.config.typed_copy_limits;
     if direct_identity(declared, source) {
         // Charge the root exactly as preflight_sources does, without allocating
@@ -1250,6 +1275,11 @@ pub(super) fn copy_declared(state: &mut InterpreterState, source: Value, declare
         return Ok(source);
     }
     let plan = copy_plan::build(&state.module, declared).map_err(invalid)?;
+    if let Some((site, dst, src)) = site && super::typed_sites::compact(&plan) {
+        let plan = verum_common::Shared::new(plan);
+        site.link(state, src, super::typed_sites::Action::Copy { dst, plan: plan.clone() });
+        return execute(state, source, &plan, limits);
+    }
     execute(state, source, &plan, limits)
 }
 

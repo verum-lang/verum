@@ -1439,6 +1439,22 @@ fn unchecked_generation_borrow<const MUTABLE: bool>(
 
 /// Destroy an owned value using exact source declarations and current witnesses.
 pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+    use super::typed_sites::{Action, Site};
+    let site = Site::current(state);
+    if let Some((next, src, action)) = site.and_then(|s| s.lookup(state)) {
+        match action {
+            Action::Retire { reference } if reference || state.config.typed_copy_limits.max_work != 0 => {
+                state.set_pc(next);
+                retire_typed_slot(state, src);
+                return Ok(DispatchResult::Continue);
+            }
+            Action::Destroy(prepared) => {
+                state.set_pc(next);
+                return apply_typed_drop(state, src, &prepared);
+            }
+            _ => {}
+        }
+    }
     let src = read_reg(state)?;
     let ty = read_type_ref(state)?;
     // References cost no ownership work. An immediate owner's Ignore plan
@@ -1448,6 +1464,11 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
         && (state.config.typed_copy_limits.max_work != 0
             || matches!(ty, crate::types::TypeRef::Reference { .. }))
     {
+        if let Some(site) = site {
+            site.link(state, src, Action::Retire {
+                reference: matches!(ty, crate::types::TypeRef::Reference { .. }),
+            });
+        }
         retire_typed_slot(state, src);
         return Ok(DispatchResult::Continue);
     }
@@ -1457,6 +1478,9 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
     let cached = |ty: &crate::types::TypeRef| state.drop_plans.as_deref()?.find(&state.module, ty);
     let closed = super::flat_drop::simple(&ty);
     if closed && let Some(prepared) = cached(&ty) {
+        if let Some(site) = site {
+            site.link(state, src, Action::Destroy(prepared.clone()));
+        }
         return apply_typed_drop(state, src, &prepared);
     }
     let resolved = state.resolve_generic_witness(&ty)?;
@@ -1477,6 +1501,16 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
     let prepared = Prepared { ty, plan, flat };
     if prepared.reusable() {
         let shared = Plans::remember(&mut state.drop_plans, &state.module, prepared);
+        if let Some(site) = site.filter(|_| closed) {
+            site.link(state, src, Action::Destroy(shared.clone()));
+        }
+        return apply_typed_drop(state, src, &shared);
+    }
+    if let Some(site) = site.filter(|_| closed)
+        && matches!(prepared.plan, crate::drop_plan::DropPlan::Text)
+    {
+        let shared = verum_common::Shared::new(prepared);
+        site.link(state, src, Action::Destroy(shared.clone()));
         return apply_typed_drop(state, src, &shared);
     }
     apply_typed_drop(state, src, &prepared)

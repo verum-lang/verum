@@ -64,6 +64,38 @@ import admission, loop dispatch, storage and scalar publication costs.
   capacities and outstanding projections after publication. Error and
   host exit cancel the permission. The final buffer needs its own proof.
 
+### Preparing ownership operations
+
+[Typed sites](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/typed_sites.rs)
+link a verified instruction to an action at its first eligible execution.
+The key contains the function and the byte offset of the first operand.
+The image admission holds a weak module identity and clears all sites before
+admitting a replacement. A site inside a bounded operand envelope always
+uses the decoder. A collision can discard a link, never transfer one.
+
+The 256 entries are allocated on demand. A link retains the continuation,
+register numbers and one of three actions.
+
+* Immediate retirement distinguishes references from budgeted owners.
+* A closed destructor retains its declaration plan across nested dispatch.
+* A closed copy retains the structural plan, with an explicit bound on
+  both node and child storage. Copy plans containing callable signatures
+  or shared retain evidence still use the full builder.
+
+Every execution checks the current budget and reads the current source.
+Neither a successful allocation nor a previous witness is evidence about
+the next value. Frame-dependent declarations still resolve in their own
+frame. The continuation is published before executing a potentially
+failing operation, just as it is after decoding the last operand.
+The [warm-site tests](../../crates/verum_vbc/tests/linked_typed_sites.rs)
+exercise repeated host entries, changing budgets and module replacement.
+
+For field and index instructions, the decoder takes a single bounded
+operand slice. It records each operand start independently so even a
+truncated wide operand reports its own byte offset. The
+[operand tests](../../crates/verum_vbc/tests/collection_operands.rs)
+cover assembled, linked and loaded code.
+
 ### First scalar regions
 
 On the eight-module input below, two orders of replay of **the same**
