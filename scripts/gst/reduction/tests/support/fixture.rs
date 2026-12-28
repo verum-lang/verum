@@ -2,7 +2,7 @@
 use serde_json::json;
 use std::{env, path::PathBuf};
 use verum_common::{List, Text};
-use verum_gst_reduction::{Pair, Pin};
+use verum_gst_reduction::{Candidate, Event, Pair, Pin};
 use verum_proof::{
     admission::{Judgment, ReplayOutcome, Report},
     process,
@@ -30,6 +30,22 @@ pub(super) fn wide_inputs() -> [List<u8>; 3] {
     let missing = raw(&names);
     names.push("unknown".into());
     [bytes.into(), missing.into(), raw(&names).into()]
+}
+
+pub(super) fn owners(count: u64) -> Event {
+    Event {
+        field_only: false,
+        positions: [0].into_iter().collect(),
+        candidates: (0..count)
+            .map(|id| Candidate {
+                id,
+                output: [9].into_iter().collect(),
+            })
+            .collect(),
+        observation: Some([9].into_iter().collect()),
+        retained: (0..count).collect(),
+        decision: Some([9].into_iter().collect()),
+    }
 }
 
 pub(super) fn config() -> (PathBuf, PathBuf, Pin) {

@@ -7,6 +7,8 @@ mod export;
 mod fixture;
 #[path = "support/lean.rs"]
 mod lean;
+#[path = "rows/sum.rs"]
+mod sum;
 
 use fixture::{pair, reject_native, wide_inputs};
 use std::{
@@ -65,7 +67,7 @@ fn invert_comparison(claim: &Term, negative: bool) -> Term {
     let Term::Pi(input, output) = &mut changed else {
         panic!("expected product")
     };
-    let mut row = if negative {
+    let row = if negative {
         let Term::Data { constructors, .. } = output.as_ref() else {
             panic!("missing Void")
         };
@@ -80,6 +82,11 @@ fn invert_comparison(claim: &Term, negative: bool) -> Term {
     } else {
         output.as_mut()
     };
+    invert_row(row);
+    changed
+}
+
+fn invert_row(mut row: &mut Term) {
     for _ in 0..5 {
         let Term::Let { body, .. } = row else {
             panic!("missing table")
@@ -136,7 +143,6 @@ fn invert_comparison(claim: &Term, negative: bool) -> Term {
         assert_eq!(*constructor, 1);
         *constructor = 0;
     }
-    changed
 }
 
 fn previous(claim: &Term, local: usize) -> Term {
@@ -296,6 +302,11 @@ fn empty_unobserved_and_projected_rows_retain_their_guards() {
             .unwrap();
         assert_eq!(count, 1);
         assert_eq!(replay.verdict(), &expected);
+        let sum = plan
+            .compose_rows(&pair, review.manifest(), admission::MAX_BYTES)
+            .unwrap();
+        assert_eq!(sum.native().outcome, ReplayOutcome::Accepted);
+        assert_eq!(sum.composition().checked().verdict(), &expected);
     };
     let mut event = Event {
         field_only: false,

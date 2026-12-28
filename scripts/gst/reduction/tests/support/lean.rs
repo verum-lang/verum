@@ -24,7 +24,23 @@ struct Battery<'a> {
 }
 
 pub(super) fn replay(lean: &Path, label: &str, j: &Judgment, mutations: &[(&str, Term)]) {
-    assert!(!mutations.is_empty());
+    assert!(mutations.iter().all(|(_, t)| t != &j.statement));
+    replay_controls(
+        lean,
+        label,
+        j,
+        mutations
+            .iter()
+            .map(|(name, claim)| (*name, &j.certificate.term, claim)),
+    );
+}
+
+pub(super) fn replay_controls<'a>(
+    lean: &Path,
+    label: &str,
+    j: &'a Judgment,
+    mutations: impl IntoIterator<Item = (&'a str, &'a Term, &'a Term)>,
+) {
     let mut certificates = List::new();
     let mut expected = List::new();
     certificates.push(Row {
@@ -34,17 +50,18 @@ pub(super) fn replay(lean: &Path, label: &str, j: &Judgment, mutations: &[(&str,
         claimed_type: &j.certificate.claimed_type,
     });
     expected.push(json!({"id":label,"ok":true}));
-    for (name, changed) in mutations {
-        assert_ne!(changed, &j.statement);
+    for (name, term, changed) in mutations {
+        assert!(term != &j.certificate.term || changed != &j.statement);
         let id = format!("{label}/{name}");
         expected.push(json!({"id":id,"ok":false,"error":"TypeMismatch"}));
         certificates.push(Row {
             id: id.into(),
             profile: &j.profile,
-            term: &j.certificate.term,
+            term,
             claimed_type: changed,
         });
     }
+    assert!(certificates.len() > 1);
     let battery = Battery {
         schema_version: 1,
         certificates,

@@ -12,6 +12,7 @@ use verum_proof::{
 };
 use verum_source_proof::finite::boolean;
 mod tables;
+pub(crate) use tables::share_lambda;
 
 /// A complete replay and the independently admitted global statement.
 /// Inspect the statement and term together. The manifest alone is not a proof.

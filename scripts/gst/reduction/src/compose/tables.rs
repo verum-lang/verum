@@ -93,8 +93,17 @@ pub(super) fn share(predicate: &mut Term, proof: &mut Term) -> Result<()> {
     {
         return Err(Error::EvidenceMismatch);
     }
-    // These nodes come from the independently reconstructed finite goal.
-    // Visit only the predicate grammar. Never descend into a data type.
+    share_lambda(predicate)?;
+    if let Term::Let { value, .. } = proof {
+        **value = predicate.clone();
+    }
+    Ok(())
+}
+
+// Factor a lambda over a closed owner enumeration. For logical rows,
+// process the independently reconstructed table bindings only. Their
+// final application or dependent pair is opaque to this transform.
+pub(crate) fn share_lambda(predicate: &mut Term) -> Result<()> {
     let Term::Lam(domain, contract) = predicate else {
         return Err(Error::EvidenceMismatch);
     };
@@ -128,8 +137,5 @@ pub(super) fn share(predicate: &mut Term, proof: &mut Term) -> Result<()> {
     }
     let original = std::mem::replace(predicate, Term::var(0));
     *predicate = bind(owner_type, original);
-    if let Term::Let { value, .. } = proof {
-        **value = predicate.clone();
-    }
     Ok(())
 }

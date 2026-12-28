@@ -5,12 +5,12 @@
 use serde_json::json;
 #[path = "support/fixture.rs"]
 mod fixture;
-use fixture::{config, pair, reject_native, wide_inputs};
+use fixture::{config, owners, pair, reject_native, wide_inputs};
 use verum_common::List;
 use verum_gst_reduction::Case;
 use verum_gst_reduction::{
-    Candidate, Checked, Error, Event, MAX_ATOMS, MAX_CASE_BYTES, MAX_COMPARISONS, MAX_SEGMENTS,
-    MAX_SLOTS, Manifest, Pair, Verdict,
+    Checked, Error, Event, MAX_ATOMS, MAX_CASE_BYTES, MAX_COMPARISONS, MAX_SEGMENTS, MAX_SLOTS,
+    Manifest, Pair, Verdict,
 };
 use verum_proof::{
     admission::{self, ReplayOutcome},
@@ -401,22 +401,6 @@ fn malformed_raw_cases_do_not_become_mathematical_refutations() {
             Case::parse(edit.as_bytes()),
             Err(Error::InvalidCase)
         ));
-    }
-}
-
-fn owners(count: u64) -> Event {
-    Event {
-        field_only: false,
-        positions: [0].into_iter().collect(),
-        candidates: (0..count)
-            .map(|id| Candidate {
-                id,
-                output: [9].into_iter().collect(),
-            })
-            .collect(),
-        observation: Some([9].into_iter().collect()),
-        retained: (0..count).collect(),
-        decision: Some([9].into_iter().collect()),
     }
 }
 

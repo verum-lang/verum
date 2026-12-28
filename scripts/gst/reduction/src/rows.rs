@@ -3,6 +3,7 @@
 //! predicate supplies evidence of either truth or falsity.
 mod proofs;
 mod terms;
+pub use terms::RowComposition;
 
 use crate::{Checked, Error, Evidence, Manifest, Pair, Plan, Result, Segment};
 use proofs::Rules;

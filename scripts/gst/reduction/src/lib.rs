@@ -13,7 +13,7 @@ mod workers;
 
 pub use case::{Case, MAX_CASE_BYTES};
 pub use compose::Composition;
-pub use rows::RowEvidence;
+pub use rows::{RowComposition, RowEvidence};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use verum_common::{List, Maybe, Text};

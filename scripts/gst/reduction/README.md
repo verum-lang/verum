@@ -325,6 +325,56 @@ export VERUM_LEAN_REPLAY="$PWD/verification/external/lean/.lake/build/bin/verum_
 cargo test --locked --manifest-path "$manifest" --test lean_segments -- --include-ignored --test-threads=1
 ```
 
+## From the Boolean sum to a single logical statement
+
+[`Plan::compose_rows`](src/rows/terms/sum.rs) first runs `Plan::compose`
+on the entire input and the supplied manifest. It embeds that exact
+closed proof and its complete type as an argument of a second proof.
+The result exposes both judgments and both native reports through
+`RowComposition`. The CLI continues to export the Boolean composition.
+
+For the manifest-specific sum type `U`, the function `R : U → Type`
+eliminates each injection `C_j(k)` to the proposition `Row(k)` over
+segment `j` defined above. It records every segment in both outcomes.
+
+* A universal Boolean proof yields `∀ u : U, R(u)`. The induction arm for
+  `j` applies the Boolean proof at `C_j(k)`. The logical rule then reads
+  the five tables reconstructed from the event for that same owner.
+* A checked false instance yields `R(C_j(k)) → Void` at the first
+  reported witness. In both wide negative cases this is `C_1(21)`.
+  The extra ID at `C_2(64)` still occurs in the tables. Its separate
+  refutation belongs to the segment replay.
+
+The [tests](tests/rows/sum.rs) pin all logical arms and reconstruct
+the outer statement with the actual manifest digest. They compare the
+embedded proof and domain directly with the Boolean composition. Native
+and Lean controls invert the required match, swap the two equal-width
+induction arms, and move each refutation to the preceding retained owner.
+To reproduce the three sums and print the byte sizes and SHA-256 values
+of the three original judgments and four controls, use the pinned
+environment and Lean executable from the preceding sections.
+
+```sh
+cargo test --locked --manifest-path "$manifest" --test rows sum:: -- --include-ignored --test-threads=1 --nocapture
+```
+
+The reference pair produces 898,677 bytes for `all`, 411,235 for
+`missing` and 412,627 for `extra`. The sum name depends on the
+manifest, so its hash reflects the selected checker pair. Tests pin
+all three ordered sets of logical branches independently of that name.
+
+The logical tables share repeated cell values and the local owner
+domain as in the Boolean encoder. Each occurrence of the original
+Boolean composition remains unchanged. The new judgment has its own
+byte limit, capped at 1 MiB. The encoder charges disjoint subterms
+as it accumulates arms, then checks the exact encoded length before
+admission. Insufficient space returns
+`Error::Exhausted("row_composition_bytes")`. In the 768-owner case
+with a one-coordinate decision, the Boolean composition passes and
+the logical sum exceeds this limit. The new proposition still concerns the sum
+of the reconstructed tables. Proving the candidate-list predicate
+`Valid` requires the coverage, indexing and comparison links above.
+
 ## Replay and limits
 
 The untrusted `verum-gst-partial-event/1` manifest binds raw case bytes

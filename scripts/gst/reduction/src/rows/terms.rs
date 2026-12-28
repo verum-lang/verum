@@ -1,10 +1,12 @@
 //! Close actual proved terms by ordinary application. All type and bit
 //! eliminators here use the same native calculus as the finite proof.
 use super::Rules;
+mod sum;
 use crate::{
     Error, Event, Result,
     judgment::{bind, truth, value},
 };
+pub use sum::RowComposition;
 use verum_common::Maybe;
 use verum_proof::{
     admission::{self, Judgment},
@@ -158,13 +160,25 @@ fn row(seen: &T, active: &T, field: &T) -> T {
     )
 }
 
-// The six input bindings now include live. Outside those are the local
-// owner, the finite proof, live_iff and the chosen logical row rule.
-fn application(seen: T, active: T, field: T, refuted: bool) -> T {
-    let live = apply(specialize_bits(v(8)), [v(5), seen.clone(), v(2)]);
+enum Site<'a> {
+    Local,
+    Counterexample,
+    Summand(&'a T, usize),
+}
+
+// Six table inputs, then the local owner. In a sum induction arm the
+// shared owner type, union scrutinee and dispatch precede those seven
+// binders. Outside are the finite proof, live_iff and the row rule.
+fn application(seen: T, active: T, field: T, site: Site<'_>) -> T {
+    let (proof, evidence) = match site {
+        Site::Local => (7, T::app(v(7), v(6))),
+        Site::Counterexample => (7, v(7)),
+        Site::Summand(carrier, ordinal) => (10, T::app(v(10), sum::inject(carrier, ordinal, v(6)))),
+    };
+    let live = apply(specialize_bits(v(proof + 1)), [v(5), seen.clone(), v(2)]);
     let retained = holds(v(4));
     let id = T::lam(retained.clone(), v(0));
-    let marker = if refuted {
+    let marker = if matches!(site, Site::Counterexample) {
         T::lam(holds(v(3)), v(0))
     } else {
         lam([holds(active.clone()), holds(v(4))], v(0))
@@ -176,7 +190,7 @@ fn application(seen: T, active: T, field: T, refuted: bool) -> T {
         v(0),
     );
     apply(
-        specialize_bits(v(9)),
+        specialize_bits(v(proof + 2)),
         [
             retained,
             survives(&seen, 1),
@@ -195,18 +209,18 @@ fn application(seen: T, active: T, field: T, refuted: bool) -> T {
             T::snd(live),
             marker,
             full,
-            if refuted { v(7) } else { T::app(v(7), v(6)) },
+            evidence,
         ],
     )
 }
 
-pub(super) fn specialize(
-    rules: &Rules,
-    event: &Event,
-    function: &T,
-    evidence: &Judgment,
-    local: Maybe<usize>,
-) -> Result<Judgment> {
+struct Arm {
+    owner: T,
+    target: T,
+    derived: Maybe<T>,
+}
+
+fn arm(event: &Event, function: &T, site: Maybe<Site<'_>>) -> Result<Arm> {
     let T::Lam(owner, function) = function else {
         return Err(Error::EvidenceMismatch);
     };
@@ -229,10 +243,34 @@ pub(super) fn specialize(
     let active = truth(event.decision.is_some());
     let field = truth(event.field_only);
     let target = wrap(row(&seen, &active, &field), 5);
-    let derived = wrap(application(seen, active, field, local.is_some()), 6);
-    let domain = owner.as_ref().clone();
-    let (rule, statement, mut term) = if let Some(i) = local {
-        let index = value(owner, i);
+    let derived = site.map(|site| wrap(application(seen, active, field, site), 6));
+    Ok(Arm {
+        owner: owner.as_ref().clone(),
+        target,
+        derived,
+    })
+}
+
+pub(super) fn specialize(
+    rules: &Rules,
+    event: &Event,
+    function: &T,
+    evidence: &Judgment,
+    local: Maybe<usize>,
+) -> Result<Judgment> {
+    let site = if local.is_some() {
+        Site::Counterexample
+    } else {
+        Site::Local
+    };
+    let Arm {
+        owner: domain,
+        target,
+        derived,
+    } = arm(event, function, Some(site))?;
+    let derived = derived.ok_or(Error::EvidenceMismatch)?;
+    let (rule, statement, term) = if let Some(i) = local {
+        let index = value(&domain, i);
         let at = T::app(T::lam(domain, target), index.clone());
         (&rules.negative, T::pi(at, void()), bind(index, derived))
     } else {
@@ -242,15 +280,25 @@ pub(super) fn specialize(
             T::lam(domain, derived),
         )
     };
+    Ok(close(rule, &rules.live, evidence, statement, term))
+}
+
+fn close(
+    rule: &Judgment,
+    live: &Judgment,
+    evidence: &Judgment,
+    statement: T,
+    mut term: T,
+) -> Judgment {
     // Preserve each original certificate and the type it was checked
     // against, including the independently verified negative instance.
-    for proof in [evidence, &rules.live, rule] {
+    for proof in [evidence, live, rule] {
         term = T::app(
             T::lam(proof.statement.clone(), term),
             proof.certificate.term.clone(),
         );
     }
-    Ok(Judgment {
+    Judgment {
         profile: admission::PROFILE.into(),
         certificate: Certificate {
             term,
@@ -258,5 +306,5 @@ pub(super) fn specialize(
             metadata: Default::default(),
         },
         statement,
-    })
+    }
 }
