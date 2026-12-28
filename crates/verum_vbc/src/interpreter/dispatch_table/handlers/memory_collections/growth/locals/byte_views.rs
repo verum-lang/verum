@@ -38,6 +38,7 @@ struct Window {
     active: Maybe<(usize, u32, usize)>,
     generations: List<(u32, u16)>,
     issued: List<Issue>,
+    method_window: u16,
 }
 
 impl Locals {
@@ -55,6 +56,50 @@ impl Locals {
         state.transient.local_lists.closed = Self::closed_entry(state);
         state.transient.local_lists.views.exposed_depth =
             state.call_stack.depth().saturating_sub(usize::from(fresh));
+    }
+
+    // Called only when the actual receiver and argument range are about
+    // to be transferred to a normal frame. An intercept, direct leaf or
+    // delayed Deref cannot discharge a method loan.
+    #[inline]
+    pub(in crate::interpreter) fn selected_view_argument(
+        state: &mut InterpreterState,
+        target: FunctionId,
+        receiver: Reg,
+        args: crate::instruction::RegRange,
+        dst: Reg,
+    ) {
+        let views = &state.transient.local_lists.views;
+        if views.awaiting_method == 0 || args.count != 1 {
+            return;
+        }
+        let Some((depth, _, index)) = views.current.active else {
+            return;
+        };
+        if depth != views.awaiting_method
+            || depth != state.call_stack.depth()
+            || !eligible(state, target)
+            || !state.registers.direct_access()
+        {
+            return;
+        }
+        let [issue] = views.current.issued.as_slice() else {
+            return;
+        };
+        let value = state.get_reg(args.start);
+        if !value.is_regular_ptr() || value.as_ptr::<u8>().addr() != issue.descriptor.address {
+            return;
+        }
+        let pc = state.pc();
+        let views = &mut state.transient.local_lists.views;
+        if let Some(window) = views.plans[index]
+            .1
+            .as_mut()
+            .and_then(|plan| plan.method_window(&state.module, target, pc, receiver, args, dst))
+        {
+            views.current.method_window = window;
+            views.awaiting_method = 0;
+        }
     }
 
     pub(in crate::interpreter) fn track_view(
@@ -84,6 +129,7 @@ impl Window {
         self.active = None;
         self.generations.clear();
         self.issued.clear();
+        self.method_window = 0;
     }
 }
 
@@ -108,6 +154,7 @@ impl Views {
                 plan.reader_depth != 0
                     && depth >= root
                     && depth - root <= usize::from(plan.reader_depth)
+                    || depth == root && plan.lends_method()
             })
     }
 
@@ -265,6 +312,7 @@ impl Views {
             || frame.reg_base != base
             || frame.operand_end != u32::MAX
             || !checked_frame(state, *function)
+            || plan.lends_method() && self.current.method_window == 0
             || !(result.is_bool()
                 || result.is_int()
                 || result.is_unit()
@@ -319,13 +367,14 @@ impl Views {
         // Only the closed readers could have received the descriptor,
         // and the sum of their register counts bounds every such slot.
         // Leave unrelated values and all generations untouched.
-        if plan.reader_window != 0 {
+        let window = plan.reader_window.max(self.current.method_window);
+        if window != 0 {
             let [loan] = self.current.issued.as_slice() else {
                 return None;
             };
             let start = u32::try_from(state.registers.top()).ok()?;
             let ptr = Value::from_ptr(loan.descriptor.address as *mut u8);
-            for i in 0..plan.reader_window {
+            for i in 0..window {
                 if state.registers.get(start, Reg(i)).to_bits() == ptr.to_bits() {
                     state.registers.set(start, Reg(i), Value::unit());
                 }

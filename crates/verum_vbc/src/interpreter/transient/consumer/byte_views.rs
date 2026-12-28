@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod borrowed;
+mod method;
 mod scans;
 
 const WIDTH: usize = 64;
@@ -146,12 +147,31 @@ pub(in crate::interpreter) struct ViewPlan {
     pub arguments: Maybe<Reg>,
     pub reader_window: u16,
     pub reader_depth: u8,
+    loan: Maybe<method::Loan>,
     producers: List<(u16, Reg)>,
     exits: List<(u16, Row)>,
 }
 
 impl ViewPlan {
     pub const MAX_ISSUES: usize = MAX_SLOTS;
+
+    pub fn lends_method(&self) -> bool {
+        self.loan.is_some()
+    }
+
+    pub fn method_window(
+        &mut self,
+        module: &VbcModule,
+        target: FunctionId,
+        pc: u32,
+        receiver: Reg,
+        args: crate::instruction::RegRange,
+        dst: Reg,
+    ) -> Maybe<u16> {
+        self.loan
+            .as_mut()?
+            .window(module, target, pc, receiver, args, dst)
+    }
 
     pub fn producer(&self, pc: u32, dst: Reg) -> bool {
         u16::try_from(pc).is_ok_and(|at| self.producers.contains(&(at, dst)))
@@ -174,6 +194,7 @@ impl ViewPlan {
             arguments: None,
             reader_window: 0,
             reader_depth: 0,
+            loan: None,
             producers: List::new(),
             exits: List::new(),
         };
@@ -203,6 +224,7 @@ impl ViewPlan {
         let ops = analysis.0;
         let plan = self;
         let scanning = frame.depth != 0;
+        let lender = !scanning && method::lender(f, &ops);
         if !scanning {
             for (step, &(op, end)) in body.steps.iter().zip(&ops) {
                 if matches!(op, Transfer::Bytes) {
@@ -213,16 +235,18 @@ impl ViewPlan {
                 return None;
             }
 
-            if ops.iter().any(|(op, _)| {
-                matches!(
-                    op,
-                    Transfer::Generic(_)
-                        | Transfer::Direct(_)
-                        | Transfer::Disjoint
-                        | Transfer::CloneByte
-                        | Transfer::Method
-                )
-            }) {
+            if !lender
+                && ops.iter().any(|(op, _)| {
+                    matches!(
+                        op,
+                        Transfer::Generic(_)
+                            | Transfer::Direct(_)
+                            | Transfer::Disjoint
+                            | Transfer::CloneByte
+                            | Transfer::Method
+                    )
+                })
+            {
                 borrowed::verify(f, &body.steps, &ops, plan)?;
             }
         }
@@ -252,6 +276,26 @@ impl ViewPlan {
             let output = match op {
                 Transfer::Direct(target) => {
                     readers.call(module, frame, plan, target, step, &row)?
+                }
+                Transfer::Method if lender => {
+                    let args = step.args?;
+                    if plan.loan.is_some()
+                        || plan.producers.len() != 1
+                        || args.count != 1
+                        || !matches!(row[args.start.0 as usize], Fact::View(_))
+                        || read(0)? != Fact::Input
+                        || usize::from(step.receiver?.0) >= f.params.len()
+                    {
+                        return None;
+                    }
+                    plan.loan = Some(method::Loan {
+                        end,
+                        argument: args.start,
+                        receiver: step.receiver?,
+                        destination: step.writes?,
+                        proven: None,
+                    });
+                    Fact::Unit
                 }
                 Transfer::Method if plan.arguments.is_some() => {
                     if row
@@ -374,7 +418,14 @@ impl ViewPlan {
             if let Some(dst) = step.writes {
                 // No reuse, including re-execution of an allocation on a
                 // back edge. Ordinary scalar loop variables can be reused.
-                if !scanning && (row[dst.0 as usize].owned() || matches!(output, Fact::Dropped(_)))
+                // A selected method can return Unit into its former argument
+                // temporary. The live alias and actual frame must still match.
+                let replaces_view = lender
+                    && matches!(op, Transfer::Method)
+                    && matches!(row[dst.0 as usize], Fact::View(_));
+                if !scanning
+                    && ((row[dst.0 as usize].owned() && !replaces_view)
+                        || matches!(output, Fact::Dropped(_)))
                 {
                     return None;
                 }
@@ -419,6 +470,9 @@ impl ViewPlan {
         }
         if scanning {
             return returned.then_some(());
+        }
+        if lender && plan.loan.is_none() {
+            return None;
         }
         // Without a direct reader, preserve the original CallG-only contract.
         // Direct calls here are disjoint and no method may consume an

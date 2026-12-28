@@ -964,6 +964,11 @@ fn enter_method_frame(
     {
         return Ok(DispatchResult::Continue);
     }
+    if takes_self && args.count == 1 {
+        super::memory_collections::Locals::selected_view_argument(
+            state, target, receiver_reg, args, dst,
+        );
+    }
     if shape != Receiver::Mutable {
         state.transient.local_lists.selected_view_receiver(state.call_stack.depth(), shape == Receiver::Shared);
     }

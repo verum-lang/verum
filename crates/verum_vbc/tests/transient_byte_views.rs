@@ -1168,3 +1168,6 @@ fn inline_views_own_their_bytes_across_returns_and_register_reuse() {
         }
     }
 }
+
+#[path = "interpreter/byte_method_loans.rs"]
+mod byte_method_loans;
