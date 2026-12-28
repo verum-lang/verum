@@ -60,3 +60,44 @@ Keep projects and synthetic controls separate. A broad ranking would depend
 on a chosen mix of applications. For a real project, use
 `scripts/ci/measure_interpreter_workloads.py` with that project's source and
 expected output, and validate any equivalent implementation independently.
+
+## Retained memory across invocations in one VM
+
+Use a deterministic entry and a trusted byte-for-byte reference for **one**
+invocation. Take the compressed payload BLAKE3, both lengths and entry from the
+trusted image manifest. Keep the exit status of the measuring process and both
+streams from that same run. Capture and validate the measurement with an
+existing `measure_project_image` executable.
+
+```sh
+"$measure" --entries 12 "$image" "$payload_blake3" "$vbc_len" "$decoded_len" "$entry" \
+  >run.stdout 2>run.stderr &&
+python3 -B scripts/ci/check_vm_retention.py \
+  --stderr run.stderr --stdout run.stdout --expected one.stdout \
+  --payload-blake3 "$payload_blake3" --entry "$entry" --entries 12
+```
+
+The checker runs offline. It requires 2–256 ordered JSON lines on stderr
+(default 12), with the same image, constructor snapshots, load metadata and
+entry instruction count. Use the standard build without `heap_census` or site
+profiling. The checker validates each cumulative instruction limit, logical
+and published allocation balances, CBGR error counters and thread table
+capacities. Stdout must equal the concatenated reference bytes exactly.
+The files alone cannot establish process identity or a successful process exit.
+
+JSON `samples` report live VM heap bytes and object counts at each return.
+The first delta starts at the end of the constructors. Subsequent deltas start
+at the preceding return. `growth` compares the last return with the first.
+`max_growth` takes the largest increase from that same baseline at any return.
+Use `--max-growth-bytes N` and/or `--max-growth-objects N` for inclusive limits
+on `max_growth`. Both are optional. Zero enforces no increase at any return.
+Exit 0 indicates valid data within the supplied limits. Exit 1 includes the
+report with exceeded limits. Exit 2 indicates invalid input and emits no report.
+
+The heap peak includes temporary charges during execution. Thread-local value
+tables have separate counts and capacity bytes. Neither enters the retained
+heap budgets. Heap growth alone cannot identify an owner or prove a leak.
+Keep the capture and the workload inputs for follow-up analysis.
+
+Run `python3 -B scripts/ci/tests/test_check_vm_retention.py` to exercise the
+checker without running the VM.
