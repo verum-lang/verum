@@ -3579,17 +3579,22 @@ implement Drop for Text {
 
 implement PartialEq for Text {
     fn eq(&self, other: &Text) -> Bool {
-        let self_bytes = self.as_bytes();
-        let other_bytes = other.as_bytes();
-
-        if self_bytes.len() != other_bytes.len() {
+        let n = text_byte_len(self);
+        if n != text_byte_len(other) {
             return false;
         }
-
-        for i in range(0, self_bytes.len()) {
+        if n == 0 {
+            return true;
+        }
+        // The intrinsic length bounds both views, including embedded NULs.
+        let self_bytes = text_as_bytes(self);
+        let other_bytes = text_as_bytes(other);
+        let mut i = 0;
+        while i < n {
             if self_bytes[i] != other_bytes[i] {
                 return false;
             }
+            i = i + 1;
         }
         true
     }
@@ -3599,22 +3604,29 @@ implement Eq for Text {}
 
 implement Ord for Text {
     fn cmp(&self, other: &Text) -> Ordering {
-        let self_bytes = self.as_bytes();
-        let other_bytes = other.as_bytes();
-        let min_len = self_bytes.len().min(other_bytes.len());
-
-        for i in range(0, min_len) {
-            if self_bytes[i] < other_bytes[i] {
-                return Ordering.Less;
-            }
-            if self_bytes[i] > other_bytes[i] {
-                return Ordering.Greater;
+        let n = text_byte_len(self);
+        let m = text_byte_len(other);
+        let common = if n < m { n } else { m };
+        if common > 0 {
+            let self_bytes = text_as_bytes(self);
+            let other_bytes = text_as_bytes(other);
+            let mut i = 0;
+            while i < common {
+                let a = self_bytes[i];
+                let b = other_bytes[i];
+                if a < b {
+                    return Ordering.Less;
+                }
+                if a > b {
+                    return Ordering.Greater;
+                }
+                i = i + 1;
             }
         }
 
-        if self_bytes.len() < other_bytes.len() {
+        if n < m {
             Ordering.Less
-        } else if self_bytes.len() > other_bytes.len() {
+        } else if n > m {
             Ordering.Greater
         } else {
             Ordering.Equal
