@@ -134,7 +134,7 @@ impl InterpreterImage {
         module.resolve_protocol_dispatch();
         self.dispatch = Dispatch::Ready;
         if !self.contexts.is_empty() {
-            for wrapper in &module.functions[start..] {
+            for wrapper in &module.functions.as_slice()[start..] {
                 let Some(ops) = wrapper.instructions.as_deref() else {
                     // A future bytecode-only wrapper needs the ordinary lazy scan.
                     self.contexts = ContextIds::default();

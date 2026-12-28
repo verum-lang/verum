@@ -519,8 +519,10 @@ pub struct InterpreterState {
     /// Direct calls and intercept classifications belong to one linked image.
     pub(super) direct_calls: super::dispatch_table::handlers::direct_calls::Sites,
 
-    /// Loaded modules (for cross-module calls).
-    pub modules: HashMap<String, Arc<VbcModule>>,
+    /// Weak identity also detects copy-on-write and prevents address reuse.
+    /// The primary image is always searched before named imports.
+    cache_image: std::sync::Weak<VbcModule>,
+    imports: indexmap::IndexMap<verum_common::Text, Arc<VbcModule>>,
 
     /// The operands of the most recent generic equality (`EqG`), kept so
     /// a failing `Assert` can SAY WHAT DIFFERED.
@@ -753,8 +755,7 @@ pub struct InterpreterState {
     /// bodied function, or `None` when the type has no such method
     /// (negative results are cached too, so non-dispatchable heap
     /// operands don't rescan the function table on every element op).
-    /// Same never-stale lifecycle as `method_cache`: modules are
-    /// Arc-shared and immutable post-load.
+    /// Invalidated with method_cache on reset, replacement and import changes.
     pub operator_method_cache:
         HashMap<(u32, Option<crate::types::TypeId>, &'static str), Option<crate::FunctionId>>,
 
@@ -768,10 +769,8 @@ pub struct InterpreterState {
     /// matches the pre-cache linear-scan semantics of
     /// `lookup_type_id_by_name`.
     ///
-    /// Key invariant: the index is populated at `with_config` and
-    /// extended at every `load_module` call.  Never goes stale because
-    /// `VbcModule` is `Arc`-shared and immutable post-load — TypeIds
-    /// inside a loaded module never change.
+    /// First declaration wins in load order. Replacement retains the
+    /// original position and removes names that no longer exist.
     pub type_name_index: HashMap<String, crate::types::TypeId>,
 
     /// **Protocol-name set** — the dual of `type_name_index` for
@@ -779,8 +778,7 @@ pub struct InterpreterState {
     /// "is this qualified token's qualifier a protocol?"
     /// (PROTOCOL-QUALIFIED-IS-DYN-1) in O(1) instead of scanning
     /// `module.types` on every dotted method token.  Same lifecycle as
-    /// `type_name_index`: built at `with_config`, extended at
-    /// `load_module`, never stale (modules are Arc-shared immutable).
+    /// `type_name_index`, including the replacement of a named import.
     pub protocol_name_index: std::collections::HashSet<String>,
 
     /// Immutable Text, byte slices and boxed 64-bit integers, indexed by the constant pool.
@@ -1657,42 +1655,6 @@ impl ContextStack {
     }
 }
 
-/// SplitMix64 hash function for PRNG seeding.
-///
-/// High-quality mixing function used to initialize other PRNGs.
-/// Matches the implementation in core/math/random.vr.
-#[inline]
-/// Build a `name → TypeId` index over every loaded module's type
-/// table.  Filters out `TypeKind::Protocol` so the value is the
-/// implementing record/sum-type (matches the pre-cache linear-scan
-/// semantics of `handlers/heap_helpers.rs::lookup_type_id_by_name`).
-///
-/// First-write-wins on collisions — preserves the iteration-order
-/// behaviour the linear scan exhibited.
-fn build_type_name_index(
-    modules: &HashMap<String, Arc<VbcModule>>,
-) -> HashMap<String, crate::types::TypeId> {
-    let mut index: HashMap<String, crate::types::TypeId> = HashMap::new();
-    for module in modules.values() {
-        extend_type_name_index(&mut index, module);
-    }
-    index
-}
-
-/// Build the protocol-name set over every loaded module (the
-/// `TypeKind::Protocol` dual of `build_type_name_index`).
-fn build_protocol_name_index(
-    modules: &HashMap<String, Arc<VbcModule>>,
-) -> std::collections::HashSet<String> {
-    let mut index = std::collections::HashSet::new();
-    for module in modules.values() {
-        extend_protocol_name_index(&mut index, module);
-    }
-    index
-}
-
-/// In-place merge for `build_protocol_name_index` — used by initial
-/// construction and mid-run `load_module` alike.
 fn extend_protocol_name_index(
     index: &mut std::collections::HashSet<String>,
     module: &Arc<VbcModule>,
@@ -1707,10 +1669,7 @@ fn extend_protocol_name_index(
     }
 }
 
-/// In-place merge for `build_type_name_index`.  Used by both the
-/// initial state construction and the `load_module` extension path
-/// so the linear-scan replacement remains coherent across mid-run
-/// module loads.
+/// Merge declarations in table order. Later modules cannot hide earlier names.
 fn extend_type_name_index(
     index: &mut HashMap<String, crate::types::TypeId>,
     module: &Arc<VbcModule>,
@@ -1734,6 +1693,11 @@ fn extend_type_name_index(
     }
 }
 
+/// SplitMix64 hash function for PRNG seeding.
+///
+/// High-quality mixing function used to initialize other PRNGs.
+/// Matches the implementation in core/math/random.vr.
+#[inline]
 fn splitmix64(x: u64) -> u64 {
     let mut z = x.wrapping_add(0x9e3779b97f4a7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -2975,8 +2939,6 @@ impl InterpreterState {
     /// Creates a new interpreter state with custom configuration.
     pub fn with_config(module: Arc<VbcModule>, config: InterpreterConfig) -> Self {
         module.prepare_type_lookups();
-        let mut modules = HashMap::new();
-        modules.insert(module.name.clone(), Arc::clone(&module));
 
         // Surface inert runtime config fields. The five fields
         // listed below land on InterpreterConfig from the
@@ -3016,9 +2978,12 @@ impl InterpreterState {
         }
 
         let static_scalars = super::static_scalars::StaticScalars::from_module(&module);
-        let type_name_index = build_type_name_index(&modules);
-        let protocol_name_index = build_protocol_name_index(&modules);
+        let mut type_name_index = HashMap::new();
+        let mut protocol_name_index = HashSet::new();
+        extend_type_name_index(&mut type_name_index, &module);
+        extend_protocol_name_index(&mut protocol_name_index, &module);
         Self {
+            cache_image: Arc::downgrade(&module),
             module,
             bc_cache: ActiveBytecodeCache::default(),
             conventions: Default::default(),
@@ -3026,7 +2991,7 @@ impl InterpreterState {
             typed_call: None,
             direct_calls: Default::default(),
             transient: Default::default(),
-            modules,
+            imports: Default::default(),
             host_globals: HashMap::new(),
             host_call_ctx: None,
             host_callable_lifetime: Arc::new(()),
@@ -3191,23 +3156,68 @@ impl InterpreterState {
         self.permission_router.clear_cache();
     }
 
-    /// Loads an additional module.
-    pub fn load_module(&mut self, module: Arc<VbcModule>) {
-        module.prepare_type_lookups();
-        // Extend the type-name index with the new module's types so
-        // `lookup_type_id_by_name` keeps O(1) resolution after a
-        // mid-run module load.  First-write-wins on collisions —
-        // matches the linear-scan helper's iteration-order behaviour
-        // for the (rare) case where two loaded modules redeclare
-        // the same type name.
-        extend_type_name_index(&mut self.type_name_index, &module);
-        extend_protocol_name_index(&mut self.protocol_name_index, &module);
-        self.modules.insert(module.name.clone(), module);
+    /// Module-local IDs have no meaning across a host image change. Compare
+    /// allocation identity once at entry, outside instruction dispatch. Do not
+    /// reset the heap here: host arguments may already refer to live values.
+    #[inline]
+    pub(super) fn bind_image(&mut self) {
+        if self.cache_image.as_ptr() != Arc::as_ptr(&self.module) {
+            self.replace_image();
+        }
     }
 
-    /// Gets a loaded module by name.
+    #[cold]
+    fn replace_image(&mut self) {
+        self.module.prepare_type_lookups();
+        self.rebuild_names();
+        self.clear_resolution();
+        self.bc_cache.invalidate();
+        self.literal_cache.clear();
+        self.ctx_dense_slot_map = None;
+        self.static_scalars = super::static_scalars::StaticScalars::from_module(&self.module);
+        self.initialized_statics.clear();
+        self.host_callable_lifetime = Arc::new(());
+        self.cache_image = Arc::downgrade(&self.module);
+    }
+
+    fn clear_resolution(&mut self) {
+        self.method_cache.clear();
+        self.operator_method_cache.clear();
+        self.intercept_verdicts.clear();
+        self.bound_cache = Default::default();
+        self.direct_calls = Default::default();
+    }
+
+    fn rebuild_names(&mut self) {
+        self.type_name_index.clear();
+        self.protocol_name_index.clear();
+        for module in std::iter::once(&self.module).chain(self.imports.values()) {
+            extend_type_name_index(&mut self.type_name_index, module);
+            extend_protocol_name_index(&mut self.protocol_name_index, module);
+        }
+    }
+
+    /// Load or replace an additional module in its original search position.
+    pub fn load_module(&mut self, module: Arc<VbcModule>) {
+        self.bind_image();
+        module.prepare_type_lookups();
+        if let Some(slot) = self.imports.get_mut(module.name.as_str()) {
+            if Arc::ptr_eq(slot, &module) {
+                return;
+            }
+            *slot = module;
+            self.rebuild_names();
+        } else {
+            extend_type_name_index(&mut self.type_name_index, &module);
+            extend_protocol_name_index(&mut self.protocol_name_index, &module);
+            self.imports.insert(module.name.as_str().into(), module);
+        }
+        self.clear_resolution();
+    }
+
+    /// Gets a loaded module by name, with the primary image taking precedence.
     pub fn get_module(&self, name: &str) -> Option<&Arc<VbcModule>> {
-        self.modules.get(name)
+        if self.module.name == name { Some(&self.module) } else { self.imports.get(name) }
     }
 
     /// Reads a Verum `Text` value into an owned `String`, or `None` if it isn't
@@ -3739,12 +3749,16 @@ impl InterpreterState {
         self.conventions = Default::default();
         self.drop_plans = None;
         self.typed_call = None;
-        self.direct_calls = Default::default();
+        if self.cache_image.as_ptr() != Arc::as_ptr(&self.module) {
+            self.module.prepare_type_lookups();
+            self.rebuild_names();
+            self.cache_image = Arc::downgrade(&self.module);
+        }
+        self.clear_resolution();
         self.transient.leave(false);
         // An interrupted prefix or Deref retry belongs to the old frame.
         self.pending_call_witness = None;
         self.pending_deref_receiver = None;
-        self.intercept_verdicts.clear();
         self.cbgr_diagnostics = None;
         self.method_profile = None;
         self.host_callable_lifetime = Arc::new(());
@@ -3778,8 +3792,6 @@ impl InterpreterState {
         self.gpu_thread_ctx = None;
         self.gpu_shared_memory = None;
         self.gpu_shared_mem_offset = 0;
-        self.method_cache.clear();
-        self.bound_cache = Default::default();
         self.stdout_buffer.clear();
         self.stderr_buffer.clear();
         self.exception_handlers.clear();

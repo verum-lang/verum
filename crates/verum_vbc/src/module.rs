@@ -510,6 +510,130 @@ impl<'a> IntoIterator for &'a mut TypeTable {
     }
 }
 
+/// The declaration rows own their derived indexes. Every mutable projection,
+/// including indexing and iteration after Arc::make_mut, invalidates them
+/// before handing out a borrow. The wire representation is still just rows.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FunctionTable {
+    entries: List<FunctionDescriptor>,
+
+    /// Declaration-owned instance methods in this assembled function table.
+    #[serde(skip)]
+    pub(crate) receiver_method_families: std::sync::OnceLock<crate::receiver_methods::MethodFamilies>,
+
+    /// Function indices grouped by NAME, so a lookup by name does not scan
+    /// the whole table.
+    ///
+    /// Name lookup is the archive's hottest operation: loading a module's
+    /// context resolves every referenced symbol by name, and each resolution
+    /// walked all `functions`, materialising a `&str` per descriptor to
+    /// compare it. With a stdlib archive holding tens of thousands of
+    /// functions that is O(symbols × functions) — measured, `mount
+    /// collections.List` in a two-line program spent its entire cold second
+    /// under `ArchiveCtxCache::apply_lazy_with_types` in
+    /// `find_function_by_name`.
+    ///
+    /// Keyed by the NAME TEXT, not by `StringId`, and that is not a
+    /// convenience. `StringTable::get` resolves an id through `id_to_idx`,
+    /// so ids are not positional and the SAME text can arrive under more
+    /// than one id once modules are merged or remapped. An id-keyed index
+    /// therefore silently loses every function whose descriptor carries the
+    /// other id — measured, `core/async/stream.vr` went from 0 diagnostics
+    /// to 33 that way. Building from `get_string(desc.name)` keeps the
+    /// comparison the scan performed.
+    ///
+    /// Values stay in TABLE ORDER, which is what the tie-break rules rely
+    /// on — same-named candidates are ranked by whether they carry a body,
+    /// and ties fall to the earliest index.
+    ///
+    /// `OnceLock` (not `OnceCell`) keeps `Arc<VbcModule>` `Send + Sync`;
+    /// skipped from serialize to keep the wire format unchanged — mirrors
+    /// `TypeTable` and `StringTable::id_to_idx`.
+    #[serde(skip, default)]
+    fn_idx_by_name:
+        std::sync::OnceLock<std::collections::HashMap<String, smallvec::SmallVec<[u32; 2]>>>,
+
+    /// Indices of every function whose name's LAST SEGMENT is the key,
+    /// in table order. Serves the `.name` SUFFIX arm of
+    /// [`VbcModule::find_function_by_name`], which was the one half of that
+    /// lookup still walking every descriptor — `fn_idx_by_name` had
+    /// already replaced the exact arm's scan.
+    ///
+    /// Why the last segment is the right key: a candidate matches iff
+    /// `fname.ends_with(".{name}")`, and `name`'s own last segment
+    /// carries no dot, so any such `fname` ends with that same segment
+    /// preceded by a dot. Keying on it yields a SUPERSET of the
+    /// matches; the arm then applies the identical `ends_with` test
+    /// over those candidates in ascending index order, so the sequence
+    /// of matches — and therefore the body-ranked tie-break — is the
+    /// one the full scan produced.
+    ///
+    /// `OnceLock` and `#[serde(skip)]` for the same reasons as
+    /// `fn_idx_by_name`.
+    #[serde(skip, default)]
+    fn_idx_by_last_segment:
+        std::sync::OnceLock<std::collections::HashMap<String, smallvec::SmallVec<[u32; 2]>>>,
+}
+
+impl Clone for FunctionTable {
+    fn clone(&self) -> Self {
+        // Indexes depend on the assembled module. Rebuild lazily on the copy
+        // rather than cloning the maps and then discarding them on mutation.
+        self.entries.clone().into()
+    }
+}
+
+impl From<List<FunctionDescriptor>> for FunctionTable {
+    fn from(entries: List<FunctionDescriptor>) -> Self {
+        Self { entries, ..Default::default() }
+    }
+}
+
+impl std::ops::Deref for FunctionTable {
+    type Target = List<FunctionDescriptor>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl std::ops::DerefMut for FunctionTable {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.fn_idx_by_name.take();
+        self.fn_idx_by_last_segment.take();
+        self.receiver_method_families.take();
+        &mut self.entries
+    }
+}
+
+impl IntoIterator for FunctionTable {
+    type Item = FunctionDescriptor;
+    type IntoIter = <List<FunctionDescriptor> as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a FunctionTable {
+    type Item = &'a FunctionDescriptor;
+    type IntoIter = std::slice::Iter<'a, FunctionDescriptor>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut FunctionTable {
+    type Item = &'a mut FunctionDescriptor;
+    type IntoIter = std::slice::IterMut<'a, FunctionDescriptor>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
 /// A complete VBC module: header, pools (strings/constants/types), function
 /// descriptors and their bytecode — the unit produced by codegen, serialized
 /// into a `.vbc`/`.vbca` archive and executed by the interpreter.
@@ -536,7 +660,7 @@ pub struct VbcModule {
     pub types: TypeTable,
 
     /// Function table.
-    pub functions: Vec<FunctionDescriptor>,
+    pub functions: FunctionTable,
 
     /// Constant pool.
     pub constants: Vec<Constant>,
@@ -794,10 +918,6 @@ pub struct VbcModule {
     #[serde(skip)]
     pub(crate) clone_method_sid: verum_common::Maybe<StringId>,
 
-    /// Declaration-owned instance methods in this assembled function table.
-    #[serde(skip)]
-    pub(crate) receiver_method_families: std::sync::OnceLock<crate::receiver_methods::MethodFamilies>,
-
     /// Collision evidence for this program's complete, linked type keys.
     #[serde(skip)]
     pub(crate) type_identities: crate::type_identity::TypeIdentityScope,
@@ -825,59 +945,6 @@ pub struct VbcModule {
     /// DIFFERENT entry (every cross-subtree re-export) is unmappable
     /// by fid alone.
     pub mount_aliases: Vec<(StringId, FunctionId, StringId)>,
-
-    /// Function indices grouped by NAME, so a lookup by name does not scan
-    /// the whole table.
-    ///
-    /// Name lookup is the archive's hottest operation: loading a module's
-    /// context resolves every referenced symbol by name, and each resolution
-    /// walked all `functions`, materialising a `&str` per descriptor to
-    /// compare it. With a stdlib archive holding tens of thousands of
-    /// functions that is O(symbols × functions) — measured, `mount
-    /// collections.List` in a two-line program spent its entire cold second
-    /// under `ArchiveCtxCache::apply_lazy_with_types` in
-    /// `find_function_by_name`.
-    ///
-    /// Keyed by the NAME TEXT, not by `StringId`, and that is not a
-    /// convenience. `StringTable::get` resolves an id through `id_to_idx`,
-    /// so ids are not positional and the SAME text can arrive under more
-    /// than one id once modules are merged or remapped. An id-keyed index
-    /// therefore silently loses every function whose descriptor carries the
-    /// other id — measured, `core/async/stream.vr` went from 0 diagnostics
-    /// to 33 that way. Building from `get_string(desc.name)` keeps the
-    /// comparison the scan performed.
-    ///
-    /// Values stay in TABLE ORDER, which is what the tie-break rules rely
-    /// on — same-named candidates are ranked by whether they carry a body,
-    /// and ties fall to the earliest index.
-    ///
-    /// `OnceLock` (not `OnceCell`) keeps `Arc<VbcModule>` `Send + Sync`;
-    /// skipped from serialize to keep the wire format unchanged — mirrors
-    /// `TypeTable` and `StringTable::id_to_idx`.
-    #[serde(skip, default)]
-    pub(crate) fn_idx_by_name:
-        std::sync::OnceLock<std::collections::HashMap<String, smallvec::SmallVec<[u32; 2]>>>,
-
-    /// Indices of every function whose name's LAST SEGMENT is the key,
-    /// in table order. Serves the `.name` SUFFIX arm of
-    /// [`Self::find_function_by_name`], which was the one half of that
-    /// lookup still walking every descriptor — `fn_idx_by_name` had
-    /// already replaced the exact arm's scan.
-    ///
-    /// Why the last segment is the right key: a candidate matches iff
-    /// `fname.ends_with(".{name}")`, and `name`'s own last segment
-    /// carries no dot, so any such `fname` ends with that same segment
-    /// preceded by a dot. Keying on it yields a SUPERSET of the
-    /// matches; the arm then applies the identical `ends_with` test
-    /// over those candidates in ascending index order, so the sequence
-    /// of matches — and therefore the body-ranked tie-break — is the
-    /// one the full scan produced.
-    ///
-    /// `OnceLock` and `#[serde(skip)]` for the same reasons as
-    /// `fn_idx_by_name`.
-    #[serde(skip, default)]
-    pub(crate) fn_idx_by_last_segment:
-        std::sync::OnceLock<std::collections::HashMap<String, smallvec::SmallVec<[u32; 2]>>>,
 }
 
 impl Default for VbcModule {
@@ -947,7 +1014,7 @@ impl VbcModule {
             declaration_type_bindings: Default::default(),
             strings,
             types: TypeTable::default(),
-            functions: Vec::new(),
+            functions: FunctionTable::default(),
             constants: Vec::new(),
             bytecode: Vec::new(),
             specializations: Vec::new(),
@@ -985,11 +1052,8 @@ impl VbcModule {
             resolved_band_map: std::collections::HashMap::new(),
             resolved_protocol_dispatch: std::collections::HashMap::new(),
             clone_method_sid: verum_common::Maybe::None,
-            receiver_method_families: std::sync::OnceLock::new(),
             type_identities: Default::default(),
             mount_aliases: Vec::new(),
-            fn_idx_by_name: std::sync::OnceLock::new(),
-            fn_idx_by_last_segment: std::sync::OnceLock::new(),
         }
     }
 
@@ -1474,12 +1538,12 @@ impl VbcModule {
 
     /// Adds a function descriptor.
     pub fn add_function(&mut self, desc: FunctionDescriptor) -> FunctionId {
-        self.receiver_method_families.take();
+        self.functions.receiver_method_families.take();
         let id = FunctionId(self.functions.len() as u32);
         // Keep the by-name index coherent when it is already materialised,
         // mirroring `add_type`. Appending preserves table order, which the
         // tie-break in `find_function_by_name` depends on.
-        if let Some(m) = self.fn_idx_by_name.get_mut()
+        if let Some(m) = self.functions.fn_idx_by_name.get_mut()
             && let Some(n) = self.strings.get(desc.name)
         {
             m.entry(n.to_string()).or_default().push(id.0);
@@ -1489,14 +1553,14 @@ impl VbcModule {
         // update answers a subset, which is the silent half of a wrong
         // answer — the exact-name index above carries this line for the
         // same reason.
-        if let Some(m) = self.fn_idx_by_last_segment.get_mut()
+        if let Some(m) = self.functions.fn_idx_by_last_segment.get_mut()
             && let Some(n) = self.strings.get(desc.name)
         {
             m.entry(Self::last_segment(n).to_string())
                 .or_default()
                 .push(id.0);
         }
-        self.functions.push(desc);
+        self.functions.entries.push(desc);
         id
     }
 
@@ -1506,7 +1570,7 @@ impl VbcModule {
     /// the common case for a miss and costs one hash lookup rather than a
     /// full scan.
     pub(crate) fn function_indices_named(&self, name: &str) -> &[u32] {
-        let map = self.fn_idx_by_name.get_or_init(|| {
+        let map = self.functions.fn_idx_by_name.get_or_init(|| {
             let mut m: std::collections::HashMap<String, smallvec::SmallVec<[u32; 2]>> =
                 std::collections::HashMap::with_capacity(self.functions.len());
             for (idx, desc) in self.functions.iter().enumerate() {
@@ -1534,7 +1598,7 @@ impl VbcModule {
     /// [`Self::find_function_by_name`]; see `fn_idx_by_last_segment`
     /// for why this superset is the right one to filter.
     pub(crate) fn function_indices_by_last_segment(&self, seg: &str) -> &[u32] {
-        let map = self.fn_idx_by_last_segment.get_or_init(|| {
+        let map = self.functions.fn_idx_by_last_segment.get_or_init(|| {
             let mut m: std::collections::HashMap<String, smallvec::SmallVec<[u32; 2]>> =
                 std::collections::HashMap::with_capacity(self.functions.len());
             for (idx, desc) in self.functions.iter().enumerate() {
@@ -1629,11 +1693,6 @@ impl VbcModule {
 
     /// Gets a mutable function descriptor by ID.
     pub fn get_function_mut(&mut self, id: FunctionId) -> Option<&mut FunctionDescriptor> {
-        self.receiver_method_families.take();
-        // A descriptor's name participates in both indexes. A mutable caller
-        // may replace it before the next lookup.
-        self.fn_idx_by_name.take();
-        self.fn_idx_by_last_segment.take();
         self.functions.get_mut(id.0 as usize)
     }
 

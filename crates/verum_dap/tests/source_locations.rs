@@ -14,7 +14,7 @@ fn source_module() -> VbcModule {
         function.bytecode_length = 8;
         functions.push(function);
     }
-    module.functions = functions;
+    module.functions.extend(functions);
     let files = ["cell.vr", "grid/cell.vr", "src/main.vr"]
         .map(|path| module.intern_string(path))
         .to_vec();
@@ -140,7 +140,7 @@ fn suspended_callers_report_the_call_even_when_the_continuation_has_its_own_line
                 column: 1,
             }
         });
-    module.functions = vec![caller, callee];
+    module.functions.extend([caller, callee]);
     module.source_map = Some(SourceMap {
         files: vec![path],
         entries: entries.to_vec(),

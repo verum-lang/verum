@@ -474,6 +474,7 @@ impl Interpreter {
     /// initializer runs once per program instance. A failed initializer
     /// remains pending, and resetting the instance starts a new lifetime.
     pub fn run_global_ctors(&mut self) -> InterpreterResult<()> {
+        self.state.bind_image();
         if let Some(error) = &self.state.static_scalars.error {
             return Err(InterpreterError::InvalidOperand { message: error.to_string() });
         }

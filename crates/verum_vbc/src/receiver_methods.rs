@@ -74,7 +74,7 @@ impl VbcModule {
         let Some(source_name) = self.strings.lookup(name) else {
             return Ok(None);
         };
-        let families = self.receiver_method_families.get_or_init(|| {
+        let families = self.functions.receiver_method_families.get_or_init(|| {
             // Instantiation emits another body of an existing declaration, not
             // another implementation. Use exact receipts and declaration
             // identity; backend symbol spelling cannot establish this relation.

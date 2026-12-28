@@ -1353,6 +1353,7 @@ fn dispatch_loop_outcome(
     entry_depth: usize,
     preserve_throw: bool,
 ) -> InterpreterResult<DispatchExit> {
+    state.bind_image();
     let saved = state.dispatch_deadline;
     if saved.is_none() && state.config.timeout_ms > 0 {
         state.dispatch_deadline = std::time::Instant::now().checked_add(std::time::Duration::from_millis(state.config.timeout_ms));
@@ -1820,6 +1821,7 @@ pub fn dispatch_loop_debug<F>(
 where
     F: FnMut(&InterpreterState, FunctionId, u32) -> DebugControl,
 {
+    state.bind_image();
     let saved = state.dispatch_deadline;
     if saved.is_none() && state.config.timeout_ms > 0 {
         state.dispatch_deadline = std::time::Instant::now()
