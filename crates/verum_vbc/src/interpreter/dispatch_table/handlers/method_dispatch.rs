@@ -977,6 +977,8 @@ fn enter_method_frame(
     }
     if shape != Receiver::Mutable {
         state.transient.local_lists.selected_view_receiver(state.call_stack.depth(), shape == Receiver::Shared);
+    } else {
+        state.transient.local_lists.selected_disjoint_mutable(state.call_stack.depth());
     }
     enter_method_body(
         state, target, reg_count, dst, args, takes_self.then_some(self_value), witnesses,

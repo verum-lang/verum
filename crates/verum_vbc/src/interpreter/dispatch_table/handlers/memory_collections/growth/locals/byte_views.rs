@@ -42,6 +42,20 @@ struct Window {
 }
 
 impl Locals {
+    // Only an actual declared frame with disjoint operands can discharge
+    // a mutable method edge. Other loans never gain this permission.
+    #[inline]
+    pub(in crate::interpreter) fn selected_disjoint_mutable(&mut self, depth: usize) {
+        let views = &mut self.views;
+        if views.awaiting_method == depth
+            && let Some((root, _, index)) = views.current.active
+            && root == depth
+            && views.plans[index].1.as_ref().is_some_and(|p| p.length_only)
+        {
+            views.selected(depth);
+        }
+    }
+
     /// A host can inspect or replace live registers at any suspension,
     /// including *before* the first AsBytes. The facts inferred from an
     /// earlier instruction (e.g. an integer index) no longer certify such
@@ -148,13 +162,14 @@ impl Views {
         self.plans[index]
             .1
             .as_ref()
-            // Only a direct reader lends a view to a Call. In a generic-only
-            // plan all Call operands are disjoint, even at a cold cache miss.
+            // A direct reader can lend a view to Call. A length-only frame
+            // may have opaque arguments and mutable unrelated receivers:
+            // reject implicit operands even if the explicit range is disjoint.
             .is_some_and(|plan| {
                 plan.reader_depth != 0
                     && depth >= root
                     && depth - root <= usize::from(plan.reader_depth)
-                    || depth == root && plan.lends_method()
+                    || depth == root && (plan.lends_method() || plan.length_only)
             })
     }
 
@@ -341,6 +356,13 @@ impl Views {
         let mut seen = 0u32;
         for (&reg, &(generation, epoch)) in plan.slots.iter().zip(&self.current.generations) {
             let Some((site, dropped)) = plan.at_return(pc, reg) else {
+                if plan.cleared_at_return(pc, reg)
+                    && (frame.receiver_may_be_borrowed(reg)
+                        || slot_generation(state, base, reg)? != (generation, epoch)
+                        || !state.get_reg(reg).is_unit())
+                {
+                    return None;
+                }
                 continue;
             };
             let pos = self

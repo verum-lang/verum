@@ -44,7 +44,7 @@ pub(super) fn graph<'a>(
             return None;
         }
         if let Some(slot) = node.borrow {
-            analysis.0.push((Transfer::Append(slot), end));
+            analysis.ops.push((Transfer::Append(slot), end));
             continue;
         }
         let mut cursor = node.step.pc;
@@ -55,7 +55,7 @@ pub(super) fn graph<'a>(
         // Calls other than a proven CallG reader and a guarded method may
         // publish even on a cache hit. Ref creates an addressable slot.
         if matches!(op, I::Call { .. } | I::Ref { .. }) || analysis.record(&op, cursor).is_none() {
-            analysis.0.push((Transfer::Blocked, end));
+            analysis.ops.push((Transfer::Blocked, end));
             work.push(i);
         }
     }
@@ -85,7 +85,7 @@ pub(super) fn graph<'a>(
             .into_iter()
             .flatten()
         {
-            let op = &mut analysis.0.get_mut(next)?.0;
+            let op = &mut analysis.ops.get_mut(next)?.0;
             if !matches!(op, Transfer::Blocked) {
                 *op = Transfer::Blocked;
                 work.push(next);

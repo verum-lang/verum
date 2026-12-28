@@ -3,7 +3,7 @@
 //! a proven reader may receive a copy. No direct call sees
 //! the address of a local, even via a branch or handler.
 use super::super::{Function, FunctionId, I, Step, VbcModule, decode_instruction, decode_reg};
-use super::{Maybe, Transfer, ViewPlan, WIDTH};
+use super::{Fact, Maybe, Row, Transfer, ViewPlan, WIDTH};
 use crate::instruction::CbgrSubOpcode;
 use crate::interpreter::dispatch_table::handlers::wrapper_name_matches;
 
@@ -32,8 +32,77 @@ pub(super) fn verify(
     {
         return None;
     }
-    plan.arguments = Some(input);
+    // A length loan reads no index supplied by the caller. Keep every
+    // parameter opaque. Prove the exact identities at every exit, without
+    // deriving any scalar facts from the other arguments. The consumer may
+    // make unrelated calls, but only on their confirmed explicit operands.
+    plan.length_only = !f.is_generator
+        && ops.iter().any(|(op, _)| matches!(op, Transfer::Generic(_)))
+        && steps
+            .iter()
+            .zip(ops)
+            .enumerate()
+            .all(|(i, (step, (op, _)))| {
+                !step.handler
+                    && step.target.is_none_or(|next| next > i)
+                    && matches!(
+                        op,
+                        Transfer::Bytes
+                            | Transfer::Copy
+                            | Transfer::Constant(_)
+                            | Transfer::DropInt
+                            | Transfer::Arithmetic
+                            | Transfer::Comparison
+                            | Transfer::Method
+                            | Transfer::Generic(_)
+                            | Transfer::Direct(_)
+                            | Transfer::CloneInt
+                            | Transfer::Disjoint
+                            | Transfer::Jump
+                            | Transfer::Branch
+                            | Transfer::ReturnUnit
+                    )
+            });
+    if !plan.length_only {
+        plan.arguments = Some(input);
+    }
     Some(())
+}
+
+/// Every descriptor use is either another local copy or a single argument
+/// subjected to the complete length proof by the shared transfer function.
+/// A cleared copy remains reserved, including on the cold side of a branch.
+pub(super) fn disjoint(m: &VbcModule, step: &Step, op: Transfer, row: &Row) -> Maybe<()> {
+    let mut loan = false;
+    for (i, fact) in row.iter().enumerate() {
+        if fact.owned() && step.operand(crate::instruction::Reg(i as u16)) {
+            if !matches!(fact, Fact::View(_))
+                || !matches!(op, Transfer::Copy | Transfer::Generic(_))
+            {
+                return None;
+            }
+            loan = true;
+        }
+    }
+    match op {
+        Transfer::Method if !step.plain_method => None,
+        Transfer::Generic(target) if !loan => {
+            // Unlike ordinary Call, CallG has no transient miss callback.
+            // Exclude wrappers and possible intercepts at proof construction.
+            let id = m.resolve_band_id(target).unwrap_or(FunctionId(target));
+            let f = m.get_function(id)?;
+            (f.id == id
+                && f.bytecode_length != 0
+                && !f.is_generator
+                && f.closure_capture_count.is_none()
+                && f.contexts.is_empty()
+                && f.params.len() == usize::from(step.args?.count)
+                && !f.requires_intrinsic_implementation()
+                && !wrapper_name_matches(m.strings.get(f.name)?))
+            .then_some(())
+        }
+        _ => Some(()),
+    }
 }
 
 // Summarize a chain from its one argument to a mandatory SliceLen. No

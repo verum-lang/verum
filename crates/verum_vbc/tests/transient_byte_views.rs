@@ -30,6 +30,10 @@ fn text(op: TextSubOpcode, dst: u8, src: u8) -> I {
 }
 
 fn machine(code: &[I], result: TypeRef, verified: bool) -> Interpreter {
+    with_observer(code, result, verified, &[])
+}
+
+fn with_observer(code: &[I], result: TypeRef, verified: bool, observer: &[I]) -> Interpreter {
     let mut m = VbcModule::new("borrowed".into());
     let mut f = FunctionDescriptor::new(m.intern_string("borrowed.reader"));
     f.id = FunctionId(0);
@@ -48,7 +52,25 @@ fn machine(code: &[I], result: TypeRef, verified: bool) -> Interpreter {
     encode_instructions_with_fixup(code, &mut m.bytecode);
     f.bytecode_length = m.bytecode.len() as u32;
     m.add_function(f);
-    m.header.function_table_count = 1;
+    if !observer.is_empty() {
+        let mut child = FunctionDescriptor::new(m.intern_string("independent.projection"));
+        child.id = FunctionId(1);
+        child.has_source_body = true;
+        child.register_count = 3;
+        child.params.push(ParamDescriptor {
+            name: m.intern_string("value"),
+            type_ref: borrowed(),
+            ..Default::default()
+        });
+        child.return_type = INT;
+        child.semantic_return = Some(INT);
+        child.semantic_params = Some([Some(borrowed())].into_iter().collect());
+        child.bytecode_offset = m.bytecode.len() as u32;
+        encode_instructions_with_fixup(observer, &mut m.bytecode);
+        child.bytecode_length = m.bytecode.len() as u32 - child.bytecode_offset;
+        m.add_function(child);
+    }
+    m.header.function_table_count = m.functions.len() as u32;
     let mut vm = if verified {
         let mut image = InterpreterImage::decode(&serialize_module(&m).unwrap()).unwrap();
         image.prepare_dispatch();
@@ -137,6 +159,197 @@ fn arg(vm: &mut Interpreter, text: &str) -> Value {
         let source = vm.state.heap.alloc_text(text.as_bytes()).unwrap();
         Value::from_ptr(source.as_ptr())
     })
+}
+
+fn length_caller() -> [I; 12] {
+    use verum_vbc::instruction::RegRange;
+
+    // Independent copies, intervening scalars and two distinct exits.
+    // The last alias is neither the original nor the passed argument.
+    [
+        text(TextSubOpcode::AsBytes, 3, 1),
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+        I::LoadI {
+            dst: Reg(6),
+            value: 0,
+        },
+        I::Mov {
+            dst: Reg(2),
+            src: Reg(4),
+        },
+        I::CallG {
+            dst: Reg(5),
+            func_id: 1,
+            type_args: Default::default(),
+            args: RegRange::new(Reg(2), 1),
+        },
+        I::CmpI {
+            op: CompareOp::Eq,
+            dst: Reg(7),
+            a: Reg(5),
+            b: Reg(6),
+        },
+        I::JmpNot {
+            cond: Reg(7),
+            offset: 2,
+        },
+        I::RetV,
+        I::LoadUnit { dst: Reg(3) },
+        I::LoadUnit { dst: Reg(2) },
+        I::CloneTyped {
+            dst: Reg(8),
+            src: Reg(5),
+            type_ref: INT,
+        },
+        I::RetV,
+    ]
+}
+
+fn length_reader() -> [I; 2] {
+    [
+        I::CbgrExtended {
+            sub_op: CbgrSubOpcode::SliceLen as u8,
+            operands: [1, 0].into(),
+        },
+        I::Ret { value: Reg(1) },
+    ]
+}
+
+#[test]
+fn length_observer_retires_once_on_each_proven_exit() {
+    for verified in [false, true] {
+        let mut vm = with_observer(
+            &length_caller(),
+            TypeRef::Concrete(TypeId::UNIT),
+            verified,
+            &length_reader(),
+        );
+        for sample in ["", "Ω", "a longer input", "", "again"] {
+            let args = [arg(&mut vm, "other"), arg(&mut vm, sample)];
+            let before = vm.state.heap.stats().clone();
+            let out = vm.execute_function_with_args(FunctionId(0), &args).unwrap();
+            assert!(out.is_unit());
+            assert_eq!(vm.state.heap.stats().total_allocs - before.total_allocs, 1);
+            assert_eq!(
+                vm.state.heap.stats().total_frees - before.total_frees,
+                u64::from(verified)
+            );
+            assert_eq!(vm.state.read_text(args[1]).as_deref(), Some(sample));
+        }
+    }
+}
+
+#[test]
+fn length_observer_requires_closed_aliases_callees_and_exits() {
+    let run = |caller: &[I], reader: &[I], other: Value| {
+        let mut vm = with_observer(caller, TypeRef::Concrete(TypeId::UNIT), true, reader);
+        // Take the early exit. Even a cold edge through an observer,
+        // backedge or a cleared slot must invalidate this certificate.
+        let args = [other, arg(&mut vm, "")];
+        let before = vm.state.heap.stats().total_frees;
+        vm.execute_function_with_args(FunctionId(0), &args).unwrap();
+        assert_eq!(vm.state.heap.stats().total_frees, before);
+    };
+    let other = Value::from_small_string("other").unwrap();
+    for observer in [
+        I::Ref {
+            dst: Reg(8),
+            src: Reg(4),
+        },
+        I::Mov {
+            dst: Reg(8),
+            src: Reg(3),
+        },
+        I::SetF {
+            obj: Reg(0),
+            value: Reg(4),
+            field_idx: 0,
+        },
+        I::Jmp { offset: -10 },
+        I::Throw { error: Reg(4) },
+    ] {
+        let mut code = length_caller();
+        code[10] = observer;
+        run(&code, &length_reader(), other);
+    }
+    // A cold method could borrow a local by address and publish it before
+    // the local becomes an alias. It does not read a descriptor at the call.
+    let mut code = length_caller();
+    code[8] = I::Mov {
+        dst: Reg(8),
+        src: Reg(0),
+    };
+    code[9] = I::CallM {
+        dst: Reg(9),
+        receiver: Reg(8),
+        method_id: 0,
+        args: verum_vbc::instruction::RegRange::new(Reg(0), 0),
+    };
+    code[10] = I::Mov {
+        dst: Reg(8),
+        src: Reg(4),
+    };
+    run(&code, &length_reader(), other);
+    run(
+        &length_caller(),
+        &length_reader(),
+        Value::cbgr_regref(4, 0, false),
+    );
+    let [length, ret] = length_reader();
+    run(
+        &length_caller(),
+        &[
+            I::Ref {
+                dst: Reg(2),
+                src: Reg(0),
+            },
+            length,
+            ret,
+        ],
+        other,
+    );
+
+    let mut code = length_caller();
+    code[7] = I::Ret { value: Reg(4) };
+    code[11] = I::Ret { value: Reg(4) };
+    let mut vm = with_observer(&code, borrowed(), true, &length_reader());
+    let args = [other, arg(&mut vm, "text")];
+    let out = vm.execute_function_with_args(FunctionId(0), &args).unwrap();
+    assert!(vm.state.heap.contains(out.as_ptr()));
+    assert_eq!(vm.state.read_text(out).as_deref(), Some("text"));
+}
+
+#[test]
+fn length_observer_keeps_every_copy_visible_on_budget_exhaustion() {
+    let run = |verified, limit| {
+        let mut vm = with_observer(
+            &length_caller(),
+            TypeRef::Concrete(TypeId::UNIT),
+            verified,
+            &length_reader(),
+        );
+        let args = [arg(&mut vm, "other"), arg(&mut vm, "sample")];
+        let before = vm.state.heap.stats().total_frees;
+        vm.state.config.max_instructions = limit;
+        let error = vm
+            .execute_function_with_args(FunctionId(0), &args)
+            .unwrap_err();
+        assert_eq!(vm.state.heap.stats().total_frees, before);
+        let view = vm.state.registers.get(0, Reg(4));
+        assert!(vm.state.heap.contains(view.as_ptr()));
+        assert_eq!(vm.state.read_text(view).as_deref(), Some("sample"));
+        (
+            format!("{error:?}"),
+            vm.state.pc(),
+            vm.state.global_instruction_count,
+        )
+    };
+    for limit in [4, 6, 9, 11, 12] {
+        assert_eq!(run(true, limit), run(false, limit));
+    }
 }
 
 #[test]

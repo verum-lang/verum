@@ -1447,6 +1447,24 @@ allocation identities and payloads before clearing any aliases. A suspended
 frame cannot reuse facts that a host might have invalidated. An invalid
 address reports an operand error before the destination can be reused.
 
+A length projection can cross an unrelated method call when every use of
+every descriptor copy has been accounted for. The transfer analysis treats
+parameters as opaque. A method receiver must still be an original, unchanged
+parameter, and the selected frame must consume exactly the declared inputs.
+The generic reader must reduce to the length of the same view. A second
+producer can temporarily park the first frame's ownership records. Neither
+window may retire the other producer's allocations.
+
+This rule depends on dispatch. A cold direct call revokes the proof before
+probing handlers with possible implicit operands. A later invocation can
+keep it if the image has a resolved entry for this exact call site, with a
+negative intercept verdict. An intrinsic annotation may accompany a real
+source body. Such a body must have entered successfully with matching arity,
+no captures, no context parameters and no generic or generator state before
+its entry can be reused. Reusing a target still transfers the current values
+and runs the ordinary frame checks. An instruction budget stop keeps all
+copies observable, even after the last statically visible length read.
+
 ## How to reject a design
 
 Measure a fresh CLI, a fresh process with an existing cache, one edited

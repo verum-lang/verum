@@ -28,13 +28,19 @@ enum Fact {
     Unit,
     View(u16),
     Dropped(u16),
+    // LoadUnit killed this copy, without DropTyped's generation bump.
+    // Keep the slot reserved until return. It cannot be read or reused.
+    Cleared,
     MaybeView,
     Char,
 }
 
 impl Fact {
     fn owned(self) -> bool {
-        matches!(self, Self::View(_) | Self::Dropped(_) | Self::MaybeView)
+        matches!(
+            self,
+            Self::View(_) | Self::Dropped(_) | Self::Cleared | Self::MaybeView
+        )
     }
 }
 
@@ -62,10 +68,12 @@ enum Transfer {
     Return,
     ReturnUnit,
     Disjoint,
+    EndTry,
     Generic(u32),
     Direct(u32),
     Method,
     CloneByte,
+    CloneInt,
     Decode,
     Not,
     DropByte,
@@ -75,11 +83,14 @@ enum Transfer {
 }
 
 #[derive(Default)]
-pub(super) struct Analysis(List<(Transfer, u16)>);
+pub(super) struct Analysis {
+    ops: List<(Transfer, u16)>,
+    owner: bool,
+}
 
 impl Analysis {
     pub(super) fn record(&mut self, op: &I, end: usize) -> Maybe<()> {
-        if self.0.len() == MAX_STEPS {
+        if self.ops.len() == MAX_STEPS {
             return None;
         }
         let transfer = match op {
@@ -127,9 +138,9 @@ impl Analysis {
             } => Transfer::DropText,
             I::Call { func_id, .. } => Transfer::Direct(*func_id),
             I::CallM { .. } => Transfer::Method,
+            I::TryEnd => Transfer::EndTry,
             I::LoadK { .. }
             | I::TryBegin { .. }
-            | I::TryEnd
             | I::SetF { .. }
             | I::GetF { .. }
             | I::CvtToI { .. }
@@ -138,9 +149,13 @@ impl Analysis {
                 type_ref: TypeRef::Concrete(TypeId::U8),
                 ..
             } => Transfer::CloneByte,
+            I::CloneTyped {
+                type_ref: TypeRef::Concrete(TypeId::INT),
+                ..
+            } if self.owner => Transfer::CloneInt,
             _ => return None,
         };
-        self.0.push((transfer, u16::try_from(end).ok()?));
+        self.ops.push((transfer, u16::try_from(end).ok()?));
         Some(())
     }
 }
@@ -152,6 +167,7 @@ pub(in crate::interpreter) struct ViewPlan {
     pub reader_depth: u8,
     loan: Maybe<method::Loan>,
     pub builder: bool,
+    pub length_only: bool,
     producers: List<(u16, Reg)>,
     exits: List<(u16, Row)>,
 }
@@ -192,6 +208,14 @@ impl ViewPlan {
         }
     }
 
+    pub fn cleared_at_return(&self, pc: u32, reg: Reg) -> bool {
+        self.length_only
+            && self
+                .exits
+                .iter()
+                .any(|(end, row)| u32::from(*end) == pc && row[reg.0 as usize] == Fact::Cleared)
+    }
+
     pub fn prove(module: &VbcModule, id: FunctionId) -> Maybe<Self> {
         let mut plan = Self {
             slots: List::new(),
@@ -200,6 +224,7 @@ impl ViewPlan {
             reader_depth: 0,
             loan: None,
             builder: false,
+            length_only: false,
             producers: List::new(),
             exits: List::new(),
         };
@@ -230,9 +255,10 @@ impl ViewPlan {
             self.builder = true;
             builder::graph(module, f, &mut analysis)?
         } else {
+            analysis.owner = frame.depth == 0;
             Body::read_with(module, f, Some(&mut analysis))?
         };
-        let ops = analysis.0;
+        let ops = analysis.ops;
         let plan = self;
         let scanning = frame.depth != 0;
         let lender = !builder && !scanning && method::lender(f, &ops);
@@ -254,6 +280,7 @@ impl ViewPlan {
                         Transfer::Generic(_)
                             | Transfer::Direct(_)
                             | Transfer::Disjoint
+                            | Transfer::EndTry
                             | Transfer::CloneByte
                             | Transfer::Method
                     )
@@ -285,7 +312,22 @@ impl ViewPlan {
             let (op, end) = ops[index];
             let mut row = rows[index]?;
             let read = |index: usize| step.reads[index].map(|src| row[src.0 as usize]);
+            if plan.length_only {
+                borrowed::disjoint(module, step, op, &row)?;
+            }
             let output = match op {
+                // No access to a descriptor. No integer fact is inferred
+                // from a field, clone hint or a polymorphic operation.
+                Transfer::CloneInt | Transfer::Arithmetic if plan.length_only => Fact::Unknown,
+                Transfer::Method if plan.length_only => {
+                    // A method can retain a reference to its receiver *slot*,
+                    // even before a descriptor is copied there. Only parameters
+                    // are permanently excluded from descriptor destinations.
+                    if read(0)? != Fact::Input || usize::from(step.receiver?.0) >= f.params.len() {
+                        return None;
+                    }
+                    Fact::Unknown
+                }
                 Transfer::Blocked => continue,
                 Transfer::Method | Transfer::Append(_) if builder => {
                     // RefLocal is folded with append in the builder graph,
@@ -364,7 +406,10 @@ impl ViewPlan {
                     row[step.reads[0]?.0 as usize] = Fact::Unit;
                     Fact::Unit
                 }
-                Transfer::Generic(_) | Transfer::Disjoint | Transfer::CloneByte => {
+                Transfer::Generic(_)
+                | Transfer::Disjoint
+                | Transfer::EndTry
+                | Transfer::CloneByte => {
                     if scanning && !matches!(op, Transfer::Generic(_)) {
                         return None;
                     }
@@ -460,8 +505,11 @@ impl ViewPlan {
                 let replaces_view = lender
                     && matches!(op, Transfer::Method)
                     && matches!(row[dst.0 as usize], Fact::View(_));
+                let clears = plan.length_only
+                    && matches!(op, Transfer::Constant(Fact::Unit))
+                    && matches!(row[dst.0 as usize], Fact::View(_));
                 if !scanning
-                    && ((row[dst.0 as usize].owned() && !replaces_view)
+                    && ((row[dst.0 as usize].owned() && !replaces_view && !clears)
                         || matches!(output, Fact::Dropped(_)))
                 {
                     return None;
@@ -472,7 +520,7 @@ impl ViewPlan {
                     }
                     plan.slots.push(dst);
                 }
-                row[dst.0 as usize] = output;
+                row[dst.0 as usize] = if clears { Fact::Cleared } else { output };
             }
             for next in [step.target, step.fallthrough.then_some(index + 1)]
                 .into_iter()
@@ -509,6 +557,9 @@ impl ViewPlan {
             return returned.then_some(());
         }
         if lender && plan.loan.is_none() {
+            return None;
+        }
+        if plan.length_only && plan.reader_window == 0 {
             return None;
         }
         // Without a direct reader, preserve the original CallG-only contract.
