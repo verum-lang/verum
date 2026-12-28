@@ -21,7 +21,7 @@ pub(crate) fn source_record(module: &VbcModule, f: &FunctionDescriptor) -> Maybe
         return None;
     }
     let origin = module.strings.get(f.origin_module?)?;
-    if origin.is_empty() || origin == "core" || origin.starts_with("core.") {
+    if origin == "core" || origin.starts_with("core.") {
         return None;
     }
     let identity = f.declaration_identity.as_ref()?;
@@ -33,11 +33,14 @@ pub(crate) fn source_record(module: &VbcModule, f: &FunctionDescriptor) -> Maybe
     {
         return None;
     }
-    let linkage = module
-        .strings
-        .get(f.name)?
-        .strip_prefix(origin)?
-        .strip_prefix('.')?;
+    // A script declares an explicit anonymous root. It has no separator.
+    // Missing origins still fail here and on the owning type below.
+    let full = module.strings.get(f.name)?;
+    let linkage = if origin.is_empty() {
+        full
+    } else {
+        full.strip_prefix(origin)?.strip_prefix('.')?
+    };
     let (record, method) = match (f.params.len(), ReceiverKind::from_declaration(source)) {
         (0, ReceiverKind::None) if f.parent_type.is_none() && linkage == name => {
             (f.semantic_return.as_ref()?, None)

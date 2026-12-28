@@ -13,6 +13,7 @@ use verum_vbc::{
     codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen},
     deserialize::deserialize_module_validated,
     interpreter::Interpreter,
+    module::qualify_module_name,
     serialize::serialize_module,
 };
 
@@ -41,9 +42,17 @@ const SOURCE: &str = r#"
     fn indirect() -> Int { make().forward() }
 "#;
 
-fn compile(source: &str, bootstrap: bool) -> VbcModule {
+// A standalone script owns declarations under an explicit empty origin.
+const BUILD_CASES: [(&str, bool); 4] = [
+    ("subjects", false),
+    ("subjects", true),
+    ("", false),
+    ("", true),
+];
+
+fn compile(source: &str, bootstrap: bool, origin: &str) -> VbcModule {
     let ast = Parser::new(source).parse_module().expect("source grammar");
-    let mut cg = VbcCodegen::with_config(CodegenConfig::new("subjects"));
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new(origin));
     if bootstrap {
         cg.collect_unit_declarations(&[&ast]).unwrap();
         cg.compile_unit_items(&[&ast], ItemFailurePolicy::Strict)
@@ -56,7 +65,7 @@ fn compile(source: &str, bootstrap: bool) -> VbcModule {
 
 fn instructions(m: &VbcModule, name: &str) -> List<I> {
     let id = m
-        .find_function_by_name(&format!("subjects.{name}"))
+        .find_function_by_name(&qualify_module_name(&m.name, name))
         .unwrap();
     let f = m.get_function(id).unwrap();
     let start = f.bytecode_offset as usize;
@@ -110,38 +119,40 @@ fn forbidden_edges_do_not_gain_a_cleanup_region() {
         fn indirect_producer() -> Int { factory().read() }
         fn user_drop() -> Int { child().read() }
     "#;
-    let mut cg = VbcCodegen::with_config(CodegenConfig::new("subjects"));
-    canonical_drop::initialize(&mut cg);
-    let module = cg
-        .compile_additional_module(&Parser::new(source).parse_module().unwrap())
-        .unwrap();
-    let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
-    for image in [module, wire] {
-        for name in [
-            "write_static",
-            "throw_receiver",
-            "returned_closure",
-            "projected",
-            "throwing_arg",
-            "indirect_producer",
-            "user_drop",
-        ] {
-            assert_retired(&image, name, false);
-            let code = instructions(&image, name);
-            assert!(
-                !code
-                    .iter()
-                    .any(|op| matches!(op, I::Nop | I::DropTyped { .. })),
-                "{name} {code:?}"
-            );
+    for origin in ["subjects", ""] {
+        let mut cg = VbcCodegen::with_config(CodegenConfig::new(origin));
+        canonical_drop::initialize(&mut cg);
+        let module = cg
+            .compile_additional_module(&Parser::new(source).parse_module().unwrap())
+            .unwrap();
+        let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+        for image in [module, wire] {
+            for name in [
+                "write_static",
+                "throw_receiver",
+                "returned_closure",
+                "projected",
+                "throwing_arg",
+                "indirect_producer",
+                "user_drop",
+            ] {
+                assert_retired(&image, name, false);
+                let code = instructions(&image, name);
+                assert!(
+                    !code
+                        .iter()
+                        .any(|op| matches!(op, I::Nop | I::DropTyped { .. })),
+                    "{name} {code:?}"
+                );
+            }
         }
     }
 }
 
 #[test]
 fn only_fresh_isolated_observations_retire_on_both_exits() {
-    for bootstrap in [false, true] {
-        let module = compile(SOURCE, bootstrap);
+    for (origin, bootstrap) in BUILD_CASES {
+        let module = compile(SOURCE, bootstrap, origin);
         let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
         for image in [module, wire] {
             for name in ["direct", "early", "independent", "caught"] {
@@ -163,7 +174,7 @@ fn only_fresh_isolated_observations_retire_on_both_exits() {
                 let id = vm
                     .state
                     .module
-                    .find_function_by_name(&format!("subjects.{name}"))
+                    .find_function_by_name(&qualify_module_name(origin, name))
                     .unwrap();
                 for _ in 0..4 {
                     assert_eq!(
@@ -200,12 +211,14 @@ fn local_producer_and_observer_outrank_host_suffixes() {
             total + current_dir().var_opt()
         }
     "#;
-    for bootstrap in [false, true] {
-        let module = compile(source, bootstrap);
+    for (origin, bootstrap) in BUILD_CASES {
+        let module = compile(source, bootstrap, origin);
         let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
         for image in [module, wire] {
             assert_retired(&image, "probe", true);
-            let id = image.find_function_by_name("subjects.probe").unwrap();
+            let id = image
+                .find_function_by_name(&qualify_module_name(origin, "probe"))
+                .unwrap();
             let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
             vm.run_global_ctors().unwrap();
             let before = vm.state.heap.object_count();
@@ -213,6 +226,28 @@ fn local_producer_and_observer_outrank_host_suffixes() {
                 assert_eq!(vm.execute_function(id).unwrap().try_as_i64(), Some(131));
                 assert_eq!(vm.state.heap.object_count(), before);
             }
+        }
+    }
+}
+
+#[test]
+fn anonymous_root_does_not_match_a_core_owner_or_specialized_observer() {
+    let source = r#"
+        type Sensor is { value: Int };
+        fn make() -> Sensor { Sensor { value: 31 } }
+        implement Sensor {
+            fn read(&self) -> Int { self.value }
+            fn typed<T>(&self) -> Int { self.value }
+        }
+        fn ordinary() -> Int { make().read() }
+        fn specialized() -> Int { make().typed<Int>() }
+    "#;
+    for origin in ["", "core", "core.demo", "core2"] {
+        let module = compile(source, false, origin);
+        let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+        for image in [module, wire] {
+            assert_retired(&image, "ordinary", matches!(origin, "" | "core2"));
+            assert_retired(&image, "specialized", false);
         }
     }
 }
