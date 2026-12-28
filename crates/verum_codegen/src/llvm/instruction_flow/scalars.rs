@@ -22,7 +22,7 @@ fn dynamic_source(op: &I) -> Maybe<Reg> {
         I::CvtToI { src, .. }
         | I::CvtToF { src, .. }
         | I::UnaryI {
-            op: UnaryIntOp::Neg,
+            op: UnaryIntOp::Neg | UnaryIntOp::Abs,
             src,
             ..
         } => Some(*src),
@@ -32,7 +32,8 @@ fn dynamic_source(op: &I) -> Maybe<Reg> {
 
 impl InstructionFlow {
     /// Record a class only when all paths prove it. Track just the sources
-    /// of dynamic conversions and negations, including copies and arithmetic that feed them.
+    /// of dynamic conversions, negations and absolute values, including
+    /// copies and arithmetic that feed them.
     pub(in crate::llvm) fn scalar_inputs(
         &self,
         module: &VbcModule,
@@ -49,7 +50,7 @@ impl InstructionFlow {
         for op in body {
             if let I::Mov { dst, src }
             | I::UnaryI {
-                op: UnaryIntOp::Neg,
+                op: UnaryIntOp::Neg | UnaryIntOp::Abs,
                 dst,
                 src,
             } = op
@@ -107,7 +108,7 @@ impl InstructionFlow {
                     let (dst, class) = match op {
                         I::Mov { dst, src }
                         | I::UnaryI {
-                            op: UnaryIntOp::Neg,
+                            op: UnaryIntOp::Neg | UnaryIntOp::Abs,
                             dst,
                             src,
                         } => (*dst, classes.get(src).copied()),
@@ -124,7 +125,8 @@ impl InstructionFlow {
                         | I::CvtCI { dst, .. }
                         | I::CvtBI { dst, .. }
                         | I::CvtToI { dst, .. } => (*dst, Some(Integer)),
-                        I::BinaryF { dst, .. }
+                        I::LoadF { dst, .. }
+                        | I::BinaryF { dst, .. }
                         | I::UnaryF { dst, .. }
                         | I::CvtIF { dst, .. }
                         | I::CvtToF { dst, .. } => (*dst, Some(Float)),
@@ -137,7 +139,11 @@ impl InstructionFlow {
                             },
                         ),
                         I::ScalarBitcast { dst, target, .. }
-                        | I::InitMemory { dst, type_ref: target, .. } => (
+                        | I::InitMemory {
+                            dst,
+                            type_ref: target,
+                            ..
+                        } => (
                             *dst,
                             match numeric_representation_with(target, |id| module.get_type(id)) {
                                 Some(NumericRepresentation::Integer { bits: 1..=64, .. }) => {

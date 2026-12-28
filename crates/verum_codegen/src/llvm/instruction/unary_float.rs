@@ -5,18 +5,44 @@
 //! rounding instructions on AArch64 and integer fields elsewhere. Never
 //! convert an arbitrary Float to i64: the out-of-range case is poison.
 use super::{
-    BuildExt, FunctionContext, IntPredicate, LlvmLoweringError, Result, UnaryFloatOp,
-    build_round_intrinsic, target_is_aarch64,
+    BasicValueEnum, BuildExt, FunctionContext, IntPredicate, LlvmLoweringError, Reg, Result,
+    UnaryFloatOp, UnaryIntOp, as_f64, build_round_intrinsic, target_is_aarch64,
 };
+use verum_common::Maybe;
 use verum_llvm::values::FloatValue;
 
-pub(super) fn lower<'ctx>(
+pub(super) fn polymorphic(op: UnaryIntOp) -> Maybe<UnaryFloatOp> {
+    match op {
+        UnaryIntOp::Neg => Some(UnaryFloatOp::Neg),
+        UnaryIntOp::Abs => Some(UnaryFloatOp::Abs),
+        UnaryIntOp::Inc | UnaryIntOp::Dec => None,
+    }
+}
+
+pub(super) fn emit<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    op: UnaryFloatOp,
+    dst: Reg,
+    value: BasicValueEnum<'ctx>,
+) -> Result<()> {
+    let x = as_f64(ctx, value, "funary_src")?;
+    let result = lower(ctx, op, x)?;
+    ctx.set_register(dst.0, result.into());
+    ctx.mark_float_register(dst.0);
+    Ok(())
+}
+
+fn lower<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     op: UnaryFloatOp,
     x: FloatValue<'ctx>,
 ) -> Result<FloatValue<'ctx>> {
     use UnaryFloatOp::*;
     match op {
+        Neg => ctx.builder().build_float_neg(x, "fneg").or_llvm_err(),
+        // Clearing the sign bit also handles -0 and negative NaNs. Neither
+        // a signed integer abs of the bits nor a comparison does this.
+        Abs => build_round_intrinsic(ctx, "llvm.fabs.f64", "fabs", x),
         Recip => {
             return ctx
                 .builder()

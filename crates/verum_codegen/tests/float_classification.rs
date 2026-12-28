@@ -36,6 +36,9 @@ mod source_image;
 #[path = "../../verum_vbc/tests/support/stdlib_client.rs"]
 mod stdlib_client;
 
+#[path = "float_classification/polymorphic_abs.rs"]
+mod polymorphic_abs;
+
 fn probe(op: MathSubOpcode, wide: bool, preserve: bool) -> VbcModule {
     let (src, dst) = if wide {
         (Reg(257), Reg(270))

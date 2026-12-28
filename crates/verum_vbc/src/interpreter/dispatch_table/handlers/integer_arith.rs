@@ -630,8 +630,9 @@ pub(in super::super) fn handle_absi(
     let src_val = resolve_arith_value(state, raw)?;
     // FLOAT arm (T0497): generic `|x|` on a `Float` type-param erases to
     // AbsI; see `handle_addi`.
-    if src_val.is_float() {
-        state.set_reg(dst, Value::from_f64(fast_as_f64(src_val).abs()));
+    // A boxed quiet NaN also carries a Float, outside the unboxed tag range.
+    if let Some(x) = src_val.try_as_f64() {
+        state.set_reg(dst, Value::from_f64(x.abs()));
         return Ok(DispatchResult::Continue);
     }
     // 128-bit arm (T0272): full-width absolute value. An unsigned value is

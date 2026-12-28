@@ -3304,17 +3304,13 @@ fn lower_instruction_impl<'ctx>(
         // ====================================================================
         Instruction::UnaryI { op, dst, src } => {
             let value = ctx.get_register(src.0)?;
-            // T0375: a generic unary `-x` on a `Float` type-param erases to
-            // `UnaryI{Neg}` (an integer opcode). On a runtime-float register
-            // `as_i64` BITCASTS the IEEE double to garbage (the bitcast-passthrough
-            // class, sibling of T0104). Mirror Tier-0 `handle_negi`'s float arm
-            // (T0497): float-negate and re-mark the dst float, so both tiers agree.
-            if matches!(op, UnaryIntOp::Neg) && scalar_reg_is_float(ctx, src.0, value) {
-                let f = as_f64(ctx, value, "unaryi_neg_float")?;
-                let result = ctx.builder().build_float_neg(f, "fneg").or_llvm_err()?;
-                ctx.set_register(dst.0, result.into());
-                ctx.mark_float_register(dst.0);
-                return Ok(());
+            // Generic negation and @abs both use UnaryI even for a Float.
+            // Resolve the operand before writing a possibly identical slot.
+            if let Some(operation) = unary_float::polymorphic(*op)
+                && !value_is_i128(&value)
+                && scalar_reg_is_float(ctx, src.0, value)
+            {
+                return unary_float::emit(ctx, operation, *dst, value);
             }
             // T0272: keep a 128-bit operand at its own width; the op
             // bodies below are width-agnostic (zero/one derive from the
@@ -3365,26 +3361,8 @@ fn lower_instruction_impl<'ctx>(
         }
 
         Instruction::UnaryF { op, dst, src } => {
-            let src_val = as_f64(ctx, ctx.get_register(src.0)?, "funary_src")?;
-
-            let result = match op {
-                UnaryFloatOp::Neg => ctx
-                    .builder()
-                    .build_float_neg(src_val, "fneg")
-                    .or_llvm_err()?,
-                UnaryFloatOp::Abs => {
-                    // @llvm.fabs.f64 clears the sign bit — correct for -0.0 and
-                    // NaN (the previous negate+select returned NaN with wrong
-                    // sign-handling and broke is_finite(NaN) once fabs routes
-                    // here). (FLOAT-AOT-FNEG-1)
-                    build_round_intrinsic(ctx, "llvm.fabs.f64", "fabs", src_val)?
-                }
-                _ => unary_float::lower(ctx, *op, src_val)?,
-            };
-
-            ctx.set_register(dst.0, result.into());
-            ctx.mark_float_register(dst.0);
-            Ok(())
+            let value = ctx.get_register(src.0)?;
+            unary_float::emit(ctx, *op, *dst, value)
         }
 
         Instruction::Not { dst, src } => {
