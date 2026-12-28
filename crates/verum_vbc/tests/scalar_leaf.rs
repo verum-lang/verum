@@ -105,6 +105,7 @@ struct Row {
     value: Result<i64, Text>,
     steps: u64,
     frames: List<(FunctionId, u32)>,
+    live: usize,
     generations: [(u32, u16); 10],
 }
 
@@ -113,6 +114,22 @@ fn observe(vm: &mut Interpreter, id: FunctionId, arg: Value) -> Row {
         .execute_function_with_args(id, &[arg])
         .map(|v| v.as_i64())
         .map_err(|e| Text::from(format!("{e:?}")));
+    // The caller and leaf each own five slots. A normal return retires
+    // both frames, while an interrupt can expose either or both. Compare
+    // the live prefix in place and the retired suffix at its next reuse.
+    // Reading generations of retired slots directly violates the CBGR API.
+    let slots = &mut vm.state.registers;
+    let live = slots.top();
+    assert!(matches!(live, 0 | 5 | 10));
+    let next = (live < 10).then(|| slots.try_push_frame((10 - live) as u16).unwrap());
+    let generations = std::array::from_fn(|i| slots.get_generation_epoch(i as u32));
+    if let Some(base) = next {
+        slots.pop_frame(base);
+        for (i, &(generation, epoch)) in generations.iter().enumerate().skip(live) {
+            assert!(!slots.validate_ref(i as u32, generation, epoch));
+        }
+    }
+    assert_eq!(slots.top(), live);
     Row {
         value,
         steps: vm.state.global_instruction_count,
@@ -122,7 +139,8 @@ fn observe(vm: &mut Interpreter, id: FunctionId, arg: Value) -> Row {
             .iter()
             .map(|f| (f.function, f.pc))
             .collect(),
-        generations: std::array::from_fn(|i| vm.state.registers.get_generation_epoch(i as u32)),
+        live,
+        generations,
     }
 }
 
