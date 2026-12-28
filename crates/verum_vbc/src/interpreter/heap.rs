@@ -1403,6 +1403,18 @@ impl Heap {
         Some(bits)
     }
 
+    /// Charge one more immediate retirement of the same private, single-field
+    /// result under the exclusive repeated-update loan. The first retirement
+    /// revoked all grants and left its page and vacancy unchanged. Between
+    /// turns no allocation, publication or host call is allowed. Charge one
+    /// turn at a time: an interrupted loop never owes for an unexecuted turn.
+    /// An epoch boundary needs the ordinary allocation path.
+    #[inline]
+    pub(super) fn repeat_private_return(&mut self) -> bool {
+        let bytes = OBJECT_HEADER_SIZE + 8 + std::mem::size_of::<Value>();
+        self.transfer_budget(1, bytes).is_some()
+    }
+
     /// Allocate a variant with an explicit representation marker (T1571).
     /// Numeric type IDs can coincide with legacy synthetic IDs; only the
     /// producer knows whether the allocation has a tag/count prefix.

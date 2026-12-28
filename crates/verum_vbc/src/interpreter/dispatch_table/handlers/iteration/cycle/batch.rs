@@ -285,18 +285,19 @@ pub(super) fn run(
         if !record.store(values.computed) {
             break;
         }
-        let Some(window) = record.project(
+        let Some(()) = record.project(
             &edge.call,
             &batch.projection,
             values.read(batch.payload),
             due,
         ) else {
-            if let Some((completed, previous, old)) = last {
+            if let Some((completed, previous)) = last {
+                let old = record.finish();
                 batch.finish(state, completed, previous, old);
             }
             return batch.materialize(state, edge, values, paid).map(Some);
         };
-        last = Some((i + 1, values, window));
+        last = Some((i + 1, values));
         let (pc, end) = record.position();
         // Only accumulate scalars under the exclusive storage loan. Finish
         // records one sample after the loan ends, even on later deopt.
@@ -321,9 +322,10 @@ pub(super) fn run(
         }
         paid = 0;
     }
-    let Some((completed, values, window)) = last else {
+    let Some((completed, values)) = last else {
         return Ok(None);
     };
+    let window = record.finish();
     batch.finish(state, completed, values, window);
     if !bind_paid {
         let caller = state.call_stack.current().expect("linked caller").function;

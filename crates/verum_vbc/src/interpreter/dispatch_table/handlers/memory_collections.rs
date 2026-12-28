@@ -324,6 +324,9 @@ mod repeated_update {
         version: (u32, u16),
         epoch: u16,
         reads: RepeatedReads,
+        // Never cached in the module or the method plan. Dropping the loan
+        // ends the authority to reuse this particular vacant address.
+        returned: Maybe<(u8, transient::Committed)>,
     }
 
     impl<'a> RepeatedUpdate<'a> {
@@ -361,6 +364,7 @@ mod repeated_update {
                     version,
                     epoch,
                     reads,
+                    returned: None,
                 },
                 inputs,
             ))
@@ -399,7 +403,7 @@ mod repeated_update {
             projection: &transient::RepeatedReturn,
             payload: Value,
             due: u64,
-        ) -> Maybe<transient::Committed> {
+        ) -> Maybe<()> {
             // The *only* inter-store operations. transient_variant visits a vacant
             // slot on an existing page or fails without allocation or relocation.
             // publish_projection writes registers and optionally runs indexed
@@ -415,13 +419,40 @@ mod repeated_update {
                     return_pc: Some(call.resume),
                 });
             }
-            let window = projection.commit(state, payload, due, POLL_MASK)?;
+            // One full admission per uninterrupted return path. This loan
+            // allows only scalar stores, projections and indexed reads.
+            // Neither the plan, its call ABI, the tracing configuration
+            // nor heap ownership can change. Revalidate dynamic operands,
+            // polling and the allocator budget for each executed turn.
+            // Never discard a completed window if the next admission fails.
+            let window = if let Some((slot, window)) = &mut self.returned
+                && *slot == projection.slot()
+                && let Some((_, output)) = &mut window.projection
+                && payload.is_inline_int()
+                && state.heap.current_epoch() == self.epoch
+                && due & !POLL_MASK == state.global_instruction_count & !POLL_MASK
+                && (state.config.max_instructions == 0 || due <= state.config.max_instructions)
+                && state.heap.repeat_private_return()
+            {
+                window.due = due;
+                *output = payload;
+                window
+            } else {
+                // Keep the last completed turn intact if the next one must materialize.
+                let fresh = projection.commit(state, payload, due, POLL_MASK)?;
+                &mut self.returned.insert((projection.slot(), fresh)).1
+            };
             state.set_reg(call.dst, Value::unit());
             // A folded constructor can roll the heap epoch. Finish that
             // turn using fresh checks. store() then declines the next turn.
             let reads = (state.heap.current_epoch() == self.epoch).then_some(&mut self.reads);
-            super::super::extended::publish_projection(state, &window, reads);
-            Some(window)
+            super::super::extended::publish_projection(state, window, reads);
+            Some(())
+        }
+
+        #[inline]
+        pub(in super::super) fn finish(self) -> transient::Committed {
+            self.returned.expect("at least one committed projection").1
         }
     }
 }

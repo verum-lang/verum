@@ -582,6 +582,12 @@ impl RepeatedReturn {
         })
     }
 
+    /// Identifies a linked return *only* within a single uninterrupted
+    /// RepeatedUpdate. No dispatch can replace a plan in this interval.
+    pub(super) fn slot(&self) -> u8 {
+        self.slot
+    }
+
     #[inline]
     pub(super) fn commit(
         &self,

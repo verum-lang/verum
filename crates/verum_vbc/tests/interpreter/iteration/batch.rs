@@ -51,6 +51,17 @@ fn first_turn(s: &mut InterpreterState) -> (Edge, usize) {
 
 #[test]
 fn private_turns_match_physical_inactive_slots_and_cbgr_lifetimes() {
+    compare_three_turns(false);
+}
+
+#[test]
+fn epoch_rollover_finishes_the_return_but_refuses_the_next_private_store() {
+    compare_three_turns(true);
+}
+
+fn compare_three_turns(rollover: bool) {
+    use verum_common::cbgr::{GEN_INITIAL, GEN_MAX};
+
     let execute = |private| {
         let mut vm = fixture(98, Loop::Borrowed);
         let s = &mut vm.state;
@@ -58,8 +69,18 @@ fn private_turns_match_physical_inactive_slots_and_cbgr_lifetimes() {
         let base = s.registers.top() as u32;
         let vacancy = s.registers.get(base, Reg(2));
         assert!(vacancy.is_regular_ptr());
+        if rollover {
+            // Issue MAX-2 and MAX-1, then the ordinary return at MAX must
+            // roll the heap epoch. Only the private path attempts a fourth
+            // turn on the same loan. Ignore all synthetic setup charges.
+            let next = s.heap.next_generation() + 1;
+            assert_eq!(s.heap.transfer_budget(GEN_MAX - 2 - next, 0), Some(next));
+        }
+        let epoch = s.heap.current_epoch();
+        let before = s.heap.stats().clone();
         if private {
-            batch::run(s, &edge, slot, 3, ROUND, false)
+            let requested = if rollover { 4 } else { 3 };
+            batch::run(s, &edge, slot, requested, ROUND, false)
                 .unwrap()
                 .expect("private turns");
         } else {
@@ -69,6 +90,19 @@ fn private_turns_match_physical_inactive_slots_and_cbgr_lifetimes() {
             }
         }
         assert_eq!(s.global_instruction_count, ROUND * 4);
+        assert_eq!(s.heap.stats().total_allocs - before.total_allocs, 3);
+        assert_eq!(s.heap.stats().total_frees - before.total_frees, 3);
+        assert_eq!(
+            s.heap.current_epoch(),
+            epoch.wrapping_add(u16::from(rollover))
+        );
+        let next = s.heap.next_generation();
+        if rollover {
+            assert_eq!(next, GEN_INITIAL);
+        }
+        let record = super::super::memory_collections::direct_record(s, s.get_reg(Reg(0))).unwrap();
+        assert_eq!(record.field(0).unwrap().try_as_i64(), Some(8));
+        assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(6));
         #[cfg(feature = "heap_census")]
         {
             let census = s.heap.census();
@@ -104,12 +138,55 @@ fn private_turns_match_physical_inactive_slots_and_cbgr_lifetimes() {
             std::array::from_fn::<_, 6, _>(|i| s.registers.get_generation_epoch(base + i as u32));
         (
             lifetimes,
-            s.heap.stats().total_allocs,
-            s.heap.stats().total_frees,
-            s.heap.next_generation(),
+            s.heap.stats().total_bytes - before.total_bytes,
+            s.heap.stats().elided_allocs - before.elided_allocs,
+            next,
         )
     };
     assert_eq!(execute(true), execute(false));
+}
+
+#[test]
+fn fuel_refusal_after_one_return_materializes_only_the_unfinished_turn() {
+    let mut vm = fixture(98, Loop::Borrowed);
+    let s = &mut vm.state;
+    let (edge, slot) = first_turn(s);
+    let before = s.heap.stats().clone();
+    // Deliberately over-schedule the private runner to test its own barrier.
+    // After one full return the next SetF is paid, the constructor is not.
+    s.config.max_instructions = 2 * ROUND + 9;
+    let (_, opcode) = batch::run(s, &edge, slot, 3, ROUND, false)
+        .unwrap()
+        .expect("materialized producer");
+    assert_eq!(opcode, Opcode::SetF);
+    assert_eq!(s.global_instruction_count, s.config.max_instructions);
+    assert_eq!(s.heap.stats().total_allocs - before.total_allocs, 1);
+    assert_eq!(s.heap.stats().total_frees - before.total_frees, 1);
+    assert_eq!(s.heap.stats().elided_allocs - before.elided_allocs, 1);
+    assert_eq!(s.call_stack.depth(), 2);
+    let parent = s.call_stack.parent().unwrap();
+    assert_eq!(parent.pc, edge.call.resume);
+    assert_eq!(
+        s.registers.get(parent.reg_base, Reg(1)).try_as_i64(),
+        Some(2)
+    );
+    assert_eq!(s.call_stack.current().unwrap().function, edge.call.target);
+    let start = s
+        .module
+        .get_function(edge.call.target)
+        .unwrap()
+        .bytecode_offset;
+    let mut pc = (start + s.pc()) as usize;
+    assert!(matches!(
+        decode_instruction(&s.module.bytecode, &mut pc).unwrap(),
+        Instruction::MakeVariantTyped { tag: 1, .. }
+    ));
+    for (slot, value) in [(1, 6), (2, 98), (4, 4), (5, 2)] {
+        assert_eq!(s.get_reg(Reg(slot)).try_as_i64(), Some(value));
+    }
+    assert!(!s.get_reg(Reg(3)).is_truthy());
+    let record = super::super::memory_collections::direct_record(s, s.get_reg(Reg(0))).unwrap();
+    assert_eq!(record.field(0).unwrap().try_as_i64(), Some(6));
 }
 
 #[test]

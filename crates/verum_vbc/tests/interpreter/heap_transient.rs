@@ -41,6 +41,47 @@ fn transient_vacancy_preserves_slot_clock_and_page_accounting() {
 }
 
 #[test]
+fn repeated_private_turns_charge_exactly_one_retirement_or_nothing() {
+    let size = 8 + std::mem::size_of::<Value>();
+    let bytes = OBJECT_HEADER_SIZE + size;
+    let mut heap = Heap::new();
+    heap.alloc(TypeId::U64, size).unwrap();
+    let vacancy = heap
+        .transient_variant(1, |_| true)
+        .unwrap()
+        .as_ptr::<ObjectHeader>();
+    let generation = heap.generation;
+    heap.threshold = bytes * 2;
+    for count in 1..=7u64 {
+        assert!(heap.repeat_private_return());
+        assert_eq!(heap.generation, generation + count as u32);
+        assert_eq!(heap.allocated(), bytes);
+        assert_eq!(heap.object_count(), 1);
+        assert_eq!(heap.stats().total_allocs, count + 2);
+        assert_eq!(heap.stats().total_frees, count + 1);
+        assert_eq!(heap.stats().elided_allocs, count + 1);
+        assert_eq!(heap.stats().elided_bytes, bytes as u64 * (count + 1));
+        assert_eq!(heap.stats().total_bytes, bytes as u64 * (count + 2));
+        assert_eq!(heap.stats().peak_bytes, bytes * 2);
+    }
+    let generation = heap.generation;
+    heap.threshold -= 1;
+    assert!(!heap.repeat_private_return());
+    heap.threshold += 1;
+    let total = heap.stats.total_bytes;
+    heap.stats.total_bytes = u64::MAX - bytes as u64 + 1;
+    assert!(!heap.repeat_private_return());
+    heap.stats.total_bytes = total;
+    assert_eq!(heap.generation, generation);
+    assert_eq!(heap.stats().total_allocs, 9);
+    assert_eq!(heap.stats().total_frees, 8);
+    assert_eq!(heap.stats().elided_allocs, 8);
+    let next = heap.alloc_variant(TypeId::MAYBE, 1, 1).unwrap();
+    assert_eq!(next.as_ptr(), vacancy);
+    assert_eq!(next.generation(), generation);
+}
+
+#[test]
 fn rejected_transient_reservations_do_not_touch_the_heap() {
     let mut heap = Heap::new();
     heap.alloc(TypeId::U64, 16).unwrap();
