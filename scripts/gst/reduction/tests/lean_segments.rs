@@ -4,14 +4,15 @@
 //! segment tables and GST's lists remain outside these judgments.
 #![cfg(unix)]
 
+#[path = "support/lean.rs"]
+mod lean;
+use lean::replay;
 use serde::Serialize;
 use serde_json::json;
 use std::{
     env,
-    io::{BufWriter, Write},
     ops::Range,
     path::{Path, PathBuf},
-    process::Command,
 };
 use verum_common::{List, Maybe, Text};
 use verum_gst_reduction::{
@@ -249,70 +250,6 @@ fn opposite(statement: &Term, goal: &Goal) -> Term {
     assert_eq!(*constructor, usize::from(goal.refuted_id.is_none()));
     *constructor = 1 - *constructor;
     changed
-}
-
-#[derive(Serialize)]
-struct Row<'a> {
-    id: Text,
-    profile: &'a str,
-    term: &'a Term,
-    claimed_type: &'a Term,
-}
-
-#[derive(Serialize)]
-struct Battery<'a> {
-    schema_version: u8,
-    certificates: List<Row<'a>>,
-}
-
-fn replay(lean: &Path, label: &str, j: &Judgment, mutations: &[(&str, Term)]) {
-    assert!(!mutations.is_empty());
-    let mut certificates = List::new();
-    let mut expected = List::new();
-    certificates.push(Row {
-        id: label.into(),
-        profile: &j.profile,
-        term: &j.certificate.term,
-        claimed_type: &j.certificate.claimed_type,
-    });
-    expected.push(json!({"id":label,"ok":true}));
-    for (name, changed) in mutations {
-        assert_ne!(changed, &j.statement);
-        let id = format!("{label}/{name}");
-        expected.push(json!({"id":id,"ok":false,"error":"TypeMismatch"}));
-        certificates.push(Row {
-            id: id.into(),
-            profile: &j.profile,
-            term: &j.certificate.term,
-            claimed_type: changed,
-        });
-    }
-    let battery = Battery {
-        schema_version: 1,
-        certificates,
-    };
-    let mut input = tempfile::NamedTempFile::new().unwrap();
-    {
-        let mut writer = BufWriter::new(input.as_file_mut());
-        serde_json::to_writer(&mut writer, &battery).unwrap();
-        writer.flush().unwrap();
-    }
-    let output = Command::new(lean)
-        .arg(input.path())
-        .output()
-        .expect("run VERUM_LEAN_REPLAY");
-    assert!(
-        output.status.success(),
-        "{label}: {} {:?}",
-        output.status,
-        std::str::from_utf8(&output.stderr)
-    );
-    let actual: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        actual,
-        json!({"schema_version":1,"verdicts":expected}),
-        "{label}"
-    );
 }
 
 // Retain only two fingerprints after each pinned local judgment has

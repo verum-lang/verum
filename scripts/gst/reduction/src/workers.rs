@@ -6,7 +6,7 @@ use std::{
     fs::{self, File},
     io::{Read, Write as _},
     os::unix::fs::PermissionsExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tempfile::TempDir;
 use verum_common::{Maybe, Text};
@@ -90,6 +90,10 @@ impl Pair {
     pub fn pin(&self) -> &Pin {
         &self.pin
     }
+
+    pub(super) fn source_worker(&self) -> PathBuf {
+        self.dir.path().join("source")
+    }
 }
 
 #[derive(Deserialize)]
@@ -122,7 +126,7 @@ fn prove_source(pair: &Pair, block: &Block<'_>) -> Result<(SourceReport, SourceO
     let input = serde_json::to_vec(&block.request).map_err(|_| Error::EvidenceMismatch)?;
     let installed = process::effective_limits(WORKER_LIMITS.process).map_err(unavailable)?;
     let reply = process::run_worker_with_limits(
-        &pair.dir.path().join("source"),
+        &pair.source_worker(),
         supervised::REQUIRES_WORKER,
         &input,
         WORKER_LIMITS,

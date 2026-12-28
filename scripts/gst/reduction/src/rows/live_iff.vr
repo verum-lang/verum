@@ -1,0 +1,41 @@
+// The candidate must be present regardless of the observation tag.
+// A missing observation places no condition on the comparison bit.
+public theorem live_iff(
+    B:Type, yes:B, no:B, void:Type, absurd:fn<t:meta Type>(void)->t,
+    clash:fn(Path<B>(no,yes))->void,
+    bits:fn<x:meta B,t:meta Type>(fn(Path<B>(x,yes))->t,fn(Path<B>(x,no))->t)->t,
+    sel:fn(B,B,B)->B,
+    on:fn<x:meta B,y:meta B>()->Path<B>(sel(yes,x,y),x),
+    off:fn<x:meta B,y:meta B>()->Path<B>(sel(no,x,y),y),
+    present:B, seen:B, matched:B
+): (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+    (sel(present,sel(sel(seen,no,yes),yes,matched),no) == yes),
+    (exists h:Path<B>(present,yes). (seen == yes) implies matched == yes))
+proof {
+    have gone: forall x:B. forall y:B. (x == no) implies (sel(x,y,no) == yes) implies void
+        by intro(x,y,h), rewrite(h), rewrite(off(y,no)), exact(clash);
+    have left: forall x:B. forall y:B. (sel(x,y,no) == yes) implies x == yes
+        by intro(x,y,h), exact(bits(x,(x == yes), |e:Path<B>(x,yes)| e,
+            |e:Path<B>(x,no)| absurd((x == yes),gone(x,y,e,h))));
+    have right: forall x:B. forall y:B. (x == yes) implies (sel(x,y,no) == yes) implies y == yes
+        by intro(x,y,h), rewrite(h), rewrite(on(y,no)), intro(e), exact(e);
+    have apply: (seen == yes) implies (sel(sel(seen,no,yes),yes,matched) == yes) implies matched == yes
+        by intro(d), rewrite(d), rewrite(on(no,yes)), rewrite(off(yes,matched)), intro(e), exact(e);
+    have read: (sel(present,sel(sel(seen,no,yes),yes,matched),no) == yes) implies
+        (exists h:Path<B>(present,yes). (seen == yes) implies matched == yes)
+        by intro(h), exact((left(present,sel(sel(seen,no,yes),yes,matched),h),
+            |e:Path<B>(seen,yes)| apply(e,right(present,sel(sel(seen,no,yes),yes,matched),
+                left(present,sel(sel(seen,no,yes),yes,matched),h),h))));
+    have visible: (seen == yes) implies ((seen == yes) implies matched == yes) implies
+        sel(sel(seen,no,yes),yes,matched) == yes
+        by intro(d), rewrite(d), rewrite(on(no,yes)), rewrite(off(yes,matched)), intro(f),
+            exact(f(@builtin_refl(yes)));
+    have absent: (seen == no) implies sel(sel(seen,no,yes),yes,matched) == yes
+        by intro(d), rewrite(d), rewrite(off(no,yes)), exact(on(yes,matched));
+    have make: (exists h:Path<B>(present,yes). (seen == yes) implies matched == yes) implies
+        sel(present,sel(sel(seen,no,yes),yes,matched),no) == yes
+        by intro(w), rewrite(w.0), rewrite(on(sel(sel(seen,no,yes),yes,matched),no)),
+            exact(bits(seen,(sel(sel(seen,no,yes),yes,matched) == yes),
+                |d:Path<B>(seen,yes)| visible(d,w.1),absent));
+    exact((read,make));
+}

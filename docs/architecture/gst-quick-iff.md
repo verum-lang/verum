@@ -474,10 +474,29 @@ preserves falsity. It can therefore use a marker set to `no` without
 assuming anything about the actual inactive marker. Exhaustiveness of
 the bits then yields `post(j,k) = yes` at that same position.
 
-These implications leave open the interpretation of concrete table
-reads and the identification of the generated check with Lean's
-`quick e`. In particular, a host Boolean outcome supplies none of the
-table links or proofs of the postconditions.
+## From a finite certificate to a logical row
+
+[`Plan::replay_rows`](../../scripts/gst/reduction/src/rows.rs) reconstructs
+each segment's expected type from the event and checks the original
+finite proof at that type. It then instantiates the row rules with those
+table reads. [`live_iff`](../../scripts/gst/reduction/src/rows/live_iff.vr)
+links the computed survival bit to presence and conditional comparison.
+A successful segment yields `∀ k : Owner, Row(k)`. A verified false
+instance yields `Row(k) → Void` at the same local index. The latter
+requires a positive proof of the false bit. A failed check or a size
+limit cannot supply it.
+
+The [row replay](../../scripts/gst/reduction/tests/rows.rs) checks six
+universal proofs and three local refutations across three events. The
+failure at local position 21 in the second block has global position
+117. Position 64 in the last block of the extra-ID event has global
+position 256. Substituting the preceding position or changing the
+comparison must fail. The field projection remains present even when
+the decision is absent.
+
+The propositions concern the reconstructed tables. The correspondence
+between those tables and the input lists, and the identification of
+the generated check with Lean's `quick e`, remain open.
 
 ## One term over all segment carriers
 
@@ -583,6 +602,8 @@ manifest=scripts/gst/reduction/Cargo.toml
 cargo test --locked --manifest-path "$manifest" --test gst_reduction -- --test-threads=1
 cargo test --locked --manifest-path "$manifest" --test lean_segments \
   -- --ignored --test-threads=1 --nocapture
+cargo test --locked --manifest-path "$manifest" --test rows \
+  -- --include-ignored --test-threads=1
 ```
 
 The [segment replay](../../scripts/gst/reduction/tests/lean_segments.rs)
@@ -657,9 +678,9 @@ changes the manifest digest and hence the nominal sum type.
 3. Discharge the premises of `covered_iff` for the actual union of keys,
    including unknown IDs and the sentinel. Prove preservation of all inputs
    by interning, retained-ID ordering, merging and segment partitioning.
-4. Supply the local links of `failed_event` and `post_iff` for generated
-   table reads. Connect finite certificates to both rules. Prove that
-   decoding, projection columns,
+4. Take the checked local rows back to the original input lists and
+   discharge the remaining event premises of `failed_event` and `post_iff`.
+   Prove that decoding, projection columns,
    padding for full outputs, local indices, segment boundaries and the
    final receipt preserve the exact event. A checked finite instance alone
    gives no generic correctness theorem for the Rust producer.

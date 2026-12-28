@@ -7,11 +7,13 @@ mod compose;
 mod encode;
 mod judgment;
 mod reference;
+mod rows;
 mod wire;
 mod workers;
 
 pub use case::{Case, MAX_CASE_BYTES};
 pub use compose::Composition;
+pub use rows::RowEvidence;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use verum_common::{List, Maybe, Text};

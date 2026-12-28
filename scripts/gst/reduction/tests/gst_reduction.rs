@@ -3,43 +3,20 @@
 #![cfg(unix)]
 
 use serde_json::json;
-use std::{env, path::PathBuf};
-use verum_common::{List, Text};
+#[path = "support/fixture.rs"]
+mod fixture;
+use fixture::{config, pair, reject_native, wide_inputs};
+use verum_common::List;
 use verum_gst_reduction::Case;
 use verum_gst_reduction::{
     Candidate, Checked, Error, Event, MAX_ATOMS, MAX_CASE_BYTES, MAX_COMPARISONS, MAX_SEGMENTS,
-    MAX_SLOTS, Manifest, Pair, Pin, Verdict,
+    MAX_SLOTS, Manifest, Pair, Verdict,
 };
 use verum_proof::{
-    admission::{self, Judgment, ReplayOutcome},
-    process,
+    admission::{self, ReplayOutcome},
     proof_checker::{DataField, Term},
 };
 use verum_source_proof::{WORKER_LIMITS, finite, sha256};
-
-fn wide_inputs() -> [List<u8>; 3] {
-    // GST f149e5ee, tests/test_partial_event.py, applied to the last case
-    // in examples/partial-event/fixture.json. Preserve the reversed input.
-    let mut names: List<_> = (0..256).map(|i| format!("owner-{i}")).collect();
-    let candidates: List<_> = names
-        .iter()
-        .map(|name| json!({"id":name,"output":["v"]}))
-        .collect();
-    names.as_mut_slice().reverse();
-    let raw = |names: &List<_>| {
-        serde_json::to_vec(&json!({
-            "id":"coordinate", "history":"h", "source":"s", "field":"entry.name",
-            "projection":[0],"candidates":candidates,"observation":["v"],
-            "retained":names,"decision":null
-        }))
-        .unwrap()
-    };
-    let bytes = raw(&names);
-    names.retain(|id| id != "owner-117");
-    let missing = raw(&names);
-    names.push("unknown".into());
-    [bytes.into(), missing.into(), raw(&names).into()]
-}
 
 #[test]
 fn gst_wide_same_value_does_not_erase_owners() {
@@ -110,14 +87,6 @@ fn gst_wide_same_value_does_not_erase_owners() {
             .verdict(),
         extra.verdict()
     );
-}
-
-fn reject_native(judgment: &Judgment, code: &str) {
-    let bytes = serde_json::to_vec(judgment).unwrap();
-    let report = process::replay(&config().1, &bytes);
-    assert_eq!(report.outcome, ReplayOutcome::Rejected, "{report:?}");
-    assert_eq!(report.diagnostic.unwrap().code, code);
-    assert!(report.worker.unwrap().installed.is_some());
 }
 
 #[test]
@@ -433,24 +402,6 @@ fn malformed_raw_cases_do_not_become_mathematical_refutations() {
             Err(Error::InvalidCase)
         ));
     }
-}
-
-fn config() -> (PathBuf, PathBuf, Pin) {
-    let path = |key| PathBuf::from(env::var_os(key).expect(key));
-    let hash = |key| Text::from(env::var(key).expect(key));
-    (
-        path("VERUM_SOURCE_REPLAY"),
-        path("VERUM_NATIVE_WORKER"),
-        Pin {
-            source_sha256: hash("VERUM_SOURCE_SHA256"),
-            native_sha256: hash("VERUM_NATIVE_SHA256"),
-        },
-    )
-}
-
-fn pair() -> Pair {
-    let (source, native, pin) = config();
-    Pair::open(&source, &native, pin).expect("independently pinned verifier pair")
 }
 
 fn owners(count: u64) -> Event {

@@ -3,7 +3,8 @@
 The standalone Unix crate checks one event against the definitions in
 GST `f149e5ee`, `examples/partial-event/PartialEvent.lean` and
 `Exact.lean`. It uses `verum-source-finite/1` and the intensional
-`verum-native/1` checker. It does not modify either verifier.
+`verum-native/1` checker. Logical row replay also uses closed
+`verum-source-pi-id/1` proofs. It does not modify either verifier.
 
 ## Reproduce the wide case
 
@@ -158,6 +159,98 @@ that the same predicate equals false at an in-range owner. Both kinds of
 evidence pass an independent native process. `Plan::request` exposes the
 source, and `Plan::evidence` exposes the report, judgment or counterexample
 and actual worker ceilings for a single segment.
+
+## From a finite certificate to logical rows
+
+[`Plan::replay_rows`](src/rows.rs) adds a separate native judgment for
+each segment of an existing manifest. The library caller supplies the
+pinned pair, the manifest, a byte limit for each additional judgment
+and an observer. The ordinary `review`, `replay` and `compose` commands
+keep their existing contracts.
+
+Write `S(k)` for a pair of proofs at local owner `k`. The first proves
+presence. The second proves projection agreement under the assumption
+that an observation exists. `Row(k)` is the following proposition over
+the five actual table reads. The observation, decision and field tags
+come from the event.
+
+```text
+S(k)   = (present(k) = true) ∧ (observed = true → matched(k) = true)
+Row(k) = ((kept(k) = true) ↔ S(k)) ∧
+         (decided = true →
+           observed = true ∧ field_only = false ∧
+           (required(k) = true → S(k)) ∧
+           (S(k) → full(k) = true))
+```
+
+The [rule loader](src/rows/proofs.rs) reads the closed
+[`live_iff`](src/rows/live_iff.vr),
+[`true_row`](../../../crates/verum_source_proof/tests/gst_merged/true_row.vr)
+and [`false_row`](../../../crates/verum_source_proof/tests/gst_merged/false_row.vr)
+sources embedded at build time. It checks the declaration, source hash,
+empty imports and pinned full type for each rule and admits each proof
+in the native process. `live_iff` proves that the computed survival bit
+equals true precisely when `S(k)` holds. It handles an absent observation
+without requiring a successful comparison.
+
+The [application](src/rows/terms.rs) supplies the finite Boolean carrier,
+case eliminator and selector equations. It embeds the original proof
+unchanged at its original type. A universal certificate yields
+`∀ k : Owner, Row(k)`. An admitted false instance at `k` yields
+`Row(k) → Void`. The latter is a proof of a local refutation. A rejected
+universal certificate alone cannot discharge that premise.
+
+The observer receives the original segment and finite judgment, the new
+judgment and its native report after the new proof passes. Observing a
+prefix never licenses a verdict. Only a complete replay returns
+`Checked`. A caller may tighten the per-judgment byte limit. Passing
+`verum_proof::admission::MAX_BYTES` uses the standard ceiling. Exceeding
+the smaller of the two limits returns `Error::Exhausted("row_bytes")`.
+The independent node, depth and process limits remain in force.
+
+This establishes the row logic over the reconstructed tables. The
+[general event theorem](../../../docs/architecture/gst-quick-iff.md)
+also needs proofs that those reads represent the original retained IDs,
+candidates, projection, full comparison and global anchor. The Rust
+reconstruction checks the encoding and intervals. The new terms do not
+prove the intern table, sorting, merge, partition or correspondence to
+Lean for arbitrary events.
+
+The [row tests](tests/rows.rs) check all nine logical statements for
+the three wide cases above. Each statement retains the field restriction
+even though these events supply no decision. Each control inverts
+the required projection match in both directions of exactness. The
+three local refutations also move the witness to a neighbouring owner.
+The opt-in Lean replay regenerates the terms and checks both the original
+and changed claims. From the same shell, using the
+[independent checker](../../../verification/external/lean/README.md),
+run
+
+```sh
+cargo test --locked --manifest-path "$manifest" --test rows -- --test-threads=1
+export VERUM_LEAN_REPLAY="$PWD/verification/external/lean/.lake/build/bin/verum_replay_checker"
+cargo test --locked --manifest-path "$manifest" --test rows -- --ignored --test-threads=1
+```
+
+To save the native evidence, run the ordinary test with an empty
+directory whose path is absolute.
+
+```sh
+rows="$(mktemp -d)"
+VERUM_GST_ROW_EXPORT="$rows" cargo test --locked --manifest-path "$manifest" --test rows -- --test-threads=1
+```
+
+The [test exporter](tests/support/export.rs) writes one
+`verum-gst-row-pairs/1` file per case and segment. Each file records
+the exact case in `input_json`, the manifest, the segment, the original
+finite certificate in `finite`, the derived judgment in `original` and
+its native report. The `substitutions` array pairs each altered judgment
+with the corresponding rejection. Its proof term stays fixed while the
+statement and claimed type both change. The exporter writes
+`index.json` last, after replaying all three manifests, with the SHA-256
+of each of the nine files. An incomplete directory cannot serve as a
+review bundle. The index checks file integrity only. Acceptance still
+requires replay against the original case and independently pinned workers.
 
 ## One closed statement for the whole event
 
