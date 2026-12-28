@@ -6187,7 +6187,10 @@ fn dispatch_primitive_method(
         // Conversions and bit projections below produce their entire
         // result from v. Never carry a watch through dynamic forwarding.
         let projected = |state: &mut InterpreterState, value: Value| {
-            if let Some(watch) = scalar.as_ref().and_then(|s| s.watch) {
+            if let Some(plain) = &scalar
+                && let Some(watch) = plain.watch
+            {
+                crate::interpreter::transient::confirm_integer_projection(state, watch, plain.pc);
                 crate::interpreter::transient::selected_numeric(state, watch);
             }
             unary(state, value)

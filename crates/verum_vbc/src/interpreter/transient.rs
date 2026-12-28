@@ -120,6 +120,7 @@ struct Window {
     condition: Reg,
     projection: Maybe<Reg>,
     edge: Maybe<ProjectionEdge>,
+    numeric: Maybe<consumer::numeric::Prefix>,
     producer_slots: u16,
     caller_slots: u16,
 }
@@ -135,6 +136,7 @@ pub(super) struct Candidate {
 
 #[derive(Clone, Copy)]
 struct Ticket {
+    proof: u8,
     bits: u64,
     generation: u32,
     epoch: u16,
@@ -420,6 +422,7 @@ pub(super) fn produced(state: &mut InterpreterState, object: &Object, candidate:
         return;
     };
     state.transient.pending = Some(Ticket {
+        proof: slot,
         bits: state.get_reg(site.dst).to_bits(),
         generation: object.generation(),
         epoch: object.epoch(),
@@ -486,6 +489,7 @@ impl RepeatedReturn {
         if w.producer_slots != width
             || w.caller_slots != parent.reg_count
             || w.projection.is_none()
+            || w.numeric.is_some()
             || !parent.parameter_convention_checked
             || parent.operand_end != u32::MAX
             || call.dst.0 >= parent.reg_count
@@ -568,6 +572,9 @@ impl Candidate {
             (Some(value), Some(dst)) if value.is_inline_int() => Some((dst, value)),
             _ => return None,
         };
+        if let Some(prefix) = &w.numeric {
+            prefix.check(state, self.base, self.due, poll_mask)?;
+        }
         let bits = state.heap.transient_variant(site.arity, |addr| {
             !state.cbgr_mutable_ptrs.contains(&addr)
                 && !state.cbgr_allocations.contains(
@@ -635,6 +642,29 @@ pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, ari
         return;
     }
     release(state, t, value);
+}
+
+/// A plain integer projection just selected by the actual interpreter.
+/// Only the operand contract is reusable. The receiver and the entire
+/// prefix that computes it must be checked anew before every early return.
+pub(super) fn confirm_integer_projection(state: &mut InterpreterState, watch: &Watch, pc: u32) {
+    if !verified_entry(state, watch.ticket.caller) {
+        return;
+    }
+    let Some(frame) = state.call_stack.current() else {
+        return;
+    };
+    let Some((site, Some(plan))) = state.transient.cache.facts.get_index_mut(watch.ticket.proof.into()) else {
+        return;
+    };
+    if site.caller == frame.function
+        && site.result == watch.ticket.result
+        && watch.ticket.base == frame.reg_base
+        && frame.operand_end == u32::MAX
+        && let Some(prefix) = plan.window.as_mut().and_then(|w| w.numeric.as_mut())
+    {
+        prefix.confirm(pc, frame.pc);
+    }
 }
 
 /// This hook runs only on the raw numeric receiver path with no arguments,
@@ -845,7 +875,8 @@ fn prove(module: &VbcModule, site: Site) -> Maybe<Plan> {
                     absent_handler: usage.absent_handler,
                     // The folded suffix can reproduce exactly one projection.
                     // Keep the real owner for every instruction in a longer chain.
-                    window: window.filter(|_| usage.foldable).map(|w| Window {
+                    window: window.filter(|_| usage.foldable || usage.numeric.is_some()).map(|w| Window {
+                        numeric: usage.numeric,
                         condition: usage.condition,
                         projection: usage.projection,
                         ..w

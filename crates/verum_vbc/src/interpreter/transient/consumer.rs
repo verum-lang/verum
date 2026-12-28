@@ -14,6 +14,7 @@ use verum_common::{List, Maybe};
 pub(super) mod appends;
 pub(super) mod byte_views;
 pub(super) mod lists;
+pub(super) mod numeric;
 pub(super) mod record_calls;
 pub(in crate::interpreter) mod record_readers;
 
@@ -773,6 +774,7 @@ pub(super) struct Consumption {
     pub end: u32,
     pub reads: u64,
     pub foldable: bool,
+    pub numeric: Maybe<numeric::Prefix>,
     pub condition: Reg,
     pub projection: Maybe<Reg>,
     pub direct_operands: super::DirectOperands,
@@ -984,9 +986,19 @@ pub(super) fn last_use(
         methods.deferred = true;
     }
     methods.check_receiver = matches!(history, ReceiverHistory::CheckFrame);
+    // This proof is additional to the full suffix walk. A miss still needs
+    // the original guard and a real allocation, even on a warmed method.
+    let numeric = if ordinary.is_some() && !methods.deferred && last == start {
+        projection.and_then(|out| {
+            numeric::Prefix::prove(module, &body, pc, reg, dst, out, methods)
+        })
+    } else {
+        None
+    };
     Some(Consumption {
         end: pc.try_into().ok()?,
         reads: reads + (last - start) as u64,
+        numeric,
         foldable: !methods.deferred
             && last == start
             && methods.last().is_none()

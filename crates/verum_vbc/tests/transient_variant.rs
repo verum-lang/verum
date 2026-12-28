@@ -21,6 +21,8 @@ const INT: TypeRef = TypeRef::Concrete(TypeId::INT);
 
 #[path = "transient_variant/empty_arm.rs"]
 mod empty_arm;
+#[path = "transient_variant/numeric.rs"]
+mod numeric;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Path {
