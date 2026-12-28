@@ -43,12 +43,19 @@ fn qualification_prefix<'a>(owner: &'a str, name: &str) -> (&'a str, &'static st
 /// Join an owner and a descriptor name, preserving the longest shared suffix.
 /// A descriptor may already be promoted fully or relative to its module.
 pub fn qualify_module_name(module_name: &str, name: &str) -> Text {
+    let mut result = Text::new();
+    qualify_module_name_into(module_name, name, &mut result);
+    result
+}
+
+/// Write the canonical name into reusable scratch, replacing the previous key.
+pub fn qualify_module_name_into(module_name: &str, name: &str, result: &mut Text) {
     let (prefix, separator) = qualification_prefix(module_name, name);
-    let mut result = Text::with_capacity(prefix.len() + separator.len() + name.len());
+    result.clear();
+    result.reserve_exact(prefix.len() + separator.len() + name.len());
     result.push_str(prefix);
     result.push_str(separator);
     result.push_str(name);
-    result
 }
 
 /// Compare the exact output of [`qualify_module_name`] without allocating it.

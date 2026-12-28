@@ -4,12 +4,7 @@ use crate::{
     ty::{GenericParam, GenericParamKind},
     visitor::{Visitor, walk_type},
 };
-use std::{
-    borrow::{Borrow, Cow},
-    hash::Hash,
-    ops::Deref,
-    sync::OnceLock,
-};
+use std::{borrow::Borrow, hash::Hash, ops::Deref, sync::OnceLock};
 use verum_common::{List, Map, OrderedMap, Set, Text};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -34,6 +29,7 @@ impl Position {
 struct Shape<const PATHS: bool = true> {
     pure: bool,
     paths: Set<(Text, Position)>,
+    scratch: List<Text>,
     position: Position,
     depth: usize,
     nodes: usize,
@@ -115,7 +111,7 @@ impl<const PATHS: bool> Visitor for Shape<PATHS> {
             }
             TypeKind::Path(_) if !PATHS => {}
             TypeKind::Path(path) => {
-                let mut name = Text::new();
+                let mut name = self.scratch.pop().unwrap_or_default();
                 path.write_source(|part| name.push_str(part));
                 self.paths.insert((name, position));
             }
@@ -149,29 +145,36 @@ impl<const PATHS: bool> Shape<PATHS> {
 
     fn boundary(function: &FunctionDecl) -> Self {
         let mut shape = Self::default();
+        shape.visit_boundary(function);
+        shape
+    }
+
+    fn visit_boundary(&mut self, function: &FunctionDecl) {
         if let Some(result) = &function.return_type {
-            shape.visit_type(result);
+            self.visit_type(result);
         }
-        shape.position = Position::Receives;
+        self.position = Position::Receives;
         for parameter in &function.params {
             match &parameter.kind {
-                FunctionParamKind::Regular { ty, .. } => shape.visit_type(ty),
+                FunctionParamKind::Regular { ty, .. } => self.visit_type(ty),
                 _ if !PATHS => {}
-                FunctionParamKind::SelfRefMut
-                | FunctionParamKind::SelfRefCheckedMut
-                | FunctionParamKind::SelfRefUnsafeMut
-                | FunctionParamKind::SelfOwnMut => {
-                    shape.paths.insert(("Self".into(), Position::ReadWrite));
-                }
-                _ => {
-                    shape.paths.insert(("Self".into(), Position::Receives));
+                kind => {
+                    let position = match kind {
+                        FunctionParamKind::SelfRefMut
+                        | FunctionParamKind::SelfRefCheckedMut
+                        | FunctionParamKind::SelfRefUnsafeMut
+                        | FunctionParamKind::SelfOwnMut => Position::ReadWrite,
+                        _ => Position::Receives,
+                    };
+                    let mut name = self.scratch.pop().unwrap_or_default();
+                    name.push_str("Self");
+                    self.paths.insert((name, position));
                 }
             }
         }
         if PATHS {
-            shape.remove_parameters(&function.generics);
+            self.remove_parameters(&function.generics);
         }
-        shape
     }
 
     fn stored(declaration: &TypeDecl, position: Position) -> Self {
@@ -229,48 +232,113 @@ pub fn can_supply_nominal_pure_output(function: &FunctionDecl) -> bool {
     !Shape::<true>::boundary(function).paths.is_empty()
 }
 
+enum Edge<Scope, K, S> {
+    Leaf,
+    MissingProvider,
+    Stored(Scope, K, S),
+}
+
+/// This state belongs to one traversal at a time. A catalog can lend the
+/// storage to successive declarations, never the previous visit decisions.
+#[derive(Debug)]
+struct Traversal<Scope, K, S> {
+    boundary: Shape,
+    pending: List<(Scope, S)>,
+    visited: Set<(K, Position)>,
+    scope: Text,
+}
+
+impl<Scope, K: Eq + Hash, S> Traversal<Scope, K, S> {
+    fn new() -> Self {
+        Self {
+            boundary: Shape::default(),
+            pending: List::new(),
+            visited: Set::new(),
+            scope: Text::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        // Hash table iteration / clearing is capacity sensitive. Do not
+        // charge a rare wide declaration to every subsequent small one.
+        if self.visited.capacity() > 128
+            || self.boundary.paths.capacity() > 128
+            || self.pending.capacity() > 128
+            || self.scope.capacity() > 1024
+        {
+            *self = Self::new();
+            return;
+        }
+        self.pending.clear();
+        self.visited.clear();
+        self.scope.clear();
+        let Shape { paths, scratch, .. } = &mut self.boundary;
+        for (mut name, _) in paths.drain() {
+            if name.capacity() <= 256 && scratch.len() < 32 {
+                name.clear();
+                scratch.push(name);
+            }
+        }
+        self.boundary = Shape {
+            paths: std::mem::take(paths),
+            scratch: std::mem::take(scratch),
+            ..Shape::default()
+        };
+    }
+}
+
 /// Traverse only data representations. Visiting a nominal once per direction
 /// closes recursive records while keeping callback arguments contravariant.
 fn follows_pure_value<S: Borrow<Shape>, K: Eq + Hash, Scope: AsRef<str>>(
+    traversal: &mut Traversal<Scope, K, S>,
     function: &FunctionDecl,
     owner: &str,
-    mut expand: impl FnMut(&Text, &Text, Position) -> Option<(Scope, K, S)>,
+    mut expand: impl FnMut(&Text, &Text, Position) -> Edge<Scope, K, S>,
     require_resolved: bool,
 ) -> bool {
-    let mut pending = List::new();
-    let mut visited = Set::new();
-    let boundary = Shape::boundary(function);
+    traversal.reset();
+    let Traversal {
+        boundary,
+        pending,
+        visited,
+        scope,
+    } = traversal;
+    boundary.visit_boundary(function);
     if boundary.paths.is_empty() {
         return boundary.pure || boundary.exceeded;
     }
-    let mut scope: Text = owner.into();
+    scope.push_str(owner);
     let mut current: Option<S> = None;
     let mut nodes = 0;
     loop {
         // Shape storage can be shared. Visits and the full cost of every
         // expanded shape still belong to this one callable check.
-        let shape = current.as_ref().map_or(&boundary, Borrow::borrow);
+        let shape = current.as_ref().map_or(&*boundary, Borrow::borrow);
         nodes += shape.nodes;
         if shape.pure || shape.exceeded || nodes > 65_536 || visited.len() > 4096 {
             return true;
         }
         for (name, position) in &shape.paths {
             let position = *position;
-            let Some((declaring_scope, key, next)) = expand(&scope, name, position) else {
+            match expand(scope, name, position) {
+                Edge::Stored(declaring_scope, key, next) => {
+                    if visited.insert((key, position)) {
+                        pending.push((declaring_scope, next));
+                    }
+                }
+                Edge::MissingProvider => return true,
                 // Local binders, receiver projections and intrinsic leaves do
                 // not introduce a nominal declaration. An explicitly foreign
                 // carrier still needs its provider when it supplies a value.
-                if require_resolved
-                    && position != Position::Receives
-                    && name.contains(".")
-                    && !name.starts_with("Self.")
+                Edge::Leaf
+                    if require_resolved
+                        && position != Position::Receives
+                        && name.contains(".")
+                        && !name.starts_with("Self.") =>
                 {
                     return true;
                 }
-                continue;
-            };
-            if visited.insert((key, position)) {
-                pending.push((declaring_scope, next));
+                Edge::Leaf => {}
             }
         }
         let Some(next) = pending.pop() else {
@@ -291,15 +359,18 @@ pub fn source_supplies_pure_value<D: Deref<Target = TypeDecl>>(
     mut find: impl FnMut(&str, &str) -> Option<(D, Text)>,
 ) -> bool {
     follows_pure_value(
+        &mut Traversal::new(),
         function,
         scope,
         |scope, name, position| {
-            let (declaration, owner) = find(scope, name)?;
+            let Some((declaration, owner)) = find(scope, name) else {
+                return Edge::Leaf;
+            };
             let key = verum_common::qualified_name::qualify_module_name(
                 &owner,
                 declaration.name.as_str(),
             );
-            Some((owner, key, Shape::stored(&declaration, position)))
+            Edge::Stored(owner, key, Shape::stored(&declaration, position))
         },
         true,
     )
@@ -383,17 +454,42 @@ impl<'a> NominalPureOutputs<'a> {
         receiver: Option<&str>,
         protocol: bool,
     ) -> super::Result<()> {
-        self.check_with_receiver(owner, function, || receiver.map(Text::from), protocol)
+        self.checks().check_with_receiver(
+            owner,
+            function,
+            || receiver.map(|name| ("", name)),
+            protocol,
+        )
     }
 
+    /// Borrow this exact catalog for a sequence of independent checks.
+    /// Dropping the session releases scratch and permits catalog edits.
+    pub fn checks(&self) -> NominalChecks<'_> {
+        NominalChecks {
+            catalog: self,
+            traversal: Traversal::new(),
+            qualified: Text::new(),
+        }
+    }
+}
+
+/// Per-pass verifier. The immutable catalog owns all pending shapes and keys.
+#[derive(Debug)]
+pub struct NominalChecks<'a> {
+    catalog: &'a NominalPureOutputs<'a>,
+    traversal: Traversal<&'a str, &'a Text, &'a Shape>,
+    qualified: Text,
+}
+
+impl NominalChecks<'_> {
     /// Resolve the receiver only when following an actual `Self` path.
-    /// A decoded descriptor can supply its qualified key directly, without
-    /// constructing a temporary name for every method in the module.
-    pub fn check_with_receiver(
-        &self,
+    /// The callback lends (declaring module, descriptor name). A caller
+    /// with an already qualified key can pass the anonymous root.
+    pub fn check_with_receiver<'r>(
+        &mut self,
         owner: &str,
         function: &FunctionDecl,
-        receiver: impl Fn() -> Option<Text>,
+        receiver: impl Fn() -> Option<(&'r str, &'r str)>,
         protocol: bool,
     ) -> super::Result<()> {
         use super::{PureWriteEvidence, pure_write_evidence};
@@ -402,27 +498,43 @@ impl<'a> NominalPureOutputs<'a> {
                 return Ok(());
             }
         }
-        let unresolved = Shape {
-            exceeded: true,
-            ..Shape::default()
-        };
+        let catalog = self.catalog;
+        let qualified = &mut self.qualified;
+        if qualified.capacity() > 1024 {
+            *qualified = Text::new();
+        }
         let required = follows_pure_value(
+            &mut self.traversal,
             function,
             owner,
             |scope, name, position| {
-                let binding = self.bindings.get(scope).and_then(|names| names.get(name));
+                let binding = catalog
+                    .bindings
+                    .get(scope)
+                    .and_then(|names| names.get(name));
                 let key = match (name.as_str(), binding) {
-                    ("Self", _) => Cow::Owned(receiver()?),
-                    (_, Some(Some(qualified))) => Cow::Borrowed(qualified),
-                    (_, Some(None)) => return None,
-                    _ if name.contains(".") => Cow::Borrowed(name),
-                    _ => Cow::Owned(verum_common::qualified_name::qualify_module_name(
-                        scope, name,
-                    )),
+                    ("Self", _) => {
+                        let Some((owner, name)) = receiver() else {
+                            return Edge::Leaf;
+                        };
+                        verum_common::qualified_name::qualify_module_name_into(
+                            owner, name, qualified,
+                        );
+                        &*qualified
+                    }
+                    (_, Some(Some(key))) => key,
+                    (_, Some(None)) => return Edge::Leaf,
+                    _ if name.contains(".") => name,
+                    _ => {
+                        verum_common::qualified_name::qualify_module_name_into(
+                            scope, name, qualified,
+                        );
+                        &*qualified
+                    }
                 };
                 // Borrow only immutable catalog keys. Lookups still use the
                 // current scope, receiver and direction for every edge.
-                if let Some((key, storage)) = self.archived_storage.get_key_value(&key) {
+                if let Some((key, storage)) = catalog.archived_storage.get_key_value(key) {
                     let shape = storage.shape(position, |(fields, parameters, complete)| {
                         let mut shape = Shape {
                             position,
@@ -437,26 +549,25 @@ impl<'a> NominalPureOutputs<'a> {
                         }
                         shape
                     });
-                    return Some((declaring_scope(key), Cow::Borrowed(key), shape));
+                    return Edge::Stored(declaring_scope(key), key, shape);
                 }
-                let (key, declaration) = match self.declarations.get_key_value(&key) {
+                let (key, declaration) = match catalog.declarations.get_key_value(key) {
                     Some(row) => row,
-                    None if self.complete_catalog
+                    None if catalog.complete_catalog
                         && position != Position::Receives
                         && binding.is_some()
                         && key
                             .rsplit_once('.')
                             .is_some_and(|(module, _)| module != scope) =>
                     {
-                        // An exceeded shape has no further paths to resolve.
-                        return Some(("", Cow::Owned(key.into_owned()), &unresolved));
+                        return Edge::MissingProvider;
                     }
-                    None => return None,
+                    None => return Edge::Leaf,
                 };
                 let shape = declaration.shape(position, |ty| Shape::stored(ty, position));
-                Some((declaring_scope(key), Cow::Borrowed(key), shape))
+                Edge::Stored(declaring_scope(key), key, shape)
             },
-            self.complete_catalog,
+            catalog.complete_catalog,
         );
         if required {
             return Err(format!(

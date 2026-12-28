@@ -11,7 +11,7 @@ pub use semantic_identity::semantically_equal_signatures;
 mod scoped_borrows;
 pub use scoped_borrows::{ScopedBorrowOperands, scoped_borrow_operands, scoped_borrow_positions};
 mod nominal_pure_outputs;
-pub use nominal_pure_outputs::{NominalPureOutputs, can_supply_nominal_pure_output, source_supplies_pure_value};
+pub use nominal_pure_outputs::{NominalChecks, NominalPureOutputs, can_supply_nominal_pure_output, source_supplies_pure_value};
 mod pure_writes;
 pub use pure_writes::{PureWriteEvidence, check_pure_write_evidence, needs_pure_write_evidence, pure_write_evidence, set_pure_write_evidence};
 mod callable_results;

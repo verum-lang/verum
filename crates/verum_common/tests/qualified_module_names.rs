@@ -1,4 +1,6 @@
-use verum_common::qualified_name::{is_qualified_module_name, qualify_module_name};
+use verum_common::qualified_name::{
+    is_qualified_module_name, qualify_module_name, qualify_module_name_into,
+};
 use verum_common::{List, Text};
 
 #[test]
@@ -105,10 +107,15 @@ fn qualification_and_comparison_match_segment_join() {
             }
         }
     }
+    let mut scratch = Text::with_capacity(96);
+    let capacity = scratch.capacity();
     for owner in &paths {
         for name in &paths {
             let expected = segment_join(owner, name);
             assert_eq!(qualify_module_name(owner, name), expected);
+            qualify_module_name_into(owner, name, &mut scratch);
+            assert_eq!(scratch, expected);
+            assert_eq!(scratch.capacity(), capacity);
             let plain = format!("{owner}.{name}");
             for candidate in [expected.as_str(), owner.as_str(), name.as_str(), &plain, ""] {
                 assert_eq!(

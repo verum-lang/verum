@@ -1240,6 +1240,7 @@ fn nominal_shapes_preserve_direction_scope_and_receiver_on_reuse() {
     let mut receiver = function();
     receiver.return_type = Some(path("Self"));
     catalog
+        .checks()
         .check_with_receiver("scalar", &output, || panic!("no Self path"), false)
         .unwrap();
     // Self can first occur inside a stored representation. Reusing its
@@ -1248,6 +1249,7 @@ fn nominal_shapes_preserve_direction_scope_and_receiver_on_reuse() {
     catalog.add("client.Indirect".into(), &indirect);
     let mut wrapped = function();
     wrapped.return_type = Some(path("Indirect"));
+    let mut checks = catalog.checks();
     for _ in 0..2 {
         catalog.check("client", &input, None, false).unwrap();
         assert!(catalog.check("client", &output, None, false).is_err());
@@ -1258,8 +1260,8 @@ fn nominal_shapes_preserve_direction_scope_and_receiver_on_reuse() {
         assert!(catalog.check("client", &receiver, Some("lib.Carrier"), false).is_err());
         for (target, accepted) in [("other.Carrier", true), ("lib.Carrier", false)] {
             assert_eq!(
-                catalog
-                    .check_with_receiver("client", &wrapped, || Some(target.into()), false)
+                checks
+                    .check_with_receiver("client", &wrapped, || Some(("", target)), false)
                     .is_ok(),
                 accepted
             );
@@ -1285,5 +1287,101 @@ fn archived_nominal_cycles_recheck_replaced_and_incomplete_storage() {
         for _ in 0..2 {
             assert_eq!(catalog.check("lib", &output, None, false).is_ok(), complete);
         }
+    }
+}
+
+#[test]
+fn nominal_session_restarts_traversal_after_rejection_and_wide_signatures() {
+    use verum_ast::source_signature::NominalPureOutputs;
+    let path = |name: &str| Type::new(TypeKind::Path(Path::single(ident(name))), Span::dummy());
+    let bindings = Default::default();
+    let mut catalog = NominalPureOutputs::new(&bindings, true);
+    // Both branches fail. Whichever is visited first leaves another pending.
+    for name in ["lib.Left", "lib.Right"] {
+        catalog.add_archived_storage(name.into(), List::new(), List::new(), false);
+    }
+    let mut bad = function();
+    bad.return_type = Some(path("Left"));
+    bad.params.push(parameter(path("Right")));
+    let mut good = function();
+    good.return_type = Some(path("Local"));
+    let mut wide = function();
+    for i in 0..256 {
+        wide.params.push(parameter(path(&format!("T{i}"))));
+    }
+    let mut deep = function();
+    let mut nested = path("Local");
+    for _ in 0..128 {
+        nested = Type::new(
+            TypeKind::Reference {
+                mutable: false,
+                inner: Heap::new(nested),
+            },
+            Span::dummy(),
+        );
+    }
+    deep.return_type = Some(nested);
+    let empty = function();
+    let mut checks = catalog.checks();
+    for _ in 0..2 {
+        for (f, accepted) in [
+            (&bad, false),
+            (&bad, false),
+            (&good, true),
+            (&deep, false),
+            (&good, true),
+            (&wide, true),
+            (&bad, false),
+            (&empty, true),
+        ] {
+            assert_eq!(
+                checks.check_with_receiver("lib", f, || None, false).is_ok(),
+                accepted
+            );
+        }
+    }
+}
+
+#[test]
+fn nominal_session_requalifies_self_and_missing_foreign_providers() {
+    use verum_ast::source_signature::NominalPureOutputs;
+    use verum_common::{OrderedMap, Text};
+    let mut bindings = OrderedMap::new();
+    let mut scope = OrderedMap::new();
+    scope.insert(Text::from("Leaf"), Some(Text::from("foreign.Leaf")));
+    bindings.insert(Text::from("client"), scope);
+    let mut catalog = NominalPureOutputs::new(&bindings, true);
+    catalog.add_archived_storage("a.lib.Node".into(), List::new(), List::new(), false);
+    catalog.add_archived_storage("b.lib.Node".into(), List::new(), List::new(), true);
+    let mut checks = catalog.checks();
+    let mut f = function();
+    f.return_type = Some(Type::new(
+        TypeKind::Path(Path::single(ident("Self"))),
+        Span::dummy(),
+    ));
+    for (owner, name, accepted) in [
+        ("a.lib", "lib.Node", false),
+        ("b.lib", "Node", true),
+        ("a.lib", "a.lib.Node", false),
+        ("b.lib", "lib.Node", true),
+    ] {
+        assert_eq!(
+            checks
+                .check_with_receiver("client", &f, || Some((owner, name)), false)
+                .is_ok(),
+            accepted
+        );
+    }
+    f.return_type = Some(Type::new(
+        TypeKind::Path(Path::single(ident("Leaf"))),
+        Span::dummy(),
+    ));
+    for (owner, accepted) in [("client", false), ("local", true), ("client", false)] {
+        assert_eq!(
+            checks
+                .check_with_receiver(owner, &f, || None, false)
+                .is_ok(),
+            accepted
+        );
     }
 }

@@ -101,6 +101,7 @@ pub fn validate_module(module: &VbcModule) -> Result<(), Text> {
         }
     }
     let functions = CallableIndex::new(&module.functions)?;
+    let mut checks = pure_outputs.checks();
     for function in &module.functions {
         if function.optimization_hints.is_pure && !function.source_signature.as_ref().is_some_and(|signature|
             signature.is_pure && verum_ast::source_signature::pure_write_evidence(signature)
@@ -121,9 +122,9 @@ pub fn validate_module(module: &VbcModule) -> Result<(), Text> {
             let receiver = || {
                 let ty = parent_type?;
                 let owner = crate::module::declaration_origin(&module.name, ty.origin_module, |id| module.strings.get(id)).ok()?;
-                Some(verum_common::qualified_name::qualify_module_name(owner, module.strings.get(ty.name)?))
+                Some((owner, module.strings.get(ty.name)?))
             };
-            pure_outputs.check_with_receiver(declaring_module(module, function)?, signature, receiver, abstract_requirement)?;
+            checks.check_with_receiver(declaring_module(module, function)?, signature, receiver, abstract_requirement)?;
         }
         let Some(identity) = &function.declaration_identity else { continue; };
         let signature = function.source_signature.as_ref()
