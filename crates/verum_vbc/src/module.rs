@@ -3178,13 +3178,12 @@ impl VbcModule {
             bodied: bool,
             parent: Option<TypeId>,
         }
-        let mut owner_index: std::collections::HashMap<
-            String,
-            std::collections::HashMap<String, Vec<Cand>>,
-        > = std::collections::HashMap::new();
+        // Both names are slices of the same immutable string table. Keep
+        // the common single declaration inline, retaining every overload.
+        let mut owner_index = Map::<&str, Map<&str, SmallVec<[Cand; 1]>>>::new();
         // Runtime scalar aliases have one descriptor. Keep methods declared
         // under every scalar spelling only when their carried parent ID agrees.
-        let mut scalar_methods = Map::<u32, List<(Text, u32)>>::new();
+        let mut scalar_methods = Map::<u32, List<(&str, u32)>>::new();
         for (idx, desc) in self.functions.iter().enumerate() {
             if crate::stub_ranges::is_stub_id(desc.id.0) {
                 continue;
@@ -3209,29 +3208,29 @@ impl VbcModule {
             {
                 continue;
             }
+            let bodied = has_body(desc);
             if let Some(id) = TypeId::from_well_known_scalar_name(owner_raw)
                 && desc.parent_type == Some(id)
-                && has_body(desc)
+                && bodied
             {
                 scalar_methods
                     .entry(id.0)
                     .or_default()
-                    .push((Text::from(bare), idx as u32));
+                    .push((bare, idx as u32));
             }
             owner_index
-                .entry(base_of(owner_raw).to_string())
+                .entry(base_of(owner_raw))
                 .or_default()
-                .entry(bare.to_string())
+                .entry(bare)
                 .or_default()
                 .push(Cand {
                     fid: idx as u32,
-                    bodied: has_body(desc),
+                    bodied,
                     parent: desc.parent_type,
                 });
         }
         // ---- Type-name ambiguity census. ----
-        let mut base_count: std::collections::HashMap<&str, u32> =
-            std::collections::HashMap::new();
+        let mut base_count = Map::<&str, u32>::new();
         for td in self.types.iter() {
             if let Some(tname) = self.get_string(td.name)
                 && !tname.is_empty()
@@ -3239,18 +3238,6 @@ impl VbcModule {
                 *base_count.entry(base_of(tname)).or_insert(0) += 1;
             }
         }
-        // Owned snapshot of the census for the post-intern diagnostic
-        // dump (the borrowed `base_count` keys cannot outlive the
-        // `intern_string` mutable borrow below). Built only under
-        // trace.
-        let base_count_dbg: std::collections::HashMap<String, u32> = if trace {
-            base_count
-                .iter()
-                .map(|(k, v)| (k.to_string(), *v))
-                .collect()
-        } else {
-            std::collections::HashMap::new()
-        };
         // Candidate picker for a (tid, owner-base) pair: first bodied
         // parent-matched candidate (table order = deterministic), else
         // — only when the base names exactly one descriptor — the
@@ -3270,10 +3257,8 @@ impl VbcModule {
                 .map(|c| c.fid)
         };
         // (tid, bare-name, rank, fid); rank 0 = the type's own body,
-        // rank 1 = protocol default. Plain vec first so the borrows of
-        // `self.types`/`self.functions` stay immutable while interning
-        // below (intern needs `&mut self`).
-        let mut pending: Vec<(u32, String, u8, u32)> = Vec::new();
+        // rank 1 = protocol default. String offsets do not sort lexically.
+        let mut pending = List::<(u32, &str, u8, u32)>::new();
         for descriptor in self.types.iter() {
             let tid = descriptor.id.0;
             let Some(tname) = self.get_string(descriptor.name) else {
@@ -3283,21 +3268,21 @@ impl VbcModule {
                 continue;
             }
             let tbase = base_of(tname);
-            let t_unique = base_count.get(tbase).copied().unwrap_or(0) == 1;
+            let t_unique = base_count.get(&tbase) == Some(&1);
             // Rank 0 — the type's own method surface under its
             // canonical `<TypeName>.<bare>` spellings.
-            if let Some(bares) = owner_index.get(tbase) {
-                for (bare, cands) in bares.iter() {
+            if let Some(bares) = owner_index.get(&tbase) {
+                for (&bare, cands) in bares.iter() {
                     if let Some(fid) = pick(cands, tid, t_unique) {
-                        pending.push((tid, bare.clone(), 0, fid));
+                        pending.push((tid, bare, 0, fid));
                     }
                 }
             }
             if let Some(id) = descriptor.canonical_scalar_type_id(tname)
                 && let Some(methods) = scalar_methods.get(&id.0)
             {
-                for (bare, fid) in methods {
-                    pending.push((tid, bare.to_string(), 0, *fid));
+                for &(bare, fid) in methods {
+                    pending.push((tid, bare, 0, fid));
                 }
             }
             // Rank 1 — protocol defaults for every protocol this type
@@ -3318,37 +3303,24 @@ impl VbcModule {
                     continue;
                 }
                 let pbase = base_of(pname);
-                let p_unique = base_count.get(pbase).copied().unwrap_or(0) == 1;
-                if let Some(bares) = owner_index.get(pbase) {
-                    for (bare, cands) in bares.iter() {
+                let p_unique = base_count.get(&pbase) == Some(&1);
+                if let Some(bares) = owner_index.get(&pbase) {
+                    for (&bare, cands) in bares.iter() {
                         if is_abstract_operator_method(bare) {
                             continue;
                         }
                         if let Some(fid) = pick(cands, ptd.id.0, p_unique) {
-                            pending.push((tid, bare.clone(), 1, fid));
+                            pending.push((tid, bare, 1, fid));
                         }
                     }
                 }
             }
         }
-        // Sort by (tid, name, rank, fid) so the type's own bodies beat
-        // protocol defaults and intern order is deterministic.
-        pending.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then(a.1.cmp(&b.1))
-                .then(a.2.cmp(&b.2))
-                .then(a.3.cmp(&b.3))
-        });
-        let mut map: std::collections::HashMap<(u32, u32), FunctionId> =
-            std::collections::HashMap::with_capacity(pending.len());
-        for (tid, bare, _rank, raw) in pending {
-            let sid = self.intern_string(&bare);
-            // First insert wins: after the sort that is the lowest
-            // (rank, fid) binding for each (tid, name) — the type's
-            // own body first, protocol default only as gap-fill.
-            map.entry((tid, sid.0)).or_insert(FunctionId(raw));
-        }
-        let count = map.len();
+        // Keep the lowest (rank, fid) for each (tid, name). Exact ties
+        // contain identical bindings. Every spelling keeps its first use.
+        pending.sort_unstable();
+        pending.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        let count = pending.len();
         if trace {
             eprintln!("[protocol-dispatch] resolved {count} (tid,method) bindings");
             // Diagnostic dump: `VERUM_TRACE_PROTOCOL_DISPATCH=<substr>`
@@ -3368,7 +3340,7 @@ impl VbcModule {
                     if !tbase.contains(filter.as_str()) {
                         continue;
                     }
-                    let uniq = base_count_dbg.get(tbase).copied().unwrap_or(0);
+                    let uniq = base_count.get(&tbase).copied().unwrap_or(0);
                     eprintln!(
                         "[protocol-dispatch] type tid={} name='{}' base='{}' base_count={} protocols={}",
                         td.id.0,
@@ -3377,11 +3349,11 @@ impl VbcModule {
                         uniq,
                         td.protocols.len(),
                     );
-                    if let Some(bares) = owner_index.get(tbase) {
-                        let mut sorted: Vec<&String> = bares.keys().collect();
-                        sorted.sort();
-                        for bare in sorted {
-                            for c in bares[bare].iter() {
+                    if let Some(bares) = owner_index.get(&tbase) {
+                        let mut sorted: List<_> = bares.iter().collect();
+                        sorted.sort_unstable_by_key(|(bare, _)| **bare);
+                        for (bare, candidates) in sorted {
+                            for c in candidates {
                                 let fname = self
                                     .functions
                                     .get(c.fid as usize)
@@ -3408,6 +3380,39 @@ impl VbcModule {
                 }
             }
         }
+        drop(owner_index);
+        // Probe the string table once per winning spelling. Only absent
+        // names must cross the borrow boundary. Keep them in first-use
+        // order so append-only interning assigns exactly the same offsets.
+        enum Selector {
+            Existing(StringId),
+            Missing(usize),
+        }
+        let mut map = HashMap::with_capacity(count);
+        let mut selectors = Map::<&str, Selector>::new();
+        let mut missing = List::<(Text, SmallVec<[(u32, FunctionId); 1]>)>::new();
+        for (tid, bare, _, raw) in pending {
+            let selector = selectors.entry(bare).or_insert_with(|| {
+                if let Some(id) = self.strings.lookup(bare) {
+                    Selector::Existing(id)
+                } else {
+                    let slot = missing.len();
+                    missing.push((Text::from(bare), SmallVec::new()));
+                    Selector::Missing(slot)
+                }
+            });
+            match *selector {
+                Selector::Existing(id) => { map.insert((tid, id.0), FunctionId(raw)); }
+                Selector::Missing(slot) => missing[slot].1.push((tid, FunctionId(raw))),
+            }
+        }
+        for (name, methods) in missing {
+            let sid = self.intern_string(name.as_str());
+            for (tid, target) in methods {
+                map.insert((tid, sid.0), target);
+            }
+        }
+        debug_assert_eq!(map.len(), count);
         self.resolved_protocol_dispatch = map;
         self.clone_method_sid = self.strings.lookup("clone").into();
         count
