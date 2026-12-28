@@ -132,6 +132,22 @@ fn nominal_private_type_mounts_keep_their_owner_across_archive_and_sidecar() {
             let result = errors(&metadata, "fn wrong(x: core.api.Carrier<Int>) -> core.beta.Token { x.payload }", eager);
             assert!(!result.is_empty(), "private mount changed nominal owner");
         }
+
+        // A different dependency snapshot must still invalidate an admitted
+        // declaration, even for the same otherwise-valid consumer body.
+        let mut changed = archive_checker(&metadata, "consumer", true);
+        changed.set_module_registry_direct(verum_modules::ModuleRegistry::new());
+        let probe =
+            Parser::new("fn read(x: core.api.Carrier<Int>) -> core.alpha.Token { x.payload }")
+                .parse_module()
+                .unwrap();
+        let failures = check_module(&mut changed, &probe);
+        assert!(
+            failures
+                .iter()
+                .any(|e| e.contains("source dependencies changed while loading core.")),
+            "changed registry, interface={declaration_only}: {failures:?}"
+        );
     }
 }
 
@@ -192,7 +208,7 @@ fn metadata(declaration_only: bool, reverse: bool) -> CoreMetadata {
     if reverse {
         owners.reverse();
     }
-    let ast = Parser::new(
+    let mut ast = Parser::new(
         r#"
         module core.api;
         mount core.alpha.{Token as Instant};
@@ -208,6 +224,22 @@ fn metadata(declaration_only: bool, reverse: bool) -> CoreMetadata {
     )
     .parse_module()
     .unwrap();
+    // Publication requires the declaring body's evidence even when the
+    // resulting interface omits executable code. Resolve the actual mounted
+    // owners in a separate archive, never from core.api's own output.
+    let mut dependencies = ArchiveBuilder::new();
+    for owner in &owners {
+        dependencies.add_module(&owner.name, owner, &[]).unwrap();
+    }
+    let inputs = archive_to_core_metadata(&dependencies.finish()).unwrap();
+    let mut checker = archive_checker(&inputs, "core.api", false);
+    let failures = check_module(&mut checker, &ast);
+    assert!(
+        failures.is_empty(),
+        "provider, reverse={reverse}: {failures:?}"
+    );
+    checker.commit_resolved_call_targets(&mut ast);
+
     let mut producer = VbcCodegen::with_config(CodegenConfig::new("core.api"));
     producer
         .import_bootstrap_nominal_dependencies_with_resolver(
@@ -239,51 +271,56 @@ fn metadata(declaration_only: bool, reverse: bool) -> CoreMetadata {
     bincode::deserialize(&bincode::serialize(&metadata).unwrap()).unwrap()
 }
 
-fn errors(metadata: &CoreMetadata, source: &str, eager: bool) -> List<Text> {
+fn archive_checker(metadata: &CoreMetadata, owner: &str, eager: bool) -> TypeChecker {
     let mut registry = verum_modules::ModuleRegistry::new();
-    for (index, owner) in ["core.alpha", "core.beta", "core.api"].iter().enumerate() {
-        registry.register(verum_modules::ModuleInfo::new(
-            verum_modules::ModuleId::new(index as u32),
-            verum_modules::ModulePath::from_str(owner),
-            Parser::new("").parse_module().unwrap(),
-            verum_ast::FileId::new(index as u32),
-            Text::new(),
-        ));
+    for module in
+        verum_types::module_projection::project_modules(metadata, None, |_| registry.allocate_id())
+            .expect("declaration-owned exports")
+    {
+        registry.register(module);
     }
+    // Source dependency observations must refer to the final registry in
+    // both modes. Replacing it after eager admission invalidates the proof.
     let metadata = Shared::new(metadata.clone()).into_arc();
-    let mut checker = if eager {
-        TypeChecker::new_with_core_eager(metadata)
-    } else {
-        TypeChecker::new_with_core(metadata)
-    };
-    checker.register_primitives();
-    checker.set_current_module_path("consumer");
+    let mut checker = TypeChecker::with_minimal_context();
     checker.set_module_registry_direct(registry);
-    let ast = Parser::new(source).parse_module().unwrap();
-    checker.register_stdlib_types_for_module(&ast);
-    let mut errors: List<Text> = ast
-        .items
-        .iter()
-        .filter_map(|item| {
-            checker
-                .check_item(item)
-                .err()
-                .map(|error| format!("{error:?}").into())
-        })
-        .collect();
+    if eager {
+        checker.load_core_eager(metadata);
+    } else {
+        checker.set_core_metadata(metadata);
+        checker.register_primitives();
+    }
+    checker.set_current_module_path(owner);
+    checker
+}
+
+fn check_module(checker: &mut TypeChecker, ast: &verum_ast::Module) -> List<Text> {
+    checker.register_stdlib_types_for_module(ast);
+    let mut failures = List::new();
+    let setup = checker.with_prepared_module(ast, |checker| {
+        failures.extend(checker.check_prepared_module_bodies(ast));
+    });
+    failures.extend(setup);
+    failures.extend(checker.take_deferred_errors());
+    let mut errors: List<Text> = failures.iter().map(|e| format!("{e:?}").into()).collect();
+    // Retain the original error variant for typed negative controls and
+    // include direct diagnostics exactly once, in their emission order.
     errors.extend(
         checker
-            .take_deferred_errors()
-            .into_iter()
-            .map(|e| format!("{e:?}").into()),
-    );
-    errors.extend(
-        checker
-            .diagnostic_sources()
-            .iter()
-            .map(|e| format!("{e:?}").into()),
+            .render_diagnostics(|e| {
+                verum_diagnostics::DiagnosticBuilder::error()
+                    .message(format!("{e:?}"))
+                    .build()
+            })
+            .filter(|d| d.is_error())
+            .map(|d| Text::from(d.message())),
     );
     errors
+}
+
+fn errors(metadata: &CoreMetadata, source: &str, eager: bool) -> List<Text> {
+    let mut checker = archive_checker(metadata, "consumer", eager);
+    check_module(&mut checker, &Parser::new(source).parse_module().unwrap())
 }
 
 #[test]
@@ -549,6 +586,10 @@ fn an_archived_value_receiver_copies_scalars_without_authorizing_writes() {
         r#"
         module core.alpha;
         public type Parcel is { public count: Int };
+        public type affine Ticket is { public count: Int };
+        implement Ticket {
+            public fn consume(self) -> Int { self.count }
+        }
         implement Int {
             public fn snapshot(self) -> Int { self }
             public fn exclusive(&mut self) -> Int { *self }
@@ -580,6 +621,13 @@ fn an_archived_value_receiver_copies_scalars_without_authorizing_writes() {
         let metadata = archive_to_core_metadata(&archive).unwrap();
         let wire = verum_types::core_metadata::encode_metadata(&metadata).unwrap();
         let metadata = verum_types::core_metadata::decode_metadata(&wire).unwrap();
+        for (owner, discipline) in [
+            ("core.alpha.Parcel", verum_common::ResourceDiscipline::Unrestricted),
+            ("core.alpha.Ticket", verum_common::ResourceDiscipline::Affine),
+        ] {
+            let ty = metadata.types.get(&Text::from(owner)).expect("archived owner");
+            assert_eq!(ty.resource_discipline, discipline, "{owner}");
+        }
         for (name, spelling) in [("snapshot", "Self"), ("exclusive", "&mut Self")] {
             assert!(
                 metadata
@@ -596,7 +644,7 @@ fn an_archived_value_receiver_copies_scalars_without_authorizing_writes() {
             let test = |source: &str| {
                 errors(
                     &metadata,
-                    &format!("mount core.alpha.Parcel; {source}"),
+                    &format!("mount core.alpha.{{Parcel, Ticket}}; {source}"),
                     eager,
                 )
             };
@@ -605,60 +653,174 @@ fn an_archived_value_receiver_copies_scalars_without_authorizing_writes() {
                 read.is_empty(),
                 "interface={declaration_only} eager={eager}: {read:?}"
             );
-            for bad in [
-                "fn probe(value: &Parcel) -> Int { value.count.exclusive() }",
-                "fn probe(value: &Parcel) -> Int { value.consume() }",
+            // A by-value call reads an unrestricted place by copy. Reusing
+            // the same receiver must leave its count available to the caller.
+            for source in [
+                "fn probe(value: &Parcel) -> Int { value.consume() + value.consume() + value.count }",
+                "fn probe(value: Ticket) -> Int { value.consume() }",
             ] {
-                let bad = test(bad);
-                assert!(
-                    bad.iter()
-                        .any(|error| error.contains("SharedReferenceWrite")
-                            || error.contains("shared reference")),
-                    "{bad:?}"
-                );
+                let result = test(source);
+                assert!(result.is_empty(), "{source}, eager={eager}: {result:?}");
             }
+            let moved = test("fn probe(value: &Ticket) -> Int { value.consume() }");
+            assert!(
+                moved.iter().any(
+                    |error| error.contains("E310") && error.contains("out of borrowed storage")
+                ),
+                "borrowed affine receiver, eager={eager}: {moved:?}"
+            );
+            let write = test("fn probe(value: &Parcel) -> Int { value.count.exclusive() }");
+            assert!(
+                write
+                    .iter()
+                    .any(|error| error.contains("SharedReferenceWrite")
+                        || error.contains("shared reference")),
+                "exclusive receiver, eager={eager}: {write:?}"
+            );
         }
+        // The checked source declaration is authoritative. Losing only
+        // the fallback spelling must not change the selected receiver.
         let mut erased = metadata;
-        for function in erased
-            .functions
-            .values_mut()
-            .filter(|f| f.name.as_str().rsplit('.').next() == Some("snapshot"))
-        {
+        let read =
+            "mount core.alpha.Parcel; fn probe(value: &Parcel) -> Int { value.count.snapshot() }";
+        for function in erased.functions.values_mut().filter(|f| {
+            f.name.as_str().rsplit('.').next() == Some("snapshot")
+        }) {
+            assert!(function.source_signature.is_some());
             function.params[0].declared_ty = Text::new();
         }
-        let denied = errors(
-            &erased,
-            "mount core.alpha.Parcel; fn probe(value: &Parcel) -> Int { value.count.snapshot() }",
-            false,
-        );
+        for eager in [false, true] {
+            let accepted = errors(&erased, read, eager);
+            assert!(
+                accepted.is_empty(),
+                "source receiver, eager={eager}: {accepted:?}"
+            );
+        }
+        // A source signature without its implementation header must be
+        // refused before publication, independently of the fallback ABI.
         assert!(
-            denied
-                .iter()
-                .any(|error| error.contains("SharedReferenceWrite")
-                    || error.contains("shared reference")),
-            "erased receiver: {denied:?}"
+            erased
+                .inherent_implementations
+                .remove(&Text::from("Int"))
+                .is_some()
         );
+        let error = verum_types::core_metadata::encode_metadata(&erased).unwrap_err();
+        assert!(
+            error.contains("source method Int.")
+                && error.contains("lacks its declaration-owned implementation header"),
+            "detached signature: {error}"
+        );
+        // If only lowered slots are available there is no source
+        // declaration to authorize a read. The conservative rule applies.
+        for function in erased.functions.values_mut().filter(|f| {
+            matches!(
+                f.name.as_str().rsplit('.').next(),
+                Some("snapshot" | "exclusive")
+            )
+        }) {
+            function.source_signature = None;
+        }
+        for eager in [false, true] {
+            let denied = errors(&erased, read, eager);
+            assert!(
+                denied
+                    .iter()
+                    .any(|error| error.contains("SharedReferenceWrite")
+                        || error.contains("shared reference")),
+                "erased receiver, eager={eager}: {denied:?}"
+            );
+        }
     }
 }
 
+#[allow(dead_code)]
+#[path = "../../verum_vbc/tests/support/selected_stdlib.rs"]
+mod selected_stdlib;
+
 #[test]
 fn actual_integer_formatting_copies_a_shared_record_field() {
-    let primitives = Parser::new(include_str!("../../../core/base/primitives.vr"))
-        .parse_module()
-        .unwrap();
-    let parcel = Parser::new(
-        "module core.alpha; public type Stamp is { public published_at: Int };",
-    )
-    .parse_module()
-    .unwrap();
-    let mut builder = ArchiveBuilder::new();
-    for (owner, ast) in [("core.base", &primitives), ("core.alpha", &parcel)] {
-        let module = VbcCodegen::with_config(CodegenConfig::new(owner))
-            .collect_declaration_interface(&[ast])
-            .unwrap();
-        builder.add_module(owner, &module, &[]).unwrap();
+    use verum_modules::{ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module};
+    use verum_vbc::{Value, interpreter::Interpreter};
+
+    // Complete source closure of this method. Unlike Int.from_str_radix,
+    // Int.to_text requires only the imported int_to_text intrinsic. Retain
+    // the physical mount and both original declarations, including the body.
+    let mut units = [
+        selected_stdlib::source_unit("intrinsics/runtime/text.vr", "int_to_text", 0),
+        selected_stdlib::source_unit("base/primitives.vr", "Int.to_text mount:int_to_text", 1),
+    ];
+    let owners = ["core.intrinsics.runtime.text", "core.base.primitives"];
+    let mut registry = ModuleRegistry::new();
+    for (unit, owner) in units.iter().zip(owners) {
+        let header = unit.file_header_index().expect("physical source owner");
+        assert!(matches!(&unit.items[header].kind,
+            verum_ast::ItemKind::Module(decl) if decl.name.as_str() == owner));
+        let id = registry.allocate_id();
+        let path = ModulePath::from_str(owner);
+        let mut info = ModuleInfo::new(id, path.clone(), unit.clone(), unit.file_id, Text::new());
+        info.exports = extract_exports_from_module(unit, id, &path).unwrap();
+        registry.register(info);
     }
-    let metadata = archive_to_core_metadata(&builder.finish()).unwrap();
+    for (unit, owner) in units.iter_mut().zip(owners) {
+        let mut checker = TypeChecker::with_minimal_context();
+        checker.set_module_registry_direct(registry.clone());
+        checker.set_current_cog("core");
+        checker.set_current_module_path(owner);
+        checker.register_primitives();
+        let failures = check_module(&mut checker, unit);
+        assert!(failures.is_empty(), "{owner}: {failures:?}");
+        checker.commit_resolved_call_targets(unit);
+    }
+    let sources = [&units[0], &units[1]];
+    let mut generator = VbcCodegen::with_config(CodegenConfig::new("core.base"));
+    generator.initialize();
+    generator.collect_unit_declarations(&sources).unwrap();
+    generator.resolve_pending_imports();
+    generator
+        .compile_unit_items(&sources, ItemFailurePolicy::Strict)
+        .unwrap();
+    let base = generator.finalize_module().unwrap();
+
+    let parcel =
+        Parser::new("module core.alpha; public type Stamp is { public published_at: Int };")
+            .parse_module()
+            .unwrap();
+    let stamp = VbcCodegen::with_config(CodegenConfig::new("core.alpha"))
+        .collect_declaration_interface(&[&parcel])
+        .unwrap();
+    let mut builder = ArchiveBuilder::new();
+    builder.add_module("core.base", &base, &[]).unwrap();
+    builder.add_module("core.alpha", &stamp, &[]).unwrap();
+    let archive = builder.finish();
+    let metadata = archive_to_core_metadata(&archive).unwrap();
+    let method = metadata
+        .functions
+        .get(&Text::from("Int.to_text"))
+        .expect("published method");
+    assert_eq!(method.params[0].declared_ty.as_str(), "Self");
+
+    // Exercise the actual archived body independently of method lookup in
+    // the consumer. Include both inline and allocated Text results.
+    let base = archive.load_module("core.base").unwrap();
+    let entry = base
+        .functions
+        .iter()
+        .find(|f| {
+            f.source_signature
+                .as_ref()
+                .is_some_and(|s| s.name.as_str() == "to_text")
+        })
+        .expect("declaring method");
+    assert!(entry.bytecode_length > 0);
+    let id = entry.id;
+    let mut vm = Interpreter::try_new_validated(base.into()).unwrap();
+    vm.run_global_ctors().unwrap();
+    for n in [-42, 123456789] {
+        let value = vm
+            .execute_function_with_args(id, &[Value::from_i64(n)])
+            .unwrap();
+        assert_eq!(vm.read_text(value), Some(n.to_string()));
+    }
     for eager in [false, true] {
         let result = errors(
             &metadata,
