@@ -1,6 +1,6 @@
 //! Interprocedural read-only borrowing. The producer is at entry so the
 //! dynamic guards on its argument slots precede all control flow. Only
-//! a proven length projection may receive a copy. No direct call sees
+//! a proven reader may receive a copy. No direct call sees
 //! the address of a local, even via a branch or handler.
 use super::super::{Function, FunctionId, I, Step, VbcModule, decode_instruction, decode_reg};
 use super::{Maybe, Transfer, ViewPlan, WIDTH};
@@ -20,7 +20,9 @@ pub(super) fn verify(
         || input.0 as usize >= f.params.len()
         || f.closure_capture_count.is_some()
         || !f.contexts.is_empty()
-        || !ops.iter().any(|(op, _)| matches!(op, Transfer::Generic(_)))
+        || !ops
+            .iter()
+            .any(|(op, _)| matches!(op, Transfer::Generic(_) | Transfer::Direct(_)))
         || steps.iter().any(|step| {
             step.target == Some(0)
                 || step
@@ -37,9 +39,9 @@ pub(super) fn verify(
 // Summarize a chain from its one argument to a mandatory SliceLen. No
 // recursive descent or names as evidence. Every intermediate return value
 // is precisely the numeric projection. Dispatch must select the body.
-pub(super) fn length(module: &VbcModule, mut id: u32) -> Maybe<u16> {
+pub(super) fn length(module: &VbcModule, mut id: u32, remaining: u8) -> Maybe<u16> {
     let mut window = 0u16;
-    for _ in 0..8 {
+    for _ in 0..remaining {
         let id_now = module.resolve_band_id(id).unwrap_or(FunctionId(id));
         let f = module.get_function(id_now)?;
         let count = usize::from(f.register_count);
@@ -47,6 +49,7 @@ pub(super) fn length(module: &VbcModule, mut id: u32) -> Maybe<u16> {
             || count > WIDTH
             || f.params.len() != 1
             || count < 1
+            || f.is_generator
             || f.closure_capture_count.is_some()
             || !f.contexts.is_empty()
             || f.requires_intrinsic_implementation()

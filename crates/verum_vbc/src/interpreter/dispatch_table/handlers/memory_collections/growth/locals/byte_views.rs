@@ -24,9 +24,17 @@ struct Issue {
 
 #[derive(Default)]
 pub(super) struct Views {
-    // At most one active frame. A nested producer or reentry cancels it.
     plans: List<(FunctionId, Maybe<ViewPlan>)>,
     exposed_depth: usize,
+    // One independent producer can run inside a proven disjoint call.
+    // Keep the two ledgers separate, including their allocation identities.
+    current: Window,
+    parked: Window,
+    awaiting_method: usize,
+}
+
+#[derive(Default)]
+struct Window {
     active: Maybe<(usize, u32, usize)>,
     generations: List<(u32, u16)>,
     issued: List<Issue>,
@@ -59,7 +67,7 @@ impl Locals {
         // of this admitted image. Do not move the ownership ledger or
         // rebuild the CFG for a view passed to an opaque consumer.
         let Some(index) = Views::plan(state) else {
-            if state.transient.local_lists.views.active.is_some() {
+            if state.transient.local_lists.views.current.active.is_some() {
                 state.transient.local_lists.views.interrupt();
             }
             return;
@@ -72,15 +80,68 @@ impl Locals {
     }
 }
 
-impl Views {
-    pub(super) fn interrupt(&mut self) {
+impl Window {
+    fn clear(&mut self) {
         self.active = None;
         self.generations.clear();
         self.issued.clear();
     }
+}
+
+impl Views {
+    pub(super) fn interrupt(&mut self) {
+        self.current.clear();
+        self.parked.clear();
+        self.awaiting_method = 0;
+    }
+
+    #[inline]
+    fn observes(&self, depth: usize) -> bool {
+        let Some((root, _, index)) = self.current.active else {
+            return false;
+        };
+        self.plans[index]
+            .1
+            .as_ref()
+            // Only a direct reader lends a view to a Call. In a generic-only
+            // plan all Call operands are disjoint, even at a cold cache miss.
+            .is_some_and(|plan| {
+                plan.reader_depth != 0
+                    && depth >= root
+                    && depth - root <= usize::from(plan.reader_depth)
+            })
+    }
+
+    pub(super) fn unresolved_call(&mut self, depth: usize) {
+        if self.observes(depth) {
+            self.interrupt()
+        }
+    }
+
+    pub(super) fn begin_method(&mut self, depth: usize, plain: bool) {
+        if self.observes(depth) {
+            if plain && self.awaiting_method == 0 {
+                self.awaiting_method = depth
+            } else {
+                self.interrupt()
+            }
+        }
+    }
+
+    pub(super) fn selected(&mut self, depth: usize) {
+        if self.awaiting_method == depth {
+            self.awaiting_method = 0;
+        }
+    }
+
+    pub(super) fn end_method(&mut self) {
+        if self.awaiting_method != 0 {
+            self.interrupt()
+        }
+    }
 
     pub(super) fn departing(&self, depth: usize) -> bool {
-        self.active.is_some_and(|(d, _, _)| d == depth)
+        self.current.active.is_some_and(|(d, _, _)| d == depth)
     }
 
     fn plan(state: &mut InterpreterState) -> Maybe<usize> {
@@ -120,13 +181,22 @@ impl Views {
         let plan = self.plans[index].1.as_ref()?;
         let depth = state.call_stack.depth();
         let key = (depth, frame.reg_base, index);
+        if let Some((root, _, _)) = self.current.active
+            && root < depth
+        {
+            if root + 1 != depth || self.parked.active.is_some() || self.awaiting_method != 0 {
+                return None;
+            }
+            std::mem::swap(&mut self.current, &mut self.parked);
+        }
         if !plan.producer(frame.pc, dst)
-            || self.issued.len() >= ViewPlan::MAX_ISSUES
+            || self.current.issued.len() >= ViewPlan::MAX_ISSUES
             || self
+                .current
                 .issued
                 .iter()
                 .any(|issue| u32::from(issue.pc) == frame.pc)
-            || self.active.is_some_and(|current| current != key)
+            || self.current.active.is_some_and(|current| current != key)
         {
             return None;
         }
@@ -139,7 +209,7 @@ impl Views {
                 }
             }
         }
-        if self.active.is_none() {
+        if self.current.active.is_none() {
             // No address of a local slot can be made in this body. Even
             // stale incoming references to physical frame slots disqualify
             // it. direct_access guarantees unmapped register indices.
@@ -156,14 +226,15 @@ impl Views {
                 if frame.receiver_may_be_borrowed(reg) {
                     return None;
                 }
-                self.generations
+                self.current
+                    .generations
                     .push(slot_generation(state, frame.reg_base, reg)?);
             }
-            self.active = Some(key);
+            self.current.active = Some(key);
         }
         // SAFETY: just issued by alloc_byte_slice with both words initialized.
         let (ptr, len) = unsafe { heap::byte_slice_payload(descriptor.as_ptr().cast()) };
-        self.issued.push(Issue {
+        self.current.issued.push(Issue {
             pc: u16::try_from(frame.pc).ok()?,
             descriptor: Allocation::issued(descriptor),
             copy: copy.map(Allocation::issued),
@@ -175,13 +246,19 @@ impl Views {
 
     pub(super) fn finish(state: &mut InterpreterState, result: Value) {
         let mut views = std::mem::take(&mut state.transient.local_lists.views);
-        views.release(state, result);
-        views.interrupt();
+        if views.awaiting_method != 0 || views.release(state, result).is_none() {
+            views.interrupt();
+        } else {
+            views.current.clear();
+            if views.parked.active.is_some() {
+                std::mem::swap(&mut views.current, &mut views.parked);
+            }
+        }
         state.transient.local_lists.views = views;
     }
 
     fn release(&self, state: &mut InterpreterState, result: Value) -> Maybe<()> {
-        let (depth, base, index) = self.active?;
+        let (depth, base, index) = self.current.active?;
         let (function, Some(plan)) = self.plans.get(index)? else {
             return None;
         };
@@ -207,11 +284,15 @@ impl Views {
         // anything. The ordinary DropTyped has bumped the latter exactly once.
         let pc = frame.pc;
         let mut seen = 0u32;
-        for (&reg, &(generation, epoch)) in plan.slots.iter().zip(&self.generations) {
+        for (&reg, &(generation, epoch)) in plan.slots.iter().zip(&self.current.generations) {
             let Some((site, dropped)) = plan.at_return(pc, reg) else {
                 continue;
             };
-            let pos = self.issued.iter().position(|issue| issue.pc == site)?;
+            let pos = self
+                .current
+                .issued
+                .iter()
+                .position(|issue| issue.pc == site)?;
             seen |= 1 << pos;
             let value = state.get_reg(reg);
             if frame.receiver_may_be_borrowed(reg)
@@ -221,17 +302,18 @@ impl Views {
                     !value.is_unit()
                 } else {
                     !value.is_regular_ptr()
-                        || value.as_ptr::<u8>().addr() != self.issued[pos].descriptor.address
+                        || value.as_ptr::<u8>().addr()
+                            != self.current.issued[pos].descriptor.address
                 }
             {
                 return None;
             }
         }
-        if seen.count_ones() as usize != self.issued.len() {
+        if seen.count_ones() as usize != self.current.issued.len() {
             return None;
         }
         let mut owners = [const { None }; ViewPlan::MAX_ISSUES];
-        for (issue, dst) in self.issued.iter().zip(owners.iter_mut()) {
+        for (issue, dst) in self.current.issued.iter().zip(owners.iter_mut()) {
             *dst = Some(issue.validate(state)?);
         }
         // A returned child's slot generations are invalidated by pop,
@@ -240,7 +322,7 @@ impl Views {
         // and the sum of their register counts bounds every such slot.
         // Leave unrelated values and all generations untouched.
         if plan.reader_window != 0 {
-            let [loan] = self.issued.as_slice() else {
+            let [loan] = self.current.issued.as_slice() else {
                 return None;
             };
             let start = u32::try_from(state.registers.top()).ok()?;

@@ -111,6 +111,7 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn unresolved_call(&mut self, depth: usize) {
+        self.views.unresolved_call(depth);
         self.returned.unresolved_call(depth);
         self.deferred.unresolved_call(depth);
     }
@@ -118,6 +119,7 @@ impl Locals {
     // A zero-argument unbound CallM can still consume implicit operands.
     // Only the selected numeric branch can discharge this invocation.
     pub(in crate::interpreter) fn begin_method(&mut self, depth: usize, plain: bool) {
+        self.views.begin_method(depth, plain);
         self.records.begin(depth, plain);
         self.returned.begin(depth, plain);
         self.deferred.begin_method(depth, plain);
@@ -130,7 +132,16 @@ impl Locals {
         }
     }
 
+    // Discharge only the byte-view guard. A source method is not a
+    // numeric selection for other ownership proofs.
+    pub(in crate::interpreter) fn selected_view_receiver(&mut self, depth: usize, shared: bool) {
+        if !shared || self.views.departing(depth) {
+            self.views.selected(depth);
+        }
+    }
+
     pub(in crate::interpreter) fn selected_numeric(&mut self, depth: usize) {
+        self.views.selected(depth);
         self.records.selected(depth);
         self.returned.selected(depth);
         self.deferred.selected_numeric(depth);
@@ -140,6 +151,11 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn end_method(&mut self) {
+        self.views.end_method();
+        self.end_numeric_method();
+    }
+
+    pub(in crate::interpreter) fn end_numeric_method(&mut self) {
         self.records.end();
         self.returned.end();
         self.deferred.end_method();

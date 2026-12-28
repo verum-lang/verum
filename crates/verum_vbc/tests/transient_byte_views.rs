@@ -622,21 +622,46 @@ fn resumed_frame_cannot_trust_a_previously_computed_integer_index() {
 
 enum Loan {
     Length,
+    LengthAndDisjointCall,
     Address,
     ObservingHandler,
+    Scan,
+    ScanAddress,
+    ScanAliasResult,
+    NestedOwner,
+    CharValue,
+    CharBorrow,
 }
 
 // The two readers below have different identities. Their bodies establish
 // the projection, not the function name or the type of the return value.
 fn loan_machine(verified: bool, depth: u32, loan: Loan, read_byte: bool) -> Interpreter {
     use verum_vbc::instruction::RegRange;
-    let call = |dst, func_id, arg| I::CallG {
+    let invokes_char = matches!(loan, Loan::CharValue | Loan::CharBorrow);
+    let scans = invokes_char
+        || matches!(
+            loan,
+            Loan::Scan | Loan::ScanAddress | Loan::ScanAliasResult | Loan::NestedOwner
+        );
+    let generic = |dst, func_id, arg| I::CallG {
         dst: Reg(dst),
         func_id,
         type_args: vec![],
         args: RegRange::new(Reg(arg), 1),
     };
+    let call = |dst, func_id, arg| {
+        if scans {
+            I::Call {
+                dst: Reg(dst),
+                func_id,
+                args: RegRange::new(Reg(arg), 1),
+            }
+        } else {
+            generic(dst, func_id, arg)
+        }
+    };
     let mut m = VbcModule::new("loan".into());
+    let method_id = m.intern_string("Char.alias").0;
     let mut add = |name: &str, params: &[TypeRef], result: TypeRef, code: &[I]| {
         let mut f = FunctionDescriptor::new(m.intern_string(name));
         f.id = FunctionId(m.functions.len() as u32);
@@ -646,7 +671,11 @@ fn loan_machine(verified: bool, depth: u32, loan: Loan, read_byte: bool) -> Inte
         f.semantic_return = Some(result);
         for (i, ty) in params.iter().enumerate() {
             f.params.push(ParamDescriptor {
-                name: m.intern_string(["source", "position"][i]),
+                name: m.intern_string(if name == "Char.alias" {
+                    "self"
+                } else {
+                    ["source", "position"][i]
+                }),
                 type_ref: ty.clone(),
                 ..Default::default()
             });
@@ -669,7 +698,15 @@ fn loan_machine(verified: bool, depth: u32, loan: Loan, read_byte: bool) -> Inte
                 src: Reg(2),
             },
             call(4, 1, 3),
-            if read_byte {
+            if matches!(loan, Loan::NestedOwner) {
+                call(5, depth + 2, 0)
+            } else if matches!(loan, Loan::LengthAndDisjointCall) {
+                I::Call {
+                    dst: Reg(5),
+                    func_id: depth + 1,
+                    args: RegRange::new(Reg(1), 1),
+                }
+            } else if read_byte {
                 I::GetE {
                     dst: Reg(5),
                     arr: Reg(2),
@@ -713,6 +750,135 @@ fn loan_machine(verified: bool, depth: u32, loan: Loan, read_byte: bool) -> Inte
             ],
         );
     }
+    if invokes_char {
+        use verum_vbc::instruction::CharSubOpcode;
+        let character = TypeRef::Concrete(TypeId::CHAR);
+        let receiver = if matches!(loan, Loan::CharBorrow) {
+            TypeRef::Reference {
+                tier: CbgrTier::Tier0,
+                mutability: Mutability::Immutable,
+                inner: Box::new(character),
+            }
+        } else {
+            character
+        };
+        add(
+            "loan.scan",
+            &[borrowed()],
+            INT,
+            &[
+                I::LoadI {
+                    dst: Reg(2),
+                    value: 0,
+                },
+                I::CharExtended {
+                    sub_op: CharSubOpcode::DecodeUtf8 as u8,
+                    operands: vec![4, 0, 2],
+                },
+                I::CallM {
+                    dst: Reg(6),
+                    receiver: Reg(4),
+                    method_id,
+                    args: RegRange::new(Reg(0), 0),
+                },
+                // r6 now aliases r4 for &self. A subsequent copy into r4
+                // makes the descriptor reachable through that opaque result.
+                I::Mov {
+                    dst: Reg(4),
+                    src: Reg(0),
+                },
+                I::GetE {
+                    dst: Reg(7),
+                    arr: Reg(4),
+                    idx: Reg(2),
+                },
+                I::Ret { value: Reg(7) },
+            ],
+        );
+        add(
+            "Char.alias",
+            std::slice::from_ref(&receiver),
+            receiver.clone(),
+            &[I::Ret { value: Reg(0) }],
+        );
+    } else if scans {
+        use verum_vbc::instruction::CharSubOpcode;
+        let byte = TypeRef::Concrete(TypeId::U8);
+        add(
+            "loan.scan",
+            &[borrowed()],
+            INT,
+            &[
+                generic(1, depth + 1, 0),
+                I::LoadI {
+                    dst: Reg(2),
+                    value: 0,
+                },
+                I::LoadI {
+                    dst: Reg(3),
+                    value: 1,
+                },
+                I::CharExtended {
+                    sub_op: CharSubOpcode::DecodeUtf8 as u8,
+                    operands: vec![4, 0, 2],
+                },
+                I::DropTyped {
+                    src: Reg(4),
+                    type_ref: TypeRef::Concrete(TypeId::CHAR),
+                },
+                I::CmpI {
+                    op: CompareOp::Lt,
+                    dst: Reg(4),
+                    a: Reg(2),
+                    b: Reg(1),
+                },
+                I::JmpNot {
+                    cond: Reg(4),
+                    offset: 7,
+                }, // 6 -> 13
+                I::Mov {
+                    dst: Reg(5),
+                    src: Reg(0),
+                },
+                I::GetE {
+                    dst: Reg(6),
+                    arr: Reg(5),
+                    idx: Reg(2),
+                },
+                I::CloneTyped {
+                    dst: Reg(7),
+                    src: Reg(6),
+                    type_ref: byte.clone(),
+                },
+                I::DropTyped {
+                    src: Reg(7),
+                    type_ref: byte,
+                },
+                I::BinaryI {
+                    op: BinaryIntOp::Add,
+                    dst: Reg(2),
+                    a: Reg(2),
+                    b: Reg(3),
+                },
+                I::Jmp { offset: -7 }, // 12 -> 5
+                if matches!(loan, Loan::ScanAddress) {
+                    I::Ref {
+                        dst: Reg(4),
+                        src: Reg(0),
+                    }
+                } else {
+                    I::LoadUnit { dst: Reg(4) }
+                },
+                I::Ret {
+                    value: Reg(if matches!(loan, Loan::ScanAliasResult) {
+                        0
+                    } else {
+                        2
+                    }),
+                },
+            ],
+        );
+    }
     let mut leaf = List::new();
     if matches!(loan, Loan::Address) {
         // Merely taking an address makes a consumer opaque, even when
@@ -728,7 +894,30 @@ fn loan_machine(verified: bool, depth: u32, loan: Loan, read_byte: bool) -> Inte
     });
     leaf.push(I::Ret { value: Reg(1) });
     add("loan.project_length", &[borrowed()], INT, &leaf);
-    m.header.function_table_count = depth + 1;
+    if matches!(loan, Loan::LengthAndDisjointCall) {
+        add("loan.identity", &[INT], INT, &[I::Ret { value: Reg(0) }]);
+    }
+    if matches!(loan, Loan::NestedOwner) {
+        add(
+            "loan.sibling",
+            &[TEXT],
+            INT,
+            &[
+                text(TextSubOpcode::AsBytes, 1, 0),
+                I::LoadI {
+                    dst: Reg(2),
+                    value: 0,
+                },
+                I::GetE {
+                    dst: Reg(3),
+                    arr: Reg(1),
+                    idx: Reg(2),
+                },
+                I::Ret { value: Reg(3) },
+            ],
+        );
+    }
+    m.header.function_table_count = m.functions.len() as u32;
     let mut vm = if verified {
         let mut image = InterpreterImage::decode(&serialize_module(&m).unwrap()).unwrap();
         image.prepare_dispatch();
@@ -826,4 +1015,123 @@ fn length_loan_checks_argument_tags_before_certifying_the_entry_row() {
         .unwrap();
     assert_eq!(out.to_bits(), source.to_bits());
     assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
+}
+
+#[test]
+fn ordinary_reader_loans_require_actual_dispatch_and_a_closed_integer_result() {
+    for loan in [Loan::Scan, Loan::ScanAddress, Loan::ScanAliasResult] {
+        let permitted = matches!(loan, Loan::Scan);
+        let mut vm = loan_machine(true, 2, loan, true);
+        let source = arg(&mut vm, "Ωabcdef");
+        for turn in 0..3 {
+            let before = vm.state.heap.stats().clone();
+            let out = vm
+                .execute_function_with_args(FunctionId(0), &[source, Value::from_i64(1)])
+                .unwrap();
+            assert_eq!(out.try_as_i64(), Some(0xa9));
+            let stats = vm.state.heap.stats();
+            assert_eq!(stats.total_allocs - before.total_allocs, 1);
+            // The cold direct path must classify the actual selectors first.
+            let retired = permitted && turn != 0;
+            assert_eq!(stats.total_frees - before.total_frees, u64::from(retired));
+            if retired {
+                for slot in [8, 9, 16, 21, 24] {
+                    let word = vm.state.registers.get(slot, Reg(0));
+                    assert!(!word.is_regular_ptr());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_unrelated_producers_keep_separate_descriptors_and_inline_copies() {
+    let mut vm = loan_machine(true, 1, Loan::NestedOwner, true);
+    let source = arg(&mut vm, "Ω");
+    for turn in 0..3 {
+        let before = vm.state.heap.stats().clone();
+        let out = vm
+            .execute_function_with_args(FunctionId(0), &[source, Value::from_i64(0)])
+            .unwrap();
+        assert_eq!(out.try_as_i64(), Some(0xce));
+        let stats = vm.state.heap.stats();
+        assert_eq!(stats.total_allocs - before.total_allocs, 4);
+        assert_eq!(
+            stats.total_frees - before.total_frees,
+            if turn == 0 { 2 } else { 4 }
+        );
+    }
+}
+
+#[test]
+fn borrowed_char_receiver_exposes_a_later_view_in_the_same_slot() {
+    for loan in [Loan::CharValue, Loan::CharBorrow] {
+        let by_value = matches!(loan, Loan::CharValue);
+        let mut vm = loan_machine(true, 1, loan, true);
+        let source = arg(&mut vm, "Ωabcdef");
+        for turn in 0..3 {
+            let before = vm.state.heap.stats().total_frees;
+            let out = vm
+                .execute_function_with_args(FunctionId(0), &[source, Value::from_i64(0)])
+                .unwrap();
+            assert_eq!(out.try_as_i64(), Some(0xce));
+            let release = turn > 0 && by_value;
+            assert_eq!(
+                vm.state.heap.stats().total_frees - before,
+                u64::from(release),
+                "turn {turn} by value {}",
+                by_value
+            );
+        }
+    }
+}
+
+#[test]
+fn unrelated_uncached_call_does_not_revoke_a_generic_projection() {
+    let mut vm = loan_machine(true, 1, Loan::LengthAndDisjointCall, true);
+    let source = arg(&mut vm, "Ωabcdef");
+    let before = vm.state.heap.stats().clone();
+    let out = vm
+        .execute_function_with_args(FunctionId(0), &[source, Value::from_i64(43)])
+        .unwrap();
+    assert_eq!(out.try_as_i64(), Some(43));
+    assert_eq!(vm.state.heap.stats().total_allocs - before.total_allocs, 1);
+    assert_eq!(vm.state.heap.stats().total_frees - before.total_frees, 1);
+}
+
+#[test]
+fn suspending_a_nested_reader_exposes_both_owners() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    use verum_vbc::interpreter::{InterpreterError, dispatch_loop_table};
+
+    let mut vm = loan_machine(true, 1, Loan::NestedOwner, true);
+    let args = [arg(&mut vm, "Ω"), Value::from_i64(0)];
+    let start = vm.state.global_instruction_count;
+    vm.execute_function_with_args(FunctionId(0), &args).unwrap();
+    let steps = vm.state.global_instruction_count - start;
+    // Stop just before the sibling's GetE, with GetE/Ret and the
+    // producer's DropTyped/TryEnd/Ret still pending.
+    vm.state.global_instruction_count = 255 - (steps - 5);
+    vm.state.config.cancel_flag = Some(Arc::new(AtomicBool::new(true)));
+    let before = vm.state.heap.stats().clone();
+    assert!(matches!(
+        vm.execute_function_with_args(FunctionId(0), &args),
+        Err(InterpreterError::InstructionLimitExceeded {
+            count: 256,
+            limit: 0
+        })
+    ));
+    let owners = [vm.state.registers.get(0, Reg(2)), vm.state.get_reg(Reg(1))];
+    assert_ne!(owners[0].to_bits(), owners[1].to_bits());
+    assert_eq!(vm.state.heap.stats().total_allocs - before.total_allocs, 4);
+    vm.state.config.cancel_flag = None;
+    assert_eq!(
+        dispatch_loop_table(&mut vm.state).unwrap().try_as_i64(),
+        Some(0xce)
+    );
+    assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
+    for owner in owners {
+        assert!(vm.state.heap.contains(owner.as_ptr()));
+        assert_eq!(vm.state.read_text(owner).as_deref(), Some("Ω"));
+    }
 }

@@ -182,6 +182,22 @@ impl Step {
                 inputs(&[src]);
                 None
             }
+            I::CharExtended { ref operands, .. } if views => {
+                // The view analysis admits only DecodeUtf8.
+                let mut cursor = 0;
+                let dst = decode_reg(operands, &mut cursor).ok()?;
+                let bytes = decode_reg(operands, &mut cursor).ok()?;
+                let index = decode_reg(operands, &mut cursor).ok()?;
+                if cursor != operands.len() {
+                    return None;
+                }
+                inputs(&[bytes, index]);
+                Some(dst)
+            }
+            I::CmpU { dst, a, b, .. } if views => {
+                inputs(&[a, b]);
+                Some(dst)
+            }
             I::CvtToI { dst, src } if views => {
                 inputs(&[src]);
                 Some(dst)

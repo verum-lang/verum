@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod borrowed;
+mod scans;
 
 const WIDTH: usize = 64;
 const MAX_STEPS: usize = 256;
@@ -25,11 +26,13 @@ enum Fact {
     Unit,
     View(u16),
     Dropped(u16),
+    MaybeView,
+    Char,
 }
 
 impl Fact {
     fn owned(self) -> bool {
-        matches!(self, Self::View(_) | Self::Dropped(_))
+        matches!(self, Self::View(_) | Self::Dropped(_) | Self::MaybeView)
     }
 }
 
@@ -46,6 +49,7 @@ enum Transfer {
     Length,
     Arithmetic,
     Comparison,
+    Unsigned,
     Index,
     DropInt,
     DropText,
@@ -57,6 +61,13 @@ enum Transfer {
     ReturnUnit,
     Disjoint,
     Generic(u32),
+    Direct(u32),
+    Method,
+    CloneByte,
+    Decode,
+    Not,
+    DropByte,
+    DropChar,
 }
 
 #[derive(Default)]
@@ -79,9 +90,18 @@ impl Analysis {
             I::LoadUnit { .. } => Transfer::Constant(Fact::Unit),
             I::BinaryI { .. } => Transfer::Arithmetic,
             I::CmpI { .. } => Transfer::Comparison,
+            I::CmpU { .. } => Transfer::Unsigned,
+            I::Not { .. } => Transfer::Not,
+            I::CharExtended { sub_op, .. }
+                if *sub_op == crate::instruction::CharSubOpcode::DecodeUtf8 as u8 =>
+            {
+                Transfer::Decode
+            }
             I::GetE { .. } => Transfer::Index,
             I::DropTyped { type_ref, .. } if has_trivial_cleanup(type_ref) => match type_ref {
                 TypeRef::Concrete(TypeId::INT) => Transfer::DropInt,
+                TypeRef::Concrete(TypeId::U8) => Transfer::DropByte,
+                TypeRef::Concrete(TypeId::CHAR) => Transfer::DropChar,
                 TypeRef::Reference {
                     inner,
                     tier: CbgrTier::Tier0,
@@ -101,18 +121,19 @@ impl Analysis {
                 type_ref: TypeRef::Concrete(TypeId::TEXT),
                 ..
             } => Transfer::DropText,
-            I::Call { .. }
-            | I::LoadK { .. }
+            I::Call { func_id, .. } => Transfer::Direct(*func_id),
+            I::CallM { .. } => Transfer::Method,
+            I::LoadK { .. }
             | I::TryBegin { .. }
             | I::TryEnd
             | I::SetF { .. }
             | I::GetF { .. }
             | I::CvtToI { .. }
-            | I::Bitwise { .. }
-            | I::CloneTyped {
+            | I::Bitwise { .. } => Transfer::Disjoint,
+            I::CloneTyped {
                 type_ref: TypeRef::Concrete(TypeId::U8),
                 ..
-            } => Transfer::Disjoint,
+            } => Transfer::CloneByte,
             _ => return None,
         };
         self.0.push((transfer, u16::try_from(end).ok()?));
@@ -124,6 +145,7 @@ pub(in crate::interpreter) struct ViewPlan {
     pub slots: List<Reg>,
     pub arguments: Maybe<Reg>,
     pub reader_window: u16,
+    pub reader_depth: u8,
     producers: List<(u16, Reg)>,
     exits: List<(u16, Row)>,
 }
@@ -147,34 +169,62 @@ impl ViewPlan {
     }
 
     pub fn prove(module: &VbcModule, id: FunctionId) -> Maybe<Self> {
-        let f = module.get_function(id)?;
+        let mut plan = Self {
+            slots: List::new(),
+            arguments: None,
+            reader_window: 0,
+            reader_depth: 0,
+            producers: List::new(),
+            exits: List::new(),
+        };
+        let mut readers = scans::Readers::default();
+        let mut budget = MAX_WORK;
+        let mut next = Some(scans::Frame::owner(id));
+        while let Some(frame) = next {
+            plan.analyze(module, frame, &mut readers, &mut budget)?;
+            next = readers.next();
+        }
+        (!plan.exits.is_empty()).then_some(plan)
+    }
+
+    fn analyze(
+        &mut self,
+        module: &VbcModule,
+        frame: scans::Frame,
+        readers: &mut scans::Readers,
+        budget: &mut usize,
+    ) -> Maybe<()> {
+        let f = module.get_function(frame.id)?;
         if f.register_count as usize > WIDTH || f.params.len() > f.register_count as usize {
             return None;
         }
         let mut analysis = Analysis::default();
         let body = Body::read_with(module, f, Some(&mut analysis))?;
         let ops = analysis.0;
-        let mut plan = Self {
-            slots: List::new(),
-            arguments: None,
-            reader_window: 0,
-            producers: List::new(),
-            exits: List::new(),
-        };
-        for (step, &(op, end)) in body.steps.iter().zip(&ops) {
-            if matches!(op, Transfer::Bytes) {
-                plan.producers.push((end, step.writes?));
+        let plan = self;
+        let scanning = frame.depth != 0;
+        if !scanning {
+            for (step, &(op, end)) in body.steps.iter().zip(&ops) {
+                if matches!(op, Transfer::Bytes) {
+                    plan.producers.push((end, step.writes?));
+                }
             }
-        }
-        if plan.producers.is_empty() || plan.producers.len() > MAX_SLOTS {
-            return None;
-        }
+            if plan.producers.is_empty() || plan.producers.len() > MAX_SLOTS {
+                return None;
+            }
 
-        if ops
-            .iter()
-            .any(|(op, _)| matches!(op, Transfer::Generic(_) | Transfer::Disjoint))
-        {
-            borrowed::verify(f, &body.steps, &ops, &mut plan)?;
+            if ops.iter().any(|(op, _)| {
+                matches!(
+                    op,
+                    Transfer::Generic(_)
+                        | Transfer::Direct(_)
+                        | Transfer::Disjoint
+                        | Transfer::CloneByte
+                        | Transfer::Method
+                )
+            }) {
+                borrowed::verify(f, &body.steps, &ops, plan)?;
+            }
         }
         // A join may forget a scalar fact. It must never forget an owner,
         // confuse two origins or combine dropped and live slots.
@@ -182,22 +232,63 @@ impl ViewPlan {
         rows.resize_with(ops.len(), || None);
         let mut args = [Fact::Unknown; WIDTH];
         args[..f.params.len()].fill(Fact::Input);
-        if let Some(text) = plan.arguments {
+        if scanning {
+            args[..f.params.len()].fill(Fact::Int);
+            args[0] = Fact::View(0);
+        } else if let Some(text) = plan.arguments {
             args[..f.params.len()].fill(Fact::Int);
             args[text.0 as usize] = Fact::Input;
         }
         rows[0] = Some(args);
         let mut work = List::new();
         work.push(0);
-        let mut budget = MAX_WORK;
+        let mut returned = false;
         while let Some(index) = work.pop() {
-            budget = budget.checked_sub(1)?;
+            *budget = budget.checked_sub(1)?;
             let step = &body.steps[index];
             let (op, end) = ops[index];
             let mut row = rows[index]?;
             let read = |index: usize| step.reads[index].map(|src| row[src.0 as usize]);
             let output = match op {
-                Transfer::Generic(_) | Transfer::Disjoint => {
+                Transfer::Direct(target) => {
+                    readers.call(module, frame, plan, target, step, &row)?
+                }
+                Transfer::Method if plan.arguments.is_some() => {
+                    if row
+                        .iter()
+                        .enumerate()
+                        .any(|(i, fact)| fact.owned() && step.operand(Reg(i as u16)))
+                    {
+                        return None;
+                    }
+                    if scanning {
+                        if read(0)? != Fact::Char || step.args?.count != 0 {
+                            return None;
+                        }
+                    } else if read(0)? != Fact::Input || step.receiver != plan.arguments {
+                        return None;
+                    }
+                    Fact::Unknown
+                }
+                Transfer::CloneByte if scanning && read(0)? == Fact::Int => Fact::Int,
+                Transfer::Decode
+                    if scanning && matches!(read(0)?, Fact::View(_)) && read(1)? == Fact::Int =>
+                {
+                    Fact::Char
+                }
+                Transfer::Not if scanning && !read(0)?.owned() => Fact::Bool,
+                Transfer::DropByte if scanning && read(0)? == Fact::Int => {
+                    row[step.reads[0]?.0 as usize] = Fact::Unit;
+                    Fact::Unit
+                }
+                Transfer::DropChar if scanning && read(0)? == Fact::Char => {
+                    row[step.reads[0]?.0 as usize] = Fact::Unit;
+                    Fact::Unit
+                }
+                Transfer::Generic(_) | Transfer::Disjoint | Transfer::CloneByte => {
+                    if scanning && !matches!(op, Transfer::Generic(_)) {
+                        return None;
+                    }
                     if row
                         .iter()
                         .enumerate()
@@ -211,8 +302,15 @@ impl ViewPlan {
                             return None;
                         }
                         plan.reader_window =
-                            plan.reader_window.max(borrowed::length(module, target)?);
+                            plan.reader_window
+                                .max(frame.window.checked_add(borrowed::length(
+                                    module,
+                                    target,
+                                    scans::DEPTH - frame.depth,
+                                )?)?);
                         Fact::Int
+                    } else if scanning {
+                        return None;
                     } else {
                         Fact::Unknown
                     }
@@ -229,11 +327,18 @@ impl ViewPlan {
                 Transfer::Comparison if read(0)? == Fact::Int && read(1)? == Fact::Int => {
                     Fact::Bool
                 }
+                Transfer::Unsigned
+                    if scanning && read(0)? == Fact::Int && read(1)? == Fact::Int =>
+                {
+                    Fact::Bool
+                }
                 Transfer::Index if matches!(read(0)?, Fact::View(_)) && read(1)? == Fact::Int => {
                     Fact::Int
                 }
-                Transfer::Rethrow if plan.arguments.is_some() => continue,
-                Transfer::DropText if plan.arguments.is_some() && !read(0)?.owned() => {
+                Transfer::Rethrow if !scanning && plan.arguments.is_some() => continue,
+                Transfer::DropText
+                    if !scanning && plan.arguments.is_some() && !read(0)?.owned() =>
+                {
                     row[step.reads[0]?.0 as usize] = Fact::Unit;
                     Fact::Unit
                 }
@@ -241,7 +346,7 @@ impl ViewPlan {
                     row[step.reads[0]?.0 as usize] = Fact::Unit;
                     Fact::Unit
                 }
-                Transfer::DropView => {
+                Transfer::DropView if !scanning => {
                     let Fact::View(site) = read(0)? else {
                         return None;
                     };
@@ -253,6 +358,11 @@ impl ViewPlan {
                 {
                     Fact::Unit
                 }
+                Transfer::Return if scanning && read(0)? == Fact::Int => {
+                    returned = true;
+                    continue;
+                }
+                Transfer::Return | Transfer::ReturnUnit if scanning => return None,
                 Transfer::Return if plan.arguments.is_some() && !read(0)?.owned() => continue,
                 Transfer::Jump => Fact::Unit,
                 Transfer::Return if matches!(read(0)?, Fact::Bool | Fact::Int | Fact::Unit) => {
@@ -264,10 +374,11 @@ impl ViewPlan {
             if let Some(dst) = step.writes {
                 // No reuse, including re-execution of an allocation on a
                 // back edge. Ordinary scalar loop variables can be reused.
-                if row[dst.0 as usize].owned() || matches!(output, Fact::Dropped(_)) {
+                if !scanning && (row[dst.0 as usize].owned() || matches!(output, Fact::Dropped(_)))
+                {
                     return None;
                 }
-                if output.owned() && !plan.slots.contains(&dst) {
+                if !scanning && output.owned() && !plan.slots.contains(&dst) {
                     if plan.slots.len() == MAX_SLOTS || (dst.0 as usize) < f.params.len() {
                         return None;
                     }
@@ -283,11 +394,16 @@ impl ViewPlan {
                     let mut changed = false;
                     for (a, &b) in old.iter_mut().zip(&row) {
                         if *a != b {
-                            if a.owned() || b.owned() {
-                                return None;
-                            }
-                            if *a != Fact::Unknown {
-                                *a = Fact::Unknown;
+                            let merged = if a.owned() || b.owned() {
+                                if !scanning {
+                                    return None;
+                                }
+                                Fact::MaybeView
+                            } else {
+                                Fact::Unknown
+                            };
+                            if *a != merged {
+                                *a = merged;
                                 changed = true;
                             }
                         }
@@ -301,7 +417,20 @@ impl ViewPlan {
                 work.push(next);
             }
         }
-        borrowed::check_unwind(&body.steps, &ops, &plan)?;
+        if scanning {
+            return returned.then_some(());
+        }
+        // Without a direct reader, preserve the original CallG-only contract.
+        // Direct calls here are disjoint and no method may consume an
+        // implicit receiver or obtain the address of its slot.
+        if plan.arguments.is_some()
+            && plan.reader_depth == 0
+            && (!ops.iter().any(|(op, _)| matches!(op, Transfer::Generic(_)))
+                || ops.iter().any(|(op, _)| matches!(op, Transfer::Method)))
+        {
+            return None;
+        }
+        borrowed::check_unwind(&body.steps, &ops, plan)?;
         for ((op, pc), row) in ops.into_iter().zip(rows) {
             if matches!(op, Transfer::Return | Transfer::ReturnUnit)
                 && let Some(row) = row
@@ -309,6 +438,6 @@ impl ViewPlan {
                 plan.exits.push((pc, row));
             }
         }
-        (!plan.exits.is_empty()).then_some(plan)
+        Some(())
     }
 }

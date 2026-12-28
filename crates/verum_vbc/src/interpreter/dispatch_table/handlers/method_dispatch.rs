@@ -938,6 +938,9 @@ fn enter_method_frame(
     {
         return Ok(DispatchResult::Continue);
     }
+    if shape != Receiver::Mutable {
+        state.transient.local_lists.selected_view_receiver(state.call_stack.depth(), shape == Receiver::Shared);
+    }
     enter_method_body(
         state, target, reg_count, dst, args, takes_self.then_some(self_value), witnesses,
     )
@@ -969,7 +972,7 @@ fn execute_method_call(
     if declared_receiver.is_none() && !(receiver.is_inline_int() || receiver.is_float()) {
         // A later scalar reached through dynamic forwarding does not
         // establish the operands of this invocation.
-        state.transient.local_lists.end_method();
+        state.transient.local_lists.end_numeric_method();
     }
 
     // #44-B: take the generic-witness sidecar staged by the preceding
