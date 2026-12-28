@@ -3,7 +3,8 @@
 use verum_fast_parser::Parser;
 use verum_vbc::{
     VbcModule,
-    codegen::{CodegenConfig, VbcCodegen},
+    codegen::{CodegenConfig, CodegenErrorKind, ItemFailurePolicy, VbcCodegen},
+    instruction::Instruction,
     types::{CbgrTier, Mutability, TypeParamId, TypeRef},
 };
 
@@ -151,14 +152,82 @@ fn reference_alias_expansion_preserves_access_tiers() {
 
 #[test]
 fn unresolved_and_overflowing_const_arguments_never_become_semantic_slots() {
-    for argument in ["(missing + 1)", "(9223372036854775807 + 1)", "(1 / 0)"] {
-        let module = compile(&format!("{ALLOC} type Invalid<T> is Alloc<{argument}>;"));
-        for module in [module.clone(), roundtrip(&module)] {
-            // Generic slot 0 exists, but an unresolved expression does not
-            // establish that slot as an alias target's value witness.
-            assert_eq!(declaration(&module, "Invalid").type_params.len(), 1);
-            assert_eq!(declaration(&module, "Invalid").alias_target, None);
-        }
+    for argument in ["missing + 1", "9223372036854775807 + 1", "1 / 0"] {
+        // A type parameter already occupies slot zero. No invalid value
+        // expression can stand in for it or yield a publishable declaration.
+        let source = format!("{ALLOC} type Invalid<T> is Alloc<({argument})>;");
+        let ast = Parser::new(&source).parse_module().unwrap();
+        let error = VbcCodegen::new()
+            .compile_module(&ast)
+            .expect_err("an invalid const cannot satisfy an alias value slot");
+        assert!(
+            matches!(&error.kind, CodegenErrorKind::InvalidSourceSignature(message)
+                if message == "value argument is not an exactly representable checked scalar expression"),
+            "{argument}: {error:?}"
+        );
+        let span = error
+            .span
+            .expect("diagnostic must identify the rejected expression");
+        assert_eq!(span.file_id, ast.file_id);
+        assert_eq!(
+            source.get(span.start as usize..span.end as usize),
+            Some(argument)
+        );
+    }
+}
+
+fn check_selected_alias(module: &VbcModule, mounted: bool) {
+    let types = [("core.provider", 1024), ("core.consumer", 17)].map(|(owner, size)| {
+        let declared = |name| {
+            module
+                .types
+                .iter()
+                .find(|ty| {
+                    module.get_string(ty.name) == Some(name)
+                        && ty.origin_module.and_then(|id| module.get_string(id)) == Some(owner)
+                })
+                .unwrap_or_else(|| panic!("missing {owner}.{name}"))
+        };
+        let alloc = declared("Alloc").id;
+        let Some(TypeRef::Instantiated { base, args }) = &declared("Tiny").alias_target else {
+            panic!("{owner}.Tiny has no applied target");
+        };
+        assert_eq!(*base, alloc, "{owner}");
+        assert_eq!(args.as_slice(), &[TypeRef::ConstValue(size)], "{owner}");
+        alloc
+    });
+    assert_ne!(
+        types[0], types[1],
+        "homonymous records need distinct owners"
+    );
+    let target = "core.provider.Alloc.new";
+    let main = module
+        .get_function(module.find_function_by_name("core.consumer.main").unwrap())
+        .unwrap();
+    let start = main.bytecode_offset as usize;
+    let ops = verum_vbc::bytecode::decode_instructions(
+        &module.bytecode[start..start + main.bytecode_length as usize],
+    )
+    .unwrap();
+    let constructor = ops
+        .iter()
+        .find_map(|op| match op {
+            Instruction::CallG {
+                func_id, type_args, ..
+            } => {
+                assert_eq!(type_args.as_slice(), &[TypeRef::ConstValue(1024)]);
+                Some(*func_id)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing selected generic constructor: {ops:?}"));
+    if mounted {
+        assert!(verum_vbc::stub_ranges::is_xmod_name_reference(constructor));
+        assert_eq!(module.band_reference_name(constructor), Some(target));
+    } else {
+        let provider = module.find_function_by_name(target).unwrap();
+        assert_eq!(constructor, provider.0);
+        assert!(module.get_function(provider).unwrap().bytecode_length > 0);
     }
 }
 
@@ -168,9 +237,7 @@ fn selected_alias_keeps_its_owner_and_const_value() {
     let core = directory.path().join("core");
     std::fs::create_dir(&core).unwrap();
     std::fs::write(core.join("mod.vr"), "module core;").unwrap();
-    std::fs::write(
-        core.join("provider.vr"),
-        r#"
+    let provider = r#"
  module core.provider;
  public type Alloc<const SIZE:Int> is {top:Int};
  implement<const SIZE:Int> Alloc<SIZE> {
@@ -178,9 +245,8 @@ fn selected_alias_keeps_its_owner_and_const_value() {
  public fn capacity(&self)->Int {SIZE}
  }
  public type Tiny is Alloc<1024>;
- "#,
-    )
-    .unwrap();
+ "#;
+    std::fs::write(core.join("provider.vr"), provider).unwrap();
     let source = r#"
  module core.consumer;
  mount core.provider.Tiny as Selected;
@@ -194,26 +260,34 @@ fn selected_alias_keeps_its_owner_and_const_value() {
  "#;
     let path = core.join("consumer.vr");
     std::fs::write(&path, source).unwrap();
-    let module = VbcCodegen::with_config(CodegenConfig::new("core.consumer"))
-        .compile_module_with_mounts(
-            &Parser::new(source).parse_module().unwrap(),
-            path.to_str().unwrap(),
-            core.to_str().unwrap(),
+    let consumer = Parser::new(source).parse_module().unwrap();
+    // A mount imports declarations. The consumer must retain its provider
+    // reference through serialization even without a linked provider body.
+    let mounted = VbcCodegen::with_config(CodegenConfig::new("core.consumer"))
+        .compile_module_with_mounts(&consumer, path.to_str().unwrap(), core.to_str().unwrap())
+        .unwrap();
+    check_selected_alias(&mounted, true);
+    check_selected_alias(&roundtrip(&mounted), true);
+
+    // Compile both source modules into the same executable unit.
+    let provider = Parser::new(provider).parse_module().unwrap();
+    for units in [[&consumer, &provider], [&provider, &consumer]] {
+        let mut cg = VbcCodegen::with_config(CodegenConfig::new("core.consumer").with_validation());
+        cg.collect_unit_declarations(&units).unwrap();
+        cg.compile_unit_items(&units, ItemFailurePolicy::Strict)
+            .unwrap();
+        let module = cg.finalize_module_from_state().unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(
+            &verum_vbc::serialize::serialize_module(&module).unwrap(),
         )
         .unwrap();
-    let wire = verum_vbc::deserialize::deserialize_module(
-        &verum_vbc::serialize::serialize_module(&module).unwrap(),
-    )
-    .unwrap();
-    for module in [module, wire] {
-        let entry = module.find_function_by_name("core.consumer.main").unwrap();
-        assert_eq!(
-            verum_vbc::interpreter::Interpreter::new(std::sync::Arc::new(module))
-                .execute_function(entry)
-                .unwrap()
-                .try_as_i64(),
-            Some(1024)
-        );
+        for module in [module, wire] {
+            check_selected_alias(&module, false);
+            let entry = module.find_function_by_name("core.consumer.main").unwrap();
+            let mut vm =
+                verum_vbc::interpreter::Interpreter::try_new_validated(module.into()).unwrap();
+            assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(1024));
+        }
     }
 }
 
