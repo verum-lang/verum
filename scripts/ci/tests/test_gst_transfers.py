@@ -28,7 +28,17 @@ NAMES = ("exact_membership", "compose_descents", "no_common_source",
          "unique_ids", "exact_for_sorted", "filter_member", "wanted_increasing",
          "strict_order", "strict_asym", "strict_order_nat", "strict_asym_nat",
          "check_exact", "quick_iff", "anchor_iff", "segmented_iff", "partition_iff",
-         "check_exact_kept", "check_exact_missing_extra")
+         "check_exact_kept", "check_exact_missing_extra",
+         "quick_iff_kept", "quick_iff_forbidden")
+
+INSTANCES = {
+    "strict_order_nat": "strict_order",
+    "strict_asym_nat": "strict_asym",
+    "check_exact_kept": "check_exact",
+    "check_exact_missing_extra": "check_exact",
+    "quick_iff_kept": "quick_iff",
+    "quick_iff_forbidden": "quick_iff",
+}
 
 
 def exports():
@@ -37,10 +47,16 @@ def exports():
         universe = {"Universe": {"Concrete": level}}
         term = {"Lam": [universe, {"Var": 0}]}
         profile = wire.PI
-        if name.endswith("_nat") or name in {"check_exact_kept", "check_exact_missing_extra"}:
+        if name in INSTANCES:
             profile = wire.NATIVE
-            source = pairs[name.removesuffix("_nat") if name.endswith("_nat") else "check_exact"]["original"]
-            term = {"App": [{"Lam": [source["statement"], term]}, source["certificate"]["term"]]}
+            source = pairs[INSTANCES[name]]["original"]
+            body = term
+            if INSTANCES[name] == "quick_iff":
+                body = {"Var": 0}
+                for _ in range(70):
+                    body = {"App": [body, universe]}
+            app = {"App": [{"Lam": [source["statement"], body]}, source["certificate"]["term"]]}
+            term = {"Let": {"value": app, "body": term}} if INSTANCES[name] == "quick_iff" else app
         pairs[name] = {}
         for index, case in enumerate(("original", "substitution")):
             statement = {"Pi": [universe, {"Universe": {"Concrete": level + index}}]}
@@ -160,14 +176,16 @@ class TransferTests(unittest.TestCase):
 
     def test_native_specializations_use_the_same_full_source_proof_and_type(self):
         for name, other in (("strict_order_nat", "strict_asym"), ("strict_asym_nat", "strict_order"),
-                            ("check_exact_kept", "quick_iff"), ("check_exact_missing_extra", "exact_membership")):
+                            ("check_exact_kept", "quick_iff"), ("check_exact_missing_extra", "exact_membership"),
+                            ("quick_iff_kept", "check_exact"), ("quick_iff_forbidden", "anchor_iff")):
             for edit in ("term", "domain", "profile", "app", "lambda"):
                 pairs = exports()
                 # Tamper identically in both halves. Comparing them only to
                 # one another cannot detect this change of dependency.
                 for row in pairs[name].values():
                     cert = row["certificate"]
-                    app = cert["term"]["App"]
+                    term = cert["term"]
+                    app = (term["Let"]["value"] if "Let" in term else term)["App"]
                     if edit == "term":
                         app[1] = pairs[other]["original"]["certificate"]["term"]
                     elif edit == "domain":
@@ -184,6 +202,26 @@ class TransferTests(unittest.TestCase):
                       self.assertRaisesRegex(ValueError, name)):
                     gate.replay("checker", self.root)
                 lean.assert_not_called()
+
+    def test_quick_binding_must_use_all_arguments_of_the_actual_proof(self):
+        name = "quick_iff_forbidden"
+        for edit in ("exchange", "unused", "partial"):
+            pairs = exports()
+            for row in pairs[name].values():
+                binding = row["certificate"]["term"]["Let"]
+                domain = binding["value"]["App"][0]["Lam"]
+                if edit == "exchange":
+                    binding["value"], binding["body"] = binding["body"], binding["value"]
+                elif edit == "partial":
+                    domain[1] = domain[1]["App"][0]
+                else:
+                    spine = domain[1]
+                    for _ in range(70):
+                        spine = spine["App"][0]
+                    spine["Var"] = 1
+            write(self.root, pairs)
+            with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, name):
+                gate.collect(self.root)
 
     def test_failed_cargo_run_cannot_pass_on_preexisting_files(self):
         native = self.root / "debug" / "verum-proof"

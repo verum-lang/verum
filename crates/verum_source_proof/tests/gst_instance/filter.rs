@@ -8,15 +8,15 @@ pub(super) fn numeral(n: usize) -> Term {
     (0..n).fold(construct(nat(), 0, []), |x, _| succ(x))
 }
 
-fn at_nat(family: Term) -> Term {
+pub(super) fn at_nat(family: Term) -> Term {
     Term::app(Term::lam(universe(), family), nat())
 }
 
-fn identity() -> Term {
+pub(super) fn identity() -> Term {
     Term::lam(nat(), v(0))
 }
 
-fn at_key(family: Term) -> Term {
+pub(super) fn at_key(family: Term) -> Term {
     apply(
         lam([universe(), Term::pi(v(0), nat())], family),
         [nat(), identity()],
@@ -27,11 +27,11 @@ pub(super) fn items() -> Term {
     at_nat(lists::list(0))
 }
 
-fn empty() -> Term {
+pub(super) fn empty() -> Term {
     construct(items(), 0, [])
 }
 
-fn push(x: Term, xs: Term) -> Term {
+pub(super) fn push(x: Term, xs: Term) -> Term {
     construct(items(), 1, [x, xs])
 }
 
@@ -49,7 +49,7 @@ fn order(lo: Term, xs: Term) -> Term {
     apply(at_key(ordered(1, succ)), [lo, xs])
 }
 
-fn member_laws() -> [Term; 4] {
+pub(super) fn member_laws() -> [Term; 4] {
     let head = lam(
         [nat(), items()],
         construct(member(push(v(1), v(0)), v(1)), 0, [Term::refl(v(1))]),
@@ -63,16 +63,19 @@ fn member_laws() -> [Term; 4] {
 
 // For a singleton view, the candidate at zero projects to 0, and every
 // successor projects to 1. Compare the actual atom with the observed 1.
-pub(super) fn fits(p: Term) -> Term {
-    let output = induct(
+pub(super) fn output(p: Term) -> Term {
+    induct(
         p,
         Term::lam(nat(), nat()),
         [numeral(0), lam([nat(), nat()], numeral(1))],
-    );
-    Term::id_ty(nat(), output, numeral(1))
+    )
 }
 
-fn absurd() -> Term {
+pub(super) fn fits(p: Term) -> Term {
+    Term::id_ty(nat(), output(p), numeral(1))
+}
+
+pub(super) fn absurd() -> Term {
     lam(
         [universe(), void()],
         induct(v(0), Term::lam(void(), v(2)), []),
@@ -93,7 +96,7 @@ fn zero_fails() -> Term {
     )
 }
 
-fn by_nat(goal: Term, zero: Term, successor: Term) -> Term {
+pub(super) fn by_nat(goal: Term, zero: Term, successor: Term) -> Term {
     let step = lam([nat(), goal.clone()], successor);
     Term::lam(nat(), induct(v(0), Term::lam(nat(), goal), [zero, step]))
 }
@@ -122,7 +125,7 @@ fn decide() -> Term {
 
 // Filter by structural induction over arbitrary lists. For a cons the IH
 // is the filtered tail. A successor keeps the original head, not its output.
-fn filter() -> Term {
+pub(super) fn filter() -> Term {
     let step = lam(
         [nat(), items(), items()],
         induct(
@@ -137,17 +140,17 @@ fn filter() -> Term {
     )
 }
 
-fn wanted(xs: Term) -> Term {
+pub(super) fn wanted(xs: Term) -> Term {
     Term::app(filter(), xs)
 }
 
-fn equation(p: Term, xs: Term, keep: bool) -> Term {
+pub(super) fn equation(p: Term, xs: Term, keep: bool) -> Term {
     let lhs = wanted(push(p.clone(), xs.clone()));
     let tail = wanted(xs);
     Term::id_ty(items(), lhs, if keep { push(p, tail) } else { tail })
 }
 
-fn keep() -> Term {
+pub(super) fn keep() -> Term {
     by_nat(
         pi([items(), fits(v(1))], equation(v(2), v(1), true)),
         lam(
@@ -161,7 +164,7 @@ fn keep() -> Term {
     )
 }
 
-fn drop_head() -> Term {
+pub(super) fn drop_head() -> Term {
     by_nat(
         pi([items(), rejected(v(2))], equation(v(2), v(1), false)),
         lam([items(), rejected(numeral(0))], Term::refl(wanted(v(1)))),
@@ -181,7 +184,7 @@ fn order_evidence(n: usize) -> Term {
     (0..n).fold(star(), |tail, _| Term::pair(star(), tail))
 }
 
-pub(super) fn arguments(ids: &[usize]) -> List<Term> {
+pub(super) fn spines() -> List<Term> {
     let mut args = List::new();
     for _ in 0..2 {
         args.extend([
@@ -192,6 +195,11 @@ pub(super) fn arguments(ids: &[usize]) -> List<Term> {
             at_nat(lists::induction(0)),
         ]);
     }
+    args
+}
+
+pub(super) fn arguments(ids: &[usize]) -> List<Term> {
+    let mut args = spines();
     let build = lam(
         [
             nat(),

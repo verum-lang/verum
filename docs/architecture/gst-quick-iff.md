@@ -137,7 +137,7 @@ from projection equality and the observation bit. The two Boolean equations
 for `join`, bit elimination and the distinct tags justify splitting and
 rebuilding the conjunction.
 
-## A closed application of check_exact
+## Four closed applications to one projected event
 
 The [concrete test](../../crates/verum_source_proof/tests/gst_instance.rs)
 uses a candidate's natural ID as its representation. The ID determines
@@ -147,8 +147,10 @@ candidates `[0,1,2]`. In this representation a singleton view is its
 atom, so compatibility is the identity type between the emitted atom
 and 1. Candidates 1 and 2 agree on their output and retain distinct IDs.
 
-The test imports the nine modules ending in `check_exact` and supplies
-all 47 arguments. These include [Peano order and membership](../../crates/verum_source_proof/tests/gst_support/nat.rs),
+The test [reviews the 16 modules](../../crates/verum_source_proof/tests/gst_support/quick_graph.rs)
+of the list proof. Its first two applications use the nine-module subgraph
+ending in `check_exact` and supply all 47 arguments. These include
+[Peano order and membership](../../crates/verum_source_proof/tests/gst_support/nat.rs),
 [list induction](../../crates/verum_source_proof/tests/gst_support/list_terms.rs)
 and [the filter and its laws](../../crates/verum_source_proof/tests/gst_instance/filter.rs).
 The recursive filter discards zero and preserves each successor's ID.
@@ -165,9 +167,28 @@ Both submitted lists are strictly increasing. The second omits ID 2 and
 invents ID 3. The two judgments have no unfilled premises. Exchanging
 their ID lists in the claimed types must fail. Further controls attempt
 reflexivity for the wrong IDs and order evidence for `[1,1]`.
-The specialization covers `Exact` in the singleton representation.
-It leaves general projection, `Permitted` and the field-only condition
-to the full event model.
+
+The [other two applications](../../crates/verum_source_proof/tests/gst_instance/quick.rs)
+supply all 70 arguments of `quick_iff`. Keep the IDs `[1,2]` and confirm
+the output `[1]`. Only the field-only bit changes. Native induction
+implements [Boolean ordering](../../crates/verum_source_proof/tests/gst_instance/order.rs)
+and [equality decisions for naturals and lists](../../crates/verum_source_proof/tests/gst_instance/equality.rs).
+Each [decision](../../crates/verum_source_proof/tests/gst_instance/decision.rs)
+carries a proof or refutation. The kernel checks canonicality by reducing
+both order tests. Since the observation is present, applying compatibility
+to the presence proof recovers the filter's atom equality.
+
+| Field-only | Closed result | Use of `quick_iff` |
+| --- | --- | --- |
+| Off | `Valid` | The joined bit reduces to true. Reflexivity and the forward implication establish exactness, permission and the field policy. |
+| On | `Valid → Void` | A validity proof would force the joined bit to be true by the reverse implication. It reduces to false because a full decision is present. |
+
+Both terms use the two witnesses returned by the applied root as the
+arguments of its universal law. The tests replace the field-only bit in
+the claimed types while keeping these terms fixed. Neither term may check
+at the other policy. These applications encode a present singleton output
+and its view by one atom. They do not prove the general coordinate map,
+the option encoding, or a connection to the JSON decoder.
 
 ## Why a single required slot suffices
 
@@ -328,7 +349,7 @@ unanimity, the second decision, and the anchor premise. Separate native
 controls keep the proof term fixed while replacing both copies of its type.
 
 Build the [Lean reference checker](../../verification/external/lean/README.md)
-with its pinned toolchain and replay the general proofs.
+with its pinned toolchain and replay the general proofs and closed applications.
 
 ```sh
 (cd verification/external/lean && LEAN_NUM_THREADS=1 lake build verum_replay_checker)
@@ -417,13 +438,13 @@ changes the manifest digest and hence the nominal sum type.
 
 ## Remaining specialization work
 
-1. Extend the closed `check_exact` application from the singleton model to
+1. Extend the closed `check_exact` and `quick_iff` applications from the singleton model to
    candidates with arbitrary list outputs. The [order tests](../../crates/verum_source_proof/tests/gst_bounds.rs)
    isolate the successor and tail arguments. The general `quick_iff` root
    still quantifies over the local laws. Prove the recursive equations for
    the general filter and Boolean checks at the same event.
-2. Instantiate options, Booleans and decisions. Prove the tag and payload
-   interpretation, equality of complete lists, and `project` by mapping
+2. Prove the correspondence of tag and payload to GST options. Apply
+   list equality to complete outputs and implement `project` by mapping
    positions to optional coordinates. A missing coordinate must remain
    distinct from every atom. Include absent observations and empty outputs.
 3. Relate owner slots to candidate witnesses and retained IDs in both

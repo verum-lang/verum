@@ -1,12 +1,16 @@
-//! Closed applications of GST's check_exact at one concrete projected event.
+//! Closed applications of check_exact and quick_iff at a projected GST event.
 //! Each candidate is its Nat key, with a fixed singleton output. Projection
 //! [0] is represented by its atom. The observed atom is 1. The candidates
 //! [0,1,2] emit [0],[1],[1] respectively. A submitted [1,3] is increasing,
-//! omits 2 and invents 3. Both proofs below have no remaining hypotheses.
-//! This covers the Exact component for this representation. Option encoding,
-//! arbitrary coordinate lists and the decision policy remain separate.
+//! omits 2 and invents 3. The same valid filter result [1,2] supports a
+//! decision with field_only off and forbids it with field_only on. This
+//! does not implement arbitrary projections or the external event parser.
 #[path = "gst_bounds/source.rs"]
 mod bounds;
+#[path = "gst_instance/decision.rs"]
+mod decision;
+#[path = "gst_instance/equality.rs"]
+mod equality;
 #[path = "gst_support/exact.rs"]
 mod exact;
 #[path = "gst_instance/filter.rs"]
@@ -17,97 +21,30 @@ mod filter_member;
 mod lists;
 #[path = "gst_support/nat.rs"]
 mod nat;
+#[path = "gst_instance/order.rs"]
+mod order;
 #[path = "gst_support/relabel.rs"]
 mod relabel;
 #[path = "gst_quick/statement.rs"]
 mod statement;
 
+#[path = "gst_support/quick_graph.rs"]
+mod graph;
+#[path = "gst_instance/quick.rs"]
+mod quick;
+
 use filter::{fits, items, literal, member, numeral};
 use nat::*;
-use std::{
-    env,
-    path::{Path, PathBuf},
-};
 use verum_proof::{
     admission::{self, Judgment, ReplayOutcome},
     proof_checker::Term,
 };
-use verum_source_proof::{
-    PROFILE,
-    modules::{self, ModuleInput, ModuleRequest},
-    sha256,
-};
 
-fn check_exact() -> Judgment {
-    let modules = [
-        ("asym", "strict_asym", bounds::ASYM.into()),
-        ("exact", "exact_membership", exact::theorem()),
-        (
-            "increasing",
-            "wanted_increasing",
-            include_str!("gst_support/wanted_increasing.vr").into(),
-        ),
-        ("member", "filter_member", filter_member::theorem()),
-        (
-            "ordered",
-            "ordered_extensional",
-            include_str!("gst_support/ordered_extensional.vr").into(),
-        ),
-        ("strict", "strict_order", bounds::STRICT_ORDER.into()),
-        (
-            "unique",
-            "unique_ids",
-            include_str!("gst_support/unique_ids.vr").into(),
-        ),
-        (
-            "sorted",
-            "exact_for_sorted",
-            include_str!("gst_unique_ids/exact_for_sorted.vr").into(),
-        ),
-        (
-            "check",
-            "check_exact",
-            include_str!("gst_quick/check_exact.vr").into(),
-        ),
-    ];
-    let request = ModuleRequest {
-        schema: modules::REQUEST_SCHEMA.into(),
-        profile: PROFILE.into(),
-        root: "gst.check".into(),
-        modules: modules
-            .iter()
-            .map(|(name, _, text)| ModuleInput {
-                name: format!("gst.{name}").into(),
-                source: text.clone(),
-            })
-            .collect(),
-    };
-    let bytes = serde_json::to_vec(&request).unwrap();
-    let source = Path::new(env!("CARGO_BIN_EXE_verum-source-replay"));
-    let native = env::var_os("VERUM_NATIVE_WORKER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| source.into());
-    let review = modules::review(source, &bytes).unwrap();
-    assert_eq!(review.evidence.len(), modules.len());
-    for node in &review.evidence {
-        let (_, symbol, text) = modules
-            .iter()
-            .find(|(name, _, _)| node.name.as_str() == format!("gst.{name}"))
-            .unwrap();
-        assert_eq!(node.source.declaration.as_str(), *symbol);
-        assert_eq!(node.source.sha256, sha256(text.as_bytes()));
-        assert_eq!(node.judgment.statement, statement::expected(symbol));
-    }
-    let receipt = modules::replay(source, &native, &bytes, &review.goal);
-    assert!(
-        receipt.accepted_for(&bytes, &review.goal),
-        "{:?}",
-        receipt.failure()
-    );
-    review
+fn theorem(symbol: &str) -> Judgment {
+    graph::checked()
         .evidence
         .into_iter()
-        .find(|n| n.name.as_str() == "gst.check")
+        .find(|n| n.source.declaration.as_str() == symbol)
         .unwrap()
         .judgment
 }
@@ -116,6 +53,10 @@ fn check_exact() -> Judgment {
 // p, membership, j, membership the first equality is j = p. For origin
 // the telescope is i, membership, q, membership and the equality is q = i.
 fn exact_at(ids: &[usize]) -> Term {
+    exact_with(ids, fits(v(1)))
+}
+
+fn exact_with(ids: &[usize], compatibility_under_member: Term) -> Term {
     let ps = literal(&[0, 1, 2]);
     let ids = literal(ids);
     let witness = |xs| {
@@ -130,7 +71,7 @@ fn exact_at(ids: &[usize]) -> Term {
     );
     let rows = pi(
         [nat(), member(ps.clone(), v(0))],
-        apply(iff, [witness(ids.clone()), fits(v(1))]),
+        apply(iff, [witness(ids.clone()), compatibility_under_member]),
     );
     let origin = pi([nat(), member(ids, v(0))], witness(ps));
     Term::sigma(rows, origin)
@@ -169,13 +110,18 @@ fn instance(proof: &Judgment, ids: &[usize], refute: bool) -> Judgment {
             "check_exact_kept",
         )
     };
-    let mut result = judgment(
+    labelled(
+        label,
         Term::app(
             Term::lam(proof.statement.clone(), body),
             proof.certificate.term.clone(),
         ),
         goal,
-    );
+    )
+}
+
+fn labelled(label: &str, term: Term, goal: Term) -> Judgment {
+    let mut result = judgment(term, goal);
     result.certificate.metadata = [
         ("profile".into(), admission::PROFILE.into()),
         ("declaration".into(), label.into()),
@@ -186,7 +132,7 @@ fn instance(proof: &Judgment, ids: &[usize], refute: bool) -> Judgment {
 
 #[test]
 fn membership_of_the_actual_filter_and_refutation_of_an_ordered_substitution() {
-    let proof = check_exact();
+    let proof = theorem("check_exact");
     let right = [1, 2];
     let wrong = [1, 3];
     relabel::check(

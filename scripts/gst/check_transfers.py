@@ -41,12 +41,16 @@ TESTS = {
     "partition_iff": "gst_partition",
     "check_exact_kept": "gst_instance",
     "check_exact_missing_extra": "gst_instance",
+    "quick_iff_kept": "gst_instance",
+    "quick_iff_forbidden": "gst_instance",
 }
 SPECIALIZATIONS = {
     "strict_order_nat": "strict_order",
     "strict_asym_nat": "strict_asym",
     "check_exact_kept": "check_exact",
     "check_exact_missing_extra": "check_exact",
+    "quick_iff_kept": "quick_iff",
+    "quick_iff_forbidden": "quick_iff",
 }
 CASES = ("original", "substitution")
 
@@ -103,8 +107,21 @@ def collect(directory):
     for name, source in SPECIALIZATIONS.items():
         # (λ proof : source.statement. body) source.term. Lean checks
         # the complete application, including all arguments in body.
-        function, proof = operands(originals[name]["certificate"]["term"], "App", name)
-        domain, _ = operands(function, "Lam", name)
+        term = originals[name]["certificate"]["term"]
+        if source == "quick_iff":
+            # Share the computed decision pair. The body consumes it to prove
+            # validity or its negation. Never search arbitrary subterms for a
+            # copy of the theorem that could be unrelated to that decision.
+            require(isinstance(term, dict) and set(term) == {"Let"}
+                    and isinstance(term["Let"], dict) and set(term["Let"]) == {"value", "body"},
+                    f"{name}: expected a shared decision")
+            term = term["Let"]["value"]
+        function, proof = operands(term, "App", name)
+        domain, applied = operands(function, "Lam", name)
+        if source == "quick_iff":
+            for _ in range(70):
+                applied, _ = operands(applied, "App", name)
+            same(applied, {"Var": 0}, f"{name}: expected all arguments of the bound proof")
         same(proof, originals[source]["certificate"]["term"], f"{name}: source term")
         same(domain, originals[source]["statement"], f"{name}: source statement")
     return vectors, hashes
