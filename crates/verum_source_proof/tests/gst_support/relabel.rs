@@ -1,6 +1,11 @@
 //! Check the same proof at two fully specified goals. A failed child or
 //! inconsistent annotations do not count as a type-theoretic rejection.
-use std::{env, fs::File, path::PathBuf};
+use std::{
+    env,
+    fs::File,
+    io::{BufWriter, Write},
+    path::PathBuf,
+};
 use verum_proof::{
     admission::{self, Judgment, ReplayOutcome},
     process,
@@ -43,7 +48,11 @@ pub fn check(name: &str, original: &Judgment, replacement: Term) {
     if let Some(dir) = directory {
         assert!(name.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'));
         let path = PathBuf::from(dir).join(format!("{name}.json"));
-        serde_json::to_writer(File::create_new(path).unwrap(), &pair).unwrap();
+        // Stream large terms without one disk write per JSON token.
+        // Explicitly propagate a short write at the final boundary.
+        let mut output = BufWriter::new(File::create_new(path).unwrap());
+        serde_json::to_writer(&mut output, &pair).unwrap();
+        output.flush().unwrap();
     }
 }
 

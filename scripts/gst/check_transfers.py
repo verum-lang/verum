@@ -21,6 +21,8 @@ from check_replay import ADMISSION, NATIVE, PI, decode, encode, require, same, s
 ROOT = Path(__file__).resolve().parents[2]
 EVENTS = ("quick_iff_ambiguity", "quick_iff_shared_output", "quick_iff_missing",
           "quick_iff_disjoint", "quick_iff_coordinate", "quick_iff_conflict")
+RECORDS = ("record_folds", "record_roundtrip", "record_filter", "record_duplicate",
+           "record_membership", "record_policy", "record_exact")
 TESTS = {
     "exact_membership": "gst_exact_membership",
     "compose_descents": "gst_descent",
@@ -52,6 +54,7 @@ TESTS = {
     "quick_iff_shared_disagreement": "gst_instance",
     "quick_iff_event": "gst_instance",
     **dict.fromkeys(EVENTS, "gst_instance"),
+    **dict.fromkeys(RECORDS, "gst_instance"),
     "merged_iff": "gst_merged",
     "covered_iff": "gst_merged",
     "false_row": "gst_merged",
@@ -80,6 +83,11 @@ SPECIALIZATIONS = {
     "quick_iff_shared_disagreement": "quick_iff",
     "quick_iff_event": "quick_iff",
     **dict.fromkeys(EVENTS, "quick_iff"),
+    "record_roundtrip": "record_folds",
+    "record_filter": "record_folds",
+    "record_membership": "record_roundtrip",
+    "record_policy": "record_membership",
+    "record_exact": "record_membership",
 }
 SHARED = {
     "quick_iff_shared_agreement": "quick_iff_agreement",
@@ -209,6 +217,41 @@ def event_fields(term, name):
     return definitions, args
 
 
+def record_application(term, name, comparators):
+    # Each operation consumes the preceding checked result on the same
+    # records, lower bound and proof of strict order. The J transports
+    # readback equality and then membership, respectively.
+    for _ in range(3):
+        _, term = operands(term, "Lam", name)
+    if name in ("record_membership", "record_policy", "record_exact"):
+        if name == "record_membership":
+            for _ in range(2):
+                _, term = operands(term, "Lam", name)
+            _, transport = binding(term, name)
+            term, bound = transport["J"]["scrutinee"], 6
+        else:
+            _, term = binding(term, name)
+            _, term = binding(term, name)
+            term, _ = binding(term, name)
+            bound = 5
+        inputs = proof_arguments(term, name, 3, bound)
+    else:
+        if name == "record_roundtrip":
+            term, bound = term["J"]["base"], 3
+        else:
+            for _ in range(3):
+                _, term = operands(term, "Lam", name)
+            bound = 6
+        args = proof_arguments(term, name, 7, bound)
+        same(args[0], comparators[53], f"{name}: key equality")
+        if name == "record_filter":
+            _, compare = operands(args[3], "App", name)
+            same(compare, comparators[51], f"{name}: projected equality")
+        inputs = args[-3:]
+    expected = [{"Var": bound - i} for i in (1, 2, 3)]
+    same(inputs, expected, f"{name}: records and order")
+
+
 def collect(directory):
     files = {path.name for path in directory.iterdir()}
     require(files == {name + ".json" for name in TESTS}, "unexpected transfer file set")
@@ -226,7 +269,7 @@ def collect(directory):
         require(isinstance(pair, dict) and set(pair) == set(CASES), f"{name}: invalid pair")
         originals[name] = pair["original"]
         term = pair["original"]["certificate"]["term"]
-        origin = NATIVE if name in SPECIALIZATIONS else PI
+        origin = NATIVE if name in SPECIALIZATIONS or name in RECORDS else PI
         fingerprint = digest(term)
         require(fingerprint not in terms, f"{name}: repeated proof term")
         terms.add(fingerprint)
@@ -273,6 +316,8 @@ def collect(directory):
             same(event_fields(fields, name), program, f"{name}: specialized event")
         elif source == "quick_iff":
             applications[name] = proof_arguments(applied, name, 70, 0)
+        elif name in RECORDS:
+            record_application(applied, name, applications["quick_iff_kept"])
         elif name == "check_exact_fold":
             # Under the predicate and its decision procedure, the application
             # must consume the imported theorem, not merely bind its term.

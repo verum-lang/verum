@@ -217,6 +217,78 @@ the numeric file must be
 The fixture comparison below checks how the actual reducer derives these
 inputs from the external JSON.
 
+## From records to an ordered key list and an output table
+
+The [native record proof](../../crates/verum_source_proof/tests/gst_instance/records.rs)
+uses a list with constructors `nil` and `cons(key, output, tail)`. A key
+is a natural number and an output is a list of natural numbers. The
+list can have gaps between keys, equal outputs, or empty outputs.
+Two folds extract the keys in order and build a table. A lookup returns
+the first matching output and defaults to the empty list on a miss.
+The default alone cannot establish that a candidate exists.
+
+`record_folds` proves the following equality for any decidable equality
+on natural numbers, result type, initial value `z` and step function `f`.
+The only premise on the records `rs` is that `ordered_bit lo (keys rs)`
+returns true, for an arbitrary lower bound `lo`.
+
+```text
+foldr (fun k acc => f k (table rs k) acc) z (keys rs) =
+foldr (fun (k, y) acc => f k y acc) z rs
+```
+
+The induction allows a suffix to use an arbitrary table that agrees
+with the suffix's table on keys at least its lower bound. At the head,
+the bound permits consulting that table and reflexivity selects the
+head output. A tail query is at least the successor of the head key.
+Equality with the head would contradict the strict order. The tail can
+therefore keep the original table. At the root the agreement proof is
+reflexivity for the computed table.
+
+The [applications](../../crates/verum_source_proof/tests/gst_instance/records/applications.rs)
+instantiate the same proof at the constructor and the projected filter.
+`record_roundtrip` also proves by induction that folding the constructors
+rebuilds the original list. `record_filter` equates `wanted` from the
+keyed check with direct filtering of the records at arbitrary positions
+and an optional observation. Both preserve order. `record_duplicate`
+exhibits the failure outside the order hypothesis. On
+`[(1, []), (1, [0])]` reconstruction repeats the first output. A checked
+observer of the second output distinguishes this result from the input.
+
+[record_membership](../../crates/verum_source_proof/tests/gst_instance/records/membership.rs)
+uses the reconstruction equality to prove both directions of
+
+```text
+(k, y) ∈ rs  ↔  k ∈ keys rs  ∧  y = table rs k
+```
+
+On the left the recursive membership predicate compares the two
+original fields separately. On the right key membership rules out a
+spurious record even when `y` is empty. For arbitrary predicates `P`
+and `Q` on a key and its full output,
+[record_policy](../../crates/verum_source_proof/tests/gst_instance/records/policy.rs)
+transports the conjunction of two claims in both directions. Some
+member satisfies `P`, and every member satisfying `P` also satisfies
+`Q`. The second direction transports evidence of `P` to the table
+value and evidence of `Q` back to the original payload. Choosing
+compatibility for `P` and full agreement for `Q` gives the two
+candidate-dependent clauses of permission.
+
+[record_exact](../../crates/verum_source_proof/tests/gst_instance/records/exact.rs)
+uses that same membership proof for both clauses of `Exact`. The retained
+list can be arbitrary. For every member `(k, y)`, an explicit witness
+`∃ i ∈ retained, i = k` must be equivalent to compatibility at `(k, y)`.
+For every submitted `i`, the proof must also produce a candidate record
+`(k, y)` with `k = i`. Moving to the key list drops only `y` and keeps
+the witnessing key and equality. Moving back recovers the precise record
+at that key. Changing just the required equality to `k = S i` in the
+key-list origin clause invalidates the proof.
+
+Each transfer also checks the unchanged proof at an altered type.
+Changes include a prepended key, a discarded payload table, a different
+projection, denial of the actual duplicate result, and a successor
+lookup in just the membership or universal clause.
+
 ## Four closed applications to one projected event
 
 The [concrete test](../../crates/verum_source_proof/tests/gst_instance.rs)
@@ -764,7 +836,7 @@ export VERUM_LEAN_REPLAY="$PWD/verification/external/lean/.lake/build/bin/verum_
 python3 -B scripts/gst/check_transfers.py "$CARGO_TARGET_DIR" "$VERUM_LEAN_REPLAY"
 ```
 
-The 48 pairs each require acceptance of the original and `TypeMismatch`
+The 55 pairs each require acceptance of the original and `TypeMismatch`
 on its changed claim. Process failure, resource exhaustion or unsupported
 syntax leave the goal open. This checks the exported terms. Equivalence to
 Lean's source definitions remains a separate translation obligation.
@@ -858,11 +930,11 @@ changes the manifest digest and hence the nominal sum type.
 
 ## Remaining specialization work
 
-1. Relate the GST list of candidate records to the ordered keys and total
-   output table in `quick_iff_event`. Show that the record filter yields
-   exactly the same keys and that all tests on full outputs are preserved.
-   In particular prove that values assigned outside the candidate list
-   cannot affect either decision.
+1. Compose the native record lemmas with the two decisions of
+   `quick_iff_event` in one checked judgment on records. Establish the
+   correspondence between the native two-field list and GST's Lean
+   `List Candidate`. Checking a native proof with a checker written in
+   Lean does not establish that translation.
 2. Prove that the option codes, recursive map and equality decisions
    implement the GST definitions for arbitrary positions and outputs.
    Include absent observations and empty outputs.

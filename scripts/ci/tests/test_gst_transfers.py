@@ -26,6 +26,8 @@ with patch.dict(sys.modules, {"check_replay": wire}):
 
 EVENTS = ("quick_iff_ambiguity", "quick_iff_shared_output", "quick_iff_missing",
           "quick_iff_disjoint", "quick_iff_coordinate", "quick_iff_conflict")
+RECORDS = ("record_folds", "record_roundtrip", "record_filter", "record_duplicate",
+           "record_membership", "record_policy", "record_exact")
 NAMES = ("exact_membership", "compose_descents", "no_common_source",
          "connected_coherence", "issued_sender", "ordered_extensional",
          "unique_ids", "exact_for_sorted", "filter_member", "wanted_increasing",
@@ -35,7 +37,7 @@ NAMES = ("exact_membership", "compose_descents", "no_common_source",
          "quick_iff_kept", "quick_iff_forbidden",
          "quick_iff_agreement", "quick_iff_disagreement",
          "quick_iff_shared_agreement", "quick_iff_shared_disagreement",
-         "quick_iff_event", *EVENTS,
+         "quick_iff_event", *EVENTS, *RECORDS,
          "merged_iff", "covered_iff", "false_row", "failed_event", "true_row", "post_iff",
          "first_retained", "scan_anchor", "scan_survival", "scan_fold", "fold_survival",
          "padded_iff", "columns_iff")
@@ -54,7 +56,38 @@ INSTANCES = {
     "quick_iff_shared_disagreement": "quick_iff",
     "quick_iff_event": "quick_iff",
     **dict.fromkeys(EVENTS, "quick_iff"),
+    "record_roundtrip": "record_folds",
+    "record_filter": "record_folds",
+    "record_membership": "record_roundtrip",
+    "record_policy": "record_membership",
+    "record_exact": "record_membership",
 }
+
+
+def record_application(name, stub):
+    def local(value, body):
+        return {"Let": dict(value=value, body=body)}
+
+    def abstract(count, body):
+        for _ in range(count):
+            body = {"Lam": [stub, body]}
+        return body
+
+    bound = {"record_roundtrip": 3, "record_filter": 6,
+             "record_membership": 6, "record_policy": 5, "record_exact": 5}[name]
+    body = {"Var": bound}
+    if name in ("record_roundtrip", "record_filter"):
+        for argument in ({"Var": 5}, stub, stub, {"App": [stub, {"Var": 5}]}):
+            body = {"App": [body, argument]}
+    for i in (1, 2, 3):
+        body = {"App": [body, {"Var": bound - i}]}
+    if name == "record_filter":
+        return abstract(6, body)
+    if name == "record_roundtrip":
+        return abstract(3, {"J": {"base": body}})
+    if name == "record_membership":
+        return abstract(5, local(stub, {"J": {"scrutinee": body}}))
+    return abstract(3, local(stub, local(stub, local(body, stub))))
 
 
 def event(name, source, universe):
@@ -94,7 +127,7 @@ def exports():
     for level, name in enumerate(NAMES):
         universe = {"Universe": {"Concrete": level}}
         term = {"Lam": [universe, {"Var": 0}]}
-        profile = wire.PI
+        profile = wire.NATIVE if name in RECORDS else wire.PI
         if name == "quick_iff_event" or name in EVENTS:
             profile = wire.NATIVE
             term = event(name, pairs["quick_iff"]["original"], universe)
@@ -102,6 +135,8 @@ def exports():
             profile = wire.NATIVE
             source = pairs[INSTANCES[name]]["original"]
             body = term
+            if name in RECORDS:
+                body = record_application(name, universe)
             if name == "check_exact_fold":
                 pred, decide = {"Var": 1}, {"Var": 0}
                 args = [universe] * 43
@@ -327,6 +362,31 @@ class TransferTests(unittest.TestCase):
             write(self.root, pairs)
             with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, name):
                 gate.collect(self.root)
+
+    def test_record_transfer_rejects_wrong_order_and_detached_proofs(self):
+        for name in RECORDS:
+            if name not in INSTANCES:
+                continue
+            for edit in ("proof", "order"):
+                pairs = exports()
+                for row in pairs[name].values():
+                    link = row["certificate"]["term"]["App"]
+                    if edit == "proof":
+                        link[1] = {"Var": 0}
+                        continue
+                    term = link[0]["Lam"][1]
+                    while "Lam" in term:
+                        term = term["Lam"][1]
+                    if name == "record_roundtrip":
+                        term = term["J"]["base"]
+                    elif name == "record_membership":
+                        term = term["Let"]["body"]["J"]["scrutinee"]
+                    elif name in ("record_policy", "record_exact"):
+                        term = term["Let"]["body"]["Let"]["body"]["Let"]["value"]
+                    term["App"][1] = {"Var": 17}
+                write(self.root, pairs)
+                with self.subTest(name=name, edit=edit), self.assertRaisesRegex(ValueError, name):
+                    gate.collect(self.root)
 
     def test_fold_uses_the_bound_theorem_and_the_same_predicate_and_decision(self):
         name = "check_exact_fold"

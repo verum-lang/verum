@@ -32,6 +32,8 @@ mod nat;
 mod order;
 #[path = "gst_instance/projection.rs"]
 mod projection;
+#[path = "gst_instance/records.rs"]
+mod records;
 #[path = "gst_support/relabel.rs"]
 mod relabel;
 #[path = "gst_quick/statement.rs"]

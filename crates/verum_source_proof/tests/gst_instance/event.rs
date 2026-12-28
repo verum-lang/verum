@@ -7,14 +7,14 @@ use super::{
 };
 use verum_proof::proof_checker::Term;
 
-fn both(a: Term, b: Term) -> Term {
+pub(super) fn both(a: Term, b: Term) -> Term {
     apply(
         lam([universe(), universe()], Term::sigma(v(1), v(1))),
         [a, b],
     )
 }
 
-fn iff(a: Term, b: Term) -> Term {
+pub(super) fn iff(a: Term, b: Term) -> Term {
     apply(
         lam(
             [universe(), universe()],
@@ -33,7 +33,7 @@ pub(super) fn bind(value: Term, body: Term) -> Term {
 
 // For any A, decide (seen = true → A) using a decision of A. In the false
 // branch the premise contradicts the distinctness of Boolean constructors.
-fn conditional() -> Term {
+pub(super) fn conditional() -> Term {
     // seen, A, d : D(A).
     let absent = pos(
         Term::pi(holds(no()), v(2)),
@@ -82,25 +82,33 @@ fn fields() -> [Term; 7] {
 // Scope ends in the seven fields, then the list comparator. Bind the
 // predicate and its decision to the very same positions, table and key.
 pub(super) fn filtering(body: Term) -> Term {
+    // Active, decision and field_only follow the four projection inputs.
+    bind(Shape::Sequence.compare(), filtering_after(3, body))
+}
+
+pub(super) fn filtering_after(extra: usize, body: Term) -> Term {
     // Under either key and presence, or predicate and key.
-    let output = |key| apply(project(), [v(8), Term::app(v(9), key)]);
-    let observed = || apply(project(), [v(8), v(6)]);
+    let output = |key| apply(project(), [v(extra + 5), Term::app(v(extra + 6), key)]);
+    let observed = || apply(project(), [v(extra + 5), v(extra + 3)]);
     let fit = Term::lam(
         nat(),
-        Term::pi(holds(v(6)), Term::id_ty(items(), output(v(1)), observed())),
+        Term::pi(
+            holds(v(extra + 3)),
+            Term::id_ty(items(), output(v(1)), observed()),
+        ),
     );
     let decide = Term::lam(
         nat(),
         apply(
             conditional(),
             [
-                v(7),
+                v(extra + 4),
                 Term::id_ty(items(), output(v(0)), observed()),
                 apply(v(2), [output(v(0)), observed()]),
             ],
         ),
     );
-    bind(Shape::Sequence.compare(), bind(fit, bind(decide, body)))
+    bind(fit, bind(decide, body))
 }
 
 pub(super) fn specialize() -> Term {

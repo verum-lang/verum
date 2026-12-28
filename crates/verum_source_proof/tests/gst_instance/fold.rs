@@ -18,7 +18,7 @@ fn decider() -> Term {
 
 // A, retained list, skipped list, decision. Only the decision selects a
 // branch. Both payloads are evidence, never host-provided truth bits.
-fn select() -> Term {
+pub(super) fn select() -> Term {
     lam(
         [universe(), items(), items(), decision(v(2))],
         induct(
@@ -62,7 +62,7 @@ fn eliminate() -> Term {
 
 // Prove both equations by eliminating the same decision used by select.
 // The opposite branch contradicts the given proof or refutation.
-fn selection_law(keep: bool) -> Term {
+pub(super) fn selection_law(keep: bool) -> Term {
     let premise = if keep { v(4) } else { refutation(v(5)) };
     // Under A, yes, no, d, tag, premise.
     let selected = apply(select(), [v(5), v(4), v(3), v(1)]);
