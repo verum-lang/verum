@@ -14,6 +14,7 @@ const PROGRAM: &str = r#"
     @intrinsic("fxhash_bytes") fn fold(seed: Int, input: &[Byte]) -> Int;
     fn update(seed: Int, input: &[Byte]) -> Int { fold(seed, input) }
     fn direct(seed: Int, input: &[Byte]) -> Int { @intrinsic("fxhash_bytes", seed, input) }
+    fn masked(seed: Int, input: &[Byte], mask: Int) -> Int { fold(seed, input) & mask }
     fn fxhash_bytes(a: Int, b: Int) -> Int { a - b }
     fn ordinary() -> Int { fxhash_bytes(12, 3) }
 "#;
@@ -22,6 +23,37 @@ fn reference(seed: i64, input: &[u8]) -> i64 {
     input.iter().fold(seed as u64, |acc, &byte| {
         (acc.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517cc1b727220a95)
     }) as i64
+}
+
+#[test]
+fn repeated_hashes_and_masks_reuse_words_across_calls_without_caching_the_input() {
+    let ast = Parser::new(PROGRAM).parse_module().unwrap();
+    let source = VbcCodegen::new().compile_module(&ast).unwrap();
+    let module = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+    let entry = module.find_function_by_name("application.masked").unwrap();
+    let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+    let input = [b"first".as_slice(), b"other".as_slice()];
+    let buffers =
+        input.map(|s| Value::from_ptr(vm.state.heap.alloc_byte_literal(s).unwrap().as_ptr()));
+    let mask = Value::from_i64(i64::MAX);
+    let before = ValueTableUsage::current_thread().boxed_i64.entries;
+    let mut warmed = 0;
+    for pass in 0..64 {
+        for i in 0..2 {
+            let args = [Value::from_i64(13), buffers[i], mask];
+            let result = vm.execute_function_with_args(entry, &args).unwrap();
+            assert_eq!(
+                result.try_as_i64(),
+                Some(reference(13, input[i]) & i64::MAX)
+            );
+        }
+        let issued = ValueTableUsage::current_thread().boxed_i64.entries - before;
+        if pass == 0 {
+            assert!((2..=4).contains(&issued));
+            warmed = issued;
+        }
+        assert_eq!(issued, warmed);
+    }
 }
 
 #[test]

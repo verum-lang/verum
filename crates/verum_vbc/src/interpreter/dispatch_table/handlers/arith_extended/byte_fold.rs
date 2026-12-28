@@ -156,7 +156,7 @@ pub(super) fn execute(state: &mut InterpreterState) -> InterpreterResult<Dispatc
         .filter(|_| !word.is_boxed_i128())
         .ok_or_else(|| invalid("fxhash_bytes expects an Int seed"))?;
     let result = fold(state, seed, state.get_reg(input))?;
-    state.set_reg(dst, Value::from_i64(result));
+    state.set_word(dst, result);
     Ok(DispatchResult::Continue)
 }
 

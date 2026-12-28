@@ -787,6 +787,10 @@ pub struct InterpreterState {
     /// Each interpreter owns its own allocations for the lifetime of the module.
     pub literal_cache: Vec<Option<Value>>,
 
+    // Pure word results can share an immutable scalar carrier. No guest
+    // address, intermediate hasher state or witness is a cache key.
+    word_results: verum_common::Map<i64, Value>,
+
     /// Captured stdout output (for test execution).
     pub stdout_buffer: String,
 
@@ -3075,6 +3079,7 @@ impl InterpreterState {
             type_name_index,
             protocol_name_index,
             literal_cache: Vec::new(),
+            word_results: verum_common::Map::new(),
             stdout_buffer: String::new(),
             exception_handlers: ExceptionHandlerStack::new(),
             current_exception: None,
@@ -3589,6 +3594,38 @@ impl InterpreterState {
         self.registers.set(self.reg_base(), reg, value);
     }
 
+    /// Publish a computed word. Every operator still evaluates both its
+    /// operands and its result, including user-defined hashing and equality.
+    #[inline]
+    pub(super) fn set_word(&mut self, reg: crate::instruction::Reg, word: i64) {
+        use crate::value::{MAX_SMALL_INT, MIN_SMALL_INT};
+        let value = if (MIN_SMALL_INT..=MAX_SMALL_INT).contains(&word) {
+            Value::from_i64(word)
+        } else {
+            self.wide_word(word)
+        };
+        self.set_reg(reg, value);
+    }
+
+    /// Memoize the representation, never the operation. Table indices
+    /// are thread-local, so even a hit must resolve to the exact word.
+    /// Never overwrite an issued slot. Escaped values may outlive this VM.
+    #[inline(never)]
+    fn wide_word(&mut self, word: i64) -> Value {
+        const LIMIT: usize = 1024;
+        let previous = self.word_results.get(&word).copied();
+        if let Some(value) = previous
+            && value.try_as_u64_bits() == Some(word as u64)
+        {
+            return value;
+        }
+        let value = Value::from_i64(word);
+        if previous.is_some() || self.word_results.len() < LIMIT {
+            self.word_results.insert(word, value);
+        }
+        value
+    }
+
     /// Gets the current program counter.
     #[inline]
     pub fn pc(&self) -> u32 {
@@ -3716,6 +3753,7 @@ impl InterpreterState {
         self.registers.clear();
         self.call_stack.clear();
         self.literal_cache.clear();
+        self.word_results.clear();
         unsafe { self.heap.clear() };
         self.context_stack.clear();
         self.tasks.clear();
@@ -4952,3 +4990,7 @@ mod image_tests;
 #[cfg(test)]
 #[path = "../../tests/interpreter/transient_handlers.rs"]
 mod transient_handlers;
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/word_results.rs"]
+mod word_results;

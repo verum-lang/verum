@@ -201,7 +201,7 @@ pub(in super::super) fn handle_band(
         return Ok(DispatchResult::Continue);
     }
     let result = va.as_integer_compatible() & vb.as_integer_compatible();
-    state.set_reg(dst, Value::from_i64(result));
+    state.set_word(dst, result);
     Ok(DispatchResult::Continue)
 }
 
@@ -227,7 +227,7 @@ pub(in super::super) fn handle_bor(
         return Ok(DispatchResult::Continue);
     }
     let result = va.as_integer_compatible() | vb.as_integer_compatible();
-    state.set_reg(dst, Value::from_i64(result));
+    state.set_word(dst, result);
     Ok(DispatchResult::Continue)
 }
 
@@ -253,7 +253,7 @@ pub(in super::super) fn handle_bxor(
         return Ok(DispatchResult::Continue);
     }
     let result = va.as_integer_compatible() ^ vb.as_integer_compatible();
-    state.set_reg(dst, Value::from_i64(result));
+    state.set_word(dst, result);
     Ok(DispatchResult::Continue)
 }
 
@@ -266,7 +266,7 @@ pub(in super::super) fn handle_shl(
     if raw_a.is_inline_int() && raw_b.is_inline_int() {
         let shift = (inline_int_i64(raw_b) & 63) as u32;
         let result = inline_int_i64(raw_a).wrapping_shl(shift);
-        state.set_reg(dst, Value::from_i64(result));
+        state.set_word(dst, result);
         return Ok(DispatchResult::Continue);
     }
     let va = resolve_arith_value(state, raw_a)?;
@@ -284,7 +284,7 @@ pub(in super::super) fn handle_shl(
     }
     let shift = (vb.as_integer_compatible() & 63) as u32;
     let result = va.as_integer_compatible().wrapping_shl(shift);
-    state.set_reg(dst, Value::from_i64(result));
+    state.set_word(dst, result);
     Ok(DispatchResult::Continue)
 }
 
@@ -318,7 +318,7 @@ pub(in super::super) fn handle_shr(
     let shift = (vb.as_integer_compatible() & 63) as u32;
     // Arithmetic shift: shift i64 directly to preserve sign bit
     let result = va.as_integer_compatible().wrapping_shr(shift);
-    state.set_reg(dst, Value::from_i64(result));
+    state.set_word(dst, result);
     Ok(DispatchResult::Continue)
 }
 
@@ -332,7 +332,7 @@ pub(in super::super) fn handle_ushr(
     if raw_a.is_inline_int() && raw_b.is_inline_int() {
         let shift = (inline_int_i64(raw_b) & 63) as u32;
         let result = (inline_int_i64(raw_a) as u64).wrapping_shr(shift) as i64;
-        state.set_reg(dst, Value::from_i64(result));
+        state.set_word(dst, result);
         return Ok(DispatchResult::Continue);
     }
     let va = resolve_arith_value(state, raw_a)?;
@@ -347,7 +347,7 @@ pub(in super::super) fn handle_ushr(
     }
     let shift = (vb.as_integer_compatible() & 63) as u32;
     let result = (va.as_integer_compatible() as u64).wrapping_shr(shift) as i64;
-    state.set_reg(dst, Value::from_i64(result));
+    state.set_word(dst, result);
     Ok(DispatchResult::Continue)
 }
 
@@ -373,6 +373,6 @@ pub(in super::super) fn handle_bnot(
         return Ok(DispatchResult::Continue);
     }
     let result = !sv.as_integer_compatible();
-    state.set_reg(dst, Value::from_i64(result));
+    state.set_word(dst, result);
     Ok(DispatchResult::Continue)
 }
