@@ -5,8 +5,7 @@ use crate::codegen::ItemFailurePolicy;
 #[path = "../support/selected_stdlib.rs"]
 mod selected_stdlib;
 
-#[test]
-fn only_the_selected_linked_step_can_authorize_retirement() {
+fn compile_walk(source_map: bool) -> (VbcCodegen, VbcModule) {
     // The consumer sorts before its callees in the canonical writer.
     let source = r#"module caller;
         fn walk() -> Int { for i in 1..1 { return 7; } 0 }
@@ -25,12 +24,78 @@ fn only_the_selected_linked_step_can_authorize_retirement() {
         .unwrap();
     let units = [&iterator, &maybe, &caller];
     let mut cg = VbcCodegen::new();
+    cg.config.source_map = source_map;
     cg.initialize();
     cg.collect_unit_declarations(&units).unwrap();
     cg.resolve_pending_imports();
     cg.compile_unit_items(&units, ItemFailurePolicy::Strict)
         .unwrap();
-    let mut module = cg.finalize_module().unwrap();
+    let module = cg.finalize_module().unwrap();
+    (cg, module)
+}
+
+#[test]
+fn only_an_unobserved_temporary_can_replace_call_staging() {
+    for source_map in [false, true] {
+        let (mut cg, image) = compile_walk(source_map);
+        let index = image.find_function_by_name("caller.walk").unwrap().0 as usize;
+        let caller = &cg.functions[index];
+        let site = &cg.cursor_sites[&caller.descriptor.id].sites[0];
+        let code = &caller.instructions[site.start..site.entry];
+        let [
+            producer @ ..,
+            Instruction::Call { dst, args, .. },
+            Instruction::Mov { .. },
+        ] = code
+        else {
+            panic!("missing call boundary")
+        };
+        assert_eq!(args.start == *dst, !source_map);
+        if source_map {
+            assert!(
+                matches!(producer.last(), Some(Instruction::Mov { dst: arg, src })
+                if *arg == args.start && src == dst)
+            );
+            continue;
+        }
+
+        let method = cg
+            .ctx
+            .lookup_function_by_id(site.conversion)
+            .unwrap()
+            .clone();
+        cg.ctx.begin_function("guard", &[], None);
+        cg.ctx.instructions.extend_from_slice(producer);
+        let direct = |cg: &VbcCodegen| cg.direct_record_receiver(&method, &[*dst], 0);
+        assert_eq!(direct(&cg), Some(*dst));
+        for op in [
+            Instruction::Mov {
+                dst: site.owner,
+                src: *dst,
+            },
+            Instruction::Ref {
+                dst: site.owner,
+                src: *dst,
+            },
+            Instruction::TryBegin { handler_offset: 1 },
+            Instruction::LoadTrue { dst: *dst },
+        ] {
+            cg.ctx.instructions.push(op);
+            assert_eq!(direct(&cg), None);
+            cg.ctx.instructions.pop();
+        }
+        cg.ctx.define_label("another_entry");
+        assert_eq!(direct(&cg), None);
+        cg.ctx.begin_function("guard", &[], None);
+        cg.ctx.instructions.extend_from_slice(producer);
+        cg.ctx.registers.pin_referent(*dst);
+        assert_eq!(direct(&cg), None);
+    }
+}
+
+#[test]
+fn only_the_selected_linked_step_can_authorize_retirement() {
+    let (mut cg, mut module) = compile_walk(false);
     let index_of = |name| module.find_function_by_name(name).unwrap().0 as usize;
     for name in ["caller.delayed", "caller.shifted"] {
         let deferred = &cg.functions[index_of(name)];

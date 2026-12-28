@@ -128,6 +128,79 @@ fn images() -> [VbcModule; 2] {
 }
 
 #[test]
+fn a_consuming_call_leaves_no_copy_of_the_retired_cursor_in_the_frame() {
+    use verum_vbc::{
+        bytecode::decode_instruction,
+        instruction::Reg,
+        interpreter::{DebugControl, DebugRunOutcome, dispatch_loop_debug},
+    };
+
+    // Inspect the frame immediately after DropTyped, before any subsequent
+    // allocation can recycle this address. A byte count alone misses a dead
+    // argument slot that still looks like the owner of a later allocation.
+    for module in images() {
+        let module = std::sync::Arc::new(module);
+        for (name, expected) in [
+            ("cursor_cleanup.empty_loop", 0),
+            ("cursor_cleanup.all_items", 7),
+            ("cursor_cleanup.first_break", 5),
+            ("cursor_cleanup.recovered_throw", 41),
+        ] {
+            let entry = module.find_function_by_name(name).unwrap();
+            let descriptor = module.get_function(entry).unwrap();
+            let count = descriptor.register_count;
+            let body = &module.bytecode[descriptor.bytecode_offset as usize..]
+                [..descriptor.bytecode_length as usize];
+            let mut vm = Interpreter::try_new_validated(module.clone()).unwrap();
+            vm.state
+                .call_stack
+                .push_frame(entry, count, 0, Reg(0))
+                .unwrap();
+            vm.state.registers.push_frame(count);
+            let mut argument = None;
+            let mut retiring = false;
+            let mut checked = false;
+            let result = dispatch_loop_debug(&mut vm.state, |state, id, pc| {
+                if id != entry {
+                    return DebugControl::Continue;
+                }
+                if retiring {
+                    let owner: Value = argument.unwrap();
+                    assert!(!state.heap.contains(owner.as_ptr()), "{name}");
+                    for index in 0..count {
+                        assert_ne!(
+                            state.get_reg(Reg(index)).to_bits(),
+                            owner.to_bits(),
+                            "{name} retained a dead argument in r{index}"
+                        );
+                    }
+                    retiring = false;
+                    checked = true;
+                }
+                let mut offset = pc as usize;
+                match decode_instruction(body, &mut offset).unwrap() {
+                    Instruction::Call { args, .. } if argument.is_none() && args.count == 1 => {
+                        let value = state.get_reg(args.start);
+                        assert!(value.is_regular_ptr() && state.heap.contains(value.as_ptr()));
+                        argument = Some(value);
+                    }
+                    Instruction::DropTyped { src, .. } if Some(state.get_reg(src)) == argument => {
+                        retiring = true;
+                    }
+                    _ => {}
+                }
+                DebugControl::Continue
+            })
+            .unwrap();
+            assert!(checked && !retiring, "{name} did not retire the argument");
+            assert!(
+                matches!(result, DebugRunOutcome::Terminated(v) if v.try_as_i64() == Some(expected))
+            );
+        }
+    }
+}
+
+#[test]
 fn the_bound_step_survives_an_unrelated_next_and_an_early_inner_exit() {
     let source = r#"module cursor_client;
 mount core.base.iterator.Range;

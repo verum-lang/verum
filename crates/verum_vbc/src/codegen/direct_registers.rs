@@ -1,4 +1,4 @@
-//! Direct placement for ordinary integer values. All ownership, borrow and
+//! Direct placement of call operands and integer results. All ownership, borrow and
 //! type decisions have already been made by the normal expression lowering.
 //! Only compiler-private staging slots may disappear. Named slots, their
 //! cleanup and every source-mapped instruction retain the normal lowering.
@@ -11,7 +11,79 @@ use verum_common::Maybe;
 
 const INT: TypeRef = TypeRef::Concrete(TypeId::INT);
 
+/// A single straight-line producer. The shell is never read except as the
+/// destination of ordered field initializers. No instruction can publish
+/// the address, enter another frame, branch or install a cleanup handler.
+pub(super) fn fresh_record_operand(code: &[Instruction]) -> Maybe<(Reg, TypeId, usize)> {
+    use Instruction::*;
+    let [
+        New {
+            dst: root,
+            type_id,
+            field_count,
+        },
+        init @ ..,
+    ] = code
+    else {
+        return None;
+    };
+    let mut initialized = 0;
+    for op in init {
+        match op {
+            SetF {
+                obj,
+                field_idx,
+                value,
+            } if obj == root && value != root && *field_idx as usize == initialized => {
+                initialized += 1
+            }
+            LoadI { dst, .. } | LoadSmallI { dst, .. } | LoadFalse { dst } | LoadTrue { dst }
+                if dst != root => {}
+            _ => return None,
+        }
+    }
+    (initialized == *field_count as usize).then_some((*root, TypeId(*type_id), initialized))
+}
+
 impl VbcCodegen {
+    /// A resolved by-value receiver is already a contiguous argument.
+    /// The ordinary Call copies it into the callee before writing the result.
+    /// On return the result overwrites the private source. On an exception
+    /// no caller binding or handler owns it. Never allocate a second,
+    /// otherwise untracked register whose contents outlive the transfer.
+    pub(super) fn direct_record_receiver(
+        &self,
+        function: &FunctionInfo,
+        values: &[Reg],
+        start: usize,
+    ) -> Maybe<Reg> {
+        let [value] = values else { return None };
+        if self.config.source_map
+            || function.param_count != 1
+            || !function.has_source_body
+            || function.foreign_declaration.is_some()
+            || function.intrinsic_name.is_some()
+            || function.is_async
+            || function.is_generator
+            || !function.type_param_ids.is_empty()
+            || !self.ctx.registers.can_recycle(*value)
+            || self.ctx.is_raw_pointer(*value)
+            || self.ctx.registers.value_uses.fact(*value).is_some()
+        {
+            return None;
+        }
+        let (root, ty, _) = fresh_record_operand(self.ctx.instructions.get(start..)?)?;
+        let declaration = self.declared_callable_descriptors.get(&function.id)?;
+        (root == *value
+            && declaration.source_receiver.as_ref()?.base_type_id()? == ty
+            && self.declared_receiver_kind(function)
+                == Some(verum_ast::method_dispatch::ReceiverKind::SelfValue)
+            && !self
+                .ctx
+                .has_label_in_instruction_range(start + 1, self.ctx.current_pc()))
+        .then_some(root)
+    }
+
     /// A plain call reads its argument range into a different frame. Only
     /// already adjacent, immutable, by-value bindings are live throughout
     /// evaluation. Any emitted operand (including a borrow, copy, conversion

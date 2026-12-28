@@ -118,8 +118,8 @@ impl VbcCodegen {
 
 /// No place, projection, saved copy or call may intervene between creating
 /// the shell, initializing each field once and handing the shell to the
-/// consuming call. Both scratch registers are compiler temporaries. The
-/// result replaces the original shell and the argument dies with the call.
+/// consuming call. The argument may occupy the result's own temporary
+/// or a separate staging slot (for example, with a source map).
 fn fresh_record(
     code: &[Instruction],
     owner: Reg,
@@ -129,13 +129,7 @@ fn fresh_record(
 ) -> Maybe<(Reg, Reg)> {
     use Instruction::*;
     let [
-        New {
-            dst: root,
-            type_id,
-            field_count,
-        },
-        init @ ..,
-        Mov { dst: arg, src },
+        producer @ ..,
         Call { dst, func_id, args },
         Mov {
             dst: binding,
@@ -145,37 +139,24 @@ fn fresh_record(
     else {
         return None;
     };
-    if *type_id != base.0
-        || *field_count as usize != fields
-        || *func_id != conversion.0
+    if *func_id != conversion.0
         || *binding != owner
-        || *arg == owner
-        || *root == owner
-        || arg == root
-        || root != src
-        || dst != root
-        || value != root
-        || args.start != *arg
+        || args.start == owner
+        || *dst == owner
+        || value != dst
         || args.count != 1
     {
         return None;
     }
-    let mut initialized = 0;
-    for op in init {
-        match op {
-            SetF {
-                obj,
-                field_idx,
-                value,
-            } if obj == root && value != root && *field_idx as usize == initialized => {
-                initialized += 1
-            }
-            LoadI { dst, .. } | LoadSmallI { dst, .. } | LoadFalse { dst } | LoadTrue { dst }
-                if dst != root => {}
-            _ => return None,
+    let constructor = match producer {
+        [init @ .., Mov { dst: arg, src }] if *arg == args.start && src == dst && arg != dst => {
+            init
         }
-    }
-    (initialized == fields).then_some((*root, *arg))
+        _ if args.start == *dst => producer,
+        _ => return None,
+    };
+    let (root, ty, count) = super::direct_registers::fresh_record_operand(constructor)?;
+    (root == *dst && ty == base && count == fields).then_some((root, args.start))
 }
 
 impl CursorSites {

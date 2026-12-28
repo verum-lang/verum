@@ -403,9 +403,13 @@ impl RegisterAllocator {
         self.pinned_referents.contains(&reg)
     }
 
+    pub(super) fn can_recycle(&self, reg: Reg) -> bool {
+        self.recycle_temps && !self.is_referent_pinned(reg) && !self.is_local_register(reg)
+    }
+
     /// Releases a temporary register for reuse.
     pub fn free_temp(&mut self, reg: Reg) {
-        if self.recycle_temps && !self.is_referent_pinned(reg) && !self.is_local_register(reg) {
+        if self.can_recycle(reg) {
             self.value_uses.forget(reg);
             self.free_list.push(reg);
         }

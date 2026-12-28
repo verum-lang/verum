@@ -9069,6 +9069,14 @@ impl VbcCodegen {
                 && let Some(first) = self.direct_integer_arguments(func_info, args, &arg_results, operands_start)
             {
                 first
+            } else if !is_ffi_call && type_args.is_empty() && source_name.is_none() && args.len() == 1
+                && let Some(receiver) = self.direct_record_receiver(func_info, &arg_results, operands_start)
+            {
+                // The very next allocation is the call result, as on the
+                // staged path. Skip allocating and copying into an argument
+                // slot which neither normal nor exceptional cleanup owns.
+                self.ctx.free_temp(receiver);
+                receiver
             } else {
                 let first = self.ctx.registers.alloc_fresh();
                 for _ in 1..actual_arg_count {
