@@ -1,5 +1,5 @@
 //! Independent transfer of six universal certificates, three concrete
-//! refutations and the three judgments over the sums of their carriers.
+//! refutations, three sums and a compact sum over 768 deciding owners.
 //! Lean checks the closed terms. The codec and correspondence between
 //! segment tables and GST's lists remain outside these judgments.
 #![cfg(unix)]
@@ -14,7 +14,9 @@ use std::{
     process::Command,
 };
 use verum_common::{List, Maybe, Text};
-use verum_gst_reduction::{Bounds, Case, Evidence, Manifest, Pair, Pin, Plan, SCHEMA, Verdict};
+use verum_gst_reduction::{
+    Bounds, Candidate, Case, Event, Evidence, Manifest, Pair, Pin, Plan, SCHEMA, Verdict,
+};
 use verum_proof::{
     admission::{self, Judgment, ReplayOutcome},
     proof_checker::{DataField, Level, Term},
@@ -381,21 +383,7 @@ fn sum_claim(dispatch: &Term, position: Maybe<(usize, usize)>, bit: bool) -> Ter
     }
 }
 
-fn replay_sum(
-    lean: &Path,
-    pair: &Pair,
-    plan: &Plan<'_>,
-    pin: &EventPin,
-    manifest: &Manifest,
-    branches: &[Branch],
-) {
-    let result = plan
-        .compose(pair, manifest)
-        .expect("single global judgment");
-    assert_eq!(result.checked().manifest(), manifest);
-    assert_eq!(result.native().outcome, ReplayOutcome::Accepted);
-    assert!(result.native().worker.as_ref().unwrap().installed.is_some());
-    let j = result.judgment();
+fn dispatch_cases<'a>(j: &'a Judgment, manifest: &Manifest) -> (&'a Term, &'a Term, &'a [Term]) {
     assert_eq!(j.profile, admission::PROFILE);
     assert_eq!(j.statement, j.certificate.claimed_type);
     let Term::Let { value, .. } = &j.statement else {
@@ -429,8 +417,36 @@ fn replay_sum(
         motive.as_ref(),
         &Term::lam(sum.as_ref().clone(), finite::boolean())
     );
-    assert_eq!(cases.len(), pin.segments.len());
+    assert_eq!(cases.len(), manifest.segments.len());
     assert_eq!(constructors.len(), cases.len());
+    for (i, predicate) in cases.iter().enumerate() {
+        let Term::Lam(domain, _) = predicate else {
+            panic!("missing predicate argument")
+        };
+        let c = &constructors[i];
+        assert!(c.indices.is_empty());
+        assert_eq!(c.fields.as_slice(), [DataField::Value(domain.clone())]);
+    }
+    (value, sum, cases)
+}
+
+fn replay_sum(
+    lean: &Path,
+    pair: &Pair,
+    plan: &Plan<'_>,
+    pin: &EventPin,
+    manifest: &Manifest,
+    branches: &[Branch],
+) {
+    let result = plan
+        .compose(pair, manifest)
+        .expect("single global judgment");
+    assert_eq!(result.checked().manifest(), manifest);
+    assert_eq!(result.native().outcome, ReplayOutcome::Accepted);
+    assert!(result.native().worker.as_ref().unwrap().installed.is_some());
+    let j = result.judgment();
+    let (value, sum, cases) = dispatch_cases(j, manifest);
+    assert_eq!(cases.len(), pin.segments.len());
     assert_eq!(branches.len(), cases.len());
     for (i, predicate) in cases.iter().enumerate() {
         assert_eq!(
@@ -438,12 +454,6 @@ fn replay_sum(
             branches[i].predicate,
             "changed predicate in segment {i}"
         );
-        let Term::Lam(domain, _) = predicate else {
-            panic!("missing predicate argument")
-        };
-        let c = &constructors[i];
-        assert!(c.indices.is_empty());
-        assert_eq!(c.fields.as_slice(), [DataField::Value(domain.clone())]);
     }
 
     // Determine the first witness from the reviewed ranges and IDs,
@@ -482,11 +492,11 @@ fn replay_sum(
         let Term::Let { value: f, body } = &j.certificate.term else {
             panic!("missing proof dispatch")
         };
-        assert_eq!(f, value);
+        assert_eq!(f.as_ref(), value);
         let Term::Lam(domain, induction) = body.as_ref() else {
             panic!("missing proof argument")
         };
-        assert_eq!(domain, sum);
+        assert_eq!(domain.as_ref(), sum);
         let Term::Induct { cases, .. } = induction.as_ref() else {
             panic!("missing proof branches")
         };
@@ -504,9 +514,7 @@ fn replay_sum(
     );
 }
 
-#[test]
-#[ignore = "requires VERUM_LEAN_REPLAY and the independently pinned source and native workers"]
-fn independent_lean_replays_all_nine_segments_and_three_sums() {
+fn workers() -> (PathBuf, Pair) {
     let path = |key| PathBuf::from(env::var_os(key).expect(key));
     let hash = |key| Text::from(env::var(key).expect(key));
     let lean = path("VERUM_LEAN_REPLAY");
@@ -520,7 +528,27 @@ fn independent_lean_replays_all_nine_segments_and_three_sums() {
         },
     )
     .expect("independently pinned verifier pair");
+    (lean, pair)
+}
 
+fn manifest(pair: &Pair, case_sha256: Maybe<Text>, event_sha256: Text) -> Manifest {
+    Manifest {
+        schema: SCHEMA.into(),
+        case_sha256,
+        event_sha256,
+        pin: pair.pin().clone(),
+        profile: finite::PROFILE.into(),
+        elaborator: elaborator_identity().into(),
+        native_profile: admission::PROFILE.into(),
+        checker: admission::checker_identity().into(),
+        segments: List::new(),
+    }
+}
+
+#[test]
+#[ignore = "requires VERUM_LEAN_REPLAY and the independently pinned source and native workers"]
+fn independent_lean_replays_all_nine_segments_and_three_sums() {
+    let (lean, pair) = workers();
     let mut names: List<_> = (0..256).map(|i| format!("owner-{i}")).collect();
     let candidates: List<_> = names
         .iter()
@@ -545,17 +573,7 @@ fn independent_lean_replays_all_nine_segments_and_three_sums() {
         let plan = case.plan().unwrap();
         assert_eq!(plan.bounds().len(), pin.segments.len());
         let mut branches = List::new();
-        let mut manifest = Manifest {
-            schema: SCHEMA.into(),
-            case_sha256: Some(pin.input.into()),
-            event_sha256: pin.event.into(),
-            pin: pair.pin().clone(),
-            profile: finite::PROFILE.into(),
-            elaborator: elaborator_identity().into(),
-            native_profile: admission::PROFILE.into(),
-            checker: admission::checker_identity().into(),
-            segments: List::new(),
-        };
+        let mut manifest = manifest(&pair, Some(pin.input.into()), pin.event.into());
         for (ordinal, goal) in pin.segments.iter().enumerate() {
             let bounds = Bounds {
                 ordinal,
@@ -590,4 +608,215 @@ fn independent_lean_replays_all_nine_segments_and_three_sums() {
         replay_sum(&lean, &pair, &plan, &pin, &manifest, branches.as_slice());
     }
     assert_eq!(counts, [6, 3]);
+}
+
+fn require_enum(term: &Term, width: usize) {
+    let Term::Data {
+        level: Level::Concrete(0),
+        indices,
+        constructors,
+        ..
+    } = term
+    else {
+        panic!("expected a closed enumeration")
+    };
+    assert!(indices.is_empty());
+    assert_eq!(constructors.len(), width);
+    assert!(
+        constructors
+            .iter()
+            .all(|c| c.fields.is_empty() && c.indices.is_empty())
+    );
+}
+
+// This vector has precisely one repeated nullary constructor per table.
+// Only the owner is free in the eliminator apart from the local constant.
+// Undo that single binding without reducing any other let or induction.
+fn expand_table(table: &Term, owner: &Term, segment: usize, column: usize) -> Term {
+    let Term::Let { value, body } = table else {
+        panic!("missing local constant in segment {segment} column {column}")
+    };
+    let mut restored = body.as_ref().clone();
+    let Term::Induct {
+        scrutinee,
+        motive,
+        cases,
+    } = &mut restored
+    else {
+        panic!("unsupported table body")
+    };
+    let Term::Lam(domain, codomain) = motive.as_ref() else {
+        panic!("unsupported table motive")
+    };
+    assert_eq!(domain.as_ref(), owner);
+    let repeated = match column {
+        0 | 1 => 1, // Every owner is present and retained.
+        2 => 0,     // Only the first owner is required.
+        3 | 4 => 2, // Both comparison alphabets are Gap, T0, T9.
+        _ => panic!("unexpected table"),
+    };
+    if column < 3 {
+        assert_eq!(codomain.as_ref(), &finite::boolean());
+    } else {
+        require_enum(codomain, 3);
+    }
+    assert_eq!(value.as_ref(), &tag(codomain, repeated));
+    assert_eq!(scrutinee.as_ref(), &Term::var(column + 1));
+    **scrutinee = Term::var(column);
+    assert_eq!(cases.len(), 64);
+    for (slot, arm) in cases.iter_mut().enumerate() {
+        if column == 2 && segment == 0 && slot == 0 {
+            assert_eq!(arm, &tag(codomain, 1));
+        } else {
+            assert_eq!(arm, &Term::var(0));
+            *arm = value.as_ref().clone();
+        }
+    }
+    restored
+}
+
+fn expand_predicate(predicate: &Term, segment: usize) -> Term {
+    let mut restored = predicate.clone();
+    let Term::Lam(owner, contract) = &mut restored else {
+        panic!("missing owner")
+    };
+    require_enum(owner, 64);
+    let Term::Induct { cases, .. } = contract.as_mut() else {
+        panic!("missing contract")
+    };
+    let [_, Term::Let { value, .. }] = cases.as_mut_slice() else {
+        panic!("missing function body")
+    };
+    let mut locals = value.as_mut();
+    for column in 0..5 {
+        let Term::Let { value, body } = locals else {
+            panic!("missing binding for table {column}")
+        };
+        let table = if column < 3 {
+            value.as_mut()
+        } else {
+            let Term::Induct {
+                scrutinee, cases, ..
+            } = value.as_mut()
+            else {
+                panic!("missing observation or decision comparison")
+            };
+            let bit = finite::boolean();
+            assert_eq!(cases.as_slice(), [tag(&bit, 0), tag(&bit, 0), tag(&bit, 1)]);
+            scrutinee.as_mut()
+        };
+        *table = expand_table(table, owner, segment, column);
+        locals = body.as_mut();
+    }
+    restored
+}
+
+#[test]
+#[ignore = "requires VERUM_LEAN_REPLAY and the independently pinned source and native workers"]
+fn independent_lean_replays_compact_sum_for_768_deciding_owners() {
+    let (lean, pair) = workers();
+    let event = Event {
+        field_only: false,
+        positions: [0].into_iter().collect(),
+        candidates: (0..768)
+            .map(|id| Candidate {
+                id,
+                output: [9].into_iter().collect(),
+            })
+            .collect(),
+        observation: Some([9].into_iter().collect()),
+        retained: (0..768).collect(),
+        decision: Some([9].into_iter().collect()),
+    };
+    let plan = event.plan().unwrap();
+    assert_eq!(plan.bounds().len(), 12);
+    let mut manifest = manifest(&pair, None, digest(&event));
+    let mut originals = List::new();
+    for ordinal in 0..12 {
+        let evidence = plan.evidence(&pair, ordinal).unwrap();
+        let start = ordinal * 64;
+        let range = start..start + 64;
+        assert_eq!(
+            evidence.segment.bounds,
+            Bounds {
+                ordinal,
+                slots: range.clone(),
+                candidates: range.clone(),
+                retained: range,
+                first_id: Some(start as u64),
+                last_id: Some((start + 63) as u64),
+            }
+        );
+        assert_eq!(evidence.segment.counterexample, None);
+        assert_eq!(evidence.native.outcome, ReplayOutcome::Accepted);
+        let original = evidence.report.judgment.expect("universal segment");
+        assert_eq!(digest(&original), evidence.segment.judgment_sha256);
+        assert_eq!(original.statement, original.certificate.claimed_type);
+        originals.push(original);
+        manifest.segments.push(evidence.segment);
+    }
+
+    let result = plan
+        .compose(&pair, &manifest)
+        .expect("compact global judgment");
+    assert_eq!(result.checked().manifest(), &manifest);
+    assert_eq!(result.checked().verdict(), &Verdict::Valid);
+    assert_eq!(result.native().outcome, ReplayOutcome::Accepted);
+    assert!(result.native().worker.as_ref().unwrap().installed.is_some());
+    assert_eq!(result.shared_predicates(), originals.len());
+    let j = result.judgment();
+    let (dispatch, _, predicates) = dispatch_cases(j, &manifest);
+    assert_eq!(j.statement, sum_claim(dispatch, None, true));
+    let mut proof = &j.certificate.term;
+    for (i, predicate) in predicates.iter().enumerate() {
+        let Term::Let { value, body } = proof else {
+            panic!("missing definition for segment {i}")
+        };
+        assert_eq!(value.as_ref(), predicate);
+        let restored = expand_predicate(predicate, i);
+        assert_eq!(originals[i].statement, sum_claim(&restored, None, true));
+        proof = body;
+    }
+
+    // Also follow each reference on the proof side. One lambda separates
+    // the dispatch from its definitions, and the proof binds dispatch too.
+    let Term::Let { value, body } = proof else {
+        panic!("missing shared dispatch")
+    };
+    fn branches(term: &Term) -> &[Term] {
+        let Term::Lam(_, induction) = term else {
+            panic!("missing lambda")
+        };
+        let Term::Induct { cases, .. } = induction.as_ref() else {
+            panic!("missing induction")
+        };
+        cases
+    }
+    let refs = branches(value);
+    let cases = branches(body);
+    let n = originals.len();
+    assert_eq!(refs.len(), n);
+    assert_eq!(cases.len(), n);
+    for i in 0..n {
+        assert_eq!(refs[i], Term::var(n - i));
+        let Term::Let { value, body } = &cases[i] else {
+            panic!("missing branch definition")
+        };
+        assert_eq!(value.as_ref(), &Term::var(n - i + 1));
+        let Term::Let { body: local, .. } = &originals[i].certificate.term else {
+            panic!("missing original induction")
+        };
+        assert_eq!(body, local);
+    }
+    // Send exactly the admitted compact proof, including both layers of sharing.
+    replay(
+        &lean,
+        "owners-768/sum",
+        j,
+        &[("opposite", sum_claim(dispatch, None, false))],
+    );
+    eprintln!(
+        "owners-768/sum judgment={} Lean accepted, opposite TypeMismatch",
+        digest(j)
+    );
 }

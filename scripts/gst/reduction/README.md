@@ -117,6 +117,9 @@ be null. A field event uses projection `[0]` and one-coordinate candidate
 outputs and observation. Input names and atoms never become program text.
 The decoder assigns candidate IDs in input order followed by new retained
 IDs, rejects duplicates and enumerates retained IDs in canonical order.
+It reads coordinates as integers. `-0` and `0` denote the same position
+and cannot both occur in one projection. Their original byte strings
+still produce distinct input digests. Decimal and exponent forms fail.
 Atoms use a separate dictionary. History and source bind the input bytes
 without breaking ties. The lower-level `Event::plan` accepts interned
 unsigned 64-bit values directly, including sparse IDs, missing coordinates,
@@ -186,6 +189,27 @@ proof term changes. The statement, claimed type and manifest stay fixed.
 The 256-owner test with an observation and a decision shares four predicates
 across four 64-slot blocks. Redirecting one reference to an adjacent block
 fails native checking.
+
+When two copies of the predicates alone exceed the byte budget, or
+sharing the proof leaves the complete judgment too large, the encoder
+also shares repeated values **within** each table. It admits only
+closed nullary constructors with a closed enumeration motive and a
+variable scrutinee for this transformation. A table with `k` repeated
+constructors binds those values once, shifts the owner by `k` and uses
+the corresponding local variable in every repeated arm. Singleton arms
+stay literal. Each owner still has a separate arm in its original position.
+Here the statement and claimed type both use the compact table syntax.
+The manifest and each original segment judgment are unchanged.
+
+The test with 768 owners, one projected coordinate and one full-output
+decision uses twelve segments. Its global judgment has 794,558 bytes
+with the pinned pair. The independent replay test expands 60 tables and
+checks all 3,840 cells against the original segment judgments. A second
+test alternates two values and removes the last owner. Its refutation
+at segment 11, index 63 fails when redirected to index 62. The same
+one-coordinate decision with 1,024 equal owners fits the individual
+checks but still exceeds the global byte limit. These sizes depend on
+the inputs, alphabet and evidence shape.
 
 The producer selects the encoding before the single global admission.
 The same byte, node, depth and process limits apply. Exhaustion yields no

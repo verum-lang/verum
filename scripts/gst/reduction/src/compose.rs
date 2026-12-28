@@ -11,6 +11,7 @@ use verum_proof::{
     proof_checker::{Certificate, DataConstructor, DataField, Level, Term},
 };
 use verum_source_proof::finite::boolean;
+mod tables;
 
 /// A complete replay and the independently admitted global statement.
 /// Inspect the statement and term together. The manifest alone is not a proof.
@@ -51,14 +52,11 @@ impl Plan<'_> {
     pub fn compose(&self, pair: &Pair, expected: &Manifest) -> Result<Composition> {
         let mut parts = Parts::default();
         let checked = self.run(pair, Some(expected), |e| parts.add(e))?;
-        let mut judgment = parts.finish(&checked)?;
-        let mut shared_predicates = 0;
-        let mut bytes = serde_json::to_vec(&judgment).map_err(|_| Error::EvidenceMismatch)?;
-        // This is a choice of encoding before admission, never a retry of
-        // a rejected term. Both copies of the closed goal remain identical.
-        if bytes.len() > admission::MAX_BYTES && checked.verdict() == &Verdict::Valid {
-            shared_predicates = factor(&mut judgment.certificate.term)?;
-            bytes = serde_json::to_vec(&judgment).map_err(|_| Error::EvidenceMismatch)?;
+        // Select an encoding before admission. No rejected term is retried.
+        let (mut judgment, mut shared_predicates, mut bytes) = parts.encode(&checked)?;
+        if bytes.len() > admission::MAX_BYTES && !parts.compact {
+            parts.compact_tables()?;
+            (judgment, shared_predicates, bytes) = parts.encode(&checked)?;
         }
         if bytes.len() > admission::MAX_BYTES {
             return Err(Error::Exhausted("composition_bytes".into()));
@@ -126,9 +124,36 @@ struct Parts {
     domains: List<Term>,
     terms: List<Term>,
     bytes: usize,
+    compact: bool,
 }
 
 impl Parts {
+    fn encode(&self, checked: &Checked) -> Result<(Judgment, usize, List<u8>)> {
+        let mut judgment = self.finish(checked)?;
+        // Counting bytes alone misses the node cost of each copy. Share
+        // the proof predicates as well whenever sharing the tables.
+        let positive = checked.verdict() == &Verdict::Valid;
+        if !positive || !self.compact {
+            let bytes = serde_json::to_vec(&judgment).map_err(|_| Error::EvidenceMismatch)?;
+            if !positive || bytes.len() <= admission::MAX_BYTES {
+                return Ok((judgment, 0, bytes.into()));
+            }
+        }
+        let shared = factor(&mut judgment.certificate.term)?;
+        let bytes = serde_json::to_vec(&judgment).map_err(|_| Error::EvidenceMismatch)?;
+        Ok((judgment, shared, bytes.into()))
+    }
+
+    fn compact_tables(&mut self) -> Result<()> {
+        self.compact = true;
+        self.bytes = 0;
+        for (predicate, proof) in self.predicates.iter_mut().zip(self.terms.iter_mut()) {
+            tables::share(predicate, proof)?;
+            self.bytes += predicate_bytes(predicate)?;
+        }
+        Ok(())
+    }
+
     // Called only after the exact reference statement and its original
     // proof have passed the two workers and the stored segment matched.
     fn add(&mut self, e: &Evidence) -> Result<()> {
@@ -158,20 +183,30 @@ impl Parts {
         }
         // Both copies of the statement must contain every predicate, even
         // on a negative event. Bound retained work before cloning more terms.
-        let size = serde_json::to_vec(value)
-            .map_err(|_| Error::EvidenceMismatch)?
-            .len();
-        self.bytes = self.bytes.saturating_add(size.saturating_mul(2));
+        let mut predicate = value.as_ref().clone();
+        let mut term = proof.certificate.term.clone();
+        if !self.compact {
+            let size = predicate_bytes(&predicate)?;
+            if self.bytes + size > admission::MAX_BYTES {
+                self.compact_tables()?;
+            } else {
+                self.bytes += size;
+            }
+        }
+        if self.compact {
+            tables::share(&mut predicate, &mut term)?;
+            self.bytes += predicate_bytes(&predicate)?;
+        }
         if self.bytes > admission::MAX_BYTES {
             return Err(Error::Exhausted("composition_bytes".into()));
         }
         self.domains.push(domain.as_ref().clone());
-        self.predicates.push(value.as_ref().clone());
-        self.terms.push(proof.certificate.term.clone());
+        self.predicates.push(predicate);
+        self.terms.push(term);
         Ok(())
     }
 
-    fn finish(self, checked: &Checked) -> Result<Judgment> {
+    fn finish(&self, checked: &Checked) -> Result<Judgment> {
         if self.domains.is_empty() || self.domains.len() != checked.manifest().segments.len() {
             return Err(Error::EvidenceMismatch);
         }
@@ -194,7 +229,7 @@ impl Parts {
             Term::Induct {
                 scrutinee: Box::new(v(0)),
                 motive: Box::new(lam(carrier.clone(), boolean())),
-                cases: self.predicates.into_iter().collect(),
+                cases: self.predicates.iter().cloned().collect(),
             },
         );
         let (statement, term) = match checked.verdict() {
@@ -208,7 +243,7 @@ impl Parts {
                     Term::Induct {
                         scrutinee: Box::new(v(0)),
                         motive: Box::new(lam(carrier, at(2))),
-                        cases: self.terms.into_iter().collect(),
+                        cases: self.terms.iter().cloned().collect(),
                     },
                 );
                 (statement, bind(dispatch, proof))
@@ -233,4 +268,10 @@ impl Parts {
             statement,
         })
     }
+}
+
+fn predicate_bytes(term: &Term) -> Result<usize> {
+    serde_json::to_vec(term)
+        .map(|bytes| bytes.len().saturating_mul(2))
+        .map_err(|_| Error::EvidenceMismatch)
 }

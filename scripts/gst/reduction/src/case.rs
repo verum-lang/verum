@@ -22,6 +22,32 @@ fn present<'de, D: Deserializer<'de>>(de: D) -> std::result::Result<Maybe<Text>,
     Text::deserialize(de).map(Some)
 }
 
+// GST accepts the JSON integer -0 as coordinate zero. serde_json decodes it
+// as a float on the u64 path. Request its integer-only i128 parser for each
+// token so -0.0 and -0e0 remain invalid, then store only checked u64 values.
+fn projection<'de, D: Deserializer<'de>>(de: D) -> std::result::Result<List<u64>, D::Error> {
+    struct Positions;
+    impl<'de> serde::de::Visitor<'de> for Positions {
+        type Value = List<u64>;
+
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("an array of nonnegative integer coordinates")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut positions = List::new();
+            while let Some(i) = seq.next_element::<i128>()? {
+                positions.push(u64::try_from(i).map_err(serde::de::Error::custom)?);
+            }
+            Ok(positions)
+        }
+    }
+    de.deserialize_seq(Positions)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -30,6 +56,7 @@ struct Input {
     source: Text,
     #[serde(default, deserialize_with = "present")]
     field: Maybe<Text>,
+    #[serde(deserialize_with = "projection")]
     projection: List<u64>,
     #[serde(deserialize_with = "crate::wire::objects")]
     candidates: List<Owner>,

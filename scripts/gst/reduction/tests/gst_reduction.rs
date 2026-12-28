@@ -297,13 +297,109 @@ fn composition_shares_exact_predicates_for_256_deciding_owners() {
 }
 
 #[test]
+fn repeated_cells_share_values_without_merging_owner_arms() {
+    let pair = pair();
+    // The shorter input exceeds the cap when assembled. The larger one
+    // already exceeds it while accumulating the literal predicate tables.
+    for count in [320, 768] {
+        let event = owners(count);
+        let plan = event.plan().unwrap();
+        let review = plan.review(&pair).unwrap();
+        let composition = plan.compose(&pair, review.manifest()).unwrap();
+        assert_eq!(composition.checked().verdict(), &Verdict::Valid);
+        assert_eq!(composition.native().outcome, ReplayOutcome::Accepted);
+        assert_eq!(composition.shared_predicates(), count as usize / 64);
+        let judgment = composition.judgment();
+        let bytes = serde_json::to_vec(judgment).unwrap();
+        eprintln!("{count} owners, {} bytes, {}", bytes.len(), sha256(&bytes));
+        assert!(bytes.len() <= admission::MAX_BYTES);
+        // Change a single owner in a repeated table, leaving the other 63
+        // references and both copies of the goal untouched.
+        let mut changed = judgment.clone();
+        let Term::Let { value, .. } = &mut changed.certificate.term else {
+            panic!("missing shared predicate");
+        };
+        let mut pending = List::new();
+        pending.push(value.as_mut());
+        let mut edited = false;
+        while let Some(node) = pending.pop() {
+            match node {
+                Term::Lam(_, body) => pending.push(body.as_mut()),
+                Term::Let { value, body } => {
+                    pending.push(body.as_mut());
+                    pending.push(value.as_mut());
+                }
+                Term::Induct { cases, .. } if cases.len() == 64 => {
+                    assert!(cases.iter().all(|c| c == &Term::var(0)));
+                    cases[63] = Term::Construct {
+                        data: Box::new(finite::boolean()),
+                        constructor: 0,
+                        args: Default::default(),
+                    };
+                    edited = true;
+                    break;
+                }
+                Term::Induct { cases, .. } => pending.extend(cases.iter_mut().rev()),
+                _ => {}
+            }
+        }
+        assert!(edited);
+        reject_native(&changed, "type_mismatch");
+    }
+}
+
+#[test]
+fn compact_tables_preserve_distinct_repeated_cells_and_the_last_refutation() {
+    let pair = pair();
+    let mut event = owners(768);
+    for row in event.candidates.iter_mut().step_by(2) {
+        row.output[0] = 8;
+    }
+    event.retained.retain(|id| id % 2 == 1 && *id != 767);
+    let plan = event.plan().unwrap();
+    let review = plan.review(&pair).unwrap();
+    let composition = plan.compose(&pair, review.manifest()).unwrap();
+    assert_eq!(composition.native().outcome, ReplayOutcome::Accepted);
+    assert_eq!(
+        composition.checked().verdict(),
+        &Verdict::Invalid {
+            ordinal: 11,
+            local: 63,
+            id: Some(767)
+        }
+    );
+    // Pairwise comparison to 9 has a true branch and a false branch.
+    // Binding both to the same constructor would have lost this witness.
+    let mut changed = composition.judgment().clone();
+    let Term::Let { body, .. } = &mut changed.statement else {
+        panic!("missing dispatch")
+    };
+    let Term::Id { lhs, .. } = body.as_mut() else {
+        panic!("missing witness equality")
+    };
+    let Term::App(_, owner) = lhs.as_mut() else {
+        panic!("missing owner")
+    };
+    let Term::Construct { args, .. } = owner.as_mut() else {
+        panic!("missing segment")
+    };
+    let Term::Construct { constructor, .. } = &mut args[0] else {
+        panic!("missing local index")
+    };
+    assert_eq!(*constructor, 63);
+    *constructor = 62;
+    changed.certificate.claimed_type = changed.statement.clone();
+    reject_native(&changed, "type_mismatch");
+}
+
+#[test]
 fn composition_byte_exhaustion_is_not_a_verdict_or_a_segmented_fallback() {
     let pair = pair();
-    let event = owners(768);
+    let event = owners(1024);
     let plan = event.plan().unwrap();
     let review = plan.review(&pair).unwrap();
     assert_eq!(review.verdict(), &Verdict::Valid);
-    assert_eq!(review.manifest().segments.len(), 12);
+    assert_eq!(review.manifest().segments.len(), 16);
     assert_eq!(
         plan.compose(&pair, review.manifest()).unwrap_err(),
         Error::Exhausted("composition_bytes".into()),
@@ -699,4 +795,112 @@ fn last_supported_slot_and_first_out_of_budget_are_distinct() {
     assert!(
         matches!(Case::parse(input.as_slice()),Err(Error::Exhausted(code)) if code.as_str()=="case_bytes")
     );
+}
+
+#[test]
+fn compose_checks_the_last_and_first_owner_across_a_decision_boundary() {
+    let pair = pair();
+    let mut event = owners(43);
+    event.observation = Some([7].into_iter().collect());
+    event.decision = Some([7, 1].into_iter().collect());
+    for row in &mut event.candidates {
+        row.output = [6, 1].into_iter().collect();
+    }
+    event.candidates[42].output[0] = 7;
+    event.retained = [42].into_iter().collect();
+
+    let check = |event: &Event, expected: Verdict| {
+        let plan = event.plan().unwrap();
+        let review = plan.review(&pair).unwrap();
+        let composition = plan.compose(&pair, review.manifest()).unwrap();
+        assert_eq!(composition.native().outcome, ReplayOutcome::Accepted);
+        assert_eq!(composition.checked().verdict(), &expected);
+        assert_eq!(review.verdict(), &expected);
+        review
+    };
+
+    // One projected coordinate plus two full coordinates fit 42 owners.
+    // The only witness is the first owner of the second segment.
+    let right = check(&event, Verdict::Valid);
+    let rows = &right.manifest().segments;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].bounds.slots, 0..42);
+    assert_eq!(rows[1].bounds.slots, 42..43);
+    assert_eq!(rows[0].bounds.retained, 0..0);
+    assert_eq!(rows[1].bounds.retained, 0..1);
+
+    // Move the first witness left by one. Both compatible IDs now count.
+    event.candidates[41].output[0] = 7;
+    event.retained = [41, 42].into_iter().collect();
+    let both = check(&event, Verdict::Valid);
+    assert_eq!(both.manifest().segments[0].bounds.retained, 0..1);
+    assert_eq!(both.manifest().segments[1].bounds.retained, 1..2);
+    for (index, ordinal, local) in [(41, 0, 41), (42, 1, 0)] {
+        // The projection still agrees. Only the full decision is refuted.
+        let mut changed = event.clone();
+        changed.candidates[index].output[1] = 2;
+        let bad = check(
+            &changed,
+            Verdict::Invalid {
+                ordinal,
+                local,
+                id: Some(index as u64),
+            },
+        );
+        let rows = &bad.manifest().segments;
+        assert_eq!(rows[ordinal].counterexample, Some(local));
+        assert_eq!(rows[1 - ordinal].counterexample, None);
+        changed.decision = None;
+        check(&changed, Verdict::Valid);
+    }
+}
+
+#[test]
+fn integer_negative_zero_preserves_the_event_and_binds_the_original_bytes() {
+    let pair = pair();
+    let raw = r#"{"id":"e","history":"h","source":"s","projection":[0],"candidates":[{"id":"a","output":["x"]}],"observation":["x"],"retained":["a"],"decision":null}"#;
+    let signed = raw.replace("[0]", "[-0]");
+    let plain_case = Case::parse(raw.as_bytes()).unwrap();
+    let signed_case = Case::parse(signed.as_bytes()).unwrap();
+    assert_eq!(plain_case.event(), signed_case.event());
+    assert_eq!(signed_case.event().positions.as_slice(), [0]);
+
+    let plain = plain_case.plan().unwrap().review(&pair).unwrap();
+    let plan = signed_case.plan().unwrap();
+    let negative = plan.review(&pair).unwrap();
+    assert_eq!(plain.verdict(), &Verdict::Valid);
+    assert_eq!(negative.verdict(), &Verdict::Valid);
+    let a = plain.manifest();
+    let b = negative.manifest();
+    assert_eq!(a.event_sha256, b.event_sha256);
+    assert_eq!(
+        a.case_sha256.as_ref().unwrap().as_str(),
+        sha256(raw.as_bytes())
+    );
+    assert_eq!(
+        b.case_sha256.as_ref().unwrap().as_str(),
+        sha256(signed.as_bytes())
+    );
+    assert_ne!(a.case_sha256, b.case_sha256);
+    assert_eq!(plan.replay(&pair, a).unwrap_err(), Error::EvidenceMismatch);
+
+    for token in [
+        "-0,0",
+        "-0.0",
+        "-0e0",
+        "0e-1",
+        "0.0",
+        "-00",
+        "+0",
+        "-1",
+        "18446744073709551616",
+        "false",
+        r#""-0""#,
+    ] {
+        let bytes = raw.replace("[0]", &format!("[{token}]"));
+        assert!(
+            matches!(Case::parse(bytes.as_bytes()), Err(Error::InvalidCase)),
+            "{token}"
+        );
+    }
 }

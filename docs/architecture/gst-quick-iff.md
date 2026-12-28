@@ -381,6 +381,18 @@ with an accepted certificate of falsity. Inspect `checked().verdict()`,
 `judgment()` and `native()` together. The joint term has its own admission
 budget and can exceed it even if every individual segment fits.
 
+The larger encoding shares repeated constructor values inside a lookup
+table using transparent local definitions. If a table binds `k` values,
+its open owner index increases by `k`. Its closed enumeration motive,
+arm order and multiplicities stay fixed. The Verum test for 768 deciding
+owners has twelve segments of 64 owners. The independent reconstruction
+expands all 60 tables and compares their 3,840 arms to the checked local
+predicates. Lean accepts the compact global term and rejects its opposite
+endpoint. The 794,558-byte typed judgment has SHA-256
+`ae88e54485a6bedcf440679c3c093c8a806ef83b4d68345ddf13d10a78bf91c5`.
+This digest is for the test's interned event with atom 9. A JSON case
+binds its original byte string and has a different nominal sum type.
+
 The sum provides exactly one tag per submitted block. Its induction
 principle gives coverage of **that sum** directly. Identifying the sum
 with the complete merged ID domain is a separate step. The assembled
