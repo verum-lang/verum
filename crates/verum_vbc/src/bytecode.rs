@@ -3943,9 +3943,16 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
         // ====================================================================
         Opcode::NegI => decode_unary_i(data, offset, UnaryIntOp::Neg),
         Opcode::NegF => {
-            // Check if next byte is sub-opcode for UnaryF
+            // NegF carries a mandatory operation byte. AbsF and the unary
+            // integer opcodes below go straight to the register pair.
+            let sub_offset = *offset;
             let sub_op = decode_u8(data, offset)?;
-            let op = UnaryFloatOp::try_from(sub_op).unwrap_or(UnaryFloatOp::Neg);
+            let op = UnaryFloatOp::try_from(sub_op).map_err(|()| {
+                VbcError::InvalidInstructionEncoding {
+                    offset: sub_offset,
+                    reason: format!("unknown UnaryF sub-opcode {sub_op:#04x}"),
+                }
+            })?;
             let dst = decode_reg(data, offset)?;
             let src = decode_reg(data, offset)?;
             Ok(Instruction::UnaryF { op, dst, src })
@@ -7324,6 +7331,25 @@ impl TryFrom<u8> for UnaryFloatOp {
             8 => Ok(UnaryFloatOp::Floor),
             9 => Ok(UnaryFloatOp::Ceil),
             10 => Ok(UnaryFloatOp::Round),
+            11 => Ok(UnaryFloatOp::Asin),
+            12 => Ok(UnaryFloatOp::Acos),
+            13 => Ok(UnaryFloatOp::Atan),
+            14 => Ok(UnaryFloatOp::Sinh),
+            15 => Ok(UnaryFloatOp::Cosh),
+            16 => Ok(UnaryFloatOp::Tanh),
+            17 => Ok(UnaryFloatOp::Asinh),
+            18 => Ok(UnaryFloatOp::Acosh),
+            19 => Ok(UnaryFloatOp::Atanh),
+            20 => Ok(UnaryFloatOp::Log10),
+            21 => Ok(UnaryFloatOp::Log2),
+            22 => Ok(UnaryFloatOp::Exp2),
+            23 => Ok(UnaryFloatOp::Cbrt),
+            24 => Ok(UnaryFloatOp::Expm1),
+            25 => Ok(UnaryFloatOp::Ln1p),
+            26 => Ok(UnaryFloatOp::Signum),
+            27 => Ok(UnaryFloatOp::Trunc),
+            28 => Ok(UnaryFloatOp::Fract),
+            29 => Ok(UnaryFloatOp::Recip),
             _ => Err(()),
         }
     }
