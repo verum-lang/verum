@@ -861,6 +861,33 @@ fn private_spill_argument(
     selected
 }
 
+/// A sum read observes the caller's entry word only through the object view
+/// emitted for this exact operand. The projected slot belongs to the payload,
+/// not the caller's cell. An untracked/raw parameter gives no such evidence.
+fn observes_sum_input(
+    instruction: &I,
+    markers: Option<&List<ReferenceSiteKind>>,
+    input: Reg,
+    declaration: &FunctionDescriptor,
+    origin: u16,
+) -> bool {
+    use verum_vbc::types::CbgrTier;
+    let Some(markers) = markers else { return false };
+    match instruction {
+        I::IsVar { .. } | I::GetVariantData { .. } => {}
+        I::GetVariantDataRef { dst, .. }
+            if markers.contains(&ReferenceSiteKind::SlotOutput(dst.0)) => {}
+        _ => return false,
+    }
+    markers.contains(&ReferenceSiteKind::ValueInput(input.0))
+        && matches!(
+            declaration.semantic_params.as_ref()
+                .and_then(|types| types.get(usize::from(origin)))
+                .and_then(Option::as_ref),
+            Some(TypeRef::Reference { tier: CbgrTier::Tier0 | CbgrTier::Tier1, .. })
+        )
+}
+
 impl<'a, 'ctx> Analysis<'a, 'ctx> {
     #[cfg(test)]
     pub(super) fn new(
@@ -1165,7 +1192,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         // Do not extend this to forwarding or indirect uses.
                         entry_reads[usize::from(origin)] &= !state.after_write
                             && demand == 1 && (reads_text_extent || matches!(instruction,
-                                I::GetF { .. } | I::GetE { .. } | I::Len { .. }));
+                                I::GetF { .. } | I::GetE { .. } | I::Len { .. })
+                                || observes_sum_input(instruction, sites.get(&pc), reg, fd, origin));
                     }
                 }
                 // A borrowed pattern binding is a field address on this

@@ -1,6 +1,73 @@
 use super::*;
 
 #[test]
+fn shared_sum_reads_may_observe_the_entry_word_only_before_every_possible_write() {
+    use verum_vbc::instruction::RegRange;
+    let ast = verum_fast_parser::Parser::new(
+        "type Choice is First(Int) | Empty;
+         fn inspect(item: &checked Choice, flag: Bool) -> Int { 0 }",
+    )
+    .parse_module()
+    .unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    let inspect = module.find_function_by_name("inspect").unwrap();
+    let calls = Map::from_iter([(inspect.0, List::new())]);
+    let write = I::Call {
+        dst: Reg(3),
+        func_id: 99,
+        args: RegRange::new(Reg(0), 0),
+    };
+    for read in [
+        I::IsVar { dst: Reg(2), value: Reg(0), tag: 0 },
+        I::GetVariantData { dst: Reg(2), variant: Reg(0), field: 0 },
+        I::GetVariantDataRef { dst: Reg(2), variant: Reg(0), field: 0 },
+    ] {
+        // One branch may replace the caller's shared cell. Even a second
+        // identical read can no longer be satisfied from the entry word.
+        for (before, early) in [(I::Nop, true), (write.clone(), false)] {
+            module.get_function_mut(inspect).unwrap().instructions = Some(vec![
+                read.clone(),
+                I::JmpIf { cond: Reg(1), offset: 2 },
+                before,
+                read.clone(),
+                write.clone(),
+                I::RetV,
+            ]);
+            for (first, second) in [(0, 0), (1, 0), (0, 1)] {
+                let site = |instruction, input| ReferenceSite {
+                    instruction,
+                    kind: ReferenceSiteKind::ValueInput(input),
+                    anchor: None,
+                };
+                let mut evidence = List::from_iter([site(0, first), site(3, second)]);
+                if matches!(read, I::GetVariantDataRef { .. }) {
+                    let partial = Map::from_iter([(inspect.0, evidence.clone())]);
+                    assert!(!Analysis::new(&module, &calls, &partial).body(inspect).entry_reads[0]);
+                    for instruction in [0, 3] {
+                        evidence.push(ReferenceSite {
+                            instruction,
+                            kind: ReferenceSiteKind::SlotOutput(2),
+                            anchor: None,
+                        });
+                    }
+                }
+                let sites = Map::from_iter([(inspect.0, evidence)]);
+                let facts = Analysis::new(&module, &calls, &sites).body(inspect);
+                assert!(facts.may_write);
+                assert_eq!(facts.parameter_uses[0], 1);
+                assert_eq!(
+                    facts.entry_reads[0],
+                    early && first == 0 && second == 0,
+                    "{read:?} {first} {second}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn scalar_read_preserves_the_outer_record_dependency_only_for_an_exact_operand_list() {
     use verum_vbc::intrinsics::registry::{CodegenStrategy, INTRINSIC_REGISTRY};
     let scalar = INTRINSIC_REGISTRY.lookup("TENSOR_GET_SCALAR").unwrap();
