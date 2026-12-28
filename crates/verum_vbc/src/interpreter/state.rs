@@ -19,6 +19,8 @@
 //! initialization before the full Verum runtime loads. This ensures consistent behavior
 //! between interpreter (Tier 0) and JIT/AOT (Tier 1-3) execution.
 
+mod ambient_roots;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -3759,6 +3761,7 @@ impl InterpreterState {
         // An interrupted prefix or Deref retry belongs to the old frame.
         self.pending_call_witness = None;
         self.pending_deref_receiver = None;
+        self.last_generic_eq = None;
         self.cbgr_diagnostics = None;
         self.method_profile = None;
         self.host_callable_lifetime = Arc::new(());
@@ -3891,27 +3894,6 @@ impl InterpreterState {
         if self.config.count_instructions {
             self.stats.allocations += 1;
         }
-    }
-
-    /// A nested destructor can inspect more than its explicit receiver.
-    /// Keep the isolation check structural, including hidden context slots,
-    /// without cloning or traversing arbitrary guest value graphs.
-    pub(super) fn has_no_ambient_owners(&self) -> bool {
-        self.program_slots.is_empty()
-            && self.tls_slots.is_empty()
-            && self.user_tls_slots.is_empty()
-            && self.static_mut_cells.is_empty()
-            && self.static_mut_wide_cells.is_empty()
-            && self.host_globals.is_empty()
-            && self.host_call_ctx.is_none()
-            && self.context_stack.entries.is_empty()
-            && self.escape_cells.is_empty()
-            && self.arg_stack.is_empty()
-            && self.pending_drops.is_empty()
-            && self.pending_deref_receiver.is_none()
-            && self.last_generic_eq.is_none()
-            && self.tasks.is_empty()
-            && self.generators.is_empty()
     }
 
     // ==================== V-LLSI TLS Operations ====================

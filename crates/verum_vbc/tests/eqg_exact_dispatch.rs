@@ -92,6 +92,10 @@ fn check(vm: &mut Interpreter, entry: FunctionId, expected: fn(bool, bool) -> bo
             Value::from_ptr(record.as_ptr())
         });
         let result = vm.execute_function_with_args(entry, &args).unwrap();
+        assert!(
+            vm.state.last_generic_eq.is_none(),
+            "a completed comparison must not keep either input alive at the next host entry"
+        );
         assert_eq!(
             result.try_as_bool(),
             Some(expected(left, right)),

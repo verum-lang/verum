@@ -265,8 +265,13 @@ pub fn execute_table_with_args(
         state.registers.set(base, Reg(i as u16), *arg);
     }
 
-    // Run table-based dispatch loop
+    // An equality diagnostic names a register and the immediately
+    // following PC in one invocation. Neither the register identity nor
+    // its operands survive a host entry. Preserve a suspended host caller
+    // separately, and never lend its operands to the nested invocation.
+    let previous_comparison = state.last_generic_eq.take();
     let result = dispatch_table::dispatch_loop_table_with_entry_depth(state, entry_depth);
+    state.last_generic_eq = if entry_depth == 0 { None } else { previous_comparison };
     autodiff_record::unwind_recording(state, entry_depth);
     if result.is_err() { state.grad_guards.unwind(guard_watermark); }
     result

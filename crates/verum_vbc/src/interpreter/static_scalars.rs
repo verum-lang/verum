@@ -72,6 +72,19 @@ impl StaticScalars {
         self.slots.get(&slot).map(|entry| entry.cell.address())
     }
 
+    /// Inspect physical scalar words without boxing integer addresses.
+    pub(super) fn words_permitted(&self, budget: usize, permits: &impl Fn(usize) -> bool) -> bool {
+        self.error.is_none()
+            && self.slots.len() <= budget
+            && self.slots.values().all(|slot| {
+                // SAFETY: native scalar storage is an initialized, 8-aligned
+                // eight-byte cell even for a narrow scalar. VM accesses are
+                // serialized and the inspection does not reenter execution.
+                let raw = unsafe { slot.cell.address().cast::<u64>().read() };
+                permits(raw as usize)
+            })
+    }
+
     pub fn is_legacy_mirror(&self, ctor: crate::FunctionId, pc: u32) -> bool {
         self.legacy_mirrors.get(&ctor) == Some(&pc)
     }

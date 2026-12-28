@@ -28,7 +28,7 @@ impl Locals {
             && regs.top() == usize::from(f.reg_count)
             && regs.top() <= LIMIT
             && crate::interpreter::transient::verified_entry(state, f.function)
-            && state.has_no_ambient_owners()
+            && state.ambient_roots_disjoint(|_| true)
             && state.module.get_function(f.function)?.params.is_empty()
             && state.module.get_function(f.function)?.contexts.is_empty()
             && state
@@ -168,7 +168,6 @@ impl Exit {
             || !state.registers.direct_access()
             || state.registers.top() != usize::from(f.reg_count)
             || state.current_exception.is_some()
-            || !state.has_no_ambient_owners()
             || state.exception_handlers.len() > 1
         {
             return None;
@@ -275,6 +274,7 @@ impl Exit {
                 .call_stack
                 .current()
                 .is_some_and(|f| !f.receiver_may_be_borrowed(root))
+            && state.ambient_roots_disjoint(|a| !overlaps(a))
             && !overlaps(self.owner)
             && !overlaps(self.words.as_ptr().addr())
             && self.words.data_slice().chunks_exact(8).all(|word| {
