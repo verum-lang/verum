@@ -37,12 +37,43 @@ impl DetachedSlots {
         })
     }
 
+    // The compiler can place the register initializers after the return.
+    // Follow just the unconditional path to the publishing call. A branch
+    // or a handler may never enter that path from the protected body.
+    fn prefix(body: &Body<'_>, publisher: usize) -> Maybe<List<bool>> {
+        let mut before = List::from(vec![false; body.steps.len()]);
+        let mut index = 0;
+        loop {
+            let step = body.steps.get(index)?;
+            if index == publisher + 1 || std::mem::replace(&mut before[index], true) {
+                return None;
+            }
+            if index == publisher {
+                break;
+            }
+            index = if step.fallthrough {
+                if step.target.is_some() && !step.handler {
+                    return None;
+                }
+                index + 1
+            } else {
+                step.target?
+            };
+        }
+        Some(before)
+    }
+
     // A may-copy closure with no kills. Each register enters the queue
     // once, and each Mov is visited at most once after decoding.
-    fn copies(body: &Body<'_>, start: usize, width: usize, root: Reg) -> Maybe<Self> {
+    fn copies(body: &Body<'_>, before: &[bool], width: usize, root: Reg) -> Maybe<Self> {
         let mut heads = List::from(vec![None; width]);
         let mut edges = List::new();
-        for step in body.steps.iter().skip(start) {
+        for (index, step) in body.steps.iter().enumerate() {
+            if before[index] {
+                continue;
+            }
+            // Include even cold instructions and handlers. The only
+            // exception is the proved, non-reenterable initializer path.
             if *body.wire.get(step.pc)? == super::Opcode::Mov.to_byte() {
                 let src = step.reads[0]?;
                 let dst = step.writes?;
@@ -87,12 +118,11 @@ impl DetachedSlots {
         let body = Body::read_with(module, f, Vocabulary::Detached, None)?;
         let start = body.index(resume as usize)?;
         let publisher = start.checked_sub(1)?;
-        let mut slots = Self::copies(&body, start, width, root)?;
-        slots.has_plain_arguments = body
-            .steps
-            .iter()
-            .skip(start)
-            .any(|s| s.plain_method && s.args.is_some_and(|args| args.count != 0));
+        let before = Self::prefix(&body, publisher)?;
+        let mut slots = Self::copies(&body, &before, width, root)?;
+        slots.has_plain_arguments = body.steps.iter().enumerate().any(|(i, s)| {
+            !before[i] && s.plain_method && s.args.is_some_and(|args| args.count != 0)
+        });
         let owner = |r| slots.contains(r);
         if (0..f.params.len()).any(|i| owner(Reg(i as u16))) {
             return None;
@@ -103,15 +133,22 @@ impl DetachedSlots {
         let mut drops = List::new();
         let mut binding = None;
         for (index, step) in body.steps.iter().enumerate() {
-            if step.target.is_some_and(|target| target < start) {
+            // Body::read_with resolves branch targets and requires every
+            // falling-through instruction to have a successor.
+            if step
+                .target
+                .is_some_and(|target| before[target] && (!before[index] || step.handler))
+                || !before[index] && step.fallthrough && before[index + 1]
+            {
                 return None;
             }
             let mut pc = step.pc;
             let op = decode_instruction(body.wire, &mut pc).ok()?;
-            if index < start {
+            if before[index] {
                 match op {
                     I::Ref { src, .. } if !owner(src) => {}
                     I::Mov { .. }
+                    | I::Jmp { .. }
                     | I::TryBegin { .. }
                     | I::LoadK { .. }
                     | I::LoadI { .. }
@@ -129,10 +166,13 @@ impl DetachedSlots {
             // A bound method bypasses the dynamic plain-method guard.
             // Require exact binding. A Call miss revokes before intercepts,
             // and ordinary CallM must discharge against its selected frame
-            // or an explicit numeric operation. CallG has no such guard.
+            // or an explicit numeric operation. CallG has no such guard:
+            // prove a non-interceptible body with the exact argument
+            // count. As for Call, check the whole range and destination.
             if step.receiver.is_some() && !step.plain_method && step.exact_call.is_none()
                 || step.args.is_some_and(|args| !slots.disjoint(args))
-                || matches!(op, I::CallG { .. } | I::SetCallWitness { .. })
+                || matches!(op, I::SetCallWitness { .. })
+                || matches!(op, I::CallG { .. }) && !super::appends::closed_operands(module, &op)
             {
                 return None;
             }

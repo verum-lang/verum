@@ -124,10 +124,14 @@ impl Step {
                 ref operands,
             } => {
                 let sub = TextSubOpcode::from_byte(sub_op)?;
-                if !(matches!(sub, TextSubOpcode::IntToText | TextSubOpcode::FloatToText)
-                    || views && matches!(sub, TextSubOpcode::ByteLen | TextSubOpcode::AsBytes))
-                {
-                    return None;
+                match sub {
+                    TextSubOpcode::IntToText | TextSubOpcode::FloatToText => {}
+                    TextSubOpcode::ByteLen | TextSubOpcode::AsBytes if views => {}
+                    // extents only reads the source and returns scalars. A
+                    // view of the bytes would need its own lifetime proof.
+                    TextSubOpcode::ByteLen | TextSubOpcode::Capacity | TextSubOpcode::IsEmpty
+                        if vocabulary == Vocabulary::Detached => {}
+                    _ => return None,
                 }
                 let mut cursor = 0;
                 let dst = decode_reg(operands, &mut cursor).ok()?;

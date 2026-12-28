@@ -3,7 +3,9 @@
 use verum_common::List;
 use verum_vbc::{
     bytecode::encode_instructions_with_fixup,
-    instruction::{CbgrSubOpcode, CompareOp, Instruction as I, MemSubOpcode, Reg, RegRange},
+    instruction::{
+        CbgrSubOpcode, CompareOp, Instruction as I, MemSubOpcode, Reg, RegRange, TextSubOpcode,
+    },
     interpreter::{Interpreter, InterpreterConfig, InterpreterImage},
     module::{FunctionDescriptor, FunctionId, ParamDescriptor, VbcModule},
     serialize::serialize_module,
@@ -18,6 +20,12 @@ enum Wide {
     Private,
     DirectCall,
     ArgumentAlias,
+    GenericCall,
+    EmptyWitnesses,
+    GenericAlias,
+    GenericWrapper,
+    Extents,
+    ColdText(TextSubOpcode, u8, u8),
     PriorLoan,
     ColdExport,
     HiddenWitness,
@@ -28,9 +36,43 @@ enum Wide {
     OverBudget,
 }
 
+impl Wide {
+    fn calls_observer(self) -> bool {
+        matches!(
+            self,
+            Self::DirectCall
+                | Self::ArgumentAlias
+                | Self::GenericCall
+                | Self::EmptyWitnesses
+                | Self::GenericAlias
+                | Self::GenericWrapper
+        )
+    }
+
+    fn passes_alias(self) -> bool {
+        matches!(self, Self::ArgumentAlias | Self::GenericAlias)
+    }
+
+    fn carries_witnesses(self) -> bool {
+        matches!(
+            self,
+            Self::GenericCall | Self::GenericAlias | Self::GenericWrapper
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Prologue {
+    Private,
+    Loan,
+    BranchBack,
+    FallthroughBack,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Mode {
     Wide(Wide),
+    Outlined(Prologue),
     Private,
     Export,
     Borrow,
@@ -167,22 +209,54 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
             method_id: m.intern_string("abs").0,
             args: RegRange::new(Reg(0), 0),
         });
-        if matches!(case, Wide::DirectCall | Wide::ArgumentAlias) {
+        if matches!(case, Wide::Extents | Wide::ColdText(..)) {
+            use TextSubOpcode::*;
+            let text = |op: TextSubOpcode, dst, src| I::TextExtended {
+                sub_op: op as u8,
+                operands: vec![dst, src],
+            };
+            // The inlined "42" does not allocate. A cold query still has
+            // to prove both operands, and a view is not a scalar extent.
+            ops.extend([
+                text(IntToText, 6, 5),
+                text(ByteLen, 7, 6),
+                text(IsEmpty, 7, 6),
+                text(Capacity, 7, 6),
+            ]);
+            if let Wide::ColdText(op, dst, src) = case {
+                ops.extend([I::Jmp { offset: 2 }, text(op, dst, src)]);
+            }
+        }
+        if case.calls_observer() {
             ops.push(I::LoadI {
                 dst: Reg(129),
                 value: 5,
             });
-            ops.push(I::Call {
-                dst: Reg(142),
-                func_id: 4,
-                args: RegRange::new(
-                    if matches!(case, Wide::ArgumentAlias) {
-                        Reg(129)
+            let args = RegRange::new(
+                if case.passes_alias() {
+                    Reg(129)
+                } else {
+                    Reg(140)
+                },
+                2,
+            );
+            ops.push(if matches!(case, Wide::DirectCall | Wide::ArgumentAlias) {
+                I::Call {
+                    dst: Reg(142),
+                    func_id: 4,
+                    args,
+                }
+            } else {
+                I::CallG {
+                    dst: Reg(142),
+                    func_id: 4,
+                    type_args: if case.carries_witnesses() {
+                        vec![TypeRef::Concrete(TypeId::INT)]
                     } else {
-                        Reg(140)
+                        Default::default()
                     },
-                    2,
-                ),
+                    args,
+                }
             });
         }
         if matches!(case, Wide::Private | Wide::HandlerLoan) {
@@ -220,6 +294,17 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
                 field_idx: 2,
             });
         }
+    }
+    if matches!(mode, Mode::Outlined(Prologue::BranchBack)) {
+        // The data path never takes this edge. Its target is the first
+        // initializer immediately after the cleanup and return.
+        ops.extend([
+            I::LoadFalse { dst: Reg(7) },
+            I::JmpIf {
+                cond: Reg(7),
+                offset: 3,
+            },
+        ]);
     }
     ops.push(I::DropTyped {
         src: binding,
@@ -269,6 +354,34 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
             Reg(5)
         },
     });
+    if let Mode::Outlined(prologue) = mode {
+        if matches!(prologue, Prologue::FallthroughBack) {
+            ops.push(I::Nop);
+        }
+        // Entry jumps over the body. The prologue returns directly to
+        // the producing Call, and must never run after its publication.
+        ops.insert(
+            0,
+            I::Jmp {
+                offset: ops.len() as i32 + 1,
+            },
+        );
+        if matches!(prologue, Prologue::Loan) {
+            // Clear the live reference so only the static proof can
+            // rule out an address hidden before the call.
+            ops.extend([
+                I::Ref {
+                    dst: Reg(7),
+                    src: binding,
+                },
+                I::LoadUnit { dst: Reg(7) },
+            ]);
+        }
+        ops.push(I::LoadUnit { dst: binding });
+        ops.push(I::Jmp {
+            offset: 1 - ops.len() as i32,
+        });
+    }
     append(&mut m, caller, &ops);
     let mut make = FunctionDescriptor::new(m.intern_string("produce"));
     make.return_type = owner.clone();
@@ -399,13 +512,28 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
     append(&mut m, leaf, &body);
     if let Mode::Wide(case) = mode {
         assert!(m.functions[0].bytecode_length > 4096);
-        if matches!(case, Wide::DirectCall | Wide::ArgumentAlias) {
-            let mut observer = FunctionDescriptor::new(m.intern_string("observe_arguments"));
+        if case.calls_observer() {
+            // Two arguments bypass this particular unary intercept. The
+            // proof still cannot grant a wrapper a closed-frame contract.
+            let name = if matches!(case, Wide::GenericWrapper) {
+                "Heap.into_raw"
+            } else {
+                "observe_arguments"
+            };
+            let mut observer = FunctionDescriptor::new(m.intern_string(name));
             observer.return_type = TypeRef::Concrete(TypeId::INT);
+            if case.carries_witnesses() {
+                observer.is_generic = true;
+                observer.type_params.push(TypeParamDescriptor {
+                    id: TypeParamId(0),
+                    name: m.intern_string("T"),
+                    ..Default::default()
+                });
+            }
             for name in ["first", "second"] {
                 observer.params.push(ParamDescriptor {
                     name: m.intern_string(name),
-                    type_ref: if name == "second" && matches!(case, Wide::ArgumentAlias) {
+                    type_ref: if name == "second" && case.passes_alias() {
                         owner.clone()
                     } else {
                         TypeRef::Concrete(TypeId::INT)
@@ -434,6 +562,10 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
 fn actual_detachment_survives_one_nested_drop_and_no_other_escape() {
     for mode in [
         Mode::Private,
+        Mode::Outlined(Prologue::Private),
+        Mode::Outlined(Prologue::Loan),
+        Mode::Outlined(Prologue::BranchBack),
+        Mode::Outlined(Prologue::FallthroughBack),
         Mode::Export,
         Mode::Borrow,
         Mode::Project,
@@ -472,7 +604,7 @@ fn actual_detachment_survives_one_nested_drop_and_no_other_escape() {
             assert_eq!(after.total_allocs - before.total_allocs, 2, "{mode:?}");
             assert_eq!(
                 after.total_frees - before.total_frees,
-                if verified && matches!(mode, Mode::Private) {
+                if verified && matches!(mode, Mode::Private | Mode::Outlined(Prologue::Private)) {
                     2
                 } else {
                     1
@@ -491,6 +623,14 @@ fn wide_consumer_proves_the_complete_alias_set_and_fails_closed() {
         Wide::Private,
         Wide::DirectCall,
         Wide::ArgumentAlias,
+        Wide::GenericCall,
+        Wide::EmptyWitnesses,
+        Wide::GenericAlias,
+        Wide::GenericWrapper,
+        Wide::Extents,
+        Wide::ColdText(TextSubOpcode::ByteLen, 7, 2),
+        Wide::ColdText(TextSubOpcode::ByteLen, 2, 6),
+        Wide::ColdText(TextSubOpcode::AsBytes, 7, 6),
         Wide::PriorLoan,
         Wide::ColdExport,
         Wide::HiddenWitness,
@@ -511,8 +651,14 @@ fn wide_consumer_proves_the_complete_alias_set_and_fails_closed() {
                 // The first unresolved direct call revokes permission.
                 // A cached ordinary frame may only inspect its own inputs.
                 let detached = verified
-                    && (matches!(case, Wide::Private | Wide::UnreachableRead)
-                        || attempt > 0 && matches!(case, Wide::DirectCall));
+                    && (matches!(
+                        case,
+                        Wide::Private
+                            | Wide::UnreachableRead
+                            | Wide::GenericCall
+                            | Wide::EmptyWitnesses
+                            | Wide::Extents
+                    ) || attempt > 0 && matches!(case, Wide::DirectCall));
                 assert_eq!(stats.total_allocs - before.total_allocs, 2, "{case:?}");
                 assert_eq!(
                     stats.total_frees - before.total_frees,

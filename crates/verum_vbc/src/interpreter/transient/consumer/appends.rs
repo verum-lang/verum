@@ -23,7 +23,7 @@ fn bit(reg: Reg) -> u64 {
 // implicit registers or dispatch through wrappers. Admit only operations
 // with a closed set of inputs. The paired RefLocal + append is handled
 // separately and still needs the built-in's completion at the recorded PC.
-fn closed_operands(m: &VbcModule, op: &I) -> bool {
+pub(super) fn closed_operands(m: &VbcModule, op: &I) -> bool {
     match op {
         I::Nop
         | I::Mov { .. }
