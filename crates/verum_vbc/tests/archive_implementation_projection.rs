@@ -360,3 +360,119 @@ fn matching_source_cannot_authorize_a_broken_following_application() {
     let valid = batch.load_module_by_index(3).unwrap();
     assert_eq!(sharing(&batch.into_first(), &valid), [true, true]);
 }
+
+fn repeated_image() -> VbcModule {
+    let mut module = image("linked", "api", 7, false);
+    let mut next = module.types[1].clone();
+    next.id = TypeId(TypeId::FIRST_USER + 2);
+    next.protocols[0].application.as_mut().unwrap().scope = [8; 32];
+    let mut row = next.protocols[0].clone();
+    row.application.as_mut().unwrap().scope = [9; 32];
+    next.protocols.push(row);
+    module.types.push(next);
+    module
+}
+
+fn protocol_source(row: &ProtocolImpl) -> &Source {
+    row.source_implementation.as_ref().unwrap()
+}
+
+#[test]
+fn executable_reuses_syntax_only_within_one_image_and_preserves_each_application() {
+    use verum_vbc::{interpreter::InterpreterImage, serialize::serialize_interpreter_cache};
+
+    let mut module = repeated_image();
+    let mut different = module.types[2].protocols[1].clone();
+    different.source_implementation = Some(implementation(
+        "extensionX",
+        "implement Visitor for Packet {}",
+    ));
+    let first = protocol_source(&module.types[1].protocols[0])
+        .encode_for_replay()
+        .unwrap();
+    let changed = protocol_source(&different).encode_for_replay().unwrap();
+    assert_eq!(first.len(), changed.len());
+    assert_ne!(first, changed);
+    // Alternate equal-length envelopes, including a repeat of the first source.
+    module.types[2].protocols.push(different.clone());
+    module.types[2].protocols.push(different);
+    let original_row = module.types[2].protocols[0].clone();
+    module.types[2].protocols.push(original_row);
+    let bytes = serialize_interpreter_cache(&mut module).unwrap();
+    let a = InterpreterImage::decode_cache(&bytes).unwrap();
+    let b = InterpreterImage::decode_cache(&bytes).unwrap();
+    let original = protocol_source(&a.module().types[1].protocols[0]);
+    let rows = &a.module().types[2].protocols;
+    assert_eq!(rows, &module.types[2].protocols);
+    let shared = |x: &Source, y: &Source| {
+        std::ptr::eq(x.declaration_ref().unwrap(), y.declaration_ref().unwrap())
+    };
+    assert!(shared(original, protocol_source(&rows[0])));
+    assert!(shared(original, protocol_source(&rows[1])));
+    assert!(!shared(original, protocol_source(&rows[2])));
+    assert!(shared(protocol_source(&rows[2]), protocol_source(&rows[3])));
+    assert!(shared(original, protocol_source(&rows[4])));
+    assert_eq!(protocol_source(&rows[2]).origin_module(), "extensionX");
+    assert!(!shared(
+        original,
+        protocol_source(&b.module().types[1].protocols[0])
+    ));
+    for (row, scope) in rows.iter().zip([8, 9, 9, 9, 8]) {
+        assert_eq!(row.application.as_ref().unwrap().scope, [scope; 32]);
+    }
+}
+
+#[test]
+fn repeated_executable_implementation_still_checks_envelope_and_local_operands() {
+    use verum_vbc::{
+        interpreter::InterpreterImage, serialize::serialize_interpreter_cache, types::TypeRef,
+    };
+
+    let mut module = repeated_image();
+    let envelope = protocol_source(&module.types[1].protocols[0])
+        .encode_for_replay()
+        .unwrap();
+    let wire = serialize_interpreter_cache(&mut module).unwrap();
+    let at = wire
+        .windows(envelope.len())
+        .enumerate()
+        .filter(|(_, row)| *row == envelope.as_slice())
+        .nth(1)
+        .unwrap()
+        .0;
+    let application = at + envelope.len();
+    assert_eq!(wire[application], 1);
+
+    let rejects = |bytes: &[u8], expected: &str| {
+        let error = InterpreterImage::decode_cache(bytes)
+            .err()
+            .expect("invalid image");
+        assert!(error.to_string().contains(expected), "{error}");
+    };
+    for (position, expected) in [
+        (at + 8, "source implementation owner is not UTF-8"),
+        (
+            at + 8 + "extensions".len() + 7,
+            "declaration length exceeds remaining bytes",
+        ),
+        (application, "invalid protocol application presence tag"),
+    ] {
+        let mut changed = wire.clone();
+        changed[position] = u8::MAX;
+        rejects(&changed, expected);
+    }
+
+    // Valid envelope and fresh module hashes, but the new row cannot
+    // inherit the arity of the earlier application.
+    module.types[2].protocols[0]
+        .application
+        .as_mut()
+        .unwrap()
+        .arguments
+        .push(TypeRef::Concrete(TypeId::INT));
+    let invalid = serialize_interpreter_cache(&mut module).unwrap();
+    rejects(
+        &invalid,
+        "applied implementation lacks its declared protocol arguments",
+    );
+}

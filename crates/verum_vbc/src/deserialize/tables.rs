@@ -129,8 +129,15 @@ impl Deserializer<'_> {
         self.offset = header.type_table_offset as usize;
         let mut types = TypeTable::default();
         types.reserve_exact(header.type_table_count as usize);
+        let mut index = super::implementation::Index::default();
         for _ in 0..header.type_table_count {
-            let descriptor = self.parse_type_descriptor(name, strings, batch)?;
+            let mut syntax = match self.declarations {
+                crate::source_signature_codec::Format::Executable => {
+                    super::implementation::Reader::Executable(&types, &mut index)
+                }
+                crate::source_signature_codec::Format::Module => super::implementation::Reader::Isolated,
+            };
+            let descriptor = self.parse_type_descriptor(name, strings, batch, &mut syntax)?;
             crate::source_declaration_integrity::validate_decoded_type_descriptor(
                 &descriptor,
                 strings,

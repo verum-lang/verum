@@ -20,7 +20,7 @@ fn reader(bytes: &[u8], minor: u16) -> Deserializer<'_> {
 
 // The frozen rows carry no source implementations or enclosing archive.
 fn decode_row(reader: &mut Deserializer<'_>) -> VbcResult<DecodedTypeDescriptor> {
-    reader.parse_type_descriptor("layout", &StringTable::new(), None)
+    reader.parse_type_descriptor("layout", &StringTable::new(), None, &mut Default::default())
 }
 
 #[test]

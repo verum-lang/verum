@@ -7,6 +7,7 @@
 //! VBC files may be compressed using zstd or lz4. The deserializer automatically
 //! detects and decompresses compressed sections based on the compression header.
 
+mod implementation;
 mod tables;
 use tables::Input;
 
@@ -921,6 +922,7 @@ impl<'a> Deserializer<'a> {
  /// Parses a type descriptor.
  fn parse_type_descriptor(
      &mut self, module: &str, strings: &StringTable, batch: Option<&ArchiveMemberBatch<'_>>,
+     syntax: &mut implementation::Reader<'_, 'a>,
  ) -> VbcResult<DecodedTypeDescriptor> {
  let id = TypeId(decode_u32(self.data, &mut self.offset)?);
  let name = StringId(decode_u32(self.data, &mut self.offset)?);
@@ -983,10 +985,10 @@ impl<'a> Deserializer<'a> {
 
  let receiver = batch.and_then(|batch| Some(Receiver { batch, name: strings.get(name)?, kind }));
  let mut pending = verum_common::List::new();
- let mut protocols = self.parse_protocol_rows(receiver, Role::Protocol, &mut pending)?;
+ let mut protocols = self.parse_protocol_rows(receiver, Role::Protocol, &mut pending, syntax)?;
  let mut blanket_implementations: verum_common::List<ProtocolImpl> = if kind == crate::types::TypeKind::Protocol
      && self.header.as_ref().is_some_and(|header| header.version_minor >= crate::format::OPEN_PROTOCOL_IMPLEMENTATIONS_VERSION) {
-     self.parse_protocol_rows(receiver, Role::Blanket, &mut pending)?.into_iter().collect()
+     self.parse_protocol_rows(receiver, Role::Blanket, &mut pending, syntax)?.into_iter().collect()
  } else { verum_common::List::new() };
 
  // Alias target (Option<TypeRef>) — encoded for every
@@ -1158,17 +1160,20 @@ impl<'a> Deserializer<'a> {
  fn parse_protocol_rows<'src>(
      &mut self, receiver: Option<Receiver<'src>>, role: Role,
      pending: &mut verum_common::List<PendingImplementation<'a, 'src>>,
+     syntax: &mut implementation::Reader<'_, 'a>,
  ) -> VbcResult<SmallVec<[ProtocolImpl; 2]>> {
  let count = self.parse_protocol_count()?;
  let mut rows = SmallVec::new();
- for row in 0..count {
-     rows.push(self.parse_protocol_row(receiver, role, row, pending)?);
+ for _ in 0..count {
+     let row = self.parse_protocol_row(receiver, role, rows.as_slice(), syntax, pending)?;
+     rows.push(row);
  }
  Ok(rows)
  }
 
  fn parse_protocol_row<'src>(
-     &mut self, receiver: Option<Receiver<'src>>, role: Role, row: usize,
+     &mut self, receiver: Option<Receiver<'src>>, role: Role, earlier: &[ProtocolImpl],
+     syntax: &mut implementation::Reader<'_, 'a>,
      pending: &mut verum_common::List<PendingImplementation<'a, 'src>>,
  ) -> VbcResult<ProtocolImpl> {
  let protocol = ProtocolId(decode_u32(self.data, &mut self.offset)?);
@@ -1269,10 +1274,10 @@ impl<'a> Deserializer<'a> {
              if pending.len() < MAX_PENDING_IMPLEMENTATIONS
                  && let Some(candidate) = receiver.and_then(|r| r.candidate(role, wire))
              {
-                 pending.push(PendingImplementation { candidate, wire, role, row });
+                 pending.push(PendingImplementation { candidate, wire, role, row: earlier.len() });
                  None
              } else {
-                 Some(crate::source_signature_codec::decode_implementation(wire)?)
+                 Some(syntax.decode(wire, role, earlier)?)
              }
          }
          _ => return Err(VbcError::Deserialization("invalid source implementation presence tag".into())),
