@@ -113,10 +113,22 @@ fn denied_writes_through_a_stored_reference_preserve_the_counter_and_neighbor() 
 
 #[test]
 fn zero_and_overflow_refuse_and_release_the_unpublished_wrapper() {
+    use verum_vbc::interpreter::ObjectHeader;
+    use verum_vbc::value::{Capabilities, ThinRef, Value};
+
     for count in [0, u32::MAX] {
-        let module = wire(&SOURCE.replace("strong: 1", &format!("strong: {count}")));
+        let source = SOURCE.replace("strong: 1", &format!("strong: {count}"));
+        let module = wire(&format!(
+            "{source}
+             fn seed_handle(payload: &Int) -> Handle {{
+                 Handle {{ generation: 2, value: payload }}
+             }}"
+        ));
         let entry = module.find_function_by_name("main").unwrap();
+        let seed = module.find_function_by_name("seed_handle").unwrap();
+        let retain = module.find_function_by_name("retain").unwrap();
         let mut vm = Interpreter::new(module.into());
+        let initial = (vm.state.heap.object_count(), vm.state.heap.allocated());
         let error = vm
             .execute_function(entry)
             .expect_err("invalid retain must fail");
@@ -124,11 +136,49 @@ fn zero_and_overflow_refuse_and_release_the_unpublished_wrapper() {
             error.to_string().contains("nonzero, non-overflowing"),
             "{error}"
         );
-        assert_eq!(
-            vm.state.heap.stats().total_frees,
-            1,
-            "unpublished wrapper is released"
-        );
+        // main also unwinds its owned Handle, Counter and panic payload.
+        let heap = &vm.state.heap;
+        assert_eq!((heap.object_count(), heap.allocated()), initial);
+
+        // Call the same wire function without main's unwind handlers. Both
+        // arguments are borrowed, so the wrapper is the sole new allocation.
+        let mut direct = Interpreter::new(vm.state.module.clone());
+        let mut payload = Value::from_i64(73);
+        let mut counter = Value::from_i64(i64::from(count));
+        let borrow = |slot: &mut Value, caps| {
+            Value::from_thin_ref(ThinRef::new(std::ptr::from_mut(slot).cast(), 0, 0, caps))
+        };
+        let mut handle = direct
+            .execute_function_with_args(seed, &[borrow(&mut payload, Capabilities::READ_ONLY)])
+            .expect("live source handle");
+        let header = handle.as_ptr::<ObjectHeader>();
+        let heap = &direct.state.heap;
+        assert!(heap.contains(header));
+        let owner = heap.get_object(header.wrapping_add(1).cast()).unwrap();
+        let (generation, epoch) = (owner.generation(), owner.epoch());
+        let bytes = verum_common::layout::OBJECT_HEADER_SIZE + u64::from(owner.size());
+        let live = (heap.object_count(), heap.allocated());
+        let before = heap.stats().clone();
+        let error = direct
+            .execute_function_with_args(
+                retain,
+                &[
+                    borrow(&mut handle, Capabilities::READ_ONLY),
+                    borrow(&mut counter, Capabilities::MUT_EXCLUSIVE),
+                ],
+            )
+            .expect_err("invalid retain must fail without a local handler");
+        assert!(error.to_string().contains("nonzero, non-overflowing"), "{error}");
+        let heap = &mut direct.state.heap;
+        let after = heap.stats();
+        assert_eq!(after.total_allocs - before.total_allocs, 1);
+        assert_eq!(after.elided_allocs, before.elided_allocs);
+        assert_eq!(after.total_bytes - before.total_bytes, bytes);
+        assert_eq!(after.total_frees - before.total_frees, 1);
+        assert_eq!((heap.object_count(), heap.allocated()), live);
+        heap.validate_reference(&owner, generation, epoch)
+            .expect("the original handle must survive the wrapper rollback");
+        assert_eq!(counter.try_as_i64(), Some(i64::from(count)));
     }
 }
 #[test]
