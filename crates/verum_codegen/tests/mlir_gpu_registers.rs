@@ -458,6 +458,125 @@ fn unary_edges_survive_vbc_to_optimized_llvm_bitcode() {
     }
 }
 
+#[cfg(feature = "aot")]
+#[path = "support/native_symbols.rs"]
+mod native_symbols;
+
+#[cfg(feature = "aot")]
+#[test]
+fn scalar_rounding_executes_translated_ssa_without_math_imports() {
+    use verum_codegen::mlir::aot::{AotCompiler, AotConfig};
+    use verum_llvm::{
+        OptimizationLevel, context::Context, memory_buffer::MemoryBuffer, module::Module,
+        values::CallSiteValue,
+    };
+
+    let owner = MlirContext::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cases: [(UnaryFloatOp, fn(f64) -> f64); 4] = [
+        (UnaryFloatOp::Trunc, f64::trunc),
+        (UnaryFloatOp::Floor, f64::floor),
+        (UnaryFloatOp::Ceil, f64::ceil),
+        (UnaryFloatOp::Round, f64::round),
+    ];
+    for (op, reference) in cases {
+        // Use a dynamic parameter. A folded constant would not exercise the
+        // target's instruction selection or expose an import on baseline x86.
+        let image = scalar_module(
+            &[TypeId::FLOAT],
+            TypeId::FLOAT,
+            &[
+                Instruction::UnaryF {
+                    op,
+                    src: Reg(0),
+                    dst: Reg(0),
+                },
+                Instruction::Ret { value: Reg(0) },
+            ],
+        );
+        let mut cg = MlirCodegen::new(&owner, MlirConfig::default()).unwrap();
+        cg.lower_vbc_module(&image, GpuTarget::Cuda).unwrap();
+        cg.validate_gpu_partition(GpuTarget::Cuda).unwrap();
+        cg.optimize().unwrap();
+        let module = cg.module().unwrap();
+        let file = dir.path().join(format!("{op:?}.bc"));
+        let compiler = AotCompiler::new(&owner, AotConfig::new().with_optimization_level(3));
+        compiler.compile_to_bitcode(module, &file).unwrap();
+        let buffer = MemoryBuffer::create_from_file(&file).unwrap();
+        let llvm = Context::create();
+        let ir = Module::parse_bitcode_from_buffer(&buffer, &llvm).unwrap();
+        ir.verify().unwrap();
+        let probe = ir.get_function("scalar_probe").unwrap();
+        let double = llvm.f64_type();
+        assert_eq!(probe.get_type(), double.fn_type(&[double.into()], false));
+        assert_eq!(probe.get_call_conventions(), 0);
+        for block in probe.get_basic_blocks() {
+            for inst in block.get_instructions() {
+                if let Ok(call) = CallSiteValue::try_from(inst) {
+                    let callee = call.get_called_fn_value().expect("direct intrinsic");
+                    assert!(
+                        callee.get_name().to_bytes().starts_with(b"llvm."),
+                        "{op:?}: external call"
+                    );
+                }
+            }
+        }
+        let engine = ir
+            .create_jit_execution_engine(OptimizationLevel::None)
+            .unwrap();
+        // SAFETY: Verified the scalar host ABI in the translated bitcode.
+        let function =
+            unsafe { engine.get_function::<unsafe extern "C" fn(f64) -> f64>("scalar_probe") }
+                .unwrap();
+        let edges = [
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            0.5_f64.next_down(),
+            0.5,
+            0.5_f64.next_up(),
+            1.0_f64.next_down(),
+            1.0,
+            1.0_f64.next_up(),
+            1.75,
+            2.5,
+            4_503_599_627_370_496.0_f64.next_down(),
+            4_503_599_627_370_496.0,
+            f64::MAX,
+            f64::INFINITY,
+            f64::from_bits(0x7ff8_0000_0000_0055),
+            f64::from_bits(0x7ff0_0000_0000_0055),
+        ];
+        for x in edges.into_iter().flat_map(|v| [v, -v]) {
+            let expected = if x.is_nan() { x } else { reference(x) };
+            // SAFETY: Called while the engine and its context are live.
+            let actual = unsafe { function.call(x) };
+            assert_eq!(actual.to_bits(), expected.to_bits(), "{op:?} {x:?}");
+        }
+
+        // Cross-emit only. These are CPU objects, not device images.
+        for (triple, machine) in [
+            ("x86_64-unknown-linux-gnu", 62_u16),
+            ("aarch64-unknown-linux-gnu", 183_u16),
+        ] {
+            let compiler = AotCompiler::new(
+                &owner,
+                AotConfig::new()
+                    .with_target_triple(triple)
+                    .with_optimization_level(3),
+            );
+            let object_path = dir.path().join(format!("{op:?}.{triple}.o"));
+            compiler.compile_to_object(module, &object_path).unwrap();
+            let bytes = MemoryBuffer::create_from_file(&object_path).unwrap();
+            assert_eq!(&bytes.as_slice()[..4], b"\x7fELF");
+            assert_eq!(&bytes.as_slice()[18..20], &machine.to_le_bytes());
+            let object = bytes.create_object_file().unwrap();
+            let imports = native_symbols::checked_imports(&object, &["scalar_probe"]);
+            assert!(imports.is_empty(), "{triple} {op:?} imports {imports:?}");
+        }
+    }
+}
+
 #[test]
 fn unsupported_writes_cannot_publish_the_previous_register_or_module() {
     let owner = MlirContext::new().unwrap();
@@ -479,6 +598,15 @@ fn unsupported_writes_cannot_publish_the_previous_register_or_module() {
             TypeId::INT,
             Instruction::UnaryF {
                 op: UnaryFloatOp::Neg,
+                dst: r,
+                src: r,
+            },
+            "requires a Float",
+        ),
+        (
+            TypeId::INT,
+            Instruction::UnaryF {
+                op: UnaryFloatOp::Ceil,
                 dst: r,
                 src: r,
             },
@@ -737,6 +865,21 @@ fn invalid_frames_and_returns_cannot_become_zero_constants() {
     codegen.lower_vbc_module(&valid, GpuTarget::Cuda).unwrap();
     codegen.verify().unwrap();
     for (input, reason) in [
+        (
+            scalar_module(
+                &[],
+                TypeId::FLOAT,
+                &[
+                    Instruction::UnaryF {
+                        op: UnaryFloatOp::Floor,
+                        dst: Reg(0),
+                        src: Reg(1),
+                    },
+                    Instruction::Ret { value: Reg(0) },
+                ],
+            ),
+            "undefined register r1",
+        ),
         (
             scalar_module(&[], TypeId::INT, &[ret()]),
             "undefined register r0",

@@ -19,6 +19,7 @@
 //! └─────────────────────────────────────────────────────────────────────┘
 //! ```
 
+use crate::binary64::{Integral, Step};
 use verum_common::{List, Map, Maybe};
 
 use verum_mlir::{
@@ -703,6 +704,62 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
         self.build_and_store(values, dst, name, &[arg], &[self.f64_type()], location)
     }
 
+    // Use integer SSA even when the host can lower a rounding intrinsic:
+    // this module can be translated for a different machine. A libm call
+    // materialized by a backend would not be a portable scalar operation.
+    fn float_integral<'block>(
+        &mut self,
+        values: &mut FunctionValues<'ctx, 'block>,
+        dst: Reg,
+        src: Reg,
+        mode: Integral,
+        location: Location<'ctx>,
+    ) -> Result<()> {
+        use arith::CmpiPredicate as P;
+        let input = values.get(src)?;
+        values.check_register(dst)?;
+        if input.r#type() != self.f64_type() {
+            return Err(VbcMlirError::TypeConversionFailed {
+                vbc_type: format!("r{} ({})", src.0, input.r#type()),
+                reason: "integral rounding requires a Float".into(),
+            });
+        }
+        let block = values.block;
+        let context = self.context;
+        let int = self.i64_type();
+        let mut append = |op: Operation<'ctx>| -> Result<Value<'ctx, 'block>> {
+            let value = block.append_operation(op).result(0)?.into();
+            self.stats.mlir_ops_generated += 1;
+            Ok(value)
+        };
+        let raw = append(arith::bitcast(input, int, location))?;
+        let bits = mode.lower(raw, |step, _| {
+            use Step::*;
+            append(match step {
+                Const(n) => arith::constant(
+                    context,
+                    IntegerAttribute::new(int, n as i64).into(),
+                    location,
+                ),
+                And(a, b) => arith::andi(a, b, location),
+                Or(a, b) => arith::ori(a, b, location),
+                Xor(a, b) => arith::xori(a, b, location),
+                Shl(a, b) => arith::shli(a, b, location),
+                Shr(a, b) => arith::shrui(a, b, location),
+                Add(a, b) => arith::addi(a, b, location),
+                Sub(a, b) => arith::subi(a, b, location),
+                Eq(a, b) => arith::cmpi(context, P::Eq, a, b, location),
+                Ne(a, b) => arith::cmpi(context, P::Ne, a, b, location),
+                Ult(a, b) => arith::cmpi(context, P::Ult, a, b, location),
+                Uge(a, b) => arith::cmpi(context, P::Uge, a, b, location),
+                Select(cond, yes, no) => arith::select(cond, yes, no, location),
+            })
+        })?;
+        // As with a single-operation lowering, dispatch counts the final op.
+        let last = block.append_operation(arith::bitcast(bits, self.f64_type(), location));
+        values.set(dst, last.result(0)?.into())
+    }
+
     fn lower_instruction(
         &mut self,
         values: &mut FunctionValues<'ctx, '_>,
@@ -970,6 +1027,16 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 };
                 self.float_unary(values, *dst, *src, name, location)?;
             }
+            Instruction::UnaryF { op, dst, src } => {
+                let Some(mode) = Integral::for_op(*op) else {
+                    self.stats.skipped_cpu_ops += 1;
+                    return Err(VbcMlirError::UnsupportedInstruction {
+                        opcode,
+                        name: format!("UnaryF {op:?}"),
+                    });
+                };
+                self.float_integral(values, *dst, *src, mode, location)?;
+            }
             Instruction::BinaryI { op, dst, a, b } => {
                 let lhs = values.get(*a)?;
                 let rhs = values.get(*b)?;
@@ -1052,14 +1119,11 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                     name: format!("GpuExtended sub_op=0x{sub_op:02X}"),
                 });
             }
-            other => {
+            _ => {
                 self.stats.skipped_cpu_ops += 1;
-                let name = match other {
-                    Instruction::UnaryF { op, .. } => format!("UnaryF {op:?}"),
-                    _ => Opcode::from_byte(opcode)
-                        .map_or("unknown", Opcode::mnemonic)
-                        .into(),
-                };
+                let name = Opcode::from_byte(opcode)
+                    .map_or("unknown", Opcode::mnemonic)
+                    .into();
                 return Err(VbcMlirError::UnsupportedInstruction { opcode, name });
             }
         }

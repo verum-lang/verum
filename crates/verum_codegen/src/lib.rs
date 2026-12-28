@@ -94,6 +94,8 @@
 
 
 
+mod binary64;
+
 // MLIR infrastructure (integrated from verum_mlir)
 // Used primarily for GPU compilation path
 pub mod mlir;
