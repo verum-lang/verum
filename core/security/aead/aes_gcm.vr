@@ -98,13 +98,13 @@ public type GcmError is
     | TagMismatch
     /// Invalid parameter sizes. Caught at compile-time for typed-array
     /// arguments but exposed for slice-accepting entry points.
-    | InvalidInput { reason: Text }
+    | InvalidInput { public reason: Text }
     /// Plaintext or ciphertext exceeds the NIST SP 800-38D §5.2.1.1
     /// per-(key,IV) limit of 2^39 - 256 bits ≈ 64 GiB. Beyond this,
     /// the GCM counter would wrap modulo 2^32 and reuse keystream —
     /// catastrophic security failure (plaintext recovery + tag
     /// forgery).
-    | InputTooLarge { limit_bytes: Int };
+    | InputTooLarge { public limit_bytes: Int };
 
 // Display + Debug + Eq for GcmError. TagMismatch
 // formatting deliberately avoids leaking which field

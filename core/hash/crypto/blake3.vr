@@ -289,14 +289,49 @@ implement Blake3 {
         let total = data.len();
 
         while offset < total {
-            // Finished a chunk? roll it into the cv-stack and start fresh.
-            if self.chunk.block_buf_len == BLOCK_SIZE
-                && self.chunk.blocks_compressed == 16 {
-                let cv = self.chunk_finalise_inline();
-                self.add_chunk_cv(cv, self.chunk.chunk_counter);
-                self.chunk = chunk_state_new(&self.key,
-                                             self.chunk.chunk_counter + 1_u64,
-                                             self.base_flags);
+            // Flush a previously filled 64-byte block ONLY when more input bytes
+            // follow (BLAKE3 spec §2.2: the final block of a chunk or message is
+            // compressed with FLAG_CHUNK_END, never eagerly as a mid-chunk block).
+            if self.chunk.block_buf_len == BLOCK_SIZE {
+                if self.chunk.blocks_compressed == 15 {
+                    // Finished a 1024-byte chunk: finalise with CHUNK_END and roll into cv-stack.
+                    let cv = self.chunk_finalise_inline();
+                    self.add_chunk_cv(cv, self.chunk.chunk_counter);
+                    self.chunk.cv = [
+                        self.key[0], self.key[1], self.key[2], self.key[3],
+                        self.key[4], self.key[5], self.key[6], self.key[7],
+                    ];
+                    self.chunk.chunk_counter = self.chunk.chunk_counter + 1_u64;
+                    self.chunk.blocks_compressed = 0;
+                    self.chunk.base_flags = self.base_flags;
+                    let mut z: Int = 0;
+                    while z < BLOCK_SIZE {
+                        self.chunk.block_buf[z] = 0_u8;
+                        z = z + 1;
+                    }
+                    self.chunk.block_buf_len = 0;
+                } else {
+                    // Mid-chunk block: compress, advance, and zero buffer in place for the next block.
+                    let mut flags = self.chunk.base_flags;
+                    if self.chunk.blocks_compressed == 0 {
+                        flags = flags | FLAG_CHUNK_START;
+                    }
+                    let block_words = bytes64_to_words16(&self.chunk.block_buf);
+                    self.chunk.cv = compress(
+                        &self.chunk.cv,
+                        &block_words,
+                        self.chunk.chunk_counter,
+                        BLOCK_SIZE as UInt32,
+                        flags,
+                    );
+                    self.chunk.blocks_compressed = self.chunk.blocks_compressed + 1;
+                    let mut z: Int = 0;
+                    while z < BLOCK_SIZE {
+                        self.chunk.block_buf[z] = 0_u8;
+                        z = z + 1;
+                    }
+                    self.chunk.block_buf_len = 0;
+                }
             }
 
             // Fill block buffer up to BLOCK_SIZE.
@@ -310,25 +345,6 @@ implement Blake3 {
             }
             self.chunk.block_buf_len = self.chunk.block_buf_len + take_block;
             offset = offset + take_block;
-
-            if self.chunk.block_buf_len == BLOCK_SIZE
-                && self.chunk.blocks_compressed < 15 {
-                // Mid-chunk block: compress, advance, clear buf.
-                let mut flags = self.chunk.base_flags;
-                if self.chunk.blocks_compressed == 0 {
-                    flags = flags | FLAG_CHUNK_START;
-                }
-                let block_words = bytes64_to_words16(&self.chunk.block_buf);
-                self.chunk.cv = compress(
-                    &self.chunk.cv,
-                    &block_words,
-                    self.chunk.chunk_counter,
-                    BLOCK_SIZE as UInt32,
-                    flags,
-                );
-                self.chunk.blocks_compressed = self.chunk.blocks_compressed + 1;
-                self.chunk.block_buf_len = 0;
-            }
         }
     }
 
@@ -342,25 +358,75 @@ implement Blake3 {
     /// pseudo-random and indistinguishable from a random oracle for any
     /// fixed `out.len()` (BLAKE3 spec §6.1).
     public fn finalize_xof(self, out: &mut [Byte]) {
-        // NOT IMPLEMENTED, and it says so.
-        //
-        // This called `@intrinsic("verum.crypto.blake3_finalize_xof")`,
-        // which is registered nowhere in the compiler — measured
-        // 2026-08-07. An unregistered `@intrinsic` lowers to `LoadNil`,
-        // so the call did nothing at all and `out` kept whatever it
-        // held: for a freshly allocated buffer, ZEROS. An XOF feeds
-        // `derive_key`, so that is key material silently replaced by a
-        // constant.
-        //
-        // A correct implementation needs the FULL 16-word output of the
-        // root compression with an incrementing counter per 64-byte
-        // block (spec §6.1); `compress_reference` currently returns only
-        // the first 8 words, so this needs a 16-word sibling before it
-        // can be written. Until then, refusing is the only honest
-        // answer — an XOF that returns zeros cannot be detected by its
-        // caller.
-        let _ = self;
-        panic(f"blake3: finalize_xof is not implemented (asked for {out.len()} bytes); use finalize() for the 32-byte digest");
+        let mut root_cv = self.chunk.cv;
+        let mut root_block: [UInt32; 16] = [0_u32; 16];
+        let mut root_block_len: UInt32 = self.chunk.block_buf_len as UInt32;
+        let mut root_flags = self.chunk.base_flags;
+
+        let mut padded_buf: [Byte; 64] = [0_u8; 64];
+        let mut bi: Int = 0;
+        while bi < self.chunk.block_buf_len {
+            padded_buf[bi] = self.chunk.block_buf[bi];
+            bi = bi + 1;
+        }
+        let chunk_block_words = bytes64_to_words16(&padded_buf);
+
+        if self.chunk.blocks_compressed == 0 {
+            root_flags = root_flags | FLAG_CHUNK_START;
+        }
+        root_flags = root_flags | FLAG_CHUNK_END;
+
+        if self.cv_stack_len == 0 {
+            root_block = chunk_block_words;
+        } else {
+            let mut current = compress(
+                &self.chunk.cv,
+                &chunk_block_words,
+                self.chunk.chunk_counter,
+                root_block_len,
+                root_flags,
+            );
+            let mut idx: Int = self.cv_stack_len - 1;
+            while idx > 0 {
+                let parent_input = parent_block_words(&self.cv_stack[idx].words, &current);
+                current = compress(
+                    &self.key,
+                    &parent_input,
+                    0_u64,
+                    64_u32,
+                    self.base_flags | FLAG_PARENT,
+                );
+                idx = idx - 1;
+            }
+            root_cv = self.key;
+            root_block = parent_block_words(&self.cv_stack[0].words, &current);
+            root_block_len = 64_u32;
+            root_flags = self.base_flags | FLAG_PARENT;
+        }
+
+        let final_flags = root_flags | FLAG_ROOT;
+        let total = out.len();
+        let mut written: Int = 0;
+        let mut output_block_counter: UInt64 = 0_u64;
+        while written < total {
+            let words16 = compress_reference_full(
+                &root_cv,
+                &root_block,
+                output_block_counter,
+                root_block_len,
+                final_flags,
+            );
+            let block_bytes = words16_to_bytes64(&words16);
+            let rem = total - written;
+            let take = if rem < 64 { rem } else { 64 };
+            let mut j: Int = 0;
+            while j < take {
+                out[written + j] = block_bytes[j];
+                j = j + 1;
+            }
+            written = written + take;
+            output_block_counter = output_block_counter + 1_u64;
+        }
     }
 
     // ─── Internal: tree-merge bookkeeping ────────────────────────────────
@@ -372,8 +438,13 @@ implement Blake3 {
         if self.chunk.blocks_compressed == 0 { flags = flags | FLAG_CHUNK_START; }
         flags = flags | FLAG_CHUNK_END;
 
-        let mut block_words = bytes64_to_words16(&self.chunk.block_buf);
-        // Zero-pad tail of partial block (already zero by construction).
+        let mut padded_buf: [Byte; 64] = [0_u8; 64];
+        let mut bi: Int = 0;
+        while bi < self.chunk.block_buf_len {
+            padded_buf[bi] = self.chunk.block_buf[bi];
+            bi = bi + 1;
+        }
+        let block_words = bytes64_to_words16(&padded_buf);
 
         let mut cv = self.chunk.cv;
         let len_in_block = self.chunk.block_buf_len as UInt32;
@@ -506,10 +577,52 @@ public fn compress_reference(
     }
 
     // Output: state XOR with halves spec §2.3 final mixing.
-    let mut out: [UInt32; 8] = [0; 8];
+    let mut out: [UInt32; 8] = [0_u32; 8];
     let mut k: Int = 0;
     while k < 8 {
         out[k] = state[k] ^ state[k + 8];
+        k = k + 1;
+    }
+    out
+}
+
+/// Pure-Verum 16-word compression output (BLAKE3 spec §2.2 / §6.1) for XOF mode.
+fn compress_reference_full(
+    cv:          &[UInt32; 8],
+    block_words: &[UInt32; 16],
+    counter:     UInt64,
+    block_len:   UInt32,
+    flags:       UInt32,
+) -> [UInt32; 16] {
+    let mut state: [UInt32; 16] = [
+        cv[0], cv[1], cv[2], cv[3],
+        cv[4], cv[5], cv[6], cv[7],
+        IV[0], IV[1], IV[2], IV[3],
+        counter as UInt32,
+        (counter >> 32_u64) as UInt32,
+        block_len,
+        flags,
+    ];
+
+    let mut m: [UInt32; 16] = [
+        block_words[0],  block_words[1],  block_words[2],  block_words[3],
+        block_words[4],  block_words[5],  block_words[6],  block_words[7],
+        block_words[8],  block_words[9],  block_words[10], block_words[11],
+        block_words[12], block_words[13], block_words[14], block_words[15],
+    ];
+
+    let mut round: Int = 0;
+    while round < 7 {
+        round_fn(&mut state, &m);
+        if round < 6 { permute(&mut m); }
+        round = round + 1;
+    }
+
+    let mut out: [UInt32; 16] = [0_u32; 16];
+    let mut k: Int = 0;
+    while k < 8 {
+        out[k] = state[k] ^ state[k + 8];
+        out[k + 8] = state[k + 8] ^ cv[k];
         k = k + 1;
     }
     out
@@ -570,7 +683,7 @@ fn chunk_state_new(key: &[UInt32; 8], counter: UInt64, base_flags: UInt32) -> Ch
             key[4], key[5], key[6], key[7],
         ],
         chunk_counter:     counter,
-        block_buf:         [0; 64],
+        block_buf:         [0_u8; 64],
         block_buf_len:     0,
         blocks_compressed: 0,
         base_flags,
@@ -579,7 +692,7 @@ fn chunk_state_new(key: &[UInt32; 8], counter: UInt64, base_flags: UInt32) -> Ch
 
 @inline
 fn empty_cv_stack() -> [Blake3Cv; 54] {
-    let zero = Blake3Cv { words: [0; 8] };
+    let zero = Blake3Cv { words: [0_u32; 8] };
     [
         zero, zero, zero, zero, zero, zero, zero, zero, zero, zero,
         zero, zero, zero, zero, zero, zero, zero, zero, zero, zero,
@@ -602,7 +715,7 @@ fn parent_block_words(left: &[UInt32; 8], right: &[UInt32; 8]) -> [UInt32; 16] {
 
 @inline
 fn bytes32_to_words8(bytes: &[Byte; 32]) -> [UInt32; 8] {
-    let mut out: [UInt32; 8] = [0; 8];
+    let mut out: [UInt32; 8] = [0_u32; 8];
     let mut i: Int = 0;
     while i < 8 {
         let b0 = bytes[i * 4]     as UInt32;
@@ -618,7 +731,7 @@ fn bytes32_to_words8(bytes: &[Byte; 32]) -> [UInt32; 8] {
 
 @inline
 fn bytes64_to_words16(bytes: &[Byte; 64]) -> [UInt32; 16] {
-    let mut out: [UInt32; 16] = [0; 16];
+    let mut out: [UInt32; 16] = [0_u32; 16];
     let mut i: Int = 0;
     while i < 16 {
         let b0 = bytes[i * 4]     as UInt32;
@@ -633,9 +746,24 @@ fn bytes64_to_words16(bytes: &[Byte; 64]) -> [UInt32; 16] {
 
 @inline
 fn words8_to_bytes32(words: &[UInt32; 8]) -> [Byte; 32] {
-    let mut out: [Byte; 32] = [0; 32];
+    let mut out: [Byte; 32] = [0_u8; 32];
     let mut i: Int = 0;
     while i < 8 {
+        let w = words[i];
+        out[i * 4]     = (w & 0xFF_u32) as Byte;
+        out[i * 4 + 1] = ((w >> 8_u32)  & 0xFF_u32) as Byte;
+        out[i * 4 + 2] = ((w >> 16_u32) & 0xFF_u32) as Byte;
+        out[i * 4 + 3] = ((w >> 24_u32) & 0xFF_u32) as Byte;
+        i = i + 1;
+    }
+    out
+}
+
+@inline
+fn words16_to_bytes64(words: &[UInt32; 16]) -> [Byte; 64] {
+    let mut out: [Byte; 64] = [0_u8; 64];
+    let mut i: Int = 0;
+    while i < 16 {
         let w = words[i];
         out[i * 4]     = (w & 0xFF_u32) as Byte;
         out[i * 4 + 1] = ((w >> 8_u32)  & 0xFF_u32) as Byte;

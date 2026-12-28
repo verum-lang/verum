@@ -167,6 +167,7 @@ implement Signal {
             return match signum {
                 0 => Maybe.Some(Signal.Int),
                 2 => Maybe.Some(Signal.Term),
+                6 => Maybe.Some(Signal.Abort),
                 _ => Maybe.None,
             };
         }

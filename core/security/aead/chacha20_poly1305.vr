@@ -79,12 +79,12 @@ public const TAG_SIZE: Int = 16;
 
 public type AeadError is
     | TagMismatch
-    | InvalidInput { reason: Text }
+    | InvalidInput { public reason: Text }
     /// Plaintext or ciphertext exceeds RFC 7539 §2.8 per-(key,nonce)
     /// limit of 2^32 blocks × 64 bytes = 274_877_906_880 bytes (256 GiB).
     /// Beyond this the ChaCha20 32-bit counter wraps and reuses
     /// keystream — keystream-reuse catastrophe.
-    | InputTooLarge { limit_bytes: Int };
+    | InputTooLarge { public limit_bytes: Int };
 
 // Display + Debug + Eq for AeadError. TagMismatch
 // Display avoids field-level detail per RFC 7539 / NIST

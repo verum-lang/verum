@@ -207,7 +207,7 @@ implement ActiveHealthChecker {
                         .fetch_add(1, MemoryOrdering.AcqRel) + 1;
                     self.status.consecutive_failures.store(0, MemoryOrdering.Release);
                     if succ >= healthy_threshold && !self.status.is_healthy() {
-                        self.status.mark_healthy();
+                        self.status.healthy.store(true, MemoryOrdering.Release);
                     }
                     self.ok_count.fetch_add(1, MemoryOrdering.AcqRel);
                 } else {
@@ -215,7 +215,7 @@ implement ActiveHealthChecker {
                         .fetch_add(1, MemoryOrdering.AcqRel) + 1;
                     self.status.consecutive_successes.store(0, MemoryOrdering.Release);
                     if fails >= unhealthy_threshold && self.status.is_healthy() {
-                        self.status.mark_unhealthy();
+                        self.status.healthy.store(false, MemoryOrdering.Release);
                     }
                 }
             },

@@ -48,6 +48,12 @@ public type Finding is {
     message:  Text,
 };
 
+implement Finding {
+    public fn severity(&self) -> &Severity { &self.severity }
+    public fn where_(&self) -> &Text { &self.where_ }
+    public fn message(&self) -> &Text { &self.message }
+}
+
 public type VerificationReport is {
     findings: List<Finding>,
 };
@@ -56,6 +62,10 @@ implement VerificationReport {
     public fn empty() -> VerificationReport {
         VerificationReport { findings: List.new() }
     }
+
+    public fn findings(&self) -> &List<Finding> { &self.findings }
+    public fn len(&self) -> Int { self.findings.len() }
+    public fn is_empty(&self) -> Bool { self.findings.is_empty() }
 
     public(in core.cli) fn record_error(&mut self, path: &Text, message: Text) {
         self.findings.push(Finding { severity: Severity.Error, where_: path.clone(), message: message });

@@ -55,7 +55,7 @@ module core.security.x509.oid;
 
 mount core.encoding.der.{DerError, encode_oid};
 
-mount core.base.protocols.{PartialEq, Eq, Hash, Hasher};
+mount core.base.protocols.{PartialEq, Eq, Hash, Hasher, Display, Debug, Formatter, FormatError};
 
 // =============================================================================
 // Oid type
@@ -113,6 +113,20 @@ implement Eq for Oid {}
 implement Hash for Oid {
     fn hash(&self, hasher: &mut Hasher) {
         self.arcs.hash(hasher);
+    }
+}
+
+implement Display for Oid {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(self.dotted().as_str())
+    }
+}
+
+implement Debug for Oid {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str("Oid(")?;
+        f.write_str(self.dotted().as_str())?;
+        f.write_str(")")
     }
 }
 

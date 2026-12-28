@@ -75,11 +75,39 @@ public type ByteSpanError is {
     public length: Int,
 };
 
-implement Debug for ByteSpanError {
-    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+implement Display for ByteSpanError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         f.write_str(f"invalid byte range for {self.argument}: start={self.start}, count={self.count}, length={self.length}".as_str())
     }
 }
+
+implement Debug for ByteSpanError {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
+    }
+}
+
+implement Clone for ByteSpanError {
+    fn clone(@noescape &self) -> ByteSpanError {
+        ByteSpanError {
+            argument: self.argument.clone(),
+            start: self.start,
+            count: self.count,
+            length: self.length,
+        }
+    }
+}
+
+implement PartialEq for ByteSpanError {
+    fn eq(&self, other: &ByteSpanError) -> Bool {
+        self.argument == other.argument
+            && self.start == other.start
+            && self.count == other.count
+            && self.length == other.length
+    }
+}
+
+implement Eq for ByteSpanError {}
 
 // Check the entire range before any read or write. Subtraction is safe only
 // after start is known to be in [0, length]. Never add untrusted offsets.

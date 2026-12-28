@@ -218,11 +218,11 @@ implement BigInt {
         // Treat `self - other` as `self + (-other)` with the sign
         // of `other` flipped at field-read time — no intermediate
         // BigInt construction, no chained method call.
-        if self.is_zero() {
-            return BigInt { sign: !other.sign, digits: clone_digits(&other.digits) };
-        }
         if other.is_zero() {
             return BigInt { sign: self.sign, digits: clone_digits(&self.digits) };
+        }
+        if self.is_zero() {
+            return BigInt { sign: !other.sign, digits: clone_digits(&other.digits) };
         }
 
         // After negating `other`, the signs match iff they DIFFERED

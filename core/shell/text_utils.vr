@@ -22,6 +22,7 @@
 module core.shell.text_utils;
 
 mount core.{Maybe, Result, List, Text};
+mount core.base.protocols.{Clone, PartialEq, Eq, Debug, Formatter, FormatError};
 mount core.text.text.substring_matcher;
 mount core.text.regex.{Regex, RegexError};
 mount core.base.iterator.{Transducer, Reducer};
@@ -194,9 +195,29 @@ public fn sort_unique(lines: &List<Text>) -> List<Text> {
 // =============================================================================
 
 public type Counts is {
-    lines: Int,
-    words: Int,
-    bytes: Int,
+    public lines: Int,
+    public words: Int,
+    public bytes: Int,
+};
+
+implement Clone for Counts {
+    fn clone(@noescape &self) -> Counts {
+        Counts { lines: self.lines, words: self.words, bytes: self.bytes }
+    }
+}
+
+implement PartialEq for Counts {
+    fn eq(&self, other: &Counts) -> Bool {
+        self.lines == other.lines && self.words == other.words && self.bytes == other.bytes
+    }
+}
+
+implement Eq for Counts {}
+
+implement Debug for Counts {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(f"Counts {{ lines: {self.lines}, words: {self.words}, bytes: {self.bytes} }}".as_str())
+    }
 }
 
 public fn wc(text: &Text) -> Counts {

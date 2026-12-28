@@ -50,6 +50,8 @@
 )
 module core.security.labels;
 
+mount core.base.protocols.{PartialEq, Eq, Clone, Display, Debug, Formatter, FormatError};
+
 // =============================================================================
 // 1. The label lattice
 // =============================================================================
@@ -71,6 +73,55 @@ public type Label is
     /// labels and vice versa unless the caller supplies an
     /// explicit ordering predicate.
     | Custom { public name: Text };
+
+implement PartialEq for Label {
+    fn eq(&self, other: &Label) -> Bool {
+        match (self, other) {
+            (Label.Public, Label.Public)       => true,
+            (Label.Internal, Label.Internal)   => true,
+            (Label.Secret, Label.Secret)       => true,
+            (Label.TopSecret, Label.TopSecret) => true,
+            (Label.Custom { name: a }, Label.Custom { name: b }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for Label {}
+
+implement Clone for Label {
+    fn clone(@noescape &self) -> Label {
+        match self {
+            Label.Public            => Label.Public,
+            Label.Internal          => Label.Internal,
+            Label.Secret            => Label.Secret,
+            Label.TopSecret         => Label.TopSecret,
+            Label.Custom { name }   => Label.Custom { name: name.clone() },
+        }
+    }
+}
+
+implement Display for Label {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            Label.Public          => f.write_str("Public"),
+            Label.Internal        => f.write_str("Internal"),
+            Label.Secret          => f.write_str("Secret"),
+            Label.TopSecret       => f.write_str("TopSecret"),
+            Label.Custom { name } => {
+                f.write_str("Custom(")?;
+                f.write_str(name.as_str())?;
+                f.write_str(")")
+            }
+        }
+    }
+}
+
+implement Debug for Label {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        self.fmt(f)
+    }
+}
 
 // =============================================================================
 // 2. Labeled values

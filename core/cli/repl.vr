@@ -67,6 +67,26 @@ implement ReplConfig {
         self.prompt = p;
         self
     }
+
+    public fn with_history(mut self, enabled: Bool) -> ReplConfig {
+        self.enable_history = enabled;
+        self
+    }
+
+    public fn with_history_max(mut self, max: Int) -> ReplConfig {
+        self.history_max = max;
+        self
+    }
+
+    public fn with_verbose_errors(mut self, verbose: Bool) -> ReplConfig {
+        self.verbose_errors = verbose;
+        self
+    }
+
+    public fn prompt(&self) -> &Text { &self.prompt }
+    public fn enable_history(&self) -> Bool { self.enable_history }
+    public fn history_max(&self) -> Int { self.history_max }
+    public fn verbose_errors(&self) -> Bool { self.verbose_errors }
 }
 
 // =============================================================================
@@ -82,6 +102,9 @@ implement ReplState {
     public fn new(cfg: ReplConfig) -> ReplState {
         ReplState { history: List.new(), config: cfg }
     }
+
+    public fn history(&self) -> &List<Text> { &self.history }
+    public fn config(&self) -> &ReplConfig { &self.config }
 
     public fn push_history(&mut self, line: Text) {
         if !self.config.enable_history { return; }

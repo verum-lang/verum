@@ -148,7 +148,7 @@ public type SemVerRef is (Text);
 
 implement SemVerRef {
     public fn parse(s: Text) -> Result<SemVerRef, ShellError> {
-        let r = Regex.new("""^\\d+\\.\\d+\\.\\d+(-[a-zA-Z0-9.\\-]+)?(\\+[a-zA-Z0-9.\\-]+)?$""").unwrap();
+        let r = Regex.new("""^\d+\.\d+\.\d+(-[a-zA-Z0-9.\-]+)?(\+[a-zA-Z0-9.\-]+)?$""").unwrap();
         if r.is_match(&s) { Result.Ok(SemVerRef(s)) }
         else { Result.Err(ShellError.SpawnFailed {
             command: "<SemVerRef.parse>",
@@ -193,7 +193,7 @@ implement HostName {
                 reason:  f"hostname too long: {s.len()}",
             });
         }
-        let r = Regex.new("""^([a-zA-Z0-9]([a-zA-Z0-9\\-]{0,61}[a-zA-Z0-9])?)(\\.[a-zA-Z0-9]([a-zA-Z0-9\\-]{0,61}[a-zA-Z0-9])?)*$""").unwrap();
+        let r = Regex.new("""^([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*$""").unwrap();
         if r.is_match(&s) { Result.Ok(HostName(s)) }
         else { Result.Err(ShellError.SpawnFailed {
             command: "<HostName.parse>",
@@ -213,12 +213,12 @@ implement HostName {
 // when every field is valid.
 
 public type DeployConfig is {
-    service_name:  KubeName,
-    version:       SemVerRef,
-    namespace:     KubeNamespace,
-    manifest_path: PathBuf,
-    timeout:       PortNumber,  // reused as bounded int 1..65535
-}
+    public service_name:  KubeName,
+    public version:       SemVerRef,
+    public namespace:     KubeNamespace,
+    public manifest_path: PathBuf,
+    public timeout:       PortNumber,  // reused as bounded int 1..65535
+};
 
 mount core.io.path.{PathBuf};
 mount core.shell.dsl.kubectl.{KubeName, KubeNamespace};
@@ -268,7 +268,7 @@ implement S3Bucket {
                 reason:  f"length {n} out of [3, 63]",
             });
         }
-        let r = Regex.new("""^[a-z0-9][a-z0-9.\\-]+[a-z0-9]$""").unwrap();
+        let r = Regex.new("""^[a-z0-9][a-z0-9.\-]+[a-z0-9]$""").unwrap();
         if !r.is_match(&s) {
             return Result.Err(ShellError.SpawnFailed {
                 command: "<S3Bucket.parse>",

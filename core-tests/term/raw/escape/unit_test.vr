@@ -256,8 +256,8 @@ fn test_scroll_down_emits_csi_t_uppercase() {
 
 @test
 fn test_set_scroll_region_one_indexed() {
-    // 0-indexed top/bottom → 1-indexed escape.
-    assert_eq(set_scroll_region(0, 9), "\x1b[1;10".to_text());
+    // 0-indexed top/bottom → 1-indexed ANSI DECSTBM escape (`CSI top ; bottom r`).
+    assert_eq(set_scroll_region(0, 9), "\x1b[1;10r".to_text());
 }
 
 @test

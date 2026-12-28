@@ -105,8 +105,8 @@ public type VrfOutput is [Byte; 64];
 
 /// Convenience pair returned from `prove`.
 public type VrfProveResult is {
-    proof:  VrfProof,
-    output: VrfOutput,
+    public proof:  VrfProof,
+    public output: VrfOutput,
 };
 
 // =============================================================================

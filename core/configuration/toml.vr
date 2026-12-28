@@ -180,6 +180,9 @@ implement TomlError {
 
     /// One-based source line and UTF-8 byte column where parsing failed.
     public fn position(&self) -> (Int, Int) { (self.line, self.column) }
+
+    /// Human-readable parse failure message.
+    public fn message(&self) -> &Text { &self.message }
 }
 
 implement Display for TomlError {

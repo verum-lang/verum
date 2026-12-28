@@ -89,10 +89,7 @@ public const AES128_RK_WORDS: Int = AES128_NK * (AES128_NR + 1); // 44
 public const AES256_KEY_SIZE: Int = 32;
 public const AES256_NR: Int = 14;
 public const AES256_NK: Int = 8;
-public const AES256_RK_WORDS: Int = AES256_NK * 4 / 4 * (AES256_NR + 1) / 8 * 8;
-// Cleaner form: total round-key u32 words = 4 * (Nr + 1) = 60.
-// Some downstream code expects the explicit count; the expression above
-// evaluates to 60 for Nr=14.
+public const AES256_RK_WORDS: Int = 4 * (AES256_NR + 1); // 60
 
 // =============================================================================
 // Typed keys

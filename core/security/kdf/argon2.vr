@@ -89,7 +89,7 @@ public type Argon2idProfile is
     | Paranoid
     /// **Custom** — operator-supplied; subject to the same floor
     /// checks as the named profiles.
-    | Custom { memory_kib: Int, iterations: Int, parallelism: Int };
+    | Custom { public memory_kib: Int, public iterations: Int, public parallelism: Int };
 
 implement Argon2idProfile {
     /// Construct a custom Argon2id profile (validated on `Argon2idHasher.from_profile`).

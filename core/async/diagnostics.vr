@@ -147,6 +147,18 @@ implement TaskInfo {
     @inline
     public fn id(&self) -> &TaskId { &self.id }
 
+    @inline
+    public fn state(&self) -> &TaskLifecycleState { &self.state }
+
+    @inline
+    public fn name(&self) -> &Text { &self.name }
+
+    @inline
+    public fn poll_count(&self) -> Int { self.poll_count }
+
+    @inline
+    public fn last_error(&self) -> &Text { &self.last_error }
+
     /// Construct a snapshot from raw metadata. The async runtime
     /// owns the source of truth (per-task atomic counters); this
     /// constructor is the format-stable boundary callers code

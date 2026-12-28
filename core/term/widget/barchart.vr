@@ -234,8 +234,10 @@ fn format_value(chart: &BarChart, bar: &Bar) -> Text {
     if (bar.value - int_val as Float).abs() < 0.01 {
         f"{int_val}"
     } else {
-        let tenths = ((bar.value * 10.0) as Int) % 10;
-        f"{int_val}.{tenths}"
+        let raw_tenths = ((bar.value * 10.0) as Int) % 10;
+        let tenths = if raw_tenths < 0 { -raw_tenths } else { raw_tenths };
+        let neg_zero = if bar.value < 0.0 && int_val == 0 { "-" } else { "" };
+        f"{neg_zero}{int_val}.{tenths}"
     }
 }
 

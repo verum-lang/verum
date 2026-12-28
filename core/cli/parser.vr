@@ -71,11 +71,27 @@ implement Default for CapturedFlag {
     }
 }
 
+implement CapturedFlag {
+    /// Raw values captured for this flag.
+    public fn values(&self) -> &List<Text> { &self.values }
+
+    /// Number of times this flag appeared on argv.
+    public fn occurrences(&self) -> Int { self.occurrences }
+}
+
 /// A captured positional argument.
 public type CapturedArg is {
     public(in core.cli) name:   Text,            // declared arg-spec name
     public(in core.cli) values: List<Text>,
 };
+
+implement CapturedArg {
+    /// Declared positional argument name.
+    public fn name(&self) -> &Text { &self.name }
+
+    /// Raw values captured for this positional argument.
+    public fn values(&self) -> &List<Text> { &self.values }
+}
 
 /// Outcome of parsing argv against a CommandSpec.
 public type ParseOutcome is {
@@ -96,6 +112,29 @@ public type ParseOutcome is {
     public(in core.cli) help_requested:    Bool,
     public(in core.cli) version_requested: Bool,
 };
+
+implement ParseOutcome {
+    /// Matched subcommand path from root to leaf.
+    public fn command_path(&self) -> &List<Text> { &self.command_path }
+
+    /// Captured flags keyed by canonical flag name.
+    public fn flags(&self) -> &Map<Text, CapturedFlag> { &self.flags }
+
+    /// Captured positional arguments at the leaf command.
+    public fn args(&self) -> &List<CapturedArg> { &self.args }
+
+    /// Argv tokens appearing after `--`.
+    public fn trailing(&self) -> &List<Text> { &self.trailing }
+
+    /// Non-fatal diagnostics collected during parsing.
+    public fn warnings(&self) -> &List<ParseError> { &self.warnings }
+
+    /// Whether a help flag was requested.
+    public fn help_requested(&self) -> Bool { self.help_requested }
+
+    /// Whether a version flag was requested.
+    public fn version_requested(&self) -> Bool { self.version_requested }
+}
 
 // =============================================================================
 // ParseState — internal cursor over argv

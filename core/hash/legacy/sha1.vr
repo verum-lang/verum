@@ -29,7 +29,7 @@ public type Sha1 is {
     buf: [Byte; 64],
     buf_len: Int,
     length_bytes: UInt64,
-}
+};
 
 implement Sha1 {
     public fn new() -> Sha1 {

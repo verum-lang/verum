@@ -354,6 +354,87 @@ implement PartialEq for ConfigErrorKind {
 
 implement Eq for ConfigErrorKind {}
 
+implement Clone for ConfigErrorKind {
+    fn clone(@noescape &self) -> ConfigErrorKind {
+        match self {
+            ConfigErrorKind.UnexpectedEof       => ConfigErrorKind.UnexpectedEof,
+            ConfigErrorKind.UnexpectedChar      => ConfigErrorKind.UnexpectedChar,
+            ConfigErrorKind.InvalidEscape       => ConfigErrorKind.InvalidEscape,
+            ConfigErrorKind.InvalidNumber       => ConfigErrorKind.InvalidNumber,
+            ConfigErrorKind.InvalidUnicode      => ConfigErrorKind.InvalidUnicode,
+            ConfigErrorKind.InvalidDateTime     => ConfigErrorKind.InvalidDateTime,
+            ConfigErrorKind.InvalidDuration     => ConfigErrorKind.InvalidDuration,
+            ConfigErrorKind.InvalidIndent       => ConfigErrorKind.InvalidIndent,
+            ConfigErrorKind.InvalidEncoding     => ConfigErrorKind.InvalidEncoding,
+            ConfigErrorKind.TrailingGarbage     => ConfigErrorKind.TrailingGarbage,
+            ConfigErrorKind.EmptyKey            => ConfigErrorKind.EmptyKey,
+            ConfigErrorKind.DuplicateKey        => ConfigErrorKind.DuplicateKey,
+            ConfigErrorKind.KeyAfterValue       => ConfigErrorKind.KeyAfterValue,
+            ConfigErrorKind.RedefineSuperTable  => ConfigErrorKind.RedefineSuperTable,
+            ConfigErrorKind.TypeMismatchInArray => ConfigErrorKind.TypeMismatchInArray,
+            ConfigErrorKind.UnclosedBlock       => ConfigErrorKind.UnclosedBlock,
+            ConfigErrorKind.DepthLimit          => ConfigErrorKind.DepthLimit,
+            ConfigErrorKind.StringTooLong       => ConfigErrorKind.StringTooLong,
+            ConfigErrorKind.TableTooLarge       => ConfigErrorKind.TableTooLarge,
+            ConfigErrorKind.ArrayTooLarge       => ConfigErrorKind.ArrayTooLarge,
+            ConfigErrorKind.TotalSizeExceeded   => ConfigErrorKind.TotalSizeExceeded,
+            ConfigErrorKind.SchemaViolation     => ConfigErrorKind.SchemaViolation,
+            ConfigErrorKind.RefinementViolation => ConfigErrorKind.RefinementViolation,
+            ConfigErrorKind.UnknownField        => ConfigErrorKind.UnknownField,
+            ConfigErrorKind.ValueOutOfRange     => ConfigErrorKind.ValueOutOfRange,
+            ConfigErrorKind.InvalidReference    => ConfigErrorKind.InvalidReference,
+            ConfigErrorKind.CircularReference   => ConfigErrorKind.CircularReference,
+            ConfigErrorKind.LossyConversion     => ConfigErrorKind.LossyConversion,
+            ConfigErrorKind.UnsupportedFeature  => ConfigErrorKind.UnsupportedFeature,
+            ConfigErrorKind.IoFileNotFound      => ConfigErrorKind.IoFileNotFound,
+            ConfigErrorKind.IoPermissionDenied  => ConfigErrorKind.IoPermissionDenied,
+            ConfigErrorKind.IoOther             => ConfigErrorKind.IoOther,
+        }
+    }
+}
+
+fn config_error_category_name(c: &ConfigErrorCategory) -> Text {
+    match c {
+        ConfigErrorCategory.EcClient     => "EcClient".clone(),
+        ConfigErrorCategory.EcUpstream   => "EcUpstream".clone(),
+        ConfigErrorCategory.EcResource   => "EcResource".clone(),
+        ConfigErrorCategory.EcConversion => "EcConversion".clone(),
+        ConfigErrorCategory.EcInternal   => "EcInternal".clone(),
+    }
+}
+
+implement Display for ConfigErrorCategory {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(config_error_category_name(self).as_str())
+    }
+}
+
+implement Debug for ConfigErrorCategory {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(config_error_category_name(self).as_str())
+    }
+}
+
+implement PartialEq for ConfigErrorCategory {
+    fn eq(&self, other: &Self) -> Bool {
+        config_error_category_name(self) == config_error_category_name(other)
+    }
+}
+
+implement Eq for ConfigErrorCategory {}
+
+implement Clone for ConfigErrorCategory {
+    fn clone(@noescape &self) -> ConfigErrorCategory {
+        match self {
+            ConfigErrorCategory.EcClient     => ConfigErrorCategory.EcClient,
+            ConfigErrorCategory.EcUpstream   => ConfigErrorCategory.EcUpstream,
+            ConfigErrorCategory.EcResource   => ConfigErrorCategory.EcResource,
+            ConfigErrorCategory.EcConversion => ConfigErrorCategory.EcConversion,
+            ConfigErrorCategory.EcInternal   => ConfigErrorCategory.EcInternal,
+        }
+    }
+}
+
 implement Display for ConfigError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         f.write_str("ConfigError[")?;
@@ -395,6 +476,24 @@ implement PartialEq for ConfigError {
 }
 
 implement Eq for ConfigError {}
+
+implement Clone for ConfigError {
+    fn clone(@noescape &self) -> ConfigError {
+        let cloned_path = match &self.path {
+            Maybe.Some(p) => Maybe.Some(p.clone()),
+            Maybe.None => Maybe.None,
+        };
+        ConfigError {
+            format_id: self.format_id.clone(),
+            kind: self.kind.clone(),
+            line: self.line,
+            column: self.column,
+            byte_offset: self.byte_offset,
+            message: self.message.clone(),
+            path: cloned_path,
+        }
+    }
+}
 
 // =============================================================================
 // Tests

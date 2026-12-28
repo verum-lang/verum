@@ -22,6 +22,7 @@
 module core.term.layout.responsive;
 
 mount super.rect.Rect;
+mount core.base.protocols.{PartialEq, Eq, Clone, Debug, Formatter, FormatError};
 
 // =============================================================================
 // Breakpoint Type
@@ -29,9 +30,29 @@ mount super.rect.Rect;
 
 /// A responsive breakpoint defined by a minimum terminal width.
 public type Breakpoint is {
-    min_width: Int,
-    name: Text,
+    public min_width: Int,
+    public name: Text,
 };
+
+implement PartialEq for Breakpoint {
+    fn eq(&self, other: &Breakpoint) -> Bool {
+        self.min_width == other.min_width && self.name == other.name
+    }
+}
+
+implement Eq for Breakpoint {}
+
+implement Clone for Breakpoint {
+    fn clone(@noescape &self) -> Breakpoint {
+        Breakpoint { min_width: self.min_width, name: self.name.clone() }
+    }
+}
+
+implement Debug for Breakpoint {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(f"Breakpoint({self.name}, min_width={self.min_width})".as_str())
+    }
+}
 
 // =============================================================================
 // Standard Breakpoints

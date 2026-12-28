@@ -13,12 +13,12 @@ mount super.super.raw.EscapeWriter;
 
 /// Semantic zone for OSC 133 + future ARIA-like extensions.
 public type SemanticZone is
-    | Prompt                                  // OSC 133;A
-    | CommandInput                            // OSC 133;B
-    | CommandOutput                           // OSC 133;C
-    | CommandEnd { exit_code: Int }           // OSC 133;D
-    | Region { role: Text, label: Text }      // Future extension
-    | Live { politeness: Politeness };        // Future: live regions
+    | Prompt                                                // OSC 133;A
+    | CommandInput                                          // OSC 133;B
+    | CommandOutput                                         // OSC 133;C
+    | CommandEnd { public exit_code: Int }                  // OSC 133;D
+    | Region { public role: Text, public label: Text }      // Future extension
+    | Live { public politeness: Politeness };               // Future: live regions
 
 /// Politeness level for live regions.
 public type Politeness is Off | Polite | Assertive;

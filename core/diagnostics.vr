@@ -350,6 +350,18 @@ implement Debug for PanicReport {
             }
             Maybe.None => {}
         }
+        if self.has_call_stack() {
+            f.write_str("  call_stack: [")?;
+            let mut i = 0;
+            while i < self.call_stack.len() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                self.call_stack[i].fmt_debug(f)?;
+                i = i + 1;
+            }
+            f.write_str("]\n")?;
+        }
         f.write_str("}")
     }
 }

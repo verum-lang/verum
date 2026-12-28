@@ -482,6 +482,33 @@ implement Clone for World {
     }
 }
 
+implement Clone for KripkeEdge {
+    fn clone(@noescape &self) -> KripkeEdge {
+        KripkeEdge {
+            from: self.from.clone(),
+            to: self.to.clone(),
+        }
+    }
+}
+
+implement Clone for KripkeFrame {
+    fn clone(@noescape &self) -> KripkeFrame {
+        let mut ws: List<World> = [];
+        let mut i: Int = 0;
+        while i < self.worlds.len() {
+            ws.push(self.worlds[i].clone());
+            i = i + 1;
+        }
+        let mut es: List<KripkeEdge> = [];
+        let mut j: Int = 0;
+        while j < self.edges.len() {
+            es.push(self.edges[j].clone());
+            j = j + 1;
+        }
+        KripkeFrame { worlds: ws, edges: es }
+    }
+}
+
 implement Display for World {
     /// Renders as the bare id — worlds in Kripke-frame diagnostics
     /// flow through prose as their identifiers.

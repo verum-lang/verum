@@ -575,9 +575,9 @@ fn render_half_block(canvas: &PixelCanvas, area: Rect, buf: &mut Buffer) {
             let bot_color = canvas.get_color(cx, cy * 2 + 1);
 
             if top_on && bot_on {
-                // Both halves set — use full block with top color fg, bottom color bg
+                // Both halves set — use upper half block ▀ with top color fg, bottom color bg
                 let s = Style.new().fg(top_color).bg(bot_color);
-                buf.get_mut(area.x + cx, area.y + cy).set_char("█", s);
+                buf.get_mut(area.x + cx, area.y + cy).set_char("▀", s);
             } else if top_on {
                 // Only top half — use upper half block ▀
                 let s = Style.new().fg(top_color);

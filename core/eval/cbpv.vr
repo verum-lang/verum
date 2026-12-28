@@ -612,3 +612,27 @@ implement Debug for CbpvStep {
         }
     }
 }
+
+implement Clone for CbpvKind {
+    fn clone(@noescape &self) -> CbpvKind {
+        match self {
+            CbpvKind.Value => CbpvKind.Value,
+            CbpvKind.Computation => CbpvKind.Computation,
+        }
+    }
+}
+
+implement Clone for CbpvTerm {
+    fn clone(@noescape &self) -> CbpvTerm {
+        cbpv_copy_term(self)
+    }
+}
+
+implement Clone for CbpvStep {
+    fn clone(@noescape &self) -> CbpvStep {
+        match self {
+            CbpvStep.Stepped { next } => CbpvStep.Stepped { next: cbpv_copy_term(next) },
+            CbpvStep.Normal { term } => CbpvStep.Normal { term: cbpv_copy_term(term) },
+        }
+    }
+}

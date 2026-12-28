@@ -311,7 +311,7 @@ public type GeneralCategory is
 
 implement GeneralCategory {
     /// Check if this is a letter category.
-    fn is_letter(&self) -> Bool {
+    public pure fn is_letter(&self) -> Bool {
         match self {
             Lu | Ll | Lt | Lm | Lo => true,
             _ => false,
@@ -319,7 +319,7 @@ implement GeneralCategory {
     }
 
     /// Check if this is a mark category.
-    fn is_mark(&self) -> Bool {
+    public pure fn is_mark(&self) -> Bool {
         match self {
             Mn | Mc | Me => true,
             _ => false,
@@ -327,7 +327,7 @@ implement GeneralCategory {
     }
 
     /// Check if this is a number category.
-    fn is_number(&self) -> Bool {
+    public pure fn is_number(&self) -> Bool {
         match self {
             Nd | Nl | No => true,
             _ => false,
@@ -335,7 +335,7 @@ implement GeneralCategory {
     }
 
     /// Check if this is a punctuation category.
-    fn is_punctuation(&self) -> Bool {
+    public pure fn is_punctuation(&self) -> Bool {
         match self {
             Pc | Pd | Ps | Pe | Pi | Pf | Po => true,
             _ => false,
@@ -343,7 +343,7 @@ implement GeneralCategory {
     }
 
     /// Check if this is a symbol category.
-    fn is_symbol(&self) -> Bool {
+    public pure fn is_symbol(&self) -> Bool {
         match self {
             Sm | Sc | Sk | So => true,
             _ => false,
@@ -351,7 +351,7 @@ implement GeneralCategory {
     }
 
     /// Check if this is a separator category.
-    fn is_separator(&self) -> Bool {
+    public pure fn is_separator(&self) -> Bool {
         match self {
             Zs | Zl | Zp => true,
             _ => false,
@@ -359,7 +359,7 @@ implement GeneralCategory {
     }
 
     /// Check if this is an "other" category.
-    fn is_other(&self) -> Bool {
+    public pure fn is_other(&self) -> Bool {
         match self {
             Cc | Cf | Cs | Co | Cn => true,
             _ => false,
