@@ -619,3 +619,211 @@ fn resumed_frame_cannot_trust_a_previously_computed_integer_index() {
         assert_eq!(vm.state.heap.stats().total_frees - before.total_frees, 2);
     }
 }
+
+enum Loan {
+    Length,
+    Address,
+    ObservingHandler,
+}
+
+// The two readers below have different identities. Their bodies establish
+// the projection, not the function name or the type of the return value.
+fn loan_machine(verified: bool, depth: u32, loan: Loan, read_byte: bool) -> Interpreter {
+    use verum_vbc::instruction::RegRange;
+    let call = |dst, func_id, arg| I::CallG {
+        dst: Reg(dst),
+        func_id,
+        type_args: vec![],
+        args: RegRange::new(Reg(arg), 1),
+    };
+    let mut m = VbcModule::new("loan".into());
+    let mut add = |name: &str, params: &[TypeRef], result: TypeRef, code: &[I]| {
+        let mut f = FunctionDescriptor::new(m.intern_string(name));
+        f.id = FunctionId(m.functions.len() as u32);
+        f.register_count = 8;
+        f.has_source_body = true;
+        f.return_type = result.clone();
+        f.semantic_return = Some(result);
+        for (i, ty) in params.iter().enumerate() {
+            f.params.push(ParamDescriptor {
+                name: m.intern_string(["source", "position"][i]),
+                type_ref: ty.clone(),
+                ..Default::default()
+            });
+        }
+        f.semantic_params = Some(params.iter().cloned().map(Some).collect());
+        f.bytecode_offset = m.bytecode.len() as u32;
+        encode_instructions_with_fixup(code, &mut m.bytecode);
+        f.bytecode_length = m.bytecode.len() as u32 - f.bytecode_offset;
+        m.add_function(f);
+    };
+    add(
+        "loan.project",
+        &[TEXT, INT],
+        if read_byte { INT } else { TEXT },
+        &[
+            text(TextSubOpcode::AsBytes, 2, 0),
+            I::TryBegin { handler_offset: 7 },
+            I::Mov {
+                dst: Reg(3),
+                src: Reg(2),
+            },
+            call(4, 1, 3),
+            if read_byte {
+                I::GetE {
+                    dst: Reg(5),
+                    arr: Reg(2),
+                    idx: Reg(1),
+                }
+            } else {
+                I::Mov {
+                    dst: Reg(5),
+                    src: Reg(0),
+                }
+            },
+            I::DropTyped {
+                src: Reg(3),
+                type_ref: borrowed(),
+            },
+            I::TryEnd,
+            I::Ret { value: Reg(5) },
+            I::DropTyped {
+                src: if matches!(loan, Loan::ObservingHandler) {
+                    Reg(3)
+                } else {
+                    Reg(0)
+                },
+                type_ref: TEXT,
+            },
+            I::RethrowException,
+        ],
+    );
+    for index in 1..depth {
+        add(
+            &format!("loan.forward.{index}"),
+            &[borrowed()],
+            INT,
+            &[
+                I::Mov {
+                    dst: Reg(1),
+                    src: Reg(0),
+                },
+                call(2, index + 1, 1),
+                I::Ret { value: Reg(2) },
+            ],
+        );
+    }
+    let mut leaf = List::new();
+    if matches!(loan, Loan::Address) {
+        // Merely taking an address makes a consumer opaque, even when
+        // it returns the correct length and no explicit alias escapes.
+        leaf.push(I::Ref {
+            dst: Reg(4),
+            src: Reg(0),
+        });
+    }
+    leaf.push(I::CbgrExtended {
+        sub_op: CbgrSubOpcode::SliceLen as u8,
+        operands: vec![1, 0],
+    });
+    leaf.push(I::Ret { value: Reg(1) });
+    add("loan.project_length", &[borrowed()], INT, &leaf);
+    m.header.function_table_count = depth + 1;
+    let mut vm = if verified {
+        let mut image = InterpreterImage::decode(&serialize_module(&m).unwrap()).unwrap();
+        image.prepare_dispatch();
+        image.instantiate(InterpreterConfig::default()).unwrap()
+    } else {
+        Interpreter::try_new(m.into()).unwrap()
+    };
+    vm.run_global_ctors().unwrap();
+    vm
+}
+
+#[test]
+fn temporary_descriptor_can_cross_exact_length_readers() {
+    for depth in [1, 2, 8, 9] {
+        for read_byte in [true, false] {
+            for sample in ["aΩ", "aΩ borrowed text"] {
+                let mut steps = None;
+                for verified in [false, true] {
+                    let mut vm = loan_machine(verified, depth, Loan::Length, read_byte);
+                    let source = arg(&mut vm, sample);
+                    let before = vm.state.heap.stats().clone();
+                    let start = vm.state.global_instruction_count;
+                    let out = vm
+                        .execute_function_with_args(FunctionId(0), &[source, Value::from_i64(2)])
+                        .unwrap();
+                    let count = vm.state.global_instruction_count - start;
+                    assert_eq!(*steps.get_or_insert(count), count);
+                    // Ordinary dispatch leaves a stale word at the start
+                    // of the retired leaf window. A reclaimed descriptor
+                    // must no longer be observable through the host API.
+                    let reclaimed = verified && depth <= 8;
+                    for reader in 1..=depth {
+                        let slot = 8 * reader;
+                        let word = vm.state.registers.get(slot, Reg(0));
+                        if reclaimed {
+                            assert!(word.is_unit())
+                        } else {
+                            assert!(word.is_regular_ptr())
+                        }
+                    }
+                    if read_byte {
+                        assert_eq!(out.try_as_i64(), Some(i64::from(sample.as_bytes()[2])));
+                    } else {
+                        assert_eq!(out.to_bits(), source.to_bits())
+                    }
+                    let allocated = if source.is_small_string() { 2 } else { 1 };
+                    let after = vm.state.heap.stats();
+                    assert_eq!(after.total_allocs - before.total_allocs, allocated);
+                    assert_eq!(
+                        after.total_frees - before.total_frees,
+                        if reclaimed { allocated } else { 0 }
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn taking_an_address_inside_the_callee_forbids_descriptor_retirement() {
+    let mut vm = loan_machine(true, 2, Loan::Address, true);
+    let source = arg(&mut vm, "aΩ");
+    let before = vm.state.heap.stats().clone();
+    let out = vm
+        .execute_function_with_args(FunctionId(0), &[source, Value::from_i64(0)])
+        .unwrap();
+    assert_eq!(out.try_as_i64(), Some(97));
+    assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
+}
+
+#[test]
+fn unwind_must_exclude_slots_created_after_try_begin() {
+    // The handler edge from TryBegin has no alias in r3 yet. If the
+    // index failed, the handler would observe that new copy as Text.
+    // Refuse the ticket even on a successful read.
+    let mut vm = loan_machine(true, 2, Loan::ObservingHandler, true);
+    let source = arg(&mut vm, "aΩ");
+    let before = vm.state.heap.stats().clone();
+    let out = vm
+        .execute_function_with_args(FunctionId(0), &[source, Value::from_i64(0)])
+        .unwrap();
+    assert_eq!(out.try_as_i64(), Some(97));
+    assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
+}
+
+#[test]
+fn length_loan_checks_argument_tags_before_certifying_the_entry_row() {
+    let mut vm = loan_machine(true, 2, Loan::Length, false);
+    let source = arg(&mut vm, "aΩ");
+    let before = vm.state.heap.stats().clone();
+    // A lying Int parameter declaration must not turn a dynamic operand
+    // into an indexing proof. The guest returns its Text unconditionally.
+    let out = vm
+        .execute_function_with_args(FunctionId(0), &[source, Value::from_bool(true)])
+        .unwrap();
+    assert_eq!(out.to_bits(), source.to_bits());
+    assert_eq!(vm.state.heap.stats().total_frees, before.total_frees);
+}

@@ -24,7 +24,7 @@ struct Issue {
 
 #[derive(Default)]
 pub(super) struct Views {
-    // At most one active frame. Its proof excludes all calls and callbacks.
+    // At most one active frame. A nested producer or reentry cancels it.
     plans: List<(FunctionId, Maybe<ViewPlan>)>,
     exposed_depth: usize,
     active: Maybe<(usize, u32, usize)>,
@@ -130,6 +130,15 @@ impl Views {
         {
             return None;
         }
+        if let Some(source) = plan.arguments {
+            let f = state.module.get_function(frame.function)?;
+            for i in 0..f.params.len() {
+                let reg = Reg(i as u16);
+                if reg != source && !state.get_reg(reg).is_int() {
+                    return None;
+                }
+            }
+        }
         if self.active.is_none() {
             // No address of a local slot can be made in this body. Even
             // stale incoming references to physical frame slots disqualify
@@ -181,7 +190,16 @@ impl Views {
             || frame.reg_base != base
             || frame.operand_end != u32::MAX
             || !checked_frame(state, *function)
-            || !(result.is_bool() || result.is_int() || result.is_unit())
+            || !(result.is_bool()
+                || result.is_int()
+                || result.is_unit()
+                || plan.arguments.is_some()
+                    && (result.is_small_string()
+                        || result.is_regular_ptr()
+                            && state
+                                .heap
+                                .get_object(result.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE))
+                                .is_some_and(|obj| obj.type_id() == TypeId::TEXT)))
         {
             return None;
         }
@@ -215,6 +233,23 @@ impl Views {
         let mut owners = [const { None }; ViewPlan::MAX_ISSUES];
         for (issue, dst) in self.issued.iter().zip(owners.iter_mut()) {
             *dst = Some(issue.validate(state)?);
+        }
+        // A returned child's slot generations are invalidated by pop,
+        // but RegisterFile::get can read the backing words above top.
+        // Only the closed readers could have received the descriptor,
+        // and the sum of their register counts bounds every such slot.
+        // Leave unrelated values and all generations untouched.
+        if plan.reader_window != 0 {
+            let [loan] = self.issued.as_slice() else {
+                return None;
+            };
+            let start = u32::try_from(state.registers.top()).ok()?;
+            let ptr = Value::from_ptr(loan.descriptor.address as *mut u8);
+            for i in 0..plan.reader_window {
+                if state.registers.get(start, Reg(i)).to_bits() == ptr.to_bits() {
+                    state.registers.set(start, Reg(i), Value::unit());
+                }
+            }
         }
         for &reg in &plan.slots {
             if matches!(plan.at_return(pc, reg), Some((_, false))) {

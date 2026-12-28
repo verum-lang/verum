@@ -182,6 +182,21 @@ impl Step {
                 inputs(&[src]);
                 None
             }
+            I::CvtToI { dst, src } if views => {
+                inputs(&[src]);
+                Some(dst)
+            }
+            I::Bitwise { dst, a, b, .. } if views => {
+                inputs(&[a, b]);
+                Some(dst)
+            }
+            I::CallG { dst, args, .. } if views => {
+                if args.start.0.checked_add(u16::from(args.count))? > width {
+                    return None;
+                }
+                step.args = Some(args);
+                Some(dst)
+            }
             I::Call { dst, args, .. } | I::CallM { dst, args, .. } => {
                 if args.start.0.checked_add(u16::from(args.count))? > width {
                     return None;

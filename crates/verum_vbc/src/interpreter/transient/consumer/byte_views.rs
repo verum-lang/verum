@@ -1,6 +1,6 @@
 //! Whole-frame proof for temporary byte descriptors. A descriptor can be
 //! copied, indexed by an integer or dropped. No slot carrying one can be
-//! addressed, passed to a call, stored or returned, even on a cold branch.
+//! addressed, passed to an opaque consumer, stored or returned, even on a cold branch.
 //! In particular a GetE with a range could produce an escaping subview.
 
 use super::{Body, FunctionId, I, List, Maybe, Reg, TextSubOpcode, TypeRef, VbcModule};
@@ -8,6 +8,8 @@ use crate::{
     drop_plan::has_trivial_cleanup,
     types::{CbgrTier, Mutability, TypeId},
 };
+
+mod borrowed;
 
 const WIDTH: usize = 64;
 const MAX_STEPS: usize = 256;
@@ -46,11 +48,15 @@ enum Transfer {
     Comparison,
     Index,
     DropInt,
+    DropText,
+    Rethrow,
     DropView,
     Jump,
     Branch,
     Return,
     ReturnUnit,
+    Disjoint,
+    Generic(u32),
 }
 
 #[derive(Default)]
@@ -89,6 +95,24 @@ impl Analysis {
             I::JmpIf { .. } | I::JmpNot { .. } => Transfer::Branch,
             I::Ret { .. } => Transfer::Return,
             I::RetV => Transfer::ReturnUnit,
+            I::CallG { func_id, .. } => Transfer::Generic(*func_id),
+            I::RethrowException => Transfer::Rethrow,
+            I::DropTyped {
+                type_ref: TypeRef::Concrete(TypeId::TEXT),
+                ..
+            } => Transfer::DropText,
+            I::Call { .. }
+            | I::LoadK { .. }
+            | I::TryBegin { .. }
+            | I::TryEnd
+            | I::SetF { .. }
+            | I::GetF { .. }
+            | I::CvtToI { .. }
+            | I::Bitwise { .. }
+            | I::CloneTyped {
+                type_ref: TypeRef::Concrete(TypeId::U8),
+                ..
+            } => Transfer::Disjoint,
             _ => return None,
         };
         self.0.push((transfer, u16::try_from(end).ok()?));
@@ -98,6 +122,8 @@ impl Analysis {
 
 pub(in crate::interpreter) struct ViewPlan {
     pub slots: List<Reg>,
+    pub arguments: Maybe<Reg>,
+    pub reader_window: u16,
     producers: List<(u16, Reg)>,
     exits: List<(u16, Row)>,
 }
@@ -130,6 +156,8 @@ impl ViewPlan {
         let ops = analysis.0;
         let mut plan = Self {
             slots: List::new(),
+            arguments: None,
+            reader_window: 0,
             producers: List::new(),
             exits: List::new(),
         };
@@ -142,12 +170,22 @@ impl ViewPlan {
             return None;
         }
 
+        if ops
+            .iter()
+            .any(|(op, _)| matches!(op, Transfer::Generic(_) | Transfer::Disjoint))
+        {
+            borrowed::verify(f, &body.steps, &ops, &mut plan)?;
+        }
         // A join may forget a scalar fact. It must never forget an owner,
         // confuse two origins or combine dropped and live slots.
         let mut rows = List::new();
         rows.resize_with(ops.len(), || None);
         let mut args = [Fact::Unknown; WIDTH];
         args[..f.params.len()].fill(Fact::Input);
+        if let Some(text) = plan.arguments {
+            args[..f.params.len()].fill(Fact::Int);
+            args[text.0 as usize] = Fact::Input;
+        }
         rows[0] = Some(args);
         let mut work = List::new();
         work.push(0);
@@ -159,6 +197,26 @@ impl ViewPlan {
             let mut row = rows[index]?;
             let read = |index: usize| step.reads[index].map(|src| row[src.0 as usize]);
             let output = match op {
+                Transfer::Generic(_) | Transfer::Disjoint => {
+                    if row
+                        .iter()
+                        .enumerate()
+                        .any(|(i, fact)| fact.owned() && step.operand(Reg(i as u16)))
+                    {
+                        let Transfer::Generic(target) = op else {
+                            return None;
+                        };
+                        let args = step.args?;
+                        if args.count != 1 || !matches!(row[args.start.0 as usize], Fact::View(_)) {
+                            return None;
+                        }
+                        plan.reader_window =
+                            plan.reader_window.max(borrowed::length(module, target)?);
+                        Fact::Int
+                    } else {
+                        Fact::Unknown
+                    }
+                }
                 Transfer::Copy => read(0)?,
                 Transfer::Constant(fact) => fact,
                 Transfer::Bytes if read(0)? == Fact::Input => Fact::View(end),
@@ -174,6 +232,11 @@ impl ViewPlan {
                 Transfer::Index if matches!(read(0)?, Fact::View(_)) && read(1)? == Fact::Int => {
                     Fact::Int
                 }
+                Transfer::Rethrow if plan.arguments.is_some() => continue,
+                Transfer::DropText if plan.arguments.is_some() && !read(0)?.owned() => {
+                    row[step.reads[0]?.0 as usize] = Fact::Unit;
+                    Fact::Unit
+                }
                 Transfer::DropInt if read(0)? == Fact::Int => {
                     row[step.reads[0]?.0 as usize] = Fact::Unit;
                     Fact::Unit
@@ -185,7 +248,12 @@ impl ViewPlan {
                     row[step.reads[0]?.0 as usize] = Fact::Dropped(site);
                     Fact::Unit
                 }
-                Transfer::Branch if read(0)? == Fact::Bool => Fact::Unit,
+                Transfer::Branch
+                    if read(0)? == Fact::Bool || plan.arguments.is_some() && !read(0)?.owned() =>
+                {
+                    Fact::Unit
+                }
+                Transfer::Return if plan.arguments.is_some() && !read(0)?.owned() => continue,
                 Transfer::Jump => Fact::Unit,
                 Transfer::Return if matches!(read(0)?, Fact::Bool | Fact::Int | Fact::Unit) => {
                     continue;
@@ -233,6 +301,7 @@ impl ViewPlan {
                 work.push(next);
             }
         }
+        borrowed::check_unwind(&body.steps, &ops, &plan)?;
         for ((op, pc), row) in ops.into_iter().zip(rows) {
             if matches!(op, Transfer::Return | Transfer::ReturnUnit)
                 && let Some(row) = row
