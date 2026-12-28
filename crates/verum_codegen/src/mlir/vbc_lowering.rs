@@ -33,7 +33,9 @@ use verum_mlir::{
 };
 
 use verum_vbc::{
-    instruction::{BinaryFloatOp, BinaryIntOp, Instruction, Reg, TensorDType},
+    instruction::{
+        BinaryFloatOp, BinaryIntOp, Instruction, Opcode, Reg, TensorDType, UnaryFloatOp, UnaryIntOp,
+    },
     module::{CallingConvention, VbcModule},
     types::{TypeId, TypeRef},
 };
@@ -293,7 +295,7 @@ pub struct GpuLoweringStats {
     pub functions_lowered: usize,
     pub shared_memory_allocs: usize,
     pub tensor_core_ops: usize,
-    /// CPU-only instructions skipped during GPU lowering.
+    /// Unsupported non-GPU instructions encountered before lowering failed.
     pub skipped_cpu_ops: usize,
     /// `Instruction::GpuExtended` occurrences whose sub-opcode has no
     /// MLIR handler yet.  Architectural invariant: every GPU compute
@@ -651,7 +653,7 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                         ),
                     }
                 })?;
-            self.lower_instruction(&mut values, &instr, location)
+            self.lower_instruction(&mut values, &instr, bytecode[start_offset], location)
                 .map_err(|error| VbcMlirError::MlirBuildFailed {
                     op: format!("GPU function '{name}' at pc {start_offset}"),
                     reason: error.to_string(),
@@ -691,24 +693,36 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
     // Instruction Dispatch
     // =========================================================================
 
+    fn float_unary(
+        &self,
+        values: &mut FunctionValues<'ctx, '_>,
+        dst: Reg,
+        src: Reg,
+        name: &str,
+        location: Location<'ctx>,
+    ) -> Result<()> {
+        let arg = values.get(src)?;
+        if arg.r#type() != self.f64_type() {
+            return Err(VbcMlirError::TypeConversionFailed {
+                vbc_type: format!("r{} ({})", src.0, arg.r#type()),
+                reason: format!("{name} requires a Float"),
+            });
+        }
+        // No fast-math flags or comparisons. Negation flips the sign of
+        // zero and absolute value must also clear the sign bit of a NaN.
+        self.build_and_store(values, dst, name, &[arg], &[self.f64_type()], location)
+    }
+
     fn lower_instruction(
         &mut self,
         values: &mut FunctionValues<'ctx, '_>,
         instr: &Instruction,
+        opcode: u8,
         location: Location<'ctx>,
     ) -> Result<()> {
         let block = values.block;
         match instr {
-            // Phase 4: legacy `Instruction::TensorNew/Binop/Unop/Matmul/
-            // Reduce` MLIR lowering arms deleted along with the variants
-            // themselves.  All these ops now flow through
-            // `Instruction::TensorExtended { sub_op, operands }` which
-            // is the canonical post-Этап-Б GPU-pipeline gateway.  When
-            // Этап C (compute unification) wires the MLIR `linalg.*` /
-            // `vector` lowering for `TensorExtended`, the equivalent
-            // body shapes (`tensor.empty` / `arith.addf` / `linalg.matmul`
-            // / `linalg.reduce` etc.) get reinstated under that arm.
-            // Until then `unhandled_gpu_extended` surfaces the gap.
+            Instruction::Nop => return Ok(()),
 
             // GPU Operations
             Instruction::GpuLaunch {
@@ -778,7 +792,7 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 )?;
             }
 
-            // GPU Streams/Events — no-ops or simple wiring
+            // GPU Streams/Events
             Instruction::GpuStreamCreate { dst } => {
                 self.build_and_store(
                     values,
@@ -789,10 +803,6 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                     location,
                 )?;
             }
-            Instruction::GpuStreamDestroy { .. }
-            | Instruction::GpuEventDestroy { .. }
-            | Instruction::GpuEventRecord { .. }
-            | Instruction::GpuPrefetch { .. } => {}
             Instruction::GpuStreamWaitEvent { stream, event } => {
                 let s = values.get(*stream)?;
                 let e = values.get(*event)?;
@@ -884,7 +894,61 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
             }
             Instruction::Mov { dst, src } => {
                 let val = values.get(*src)?;
-                values.set(*dst, val)?;
+                return values.set(*dst, val);
+            }
+            Instruction::UnaryI { op, dst, src } => {
+                let arg = values.get(*src)?;
+                values.check_register(*dst)?;
+                if arg.r#type() == self.i64_type() {
+                    // No nsw/nuw. Like the VBC interpreter, abs(MIN) must
+                    // return MIN, so max(x, wrapping_neg(x)) is well defined.
+                    let step = matches!(op, UnaryIntOp::Inc | UnaryIntOp::Dec);
+                    let constant = block.append_operation(arith::constant(
+                        self.context,
+                        IntegerAttribute::new(self.i64_type(), i64::from(step)).into(),
+                        location,
+                    ));
+                    let unit = constant.result(0)?.into();
+                    let op = match op {
+                        UnaryIntOp::Inc => arith::addi(arg, unit, location),
+                        UnaryIntOp::Dec => arith::subi(arg, unit, location),
+                        UnaryIntOp::Neg => arith::subi(unit, arg, location),
+                        UnaryIntOp::Abs => {
+                            let neg = block.append_operation(arith::subi(unit, arg, location));
+                            self.stats.mlir_ops_generated += 1;
+                            arith::maxsi(arg, neg.result(0)?.into(), location)
+                        }
+                    };
+                    self.stats.mlir_ops_generated += 1;
+                    let result = block.append_operation(op);
+                    values.set(*dst, result.result(0)?.into())?;
+                } else {
+                    // Generic NegI/AbsI can carry a Float after specialization.
+                    // The SSA operand type, not the destination slot, decides.
+                    let name = match op {
+                        UnaryIntOp::Neg => "arith.negf",
+                        UnaryIntOp::Abs => "math.absf",
+                        _ => {
+                            return Err(VbcMlirError::TypeConversionFailed {
+                                vbc_type: format!("r{} ({})", src.0, arg.r#type()),
+                                reason: format!("{op:?} requires an Int"),
+                            });
+                        }
+                    };
+                    self.float_unary(values, *dst, *src, name, location)?;
+                }
+            }
+            Instruction::UnaryF {
+                op: op @ (UnaryFloatOp::Neg | UnaryFloatOp::Abs),
+                dst,
+                src,
+            } => {
+                let name = if *op == UnaryFloatOp::Neg {
+                    "arith.negf"
+                } else {
+                    "math.absf"
+                };
+                self.float_unary(values, *dst, *src, name, location)?;
             }
             Instruction::BinaryI { op, dst, a, b } => {
                 let lhs = values.get(*a)?;
@@ -955,33 +1019,25 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 block.append_operation(func::r#return(&[], location));
             }
 
-            // `Instruction::GpuExtended` is the canonical post-Phase-1
-            // dispatch shape for all GPU primitives (Launch / Sync /
-            // Memcpy / Alloc / Free / Graph* / Profile* / Stream* /
-            // Event* / …).  When the GPU path sees one with no MLIR
-            // handler, that's an architectural gap (Этап C compute
-            // unification incomplete) — NOT a "CPU-only instruction".
-            // Track it separately so we can surface the gap instead of
-            // silently masking it.
+            // Filtering host functions belongs to lower_module. Once inside a
+            // selected function, a skipped write could return a stale SSA value
+            // through the direct API even before the CLI checks the partition.
             Instruction::GpuExtended { sub_op, .. } => {
                 self.stats.unhandled_gpu_extended += 1;
-                tracing::warn!(
-                    "GPU lowering: GpuExtended sub_op=0x{:02X} has no MLIR \
-                     handler yet — falling through (Этап C compute \
-                     unification gap)",
-                    sub_op
-                );
+                return Err(VbcMlirError::UnsupportedInstruction {
+                    opcode,
+                    name: format!("GpuExtended sub_op=0x{sub_op:02X}"),
+                });
             }
-
-            // CPU-only instructions: not lowered to MLIR GPU path.
-            // These execute on the host via the standard LLVM pipeline.
-            // In a hybrid compilation model, the GPU path handles only
-            // tensor/GPU operations; all other instructions stay on CPU.
             other => {
                 self.stats.skipped_cpu_ops += 1;
-                if self.config.debug_info {
-                    tracing::trace!("GPU lowering: skipping CPU-only instruction {:?}", other);
-                }
+                let name = match other {
+                    Instruction::UnaryF { op, .. } => format!("UnaryF {op:?}"),
+                    _ => Opcode::from_byte(opcode)
+                        .map_or("unknown", Opcode::mnemonic)
+                        .into(),
+                };
+                return Err(VbcMlirError::UnsupportedInstruction { opcode, name });
             }
         }
         self.stats.mlir_ops_generated += 1;

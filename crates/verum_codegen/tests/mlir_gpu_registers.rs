@@ -10,7 +10,7 @@ use verum_mlir::ir::{
 };
 use verum_vbc::{
     Instruction, VbcModule, bytecode,
-    instruction::{BinaryIntOp, Reg},
+    instruction::{BinaryIntOp, GpuSubOpcode, Reg, UnaryFloatOp, UnaryIntOp},
     module::{FunctionDescriptor, FunctionId, ParamDescriptor},
     types::{TypeId, TypeRef},
 };
@@ -327,6 +327,195 @@ fn declared_arguments_are_values_and_unit_returns_have_no_operands() {
     let function = module.body().first_operation().unwrap();
     let block = function.region(0).unwrap().first_block().unwrap();
     assert_eq!(block.terminator().unwrap().operand_count(), 0);
+}
+
+#[test]
+fn unary_writes_read_the_old_ssa_value_and_rebind_only_the_destination() {
+    let owner = MlirContext::new().unwrap();
+    for (dst, src) in [(Reg(0), Reg(0)), (Reg(1), Reg(0))] {
+        let input = scalar_module(
+            &[TypeId::INT, TypeId::INT],
+            TypeId::INT,
+            &[
+                Instruction::Nop,
+                Instruction::UnaryI {
+                    op: UnaryIntOp::Neg,
+                    dst,
+                    src,
+                },
+                Instruction::Ret { value: dst },
+            ],
+        );
+        let mut codegen = MlirCodegen::new(&owner, MlirConfig::default()).unwrap();
+        codegen.lower_vbc_module(&input, GpuTarget::Cuda).unwrap();
+        codegen.validate_gpu_partition(GpuTarget::Cuda).unwrap();
+        let stats = codegen.gpu_stats().unwrap();
+        assert_eq!(stats.instructions_processed, 3);
+        assert_eq!(stats.mlir_ops_generated, 3); // constant, subtraction, return
+        assert_eq!(stats.skipped_cpu_ops, 0);
+        let function = codegen.module().unwrap().body().first_operation().unwrap();
+        let block = function.region(0).unwrap().first_block().unwrap();
+        let returned = block.terminator().unwrap().operand(0).unwrap();
+        let sub = OperationResult::try_from(returned).unwrap().owner();
+        assert_eq!(sub.name(), Identifier::new(owner.context(), "arith.subi"));
+        let zero = OperationResult::try_from(sub.operand(0).unwrap())
+            .unwrap()
+            .owner();
+        assert_eq!(
+            IntegerAttribute::try_from(zero.attribute("value").unwrap())
+                .unwrap()
+                .value(),
+            0
+        );
+        let arg: verum_mlir::ir::Value<'_, '_> = block.argument(0).unwrap().into();
+        assert_eq!(sub.operand(1).unwrap(), arg);
+    }
+}
+
+#[cfg(feature = "aot")]
+#[test]
+fn unary_edges_survive_vbc_to_optimized_llvm_bitcode() {
+    use verum_codegen::mlir::aot::{AotCompiler, AotConfig};
+    use verum_llvm::{context::Context, memory_buffer::MemoryBuffer, module::Module};
+    let owner = MlirContext::new().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("unary.bc");
+    let compiler = AotCompiler::new(&owner, AotConfig::new().with_optimization_level(2));
+    let r = Reg(0);
+    let check = |ty, load, op, expected: u64| {
+        let input = scalar_module(&[], ty, &[load, op, Instruction::Ret { value: r }]);
+        let mut cg =
+            MlirCodegen::new(&owner, MlirConfig::new("unary").with_optimization_level(1)).unwrap();
+        cg.lower_vbc_module(&input, GpuTarget::Cuda).unwrap();
+        cg.validate_gpu_partition(GpuTarget::Cuda).unwrap();
+        cg.optimize().unwrap();
+        compiler
+            .compile_to_bitcode(cg.module().unwrap(), &path)
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let buffer = MemoryBuffer::create_from_memory_range_copy(&bytes, "unary");
+        let llvm = Context::create();
+        let module = Module::parse_bitcode_from_buffer(&buffer, &llvm).unwrap();
+        module.verify().unwrap();
+        let ret = module
+            .get_function("scalar_probe")
+            .unwrap()
+            .get_first_basic_block()
+            .unwrap()
+            .get_terminator()
+            .unwrap();
+        let value = ret.get_operand(0).unwrap().value().unwrap();
+        let actual = if ty == TypeId::INT {
+            value.into_int_value().get_sign_extended_constant().unwrap() as u64
+        } else {
+            let (float, lossy) = value.into_float_value().get_constant().unwrap();
+            assert!(!lossy);
+            float.to_bits()
+        };
+        assert_eq!(actual, expected);
+    };
+    for (op, value, expected) in [
+        (UnaryIntOp::Neg, 17, -17),
+        (UnaryIntOp::Neg, i64::MIN, i64::MIN),
+        (UnaryIntOp::Abs, -17, 17),
+        (UnaryIntOp::Abs, i64::MIN, i64::MIN),
+        (UnaryIntOp::Inc, i64::MAX, i64::MIN),
+        (UnaryIntOp::Dec, i64::MIN, i64::MAX),
+    ] {
+        check(
+            TypeId::INT,
+            Instruction::LoadI { dst: r, value },
+            Instruction::UnaryI { op, dst: r, src: r },
+            expected as u64,
+        );
+    }
+    for (integer_opcode, value, expected) in [
+        (UnaryIntOp::Neg, 0.0, -0.0_f64),
+        (UnaryIntOp::Abs, -0.0, 0.0),
+        (UnaryIntOp::Abs, -f64::NAN, f64::NAN),
+    ] {
+        // Generic operators can carry a specialized Float under an integer opcode.
+        let op = if integer_opcode == UnaryIntOp::Neg {
+            UnaryFloatOp::Neg
+        } else {
+            UnaryFloatOp::Abs
+        };
+        for instruction in [
+            Instruction::UnaryI {
+                op: integer_opcode,
+                dst: r,
+                src: r,
+            },
+            Instruction::UnaryF { op, dst: r, src: r },
+        ] {
+            check(
+                TypeId::FLOAT,
+                Instruction::LoadF { dst: r, value },
+                instruction,
+                expected.to_bits(),
+            );
+        }
+    }
+}
+
+#[test]
+fn unsupported_writes_cannot_publish_the_previous_register_or_module() {
+    let owner = MlirContext::new().unwrap();
+    let mut cg = MlirCodegen::new(&owner, MlirConfig::default()).unwrap();
+    let r = Reg(0);
+    let ret = || Instruction::Ret { value: r };
+    let valid = scalar_module(&[TypeId::INT], TypeId::INT, &[ret()]);
+    for (ty, op, reason) in [
+        (
+            TypeId::FLOAT,
+            Instruction::UnaryI {
+                op: UnaryIntOp::Inc,
+                dst: r,
+                src: r,
+            },
+            "requires an Int",
+        ),
+        (
+            TypeId::INT,
+            Instruction::UnaryF {
+                op: UnaryFloatOp::Neg,
+                dst: r,
+                src: r,
+            },
+            "requires a Float",
+        ),
+        (
+            TypeId::FLOAT,
+            Instruction::UnaryF {
+                op: UnaryFloatOp::Sin,
+                dst: r,
+                src: r,
+            },
+            "UnaryF Sin",
+        ),
+        (
+            TypeId::INT,
+            Instruction::GpuExtended {
+                sub_op: GpuSubOpcode::EventRecord as u8,
+                operands: vec![0, 0, 1],
+            },
+            "GpuExtended",
+        ),
+    ] {
+        cg.lower_vbc_module(&valid, GpuTarget::Cuda).unwrap();
+        let input = scalar_module(&[ty, ty], ty, &[Instruction::Nop, op, ret()]);
+        let error = cg
+            .lower_vbc_module(&input, GpuTarget::Cuda)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("scalar_probe") && error.contains("pc 1") && error.contains(reason),
+            "{error}"
+        );
+        assert!(cg.gpu_stats().is_none());
+        assert!(cg.module().is_err());
+        assert!(cg.optimize().is_err());
+    }
 }
 
 #[test]
