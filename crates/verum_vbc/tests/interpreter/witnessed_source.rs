@@ -251,3 +251,132 @@ fn instance_and_witness_queries_never_substitute_for_one_another() {
     );
     assert_eq!(cache.witness_scans, 2);
 }
+
+#[test]
+fn warm_selector_resolves_the_current_shadow_even_after_a_missing_witness() {
+    let (mut m, _, resume) = image();
+    let parent = m.functions[1].type_params[0].clone();
+    let shadow = TypeParamDescriptor {
+        id: TypeParamId(0x8000),
+        ..parent.clone()
+    };
+    let requested = TypeRef::Generic(shadow.id);
+    m.functions[0].is_generic = true;
+    m.functions[0].type_params.extend([parent, shadow]);
+
+    // Keep the exact same physical CallM site. Only the caller's witness
+    // table changes. A missing shadow must never resolve to its namesake.
+    let previous = std::mem::take(&mut m.bytecode);
+    encode_instruction(
+        &Instruction::SetCallWitness {
+            type_args: [requested.clone()].into(),
+        },
+        &mut m.bytecode,
+    );
+    let call_pc = m.bytecode.len() as u32;
+    m.bytecode.extend_from_slice(&previous);
+    m.functions[0].bytecode_length += call_pc;
+    m.functions[1].bytecode_offset += call_pc;
+    let mut state = start(m);
+    let boolean = TypeRef::Concrete(TypeId::BOOL);
+    for (outer, inner, value) in [
+        (INT, Some(boolean.clone()), Value::from_bool(true)),
+        (INT, None, Value::unit()),
+        (boolean, Some(INT), Value::from_i64(73)),
+    ] {
+        let table: Heap<[TypeRef]> = if let Some(arg) = &inner {
+            Heap::new([outer, arg.clone()])
+        } else {
+            Heap::new([outer])
+        };
+        state.call_stack.set_generic_witnesses(table.clone());
+        state.set_reg(Reg(2), value);
+        state.set_pc(1);
+        DISPATCH_TABLE[Opcode::Extended as usize](&mut state).unwrap();
+        assert_eq!(state.pc(), call_pc);
+        let expected = inner.as_ref().unwrap_or(&requested);
+        assert_eq!(
+            state.pending_call_witness.as_deref(),
+            Some(std::slice::from_ref(expected))
+        );
+        state.set_pc(call_pc + 1);
+        let outcome = DISPATCH_TABLE[Opcode::CallM as usize](&mut state);
+        assert!(state.pending_call_witness.is_none());
+        if inner.is_some() {
+            outcome.unwrap();
+            assert_eq!(state.get_reg(Reg(0)).bits(), value.bits());
+            assert_eq!(
+                state.call_stack.current_generic_witnesses(),
+                Some(std::slice::from_ref(expected))
+            );
+            let frame = state.call_stack.pop_frame().unwrap();
+            assert_eq!(frame.function, BODY);
+            assert_eq!(frame.return_pc, resume + call_pc);
+            state.registers.pop_frame(frame.reg_base);
+        } else {
+            assert!(
+                matches!(outcome, Err(InterpreterError::InvalidBytecode { pc, message })
+                if pc == call_pc as usize && message.contains("concrete type witness"))
+            );
+            assert_eq!(state.pc(), resume + call_pc);
+        }
+        assert_eq!(state.call_stack.depth(), 1);
+        assert_eq!(
+            state.call_stack.current_generic_witnesses(),
+            Some(table.as_ref())
+        );
+        assert_eq!(state.bound_cache.witness_scans, 1);
+        state.call_stack.clear_current_generic_witnesses();
+    }
+}
+
+#[test]
+fn changed_source_authority_or_mixed_instance_forces_fresh_resolution() {
+    let (mut m, selector, _) = image();
+    let foreign = m.intern_string("pack");
+    let self_name = m.intern_string("self");
+    let original = m.functions[1].clone();
+    let mut m = Arc::new(m);
+    let mut cache = BoundCache::default();
+    for change in 0..=4 {
+        let body = Arc::make_mut(&mut m).get_function_mut(BODY).unwrap();
+        *body = original.clone();
+        match change {
+            1 => body.source_receiver = None,
+            // A common prefix without the module separator is foreign.
+            2 => body.origin_module = Some(foreign),
+            3 => body.type_params.clear(),
+            _ => {}
+        }
+        let expected = matches!(change, 0 | 4).then_some(BODY);
+        for _ in 0..2 {
+            assert_eq!(
+                cache
+                    .witnessed_declaration(&m, selector, 1)
+                    .unwrap()
+                    .map(|(id, _)| id),
+                expected
+            );
+        }
+        assert_eq!(cache.witness_scans, change + 1);
+    }
+    let mut instance = original;
+    instance.id = FunctionId(2);
+    instance.params.insert(
+        0,
+        ParamDescriptor {
+            name: self_name,
+            type_ref: TypeRef::Concrete(TypeId(700)),
+            ..Default::default()
+        },
+    );
+    instance.register_count = 2;
+    Arc::make_mut(&mut m).add_function(instance);
+    let expected = m.witnessed_source_method(selector, 1, &[]).unwrap_err();
+    assert!(expected.contains("competing source method declarations"));
+    for scans in [6, 7] {
+        let error = cache.witnessed_declaration(&m, selector, 1).unwrap_err();
+        assert_eq!(error.as_str(), expected.as_str());
+        assert_eq!(cache.witness_scans, scans);
+    }
+}
