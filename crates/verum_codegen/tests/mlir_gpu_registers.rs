@@ -300,6 +300,103 @@ fn scalar_module(params: &[TypeId], result: TypeId, body: &[Instruction]) -> Vbc
 }
 
 #[test]
+fn scalar_division_preserves_faults_before_a_device_export() {
+    use Instruction as I;
+    let owner = MlirContext::new().unwrap();
+    let mut cg = MlirCodegen::new(&owner, MlirConfig::default()).unwrap();
+    let mut reserved = VbcModule::new("reserved".into());
+    append_add(&mut reserved, "llvm.trap", 0);
+    let error = cg.lower_vbc_module(&reserved, GpuTarget::Cuda).unwrap_err();
+    assert!(error.to_string().contains("reserved LLVM intrinsic name"));
+    for op in [
+        BinaryIntOp::Div,
+        BinaryIntOp::Mod,
+        BinaryIntOp::UDiv,
+        BinaryIntOp::UMod,
+    ] {
+        let b = Reg(1);
+        let binary = I::BinaryI {
+            op,
+            dst: b,
+            a: Reg(0),
+            b,
+        };
+        let known = |value| {
+            scalar_module(
+                &[TypeId::INT],
+                TypeId::UNIT,
+                &[I::LoadI { dst: b, value }, binary.clone(), I::RetV],
+            )
+        };
+        let dead = scalar_module(&[TypeId::INT; 2], TypeId::UNIT, &[binary.clone(), I::RetV]);
+        let folded = scalar_module(
+            &[TypeId::INT],
+            TypeId::INT,
+            &[
+                I::LoadI { dst: b, value: 7 },
+                I::BinaryI {
+                    op: BinaryIntOp::Sub,
+                    dst: b,
+                    a: b,
+                    b,
+                },
+                binary.clone(),
+                I::Ret { value: b },
+            ],
+        );
+        cg.lower_vbc_module(&folded, GpuTarget::Cuda).unwrap();
+        cg.optimize().unwrap();
+        let ir = cg.get_mlir_string().unwrap();
+        assert!(ir.contains("llvm.intr.trap"), "{ir}");
+        for forbidden in ["arith.divsi", "arith.remsi", "arith.divui", "arith.remui"] {
+            assert!(!ir.contains(forbidden), "{ir}");
+        }
+        for target in [
+            GpuTarget::Cuda,
+            GpuTarget::Rocm,
+            GpuTarget::Vulkan,
+            GpuTarget::Metal,
+        ] {
+            let err = cg
+                .lower_vbc_module(&known(0), target)
+                .unwrap_err()
+                .to_string();
+            for needle in [
+                "scalar_probe",
+                "at pc",
+                "divisor r1",
+                "zero integer divisor",
+            ] {
+                assert!(err.contains(needle), "{err}");
+            }
+            assert!(cg.module().is_err());
+            cg.lower_vbc_module(&dead, target).unwrap();
+            cg.optimize().unwrap();
+            // RetV discards the result. The failure must still be observable.
+            assert!(cg.get_mlir_string().unwrap().contains("llvm.intr.trap"));
+            let err = cg
+                .optimize_gpu(target)
+                .err()
+                .expect("unguarded device export")
+                .to_string();
+            for needle in [
+                "scalar_probe",
+                "at pc 0",
+                target.as_str(),
+                "device fault channel",
+                "divisor r1",
+            ] {
+                assert!(err.contains(needle), "{err}");
+            }
+            assert!(cg.module().is_err());
+            cg.lower_vbc_module(&known(-1), target).unwrap();
+            cg.optimize().unwrap();
+            assert!(!cg.get_mlir_string().unwrap().contains("llvm.intr.trap"));
+        }
+    }
+}
+
+#[test]
 fn declared_arguments_are_values_and_unit_returns_have_no_operands() {
     let owner = MlirContext::new().unwrap();
     let mut lowering = VbcToMlirGpuLowering::new(owner.context(), GpuLoweringConfig::default());

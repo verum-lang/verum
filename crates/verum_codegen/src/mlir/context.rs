@@ -540,7 +540,17 @@ impl<'ctx> MlirCodegen<'ctx> {
         };
 
         let pipeline = GpuPassPipeline::new(self.mlir_ctx.context(), gpu_config);
-        self.transform(|lowered| pipeline.run(&mut lowered.module))
+        self.transform(|lowered| {
+            // A native trap is not an error report from a device launch.
+            // Reject before outlining until launchers can propagate the fault.
+            if let Some((name, pc, reg)) = &lowered.stats.first_divisor_trap {
+                return Err(MlirError::aot(format!(
+                    "GPU function '{name}' at pc {pc}: {} has no device fault channel for integer divisor r{reg} that may be zero",
+                    gpu_target.as_str()
+                )));
+            }
+            pipeline.run(&mut lowered.module)
+        })
     }
 
     /// Verify the MLIR module.

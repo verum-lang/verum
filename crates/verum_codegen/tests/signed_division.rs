@@ -222,6 +222,44 @@ fn mlir_signed_edges_execute_without_new_runtime_imports() {
         let int = context.i64_type();
         assert_eq!(f.get_type(), int.fn_type(&[int.into(), int.into()], false));
         assert_eq!(f.get_call_conventions(), 0);
+        // Specialize the actual translated program before host execution. A
+        // zero input must leave a trap and no path returning a numeric value.
+        let zero = ir.clone();
+        let specialized = zero.get_function("probe").unwrap();
+        specialized
+            .get_nth_param(1)
+            .unwrap()
+            .into_int_value()
+            .replace_all_uses_with(int.const_zero());
+        let machine = TargetSettings::resolve(None, None, None)
+            .unwrap()
+            .machine()
+            .unwrap();
+        zero.run_passes("default<O2>", &machine, PassBuilderOptions::create())
+            .unwrap();
+        zero.verify().unwrap();
+        let specialized = zero.get_function("probe").unwrap();
+        assert_eq!(specialized.count_basic_blocks(), 1);
+        let block = specialized.get_first_basic_block().unwrap();
+        let trap = zero.get_function("llvm.trap").unwrap();
+        assert!(
+            block
+                .get_instructions()
+                .filter_map(|op| verum_llvm::values::CallSiteValue::try_from(op).ok())
+                .any(|call| call.get_called_fn_value() == Some(trap))
+        );
+        assert!(block.get_instructions().all(|i| !matches!(
+            i.get_opcode(),
+            InstructionOpcode::SDiv
+                | InstructionOpcode::SRem
+                | InstructionOpcode::UDiv
+                | InstructionOpcode::URem
+                | InstructionOpcode::Return
+        )));
+        assert_eq!(
+            block.get_terminator().unwrap().get_opcode(),
+            InstructionOpcode::Unreachable
+        );
         let engine = ir
             .create_jit_execution_engine(OptimizationLevel::None)
             .unwrap();

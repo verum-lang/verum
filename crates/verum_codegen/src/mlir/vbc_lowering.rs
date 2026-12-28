@@ -20,11 +20,11 @@
 //! ```
 
 use crate::binary64::{Integral, Step};
-use verum_common::{List, Map, Maybe};
+use verum_common::{List, Map, Maybe, Text};
 
 use verum_mlir::{
     Context, Error as MlirError,
-    dialect::{arith, func},
+    dialect::{arith, func, scf},
     ir::{
         Attribute, Block, BlockLike, Identifier, Location, Module, Region, RegionLike, Type, Value,
         ValueLike,
@@ -306,6 +306,8 @@ pub struct GpuLoweringStats {
     /// Non-zero readings here indicate Этап C (compute unification) is
     /// incomplete.
     pub unhandled_gpu_extended: usize,
+    /// First native trap requiring a device fault protocol (function, VBC byte offset, register).
+    pub first_divisor_trap: Maybe<(Text, usize, u16)>,
 }
 
 impl GpuLoweringStats {
@@ -606,6 +608,11 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
         {
             return Err(invalid("invalid or reserved JIT export name".into()));
         }
+        // Native code can introduce llvm.trap even when no such call is
+        // present in the VBC. Never link a user definition into this namespace.
+        if name.starts_with("llvm.") {
+            return Err(invalid("reserved LLVM intrinsic name".into()));
+        }
         if func_desc.closure_capture_count.is_some()
             || !func_desc.contexts.is_empty()
             || func_desc.is_generator
@@ -675,11 +682,17 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                         ),
                     }
                 })?;
-            self.lower_instruction(&mut values, &instr, bytecode[start_offset], location)
-                .map_err(|error| VbcMlirError::MlirBuildFailed {
-                    op: format!("GPU function '{name}' at pc {start_offset}"),
-                    reason: error.to_string(),
-                })?;
+            self.lower_instruction(
+                &mut values,
+                &instr,
+                bytecode[start_offset],
+                location,
+                (name, start_offset),
+            )
+            .map_err(|error| VbcMlirError::MlirBuildFailed {
+                op: format!("GPU function '{name}' at pc {start_offset}"),
+                reason: error.to_string(),
+            })?;
             self.stats.instructions_processed += 1;
             returned = matches!(instr, Instruction::Ret { .. } | Instruction::RetV);
             if returned && offset != bytecode.len() {
@@ -824,10 +837,16 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
         append(arith::select(overflow, one, rhs, location))
     }
 
-    // A host JIT has no arithmetic fault channel. Accept a proven nonzero
-    // divisor from the current SSA definition (including aliases via Mov).
-    // Never rely on the last constant seen at this physical register.
-    fn check_host_divisor(&self, reg: Reg, divisor: Value<'ctx, '_>) -> Result<()> {
+    // Read the actual SSA definition, including aliases via Mov. A previous
+    // constant in the same physical register proves nothing about this use.
+    fn checked_divisor<'block>(
+        &mut self,
+        values: &FunctionValues<'ctx, 'block>,
+        reg: Reg,
+        divisor: Value<'ctx, 'block>,
+        location: Location<'ctx>,
+        (name, pc): (&str, usize),
+    ) -> Result<Value<'ctx, 'block>> {
         let known = OperationResult::try_from(divisor).ok().and_then(|result| {
             let op = result.owner();
             if op.name() != Identifier::new(self.context, "arith.constant") {
@@ -839,15 +858,57 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                     .value(),
             )
         });
-        let reason = match known {
-            Some(0) => "zero integer divisor in packed host JIT",
-            Some(_) => return Ok(()),
-            None => "packed host JIT requires a proven nonzero integer divisor",
-        };
-        Err(VbcMlirError::MlirBuildFailed {
+        let reject = |reason: &str| VbcMlirError::MlirBuildFailed {
             op: format!("integer division or remainder (divisor r{})", reg.0),
             reason: reason.into(),
-        })
+        };
+        match known {
+            Some(0) => return Err(reject("zero integer divisor")),
+            Some(_) => return Ok(divisor),
+            // An in-process JIT cannot deliver a trap to its caller.
+            None if values.abi == ExportAbi::PackedHost => {
+                return Err(reject(
+                    "packed host JIT requires a proven nonzero integer divisor",
+                ));
+            }
+            None => {}
+        }
+
+        // Native AOT fails even when the quotient is dead. Keep both the
+        // observable fault and a total arithmetic operand so that moving
+        // or folding a division cannot introduce division by zero.
+        let block = values.block;
+        let constant = |n| {
+            arith::constant(
+                self.context,
+                IntegerAttribute::new(self.i64_type(), n).into(),
+                location,
+            )
+        };
+        let zero = block.append_operation(constant(0)).result(0)?.into();
+        let one = block.append_operation(constant(1)).result(0)?.into();
+        let is_zero = block
+            .append_operation(arith::cmpi(
+                self.context,
+                arith::CmpiPredicate::Eq,
+                divisor,
+                zero,
+                location,
+            ))
+            .result(0)?
+            .into();
+        let fault = Region::new();
+        let body = Block::new(&[]);
+        body.append_operation(OperationBuilder::new("llvm.intr.trap", location).build()?);
+        body.append_operation(scf::r#yield(&[], location));
+        fault.append_block(body);
+        block.append_operation(scf::r#if(is_zero, &[], fault, Region::new(), location));
+        let safe = block.append_operation(arith::select(is_zero, one, divisor, location));
+        self.stats.mlir_ops_generated += 7;
+        self.stats
+            .first_divisor_trap
+            .get_or_insert_with(|| (name.into(), pc, reg.0));
+        Ok(safe.result(0)?.into())
     }
 
     fn lower_instruction(
@@ -856,6 +917,7 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
         instr: &Instruction,
         opcode: u8,
         location: Location<'ctx>,
+        site: (&str, usize),
     ) -> Result<()> {
         let block = values.block;
         match instr {
@@ -1160,10 +1222,9 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                     if ty != self.i64_type() {
                         return Err(invalid("BinaryI requires two Int or two Float operands"));
                     }
-                    if values.abi == ExportAbi::PackedHost
-                        && matches!(op, I::Div | I::Mod | I::UDiv | I::UMod)
-                    {
-                        self.check_host_divisor(*b, operands[1])?;
+                    if matches!(op, I::Div | I::Mod | I::UDiv | I::UMod) {
+                        operands[1] =
+                            self.checked_divisor(values, *b, operands[1], location, site)?;
                     }
                     if matches!(op, I::Div | I::Mod) {
                         operands[1] = self.wrapping_signed_divisor(block, operands, location)?;
