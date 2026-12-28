@@ -280,6 +280,17 @@ lists are empty, a sentinel with no owner keeps the domain inhabited.
 In the empty-retention case the displayed implication holds vacuously.
 It never establishes that an owner survives.
 
+The [first retained key proof](../../crates/verum_source_proof/tests/gst_first_retained/first_retained.vr)
+derives the selection condition for a strictly ordered retained list.
+Each member must occur in at least one slot. A slot must denote at most
+one key. Several slots may denote the same key. The proof selects one
+slot before quantifying over survival predicates. If the list is empty,
+the slot is the supplied fallback. Otherwise, among retained keys the
+selected slot represents exactly the key with no smaller retained member.
+The theorem uses the abstract order and list laws of the source proof.
+Identifying the chosen slot with the index emitted by the concrete merge
+still requires a correspondence proof.
+
 Under `∀ i, K(i) ↔ S(i)`, [anchor_iff](../../crates/verum_source_proof/tests/gst_anchor/anchor_iff.vr)
 proves `(∃ i, S(i)) ↔ S(a)`. Transfer any witness to `K`, apply the
 selection condition and transfer back at the anchor. Conversely, the
@@ -552,6 +563,7 @@ cargo build --locked -p verum_proof --features process --bin verum-proof
 export VERUM_NATIVE_WORKER="$CARGO_TARGET_DIR/debug/verum-proof"
 cargo test --locked -p verum_source_proof --test gst_quick --test gst_anchor \
   --test gst_partition --test gst_instance --test gst_bounds --test gst_merged \
+  --test gst_first_retained \
   -- --test-threads=1
 ```
 
@@ -584,7 +596,7 @@ export VERUM_LEAN_REPLAY="$PWD/verification/external/lean/.lake/build/bin/verum_
 python3 -B scripts/gst/check_transfers.py "$CARGO_TARGET_DIR" "$VERUM_LEAN_REPLAY"
 ```
 
-The 33 pairs each require acceptance of the original and `TypeMismatch`
+The 34 pairs each require acceptance of the original and `TypeMismatch`
 on its changed claim. Process failure, resource exhaustion or unsupported
 syntax leave the goal open. This checks the exported terms. Equivalence to
 Lean's source definitions remains a separate translation obligation.

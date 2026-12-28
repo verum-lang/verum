@@ -371,6 +371,15 @@ cargo test --locked -p verum_source_proof --test gst_indexed --test module_witne
 индексе опровергает `Valid`. Одного факта, что кандидат не прошёл отбор,
 для этого недостаточно.
 
+Отдельная [лемма о первой сохранённой позиции](../../crates/verum_source_proof/tests/gst_first_retained/first_retained.vr)
+выводит условие выбора опоры из строгого порядка списка и покрытия его
+элементов. Одна позиция не может представлять два разных ключа. У одного
+ключа может быть несколько позиций. Опора выбирается до того, как задан
+предикат отбора. Для пустого списка она совпадает с запасной позицией,
+для непустого представляет минимальный сохранённый ключ. Ещё требуется
+доказать, что индекс, который вычисляет слияние массивов, обладает этими
+свойствами.
+
 Следующие два модуля добавляют [`false_row`](../../crates/verum_source_proof/tests/gst_merged/false_row.vr)
 и [`failed_event`](../../crates/verum_source_proof/tests/gst_merged/failed_event.vr).
 Ложность постусловия на одном локальном индексе даёт `Valid → Void`
@@ -442,13 +451,13 @@ VERUM_NATIVE_WORKER="$CARGO_TARGET_DIR/debug/verum-proof" \
   --test gst_exact_membership --test gst_descent --test gst_analysis_boundary \
   --test gst_ordered --test gst_unique_ids --test gst_filter_member --test gst_increasing \
   --test gst_bounds --test gst_quick --test gst_anchor --test gst_partition --test gst_instance \
-  --test gst_merged -- --test-threads=1
+  --test gst_merged --test gst_first_retained -- --test-threads=1
 ```
 
 ### Независимая проверка исходных и подменённых целей
 
 [Проверка переноса](../../scripts/gst/check_transfers.py) заново получает
-33 терма из исходных доказательств. Для каждого терма проверяются
+34 терма из исходных доказательств. Для каждого терма проверяются
 исходный тип и осмысленно изменённый тип. В отрицательном примере обе
 копии типа меняются согласованно. Терм остаётся прежним. Например, у
 суждения о композиции спусков обращается направление равенства, а у
@@ -463,7 +472,7 @@ python3 -B scripts/gst/check_transfers.py "$CARGO_TARGET_DIR" \
   verification/external/lean/.lake/build/bin/verum_replay_checker
 ```
 
-Все 66 суждений должны пройти через нативный процесс и через реализацию
+Все 68 суждений должны пройти через нативный процесс и через реализацию
 проверяющего на Lean для `verum-native/1`. Для каждой подмены обязателен
 ответ об ошибке типа. Прерывание процесса, неподдерживаемый профиль и
 неполный ответ не проходят проверку. В результате сохранены хеши термов

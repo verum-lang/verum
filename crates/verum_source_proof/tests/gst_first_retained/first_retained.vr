@@ -1,0 +1,113 @@
+// Select a slot for the first retained key. Only actual list members
+// require coverage. Multiple slots for one key are allowed.
+mount gst.strict.strict_order;
+mount gst.asym.strict_asym;
+mount gst.anchor.anchor_iff;
+public theorem first_retained(
+    I:Type, L:Type, nil:L, cons:fn(I,L)->L,
+    lists:fn<pred:meta fn(L)->Type>(
+        pred(nil),fn<x:meta I,xs:meta L>(pred(xs))->pred(cons(x,xs))
+    )->fn<xs:meta L>()->pred(xs),
+    next:fn(I)->I, le:fn(I,I)->Type,
+    rise:fn<i:meta I>()->le(i,next(i)),
+    trans:fn<i:meta I,j:meta I,k:meta I>(le(i,j),le(j,k))->le(i,k),
+    ordered:fn(I,L)->Type,
+    bound:fn<lo:meta I,a:meta I,xs:meta L>(ordered(lo,cons(a,xs)))->le(lo,a),
+    suffix:fn<lo:meta I,a:meta I,xs:meta L>(ordered(lo,cons(a,xs)))->ordered(next(a),xs),
+    mem:fn(L,I)->Type, void:Type, absurd:fn<t:meta Type>(void)->t,
+    empty:fn<p:meta I>(mem(nil,p))->void,
+    head:fn<x:meta I,xs:meta L>()->mem(cons(x,xs),x),
+    split:fn<a:meta I,xs:meta L,p:meta I,t:meta Type>(
+        mem(cons(a,xs),p),fn(Path<I>(p,a))->t,fn(mem(xs,p))->t)->t,
+    no_back:fn<i:meta I>(le(next(i),i))->void,
+    O:Type, fallback:O, slot:fn(O,I)->Type,
+    single:fn<o:meta O,i:meta I,j:meta I>(slot(o,i),slot(o,j))->Path<I>(i,j)
+): forall ids:L. (exists lo:I. ordered(lo,ids)) implies
+    (forall i:I. mem(ids,i) implies (exists o:O. slot(o,i))) implies
+    exists a:O. forall survives:fn(O)->Type. (|r:Type| |s:Type| exists h:r. s)(
+        ((exists o:O. (exists i:I. exists t:slot(o,i). mem(ids,i))) implies (exists i:I. exists t:slot(a,i). mem(ids,i))),
+        (|r:Type| |s:Type| exists h:r. s)(((forall i:I. mem(ids,i) implies void) implies a == fallback),
+        (|r:Type| |s:Type| exists h:r. s)((forall i:I. mem(ids,i) implies (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)(slot(a,i),(forall j:I. mem(ids,j) implies le(next(j),i) implies void))),
+            ((forall p:O. (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)((exists i:I. exists t:slot(p,i). mem(ids,i)),survives(p))) implies
+            (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)((exists p:O. survives(p)),survives(a))))))
+proof {
+    have keys: (|r:Type| |s:Type| exists h:r. s)(
+        (forall a:I. forall xs:L. (exists lo:I. ordered(lo,cons(a,xs))) implies (exists lo:I. ordered(lo,xs))),
+        (forall a:I. forall xs:L. forall p:I. (exists lo:I. ordered(lo,cons(a,xs))) implies
+            mem(xs,p) implies le(next(a),p)))
+        by exact(strict_order(I,L,nil,cons,lists,I,|i:I| i,next,le,rise,trans,
+            ordered,bound,suffix,mem,void,absurd,empty,split));
+    have asym: forall i:I. forall j:I. le(next(i),j) implies le(next(j),i) implies void
+        by exact(strict_asym(I,next,le,rise,trans,void,no_back));
+    have loopless: forall i:I. forall x:I. (i == x) implies le(next(i),x) implies void
+        by intro(i,x,e), rewrite(e), exact(no_back(x));
+    have first: forall x:I. forall xs:L. (exists lo:I. ordered(lo,cons(x,xs))) implies
+        forall j:I. mem(cons(x,xs),j) implies le(next(j),x) implies void
+        by intro(x,xs,h,j,m,k), exact(split(x,xs,j,void,m,
+            |e:Path<I>(j,x)| loopless(j,x,e,k),
+            |t:mem(xs,j)| asym(x,j,keys.1(x,xs,j,h,t),k)));
+    have at_front: forall x:I. forall xs:L. (exists lo:I. ordered(lo,cons(x,xs))) implies
+        forall a:O. slot(a,x) implies forall i:I. slot(a,i) implies (forall j:I. mem(cons(x,xs),j) implies le(next(j),i) implies void)
+        by intro(x,xs,s,a,h,i,m), rewrite(single(a,i,x,m,h)), exact(first(x,xs,s));
+    have transport: forall a:O. forall i:I. forall x:I. slot(a,x) implies
+        (i == x) implies slot(a,i)
+        by intro(a,i,x,m,e), rewrite(e), exact(m);
+    have from_min: forall x:I. forall xs:L. (exists lo:I. ordered(lo,cons(x,xs))) implies
+        forall a:O. slot(a,x) implies forall i:I. mem(cons(x,xs),i) implies
+        (forall j:I. mem(cons(x,xs),j) implies le(next(j),i) implies void) implies slot(a,i)
+        by intro(x,xs,s,a,h,i,m,z), exact(split(x,xs,i,slot(a,i),m,
+            transport(a,i,x,h),
+            |t:mem(xs,i)| absurd(slot(a,i),z(x,head(x,xs),keys.1(x,xs,i,s,t)))));
+    have minimum: forall x:I. forall xs:L. (exists lo:I. ordered(lo,cons(x,xs))) implies
+        forall a:O. slot(a,x) implies (forall i:I. mem(cons(x,xs),i) implies (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)(slot(a,i),(forall j:I. mem(cons(x,xs),j) implies le(next(j),i) implies void)))
+        by intro(x,xs,s,a,h,i,m), exact((at_front(x,xs,s,a,h,i),from_min(x,xs,s,a,h,i,m)));
+    have never: ((exists o:O. (exists i:I. exists t:slot(o,i). mem(nil,i))) implies (exists i:I. exists t:slot(fallback,i). mem(nil,i)))
+        by intro(w), exact(absurd((exists i:I. exists t:slot(fallback,i). mem(nil,i)),empty(w.1.0,w.1.1.1)));
+    have base: (exists lo:I. ordered(lo,nil)) implies (forall i:I. mem(nil,i) implies (exists o:O. slot(o,i))) implies
+        (exists a:O. (|r:Type| |s:Type| exists h:r. s)(
+            ((exists o:O. (exists i:I. exists t:slot(o,i). mem(nil,i))) implies (exists i:I. exists t:slot(a,i). mem(nil,i))),
+            (|r:Type| |s:Type| exists h:r. s)(((forall i:I. mem(nil,i) implies void) implies a == fallback),
+                (forall i:I. mem(nil,i) implies (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)(slot(a,i),(forall j:I. mem(nil,j) implies le(next(j),i) implies void))))))
+        by intro(s,c), exact((fallback,(
+            never,(
+            |z:fn<i:meta I>(mem(nil,i))->void| @builtin_refl(fallback),
+            |i:I| |m:mem(nil,i)| absurd((|r:Type| |s:Type| exists f:fn(r)->s. s implies r)(slot(fallback,i),(forall j:I. mem(nil,j) implies le(next(j),i) implies void)),empty(i,m))))));
+    have retain: forall x:I. forall xs:L. forall a:O. slot(a,x) implies
+        ((exists o:O. (exists i:I. exists t:slot(o,i). mem(cons(x,xs),i))) implies (exists i:I. exists t:slot(a,i). mem(cons(x,xs),i)))
+        by intro(x,xs,a,h,w), exact((x,(h,head(x,xs))));
+    have place: forall x:I. forall xs:L. (exists lo:I. ordered(lo,cons(x,xs))) implies
+        forall a:O. slot(a,x) implies (exists a:O. (|r:Type| |s:Type| exists h:r. s)(
+            ((exists o:O. (exists i:I. exists t:slot(o,i). mem(cons(x,xs),i))) implies (exists i:I. exists t:slot(a,i). mem(cons(x,xs),i))),
+            (|r:Type| |s:Type| exists h:r. s)(((forall i:I. mem(cons(x,xs),i) implies void) implies a == fallback),
+                (forall i:I. mem(cons(x,xs),i) implies (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)(slot(a,i),(forall j:I. mem(cons(x,xs),j) implies le(next(j),i) implies void))))))
+        by intro(x,xs,s,a,h), exact((a,(
+            retain(x,xs,a,h),(
+            |z:fn<i:meta I>(mem(cons(x,xs),i))->void| absurd((a == fallback),z(x,head(x,xs))),
+            minimum(x,xs,s,a,h)))));
+    have step: forall x:I. forall xs:L. ((exists lo:I. ordered(lo,xs)) implies (forall i:I. mem(xs,i) implies (exists o:O. slot(o,i))) implies
+        (exists a:O. (|r:Type| |s:Type| exists h:r. s)(
+            ((exists o:O. (exists i:I. exists t:slot(o,i). mem(xs,i))) implies (exists i:I. exists t:slot(a,i). mem(xs,i))),
+            (|r:Type| |s:Type| exists h:r. s)(((forall i:I. mem(xs,i) implies void) implies a == fallback),
+                (forall i:I. mem(xs,i) implies (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)(slot(a,i),(forall j:I. mem(xs,j) implies le(next(j),i) implies void))))))) implies (exists lo:I. ordered(lo,cons(x,xs))) implies (forall i:I. mem(cons(x,xs),i) implies (exists o:O. slot(o,i))) implies
+        (exists a:O. (|r:Type| |s:Type| exists h:r. s)(
+            ((exists o:O. (exists i:I. exists t:slot(o,i). mem(cons(x,xs),i))) implies (exists i:I. exists t:slot(a,i). mem(cons(x,xs),i))),
+            (|r:Type| |s:Type| exists h:r. s)(((forall i:I. mem(cons(x,xs),i) implies void) implies a == fallback),
+                (forall i:I. mem(cons(x,xs),i) implies (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)(slot(a,i),(forall j:I. mem(cons(x,xs),j) implies le(next(j),i) implies void))))))
+        by intro(x,xs,ih,s,c), exact(place(x,xs,s,c(x,head(x,xs)).0,c(x,head(x,xs)).1));
+    intro(ids,s,c);
+    have choice: (exists a:O. (|r:Type| |s:Type| exists h:r. s)(
+            ((exists o:O. (exists i:I. exists t:slot(o,i). mem(ids,i))) implies (exists i:I. exists t:slot(a,i). mem(ids,i))),
+            (|r:Type| |s:Type| exists h:r. s)(((forall i:I. mem(ids,i) implies void) implies a == fallback),
+                (forall i:I. mem(ids,i) implies (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)(slot(a,i),(forall j:I. mem(ids,j) implies le(next(j),i) implies void))))))
+        by exact(lists(|xs:L| (exists lo:I. ordered(lo,xs)) implies (forall i:I. mem(xs,i) implies (exists o:O. slot(o,i))) implies
+        (exists a:O. (|r:Type| |s:Type| exists h:r. s)(
+            ((exists o:O. (exists i:I. exists t:slot(o,i). mem(xs,i))) implies (exists i:I. exists t:slot(a,i). mem(xs,i))),
+            (|r:Type| |s:Type| exists h:r. s)(((forall i:I. mem(xs,i) implies void) implies a == fallback),
+                (forall i:I. mem(xs,i) implies (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)(slot(a,i),(forall j:I. mem(xs,j) implies le(next(j),i) implies void)))))),base,step,ids,s,c));
+    have law: (forall survives:fn(O)->Type.
+        (forall p:O. (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)((exists i:I. exists t:slot(p,i). mem(ids,i)),survives(p))) implies
+        (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)((exists p:O. survives(p)),survives(choice.0)))
+        by intro(survives,equiv), exact(
+            anchor_iff(O,|o:O| (exists i:I. exists t:slot(o,i). mem(ids,i)),survives,choice.0,equiv,choice.1.0));
+    exact((choice.0,|sv:fn(O)->Type| (choice.1.0,(choice.1.1.0,(choice.1.1.1,law(sv))))));
+}
