@@ -1,0 +1,207 @@
+//! Start precisely at a linked edge after one real turn. A fallback to
+//! ordinary entry cannot accidentally satisfy the positive batch check.
+use super::super::tests::cycle::{Loop, ROUND, enter_cycle, fixture};
+use super::{Edge, FunctionId, InterpreterState, Opcode, Reg, Site, batch};
+use crate::{Instruction, bytecode::decode_instruction, value::Value};
+
+fn first_turn(s: &mut InterpreterState) -> (Edge, usize) {
+    s.config.max_instructions = ROUND;
+    enter_cycle(s);
+    assert_eq!(s.global_instruction_count, ROUND);
+    assert_eq!(s.pc(), 0);
+    assert_eq!(s.call_stack.depth(), 1);
+    s.config.max_instructions = 0;
+    let site = Site::header(s, false).unwrap();
+    let call = s.bound_cache.prefix(&s.module, site).unwrap();
+    let edge = Edge::link(s, FunctionId(0), call.resume).unwrap();
+    let slot = s
+        .transient
+        .iterations
+        .slots
+        .iter()
+        .position(|entry| matches!(entry, Some((FunctionId(0), Some(_)))))
+        .unwrap();
+    (edge, slot)
+}
+
+#[test]
+fn private_turns_match_physical_inactive_slots_and_cbgr_lifetimes() {
+    let execute = |private| {
+        let mut vm = fixture(98, Loop::Borrowed);
+        let s = &mut vm.state;
+        let (edge, slot) = first_turn(s);
+        let base = s.registers.top() as u32;
+        let vacancy = s.registers.get(base, Reg(2));
+        assert!(vacancy.is_regular_ptr());
+        if private {
+            let (_, _, result) = batch::run(s, &edge, slot, 3, ROUND)
+                .unwrap()
+                .expect("private turns");
+            result.unwrap();
+        } else {
+            for turn in 2..=4 {
+                s.config.max_instructions = turn * ROUND;
+                enter_cycle(s);
+            }
+        }
+        assert_eq!(s.global_instruction_count, ROUND * 4);
+        #[cfg(feature = "heap_census")]
+        {
+            let census = s.heap.census();
+            assert_eq!(census.iteration_batches, u64::from(private));
+            assert_eq!(census.elided_method_frames, if private { 3 } else { 0 });
+            assert_eq!(census.materialized_method_frames, 0);
+        }
+        assert_eq!(s.call_stack.depth(), 1);
+        assert_eq!(s.pc(), 0);
+        assert_eq!(s.registers.top(), base as usize);
+        assert!(
+            s.call_stack
+                .current()
+                .unwrap()
+                .receiver_may_be_borrowed(Reg(0))
+        );
+        let slots = std::array::from_fn::<_, 6, _>(|i| s.registers.get(base, Reg(i as u16)).bits());
+        let borrow = Value::cbgr_regref(0, s.registers.get_generation(0), true);
+        assert_eq!(
+            slots,
+            [
+                borrow.bits(),
+                Value::from_i64(8).bits(),
+                vacancy.bits(),
+                vacancy.bits(),
+                Value::unit().bits(),
+                vacancy.bits()
+            ]
+        );
+        // Reading a generation requires a live slot. Reopen both windows once.
+        assert_eq!(s.registers.push_frame(6), base);
+        let lifetimes =
+            std::array::from_fn::<_, 6, _>(|i| s.registers.get_generation_epoch(base + i as u32));
+        (
+            lifetimes,
+            s.heap.stats().total_allocs,
+            s.heap.stats().total_frees,
+            s.heap.next_generation(),
+        )
+    };
+    assert_eq!(execute(true), execute(false));
+}
+
+#[test]
+fn protected_vacancy_materializes_at_uncharged_constructor_after_one_store() {
+    let mut vm = fixture(98, Loop::Borrowed);
+    let s = &mut vm.state;
+    let (edge, slot) = first_turn(s);
+    let base = s.registers.top() as u32;
+    let vacancy = s.registers.get(base, Reg(2));
+    let address = vacancy.as_ptr::<u8>().addr();
+    assert!(s.cbgr_mutable_ptrs.insert(address));
+    let before = s.heap.stats().total_allocs;
+    let (_, opcode, result) = batch::run(s, &edge, slot, 3, ROUND)
+        .unwrap()
+        .expect("resume producer");
+    assert!(s.cbgr_mutable_ptrs.remove(&address));
+    result.unwrap();
+    assert_eq!(opcode, Opcode::SetF);
+    #[cfg(feature = "heap_census")]
+    {
+        let census = s.heap.census();
+        assert_eq!(census.iteration_batches, 0);
+        assert_eq!(census.elided_method_frames, 0);
+        assert_eq!(census.materialized_method_frames, 1);
+    }
+    assert_eq!(s.heap.stats().total_allocs, before);
+    assert_eq!(s.call_stack.depth(), 2);
+    assert_eq!(s.call_stack.parent().unwrap().pc, edge.call.resume);
+    assert_eq!(s.global_instruction_count, ROUND + 9);
+    let mut pc = s.pc() as usize;
+    assert!(matches!(
+        decode_instruction(&s.module.bytecode, &mut pc).unwrap(),
+        Instruction::MakeVariantTyped { .. }
+    ));
+    for (slot, value) in [(1, 4), (2, 98), (4, 2), (5, 2)] {
+        assert_eq!(s.get_reg(Reg(slot)).try_as_i64(), Some(value));
+    }
+    assert!(!s.get_reg(Reg(3)).is_truthy());
+    let record = super::super::memory_collections::direct_record(s, s.get_reg(Reg(0))).unwrap();
+    assert_eq!(record.field(0).unwrap().try_as_i64(), Some(4));
+}
+
+#[test]
+fn a_value_receiver_or_rebound_borrow_cannot_reuse_the_previous_grant() {
+    for mode in [Loop::Stable, Loop::BorrowedRebind] {
+        let mut vm = fixture(98, mode);
+        let s = &mut vm.state;
+        let (edge, slot) = first_turn(s);
+        let before = (
+            s.global_instruction_count,
+            s.pc(),
+            s.get_reg(Reg(0)).bits(),
+            s.heap.stats().total_allocs,
+        );
+        assert!(batch::run(s, &edge, slot, 3, ROUND).unwrap().is_none());
+        assert_eq!(
+            before,
+            (
+                s.global_instruction_count,
+                s.pc(),
+                s.get_reg(Reg(0)).bits(),
+                s.heap.stats().total_allocs
+            )
+        );
+    }
+}
+
+#[cfg(feature = "heap_census")]
+#[test]
+fn ordinary_entry_counts_private_turns_but_not_the_first_real_call() {
+    let mut vm = fixture(98, Loop::Borrowed);
+    let s = &mut vm.state;
+    s.config.max_instructions = 4 * ROUND;
+    enter_cycle(s);
+    assert_eq!(s.global_instruction_count, 4 * ROUND);
+    let census = s.heap.census();
+    assert!(census.complete);
+    assert_eq!(census.iteration_batches, 1);
+    assert_eq!(census.elided_method_frames, 3);
+    assert_eq!(census.materialized_method_frames, 0);
+}
+
+#[test]
+fn shadowed_context_is_retired_but_parent_handler_survives_private_returns() {
+    use crate::interpreter::state::ExceptionHandler;
+    let mut vm = fixture(98, Loop::Borrowed);
+    let s = &mut vm.state;
+    let (edge, slot) = first_turn(s);
+    let parent = ExceptionHandler {
+        stack_depth: 1,
+        reg_base: 0,
+        func_id: s.call_stack.current().unwrap().function,
+        handler_pc: 0,
+        grad_guard_watermark: 0,
+        hessian_watermark: None,
+    };
+    s.exception_handlers.push(parent.clone());
+    s.context_stack.provide(7, Value::from_i64(1), 1);
+    s.context_stack.provide(7, Value::from_i64(2), 2);
+    // Do not retire anything while an unexpected deeper handler exists.
+    s.exception_handlers.push(ExceptionHandler {
+        stack_depth: 2,
+        func_id: edge.call.target,
+        reg_base: s.registers.top(),
+        ..parent
+    });
+    assert!(batch::run(s, &edge, slot, 3, ROUND).unwrap().is_none());
+    assert_eq!(s.context_stack.get(7).unwrap().try_as_i64(), Some(2));
+    assert_eq!(s.global_instruction_count, ROUND);
+    assert_eq!(s.exception_handlers.pop().unwrap().stack_depth, 2);
+    let (_, _, result) = batch::run(s, &edge, slot, 3, ROUND)
+        .unwrap()
+        .expect("valid parent");
+    result.unwrap();
+    assert_eq!(s.context_stack.get(7).unwrap().try_as_i64(), Some(1));
+    assert_eq!(s.exception_handlers.len(), 1);
+    assert_eq!(s.exception_handlers.peek().unwrap().stack_depth, 1);
+    assert_eq!(s.global_instruction_count, ROUND * 4);
+}

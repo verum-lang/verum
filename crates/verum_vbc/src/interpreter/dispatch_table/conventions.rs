@@ -200,12 +200,35 @@ impl Conventions {
         caller: FunctionId,
         callee: FunctionId,
     ) -> bool {
+        self.checked_edge(module, caller, callee, 0)
+    }
+
+    /// Only the declaration evidence. The argument must be a freshly
+    /// constructed register borrow, never a forwarded packed projection.
+    pub(super) fn checked_mutable_edge(
+        &self,
+        module: &Arc<VbcModule>,
+        caller: FunctionId,
+        callee: FunctionId,
+    ) -> bool {
+        self.checked_edge(module, caller, callee, 1)
+            && self.plans[callee.0 as usize].receiver == Some(Receiver::Mutable)
+    }
+
+    #[inline]
+    fn checked_edge(
+        &self,
+        module: &Arc<VbcModule>,
+        caller: FunctionId,
+        callee: FunctionId,
+        references: u8,
+    ) -> bool {
         let plan = |id: FunctionId| self.plans.get(id.0 as usize).and_then(|s| s.plan);
         let (Some(from), Some(to)) = (plan(caller), plan(callee)) else {
             return false;
         };
         self.owner.as_ptr() == Arc::as_ptr(module)
-            && to.references == 0
+            && to.references == references
             && to.convention.accepts(from.convention)
     }
 

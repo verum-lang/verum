@@ -122,6 +122,12 @@ pub struct HeapCensus {
     pub mismatches: u64,
     /// In-place generation changes since clear, including retired objects.
     pub reissues: u64,
+    /// Uninterrupted iterator batches with at least one completed private return.
+    pub iteration_batches: u64,
+    /// Individual method frames omitted by those batches since clear.
+    pub elided_method_frames: u64,
+    /// Private prefixes resumed in a physical frame after the cursor write.
+    pub materialized_method_frames: u64,
     /// Live allocation groups in decreasing byte order with stable tie breaks.
     pub rows: List<HeapCensusRow>,
     /// Publication and retirement volume sorted by descending published bytes.
@@ -178,6 +184,9 @@ pub(super) struct Ledger {
     dropped: u64,
     mismatches: u64,
     reissues: u64,
+    iteration_batches: u64,
+    elided_method_frames: u64,
+    materialized_method_frames: u64,
 }
 
 impl Default for Ledger {
@@ -191,6 +200,9 @@ impl Default for Ledger {
             dropped: 0,
             mismatches: 0,
             reissues: 0,
+            iteration_batches: 0,
+            elided_method_frames: 0,
+            materialized_method_frames: 0,
         }
     }
 }
@@ -329,6 +341,18 @@ fn source_file(file: &'static str) -> &'static str {
 }
 
 impl Heap {
+    pub(in crate::interpreter) fn census_iteration_batch(&mut self, turns: u16) {
+        debug_assert_ne!(turns, 0);
+        let ledger = &mut self.census;
+        ledger.iteration_batches = ledger.iteration_batches.saturating_add(1);
+        ledger.elided_method_frames = ledger.elided_method_frames.saturating_add(u64::from(turns));
+    }
+
+    pub(in crate::interpreter) fn census_materialized_method(&mut self) {
+        let ledger = &mut self.census;
+        ledger.materialized_method_frames = ledger.materialized_method_frames.saturating_add(1);
+    }
+
     /// Lower the census budget for this heap while empty. Clearing preserves
     /// the configured limit. A full ledger retains existing live samples.
     pub fn set_census_limit(&mut self, limit: usize) -> bool {
@@ -400,6 +424,9 @@ impl Heap {
             dropped: ledger.dropped,
             mismatches: ledger.mismatches,
             reissues: ledger.reissues,
+            iteration_batches: ledger.iteration_batches,
+            elided_method_frames: ledger.elided_method_frames,
+            materialized_method_frames: ledger.materialized_method_frames,
             rows: List::new(),
             traffic: List::new(),
         };

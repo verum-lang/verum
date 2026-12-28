@@ -231,6 +231,37 @@ impl RegisterFile {
         true
     }
 
+    /// Reserve generation headroom, without changing the register top. Each
+    /// hidden lifetime has a push, a pop and at most one typed retirement.
+    #[inline]
+    pub(super) fn can_repeat_frame(&self, base: u32, width: u16, turns: u16) -> bool {
+        let end = self.top + usize::from(width);
+        self.direct_access()
+            && base as usize == self.top
+            && end <= self.registers.len().min(MAX_SIZE)
+            && self.slot_generations[self.top..end]
+                .iter()
+                .all(|&g| g <= GEN_MAX - 3 * u32::from(turns))
+    }
+
+    /// Publish the inactive window once, before any dispatch or reentry.
+    /// Only the final values survive, but every lifetime invalidates old refs.
+    #[inline]
+    pub(super) fn retire_repeated_frame(
+        &mut self, base: u32, width: u16, turns: u16, drop: Option<Reg>,
+    ) {
+        debug_assert!(self.can_repeat_frame(base, width, turns));
+        let end = self.top + usize::from(width);
+        let slots = &mut self.slot_generations[self.top..end];
+        for g in slots.iter_mut() {
+            *g += 2 * u32::from(turns);
+        }
+        if let Some(r) = drop {
+            slots[usize::from(r.0)] += u32::from(turns);
+        }
+        self.registers[self.top..end].fill(Value::unit());
+    }
+
     /// Seed a call in already allocated, contiguous storage. The receiver,
     /// if present, is the selected value or borrow, not its source register.
     /// On refusal no slot or generation changes.

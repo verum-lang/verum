@@ -11,6 +11,11 @@ use crate::interpreter::{
     dispatch_table::validate_frame_parameter_convention,
 };
 
+mod batch;
+#[cfg(test)]
+#[path = "../../../../../tests/interpreter/iteration/batch.rs"]
+mod tests;
+
 struct Edge {
     header: u32,
     call: Plan,
@@ -101,6 +106,9 @@ fn run_cycle(
     let Some(edge) = Edge::link(state, id, resume) else {
         return Ok(Some(step));
     };
+    if let Some(done) = batch::run(state, &edge, slot, left / width, cost)? {
+        return Ok(Some(done));
+    }
 
     // Only the selected producer and its successfully folded consumer can
     // return to this edge. No dispatch, callback, image swap or selection of

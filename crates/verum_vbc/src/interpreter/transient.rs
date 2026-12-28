@@ -446,11 +446,92 @@ pub(super) struct Committed {
     pub due: u64,
 }
 
+/// Immutable evidence for consecutive invocations of one bound method.
+/// Only valid within the uninterrupted cycle that checked its call ABI.
+/// Carries neither a receiver nor a borrowed VM address across invocations.
+pub(super) struct RepeatedReturn {
+    slot: u8,
+    pub payload: Reg,
+    pub distance: u64,
+}
+
+impl RepeatedReturn {
+    pub(super) fn link(
+        state: &mut InterpreterState,
+        call: &super::bound_cache::prefix::Plan,
+        after_make: u32,
+        dst: Reg,
+        owner: TypeId,
+        tag: u32,
+        width: u16,
+    ) -> Maybe<Self> {
+        let parent = state.call_stack.current()?;
+        let key = Site {
+            producer: call.target,
+            after_make,
+            dst,
+            owner,
+            tag,
+            arity: 1,
+            caller: parent.function,
+            resume: call.resume,
+            result: call.dst,
+        };
+        let slot = state.transient.plan_slot(&state.module, key)?;
+        let (_, plan) = state.transient.selected(slot)?;
+        let w = plan.window.as_ref()?;
+        if w.producer_slots != width
+            || w.caller_slots != parent.reg_count
+            || w.projection.is_none()
+            || !parent.parameter_convention_checked
+            || parent.operand_end != u32::MAX
+            || call.dst.0 >= parent.reg_count
+            || (plan.methods.check_receiver && parent.receiver_may_be_borrowed(call.dst))
+            || plan.absent_handler.is_some_and(|pc| !state.exception_handlers.excludes_target(
+                &state.call_stack, state.call_stack.depth(), pc,
+            ))
+        {
+            return None;
+        }
+        // The only continuation is a projection and indexed scalar reads.
+        // No call, handler, new receiver site or image change can intervene.
+        Some(Self { slot, payload: plan.payload?, distance: plan.distance })
+    }
+
+    #[inline]
+    pub(super) fn commit(
+        &self, state: &mut InterpreterState, payload: Value, due: u64, poll_mask: u64,
+    ) -> Maybe<Committed> {
+        Candidate { slot: self.slot, payload: Some(payload), due, base: state.reg_base() }
+            .commit_checked(state, poll_mask)
+    }
+}
+
 impl Candidate {
     /// No guest code, allocation or dispatch occurs between prepare and this
     /// decision. All rejections precede the allocator's atomic accounting.
     #[inline]
     pub(super) fn commit(&self, state: &mut InterpreterState, poll_mask: u64) -> Maybe<Committed> {
+        let (_, plan) = state.transient.selected(self.slot)?;
+        let w = plan.window.as_ref()?;
+        let frame = state.call_stack.current()?;
+        let parent = state.call_stack.parent()?;
+        if !frame.parameter_convention_checked
+            || !parent.parameter_convention_checked
+            || frame.reg_count != w.producer_slots
+            || parent.reg_count != w.caller_slots
+            || frame.operand_end != u32::MAX
+            || parent.operand_end != u32::MAX
+            || (frame.reg_base as usize).checked_add(frame.reg_count as usize)?
+                != state.registers.top()
+        {
+            return None;
+        }
+        self.commit_checked(state, poll_mask)
+    }
+
+    #[inline]
+    fn commit_checked(&self, state: &mut InterpreterState, poll_mask: u64) -> Maybe<Committed> {
         use super::env_flags::{self, Flag};
         let (site, plan) = state.transient.selected(self.slot)?;
         let w = plan.window.as_ref()?;
@@ -471,24 +552,11 @@ impl Candidate {
         {
             return None;
         }
-        let frame = state.call_stack.current()?;
-        let parent = state.call_stack.parent()?;
-        if !frame.parameter_convention_checked
-            || !parent.parameter_convention_checked
-            || frame.reg_count != w.producer_slots
-            || parent.reg_count != w.caller_slots
-            || frame.operand_end != u32::MAX
-            || parent.operand_end != u32::MAX
-            || (frame.reg_base as usize).checked_add(frame.reg_count as usize)?
-                != state.registers.top()
-        {
-            return None;
-        }
         // The folded suffix contains no intervening call. The same verdict
         // must already be live as would be required at ordinary consumption.
         if !plan
             .direct_operands
-            .permitted(state, site.caller, parent.operand_end)
+            .permitted(state, site.caller, u32::MAX)
         {
             return None;
         }

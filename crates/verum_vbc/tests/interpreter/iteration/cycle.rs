@@ -14,17 +14,20 @@ use verum_common::List;
 
 const CELL: TypeId = TypeId(TypeId::FIRST_USER + 1);
 const STEP: TypeId = TypeId(TypeId::FIRST_USER + 2);
-const ROUND: u64 = 28;
+pub(in super::super) const ROUND: u64 = 28;
 
 #[derive(Clone, Copy, Debug)]
-enum Loop {
+pub(in super::super) enum Loop {
     Stable,
     ShortList,
     Rebind,
+    Borrowed,
+    BorrowedShort,
+    BorrowedRebind,
 }
 
 fn configure(m: &mut VbcModule, mode: Loop) {
-    let varying_index = matches!(mode, Loop::ShortList);
+    let varying_index = matches!(mode, Loop::ShortList | Loop::BorrowedShort);
     let ty = TypeRef::Concrete(CELL);
     let mut cell = TypeDescriptor {
         id: CELL,
@@ -63,6 +66,15 @@ fn configure(m: &mut VbcModule, mode: Loop) {
     m.types.push(protocol);
     m.header.type_table_count = 3;
     let name = m.intern_string("self");
+    let receiver = if matches!(
+        mode,
+        Loop::Borrowed | Loop::BorrowedShort | Loop::BorrowedRebind
+    ) {
+        use crate::types::{CbgrTier, Mutability};
+        TypeRef::reference(ty.clone(), Mutability::Mutable, CbgrTier::Tier0)
+    } else {
+        ty.clone()
+    };
     let method = m.intern_string("Cell.advance");
     let producer = &mut m.functions[ID.0 as usize];
     producer.name = method;
@@ -70,10 +82,10 @@ fn configure(m: &mut VbcModule, mode: Loop) {
     producer.parent_type = Some(CELL);
     producer.params.push(ParamDescriptor {
         name,
-        type_ref: ty.clone(),
+        type_ref: receiver.clone(),
         ..Default::default()
     });
-    producer.semantic_params = Some([Some(ty.clone())].into_iter().collect());
+    producer.semantic_params = Some([Some(receiver)].into_iter().collect());
     producer.semantic_return = Some(producer.return_type.clone());
     let op = |dst, a, b| I::BinaryF {
         op: BinaryFloatOp::Add,
@@ -134,7 +146,15 @@ fn configure(m: &mut VbcModule, mode: Loop) {
         op(3, 2, 4),
         op(2, 3, 2),
         op(4, 2, 4),
-        op(if matches!(mode, Loop::Rebind) { 0 } else { 3 }, 3, 4),
+        op(
+            if matches!(mode, Loop::Rebind | Loop::BorrowedRebind) {
+                0
+            } else {
+                3
+            },
+            3,
+            4,
+        ),
         I::Jmp { offset: -14 },
         I::GetF {
             dst: Reg(2),
@@ -161,7 +181,7 @@ fn allocate(s: &mut InterpreterState, ty: TypeId, values: &[Value]) -> Value {
     Value::from_ptr(object.as_ptr())
 }
 
-fn fixture(end: i64, mode: Loop) -> Interpreter {
+pub(in super::super) fn fixture(end: i64, mode: Loop) -> Interpreter {
     let mut vm = configured_return(Reg(4), Some(&[]), |m| configure(m, mode));
     let s = &mut vm.state;
     let cursor = allocate(s, CELL, &[Value::from_i64(0), Value::from_i64(end)]);
@@ -177,7 +197,7 @@ fn fixture(end: i64, mode: Loop) -> Interpreter {
     vm
 }
 
-fn enter_cycle(s: &mut InterpreterState) {
+pub(in super::super) fn enter_cycle(s: &mut InterpreterState) {
     s.global_instruction_count += 1;
     s.set_pc(1);
     assert!(matches!(
@@ -277,7 +297,7 @@ fn compare(end: i64, mode: Loop, limit: u64, offset: u64) {
     };
     let expected = execute(true);
     if limit == 0 && offset == 0 {
-        if matches!(mode, Loop::ShortList) {
+        if matches!(mode, Loop::ShortList | Loop::BorrowedShort) {
             assert!(expected.0.is_err());
             assert_eq!(expected.1, Some(4));
         } else {
@@ -289,6 +309,18 @@ fn compare(end: i64, mode: Loop, limit: u64, offset: u64) {
         expected,
         "end={end} mode={mode:?} limit={limit} offset={offset}"
     );
+}
+
+#[test]
+fn borrowed_cycle_preserves_fuel_polls_and_faults_after_store() {
+    for end in [0, 2, 14, 98] {
+        compare(end, Loop::Borrowed, 0, 0);
+    }
+    compare(98, Loop::BorrowedShort, 0, 0);
+    for offset in 1..=256 {
+        compare(98, Loop::Borrowed, 0, offset);
+        compare(98, Loop::Borrowed, offset, 0);
+    }
 }
 
 #[test]

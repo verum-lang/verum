@@ -47,6 +47,13 @@ fn finish_transient(
     if !matches!(result, DispatchResult::Continue) {
         return Ok(result);
     }
+    publish_projection(state, &window);
+    Ok(DispatchResult::Continue)
+}
+
+/// Complete the same caller-side projection for physical and private frames.
+#[inline]
+pub(super) fn publish_projection(state: &mut InterpreterState, window: &transient::Committed) {
     let base = state.reg_base();
     if window
         .projection
@@ -68,7 +75,6 @@ fn finish_transient(
     {
         edge.resume(state, value);
     }
-    Ok(DispatchResult::Continue)
 }
 
 /// Use the actual constructor site for validation, return-window proof,

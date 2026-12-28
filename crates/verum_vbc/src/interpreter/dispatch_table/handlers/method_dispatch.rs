@@ -858,7 +858,7 @@ fn read_method_call(
 
 /// Pass an existing place through, or borrow the actual caller slot holding
 /// the value. A Deref redispatch can supply a different place from that slot.
-fn borrow_method_receiver(
+pub(super) fn borrow_method_receiver(
     state: &mut InterpreterState, receiver: Value, register: Reg, mutable: bool,
 ) -> InterpreterResult<Value> {
     use super::cbgr_helpers::{encode_cbgr_ref, encode_cbgr_ref_mut, strip_cbgr_ref_mutability};

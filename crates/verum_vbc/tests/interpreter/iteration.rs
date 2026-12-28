@@ -14,7 +14,7 @@ use crate::{
 use std::sync::Arc;
 
 #[path = "iteration/cycle.rs"]
-mod cycle;
+pub(super) mod cycle;
 
 const ID: FunctionId = FunctionId(0);
 fn frame() -> Interpreter {
