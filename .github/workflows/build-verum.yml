@@ -169,7 +169,7 @@ jobs:
           set -euo pipefail
           NAME="verum-${ARTIFACT_VERSION}-${{ matrix.triple }}"
           mkdir -p dist/stage
-          cp LICENSE README.md dist/stage/
+          cp LICENSE-APACHE LICENSE-MIT README.md dist/stage/
           if [[ "${RUNNER_OS}" == "Windows" ]]; then
             cp "target/${{ matrix.triple }}/release/verum.exe" dist/stage/
             ASSET="${NAME}.zip"
@@ -178,7 +178,7 @@ jobs:
             cp "target/${{ matrix.triple }}/release/verum" dist/stage/
             chmod +x dist/stage/verum
             ASSET="${NAME}.tar.gz"
-            tar czf "dist/${ASSET}" -C dist/stage verum LICENSE README.md
+            tar czf "dist/${ASSET}" -C dist/stage verum LICENSE-APACHE LICENSE-MIT README.md
           fi
           cd dist
           if command -v sha256sum >/dev/null 2>&1; then

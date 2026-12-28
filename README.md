@@ -250,4 +250,11 @@ Opening any `.vr` file starts `verum lsp` automatically. See the [VS Code extens
 
 Issues, bug reports, conformance test cases, and pull requests are welcome via [GitHub Issues](https://github.com/verum-lang/verum/issues). Before writing `.vr` code, consult [`grammar/verum.ebnf`](grammar/verum.ebnf) and [`AGENTS.md`](AGENTS.md).
 
-Licensed under the **Apache License 2.0** — see [LICENSE](LICENSE).
+Verum is dual-licensed under either of:
+
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT) or https://opensource.org/licenses/MIT)
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE) or https://www.apache.org/licenses/LICENSE-2.0)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Verum by you, as defined in the Apache-2.0 license, shall be dual-licensed as above, without any additional terms or conditions.

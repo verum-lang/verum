@@ -74,7 +74,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.93"
 authors = ["Verum Team"]
-license = "Apache-2.0"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/verum-lang/verum"
 
 # The registry's 504 driver bundles native 5.4.1 and can silently select it

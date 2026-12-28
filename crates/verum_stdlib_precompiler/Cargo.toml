@@ -2,6 +2,7 @@
 name = "verum_stdlib_precompiler"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 
 # T4 of the single-path archive-driven epic.  Standalone binary
