@@ -510,8 +510,8 @@ pub struct InterpreterState {
 
     /// Declaration-only parameter layouts for the active linked image.
     pub(super) conventions: super::dispatch_table::conventions::Conventions,
-    /// A declaration-only leaf cleanup plan. Carries no allocation authority.
-    pub(super) flat_drop: Option<Box<super::dispatch_table::handlers::flat_drop::Record>>,
+    /// Declaration-only cleanup plans. Carries no allocation authority.
+    pub(super) drop_plans: Option<Box<super::dispatch_table::handlers::flat_drop::Plans>>,
     /// Bounded monomorphic typed closure plans. No value or heap authority.
     pub(super) typed_call: Option<Box<super::dispatch_table::handlers::typed_calls::Plan>>,
     /// Single-use ownership evidence for locally consumed scalar sums.
@@ -3022,7 +3022,7 @@ impl InterpreterState {
             module,
             bc_cache: ActiveBytecodeCache::default(),
             conventions: Default::default(),
-            flat_drop: None,
+            drop_plans: None,
             typed_call: None,
             direct_calls: Default::default(),
             transient: Default::default(),
@@ -3737,7 +3737,7 @@ impl InterpreterState {
     pub fn reset(&mut self) {
         self.bc_cache.invalidate();
         self.conventions = Default::default();
-        self.flat_drop = None;
+        self.drop_plans = None;
         self.typed_call = None;
         self.direct_calls = Default::default();
         self.transient.leave(false);

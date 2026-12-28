@@ -216,7 +216,7 @@ impl Exit {
                         return None;
                     }
                     let plan = drop_plan::build(&state.module, &type_ref).ok()?;
-                    flat_drop::Record::accepts(&state.module, &type_ref, &plan)?;
+                    flat_drop::flat_work(&state.module, &type_ref, &plan)?;
                 }
                 I::Nop => {}
                 I::TryEnd if pop => pop = false,

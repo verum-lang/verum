@@ -1451,22 +1451,19 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
         retire_typed_slot(state, src);
         return Ok(DispatchResult::Continue);
     }
-    // A stored key has at most one level of concrete arguments. Only an
-    // identical closed type can match it without a frame substitution.
-    let budget = state.config.typed_copy_limits.max_work;
-    if state.current_exception.is_none()
-        && let Some(record) = state.flat_drop.as_deref()
-        && let Some(plan) = record.lookup(&state.module, &ty, budget)
-    {
-        let value = state.get_reg(src);
-        if value.is_unit() {
-            retire_typed_slot(state, src);
-            return Ok(DispatchResult::Continue);
-        }
-        let generation = flat_record_generation(state, value, plan)?;
-        return retire_flat_record(state, src, value, generation);
+    use super::flat_drop::{Plans, Prepared};
+    // The shared handle survives reentrant drops even if a callback evicts
+    // this declaration. Every visit still validates and consumes its own value.
+    let cached = |ty: &crate::types::TypeRef| state.drop_plans.as_deref()?.find(&state.module, ty);
+    let closed = super::flat_drop::simple(&ty);
+    if closed && let Some(prepared) = cached(&ty) {
+        return apply_typed_drop(state, src, &prepared);
     }
-    let ty = state.resolve_generic_witness(&ty)?;
+    let resolved = state.resolve_generic_witness(&ty)?;
+    if !closed && let Some(prepared) = cached(&resolved) {
+        return apply_typed_drop(state, src, &prepared);
+    }
+    let ty = resolved;
     let plan = crate::drop_plan::build(&state.module, &ty).map_err(|message| {
         InterpreterError::InvalidOperand {
             message: format!(
@@ -1476,35 +1473,45 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
             ),
         }
     })?;
+    let flat = super::flat_drop::flat_work(&state.module, &ty, &plan);
+    let prepared = Prepared { ty, plan, flat };
+    if prepared.reusable() {
+        let shared = Plans::remember(&mut state.drop_plans, &state.module, prepared);
+        return apply_typed_drop(state, src, &shared);
+    }
+    apply_typed_drop(state, src, &prepared)
+}
+
+fn apply_typed_drop(
+    state: &mut InterpreterState,
+    src: Reg,
+    prepared: &super::flat_drop::Prepared,
+) -> InterpreterResult<DispatchResult> {
+    let super::flat_drop::Prepared { ty, plan, flat } = prepared;
+    let budget = state.config.typed_copy_limits.max_work;
     let value = state.get_reg(src);
     // Both walks charge their own root, then immediately skip it in this
     // case. Keep witness/plan errors even on a vacant slot and preserve the
     // zero-budget refusal. No callback can replace a pending exception.
-    if state.config.typed_copy_limits.max_work != 0 && empty_drop(value, &plan) {
+    if budget != 0 && empty_drop(value, plan) {
         retire_typed_slot(state, src);
         if let crate::types::TypeRef::Array { length, .. } = ty
             && value.is_regular_ptr()
         {
-            state.transient.local_lists.dropped(state.call_stack.depth(), src, value, length);
+            state.transient.local_lists.dropped(state.call_stack.depth(), src, value, *length);
         }
         return Ok(DispatchResult::Continue);
     }
     if state.current_exception.is_none()
-        && let Some(work) = super::flat_drop::Record::accepts(&state.module, &ty, &plan)
+        && let Some(work) = *flat
         && work <= budget
     {
-        let generation = flat_record_generation(state, value, &plan)?;
-        let prepared = super::flat_drop::Record::new(&state.module, ty, plan, work);
-        if let Some(slot) = state.flat_drop.as_deref_mut() {
-            *slot = prepared;
-        } else {
-            state.flat_drop = Some(Box::new(prepared));
-        }
+        let generation = flat_record_generation(state, value, plan)?;
         return retire_flat_record(state, src, value, generation);
     }
-    validate_typed_drop(state, value, &plan)?;
+    validate_typed_drop(state, value, plan)?;
     if matches!(plan, crate::drop_plan::DropPlan::Glue { .. }) {
-        super::memory_collections::Locals::before_glue(state, src, value, &ty, &plan);
+        super::memory_collections::Locals::before_glue(state, src, value, ty, plan);
     }
     // Consume the owner before a destructor can reenter the interpreter.
     retire_typed_slot(state, src);
@@ -1512,7 +1519,7 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
     // the owners of an outer one. The outer packet stays in this call until
     // the original handler executes its rethrow.
     let pending = state.current_exception.take();
-    let dropped = execute_drop_plan(state, value, &plan, pending.is_some());
+    let dropped = execute_drop_plan(state, value, plan, pending.is_some());
     let outcome = finish_drop_dispatch(state, pending, dropped)?;
     // Only a completed, callback-free drop may discharge an earlier grant.
     if matches!(plan, crate::drop_plan::DropPlan::Text)

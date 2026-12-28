@@ -108,12 +108,12 @@ fn three_ignored_fields_charge_root_and_release_on_every_visit() {
         budget_error(run(&mut fixture, value, 4));
         assert!(fixture.state.heap.contains(value.as_ptr()));
         run(&mut fixture, value, 5).unwrap();
-        assert!(fixture.state.flat_drop.is_some());
+        assert!(fixture.state.drop_plans.is_some());
         assert_eq!(fixture.state.heap.stats().total_frees, frees + 1);
         assert!(!fixture.state.heap.contains(value.as_ptr()));
     }
     fixture.state.reset();
-    assert!(fixture.state.flat_drop.is_none());
+    assert!(fixture.state.drop_plans.is_none());
 }
 
 #[test]
@@ -121,7 +121,7 @@ fn active_throw_survives_cleanup_at_a_previously_prepared_site() {
     let mut fixture = record(INT);
     let first = triple(&mut fixture, RECORD, Value::from_i64(4));
     run(&mut fixture, first, 5).unwrap();
-    assert!(fixture.state.flat_drop.is_some());
+    assert!(fixture.state.drop_plans.is_some());
     fixture.state.current_exception = Some(PendingException::Thrown(Value::from_i64(73)));
     let second = triple(&mut fixture, RECORD, Value::from_i64(5));
     budget_error(run(&mut fixture, second, 4));
@@ -223,7 +223,7 @@ fn same_site_and_record_owner_require_the_current_concrete_witness() {
     record.size = 0;
     let value = triple(&mut fixture, RECORD, Value::from_i64(3));
     run(&mut fixture, value, 5).unwrap();
-    assert!(fixture.state.flat_drop.is_some());
+    assert!(fixture.state.drop_plans.is_some());
     fixture.state.call_stack.clear_current_generic_witnesses();
     assert!(matches!(
         run(&mut fixture, Value::unit(), 5),
@@ -235,4 +235,62 @@ fn same_site_and_record_owner_require_the_current_concrete_witness() {
         .call_stack
         .set_generic_witnesses(Box::new([applied(TypeRef::Tuple(vec![INT]))]));
     check_nested(&mut fixture, RECORD);
+}
+
+#[test]
+fn repeated_nested_cleanup_borrows_the_plan_but_never_the_owner_or_budget() {
+    let mut fixture = record(TypeRef::Tuple(vec![INT]));
+    let key = TypeRef::Concrete(RECORD);
+    check_nested(&mut fixture, RECORD);
+    let lookup = |f: &Fixture| {
+        f.state
+            .drop_plans
+            .as_deref()
+            .unwrap()
+            .find(&f.state.module, &key)
+    };
+    let first = lookup(&fixture).unwrap();
+    assert!(first.flat.is_none());
+    check_nested(&mut fixture, RECORD);
+    let again = lookup(&fixture).unwrap();
+    assert!(std::ptr::eq(&*first, &*again));
+
+    // A module with the same bytecode and ID may have changed its layout.
+    // Even an Arc with a single strong owner detaches the weak cache key.
+    let record = &mut Arc::make_mut(&mut fixture.state.module).types[0];
+    record.fields[2].declaration_type = Some(INT);
+    record.fields[2].type_ref = INT;
+    assert!(lookup(&fixture).is_none());
+    let value = triple(&mut fixture, RECORD, Value::from_i64(17));
+    run(&mut fixture, value, 5).unwrap();
+    assert!(lookup(&fixture).unwrap().flat.is_some());
+    assert!(first.flat.is_none());
+}
+
+#[test]
+fn plan_retention_bounds_include_empty_variants_and_witness_width() {
+    use super::super::flat_drop::Prepared;
+    use crate::drop_plan::DropPlan;
+    let mut prepared = Prepared {
+        ty: TypeRef::Concrete(RECORD),
+        plan: DropPlan::Sum {
+            owner: RECORD,
+            variants: (0..65).map(|n| (n, Default::default())).collect(),
+        },
+        flat: None,
+    };
+    assert!(!prepared.reusable());
+    prepared.plan = DropPlan::Record {
+        owner: RECORD,
+        owner_args: Default::default(),
+        fields: [DropPlan::Ignore].into_iter().collect(),
+    };
+    assert!(prepared.reusable());
+    prepared.ty = TypeRef::Instantiated {
+        base: RECORD,
+        args: vec![INT; 9],
+    };
+    assert!(!prepared.reusable());
+    prepared.ty = TypeRef::Generic(TypeParamId(0));
+    assert!(!prepared.reusable());
 }
