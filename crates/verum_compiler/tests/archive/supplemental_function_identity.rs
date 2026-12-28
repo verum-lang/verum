@@ -1,6 +1,6 @@
 //! T1744: one archive-local function keeps one consumer ID per compilation.
 use super::{ArchiveCtxCache, SymbolGraph};
-use verum_common::{List, Shared};
+use verum_common::{List, Maybe, Shared};
 use verum_fast_parser::Parser;
 use verum_vbc::archive::{ArchiveBuilder, VbcArchive, read_archive, write_archive};
 use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
@@ -496,11 +496,19 @@ fn resetting_the_same_codegen_starts_a_new_archive_identity_space() {
 // T6624. Turn one local, nullary Int call in a real producer into a named
 // archive reference. Keep the other declarations and their local IDs intact.
 fn with_external_call(target: &str, external: u32) -> VbcModule {
+    external_call_in(source("alpha", 37), "alpha.latest", target, external)
+}
+
+fn external_call_in(
+    mut module: VbcModule,
+    caller: &str,
+    target: &str,
+    external: u32,
+) -> VbcModule {
     use verum_vbc::bytecode::{decode_instructions, encode_instructions};
 
-    let mut module = source("alpha", 37);
-    let caller = wire_id(&module, "alpha.latest");
-    let callee = wire_id(&module, "alpha.later");
+    let caller = wire_id(&module, caller);
+    let callee = wire_id(&module, &format!("{}.later", module.name));
     let descriptor = function(&module, caller);
     let start = descriptor.bytecode_offset as usize;
     let end = start + descriptor.bytecode_length as usize;
@@ -555,14 +563,9 @@ fn supplemental_cross_entry_calls_keep_the_exact_owner_in_either_order() {
     }
 }
 
-#[test]
-fn a_dead_sibling_does_not_import_its_unresolved_calls_but_a_live_one_fails() {
-    use verum_vbc::{VbcError, stub_ranges::STAGE1_BASE, validate::validate_module};
+fn assert_missing_live_call(mut live: VbcCodegen) {
+    use verum_vbc::{VbcError, validate::validate_module};
 
-    let archive = archive(&[with_external_call("absent.Counter.make", STAGE1_BASE)]);
-    let cache = cache(&archive);
-    let mut live = VbcCodegen::with_config(CodegenConfig::new("consumer"));
-    supplement(&cache, &mut live, "alpha.latest");
     let module = live
         .finalize_module_from_state()
         .expect("assemble unresolved import");
@@ -573,10 +576,160 @@ fn a_dead_sibling_does_not_import_its_unresolved_calls_but_a_live_one_fails() {
             || matches!(&err, VbcError::MultipleErrors(errors) if errors.iter().any(missing)),
         "{err:?}"
     );
+}
+
+#[test]
+fn a_dead_sibling_does_not_import_its_unresolved_calls_but_a_live_one_fails() {
+    use verum_vbc::{stub_ranges::STAGE1_BASE, validate::validate_module};
+
+    let archive = archive(&[with_external_call("absent.Counter.make", STAGE1_BASE)]);
+    let cache = cache(&archive);
+    let mut live = VbcCodegen::with_config(CodegenConfig::new("consumer"));
+    supplement(&cache, &mut live, "alpha.latest");
+    assert_missing_live_call(live);
 
     let mut dead = VbcCodegen::with_config(CodegenConfig::new("consumer"));
     supplement(&cache, &mut dead, "alpha.later");
     let module = finish(&mut dead);
     validate_module(&module).expect("no reference from an unrelated declaration");
     assert_result(&module, "alpha.later", 42);
+}
+
+// T6624: TLS initializers enter retention after the graph walk. Their caller
+// has suffixes matching both a foreign re-export and an actual declaration.
+fn initializer_import(call: &str, tail: Maybe<&str>, reverse: bool) -> VbcCodegen {
+    use verum_vbc::stub_ranges::STAGE3_BASE;
+
+    let ast = Parser::new(
+        "module alpha.fac; public fn later() -> Int { 37 }
+         public fn redirect() -> Int { 911 }
+         static ROOT: Int = later() + 1;
+         public fn read_cell() -> Int { ROOT }",
+    )
+    .parse_module()
+    .unwrap();
+    let caller = VbcCodegen::with_config(CodegenConfig::new("alpha.fac"))
+        .compile_module(&ast)
+        .unwrap();
+    let caller = external_call_in(caller, "__tls_init_ROOT", call, STAGE3_BASE);
+    let provider = source("beta", 99);
+    let mut facade = source("fac", 11);
+    if let Some(tail) = tail {
+        let foreign = wire_id(&provider, "beta.later");
+        for (alias, target) in [("fac.redirect", "fac.middle"), ("fac.middle", tail)] {
+            let alias = facade.intern_string(alias);
+            let target = facade.intern_string(target);
+            facade.mount_aliases.push((alias, foreign, target));
+        }
+    }
+    let mut modules = [caller, facade, provider];
+    if reverse {
+        modules.reverse();
+    }
+    let archive = archive(&modules);
+    let cache = cache(&archive);
+    let roots = ["alpha.fac.read_cell".to_owned()].into_iter().collect();
+    let graph = cache.graph().unwrap();
+    assert_eq!(
+        graph.defining_entry("fac.redirect", &archive),
+        tail.map(|_| "fac")
+    );
+    assert_eq!(
+        graph.defining_entry("alpha.fac.redirect", &archive),
+        Some("alpha.fac")
+    );
+    let (reached, entries) = graph.reachable(&roots, &Default::default());
+    assert_eq!(entries.len(), 1, "{reached:?}");
+    assert!(!reached.contains("beta.later"));
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new("consumer"));
+    cache.apply_lazy_supplemental(&mut codegen, roots).unwrap();
+    codegen
+}
+
+#[test]
+fn supplemental_initializer_reaches_a_reexport_after_the_graph_walk() {
+    for reverse in [false, true] {
+        for (call, tail, expected, result) in [
+            ("fac.redirect", Some("beta.later"), "beta.later", 105),
+            ("beta.later", None, "beta.later", 105),
+            ("fac.later", None, "fac.later", 17),
+            // With no exact owner, the unambiguous relative spelling still works.
+            ("fac.redirect", None, "alpha.fac.redirect", 912),
+        ] {
+            let mut codegen = initializer_import(call, tail, reverse);
+            let owner = codegen
+                .lookup_archive_function_name(expected)
+                .expect("the later dependency wave must reach the actual provider");
+            if tail.is_some() {
+                assert_eq!(codegen.lookup_archive_function_name(call), Some(owner));
+            }
+            let module = finish(&mut codegen);
+            let init = wire_id(&module, "__tls_init_ROOT");
+            assert!(module.global_ctors.iter().any(|&(id, _)| id == init));
+            assert_eq!(
+                call_targets(&module, "__tls_init_ROOT").as_slice(),
+                &[wire_id(&module, expected).0]
+            );
+            let read = wire_id(&module, "alpha.fac.read_cell");
+            let mut vm = verum_vbc::interpreter::Interpreter::new(Shared::new(module).into_arc());
+            vm.run_global_ctors()
+                .expect("initialize the imported static");
+            let value = vm
+                .execute_function(read)
+                .expect("observe initialized storage");
+            assert_eq!(value.try_as_i64(), Some(result));
+        }
+    }
+}
+
+#[test]
+fn supplemental_initializer_rejects_alias_cycles_and_missing_qualified_owners() {
+    // All three entries declare a "later" and the recorded numeric hint
+    // names one of them. None owns absent.later or breaks the cycle.
+    for tail in ["fac.redirect", "absent.later"] {
+        let codegen = initializer_import("fac.redirect", Some(tail), false);
+        for name in ["fac.redirect", "fac.middle", "beta.later"] {
+            assert_eq!(
+                codegen.lookup_archive_function_name(name),
+                None,
+                "{tail} -> {name}"
+            );
+        }
+        assert_missing_live_call(codegen);
+    }
+}
+
+#[test]
+fn supplemental_initializer_never_selects_a_conflicting_alias_by_row_order() {
+    for reverse in [false, true] {
+        let real = with_external_call("beta.later", verum_vbc::stub_ranges::STAGE3_BASE);
+        let mut facade = source("fac", 11);
+        let mut targets = ["beta.later", "gamma.later"];
+        if reverse {
+            targets.reverse();
+        }
+        for spelling in targets {
+            let alias = facade.intern_string("alpha.latest");
+            let target = facade.intern_string(spelling);
+            facade.mount_aliases.push((alias, FunctionId(0), target));
+        }
+        let archive = archive(&[facade, real, source("beta", 99), source("gamma", 51)]);
+        let cache = cache(&archive);
+        let graph = cache.graph().unwrap();
+        let id = graph.baked.function_index("alpha.latest").unwrap();
+        assert!(graph.baked.callees(id).eq(["beta.later"]));
+        let loaded = [("fac".to_owned(), archive.load_module("fac").unwrap())];
+        assert_eq!(loaded[0].1.mount_aliases.len(), 2);
+        let mut index = super::RetentionIndex::with_graph(1, graph);
+        index.append(&loaded);
+        let mut owners = super::RequiredArchiveOwners::default();
+        owners.require_call("alpha.latest");
+        owners.follow_pending_aliases(graph, &index);
+        assert_eq!(
+            owners.calls.len(),
+            1,
+            "defer until the real owner arrives, reverse={reverse}"
+        );
+        assert_eq!(owners.entries(graph).len(), 1);
+    }
 }

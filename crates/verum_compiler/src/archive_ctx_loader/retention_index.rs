@@ -2,7 +2,7 @@
 //! Local IDs are meaningful only with their index in this exact sequence.
 //! No selected bodies, inferred targets or caller requests live here.
 
-use super::{List, Map, Maybe, Text, TypeId, VbcModule};
+use super::{List, Map, Maybe, SymbolGraph, Text, TypeId, VbcModule};
 use std::{borrow::Cow, cell::OnceCell};
 use verum_common::qualified_name::qualify_module_name;
 use verum_vbc::{module::FunctionDescriptor, types::TypeDescriptor};
@@ -63,6 +63,9 @@ pub(super) struct RetentionIndex<'m> {
     // Only synthesized rooted spellings require owned storage.
     declarations: Map<Cow<'m, str>, Location>,
     alias_rows: List<(&'m str, &'m str)>,
+    pub pending_aliases: Map<&'m str, Maybe<&'m str>>,
+    suffixes: Map<&'m str, Location>,
+    graph: Maybe<&'m SymbolGraph>,
     aliases: Map<&'m str, Location>,
 }
 
@@ -75,10 +78,23 @@ impl<'m> RetentionIndex<'m> {
         }
     }
 
+    pub fn with_graph(primary: usize, graph: &'m SymbolGraph) -> Self {
+        Self {
+            graph: Some(graph),
+            ..Self::new(primary)
+        }
+    }
+
     pub fn lookup(&self, name: &str) -> Maybe<&Location> {
         self.declarations
             .get_borrowed(name)
             .or_else(|| self.aliases.get_borrowed(name))
+            .or_else(|| {
+                // A relative spelling is useful only if no exact owner exists.
+                // Even an undecoded alias must outrank an unrelated suffix.
+                let suffix = self.suffixes.get_borrowed(name)?;
+                (!self.graph.is_some_and(|g| g.has_symbol(name))).then_some(suffix)
+            })
     }
 
     /// Append complete waves in decode order. A newly available declaration
@@ -104,6 +120,24 @@ impl<'m> RetentionIndex<'m> {
             });
             if before == pending.len() {
                 break;
+            }
+        }
+        // Only qualified edges can request another archive owner. A later
+        // wave may turn an alias into an exact declaration, so never append
+        // to stale unresolved rows.
+        self.pending_aliases.clear();
+        for (alias, target) in pending {
+            if alias.contains('.') && target.contains('.') {
+                // A conflicting key has no unique owner, even if a real
+                // function with this spelling happens to call one target.
+                self.pending_aliases
+                    .entry(alias)
+                    .and_modify(|prior| {
+                        if *prior != Some(target) {
+                            *prior = None;
+                        }
+                    })
+                    .or_insert(Some(target));
             }
         }
     }
@@ -155,8 +189,8 @@ impl<'m> RetentionIndex<'m> {
             entry.type_by_id.insert(ty.id.0, ty);
         }
 
-        // Keep the original spelling tiers and first-wins priority: raw,
-        // promoted and Type.method keys, then declaring-owner spellings.
+        // Keep first-wins priority within each tier. Synthesized Type.method
+        // keys must never occupy an exact declaration's slot.
         for (&id, &raw) in &entry.fn_name_by_id {
             let loc = (idx, id);
             self.declarations.entry(Cow::Borrowed(raw)).or_insert(loc);
@@ -169,9 +203,7 @@ impl<'m> RetentionIndex<'m> {
             if let Some((suffix, _)) = method_keys(raw)
                 && suffix.len() < raw.len()
             {
-                self.declarations
-                    .entry(Cow::Borrowed(suffix))
-                    .or_insert(loc);
+                self.suffixes.entry(suffix).or_insert(loc);
             }
         }
         for f in &module.functions {

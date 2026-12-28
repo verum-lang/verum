@@ -3685,7 +3685,7 @@ impl<'a> ArchiveCtxCache<'a> {
         storage.resize_with(archive.index.len() - primary, || None);
         let mut slots = storage.iter_mut();
         let mut wave = first_wave;
-        let mut index = RetentionIndex::new(primary);
+        let mut index = RetentionIndex::with_graph(primary, graph);
         let mut bodies = Bodies::new((archive.header.version_major, archive.header.version_minor));
         let dependency_only = HashSet::new();
         let keep_by_entry = loop {
@@ -3725,6 +3725,7 @@ impl<'a> ArchiveCtxCache<'a> {
                     &mut bodies,
                 )
             })?;
+            owners.follow_pending_aliases(graph, &index);
             let needed = owners.entries(graph);
             let extra: List<_> = archive.index.iter().enumerate()
                 .filter(|(index, entry)| needed.contains(&(*index as u32))
@@ -4369,6 +4370,28 @@ impl RequiredArchiveOwners {
     fn require_call(&mut self, name: &str) {
         if name.contains('.') {
             self.calls.insert(Text::from(name));
+        }
+    }
+
+    /// A late call may select an alias owner whose re-export still points
+    /// outside the decoded wave. Follow only unresolved mount rows confirmed
+    /// by the graph's exact edge. A single-callee function is not an alias.
+    /// The requested names double as the visited set for cycles and fan-in.
+    fn follow_pending_aliases(&mut self, graph: &SymbolGraph, index: &RetentionIndex<'_>) {
+        if self.calls.is_empty() || index.pending_aliases.is_empty() {
+            return;
+        }
+        let mut pending: List<_> = self.calls.iter().cloned().collect();
+        while let Some(name) = pending.pop() {
+            let Some(&Some(target)) = index.pending_aliases.get_borrowed(name.as_str()) else {
+                continue;
+            };
+            if let Some(id) = graph.baked.function_index(name.as_str())
+                && graph.baked.callees(id).eq([target])
+                && self.calls.insert(Text::from(target))
+            {
+                pending.push(Text::from(target));
+            }
         }
     }
 
