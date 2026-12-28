@@ -789,6 +789,7 @@ impl ArrayStorage {
         };
         let mut needed_immutable_slices = Set::new();
         let mut needed_mutable_slices = Set::new();
+        let mut moved_reads = Set::new();
         for (pc, op) in body.iter().enumerate() {
             if !flow.reachable.get(pc).copied().unwrap_or(false) {
                 continue;
@@ -816,12 +817,22 @@ impl ArrayStorage {
                 needed_immutable_slices.insert(reg);
             } else if is_mutable_slice(reg) {
                 needed_mutable_slices.insert(reg);
+            } else if body.len() <= 4096 && matches!(op, Instruction::GetE { .. }) {
+                moved_reads.insert(pc);
             } else {
                 return;
             }
             if needed_immutable_slices.len() + needed_mutable_slices.len() > 64 {
                 return;
             }
+        }
+        if !moved_reads.is_empty()
+            && !matches!(
+                flow.independent_slice_moves(body, &moved_reads, parameters.len(), is_immutable_slice),
+                Ok(true)
+            )
+        {
+            return;
         }
         if !needed_mutable_slices.is_empty()
             && !body.iter().all(|op| match op {

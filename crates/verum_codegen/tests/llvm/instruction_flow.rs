@@ -3770,3 +3770,140 @@ fn unresolved_method_witness_stops_only_the_mandatory_call_fallthrough() {
         body[3].clone()
     ]));
 }
+
+#[test]
+fn immutable_slice_moves_keep_their_abi_only_when_all_origins_agree() {
+    use crate::llvm::array_storage::ArrayStorage;
+    use verum_vbc::{
+        instruction::{MemSubOpcode, RegRange},
+        module::ParamDescriptor,
+        types::{CbgrTier, Mutability, TypeId, TypeRef},
+    };
+    let byte = TypeRef::Concrete(TypeId::U8);
+    let slice = TypeRef::Slice(Box::new(byte.clone()));
+    let inspect = |ops: &[I], ty: TypeRef| {
+        let params = [
+            ParamDescriptor {
+                type_ref: ty,
+                ..Default::default()
+            },
+            ParamDescriptor {
+                type_ref: slice.clone(),
+                ..Default::default()
+            },
+            ParamDescriptor {
+                type_ref: TypeRef::Concrete(TypeId::BOOL),
+                ..Default::default()
+            },
+        ];
+        let cfg = flow(ops).unwrap();
+        let mut storage = ArrayStorage::for_body(ops, &params);
+        let (mut inputs, _) = cfg.packed_projections(ops, &Default::default()).unwrap();
+        storage
+            .classify_inputs(&cfg, ops, &params, &mut inputs, &[], |_, _| None)
+            .unwrap();
+        storage.discharge_proved_generic_accesses(&cfg, ops, &params, &inputs);
+        storage.preflight_allocations(&cfg, ops)
+    };
+    let get = |arr| I::GetE {
+        dst: Reg(7),
+        arr,
+        idx: Reg(4),
+    };
+    let direct = [
+        I::LoadI {
+            dst: Reg(3),
+            value: 4,
+        },
+        I::LoadI {
+            dst: Reg(4),
+            value: 0,
+        },
+        I::MemExtended {
+            sub_op: MemSubOpcode::NewByteArray.to_byte(),
+            operands: vec![5, 3, 4],
+        },
+        I::Nop,
+        I::JmpIf {
+            cond: Reg(2),
+            offset: 2,
+        },
+        I::Nop,
+        get(Reg(0)),
+        I::DropTyped {
+            src: Reg(5),
+            type_ref: TypeRef::Array {
+                element: Box::new(byte),
+                length: 4,
+            },
+        },
+        I::Ret { value: Reg(7) },
+    ];
+    inspect(&direct, slice.clone()).expect("direct immutable slice");
+    let mut moved = direct.clone();
+    moved[3] = I::Mov {
+        dst: Reg(6),
+        src: Reg(0),
+    };
+    moved[6] = get(Reg(6));
+    inspect(&moved, slice.clone()).expect("same immutable slice after a dominating move");
+    let shared = TypeRef::reference(slice.clone(), Mutability::Immutable, CbgrTier::Tier0);
+    inspect(&moved, shared).expect("immutable slice reference");
+    let exclusive = TypeRef::reference(slice.clone(), Mutability::Mutable, CbgrTier::Tier0);
+    assert_eq!(inspect(&moved, exclusive).unwrap_err().0, 2);
+    let mut chained = moved.clone();
+    chained[4] = I::Mov { dst: Reg(8), src: Reg(6) };
+    chained[5] = I::Jmp { offset: 1 };
+    chained[6] = get(Reg(8));
+    inspect(&chained, slice.clone()).expect("both moves dominate the read");
+    chained[5] = I::Ref { dst: Reg(9), src: Reg(6) };
+    assert_eq!(inspect(&chained, slice.clone()).unwrap_err().0, 2);
+    for change in [
+        I::Mov {
+            dst: Reg(6),
+            src: Reg(5),
+        },
+        I::Mov {
+            dst: Reg(6),
+            src: Reg(1),
+        },
+        I::Mov {
+            dst: Reg(0),
+            src: Reg(5),
+        },
+        I::Ref {
+            dst: Reg(8),
+            src: Reg(6),
+        },
+        I::DropRef { src: Reg(0) },
+        I::DropTyped { src: Reg(8), type_ref: TypeRef::Concrete(TypeId(222)) },
+        I::CloneTyped { dst: Reg(9), src: Reg(8), type_ref: TypeRef::Concrete(TypeId(222)) },
+        I::Call {
+            dst: Reg(8),
+            func_id: 0,
+            args: RegRange::new(Reg(6), 1),
+        },
+        I::SetE {
+            arr: Reg(6),
+            idx: Reg(4),
+            value: Reg(3),
+        },
+    ] {
+        let mut altered = moved.clone();
+        altered[5] = change;
+        assert_eq!(
+            inspect(&altered, slice.clone()).unwrap_err().0,
+            2,
+            "{:?}",
+            altered[5]
+        );
+    }
+    let mut skipped = moved.clone();
+    skipped[3] = moved[4].clone();
+    skipped[4] = moved[3].clone();
+    assert_eq!(inspect(&skipped, slice.clone()).unwrap_err().0, 2);
+    let mut recovered = moved.clone();
+    recovered[4] = I::TryBegin { handler_offset: 2 };
+    recovered[5] = I::RetV;
+    assert_eq!(inspect(&recovered, slice.clone()).unwrap_err().0, 2);
+}

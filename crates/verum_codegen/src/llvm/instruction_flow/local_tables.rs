@@ -700,3 +700,112 @@ impl InstructionFlow {
         Ok((valid && !bounds.is_empty()).then_some((t.temp, bounds)))
     }
 }
+
+impl InstructionFlow {
+    /// A private move of an immutable slice keeps the parameter's existing
+    /// ABI. It never grants a packed layout, a List header or a mutable view.
+    pub(in crate::llvm) fn independent_slice_moves(
+        &self,
+        body: &[I],
+        reads: &Set<usize>,
+        parameter_count: usize,
+        immutable: impl Fn(Reg) -> bool,
+    ) -> Result<bool> {
+        if body.len() > 4096 || reads.is_empty() {
+            return Ok(false);
+        }
+        // Follow every requested read back to its unique parameter. Check
+        // *all* writes below, including those before a move or on a backedge.
+        let mut protected = Set::new();
+        let mut roots = Set::new();
+        let mut pending = verum_common::List::new();
+        for &pc in reads {
+            let Some(I::GetE { arr, .. }) = body.get(pc) else {
+                return Ok(false);
+            };
+            pending.push(*arr);
+        }
+        while let Some(reg) = pending.pop() {
+            if !protected.insert(reg) {
+                continue;
+            }
+            if protected.len() > 64 {
+                return Ok(false);
+            }
+            if usize::from(reg.0) < parameter_count {
+                if !immutable(reg) {
+                    return Ok(false);
+                }
+                roots.insert(reg);
+                continue;
+            }
+            let mut writers = body.iter().filter_map(|op| match op {
+                I::Mov { dst, src } if *dst == reg => Some(*src),
+                _ => None,
+            });
+            let Some(source) = writers.next() else {
+                return Ok(false);
+            };
+            if writers.any(|other| other != source) {
+                return Ok(false);
+            }
+            pending.push(source);
+        }
+        // No other slot can become an untracked alias. Generic element
+        // operations do not list their base among Operand escapes, so check
+        // the read explicitly and leave all writes to the rejection path.
+        if roots.is_empty()
+            || !body.iter().all(|op| match op {
+                I::Mov { dst, src } if protected.contains(dst) => {
+                    !roots.contains(dst) && protected.contains(src)
+                }
+                I::GetE { arr, idx, dst } if protected.contains(arr) => {
+                    !protected.contains(idx) && !protected.contains(dst)
+                }
+                I::TryBegin { .. } => true,
+                I::Call { .. } | I::CallG { .. } | I::CallM { .. } | I::Spawn { .. } => false,
+                // Even a disjoint operand can invoke arbitrary retain or
+                // destruction code. Admit only statically inert cleanup.
+                I::CloneTyped { .. } | I::DropRef { .. } => false,
+                I::DropTyped { type_ref, .. }
+                    if !verum_vbc::drop_plan::has_trivial_cleanup(type_ref)
+                        && !matches!(type_ref, TypeRef::Array { element, .. }
+                            if verum_vbc::drop_plan::has_trivial_cleanup(element)) => false,
+                _ => independent(op, &protected, &protected),
+            })
+        {
+            return Ok(false);
+        }
+
+        // A unique writer is insufficient: a branch could bypass that writer.
+        // Intersect initialized slots and erase them on exceptional entry.
+        let mut valid = true;
+        self.propagate(
+            body,
+            roots,
+            &Set::new(),
+            |block, live| {
+                for pc in block {
+                    match body[pc] {
+                        I::Mov { dst, src } if protected.contains(&dst) => {
+                            if !live.contains(&src) {
+                                valid = false;
+                            }
+                            live.insert(dst);
+                        }
+                        I::GetE { arr, .. } if protected.contains(&arr) => {
+                            valid &= live.contains(&arr);
+                        }
+                        _ => {}
+                    }
+                }
+            },
+            |before, after| {
+                let old = before.len();
+                before.retain(|reg| after.contains(reg));
+                old != before.len()
+            },
+        )?;
+        Ok(valid)
+    }
+}
