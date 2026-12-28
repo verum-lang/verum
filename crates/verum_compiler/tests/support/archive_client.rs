@@ -81,23 +81,35 @@ fn frozen_cache<'a>(
 }
 
 pub fn compile_from_archive(source: &str) -> verum_vbc::module::VbcModule {
+    compile_from_archive_with_seed(source, |_| {})
+}
+
+pub fn compile_from_archive_with_seed(
+    source: &str,
+    seed: impl FnOnce(&mut VbcCodegen),
+) -> verum_vbc::module::VbcModule {
     static SNAPSHOT: OnceLock<io::Result<FrozenArchive>> = OnceLock::new();
     if let Some(path) = std::env::var_os(FROZEN) {
         let cache = frozen_cache(&SNAPSHOT, Path::new(&path))
             .unwrap_or_else(|error| panic!("read frozen stdlib {path:?}: {error}"));
-        return compile_client(source, cache);
+        return compile_client(source, cache, seed);
     }
     assert!(SNAPSHOT.get().is_none(), "frozen stdlib selection removed");
     let archive = selected_archive();
-    compile_client(source, &ArchiveCtxCache::new(&archive))
+    compile_client(source, &ArchiveCtxCache::new(&archive), seed)
 }
 
-fn compile_client(source: &str, cache: &ArchiveCtxCache<'_>) -> verum_vbc::module::VbcModule {
+fn compile_client(
+    source: &str,
+    cache: &ArchiveCtxCache<'_>,
+    seed: impl FnOnce(&mut VbcCodegen),
+) -> verum_vbc::module::VbcModule {
     let app = Parser::new(source).parse_module().unwrap();
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new("app"));
     cache
         .apply_lazy_with_types(&mut codegen, &app, &[])
         .expect("valid archive");
+    seed(&mut codegen);
     codegen.collect_unit_declarations(&[&app]).unwrap();
     codegen.resolve_pending_imports();
     codegen

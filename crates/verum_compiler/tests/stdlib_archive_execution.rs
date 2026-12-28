@@ -651,6 +651,83 @@ fn execute_main(module: verum_vbc::module::VbcModule) -> i64 {
 }
 
 #[test]
+fn imported_hasher_defaults_preserve_user_dispatch_before_and_after_serialization() {
+    // T6624. Leave both write and write_int inherited. Hashing the UTF-8
+    // bytes c3 a9 00 7a e9 9b aa twice must reach the user's write_byte,
+    // including through a generic caller and a protocol-typed sink.
+    let source = r#"
+        module app;
+        mount core.base.protocols.{Hash, Hasher};
+
+        type DefaultHasher is { state: Int };
+        implement Hasher for DefaultHasher {
+            fn write_byte(&mut self, byte: Byte) {
+                self.state = (self.state * 257 + (byte as Int)) % 65521;
+            }
+            fn finish(&self) -> Int { self.state + 73 }
+        }
+
+        fn feed<T: Hash>(input: &T, sink: &mut Hasher) { input.hash(sink); }
+        fn main() -> Int {
+            let mut h = DefaultHasher { state: 17 };
+            let input: Text = "é\0z雪";
+            input.hash(&mut h);
+            let first = h.state;
+            let finished = h.finish();
+            feed(&input, &mut h);
+            if first != 27748 { return -1; }
+            if finished != 27821 { return -2; }
+            if h.state != 58782 { return -3; }
+            h.finish()
+        }
+    "#;
+    // Like CompilationPipeline::seed_codegen_sources, register executable
+    // defaults from the SDK after loading its archive and before the local
+    // declarations. A frozen run can select the matching SDK source root.
+    let companion = match std::env::var_os("VERUM_TEST_SOURCE_ROOT") {
+        Some(root) => std::fs::read_to_string(
+            std::path::PathBuf::from(root).join("base/protocols.vr"),
+        )
+        .expect("read the frozen SDK protocol source"),
+        None => verum_compiler::embedded_stdlib::get_embedded_stdlib()
+            .and_then(|sdk| sdk.get_file("base/protocols.vr"))
+            .expect("embedded SDK source or VERUM_TEST_SOURCE_ROOT")
+            .to_owned(),
+    };
+    for name in ["DefaultHasher", "ProbeHasher"] {
+        let module = archive_client::compile_from_archive_with_seed(
+            &source.replace("DefaultHasher", name),
+            |codegen| {
+                let file = codegen
+                    .selected_protocol_source_file("core.base.protocols.Hasher")
+                    .expect("selected archived protocol declaration");
+                let protocols = verum_fast_parser::FastParser::new()
+                    .parse_module_str(&companion, file)
+                    .expect("parse SDK protocol definitions");
+                codegen.collect_protocol_definitions(&protocols);
+            },
+        );
+        let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+        assert_eq!(execute_main(module), 58_855, "direct {name}");
+        let decoded = verum_vbc::deserialize::deserialize_module(&wire).unwrap();
+        assert_eq!(execute_main(decoded), 58_855, "deserialized {name}");
+    }
+
+    // A signature-only archive cannot supply an executable default. In
+    // particular, the unrelated stdlib namesake cannot fill the missing slot.
+    let module = compile_from_archive(source);
+    let main = module.find_function_by_name("app.main").unwrap();
+    let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+    vm.run_global_ctors().unwrap();
+    let error = vm.execute_function(main).expect_err("missing protocol default");
+    assert!(
+        matches!(&error, verum_vbc::interpreter::InterpreterError::InvalidBytecode { message, .. }
+            if message.contains("no implementation of declared protocol member `core.base.protocols.Hasher.write`")),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn composed_simplex_actions_execute_from_the_published_archive() {
     let source = r#"
         module app;
