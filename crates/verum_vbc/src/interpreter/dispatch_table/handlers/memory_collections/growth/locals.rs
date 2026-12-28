@@ -11,6 +11,7 @@ use verum_common::{List, Map};
 
 mod append;
 mod byte_views;
+mod detach;
 mod records;
 mod returns;
 mod terminal;
@@ -75,6 +76,7 @@ pub(in crate::interpreter) struct Locals {
     closed: Maybe<FunctionId>,
     pub(in crate::interpreter) deferred: Deferred,
     append: append::Builders,
+    detach: detach::Detach,
     views: byte_views::Views,
     records: records::Records,
     transfers: transfer::Cache,
@@ -97,6 +99,7 @@ impl Locals {
 
     pub(in crate::interpreter) fn interrupt(&mut self) {
         self.closed = None;
+        self.detach.cancel();
         self.append.clear();
         self.views.interrupt();
         self.records.interrupt();
@@ -114,6 +117,7 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn unresolved_call(&mut self, depth: usize) {
+        self.detach.cancel();
         if self.append.depth == depth {
             self.append.clear();
         }
@@ -125,6 +129,7 @@ impl Locals {
     // A zero-argument unbound CallM can still consume implicit operands.
     // Only the selected numeric branch can discharge this invocation.
     pub(in crate::interpreter) fn begin_method(&mut self, depth: usize, plain: bool) {
+        self.detach.begin(depth, plain);
         self.append.begin_method(depth, plain);
         self.views.begin_method(depth, plain);
         self.records.begin(depth, plain);
@@ -159,6 +164,7 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn end_method(&mut self) {
+        self.detach.end();
         self.append.end_method();
         self.views.end_method();
         self.end_numeric_method();
@@ -270,6 +276,7 @@ impl Locals {
     pub(in crate::interpreter) fn departing(&self, depth: usize) -> bool {
         depth != 0
             && (self.depth == depth
+                || self.detach.departing(depth)
                 || self.append.depth == depth
                 || self.views.departing(depth)
                 || self.borrow_depth == depth
@@ -360,7 +367,11 @@ impl Locals {
         if state.transient.local_lists.views.departing(depth) {
             byte_views::Views::finish(state, result);
         }
+        if state.transient.local_lists.detach.departing(depth) {
+            state.transient.local_lists.detach.cancel();
+        }
         if state.transient.local_lists.append.depth == depth {
+            Self::return_builder(state, result);
             state.transient.local_lists.append.clear();
         }
         state.transient.local_lists.records.depart(depth);

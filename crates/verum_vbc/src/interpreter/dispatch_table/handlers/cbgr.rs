@@ -1512,6 +1512,7 @@ fn apply_typed_drop(
     validate_typed_drop(state, value, plan)?;
     if matches!(plan, crate::drop_plan::DropPlan::Glue { .. }) {
         super::memory_collections::Locals::before_glue(state, src, value, ty, plan);
+        super::memory_collections::Locals::arm_detach(state, src, value, plan);
     }
     // Consume the owner before a destructor can reenter the interpreter.
     retire_typed_slot(state, src);
@@ -2021,7 +2022,10 @@ fn execute_drop_plan(
             );
             // The method borrows self. The owning drop retires its outer storage
             // after the call, including when the destructor raises an exception.
+            let detached = matches!(&result, Ok(super::super::SyncFrameOutcome::Returned(_)))
+                && super::memory_collections::Locals::detached_header(state, value);
             release_drop_owner(state, value, generation)?;
+            super::memory_collections::Locals::complete_detach(state, value, detached);
             match result {
                 Ok(super::super::SyncFrameOutcome::Returned(_)) => {}
                 Ok(super::super::SyncFrameOutcome::Thrown(thrown)) => {

@@ -744,6 +744,9 @@ pub(in super::super) fn handle_call_method(
     // On a miss, require the actual selection to discharge the array guard.
     let plain = site.is_some() && state.pending_deref_receiver.is_none()
         && state.pending_call_witness.is_none();
+    if state.pending_deref_receiver.is_some() {
+        state.transient.local_lists.cancel_detach();
+    }
     state.transient.local_lists.begin_method(state.call_stack.depth(), plain);
     let result = read_method_call(state, None, None, site);
     state.transient.local_lists.end_method();
@@ -954,6 +957,9 @@ fn enter_method_frame(
     witnesses: Option<WitnessTable>,
 ) -> InterpreterResult<DispatchResult> {
     let takes_self = shape.takes_receiver();
+    super::memory_collections::Locals::selected_detach(
+        state, target, receiver_reg, receiver, args, shape == Receiver::Mutable,
+    );
     let self_value = match shape {
         Receiver::Shared | Receiver::Mutable =>
             borrow_method_receiver(state, receiver, receiver_reg, shape == Receiver::Mutable)?,

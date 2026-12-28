@@ -254,14 +254,14 @@ impl Sites {
     pub(super) fn enter(&mut self, depth: usize, module: &Arc<VbcModule>) -> bool {
         let saved = self.active;
         self.cancel();
-        self.local_lists.interrupt();
+        self.local_lists.boundary(Some(depth));
         self.active = depth == 0 && !saved && self.module.as_ptr() == Arc::as_ptr(module);
         saved
     }
 
     pub(super) fn leave(&mut self, saved: bool) {
         self.cancel();
-        self.local_lists.interrupt();
+        self.local_lists.boundary(None);
         self.active = saved;
     }
 

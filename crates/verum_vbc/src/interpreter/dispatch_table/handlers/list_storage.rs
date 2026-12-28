@@ -896,8 +896,14 @@ pub(super) fn resize(state: &mut InterpreterState) -> InterpreterResult<Dispatch
     if bridge && !managed {
         super::ffi_extended::cbgr_user_deallocate(state, storage.data as i64);
     }
+    super::memory_collections::Locals::detaching(
+        state, value, storage.data, storage.capacity,
+        managed && !bridge && capacity == 0 && storage.width == size_of::<Value>(),
+    );
     state.heap.revoke_projections(owner as usize);
-    // Managed old backing remains owned by the GC. No field changed before
+    // The owner is now committed to the new storage. The outstanding
+    // grant can only retire its old allocation after successful Glue.
+    // No field changed before
     // the allocation and initialized-prefix copy succeeded.
     unsafe {
         fields.add(2).write_unaligned(pointer);

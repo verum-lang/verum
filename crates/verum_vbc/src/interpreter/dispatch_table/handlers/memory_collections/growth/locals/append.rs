@@ -99,6 +99,13 @@ impl Builders {
 }
 
 impl Locals {
+    pub(super) fn return_builder(state: &mut InterpreterState, result: Value) -> Maybe<()> {
+        let ledger = &state.transient.local_lists.append;
+        ledger.returning(state, result)?;
+        let b = state.transient.local_lists.append.active.take()?;
+        Self::receive_builder(state, result, b.owner, b.buffer, b.count, b.capacity)
+    }
+
     pub(in crate::interpreter) fn builder(
         state: &mut InterpreterState,
         root: Reg,
