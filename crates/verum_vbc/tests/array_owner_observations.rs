@@ -1160,6 +1160,13 @@ enum ReturnedArray {
     ScalarCleanup,
     Destructor,
     HandlerDestructor,
+    FinalDrop,
+    GuardedDrop,
+    ExceptionalRead,
+    LeakedResult,
+    SlotInReceiver,
+    OtherLoanInReceiver,
+    ScalarResult,
     Neighbor(&'static [u8]),
     ProducerAlias,
     PriorAddress,
@@ -1173,19 +1180,76 @@ enum ReturnedArray {
     LaterRead,
 }
 
+const OWNED: TypeId = TypeId(TypeId::FIRST_USER);
+
+fn declare_drop(module: &mut VbcModule, scalar: bool) {
+    use verum_vbc::types::{FieldDescriptor, TypeDescriptor, TypeKind};
+    let name = module.intern_string("Owner");
+    let mut owner = TypeDescriptor {
+        id: OWNED,
+        name,
+        kind: TypeKind::Record,
+        drop_fn: Some(2),
+        ..Default::default()
+    };
+    let alias = if scalar {
+        TypeRef::Concrete(TypeId::INT)
+    } else {
+        TypeRef::reference(array_type(), Mutability::Immutable, CbgrTier::Tier0)
+    };
+    owner.fields.push(FieldDescriptor {
+        name: module.intern_string("saved"),
+        type_ref: alias.clone(),
+        declaration_type: Some(alias),
+        ..Default::default()
+    });
+    module.types.push(owner);
+    module.header.type_table_count = 1;
+    let mut dropper = FunctionDescriptor::new(module.intern_string("Owner.drop"));
+    dropper.id = FunctionId(2);
+    dropper.register_count = 1;
+    let receiver = TypeRef::reference(
+        TypeRef::Concrete(OWNED),
+        Mutability::Mutable,
+        CbgrTier::Tier0,
+    );
+    dropper.params.push(ParamDescriptor {
+        type_ref: receiver.clone(),
+        ..Default::default()
+    });
+    dropper.semantic_params = Some(List::from_single(Some(receiver)));
+    dropper.bytecode_offset = module.bytecode.len() as u32;
+    dropper.bytecode_length =
+        encode_instructions_with_fixup(&[I::RetV], &mut module.bytecode) as u32;
+    module.add_function(dropper);
+}
+
 fn returned_loop(case: ReturnedArray) -> [Interpreter; 3] {
     let mut module = VbcModule::new("returned".into());
     let mut caller = FunctionDescriptor::new(module.intern_string("read_arrays"));
     caller.id = ID;
-    let destructor = matches!(
+    let terminal = matches!(
         case,
-        ReturnedArray::Destructor | ReturnedArray::HandlerDestructor
+        ReturnedArray::FinalDrop
+            | ReturnedArray::GuardedDrop
+            | ReturnedArray::ExceptionalRead
+            | ReturnedArray::LeakedResult
+            | ReturnedArray::SlotInReceiver
+            | ReturnedArray::OtherLoanInReceiver
+            | ReturnedArray::ScalarResult
     );
+    let guarded = matches!(
+        case,
+        ReturnedArray::GuardedDrop | ReturnedArray::ExceptionalRead
+    );
+    let destructor = terminal
+        || matches!(
+            case,
+            ReturnedArray::Destructor | ReturnedArray::HandlerDestructor
+        );
     caller.register_count = if destructor { 10 } else { 9 };
-    let unit_result = matches!(
-        case,
-        ReturnedArray::Cleanup | ReturnedArray::Destructor | ReturnedArray::HandlerDestructor
-    );
+    let unit_result =
+        (destructor && case != ReturnedArray::ScalarResult) || case == ReturnedArray::Cleanup;
     caller.return_type = TypeRef::Concrete(if unit_result {
         TypeId::UNIT
     } else {
@@ -1313,11 +1377,34 @@ fn returned_loop(case: ReturnedArray) -> [Interpreter; 3] {
     if throwing {
         ops.push(I::TryEnd);
     }
-    const OWNED: TypeId = TypeId(TypeId::FIRST_USER);
     let callback = || I::DropTyped {
         src: Reg(4),
         type_ref: TypeRef::Concrete(OWNED),
     };
+    if terminal {
+        ops.push(
+            if matches!(
+                case,
+                ReturnedArray::SlotInReceiver | ReturnedArray::OtherLoanInReceiver
+            ) {
+                // A reference to an unrelated slot leaves the result proof
+                // intact but invalidates the numeric receiver at this call.
+                I::RefLocal {
+                    dst: Reg(9),
+                    src: if case == ReturnedArray::SlotInReceiver {
+                        ARRAY
+                    } else {
+                        Reg(5)
+                    },
+                }
+            } else {
+                I::LoadI {
+                    dst: Reg(9),
+                    value: 42,
+                }
+            },
+        );
+    }
     if destructor {
         // Store the incoming slot reference inside a record. By the time
         // cleanup runs a scan of the registers cannot discover that alias.
@@ -1355,8 +1442,20 @@ fn returned_loop(case: ReturnedArray) -> [Interpreter; 3] {
             },
         ]);
     }
-    if case == ReturnedArray::Destructor {
+    if case == ReturnedArray::LeakedResult {
+        ops.push(I::Mov {
+            dst: Reg(9),
+            src: ARRAY,
+        });
+    }
+    if guarded {
+        ops.push(I::TryBegin { handler_offset: 4 });
+    }
+    if terminal || case == ReturnedArray::Destructor {
         ops.push(callback());
+    }
+    if guarded {
+        ops.push(I::TryEnd);
     }
     if case == ReturnedArray::HandlerDestructor {
         ops.push(I::TryEnd);
@@ -1364,7 +1463,20 @@ fn returned_loop(case: ReturnedArray) -> [Interpreter; 3] {
     ops.push(I::Ret {
         value: if unit_result { Reg(7) } else { Reg(3) },
     });
-    if case == ReturnedArray::HandlerDestructor {
+    if case == ReturnedArray::ExceptionalRead {
+        // Even though this callback returns, an exception target could
+        // independently inspect the original array after the terminal drop.
+        ops.extend([
+            I::GetException { dst: Reg(8) },
+            I::GetF {
+                dst: Reg(9),
+                obj: ARRAY,
+                field_idx: 2,
+            },
+            callback(),
+            I::Throw { error: Reg(8) },
+        ]);
+    } else if guarded || case == ReturnedArray::HandlerDestructor {
         ops.extend([callback(), I::RethrowException]);
     }
     if throwing {
@@ -1456,41 +1568,7 @@ fn returned_loop(case: ReturnedArray) -> [Interpreter; 3] {
     producer.bytecode_length = module.bytecode.len() as u32 - producer.bytecode_offset;
     module.add_function(producer);
     if destructor {
-        use verum_vbc::types::{FieldDescriptor, TypeDescriptor, TypeKind};
-        let name = module.intern_string("Owner");
-        let mut owner = TypeDescriptor {
-            id: OWNED,
-            name,
-            kind: TypeKind::Record,
-            drop_fn: Some(2),
-            ..Default::default()
-        };
-        let alias = TypeRef::reference(array_type(), Mutability::Immutable, CbgrTier::Tier0);
-        owner.fields.push(FieldDescriptor {
-            name: module.intern_string("saved"),
-            type_ref: alias.clone(),
-            declaration_type: Some(alias),
-            ..Default::default()
-        });
-        module.types.push(owner);
-        module.header.type_table_count = 1;
-        let mut dropper = FunctionDescriptor::new(module.intern_string("Owner.drop"));
-        dropper.id = FunctionId(2);
-        dropper.register_count = 1;
-        let receiver = TypeRef::reference(
-            TypeRef::Concrete(OWNED),
-            Mutability::Mutable,
-            CbgrTier::Tier0,
-        );
-        dropper.params.push(ParamDescriptor {
-            type_ref: receiver.clone(),
-            ..Default::default()
-        });
-        dropper.semantic_params = Some(List::from_single(Some(receiver)));
-        dropper.bytecode_offset = module.bytecode.len() as u32;
-        dropper.bytecode_length =
-            encode_instructions_with_fixup(&[I::RetV], &mut module.bytecode) as u32;
-        module.add_function(dropper);
+        declare_drop(&mut module, terminal);
     }
     module_machines(module)
 }
@@ -1905,6 +1983,7 @@ fn a_terminal_cleanup_needs_a_fresh_unit_result_no_user_drop_and_remaining_fuel(
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum BorrowUse {
     Read,
+    FinalDrop,
     ScopeExit,
     Rebind,
     OpaqueAfterScope,
@@ -1923,7 +2002,11 @@ fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
     let mut module = VbcModule::new("loans".into());
     let mut owner = FunctionDescriptor::new(module.intern_string("fill"));
     owner.id = ID;
-    owner.return_type = TypeRef::Concrete(TypeId::INT);
+    owner.return_type = TypeRef::Concrete(if usage == BorrowUse::FinalDrop {
+        TypeId::UNIT
+    } else {
+        TypeId::INT
+    });
     owner.register_count = 12;
     let mut ops = List::from(vec![
         I::LoadI {
@@ -2105,13 +2188,38 @@ fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
             cond: Reg(4),
             offset: start as i32 - ops.len() as i32,
         });
-        ops.push(I::Ret {
-            value: if usage == BorrowUse::LaterAddress {
-                Reg(10)
-            } else {
-                Reg(6)
-            },
-        });
+        if usage == BorrowUse::FinalDrop {
+            let drop = || I::DropTyped {
+                src: Reg(4),
+                type_ref: TypeRef::Concrete(OWNED),
+            };
+            ops.extend([
+                I::New {
+                    dst: Reg(4),
+                    type_id: OWNED.0,
+                    field_count: 1,
+                },
+                I::SetF {
+                    obj: Reg(4),
+                    field_idx: 0,
+                    value: Reg(8),
+                },
+                I::TryBegin { handler_offset: 4 },
+                drop(),
+                I::TryEnd,
+                I::RetV,
+                drop(),
+                I::RethrowException,
+            ]);
+        } else {
+            ops.push(I::Ret {
+                value: if usage == BorrowUse::LaterAddress {
+                    Reg(10)
+                } else {
+                    Reg(6)
+                },
+            });
+        }
     }
     owner.bytecode_length = encode_instructions_with_fixup(&ops, &mut module.bytecode) as u32;
     module.add_function(owner);
@@ -2168,6 +2276,9 @@ fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
     encode_instructions_with_fixup(&read, &mut module.bytecode);
     reader.bytecode_length = module.bytecode.len() as u32 - reader.bytecode_offset;
     module.add_function(reader);
+    if usage == BorrowUse::FinalDrop {
+        declare_drop(&mut module, true);
+    }
     module_machines(module)
 }
 
@@ -2525,7 +2636,8 @@ fn returning_an_incoming_slot_reference_keeps_the_stabilized_owner_alive() {
         let slot = base + u32::from(ARRAY.0);
         let (generation, _) = vm.state.registers.get_generation_epoch(slot);
         // The host supplied a reference to this live slot. No Ref in the body.
-        vm.state.set_reg(Reg(6), Value::cbgr_regref(slot, generation, false));
+        vm.state
+            .set_reg(Reg(6), Value::cbgr_regref(slot, generation, false));
         let result = dispatch_loop_table(&mut vm.state).unwrap();
         assert!(result.is_thin_ref());
         let escaped = *vm.state.escape_cells.last_mut().unwrap().get_mut();
@@ -2548,7 +2660,8 @@ fn a_reused_slot_cannot_promote_a_stale_reference_to_a_live_array() {
         let (generation, _) = vm.state.registers.get_generation_epoch(slot);
         let old = generation.wrapping_sub(1);
         let cells = vm.state.escape_cells.len();
-        vm.state.set_reg(Reg(6), Value::cbgr_regref(slot, old, false));
+        vm.state
+            .set_reg(Reg(6), Value::cbgr_regref(slot, old, false));
         let err = dispatch_loop_table(&mut vm.state).unwrap_err();
         assert!(matches!(err, InterpreterError::CbgrPanic { failure, .. }
             if failure.kind == CbgrViolationKind::GenerationMismatch
@@ -2589,6 +2702,88 @@ fn interruption_after_typed_cleanup_exposes_the_still_live_temporary() {
         assert_eq!(
             vm.state.heap.stats().total_frees - before,
             if index == 0 { 0 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn terminal_glue_runs_and_only_disjoint_arrays_can_retire_before_it() {
+    use ReturnedArray::*;
+    for (case, frees) in [
+        (FinalDrop, 7),
+        (GuardedDrop, 7),
+        (ExceptionalRead, 5),
+        (LeakedResult, 1),
+        (SlotInReceiver, 1),
+        (OtherLoanInReceiver, 5),
+        (ScalarResult, 5),
+    ] {
+        let mut reference = None;
+        for (index, mut vm) in returned_loop(case).into_iter().enumerate() {
+            // Establish the direct-call witness before measuring.
+            vm.execute_function(ID).unwrap();
+            let start = vm.state.global_instruction_count;
+            let before = vm.state.heap.stats().clone();
+            let result = vm.execute_function(ID).unwrap();
+            if case == ScalarResult {
+                assert_eq!(result.try_as_i64(), Some(73));
+            } else {
+                assert!(result.is_unit());
+            }
+            let steps = vm.state.global_instruction_count - start;
+            assert_eq!(*reference.get_or_insert(steps), steps);
+            let after = vm.state.heap.stats();
+            assert_eq!(after.total_allocs - before.total_allocs, 7);
+            // The receiver always retires through its actual Drop.
+            assert_eq!(
+                after.total_frees - before.total_frees,
+                if index == 0 { 1 } else { frees },
+                "{case:?} {index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn terminal_glue_does_not_inherit_permissions_from_an_exposed_entry() {
+    for channel in 0..3 {
+        for (index, mut vm) in returned_loop(ReturnedArray::GuardedDrop)
+            .into_iter()
+            .enumerate()
+        {
+            vm.execute_function(ID).unwrap();
+            let alias = Value::cbgr_regref(ARRAY.0.into(), 1, false);
+            match channel {
+                0 => {
+                    vm.state.host_globals.insert("foreign".into(), alias);
+                }
+                1 => vm.state.context_stack.provide(19, alias, 0),
+                _ => vm.state.tls_set(1, alias).unwrap(),
+            }
+            let before = vm.state.heap.stats().total_frees;
+            assert!(vm.execute_function(ID).unwrap().is_unit());
+            assert_eq!(
+                vm.state.heap.stats().total_frees - before,
+                if index == 0 { 1 } else { 5 },
+                "{channel} {index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn terminal_glue_can_end_a_borrowed_constructor_after_its_last_iteration() {
+    for (index, mut vm) in borrowed_loop(BorrowUse::FinalDrop).into_iter().enumerate() {
+        vm.execute_function(ID).unwrap();
+        let before = vm.state.heap.stats().clone();
+        assert!(vm.execute_function(ID).unwrap().is_unit());
+        let after = vm.state.heap.stats();
+        let allocated = after.total_allocs - before.total_allocs;
+        assert_eq!(allocated, 13);
+        assert_eq!(
+            after.total_frees - before.total_frees,
+            if index == 0 { 1 } else { allocated },
+            "{index}"
         );
     }
 }

@@ -12,6 +12,7 @@ use verum_common::{List, Map};
 mod byte_views;
 mod records;
 mod returns;
+mod terminal;
 mod transfer;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,6 +71,7 @@ fn no_slot_ref(state: &InterpreterState, root: Reg) -> bool {
 
 #[derive(Default)]
 pub(in crate::interpreter) struct Locals {
+    closed: Maybe<FunctionId>,
     pub(in crate::interpreter) deferred: Deferred,
     views: byte_views::Views,
     records: records::Records,
@@ -92,6 +94,7 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn interrupt(&mut self) {
+        self.closed = None;
         self.views.interrupt();
         self.records.interrupt();
         self.returned.interrupt();
@@ -262,6 +265,10 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn after_cleanup(state: &mut InterpreterState) {
+        Self::cleanup(state, None);
+    }
+
+    fn cleanup(state: &mut InterpreterState, exit: Maybe<&terminal::Exit>) {
         let depth = state.call_stack.depth();
         let locals = &state.transient.local_lists;
         if depth == 0 || (locals.borrow_depth != depth && !locals.returned.departing(depth)) {
@@ -284,19 +291,25 @@ impl Locals {
         {
             return;
         }
-        Self::after_borrow_cleanup(state);
-        returns::Returns::after_cleanup(state, depth);
+        Self::after_borrow_cleanup(state, exit);
+        returns::Returns::after_cleanup(state, depth, exit);
     }
 
     // The binding's own drop can precede formatting, a call, or another
     // iteration. Only discharge the temporary at a proven terminal cleanup.
-    fn after_borrow_cleanup(state: &mut InterpreterState) {
+    fn after_borrow_cleanup(state: &mut InterpreterState, exit: Maybe<&terminal::Exit>) {
         let locals = &state.transient.local_lists;
         if locals.borrow_depth != 0
             && locals.borrow_depth == state.call_stack.depth()
             && let Some(borrow) = &locals.borrowed
             && borrow.local.dropped
-            && borrow.after_cleanup == Some(state.pc())
+            && match exit {
+                None => borrow.after_cleanup == Some(state.pc()),
+                Some(exit) => {
+                    let p = &borrow.local.producer;
+                    exit.permits(state, p.list, &p.owner, &p.backing, p.capacity)
+                }
+            }
             && no_slot_ref(state, borrow.local.producer.list)
         {
             Self::finish_borrow(state, Value::unit());

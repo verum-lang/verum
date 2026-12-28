@@ -218,7 +218,11 @@ impl Returns {
         self.depth == depth || self.building == depth
     }
 
-    pub(super) fn after_cleanup(state: &mut InterpreterState, depth: usize) {
+    pub(super) fn after_cleanup(
+        state: &mut InterpreterState,
+        depth: usize,
+        exit: Maybe<&super::terminal::Exit>,
+    ) {
         let active = &state.transient.local_lists.returned;
         if active.depth != depth || active.awaiting {
             return;
@@ -229,7 +233,16 @@ impl Returns {
                 break;
             }
             if ticket.dropped
-                && (ticket.after_cleanup == Some(state.pc()) || ticket.overwritten(state))
+                && match exit {
+                    None => ticket.after_cleanup == Some(state.pc()) || ticket.overwritten(state),
+                    Some(exit) => exit.permits(
+                        state,
+                        ticket.site.output,
+                        &ticket.owner,
+                        &ticket.backing,
+                        ticket.capacity,
+                    ),
+                }
                 && super::no_slot_ref(state, ticket.site.output)
                 && super::no_slot_ref(state, ticket.binding)
             {

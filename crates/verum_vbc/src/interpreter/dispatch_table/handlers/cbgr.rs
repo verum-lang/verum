@@ -1502,6 +1502,9 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
         return retire_flat_record(state, src, value, generation);
     }
     validate_typed_drop(state, value, &plan)?;
+    if matches!(plan, crate::drop_plan::DropPlan::Glue { .. }) {
+        super::memory_collections::Locals::before_glue(state, src, value, &ty, &plan);
+    }
     // Consume the owner before a destructor can reenter the interpreter.
     retire_typed_slot(state, src);
     // A destructor can catch a separate panic while this frame is retiring
