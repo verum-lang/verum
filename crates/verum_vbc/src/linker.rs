@@ -95,6 +95,8 @@ pub enum LinkError {
     },
     /// The implementation bound references strings of the wrong grammatical kind.
     InvalidImplementationBound,
+    /// The linked bytecode arena or a relative branch exceeds its wire range.
+    RelocationOverflow,
     /// The encoded branch does not name a boundary in its source body.
     InvalidControlTarget {
         /// Byte position of the instruction in its original body.
@@ -123,6 +125,7 @@ pub enum LinkError {
 impl std::fmt::Display for LinkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::RelocationOverflow => write!(f, "linked bytecode exceeds the VBC offset range"),
             Self::InvalidImplementationBound => write!(f, "invalid implementation function-bound declaration"),
             Self::ConflictingImplementation {
                 kind,
@@ -494,6 +497,15 @@ struct ArchiveWideFallback {
     legacy_function_ids: std::sync::Arc<HashMap<u32, Option<FunctionId>>>,
     fallback_types: HashMap<u32, Option<TypeId>>,
     fallback_protocols: HashMap<u32, Option<ProtocolId>>,
+}
+
+/// Reused for one input module. No references into the provider or output
+/// survive between bodies. Capacity is bounded by the largest body in that member.
+#[derive(Default)]
+struct BodyScratch {
+    instructions: verum_common::List<crate::instruction::Instruction>,
+    positions: verum_common::List<usize>,
+    layout: crate::bytecode::RelocationLayout,
 }
 
 /// Linker output assembler. See module-level docs for the API
@@ -1039,6 +1051,7 @@ impl VbcLinker {
             self.out.constants.push(mapped);
         }
 
+        let mut scratch = BodyScratch::default();
         let mut per_func_offsets: HashMap<u32, (u32, u32)> = HashMap::new();
         for (slot, src_desc) in src.functions.iter().enumerate() {
             if skipped_functions.contains(&slot) {
@@ -1056,16 +1069,15 @@ impl VbcLinker {
                 return Err(LinkError::DanglingReference { kind: "function allocation order", source_id: src_desc.id.0 });
             }
             let src_start = src_desc.bytecode_offset as usize;
-            let src_end = src_start.saturating_add(src_desc.bytecode_length as usize);
-            let region: &[u8] = if src_start < src.bytecode.len() && src_end <= src.bytecode.len() {
-                &src.bytecode[src_start..src_end]
+            let region = if src_desc.bytecode_length == 0 {
+                &[][..]
             } else {
-                &[]
+                let want = src_desc.bytecode_length as usize;
+                src.bytecode.get(src_start..).and_then(|rest| rest.get(..want))
+                    .ok_or(LinkError::TruncatedBytecode { offset: src_start, want })?
             };
-            let rewritten = self.rewrite_function_bytecode(region, remap)?;
-            let linker_offset = self.out.bytecode.len() as u32;
-            let linker_length = rewritten.len() as u32;
-            self.out.bytecode.extend_from_slice(&rewritten);
+            let (linker_offset, linker_length) =
+                self.rewrite_function_bytecode(region, remap, &mut scratch)?;
             per_func_offsets.insert(src_desc.id.0, (linker_offset, linker_length));
 
             let mut new_desc = self.remap_function_descriptor(src_desc, remap, &src.bytecode)?;
@@ -1510,7 +1522,7 @@ impl VbcLinker {
     /// Decode the function's bytecode region, rewrite every
     /// id-bearing instruction operand through `remap`, re-encode.
     ///
-    /// Returns the rewritten byte buffer. The output length may differ
+    /// Append directly and return the new range. The output length may differ
     /// from the input — VBC encodes IDs as varints, so a 1-byte
     /// source ID can grow to 2-3 bytes after remap (and vice versa).
     /// Caller must update `FunctionDescriptor.bytecode_offset` /
@@ -1518,17 +1530,19 @@ impl VbcLinker {
     ///
     /// Function, type, constant, string and FFI operands use separate local namespaces.
     fn rewrite_function_bytecode(
-        &self,
+        &mut self,
         src_bytes: &[u8],
         remap: &RemapTable,
-    ) -> Result<Vec<u8>, LinkError> {
+        scratch: &mut BodyScratch,
+    ) -> Result<(u32, u32), LinkError> {
         // Per-instruction decode loop so that a `TruncatedBytecode`
         // reports the actual fault offset rather than the entire
         // function length.  The previous wrapper around
         // `decode_instructions` discarded the offset, making decoder
         // gaps practically untraceable through the linker boundary.
-        let mut instructions = Vec::new();
-        let mut positions = verum_common::List::new();
+        let BodyScratch { instructions, positions, layout } = scratch;
+        instructions.clear();
+        positions.clear();
         let mut offset = 0;
         while offset < src_bytes.len() {
             positions.push(offset);
@@ -1563,7 +1577,7 @@ impl VbcLinker {
             }
         }
         positions.push(offset);
-        crate::bytecode::resolve_control_targets(&mut instructions, positions.as_slice())
+        crate::bytecode::resolve_control_targets(instructions.as_mut_slice(), positions.as_slice())
             .map_err(|offset| LinkError::InvalidControlTarget { offset })?;
         for instr in instructions.iter_mut() {
             crate::bytecode_remap::rewrite_named_operands(instr, |id| {
@@ -1580,9 +1594,13 @@ impl VbcLinker {
                 return Err(LinkError::DanglingReference { kind: "function operand", source_id });
             }
         }
-        let mut out = Vec::with_capacity(src_bytes.len());
-        crate::bytecode::encode_instructions_with_fixup(&instructions, &mut out);
-        Ok(out)
+        let out = &mut self.out.bytecode;
+        let start = out.len();
+        if !layout.append(instructions.as_slice(), out) || u32::try_from(out.len()).is_err() {
+            out.truncate(start);
+            return Err(LinkError::RelocationOverflow);
+        }
+        Ok((start as u32, (out.len() - start) as u32))
     }
 }
 
@@ -1806,11 +1824,10 @@ mod tests {
         remap.function = vec![FunctionId(u32::MAX); 6];
         remap.function[5] = FunctionId(99);
 
-        let linker = VbcLinker::new("aarch64-apple-darwin");
-        let rewritten = linker
-            .rewrite_function_bytecode(&src_bytes, &remap)
+        let mut linker = VbcLinker::new("aarch64-apple-darwin");
+        linker.rewrite_function_bytecode(&src_bytes, &remap, &mut BodyScratch::default())
             .expect("rewrite");
-
+        let rewritten = linker.out.bytecode;
         let decoded = decode_instructions(&rewritten).expect("decode");
         assert_eq!(decoded.len(), 1);
         match &decoded[0] {
@@ -1835,8 +1852,10 @@ mod tests {
         remap.constant = vec![ConstId(u32::MAX); 43];
         remap.constant[42] = ConstId(7);
 
-        let linker = VbcLinker::new("aarch64-apple-darwin");
-        let rewritten = linker.rewrite_function_bytecode(&bytes, &remap).expect("rewrite");
+        let mut linker = VbcLinker::new("aarch64-apple-darwin");
+        linker.rewrite_function_bytecode(&bytes, &remap, &mut BodyScratch::default())
+            .expect("rewrite");
+        let rewritten = linker.out.bytecode;
         let decoded = decode_instructions(&rewritten).expect("decode");
         assert_eq!(decoded.len(), 1);
         match &decoded[0] {
@@ -1864,8 +1883,10 @@ mod tests {
         let mut remap = RemapTable::default();
         remap.type_.insert(200, TypeId(456));
 
-        let linker = VbcLinker::new("aarch64-apple-darwin");
-        let rewritten = linker.rewrite_function_bytecode(&bytes, &remap).expect("rewrite");
+        let mut linker = VbcLinker::new("aarch64-apple-darwin");
+        linker.rewrite_function_bytecode(&bytes, &remap, &mut BodyScratch::default())
+            .expect("rewrite");
+        let rewritten = linker.out.bytecode;
         let decoded = decode_instructions(&rewritten).expect("decode");
         assert_eq!(decoded.len(), 1);
         match &decoded[0] {

@@ -143,3 +143,60 @@ fn canonical_archive_bodies_survive_relocation() {
         archive.module_count()
     );
 }
+
+fn link_source() -> verum_vbc::VbcModule {
+    use verum_vbc::{FunctionDescriptor, VbcModule};
+    let mut m = VbcModule::new("fixture.relocation".into());
+    for (name, ops) in [
+        ("first", &[I::RetV][..]),
+        (
+            "branch",
+            &[I::Jmp { offset: 2 }, I::Ret { value: Reg(0) }, I::RetV][..],
+        ),
+        ("decl", &[][..]),
+        ("last", &[I::Jmp { offset: 1 }][..]),
+    ] {
+        let mut f = FunctionDescriptor::new(m.intern_string(name));
+        f.id = FunctionId(m.functions.len() as u32);
+        f.register_count = 1;
+        f.bytecode_offset = m.bytecode.len() as u32;
+        f.bytecode_length = encode_instructions_with_fixup(ops, &mut m.bytecode) as u32;
+        m.add_function(f);
+    }
+    m
+}
+
+#[test]
+fn linker_keeps_disjoint_ranges_across_calls_to_the_rewriter() {
+    let source = link_source();
+    let expected = source.bytecode.clone();
+    let mut linker = verum_vbc::linker::VbcLinker::new("aarch64-apple-darwin");
+    linker.add_user_module(source).unwrap();
+    let linked = linker.finalize();
+    assert_eq!(linked.bytecode, expected);
+    assert_eq!(linked.functions.len(), 4);
+    let mut cursor = 0;
+    for (f, n) in linked.functions.iter().zip([1, 3, 0, 1]) {
+        assert_eq!(f.bytecode_offset as usize, cursor);
+        cursor += f.bytecode_length as usize;
+        assert_eq!(
+            decode_relocatable(&linked.bytecode[f.bytecode_offset as usize..cursor])
+                .unwrap()
+                .len(),
+            n
+        );
+    }
+    assert_eq!(cursor, expected.len());
+}
+
+#[test]
+fn linker_rejects_a_truncated_body_instead_of_publishing_an_empty_declaration() {
+    use verum_vbc::linker::{LinkError, VbcLinker};
+    let mut source = link_source();
+    source.bytecode.pop();
+    let start = source.functions[3].bytecode_offset;
+    let mut linker = VbcLinker::new("aarch64-apple-darwin");
+    assert!(
+        matches!(linker.add_user_module(source),Err(LinkError::TruncatedBytecode{offset,..}) if offset==start as usize)
+    );
+}
