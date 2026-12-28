@@ -6,7 +6,7 @@ use crate::llvm::Result;
 use crate::llvm::array_storage::operands::{Assignment, Operands};
 use verum_common::{List, Map, Maybe, Set};
 use verum_vbc::{
-    array_storage::{ArrayResultFact, ArrayResultFacts},
+    array_storage::{ArrayResultFact, ArrayResultFacts, PackedElement},
     instruction::{CbgrSubOpcode, Instruction as I, MemSubOpcode, Reg},
 };
 
@@ -821,6 +821,18 @@ impl InstructionFlow {
                         I::ListPush { list, val }
                             if matches!(state.get(list), Some(SelectedContainer::LocalList))
                                 && scalar(state.get(val)) => {}
+                        // A repeated scalar initializer clones its element before
+                        // each push. A concrete inline number copies by identity:
+                        // it cannot release a disjoint header on the backedge.
+                        // Keep only the local header proof, with no new authority
+                        // for element access, length, or selected call results.
+                        I::CloneTyped { src, dst, type_ref }
+                            if PackedElement::for_element(type_ref).is_some()
+                                && !state.contains_key(src)
+                                && !state.contains_key(dst) =>
+                        {
+                            state.retain(|_, fact| matches!(fact, SelectedContainer::LocalList));
+                        }
                         I::MemExtended { sub_op, .. }
                             if *sub_op == MemSubOpcode::NewByteList.to_byte() =>
                         {

@@ -107,6 +107,52 @@ fn generic_container(instruction: &Instruction) -> Maybe<Reg> {
     }
 }
 
+/// A parameter can block admission because of an unrelated, unproved
+/// local access. These are decoded ordinals, never active execution PCs.
+/// Keep this temporary witness off the persistent FunctionContext.
+#[derive(Default)]
+pub(super) struct AccessReport {
+    blocked: Maybe<usize>,
+    deferred: Maybe<usize>,
+}
+
+impl AccessReport {
+    pub(super) fn describe(self, body: &[Instruction], inputs: &ContainerInputs) -> verum_common::Text {
+        let site = |pc: usize| {
+            let Some((op, register)) = body.get(pc)
+                .and_then(|op| generic_container(op).map(|reg| (op, reg)))
+            else {
+                return format!("missing container at VBC ordinal {pc}");
+            };
+            let name = match op {
+                Instruction::GetE { .. } => "GetE",
+                Instruction::SetE { .. } => "SetE",
+                Instruction::Len { .. } => "Len",
+                _ => "Text extent",
+            };
+            let mut result = format!("{name} r{} at VBC ordinal {pc}", register.0);
+            match inputs.get(&pc) {
+                Some((actual, _)) if *actual != register => {
+                    result.push_str(&format!(" (input refers to r{})", actual.0));
+                }
+                Some((_, None)) => result.push_str(" (unknown layout)"),
+                _ => {}
+            }
+            result
+        };
+        match (self.blocked, self.deferred) {
+            (Some(pc), Some(read)) => format!(
+                ", unproved operand {}, first deferred read {}", site(pc), site(read)
+            ).into(),
+            (Some(pc), None) => format!(", unproved operand {}", site(pc)).into(),
+            (None, Some(read)) => format!(
+                ", slice-move proof failed for reads starting with {}", site(read)
+            ).into(),
+            (None, None) => verum_common::Text::new(),
+        }
+    }
+}
+
 /// An independent slice argument already has the native slice ABI. It cannot
 /// denote a local fixed-array allocation when no path can rebind or address
 /// its parameter slot. Check the entire body, including backedges.
@@ -757,9 +803,10 @@ impl ArrayStorage {
         body: &[Instruction],
         parameters: &[verum_vbc::module::ParamDescriptor],
         inputs: &ContainerInputs,
-    ) {
+    ) -> AccessReport {
+        let mut report = AccessReport::default();
         if !self.has_generic_access || self.straight_line {
-            return;
+            return report;
         }
         let is_immutable_slice = |reg: Reg| {
             let Some(param) = parameters.get(usize::from(reg.0)) else {
@@ -819,12 +866,14 @@ impl ArrayStorage {
             } else if is_mutable_slice(reg) {
                 needed_mutable_slices.insert(reg);
             } else if body.len() <= 4096 && matches!(op, Instruction::GetE { .. }) {
+                report.deferred.get_or_insert(pc);
                 moved_reads.insert(pc);
             } else {
-                return;
+                report.blocked = Some(pc);
+                return report;
             }
             if needed_immutable_slices.len() + needed_mutable_slices.len() > 64 {
-                return;
+                return AccessReport::default();
             }
         }
         if !moved_reads.is_empty()
@@ -833,8 +882,9 @@ impl ArrayStorage {
                 Ok(true)
             )
         {
-            return;
+            return report;
         }
+        report.deferred = None;
         if !needed_mutable_slices.is_empty()
             && !body.iter().all(|op| match op {
                 Instruction::TryBegin { .. }
@@ -844,7 +894,7 @@ impl ArrayStorage {
                     .is_some_and(|roles| roles.preserves_slice_parameters(&needed_mutable_slices)),
             })
         {
-            return;
+            return report;
         }
         if !needed_immutable_slices.is_empty() {
             let stable = body.iter().all(|op| match op {
@@ -907,10 +957,11 @@ impl ArrayStorage {
                 }
             });
             if !stable {
-                return;
+                return report;
             }
         }
         self.has_generic_access = false;
+        report
     }
 
     #[cfg(test)]
@@ -918,31 +969,36 @@ impl ArrayStorage {
         &self,
         parameters: &[verum_vbc::module::ParamDescriptor],
     ) -> Result<()> {
-        self.check_parameters_in(None, parameters)
+        self.check_parameters_in(None, parameters, verum_common::Text::new)
     }
 
     pub(super) fn check_parameters_in(
         &self,
         module: Option<&VbcModule>,
         parameters: &[verum_vbc::module::ParamDescriptor],
+        detail: impl FnOnce() -> verum_common::Text,
     ) -> Result<()> {
-        let has_unproved_array = parameters.iter().enumerate().any(|(index, parameter)| {
+        if !self.has_generic_access {
+            return Ok(());
+        }
+        for (index, parameter) in parameters.iter().enumerate() {
             if self.byte_reads.contains_key(&Reg(index as u16)) {
-                return false;
+                continue;
             }
             let mut ty = &parameter.type_ref;
             while let TypeRef::Reference { inner, .. } = ty {
                 ty = inner;
             }
-            matches!(
-                normalize_byte_array(module, ty).as_ref(),
-                TypeRef::Array { .. }
-            )
-        });
-        if self.has_generic_access && has_unproved_array {
-            return Err(LlvmLoweringError::UnprovenArrayStorage(
-                "fixed-array parameter needs a selected argument storage contract".into(),
-            ));
+            if let TypeRef::Array { element, length } = normalize_byte_array(module, ty).as_ref() {
+                let element = match element.as_ref() {
+                    TypeRef::Concrete(id) => format!(", element type #{}", id.0),
+                    _ => Default::default(),
+                };
+                return Err(LlvmLoweringError::UnprovenArrayStorage(format!(
+                    "fixed-array parameter needs a selected argument storage contract (r{index}{element}, length {length}){}",
+                    detail()
+                ).into()));
+            }
         }
         Ok(())
     }

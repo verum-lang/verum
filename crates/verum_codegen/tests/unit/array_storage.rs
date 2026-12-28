@@ -606,6 +606,137 @@ fn local_list_lengths_need_a_live_producer_on_every_edge() {
 }
 
 #[test]
+fn scalar_initializer_preserves_only_disjoint_local_list_headers() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::{
+        Instruction as I, TypeId, bytecode,
+        instruction::{CompareOp, UnaryIntOp},
+        module::Constant,
+    };
+    let mut module = VbcModule::new("scalar_initializer".into());
+    module.constants.push(Constant::Float(-0.0));
+    let clone = |dst, src, id| I::CloneTyped {
+        dst: Reg(dst), src: Reg(src), type_ref: TypeRef::Concrete(id),
+    };
+    let body = [
+        I::LoadI { dst: Reg(1), value: 5 },
+        I::NewList { dst: Reg(2), capacity_hint: 0 },
+        I::LoadK { dst: Reg(3), const_id: 0 },
+        I::Mov { dst: Reg(4), src: Reg(3) },
+        I::LoadI { dst: Reg(3), value: 0 },
+        I::CmpI { op: CompareOp::Lt, dst: Reg(5), a: Reg(3), b: Reg(1) },
+        I::JmpNot { cond: Reg(5), offset: 5 },
+        clone(5, 4, TypeId::FLOAT),
+        I::ListPush { list: Reg(2), val: Reg(5) },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(3), src: Reg(3) },
+        I::Jmp { offset: -5 },
+        I::DropTyped { src: Reg(4), type_ref: TypeRef::Concrete(TypeId::FLOAT) },
+        I::Mov { dst: Reg(6), src: Reg(2) },
+        I::Len { dst: Reg(7), arr: Reg(6), type_hint: 1 },
+        I::RetV,
+    ];
+    let check = |ops: &[I], accepted| {
+        let mut wire = Default::default();
+        bytecode::encode_instructions_with_fixup(ops, &mut wire);
+        let decoded = bytecode::decode_relocatable(&wire).unwrap();
+        for ops in [ops, decoded.as_slice()] {
+            let flow = InstructionFlow::build(&module, ops).unwrap();
+            let inputs = flow.selected_container_inputs(ops, |_, _| None).unwrap().inputs;
+            if accepted {
+                assert_eq!(inputs.unwrap().get(&13), Some(&(Reg(6), Some(ArrayResultFact::List))));
+            } else {
+                assert!(inputs.is_none(), "{ops:?}");
+            }
+        }
+    };
+    check(&body, true);
+    // The empty-loop exit has a live header. Any incompatible backedge
+    // must invalidate it, including a clone of the header itself.
+    for invalid in [
+        clone(2, 4, TypeId::FLOAT),
+        clone(5, 2, TypeId::FLOAT),
+        clone(5, 4, TypeId::TEXT),
+        clone(5, 4, TypeId(TypeId::FIRST_USER + 1)),
+        I::RefMut { dst: Reg(5), src: Reg(2) },
+        I::LoadUnit { dst: Reg(2) },
+    ] {
+        let mut altered = body.clone();
+        altered[7] = invalid;
+        check(&altered, false);
+    }
+    // No initialized prefix or fixed extent follows from a header alone.
+    for op in [
+        I::GetE { dst: Reg(7), arr: Reg(6), idx: Reg(3) },
+        I::SetE { arr: Reg(6), idx: Reg(3), value: Reg(5) },
+    ] {
+        let mut altered = body.clone();
+        altered[13] = op;
+        check(&altered, false);
+    }
+}
+
+#[test]
+fn parameter_admission_distinguishes_deferred_reads_from_unproved_local_stores() {
+    use crate::llvm::{FunctionContext, vbc_lowering::instruction_flow::InstructionFlow};
+    use verum_common::Shared;
+    use verum_vbc::{
+        Instruction as I, TypeId,
+        module::{Constant, ParamDescriptor},
+        types::StringId,
+    };
+    let mut module = VbcModule::new("array_admission".into());
+    module.constants.push(Constant::Float(1.5));
+    let params = [ParamDescriptor {
+        name: StringId(0),
+        type_ref: TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(TypeId::FLOAT)),
+            length: 5,
+        },
+        is_mut: false,
+        default: None,
+        type_name: StringId(0),
+    }];
+    let body = [
+        I::LoadI { dst: Reg(1), value: 0 },
+        I::NewList { dst: Reg(2), capacity_hint: 0 },
+        I::LoadK { dst: Reg(5), const_id: 0 },
+        I::ListPush { list: Reg(2), val: Reg(5) },
+        I::LoadFalse { dst: Reg(3) },
+        I::GetE { dst: Reg(4), arr: Reg(0), idx: Reg(1) },
+        I::SetE { arr: Reg(2), idx: Reg(1), value: Reg(4) },
+        I::JmpIf { cond: Reg(3), offset: -2 },
+        I::RetV,
+    ];
+    let flow = InstructionFlow::build(&module, &body).unwrap();
+    let context = Context::create();
+    let native = context.create_module("array_admission");
+    let signature = context.void_type().fn_type(&[context.i64_type().into()], false);
+    let function = native.add_function("fill", signature, None);
+    let diagnose = |mut inputs: ContainerInputs| {
+        let mut ctx = FunctionContext::with_vbc_module(&context, &native, &module, function, "fill");
+        let err = ctx.initialize_array_storage(
+            Shared::new(ArrayReturns::default()), &mut inputs, &flow, &body, &params,
+        ).expect_err("the array parameter needs its own proof");
+        let LlvmLoweringError::UnprovenArrayStorage(detail) = err else { panic!("{err}") };
+        assert!(detail.starts_with("fill while checking parameters: fixed-array parameter"), "{detail}");
+        assert!(detail.contains(&format!("r0, element type #{}, length 5", TypeId::FLOAT.0)), "{detail}");
+        detail
+    };
+    let mut inputs = ContainerInputs::new();
+    let detail = diagnose(inputs.clone());
+    assert!(detail.contains("unproved operand SetE r2 at VBC ordinal 6"), "{detail}");
+    assert!(detail.contains("first deferred read GetE r0 at VBC ordinal 5"), "{detail}");
+    inputs.insert(6, (Reg(5), Some(ArrayResultFact::List)));
+    assert!(diagnose(inputs.clone()).contains("SetE r2 at VBC ordinal 6 (input refers to r5)"));
+    inputs.insert(6, (Reg(2), None));
+    assert!(diagnose(inputs.clone()).contains("SetE r2 at VBC ordinal 6 (unknown layout)"));
+    inputs.insert(6, (Reg(2), Some(ArrayResultFact::List)));
+    let detail = diagnose(inputs);
+    assert!(detail.contains("slice-move proof failed for reads starting with GetE r0 at VBC ordinal 5"), "{detail}");
+    assert!(!detail.contains("SetE"), "{detail}");
+}
+
+#[test]
 fn local_list_reads_survive_shared_views_but_not_release_or_rebinding() {
     use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
     use verum_vbc::instruction::{CbgrSubOpcode, Instruction as I, RegRange};

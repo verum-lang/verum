@@ -3400,10 +3400,10 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                     &returns.sealed_record_fields,
                 );
         }
-        storage.discharge_proved_generic_accesses(flow, body, parameters, inputs);
+        let report = storage.discharge_proved_generic_accesses(flow, body, parameters, inputs);
         self.array_returns = returns;
         self.array_storage = storage;
-        self.array_storage.check_parameters_in(self.vbc_module(), parameters)
+        self.array_storage.check_parameters_in(self.vbc_module(), parameters, || report.describe(body, inputs))
             .map_err(|error| self.array_storage_error(error, None))?;
         self.array_storage.preflight_allocations(flow, body)
             .map_err(|(pc, error)| self.array_storage_error(error, Some(pc)))
