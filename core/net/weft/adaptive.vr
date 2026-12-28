@@ -126,6 +126,9 @@ public type AdaptiveConcurrencyHandler<H> is {
     state: Shared<VegasState>,
 };
 
+implement<H: Send + Sync> Send for AdaptiveConcurrencyHandler<H> {}
+implement<H: Send + Sync> Sync for AdaptiveConcurrencyHandler<H> {}
+
 implement<H: Handler> Handler for AdaptiveConcurrencyHandler<H>
 where H.Error: From<WeftError> {
     type Error = H.Error;

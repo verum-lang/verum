@@ -124,6 +124,9 @@ public type WeftH3RequestHandler<H> is {
     max: Int,
 };
 
+implement<H: Send + Sync> Send for WeftH3RequestHandler<H> {}
+implement<H: Send + Sync> Sync for WeftH3RequestHandler<H> {}
+
 implement<H: Handler> WeftH3RequestHandler<H> {
     /// A nonpositive limit refuses all requests. Cancellation prevents new dispatches.
     public fn new(app: H, max: Int, token: CancellationToken) -> WeftH3RequestHandler<H> {

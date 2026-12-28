@@ -232,6 +232,9 @@ public type MetricsHandler<H> is {
     registry: Shared<WeftMetricsRegistry>,
 };
 
+implement<H: Send + Sync> Send for MetricsHandler<H> {}
+implement<H: Send + Sync> Sync for MetricsHandler<H> {}
+
 implement<H: Handler> Handler for MetricsHandler<H> {
     type Error = H.Error;
 

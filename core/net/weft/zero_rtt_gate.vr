@@ -164,6 +164,9 @@ public type ZeroRttGateHandler<H> is {
     layer:  ZeroRttGateLayer,
 };
 
+implement<H: Send + Sync> Send for ZeroRttGateHandler<H> {}
+implement<H: Send + Sync> Sync for ZeroRttGateHandler<H> {}
+
 implement<H: Handler> Layer<H> for ZeroRttGateLayer {
     type Wrapped = ZeroRttGateHandler<H>;
     fn wrap(&self, inner: H) -> ZeroRttGateHandler<H> {

@@ -323,6 +323,9 @@ public type WasmFilterHandler<H> is {
     filter: WasmFilter,
 };
 
+implement<H: Send + Sync> Send for WasmFilterHandler<H> {}
+implement<H: Send + Sync> Sync for WasmFilterHandler<H> {}
+
 implement<H: Handler> Handler for WasmFilterHandler<H>
 where H.Error: IntoResponse
 {

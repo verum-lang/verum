@@ -65,6 +65,9 @@ fn parse_pattern(pattern: &Text) -> Result<List<Segment>, Text> {
 /// A registered handler. Direct matching returns a shared reference to it.
 public type RouteHandler is { call: async fn(WeftRequest) -> Result<Response, WeftError> };
 
+implement Send for RouteHandler {}
+implement Sync for RouteHandler {}
+
 implement Handler for RouteHandler {
     type Error = WeftError;
 
@@ -127,6 +130,9 @@ public type Router is {
     fallback: Maybe<RouteHandler>,
     nested: List<NestedEntry>,
 };
+
+implement Send for Router {}
+implement Sync for Router {}
 
 implement Router {
     public fn new() -> Router {
@@ -408,6 +414,8 @@ fn match_node(
 }
 
 implement Handler for Router {
+    type Error = WeftError;
+
     async fn handle(&self, req: WeftRequest) -> Result<Response, WeftError> {
         self.dispatch(req).await
     }

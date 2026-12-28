@@ -89,6 +89,9 @@ public type ConcurrencyLimitHandler<H> is {
     permits: Shared<Semaphore>,
 };
 
+implement<H: Send + Sync> Send for ConcurrencyLimitHandler<H> {}
+implement<H: Send + Sync> Sync for ConcurrencyLimitHandler<H> {}
+
 implement<H: Handler> Handler for ConcurrencyLimitHandler<H>
 where H.Error: From<WeftError> {
     type Error = H.Error;
@@ -224,6 +227,9 @@ public type RateLimitHandler<H> is {
     layer: RateLimitLayer,
 };
 
+implement<H: Send + Sync> Send for RateLimitHandler<H> {}
+implement<H: Send + Sync> Sync for RateLimitHandler<H> {}
+
 implement<H: Handler> Handler for RateLimitHandler<H>
 where H.Error: From<WeftError> {
     type Error = H.Error;
@@ -278,6 +284,9 @@ public type LoadShedHandler<H> is {
     inner: H,
     retry_after_seconds: Int,
 };
+
+implement<H: Send + Sync> Send for LoadShedHandler<H> {}
+implement<H: Send + Sync> Sync for LoadShedHandler<H> {}
 
 implement<H: Handler> Handler for LoadShedHandler<H> {
     type Error = H.Error;
@@ -404,6 +413,9 @@ public type CoDelHandler<H> is {
     inner: H,
     layer: CoDelLayer,
 };
+
+implement<H: Send + Sync> Send for CoDelHandler<H> {}
+implement<H: Send + Sync> Sync for CoDelHandler<H> {}
 
 implement<H: Handler> Layer<H> for CoDelLayer
 where H.Error: From<WeftError> {
@@ -538,6 +550,9 @@ public type WfqHandler<H> is {
     inner: H,
     layer: WfqLayer,
 };
+
+implement<H: Send + Sync> Send for WfqHandler<H> {}
+implement<H: Send + Sync> Sync for WfqHandler<H> {}
 
 implement<H: Handler> Layer<H> for WfqLayer
 where H.Error: From<WeftError> {

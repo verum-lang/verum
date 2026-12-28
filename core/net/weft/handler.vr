@@ -322,6 +322,9 @@ implement FromRequest for BodyText {
 /// Adapter letting ad-hoc closures satisfy the Handler protocol.
 public type ClosureHandler<F> is { f: F };
 
+implement<F: Send + Sync> Send for ClosureHandler<F> {}
+implement<F: Send + Sync> Sync for ClosureHandler<F> {}
+
 implement<F> ClosureHandler<F> {
     public fn new(f: F) -> ClosureHandler<F> {
         ClosureHandler { f: f }
@@ -331,6 +334,8 @@ implement<F> ClosureHandler<F> {
 implement<F> Handler for ClosureHandler<F>
     where F: fn(WeftRequest) -> Result<Response, WeftError>
 {
+    type Error = WeftError;
+
     async fn handle(&self, req: WeftRequest) -> Result<Response, WeftError> {
         (self.f)(req)
     }

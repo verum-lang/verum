@@ -99,7 +99,12 @@ public type TracingHandler<H> is {
     service_name: Text,
 };
 
+implement<H: Send + Sync> Send for TracingHandler<H> {}
+implement<H: Send + Sync> Sync for TracingHandler<H> {}
+
 implement<H: Handler<Error = WeftError>> Handler for TracingHandler<H> {
+    type Error = WeftError;
+
     async fn handle(&self, req: WeftRequest) -> Result<Response, WeftError> {
         let ctx = match req.headers.get(&"traceparent") {
             Maybe.Some(v) => match TraceContext.parse_header(v) {

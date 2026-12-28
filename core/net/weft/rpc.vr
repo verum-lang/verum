@@ -300,6 +300,9 @@ public type RpcAdapter<R> is {
     response_content_type: Text,
 };
 
+implement<R: Send + Sync> Send for RpcAdapter<R> {}
+implement<R: Send + Sync> Sync for RpcAdapter<R> {}
+
 implement<R: UnaryRpcHandler> RpcAdapter<R> {
     public fn new(inner: R, response_content_type: Text) -> RpcAdapter<R> {
         RpcAdapter { inner: inner, response_content_type: response_content_type }
@@ -307,6 +310,8 @@ implement<R: UnaryRpcHandler> RpcAdapter<R> {
 }
 
 implement<R: UnaryRpcHandler> Handler for RpcAdapter<R> {
+    type Error = WeftError;
+
     async fn handle(&self, req: WeftRequest) -> Result<Response, WeftError> {
         // Connect requires POST for unary. RFC-compatible check.
         match req.method {

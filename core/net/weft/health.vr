@@ -204,11 +204,16 @@ implement Readiness {
 
 public type LivenessHandler is {};
 
+implement Send for LivenessHandler {}
+implement Sync for LivenessHandler {}
+
 implement LivenessHandler {
     public fn new() -> LivenessHandler { LivenessHandler {} }
 }
 
 implement Handler for LivenessHandler {
+    type Error = WeftError;
+
     async fn handle(&self, _req: WeftRequest) -> Result<Response, WeftError> {
         Result.Ok(resp_text("ok"))
     }
@@ -218,6 +223,9 @@ public type ReadinessHandler is {
     readiness: Readiness,
 };
 
+implement Send for ReadinessHandler {}
+implement Sync for ReadinessHandler {}
+
 implement ReadinessHandler {
     public fn new(readiness: Readiness) -> ReadinessHandler {
         ReadinessHandler { readiness: readiness }
@@ -225,6 +233,8 @@ implement ReadinessHandler {
 }
 
 implement Handler for ReadinessHandler {
+    type Error = WeftError;
+
     async fn handle(&self, _req: WeftRequest) -> Result<Response, WeftError> {
         let (ready, body) = self.readiness.report().await;
         if ready {

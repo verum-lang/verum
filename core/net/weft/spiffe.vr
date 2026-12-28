@@ -145,6 +145,9 @@ public type SpiffeAuthHandler<P, H> is {
     bundles: Shared<P>,
 };
 
+implement<P: Send + Sync, H: Send + Sync> Send for SpiffeAuthHandler<P, H> {}
+implement<P: Send + Sync, H: Send + Sync> Sync for SpiffeAuthHandler<P, H> {}
+
 implement<P: TrustBundleProvider + Send + Sync + 'static, H: Handler> Handler
     for SpiffeAuthHandler<P, H>
 {

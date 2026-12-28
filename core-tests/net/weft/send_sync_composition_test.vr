@@ -1,0 +1,47 @@
+// =============================================================================
+// core-tests/net/weft/send_sync_composition_test.vr
+// =============================================================================
+// Pins Send + Sync + explicit `type Error = WeftError` propagation across
+// Router, Layer.wrap middleware stacks, health handlers, and WeftApp.new (T6635).
+// =============================================================================
+
+mount core.net.http.{Method, Response, StatusCode};
+mount core.net.weft.{
+    Handler, Layer, LoadShedLayer, Router, TimeoutLayer, TracingLayer,
+    WeftApp, WeftRequest, resp_ok,
+};
+mount core.net.weft.health.{LivenessHandler, Readiness, ReadinessHandler};
+
+type PingEndpoint is ();
+
+implement Handler for PingEndpoint {
+    type Error = StatusCode;
+
+    async fn handle(&self, _req: WeftRequest) -> Result<Response, StatusCode> {
+        Result.Ok(resp_ok())
+    }
+}
+
+@test
+fn test_router_and_health_handlers_satisfy_weft_app_send_sync() {
+    let router = Router.new().route("/ping", Method.Get, PingEndpoint);
+    let _app = WeftApp.new(router);
+    let _live = WeftApp.new(LivenessHandler.new());
+    let _ready = WeftApp.new(ReadinessHandler.new(Readiness.new()));
+}
+
+@test
+fn test_layered_middleware_stack_satisfies_weft_app_send_sync() {
+    let router = Router.new().route("/ping", Method.Get, PingEndpoint);
+    let tracing = TracingLayer.new();
+    let timeout = TimeoutLayer.ms(5_000);
+    let shed = LoadShedLayer.with_retry_after(5);
+
+    let h1 = tracing.wrap(router);
+    let h2 = timeout.wrap(h1);
+    let h3 = shed.wrap(h2);
+
+    let _app = WeftApp.new(h3);
+}
+
+fn main() {}
