@@ -9,18 +9,20 @@ use std::sync::{
 };
 use verum_ast::{
     ItemKind,
+    cfg::CfgEvaluator,
     decl::{ImplItemKind, ImplKind},
 };
 use verum_common::List;
 use verum_fast_parser::Parser;
 use verum_vbc::{
     Value,
-    codegen::{CodegenConfig, VbcCodegen},
+    codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen},
     interpreter::Interpreter,
 };
 
 const SUPPORT: &str = r#"
 module file_bytes;
+mount core.base.result.Result;
 type FileDesc is (Int);
 implement FileDesc { fn from_raw(fd: Int) -> FileDesc { FileDesc(fd) } }
 type OSError is { code: Int };
@@ -115,8 +117,14 @@ fn modules() -> [verum_vbc::module::VbcModule; 2] {
     let mut file = Parser::new(include_str!("../../../core/io/file.vr"))
         .parse_module()
         .expect("actual File grammar");
+    // Read and Write delegate packing to these helpers. Select the error
+    // conversion for the same host that owns the scratch file descriptor.
+    let staging = ["file_read_staged", "file_write_staged", "file_os_error"];
+    let cfg = CfgEvaluator::new();
+    file.items.retain(|item| cfg.should_include_item(item));
     file.items.retain_mut(|item| match &mut item.kind {
         ItemKind::Type(decl) => decl.name.name == "File",
+        ItemKind::Function(function) => staging.contains(&function.name.as_str()),
         ItemKind::Impl(decl) if matches!(&decl.kind, ImplKind::Protocol { protocol, .. }
             if protocol.as_ident().is_some_and(|name| name.name == "Read" || name.name == "Write")) => {
             decl.items.retain(|item| matches!(&item.kind, ImplItemKind::Function(function)
@@ -127,15 +135,43 @@ fn modules() -> [verum_vbc::module::VbcModule; 2] {
     });
     assert_eq!(
         file.items.len(),
-        3,
-        "File declaration and both actual protocol implementations"
+        3 + staging.len(),
+        "File declaration, both actual protocol implementations and their helpers"
     );
+    for name in staging {
+        assert_eq!(
+            file.items
+                .iter()
+                .filter(|item| matches!(&item.kind,
+                ItemKind::Function(function) if function.name.as_str() == name))
+                .count(),
+            1,
+            "expected exactly one host definition of {name}"
+        );
+    }
     ast.items.extend(file.items);
+
+    // Both the OS result and IoResult must resolve to the actual variant
+    // owner, including when they carry different error payloads.
+    let mut result = Parser::new(include_str!("../../../core/base/result.vr"))
+        .parse_module()
+        .expect("production Result grammar");
+    result.items.retain(|item| match &item.kind {
+        ItemKind::Module(decl) => decl.items.is_none(),
+        ItemKind::Type(decl) => decl.name.as_str() == "Result",
+        _ => false,
+    });
+    let units = [&result, &ast];
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new("file_bytes"));
-    codegen.register_builtin_variants();
-    let module = codegen
-        .compile_module(&ast)
+    codegen.initialize();
+    codegen
+        .collect_unit_declarations(&units)
+        .expect("collect Result and File declarations");
+    codegen.resolve_pending_imports();
+    codegen
+        .compile_unit_items(&units, ItemFailurePolicy::Strict)
         .expect("strict actual File bodies");
+    let module = codegen.finalize_module().expect("finalize File probes");
     let wire = verum_vbc::deserialize::deserialize_module(
         &verum_vbc::serialize::serialize_module(&module).expect("serialize"),
     )
