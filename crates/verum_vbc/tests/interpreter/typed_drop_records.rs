@@ -8,8 +8,8 @@ use crate::{
         state::PendingException,
     },
     types::{
-        FieldDescriptor, TypeDescriptor, TypeId, TypeKind, TypeParamDescriptor, TypeParamId,
-        TypeRef,
+        CbgrTier, FieldDescriptor, Mutability, TypeDescriptor, TypeId, TypeKind,
+        TypeParamDescriptor, TypeParamId, TypeRef, VariantDescriptor, VariantKind,
     },
 };
 use std::sync::Arc;
@@ -293,6 +293,162 @@ fn plan_retention_bounds_include_empty_variants_and_witness_width() {
     assert!(!prepared.reusable());
     prepared.ty = TypeRef::Generic(TypeParamId(0));
     assert!(!prepared.reusable());
+}
+
+fn borrowed(inner: TypeRef) -> TypeRef {
+    TypeRef::reference(inner, Mutability::Immutable, CbgrTier::Tier0)
+}
+
+#[test]
+fn composite_sum_reuses_the_declaration_and_rechecks_the_active_arm() {
+    let mut f = Fixture::new();
+    let module = Arc::make_mut(&mut f.state.module);
+    let parameter = TypeParamId(12);
+    let mut choice = TypeDescriptor {
+        id: RECORD,
+        name: module.intern_string("Choice"),
+        kind: TypeKind::Sum,
+        ..Default::default()
+    };
+    choice.type_params.push(TypeParamDescriptor {
+        id: parameter,
+        ..Default::default()
+    });
+    choice.variants.push(VariantDescriptor {
+        tag: 7,
+        name: module.intern_string("Absent"),
+        ..Default::default()
+    });
+    let mut present = VariantDescriptor {
+        tag: 19,
+        name: module.intern_string("Present"),
+        kind: VariantKind::Tuple,
+        arity: 1,
+        ..Default::default()
+    };
+    present.fields.push(FieldDescriptor {
+        type_ref: TypeRef::Generic(parameter),
+        declaration_type: Some(TypeRef::Generic(parameter)),
+        ..Default::default()
+    });
+    choice.variants.push(present);
+    module.types.push(choice);
+    let applied = |reference| TypeRef::Instantiated {
+        base: RECORD,
+        args: [TypeRef::Tuple([reference, INT].into())].into(),
+    };
+    let key = applied(borrowed(INT));
+    f.prepare_typed_drop(Value::unit(), key.clone());
+    let lookup =
+        |f: &Fixture, ty: &TypeRef| f.state.drop_plans.as_deref()?.find(&f.state.module, ty);
+    let vacant = f.state.heap.alloc_variant(RECORD, 7, 0).unwrap();
+    run(&mut f, Value::from_ptr(vacant.as_ptr()), 2).unwrap();
+    let first = lookup(&f, &key).unwrap();
+    assert!(first.flat.is_none());
+    for other in [
+        borrowed(TypeRef::Concrete(TypeId::BOOL)),
+        TypeRef::reference(INT, Mutability::Mutable, CbgrTier::Tier0),
+        TypeRef::reference(INT, Mutability::Immutable, CbgrTier::Tier2),
+    ] {
+        assert!(lookup(&f, &applied(other)).is_none());
+    }
+    // Neither an unknown tag nor a truncated payload can borrow the decision
+    // for the previously active zero-field arm, even on the same instruction.
+    for (tag, why) in [(8, "tag is not declared"), (19, "payload extent")] {
+        let object = f.state.heap.alloc_variant(RECORD, tag, 0).unwrap();
+        let value = Value::from_ptr(object.as_ptr());
+        assert!(matches!(run(&mut f, value, 8),
+            Err(InterpreterError::Panic { message }) if message.contains(why)));
+        assert!(f.state.heap.contains(object.as_ptr()));
+    }
+    let last = f.state.heap.alloc_variant(RECORD, 7, 0).unwrap();
+    let value = Value::from_ptr(last.as_ptr());
+    budget_error(run(&mut f, value, 1));
+    run(&mut f, value, 2).unwrap();
+    assert!(!f.state.heap.contains(last.as_ptr()));
+    assert!(std::ptr::eq(&*first, &*lookup(&f, &key).unwrap()));
+}
+
+#[test]
+fn composite_keys_count_all_descendants_and_never_hide_fallible_operands() {
+    use super::super::flat_drop::simple;
+    let key = |inner| TypeRef::Tuple([borrowed(inner), INT].into());
+    // One reference, the second field and a tuple of five fields use all
+    // eight descendant positions. One more sibling must use the full path.
+    assert!(simple(&key(TypeRef::Tuple([INT; 5].into()))));
+    assert!(!simple(&key(TypeRef::Tuple([INT; 6].into()))));
+    let mut chain = INT;
+    for _ in 0..8 {
+        chain = borrowed(chain);
+    }
+    assert!(simple(&chain));
+    assert!(!simple(&borrowed(chain)));
+    for hidden in [
+        TypeRef::Generic(TypeParamId(3)),
+        TypeRef::RecordFieldProjection {
+            owner: RECORD,
+            ordinal: 0,
+        },
+        TypeRef::Instantiated {
+            base: TypeId::ARRAY,
+            args: [INT, INT].into(),
+        },
+    ] {
+        assert!(!simple(&key(hidden)));
+    }
+}
+
+#[test]
+fn unique_composite_witnesses_cannot_evict_a_direct_plan_or_hide_a_projection() {
+    let direct = TypeRef::Tuple([INT].into());
+    let mut f = prepare_generic_drop(Value::unit(), Some(direct.clone()), 1);
+    let lookup =
+        |f: &Fixture, key: &TypeRef| f.state.drop_plans.as_deref()?.find(&f.state.module, key);
+    let visit = |f: &mut Fixture, key| {
+        f.state.call_stack.set_generic_witnesses(Box::new([key]));
+        run(f, Value::unit(), 1)
+    };
+    run(&mut f, Value::unit(), 1).unwrap();
+    let original = lookup(&f, &direct).unwrap();
+    let distinct = |ordinal: usize| {
+        TypeRef::Tuple(
+            std::iter::once(borrowed(INT))
+                .chain((0..5).map(|bit| {
+                    if ordinal & (1 << bit) == 0 {
+                        INT
+                    } else {
+                        TypeRef::Concrete(TypeId::BOOL)
+                    }
+                }))
+                .collect(),
+        )
+    };
+    for ordinal in 0..32 {
+        visit(&mut f, distinct(ordinal)).unwrap();
+    }
+    for ordinal in 0..32 {
+        assert_eq!(lookup(&f, &distinct(ordinal)).is_some(), ordinal >= 28);
+    }
+    let hidden = TypeRef::RecordFieldProjection {
+        owner: RECORD,
+        ordinal: 0,
+    };
+    let invalid = TypeRef::Tuple([borrowed(hidden)].into());
+    assert!(matches!(visit(&mut f, invalid),
+        Err(InterpreterError::InvalidBytecode { message, .. })
+        if message.contains("requires its receiver witness")));
+    assert!(std::ptr::eq(&*original, &*lookup(&f, &direct).unwrap()));
+    let retained = lookup(&f, &distinct(31)).unwrap();
+    let old_image = Arc::clone(&f.state.module);
+    Arc::make_mut(&mut f.state.module).name = "different".into();
+    assert!(lookup(&f, &distinct(31)).is_none());
+    visit(&mut f, distinct(31)).unwrap();
+    assert!(!std::ptr::eq(
+        &*retained,
+        &*lookup(&f, &distinct(31)).unwrap()
+    ));
+    f.state.module = old_image;
+    assert!(lookup(&f, &direct).is_none());
 }
 
 #[test]

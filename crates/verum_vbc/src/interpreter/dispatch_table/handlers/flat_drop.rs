@@ -49,6 +49,12 @@ pub(super) fn flat_work(module: &VbcModule, ty: &TypeRef, plan: &DropPlan) -> Ma
 // to detach. Even a live old module does not authorize reuse under a new
 // declaration table. Cache neither object identity nor the runtime budget.
 const ENTRIES: usize = 16;
+// Keep the original working set intact during a stream of distinct composite
+// operands. A cold composite can evict only another composite.
+const COMPOSITES: usize = 4;
+// Previously the largest retained key was one root and eight concrete children.
+// Count all descendants against that same bound, including reference targets.
+const MAX_CHILDREN: usize = 8;
 const MAX_PLAN: usize = 64;
 
 pub(super) struct Prepared {
@@ -57,18 +63,37 @@ pub(super) struct Prepared {
     pub flat: Maybe<usize>,
 }
 
+struct Window<const N: usize> {
+    entries: [Maybe<Shared<Prepared>>; N],
+    next: usize,
+}
+
+impl<const N: usize> Window<N> {
+    fn new() -> Self {
+        Self {
+            entries: [const { None }; N],
+            next: 0,
+        }
+    }
+
+    fn remember(&mut self, plan: Shared<Prepared>) {
+        self.entries[self.next] = Some(plan);
+        self.next = (self.next + 1) % N;
+    }
+}
+
 pub(in crate::interpreter) struct Plans {
     image: Weak<VbcModule>,
-    entries: [Maybe<Shared<Prepared>>; ENTRIES],
-    next: usize,
+    direct: Window<ENTRIES>,
+    composite: Window<COMPOSITES>,
 }
 
 impl Plans {
     fn new(module: &Arc<VbcModule>) -> Self {
         Self {
             image: Arc::downgrade(module),
-            entries: [const { None }; ENTRIES],
-            next: 0,
+            direct: Window::new(),
+            composite: Window::new(),
         }
     }
 
@@ -79,7 +104,12 @@ impl Plans {
         if self.image.as_ptr() != Arc::as_ptr(module) {
             return None;
         }
-        self.entries
+        let entries = if direct_key(ty) {
+            self.direct.entries.as_slice()
+        } else {
+            self.composite.entries.as_slice()
+        };
+        entries
             .iter()
             .map_while(Option::as_ref)
             .find(|p| p.ty == *ty)
@@ -96,8 +126,11 @@ impl Plans {
             **cache = Self::new(module);
         }
         let plan = Shared::new(prepared);
-        cache.entries[cache.next] = Some(plan.clone());
-        cache.next = (cache.next + 1) % ENTRIES;
+        if direct_key(&plan.ty) {
+            cache.direct.remember(plan.clone());
+        } else {
+            cache.composite.remember(plan.clone());
+        }
         plan
     }
 }
@@ -105,13 +138,51 @@ impl Plans {
 // Bound both the cache key and the storage reachable from a plan. The
 // declaration builder also limits depth, but even a single variant or
 // signature could otherwise retain a large input in every slot.
-pub(super) fn simple(ty: &TypeRef) -> bool {
+fn direct_key(ty: &TypeRef) -> bool {
     match ty {
         TypeRef::Concrete(_) => true,
+        TypeRef::Instantiated {
+            base: TypeId::ARRAY,
+            args,
+        } if args.len() != 1 => false,
         TypeRef::Instantiated { args, .. } | TypeRef::Tuple(args) => {
-            args.len() <= 8 && args.iter().all(|t| matches!(t, TypeRef::Concrete(_)))
+            args.len() <= MAX_CHILDREN && args.iter().all(|t| matches!(t, TypeRef::Concrete(_)))
         }
         _ => false,
+    }
+}
+
+/// The raw-operand lookup precedes witness substitution. Every admitted
+/// constructor must therefore be unchanged by frame substitution and
+/// projection normalization. In particular, a reference is not opaque here:
+/// its target can contain a binder, projection or a fallible array extent.
+pub(super) fn simple(ty: &TypeRef) -> bool {
+    if direct_key(ty) {
+        return true;
+    }
+    let mut left = MAX_CHILDREN;
+    let mut pending = smallvec::SmallVec::<[&TypeRef; MAX_CHILDREN]>::new();
+    let mut current = ty;
+    loop {
+        let children = match current {
+            TypeRef::Concrete(_) => &[][..],
+            TypeRef::Reference { inner, .. } => std::slice::from_ref(inner.as_ref()),
+            TypeRef::Instantiated {
+                base: TypeId::ARRAY,
+                ..
+            } => return false,
+            TypeRef::Instantiated { args, .. } | TypeRef::Tuple(args) => args.as_slice(),
+            _ => return false,
+        };
+        if children.len() > left {
+            return false;
+        }
+        left -= children.len();
+        pending.extend(children);
+        let Some(next) = pending.pop() else {
+            return true;
+        };
+        current = next;
     }
 }
 
@@ -128,6 +199,10 @@ impl Prepared {
         {
             return false;
         }
+        // Preserve the direct window's original retention policy for metadata
+        // reached only through a declaration (e.g. an expanded alias).
+        let composite = !direct_key(&self.ty);
+        let accepts = |ty: &TypeRef| direct_key(ty) || (composite && simple(ty));
         let mut pending = smallvec::SmallVec::<[&DropPlan; 8]>::new();
         pending.push(&self.plan);
         let mut left = MAX_PLAN - 1;
@@ -147,7 +222,7 @@ impl Prepared {
                 } => {
                     if !charge(owner_args.len())
                         || !charge(fields.len())
-                        || !owner_args.iter().all(simple)
+                        || !owner_args.iter().all(accepts)
                     {
                         return false;
                     }
@@ -171,7 +246,7 @@ impl Prepared {
                 } => {
                     if !charge(owner_args.len())
                         || !charge(type_args.len())
-                        || !owner_args.iter().chain(type_args.iter()).all(simple)
+                        || !owner_args.iter().chain(type_args.iter()).all(accepts)
                     {
                         return false;
                     }
@@ -181,7 +256,7 @@ impl Prepared {
                     element,
                     ..
                 } => {
-                    if !charge(2) || !simple(element_type) {
+                    if !charge(2) || !accepts(element_type) {
                         return false;
                     }
                     pending.push(element);
