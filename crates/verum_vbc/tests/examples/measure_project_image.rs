@@ -109,11 +109,26 @@ fn only_the_unique_qualified_main_may_be_selected() {
     add_entry(&mut module, "probe.helper");
     add_entry(&mut module, "probe.main");
     assert_eq!(entry_point(&module, "probe.main").unwrap(), FunctionId(1));
+    assert!(entry_point(&module, "@script").is_err());
     for name in ["main", ".main", "probe.helper", "missing.main"] {
         assert!(entry_point(&module, name).is_err(), "{name}");
     }
     add_entry(&mut module, "probe.main");
     assert!(entry_point(&module, "probe.main").is_err());
+}
+
+#[test]
+fn explicit_script_mode_follows_main_selection_and_refuses_ambiguity() {
+    let mut module = VbcModule::new("script".into());
+    add_entry(&mut module, "script.helper");
+    assert!(entry_point(&module, "@script").is_err());
+    add_entry(&mut module, "main");
+    assert!(entry_point(&module, "main").is_err());
+    assert_eq!(entry_point(&module, "@script").unwrap(), FunctionId(1));
+    add_entry(&mut module, "script.__verum_script_main");
+    assert_eq!(entry_point(&module, "@script").unwrap(), FunctionId(2));
+    add_entry(&mut module, "__verum_script_main");
+    assert!(entry_point(&module, "@script").is_err());
 }
 
 #[test]

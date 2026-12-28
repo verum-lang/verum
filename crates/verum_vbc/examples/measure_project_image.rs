@@ -1,8 +1,11 @@
-//! Replay one trusted local project cache image in a fresh interpreter.
+//! Replay one trusted local project or script cache image in a fresh interpreter.
 //!
 //! `cargo run --release -p verum_vbc --no-default-features --features compression,table_dispatch --example measure_project_image -- COG.vbc BLAKE3_HEX VBC_LEN DECODED_LEN QUALIFIED_MAIN`
 //!
 //! Pin the payload digest and lengths from the original cache metadata.
+//! For the script cache use `@script` instead of a qualified main. This
+//! selects the script entry or bare main by the ordinary compiler rule.
+//! Project entry points still require an explicit qualified name.
 //! Run in the project's working directory and compare stdout byte for byte
 //! with a reference run. The last stderr line on success is a JSON record.
 //! Loading includes validation and VM setup. Constructor and entry timings
@@ -63,7 +66,7 @@ use verum_vbc::{
 mod profile;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = "usage: measure_project_image [--profile-sites NEW_FILE | --discard-image-facts | --entries N] COG.vbc BLAKE3_HEX VBC_LEN DECODED_LEN QUALIFIED_MAIN";
+const USAGE: &str = "usage: measure_project_image [--profile-sites NEW_FILE | --discard-image-facts | --entries N] COG.vbc BLAKE3_HEX VBC_LEN DECODED_LEN (QUALIFIED_MAIN | @script)";
 const MAX_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_INSTRUCTIONS: u64 = 1_000_000_000;
 const TIMEOUT_MS: u64 = 300_000;
@@ -232,14 +235,26 @@ impl Payload {
 fn entry_point(image: &VbcModule, name: &str) -> Result<FunctionId> {
     // An explicit selector also permits ordinary callables in the library.
     // This experiment is confined to the project's named application main.
-    if !name.ends_with(".main") || name.split('.').any(str::is_empty) {
+    let script = name == "@script";
+    if !script && (!name.ends_with(".main") || name.split('.').any(str::is_empty)) {
         return Err("expected a fully qualified name ending in .main".into());
     }
-    let EntryMain::Unique { index } = image.entry_main_for(Some(name)) else {
+    let EntryMain::Unique { index } = image.entry_main_for((!script).then_some(name)) else {
         return Err(format!("missing or ambiguous entry {name:?}").into());
     };
     let id = FunctionId(u32::try_from(index)?);
     let entry = &image.functions[index];
+    if script {
+        let actual = image
+            .get_string(entry.name)
+            .ok_or("missing script entry name")?;
+        if actual != "main"
+            && actual != "__verum_script_main"
+            && !actual.ends_with(".__verum_script_main")
+        {
+            return Err("supply a qualified entry for a project image".into());
+        }
+    }
     if entry.id != id || entry.arity() != 0 {
         return Err(format!("expected a zero-argument entry at function #{index}").into());
     }
