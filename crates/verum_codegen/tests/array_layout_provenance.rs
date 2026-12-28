@@ -1,0 +1,178 @@
+//! A selected packed copy stays live across independent record cleanup.
+#[allow(dead_code)]
+#[path = "support/source_image.rs"]
+mod source_image;
+#[path = "../../verum_vbc/tests/support/stdlib_client.rs"]
+mod stdlib_client;
+
+use verum_codegen::llvm::{
+    LlvmLoweringError, LoweringConfig, VbcToLlvmLowering, verum_llvm::context::Context,
+};
+use verum_vbc::{
+    Instruction as I, TypeId, TypeRef, VbcModule,
+    drop_plan::{self, DropPlan},
+    instruction::MemSubOpcode,
+};
+
+const SOURCE: &str = r#"
+    mount core.base.result.Result;
+
+    fn snapshot(raw: &[Byte; 4]) -> Result<[Byte; 4], Int> {
+        if raw[0] != 1 { return Result.Err(1); }
+        Result.Ok(*raw)
+    }
+
+    fn main() -> Int {
+        let mut input: [Byte; 4] = [1, 2, 4, 8];
+        match snapshot(&input) {
+            Result.Ok(copy) => {
+                for i in 0..2 { assert_eq(copy[i], input[i]); }
+                input[2] = 7;
+                assert_eq(copy[2], 4);
+            },
+            _ => assert(false),
+        }
+        73
+    }
+"#;
+
+fn image() -> VbcModule {
+    let module = stdlib_client::module(
+        "base/result.vr Result\nbase/maybe.vr Maybe\n\
+         base/iterator.vr range Iterator Iterator#next IntoIterator IntoIterator#into_iter \
+         Range IntoIterator@Range<Int>.into_iter Iterator@Range<Int>.next",
+        SOURCE,
+    );
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap()
+}
+
+fn lower(image: &VbcModule) -> Result<(), LlvmLoweringError> {
+    let context = Context::create();
+    let mut lowering = VbcToLlvmLowering::new(
+        &context,
+        LoweringConfig::debug("array_layout_provenance").with_debug_info(false),
+    );
+    lowering.lower_module(image)?;
+    lowering.verify()
+}
+
+#[test]
+fn a_loop_cleanup_preserves_only_an_independent_copy() {
+    let module = source_image::specialize(image());
+    let main = module
+        .functions
+        .iter()
+        .position(|f| module.get_string(f.name) == Some("main"))
+        .unwrap();
+    let body = module.functions[main].instructions.as_deref().unwrap();
+    let (projection, shell, payload) = body
+        .iter()
+        .enumerate()
+        .find_map(|(pc, op)| match op {
+            I::GetVariantData { variant, dst, .. } => Some((pc, *variant, *dst)),
+            _ => None,
+        })
+        .unwrap();
+    let first = body
+        .iter()
+        .position(|op| matches!(op, I::GetE { .. }))
+        .unwrap();
+    let last = body
+        .iter()
+        .rposition(|op| matches!(op, I::GetE { .. }))
+        .unwrap();
+    let I::GetE { arr, .. } = body[first] else {
+        unreachable!()
+    };
+    assert!(matches!(body[last], I::GetE { arr: other, .. } if other == arr));
+    assert!(
+        body[projection..first]
+            .iter()
+            .any(|op| matches!(op, I::Mov { dst, src } if *dst == arr && *src == payload))
+    );
+    assert!(body[..first].iter().any(
+        |op| matches!(op, I::MemExtended { sub_op, .. } if *sub_op == MemSubOpcode::NewByteArray.to_byte())
+    ));
+    let cleanup = (first..last)
+        .find(|&pc| matches!(body[pc], I::DropTyped { .. }))
+        .unwrap();
+    let I::DropTyped {
+        src: iterator,
+        ref type_ref,
+    } = body[cleanup]
+    else {
+        unreachable!()
+    };
+    assert!(![shell, payload, arr].contains(&iterator));
+    assert!(matches!(
+        drop_plan::build(&module, type_ref),
+        Ok(DropPlan::Record { fields, .. }) if !fields.is_empty()
+            && fields.iter().all(|field| matches!(field, DropPlan::Ignore))
+    ));
+    lower(&module).expect("both generic reads retain the selected copy across iterator cleanup");
+
+    // A record cleanup cannot consume a shell or any alias of its packed
+    // payload. Ignored fields alone do not establish independence.
+    for alias in [shell, payload, arr] {
+        let mut changed = module.clone();
+        let ops = changed.functions[main].instructions.as_mut().unwrap();
+        ops[cleanup] = I::DropTyped {
+            src: alias,
+            type_ref: type_ref.clone(),
+        };
+        assert!(
+            matches!(
+                lower(&changed),
+                Err(LlvmLoweringError::UnprovenArrayStorage(_))
+            ),
+            "{alias:?}"
+        );
+    }
+
+    // Same record declaration, different concrete field ownership.
+    let mut owned = type_ref.clone();
+    let TypeRef::Instantiated { args, .. } = &mut owned else {
+        unreachable!()
+    };
+    args[0] = TypeRef::Concrete(TypeId::TEXT);
+    assert!(matches!(
+        drop_plan::build(&module, &owned),
+        Ok(DropPlan::Record { fields, .. }) if fields.iter().any(|p| matches!(p, DropPlan::Text))
+    ));
+    let mut changed = module.clone();
+    changed.functions[main].instructions.as_mut().unwrap()[cleanup] = I::DropTyped {
+        src: iterator,
+        type_ref: owned,
+    };
+    assert!(matches!(
+        lower(&changed),
+        Err(LlvmLoweringError::UnprovenArrayStorage(_))
+    ));
+
+    // The initial edge still carries the copy, the loop backedge no longer does.
+    let mut changed = module.clone();
+    let ops = changed.functions[main].instructions.as_mut().unwrap();
+    let assertion = (first..cleanup)
+        .find(|&pc| matches!(ops[pc], I::Assert { .. }))
+        .unwrap();
+    assert!(
+        ops[assertion..cleanup]
+            .iter()
+            .any(|op| matches!(op, I::Jmp { offset } if *offset < 0))
+    );
+    ops[assertion] = I::Mov {
+        dst: arr,
+        src: iterator,
+    };
+    assert!(matches!(
+        lower(&changed),
+        Err(LlvmLoweringError::UnprovenArrayStorage(_))
+    ));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn the_copy_still_owns_its_bytes_after_the_loop() {
+    source_image::run_module(image(), |_| {});
+}

@@ -311,7 +311,7 @@ fn private_table_lowering_checks_each_dynamic_index_before_the_byte_offset() {
     let mut storage = ArrayStorage::for_body(&body, &[]);
     let mut inputs = ContainerInputs::new();
     storage
-        .classify_inputs(&flow, &body, &[], &mut inputs, &[], |_, _| None)
+        .classify_inputs(&flow, &body, &[], &mut inputs, None, |_, _| None)
         .unwrap();
     assert!(inputs.is_empty());
     assert_eq!(storage.table_bounds.get(&6), Some(&(Reg(1), 2)));
@@ -637,7 +637,7 @@ fn local_list_reads_survive_shared_views_but_not_release_or_rebinding() {
         let flow = InstructionFlow::build(&module, body).unwrap();
         let mut storage = ArrayStorage::for_body(body, &[]);
         let (mut inputs, _) = flow.packed_projections(body, &ContainerInputs::new()).unwrap();
-        storage.classify_inputs(&flow, body, &[], &mut inputs, &[], |_, _| None).unwrap();
+        storage.classify_inputs(&flow, body, &[], &mut inputs, None, |_, _| None).unwrap();
         storage.discharge_proved_generic_accesses(&flow, body, &[], &inputs);
         (inputs, storage.preflight_allocations(&flow, body).is_ok())
     };
@@ -901,7 +901,7 @@ fn inferred_list_lengths_preserve_packed_float_slice_evidence() {
         let (mut inputs, _) = flow.packed_projections(ops, &Default::default()).unwrap();
         let mut storage = ArrayStorage::for_body(ops, &[]);
         storage
-            .classify_inputs(&flow, ops, &[], &mut inputs, &[], |_, _| None)
+            .classify_inputs(&flow, ops, &[], &mut inputs, None, |_, _| None)
             .unwrap();
         let packed = ArrayResultFact::Packed {
             width: 4,
@@ -1355,7 +1355,7 @@ fn mixed_list_fallback_cannot_revive_a_rejected_final_access() {
         let mut inputs = flow.packed_projections(&body, &Default::default()).unwrap().0;
         let mut storage = ArrayStorage::for_body(&body, &[]);
         storage
-            .classify_inputs(&flow, &body, &[], &mut inputs, &[], |_, _| None)
+            .classify_inputs(&flow, &body, &[], &mut inputs, None, |_, _| None)
             .unwrap();
         // Earlier unrelated slice evidence survives both admission and refusal.
         let packed = ArrayResultFact::Packed {
@@ -1449,7 +1449,7 @@ fn fresh_table_results_and_byte_list_loans_do_not_share_authority() {
         let mut inputs = flow.packed_projections(body, &Default::default()).unwrap().0;
         let mut storage = ArrayStorage::for_body(body, &[]);
         storage
-            .classify_inputs(&flow, body, &[], &mut inputs, &[], |id, arity| {
+            .classify_inputs(&flow, body, &[], &mut inputs, None, |id, arity| {
                 (id == 42 && arity == 0).then_some(SelectedContainer::FreshPacked(table))
             })
             .unwrap();
@@ -1616,7 +1616,7 @@ fn private_typed_tables_do_not_change_the_carriers_of_loop_inputs() {
         let flow = InstructionFlow::build(&module, &body)?;
         let mut inputs = flow.packed_projections(&body, &Default::default())?.0;
         let mut storage = ArrayStorage::for_body(&body, &params);
-        storage.classify_inputs(&flow, &body, &params, &mut inputs, &[], |_, _| None)?;
+        storage.classify_inputs(&flow, &body, &params, &mut inputs, None, |_, _| None)?;
         storage.check_parameters(&params)?;
         for op in &body {
             storage.begin_instruction(op);
@@ -1745,7 +1745,7 @@ fn copied_byte_inputs_do_not_merge_equal_layouts_from_distinct_owners() {
     };
     let inspect = |body: &[I]| {
         let flow = InstructionFlow::build(&module, body).unwrap();
-        flow.copied_byte_inputs(body, |id, argc| {
+        flow.copied_byte_inputs(body, Some(&module), |id, argc| {
             (id < 2 && argc == 1).then_some(SelectedContainer::ByteCopy(byte_copies::ByteCopy {
                 target: FunctionId(id),
                 count: 4,
@@ -2630,7 +2630,7 @@ fn a_selected_byte_output_keeps_the_generic_barrier_and_guards_its_store() {
     let mut storage = ArrayStorage::for_body(&body, &[]);
     let mut inputs = ContainerInputs::new();
     storage
-        .classify_inputs(&flow, &body, &[], &mut inputs, &[], |_, _| None)
+        .classify_inputs(&flow, &body, &[], &mut inputs, None, |_, _| None)
         .unwrap();
     assert!(storage.preflight_allocations(&flow, &body).is_err());
     for disputed in [

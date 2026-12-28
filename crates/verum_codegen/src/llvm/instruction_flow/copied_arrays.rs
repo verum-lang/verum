@@ -12,7 +12,12 @@ use crate::llvm::{
     },
 };
 use verum_common::{List, Map, Maybe, Set};
-use verum_vbc::instruction::{Instruction as I, MemSubOpcode, Reg};
+use verum_vbc::{
+    VbcModule,
+    drop_plan::{self, DropPlan},
+    instruction::{Instruction as I, MemSubOpcode, Reg},
+    types::{TypeKind, TypeRef},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::llvm) struct Read {
@@ -72,7 +77,7 @@ impl State {
         }
     }
 
-    fn step(&mut self, pc: usize, body: &[I], incoming: &[u8], slots: &Slots) -> Maybe<()> {
+    fn step(&mut self, pc: usize, body: &[I], incoming: &[u8], slots: &Slots<'_>) -> Maybe<()> {
         let op = &body[pc];
         let tracked = |reg: &Reg| self.aliases.contains_key(reg);
         let mut issued = None;
@@ -116,7 +121,7 @@ impl State {
                 *dst
             }
             I::DropTyped { src, type_ref }
-                if !tracked(src) && verum_vbc::drop_plan::has_trivial_cleanup(type_ref) =>
+                if !tracked(src) && drop_plan::has_trivial_cleanup(type_ref) =>
             {
                 return Some(());
             }
@@ -145,7 +150,8 @@ impl State {
             | I::CallM { .. }
             | I::GetVariantData { .. }
             | I::IsVar { .. }
-            | I::DropRef { .. } => {
+            | I::DropRef { .. }
+            | I::DropTyped { .. } => {
                 // A local comparison or loop may touch the original array,
                 // but must never expose the copy, its shell or an alias. In
                 // particular, a slot addressed earlier is not private.
@@ -155,6 +161,12 @@ impl State {
                     || self.aliases.keys().any(|r| slots.exposed.contains(r))
                 {
                     return None;
+                }
+                // Normal loop exit can release an independent iterator before
+                // another read of the copy. Check the source against the full
+                // alias set above, then prove cleanup touches only its shell.
+                if let I::DropTyped { type_ref, .. } = op {
+                    slots.record_shell_only(type_ref)?;
                 }
                 for reg in self.aliases.keys() {
                     if let Some(&site) = slots.receivers.get(reg) {
@@ -188,14 +200,32 @@ impl State {
 }
 
 #[derive(Default)]
-struct Slots {
+struct Slots<'module> {
+    module: Maybe<&'module VbcModule>,
     receivers: Map<Reg, usize>,
     exposed: Set<Reg>,
 }
 
-impl Slots {
-    fn of(body: &[I]) -> Maybe<Self> {
-        let mut slots = Self::default();
+impl<'module> Slots<'module> {
+    // Match the same declaration-owned cleanup as native DropTyped. A
+    // structural record with ignored fields releases only its own object.
+    // No cleanup glue, field traversal, or inferred layout is admissible.
+    fn record_shell_only(&self, ty: &TypeRef) -> Maybe<()> {
+        let module = self.module?;
+        let owner = ty.base_type_id()?;
+        let declaration = module.get_type(owner)?;
+        if declaration.id != owner || declaration.kind != TypeKind::Record {
+            return None;
+        }
+        let DropPlan::Record { owner: actual, fields, .. } = drop_plan::build(module, ty).ok()? else {
+            return None;
+        };
+        (actual == owner && fields.iter().all(|field| matches!(field, DropPlan::Ignore)))
+            .then_some(())
+    }
+
+    fn of(body: &[I], module: Maybe<&'module VbcModule>) -> Maybe<Self> {
+        let mut slots = Self { module, ..Self::default() };
         for (pc, op) in body.iter().enumerate() {
             if let I::CallM { receiver, args, .. } = op {
                 slots.receivers.entry(*receiver).or_insert(pc);
@@ -218,6 +248,7 @@ impl InstructionFlow {
     pub(in crate::llvm) fn copied_byte_inputs(
         &self,
         body: &[I],
+        module: Maybe<&VbcModule>,
         selected: impl Fn(u32, u8) -> Maybe<SelectedContainer>,
     ) -> Result<Maybe<(ContainerInputs, Set<Read>)>> {
         if body.len() > 4096 || !body.iter().any(|op| matches!(op, I::GetE { .. })) {
@@ -237,7 +268,7 @@ impl InstructionFlow {
         if copies.is_empty() {
             return Ok(None);
         }
-        let Some(slots) = Slots::of(body) else {
+        let Some(slots) = Slots::of(body, module) else {
             return Ok(None);
         };
         let mut incoming = List::new();

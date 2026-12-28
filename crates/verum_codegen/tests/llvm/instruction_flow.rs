@@ -3800,7 +3800,7 @@ fn immutable_slice_moves_keep_their_abi_only_when_all_origins_agree() {
         let mut storage = ArrayStorage::for_body(ops, &params);
         let (mut inputs, _) = cfg.packed_projections(ops, &Default::default()).unwrap();
         storage
-            .classify_inputs(&cfg, ops, &params, &mut inputs, &[], |_, _| None)
+            .classify_inputs(&cfg, ops, &params, &mut inputs, None, |_, _| None)
             .unwrap();
         storage.discharge_proved_generic_accesses(&cfg, ops, &params, &inputs);
         storage.preflight_allocations(&cfg, ops)

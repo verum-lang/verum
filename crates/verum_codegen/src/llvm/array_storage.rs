@@ -661,10 +661,11 @@ impl ArrayStorage {
         body: &[Instruction],
         parameters: &[verum_vbc::module::ParamDescriptor],
         inputs: &mut ContainerInputs,
-        constants: &[verum_vbc::module::Constant],
+        module: Maybe<&VbcModule>,
         selected: impl Fn(u32, u8) -> Maybe<SelectedContainer>,
     ) -> Result<()> {
         if self.has_generic_access && !self.straight_line {
+            let constants = module.map_or(&[][..], |module| module.constants.as_slice());
             let tables = flow.private_typed_tables(body, parameters.len(), inputs, constants)?;
             self.private_typed = tables.allocations;
             self.table_bounds = tables.bounds;
@@ -681,7 +682,7 @@ impl ArrayStorage {
             self.has_generic_access = false;
         } else if self.has_generic_access && !self.straight_line
             && self.has_copy_returns
-            && let Some((proven, reads)) = flow.copied_byte_inputs(body, &selected)?
+            && let Some((proven, reads)) = flow.copied_byte_inputs(body, module, &selected)?
         {
             inputs.extend(proven);
             self.copy_reads = reads;
