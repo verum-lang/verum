@@ -77,6 +77,99 @@ fn final_call(mut term: &Term) -> (&Term, usize) {
     (term, depth)
 }
 
+fn aliases(count: usize) -> Text {
+    let mut text = format!("public theorem {NAME}(A: Type, x: A): A\nproof {{\n");
+    let mut source = "x".to_owned();
+    for i in 0..count {
+        text.push_str(&format!("    have s{i}: A by exact({source});\n"));
+        source = format!("s{i}");
+    }
+    text.push_str(&format!("    exact({source});\n}};\n"));
+    text.into()
+}
+
+#[test]
+fn aliases_keep_every_definition_and_the_final_reference() {
+    let goal = Term::pi(Term::universe(0), Term::pi(Term::var(0), Term::var(1)));
+    let old = verified(&aliases(126));
+    let balanced = verified(&aliases(127));
+    for j in [&old, &balanced] {
+        assert_eq!(j.statement, goal);
+        assert_eq!(j.certificate.claimed_type, goal);
+    }
+    // Two lambdas and 126 Lets fit exactly, preserving the original term.
+    let mut expected = Term::var(0);
+    for _ in 0..126 {
+        expected = Term::Let {
+            value: Box::new(Term::var(0)),
+            body: Box::new(expected),
+        };
+    }
+    assert_eq!(
+        old.certificate.term,
+        Term::lam(Term::universe(0), Term::lam(Term::var(0), expected))
+    );
+
+    // The same sequence one step longer has 128 leaves including exact(s126).
+    // Each leaf must refer to the most recent binder, even inside a cut value.
+    let mut pending = List::from_iter([(body(&balanced), 0usize)]);
+    let (mut definitions, mut height) = (0, 0);
+    while let Some((term, depth)) = pending.pop() {
+        height = height.max(depth);
+        match term {
+            Term::Let { value, body } => {
+                definitions += 1;
+                pending.push((value.as_ref(), depth + 1));
+                pending.push((body.as_ref(), depth + 1));
+            }
+            Term::Var(0) => {}
+            _ => panic!("alias no longer refers to its immediate predecessor"),
+        }
+    }
+    assert_eq!((definitions, height), (127, 7));
+}
+
+#[test]
+fn an_earlier_alias_can_be_shared_with_the_final_reference() {
+    let text = aliases(127)
+        .replace("x: A", "x: A, other: A")
+        .replace("exact(s126);", "exact(s1);");
+    let j = verified(&text);
+    let Term::Let { value, body: uses } = body(&j) else {
+        panic!("expected a cut for the shared alias");
+    };
+    // s1, rather than x, other, s0 or the last local, must remain in scope.
+    assert_eq!(
+        **value,
+        Term::Let {
+            value: Box::new(Term::var(1)),
+            body: Box::new(Term::var(0)),
+        }
+    );
+    let mut first = uses.as_ref();
+    while let Term::Let { value, .. } = first {
+        first = value;
+    }
+    assert_eq!(*first, Term::var(0)); // s2 reads s1
+    let (last, inner) = final_call(uses);
+    assert!(inner > 0);
+    assert_eq!(*last, Term::var(inner)); // exact(s1) after all intervening cuts
+
+    // The final reference does not depend on s126. That definition must
+    // still be checked, including its scope and the type of its source.
+    let bad = text
+        .replace("other: A", "B: Type, other: B")
+        .replace("proof {", "proof {\n    have wrong: B by exact(other);");
+    reject_pi(NAME, &bad, "exact(s125)", "exact(wrong)");
+    let missing = text.replace("exact(s125)", "exact(s126)");
+    let report = check(PROFILE, NAME, &missing, SourceOutcome::Rejected);
+    assert!(report.native.is_none());
+    assert_eq!(
+        report.diagnostic.unwrap().code,
+        "unbound_or_duplicate_binder"
+    );
+}
+
 #[test]
 fn exact_rule_chain_survives_the_old_depth_boundary() {
     for n in [1, 40, 41, 42, 48] {

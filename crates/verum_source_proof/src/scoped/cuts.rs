@@ -48,9 +48,14 @@ fn domain(elab: &Elab, id: BinderId) -> Maybe<&Ir> {
 /// explicit local references share a result. No inference by printed name,
 /// common type or syntactic similarity of subtrees.
 fn steps(elab: &mut Elab, mut proof: &Ir) -> Maybe<List<Step>> {
+    enum Output {
+        Definition(BinderId),
+        Argument,
+        Result,
+    }
     enum Action<'a> {
-        Visit(&'a Ir, Maybe<BinderId>),
-        Apply(BinderId, usize, Maybe<BinderId>),
+        Visit(&'a Ir, Output),
+        Apply(BinderId, usize, Output),
     }
     let mut plan = List::<Step>::new();
     let mut locals = OrderedMap::<BinderId, usize>::new();
@@ -61,24 +66,29 @@ fn steps(elab: &mut Elab, mut proof: &Ir) -> Maybe<List<Step>> {
         // Do not float terms across nested scopes. Each explicit definition
         // becomes visible only after its complete value has been processed.
         let tail = if let Ir::Let { id, value, body } = proof {
-            todo.push(Action::Visit(value, Some(*id)));
+            todo.push(Action::Visit(value, Output::Definition(*id)));
             Some(body.as_ref())
         } else {
-            todo.push(Action::Visit(proof, None));
+            todo.push(Action::Visit(proof, Output::Result));
             None
         };
         while let Some(action) = todo.pop() {
             remaining = remaining.checked_sub(1)?;
+            // Only operands are consumed directly by a later Apply. A
+            // definition and the final exact(local) each need their own
+            // leaf, even when they just name the preceding result.
+            if let Action::Visit(Ir::Var(id), Output::Argument) = action
+                && let Some(&arg) = locals.get(id)
+            {
+                args.push(arg);
+                continue;
+            }
             let (head, arity, output) = match action {
-                Action::Visit(Ir::Var(id), None) if locals.contains_key(id) => {
-                    args.push(*locals.get(id)?);
-                    continue;
-                }
                 Action::Visit(mut term, output) => {
                     let slot = todo.len();
                     while let Ir::App(fun, arg) = term {
                         remaining = remaining.checked_sub(1)?;
-                        todo.push(Action::Visit(arg, None));
+                        todo.push(Action::Visit(arg, Output::Argument));
                         term = fun;
                     }
                     let Ir::Var(head) = term else { return None };
@@ -92,7 +102,18 @@ fn steps(elab: &mut Elab, mut proof: &Ir) -> Maybe<List<Step>> {
                 Action::Apply(head, arity, output) => (head, arity, output),
             };
             let index = plan.len();
-            let mut ty = domain(elab, head)?;
+            // An alias keeps its own identity and reads exactly one earlier
+            // binder. Its type is an already checked outer atom, so it can
+            // never serve as a function in this first-order plan.
+            let alias_type;
+            let mut ty = if let Some(&prior) = locals.get(&head) {
+                let step = plan.get_mut(prior)?;
+                step.last_use = index;
+                alias_type = Ir::Var(step.ty);
+                &alias_type
+            } else {
+                domain(elab, head)?
+            };
             let mut value = Ir::Var(head);
             let base = args.len().checked_sub(arity)?;
             for &arg in &args.as_slice()[base..] {
@@ -112,10 +133,15 @@ fn steps(elab: &mut Elab, mut proof: &Ir) -> Maybe<List<Step>> {
             if !matches!(domain(elab, ty)?, Ir::Universe(_)) {
                 return None;
             }
-            let id = output.unwrap_or_else(|| elab.fresh());
-            if output.is_some() && locals.insert(id, index).is_some() {
-                return None;
-            }
+            let id = match output {
+                Output::Definition(id) => {
+                    if locals.insert(id, index).is_some() {
+                        return None;
+                    }
+                    id
+                }
+                Output::Argument | Output::Result => elab.fresh(),
+            };
             plan.push(Step {
                 id,
                 ty,
