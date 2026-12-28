@@ -10,7 +10,7 @@ use verum_mlir::ir::{
 };
 use verum_vbc::{
     Instruction, VbcModule, bytecode,
-    instruction::{BinaryIntOp, GpuSubOpcode, Reg, UnaryFloatOp, UnaryIntOp},
+    instruction::{BinaryFloatOp, BinaryIntOp, GpuSubOpcode, Reg, UnaryFloatOp, UnaryIntOp},
     module::{FunctionDescriptor, FunctionId, ParamDescriptor},
     types::{TypeId, TypeRef},
 };
@@ -372,6 +372,142 @@ fn unary_writes_read_the_old_ssa_value_and_rebind_only_the_destination() {
     }
 }
 
+#[test]
+fn binary_scalar_kind_follows_the_operands_across_slot_reuse() {
+    let owner = MlirContext::new().unwrap();
+    let (a, b) = (Reg(0), Reg(1));
+    let sub = || Instruction::BinaryI {
+        op: BinaryIntOp::Sub,
+        dst: b,
+        a,
+        b,
+    };
+    let input = scalar_module(
+        &[TypeId::INT, TypeId::FLOAT],
+        TypeId::INT,
+        &[
+            Instruction::Mov { dst: a, src: b },
+            sub(),
+            Instruction::LoadI { dst: a, value: 7 },
+            Instruction::LoadI { dst: b, value: 3 },
+            sub(),
+            Instruction::Ret { value: b },
+        ],
+    );
+    let mut lower = VbcToMlirGpuLowering::new(owner.context(), GpuLoweringConfig::default());
+    let module = lower.lower_module(&input).unwrap();
+    assert!(module.as_operation().verify());
+    let function = module.body().first_operation().unwrap();
+    let block = function.region(0).unwrap().first_block().unwrap();
+    let first = block.first_operation().unwrap();
+    assert_eq!(first.name(), Identifier::new(owner.context(), "arith.subf"));
+    let arg: verum_mlir::ir::Value<'_, '_> = block.argument(1).unwrap().into();
+    assert_eq!(first.operand(0).unwrap(), arg);
+    assert_eq!(first.operand(1).unwrap(), arg);
+    let returned = block.terminator().unwrap().operand(0).unwrap();
+    let last = OperationResult::try_from(returned).unwrap().owner();
+    assert_eq!(last.name(), Identifier::new(owner.context(), "arith.subi"));
+    assert_eq!(lower.stats().instructions_processed, 6);
+    assert_eq!(lower.stats().mlir_ops_generated, 5);
+    assert_eq!(lower.stats().skipped_cpu_ops, 0);
+}
+
+#[cfg(feature = "aot")]
+#[test]
+fn erased_and_explicit_float_arithmetic_execute_with_the_same_llvm_abi() {
+    use verum_codegen::mlir::aot::{AotCompiler, AotConfig};
+    use verum_llvm::{
+        OptimizationLevel, context::Context, memory_buffer::MemoryBuffer, module::Module,
+    };
+
+    let owner = MlirContext::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let compiler = AotCompiler::new(&owner, AotConfig::new().with_optimization_level(3));
+    let (a, b) = (Reg(0), Reg(1));
+    let cases: [(BinaryIntOp, BinaryFloatOp, fn(f64, f64) -> f64); 3] = [
+        (BinaryIntOp::Add, BinaryFloatOp::Add, |x, y| x + y),
+        (BinaryIntOp::Sub, BinaryFloatOp::Sub, |x, y| x - y),
+        (BinaryIntOp::Mul, BinaryFloatOp::Mul, |x, y| x * y),
+    ];
+    for (integer, float, reference) in cases {
+        for (op, dst) in [
+            (
+                Instruction::BinaryI {
+                    op: integer,
+                    dst: b,
+                    a,
+                    b,
+                },
+                b,
+            ),
+            (
+                Instruction::BinaryF {
+                    op: float,
+                    dst: a,
+                    a,
+                    b,
+                },
+                a,
+            ),
+        ] {
+            let image = scalar_module(
+                &[TypeId::FLOAT, TypeId::FLOAT],
+                TypeId::FLOAT,
+                &[op.clone(), Instruction::Ret { value: dst }],
+            );
+            assert_eq!(
+                bytecode::decode_instruction(&image.bytecode, &mut 0).unwrap(),
+                op
+            );
+            let mut cg = MlirCodegen::new(&owner, MlirConfig::default()).unwrap();
+            cg.lower_vbc_module(&image, GpuTarget::Cuda).unwrap();
+            cg.validate_gpu_partition(GpuTarget::Cuda).unwrap();
+            cg.optimize().unwrap();
+            let path = dir.path().join("binary.bc");
+            compiler
+                .compile_to_bitcode(cg.module().unwrap(), &path)
+                .unwrap();
+            let buffer = MemoryBuffer::create_from_file(&path).unwrap();
+            let llvm = Context::create();
+            let ir = Module::parse_bitcode_from_buffer(&buffer, &llvm).unwrap();
+            ir.verify().unwrap();
+            let probe = ir.get_function("scalar_probe").unwrap();
+            let double = llvm.f64_type();
+            assert_eq!(
+                probe.get_type(),
+                double.fn_type(&[double.into(), double.into()], false)
+            );
+            assert_eq!(probe.get_call_conventions(), 0);
+            let engine = ir
+                .create_jit_execution_engine(OptimizationLevel::None)
+                .unwrap();
+            // SAFETY: The translated, verified function has the exact host ABI checked above.
+            let function = unsafe {
+                engine.get_function::<unsafe extern "C" fn(f64, f64) -> f64>("scalar_probe")
+            }
+            .unwrap();
+            for (x, y) in [
+                (1.25, -3.75),
+                (-0.0, 0.0),
+                (-0.0, -0.0),
+                (f64::MAX, 2.0),
+                (f64::INFINITY, f64::NEG_INFINITY),
+                (f64::INFINITY, 0.0),
+                (f64::NAN, 1.0),
+            ] {
+                // SAFETY: The JIT and its context remain alive for this call.
+                let actual = unsafe { function.call(x, y) };
+                let expected = reference(x, y);
+                if expected.is_nan() {
+                    assert!(actual.is_nan(), "{op:?} {x:?} {y:?}");
+                } else {
+                    assert_eq!(actual.to_bits(), expected.to_bits(), "{op:?} {x:?} {y:?}");
+                }
+            }
+        }
+    }
+}
+
 #[cfg(feature = "aot")]
 #[test]
 fn unary_edges_survive_vbc_to_optimized_llvm_bitcode() {
@@ -648,7 +784,7 @@ fn unsupported_writes_cannot_publish_the_previous_register_or_module() {
 
 // Drive the actual decoder. A failure in the later MLIR verifier cannot
 // establish that the VBC operands were checked by the direct lowerer.
-fn reject_resource(
+fn reject_instruction(
     owner: &MlirContext,
     target: GpuTarget,
     params: &[TypeId],
@@ -705,6 +841,50 @@ fn reject_resource(
 }
 
 #[test]
+fn binary_operand_mismatches_fail_before_module_publication() {
+    let owner = MlirContext::new().unwrap();
+    let (a, b) = (Reg(0), Reg(1));
+    let generic = |op| Instruction::BinaryI { op, dst: a, a, b };
+    let explicit = Instruction::BinaryF {
+        op: BinaryFloatOp::Sub,
+        dst: a,
+        a,
+        b,
+    };
+    let reject = |types: &[TypeId], op, reason: &str| {
+        reject_instruction(&owner, GpuTarget::Cuda, types, op, &[reason]);
+    };
+    for types in [[TypeId::FLOAT, TypeId::INT], [TypeId::INT, TypeId::FLOAT]] {
+        for op in [generic(BinaryIntOp::Sub), explicit.clone()] {
+            reject(&types, op, "matching scalar types");
+        }
+    }
+    reject(
+        &[TypeId::INT; 2],
+        explicit,
+        "BinaryF requires two Float operands",
+    );
+    reject(
+        &[TypeId::FLOAT],
+        generic(BinaryIntOp::Add),
+        "undefined register r1",
+    );
+    for op in [
+        BinaryIntOp::Div,
+        BinaryIntOp::Mod,
+        BinaryIntOp::Pow,
+        BinaryIntOp::UDiv,
+        BinaryIntOp::UMod,
+    ] {
+        reject(
+            &[TypeId::FLOAT; 2],
+            generic(op),
+            "unsupported BinaryI operation on Float",
+        );
+    }
+}
+
+#[test]
 fn gpu_alloc_needs_a_bound_device_and_a_byte_extent() {
     let owner = MlirContext::new().unwrap();
     let alloc = |size, device| Instruction::GpuAlloc {
@@ -714,7 +894,7 @@ fn gpu_alloc_needs_a_bound_device_and_a_byte_extent() {
     };
     let params = &[TypeId::INT, TypeId::INT, TypeId::FLOAT];
     for &target in GpuTarget::ALL {
-        reject_resource(
+        reject_instruction(
             &owner,
             target,
             params,
@@ -729,7 +909,7 @@ fn gpu_alloc_needs_a_bound_device_and_a_byte_extent() {
         (alloc(3, 1), "undefined register r3"),
         (alloc(0, 8), "outside register frame"),
     ] {
-        reject_resource(&owner, GpuTarget::Cuda, params, op, &[reason]);
+        reject_instruction(&owner, GpuTarget::Cuda, params, op, &[reason]);
     }
 }
 
@@ -747,7 +927,7 @@ fn copy_direction_does_not_grant_memory_space_or_extent() {
         (1, "D2H", "device source r1", "host destination r0"),
         (2, "D2D", "device source r1", "device destination r0"),
     ] {
-        reject_resource(
+        reject_instruction(
             &owner,
             GpuTarget::Cuda,
             params,
@@ -756,7 +936,7 @@ fn copy_direction_does_not_grant_memory_space_or_extent() {
         );
     }
     for direction in [3, 255] {
-        reject_resource(
+        reject_instruction(
             &owner,
             GpuTarget::Cuda,
             params,
@@ -765,7 +945,7 @@ fn copy_direction_does_not_grant_memory_space_or_extent() {
         );
     }
     for (dst, src) in [(0, 2), (2, 1)] {
-        reject_resource(
+        reject_instruction(
             &owner,
             GpuTarget::Cuda,
             params,
@@ -801,7 +981,7 @@ fn attention_checks_optional_mask_scale_and_causal_policy_before_emission() {
     };
     for (mask, label) in [(None, "mask=none"), (Some(Reg(4)), "mask=r4")] {
         for (causal, policy) in [(false, "causal=false"), (true, "causal=true")] {
-            reject_resource(
+            reject_instruction(
                 &owner,
                 GpuTarget::Cuda,
                 params,
@@ -820,14 +1000,14 @@ fn attention_checks_optional_mask_scale_and_causal_policy_before_emission() {
         (attention(None, 6, true), "undefined register r6"),
         (attention(None, 5, false), "scale requires a Float"),
     ] {
-        reject_resource(&owner, GpuTarget::Cuda, params, op, &[reason]);
+        reject_instruction(&owner, GpuTarget::Cuda, params, op, &[reason]);
     }
 }
 
 #[test]
 fn gpu_sync_is_not_a_token_and_extended_stream_ops_stay_unsupported() {
     let owner = MlirContext::new().unwrap();
-    reject_resource(
+    reject_instruction(
         &owner,
         GpuTarget::Cuda,
         &[TypeId::INT],
@@ -842,7 +1022,7 @@ fn gpu_sync_is_not_a_token_and_extended_stream_ops_stay_unsupported() {
             sub_op: sub_op as u8,
             operands,
         };
-        reject_resource(
+        reject_instruction(
             &owner,
             GpuTarget::Cuda,
             &[TypeId::INT; 5],

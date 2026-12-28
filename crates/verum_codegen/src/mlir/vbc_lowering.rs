@@ -1037,47 +1037,53 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 };
                 self.float_integral(values, *dst, *src, mode, location)?;
             }
-            Instruction::BinaryI { op, dst, a, b } => {
-                let lhs = values.get(*a)?;
-                let rhs = values.get(*b)?;
-                let op_name = match op {
-                    BinaryIntOp::Add => "arith.addi",
-                    BinaryIntOp::Sub => "arith.subi",
-                    BinaryIntOp::Mul => "arith.muli",
-                    BinaryIntOp::Div => "arith.divsi",
-                    BinaryIntOp::Mod => "arith.remsi",
-                    BinaryIntOp::Pow => "math.ipowi",
-                    BinaryIntOp::UDiv => "arith.divui",
-                    BinaryIntOp::UMod => "arith.remui",
+            Instruction::BinaryI { dst, a, b, .. } | Instruction::BinaryF { dst, a, b, .. } => {
+                use BinaryFloatOp as F;
+                use BinaryIntOp as I;
+                use Instruction::{BinaryF, BinaryI};
+                // Generic arithmetic can use BinaryI after Float specialization.
+                // Resolve the current SSA operands before rebinding either slot.
+                let operands = [values.get(*a)?, values.get(*b)?];
+                values.check_register(*dst)?;
+                let ty = operands[0].r#type();
+                let rhs = operands[1].r#type();
+                let invalid = |reason: &str| VbcMlirError::TypeConversionFailed {
+                    vbc_type: format!("{instr:?}: r{} ({ty}), r{} ({rhs})", a.0, b.0),
+                    reason: reason.into(),
                 };
-                self.build_and_store(
-                    values,
-                    *dst,
-                    op_name,
-                    &[lhs, rhs],
-                    &[self.i64_type()],
-                    location,
-                )?;
-            }
-            Instruction::BinaryF { op, dst, a, b } => {
-                let lhs = values.get(*a)?;
-                let rhs = values.get(*b)?;
-                let op_name = match op {
-                    BinaryFloatOp::Add => "arith.addf",
-                    BinaryFloatOp::Sub => "arith.subf",
-                    BinaryFloatOp::Mul => "arith.mulf",
-                    BinaryFloatOp::Div => "arith.divf",
-                    BinaryFloatOp::Pow => "math.powf",
-                    BinaryFloatOp::Mod => "arith.remf",
+                if ty != rhs {
+                    return Err(invalid("binary operands require matching scalar types"));
+                }
+                let name = if ty == self.f64_type() {
+                    match instr {
+                        BinaryF { op: F::Add, .. } | BinaryI { op: I::Add, .. } => "arith.addf",
+                        BinaryF { op: F::Sub, .. } | BinaryI { op: I::Sub, .. } => "arith.subf",
+                        BinaryF { op: F::Mul, .. } | BinaryI { op: I::Mul, .. } => "arith.mulf",
+                        BinaryF { op: F::Div, .. } => "arith.divf",
+                        BinaryF { op: F::Pow, .. } => "math.powf",
+                        BinaryF { op: F::Mod, .. } => "arith.remf",
+                        // DivI/ModI guard zero in the interpreter, unlike DivF/ModF.
+                        // Do not introduce a potential libm call for erased PowI.
+                        _ => return Err(invalid("unsupported BinaryI operation on Float")),
+                    }
+                } else if let BinaryI { op, .. } = instr {
+                    if ty != self.i64_type() {
+                        return Err(invalid("BinaryI requires two Int or two Float operands"));
+                    }
+                    match op {
+                        I::Add => "arith.addi",
+                        I::Sub => "arith.subi",
+                        I::Mul => "arith.muli",
+                        I::Div => "arith.divsi",
+                        I::Mod => "arith.remsi",
+                        I::Pow => "math.ipowi",
+                        I::UDiv => "arith.divui",
+                        I::UMod => "arith.remui",
+                    }
+                } else {
+                    return Err(invalid("BinaryF requires two Float operands"));
                 };
-                self.build_and_store(
-                    values,
-                    *dst,
-                    op_name,
-                    &[lhs, rhs],
-                    &[self.f64_type()],
-                    location,
-                )?;
+                self.build_and_store(values, *dst, name, &operands, &[ty], location)?;
             }
             Instruction::Ret { value } => {
                 let val = values.get(*value)?;
