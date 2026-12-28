@@ -3,7 +3,7 @@
 use verum_common::List;
 use verum_vbc::{
     bytecode::encode_instructions_with_fixup,
-    instruction::{Instruction as I, MemSubOpcode, Reg, RegRange},
+    instruction::{CbgrSubOpcode, Instruction as I, MemSubOpcode, Reg, RegRange},
     interpreter::{Interpreter, InterpreterConfig, InterpreterImage},
     module::{FunctionDescriptor, FunctionId, ParamDescriptor, VbcModule},
     serialize::serialize_module,
@@ -18,6 +18,7 @@ enum Mode {
     Private,
     Export,
     Borrow,
+    Project,
     InspectInGlue,
     InspectStorage,
     MutateAfterResize,
@@ -87,6 +88,10 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
         Mode::Borrow => ops.push(I::Ref {
             src: Reg(2),
             dst: Reg(6),
+        }),
+        Mode::Project => ops.push(I::CbgrExtended {
+            sub_op: CbgrSubOpcode::RefListElement as u8,
+            operands: [6, 2, 4, 1].into_iter().collect(),
         }),
         _ => {}
     }
@@ -240,6 +245,7 @@ fn actual_detachment_survives_one_nested_drop_and_no_other_escape() {
         Mode::Private,
         Mode::Export,
         Mode::Borrow,
+        Mode::Project,
         Mode::InspectInGlue,
         Mode::InspectStorage,
         Mode::MutateAfterResize,
@@ -283,6 +289,86 @@ fn actual_detachment_survives_one_nested_drop_and_no_other_escape() {
         }
         assert_eq!(counts[0], counts[1]);
     }
+}
+
+#[test]
+fn repeated_verified_entries_reclaim_only_the_current_buffer() {
+    let mut vm = fixture(Mode::Private, true);
+    let bytes = vm.state.heap.allocated();
+    let before = vm.state.heap.stats().clone();
+    for entry in 1..=256 {
+        let result = vm.execute_function(FunctionId(0)).unwrap();
+        assert_eq!(result.try_as_i64(), Some(42));
+        let stats = vm.state.heap.stats();
+        assert_eq!(stats.total_allocs - before.total_allocs, entry * 2);
+        assert_eq!(stats.total_frees - before.total_frees, entry * 2);
+        assert_eq!(vm.state.heap.allocated(), bytes);
+    }
+}
+
+#[test]
+fn debug_dispatch_cannot_certify_a_private_returned_list() {
+    for resume_in_table in [false, true] {
+        observe_returned_list(resume_in_table);
+    }
+}
+
+fn observe_returned_list(resume_in_table: bool) {
+    use verum_vbc::interpreter::{
+        DebugControl, DebugRunOutcome, OBJECT_HEADER_SIZE, dispatch_loop_debug, dispatch_loop_table,
+    };
+
+    let mut vm = fixture(Mode::Private, true);
+    let state = &mut vm.state;
+    state
+        .call_stack
+        .push_frame(FunctionId(0), 8, 0, Reg(0))
+        .unwrap();
+    state.registers.push_frame(8);
+    let before = state.heap.stats().clone();
+    let mut observed = None;
+    let result = dispatch_loop_debug(state, |state, function, pc| {
+        if function == FunctionId(0) && pc != 0 && observed.is_none() {
+            let value = state.get_reg(Reg(1));
+            let owner = state
+                .heap
+                .get_object(value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE))
+                .unwrap();
+            let pointer = verum_vbc::Value::from_bits(u64::from_ne_bytes(
+                owner.data_slice()[16..24].try_into().unwrap(),
+            ));
+            observed = Some(pointer.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE));
+            if resume_in_table {
+                return DebugControl::Stop;
+            }
+        }
+        DebugControl::Continue
+    })
+    .unwrap();
+    // Returning to normal dispatch must not grant authority retroactively.
+    let value = match (resume_in_table, result) {
+        (
+            true,
+            DebugRunOutcome::Stopped {
+                function: FunctionId(0),
+                ..
+            },
+        ) => dispatch_loop_table(state).unwrap(),
+        (false, DebugRunOutcome::Terminated(value)) => value,
+        _ => panic!("unexpected debugger stop"),
+    };
+    assert_eq!(value.try_as_i64(), Some(42));
+    let storage = state.heap.get_object(observed.unwrap()).unwrap();
+    assert_eq!(
+        verum_vbc::Value::from_bits(u64::from_ne_bytes(
+            storage.data_slice()[..8].try_into().unwrap(),
+        ))
+        .try_as_i64(),
+        Some(42)
+    );
+    let after = state.heap.stats();
+    assert_eq!(after.total_allocs - before.total_allocs, 2);
+    assert_eq!(after.total_frees - before.total_frees, 1);
 }
 
 #[test]
