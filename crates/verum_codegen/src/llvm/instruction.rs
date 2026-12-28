@@ -35339,10 +35339,38 @@ fn check_ffi_aggregate_support(
 }
 
 // ============================================================================
-// Power Operation Helpers
+// Integer division and power helpers
 // ============================================================================
 
-/// Lower integer power using binary exponentiation.
+/// LLVM sdiv and srem are both undefined for MIN and -1. Their wrapping
+/// results (MIN and 0) equal division and remainder of the same MIN by +1.
+/// Protect the divisor *before* the instruction, including on the i128 path.
+/// The caller's existing zero guard still owns the exceptional exit.
+fn wrapping_signed_divisor<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    lhs: IntValue<'ctx>,
+    rhs: IntValue<'ctx>,
+) -> Result<IntValue<'ctx>> {
+    let ty = rhs.get_type();
+    let width = ty.get_bit_width();
+    if width < 2 || lhs.get_type() != ty {
+        return Err(LlvmLoweringError::internal("invalid signed division operands"));
+    }
+    let b = ctx.builder();
+    let one = ty.const_int(1, false);
+    let min = b
+        .build_left_shift(one, ty.const_int(u64::from(width - 1), false), "signed.min")
+        .or_llvm_err()?;
+    let at_min = b.build_int_compare(IntPredicate::EQ, lhs, min, "at.min").or_llvm_err()?;
+    let by_neg_one = b
+        .build_int_compare(IntPredicate::EQ, rhs, ty.const_all_ones(), "by.neg.one")
+        .or_llvm_err()?;
+    let overflow = b.build_and(at_min, by_neg_one, "signed.overflow").or_llvm_err()?;
+    Ok(b.build_select(overflow, one, rhs, "signed.divisor")
+        .or_llvm_err()?
+        .into_int_value())
+}
+
 /// Emit a guarded integer signed division: checks for zero divisor and panics.
 /// Prevents LLVM UB (sdiv by zero → SIGFPE on x86).
 fn safe_int_div<'ctx>(
@@ -35409,6 +35437,7 @@ fn safe_int_div<'ctx>(
 
     // Safe block: do the division
     ctx.builder().position_at_end(safe_bb);
+    let rhs = wrapping_signed_divisor(ctx, lhs, rhs)?;
     let result = ctx
         .builder()
         .build_int_signed_div(lhs, rhs, name)
@@ -35570,6 +35599,7 @@ fn safe_int_rem<'ctx>(
 
     // Safe block
     ctx.builder().position_at_end(safe_bb);
+    let rhs = wrapping_signed_divisor(ctx, lhs, rhs)?;
     let result = ctx
         .builder()
         .build_int_signed_rem(lhs, rhs, name)

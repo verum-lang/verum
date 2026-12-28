@@ -760,6 +760,33 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
         values.set(dst, last.result(0)?.into())
     }
 
+    // Keep the overflow pair away from both divsi and remsi. With the
+    // original MIN dividend, +1 gives exactly the two wrapping results.
+    // Zero handling is a separate fault contract. Unsigned ops never use this guard.
+    fn wrapping_signed_divisor<'block>(
+        &mut self,
+        block: &'block Block<'ctx>,
+        [lhs, rhs]: [Value<'ctx, 'block>; 2],
+        location: Location<'ctx>,
+    ) -> Result<Value<'ctx, 'block>> {
+        let context = self.context;
+        let int = self.i64_type();
+        let mut append = |op: Operation<'ctx>| -> Result<Value<'ctx, 'block>> {
+            let value = block.append_operation(op).result(0)?.into();
+            self.stats.mlir_ops_generated += 1;
+            Ok(value)
+        };
+        let constant = |n| arith::constant(context, IntegerAttribute::new(int, n).into(), location);
+        let min = append(constant(i64::MIN))?;
+        let neg_one = append(constant(-1))?;
+        let one = append(constant(1))?;
+        let eq = |a, b| arith::cmpi(context, arith::CmpiPredicate::Eq, a, b, location);
+        let at_min = append(eq(lhs, min))?;
+        let by_neg_one = append(eq(rhs, neg_one))?;
+        let overflow = append(arith::andi(at_min, by_neg_one, location))?;
+        append(arith::select(overflow, one, rhs, location))
+    }
+
     fn lower_instruction(
         &mut self,
         values: &mut FunctionValues<'ctx, '_>,
@@ -1043,7 +1070,7 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 use Instruction::{BinaryF, BinaryI};
                 // Generic arithmetic can use BinaryI after Float specialization.
                 // Resolve the current SSA operands before rebinding either slot.
-                let operands = [values.get(*a)?, values.get(*b)?];
+                let mut operands = [values.get(*a)?, values.get(*b)?];
                 values.check_register(*dst)?;
                 let ty = operands[0].r#type();
                 let rhs = operands[1].r#type();
@@ -1069,6 +1096,9 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 } else if let BinaryI { op, .. } = instr {
                     if ty != self.i64_type() {
                         return Err(invalid("BinaryI requires two Int or two Float operands"));
+                    }
+                    if matches!(op, I::Div | I::Mod) {
+                        operands[1] = self.wrapping_signed_divisor(block, operands, location)?;
                     }
                     match op {
                         I::Add => "arith.addi",
