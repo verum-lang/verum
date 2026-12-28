@@ -24,6 +24,7 @@ pub(in super::super) enum Loop {
     Borrowed,
     BorrowedShort,
     BorrowedRebind,
+    BorrowedAlias,
 }
 
 fn configure(m: &mut VbcModule, mode: Loop) {
@@ -40,6 +41,15 @@ fn configure(m: &mut VbcModule, mode: Loop) {
             name: m.intern_string(name),
             type_ref: TypeRef::Concrete(TypeId::INT),
             declaration_type: Some(TypeRef::Concrete(TypeId::INT)),
+            ..Default::default()
+        });
+    }
+    let alias = matches!(mode, Loop::BorrowedAlias);
+    if alias {
+        cell.fields.push(FieldDescriptor {
+            name: m.intern_string("weight"),
+            type_ref: TypeRef::Concrete(TypeId::FLOAT),
+            declaration_type: Some(TypeRef::Concrete(TypeId::FLOAT)),
             ..Default::default()
         });
     }
@@ -68,7 +78,7 @@ fn configure(m: &mut VbcModule, mode: Loop) {
     let name = m.intern_string("self");
     let receiver = if matches!(
         mode,
-        Loop::Borrowed | Loop::BorrowedShort | Loop::BorrowedRebind
+        Loop::Borrowed | Loop::BorrowedShort | Loop::BorrowedRebind | Loop::BorrowedAlias
     ) {
         use crate::types::{CbgrTier, Mutability};
         TypeRef::reference(ty.clone(), Mutability::Mutable, CbgrTier::Tier0)
@@ -121,7 +131,7 @@ fn configure(m: &mut VbcModule, mode: Loop) {
         },
         I::LoadI {
             dst: Reg(4),
-            value: 1,
+            value: if alias { 2 } else { 1 },
         },
         I::BinaryI {
             op: if varying_index {
@@ -143,9 +153,10 @@ fn configure(m: &mut VbcModule, mode: Loop) {
             arr: Reg(5),
             idx: Reg(4),
         },
-        op(3, 2, 4),
-        op(2, 3, 2),
-        op(4, 2, 4),
+        // With shared storage keep r2 (the indexed counter read) live.
+        op(3, if alias { 4 } else { 2 }, 4),
+        if alias { op(3, 3, 4) } else { op(2, 3, 2) },
+        op(4, if alias { 3 } else { 2 }, 4),
         op(
             if matches!(mode, Loop::Rebind | Loop::BorrowedRebind) {
                 0
@@ -184,6 +195,28 @@ fn allocate(s: &mut InterpreterState, ty: TypeId, values: &[Value]) -> Value {
 pub(in super::super) fn fixture(end: i64, mode: Loop) -> Interpreter {
     let mut vm = configured_return(Reg(4), Some(&[]), |m| configure(m, mode));
     let s = &mut vm.state;
+    if matches!(mode, Loop::BorrowedAlias) {
+        // Both objects below have three fields. Keep the two-word page
+        // normally supplied by the fixture's separate List backing: a
+        // transient Element requires an existing vacancy of that class.
+        let _seed = allocate(s, TypeId(42_317), &[Value::unit(), Value::unit()]);
+        // One managed allocation, visible both as a record and as the
+        // backing of a List. Each GetE(0) must see this turn's SetF.
+        let cursor = allocate(
+            s,
+            CELL,
+            &[
+                Value::from_i64(0),
+                Value::from_i64(end),
+                Value::from_f64(2.0),
+            ],
+        );
+        let three = Value::from_i64(3);
+        let list = allocate(s, TypeId::LIST, &[three, three, cursor]);
+        s.set_reg(Reg(0), cursor);
+        s.set_reg(Reg(5), list);
+        return vm;
+    }
     let cursor = allocate(s, CELL, &[Value::from_i64(0), Value::from_i64(end)]);
     let data = allocate(
         s,

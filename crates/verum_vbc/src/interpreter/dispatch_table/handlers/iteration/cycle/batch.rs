@@ -7,8 +7,8 @@ use super::super::{
     Compute, Constructor, Input, Store, Value, extended, memory_collections, scalar_run,
 };
 use super::{
-    Backedge, Edge, InterpreterResult, InterpreterState, Maybe, Opcode, POLL_MASK, Reg,
-    method_dispatch, transient, validate_frame_parameter_convention,
+    Backedge, Edge, InterpreterResult, InterpreterState, Maybe, Opcode, Reg, method_dispatch,
+    transient, validate_frame_parameter_convention,
 };
 use crate::{
     interpreter::env_flags::{self, Flag},
@@ -19,6 +19,10 @@ struct Batch {
     slot: usize,
     base: u32,
     width: u16,
+    fields: [u32; 2],
+    reverse: bool,
+    relation: Opcode,
+    jump_on: bool,
     update: Store,
     compute: Compute,
     sum: Constructor,
@@ -110,15 +114,16 @@ impl Batch {
         if prefix.checked_add(projection.distance)? > cost {
             return None;
         }
-        let payload = state
-            .transient
-            .iterations
-            .selected(slot)
-            .payload(projection.payload)?;
+        let plan = state.transient.iterations.selected(slot);
+        let payload = plan.payload(projection.payload)?;
         Some(Self {
             slot,
             base,
             width,
+            fields: plan.fields,
+            reverse: plan.reverse,
+            relation: plan.relation,
+            jump_on: plan.jump_on,
             update,
             compute,
             sum,
@@ -129,29 +134,14 @@ impl Batch {
     }
 
     #[inline]
-    fn advance(&self, state: &mut InterpreterState, edge: &Edge) -> Maybe<Values> {
-        let reg = edge.call.receiver;
-        let owner = state.get_reg(reg);
-        if !owner.is_regular_ptr() {
-            return None;
-        }
-        // Use the same fresh borrow and parent exposure as real call entry.
-        // This cannot be a packed argument, the only dynamic ABI adaptation
-        // for a checked, single-reference method.
-        let receiver = method_dispatch::borrow_method_receiver(state, owner, reg, true).ok()?;
-        let plan = state.transient.iterations.selected(self.slot);
-        let (fields, reverse, relation, jump_on) =
-            (plan.fields, plan.reverse, plan.relation, plan.jump_on);
-        let record = memory_collections::RecordUpdate::borrow(state, receiver)?;
-        let left = record.field(fields[0] as usize)?;
-        let right = record.field(fields[1] as usize)?;
-        let (a, b) = if reverse {
+    fn advance(&self, receiver: Value, [left, right]: [Value; 2]) -> Maybe<Values> {
+        let (a, b) = if self.reverse {
             (right, left)
         } else {
             (left, right)
         };
-        let flag = scalar_run::binary(relation, a, b)?;
-        if flag.is_truthy() == jump_on {
+        let flag = scalar_run::binary(self.relation, a, b)?;
+        if flag.is_truthy() == self.jump_on {
             return None;
         }
         // Never intern an out-of-line integer before deciding to take the
@@ -173,12 +163,7 @@ impl Batch {
             return None;
         }
         values.computed = Value::from_i64(n);
-        if !values.read(self.payload).is_inline_int()
-            || !record.try_store_scalar(self.update.field as usize, values.computed)
-        {
-            return None;
-        }
-        Some(values)
+        values.read(self.payload).is_inline_int().then_some(values)
     }
 
     fn publish(&self, state: &mut InterpreterState, values: Values) {
@@ -250,42 +235,61 @@ pub(super) fn run(
     let Some(batch) = Batch::link(state, edge, slot, turns, cost) else {
         return Ok(None);
     };
+    // The producer body can only write one inline integer. The consumer can
+    // read its owner through other roots, so publish *every* SetF. Forward
+    // its value to all matching reads, retaining the pre-store SSA versions
+    // for the return and any materialization of the current producer.
+    let reg = edge.call.receiver;
+    let owner = state.get_reg(reg);
+    if !owner.is_regular_ptr() {
+        return Ok(None);
+    }
+    let Ok(receiver) = method_dispatch::borrow_method_receiver(state, owner, reg, true) else {
+        return Ok(None);
+    };
+    let Some((mut record, mut inputs)) = memory_collections::RepeatedUpdate::borrow(
+        state,
+        receiver,
+        batch.fields,
+        batch.update.field,
+    ) else {
+        return Ok(None);
+    };
     let mut last = None;
     // The dispatcher may already have consumed the very first Bind. No
     // speculative rewind: every exit observes the charge in place.
     let mut paid = u64::from(bind_paid);
     for i in 0..turns {
-        let start = state.global_instruction_count;
+        let (_, start) = record.position();
         let Some(due) = start.checked_add(batch.prefix + batch.projection.distance - paid) else {
             break;
         };
-        let Some(values) = batch.advance(state, edge) else {
+        let Some(values) = batch.advance(receiver, inputs) else {
             break;
         };
-        #[cfg(feature = "heap_census")]
-        {
-            state.heap.census_origin = Some(crate::interpreter::heap::census::HeapOrigin {
-                function_id: edge.call.target,
-                pc: 0,
-                caller: state.call_stack.current().map(|p| p.function),
-                return_pc: Some(edge.call.resume),
-            });
+        if !record.store(values.computed) {
+            break;
         }
-        let Some(window) =
-            batch
-                .projection
-                .commit(state, values.read(batch.payload), due, POLL_MASK)
-        else {
+        let Some(window) = record.project(
+            &edge.call,
+            &batch.projection,
+            values.read(batch.payload),
+            due,
+        ) else {
             if let Some((completed, previous, old)) = last {
                 batch.finish(state, completed, previous, old);
             }
             return batch.materialize(state, edge, values, paid).map(Some);
         };
-        state.set_reg(edge.call.dst, Value::unit());
-        extended::publish_projection(state, &window);
         last = Some((i + 1, values, window));
-        if state.pc() != edge.header || state.global_instruction_count - start + paid != cost {
+        let (pc, end) = record.position();
+        if pc != edge.header || end - start + paid != cost {
             break;
+        }
+        for (input, field) in inputs.iter_mut().zip(batch.fields) {
+            if field == batch.update.field {
+                *input = values.computed;
+            }
         }
         paid = 0;
     }

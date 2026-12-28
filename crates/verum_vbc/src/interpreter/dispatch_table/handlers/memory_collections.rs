@@ -248,13 +248,11 @@ impl<'a> RecordUpdate<'a> {
         self.record.field(index)
     }
 
-    /// Consume the proof at SetF. A miss leaves both the store and any
-    /// diagnostic to the ordinary handler with all input slots published.
+    /// The field may only be used while retaining the exclusive VM loan.
     #[inline]
-    pub(super) fn try_store_scalar(self, index: usize, value: Value) -> bool {
+    fn scalar_field(self, index: usize) -> Maybe<*mut Value> {
         let Self { state, receiver, record } = self;
         if state.hessian_input.is_some()
-            || !value.is_int()
             || index >= record.header.size as usize / size_of::<Value>()
             || record.header.type_id.is_list_like()
             || matches!(record.header.type_id, TypeId::DEQUE | TypeId::ARRAY)
@@ -262,13 +260,136 @@ impl<'a> RecordUpdate<'a> {
                 && (!super::cbgr_helpers::is_cbgr_ref_mutable(receiver)
                     || super::cbgr_helpers::require_reference_write(state, receiver).is_err()))
         {
+            return None;
+        }
+        Some(record.data.cast_mut().wrapping_add(index))
+    }
+
+    /// Consume the proof at SetF. A miss leaves both the store and any
+    /// diagnostic to the ordinary handler with all input slots published.
+    #[inline]
+    pub(super) fn try_store_scalar(self, index: usize, value: Value) -> bool {
+        let Some(field) = self.scalar_field(index) else {
+            return false;
+        };
+        if !value.is_int() {
             return false;
         }
-        // SAFETY: borrow obtained an exclusive VM loan for the entire
-        // operation. Only the disjoint header is borrowed. WRITE is checked
-        // above for the same live receiver and the entire slot is in bounds.
-        unsafe { record.data.cast_mut().add(index).write(value) };
+        // SAFETY: the exclusive VM loan covers the entire operation. The
+        // field is in bounds with WRITE checked on the same live receiver.
+        unsafe { field.write(value) };
         true
+    }
+}
+
+pub(super) use repeated_update::RepeatedUpdate;
+
+mod repeated_update {
+    use super::{InterpreterState, Maybe, RecordUpdate, Value, decode_cbgr_ref, is_cbgr_ref};
+    #[cfg(feature = "heap_census")]
+    use crate::interpreter::heap::census::HeapOrigin;
+    use crate::interpreter::{bound_cache::prefix::Plan, dispatch_table::POLL_MASK, transient};
+
+    /// A single uninterrupted producer/consumer region. Do not expose &mut state
+    /// or run arbitrary continuations under this loan. Each exit, including a
+    /// poll, deopt or constructor miss, relinquishes it before normal dispatch.
+    pub(in super::super) struct RepeatedUpdate<'a> {
+        state: &'a mut InterpreterState,
+        field: *mut Value,
+        owner: Value,
+        slot: u32,
+        version: (u32, u16),
+        epoch: u16,
+    }
+
+    impl<'a> RepeatedUpdate<'a> {
+        #[inline]
+        pub(in super::super) fn borrow(
+            state: &'a mut InterpreterState,
+            receiver: Value,
+            reads: [u32; 2],
+            write: u32,
+        ) -> Maybe<(Self, [Value; 2])> {
+            if !is_cbgr_ref(&receiver) {
+                return None;
+            }
+            let (slot, _) = decode_cbgr_ref(receiver);
+            let record = RecordUpdate::borrow(state, receiver)?;
+            let inputs = [
+                record.field(reads[0] as usize)?,
+                record.field(reads[1] as usize)?,
+            ];
+            let field = record.scalar_field(write as usize)?;
+            let owner = state.registers.get_absolute(slot);
+            let version = state.registers.get_generation_epoch(slot);
+            let epoch = state.heap.current_epoch();
+            Some((
+                Self {
+                    state,
+                    field,
+                    owner,
+                    slot,
+                    version,
+                    epoch,
+                },
+                inputs,
+            ))
+        }
+
+        #[inline]
+        pub(in super::super) fn position(&self) -> (u32, u64) {
+            (self.state.pc(), self.state.global_instruction_count)
+        }
+
+        #[inline]
+        pub(in super::super) fn store(&mut self, value: Value) -> bool {
+            // A scalar output or Mov can overwrite the root even with identical
+            // slot generations. Fail before SetF and re-enter at the original Bind.
+            let registers = &self.state.registers;
+            if !value.is_inline_int()
+                || !registers.is_live_slot(self.slot)
+                || registers.get_absolute(self.slot).to_bits() != self.owner.to_bits()
+                || registers.get_generation_epoch(self.slot) != self.version
+                || self.state.heap.current_epoch() != self.epoch
+            {
+                return false;
+            }
+            // SAFETY: scalar_field established WRITE on the entire managed slot.
+            // This type exclusively borrows the VM, exposes neither the address
+            // nor mutable state, and project() never mutates a live heap object.
+            // The exact backing place and CBGR lifetime still match above.
+            unsafe { self.field.write(value) };
+            true
+        }
+
+        #[inline]
+        pub(in super::super) fn project(
+            &mut self,
+            call: &Plan,
+            projection: &transient::RepeatedReturn,
+            payload: Value,
+            due: u64,
+        ) -> Maybe<transient::Committed> {
+            // The *only* inter-store operations. transient_variant visits a vacant
+            // slot on an existing page or fails without allocation or relocation.
+            // publish_projection writes registers and optionally runs indexed
+            // reads and scalar arithmetic. It may observe the just-published field
+            // through an alias, but cannot register, mutate or free a live object.
+            let state = &mut *self.state;
+            #[cfg(feature = "heap_census")]
+            {
+                state.heap.census_origin = Some(HeapOrigin {
+                    function_id: call.target,
+                    pc: 0,
+                    caller: state.call_stack.current().map(|p| p.function),
+                    return_pc: Some(call.resume),
+                });
+            }
+            let window = projection.commit(state, payload, due, POLL_MASK)?;
+            state.set_reg(call.dst, Value::unit());
+            super::super::extended::publish_projection(state, &window);
+            Some(window)
+        }
     }
 }
 

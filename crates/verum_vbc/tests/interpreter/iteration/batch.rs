@@ -88,6 +88,66 @@ fn private_turns_match_physical_inactive_slots_and_cbgr_lifetimes() {
 }
 
 #[test]
+fn indexed_alias_sees_each_private_store_before_the_next_receiver_read() {
+    for turns in 1..=4 {
+        let mut vm = fixture(98, Loop::BorrowedAlias);
+        let s = &mut vm.state;
+        let (edge, slot) = first_turn(s);
+        assert_eq!(s.get_reg(Reg(2)).try_as_i64(), Some(2));
+        batch::run(s, &edge, slot, turns, ROUND, false)
+            .unwrap()
+            .expect("shared backing still permits private turns");
+        assert_eq!(s.global_instruction_count, ROUND * (turns + 1));
+        assert_eq!(s.get_reg(Reg(2)).try_as_i64(), Some(2 + 2 * turns as i64));
+    }
+}
+
+#[test]
+fn projection_rebinding_an_active_loan_stops_before_the_second_private_store() {
+    let mut vm = fixture(98, Loop::BorrowedRebind);
+    let s = &mut vm.state;
+    let root = s.get_reg(Reg(0));
+    let (edge, slot) = first_turn(s);
+    s.set_reg(Reg(0), root);
+    batch::run(s, &edge, slot, 3, ROUND, false)
+        .unwrap()
+        .expect("one private turn");
+    assert_eq!(s.global_instruction_count, ROUND * 2);
+    assert_eq!((s.pc(), s.call_stack.depth()), (0, 1));
+    assert_eq!(s.get_reg(Reg(0)).bits(), Value::from_f64(9.0).bits());
+    let record = super::super::memory_collections::direct_record(s, root).unwrap();
+    assert_eq!(record.field(0).unwrap().try_as_i64(), Some(4));
+}
+
+#[test]
+fn every_new_loan_rechecks_register_generation_and_live_address_authority() {
+    use super::super::memory_collections::RepeatedUpdate;
+    let mut vm = fixture(98, Loop::Borrowed);
+    let s = &mut vm.state;
+    first_turn(s);
+    let owner = s.get_reg(Reg(0));
+    let address = owner.as_ptr::<u8>().addr();
+    let generation = s.registers.get_generation(0);
+    let old = Value::cbgr_regref(0, generation, true);
+    let read_only = Value::cbgr_regref(0, generation, false);
+    assert!(RepeatedUpdate::borrow(s, read_only, [0, 1], 0).is_none());
+    assert!(RepeatedUpdate::borrow(s, old, [0, 1], 2).is_none());
+    s.config.cbgr_enabled = true;
+    s.registers.bump_generation(0);
+    assert!(RepeatedUpdate::borrow(s, old, [0, 1], 0).is_none());
+    let fresh = Value::cbgr_regref(0, s.registers.get_generation(0), true);
+    assert!(s.cbgr_mutable_ptrs.insert(address));
+    assert!(RepeatedUpdate::borrow(s, fresh, [0, 1], 0).is_none());
+    assert!(s.cbgr_mutable_ptrs.remove(&address));
+    let (mut loan, inputs) = RepeatedUpdate::borrow(s, fresh, [0, 1], 0).unwrap();
+    assert_eq!(inputs[0].try_as_i64(), Some(2));
+    assert!(!loan.store(Value::from_f64(9.0)));
+    assert!(loan.store(Value::from_i64(11)));
+    let record = super::super::memory_collections::direct_record(s, owner).unwrap();
+    assert_eq!(record.field(0).unwrap().try_as_i64(), Some(11));
+}
+
+#[test]
 fn protected_vacancy_materializes_at_uncharged_constructor_after_one_store() {
     let mut vm = fixture(98, Loop::Borrowed);
     let s = &mut vm.state;
