@@ -176,3 +176,92 @@ fn a_loop_cleanup_preserves_only_an_independent_copy() {
 fn the_copy_still_owns_its_bytes_after_the_loop() {
     source_image::run_module(image(), |_| {});
 }
+
+const FLOAT_ARRAY_SOURCE: &str = r#"
+    type Sample is { data: [Float; 4], other: [Float; 4] };
+
+    fn check_samples(scale: Float) -> Int {
+        let mut data = [0.0; 4];
+        let other = [0.0; 4];
+        let mut i = 0;
+        while i < 4 {
+            if i == 1 {
+                data[i] = 7.0 / scale;
+            } else {
+                data[i] = scale;
+            }
+            i = i + 1;
+        }
+        let snapshot = Sample { data: data, other: other };
+        data[1] = 9.0;
+        assert_eq(snapshot.data[0], 2.0);
+        assert_eq(snapshot.data[1], 3.5);
+        assert_eq(snapshot.other[1], 0.0);
+        assert_eq(data[1], 9.0);
+        73
+    }
+
+    fn main() -> Int { check_samples(2.0) }
+"#;
+
+#[test]
+fn a_disjoint_float_loop_preserves_the_array_layout_for_record_copy() {
+    use verum_vbc::instruction::BinaryFloatOp;
+
+    let wire = source_image::module(FLOAT_ARRAY_SOURCE);
+    let entry = wire.find_function_by_name("main").unwrap();
+    let mut vm =
+        verum_vbc::interpreter::Interpreter::try_new_validated(wire.clone().into()).unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+
+    let module = source_image::specialize(wire);
+    let function = module
+        .functions
+        .iter()
+        .position(|f| module.get_string(f.name) == Some("check_samples"))
+        .unwrap();
+    let body = module.functions[function].instructions.as_deref().unwrap();
+    let div = body
+        .iter()
+        .position(|op| {
+            matches!(
+                op,
+                I::BinaryF {
+                    op: BinaryFloatOp::Div,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let (copy, owner) = body
+        .iter()
+        .enumerate()
+        .skip(div + 1)
+        .find_map(|(pc, op)| match op {
+            I::CloneTyped {
+                src,
+                type_ref: TypeRef::Array { element, length: 4 },
+                ..
+            } if element.as_ref() == &TypeRef::Concrete(TypeId::FLOAT) => Some((pc, *src)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(body[..div].iter().any(|op| matches!(op, I::NewList { .. })));
+    assert!(
+        body[div..copy]
+            .iter()
+            .any(|op| matches!(op, I::SetE { arr, .. } if *arr == owner))
+    );
+    assert!(
+        body[div..copy]
+            .iter()
+            .any(|op| matches!(op, I::Jmp { offset } if *offset < 0))
+    );
+    lower(&module).expect("the floating-point operation only writes its scalar destination");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn the_float_array_in_the_record_is_independent_after_reload() {
+    source_image::run(FLOAT_ARRAY_SOURCE);
+}

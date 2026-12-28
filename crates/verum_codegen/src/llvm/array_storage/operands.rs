@@ -238,6 +238,7 @@ impl Operands {
                 Overwrite(*dst)
             }
             I::BoundedInteger { dst, a, b, .. } | I::RemQuo { dst, a, b, .. } | I::BinaryI { dst, a, b, .. }
+            | I::BinaryF { dst, a, b, .. }
             | I::CmpI { dst, a, b, .. }
             | I::CmpF { dst, a, b, .. }
             // Native CmpG reads both values and writes one result. Treat either

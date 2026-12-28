@@ -3907,3 +3907,114 @@ fn immutable_slice_moves_keep_their_abi_only_when_all_origins_agree() {
     recovered[5] = I::RetV;
     assert_eq!(inspect(&recovered, slice.clone()).unwrap_err().0, 2);
 }
+
+#[test]
+fn float_arithmetic_preserves_only_independent_array_carriers_at_a_join() {
+    use verum_vbc::{
+        TypeId, TypeRef, array_storage::ArrayResultFact as Fact, instruction::BinaryFloatOp,
+    };
+    let ty = TypeRef::Array {
+        element: Box::new(TypeRef::Concrete(TypeId::FLOAT)),
+        length: 1,
+    };
+    let packed = || I::InitMemory {
+        dst: Reg(2),
+        type_ref: ty.clone(),
+        zeroed: true,
+    };
+    let selected = |init, fill, branch| {
+        // r2 and r6 initially name the same owner. The arm at pc 5
+        // can affect either alias, or merely compute an unrelated value.
+        let body = [
+            init,
+            fill,
+            I::Mov {
+                dst: Reg(6),
+                src: Reg(2),
+            },
+            I::JmpNot {
+                cond: Reg(7),
+                offset: 3,
+            },
+            I::Nop,
+            branch,
+            I::CloneTyped {
+                src: Reg(6),
+                dst: Reg(8),
+                type_ref: ty.clone(),
+            },
+            I::Ret { value: Reg(8) },
+        ];
+        let inputs = flow(&body)
+            .unwrap()
+            .packed_projections(&body, &Default::default())
+            .unwrap()
+            .0;
+        inputs.get(&6).copied()
+    };
+    let list = |branch| {
+        selected(
+            I::NewList {
+                dst: Reg(2),
+                capacity_hint: 0,
+            },
+            I::ListPush {
+                list: Reg(2),
+                val: Reg(3),
+            },
+            branch,
+        )
+    };
+    for op in [
+        BinaryFloatOp::Add,
+        BinaryFloatOp::Sub,
+        BinaryFloatOp::Mul,
+        BinaryFloatOp::Div,
+        BinaryFloatOp::Mod,
+        BinaryFloatOp::Pow,
+    ] {
+        let arithmetic = |dst, a, b| I::BinaryF {
+            op,
+            dst: Reg(dst),
+            a: Reg(a),
+            b: Reg(b),
+        };
+        assert_eq!(list(arithmetic(9, 3, 4)), Some((Reg(6), Some(Fact::List))));
+        assert_eq!(
+            selected(packed(), I::Nop, arithmetic(9, 3, 4)),
+            Some((
+                Reg(6),
+                Some(Fact::Packed {
+                    width: 8,
+                    float: true,
+                    count: 1
+                })
+            ))
+        );
+        for branch in [
+            arithmetic(9, 2, 4), // left input is an alias of the owner
+            arithmetic(9, 3, 6), // right input is the eventual source
+            arithmetic(2, 2, 4), // read an alias before overwriting it
+            arithmetic(6, 3, 4), // one arm overwrites the eventual source
+        ] {
+            assert_eq!(list(branch.clone()), Some((Reg(6), None)));
+            assert_eq!(selected(packed(), I::Nop, branch), Some((Reg(6), None)));
+        }
+    }
+    assert_eq!(
+        list(I::SetF {
+            obj: Reg(10),
+            field_idx: 0,
+            value: Reg(2)
+        }),
+        Some((Reg(6), None))
+    );
+    assert_eq!(
+        list(I::InitMemory {
+            dst: Reg(6),
+            type_ref: ty.clone(),
+            zeroed: true
+        }),
+        Some((Reg(6), None))
+    );
+}
