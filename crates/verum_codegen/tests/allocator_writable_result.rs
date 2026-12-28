@@ -1,9 +1,9 @@
 //! Exercise the default allocator's mounted public declarations on both backends.
-#[path = "support/source_image.rs"]
-mod source_image;
 #[cfg(target_os = "macos")]
 #[path = "../../verum_vbc/tests/fixtures/page_metadata.rs"]
 mod page_metadata;
+#[path = "support/source_image.rs"]
+mod source_image;
 
 #[test]
 #[cfg(target_os = "macos")]
@@ -17,12 +17,24 @@ fn page_metadata_uses_packed_bytes_in_the_native_sqlite_decoder() {
 // consumer. These operations are bodyless and their implementation is the
 // intrinsic registry, interpreter, and native lowering.
 fn operations(source: &str, file: u32, names: &[&str]) -> verum_ast::Module {
-    use verum_ast::ItemKind;
+    use verum_ast::{
+        ItemKind,
+        mount_paths::{MountPathKind, mount_paths},
+    };
     let mut module = verum_fast_parser::FastParser::new()
         .parse_module_str(source, verum_ast::FileId::new(file))
         .expect("stdlib declaration grammar");
     module.items.retain(|item| match &item.kind {
         ItemKind::Module(header) => header.items.is_none(),
+        // Preserve the actual facade and its visibility. The definition is
+        // collected separately from its nominal owner, never copied here.
+        ItemKind::Mount(mount) if mount.visibility.is_public() && mount.alias.is_none() => {
+            mount_paths(&mount.tree).any(|leaf| {
+                leaf.kind == MountPathKind::Named
+                    && leaf.alias.is_none()
+                    && names.contains(&leaf.path.last_segment_name())
+            })
+        }
         ItemKind::Type(declared) => names.contains(&declared.name.name.as_str()),
         ItemKind::Function(declared) => names.contains(&declared.name.name.as_str()),
         _ => false,
@@ -68,7 +80,12 @@ fn allocator_client(source: &str) -> verum_vbc::VbcModule {
     );
     let result = operations(include_str!("../../../core/base/result.vr"), 4, &["Result"]);
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new("allocator_writable"));
-    let files = [&result, &allocator, &cbgr, &raw, &source];
+    let memory = operations(
+        include_str!("../../../core/base/memory.vr"),
+        5,
+        &["AllocError"],
+    );
+    let files = [&result, &memory, &allocator, &cbgr, &raw, &source];
     codegen
         .collect_unit_declarations(&files)
         .expect("declared allocator imports");
