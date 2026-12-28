@@ -4,6 +4,9 @@
 #[path = "support/native_symbols.rs"]
 mod native_symbols;
 
+#[path = "mlir_jit_abi/vbc.rs"]
+mod vbc;
+
 use std::fs;
 use verum_codegen::mlir::{
     MlirContext, PassConfig, PassPipeline,

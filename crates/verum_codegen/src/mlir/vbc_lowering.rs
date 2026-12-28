@@ -26,9 +26,10 @@ use verum_mlir::{
     Context, Error as MlirError,
     dialect::{arith, func},
     ir::{
-        Block, BlockLike, Location, Module, Region, RegionLike, Type, Value, ValueLike,
+        Attribute, Block, BlockLike, Identifier, Location, Module, Region, RegionLike, Type, Value,
+        ValueLike,
         attribute::{FloatAttribute, IntegerAttribute, StringAttribute, TypeAttribute},
-        operation::{Operation, OperationBuilder},
+        operation::{Operation, OperationBuilder, OperationLike, OperationResult},
         r#type::{FunctionType, IntegerType, RankedTensorType},
     },
 };
@@ -328,10 +329,18 @@ pub struct VbcToMlirGpuLowering<'ctx> {
     stats: GpuLoweringStats,
 }
 
+/// Host wrappers must never become device exports as a side effect of enabling JIT.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExportAbi {
+    Native,
+    PackedHost,
+}
+
 /// SSA values are owned by the current function's entry block, not its context.
 /// Drop the register bindings before transferring the block to its region.
 struct FunctionValues<'ctx, 'block> {
     block: &'block Block<'ctx>,
+    abi: ExportAbi,
     registers: Map<u16, Value<'ctx, 'block>>,
     register_count: u16,
     result_type: Maybe<Type<'ctx>>,
@@ -530,6 +539,14 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
     // =========================================================================
 
     pub fn lower_module(&mut self, vbc_module: &VbcModule) -> Result<Module<'ctx>> {
+        self.lower_module_with_abi(vbc_module, ExportAbi::Native)
+    }
+
+    pub(super) fn lower_module_with_abi(
+        &mut self,
+        vbc_module: &VbcModule,
+        abi: ExportAbi,
+    ) -> Result<Module<'ctx>> {
         let location = Location::unknown(self.context);
         self.stats = GpuLoweringStats::default();
         let module = Module::new(location);
@@ -545,7 +562,7 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
             if !func_desc.is_gpu_only {
                 continue;
             }
-            let func_op = self.lower_function(func_id as u32, func_desc, vbc_module)?;
+            let func_op = self.lower_function(func_id as u32, func_desc, vbc_module, abi)?;
             module.body().append_operation(func_op);
             self.stats.functions_lowered += 1;
         }
@@ -557,9 +574,11 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
         func_id: u32,
         func_desc: &verum_vbc::module::FunctionDescriptor,
         module: &VbcModule,
+        abi: ExportAbi,
     ) -> Result<Operation<'ctx>> {
         let location = Location::unknown(self.context);
-        let name = module.strings.get(func_desc.name).unwrap_or("unknown");
+        let symbol = module.strings.get(func_desc.name);
+        let name = symbol.unwrap_or("unknown");
         let bytecode_offset = func_desc.bytecode_offset as usize;
         let bytecode_len = func_desc.bytecode_length as usize;
         let bytecode = module.bytecode.get(bytecode_offset..)
@@ -576,6 +595,17 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
             op: format!("GPU function '{name}' (id {func_id})"),
             reason,
         };
+        // LLVM creates _mlir_ciface_NAME and ExecutionEngine creates _mlir_*
+        // wrappers. Never let a VBC declaration impersonate either namespace.
+        if abi == ExportAbi::PackedHost
+            && (symbol.is_none()
+                || name.is_empty()
+                || name.chars().any(char::is_control)
+                || name.starts_with("_mlir_")
+                || name.starts_with("llvm."))
+        {
+            return Err(invalid("invalid or reserved JIT export name".into()));
+        }
         if func_desc.closure_capture_count.is_some()
             || !func_desc.contexts.is_empty()
             || func_desc.is_generator
@@ -623,6 +653,7 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
 
         let mut values = FunctionValues {
             block: &entry_block,
+            abi,
             registers: Map::new(),
             register_count: func_desc.register_count,
             result_type,
@@ -669,12 +700,18 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
 
         let region = Region::new();
         region.append_block(entry_block);
+        let interface = (abi == ExportAbi::PackedHost).then(|| {
+            (
+                Identifier::new(self.context, "llvm.emit_c_interface"),
+                Attribute::unit(self.context),
+            )
+        });
         let func_op = func::func(
             self.context,
             StringAttribute::new(self.context, name),
             TypeAttribute::new(func_type.into()),
             region,
-            &[],
+            interface.as_slice(),
             location,
         );
         Ok(func_op)
@@ -785,6 +822,32 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
         let by_neg_one = append(eq(rhs, neg_one))?;
         let overflow = append(arith::andi(at_min, by_neg_one, location))?;
         append(arith::select(overflow, one, rhs, location))
+    }
+
+    // A host JIT has no arithmetic fault channel. Accept a proven nonzero
+    // divisor from the current SSA definition (including aliases via Mov).
+    // Never rely on the last constant seen at this physical register.
+    fn check_host_divisor(&self, reg: Reg, divisor: Value<'ctx, '_>) -> Result<()> {
+        let known = OperationResult::try_from(divisor).ok().and_then(|result| {
+            let op = result.owner();
+            if op.name() != Identifier::new(self.context, "arith.constant") {
+                return None;
+            }
+            Some(
+                IntegerAttribute::try_from(op.attribute("value").ok()?)
+                    .ok()?
+                    .value(),
+            )
+        });
+        let reason = match known {
+            Some(0) => "zero integer divisor in packed host JIT",
+            Some(_) => return Ok(()),
+            None => "packed host JIT requires a proven nonzero integer divisor",
+        };
+        Err(VbcMlirError::MlirBuildFailed {
+            op: format!("integer division or remainder (divisor r{})", reg.0),
+            reason: reason.into(),
+        })
     }
 
     fn lower_instruction(
@@ -1096,6 +1159,11 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 } else if let BinaryI { op, .. } = instr {
                     if ty != self.i64_type() {
                         return Err(invalid("BinaryI requires two Int or two Float operands"));
+                    }
+                    if values.abi == ExportAbi::PackedHost
+                        && matches!(op, I::Div | I::Mod | I::UDiv | I::UMod)
+                    {
+                        self.check_host_divisor(*b, operands[1])?;
                     }
                     if matches!(op, I::Div | I::Mod) {
                         operands[1] = self.wrapping_signed_divisor(block, operands, location)?;

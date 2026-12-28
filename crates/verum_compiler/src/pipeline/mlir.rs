@@ -78,10 +78,10 @@ impl<'s> CompilationPipeline<'s> {
         self.check_single_entry(&module, None)?;
         self.validate_execution_inputs(&module)?;
 
-        // Phase 4: Convert AST to VBC bytecode
+        // Keep the single-file VBC namespace. An artificial module name
+        // would qualify the local main and _start that the host invokes.
         info!("  Converting AST to VBC bytecode");
         let codegen_config = CodegenConfig {
-            module_name: "mlir_jit".to_string(),
             debug_info: self.session.options().verbose > 0,
             optimization_level: self.session.options().optimization_level,
             ..Default::default()
@@ -102,17 +102,15 @@ impl<'s> CompilationPipeline<'s> {
             .with_debug_info(verbose)
             .with_verbose(verbose);
         let context = MlirContext::new()?;
-        let mut codegen = MlirCodegen::new(&context, config)?;
-        codegen.lower_vbc_module(&vbc_module, gpu_target)?;
-        codegen.validate_gpu_partition(gpu_target)?;
-        codegen.optimize()?;
+        let module =
+            MlirCodegen::new(&context, config)?.into_jit_module(&vbc_module, gpu_target)?;
         if verbose {
-            info!("Generated MLIR:\n{}", codegen.get_mlir_string()?);
+            info!("Generated MLIR:\n{}", module.as_operation());
         }
 
         // JIT invocation can have side effects. Never retry the program on
         // the interpreter after a failure or report a missing entry as success.
-        let exit = self.execute_mlir_jit(codegen.module()?)?;
+        let exit = self.execute_mlir_jit(&module)?;
         anyhow::ensure!(exit == 0, "MLIR JIT program exited with status {exit}");
         info!(
             "MLIR JIT execution completed in {:.2}s",
@@ -140,10 +138,10 @@ impl<'s> CompilationPipeline<'s> {
             .with_context(|| "Failed to register stdlib symbols")?;
 
         // Look up and call main function
-        if engine.lookup("main").is_some() {
+        if engine.has_packed_interface("main") {
             info!("  Executing main function via JIT");
             Ok(engine.call_i64("main", &[])?)
-        } else if engine.lookup("_start").is_some() {
+        } else if engine.has_packed_interface("_start") {
             info!("  Executing _start function via JIT");
             engine.call_void_safe("_start", ())?;
             Ok(0)

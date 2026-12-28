@@ -771,6 +771,12 @@ impl JitEngine {
         }
     }
 
+    /// Only local, defined, non-variadic LLVM functions with a packed
+    /// interface qualify. Raw process symbols have no such authority.
+    pub fn has_packed_interface(&self, name: &str) -> bool {
+        self.signatures.get_borrowed(name).is_some()
+    }
+
     /// Call an exported C interface with a checked scalar tuple.
     ///
     /// As with any native code, callers must use a trusted module.

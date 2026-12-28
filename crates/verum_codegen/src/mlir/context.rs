@@ -10,7 +10,7 @@ use crate::mlir::passes::{
     GpuPassConfig, GpuPassPipeline, GpuPipelineResult, PassConfig, PassPipeline,
 };
 use crate::mlir::vbc_lowering::{
-    GpuLoweringConfig, GpuLoweringStats, GpuTarget, VbcToMlirGpuLowering,
+    ExportAbi, GpuLoweringConfig, GpuLoweringStats, GpuTarget, VbcToMlirGpuLowering,
 };
 
 use verum_common::{List, Text};
@@ -396,6 +396,29 @@ impl<'ctx> MlirCodegen<'ctx> {
         vbc_module: &VbcModule,
         gpu_target: GpuTarget,
     ) -> Result<()> {
+        self.lower_partition(vbc_module, gpu_target, ExportAbi::Native)
+    }
+
+    /// Translate a VBC partition for checked scalar host calls. Only this
+    /// route requests C interfaces from MLIR's function conversion pass.
+    #[cfg(feature = "jit")]
+    pub fn into_jit_module(
+        mut self,
+        vbc_module: &VbcModule,
+        gpu_target: GpuTarget,
+    ) -> Result<Module<'ctx>> {
+        self.lower_partition(vbc_module, gpu_target, ExportAbi::PackedHost)?;
+        self.validate_gpu_partition(gpu_target)?;
+        self.optimize()?;
+        self.into_module()
+    }
+
+    fn lower_partition(
+        &mut self,
+        vbc_module: &VbcModule,
+        gpu_target: GpuTarget,
+        abi: ExportAbi,
+    ) -> Result<()> {
         // A failed retry must never expose a previous program or its statistics.
         self.lowered = None;
         let config = GpuLoweringConfig {
@@ -404,12 +427,14 @@ impl<'ctx> MlirCodegen<'ctx> {
             ..GpuLoweringConfig::for_target(gpu_target)
         };
         let mut lowering = VbcToMlirGpuLowering::new(self.mlir_ctx.context(), config.clone());
-        let module = lowering.lower_module(vbc_module).map_err(|error| {
-            MlirError::lowering(
-                None,
-                format!("VBC → MLIR for {} failed: {error}", gpu_target.as_str()),
-            )
-        })?;
+        let module = lowering
+            .lower_module_with_abi(vbc_module, abi)
+            .map_err(|error| {
+                MlirError::lowering(
+                    None,
+                    format!("VBC → MLIR for {} failed: {error}", gpu_target.as_str()),
+                )
+            })?;
         let lowered = LoweredModule {
             module,
             config,
