@@ -1999,6 +1999,10 @@ enum BorrowUse {
 }
 
 fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
+    borrowed_loop_with_receiver(usage, None)
+}
+
+fn borrowed_loop_with_receiver(usage: BorrowUse, prior: Option<Reg>) -> [Interpreter; 3] {
     let mut module = VbcModule::new("loans".into());
     let mut owner = FunctionDescriptor::new(module.intern_string("fill"));
     owner.id = ID;
@@ -2018,6 +2022,26 @@ fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
             value: 3,
         },
     ]);
+    if let Some(receiver) = prior {
+        assert_eq!(usage, BorrowUse::FinalDrop);
+        owner.register_count = 26;
+        // Retain the same object for the terminal destructor. Its method
+        // supplies the loop bound through an actual mutable receiver loan.
+        ops.extend([
+            I::New { dst: receiver, type_id: OWNED.0, field_count: 1 },
+            I::SetF { obj: receiver, field_idx: 0, value: Reg(9) },
+            I::LoadI { dst: Reg(9), value: 0 },
+            I::BindMethodReceiver { type_ref: TypeRef::Concrete(OWNED) },
+            I::CallM {
+                dst: Reg(9),
+                receiver,
+                method_id: module.intern_string("dyn:loans.Bound.limit").0,
+                args: RegRange::default(),
+            },
+            I::Mov { dst: Reg(11), src: receiver },
+            I::LoadUnit { dst: receiver },
+        ]);
+    }
     let start = ops.len();
     let mut fill = repeat_ops(49, 0);
     fill.truncate(11);
@@ -2189,21 +2213,25 @@ fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
             offset: start as i32 - ops.len() as i32,
         });
         if usage == BorrowUse::FinalDrop {
+            if prior.is_none() {
+                ops.extend([
+                    I::New {
+                        dst: Reg(4),
+                        type_id: OWNED.0,
+                        field_count: 1,
+                    },
+                    I::SetF {
+                        obj: Reg(4),
+                        field_idx: 0,
+                        value: Reg(8),
+                    },
+                ]);
+            }
             let drop = || I::DropTyped {
-                src: Reg(4),
+                src: if prior.is_some() { Reg(11) } else { Reg(4) },
                 type_ref: TypeRef::Concrete(OWNED),
             };
             ops.extend([
-                I::New {
-                    dst: Reg(4),
-                    type_id: OWNED.0,
-                    field_count: 1,
-                },
-                I::SetF {
-                    obj: Reg(4),
-                    field_idx: 0,
-                    value: Reg(8),
-                },
                 I::TryBegin { handler_offset: 4 },
                 drop(),
                 I::TryEnd,
@@ -2278,8 +2306,91 @@ fn borrowed_loop(usage: BorrowUse) -> [Interpreter; 3] {
     module.add_function(reader);
     if usage == BorrowUse::FinalDrop {
         declare_drop(&mut module, true);
+        if prior.is_some() {
+            declare_loop_bound(&mut module);
+        }
     }
     module_machines(module)
+}
+
+fn declare_loop_bound(module: &mut VbcModule) {
+    use verum_vbc::types::{ProtocolId, ProtocolImpl, TypeDescriptor, TypeKind, VariantDescriptor};
+
+    let mut protocol = TypeDescriptor {
+        id: TypeId(OWNED.0 + 1),
+        name: module.intern_string("Bound"),
+        kind: TypeKind::Protocol,
+        ..Default::default()
+    };
+    protocol.variants.push(VariantDescriptor {
+        name: module.intern_string("limit"),
+        ..Default::default()
+    });
+    let mut limit = FunctionDescriptor::new(module.intern_string("Owner.limit"));
+    limit.id = FunctionId(module.functions.len() as u32);
+    limit.parent_type = Some(OWNED);
+    limit.has_source_body = true;
+    limit.register_count = 2;
+    let receiver = TypeRef::reference(TypeRef::Concrete(OWNED), Mutability::Mutable, CbgrTier::Tier0);
+    limit.params.push(ParamDescriptor {
+        name: module.intern_string("self"),
+        type_ref: receiver.clone(),
+        ..Default::default()
+    });
+    limit.semantic_params = Some(List::from_single(Some(receiver)));
+    limit.return_type = TypeRef::Concrete(TypeId::INT);
+    limit.semantic_return = Some(limit.return_type.clone());
+    limit.bytecode_offset = module.bytecode.len() as u32;
+    limit.bytecode_length = encode_instructions_with_fixup(
+        &[
+            I::GetF { dst: Reg(1), obj: Reg(0), field_idx: 0 },
+            I::Ret { value: Reg(1) },
+        ],
+        &mut module.bytecode,
+    ) as u32;
+    module.types[0].protocols.push(ProtocolImpl {
+        protocol: ProtocolId(protocol.id.0),
+        methods: vec![limit.id.0],
+        source_implementation: None,
+        application: None,
+        associated_types: Default::default(),
+        protocol_args_text: Default::default(),
+        type_param_fn_bounds: Default::default(),
+    });
+    module.add_function(limit);
+    module.types.push(protocol);
+    module.header.type_table_count = module.types.len() as u32;
+}
+
+#[test]
+fn terminal_glue_distinguishes_a_receiver_collision_from_use_of_the_producer() {
+    let mut steps = None;
+    // r25 collides with ARRAY (r1) in the frame summary. r24 is disjoint.
+    // Using ARRAY itself earlier must still fail whole-function confinement.
+    for receiver in [Reg(24), Reg(25), ARRAY] {
+        for (index, mut vm) in borrowed_loop_with_receiver(BorrowUse::FinalDrop, Some(receiver))
+            .into_iter()
+            .enumerate()
+        {
+            assert!(vm.execute_function(ID).unwrap().is_unit());
+            let before = vm.state.heap.stats().clone();
+            let live = vm.state.heap.allocated();
+            let start = vm.state.global_instruction_count;
+            assert!(vm.execute_function(ID).unwrap().is_unit());
+            let charged = vm.state.global_instruction_count - start;
+            assert_eq!(*steps.get_or_insert(charged), charged);
+            let after = vm.state.heap.stats();
+            // Three four-allocation arrays, plus the original receiver.
+            assert_eq!(after.total_allocs - before.total_allocs, 13);
+            let freed = match (index, receiver) {
+                (0, _) => 1,
+                (_, ARRAY) => 7, // receiver plus the six superseded buffers
+                _ => 13,
+            };
+            assert_eq!(after.total_frees - before.total_frees, freed, "{receiver:?} {index}");
+            assert_eq!(vm.state.heap.allocated() == live, freed == 13);
+        }
+    }
 }
 
 #[test]

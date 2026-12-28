@@ -270,10 +270,7 @@ impl Exit {
         };
         i < LIMIT
             && self.observed[i / 64] & (1 << (i % 64)) == 0
-            && state
-                .call_stack
-                .current()
-                .is_some_and(|f| !f.receiver_may_be_borrowed(root))
+            && !state.call_stack.current_receiver_may_be_borrowed(root)
             && state.ambient_roots_disjoint(|a| !overlaps(a))
             && !overlaps(self.owner)
             && !overlaps(self.words.as_ptr().addr())

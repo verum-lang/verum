@@ -127,7 +127,7 @@ impl CallFrame {
     }
 
     #[inline]
-    pub(super) fn borrow_receiver(&mut self, register: Reg) {
+    fn borrow_receiver(&mut self, register: Reg) {
         let bit = usize::from(register.0) % (8 * self.borrowed_receivers.len());
         self.borrowed_receivers[bit / 8] |= 1 << (bit % 8);
     }
@@ -150,6 +150,11 @@ impl CallFrame {
 pub struct CallStack {
     /// Stack of call frames.
     frames: Vec<CallFrame>,
+
+    /// Exact supplement for the entry frame. Terminal cleanup must
+    /// distinguish different receivers even when the inline bits collide.
+    /// Keep it off the copied frame and allocate only on an actual borrow.
+    root_receivers: verum_common::List<u64>,
 
     /// Maximum allowed depth.
     max_depth: usize,
@@ -181,6 +186,7 @@ impl CallStack {
     pub fn with_max_depth(max_depth: usize) -> Self {
         Self {
             frames: Vec::with_capacity(32),
+            root_receivers: verum_common::List::new(),
             max_depth,
             generic_witnesses: verum_common::List::new(),
             nursery_scopes: Default::default(),
@@ -242,6 +248,9 @@ impl CallStack {
     /// Returns the popped frame.
     pub fn pop_frame(&mut self) -> InterpreterResult<CallFrame> {
         let popped = self.frames.pop().ok_or(InterpreterError::StackUnderflow)?;
+        if self.frames.is_empty() {
+            self.root_receivers.clear();
+        }
         // #44-B: drop witness tables owned by frames at or above the
         // popped depth (single choke point — every unwind path pops
         // through here).
@@ -256,6 +265,39 @@ impl CallStack {
             self.nursery_scopes.pop();
         }
         Ok(popped)
+    }
+
+    /// Mark every grant, including a second grant in the same inline bucket.
+    /// Neither a subsequent write nor the end of a loop revokes an alias.
+    #[inline]
+    pub(super) fn borrow_receiver(&mut self, register: Reg) -> InterpreterResult<()> {
+        let root = self.frames.len() == 1;
+        let frame = self.frames.last_mut().ok_or(InterpreterError::StackUnderflow)?;
+        frame.borrow_receiver(register);
+        // Tail calls may change the register count in either direction.
+        // Keep even the first 24 slots exact across a later wider window.
+        if root {
+            let bit = usize::from(register.0);
+            let word = bit / 64;
+            if word >= self.root_receivers.len() {
+                self.root_receivers.resize(word + 1, 0);
+            }
+            self.root_receivers[word] |= 1u64 << (bit % 64);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn current_receiver_may_be_borrowed(&self, register: Reg) -> bool {
+        let Some(frame) = self.current() else { return true };
+        if register.0 >= frame.reg_count {
+            return true;
+        }
+        if self.frames.len() != 1 {
+            return frame.receiver_may_be_borrowed(register);
+        }
+        let bit = usize::from(register.0);
+        self.root_receivers.get(bit / 64).is_some_and(|word| word & (1u64 << (bit % 64)) != 0)
     }
 
     pub(crate) fn enter_nursery(&mut self, id: u64) {
@@ -382,6 +424,7 @@ impl CallStack {
     /// Clears all frames.
     pub fn clear(&mut self) {
         self.frames.clear();
+        self.root_receivers.clear();
         self.generic_witnesses.clear();
         self.nursery_scopes.clear();
     }
@@ -433,6 +476,10 @@ impl CallStack {
         self.frames.last().map(|f| f.pc).unwrap_or(0)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/receiver_history.rs"]
+mod receiver_history;
 
 #[cfg(test)]
 mod tests {

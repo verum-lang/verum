@@ -902,7 +902,7 @@ pub(super) fn borrow_method_receiver(
     let generation = state.registers.get_generation(slot);
     // This is where dispatch actually forms a reference into the caller.
     // Passing an existing place through above does not expose its slot.
-    state.call_stack.current_mut().ok_or(InterpreterError::StackUnderflow)?.borrow_receiver(register);
+    state.call_stack.borrow_receiver(register)?;
     Ok(if mutable { encode_cbgr_ref_mut(slot, generation) } else { encode_cbgr_ref(slot, generation) })
 }
 
