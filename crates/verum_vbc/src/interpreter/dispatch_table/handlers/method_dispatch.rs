@@ -10765,6 +10765,9 @@ pub(super) fn list_push(
             *data_ptr.add(1) = Value::from_i64(new_cap as i64);
             *data_ptr.add(2) = Value::from_ptr(new_backing_ptr);
         }
+        super::memory_collections::Locals::appended(
+            state, list_val, backing_ptr, len, cap, Some((&new_backing, new_cap)),
+        );
     } else {
         // Write directly with the right stride.
         if is_byte_list {
@@ -10778,6 +10781,7 @@ pub(super) fn list_push(
         }
         // Update len
         unsafe { *data_ptr = Value::from_i64((len + 1) as i64) };
+        super::memory_collections::Locals::appended(state, list_val, backing_ptr, len, cap, None);
     }
     Ok(())
 }

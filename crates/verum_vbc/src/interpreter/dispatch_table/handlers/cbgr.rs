@@ -122,6 +122,7 @@ pub(in super::super) fn handle_ref_mut(
 ) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
     let src = read_reg(state)?;
+    super::memory_collections::Locals::borrowing_builder(state, src);
     // RefMut, RefLocal and RefObj all arrive here, including pass-throughs.
     let refs = &mut state.stats.cbgr_stats.tier0_refs;
     *refs = refs.wrapping_add(1);

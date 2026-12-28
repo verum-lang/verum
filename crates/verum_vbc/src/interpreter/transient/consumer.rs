@@ -11,6 +11,7 @@ use crate::{
 };
 use verum_common::{List, Maybe};
 
+pub(super) mod appends;
 pub(super) mod byte_views;
 pub(super) mod lists;
 pub(super) mod record_calls;

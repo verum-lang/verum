@@ -2377,6 +2377,9 @@ pub(in super::super) fn handle_new_list(
     Locals::overwriting(state, dst);
     state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
     state.transient.growth = Growth::issue(state, dst, cap, &obj, &backing);
+    if state.transient.growth.is_none() {
+        Locals::builder(state, dst, cap, &obj, &backing);
+    }
     if state.transient.growth.is_none() && state.call_stack.depth() > 1 {
         Locals::return_candidate(state, dst, cap, &obj, &backing);
     }

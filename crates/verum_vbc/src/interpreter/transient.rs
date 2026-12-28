@@ -6,6 +6,7 @@
 
 mod consumer;
 mod deferred;
+pub(super) use consumer::appends::AppendPlan;
 pub(super) use consumer::byte_views::ViewPlan;
 pub(super) use consumer::lists::{ListPlan, ReturnPlan};
 pub(super) use consumer::record_calls::RecordPlan;
