@@ -13,6 +13,7 @@ use verum_common::{List, Maybe};
 
 pub(super) mod appends;
 pub(super) mod byte_views;
+pub(super) mod detached;
 pub(super) mod lists;
 pub(super) mod numeric;
 pub(super) mod record_calls;
@@ -35,6 +36,15 @@ enum Prefix {
     Observer,
 }
 
+// Do not extend the operand vocabulary of other proofs when one analysis
+// learns to check another class of instruction.
+#[derive(Clone, Copy, PartialEq)]
+enum Vocabulary {
+    Ordinary,
+    Views,
+    Detached,
+}
+
 struct Step {
     prefix: Prefix,
     pc: usize,
@@ -53,7 +63,8 @@ struct Step {
 impl Step {
     // Only operations with known control flow and address behavior. A
     // borrow can outlive the slot's old contents across a loop back edge.
-    fn decode(pc: usize, end: usize, op: &I, width: u16, views: bool) -> Maybe<Self> {
+    fn decode(pc: usize, end: usize, op: &I, width: u16, vocabulary: Vocabulary) -> Maybe<Self> {
+        let views = vocabulary == Vocabulary::Views;
         let mut step = Self {
             prefix: match op {
                 I::GetVariantData { field: 0, .. } => Prefix::Projection,
@@ -87,6 +98,11 @@ impl Step {
         let relative = |offset: i32| end.checked_add_signed(offset as isize);
         step.writes = match *op {
             I::Nop | I::TryEnd => None,
+            I::SetCallWitness { .. } if vocabulary == Vocabulary::Detached => None,
+            I::CmpG { dst, a, b, .. } if vocabulary == Vocabulary::Detached => {
+                inputs(&[a, b]);
+                Some(dst)
+            }
             I::LoadK { dst, .. }
             | I::LoadI { dst, .. }
             | I::LoadF { dst, .. }
@@ -208,7 +224,7 @@ impl Step {
                 inputs(&[a, b]);
                 Some(dst)
             }
-            I::CallG { dst, args, .. } if views => {
+            I::CallG { dst, args, .. } if views || vocabulary == Vocabulary::Detached => {
                 if args.start.0.checked_add(u16::from(args.count))? > width {
                     return None;
                 }
@@ -312,7 +328,7 @@ struct Body<'a> {
 
 impl<'a> Body<'a> {
     fn read(module: &'a VbcModule, f: &Function) -> Maybe<Self> {
-        Self::read_with(module, f, None)
+        Self::read_with(module, f, Vocabulary::Ordinary, None)
     }
 
     // View producers are outside the vocabulary of the earlier ownership
@@ -320,6 +336,7 @@ impl<'a> Body<'a> {
     fn read_with(
         module: &'a VbcModule,
         f: &Function,
+        vocabulary: Vocabulary,
         mut views: Maybe<&mut byte_views::Analysis>,
     ) -> Maybe<Self> {
         let start = f.bytecode_offset as usize;
@@ -350,12 +367,12 @@ impl<'a> Body<'a> {
                 else {
                     return None;
                 };
-                let mut step = Step::decode(at, pc, &call, f.register_count, false)?;
+                let mut step = Step::decode(at, pc, &call, f.register_count, Vocabulary::Ordinary)?;
                 step.plain_method = false;
                 step.exact_call = frame_target(module, &type_ref, StringId(method_id), args.count);
                 step
             } else {
-                Step::decode(at, pc, &op, f.register_count, views.is_some())?
+                Step::decode(at, pc, &op, f.register_count, vocabulary)?
             };
             if pc <= at || pc > len {
                 return None;
@@ -704,6 +721,16 @@ impl<'a> Body<'a> {
         start: usize,
         handlers: bool,
         absent: Maybe<usize>,
+        follow: impl FnMut(&Step) -> Maybe<bool>,
+    ) -> Maybe<()> {
+        self.walk_from([start], handlers, absent, follow)
+    }
+
+    fn walk_from(
+        &self,
+        starts: impl IntoIterator<Item = usize>,
+        handlers: bool,
+        absent: Maybe<usize>,
         mut follow: impl FnMut(&Step) -> Maybe<bool>,
     ) -> Maybe<()> {
         let mut seen = vec![false; self.steps.len()];
@@ -716,7 +743,9 @@ impl<'a> Body<'a> {
             }
             Some(())
         };
-        enqueue(&mut pending, start)?;
+        for start in starts {
+            enqueue(&mut pending, start)?;
+        }
         for step in &self.steps {
             if handlers && step.handler && step.target != absent {
                 enqueue(&mut pending, step.target?)?;

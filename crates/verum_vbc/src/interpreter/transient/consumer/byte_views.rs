@@ -263,7 +263,7 @@ impl ViewPlan {
             builder::graph(module, f, &mut analysis)?
         } else {
             analysis.owner = frame.depth == 0;
-            Body::read_with(module, f, Some(&mut analysis))?
+            Body::read_with(module, f, super::Vocabulary::Views, Some(&mut analysis))?
         };
         let ops = analysis.ops;
         let plan = self;

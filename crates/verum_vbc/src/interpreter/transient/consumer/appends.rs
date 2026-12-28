@@ -158,7 +158,7 @@ impl AppendPlan {
                 {
                     return None;
                 }
-                let mut step = Step::decode(at, pc, &call, width, true)?;
+                let mut step = Step::decode(at, pc, &call, width, super::Vocabulary::Views)?;
                 step.reads = [None; 3]; // Receiver is freshly defined. Explicit args remain live.
                 sites.push((from as u32, pc as u32));
                 (step, Some(dst))
@@ -166,7 +166,7 @@ impl AppendPlan {
                 if !closed_operands(m, &op) {
                     return None;
                 }
-                let other = Step::decode(at, pc, &op, width, true)?;
+                let other = Step::decode(at, pc, &op, width, super::Vocabulary::Views)?;
                 // A reference to an unrelated value may outlive it.
                 if let Some(reg) = other.borrow.or(other.receiver) {
                     addressed |= bit(reg);

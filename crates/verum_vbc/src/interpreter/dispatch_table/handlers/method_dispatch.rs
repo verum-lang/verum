@@ -797,6 +797,11 @@ pub(super) fn handle_bound_method(
     protocol_binding: bool,
 ) -> InterpreterResult<DispatchResult> {
     let mut site = Site::current(state, protocol_binding);
+    // Ownership proofs for bound calls resolve exactly the declared
+    // receiver with no additional witness or staged Deref substitution.
+    if site.is_none() {
+        state.transient.local_lists.cancel_detach();
+    }
     if let Some(key) = site
         && let Some(plan) = state.bound_cache.prefix(&state.module, key)
     {

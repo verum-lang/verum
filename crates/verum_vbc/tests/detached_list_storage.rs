@@ -3,7 +3,7 @@
 use verum_common::List;
 use verum_vbc::{
     bytecode::encode_instructions_with_fixup,
-    instruction::{CbgrSubOpcode, Instruction as I, MemSubOpcode, Reg, RegRange},
+    instruction::{CbgrSubOpcode, CompareOp, Instruction as I, MemSubOpcode, Reg, RegRange},
     interpreter::{Interpreter, InterpreterConfig, InterpreterImage},
     module::{FunctionDescriptor, FunctionId, ParamDescriptor, VbcModule},
     serialize::serialize_module,
@@ -14,13 +14,30 @@ use verum_vbc::{
 };
 
 #[derive(Clone, Copy, Debug)]
+enum Wide {
+    Private,
+    DirectCall,
+    ArgumentAlias,
+    PriorLoan,
+    ColdExport,
+    HiddenWitness,
+    HandlerLoan,
+    UnreachableRead,
+    ReadAfterDrop,
+    ImplicitAfterDrop,
+    OverBudget,
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Mode {
+    Wide(Wide),
     Private,
     Export,
     Borrow,
     Project,
     InspectInGlue,
     InspectStorage,
+    InvalidStorage([u8; 3]),
     MutateAfterResize,
     NoResize,
     ThrowAfterResize,
@@ -28,7 +45,7 @@ enum Mode {
 
 fn append(m: &mut VbcModule, mut f: FunctionDescriptor, ops: &[I]) {
     f.has_source_body = true;
-    f.register_count = 8;
+    f.register_count = f.register_count.max(8);
     f.id = FunctionId(m.functions.len() as u32);
     f.bytecode_offset = m.bytecode.len() as u32;
     f.bytecode_length = encode_instructions_with_fixup(ops, &mut m.bytecode) as u32;
@@ -95,10 +112,156 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
         }),
         _ => {}
     }
+    let mut binding = Reg(3);
+    if let Mode::Wide(case) = mode {
+        caller.register_count = 160;
+        binding = Reg(130);
+        if matches!(case, Wide::PriorLoan) {
+            ops.insert(
+                0,
+                I::Ref {
+                    dst: Reg(7),
+                    src: binding,
+                },
+            );
+        }
+        ops.push(I::Mov {
+            dst: binding,
+            src: Reg(3),
+        });
+        ops.push(I::Len {
+            dst: Reg(6),
+            arr: binding,
+            type_hint: 1,
+        });
+        // The unrelated computation uses the high registers. A plain
+        // unary intrinsic must consume just the declared receiver.
+        let count = if matches!(case, Wide::OverBudget) {
+            2100
+        } else {
+            1100
+        };
+        for i in 0..count {
+            ops.push(I::LoadI {
+                dst: Reg(140),
+                value: i,
+            });
+        }
+        if matches!(case, Wide::HiddenWitness) {
+            // Even an untaken staging site can change dispatch. No
+            // dynamic miss on the real path can catch this counterexample.
+            ops.push(I::Jmp { offset: 3 });
+            ops.push(I::SetCallWitness {
+                type_args: vec![TypeRef::Concrete(TypeId::INT)],
+            });
+            ops.push(I::CallM {
+                dst: Reg(141),
+                receiver: Reg(140),
+                method_id: m.intern_string("abs").0,
+                args: RegRange::new(Reg(0), 0),
+            });
+        }
+        ops.push(I::CallM {
+            dst: Reg(141),
+            receiver: Reg(140),
+            method_id: m.intern_string("abs").0,
+            args: RegRange::new(Reg(0), 0),
+        });
+        if matches!(case, Wide::DirectCall | Wide::ArgumentAlias) {
+            ops.push(I::LoadI {
+                dst: Reg(129),
+                value: 5,
+            });
+            ops.push(I::Call {
+                dst: Reg(142),
+                func_id: 4,
+                args: RegRange::new(
+                    if matches!(case, Wide::ArgumentAlias) {
+                        Reg(129)
+                    } else {
+                        Reg(140)
+                    },
+                    2,
+                ),
+            });
+        }
+        if matches!(case, Wide::Private | Wide::HandlerLoan) {
+            ops.push(I::TryBegin { handler_offset: 3 });
+            ops.push(I::TryEnd);
+            if matches!(case, Wide::HandlerLoan) {
+                // A handler doing ordinary work must take the exception
+                // explicitly, then throw it again. RethrowException is
+                // reserved for a straight-line cleanup-only handler.
+                ops.extend([
+                    I::Jmp { offset: 4 },
+                    I::GetException { dst: Reg(6) },
+                    I::Ref {
+                        dst: Reg(7),
+                        src: binding,
+                    },
+                    I::Throw { error: Reg(6) },
+                ]);
+            } else {
+                ops.extend([
+                    I::Jmp { offset: 3 },
+                    I::DropTyped {
+                        src: binding,
+                        type_ref: owner.clone(),
+                    },
+                    I::RethrowException,
+                ]);
+            }
+        }
+        if matches!(case, Wide::ColdExport) {
+            ops.push(I::Jmp { offset: 2 });
+            ops.push(I::GetF {
+                dst: Reg(6),
+                obj: binding,
+                field_idx: 2,
+            });
+        }
+    }
     ops.push(I::DropTyped {
-        src: Reg(3),
+        src: binding,
         type_ref: owner.clone(),
     });
+    if let Mode::Wide(
+        case @ (Wide::ReadAfterDrop | Wide::ImplicitAfterDrop | Wide::UnreachableRead),
+    ) = mode
+    {
+        // A control edge depends on the actual element (42). Only a jump
+        // without a fallthrough removes the read from the entire graph.
+        ops.push(I::CmpI {
+            op: CompareOp::Lt,
+            dst: Reg(7),
+            a: Reg(4),
+            b: Reg(5),
+        });
+        ops.push(if matches!(case, Wide::UnreachableRead) {
+            I::Jmp { offset: 2 }
+        } else {
+            I::JmpIf {
+                cond: Reg(7),
+                offset: 2,
+            }
+        });
+        ops.push(if matches!(case, Wide::ImplicitAfterDrop) {
+            // The range is formally empty, but the fallback may read its
+            // first register. There is no live grant left to revoke.
+            I::CallM {
+                dst: Reg(6),
+                receiver: Reg(140),
+                method_id: m.intern_string("contains").0,
+                args: RegRange::new(Reg(1), 0),
+            }
+        } else {
+            I::Len {
+                dst: Reg(6),
+                arr: Reg(1),
+                type_hint: 1,
+            }
+        });
+    }
     ops.push(I::Ret {
         value: if matches!(mode, Mode::Export) {
             Reg(6)
@@ -198,7 +361,7 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
     let mut leaf = FunctionDescriptor::new(m.intern_string("shrink"));
     leaf.return_type = TypeRef::Concrete(TypeId::BOOL);
     for (name, ty) in [
-        ("list", owner),
+        ("list", owner.clone()),
         ("capacity", TypeRef::Concrete(TypeId::INT)),
     ] {
         leaf.params.push(ParamDescriptor {
@@ -219,13 +382,41 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
             dst: Reg(4),
         });
     }
+    if let Mode::InvalidStorage(operands) = mode {
+        // The normal resize still runs. A second possible storage edge
+        // on a cold branch must prove its own owner and exact operands.
+        body.push(I::Jmp { offset: 2 });
+        body.push(I::MemExtended {
+            sub_op: MemSubOpcode::ListStorageRead as u8,
+            operands: operands.into_iter().collect(),
+        });
+    }
     body.push(I::MemExtended {
         sub_op: MemSubOpcode::ListStorageResize as u8,
         operands: [2, 0, 1].into_iter().collect(),
     });
     body.push(I::Ret { value: Reg(2) });
     append(&mut m, leaf, &body);
-    m.header.function_table_count = 4;
+    if let Mode::Wide(case) = mode {
+        assert!(m.functions[0].bytecode_length > 4096);
+        if matches!(case, Wide::DirectCall | Wide::ArgumentAlias) {
+            let mut observer = FunctionDescriptor::new(m.intern_string("observe_arguments"));
+            observer.return_type = TypeRef::Concrete(TypeId::INT);
+            for name in ["first", "second"] {
+                observer.params.push(ParamDescriptor {
+                    name: m.intern_string(name),
+                    type_ref: if name == "second" && matches!(case, Wide::ArgumentAlias) {
+                        owner.clone()
+                    } else {
+                        TypeRef::Concrete(TypeId::INT)
+                    },
+                    ..Default::default()
+                });
+            }
+            append(&mut m, observer, &[I::Ret { value: Reg(0) }]);
+        }
+    }
+    m.header.function_table_count = m.functions.len() as u32;
     m.header.type_table_count = 1;
     let mut vm = if verified {
         InterpreterImage::decode(&serialize_module(&m).unwrap())
@@ -248,6 +439,9 @@ fn actual_detachment_survives_one_nested_drop_and_no_other_escape() {
         Mode::Project,
         Mode::InspectInGlue,
         Mode::InspectStorage,
+        Mode::InvalidStorage([0, 0, 1]), // overwrites owner
+        Mode::InvalidStorage([2, 1, 1]), // reads unrelated storage
+        Mode::InvalidStorage([2, 0, 0]), // uses owner as index
         Mode::MutateAfterResize,
         Mode::NoResize,
         Mode::ThrowAfterResize,
@@ -288,6 +482,47 @@ fn actual_detachment_survives_one_nested_drop_and_no_other_escape() {
             counts.push(vm.state.global_instruction_count);
         }
         assert_eq!(counts[0], counts[1]);
+    }
+}
+
+#[test]
+fn wide_consumer_proves_the_complete_alias_set_and_fails_closed() {
+    for case in [
+        Wide::Private,
+        Wide::DirectCall,
+        Wide::ArgumentAlias,
+        Wide::PriorLoan,
+        Wide::ColdExport,
+        Wide::HiddenWitness,
+        Wide::HandlerLoan,
+        Wide::UnreachableRead,
+        Wide::ReadAfterDrop,
+        Wide::ImplicitAfterDrop,
+        Wide::OverBudget,
+    ] {
+        let mut counts = List::new();
+        for verified in [false, true] {
+            let mut vm = fixture(Mode::Wide(case), verified);
+            for attempt in 0..3 {
+                let before = vm.state.heap.stats().clone();
+                let result = vm.execute_function(FunctionId(0)).unwrap();
+                assert_eq!(result.try_as_i64(), Some(42));
+                let stats = vm.state.heap.stats();
+                // The first unresolved direct call revokes permission.
+                // A cached ordinary frame may only inspect its own inputs.
+                let detached = verified
+                    && (matches!(case, Wide::Private | Wide::UnreachableRead)
+                        || attempt > 0 && matches!(case, Wide::DirectCall));
+                assert_eq!(stats.total_allocs - before.total_allocs, 2, "{case:?}");
+                assert_eq!(
+                    stats.total_frees - before.total_frees,
+                    if detached { 2 } else { 1 },
+                    "{case:?} verified={verified} attempt={attempt}"
+                );
+            }
+            counts.push(vm.state.global_instruction_count);
+        }
+        assert_eq!(counts[0], counts[1], "{case:?}");
     }
 }
 

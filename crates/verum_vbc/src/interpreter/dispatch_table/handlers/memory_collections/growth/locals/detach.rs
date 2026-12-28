@@ -9,14 +9,18 @@ use super::{
 use crate::{
     bytecode::decode_instruction,
     drop_plan::DropPlan,
+    encoding::decode_reg,
     instruction::{Instruction as I, MemSubOpcode, RegRange},
-    interpreter::{heap::ObjectHeader, transient::ProofSlots},
+    interpreter::{
+        heap::ObjectHeader,
+        transient::{DetachedSlots, ProofSlots},
+    },
     module::VbcModule,
 };
+use verum_common::List;
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 enum Body {
-    Consumer { resume: u32, output: Reg },
     Destructor,
     Storage,
 }
@@ -34,12 +38,47 @@ fn disjoint(mask: u64, args: RegRange) -> bool {
     })
 }
 
+// The leaf consumes exactly (destination, owner, index or capacity).
+// A sub-opcode by itself says nothing about which storage it accessed.
+fn storage_operands(bytes: &[u8], width: u16, mask: u64) -> Maybe<()> {
+    let mut cursor = 0;
+    let dst = decode_reg(bytes, &mut cursor).ok()?;
+    let owner = decode_reg(bytes, &mut cursor).ok()?;
+    let argument = decode_reg(bytes, &mut cursor).ok()?;
+    (cursor == bytes.len()
+        && [dst, owner, argument].iter().all(|reg| reg.0 < width)
+        && aliases(mask, owner)
+        && !aliases(mask, dst)
+        && !aliases(mask, argument))
+    .then_some(())
+}
+
+#[cfg(test)]
+#[path = "../../../../../../../tests/interpreter/detached_storage_operands.rs"]
+mod tests;
+
 // Conservative may-alias closure, with no kills. A join can only add a
 // possible owner. No operation may address these slots, read raw storage,
 // or forward the owner except down another checked method / storage edge.
-// Backedges cannot leave the checked region. The storage leaf contains
-// no calls, so this traversal uses at most two parser frames.
-fn prove(m: &VbcModule, id: FunctionId, role: Body) -> Maybe<u64> {
+// Storage bodies cannot call through to another leaf. Collect distinct
+// targets before visiting any of them, without recursive proof calls.
+fn prove_cleanup(m: &VbcModule, id: FunctionId) -> Maybe<()> {
+    let mut pending = List::new();
+    check_cleanup(m, id, Body::Destructor, &mut pending)?;
+    pending.sort_unstable_by_key(|id| id.0);
+    pending.dedup();
+    while let Some(leaf) = pending.pop() {
+        check_cleanup(m, leaf, Body::Storage, &mut pending)?;
+    }
+    Some(())
+}
+
+fn check_cleanup(
+    m: &VbcModule,
+    id: FunctionId,
+    role: Body,
+    pending: &mut List<FunctionId>,
+) -> Maybe<()> {
     let f = m.get_function(id)?;
     let width = f.register_count;
     if f.id != id
@@ -56,17 +95,10 @@ fn prove(m: &VbcModule, id: FunctionId, role: Body) -> Maybe<u64> {
     let wire = m
         .bytecode
         .get(off..off.checked_add(f.bytecode_length as usize)?)?;
-    let (start, root) = match role {
-        Body::Consumer { resume, output } => (resume as usize, output),
-        _ => (0, Reg(0)),
-    };
-    if root.0 >= width || (root.0 as usize) < f.params.len() && start != 0 || start >= wire.len() {
-        return None;
-    }
-    let mut mask = 1u64 << root.0;
+    let mut mask = 1u64; // the destructor receiver is always r0
     for _ in 0..=width {
         let before = mask;
-        let mut pc = start;
+        let mut pc = 0;
         while pc < wire.len() {
             if let I::Mov { src, dst } = decode_instruction(wire, &mut pc).ok()?
                 && aliases(mask, src)
@@ -84,28 +116,7 @@ fn prove(m: &VbcModule, id: FunctionId, role: Body) -> Maybe<u64> {
     let other = |r| !aliases(mask, r);
     let mut pc = 0;
     while pc < wire.len() {
-        let at = pc;
         let instr = decode_instruction(wire, &mut pc).ok()?;
-        if at < start {
-            // A saved reference to a destination would be an implicit input
-            // even if no explicit reference is formed after publication.
-            match instr {
-                I::Ref { src, .. } if other(src) => {}
-                I::Mov { .. }
-                | I::TryBegin { .. }
-                | I::LoadK { .. }
-                | I::LoadI { .. }
-                | I::LoadUnit { .. }
-                | I::SetCallWitness { .. } => {}
-                I::CallM { dst, .. } | I::Call { dst, .. } | I::CallG { dst, .. }
-                    if pc == start && dst == root => {}
-                _ => return None,
-            }
-            if pc > start {
-                return None;
-            }
-            continue;
-        }
         let valid = match instr {
             I::Mov { dst, src } => aliases(mask, dst) == aliases(mask, src),
             I::Nop
@@ -120,15 +131,9 @@ fn prove(m: &VbcModule, id: FunctionId, role: Body) -> Maybe<u64> {
             | I::LoadUnit { dst }
             | I::LoadTrue { dst }
             | I::LoadFalse { dst } => other(dst),
-            I::DropTyped { src, .. } => other(src) || start != 0,
-            I::Ref { dst, src } => start != 0 && other(dst) && other(src),
-            I::GetE { dst, idx, .. } => start != 0 && other(dst) && other(idx),
-            I::Len { dst, .. } => start != 0 && other(dst),
+            I::DropTyped { src, .. } => other(src),
             I::CmpI { dst, a, b, .. } | I::BinaryI { dst, a, b, .. } => {
                 other(dst) && other(a) && other(b)
-            }
-            I::Concat { dst, a, b } | I::CmpG { dst, a, b, .. } => {
-                start != 0 && other(dst) && other(a) && other(b)
             }
             I::GetF {
                 obj,
@@ -140,25 +145,16 @@ fn prove(m: &VbcModule, id: FunctionId, role: Body) -> Maybe<u64> {
                 field_idx: 0,
                 value,
             } => role == Body::Destructor && obj == Reg(0) && other(value),
-            I::Jmp { offset } => (pc as i64 + i64::from(offset)) >= start as i64,
+            I::Jmp { offset } => (pc as i64 + i64::from(offset)) >= 0,
             I::JmpIf { cond, offset } | I::JmpNot { cond, offset } => {
-                other(cond) && (pc as i64 + i64::from(offset)) >= start as i64
+                other(cond) && (pc as i64 + i64::from(offset)) >= 0
             }
             I::CallM {
                 dst,
                 receiver,
                 args,
                 ..
-            } => {
-                role != Body::Storage
-                    && other(dst)
-                    && disjoint(mask, args)
-                    && (if start == 0 {
-                        receiver == Reg(0)
-                    } else {
-                        other(receiver)
-                    })
-            }
+            } => role != Body::Storage && other(dst) && disjoint(mask, args) && receiver == Reg(0),
             I::Call { dst, args, .. } => {
                 role == Body::Destructor && other(dst) && disjoint(mask, args)
             }
@@ -180,20 +176,22 @@ fn prove(m: &VbcModule, id: FunctionId, role: Body) -> Maybe<u64> {
                 {
                     return None;
                 }
-                prove(m, target, Body::Storage)?;
+                pending.push(target);
                 true
             }
-            I::MemExtended { sub_op, .. } if role == Body::Storage => matches!(
-                MemSubOpcode::from_byte(sub_op),
-                Some(MemSubOpcode::ListStorageRead | MemSubOpcode::ListStorageResize)
-            ),
+            I::MemExtended { sub_op, operands } if role == Body::Storage => {
+                matches!(
+                    MemSubOpcode::from_byte(sub_op),
+                    Some(MemSubOpcode::ListStorageRead | MemSubOpcode::ListStorageResize)
+                ) && storage_operands(&operands, width, mask).is_some()
+            }
             _ => false,
         };
         if !valid {
             return None;
         }
     }
-    Some(mask)
+    Some(())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -205,32 +203,40 @@ enum Phase {
     Completed,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Pending {
+    None,
+    Declared,
+    DeclaredOrNumeric,
+}
+
 struct Grant {
     depth: usize,
     base: u32,
     caller: FunctionId,
     output: Reg,
     generation: (u32, u16),
-    slots: u64,
+    slots: DetachedSlots,
     owner: Allocation,
     buffer: Allocation,
     capacity: usize,
     count: usize,
     pointer: Value,
     phase: Phase,
-    awaiting: bool,
+    pending: Pending,
 }
 
 #[derive(Default)]
 pub(super) struct Detach {
-    proofs: ProofSlots<(FunctionId, Body), u64, 64>,
+    proofs: ProofSlots<FunctionId, (), 64>,
+    consumers: ProofSlots<(FunctionId, u32, Reg), DetachedSlots, 64>,
     grant: Maybe<Grant>,
 }
 
 impl Detach {
-    fn body(&mut self, m: &VbcModule, id: FunctionId, role: Body) -> Maybe<u64> {
-        let index = self.proofs.slot(id.0, (id, role), || prove(m, id, role))?;
-        Some(*self.proofs.selected(index)?.1)
+    fn cleanup(&mut self, m: &VbcModule, id: FunctionId) -> Maybe<()> {
+        let index = self.proofs.slot(id.0, id, || prove_cleanup(m, id))?;
+        self.proofs.selected(index).map(|_| ())
     }
 
     pub(super) fn cancel(&mut self) {
@@ -246,16 +252,45 @@ impl Detach {
             if g.phase == Phase::Caller && depth != g.depth {
                 return;
             }
-            if g.awaiting || (g.phase == Phase::Caller && !plain) {
+            if g.pending != Pending::None || (g.phase == Phase::Caller && !plain) {
                 self.cancel();
             } else {
-                g.awaiting = true;
+                g.pending = if g.phase == Phase::Caller && !g.slots.has_plain_arguments {
+                    Pending::DeclaredOrNumeric
+                } else {
+                    Pending::Declared
+                };
             }
         }
     }
 
+    // Dynamic forwarding can reach a number through a different place.
+    // Only an actual declared frame can still prove its receiver.
+    pub(super) fn end_numeric(&mut self) {
+        if let Some(g) = &mut self.grant
+            && g.pending == Pending::DeclaredOrNumeric
+        {
+            g.pending = Pending::Declared;
+        }
+    }
+
+    // The selected numeric operation reads its declared operands only.
+    // This can discharge a protected caller, never the destructor itself.
+    pub(super) fn selected_numeric(&mut self, depth: usize) {
+        if let Some(g) = &mut self.grant
+            && g.pending == Pending::DeclaredOrNumeric
+            && g.depth == depth
+        {
+            g.pending = Pending::None;
+        }
+    }
+
     pub(super) fn end(&mut self) {
-        if self.grant.as_ref().is_some_and(|g| g.awaiting) {
+        if self
+            .grant
+            .as_ref()
+            .is_some_and(|g| g.pending != Pending::None)
+        {
             self.cancel();
         }
     }
@@ -326,28 +361,28 @@ impl Locals {
             || p.reg_base.checked_add(u32::from(p.reg_count))? != frame.reg_base
             || frame.reg_base.checked_add(u32::from(frame.reg_count))? as usize
                 != state.registers.top()
-            || state.registers.top() > 1024
+            || state.registers.top() > DetachedSlots::LIMIT
+            || state.pending_call_witness.is_some()
+            || state.pending_deref_receiver.is_some()
             || owner.address == buffer.address
             || capacity == 0
             || state.transient.local_lists.detach.grant.is_some()
         {
             return None;
         }
-        let slots = state.transient.local_lists.detach.body(
-            &state.module,
-            p.function,
-            Body::Consumer {
-                resume: p.pc,
-                output: root,
-            },
-        )?;
-        if (0..p.reg_count).any(|i| aliases(slots, Reg(i)) && p.receiver_may_be_borrowed(Reg(i)))
+        let cache = &mut state.transient.local_lists.detach.consumers;
+        let key = (p.function, p.pc, root);
+        let index = cache.slot(p.function.0 ^ p.pc.rotate_left(5), key, || {
+            DetachedSlots::prove(&state.module, p.function, p.pc, root)
+        })?;
+        let slots = *cache.selected(index)?.1;
+        if (0..p.reg_count).any(|i| slots.contains(Reg(i)) && p.receiver_may_be_borrowed(Reg(i)))
             || (0..state.registers.top() as u32).any(|i| {
                 let v = state.registers.get_absolute(i);
                 v.is_cbgr_regref()
                     && v.cbgr_regref_abs() >= p.reg_base
                     && v.cbgr_regref_abs() < frame.reg_base
-                    && aliases(slots, Reg((v.cbgr_regref_abs() - p.reg_base) as u16))
+                    && slots.contains(Reg((v.cbgr_regref_abs() - p.reg_base) as u16))
             })
         {
             return None;
@@ -376,7 +411,7 @@ impl Locals {
             count,
             pointer,
             phase: Phase::Caller,
-            awaiting: false,
+            pending: Pending::None,
         };
         grant.header(state, result, count)?;
         state.transient.local_lists.detach.grant = Some(grant);
@@ -398,7 +433,7 @@ impl Locals {
         let Some(g) = state.transient.local_lists.detach.grant.as_ref() else {
             return;
         };
-        if !g.awaiting {
+        if g.pending == Pending::None {
             return;
         }
         // An explicit Deref hop or an implicit receiver substitution cannot
@@ -407,8 +442,8 @@ impl Locals {
         let same = state.get_reg(receiver_reg).to_bits() == receiver.to_bits();
         let admitted = if g.phase == Phase::Caller {
             state.call_stack.depth() == g.depth
-                && !aliases(g.slots, receiver_reg)
-                && disjoint(g.slots, args)
+                && !g.slots.contains(receiver_reg)
+                && g.slots.disjoint(args)
         } else {
             mutable
                 && receiver_reg == Reg(0)
@@ -420,14 +455,14 @@ impl Locals {
                     .transient
                     .local_lists
                     .detach
-                    .body(&state.module, id, Body::Destructor)
+                    .cleanup(&state.module, id)
                     .is_some()
         };
         let ledger = &mut state.transient.local_lists.detach;
         if !same || !admitted {
             ledger.cancel();
         } else if let Some(g) = ledger.grant.as_mut() {
-            g.awaiting = false;
+            g.pending = Pending::None;
         }
     }
 
@@ -447,13 +482,13 @@ impl Locals {
             return;
         };
         if g.phase == Phase::Caller
-            && !g.awaiting
+            && g.pending == Pending::None
             && g.depth == state.call_stack.depth()
             && f.function == g.caller
             && f.reg_base == g.base
             && eligible(state, g.caller)
             && eligible(state, *function)
-            && aliases(g.slots, src)
+            && g.slots.contains(src)
             && state.get_reg(g.output).to_bits() == value.to_bits()
             && slot_generation(state, g.base, g.output) == Some(g.generation)
             && g.header(state, value, g.count).is_some()
@@ -462,7 +497,7 @@ impl Locals {
                 .transient
                 .local_lists
                 .detach
-                .body(&state.module, *function, Body::Destructor)
+                .cleanup(&state.module, *function)
                 .is_some()
         {
             g.phase = Phase::Armed;
@@ -497,7 +532,7 @@ impl Locals {
         };
         if managed_zero
             && g.phase == Phase::Running
-            && !g.awaiting
+            && g.pending == Pending::None
             && state.call_stack.depth() > g.depth
             && g.capacity == capacity
             && data.addr() == g.buffer.address + OBJECT_HEADER_SIZE
@@ -548,7 +583,7 @@ impl Locals {
         };
         if success
             && g.phase == Phase::Completed
-            && !g.awaiting
+            && g.pending == Pending::None
             && state.call_stack.depth() == g.depth
             && eligible(state, g.caller)
             && value.is_regular_ptr()

@@ -1,0 +1,179 @@
+//! Confinement of a returned append builder in the consuming frame.
+//! This proves where the owner may be observed, not that a particular
+//! allocation can be reclaimed. The dynamic grant still seals the call
+//! operands, both allocation identities and the completed destructor.
+use super::{
+    Body, FunctionId, I, List, Maybe, Reg, RegRange, VbcModule, Vocabulary, decode_instruction,
+};
+
+const WORD_BITS: usize = u64::BITS as usize;
+const WORDS: usize = 16;
+
+// Bound by the existing physical-register scan at transfer. Membership is
+// constant time for any register, even when the owner is above the first word.
+#[derive(Clone, Copy, Default)]
+pub(in crate::interpreter) struct DetachedSlots {
+    words: [u64; WORDS],
+    // Only a unary method can be discharged by the numeric hook.
+    pub has_plain_arguments: bool,
+}
+
+impl DetachedSlots {
+    pub const LIMIT: usize = WORDS * WORD_BITS;
+
+    pub fn contains(&self, reg: Reg) -> bool {
+        let i = usize::from(reg.0);
+        self.words
+            .get(i / WORD_BITS)
+            .is_none_or(|word| word & (1 << (i % WORD_BITS)) != 0)
+    }
+
+    pub fn disjoint(&self, args: RegRange) -> bool {
+        (0..u16::from(args.count)).all(|i| {
+            args.start
+                .0
+                .checked_add(i)
+                .is_some_and(|slot| !self.contains(Reg(slot)))
+        })
+    }
+
+    // A may-copy closure with no kills. Each register enters the queue
+    // once, and each Mov is visited at most once after decoding.
+    fn copies(body: &Body<'_>, start: usize, width: usize, root: Reg) -> Maybe<Self> {
+        let mut heads = List::from(vec![None; width]);
+        let mut edges = List::new();
+        for step in body.steps.iter().skip(start) {
+            if *body.wire.get(step.pc)? == super::Opcode::Mov.to_byte() {
+                let src = step.reads[0]?;
+                let dst = step.writes?;
+                let previous = heads[usize::from(src.0)].replace(edges.len());
+                edges.push((dst, previous));
+            }
+        }
+        let mut slots = Self::default();
+        let mut pending = List::new();
+        let mut enqueue = |reg: Reg, pending: &mut List<Reg>| {
+            if !slots.contains(reg) {
+                let i = usize::from(reg.0);
+                slots.words[i / WORD_BITS] |= 1 << (i % WORD_BITS);
+                pending.push(reg);
+            }
+        };
+        enqueue(root, &mut pending);
+        while let Some(reg) = pending.pop() {
+            let mut edge = heads[usize::from(reg.0)];
+            while let Some(index) = edge {
+                let (dst, previous) = edges[index];
+                enqueue(dst, &mut pending);
+                edge = previous;
+            }
+        }
+        Some(slots)
+    }
+
+    pub fn prove(module: &VbcModule, id: FunctionId, resume: u32, root: Reg) -> Maybe<Self> {
+        let f = module.get_function(id)?;
+        let width = usize::from(f.register_count);
+        if f.id != id
+            || width > Self::LIMIT
+            || f.params.len() > width
+            || usize::from(root.0) >= width
+            || f.closure_capture_count.is_some()
+            || f.is_generator
+            || !f.contexts.is_empty()
+        {
+            return None;
+        }
+        let body = Body::read_with(module, f, Vocabulary::Detached, None)?;
+        let start = body.index(resume as usize)?;
+        let publisher = start.checked_sub(1)?;
+        let mut slots = Self::copies(&body, start, width, root)?;
+        slots.has_plain_arguments = body
+            .steps
+            .iter()
+            .skip(start)
+            .any(|s| s.plain_method && s.args.is_some_and(|args| args.count != 0));
+        let owner = |r| slots.contains(r);
+        if (0..f.params.len()).any(|i| owner(Reg(i as u16))) {
+            return None;
+        }
+
+        // No outstanding reference to an owner slot at publication. No
+        // branch or exception can re-enter the unprotected prefix.
+        let mut drops = List::new();
+        let mut binding = None;
+        for (index, step) in body.steps.iter().enumerate() {
+            if step.target.is_some_and(|target| target < start) {
+                return None;
+            }
+            let mut pc = step.pc;
+            let op = decode_instruction(body.wire, &mut pc).ok()?;
+            if index < start {
+                match op {
+                    I::Ref { src, .. } if !owner(src) => {}
+                    I::Mov { .. }
+                    | I::TryBegin { .. }
+                    | I::LoadK { .. }
+                    | I::LoadI { .. }
+                    | I::LoadUnit { .. } => {}
+                    I::SetCallWitness { .. } if index + 1 == publisher => {}
+                    I::CallM { dst, .. } | I::Call { dst, .. } | I::CallG { dst, .. }
+                        if index == publisher && dst == root => {}
+                    _ => return None,
+                }
+                if index == publisher && step.args.is_none() {
+                    return None;
+                }
+                continue;
+            }
+            // A bound method bypasses the dynamic plain-method guard.
+            // Require exact binding. A Call miss revokes before intercepts,
+            // and ordinary CallM must discharge against its selected frame
+            // or an explicit numeric operation. CallG has no such guard.
+            if step.receiver.is_some() && !step.plain_method && step.exact_call.is_none()
+                || step.args.is_some_and(|args| !slots.disjoint(args))
+                || matches!(op, I::CallG { .. } | I::SetCallWitness { .. })
+            {
+                return None;
+            }
+            match op {
+                I::Mov { src, dst } if owner(src) && owner(dst) => {}
+                I::Len { dst, .. } if !owner(dst) => {}
+                I::GetE { dst, idx, .. } if !owner(dst) && !owner(idx) => {}
+                I::DropTyped { src, .. } if owner(src) => {
+                    if binding.replace(src).is_some_and(|previous| src != previous) {
+                        return None;
+                    }
+                    drops.push(index);
+                }
+                _ if step.writes.is_some_and(owner)
+                    || step.reads.iter().flatten().copied().any(owner) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        let binding = binding?;
+        // No alias can be read or rebound after retirement, including via
+        // a backedge. The unwind copy of the same typed cleanup sees a
+        // cleared slot. Include all handlers even on unobserved paths.
+        body.walk_from(drops, true, None, |step| {
+            // No grant survives the owning drop. A later unresolved call
+            // could inspect implicit operands before any guard can stop it.
+            if step.args.is_some() && step.exact_call.is_none() {
+                return None;
+            }
+            if step.writes.is_some_and(owner) || step.reads.iter().flatten().copied().any(owner) {
+                let mut pc = step.pc;
+                if !matches!(decode_instruction(body.wire, &mut pc).ok()?,
+                    I::DropTyped { src, .. } if src == binding)
+                {
+                    return None;
+                }
+            }
+            Some(true)
+        })?;
+        Some(slots)
+    }
+}

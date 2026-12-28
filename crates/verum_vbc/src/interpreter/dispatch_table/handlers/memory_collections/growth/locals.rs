@@ -158,6 +158,7 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn selected_numeric(&mut self, depth: usize) {
+        self.detach.selected_numeric(depth);
         self.views.selected(depth);
         self.records.selected(depth);
         self.returned.selected(depth);
@@ -176,6 +177,7 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn end_numeric_method(&mut self) {
+        self.detach.end_numeric();
         self.records.end();
         self.returned.end();
         self.deferred.end_method();
