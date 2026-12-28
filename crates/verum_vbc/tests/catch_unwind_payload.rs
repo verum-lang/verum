@@ -8,6 +8,9 @@ use verum_vbc::interpreter::{self as heap, Interpreter};
 use verum_vbc::module::VbcModule;
 use verum_vbc::value::Value;
 
+#[path = "support/stdlib_client.rs"]
+mod stdlib_client;
+
 fn source(owner: &str, error: &str, invocation: &str) -> String {
     format!(
         r#"
@@ -371,12 +374,35 @@ fn typed_lexical_recovery_distinguishes_issued_and_explicit_values() {
 
     let unrelated = format!("{declarations}\n{cases}").replace(
         "module core.intrinsics.control;", "module unrelated.packet;");
-    let module = compile(&unrelated).unwrap();
-    let entry = module.find_function_by_name("unrelated.packet.lexical_throw").unwrap();
-    let code = module.functions[entry.0 as usize].instructions.as_ref().unwrap();
-    assert!(!code.iter().any(|op| matches!(op, verum_vbc::Instruction::TakePanic { .. })));
-    let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
-    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(47));
+    // The homonym is an ordinary owned record. Even Maybe.None needs its
+    // declaring type for destruction of the location field.
+    let ordinary_throw = |module: &VbcModule| {
+        let entry = module.find_function_by_name("unrelated.packet.lexical_throw").unwrap();
+        let function = module.get_function(entry).unwrap();
+        let start = function.bytecode_offset as usize;
+        let end = start + function.bytecode_length as usize;
+        let code = verum_vbc::bytecode::decode_instructions(&module.bytecode[start..end]).unwrap();
+        assert!(!code.iter().any(|op| matches!(op, verum_vbc::Instruction::TakePanic { .. })));
+        entry
+    };
+    let unlinked = compile(&unrelated).unwrap();
+    assert!(unlinked.get_type(verum_vbc::TypeId::MAYBE).is_none());
+    let entry = ordinary_throw(&unlinked);
+    let mut vm = Interpreter::try_new_validated(unlinked.into()).unwrap();
+    let error = vm.execute_function(entry).unwrap_err();
+    let missing = format!("typed destruction has no descriptor for {:?}", verum_vbc::TypeId::MAYBE);
+    assert!(matches!(error, heap::InterpreterError::InvalidOperand { ref message }
+        if message.contains(missing.as_str()) && message.contains("IntrinsicPanicInfo")), "{error:?}");
+
+    let linked = stdlib_client::module("base/maybe.vr Maybe\nbase/result.vr Result", &unrelated);
+    let bytes = verum_vbc::serialize::serialize_module(&linked).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for module in [linked, wire] {
+        assert!(module.get_type(verum_vbc::TypeId::MAYBE).is_some());
+        let entry = ordinary_throw(&module);
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(47));
+    }
 }
 
 #[test]

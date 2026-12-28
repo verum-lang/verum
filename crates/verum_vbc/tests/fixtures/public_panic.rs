@@ -1,5 +1,6 @@
-#[path = "../support/selected_stdlib.rs"]
-mod selected_stdlib;
+#[path = "../support/checked_stdlib.rs"]
+mod checked_stdlib;
+use super::stdlib_client::selected_stdlib;
 
 pub fn program(probe: &str) -> verum_vbc::VbcModule {
     use verum_ast::{FileId, cfg::TargetConfig};
@@ -28,7 +29,8 @@ pub fn program(probe: &str) -> verum_vbc::VbcModule {
         ("mem/header.vr", "HEADER_SIZE GEN_OFFSET EPOCH_CAPS_OFFSET"),
         ("intrinsics/atomic.vr", "atomic_load_u32 atomic_store_u32 atomic_fetch_add_u32 atomic_fetch_sub_u32 atomic_load_u64 atomic_cas_u64 atomic_fetch_add_u64 fence_order ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_fence MemoryOrder ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE"),
         ("intrinsics/runtime/cbgr.vr", "cbgr_allocate cbgr_deallocate cbgr_invalidate"),
-        ("intrinsics/runtime/text.vr", "text_byte_len text_as_bytes"),
+        ("intrinsics/runtime/text.vr", "text_byte_len text_as_bytes text_copy text_capacity"),
+        ("sys/error.vr", "OSErrorKind native_error_kind native_error_message"),
     ];
     let mut units: verum_common::List<_> = sources.iter().enumerate().map(|(i, (p, names))|
         selected_stdlib::source_unit(p, names, i)).collect();
@@ -48,6 +50,9 @@ pub fn program(probe: &str) -> verum_vbc::VbcModule {
             }
         }"#,
         FileId::new(102)).unwrap());
+    // The selected Text and slice methods must carry their own checked
+    // source evidence before either backend serializes this image.
+    checked_stdlib::check_pure_declarations(&mut units);
     let units: verum_common::List<_> = units.iter().collect();
     let mut compiler = VbcCodegen::with_config(CodegenConfig::default().with_target(TargetConfig::macos_aarch64()));
     compiler.initialize();
