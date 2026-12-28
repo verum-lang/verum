@@ -18244,6 +18244,12 @@ impl VbcCodegen {
                     });
                 }
                 None => {
+                    if args.is_empty() && !unit_instance && !reference_receiver && actual_receiver == receiver_reg {
+                        self.record_temporary_receiver(
+                            receiver, receiver_start, receiver_reg,
+                            receiver_result_declaration.as_ref(), func_id,
+                        );
+                    }
                     self.ctx.emit(Instruction::Call {
                         dst: result,
                         func_id,

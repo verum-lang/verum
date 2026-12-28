@@ -316,6 +316,17 @@ fn resolve_call(
             state.set_reg(dst, result);
             return Ok(DispatchResult::Continue);
         }
+    } else if iv == IV_UNKNOWN && bytecode_length != 0
+        && func.params.len() == usize::from(args.count)
+        && crate::record_call::source_record(&state.module, func).is_some()
+    {
+        // A fully selected local body takes precedence over a bare-name
+        // host intercept. Cache this decision for this image only.
+        let idx = func_id.0 as usize;
+        if state.intercept_verdicts.len() <= idx {
+            state.intercept_verdicts.resize(idx + 1, IV_UNKNOWN);
+        }
+        state.intercept_verdicts[idx] = IV_NONE;
     } else if iv == IV_UNKNOWN {
         let caller_base = state.reg_base();
         let func_name: String = state

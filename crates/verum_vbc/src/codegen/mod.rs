@@ -143,6 +143,7 @@ mod associated_types;
 mod statements;
 mod value_uses;
 mod iteration_cursor_cleanup;
+mod temporary_receiver;
 mod place_copies;
 mod pattern_declarations;
 mod formal_parameters;
@@ -960,6 +961,7 @@ pub struct VbcCodegen {
     functions: Vec<VbcFunction>,
     /// Private source sites awaiting the selected, possibly archived bodies.
     cursor_sites: Map<FunctionId, iteration_cursor_cleanup::CursorSites>,
+    receiver_sites: Map<FunctionId, temporary_receiver::ReceiverSites>,
 
     /// Type descriptors.
     types: Vec<TypeDescriptor>,
@@ -2591,6 +2593,7 @@ impl VbcCodegen {
             config,
             functions: Vec::new(),
             cursor_sites: Map::new(),
+            receiver_sites: Map::new(),
             types: Vec::new(),
             source_declaration_error: None,
             type_index: std::collections::HashMap::new(),
@@ -11923,6 +11926,7 @@ impl VbcCodegen {
             }
             // Last-wins: replace.  User-code compilation path.
             self.cursor_sites.remove(&vbc_func.descriptor.id);
+            self.receiver_sites.remove(&vbc_func.descriptor.id);
             self.functions[existing_idx] = vbc_func;
             return true;
         }
@@ -20312,6 +20316,7 @@ impl VbcCodegen {
         let type_hints = self.ctx.collect_register_type_hints();
         let value_uses = self.ctx.registers.value_uses.uses.clone();
         let cursor_sites = std::mem::take(&mut self.ctx.registers.value_uses.cursor_sites);
+        let receiver_sites = std::mem::take(&mut self.ctx.registers.value_uses.receiver_sites);
         let inferred_result = self.ctx.registers.source_returns.completed(&self.ctx.instructions);
         if let Some((handler, owners)) = parameter_unwind {
             self.ctx.unwind_cleanup_depth -= 1;
@@ -20671,10 +20676,12 @@ impl VbcCodegen {
         }
         descriptor.value_uses = crate::value_use::ValueUsePlan::new(&instructions, value_uses, &descriptor);
         let sites = iteration_cursor_cleanup::CursorSites::seal(&instructions, cursor_sites);
+        let receivers = temporary_receiver::ReceiverSites::seal(&instructions, receiver_sites);
         let id = descriptor.id;
         let vbc_func = VbcFunction::new(descriptor, instructions);
-        if self.push_function_dedup(vbc_func) && let Some(sites) = sites {
-            self.cursor_sites.insert(id, sites);
+        if self.push_function_dedup(vbc_func) {
+            if let Some(sites) = sites { self.cursor_sites.insert(id, sites); }
+            if let Some(receivers) = receivers { self.receiver_sites.insert(id, receivers); }
         }
         Ok(())
     }
@@ -25220,6 +25227,11 @@ impl VbcCodegen {
                     func_id_remap.get(&id.0).copied().map(FunctionId)
                 });
             }
+            let expansion = self.receiver_sites.get(&func.descriptor.id).and_then(|sites| {
+                sites.apply(&mut module, func, index, |id| {
+                    func_id_remap.get(&id.0).copied().map(FunctionId)
+                })
+            });
             let body = module.functions[index].instructions.as_deref().expect("relocated body");
             let start = module.bytecode.len();
             if !layout.append(body, &mut module.bytecode) {
@@ -25235,10 +25247,10 @@ impl VbcCodegen {
             descriptor.value_uses = descriptor.value_uses.take()
                 .filter(|plan| plan.matches_body(&func.instructions)
                     && plan.matches_signature(&func.descriptor))
-                .map(|mut plan| {
-                    // Relocation and cursor cleanup preserve instruction positions.
+                .and_then(|mut plan| {
+                    if let Some(expansion) = &expansion { expansion.uses(&mut plan, descriptor)?; }
                     plan.body_hash = *blake3::hash(bytecode).as_bytes();
-                    plan
+                    Some(plan)
                 });
         }
 
