@@ -3369,6 +3369,16 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         {
             storage.require_list_reader(reader, inputs);
         }
+        if let Some(module) = self.vbc_module() {
+            storage.list_copy_inputs(module, flow, body, inputs, |id| {
+                let callee = self.resolve_call_declaration(id).ok()?;
+                let target = self.resolve_func_id(callee.id.0)?;
+                let proof = returns.projections.get(&target)?;
+                (proof.target == callee.id && callee.params.is_empty()
+                    && returns.arrays.get(&target) == Some(&proof.fact))
+                    .then_some(*proof)
+            })?;
+        }
         storage.plan_method_reads(flow, body)?;
         if !returns.sealed_record_fields.is_empty()
             && let Some(module) = self.vbc_module()

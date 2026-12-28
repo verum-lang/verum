@@ -4,6 +4,7 @@
 mod byte_borrows;
 pub(in crate::llvm) mod byte_copies;
 mod fresh_results;
+mod list_copies;
 mod packed_returns;
 pub(in crate::llvm) mod scalar_lists;
 pub(in crate::llvm) mod sealed_fields;
@@ -1113,3 +1114,7 @@ impl ArrayStorage {
 #[cfg(test)]
 #[path = "../../tests/unit/array_storage.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/array_list_copies.rs"]
+mod list_copy_tests;
