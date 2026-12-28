@@ -5,9 +5,10 @@
 use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use verum_ast::Module;
-use verum_common::{List, Map, Text};
+use verum_common::{List, Map, Maybe, Text};
 use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen};
 use verum_vbc::module::VbcModule;
+use crate::archive_ctx_loader::{ArchiveCtxCache, embedded_runtime_cache};
 
 /// Compile a standalone module with the same declaration and import rules as a cog.
 pub fn compile_module_with_stdlib(
@@ -16,7 +17,7 @@ pub fn compile_module_with_stdlib(
     propagate_test_attr: bool,
 ) -> Result<VbcModule> {
     compile_unit_with_stdlib(
-        module, &[], &Map::new(), config, propagate_test_attr, |codegen| {
+        module, &[], &Map::new(), config, propagate_test_attr, embedded_runtime_cache(), |codegen| {
             if let Some(protocols) = crate::pipeline::protocol_seed::embedded_protocols()? {
                 codegen.collect_protocol_definitions(protocols);
             }
@@ -25,8 +26,9 @@ pub fn compile_module_with_stdlib(
     )
 }
 
-/// Compile a selected entry and its sibling modules with embedded-stdlib
-/// linkage. Stateless — every call gets a fresh codegen instance, so
+/// Compile a selected entry and its siblings against one declaration universe.
+/// A source bootstrap must not consult the host SDK, even if one is embedded.
+/// Every call gets a fresh codegen instance, so
 /// repeated calls don't leak state across compilations.
 ///
 /// The `propagate_test_attr` flag controls whether the codegen
@@ -38,6 +40,7 @@ pub(crate) fn compile_unit_with_stdlib(
     owners: &Map<verum_ast::FileId, Text>,
     config: CodegenConfig,
     propagate_test_attr: bool,
+    archive: Maybe<&ArchiveCtxCache<'_>>,
     seed_protocols: impl FnOnce(&mut VbcCodegen) -> Result<()>,
 ) -> Result<VbcModule> {
     let mut codegen = VbcCodegen::with_config(config);
@@ -45,35 +48,11 @@ pub(crate) fn compile_unit_with_stdlib(
     // Initial state — registers, function table, type table all empty.
     codegen.initialize();
 
-    // Lazy archive load. The embedded archive is the single source of
-    // stdlib types and functions for non-bootstrap builds. When absent
-    // (only happens during compiler bootstrap before the
-    // `target/precompiled-stdlib/runtime.vbca` is produced), we still
-    // proceed — the user module won't see stdlib symbols, which fails
-    // loudly at the call sites rather than silently producing
-    // garbage bytecode.
-    if let Some(cache) = crate::archive_ctx_loader::embedded_runtime_cache() {
-        // Process-wide cache: the FunctionInfo→key table is built once
-        // per archive bytes and reused across compilations. The
-        // `apply_lazy_with_types` variant filters by the user
-        // module's mount tree + harvested call sites, so a hello-world
-        // compile touches a handful of archive entries instead of all
-        // 7000+.
+    // The archive loader installs the SDK's type aliases and re-exports
+    // before filtering the reachable declarations. A second metadata walk
+    // here would both duplicate that work and bypass SDK selection.
+    if let Some(cache) = archive {
         cache.apply_lazy_with_types(&mut codegen, module, siblings)?;
-    }
-
-    // T0363 — CODEGEN-MOUNT-ALIAS-DISPATCH-1: seed cross-module TYPE
-    // re-export renames (e.g. `LayoutConstraint as Constraint`) so a
-    // rename-alias used as a type namespace resolves to its carrier. Shares
-    // the one `seed_reexport_type_aliases` authority with the
-    // interpreter/build path (`compile_ast_to_vbc`); `verum test` reaches
-    // codegen through THIS path, not that one, so without this call the
-    // `term/layout/constraint` suite kept panicking on `Constraint.Length`
-    // even after the pipeline leg was fixed. The embedded metadata sidecar
-    // carries the archive's re-export record (T0244 true-name triples). Runs
-    // after the archive apply so a module's own decls still win.
-    if let Some(metadata) = crate::embedded_stdlib_metadata::get_runtime_metadata_index() {
-        crate::pipeline::vbc_codegen::seed_reexport_type_aliases_from_index(&mut codegen, &metadata);
     }
 
     // **Protocol-default-method AST seed** (closes #29 user-side tail).
@@ -95,7 +74,7 @@ pub(crate) fn compile_unit_with_stdlib(
     // the seeded stdlib).
     seed_protocols(&mut codegen)?;
 
-    emit_source_bodies(&mut codegen, module, siblings, owners, propagate_test_attr, |_| {})?;
+    emit_source_bodies(&mut codegen, module, siblings, owners, propagate_test_attr, archive, |_| {})?;
 
     let mut vbc_module = codegen
         .finalize_module()
@@ -121,13 +100,16 @@ pub(crate) fn emit_source_bodies(
     siblings: &[Arc<Module>],
     owners: &Map<verum_ast::FileId, Text>,
     propagate_test_attr: bool,
+    archive: Maybe<&ArchiveCtxCache<'_>>,
     mark: impl Fn(&'static str),
 ) -> Result<()> {
     // Both project and standalone compilation have now initialized the
     // generator and loaded the selected nominal declarations from the archive.
     // Seed templates here so reset cannot discard them before collection.
-    crate::pipeline::vbc_codegen::seed_stdlib_blanket_impls(codegen)
-        .map_err(|error| anyhow!("invalid embedded blanket declaration: {error}"))?;
+    if archive.is_some() {
+        crate::pipeline::vbc_codegen::seed_stdlib_blanket_impls(codegen)
+            .map_err(|error| anyhow!("invalid embedded blanket declaration: {error}"))?;
+    }
     let fallback = codegen.config().module_name.clone();
     let files: List<_> = std::iter::once(entry)
         .chain(siblings.iter().map(Arc::as_ref))
@@ -146,7 +128,7 @@ pub(crate) fn emit_source_bodies(
         codegen.mark_user_defined_types(module);
     }
     codegen.set_propagate_test_attr(propagate_test_attr);
-    if let Some(cache) = crate::archive_ctx_loader::embedded_runtime_cache() {
+    if let Some(cache) = archive {
         mark("apply_imported_default_dependencies");
         cache.apply_imported_default_dependencies(codegen)?;
     }

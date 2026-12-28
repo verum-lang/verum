@@ -206,10 +206,16 @@ impl<'s> CompilationPipeline<'s> {
         self.apply_resolved_call_targets(&mut checked);
         let CodegenSources { entry, siblings, owners, .. } =
             self.materialize_codegen_sources(&checked, CodegenInputs::TestUnit(&parsed))?;
+        // A bootstrap core owns even the declarations named core.base.protocols.
+        // Importing the host SDK first mixes unrelated file IDs and lexical mounts.
+        let archive = match &self.build_mode {
+            super::BuildMode::StdlibBootstrap { .. } => None,
+            super::BuildMode::Normal => crate::archive_ctx_loader::embedded_runtime_cache(),
+        };
         crate::single_module::compile_unit_with_stdlib(
             &entry, &siblings, &owners, CodegenConfig::new("test")
                 .with_target(self.session.target_config().clone())
-                .with_target_layout(self.session.declaration_layout()?), true,
+                .with_target_layout(self.session.declaration_layout()?), true, archive,
             |codegen| self.seed_codegen_sources(codegen, &entry, &siblings),
         ).map(Arc::new)
     }
@@ -655,7 +661,7 @@ impl<'s> CompilationPipeline<'s> {
         // archive descriptor before a user implementation can select that head.
         self.seed_codegen_sources(&mut codegen, module, &sibling_modules)?;
         crate::single_module::emit_source_bodies(
-            &mut codegen, module, &sibling_modules, &owners, true, |phase| { step_mark!(phase); },
+            &mut codegen, module, &sibling_modules, &owners, true, Some(cache), |phase| { step_mark!(phase); },
         )?;
         step_mark!("compile_module_items DONE");
         if trace_path {

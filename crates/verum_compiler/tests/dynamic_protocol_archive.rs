@@ -163,6 +163,11 @@ fn checked_test_units_execute_the_default_from_the_selected_stdlib_source() {
             .compile_test_unit_to_vbc(ast).unwrap();
         let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
         let module = verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
+        // The explicit bootstrap root owns this declaration even in a host
+        // compiler that embeds a different SDK under the same module path.
+        let scope = module.declaration_type_bindings.get(&"core.base.protocols".into())
+            .expect("selected protocol declaration retains its lexical mounts");
+        assert_eq!(scope.get(&"Tag".into()).and_then(|name| name.as_deref()), Some("core.base.tag.Tag"));
         let entry = module.find_function_by_name("app.probe.main").unwrap();
         let value = verum_vbc::interpreter::Interpreter::new(module.into()).execute_function(entry).unwrap();
         assert_eq!(value.try_as_i64(), Some(answer));
