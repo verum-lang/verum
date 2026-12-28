@@ -518,6 +518,212 @@ fn unsupported_writes_cannot_publish_the_previous_register_or_module() {
     }
 }
 
+// Drive the actual decoder. A failure in the later MLIR verifier cannot
+// establish that the VBC operands were checked by the direct lowerer.
+fn reject_resource(
+    owner: &MlirContext,
+    target: GpuTarget,
+    params: &[TypeId],
+    op: Instruction,
+    expected: &[&str],
+) {
+    let mut image = scalar_module(
+        params,
+        TypeId::UNIT,
+        &[Instruction::Nop, op.clone(), Instruction::RetV],
+    );
+    image.functions[0].register_count = 8;
+    let mut offset = 1;
+    assert_eq!(
+        bytecode::decode_instruction(&image.bytecode, &mut offset).unwrap(),
+        op
+    );
+    assert_eq!(
+        bytecode::decode_instruction(&image.bytecode, &mut offset).unwrap(),
+        Instruction::RetV
+    );
+    assert_eq!(offset, image.bytecode.len());
+
+    let mut lower =
+        VbcToMlirGpuLowering::new(owner.context(), GpuLoweringConfig::for_target(target));
+    let good = scalar_module(&[], TypeId::UNIT, &[Instruction::RetV]);
+    assert!(lower.lower_module(&good).unwrap().as_operation().verify());
+    let direct = lower
+        .lower_module(&image)
+        .err()
+        .expect("published invalid GPU module")
+        .to_string();
+    assert_eq!(lower.stats().functions_lowered, 0);
+    assert_eq!(lower.stats().memory_transfers, 0);
+    assert_eq!(lower.stats().tensor_ops, 0);
+    for fragment in ["scalar_probe", "pc 1"]
+        .into_iter()
+        .chain(expected.iter().copied())
+    {
+        assert!(direct.contains(fragment), "{target:?} {op:?}: {direct}");
+    }
+
+    let mut codegen = MlirCodegen::new(owner, MlirConfig::default()).unwrap();
+    codegen.lower_vbc_module(&good, target).unwrap();
+    codegen.verify().unwrap();
+    let error = codegen
+        .lower_vbc_module(&image, target)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&direct), "{error}");
+    assert!(codegen.gpu_stats().is_none());
+    assert!(codegen.module().is_err());
+    assert!(codegen.into_module().is_err());
+}
+
+#[test]
+fn gpu_alloc_needs_a_bound_device_and_a_byte_extent() {
+    let owner = MlirContext::new().unwrap();
+    let alloc = |size, device| Instruction::GpuAlloc {
+        dst: Reg(4),
+        size: Reg(size),
+        device: Reg(device),
+    };
+    let params = &[TypeId::INT, TypeId::INT, TypeId::FLOAT];
+    for &target in GpuTarget::ALL {
+        reject_resource(
+            &owner,
+            target,
+            params,
+            alloc(0, 1),
+            &["GpuAlloc", "device r1", "byte count r0", target.as_str()],
+        );
+    }
+    for (op, reason) in [
+        (alloc(0, 3), "undefined register r3"),
+        (alloc(0, 2), "device ID requires an Int"),
+        (alloc(2, 1), "byte count requires an Int"),
+        (alloc(3, 1), "undefined register r3"),
+        (alloc(0, 8), "outside register frame"),
+    ] {
+        reject_resource(&owner, GpuTarget::Cuda, params, op, &[reason]);
+    }
+}
+
+#[test]
+fn copy_direction_does_not_grant_memory_space_or_extent() {
+    let owner = MlirContext::new().unwrap();
+    let params = &[TypeId::INT; 2];
+    let copy = |direction| Instruction::GpuMemcpy {
+        dst: Reg(0),
+        src: Reg(1),
+        direction,
+    };
+    for (direction, route, src, dst) in [
+        (0, "H2D", "host source r1", "device destination r0"),
+        (1, "D2H", "device source r1", "host destination r0"),
+        (2, "D2D", "device source r1", "device destination r0"),
+    ] {
+        reject_resource(
+            &owner,
+            GpuTarget::Cuda,
+            params,
+            copy(direction),
+            &[route, src, dst, "buffer extents"],
+        );
+    }
+    for direction in [3, 255] {
+        reject_resource(
+            &owner,
+            GpuTarget::Cuda,
+            params,
+            copy(direction),
+            &["invalid direction"],
+        );
+    }
+    for (dst, src) in [(0, 2), (2, 1)] {
+        reject_resource(
+            &owner,
+            GpuTarget::Cuda,
+            params,
+            Instruction::GpuMemcpy {
+                dst: Reg(dst),
+                src: Reg(src),
+                direction: 0,
+            },
+            &["undefined register r2"],
+        );
+    }
+}
+
+#[test]
+fn attention_checks_optional_mask_scale_and_causal_policy_before_emission() {
+    let owner = MlirContext::new().unwrap();
+    let params = &[
+        TypeId::FLOAT,
+        TypeId::FLOAT,
+        TypeId::FLOAT,
+        TypeId::FLOAT,
+        TypeId::FLOAT,
+        TypeId::INT,
+    ];
+    let attention = |mask, scale, causal| Instruction::TensorFlashAttention {
+        dst: Reg(7),
+        q: Reg(0),
+        k: Reg(1),
+        v: Reg(2),
+        mask,
+        scale: Reg(scale),
+        causal,
+    };
+    for (mask, label) in [(None, "mask=none"), (Some(Reg(4)), "mask=r4")] {
+        for (causal, policy) in [(false, "causal=false"), (true, "causal=true")] {
+            reject_resource(
+                &owner,
+                GpuTarget::Cuda,
+                params,
+                attention(mask, 3, causal),
+                &[
+                    "TensorFlashAttention",
+                    label,
+                    policy,
+                    "shape-checked tensors",
+                ],
+            );
+        }
+    }
+    for (op, reason) in [
+        (attention(Some(Reg(6)), 3, true), "undefined register r6"),
+        (attention(None, 6, true), "undefined register r6"),
+        (attention(None, 5, false), "scale requires a Float"),
+    ] {
+        reject_resource(&owner, GpuTarget::Cuda, params, op, &[reason]);
+    }
+}
+
+#[test]
+fn gpu_sync_is_not_a_token_and_extended_stream_ops_stay_unsupported() {
+    let owner = MlirContext::new().unwrap();
+    reject_resource(
+        &owner,
+        GpuTarget::Cuda,
+        &[TypeId::INT],
+        Instruction::GpuSync { stream: Reg(0) },
+        &["GpuSync", "async token"],
+    );
+    for (sub_op, operands) in [
+        (GpuSubOpcode::Free, vec![0, 1]),
+        (GpuSubOpcode::MemcpyAsync, vec![0, 1, 2, 3, 4]),
+    ] {
+        let op = Instruction::GpuExtended {
+            sub_op: sub_op as u8,
+            operands,
+        };
+        reject_resource(
+            &owner,
+            GpuTarget::Cuda,
+            &[TypeId::INT; 5],
+            op,
+            &["GpuExtended sub_op="],
+        );
+    }
+}
+
 #[test]
 fn invalid_frames_and_returns_cannot_become_zero_constants() {
     let owner = MlirContext::new().unwrap();

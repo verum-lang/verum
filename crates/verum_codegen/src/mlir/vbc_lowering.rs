@@ -28,7 +28,7 @@ use verum_mlir::{
         Block, BlockLike, Location, Module, Region, RegionLike, Type, Value, ValueLike,
         attribute::{FloatAttribute, IntegerAttribute, StringAttribute, TypeAttribute},
         operation::{Operation, OperationBuilder},
-        r#type::{FunctionType, IntegerType, MemRefType, RankedTensorType},
+        r#type::{FunctionType, IntegerType, RankedTensorType},
     },
 };
 
@@ -425,20 +425,10 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
         Type::index(self.context)
     }
 
-    fn dynamic_2d_tensor(&self, elem: Type<'ctx>) -> Type<'ctx> {
-        RankedTensorType::new(&[DYNAMIC, DYNAMIC], elem, None).into()
-    }
-
     #[allow(dead_code)] // parked, T0179 GPU epic
     fn dynamic_nd_tensor(&self, ndims: usize, elem: Type<'ctx>) -> Type<'ctx> {
         let shape = vec![DYNAMIC; ndims];
         RankedTensorType::new(&shape, elem, None).into()
-    }
-
-    fn gpu_memref_2d(&self, elem: Type<'ctx>) -> Type<'ctx> {
-        let ms = self.config.target.memory_space();
-        let ms_attr = IntegerAttribute::new(self.i64_type(), ms as i64).into();
-        MemRefType::new(elem, &[-1, -1], None, Some(ms_attr)).into()
     }
 
     #[allow(dead_code)] // parked, T0179 GPU epic
@@ -760,36 +750,69 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
             }
 
             Instruction::GpuSync { stream } => {
-                let s = values.get(*stream)?;
-                self.build_void(block, "gpu.wait", &[s], location)?;
+                let ty = values.get(*stream)?.r#type();
+                return Err(VbcMlirError::TypeConversionFailed {
+                    vbc_type: format!("GpuSync r{} ({ty})", stream.0),
+                    reason: "a stream handle cannot serve as a gpu.wait async token".into(),
+                });
             }
 
+            // This partition currently admits only scalar parameters. A
+            // backend's memory-space number is not evidence that an operand
+            // designates a live buffer, or that the two extents agree.
             Instruction::GpuMemcpy {
                 dst,
                 src,
-                direction: _,
+                direction,
             } => {
+                let (route, from, to) = match *direction {
+                    0 => ("H2D", "host", "device"),
+                    1 => ("D2H", "device", "host"),
+                    2 => ("D2D", "device", "device"),
+                    _ => {
+                        return Err(VbcMlirError::UnsupportedInstruction {
+                            opcode,
+                            name: format!("GpuMemcpy invalid direction {direction}"),
+                        });
+                    }
+                };
                 let d = values.get(*dst)?;
                 let s = values.get(*src)?;
-                self.build_void(block, "gpu.memcpy", &[d, s], location)?;
-                self.stats.memory_transfers += 1;
+                return Err(VbcMlirError::TypeConversionFailed {
+                    vbc_type: format!("GpuMemcpy {route}"),
+                    reason: format!(
+                        "requires {from} source r{} ({}) and {to} destination r{} ({}) with matching typed buffer extents",
+                        src.0,
+                        s.r#type(),
+                        dst.0,
+                        d.r#type()
+                    ),
+                });
             }
 
-            Instruction::GpuAlloc {
-                dst,
-                size,
-                device: _,
-            } => {
-                let size_val = self.get_index_value(values, *size, location)?;
-                let memref_type = self.gpu_memref_2d(self.f64_type());
-                self.build_and_store(
-                    values,
-                    *dst,
-                    "gpu.alloc",
-                    &[size_val],
-                    &[memref_type],
-                    location,
-                )?;
+            Instruction::GpuAlloc { dst, size, device } => {
+                values.check_register(*dst)?;
+                for (reg, role) in [(*size, "byte count"), (*device, "device ID")] {
+                    let ty = values.get(reg)?.r#type();
+                    if ty != self.i64_type() {
+                        return Err(VbcMlirError::TypeConversionFailed {
+                            vbc_type: format!("GpuAlloc r{} ({ty})", reg.0),
+                            reason: format!("{role} requires an Int"),
+                        });
+                    }
+                }
+                // gpu.alloc has no device operand. gpu.set_default_device
+                // would change other allocations too, even for device zero.
+                // The byte count does not describe a 2D tensor of doubles.
+                return Err(VbcMlirError::UnsupportedInstruction {
+                    opcode,
+                    name: format!(
+                        "GpuAlloc on {}: no per-allocation device selection for device r{}, byte count r{}",
+                        self.config.target.as_str(),
+                        device.0,
+                        size.0
+                    ),
+                });
             }
 
             // GPU Streams/Events
@@ -822,18 +845,7 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 let e = values.get(*event)?;
                 self.build_void(block, "gpu.wait", &[e], location)?;
             }
-            Instruction::GpuMemcpyAsync { dst, src, .. } => {
-                let d = values.get(*dst)?;
-                let s = values.get(*src)?;
-                self.build_void(block, "gpu.memcpy", &[d, s], location)?;
-                self.stats.memory_transfers += 1;
-            }
-            Instruction::GpuFree { ptr } => {
-                let p = values.get(*ptr)?;
-                self.build_void(block, "gpu.dealloc", &[p], location)?;
-            }
 
-            // Flash Attention
             Instruction::TensorFlashAttention {
                 dst,
                 q,
@@ -841,30 +853,38 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 v,
                 mask,
                 scale,
-                causal: _,
+                causal,
             } => {
-                let mut operands = vec![
-                    values.get(*q)?,
-                    values.get(*k)?,
-                    values.get(*v)?,
-                    values.get(*scale)?,
-                ];
-                if let Some(m) = mask {
-                    operands.push(values.get(*m)?);
+                values.check_register(*dst)?;
+                let query = values.get(*q)?;
+                let key = values.get(*k)?;
+                let value = values.get(*v)?;
+                let mask = match mask {
+                    Some(reg) => format!("r{} ({})", reg.0, values.get(*reg)?.r#type()),
+                    None => "none".into(),
+                };
+                let scale_type = values.get(*scale)?.r#type();
+                if scale_type != self.f64_type() {
+                    return Err(VbcMlirError::TypeConversionFailed {
+                        vbc_type: format!("TensorFlashAttention r{} ({scale_type})", scale.0),
+                        reason: "scale requires a Float".into(),
+                    });
                 }
-                let result_type = self.dynamic_2d_tensor(self.f64_type());
-                self.build_and_store(
-                    values,
-                    *dst,
-                    "verum.tensor.flash_attention",
-                    &operands,
-                    &[result_type],
-                    location,
-                )?;
-                self.stats.tensor_ops += 1;
-                if self.config.enable_tensor_cores {
-                    self.stats.tensor_core_ops += 1;
-                }
+                // No typed tensor producer or consumer of a causal attribute
+                // exists here. Never publish an opaque custom op with an
+                // invented result rank and an unobservable masking policy.
+                return Err(VbcMlirError::TypeConversionFailed {
+                    vbc_type: format!("TensorFlashAttention causal={causal}, mask={mask}"),
+                    reason: format!(
+                        "requires shape-checked tensors for q=r{} ({}), k=r{} ({}), v=r{} ({}) and any supplied mask",
+                        q.0,
+                        query.r#type(),
+                        k.0,
+                        key.r#type(),
+                        v.0,
+                        value.r#type()
+                    ),
+                });
             }
 
             // Scalar pass-through (hybrid CPU+GPU)
@@ -1022,6 +1042,9 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
             // Filtering host functions belongs to lower_module. Once inside a
             // selected function, a skipped write could return a stale SSA value
             // through the direct API even before the CLI checks the partition.
+            // Async copy and free use this length-prefixed carrier, not
+            // the legacy structured instructions. Never turn an unknown
+            // stream operation into a synchronous operation.
             Instruction::GpuExtended { sub_op, .. } => {
                 self.stats.unhandled_gpu_extended += 1;
                 return Err(VbcMlirError::UnsupportedInstruction {
