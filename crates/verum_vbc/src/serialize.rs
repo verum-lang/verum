@@ -483,15 +483,26 @@ impl Serializer {
         Ok(())
     }
 
+    fn serialize_implementation(
+        &mut self,
+        source: &verum_ast::source_implementation::AssociatedImplementationSource,
+    ) -> VbcResult<()> {
+        crate::source_signature_codec::with_implementation_parts(source, |len, parts| {
+            encode_varint(len as u64, &mut self.output);
+            self.output.reserve(len);
+            for part in parts {
+                self.output.extend_from_slice(part);
+            }
+        })
+    }
+
     fn serialize_inherent_sources<'a>(
         &mut self,
         sources: impl ExactSizeIterator<Item = &'a verum_ast::source_implementation::AssociatedImplementationSource>,
     ) -> VbcResult<()> {
         encode_varint(sources.len() as u64, &mut self.output);
         for source in sources {
-            let bytes = crate::source_signature_codec::encode_implementation(source)?;
-            encode_varint(bytes.len() as u64, &mut self.output);
-            self.output.extend_from_slice(&bytes);
+            self.serialize_implementation(source)?;
         }
         Ok(())
     }
@@ -539,9 +550,7 @@ impl Serializer {
         }
         self.output.push(u8::from(proto_impl.source_implementation.is_some()));
         if let Some(source) = &proto_impl.source_implementation {
-            let bytes = crate::source_signature_codec::encode_implementation(source)?;
-            encode_varint(bytes.len() as u64, &mut self.output);
-            self.output.extend_from_slice(&bytes);
+            self.serialize_implementation(source)?;
         }
         self.output.push(u8::from(proto_impl.application.is_some()));
         if let Some(head) = &proto_impl.application {

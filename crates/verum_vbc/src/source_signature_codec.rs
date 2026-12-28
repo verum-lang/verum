@@ -12,9 +12,22 @@ pub(crate) const MAX_SOURCE_SIGNATURE_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_INHERENT_IMPLEMENTATIONS: usize = 4096;
 
 pub(crate) fn encode(signature: &FunctionDecl, is_method: bool, format: Format) -> VbcResult<(List<u8>, usize)> {
-    format.encode(signature, |signature| {
-        verum_ast::source_signature::validate_source_signature(signature, is_method)
-    })
+    let mut bytes = List::new();
+    let charge = encode_into(signature, is_method, format, &mut bytes)?;
+    Ok((bytes, charge))
+}
+
+fn encode_into(
+    signature: &FunctionDecl,
+    is_method: bool,
+    format: Format,
+    bytes: &mut List<u8>,
+) -> VbcResult<usize> {
+    format.encode_into(
+        signature,
+        |signature| verum_ast::source_signature::validate_source_signature(signature, is_method),
+        bytes,
+    )
 }
 
 /// Check the declared feature level of an in-memory module in descriptor
@@ -260,12 +273,12 @@ pub(crate) fn decode_type(bytes: &[u8], format: Format) -> VbcResult<TypeDecl> {
 }
 
 /// The shared source carrier validates both syntax and bounded decoding.
-pub(crate) fn encode_implementation(
+pub(crate) fn with_implementation_parts<R>(
     source: &verum_ast::source_implementation::AssociatedImplementationSource,
-) -> VbcResult<Vec<u8>> {
+    emit: impl FnOnce(usize, [&[u8]; 4]) -> R,
+) -> VbcResult<R> {
     source
-        .encode_for_replay()
-        .map(Into::into)
+        .with_replay_parts(emit)
         .map_err(|reason| VbcError::Serialization(reason.to_string()))
 }
 pub(crate) fn decode_implementation(

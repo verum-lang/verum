@@ -8,7 +8,7 @@ use super::MAX_SOURCE_SIGNATURE_BYTES;
 use crate::{VbcError, VbcResult};
 use serde::{Serialize, de::DeserializeOwned};
 use std::io;
-use verum_ast::bounded_bincode::{decode_bounded, encode_bounded};
+use verum_ast::bounded_bincode::{decode_bounded, encode_bounded_into};
 use verum_common::{List, Text};
 
 pub(crate) const CACHE_MAGIC: [u8; 4] = *b"VEX1";
@@ -37,23 +37,31 @@ impl Format {
         declaration: &T,
         validate: impl FnOnce(&T) -> Result<(), Text>,
     ) -> VbcResult<(List<u8>, usize)> {
+        let mut bytes = List::new();
+        let charge = self.encode_into(declaration, validate, &mut bytes)?;
+        Ok((bytes, charge))
+    }
+
+    pub(super) fn encode_into<T: Serialize>(
+        self,
+        declaration: &T,
+        validate: impl FnOnce(&T) -> Result<(), Text>,
+        bytes: &mut List<u8>,
+    ) -> VbcResult<usize> {
+        bytes.clear();
         validate(declaration).map_err(|e| VbcError::Serialization(e.into_string()))?;
-        match self {
-            Self::Module => {
-                let mut bytes = List::new();
-                let len = canonical_json(declaration, Some(&mut bytes))
-                    .map_err(VbcError::Serialization)?;
-                Ok((bytes, len))
-            }
+        let result = match self {
+            Self::Module => canonical_json(declaration, Some(&mut *bytes)),
             Self::Executable => {
-                let bytes =
-                    encode_bounded(declaration, MAX_SOURCE_SIGNATURE_BYTES, MAX_DEPTH, LABEL)
-                        .map_err(|e| VbcError::Serialization(e.into_string()))?;
-                let charge =
-                    expanded_cost(declaration, bytes.len()).map_err(VbcError::Serialization)?;
-                Ok((bytes.into(), charge))
+                encode_bounded_into(declaration, MAX_SOURCE_SIGNATURE_BYTES, MAX_DEPTH, LABEL, bytes)
+                    .map_err(|e| VbcError::Serialization(e.into_string()))?;
+                expanded_cost(declaration, bytes.len())
             }
-        }
+        };
+        result.map_err(|reason| {
+            bytes.clear();
+            VbcError::Serialization(reason)
+        })
     }
 
     pub(super) fn decode<T: Serialize + DeserializeOwned>(

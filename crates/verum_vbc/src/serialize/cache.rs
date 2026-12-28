@@ -5,7 +5,7 @@ use super::{
     CompressionOptions, Serializer, VERSION_MAJOR, VERSION_MINOR, VbcError, VbcModule, VbcResult,
 };
 use crate::{
-    source_signature_codec::{check_implementation_evidence, encode_implementation},
+    source_signature_codec::{check_implementation_evidence, with_implementation_parts},
     types::{TypeDescriptor, TypeId},
 };
 use verum_ast::{decl::ImplItemKind, source_implementation::AssociatedImplementationSource};
@@ -102,7 +102,7 @@ impl<'a> ProviderSources<'a> {
                 // The full descriptor has already passed count and role
                 // checks. Charge each omitted immutable carrier its normal
                 // envelope and replay checks, including pure-write evidence.
-                encode_implementation(source)?;
+                with_implementation_parts(source, |_, _| ())?;
                 check_implementation_evidence(source)
                     .map_err(|reason| VbcError::Serialization(reason.into_string()))?;
             }

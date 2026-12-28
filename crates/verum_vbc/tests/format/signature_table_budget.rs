@@ -109,7 +109,8 @@ fn check(signature: &FunctionDecl, format: Format, expected: &[u8], bytes: usize
 
 #[test]
 fn executable_signature_must_fit_the_module_json_depth() {
-    let mut signature = signature();
+    let valid = signature();
+    let mut signature = valid.clone();
     let mut ty = signature.return_type.take().unwrap();
     for _ in 0..43 {
         let span = ty.span;
@@ -129,6 +130,29 @@ fn executable_signature_must_fit_the_module_json_depth() {
     for format in [Format::Module, Format::Executable] {
         assert!(matches!(super::super::encode(&signature, false, format),
             Err(VbcError::Serialization(e)) if e.contains("JSON recursion limit")));
+
+        let mut writer = Writer::new(format);
+        let mut wire = vec![];
+        writer.write(&mut wire, Some(&valid), false, 1).unwrap();
+        let first = wire.clone();
+        let charged = writer.budget.0;
+        assert!(matches!(writer.write(&mut wire, Some(&signature), false, 1),
+            Err(VbcError::Serialization(e)) if e.contains("JSON recursion limit")));
+        assert!(writer.scratch.is_empty());
+        assert_eq!(wire, first);
+        assert_eq!(writer.budget.0, charged);
+        assert_eq!(writer.entries.len(), 1);
+        let allocation = writer.scratch.as_ptr();
+        writer.write(&mut wire, Some(&valid), false, 1).unwrap();
+        assert_eq!(writer.scratch.as_ptr(), allocation);
+        assert_eq!(writer.budget.0, 2 * charged);
+        assert_eq!(wire[first.len()], REFERENCE);
+        let mut reader = Reader::new(format);
+        let mut pos = 0;
+        let first = reader.read(&wire, &mut pos, false, 1).unwrap().unwrap();
+        let second = reader.read(&wire, &mut pos, false, 1).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(pos, wire.len());
     }
     assert!(
         matches!(super::super::decode(&raw, false, Format::Executable),

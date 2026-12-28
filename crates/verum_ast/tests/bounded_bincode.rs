@@ -1,7 +1,7 @@
 //! Wire compatibility and rejection at the declaration archive boundary.
 use bincode::Options;
 use verum_ast::FloatLit;
-use verum_ast::bounded_bincode::{binary_options, decode_bounded, encode_bounded};
+use verum_ast::bounded_bincode::{binary_options, decode_bounded, encode_bounded, encode_bounded_into};
 use verum_common::{List, Maybe, Text};
 
 #[test]
@@ -258,4 +258,31 @@ fn borrowed_fields_require_valid_text_and_a_complete_byte_range() {
     let start = 8 + name.len();
     bytes[start..start + 8].copy_from_slice(&u64::MAX.to_le_bytes());
     assert!(read(&bytes).is_err());
+}
+
+#[test]
+fn reusable_output_replaces_prior_bytes_and_publishes_nothing_on_error() {
+    let mut bytes = List::with_capacity(128);
+    let initial = bytes.as_ptr();
+    let value = (Text::from("данные"), 7_u64);
+    let raw = binary_options(128).serialize(&value).unwrap();
+    encode_bounded_into(&value, raw.len(), 16, "row", &mut bytes).unwrap();
+    assert_eq!(bytes.as_slice(), raw.as_slice());
+
+    let large = "x".repeat(1024);
+    let error = encode_bounded_into(&large, 128, 16, "row", &mut bytes).unwrap_err();
+    assert_eq!(error.as_str(), "row exceeds its byte budget");
+    assert!(bytes.is_empty());
+    assert_eq!(bytes.as_ptr(), initial);
+    // An oversized prefix must not mask a subsequent invalid literal.
+    let error = encode_bounded_into(&(large, f64::NAN), 128, 16, "row", &mut bytes).unwrap_err();
+    assert!(error.contains("nonfinite"), "{error}");
+    assert!(bytes.is_empty());
+
+    let nested = (42_u8, (8_u8, 9_u8));
+    assert!(encode_bounded_into(&nested, 128, 1, "row", &mut bytes).is_err());
+    assert!(bytes.is_empty());
+    encode_bounded_into(&42_u8, 1, 1, "row", &mut bytes).unwrap();
+    assert_eq!(bytes.as_slice(), &[42]);
+    assert_eq!(bytes.as_ptr(), initial);
 }

@@ -369,23 +369,37 @@ impl AssociatedImplementationSource {
         source
     }
 
-    /// Emit the same two fields as the binary metadata carrier. Both lengths
-    /// use bincode's little-endian fixed-width u64. Do not walk the AST to
-    /// reconstruct it. Replay preserves the exact validated declaration bytes;
-    /// it never silently canonicalizes an alternative representation.
-    pub fn encode_for_replay(&self) -> Result<List<u8>, Text> {
+    /// Borrow the exact replay envelope, including both fixed-width
+    /// little-endian lengths. Validate before exposing any fragment so a
+    /// writer can commit the entire record without a staging buffer.
+    pub fn with_replay_parts<R>(
+        &self,
+        emit: impl FnOnce(usize, [&[u8]; 4]) -> R,
+    ) -> Result<R, Text> {
         let owner = self.origin_module.as_bytes();
         let len = owner.len().checked_add(self.declaration.len())
             .and_then(|n| n.checked_add(16))
             .filter(|&n| n <= MAX_BYTES)
             .ok_or_else(|| Text::from("source implementation exceeds byte budget"))?;
         crate::source_signature::validate_replay_implementation(self.declaration_ref()?)?;
-        let mut out = List::with_capacity(len);
-        out.extend_from_slice(&(owner.len() as u64).to_le_bytes());
-        out.extend_from_slice(owner);
-        out.extend_from_slice(&(self.declaration.len() as u64).to_le_bytes());
-        out.extend_from_slice(&self.declaration);
-        Ok(out)
+        let owner_len = (owner.len() as u64).to_le_bytes();
+        let declaration_len = (self.declaration.len() as u64).to_le_bytes();
+        Ok(emit(
+            len,
+            [&owner_len, owner, &declaration_len, &self.declaration],
+        ))
+    }
+
+    /// Return an independently owned replay envelope, preserving the
+    /// validated declaration bytes without re-encoding the tree.
+    pub fn encode_for_replay(&self) -> Result<List<u8>, Text> {
+        self.with_replay_parts(|len, parts| {
+            let mut bytes = List::with_capacity(len);
+            for part in parts {
+                bytes.extend_from_slice(part);
+            }
+            bytes
+        })
     }
 
     fn replay_parts(bytes: &[u8]) -> Result<(&[u8], &[u8]), Text> {

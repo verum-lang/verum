@@ -17,7 +17,7 @@ use serde::{
     },
 };
 use std::cell::Cell;
-use verum_common::Text;
+use verum_common::{List, Text};
 
 const NONFINITE: &str = "nonfinite source literal";
 
@@ -37,20 +37,72 @@ pub fn encode_bounded<T: Serialize>(
     max_depth: usize,
     label: &str,
 ) -> Result<Vec<u8>, Text> {
-    let mut buf = Vec::with_capacity(256);
-    {
-        let mut ser = bincode::Serializer::new(&mut buf, binary_options(max_bytes));
-        value
-            .serialize(DepthLimitedSerializer {
-                inner: &mut ser,
-                remaining: max_depth,
-            })
-            .map_err(|error| Text::from(format!("invalid {label}: {error}")))?;
+    let mut buf = List::new();
+    encode_bounded_into(value, max_bytes, max_depth, label, &mut buf)?;
+    Ok(buf.into())
+}
+
+/// Replace the contents of a reusable buffer with one canonical declaration.
+/// A rejected declaration leaves no bytes available to the next record.
+pub fn encode_bounded_into<T: Serialize>(
+    value: &T,
+    max_bytes: usize,
+    max_depth: usize,
+    label: &str,
+    buf: &mut List<u8>,
+) -> Result<(), Text> {
+    // Keep oversized writes out of the reusable allocation. Finish visiting
+    // the value so depth and literal errors keep their original precedence.
+    struct Sink<'a> {
+        bytes: &'a mut List<u8>,
+        remaining: usize,
+        exceeded: bool,
     }
-    if buf.len() > max_bytes {
+    impl std::io::Write for Sink<'_> {
+        #[inline]
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.write_all(bytes)?;
+            Ok(bytes.len())
+        }
+
+        // Bincode writes even individual scalar fields with write_all. This
+        // sink never produces a partial write or needs to retry one.
+        #[inline]
+        fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            if bytes.len() <= self.remaining {
+                self.remaining -= bytes.len();
+                self.bytes.extend_from_slice(bytes);
+            } else {
+                self.remaining = 0;
+                self.exceeded = true;
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    buf.clear();
+    buf.reserve_exact(max_bytes.min(256));
+    let mut sink = Sink {
+        bytes: buf,
+        remaining: max_bytes,
+        exceeded: false,
+    };
+    let mut ser = bincode::Serializer::new(&mut sink, binary_options(max_bytes));
+    if let Err(error) = value.serialize(DepthLimitedSerializer {
+        inner: &mut ser,
+        remaining: max_depth,
+    }) {
+        sink.bytes.clear();
+        return Err(Text::from(format!("invalid {label}: {error}")));
+    }
+    if sink.exceeded {
+        sink.bytes.clear();
         return Err(Text::from(format!("{label} exceeds its byte budget")));
     }
-    Ok(buf)
+    Ok(())
 }
 
 /// Decode a declaration from depth- and byte-bounded canonical bincode.

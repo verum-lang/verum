@@ -41,6 +41,9 @@ impl Budget {
 #[derive(Default)]
 pub(crate) struct Writer {
     format: super::Format,
+    // Only the final output owns definitions. Reuse this buffer for both
+    // unique and repeated signatures without storing references into it.
+    scratch: List<u8>,
     // Borrow already-written bytes via offsets, even if the output relocates.
     entries: Map<(bool, blake3::Hash), (u32, Range<usize>)>,
     budget: Budget,
@@ -68,15 +71,16 @@ impl Writer {
         if signature.params.len() != arity {
             return Err(VbcError::Serialization(ARITY.into()));
         }
-        let (bytes, charge) = super::encode(signature, is_method, self.format)?;
+        let charge = super::encode_into(signature, is_method, self.format, &mut self.scratch)?;
+        let bytes = self.scratch.as_slice();
         self.budget
             .charge(charge)
             .map_err(|e| VbcError::Serialization(e.into()))?;
-        let digest = blake3::hash(&bytes);
+        let digest = blake3::hash(bytes);
         let key = (is_method, digest);
         if let Some((index, range)) = self.entries.get(&key) {
             // Hash equality alone never authorizes sharing two declarations.
-            if output.get(range.clone()) != Some(bytes.as_slice()) {
+            if output.get(range.clone()) != Some(bytes) {
                 return Err(VbcError::Serialization(
                     "source signature identity collision".into(),
                 ));
@@ -91,7 +95,7 @@ impl Writer {
             output.push(if is_method { METHOD } else { FREE });
             encode_u32(bytes.len() as u32, output);
             let start = output.len();
-            output.extend_from_slice(&bytes);
+            output.extend_from_slice(bytes);
             self.entries.insert(key, (index, start..output.len()));
         }
         Ok(())

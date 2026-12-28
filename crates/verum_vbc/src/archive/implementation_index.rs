@@ -74,12 +74,14 @@ impl VbcArchive {
     }
 }
 
-fn key(kind: TypeKind, name: &str, role: Role, wire: &[u8]) -> [u8; 32] {
+fn key(kind: TypeKind, name: &str, role: Role, parts: &[&[u8]]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[kind as u8, role as u8]);
     hash.update(&(name.len() as u64).to_le_bytes());
     hash.update(name.as_bytes());
-    hash.update(wire);
+    for part in parts {
+        hash.update(part);
+    }
     *hash.finalize().as_bytes()
 }
 
@@ -121,16 +123,18 @@ fn build_index(first: &VbcModule) -> List<Slot> {
             let Ok(row) = u32::try_from(row) else {
                 continue;
             };
-            // One bounded temporary at a time. Never keep a decompressed
-            // donor buffer for comparison; the replay carrier owns its bytes.
-            let Ok(wire) = source.encode_for_replay() else {
+            // Hash the checked envelope in wire order without building a
+            // temporary copy of the donor's retained declaration.
+            let Ok((bytes, digest)) = source
+                .with_replay_parts(|len, parts| (len as u32, key(ty.kind, name, role, &parts)))
+            else {
                 continue;
             };
             slots.push(Slot {
-                digest: key(ty.kind, name, role, &wire),
+                digest,
                 descriptor,
                 row,
-                bytes: wire.len() as u32,
+                bytes,
                 role,
             });
         }
@@ -187,7 +191,7 @@ impl ArchiveMemberBatch<'_> {
         if self.slots.is_empty() || name.len() > MAX_NAME_BYTES {
             return None;
         }
-        let digest = key(kind, name, role, wire);
+        let digest = key(kind, name, role, &[wire]);
         let start = self.slots.partition_point(|slot| slot.digest < digest);
         let mut found = None;
         for (probe, slot) in self.slots.as_slice()[start..]
