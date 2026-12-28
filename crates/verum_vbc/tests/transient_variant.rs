@@ -2259,3 +2259,190 @@ fn projected_sums_in_distinct_registers_share_the_frame_without_sharing_permissi
         }
     }
 }
+
+#[cfg(feature = "heap_census")]
+mod decline_census {
+    use super::*;
+    use serde_json::{Value as Json, json};
+    use verum_vbc::{bytecode::decode_instruction, interpreter::InterpreterError};
+
+    fn machine(path: Path) -> Interpreter {
+        let bytes = serialize_module(&fixture(path)).unwrap();
+        let mut vm = InterpreterImage::decode(&bytes)
+            .unwrap()
+            .instantiate(InterpreterConfig::default())
+            .unwrap();
+        vm.run_global_ctors().unwrap();
+        vm
+    }
+
+    fn snapshot(vm: &Interpreter) -> Json {
+        let report = vm.state.heap.census();
+        assert!(report.complete, "{report:?}");
+        let json = serde_json::to_value(report).unwrap();
+        assert_eq!(json["variant_losses"], 0);
+        assert!(json["variant_declines"].is_array());
+        json
+    }
+
+    // Derive byte PCs from the linked image, independently of the decision.
+    fn check_site(vm: &Interpreter, event: &Json) {
+        let module = vm.module();
+        let body = |id| {
+            let f = module.get_function(FunctionId(id)).unwrap();
+            let start = f.bytecode_offset as usize;
+            &module.bytecode[start..start + f.bytecode_length as usize]
+        };
+        let caller = body(0);
+        let mut resume = 0;
+        while !matches!(
+            decode_instruction(caller, &mut resume).unwrap(),
+            I::Call { func_id: 1, .. }
+        ) {}
+        let producer = body(1);
+        let mut end = 0;
+        let make = loop {
+            let pc = end;
+            if let I::MakeVariantTyped {
+                type_id,
+                tag,
+                field_count,
+                ..
+            } = decode_instruction(producer, &mut end).unwrap()
+            {
+                assert_eq!((type_id, tag, field_count), (STEP.0, 1, 1));
+                break pc;
+            }
+        };
+        assert_eq!(
+            event["origin"],
+            json!({"function_id":1,"pc":make,"caller":0,"return_pc":resume})
+        );
+        assert_eq!(event["after_make"], end);
+        assert_eq!(event["type_id"], STEP.0);
+        assert_eq!(event["tag"], 1);
+        assert_eq!(event["arity"], 1);
+        let decision = &event["decision"];
+        if decision["reason"] == "unsupported_consumer"
+            || decision["reason"] == "unsupported_producer"
+        {
+            assert_eq!(decision["methods"], json!([0, 0]));
+            assert!(decision["skip"].is_null());
+            return;
+        }
+        let mut methods = [0usize; 2];
+        let mut index = 0;
+        let mut skip = None;
+        while resume < caller.len() {
+            match decode_instruction(caller, &mut resume).unwrap() {
+                I::GetVariantData { .. } => assert_eq!(decision["after_use"], resume),
+                I::JmpNot { offset, .. } => {
+                    skip = Some((resume, resume.checked_add_signed(offset as isize).unwrap()))
+                }
+                I::CallM { .. } => {
+                    methods[index] = resume;
+                    index += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(decision["methods"], json!(methods));
+        assert_eq!(decision["skip"], json!(skip));
+        assert_eq!(decision["deferred"], false);
+        assert_eq!(decision["numeric"], false);
+    }
+
+    #[test]
+    fn counts_physical_publications_even_after_retirement_and_on_cached_refusals() {
+        for (path, reason, result, steps, freed) in [
+            (
+                Path::Methods(Methods::Float),
+                "consumer_two_methods",
+                97,
+                19,
+                true,
+            ),
+            (
+                Path::SingleGuard {
+                    arm: GuardArm::Bits,
+                    skip: true,
+                },
+                "consumer_skip_edge",
+                73,
+                14,
+                true,
+            ),
+            (
+                Path::SingleGuard {
+                    arm: GuardArm::Bits,
+                    skip: false,
+                },
+                "consumer_skip_edge",
+                3,
+                15,
+                true,
+            ),
+            (Path::ReadAgain, "unsupported_consumer", 1, 12, false),
+            (Path::Escape, "unsupported_producer", 73, 14, false),
+        ] {
+            let mut vm = machine(path);
+            for count in 1..=2u64 {
+                let before = vm.state.global_instruction_count;
+                let actual = vm.execute_function(FunctionId(0)).unwrap();
+                assert_eq!(actual.try_as_i64(), Some(result), "{path:?}");
+                assert_eq!(
+                    vm.state.global_instruction_count - before,
+                    steps,
+                    "{path:?}"
+                );
+                let report = snapshot(&vm);
+                let rows = report["variant_declines"].as_array().unwrap();
+                assert_eq!(rows.len(), 1, "{path:?}: {rows:?}");
+                let event = &rows[0][0];
+                assert_eq!(rows[0][1], count);
+                assert_eq!(event["decision"]["reason"], reason, "{path:?}");
+                check_site(&vm, event);
+                let traffic = report["traffic"].as_array().unwrap();
+                let mut source = traffic.iter().filter(|row| row["type_id"] == STEP.0);
+                let published = source.next().unwrap();
+                assert!(source.next().is_none());
+                assert_eq!(published["origin"], event["origin"]);
+                assert_eq!(published["objects"], count);
+                assert_eq!(published["retired_objects"], if freed { count } else { 0 });
+            }
+            vm.reset();
+            assert_eq!(snapshot(&vm)["variant_declines"], json!([]));
+        }
+    }
+
+    #[test]
+    fn pre_constructor_stops_and_elided_values_never_enter_the_decline_ledger() {
+        // Steps 1–2 enter the producer. The third constructs its result.
+        // Step 10 reads the payload. A stop at nine requires a real owner.
+        for limit in [2, 9, 11] {
+            let mut vm = machine(Path::Present);
+            // Supply a page with a free slot so the complete run can fold.
+            vm.state.heap.alloc(TypeId::U64, 16).unwrap();
+            vm.state.config.max_instructions = limit;
+            let result = vm.execute_function(FunctionId(0));
+            if limit == 11 {
+                assert_eq!(result.unwrap().try_as_i64(), Some(73));
+            } else {
+                assert!(
+                    matches!(result, Err(InterpreterError::InstructionLimitExceeded {limit:n,..}) if n == limit)
+                );
+            }
+            let report = snapshot(&vm);
+            let rows = report["variant_declines"].as_array().unwrap();
+            assert_eq!(vm.state.heap.stats().elided_allocs, u64::from(limit == 11));
+            if limit == 9 {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0][1], 1);
+                assert_eq!(rows[0][0]["decision"]["reason"], "fuel");
+                check_site(&vm, &rows[0][0]);
+            } else {
+                assert!(rows.is_empty(), "{report:?}");
+            }
+        }
+    }
+}

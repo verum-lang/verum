@@ -4,6 +4,9 @@
 //! and a last-use ticket. A stronger proof can instead retire a private slot
 //! within one uninterrupted dispatch, without publishing an object.
 
+#[cfg(feature = "heap_census")]
+use super::heap::census::VariantRefusal as Refusal;
+
 mod consumer;
 mod deferred;
 pub(super) use consumer::appends::AppendPlan;
@@ -101,6 +104,8 @@ struct Site {
 }
 
 struct Plan {
+    #[cfg(feature = "heap_census")]
+    no_window: Refusal,
     payload: Maybe<Reg>,
     after_use: u32,
     distance: u64,
@@ -226,6 +231,10 @@ pub(super) struct Sites {
     verified: usize,
     active: bool,
     cache: ProofSlots<Site, Plan, 256>,
+    // One bit per u8 proof slot. Negative entries retain the phase that
+    // declined the proof without rerunning analysis on a cache hit.
+    #[cfg(feature = "heap_census")]
+    reached_consumer: [u64; 4],
     pending: Maybe<Ticket>,
     watching: Maybe<(u32, u16)>,
     pub(super) leaves: super::dispatch_table::handlers::scalar_leaf::Cache,
@@ -242,6 +251,10 @@ pub(super) struct Sites {
 impl Sites {
     pub(super) fn admit(&mut self, module: &Arc<VbcModule>, verified: usize) {
         self.cache = Default::default();
+        #[cfg(feature = "heap_census")]
+        {
+            self.reached_consumer = [0; 4];
+        }
         self.cancel();
         self.leaves = Default::default();
         self.iterations = Default::default();
@@ -303,8 +316,15 @@ impl Sites {
             return None;
         }
         let hint = site.caller.0.wrapping_mul(31) ^ site.resume ^ site.after_make.rotate_left(3);
+        #[cfg(feature = "heap_census")]
+        let i = self.cache.facts.len();
         self.cache.slot(hint, site, || {
-            let mut plan = prove(module, site)?;
+            let mut plan = prove(
+                module,
+                site,
+                #[cfg(feature = "heap_census")]
+                || self.reached_consumer[i / 64] |= 1 << (i % 64),
+            )?;
             if let Some(window) = &mut plan.window
                 && let Some(output) = window.projection
             {
@@ -350,13 +370,25 @@ pub(super) fn prepare(
     arity: u32,
     read: impl FnOnce(&InterpreterState, Reg) -> Value,
 ) -> Maybe<Candidate> {
+    #[cfg(feature = "heap_census")]
+    state.heap.variant_begin();
     if arity > 1 || !eligible(state) {
+        #[cfg(feature = "heap_census")]
+        state.heap.variant_guard(if arity > 1 {
+            Refusal::Arity
+        } else {
+            Refusal::Ineligible
+        });
         return None;
     }
+    #[cfg(feature = "heap_census")]
+    state.heap.variant_guard(Refusal::MissingFrame);
     let (Some(frame), Some(parent)) = (state.call_stack.current(), state.call_stack.parent())
     else {
         return None;
     };
+    #[cfg(feature = "heap_census")]
+    state.heap.variant_guard(Refusal::FrameShape);
     if frame.caller_base != parent.reg_base
         || frame.return_reg.0 >= parent.reg_count
         || parent.reg_base.checked_add(u32::from(parent.reg_count)) != Some(frame.reg_base)
@@ -374,11 +406,41 @@ pub(super) fn prepare(
         resume: frame.return_pc,
         result: frame.return_reg,
     };
+    #[cfg(feature = "heap_census")]
+    state.heap.variant_guard(
+        if key.producer.0 as usize >= state.transient.verified
+            || key.caller.0 as usize >= state.transient.verified
+        {
+            Refusal::Unverified
+        } else {
+            Refusal::PlanCapacity
+        },
+    );
     let slot = state.transient.plan_slot(&state.module, key)?;
+    #[cfg(feature = "heap_census")]
+    state.heap.variant_guard(
+        if state.transient.reached_consumer[usize::from(slot) / 64] & (1 << (slot % 64)) != 0 {
+            Refusal::UnsupportedConsumer
+        } else {
+            Refusal::UnsupportedProducer
+        },
+    );
     let (_, plan) = state.transient.selected(slot)?;
+    #[cfg(feature = "heap_census")]
+    state.heap.variant_plan(
+        plan.methods.resumes,
+        plan.methods.skip_edge,
+        plan.methods.deferred,
+        plan.window.as_ref().is_some_and(|w| w.numeric.is_some()),
+        plan.after_use,
+    );
+    #[cfg(feature = "heap_census")]
+    state.heap.variant_guard(Refusal::BorrowedReceiver);
     if plan.methods.check_receiver && parent.receiver_may_be_borrowed(key.result) {
         return None;
     }
+    #[cfg(feature = "heap_census")]
+    state.heap.variant_guard(Refusal::Handler);
     if let Some(pc) = plan.absent_handler
         && !state.exception_handlers.excludes_target(
             &state.call_stack,
@@ -391,10 +453,14 @@ pub(super) fn prepare(
     // The producer may still hold the latest version in a private scalar
     // binding. Use the same value for admission and for the caller's read.
     let payload = if let Some(src) = plan.payload {
+        #[cfg(feature = "heap_census")]
+        state.heap.variant_guard(Refusal::PayloadRegister);
         if src.0 >= frame.reg_count {
             return None;
         }
         let value = read(state, src);
+        #[cfg(feature = "heap_census")]
+        state.heap.variant_guard(Refusal::PayloadKind);
         if !(value.is_int() || value.is_bool() || value.is_float() || value.is_unit()) {
             return None;
         }
@@ -402,6 +468,8 @@ pub(super) fn prepare(
     } else {
         None
     };
+    #[cfg(feature = "heap_census")]
+    state.heap.variant_guard(Refusal::DueOverflow);
     Some(Candidate {
         slot,
         payload,
@@ -494,23 +562,40 @@ impl RepeatedReturn {
             || parent.operand_end != u32::MAX
             || call.dst.0 >= parent.reg_count
             || (plan.methods.check_receiver && parent.receiver_may_be_borrowed(call.dst))
-            || plan.absent_handler.is_some_and(|pc| !state.exception_handlers.excludes_target(
-                &state.call_stack, state.call_stack.depth(), pc,
-            ))
+            || plan.absent_handler.is_some_and(|pc| {
+                !state.exception_handlers.excludes_target(
+                    &state.call_stack,
+                    state.call_stack.depth(),
+                    pc,
+                )
+            })
         {
             return None;
         }
         // The only continuation is a projection and indexed scalar reads.
         // No call, handler, new receiver site or image change can intervene.
-        Some(Self { slot, payload: plan.payload?, distance: plan.distance })
+        Some(Self {
+            slot,
+            payload: plan.payload?,
+            distance: plan.distance,
+        })
     }
 
     #[inline]
     pub(super) fn commit(
-        &self, state: &mut InterpreterState, payload: Value, due: u64, poll_mask: u64,
+        &self,
+        state: &mut InterpreterState,
+        payload: Value,
+        due: u64,
+        poll_mask: u64,
     ) -> Maybe<Committed> {
-        Candidate { slot: self.slot, payload: Some(payload), due, base: state.reg_base() }
-            .commit_checked(state, poll_mask)
+        Candidate {
+            slot: self.slot,
+            payload: Some(payload),
+            due,
+            base: state.reg_base(),
+        }
+        .commit_checked(state, poll_mask)
     }
 }
 
@@ -519,8 +604,14 @@ impl Candidate {
     /// decision. All rejections precede the allocator's atomic accounting.
     #[inline]
     pub(super) fn commit(&self, state: &mut InterpreterState, poll_mask: u64) -> Maybe<Committed> {
+        #[cfg(feature = "heap_census")]
+        state.heap.variant_guard(Refusal::MissingPlan);
         let (_, plan) = state.transient.selected(self.slot)?;
+        #[cfg(feature = "heap_census")]
+        state.heap.variant_guard(plan.no_window);
         let w = plan.window.as_ref()?;
+        #[cfg(feature = "heap_census")]
+        state.heap.variant_guard(Refusal::WindowFrame);
         let frame = state.call_stack.current()?;
         let parent = state.call_stack.parent()?;
         if !frame.parameter_convention_checked
@@ -557,24 +648,41 @@ impl Candidate {
             || env_flags::is_set(Flag::TraceMatchtag)
             || env_flags::is_set(Flag::TraceGvd)
         {
+            #[cfg(feature = "heap_census")]
+            state.heap.variant_guard(
+                if self.due & !poll_mask != state.global_instruction_count & !poll_mask {
+                    Refusal::Poll
+                } else if limit != 0 && self.due > limit {
+                    Refusal::Fuel
+                } else if state.transient.pending.is_some() {
+                    Refusal::Pending
+                } else {
+                    Refusal::ObservabilityOrLimits
+                },
+            );
             return None;
         }
         // The folded suffix contains no intervening call. The same verdict
         // must already be live as would be required at ordinary consumption.
-        if !plan
-            .direct_operands
-            .permitted(state, site.caller, u32::MAX)
-        {
+        #[cfg(feature = "heap_census")]
+        state.heap.variant_guard(Refusal::DirectOperands);
+        if !plan.direct_operands.permitted(state, site.caller, u32::MAX) {
             return None;
         }
+        #[cfg(feature = "heap_census")]
+        state.heap.variant_guard(Refusal::Projection);
         let projection = match (self.payload, w.projection) {
             (None, None) => None,
             (Some(value), Some(dst)) if value.is_inline_int() => Some((dst, value)),
             _ => return None,
         };
         if let Some(prefix) = &w.numeric {
+            #[cfg(feature = "heap_census")]
+            state.heap.variant_guard(Refusal::NumericGuard);
             prefix.check(state, self.base, self.due, poll_mask)?;
         }
+        #[cfg(feature = "heap_census")]
+        state.heap.variant_guard(Refusal::HeapGuard);
         let bits = state.heap.transient_variant(site.arity, |addr| {
             !state.cbgr_mutable_ptrs.contains(&addr)
                 && !state.cbgr_allocations.contains(
@@ -654,7 +762,12 @@ pub(super) fn confirm_integer_projection(state: &mut InterpreterState, watch: &W
     let Some(frame) = state.call_stack.current() else {
         return;
     };
-    let Some((site, Some(plan))) = state.transient.cache.facts.get_index_mut(watch.ticket.proof.into()) else {
+    let Some((site, Some(plan))) = state
+        .transient
+        .cache
+        .facts
+        .get_index_mut(watch.ticket.proof.into())
+    else {
         return;
     };
     if site.caller == frame.function
@@ -781,7 +894,11 @@ fn release(state: &mut InterpreterState, t: Ticket, value: Value) {
 }
 
 #[cold]
-fn prove(module: &VbcModule, site: Site) -> Maybe<Plan> {
+fn prove(
+    module: &VbcModule,
+    site: Site,
+    #[cfg(feature = "heap_census")] mut reached_consumer: impl FnMut(),
+) -> Maybe<Plan> {
     let producer = module.get_function(site.producer)?;
     let caller = module.get_function(site.caller)?;
     if producer.id != site.producer
@@ -857,6 +974,8 @@ fn prove(module: &VbcModule, site: Site) -> Maybe<Plan> {
             Instruction::Ret { value }
                 if value == last && payload.is_some() == (site.arity == 1) =>
             {
+                #[cfg(feature = "heap_census")]
+                reached_consumer();
                 let usage = consumer::last_use(
                     module,
                     caller,
@@ -867,6 +986,22 @@ fn prove(module: &VbcModule, site: Site) -> Maybe<Plan> {
                     site.arity as usize,
                 )?;
                 return Some(Plan {
+                    #[cfg(feature = "heap_census")]
+                    no_window: if window.is_none() {
+                        Refusal::ProducerWindow
+                    } else if usage.foldable || usage.numeric.is_some() {
+                        Refusal::Unclassified
+                    } else if usage.methods.deferred {
+                        Refusal::ConsumerDeferred
+                    } else if usage.methods.skip_edge.is_some() {
+                        Refusal::ConsumerSkipEdge
+                    } else if usage.methods.resumes[1] != 0 {
+                        Refusal::ConsumerTwoMethods
+                    } else if usage.methods.resumes[0] != 0 {
+                        Refusal::ConsumerOneMethod
+                    } else {
+                        Refusal::ConsumerMultipleProjections
+                    },
                     payload,
                     after_use: usage.end,
                     distance: distance + usage.reads,

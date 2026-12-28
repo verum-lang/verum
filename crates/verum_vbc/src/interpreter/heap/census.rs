@@ -15,6 +15,7 @@ use verum_common::{List, Maybe};
 pub(super) const MAX_LIVE: usize = 3 * 1024 * 1024;
 const MAX_GROUPS: usize = 262_144;
 const MAX_SITES: usize = 65_536;
+const MAX_VARIANTS: usize = 4096;
 // Preserve the difference between a dispatch-free transfer and an unknown site.
 const LOST_TRANSFER: NonZeroU16 = NonZeroU16::MAX;
 
@@ -102,6 +103,110 @@ impl Totals {
     }
 }
 
+/// Last guard that prevented a private return. When several static
+/// constraints apply, this records the first classification in the planner.
+/// The method offsets and branch are obligations, not executed instructions.
+#[derive(Debug, Clone, Copy, Default, Hash, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VariantRefusal {
+    /// Never report a publication without an identified guard.
+    #[default]
+    Unclassified,
+    /// More than one payload field.
+    Arity,
+    /// A receiver could still refer to the caller's destination.
+    BorrowedReceiver,
+    /// The proof needs an observation after the projection.
+    ConsumerDeferred,
+    /// The consumer needs more than the supported single projection.
+    ConsumerMultipleProjections,
+    /// One method remains outside the supported numeric prefix.
+    ConsumerOneMethod,
+    /// A branch can bypass a required method.
+    ConsumerSkipEdge,
+    /// Two method dispatches remain to be checked.
+    ConsumerTwoMethods,
+    /// A call argument lacks a live read-only proof.
+    DirectOperands,
+    /// The expected logical instruction count would overflow.
+    DueOverflow,
+    /// The producer and caller windows are incompatible.
+    FrameShape,
+    /// The return would exceed the remaining instruction budget.
+    Fuel,
+    /// An exception handler may observe the value.
+    Handler,
+    /// The allocator could not commit a private return.
+    HeapGuard,
+    /// The current interpreter mode disallows transient returns.
+    Ineligible,
+    /// Missing the producer or its caller.
+    MissingFrame,
+    /// The candidate lost its cached plan.
+    MissingPlan,
+    /// The numeric prefix did not meet its runtime conditions.
+    NumericGuard,
+    /// A trace, task, diagnostic or resource guard requires normal dispatch.
+    ObservabilityOrLimits,
+    /// The field is not an eligible scalar.
+    PayloadKind,
+    /// The source is outside the producer's register window.
+    PayloadRegister,
+    /// Another lifetime ticket is pending.
+    Pending,
+    /// The bounded proof cache has no free slot.
+    PlanCapacity,
+    /// Execution would cross a mandatory polling boundary.
+    Poll,
+    /// The producer cannot return in a single uninterrupted dispatch.
+    ProducerWindow,
+    /// The source value and its destination do not meet projection requirements.
+    Projection,
+    /// The consumer analysis failed to prove the use pattern.
+    UnsupportedConsumer,
+    /// The proof ended before consumer analysis.
+    UnsupportedProducer,
+    /// A frame is outside the verified function set.
+    Unverified,
+    /// The frames failed validation at the private return boundary.
+    WindowFrame,
+}
+
+/// Decision at the last real MakeVariantTyped publication. Dispatch PC
+/// may differ from the producer PC when the iterator prefix was folded.
+#[derive(Debug, Clone, Copy, Default, Hash, Eq, PartialEq, Serialize)]
+pub struct VariantDecision {
+    /// First recorded obstacle on the attempted path.
+    pub reason: VariantRefusal,
+    /// Sorted caller PCs after method calls. Zero marks an unused slot.
+    pub methods: [u16; 2],
+    /// PC after the conditional branch and the destination that skips a method.
+    pub skip: Maybe<(u16, u16)>,
+    /// Whether the proof requires a deferred check.
+    pub deferred: bool,
+    /// Whether the window includes a numeric prefix.
+    pub numeric: bool,
+    /// Caller PC after the final use, or zero if no plan was obtained.
+    pub after_use: u32,
+}
+
+/// Group identical successful publications, separating caller and return PC.
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Serialize)]
+pub struct VariantDecline {
+    /// Dispatch coordinates, including the caller and return PC if available.
+    pub origin: Maybe<HeapOrigin>,
+    /// Byte offset after the typed variant constructor in the producer.
+    pub after_make: u32,
+    /// Validated variant type.
+    pub type_id: TypeId,
+    /// Discriminant of the constructed value.
+    pub tag: u32,
+    /// Number of payload fields.
+    pub arity: u32,
+    /// Recorded guard or static proof constraint for this publication.
+    pub decision: VariantDecision,
+}
+
 /// Physical heap at the observation point. Byte totals include headers,
 /// exclude page slack and ignore purely logical allocation charges.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -132,6 +237,10 @@ pub struct HeapCensus {
     pub rows: List<HeapCensusRow>,
     /// Publication and retirement volume sorted by descending published bytes.
     pub traffic: List<HeapTrafficRow>,
+    /// Only physical publications, cumulative since clear.
+    pub variant_declines: List<(VariantDecline, u64)>,
+    /// Unrecorded publications disqualify reason attribution.
+    pub variant_losses: u64,
 }
 
 // Producer IDs are one-based so an empty slot costs no extra discriminant.
@@ -176,6 +285,9 @@ struct Producer {
 }
 
 pub(super) struct Ledger {
+    decision: VariantDecision,
+    variants: IndexMap<VariantDecline, u64>,
+    variant_losses: u64,
     sites: IndexMap<Producer, HeapTrafficRow>,
     baseline: Totals,
     limit: usize,
@@ -193,6 +305,9 @@ impl Default for Ledger {
     fn default() -> Self {
         Self {
             sites: IndexMap::new(),
+            decision: VariantDecision::default(),
+            variants: IndexMap::new(),
+            variant_losses: 0,
             baseline: Totals::default(),
             limit: MAX_LIVE,
             transfers: IndexSet::new(),
@@ -341,6 +456,64 @@ fn source_file(file: &'static str) -> &'static str {
 }
 
 impl Heap {
+    pub(in crate::interpreter) fn variant_begin(&mut self) {
+        self.census.decision = VariantDecision::default();
+    }
+
+    pub(in crate::interpreter) fn variant_guard(&mut self, reason: VariantRefusal) {
+        self.census.decision.reason = reason;
+    }
+
+    pub(in crate::interpreter) fn variant_plan(
+        &mut self,
+        methods: [u16; 2],
+        skip: Maybe<(u16, u16)>,
+        deferred: bool,
+        numeric: bool,
+        after_use: u32,
+    ) {
+        self.census.decision = VariantDecision {
+            methods,
+            skip,
+            deferred,
+            numeric,
+            after_use,
+            ..VariantDecision::default()
+        };
+    }
+
+    pub(in crate::interpreter) fn variant_published(
+        &mut self,
+        after_make: u32,
+        type_id: TypeId,
+        tag: u32,
+        arity: u32,
+    ) {
+        let l = &mut self.census;
+        let k = VariantDecline {
+            origin: self.census_origin,
+            after_make,
+            type_id,
+            tag,
+            arity,
+            decision: l.decision,
+        };
+        if k.decision.reason == VariantRefusal::Unclassified {
+            l.variant_losses = l.variant_losses.saturating_add(1);
+            return;
+        }
+        if let Some(n) = l.variants.get_mut(&k) {
+            if let Some(next) = n.checked_add(1) {
+                *n = next;
+                return;
+            }
+        } else if l.variants.len() < MAX_VARIANTS && l.variants.try_reserve(1).is_ok() {
+            l.variants.insert(k, 1);
+            return;
+        }
+        l.variant_losses = l.variant_losses.saturating_add(1);
+    }
+
     pub(in crate::interpreter) fn census_iteration_batch(&mut self, turns: u16) {
         debug_assert_ne!(turns, 0);
         let ledger = &mut self.census;
@@ -429,7 +602,20 @@ impl Heap {
             materialized_method_frames: ledger.materialized_method_frames,
             rows: List::new(),
             traffic: List::new(),
+            variant_declines: List::new(),
+            variant_losses: ledger.variant_losses,
         };
+        if report
+            .variant_declines
+            .try_reserve_exact(ledger.variants.len())
+            .is_ok()
+        {
+            report
+                .variant_declines
+                .extend(ledger.variants.iter().map(|(k, n)| (*k, *n)));
+        } else {
+            report.variant_losses = u64::MAX;
+        }
         let mut groups = IndexMap::<Group, usize>::new();
         for (object, issue) in self.objects.issued() {
             if !issue.matches(&object) {
@@ -528,6 +714,7 @@ impl Heap {
         let stats = Totals::physical(&self.stats);
         let base = &ledger.baseline;
         report.complete = report.dropped == 0
+            && report.variant_losses == 0
             && stats.objects.checked_sub(base.objects) == Some(total.objects)
             && stats.bytes.checked_sub(base.bytes) == Some(total.bytes)
             && stats.retired.checked_sub(base.retired) == Some(total.retired)
