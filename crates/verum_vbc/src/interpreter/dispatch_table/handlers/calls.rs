@@ -258,7 +258,17 @@ fn resolve_call(
     let reg_count = func.register_count;
     let has_intrinsic_marker = func.intrinsic_name.is_some();
     let declared_intrinsic = func.requires_intrinsic_implementation();
-    let ordinary = !trace && !has_intrinsic_marker && bytecode_length != 0
+    // A marker on a real source body is not a dispatch verdict. Cache only
+    // a declared, monomorphic frame with no implicit inputs. As for unmarked
+    // functions, publication below requires successful entry and IV_NONE.
+    let cacheable_origin = !has_intrinsic_marker
+        || (func.has_source_body
+            && !func.is_const
+            && func.contexts.is_empty()
+            && !func.is_generator
+            && !func.is_generic
+            && func.invocation_type_params == 0);
+    let ordinary = !trace && cacheable_origin && bytecode_length != 0
         && func.id == func_id && func.type_params.is_empty()
         && func.closure_capture_count.is_none() && func.params.len() == usize::from(args.count)
         && reg_count >= u16::from(args.count);

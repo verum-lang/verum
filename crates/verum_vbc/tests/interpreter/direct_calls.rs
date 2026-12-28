@@ -71,6 +71,89 @@ fn warm(s: &mut InterpreterState) -> Site {
     site
 }
 
+fn marked_driver() -> InterpreterState {
+    let mut s = driver(Reg(1), 1);
+    let m = Arc::make_mut(&mut s.module);
+    let marker = m.intern_string("sqrt_f64");
+    let step = &mut m.functions[1];
+    step.intrinsic_name = Some(marker);
+    step.has_source_body = true;
+    step.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    // Bind before warming so entry through the dispatcher keeps this cache.
+    s.bind_image();
+    s
+}
+
+#[test]
+fn marked_source_body_caches_operands_and_keeps_live_arguments() {
+    let mut s = marked_driver();
+    let site = warm(&mut s);
+    assert!(Sites::reads_only_arguments(&s, site.caller, 1));
+    s.set_reg(Reg(1), Value::from_f64(49.));
+    s.set_pc(0);
+    // The selected source body is the identity. Invoking the marker would yield 7.
+    assert_eq!(dispatch_loop_table(&mut s).unwrap().try_as_f64(), Some(49.));
+    assert_eq!(s.direct_calls.lookup(site).unwrap().target, FunctionId(1));
+}
+
+#[test]
+fn marked_stub_cannot_inherit_a_source_body_at_the_same_site() {
+    let mut s = marked_driver();
+    let site = warm(&mut s);
+    // Keep the same nonempty bytecode as a generated placeholder.
+    Arc::make_mut(&mut s.module).functions[1].has_source_body = false;
+    for input in [9., 25.] {
+        s.set_pc(1);
+        s.set_reg(Reg(1), Value::from_f64(input));
+        handle_call(&mut s).unwrap();
+        assert_eq!(s.call_stack.depth(), 1);
+        assert_eq!(s.get_reg(Reg(0)).try_as_f64(), Some(input.sqrt()));
+        assert!(s.direct_calls.lookup(site).is_none());
+        assert!(!Sites::reads_only_arguments(&s, site.caller, 1));
+    }
+}
+
+#[test]
+fn marked_wrapper_rechecks_the_operand_after_a_source_frame() {
+    let mut s = marked_driver();
+    let m = Arc::make_mut(&mut s.module);
+    let name = m.intern_string("Heap.into_raw");
+    m.functions[1].name = name;
+    let site = Sites::current(&mut s).unwrap();
+    handle_call(&mut s).unwrap();
+    leave(&mut s);
+    assert!(s.direct_calls.lookup(site).is_none());
+    let cell = allocate_heap_cell(&mut s, Value::from_i64(17), None).unwrap();
+    s.set_reg(Reg(1), cell);
+    handle_call(&mut s).unwrap();
+    assert_eq!(s.call_stack.depth(), 1);
+    assert_eq!(s.get_reg(Reg(0)).as_ptr::<u8>(), cell.as_ptr::<u8>());
+    assert!(s.direct_calls.lookup(site).is_none());
+}
+
+#[test]
+fn marked_source_requires_exact_arity_and_no_implicit_inputs() {
+    #[track_caller]
+    fn uncacheable(change: impl FnOnce(&mut FunctionDescriptor)) {
+        let mut s = marked_driver();
+        change(&mut Arc::make_mut(&mut s.module).functions[1]);
+        let site = Sites::current(&mut s).unwrap();
+        for _ in 0..2 {
+            handle_call(&mut s).unwrap();
+            assert_eq!(s.call_stack.current().unwrap().function, FunctionId(1));
+            leave(&mut s);
+            assert!(s.direct_calls.lookup(site).is_none());
+        }
+    }
+    uncacheable(|f| f.params.push(ParamDescriptor::default()));
+    uncacheable(|f| f.contexts.push(crate::types::ContextRef(0)));
+    uncacheable(|f| f.closure_capture_count = Some(1));
+    uncacheable(|f| f.is_generator = true);
+    uncacheable(|f| f.is_const = true);
+    uncacheable(|f| f.is_generic = true);
+    uncacheable(|f| f.invocation_type_params = 1);
+}
+
 #[test]
 fn repeated_operands_enter_fresh_unchecked_frames_and_transfer_live_ad_origins() {
     for (arg, target) in [(Reg(1), 1), (Reg(128), 129)] {
