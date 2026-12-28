@@ -157,6 +157,44 @@ def startup_intervals(stderr, cached, *, project=False):
     return intervals
 
 
+def archive_load_breakdown(stderr, *, cached):
+    """Read the loader's own scope. Never add it to the enclosing startup clock.
+
+    The recorder flushes thread-local events, including type-check events from
+    before apply_lazy_with_types. Keep each series separate. In particular,
+    decoding additional owners is a loop and cannot be reduced to its last lap.
+    """
+    lines = stderr.splitlines()
+    prefix = b"[loadcost] apply_lazy_with_types"
+    starts = [i for i, row in enumerate(lines) if row.startswith(prefix)]
+    if not starts:
+        return None
+    if cached or len(starts) != 1:
+        raise RuntimeError("unexpected or ambiguous standard library load")
+    start, = starts
+    header = re.fullmatch(
+        re.escape(prefix) + rb"( \(empty wanted\))?: ([0-9]{1,12}\.[0-9]) ms total", lines[start])
+    if not header:
+        raise RuntimeError("invalid standard library load header")
+    empty = bool(header[1])
+    stages = {}
+    for line in lines[start + 1:]:
+        match = re.fullmatch(
+            rb"\[loadcost\]   ([a-z0-9_]+|\(unaccounted\)) +([0-9]{1,12}\.[0-9]) ms", line)
+        if not match:
+            raise RuntimeError(f"broken standard library load trace: {line[:120]!r}")
+        name = match[1].decode("ascii")
+        if name == "(unaccounted)":
+            break
+        stages.setdefault(name, []).append(float(match[2]))
+    else:
+        raise RuntimeError("truncated standard library load trace")
+    if empty and any(k in stages for k in ("decode_entries", "decode_extra_owners",
+                                           "types_import", "merge_bodies")):
+        raise RuntimeError("empty library request contains a body load")
+    return {"empty_wanted": empty, "elapsed_ms": float(header[2]), "stages_ms": stages}
+
+
 def startup_breakdown(stderr, *, project, cached, process_ns):
     """Partition one successful traced run after the caller has checked stdout and exit.
 
@@ -188,6 +226,7 @@ def startup_breakdown(stderr, *, project, cached, process_ns):
             pending = 0
     phases["outside_trace"] = process_ns - elapsed
     return {"route": route, "process_ns": process_ns, "phases_ns": phases,
+            "archive_load": archive_load_breakdown(stderr, cached=cached),
             "intervals_ending_at_ns": intervals}
 
 
@@ -246,6 +285,7 @@ def trace_startup(exe, root, cached, timeout, *, packaged=False):
         breakdown = startup_breakdown(err, project=False, cached=cached, process_ns=end - start)
     return {
         "cached": cached,
+        "archive_load": breakdown["archive_load"] if breakdown else None,
         "intervals_ending_at_ns": breakdown["intervals_ending_at_ns"] if breakdown else None,
         "phases_ns": breakdown["phases_ns"] if breakdown else None,
         "outside_trace_ns": breakdown["phases_ns"]["outside_trace"] if breakdown else None,

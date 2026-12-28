@@ -11,6 +11,39 @@ import measure_script_runtime as bench
 
 
 class RuntimeMeasurementTests(unittest.TestCase):
+    def test_archive_load_preserves_each_owner_wave_and_its_own_clock(self):
+        trace = (b"[loadcost] phase_type_check: 5.1 ms total\n"
+                 b"[loadcost]   decode_entries   3.0 ms\n"
+                 b"[loadcost]   (unaccounted)    2.1 ms\n"
+                 b"[loadcost] apply_lazy_with_types: 2.0 ms total\n"
+                 b"[loadcost]   tc_stdlib_types_for_module   1.5 ms\n"
+                 b"[loadcost]   decode_entries   0.6 ms\n"
+                 b"[loadcost]   decode_extra_owners   0.4 ms\n"
+                 b"[loadcost]   decode_extra_owners   0.3 ms\n"
+                 b"[loadcost]   merge_bodies   0.7 ms\n"
+                 b"[loadcost]   (unaccounted)   0.0 ms\n")
+        result = bench.archive_load_breakdown(trace, cached=False)
+        self.assertEqual(result["elapsed_ms"], 2.0)
+        self.assertFalse(result["empty_wanted"])
+        self.assertEqual(result["stages_ms"]["decode_entries"], [0.6])
+        self.assertEqual(result["stages_ms"]["decode_extra_owners"], [0.4, 0.3])
+        self.assertNotIn("types_import", result["stages_ms"])
+        with self.assertRaises(RuntimeError):
+            bench.archive_load_breakdown(trace, cached=True)
+        for bad in (trace + trace, trace.rsplit(b"[loadcost]", 1)[0],
+                    trace.replace(b"0.3 ms", b"NaN ms"),
+                    trace.replace(b"2.0 ms total", b"two seconds"),
+                    trace.replace(b"types:", b"types (empty wanted):")):
+            with self.subTest(trace=bad), self.assertRaises(RuntimeError):
+                bench.archive_load_breakdown(bad, cached=False)
+
+    def test_no_trace_is_distinct_from_an_empty_library_request(self):
+        self.assertIsNone(bench.archive_load_breakdown(b"", cached=False))
+        trace = (b"[loadcost] apply_lazy_with_types (empty wanted): 0.0 ms total\n"
+                 b"[loadcost]   (unaccounted)   0.0 ms\n")
+        self.assertEqual(bench.archive_load_breakdown(trace, cached=False),
+                         {"empty_wanted": True, "elapsed_ms": 0.0, "stages_ms": {}})
+
     def test_startup_breakdown_counts_every_nanosecond_once(self):
         for project in (False, True):
             for cached in (False, True):
