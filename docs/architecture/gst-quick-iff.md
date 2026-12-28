@@ -289,6 +289,57 @@ Changes include a prepended key, a discarded payload table, a different
 projection, denial of the actual duplicate result, and a successor
 lookup in just the membership or universal clause.
 
+## A single law on ordered records
+
+[The record proof](../../scripts/gst/record_law.py) applies four closed
+terms to common inputs. Its public variables are a list of candidate rows
+`rs`, positions, a presence bit, the observation, an active bit, the
+chosen output, a field-only bit, and submitted IDs. Its order premise
+checks both the row keys and the submitted IDs. The table, folding
+equations and decision procedures are constructed inside the term.
+
+Write `P(k,y)` for agreement with the observation at the requested
+positions whenever the observation is present. Define three predicates.
+
+* `A` says that folding the filter over the rows returns the submitted IDs.
+* `E` is the two-sided record exactness condition above, using `P`.
+* `S` requires presence, a matching row and agreement of **every**
+  matching row with the **whole** chosen output when active. Field-only
+  mode requires inactivity.
+
+For a proposition `X`, `D X` carries a witness of `X` or a refutation
+`X → Void`. The two closed results after the inputs and premise are
+
+```text
+record_law   Σ d₀ : D A. Σ g₀ : D S.
+               Π d : D A. Π g : D S. Holds(join(read d, read g)) ↔ (E × S)
+record_read  Σ d₀ : D A. Σ g₀ : D S. Holds(join(read d₀, read g₀)) ↔ (E × S)
+```
+
+`record_filter` transports the equality decision along the path between
+the keyed and direct filters. `record_exact` transports both exactness
+clauses. `record_policy` transports existence and unanimity under the
+active branch. The decision transport preserves the tag of a witness or
+refutation, so the proof from `quick_iff_event` applies in both directions.
+The second term instantiates that law with its own two decisions through
+a dependent function, keeping the elimination independent of the size of
+the event proof.
+
+[The replay gate](../../scripts/gst/check_record_law.py) checks the four
+Rust exports and both unshared target types against reviewed digests.
+[Closed subterm sharing](../../scripts/gst/record_sharing.py) introduces
+ordinary native `Let` binders. Independent expansion must reconstruct every
+input byte for byte before verification. Both workers check the entire
+term. On the reviewed inputs the requests occupy 699,488 and 760,045
+bytes under the standard 1 MiB, 65,536-node and depth-128 limits.
+
+Five controls keep the proof fixed. They replace output equality with
+projected equality, use the presence bit for field-only mode, filter by
+the chosen output, remove the order check on submitted IDs, or drop the
+second decision from the final read. A type mismatch shows that the
+same proof cannot certify that change. It does not refute an arbitrary
+alternative proposition.
+
 ## Four closed applications to one projected event
 
 The [concrete test](../../crates/verum_source_proof/tests/gst_instance.rs)
@@ -834,11 +885,13 @@ with its pinned toolchain and replay the general proofs and closed applications.
 (cd verification/external/lean && LEAN_NUM_THREADS=1 lake build verum_replay_checker)
 export VERUM_LEAN_REPLAY="$PWD/verification/external/lean/.lake/build/bin/verum_replay_checker"
 python3 -B scripts/gst/check_transfers.py "$CARGO_TARGET_DIR" "$VERUM_LEAN_REPLAY"
+python3 -B scripts/gst/check_record_law.py "$CARGO_TARGET_DIR" "$VERUM_LEAN_REPLAY"
 ```
 
-The 55 pairs each require acceptance of the original and `TypeMismatch`
-on its changed claim. Process failure, resource exhaustion or unsupported
-syntax leave the goal open. This checks the exported terms. Equivalence to
+The first gate checks 55 pairs. The second reconstructs the two record
+judgments from a fresh `gst_instance` export. Both gates require acceptance
+of the originals and `TypeMismatch` on all changed claims. Process failure,
+resource exhaustion or unsupported syntax leave the goal open. This checks the exported terms. Equivalence to
 Lean's source definitions remains a separate translation obligation.
 
 ### Concrete finite judgments
@@ -930,9 +983,7 @@ changes the manifest digest and hence the nominal sum type.
 
 ## Remaining specialization work
 
-1. Compose the native record lemmas with the two decisions of
-   `quick_iff_event` in one checked judgment on records. Establish the
-   correspondence between the native two-field list and GST's Lean
+1. Establish the correspondence between the native two-field list and GST's Lean
    `List Candidate`. Checking a native proof with a checker written in
    Lean does not establish that translation.
 2. Prove that the option codes, recursive map and equality decisions
