@@ -37,6 +37,17 @@ class NativeProject(unittest.TestCase):
             with self.subTest(headers=headers), self.assertRaises(ValueError):
                 native.code_sections(headers, 4096)
 
+    def test_override_must_match_the_observed_pipeline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = subprocess.CompletedProcess([], 0, b"", TRACE)
+            with patch.object(native.subprocess, "run", return_value=output) as run:
+                with self.assertRaisesRegex(ValueError, "observed"):
+                    native.build(root / "compiler", root, root, [], 1, "always-inline,globaldce")
+                self.assertEqual(run.call_args.kwargs["env"]["VERUM_PASSES_OVERRIDE"], "always-inline,globaldce")
+                native.build(root / "compiler", root, root, [], 1, None)
+                self.assertNotIn("VERUM_PASSES_OVERRIDE", run.call_args.kwargs["env"])
+
     def test_rejects_partial_stale_or_modified_build(self):
         for case in ("stale", "missing", "ambiguous", "modified", "failed", "no_trace"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
@@ -83,7 +94,8 @@ class NativeProject(unittest.TestCase):
                 with patch.object(native, "build", side_effect=link), \
                         patch.object(native.bench, "observe", return_value=observation), \
                         self.assertRaises(ValueError):
-                    native.execute(root / "compiler", root, {}, b"42\n", {"pipelines": ["O3"]}, 10, 1)
+                    native.execute(root / "compiler", root, {}, b"42\n",
+                                   {"pipelines": ["O3"], "override": None}, 10, 1)
 
 
 if __name__ == "__main__":

@@ -40,16 +40,21 @@ def code_sections(headers, object_size):
     return sections
 
 
-def build(exe, project, home, args, timeout):
+def build(exe, project, home, args, timeout, override):
     env = bench.child_environment(home)
     env.update(VERUM_TRACE_PASSES="1", VERUM_NO_OBJECT_CACHE="1", RAYON_NUM_THREADS="1")
+    if override is not None:
+        env["VERUM_PASSES_OVERRIDE"] = override
     start = time.monotonic_ns()
     proc = subprocess.run([exe, *args], cwd=project, env=env, capture_output=True, timeout=timeout)
     elapsed = time.monotonic_ns() - start
     if proc.returncode:
         raise RuntimeError(f"native build exited {proc.returncode}\n"
                            + (proc.stderr + proc.stdout).decode(errors="replace")[-3000:])
-    return elapsed, pipeline(proc.stderr)
+    actual = pipeline(proc.stderr)
+    if override is not None and actual != [override]:
+        raise ValueError(f"expected a single {override} pipeline, observed {actual}")
+    return elapsed, actual
 
 
 def fresh(root, files):
@@ -65,12 +70,12 @@ def fresh(root, files):
     return project, home
 
 
-def measure(exe, root, files, tools, timeout):
+def measure(exe, root, files, tools, timeout, override=None):
     project, home = fresh(root, files)
     inputs = {name: bench.digest(project / name) for name in files}
     binary = bench.digest(exe)
     args = ["build", "--release", "--emit-obj", "--jobs", "1", "--timings"]
-    elapsed, passes = build(exe, project, home, args, timeout)
+    elapsed, passes = build(exe, project, home, args, timeout, override)
     if binary != bench.digest(exe) or any(bench.digest(project / p) != h for p, h in inputs.items()):
         raise ValueError("compiler or input changed during measurement")
     output = project / "target" / "release"
@@ -86,7 +91,7 @@ def measure(exe, root, files, tools, timeout):
     sections = code_sections(inspect("llvm-objdump", "--section-headers"), size)
     undefined = inspect("llvm-nm", "--undefined-only", "--format=just-symbols").splitlines()
     return dict(compiler_sha256=binary, inputs=inputs, args=args, build_wall_ns=elapsed,
-                pipelines=passes, object_bytes=size, object_sha256=bench.digest(obj),
+                pipelines=passes, override=override, object_bytes=size, object_sha256=bench.digest(obj),
                 sections=sections, code_bytes=sum(s["size"] for s in sections),
                 undefined=sorted(undefined))
 
@@ -94,7 +99,7 @@ def measure(exe, root, files, tools, timeout):
 def execute(exe, root, files, expected, row, timeout, repeats):
     project, home = fresh(root, files)
     args = ["build", "--release", "--jobs", "1", "--timings"]
-    elapsed, passes = build(exe, project, home, args, timeout)
+    elapsed, passes = build(exe, project, home, args, timeout, row["override"])
     if passes != row["pipelines"]:
         raise ValueError("linking build used a different LLVM pipeline")
     output = project / "target/release"
@@ -123,6 +128,9 @@ def main():
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--inline-stages", action="store_true")
     parser.add_argument("--runs", type=int, default=0, help="also build a native executable and validate N runs")
+    parser.add_argument("--passes", choices=["always-inline,globaldce", "globaldce,default<O1>",
+                                            "globaldce,default<O2>", "globaldce,default<O3>"],
+                        help="hold the compiler and target machine fixed while varying LLVM IR passes")
     parser.add_argument("compilers", nargs="+", type=Path)
     args = parser.parse_args()
     if args.runs < 0 or args.timeout <= 0:
@@ -131,7 +139,7 @@ def main():
     tools = args.llvm_bin.resolve(strict=True)
     for exe in args.compilers:
         with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
-            row = measure(exe.resolve(strict=True), Path(directory), files, tools, args.timeout)
+            row = measure(exe.resolve(strict=True), Path(directory), files, tools, args.timeout, args.passes)
         if args.runs:
             with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
                 row["native"] = execute(exe.resolve(strict=True), Path(directory), files, expected,

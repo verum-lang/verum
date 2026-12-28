@@ -24,6 +24,13 @@ Match the input hashes within a variant and keep the raw per-process samples.
 Report the first process separately from subsequent runs when discussing
 startup. The first run can include OS validation of a new executable.
 
+To isolate IR optimization, use the **same** compiler, project and target
+machine. Add `--passes 'always-inline,globaldce'` to measure the minimal
+pipeline, then repeat with `--passes 'globaldce,default<O3>'`. Both the
+object and linking builds must report the requested pipeline. This control
+leaves source-level assertions, the linker profile and machine settings
+unchanged. Omit the override to test the compiler's own profile selection.
+
 ## What the records measure
 
 * `pipelines` comes from the pass manager trace for a fresh project build.
