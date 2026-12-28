@@ -1638,7 +1638,7 @@ fn dispatch_until_return_inner(
                     // Only a freshly validated frame can enter a prepared region.
                     // A guard failure leaves its first opcode charged and pending.
                     if pc == 0 && scalar_runs {
-                        if let Some((site, opcode, result)) = handlers::iteration::run(state, func_id) {
+                        if let Some((site, opcode, result)) = handlers::iteration::run_selected(state, func_id)? {
                             break 'dispatch (site, opcode as u8, result);
                         }
                         if let Some((site, result)) = handlers::scalar_leaf::terminal_return(state, func_id) {

@@ -1,0 +1,304 @@
+//! A real bound method, committed return, two indexed reads and a floating
+//! backedge. Force side exits before and after the producer's store.
+use super::*;
+use crate::{
+    instruction::{BinaryFloatOp, RegRange},
+    interpreter::dispatch_table::{dispatch_loop_table, handlers::extended},
+    module::ParamDescriptor,
+    types::{
+        FieldDescriptor, ProtocolId, ProtocolImpl, TypeDescriptor, TypeKind, VariantDescriptor,
+    },
+};
+use std::sync::atomic::AtomicBool;
+use verum_common::List;
+
+const CELL: TypeId = TypeId(TypeId::FIRST_USER + 1);
+const STEP: TypeId = TypeId(TypeId::FIRST_USER + 2);
+const ROUND: u64 = 28;
+
+#[derive(Clone, Copy, Debug)]
+enum Loop {
+    Stable,
+    ShortList,
+    Rebind,
+}
+
+fn configure(m: &mut VbcModule, mode: Loop) {
+    let varying_index = matches!(mode, Loop::ShortList);
+    let ty = TypeRef::Concrete(CELL);
+    let mut cell = TypeDescriptor {
+        id: CELL,
+        name: m.intern_string("Cell"),
+        kind: TypeKind::Record,
+        ..Default::default()
+    };
+    for name in ["at", "stop"] {
+        cell.fields.push(FieldDescriptor {
+            name: m.intern_string(name),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            declaration_type: Some(TypeRef::Concrete(TypeId::INT)),
+            ..Default::default()
+        });
+    }
+    cell.protocols.push(ProtocolImpl {
+        protocol: ProtocolId(STEP.0),
+        methods: vec![ID.0],
+        source_implementation: None,
+        application: None,
+        associated_types: Default::default(),
+        protocol_args_text: Default::default(),
+        type_param_fn_bounds: Default::default(),
+    });
+    m.types.push(cell);
+    let mut protocol = TypeDescriptor {
+        id: STEP,
+        name: m.intern_string("Step"),
+        kind: TypeKind::Protocol,
+        ..Default::default()
+    };
+    protocol.variants.push(VariantDescriptor {
+        name: m.intern_string("advance"),
+        ..Default::default()
+    });
+    m.types.push(protocol);
+    m.header.type_table_count = 3;
+    let name = m.intern_string("self");
+    let method = m.intern_string("Cell.advance");
+    let producer = &mut m.functions[ID.0 as usize];
+    producer.name = method;
+    producer.has_source_body = true;
+    producer.parent_type = Some(CELL);
+    producer.params.push(ParamDescriptor {
+        name,
+        type_ref: ty.clone(),
+        ..Default::default()
+    });
+    producer.semantic_params = Some([Some(ty.clone())].into_iter().collect());
+    producer.semantic_return = Some(producer.return_type.clone());
+    let op = |dst, a, b| I::BinaryF {
+        op: BinaryFloatOp::Add,
+        dst: Reg(dst),
+        a: Reg(a),
+        b: Reg(b),
+    };
+    let ops = [
+        I::BindMethodReceiver { type_ref: ty },
+        I::CallM {
+            dst: Reg(1),
+            receiver: Reg(0),
+            method_id: m.intern_string("dyn:returning.Step.advance").0,
+            args: RegRange::default(),
+        },
+        I::IsVar {
+            dst: Reg(2),
+            value: Reg(1),
+            tag: 0,
+        },
+        I::JmpIf {
+            cond: Reg(2),
+            offset: 12,
+        },
+        I::GetVariantData {
+            dst: Reg(2),
+            variant: Reg(1),
+            field: 0,
+        },
+        I::Mov {
+            dst: Reg(1),
+            src: Reg(2),
+        },
+        I::LoadI {
+            dst: Reg(4),
+            value: 1,
+        },
+        I::BinaryI {
+            op: if varying_index {
+                BinaryIntOp::Mul
+            } else {
+                BinaryIntOp::Sub
+            },
+            dst: Reg(3),
+            a: Reg(1),
+            b: if varying_index { Reg(4) } else { Reg(1) },
+        },
+        I::GetE {
+            dst: Reg(2),
+            arr: Reg(5),
+            idx: Reg(3),
+        },
+        I::GetE {
+            dst: Reg(4),
+            arr: Reg(5),
+            idx: Reg(4),
+        },
+        op(3, 2, 4),
+        op(2, 3, 2),
+        op(4, 2, 4),
+        op(if matches!(mode, Loop::Rebind) { 0 } else { 3 }, 3, 4),
+        I::Jmp { offset: -14 },
+        I::GetF {
+            dst: Reg(2),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+        I::Ret { value: Reg(2) },
+    ];
+    let caller = &mut m.functions[CALLER.0 as usize];
+    m.bytecode.truncate(caller.bytecode_offset as usize);
+    encode_instructions_with_fixup(&ops, &mut m.bytecode);
+    caller.bytecode_length = m.bytecode.len() as u32 - caller.bytecode_offset;
+}
+
+fn allocate(s: &mut InterpreterState, ty: TypeId, values: &[Value]) -> Value {
+    let object = s
+        .heap
+        .alloc_with_init(ty, size_of_val(values), |bytes| {
+            for (dest, src) in bytes.chunks_exact_mut(size_of::<Value>()).zip(values) {
+                dest.copy_from_slice(&src.bits().to_ne_bytes());
+            }
+        })
+        .unwrap();
+    Value::from_ptr(object.as_ptr())
+}
+
+fn fixture(end: i64, mode: Loop) -> Interpreter {
+    let mut vm = configured_return(Reg(4), Some(&[]), |m| configure(m, mode));
+    let s = &mut vm.state;
+    let cursor = allocate(s, CELL, &[Value::from_i64(0), Value::from_i64(end)]);
+    let data = allocate(
+        s,
+        TypeId(42_317),
+        &[Value::from_f64(1.0), Value::from_f64(2.0)],
+    );
+    let two = Value::from_i64(2);
+    let list = allocate(s, TypeId::LIST, &[two, two, data]);
+    s.set_reg(Reg(0), cursor);
+    s.set_reg(Reg(5), list);
+    vm
+}
+
+fn enter_cycle(s: &mut InterpreterState) {
+    s.global_instruction_count += 1;
+    s.set_pc(1);
+    assert!(matches!(
+        extended::handle_extended(s),
+        Ok(DispatchResult::Continue)
+    ));
+    assert_eq!(s.call_stack.depth(), 2);
+    s.global_instruction_count += 1;
+    validate_frame_parameter_convention(s).unwrap();
+    assert!(matches!(
+        run(s, ID),
+        Some((_, _, Ok(DispatchResult::Continue)))
+    ));
+}
+
+#[test]
+fn one_entry_commits_three_complete_turns_and_stops_before_poll() {
+    let mut vm = fixture(98, Loop::Stable);
+    let s = &mut vm.state;
+    s.global_instruction_count = 255 - ROUND * 3;
+    enter_cycle(s);
+    assert_eq!(s.global_instruction_count, 255);
+    assert_eq!(s.call_stack.depth(), 1);
+    assert_eq!(s.pc(), 0);
+    assert_eq!(s.get_reg(Reg(3)).bits(), Value::from_f64(9.0).bits());
+    let cursor = s.get_reg(Reg(0));
+    assert_eq!(
+        super::super::memory_collections::direct_record(s, cursor)
+            .unwrap()
+            .field(0)
+            .unwrap()
+            .try_as_i64(),
+        Some(6)
+    );
+}
+
+#[test]
+fn receiver_rebound_on_backedge_enters_once_leaving_first_getf_pending() {
+    let mut vm = fixture(98, Loop::Rebind);
+    let s = &mut vm.state;
+    let cursor = s.get_reg(Reg(0));
+    enter_cycle(s);
+    assert_eq!(s.call_stack.depth(), 2);
+    assert_eq!(s.call_stack.current().unwrap().function, ID);
+    assert_eq!(s.pc(), 0);
+    assert_eq!(s.get_reg(Reg(0)).bits(), Value::from_f64(9.0).bits());
+    assert_eq!(s.global_instruction_count, ROUND + 1);
+    assert_eq!(
+        super::super::memory_collections::direct_record(s, cursor)
+            .unwrap()
+            .field(0)
+            .unwrap()
+            .try_as_i64(),
+        Some(2)
+    );
+    s.transient.leave(false);
+    s.config.max_instructions = ROUND + 1;
+    assert!(dispatch_loop_table(s).is_err());
+    assert_eq!(s.global_instruction_count, ROUND + 2);
+    assert_eq!(s.pc(), 0);
+}
+
+fn compare(end: i64, mode: Loop, limit: u64, offset: u64) {
+    let execute = |count| {
+        let mut vm = fixture(end, mode);
+        let s = &mut vm.state;
+        s.transient.leave(false);
+        s.config.count_instructions = count;
+        s.config.max_instructions = limit;
+        if offset != 0 {
+            s.global_instruction_count = 256 - offset;
+            s.config.cancel_flag = Some(Arc::new(AtomicBool::new(true)));
+        }
+        let cursor = s.get_reg(Reg(0));
+        let result = dispatch_loop_table(s)
+            .map(|v| v.try_as_i64())
+            .map_err(|e| format!("{e:?}"));
+        let at = super::super::memory_collections::direct_record(s, cursor)
+            .unwrap()
+            .field(0)
+            .unwrap()
+            .try_as_i64();
+        let stack = s
+            .call_stack
+            .iter()
+            .map(|f| (f.function, f.pc))
+            .collect::<List<_>>();
+        (
+            result,
+            at,
+            stack,
+            s.global_instruction_count,
+            s.heap.next_generation(),
+            s.heap.stats().total_allocs,
+            s.heap.stats().total_frees,
+        )
+    };
+    let expected = execute(true);
+    if limit == 0 && offset == 0 {
+        if matches!(mode, Loop::ShortList) {
+            assert!(expected.0.is_err());
+            assert_eq!(expected.1, Some(4));
+        } else {
+            assert_eq!(expected.0, Ok(Some(end)));
+        }
+    }
+    assert_eq!(
+        execute(false),
+        expected,
+        "end={end} mode={mode:?} limit={limit} offset={offset}"
+    );
+}
+
+#[test]
+fn committed_cursor_and_exact_resume_across_fuel_cancel_empty_and_late_read_fault() {
+    for end in [0, 2, 14, 98] {
+        compare(end, Loop::Stable, 0, 0);
+    }
+    compare(98, Loop::ShortList, 0, 0);
+    for offset in 1..=256 {
+        compare(98, Loop::Stable, 0, offset);
+        compare(14, Loop::Stable, offset, 0);
+    }
+}

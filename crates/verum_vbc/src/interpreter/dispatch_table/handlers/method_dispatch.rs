@@ -896,7 +896,7 @@ pub(super) fn enter_resolved_method(
     )
 }
 
-fn enter_planned_method(
+pub(super) fn enter_planned_method(
     state: &mut InterpreterState,
     receiver: Value,
     plan: Plan,

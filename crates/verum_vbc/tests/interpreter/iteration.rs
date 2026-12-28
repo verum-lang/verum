@@ -13,6 +13,9 @@ use crate::{
 };
 use std::sync::Arc;
 
+#[path = "iteration/cycle.rs"]
+mod cycle;
+
 const ID: FunctionId = FunctionId(0);
 fn frame() -> Interpreter {
     step_frame(false)
@@ -610,6 +613,14 @@ fn returning_frame(payload: Reg) -> Interpreter {
 }
 
 fn returning_into(payload: Reg, consumer: verum_common::Maybe<&[I]>) -> Interpreter {
+    configured_return(payload, consumer, |_| {})
+}
+
+fn configured_return(
+    payload: Reg,
+    consumer: verum_common::Maybe<&[I]>,
+    configure: impl FnOnce(&mut VbcModule),
+) -> Interpreter {
     use crate::types::{FieldDescriptor, TypeDescriptor, TypeKind, VariantDescriptor, VariantKind};
     let mut module = VbcModule::new("returning".into());
     let owner = TypeId(TypeId::FIRST_USER);
@@ -771,6 +782,7 @@ fn returning_into(payload: Reg, consumer: verum_common::Maybe<&[I]>) -> Interpre
         ]),
     );
     module.header.function_table_count = 2;
+    configure(&mut module);
     let mut vm = InterpreterImage::decode(&serialize_module(&module).unwrap())
         .unwrap()
         .instantiate(InterpreterConfig::default())

@@ -28,6 +28,14 @@ impl Site {
         Self::at(state, if protocol { Origin::BindProtocol } else { Origin::BindMethod })
     }
 
+    /// At a loop header the dispatcher has not consumed Extended and its
+    /// sub-op yet. Use the same selected site without advancing the real PC.
+    pub(in crate::interpreter) fn header(state: &InterpreterState, protocol: bool) -> Maybe<Self> {
+        let mut site = Self::current(state, protocol)?;
+        site.pc = site.pc.checked_add(2)?;
+        Some(site)
+    }
+
     /// PC is the first register operand of an unprefixed CallM.
     #[inline]
     pub(in crate::interpreter) fn integer(state: &InterpreterState) -> Maybe<Self> {

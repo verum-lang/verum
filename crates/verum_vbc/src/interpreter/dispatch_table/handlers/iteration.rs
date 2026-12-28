@@ -14,7 +14,16 @@ use crate::{
 };
 use verum_common::{List, Maybe};
 
+mod cycle;
+pub(in super::super) use cycle::run_selected;
+
 const TAIL: usize = 6;
+const EXTRA: u64 = 3 + TAIL as u64 + 3;
+
+#[cfg(test)]
+fn run(state: &mut InterpreterState, id: FunctionId) -> Maybe<Step> {
+    run_selected(state, id).expect("valid parameter convention")
+}
 
 #[derive(Clone, Copy)]
 enum Input {
@@ -476,21 +485,20 @@ fn constructor(code: &[u8], mut pc: usize, slots: u16) -> Maybe<Constructor> {
 }
 
 #[inline]
-pub(in super::super) fn run(state: &mut InterpreterState, id: FunctionId) -> Maybe<Step> {
+fn select(state: &mut InterpreterState, id: FunctionId) -> Maybe<(usize, Reg)> {
     let f = state.module.get_function(id)?;
     let start = f.bytecode_offset as usize;
     if state.module.bytecode.get(start) != Some(&(Opcode::GetF as u8)) {
         return None;
     }
-    execute(state, id)
+    prepare_entry(state, id)
 }
 
 #[inline(never)]
-fn execute(state: &mut InterpreterState, id: FunctionId) -> Maybe<Step> {
+fn prepare_entry(state: &mut InterpreterState, id: FunctionId) -> Maybe<(usize, Reg)> {
     let count = state.global_instruction_count;
     // The initial poll and first charge already took place. A conservative
     // guard covers either successor, with no need to undo a partial region.
-    const EXTRA: u64 = 3 + TAIL as u64 + 3;
     if count & POLL_MASK > POLL_MASK - EXTRA
         || (state.config.max_instructions != 0
             && state.config.max_instructions.saturating_sub(count) < EXTRA)
@@ -524,15 +532,21 @@ fn execute(state: &mut InterpreterState, id: FunctionId) -> Maybe<Step> {
         .module
         .bytecode
         .get(start..start.checked_add(f.bytecode_length as usize)?)?;
-    let base = frame.reg_base;
-    let slots = frame.reg_count;
-    let (index, owner) = state.transient.iterations.find(id, code, slots)?;
+    state.transient.iterations.find(id, code, frame.reg_count)
+}
+
+/// Called only in a freshly validated frame, for a plan owned by the
+/// currently admitted image. Even a repeated invocation must obtain its
+/// own receiver, generation, write permission and return receipt.
+#[inline]
+fn execute_selected(state: &mut InterpreterState, index: usize, owner: Reg) -> Maybe<Step> {
+    let base = state.reg_base();
     let receiver = state.get_reg(owner);
     // Accept a direct pointer or a single live reference to a prior frame.
     // Writes below cannot rebind a receiver or any intermediate referent.
     if !receiver.is_regular_ptr()
         && (!cbgr_helpers::is_cbgr_ref(&receiver)
-            || cbgr_helpers::decode_cbgr_ref(receiver).0 >= frame.reg_base)
+            || cbgr_helpers::decode_cbgr_ref(receiver).0 >= base)
     {
         return None;
     }
