@@ -19,6 +19,10 @@ use crate::types::{VariantDescriptor, VariantKind};
 use crate::value::Value;
 use verum_common::Maybe;
 
+#[cfg(test)]
+#[path = "../../../../tests/interpreter/layout_queries.rs"]
+mod layout_queries;
+
 /// Execute a proven private return through its immediate last read. Only
 /// ordinary slot writes, one optional trivial drop, and the real frame exit
 /// remain. Issuing the slot bits to an instruction or a caller is forbidden.
@@ -811,18 +815,29 @@ pub(in super::super) fn handle_extended(
             Ok(DispatchResult::Continue)
         }
         Some(ExtendedSubOpcode::TypeLayout) => {
+            use crate::interpreter::bound_cache::layout::Query;
             let dst = read_reg(state)?;
             let raw = read_u8(state)?;
             let property = crate::instruction::LayoutProperty::from_byte(raw).ok_or_else(|| InterpreterError::Panic {
                 message: format!("invalid type layout property {raw}"),
             })?;
-            let ty = super::bytecode_io::read_type_ref(state)?;
-            let ty = state.resolve_generic_witness(&ty)?;
             let machine = state.config.target_capabilities.as_deref()
-                .map_or(&crate::target_layout::TargetLayout::VBC, |facts| &facts.layout);
-            let value = crate::type_layout::query_for_target(&state.module, &ty, property, machine).ok_or_else(|| InterpreterError::Panic {
-                message: format!("unresolved declared type layout: {ty:?}"),
-            })?;
+                .map_or(crate::target_layout::TargetLayout::VBC, |facts| facts.layout);
+            let query = Query::current(state, property, machine);
+            let value = if let Some(hit) = query.and_then(|key| key.cached(state)) {
+                hit
+            } else {
+                let ty = super::bytecode_io::read_type_ref(state)?;
+                let ty = state.resolve_generic_witness(&ty)?;
+                let result = crate::type_layout::query_for_target(&state.module, &ty, property, &machine)
+                    .ok_or_else(|| InterpreterError::Panic {
+                        message: format!("unresolved declared type layout: {ty:?}"),
+                    })?;
+                if let Some(key) = query {
+                    key.remember(state, result);
+                }
+                result
+            };
             let value = if property == crate::instruction::LayoutProperty::IsSigned {
                 crate::value::Value::from_bool(value != 0)
             } else {
