@@ -47,6 +47,7 @@ pub fn execute(
         .map_err(|_| CliError::ProjectNotFound(manifest_path.clone()))?;
     let mut manifest = Manifest::from_content(&manifest_source)?;
     crate::feature_overrides::apply_global(&mut manifest)?;
+    let selected = crate::config::build_profile(profile.as_deref(), release);
 
     // Tier resolution priority:
     //  1. Explicit CLI tier (from --tier/--interp/--aot via run_with_tier)
@@ -65,19 +66,13 @@ pub fn execute(
                     "[codegen].tier = \"check\" is for `verum check`, not `verum run`".into(),
                 ));
             }
-            _ => {
-                // Fall back to legacy [profile.dev/release].tier
-                let using_release =
-                    profile.as_ref().map(|s| s.as_str()) == Some("release") || release;
-                manifest.get_profile(using_release).tier
-            }
+            _ => manifest.get_profile(selected).tier,
         }
     };
 
     on_tier(matches!(compilation_tier, CompilationTier::Aot))?;
     verum_error::crash::set_tier(compilation_tier.name());
 
-    let mode = if release { "release" } else { "debug" };
     let bin_name = if let Some(b) = bin {
         b
     } else if let Some(e) = example {
@@ -103,7 +98,7 @@ pub fn execute(
     match compilation_tier {
         CompilationTier::Interpreter => {
             run_vbc_interpreted(
-                &manifest_dir, &manifest_path, &manifest, &manifest_source, &args, clock,
+                &manifest_dir, &manifest_path, &manifest, &manifest_source, selected, &args, clock,
             )
         }
         CompilationTier::Aot => {
@@ -132,7 +127,7 @@ pub fn execute(
                 verum_compiler::lint::LintConfig::default(),
                 false,      // smt_stats
             )?;
-            run_native(&manifest_dir, mode, &bin_name, &args, clock)
+            run_native(&manifest_dir, selected.directory(), &bin_name, &args, clock)
         }
     }
 }
@@ -156,6 +151,7 @@ fn run_vbc_interpreted(
     manifest_path: &std::path::Path,
     manifest: &Manifest,
     manifest_source: &str,
+    selected: verum_compiler::options::BuildProfile,
     args: &[Text],
     clock: RunClock<'_>,
 ) -> Result<()> {
@@ -186,8 +182,9 @@ fn run_vbc_interpreted(
 
     let start = Instant::now();
 
-    let options = CompilerOptions {
+    let mut options = CompilerOptions {
         input: main_file,
+        language_features: crate::feature_overrides::manifest_to_features(manifest)?,
         // `verum run` defaults to Auto verify_mode (matches the
         // CompilerOptions default — runtime + SMT heuristic).
         // Manifest-driven verify_mode propagation is a separate
@@ -196,6 +193,7 @@ fn run_vbc_interpreted(
         verify_mode: VerifyMode::Auto,
         ..Default::default()
     };
+    manifest.apply_profile(selected, &mut options);
     let mut session = Session::new(options);
     let installed_sources =
         crate::registry::installed::register(&mut session, manifest_dir, manifest)?;

@@ -1039,9 +1039,9 @@ jobs:
         timeout-minutes: 5
         run: cargo test --locked --release -p verum_cli --test terminal_pipe_events
 
-      - name: Reject failed LLVM optimization before native emission
+      - name: Verify release profiles and reject failed LLVM optimization before native emission
         timeout-minutes: 5
-        run: cargo test --locked --release -p verum_cli --test native_optimization
+        run: cargo test --locked --release -p verum_cli --test native_optimization --test release_profile -- --test-threads=1
 
       - name: Source library import identity and visibility
         timeout-minutes: 5

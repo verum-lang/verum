@@ -17,7 +17,7 @@
 //! configurations are caught once, centrally, before any phase runs.
 
 use serde::Serialize;
-use verum_common::Text;
+use verum_common::{Maybe, Text};
 
 /// Full set of language feature flags consumed by the compiler.
 ///
@@ -73,7 +73,8 @@ pub struct CodegenFeatures {
     pub gpu_backend: Text,
     pub monomorphization_cache: bool,
     pub proof_erasure: bool,
-    pub debug_info: Text,
+    /// Absent keeps the selected build profile or embedding caller in control.
+    pub debug_info: Maybe<Text>,
     pub tail_call_optimization: bool,
     pub vectorize: bool,
     pub inline_depth: u32,
@@ -204,7 +205,7 @@ impl Default for CodegenFeatures {
             gpu_backend: Text::from("auto"),
             monomorphization_cache: true,
             proof_erasure: true,
-            debug_info: Text::from("line"),
+            debug_info: None,
             tail_call_optimization: true,
             vectorize: true,
             inline_depth: 3,
@@ -475,12 +476,9 @@ impl LanguageFeatures {
             &self.codegen.tier,
             &["interpret", "aot", "check"],
         )?;
-        ensure_in(
-            "codegen",
-            "debug_info",
-            &self.codegen.debug_info,
-            &["none", "line", "full"],
-        )?;
+        if let Some(mode) = &self.codegen.debug_info {
+            ensure_in("codegen", "debug_info", mode, &["none", "line", "full"])?;
+        }
         if self.codegen.inline_depth > 16 {
             return Err(err(
                 "codegen",

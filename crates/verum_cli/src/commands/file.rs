@@ -20,7 +20,7 @@ use crate::tier::{RunObservation, RunRoute, Tier};
 use crate::ui;
 
 use verum_compiler::{
-    options::{CompilerOptions, OutputFormat, VerifyMode, VerifyStrategy},
+    options::{BuildProfile, CompilerOptions, OutputFormat, VerifyMode, VerifyStrategy},
     pipeline::CompilationPipeline,
     repl::Repl,
     session::{ProjectLocation, ScriptProjectInputs, Session},
@@ -62,7 +62,7 @@ fn parse_verify_mode(mode: &str) -> Result<(VerifyMode, VerifyStrategy), CliErro
 pub fn build(
     file: &str,
     emit_output: Option<PathBuf>,
-    opt_level: u8,
+    profile: Option<BuildProfile>,
     verify_mode: &str,
     timeout: u64,
     show_costs: bool,
@@ -95,13 +95,12 @@ pub fn build(
         verify_strategy,
         smt_timeout_secs: timeout,
         show_verification_costs: show_costs,
-        optimization_level: opt_level,
         output_format: OutputFormat::Human,
         emit_vbc,
         emit_mode,
         lint_config,
         language_features,
-        ..Default::default()
+        ..file_options(profile, Tier::Aot)
     };
     super::build::configure_target(&mut options, target, &crate::config::LlvmConfig::default())?;
 
@@ -126,6 +125,7 @@ pub fn build(
         .map_err(|e| CliError::Custom(format!("script context: {e}")))?;
         if let Some(fm) = ctx.frontmatter.as_ref() {
             check_frontmatter_version(fm)?;
+            apply_script_optimization(&mut options, fm.profile.as_ref());
             if !fm.dependencies.is_empty() {
                 let resolved = resolve_script_dependencies(fm, &input)?;
                 persist_script_lockfile(&ctx, &input, &resolved.locked)?;
@@ -140,6 +140,7 @@ pub fn build(
     }
 
     let mut session = Session::new(options);
+    let opt_tag = super::build::optimization_label(session.options());
     #[cfg(feature = "embedded-aot")]
     if let Some(policy) = aot_permission_policy {
         session.set_aot_permission_policy(policy);
@@ -155,11 +156,6 @@ pub fn build(
         .map_err(|e| CliError::CompilationFailed(e.to_string()))?;
     drop(_source_snapshots);
 
-    let opt_tag = if opt_level >= 2 {
-        "optimized"
-    } else {
-        "unoptimized + debuginfo"
-    };
     ui::success(&format!(
         "[{}] target(s) in {}",
         opt_tag,
@@ -276,7 +272,7 @@ pub fn run_with_tier_and_flags(
     permission_flags: crate::script::permission_flags::PermissionFlags,
 ) -> Result<(), CliError> {
     run_with_observation(
-        file, args, skip_verify, tier, &RunObservation::with_timings(timings), permission_flags, None,
+        file, args, skip_verify, tier, None, &RunObservation::with_timings(timings), permission_flags, None,
     )
 }
 
@@ -288,6 +284,7 @@ pub fn run_inline_script(
     label: &str,
     source: String,
     args: List<Text>,
+    profile: Option<BuildProfile>,
     observation: &RunObservation,
     permission_flags: crate::script::permission_flags::PermissionFlags,
     runtime_report: Option<crate::runtime_diagnostics::ReportRequest>,
@@ -297,7 +294,7 @@ pub fn run_inline_script(
     let options = CompilerOptions {
         input: virtual_path,
         script_mode: true,
-        ..Default::default()
+        ..file_options(profile, Tier::Interpret)
     };
     let run = FileRun::bind(
         ScriptEntry::Anonymous(source.into_bytes().into()),
@@ -315,6 +312,7 @@ pub fn run_stdin_at(
     path: PathBuf,
     source: String,
     args: List<Text>,
+    profile: Option<BuildProfile>,
     observation: &RunObservation,
     permission_flags: crate::script::permission_flags::PermissionFlags,
     runtime_report: Option<crate::runtime_diagnostics::ReportRequest>,
@@ -330,7 +328,7 @@ pub fn run_stdin_at(
     let options = CompilerOptions {
         input,
         script_mode: source_mode == verum_common::source_mode::SourceMode::Script,
-        ..Default::default()
+        ..file_options(profile, Tier::Interpret)
     };
     let run = FileRun::bind(
         ScriptEntry::NamedBuffer(source.into_bytes().into()),
@@ -361,12 +359,36 @@ enum ScriptEntry {
     Anonymous(List<u8>),
 }
 
+// Files without a selected profile keep their tier defaults. The script's
+// explicit opt-level can then override the chosen default, including with 0.
+fn file_options(profile: Option<BuildProfile>, tier: Tier) -> CompilerOptions {
+    let mut options = CompilerOptions::default();
+    if let Some(profile) = profile {
+        options.build_profile = Some(profile);
+        options.optimization_level = profile.default_opt_level();
+        options.debug_info = profile.default_debug_info();
+    } else if tier == Tier::Aot {
+        options.optimization_level = 2;
+    }
+    options
+}
+
+fn apply_script_optimization(
+    options: &mut CompilerOptions,
+    profile: Option<&crate::script::frontmatter::ProfileOverrides>,
+) {
+    if let Some(level) = profile.and_then(|p| p.opt_level) {
+        options.optimization_level = level.min(3);
+    }
+}
+
 impl FileRun {
     pub(crate) fn read(
         file: &str,
         invocation: Invocation,
         skip_verify: bool,
         tier: Option<u8>,
+        selected: Option<BuildProfile>,
         permissions: &PermissionFlags,
         started_at: Option<Instant>,
     ) -> Result<Self, CliError> {
@@ -403,16 +425,13 @@ impl FileRun {
         } else {
             (VerifyMode::Auto, VerifyStrategy::default())
         };
-        let mut options = CompilerOptions {
+        let options = CompilerOptions {
             input,
             verify_mode,
             verify_strategy,
             output_format: OutputFormat::Human,
-            ..Default::default()
+            ..file_options(selected, tier)
         };
-        if tier == Tier::Aot {
-            options.optimization_level = profile.and_then(|p| p.opt_level).unwrap_or(2).min(3);
-        }
         Self::bind(ScriptEntry::File(snapshot), options, tier, permissions, started_at)
     }
 
@@ -447,6 +466,7 @@ impl FileRun {
                 true,
             ),
         };
+        apply_script_optimization(&mut options, snapshot.profile());
         let kind = match tier {
             Tier::Aot => ScriptCacheInput::Native,
             Tier::Interpret => ScriptCacheInput::Interpreted {
@@ -589,6 +609,7 @@ pub fn run_with_observation(
     args: List<Text>,
     skip_verify: bool,
     tier: Option<u8>,
+    profile: Option<BuildProfile>,
     observation: &RunObservation,
     permission_flags: crate::script::permission_flags::PermissionFlags,
     runtime_report: Option<crate::runtime_diagnostics::ReportRequest>,
@@ -598,6 +619,7 @@ pub fn run_with_observation(
         Invocation::Command,
         skip_verify,
         tier,
+        profile,
         &permission_flags,
         observation.start_instant(),
     )?;
@@ -2000,6 +2022,9 @@ fn script_context_options(
     let origin = match kind {
         ScriptCacheInput::Native => {
             extra_cache_flags.push("aot=1".to_owned());
+            if let Some(profile) = options.build_profile {
+                extra_cache_flags.push(format!("link-profile={}", profile.name()));
+            }
             "file"
         }
         ScriptCacheInput::Interpreted { in_memory, script_mode } => {

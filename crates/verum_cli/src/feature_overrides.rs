@@ -493,7 +493,7 @@ fn apply_raw_override(m: &mut Manifest, raw: &str) -> Result<()> {
             m.codegen.monomorphization_cache = parse_bool(key, value)?
         }
         "codegen.proof_erasure" => m.codegen.proof_erasure = parse_bool(key, value)?,
-        "codegen.debug_info" => m.codegen.debug_info = Text::from(value),
+        "codegen.debug_info" => m.codegen.debug_info = Some(Text::from(value)),
         "codegen.tail_call_optimization" => {
             m.codegen.tail_call_optimization = parse_bool(key, value)?
         }

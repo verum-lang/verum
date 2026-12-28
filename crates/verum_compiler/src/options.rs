@@ -10,6 +10,41 @@ use crate::language_features::LanguageFeatures;
 use crate::lint::LintConfig;
 use crate::profile_system::Profile;
 
+/// A named build selects its linker policy independently of the optimization
+/// level. A release with optimization disabled is still a release build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildProfile {
+    Dev,
+    Release,
+}
+
+impl BuildProfile {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Release => "release",
+        }
+    }
+
+    pub const fn directory(self) -> &'static str {
+        match self {
+            Self::Dev => "debug",
+            Self::Release => "release",
+        }
+    }
+
+    pub const fn default_opt_level(self) -> u8 {
+        match self {
+            Self::Dev => 0,
+            Self::Release => 3,
+        }
+    }
+
+    pub const fn default_debug_info(self) -> bool {
+        matches!(self, Self::Dev)
+    }
+}
+
 /// Output format for diagnostics
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OutputFormat {
@@ -430,6 +465,9 @@ pub struct CompilerOptions {
     pub hot_path_threshold: f64,
 
     // Optimization Options
+    /// Explicit project profile, if the invocation selected one.
+    pub build_profile: Option<BuildProfile>,
+
     /// Optimization level (0-3)
     pub optimization_level: u8,
 
@@ -659,6 +697,7 @@ impl Default for CompilerOptions {
             closure_cache_root: None,
             profile_memory: false,
             hot_path_threshold: 5.0,
+            build_profile: None,
             optimization_level: 0,
             lto: false,
             lto_mode: None,

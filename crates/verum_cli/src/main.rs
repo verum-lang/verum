@@ -2854,6 +2854,7 @@ fn prepare_file_run(
         stdin_filepath: None,
         interp,
         aot,
+        release,
         observation,
         args,
         feature_overrides,
@@ -2886,6 +2887,7 @@ fn prepare_file_run(
         invocation,
         false,
         explicit,
+        release.then_some(verum_compiler::options::BuildProfile::Release),
         permission_flags,
         started_at,
     )?;
@@ -3366,7 +3368,8 @@ fn run_command(
                     return commands::file::build(
                         file_path.as_str(),
                         output,
-                        if release { 3 } else { 2 },
+                        (release || profile.is_some())
+                            .then(|| config::build_profile(profile.as_deref(), release)),
                         "auto",
                         30,
                         false,
@@ -3458,6 +3461,7 @@ fn run_command(
 
             let args_list: List<Text> = args.into_iter().map(|s| s.into()).collect();
             let tier_label = resolved.tier.as_str();
+            let profile = release.then_some(verum_compiler::options::BuildProfile::Release);
 
             verum_error::crash::set_command("run");
             verum_error::crash::set_tier(tier_label);
@@ -3485,6 +3489,7 @@ fn run_command(
                         "eval",
                         source,
                         args_list,
+                        profile,
                         &observation,
                         permission_flags.clone(),
                         report,
@@ -3501,6 +3506,7 @@ fn run_command(
                     args_list,
                     false,
                     tier_num,
+                    profile,
                     &observation,
                     permission_flags.clone(),
                     report,
@@ -3517,7 +3523,7 @@ fn run_command(
                 if let Some(path) = stdin_filepath {
                     let report = runtime_report.request(buf.as_bytes(), false)?;
                     return commands::file::run_stdin_at(
-                        path, buf, args_list, &observation, permission_flags, report,
+                        path, buf, args_list, profile, &observation, permission_flags, report,
                         stdin_mode.unwrap_or(verum_common::source_mode::SourceMode::Script),
                     );
                 }
@@ -3530,6 +3536,7 @@ fn run_command(
                         "stdin",
                         buf,
                         args_list,
+                        profile,
                         &observation,
                         permission_flags.clone(),
                         report,
@@ -3546,6 +3553,7 @@ fn run_command(
                     args_list,
                     false,
                     tier_num,
+                    profile,
                     &observation,
                     permission_flags.clone(),
                     report,

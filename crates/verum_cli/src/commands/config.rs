@@ -17,6 +17,14 @@ use crate::config::Manifest;
 use crate::error::CliError;
 use crate::ui;
 
+// No build profile is selected for config show. Report the default (dev)
+// value when the manifest and command line contain no explicit override.
+fn debug_info_mode(manifest: &Manifest) -> &str {
+    manifest.codegen.debug_info.as_deref().unwrap_or(
+        if manifest.profile.dev.debug { "line" } else { "none" },
+    )
+}
+
 /// Execute `verum config show`.
 ///
 /// * `json` — emit machine-readable JSON instead of the human-friendly
@@ -82,7 +90,7 @@ fn print_json(
                 "gpu_backend": features.codegen.gpu_backend.as_str(),
                 "monomorphization_cache": features.codegen.monomorphization_cache,
                 "proof_erasure": features.codegen.proof_erasure,
-                "debug_info": features.codegen.debug_info.as_str(),
+                "debug_info": debug_info_mode(manifest),
                 "tail_call_optimization": features.codegen.tail_call_optimization,
                 "vectorize": features.codegen.vectorize,
                 "inline_depth": features.codegen.inline_depth,
@@ -337,7 +345,7 @@ fn print_human(
     );
     kv_bool("vectorize", features.codegen.vectorize);
     kv_num("inline_depth", features.codegen.inline_depth as u64);
-    kv_str("debug_info", features.codegen.debug_info.as_str());
+    kv_str("debug_info", debug_info_mode(manifest));
     println!();
 
     section("meta");

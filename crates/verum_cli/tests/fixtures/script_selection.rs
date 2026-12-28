@@ -81,6 +81,7 @@ fn read(path: &Path, mode: Invocation) -> Result<FileRun, CliError> {
         mode,
         false,
         None,
+        None,
         &Default::default(),
         None,
     )
@@ -215,6 +216,7 @@ fn reject_retargeted_entry(root: &Path) {
             Invocation::Command,
             false,
             Some(selector),
+            None,
             &Default::default(),
             Some(std::time::Instant::now()),
         )
@@ -259,6 +261,7 @@ fn replay_selected_manifest(root: &Path) {
             Invocation::Command,
             false,
             Some(0),
+            None,
             &Default::default(),
             Some(std::time::Instant::now()),
         )

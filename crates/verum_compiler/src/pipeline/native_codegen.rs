@@ -185,11 +185,13 @@ impl<'s> CompilationPipeline<'s> {
         let input_path = &self.session.options().input;
         let project_root = self.get_project_root(input_path);
 
-        // Determine build profile (debug or release)
-        let profile = if self.session.options().optimization_level >= 2 {
-            "release"
-        } else {
-            "debug"
+        // Unnamed compiler invocations retain their conventional output paths.
+        // A named profile chooses the manifest section even at a custom level.
+        let options = self.session.options();
+        let (profile, directory) = match options.build_profile {
+            Some(profile) => (profile.name(), profile.directory()),
+            None if options.is_release() => ("release", "release"),
+            None => ("debug", "debug"),
         };
 
         // Diagnose a conflicting linker target before lowering or writing objects.
@@ -222,7 +224,7 @@ impl<'s> CompilationPipeline<'s> {
 
         // Create target directory structure
         let target_dir = project_root.join("target");
-        let profile_dir = target_dir.join(profile);
+        let profile_dir = target_dir.join(directory);
         let build_dir = target_dir.join("build");
 
         // Create directories if they don't exist
@@ -551,12 +553,13 @@ impl<'s> CompilationPipeline<'s> {
         let object_cache = {
             let lf = &self.session.options().language_features;
             let fingerprint = format!(
-                "module={module}|opt={opt}|dbg={dbg}|cov={cov}|panic={panic}|\
+                "module={module}|opt={opt}|assertions={assertions:?}|dbg={dbg}|cov={cov}|panic={panic}|\
                  tco={tco}|vect={vect}|inline={inline}|futures={fut}|nurseries={nur}|\
                  awt={awt}|tss={tss}|mono_cache={mc}|perm={perm:?}|triple={triple}|\
                  cpu={cpu}|features={features}|passes={passes}|orphan_sweep={osweep}|ext_rt={ext_rt}",
                 module = module_name,
                 opt = opt_level,
+                assertions = self.session.options().debug_assertions_override,
                 dbg = self.session.options().debug_info,
                 cov = self.session.options().coverage,
                 panic = lf.runtime.panic.as_str(),

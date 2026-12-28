@@ -68,19 +68,17 @@ impl ProjectCache {
         let path = identity.to_str()?;
         let source = std::fs::read_to_string(&identity).ok()?;
         let options = session.options();
-        let features = crate::feature_overrides::manifest_to_features(manifest).ok()?;
         let key = cache::key_for(
             source.as_bytes(),
             VERSION,
             &[
-                "project-run-v1",
+                "project-run-v2",
                 path,
                 input.to_str()?,
                 manifest_id.to_str()?,
                 blake3::hash(manifest_source.as_bytes()).to_hex().as_str(),
                 project.membership.to_hex().as_str(),
                 bake,
-                features.cache_digest().ok()?.to_hex().as_str(),
                 options
                     .language_features
                     .cache_digest()
@@ -90,6 +88,7 @@ impl ProjectCache {
                 options.verify_mode.as_str(),
                 &format!("{:?}", options.verify_strategy),
                 &options.optimization_level.to_string(),
+                &format!("{:?}", options.debug_assertions_override),
             ],
         )
         .ok()?;

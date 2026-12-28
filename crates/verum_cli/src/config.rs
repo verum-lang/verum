@@ -6,7 +6,8 @@
 use crate::error::{CliError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use verum_common::{List, Map, Text};
+use verum_common::{List, Map, Maybe, Text};
+use verum_compiler::options::{BuildProfile, CompilerOptions};
 
 // ========================================================================
 // MLIR Backend Configuration Types (formerly LLVM config)
@@ -756,9 +757,9 @@ pub struct CodegenConfig {
     #[serde(default = "default_true")]
     pub proof_erasure: bool,
 
-    /// Generate debug info: `none`, `line`, `full`.
-    #[serde(default = "default_debug_info")]
-    pub debug_info: Text,
+    /// Explicit override of the selected profile's debug flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug_info: Maybe<Text>,
 
     /// Enable tail-call optimization.
     #[serde(default = "default_true")]
@@ -781,7 +782,7 @@ impl Default for CodegenConfig {
             gpu_backend: default_gpu_backend(),
             monomorphization_cache: true,
             proof_erasure: true,
-            debug_info: default_debug_info(),
+            debug_info: None,
             tail_call_optimization: true,
             vectorize: true,
             inline_depth: default_inline_depth(),
@@ -794,9 +795,6 @@ fn default_tier() -> Text {
 }
 fn default_gpu_backend() -> Text {
     Text::from("auto")
-}
-fn default_debug_info() -> Text {
-    Text::from("line")
 }
 fn default_inline_depth() -> u32 {
     3
@@ -1338,16 +1336,34 @@ pub enum PanicStrategy {
     Abort,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProfileConfig {
-    #[serde(default)]
+    #[serde(deserialize_with = "Profile::read_dev")]
     pub dev: Profile,
-    #[serde(default)]
+    #[serde(deserialize_with = "Profile::read_release")]
     pub release: Profile,
-    #[serde(default)]
     pub test: Profile,
-    #[serde(default)]
     pub bench: Profile,
+}
+
+impl Default for ProfileConfig {
+    fn default() -> Self {
+        Self {
+            dev: Profile::default(),
+            release: Profile::release(),
+            test: Profile::default(),
+            bench: Profile::default(),
+        }
+    }
+}
+
+pub(crate) fn build_profile(name: Option<&str>, release: bool) -> BuildProfile {
+    if release || name == Some("release") {
+        BuildProfile::Release
+    } else {
+        BuildProfile::Dev
+    }
 }
 
 // Two-tier compilation modes
@@ -1557,8 +1573,8 @@ impl Default for Profile {
         Self {
             tier: CompilationTier::Interpreter,
             verification: VerificationLevel::Runtime,
-            opt_level: 0,
-            debug: true,
+            opt_level: BuildProfile::Dev.default_opt_level(),
+            debug: BuildProfile::Dev.default_debug_info(),
             debug_assertions: true,
             overflow_checks: true,
             lto: false,
@@ -1566,6 +1582,70 @@ impl Default for Profile {
             codegen_units: Some(256),
             cbgr_checks: CbgrCheckMode::All,
         }
+    }
+}
+
+// Resolve sparse tables against the same defaults used for absent tables
+// and newly generated manifests. Zero and false are both explicit choices.
+#[derive(Deserialize)]
+struct ProfileOverrides {
+    tier: Option<CompilationTier>,
+    verification: Option<VerificationLevel>,
+    opt_level: Option<u8>,
+    debug: Option<bool>,
+    debug_assertions: Option<bool>,
+    overflow_checks: Option<bool>,
+    lto: Option<bool>,
+    incremental: Option<bool>,
+    codegen_units: Option<usize>,
+    cbgr_checks: Option<CbgrCheckMode>,
+}
+
+impl Profile {
+    fn release() -> Self {
+        Self {
+            tier: CompilationTier::Aot,
+            verification: VerificationLevel::Runtime,
+            opt_level: BuildProfile::Release.default_opt_level(),
+            debug: BuildProfile::Release.default_debug_info(),
+            debug_assertions: false,
+            overflow_checks: false,
+            lto: true,
+            incremental: false,
+            codegen_units: Some(16),
+            cbgr_checks: CbgrCheckMode::Optimized,
+        }
+    }
+
+    fn read_dev<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        Self::default().read_overrides(input)
+    }
+
+    fn read_release<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        Self::release().read_overrides(input)
+    }
+
+    fn read_overrides<'de, D: serde::Deserializer<'de>>(
+        self,
+        input: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let fields = ProfileOverrides::deserialize(input)?;
+        let opt_level = fields.opt_level.unwrap_or(self.opt_level);
+        if opt_level > 3 {
+            return Err(serde::de::Error::custom("opt_level must be 0..3"));
+        }
+        Ok(Self {
+            tier: fields.tier.unwrap_or(self.tier),
+            verification: fields.verification.unwrap_or(self.verification),
+            opt_level,
+            debug: fields.debug.unwrap_or(self.debug),
+            debug_assertions: fields.debug_assertions.unwrap_or(opt_level == 0),
+            overflow_checks: fields.overflow_checks.unwrap_or(self.overflow_checks),
+            lto: fields.lto.unwrap_or(self.lto),
+            incremental: fields.incremental.unwrap_or(self.incremental),
+            codegen_units: fields.codegen_units.or(self.codegen_units),
+            cbgr_checks: fields.cbgr_checks.unwrap_or(self.cbgr_checks),
+        })
     }
 }
 
@@ -1738,12 +1818,20 @@ impl Manifest {
         }
     }
 
-    pub fn get_profile(&self, release: bool) -> &Profile {
-        if release {
-            &self.profile.release
-        } else {
-            &self.profile.dev
+    pub fn get_profile(&self, profile: BuildProfile) -> &Profile {
+        match profile {
+            BuildProfile::Dev => &self.profile.dev,
+            BuildProfile::Release => &self.profile.release,
         }
+    }
+
+    pub fn apply_profile(&self, profile: BuildProfile, options: &mut CompilerOptions) {
+        let settings = self.get_profile(profile);
+        options.build_profile = Some(profile);
+        options.optimization_level = settings.opt_level;
+        options.debug_info = settings.debug;
+        options.debug_assertions_override = (settings.debug_assertions != (settings.opt_level == 0))
+            .then_some(settings.debug_assertions);
     }
 
     pub fn all_dependencies(&self) -> List<(&Text, &Dependency)> {
@@ -2019,28 +2107,12 @@ pub fn create_default_manifest(
             };
             ProfileConfig {
                 dev: Profile {
-                    tier: CompilationTier::Interpreter,
                     verification: dev_verify,
-                    opt_level: 0,
-                    debug: true,
-                    debug_assertions: true,
-                    overflow_checks: true,
-                    lto: false,
-                    incremental: true,
-                    codegen_units: Some(256),
-                    cbgr_checks: CbgrCheckMode::All,
+                    ..Profile::default()
                 },
                 release: Profile {
-                    tier: CompilationTier::Aot,
                     verification: release_verify,
-                    opt_level: 3,
-                    debug: false,
-                    debug_assertions: false,
-                    overflow_checks: false,
-                    lto: true,
-                    incremental: false,
-                    codegen_units: Some(16),
-                    cbgr_checks: CbgrCheckMode::Optimized,
+                    ..Profile::release()
                 },
                 test: Profile {
                     verification: test_verify,

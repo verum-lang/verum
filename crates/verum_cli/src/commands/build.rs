@@ -23,6 +23,15 @@ use crate::config::{Manifest, ReferenceMode, VerificationLevel};
 use crate::error::{CliError, Result};
 use crate::ui;
 
+pub(super) fn optimization_label(options: &NewCompilerOptions) -> &'static str {
+    match (options.optimization_level, options.debug_info) {
+        (0, false) => "unoptimized",
+        (0, true) => "unoptimized + debuginfo",
+        (_, false) => "optimized",
+        (_, true) => "optimized + debuginfo",
+    }
+}
+
 /// Use one selection for single files, projects, cfg evaluation and emission.
 /// An explicit triple never inherits the host CPU or host feature set.
 pub(super) fn configure_target(
@@ -133,8 +142,8 @@ pub fn execute(
     }
 
     // Determine profile (dev/release)
-    let using_release = profile_name.as_ref().map(|s| s.as_str()) == Some("release") || release;
-    let profile = manifest.get_profile(using_release);
+    let selected = crate::config::build_profile(profile_name.as_deref(), release);
+    let profile = manifest.get_profile(selected);
 
     // Build respects [codegen].tier for the compilation mode.
     // "interpret" and "check" are valid for `verum run` / `verum check`;
@@ -253,15 +262,15 @@ Must be one of: none, runtime, static, fast, formal, proof, thorough, reliable, 
     options.input = manifest_dir.join("src");
     options.output = manifest_dir
         .join("target")
-        .join(if using_release { "release" } else { "debug" })
+        .join(selected.directory())
         .join(&manifest.cog.name);
     // Ensure output directory exists
     if let Some(parent) = options.output.parent() {
         std::fs::create_dir_all(parent).map_err(CliError::Io)?;
     }
-    options.optimization_level = profile.opt_level;
+    manifest.apply_profile(selected, &mut options);
     options.num_threads = jobs.unwrap_or_else(num_cpus::get);
-    options.incremental = profile.incremental && !using_release;
+    options.incremental = profile.incremental && selected == verum_compiler::options::BuildProfile::Dev;
     options.verbose = if timings { 2 } else { 0 };
 
     // Honour the user-supplied `--jobs N` (or the default
@@ -279,22 +288,6 @@ Must be one of: none, runtime, static, fast, formal, proof, thorough, reliable, 
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(options.num_threads)
         .build_global();
-
-    // Wire `Profile.debug_assertions` into `CompilerOptions.
-    // debug_assertions_override` so the manifest's
-    // `[profile.<name>].debug_assertions` reaches the cfg evaluator
-    // and gates `@cfg(debug_assertions)` accurately. Pre-fix this
-    // field was tracing-only — embedders writing
-    // `[profile.dev].debug_assertions = false` (turn the flag OFF
-    // despite opt-level=0) saw zero observable effect at the
-    // `@cfg(debug_assertions)` gate. Set the override only when
-    // the manifest value differs from the auto-derive
-    // (`optimization_level == 0`) so callers who don't explicitly
-    // configure the field get the unchanged auto-detect behaviour.
-    let auto_debug_assertions = options.optimization_level == 0;
-    if profile.debug_assertions != auto_debug_assertions {
-        options.debug_assertions_override = Some(profile.debug_assertions);
-    }
 
     // Surface still-inert Profile fields. The current build path
     // does not consume `tier` (CompilationTier selection beyond the
@@ -458,6 +451,7 @@ Must be one of: none, runtime, static, fast, formal, proof, thorough, reliable, 
     ui::status("Parsing", &format!("{}", manifest.cog.name.as_str()));
 
     let mut session = Session::new(options);
+    let opt_tag = optimization_label(session.options());
     let _sources = crate::registry::installed::register(&mut session, &manifest_dir, &manifest)?;
     let mut pipeline = CompilationPipeline::new(&mut session);
 
@@ -568,12 +562,7 @@ Must be one of: none, runtime, static, fast, formal, proof, thorough, reliable, 
     }
 
     // Cargo-style finish line
-    let profile_name = if using_release { "release" } else { "dev" };
-    let opt_tag = if using_release {
-        "optimized"
-    } else {
-        "unoptimized + debuginfo"
-    };
+    let profile_name = selected.name();
     ui::success(&format!(
         "{} [{}] target(s) in {}",
         profile_name,

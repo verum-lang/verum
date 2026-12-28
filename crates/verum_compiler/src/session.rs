@@ -882,9 +882,9 @@ impl Session {
             opts.verify_mode = crate::options::VerifyMode::Runtime;
         }
         // 2. [codegen].debug_info → CompilerOptions.debug_info boolean.
-        match opts.language_features.codegen.debug_info.as_str() {
-            "none" => opts.debug_info = false,
-            "line" | "full" => opts.debug_info = true,
+        match opts.language_features.codegen.debug_info.as_deref() {
+            Some("none") => opts.debug_info = false,
+            Some("line" | "full") => opts.debug_info = true,
             _ => {}
         }
         // 3. [runtime].panic → declared as "recorded for codegen"
