@@ -43,6 +43,8 @@ TESTS = {
     "check_exact_missing_extra": "gst_instance",
     "quick_iff_kept": "gst_instance",
     "quick_iff_forbidden": "gst_instance",
+    "quick_iff_agreement": "gst_instance",
+    "quick_iff_disagreement": "gst_instance",
 }
 SPECIALIZATIONS = {
     "strict_order_nat": "strict_order",
@@ -51,6 +53,8 @@ SPECIALIZATIONS = {
     "check_exact_missing_extra": "check_exact",
     "quick_iff_kept": "quick_iff",
     "quick_iff_forbidden": "quick_iff",
+    "quick_iff_agreement": "quick_iff",
+    "quick_iff_disagreement": "quick_iff",
 }
 CASES = ("original", "substitution")
 

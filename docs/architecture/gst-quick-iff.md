@@ -190,6 +190,42 @@ at the other policy. These applications encode a present singleton output
 and its view by one atom. They do not prove the general coordinate map,
 the option encoding, or a connection to the JSON decoder.
 
+## A shared view with different full outputs
+
+The [list projection](../../crates/verum_source_proof/tests/gst_instance/projection.rs)
+uses two inductions. The output list determines a lookup function on
+natural positions. The list of positions determines the ordered list of
+lookup results. Zero encodes a missing coordinate and `S n` encodes a
+present atom `n`. For instance, positions `[2,0,1,0]` on output `[0,7]`
+produce codes `[0,1,8,1]`. The controls reject replacing the missing
+coordinate with a present zero or permuting the answers.
+
+Take just IDs 1 and 2, retain both, observe `[1]` at position 0, switch
+field-only mode off and propose the full output `[1,1]`. In both cases
+each candidate projects to `[some 1]`, encoded as `[2]`.
+
+| ID 1 output | ID 2 output | Closed judgment |
+| --- | --- | --- |
+| `[1,1]` | `[1,2]` | `Valid → Void` |
+| `[1,1]` | `[1,1]` | `Valid` |
+
+The two applications of `quick_iff` use recursive list equality on views
+and, separately, on complete outputs. Transport along equality of views
+recovers equality of the first atoms at these positions. Transport in the
+other direction lifts an atom equality to the singleton view. These two
+maps justify using the same filter equations. The kernel checks each row
+and its view against explicit literals.
+
+The exported pair `quick_iff_disagreement` changes the first refutation's
+claim to a refutation of the second event. The pair `quick_iff_agreement`
+tries to use the proof of the second event for the first. Both
+substitutions must fail. The two-owner scope is deliberate. A trial with
+the additional filtered-out ID 0 in this list-valued model reached
+`resource_exhausted / normalization_limit` during substitution. That
+larger application has no verdict. The order and equality procedures
+remain general, while the filter equations here use a fixed position
+and a fixed family of outputs.
+
 ## Why a single required slot suffices
 
 The [reducer](../../scripts/gst/reduction/README.md) merges the two ID
@@ -438,15 +474,14 @@ changes the manifest digest and hence the nominal sum type.
 
 ## Remaining specialization work
 
-1. Extend the closed `check_exact` and `quick_iff` applications from the singleton model to
+1. Generalize the closed `check_exact` and `quick_iff` applications to
    candidates with arbitrary list outputs. The [order tests](../../crates/verum_source_proof/tests/gst_bounds.rs)
    isolate the successor and tail arguments. The general `quick_iff` root
    still quantifies over the local laws. Prove the recursive equations for
    the general filter and Boolean checks at the same event.
-2. Prove the correspondence of tag and payload to GST options. Apply
-   list equality to complete outputs and implement `project` by mapping
-   positions to optional coordinates. A missing coordinate must remain
-   distinct from every atom. Include absent observations and empty outputs.
+2. Prove that the option codes, recursive map and equality decisions
+   implement the GST definitions for arbitrary positions and outputs.
+   Include absent observations and empty outputs.
 3. Relate owner slots to candidate witnesses and retained IDs in both
    directions, using uniqueness and the complete union of keys. Prove
    preservation of all inputs by interning, retained-ID ordering, merging

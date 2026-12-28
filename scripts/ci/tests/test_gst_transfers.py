@@ -29,7 +29,8 @@ NAMES = ("exact_membership", "compose_descents", "no_common_source",
          "strict_order", "strict_asym", "strict_order_nat", "strict_asym_nat",
          "check_exact", "quick_iff", "anchor_iff", "segmented_iff", "partition_iff",
          "check_exact_kept", "check_exact_missing_extra",
-         "quick_iff_kept", "quick_iff_forbidden")
+         "quick_iff_kept", "quick_iff_forbidden",
+         "quick_iff_agreement", "quick_iff_disagreement")
 
 INSTANCES = {
     "strict_order_nat": "strict_order",
@@ -38,6 +39,8 @@ INSTANCES = {
     "check_exact_missing_extra": "check_exact",
     "quick_iff_kept": "quick_iff",
     "quick_iff_forbidden": "quick_iff",
+    "quick_iff_agreement": "quick_iff",
+    "quick_iff_disagreement": "quick_iff",
 }
 
 
@@ -177,7 +180,8 @@ class TransferTests(unittest.TestCase):
     def test_native_specializations_use_the_same_full_source_proof_and_type(self):
         for name, other in (("strict_order_nat", "strict_asym"), ("strict_asym_nat", "strict_order"),
                             ("check_exact_kept", "quick_iff"), ("check_exact_missing_extra", "exact_membership"),
-                            ("quick_iff_kept", "check_exact"), ("quick_iff_forbidden", "anchor_iff")):
+                            ("quick_iff_kept", "check_exact"), ("quick_iff_forbidden", "anchor_iff"),
+                            ("quick_iff_agreement", "strict_order"), ("quick_iff_disagreement", "exact_membership")):
             for edit in ("term", "domain", "profile", "app", "lambda"):
                 pairs = exports()
                 # Tamper identically in both halves. Comparing them only to

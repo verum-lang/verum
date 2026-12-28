@@ -1,10 +1,11 @@
-//! Closed applications of check_exact and quick_iff at a projected GST event.
-//! Each candidate is its Nat key, with a fixed singleton output. Projection
-//! [0] is represented by its atom. The observed atom is 1. The candidates
+//! Closed applications of check_exact and quick_iff to GST events.
+//! Each candidate is its Nat key. At the singleton event, projection [0]
+//! is represented by its atom. The observed atom is 1. The candidates
 //! [0,1,2] emit [0],[1],[1] respectively. A submitted [1,3] is increasing,
 //! omits 2 and invents 3. The same valid filter result [1,2] supports a
-//! decision with field_only off and forbids it with field_only on. This
-//! does not implement arbitrary projections or the external event parser.
+//! decision with field_only off and forbids it with field_only on. Another
+//! event observes only the first of two coordinates. These native applications
+//! leave the external event parser and correspondence with GST open.
 #[path = "gst_bounds/source.rs"]
 mod bounds;
 #[path = "gst_instance/decision.rs"]
@@ -23,6 +24,8 @@ mod lists;
 mod nat;
 #[path = "gst_instance/order.rs"]
 mod order;
+#[path = "gst_instance/projection.rs"]
+mod projection;
 #[path = "gst_support/relabel.rs"]
 mod relabel;
 #[path = "gst_quick/statement.rs"]
@@ -53,11 +56,10 @@ fn theorem(symbol: &str) -> Judgment {
 // p, membership, j, membership the first equality is j = p. For origin
 // the telescope is i, membership, q, membership and the equality is q = i.
 fn exact_at(ids: &[usize]) -> Term {
-    exact_with(ids, fits(v(1)))
+    exact_with(literal(&[0, 1, 2]), ids, fits(v(1)))
 }
 
-fn exact_with(ids: &[usize], compatibility_under_member: Term) -> Term {
-    let ps = literal(&[0, 1, 2]);
+fn exact_with(ps: Term, ids: &[usize], compatibility_under_member: Term) -> Term {
     let ids = literal(ids);
     let witness = |xs| {
         Term::sigma(
