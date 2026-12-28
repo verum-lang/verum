@@ -209,7 +209,7 @@ implement IntoResponse for WeftError {
 /// must implement `IntoResponse`; this one covers the common cases.
 public type ExtractRejection is
     | MissingParam(Text)
-    | InvalidParam { name: Text, value: Text, expected: Text }
+    | InvalidParam { public name: Text, public value: Text, public expected: Text }
     | MissingHeader(Text)
     | InvalidBody(Text)
     | PayloadTooLarge(Int)

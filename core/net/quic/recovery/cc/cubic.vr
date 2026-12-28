@@ -236,15 +236,18 @@ implement CongestionCtrl for Cubic {
             return;
         }
 
-        // Fast convergence (RFC 9438 §4.6): if W_max has decreased
-        // compared to previous W_max, reduce target more aggressively.
+        // Fast convergence (RFC 9438 §4.6): track W_max and W_last_max in MSS
+        // units to match `w_cubic_mss` / `w_est_mss`. When cwnd at loss is below
+        // the previous W_last_max, scale W_max down by CUBIC_FAST_CONV_FACTOR
+        // before recording the new W_last_max.
         let cur_cwnd_f = self.cwnd as Float;
-        self.w_last_max = if cur_cwnd_f < self.w_max {
-            cur_cwnd_f * CUBIC_FAST_CONV_FACTOR
+        let cur_cwnd_mss = cur_cwnd_f / (MAX_DATAGRAM_SIZE as Float);
+        if cur_cwnd_mss < self.w_last_max {
+            self.w_max = cur_cwnd_mss * CUBIC_FAST_CONV_FACTOR;
         } else {
-            cur_cwnd_f
-        };
-        self.w_max = cur_cwnd_f;
+            self.w_max = cur_cwnd_mss;
+        }
+        self.w_last_max = cur_cwnd_mss;
 
         // Multiplicative decrease.
         let new_cwnd_f = cur_cwnd_f * CUBIC_BETA;

@@ -189,7 +189,8 @@ implement TlsClient<Established> {
     /// — fragmentation is handled by `fragment.seal_many` at a
     /// higher layer.
     public fn write(&mut self, data: &[Byte]) -> Result<List<Byte>, TlsError> {
-        if data.len() > MAX_PLAINTEXT_SIZE {
+        // Reserve 1 byte for the inner ContentType trailer appended by AeadState.seal.
+        if data.len() > MAX_PLAINTEXT_SIZE - 1 {
             return Result.Err(TlsError.InternalError(Text.from("record too large, fragment first")));
         }
         match &mut self.outbound {
@@ -220,7 +221,12 @@ implement TlsClient<Established> {
                             ContentType.Handshake => {
                                 let now = Instant.now();
                                 match self.sm.on_post_handshake(bytes.as_slice(), now) {
-                                    Result.Ok(pho) => self.last_pho = Maybe.Some(pho),
+                                    Result.Ok(pho) => {
+                                        if let PostHandshakeOutcome.NewSession(ref sess) = pho {
+                                            self.session = Maybe.Some(sess.clone());
+                                        }
+                                        self.last_pho = Maybe.Some(pho);
+                                    },
                                     Result.Err(e) => return Result.Err(e),
                                 }
                                 Result.Ok((ct, bytes))

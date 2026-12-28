@@ -260,6 +260,12 @@ implement Router {
 /// equals `prefix` exactly; otherwise `Maybe.None`. Yields "/" for an exact
 /// match so sub-router root handlers can be registered as `/`.
 fn strip_prefix(path: &Text, prefix: &Text) -> Maybe<Text> {
+    if prefix == "/" {
+        if path.starts_with(&"/") {
+            return Maybe.Some(path.clone());
+        }
+        return Maybe.None;
+    }
     if path == prefix {
         return Maybe.Some("/");
     }

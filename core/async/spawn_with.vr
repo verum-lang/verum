@@ -128,6 +128,12 @@ implement CircuitBreaker {
 
     public fn configuration(&self) -> &CircuitBreakerConfig { &self.config }
 
+    /// Current state of the circuit breaker (`Closed`, `Open`, or `HalfOpen`).
+    public fn state(&self) -> CircuitState { self.state }
+
+    /// Number of consecutive failures recorded since the last reset/success.
+    public fn failure_count(&self) -> Int { self.failure_count }
+
     /// Create a circuit breaker with default settings.
     public fn with_defaults() -> CircuitBreaker {
         CircuitBreaker.new(CircuitBreakerConfig.default())

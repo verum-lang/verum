@@ -37,7 +37,7 @@ public type ConnectionEvent is
     | IncomingStream(QuicStream)
     | DatagramReceived(List<Byte>)
     | HandshakeCompleted
-    | PeerClosed { code: ApplicationErrorCode, reason: Text }
+    | PeerClosed { public code: ApplicationErrorCode, public reason: Text }
     | Closed;
 
 fn raw_event_to_connection_event(

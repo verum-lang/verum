@@ -311,13 +311,18 @@ fn split_ascii_byte(s: &Text, sep: Byte) -> List<Text> {
 }
 
 fn parse_phc(phc: &Text) -> Result<ParsedPhc, PasswordHashError> {
-    // Preserve empty segments. Exactly one leading '$' precedes five fields.
+    // Preserve empty segments. Check backend ID before segment count so valid
+    // hashes from other PHC backends (e.g. $pbkdf2-sha256$... with 5 segments)
+    // report UnsupportedBackend rather than MalformedHash.
     let parts = split_ascii_byte(phc, b'$');
-    if parts.len() != 6 || !parts[0].is_empty() || parts[1].is_empty() {
+    if parts.len() < 2 || !parts[0].is_empty() || parts[1].is_empty() {
         return Result.Err(PasswordHashError.MalformedHash);
     }
     if parts[1].as_str() != "argon2id" {
         return Result.Err(PasswordHashError.UnsupportedBackend(parts[1].clone()));
+    }
+    if parts.len() != 6 {
+        return Result.Err(PasswordHashError.MalformedHash);
     }
     if parts[2] != f"v={ARGON2_VERSION}" {
         return Result.Err(PasswordHashError.MalformedHash);

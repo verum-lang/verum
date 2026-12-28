@@ -197,7 +197,7 @@ public type NetworkEvent is
     | PacketLoss                    // drop this send or receive
     | Reorder                        // swap with next pending op
     | LatencySpike(Duration)         // one-off long delay
-    | PeerPartition { until_ms: Int } // fully partition from the peer
+    | PeerPartition { public until_ms: Int } // fully partition from the peer
     | PeerReset;                     // force RST from peer
 
 public type SimNetworkConfig is {
@@ -368,6 +368,10 @@ implement SimConfig {
             network: SimNetworkConfig.chaos(),
         }
     }
+
+    public fn clock(&self) -> TestClock { self.clock.clone() }
+    public fn rng(&self) -> SeededRng { self.rng.clone() }
+    public fn network(&self) -> SimNetworkConfig { self.network.clone() }
 }
 
 /// Invariant checker — property tests register invariants here; the

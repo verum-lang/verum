@@ -279,6 +279,10 @@ public fn sign_compact(
     payload_json: &Text,
     key:          &JwtKey,
 ) -> Result<Text, JwtError> {
+    // Unsecured "alg":"none" (CVE-2015-2951 / RFC 8725) is rejected unconditionally.
+    if header.alg is JwtAlgorithm.None {
+        return Result.Err(JwtError.AlgNone);
+    }
     // Validate key matches algorithm before anything else.
     check_key_matches_algo(&header.alg, key)?;
 
@@ -533,12 +537,21 @@ fn parse_header(bytes: &[Byte]) -> Result<JwtHeader, JwtError> {
     };
     // "none" is a permanent, unrecoverable no.
     let alg = match alg_text.as_str() {
-        "none" => return Result.Err(JwtError.AlgNone),
+        "none"  => return Result.Err(JwtError.AlgNone),
         "HS256" => JwtAlgorithm.HS256,
         "HS384" => JwtAlgorithm.HS384,
         "HS512" => JwtAlgorithm.HS512,
         "EdDSA" => JwtAlgorithm.EdDSA,
-        _        => return Result.Err(JwtError.AlgorithmMismatch),
+        "RS256" => JwtAlgorithm.RS256,
+        "RS384" => JwtAlgorithm.RS384,
+        "RS512" => JwtAlgorithm.RS512,
+        "PS256" => JwtAlgorithm.PS256,
+        "PS384" => JwtAlgorithm.PS384,
+        "PS512" => JwtAlgorithm.PS512,
+        "ES256" => JwtAlgorithm.ES256,
+        "ES384" => JwtAlgorithm.ES384,
+        "ES512" => JwtAlgorithm.ES512,
+        _       => return Result.Err(JwtError.AlgorithmMismatch),
     };
     let typ = match obj.get("typ") {
         Maybe.Some(JsonValue.JsonString(s)) => s,

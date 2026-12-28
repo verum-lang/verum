@@ -128,6 +128,15 @@ implement X509Bundle {
     public fn cas(&self) -> &List<Certificate> { &self.cas }
 }
 
+implement Clone for X509Bundle {
+    fn clone(@noescape &self) -> X509Bundle {
+        X509Bundle {
+            trust_domain: self.trust_domain.clone(),
+            cas:          self.cas.clone(),
+        }
+    }
+}
+
 /// JWT trust bundle — the set of JWKs authorised to sign peer JWT-SVIDs
 /// for a given trust domain. Serialised in JWKS (RFC 7517) form.
 public type JwtBundle is {
@@ -142,6 +151,15 @@ implement JwtBundle {
 
     public fn trust_domain(&self) -> &Text { &self.trust_domain }
     public fn jwks(&self) -> &Text { &self.jwks }
+}
+
+implement Clone for JwtBundle {
+    fn clone(@noescape &self) -> JwtBundle {
+        JwtBundle {
+            trust_domain: self.trust_domain.clone(),
+            jwks:         self.jwks.clone(),
+        }
+    }
 }
 
 // =============================================================================
@@ -170,7 +188,7 @@ implement X509BundleSet {
     public fn get(&self, trust_domain: &Text) -> Maybe<&X509Bundle> {
         let mut i = 0;
         while i < self.bundles.len() {
-            if self.bundles[i].trust_domain() == *trust_domain {
+            if self.bundles[i].trust_domain() == trust_domain {
                 return Maybe.Some(&self.bundles[i]);
             }
             i = i + 1;
@@ -203,7 +221,7 @@ implement JwtBundleSet {
     public fn get(&self, trust_domain: &Text) -> Maybe<&JwtBundle> {
         let mut i = 0;
         while i < self.bundles.len() {
-            if self.bundles[i].trust_domain() == *trust_domain {
+            if self.bundles[i].trust_domain() == trust_domain {
                 return Maybe.Some(&self.bundles[i]);
             }
             i = i + 1;

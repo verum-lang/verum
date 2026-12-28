@@ -49,6 +49,7 @@ public module ticket_issuer;
 public module resume_verify;
 public module zero_rtt_antireplay;
 public module sni_resolver;
+public module grease;
 
 // Re-exports — codec
 public mount .codec.{Tls13HandshakeReader, CodecError};

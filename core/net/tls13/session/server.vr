@@ -111,7 +111,8 @@ public type ServerProgress is
 
 implement TlsServer<Established> {
     public fn write(&mut self, data: &[Byte]) -> Result<List<Byte>, TlsError> {
-        if data.len() > MAX_PLAINTEXT_SIZE {
+        // Reserve 1 byte for the inner ContentType trailer appended by AeadState.seal.
+        if data.len() > MAX_PLAINTEXT_SIZE - 1 {
             return Result.Err(TlsError.InternalError(Text.from("record too large")));
         }
         match &mut self.outbound {

@@ -60,6 +60,16 @@ implement ClientOptions {
         self
     }
 
+    public fn with_trust(mut self, trust: TrustStore) -> ClientOptions {
+        self.trust = trust;
+        self
+    }
+
+    public fn with_verify_hostname(mut self, verify: Bool) -> ClientOptions {
+        self.verify_hostname = verify;
+        self
+    }
+
     public fn with_system_trust() -> ClientOptions {
         let mut opts = ClientOptions.default();
         match TrustStore.system() {

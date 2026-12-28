@@ -55,10 +55,13 @@ public fn seal_all(
 ) -> Result<List<Byte>, Tls13RecordError> {
     let mut out: List<Byte> = [];
     let total = data.len();
+    // Reserve 1 byte for the inner ContentType trailer appended by AeadState.seal
+    // so inner plaintext length stays within RFC 8446 §5.2's MAX_PLAINTEXT_SIZE (2^14).
+    let max_payload = MAX_PLAINTEXT_SIZE - 1;
     let mut off: Int = 0;
     while off < total {
         let remaining = total - off;
-        let take = if remaining > MAX_PLAINTEXT_SIZE { MAX_PLAINTEXT_SIZE } else { remaining };
+        let take = if remaining > max_payload { max_payload } else { remaining };
         // Slice into fresh List for the seal call (AeadState.seal
         // takes `&[Byte]`, so a live slice is sufficient — but we
         // materialise for safety given `data` is a borrowed slice).

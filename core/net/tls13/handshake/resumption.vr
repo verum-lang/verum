@@ -101,6 +101,21 @@ public type ClientSession is {
     ticket_nonce:        List<Byte>,
 }
 
+implement Clone for ClientSession {
+    fn clone(@noescape &self) -> ClientSession {
+        ClientSession {
+            ticket:              self.ticket.clone(),
+            ticket_age_add:      self.ticket_age_add,
+            ticket_lifetime_sec: self.ticket_lifetime_sec,
+            cipher_suite:        self.cipher_suite,
+            resumption_secret:   self.resumption_secret.clone(),
+            max_early_data_size: self.max_early_data_size,
+            created_at:          self.created_at.clone(),
+            ticket_nonce:        self.ticket_nonce.clone(),
+        }
+    }
+}
+
 implement ClientSession {
     /// Maximum early-data bytes advertised by this ticket. Zero disables early data.
     pub(in core.net) fn early_data_limit(&self) -> UInt32 { self.max_early_data_size }

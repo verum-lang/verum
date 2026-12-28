@@ -163,7 +163,8 @@ where H.Error: From<WeftError> {
         let rtt_min = s.min_rtt_us.load(MemoryOrdering.Acquire);
         if rtt_min > 0 && elapsed_us > 0 {
             let cur_limit = s.limit.load(MemoryOrdering.Acquire);
-            let no_load = (in_flight * rtt_min) / elapsed_us;
+            // `in_flight` came from `fetch_add(1)` before this request, so include this request.
+            let no_load = ((in_flight + 1) * rtt_min) / elapsed_us;
             let diff = cur_limit - no_load;
             let alpha = log2_floor(cur_limit);
             let beta  = alpha + alpha / 2;

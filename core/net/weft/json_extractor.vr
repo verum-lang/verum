@@ -43,6 +43,7 @@ module core.net.weft.json_extractor;
 mount core.collections.list.{List};
 mount core.collections.map.{Map};
 mount core.encoding.json.{JsonValue, JsonError, parse};
+mount core.net.weft.error.{IntoResponse};
 mount core.net.http.{Response, StatusCode};
 mount core.net.weft.handler.{WeftRequest, FromRequest};
 mount core.net.weft.error.{WeftError};
@@ -125,10 +126,15 @@ implement PartialEq for JsonExtractError {
 
 implement Eq for JsonExtractError {}
 
+implement IntoResponse for JsonExtractError {
+    fn into_response(self) -> Response {
+        self.build_response()
+    }
+}
+
 implement JsonExtractError {
-    /// Map every variant to a (status, body) pair for the error path.
-    public fn into_response(self) -> Response {
-        let (status_code, message) = match &self {
+    fn build_response(&self) -> Response {
+        let (status_code, message) = match self {
             JsonExtractError.MissingContentType =>
                 (415, f"missing content-type header"),
             JsonExtractError.WrongContentType { actual } =>
@@ -147,6 +153,11 @@ implement JsonExtractError {
         Response.new(StatusCode.new(status_code))
             .header("content-type", "text/plain; charset=utf-8")
             .body(message.into_bytes())
+    }
+
+    /// Map every variant to a (status, body) pair for the error path.
+    public fn into_response(self) -> Response {
+        self.build_response()
     }
 }
 

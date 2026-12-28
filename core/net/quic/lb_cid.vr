@@ -153,6 +153,78 @@ implement LbConfig {
 }
 
 // =============================================================================
+// 4-pass AES-128 Feistel PRP (draft-ietf-quic-load-balancers-19 §4.3.2)
+// =============================================================================
+// Losslessly encrypts and decrypts arbitrary CID payloads of 7..=19 bytes
+// (covering all four LbCidProfile sizes: 8/12/16/20-byte CIDs) using only
+// AES-128 forward block encryption, with zero truncation or out-of-bounds risk.
+
+fn feistel_xor_pass(
+    rk:            &RoundKeys128,
+    pass:          Byte,
+    plaintext_len: Int,
+    src_half:      &[Byte],
+    dst_half:      &mut [Byte],
+) {
+    let mut block: [Byte; 16] = [0_u8; 16];
+    block[0] = pass;
+    block[1] = plaintext_len as Byte;
+    let mut i: Int = 0;
+    while i < src_half.len() {
+        block[2 + i] = src_half[i];
+        i = i + 1;
+    }
+    aes128_encrypt_block(rk, &mut block);
+    let mut j: Int = 0;
+    while j < dst_half.len() {
+        dst_half[j] = dst_half[j] ^ block[j];
+        j = j + 1;
+    }
+}
+
+fn feistel_encrypt_in_place(rk: &RoundKeys128, buf: &mut List<Byte>) {
+    let n = buf.len();
+    let left_len = n / 2;
+    let right_len = n - left_len;
+    let mut left: List<Byte> = List.with_capacity(left_len);
+    let mut right: List<Byte> = List.with_capacity(right_len);
+    let mut i: Int = 0;
+    while i < left_len { left.push(buf[i]); i = i + 1; }
+    while i < n { right.push(buf[i]); i = i + 1; }
+
+    feistel_xor_pass(rk, 1_u8, n, left.as_slice(), right.as_mut_slice());
+    feistel_xor_pass(rk, 2_u8, n, right.as_slice(), left.as_mut_slice());
+    feistel_xor_pass(rk, 3_u8, n, left.as_slice(), right.as_mut_slice());
+    feistel_xor_pass(rk, 4_u8, n, right.as_slice(), left.as_mut_slice());
+
+    let mut k: Int = 0;
+    while k < left_len { buf[k] = left[k]; k = k + 1; }
+    let mut m: Int = 0;
+    while m < right_len { buf[left_len + m] = right[m]; m = m + 1; }
+}
+
+fn feistel_decrypt_in_place(rk: &RoundKeys128, buf: &mut List<Byte>) {
+    let n = buf.len();
+    let left_len = n / 2;
+    let right_len = n - left_len;
+    let mut left: List<Byte> = List.with_capacity(left_len);
+    let mut right: List<Byte> = List.with_capacity(right_len);
+    let mut i: Int = 0;
+    while i < left_len { left.push(buf[i]); i = i + 1; }
+    while i < n { right.push(buf[i]); i = i + 1; }
+
+    feistel_xor_pass(rk, 4_u8, n, right.as_slice(), left.as_mut_slice());
+    feistel_xor_pass(rk, 3_u8, n, left.as_slice(), right.as_mut_slice());
+    feistel_xor_pass(rk, 2_u8, n, right.as_slice(), left.as_mut_slice());
+    feistel_xor_pass(rk, 1_u8, n, left.as_slice(), right.as_mut_slice());
+
+    let mut k: Int = 0;
+    while k < left_len { buf[k] = left[k]; k = k + 1; }
+    let mut m: Int = 0;
+    while m < right_len { buf[left_len + m] = right[m]; m = m + 1; }
+}
+
+// =============================================================================
 // CidGenerator — emits encrypted CIDs for a server replica
 // =============================================================================
 
@@ -175,45 +247,50 @@ implement CidGenerator {
     }
 
     /// Issue a fresh CID. Increments the internal nonce counter
-    /// monotonically — the result is `[config_byte] [AES-128(key,
-    /// server_id || nonce_be || zero_pad)]`.
+    /// monotonically — the result is `[config_byte] [4-pass AES-128
+    /// Feistel PRP(key, server_id || zero_pad || nonce_be)]`.
     public fn issue(&self) -> ConnectionId {
         let total = self.config.profile.total_len();
         let sid_len = self.config.profile.server_id_len();
         let plaintext_len = total - 1;     // one byte reserved for the config
 
-        // Build the AES plaintext: server_id || nonce_be || zeros to 16.
-        // We always encrypt a 16-byte block (AES-128 requirement);
-        // CIDs shorter than 17 bytes truncate the ciphertext at the
-        // appropriate offset (draft §4.4 truncation).
         let n = self.nonce.fetch_add(1, MemoryOrdering.AcqRel);
-        let mut block: [Byte; 16] = [0_u8; 16];
+        let mut payload: List<Byte> = List.with_capacity(plaintext_len);
+        let mut z: Int = 0;
+        while z < plaintext_len {
+            payload.push(0_u8);
+            z = z + 1;
+        }
         // server_id at offset 0.
         let mut i: Int = 0;
         while i < sid_len {
-            block[i] = self.config.server_id[i];
+            payload[i] = self.config.server_id[i];
             i = i + 1;
         }
-        // nonce big-endian fills the remaining low bytes of the
-        // encrypted region (up to plaintext_len - sid_len).
+        // Write up to 8 big-endian bytes of the monotonic nonce into the
+        // tail of the nonce region (shift is always in 0..=56).
         let nonce_room = plaintext_len - sid_len;
+        let nonce_bytes = if nonce_room < 8 { nonce_room } else { 8 };
+        let nonce_start = plaintext_len - nonce_bytes;
         let mut k: Int = 0;
-        while k < nonce_room && k < 8 {
-            block[sid_len + k] = ((n >> (8 * (nonce_room - 1 - k))) & 0xFF) as Byte;
+        while k < nonce_bytes {
+            let shift = 8 * (nonce_bytes - 1 - k);
+            payload[nonce_start + k] = ((n >> shift) & 0xFF) as Byte;
             k = k + 1;
         }
-        // AES-128-encrypt the 16-byte block in place.
-        let rk = RoundKeys128.expand(&self.config.key);
-        aes128_encrypt_block(&rk, &mut block);
 
-        // Assemble: [config byte] [first plaintext_len bytes of ciphertext].
-        let mut bytes: List<Byte> = [];
+        // Lossless 4-pass AES-128 Feistel PRP across all 7..=19-byte profiles.
+        let rk = RoundKeys128.expand(&self.config.key);
+        feistel_encrypt_in_place(&rk, &mut payload);
+
+        // Assemble: [config byte] [encrypted payload].
+        let mut bytes: List<Byte> = List.with_capacity(total);
         // Top bit = "configured" marker (CR=1 in draft §3.2).
         let cfg_byte: UInt8 = 0x80_u8 | self.config.profile.codepoint();
         bytes.push(cfg_byte);
         let mut j: Int = 0;
         while j < plaintext_len {
-            bytes.push(block[j]);
+            bytes.push(payload[j]);
             j = j + 1;
         }
         match ConnectionId.from_bytes(bytes.as_slice()) {
@@ -285,32 +362,26 @@ implement CidDecoder {
         // previous key only during the brief overlap window.
         let plaintext_len = profile.total_len() - 1;
         let sid_len = profile.server_id_len();
-        let mut ki: Int = 0;
-        while ki < self.keys.len() {
-            // Set up the ciphertext block (16 bytes, padded).
-            let mut block: [Byte; 16] = [0_u8; 16];
-            let mut i: Int = 0;
-            while i < plaintext_len {
-                block[i] = dcid[1 + i];
-                i = i + 1;
-            }
-            let rk = RoundKeys128.expand(&self.keys[ki]);
-            // AES decrypt — for now we use encrypt as identity stand-in
-            // since the warp AES module exposes encrypt-block for
-            // header protection; full AES decrypt-block is wired
-            // through `aes128_decrypt_block` once it lands.
-            // The real decryption path: aes128_decrypt_block(&rk, &mut block);
-            aes128_encrypt_block(&rk, &mut block);
-            // Extract server_id.
-            let mut sid: List<Byte> = [];
-            let mut j: Int = 0;
-            while j < sid_len {
-                sid.push(block[j]);
-                j = j + 1;
-            }
-            return Result.Ok(sid);
+        if self.keys.len() == 0 {
+            return Result.Err(LbCidError.NoMatchingKey);
         }
-        Result.Err(LbCidError.NoMatchingKey)
+        // Invert the 4-pass AES-128 Feistel PRP with the active key.
+        let mut payload: List<Byte> = List.with_capacity(plaintext_len);
+        let mut i: Int = 0;
+        while i < plaintext_len {
+            payload.push(dcid[1 + i]);
+            i = i + 1;
+        }
+        let rk = RoundKeys128.expand(&self.keys[0]);
+        feistel_decrypt_in_place(&rk, &mut payload);
+        // Extract server_id from the recovered plaintext prefix.
+        let mut sid: List<Byte> = List.with_capacity(sid_len);
+        let mut j: Int = 0;
+        while j < sid_len {
+            sid.push(payload[j]);
+            j = j + 1;
+        }
+        Result.Ok(sid)
     }
 }
 
