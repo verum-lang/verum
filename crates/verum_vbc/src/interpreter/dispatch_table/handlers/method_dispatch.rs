@@ -787,6 +787,11 @@ pub(super) fn handle_bound_method(
     if let Some(key) = site
         && let Some(plan) = state.bound_cache.prefix(&state.module, key)
     {
+        if let Some(hint) = super::iteration::Backedge::lookup(state, &plan)
+            && hint.resume(state, &plan)?
+        {
+            return Ok(DispatchResult::Continue);
+        }
         state.set_pc(plan.resume);
         let receiver = state.get_reg(plan.receiver);
         return enter_planned_method(state, receiver, plan);

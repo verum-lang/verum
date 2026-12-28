@@ -15,6 +15,7 @@ use crate::{
 use verum_common::{List, Maybe};
 
 mod cycle;
+pub(super) use cycle::Backedge;
 pub(in super::super) use cycle::run_selected;
 
 const TAIL: usize = 6;
@@ -85,6 +86,9 @@ struct ReturnWrites {
 }
 
 struct Plan {
+    // Scheduling hint only. The checked call and projection are relinked
+    // from the active image at every entry, including this first turn.
+    backedge: Maybe<cycle::Backedge>,
     owner: Reg,
     fields: [u32; 2],
     first: [Reg; 3],
@@ -165,6 +169,8 @@ pub(in crate::interpreter) struct Cache {
 }
 
 impl Cache {
+    const SLOTS: usize = 64;
+
     // From selection to publication there is no call, image swap or
     // reentry. The checked scalar store can only mutate the receiver.
     #[inline]
@@ -184,11 +190,10 @@ impl Cache {
     }
 
     fn find(&mut self, id: FunctionId, code: &[u8], slots: u16) -> Maybe<(usize, Reg)> {
-        const N: usize = 64;
         if self.slots.is_empty() {
-            self.slots.resize_with(N, || None);
+            self.slots.resize_with(Self::SLOTS, || None);
         }
-        let index = id.0 as usize % N;
+        let index = id.0 as usize % Self::SLOTS;
         let slot = &mut self.slots[index];
         let (key, plan) = slot.get_or_insert_with(|| (id, prepare(code, slots).map(Box::new)));
         if *key == id {
@@ -271,6 +276,7 @@ fn prepare(code: &[u8], slots: u16) -> Maybe<Plan> {
         return None;
     }
     let mut result = Plan {
+        backedge: None,
         owner,
         fields: [left, right],
         first: [x, y, flag],
@@ -494,6 +500,20 @@ fn select(state: &mut InterpreterState, id: FunctionId) -> Maybe<(usize, Reg)> {
     prepare_entry(state, id)
 }
 
+#[inline]
+fn eligible(state: &InterpreterState, id: FunctionId) -> bool {
+    !state.config.count_instructions
+        && !state.config.trace_enabled
+        && state.config.typed_copy_limits.max_work != 0
+        && !state.task_may_suspend
+        && !state.turn_yielded
+        && !state.transient.observes_branch()
+        // verified_entry also excludes all recording modes where Mov,
+        // LoadI, or CloneTyped would update differentiable slot bindings.
+        && state.hessian_input.is_none()
+        && transient::verified_entry(state, id)
+}
+
 #[inline(never)]
 fn prepare_entry(state: &mut InterpreterState, id: FunctionId) -> Maybe<(usize, Reg)> {
     let count = state.global_instruction_count;
@@ -502,16 +522,7 @@ fn prepare_entry(state: &mut InterpreterState, id: FunctionId) -> Maybe<(usize, 
     if count & POLL_MASK > POLL_MASK - EXTRA
         || (state.config.max_instructions != 0
             && state.config.max_instructions.saturating_sub(count) < EXTRA)
-        || state.config.count_instructions
-        || state.config.trace_enabled
-        || state.config.typed_copy_limits.max_work == 0
-        || state.task_may_suspend
-        || state.turn_yielded
-        || state.transient.observes_branch()
-        // verified_entry also excludes all recording modes where Mov,
-        // LoadI, or CloneTyped would update differentiable slot bindings.
-        || state.hessian_input.is_some()
-        || !transient::verified_entry(state, id)
+        || !eligible(state, id)
     {
         return None;
     }

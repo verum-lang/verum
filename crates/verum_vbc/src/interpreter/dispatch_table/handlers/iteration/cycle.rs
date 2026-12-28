@@ -9,6 +9,7 @@ use super::{
 use crate::interpreter::{
     bound_cache::prefix::{Plan, Site},
     dispatch_table::validate_frame_parameter_convention,
+    env_flags::{self, Flag},
 };
 
 mod batch;
@@ -19,6 +20,70 @@ mod tests;
 struct Edge {
     header: u32,
     call: Plan,
+}
+
+/// Last successful schedule per producer. This is a bounded prediction,
+/// never evidence that the current receiver, ABI or return is admissible.
+#[derive(Clone, Copy)]
+pub(in super::super) struct Backedge {
+    caller: FunctionId,
+    header: u32,
+    cost: u16,
+}
+
+impl Backedge {
+    /// Only after an exact cached Bind* match. The prefix handler has
+    /// consumed two opcode bytes and paid one logical instruction.
+    #[inline]
+    pub(in super::super) fn lookup(state: &InterpreterState, call: &Plan) -> Maybe<Self> {
+        let slot = call.target.0 as usize % super::Cache::SLOTS;
+        let (key, plan) = state.transient.iterations.slots.get(slot)?.as_ref()?;
+        if *key != call.target {
+            return None;
+        }
+        let hint = plan.as_ref()?.backedge?;
+        let frame = state.call_stack.current()?;
+        (frame.function == hint.caller && frame.pc.checked_sub(2) == Some(hint.header))
+            .then_some(hint)
+    }
+
+    /// A miss has no effect. The original handler enters the resolved
+    /// method directly, with its existing Bind charge and no redispatch.
+    #[inline(never)]
+    pub(in super::super) fn resume(
+        self,
+        state: &mut InterpreterState,
+        call: &Plan,
+    ) -> InterpreterResult<bool> {
+        let cost = u64::from(self.cost);
+        let width = cost.max(2 + super::EXTRA);
+        let left = remaining(state) + 1;
+        if left < width
+            || !super::eligible(state, self.caller)
+            || env_flags::dispatch_trace_mask() != 0
+            || env_flags::is_set(Flag::TrapSelfref)
+            || env_flags::is_set(Flag::TraceMatchtag)
+            || env_flags::is_set(Flag::TraceGvd)
+        {
+            return Ok(false);
+        }
+        let slot = call.target.0 as usize % super::Cache::SLOTS;
+        let edge = Edge {
+            header: self.header,
+            call: call.clone(),
+        };
+        Ok(batch::run(state, &edge, slot, left / width, cost, true)?.is_some())
+    }
+}
+
+#[inline]
+fn remaining(state: &InterpreterState) -> u64 {
+    let now = state.global_instruction_count;
+    let left = POLL_MASK - (now & POLL_MASK);
+    match state.config.max_instructions {
+        0 => left,
+        limit => left.min(limit.saturating_sub(now)),
+    }
 }
 
 impl Edge {
@@ -95,10 +160,7 @@ fn run_cycle(
     // the entire producer prefix, even if the first turn took a short arm.
     let now = state.global_instruction_count;
     let cost = now - before + 2;
-    let mut left = POLL_MASK - (now & POLL_MASK);
-    if state.config.max_instructions != 0 {
-        left = left.min(state.config.max_instructions.saturating_sub(now));
-    }
+    let mut left = remaining(state);
     let width = cost.max(2 + super::EXTRA);
     if left < width {
         return Ok(Some(step));
@@ -106,8 +168,8 @@ fn run_cycle(
     let Some(edge) = Edge::link(state, id, resume) else {
         return Ok(Some(step));
     };
-    if let Some(done) = batch::run(state, &edge, slot, left / width, cost)? {
-        return Ok(Some(done));
+    if let Some((site, opcode)) = batch::run(state, &edge, slot, left / width, cost, false)? {
+        return Ok(Some((site, opcode, Ok(DispatchResult::Continue))));
     }
 
     // Only the selected producer and its successfully folded consumer can

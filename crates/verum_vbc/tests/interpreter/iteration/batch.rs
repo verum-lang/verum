@@ -34,10 +34,9 @@ fn private_turns_match_physical_inactive_slots_and_cbgr_lifetimes() {
         let vacancy = s.registers.get(base, Reg(2));
         assert!(vacancy.is_regular_ptr());
         if private {
-            let (_, _, result) = batch::run(s, &edge, slot, 3, ROUND)
+            batch::run(s, &edge, slot, 3, ROUND, false)
                 .unwrap()
                 .expect("private turns");
-            result.unwrap();
         } else {
             for turn in 2..=4 {
                 s.config.max_instructions = turn * ROUND;
@@ -98,11 +97,10 @@ fn protected_vacancy_materializes_at_uncharged_constructor_after_one_store() {
     let address = vacancy.as_ptr::<u8>().addr();
     assert!(s.cbgr_mutable_ptrs.insert(address));
     let before = s.heap.stats().total_allocs;
-    let (_, opcode, result) = batch::run(s, &edge, slot, 3, ROUND)
+    let (_, opcode) = batch::run(s, &edge, slot, 3, ROUND, false)
         .unwrap()
         .expect("resume producer");
     assert!(s.cbgr_mutable_ptrs.remove(&address));
-    result.unwrap();
     assert_eq!(opcode, Opcode::SetF);
     #[cfg(feature = "heap_census")]
     {
@@ -140,7 +138,11 @@ fn a_value_receiver_or_rebound_borrow_cannot_reuse_the_previous_grant() {
             s.get_reg(Reg(0)).bits(),
             s.heap.stats().total_allocs,
         );
-        assert!(batch::run(s, &edge, slot, 3, ROUND).unwrap().is_none());
+        assert!(
+            batch::run(s, &edge, slot, 3, ROUND, false)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             before,
             (
@@ -168,6 +170,113 @@ fn ordinary_entry_counts_private_turns_but_not_the_first_real_call() {
     assert_eq!(census.materialized_method_frames, 0);
 }
 
+const WARM: u64 = 4 * ROUND;
+
+fn warm(s: &mut InterpreterState) -> u32 {
+    s.config.max_instructions = WARM;
+    enter_cycle(s);
+    assert_eq!((s.global_instruction_count, s.pc()), (WARM, 0));
+    assert_eq!(s.call_stack.depth(), 1);
+    let key = Site::header(s, false).unwrap();
+    s.bound_cache.prefix(&s.module, key).unwrap().resume
+}
+
+fn charge_bind(s: &mut InterpreterState) {
+    use super::super::extended;
+    s.global_instruction_count += 1;
+    s.set_pc(1);
+    assert!(matches!(
+        extended::handle_extended(s),
+        Ok(super::DispatchResult::Continue)
+    ));
+}
+
+#[test]
+fn warm_bind_counts_the_paid_instruction_once_and_skips_the_first_frame() {
+    for turns in 1..=5 {
+        let mut vm = fixture(98, Loop::Borrowed);
+        let s = &mut vm.state;
+        warm(s);
+        s.config.max_instructions = WARM + turns * ROUND;
+        charge_bind(s);
+        assert_eq!(s.global_instruction_count, s.config.max_instructions);
+        assert_eq!((s.call_stack.depth(), s.pc()), (1, 0));
+        let record = super::super::memory_collections::direct_record(s, s.get_reg(Reg(0))).unwrap();
+        assert_eq!(
+            record.field(0).unwrap().try_as_i64(),
+            Some(8 + 2 * turns as i64)
+        );
+        #[cfg(feature = "heap_census")]
+        {
+            let census = s.heap.census();
+            assert_eq!(census.iteration_batches, 2);
+            assert_eq!(census.elided_method_frames, 3 + turns);
+            assert_eq!(census.materialized_method_frames, 0);
+        }
+    }
+}
+
+#[test]
+fn warm_refusals_enter_the_physical_method_without_recharging_bind() {
+    for reason in ["fuel", "count", "poll", "exhausted", "readmit"] {
+        let mut vm = fixture(if reason == "exhausted" { 8 } else { 98 }, Loop::Borrowed);
+        let s = &mut vm.state;
+        let resume = warm(s);
+        let cursor = s.get_reg(Reg(0));
+        s.config.max_instructions = 0;
+        match reason {
+            "fuel" => s.config.max_instructions = WARM + ROUND - 1,
+            "count" => s.config.count_instructions = true,
+            "poll" => s.global_instruction_count = 256 - ROUND,
+            "exhausted" => {}
+            "readmit" => s.transient.admit(&s.module, s.module.functions.len()),
+            _ => unreachable!(),
+        }
+        let count = s.global_instruction_count;
+        charge_bind(s);
+        assert_eq!(s.global_instruction_count, count + 1, "{reason}");
+        assert_eq!((s.call_stack.depth(), s.pc()), (2, 0), "{reason}");
+        assert_eq!(s.call_stack.parent().unwrap().pc, resume);
+        assert_eq!(s.call_stack.current().unwrap().function, FunctionId(0));
+        let record = super::super::memory_collections::direct_record(s, cursor).unwrap();
+        assert_eq!(record.field(0).unwrap().try_as_i64(), Some(8));
+    }
+}
+
+#[test]
+fn warm_late_refusal_materializes_without_a_second_store_or_bind_charge() {
+    let mut vm = fixture(98, Loop::Borrowed);
+    let s = &mut vm.state;
+    let resume = warm(s);
+    let cursor = s.get_reg(Reg(0));
+    let vacancy = s.registers.get(s.registers.top() as u32, Reg(2));
+    assert!(vacancy.is_regular_ptr());
+    let address = vacancy.as_ptr::<u8>().addr();
+    assert!(s.cbgr_mutable_ptrs.insert(address));
+    let before = s.heap.stats().total_allocs;
+    s.config.max_instructions = WARM + 2 * ROUND;
+    charge_bind(s);
+    assert!(s.cbgr_mutable_ptrs.remove(&address));
+    assert_eq!(s.heap.stats().total_allocs, before);
+    assert_eq!(s.call_stack.depth(), 2);
+    assert_eq!(s.call_stack.parent().unwrap().pc, resume);
+    assert_eq!(s.global_instruction_count, WARM + 9);
+    let mut pc = s.pc() as usize;
+    assert!(matches!(
+        decode_instruction(&s.module.bytecode, &mut pc).unwrap(),
+        Instruction::MakeVariantTyped { .. }
+    ));
+    assert_eq!(s.get_reg(Reg(4)).try_as_i64(), Some(8));
+    let record = super::super::memory_collections::direct_record(s, cursor).unwrap();
+    assert_eq!(record.field(0).unwrap().try_as_i64(), Some(10));
+    #[cfg(feature = "heap_census")]
+    {
+        let census = s.heap.census();
+        assert_eq!(census.elided_method_frames, 3);
+        assert_eq!(census.materialized_method_frames, 1);
+    }
+}
+
 #[test]
 fn shadowed_context_is_retired_but_parent_handler_survives_private_returns() {
     use crate::interpreter::state::ExceptionHandler;
@@ -192,14 +301,17 @@ fn shadowed_context_is_retired_but_parent_handler_survives_private_returns() {
         reg_base: s.registers.top(),
         ..parent
     });
-    assert!(batch::run(s, &edge, slot, 3, ROUND).unwrap().is_none());
+    assert!(
+        batch::run(s, &edge, slot, 3, ROUND, false)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(s.context_stack.get(7).unwrap().try_as_i64(), Some(2));
     assert_eq!(s.global_instruction_count, ROUND);
     assert_eq!(s.exception_handlers.pop().unwrap().stack_depth, 2);
-    let (_, _, result) = batch::run(s, &edge, slot, 3, ROUND)
+    batch::run(s, &edge, slot, 3, ROUND, false)
         .unwrap()
         .expect("valid parent");
-    result.unwrap();
     assert_eq!(s.context_stack.get(7).unwrap().try_as_i64(), Some(1));
     assert_eq!(s.exception_handlers.len(), 1);
     assert_eq!(s.exception_handlers.peek().unwrap().stack_depth, 1);

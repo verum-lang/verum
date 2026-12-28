@@ -261,14 +261,27 @@ fn receiver_rebound_on_backedge_enters_once_leaving_first_getf_pending() {
 }
 
 fn compare(end: i64, mode: Loop, limit: u64, offset: u64) {
+    compare_from(end, mode, limit, offset, false)
+}
+
+fn compare_from(end: i64, mode: Loop, limit: u64, offset: u64, warm: bool) {
+    let poll = if warm { 512 } else { 256 };
     let execute = |count| {
         let mut vm = fixture(end, mode);
         let s = &mut vm.state;
+        if warm {
+            // Give both executions the same populated image and slot history.
+            // Enable the physical reference mode only after the first series.
+            s.config.max_instructions = 4 * ROUND;
+            enter_cycle(s);
+            assert_eq!(s.global_instruction_count, 4 * ROUND);
+            assert_eq!((s.call_stack.depth(), s.pc()), (1, 0));
+        }
         s.transient.leave(false);
         s.config.count_instructions = count;
         s.config.max_instructions = limit;
         if offset != 0 {
-            s.global_instruction_count = 256 - offset;
+            s.global_instruction_count = poll - offset;
             s.config.cancel_flag = Some(Arc::new(AtomicBool::new(true)));
         }
         let cursor = s.get_reg(Reg(0));
@@ -296,6 +309,10 @@ fn compare(end: i64, mode: Loop, limit: u64, offset: u64) {
         )
     };
     let expected = execute(true);
+    if offset != 0 {
+        assert!(expected.0.is_err());
+        assert_eq!(expected.3, poll);
+    }
     if limit == 0 && offset == 0 {
         if matches!(mode, Loop::ShortList | Loop::BorrowedShort) {
             assert!(expected.0.is_err());
@@ -307,8 +324,15 @@ fn compare(end: i64, mode: Loop, limit: u64, offset: u64) {
     assert_eq!(
         execute(false),
         expected,
-        "end={end} mode={mode:?} limit={limit} offset={offset}"
+        "end={end} mode={mode:?} limit={limit} offset={offset} warm={warm}"
     );
+}
+
+#[test]
+fn warm_bind_stops_at_each_cancellation_offset_with_exact_resume_state() {
+    for offset in 1..=256 {
+        compare_from(98, Loop::Borrowed, 0, offset, true);
+    }
 }
 
 #[test]
@@ -320,6 +344,8 @@ fn borrowed_cycle_preserves_fuel_polls_and_faults_after_store() {
     for offset in 1..=256 {
         compare(98, Loop::Borrowed, 0, offset);
         compare(98, Loop::Borrowed, offset, 0);
+        // Past the first poll the same caller can enter a warmed cycle.
+        compare(98, Loop::Borrowed, 256 + offset, 0);
     }
 }
 

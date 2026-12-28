@@ -7,7 +7,7 @@ use super::super::{
     Compute, Constructor, Input, Store, Value, extended, memory_collections, scalar_run,
 };
 use super::{
-    DispatchResult, Edge, InterpreterResult, InterpreterState, Maybe, Opcode, POLL_MASK, Reg, Step,
+    Backedge, Edge, InterpreterResult, InterpreterState, Maybe, Opcode, POLL_MASK, Reg,
     method_dispatch, transient, validate_frame_parameter_convention,
 };
 use crate::{
@@ -221,7 +221,8 @@ impl Batch {
         state: &mut InterpreterState,
         edge: &Edge,
         values: Values,
-    ) -> InterpreterResult<Step> {
+        paid: u64,
+    ) -> InterpreterResult<(usize, Opcode)> {
         // Entry was fully checked and the window reserved before SetF.
         // Use ordinary entry to recreate metadata and the exact live stack.
         state.set_pc(edge.call.resume);
@@ -229,15 +230,11 @@ impl Batch {
         method_dispatch::enter_planned_method(state, owner, edge.call.clone())?;
         validate_frame_parameter_convention(state)?;
         self.publish(state, values);
-        state.global_instruction_count += self.prefix - 1;
+        state.global_instruction_count += self.prefix - 1 - paid;
         state.set_pc(self.update.end);
         #[cfg(feature = "heap_census")]
         state.heap.census_materialized_method();
-        Ok((
-            self.update.site as usize,
-            Opcode::SetF,
-            Ok(DispatchResult::Continue),
-        ))
+        Ok((self.update.site as usize, Opcode::SetF))
     }
 }
 
@@ -247,15 +244,19 @@ pub(super) fn run(
     slot: usize,
     turns: u64,
     cost: u64,
-) -> InterpreterResult<Maybe<Step>> {
+    bind_paid: bool,
+) -> InterpreterResult<Maybe<(usize, Opcode)>> {
     let turns = turns as u16; // bounded by POLL_MASK
     let Some(batch) = Batch::link(state, edge, slot, turns, cost) else {
         return Ok(None);
     };
     let mut last = None;
+    // The dispatcher may already have consumed the very first Bind. No
+    // speculative rewind: every exit observes the charge in place.
+    let mut paid = u64::from(bind_paid);
     for i in 0..turns {
         let start = state.global_instruction_count;
-        let Some(due) = start.checked_add(batch.prefix + batch.projection.distance) else {
+        let Some(due) = start.checked_add(batch.prefix + batch.projection.distance - paid) else {
             break;
         };
         let Some(values) = batch.advance(state, edge) else {
@@ -278,22 +279,27 @@ pub(super) fn run(
             if let Some((completed, previous, old)) = last {
                 batch.finish(state, completed, previous, old);
             }
-            return batch.materialize(state, edge, values).map(Some);
+            return batch.materialize(state, edge, values, paid).map(Some);
         };
         state.set_reg(edge.call.dst, Value::unit());
         extended::publish_projection(state, &window);
         last = Some((i + 1, values, window));
-        if state.pc() != edge.header || state.global_instruction_count - start != cost {
+        if state.pc() != edge.header || state.global_instruction_count - start + paid != cost {
             break;
         }
+        paid = 0;
     }
     let Some((completed, values, window)) = last else {
         return Ok(None);
     };
     batch.finish(state, completed, values, window);
-    Ok(Some((
-        batch.update.end as usize,
-        Opcode::Extended,
-        Ok(DispatchResult::Continue),
-    )))
+    if !bind_paid {
+        let caller = state.call_stack.current().expect("linked caller").function;
+        state.transient.iterations.selected_mut(slot).backedge = Some(Backedge {
+            caller,
+            header: edge.header,
+            cost: cost as u16, // bounded by the current poll window
+        });
+    }
+    Ok(Some((batch.update.end as usize, Opcode::Extended)))
 }
