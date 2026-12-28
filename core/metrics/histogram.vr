@@ -87,9 +87,38 @@ implement HistogramBuckets {
 
     public fn bounds(&self) -> &List<Float> { &self.bounds }
     public fn len(&self) -> Int { self.bounds.len() }
+}
 
-    public fn clone(&self) -> HistogramBuckets {
+implement Clone for HistogramBuckets {
+    fn clone(@noescape &self) -> HistogramBuckets {
         HistogramBuckets { bounds: self.bounds.clone() }
+    }
+}
+
+implement Default for HistogramBuckets {
+    fn default() -> HistogramBuckets {
+        HistogramBuckets.defaults()
+    }
+}
+
+implement PartialEq for HistogramBuckets {
+    fn eq(&self, other: &HistogramBuckets) -> Bool {
+        if self.bounds.len() != other.bounds.len() { return false; }
+        let mut i = 0;
+        while i < self.bounds.len() {
+            if self.bounds[i] != other.bounds[i] { return false; }
+            i = i + 1;
+        }
+        true
+    }
+}
+
+implement Eq for HistogramBuckets {}
+
+implement Debug for HistogramBuckets {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let n = self.bounds.len();
+        f.write_str(f"HistogramBuckets(len={n})".as_str())
     }
 }
 
@@ -160,6 +189,17 @@ implement Histogram {
     }
 }
 
+implement Send for Histogram {}
+implement Sync for Histogram {}
+
+implement Debug for Histogram {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let n = self.buckets.len();
+        let c = self.count.load(MemoryOrdering.Relaxed);
+        f.write_str(f"Histogram(buckets={n}, count={c})".as_str())
+    }
+}
+
 // =============================================================================
 // HistogramSnapshot — read-only value-type
 // =============================================================================
@@ -176,6 +216,41 @@ implement HistogramSnapshot {
     public fn counts(&self) -> &List<UInt64> { &self.bucket_counts }
     public fn count(&self) -> UInt64 { self.count }
     public fn sum(&self) -> Float { self.sum }
+}
+
+implement Clone for HistogramSnapshot {
+    fn clone(@noescape &self) -> HistogramSnapshot {
+        HistogramSnapshot {
+            bucket_bounds: self.bucket_bounds.clone(),
+            bucket_counts: self.bucket_counts.clone(),
+            count: self.count,
+            sum: self.sum,
+        }
+    }
+}
+
+implement PartialEq for HistogramSnapshot {
+    fn eq(&self, other: &HistogramSnapshot) -> Bool {
+        if self.count != other.count || self.sum != other.sum { return false; }
+        if self.bucket_bounds != other.bucket_bounds { return false; }
+        if self.bucket_counts.len() != other.bucket_counts.len() { return false; }
+        let mut i = 0;
+        while i < self.bucket_counts.len() {
+            if self.bucket_counts[i] != other.bucket_counts[i] { return false; }
+            i = i + 1;
+        }
+        true
+    }
+}
+
+implement Eq for HistogramSnapshot {}
+
+implement Debug for HistogramSnapshot {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let c = self.count;
+        let s = self.sum;
+        f.write_str(f"HistogramSnapshot(count={c}, sum={s})".as_str())
+    }
 }
 
 // =============================================================================

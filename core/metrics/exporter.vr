@@ -21,6 +21,45 @@ public type ExportResult is
     | Success
     | Failure(Text);
 
+implement PartialEq for ExportResult {
+    fn eq(&self, other: &ExportResult) -> Bool {
+        match (self, other) {
+            (ExportResult.Success, ExportResult.Success) => true,
+            (ExportResult.Failure(a), ExportResult.Failure(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for ExportResult {}
+
+implement Clone for ExportResult {
+    fn clone(@noescape &self) -> ExportResult {
+        match self {
+            ExportResult.Success => ExportResult.Success,
+            ExportResult.Failure(msg) => ExportResult.Failure(msg.clone()),
+        }
+    }
+}
+
+implement Display for ExportResult {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            ExportResult.Success => f.write_str("success"),
+            ExportResult.Failure(msg) => f.write_str(f"failure: {msg}".as_str()),
+        }
+    }
+}
+
+implement Debug for ExportResult {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            ExportResult.Success => f.write_str("ExportResult.Success"),
+            ExportResult.Failure(msg) => f.write_str(f"ExportResult.Failure(\"{msg}\")".as_str()),
+        }
+    }
+}
+
 public type MetricsExporter is protocol {
     /// Collect + emit a snapshot of the registry state.
     fn export(&self, registry: &Registry) -> ExportResult;

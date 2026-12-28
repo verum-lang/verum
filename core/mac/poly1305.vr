@@ -67,6 +67,8 @@
 )
 module core.mac.poly1305;
 
+mount core.subtle.constant_time.{constant_time_eq};
+
 public const KEY_SIZE: Int = 32;
 public const TAG_SIZE: Int = 16;
 
@@ -263,6 +265,12 @@ implement Poly1305 {
         }
         tag
     }
+
+    /// Finalize and compare against `expected` in constant time.
+    public fn verify(self, expected: &Poly1305Tag) -> Bool {
+        let computed = self.finalize();
+        constant_time_eq(&computed[..], &expected[..])
+    }
 }
 
 /// Process one 16-byte block into the accumulator.
@@ -358,4 +366,11 @@ public fn poly1305_mac(key: &Poly1305Key, data: &[Byte]) -> Poly1305Tag {
     let mut p = Poly1305.new(key);
     p.update(data);
     p.finalize()
+}
+
+/// Compute Poly1305 over `data` and compare against `expected` in constant time.
+@inline
+public fn poly1305_verify(key: &Poly1305Key, data: &[Byte], expected: &Poly1305Tag) -> Bool {
+    let computed = poly1305_mac(key, data);
+    constant_time_eq(&computed[..], &expected[..])
 }

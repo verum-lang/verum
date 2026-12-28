@@ -56,6 +56,20 @@ implement Counter {
     }
 }
 
+implement Default for Counter {
+    fn default() -> Counter { Counter.new() }
+}
+
+implement Debug for Counter {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let v = self.value();
+        f.write_str(f"Counter({v})".as_str())
+    }
+}
+
+implement Send for Counter {}
+implement Sync for Counter {}
+
 // =============================================================================
 // UpDownCounter — bi-directional float (OTel-style)
 // =============================================================================
@@ -93,6 +107,20 @@ implement UpDownCounter {
         self.value.load(MemoryOrdering.Relaxed)
     }
 }
+
+implement Default for UpDownCounter {
+    fn default() -> UpDownCounter { UpDownCounter.new() }
+}
+
+implement Debug for UpDownCounter {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let v = self.value();
+        f.write_str(f"UpDownCounter({v})".as_str())
+    }
+}
+
+implement Send for UpDownCounter {}
+implement Sync for UpDownCounter {}
 
 // =============================================================================
 // Gauge — arbitrary settable float
@@ -137,3 +165,17 @@ implement Gauge {
         self.value.load(MemoryOrdering.Relaxed)
     }
 }
+
+implement Default for Gauge {
+    fn default() -> Gauge { Gauge.new() }
+}
+
+implement Debug for Gauge {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let v = self.value();
+        f.write_str(f"Gauge({v})".as_str())
+    }
+}
+
+implement Send for Gauge {}
+implement Sync for Gauge {}

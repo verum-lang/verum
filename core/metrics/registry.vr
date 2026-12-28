@@ -58,6 +58,48 @@ public type MetricKind is
     | KGauge
     | KHistogram;
 
+implement PartialEq for MetricKind {
+    fn eq(&self, other: &MetricKind) -> Bool {
+        match (self, other) {
+            (MetricKind.KCounter, MetricKind.KCounter) => true,
+            (MetricKind.KUpDownCounter, MetricKind.KUpDownCounter) => true,
+            (MetricKind.KGauge, MetricKind.KGauge) => true,
+            (MetricKind.KHistogram, MetricKind.KHistogram) => true,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for MetricKind {}
+
+implement Clone for MetricKind {
+    fn clone(@noescape &self) -> MetricKind { *self }
+}
+
+implement Copy for MetricKind {}
+
+implement Display for MetricKind {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            MetricKind.KCounter => f.write_str("counter"),
+            MetricKind.KUpDownCounter => f.write_str("up_down_counter"),
+            MetricKind.KGauge => f.write_str("gauge"),
+            MetricKind.KHistogram => f.write_str("histogram"),
+        }
+    }
+}
+
+implement Debug for MetricKind {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            MetricKind.KCounter => f.write_str("MetricKind.KCounter"),
+            MetricKind.KUpDownCounter => f.write_str("MetricKind.KUpDownCounter"),
+            MetricKind.KGauge => f.write_str("MetricKind.KGauge"),
+            MetricKind.KHistogram => f.write_str("MetricKind.KHistogram"),
+        }
+    }
+}
+
 // =============================================================================
 // Config types (one per metric kind)
 // =============================================================================
@@ -392,6 +434,23 @@ implement HistogramHandle {
         self.family.get().resolve_histogram(&LabelSet.new())
     }
 }
+
+implement Default for Registry {
+    fn default() -> Registry { Registry.new() }
+}
+
+implement Send for MetricFamily {}
+implement Sync for MetricFamily {}
+implement Send for Registry {}
+implement Sync for Registry {}
+implement Send for CounterHandle {}
+implement Sync for CounterHandle {}
+implement Send for UpDownCounterHandle {}
+implement Sync for UpDownCounterHandle {}
+implement Send for GaugeHandle {}
+implement Sync for GaugeHandle {}
+implement Send for HistogramHandle {}
+implement Sync for HistogramHandle {}
 
 // -------------------------------------------------------------------------
 

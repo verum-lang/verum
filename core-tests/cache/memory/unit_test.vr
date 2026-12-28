@@ -1,0 +1,256 @@
+// =============================================================================
+// core-tests/cache/memory/unit_test.vr
+// =============================================================================
+//
+// Conformance tests for `core.cache.adapters.memory.MemoryCache` and the
+// generic `CacheBackend` async helpers (`get_text`, `get_bytes`, `set_text`,
+// `set_bytes`, `get_and_delete`), plus `CacheError: Clone`.
+// =============================================================================
+
+mount core.cache.{
+    CacheBackend, CacheError, CacheTtl, CacheValue, MemoryCache,
+    get_text, get_bytes, set_text, set_bytes, get_and_delete,
+};
+mount core.time.{Time};
+
+fn assert_send<T: Send>(_v: &T) {}
+fn assert_sync<T: Sync>(_v: &T) {}
+
+// =============================================================================
+// Section 1: Construction, capacity, Send/Sync, CacheError Clone
+// =============================================================================
+
+@test
+fn test_memory_cache_new_and_default() {
+    let c = MemoryCache.new();
+    assert(c.is_empty());
+    assert_eq(c.len(), 0);
+    assert(c.capacity() is Maybe.None);
+    assert_send(&c);
+    assert_sync(&c);
+
+    let d: MemoryCache = MemoryCache.default();
+    assert(d.is_empty());
+    assert(d.capacity() is Maybe.None);
+}
+
+@test
+fn test_memory_cache_with_capacity() {
+    let c = MemoryCache.with_capacity(4);
+    assert(c.is_empty());
+    assert_eq(c.capacity(), Maybe.Some(4));
+}
+
+@test
+@should_panic(expected = "max_entries must be >= 1")
+fn test_memory_cache_with_zero_capacity_panics() {
+    let _ = MemoryCache.with_capacity(0);
+}
+
+@test
+fn test_cache_error_clone_preserves_variants() {
+    let e1 = CacheError.TypeMismatch {
+        expected: "Counter".to_text(),
+        found: "TextValue".to_text(),
+    };
+    let e2 = e1.clone();
+    assert_eq(e1, e2);
+
+    let e3 = CacheError.TooLarge { size: 4096, limit: 1024 };
+    assert_eq(e3.clone(), e3);
+
+    let e4 = CacheError.NotFound("k".to_text());
+    assert_eq(e4.clone(), e4);
+}
+
+// =============================================================================
+// Section 2: Core CacheBackend CRUD + ping + delete
+// =============================================================================
+
+@test
+async fn test_memory_cache_set_get_delete_ping() {
+    let cache = MemoryCache.new();
+    assert(cache.ping().await is Result.Ok);
+
+    let k = "user:1".to_text();
+    let miss = cache.get(&k).await.unwrap();
+    assert(miss is Maybe.None);
+
+    let v = CacheValue.TextValue("alice".to_text());
+    cache.set(&k, &v, &CacheTtl.Persistent).await.unwrap();
+    assert_eq(cache.len(), 1);
+    assert(!cache.is_empty());
+
+    let hit = cache.get(&k).await.unwrap();
+    assert_eq(hit, Maybe.Some(CacheValue.TextValue("alice".to_text())));
+
+    // Overwrite existing key.
+    let v2 = CacheValue.TextValue("bob".to_text());
+    cache.set(&k, &v2, &CacheTtl.Persistent).await.unwrap();
+    assert_eq(cache.len(), 1);
+    assert_eq(cache.get(&k).await.unwrap(), Maybe.Some(v2));
+
+    // Delete returns 1 for live entry, then 0 for absent.
+    assert_eq(cache.delete(&k).await.unwrap(), 1);
+    assert_eq(cache.delete(&k).await.unwrap(), 0);
+    assert(cache.is_empty());
+}
+
+// =============================================================================
+// Section 3: set_if_absent, mget, incr_by, type mismatch
+// =============================================================================
+
+@test
+async fn test_memory_cache_set_if_absent() {
+    let cache = MemoryCache.new();
+    let k = "lease:job".to_text();
+    let v1 = CacheValue.TextValue("worker-a".to_text());
+    let v2 = CacheValue.TextValue("worker-b".to_text());
+
+    assert(cache.set_if_absent(&k, &v1, &CacheTtl.Persistent).await.unwrap());
+    assert(!cache.set_if_absent(&k, &v2, &CacheTtl.Persistent).await.unwrap());
+    assert_eq(cache.get(&k).await.unwrap(), Maybe.Some(v1));
+}
+
+@test
+async fn test_memory_cache_mget_preserves_order() {
+    let cache = MemoryCache.new();
+    cache.set(&"a".to_text(), &CacheValue.Counter(10), &CacheTtl.Persistent).await.unwrap();
+    cache.set(&"c".to_text(), &CacheValue.TextValue("three".to_text()), &CacheTtl.Persistent).await.unwrap();
+
+    let keys: List<Text> = ["a".to_text(), "b".to_text(), "c".to_text()];
+    let res = cache.mget(&keys).await.unwrap();
+    assert_eq(res.len(), 3);
+    assert_eq(res[0], Maybe.Some(CacheValue.Counter(10)));
+    assert(res[1] is Maybe.None);
+    assert_eq(res[2], Maybe.Some(CacheValue.TextValue("three".to_text())));
+}
+
+@test
+async fn test_memory_cache_incr_by_and_type_mismatch() {
+    let cache = MemoryCache.new();
+    let ck = "hits".to_text();
+    assert_eq(cache.incr_by(&ck, 1).await.unwrap(), 1);
+    assert_eq(cache.incr_by(&ck, 5).await.unwrap(), 6);
+    assert_eq(cache.incr_by(&ck, -2).await.unwrap(), 4);
+    assert_eq(cache.get(&ck).await.unwrap(), Maybe.Some(CacheValue.Counter(4)));
+
+    // Calling incr_by on a TextValue key returns TypeMismatch.
+    let tk = "name".to_text();
+    cache.set(&tk, &CacheValue.TextValue("verum".to_text()), &CacheTtl.Persistent).await.unwrap();
+    let err = cache.incr_by(&tk, 1).await;
+    match err {
+        Result.Err(CacheError.TypeMismatch { expected, found }) => {
+            assert_eq(expected, "Counter");
+            assert_eq(found, "TextValue");
+        }
+        _ => panic("expected TypeMismatch error"),
+    }
+}
+
+// =============================================================================
+// Section 4: Bounded LRU eviction
+// =============================================================================
+
+@test
+async fn test_memory_cache_lru_eviction_order() {
+    let cache = MemoryCache.with_capacity(2);
+    let ka = "a".to_text();
+    let kb = "b".to_text();
+    let kc = "c".to_text();
+
+    cache.set(&ka, &CacheValue.Counter(1), &CacheTtl.Persistent).await.unwrap();
+    cache.set(&kb, &CacheValue.Counter(2), &CacheTtl.Persistent).await.unwrap();
+
+    // Touch "a" so "b" becomes least-recently used.
+    assert_eq(cache.get(&ka).await.unwrap(), Maybe.Some(CacheValue.Counter(1)));
+
+    // Inserting "c" must evict "b", retaining "a" and "c".
+    cache.set(&kc, &CacheValue.Counter(3), &CacheTtl.Persistent).await.unwrap();
+    assert_eq(cache.len(), 2);
+    assert_eq(cache.get(&ka).await.unwrap(), Maybe.Some(CacheValue.Counter(1)));
+    assert(cache.get(&kb).await.unwrap() is Maybe.None);
+    assert_eq(cache.get(&kc).await.unwrap(), Maybe.Some(CacheValue.Counter(3)));
+}
+
+// =============================================================================
+// Section 5: Monotonic TTL expiry, expire(), purge_expired(), clear()
+// =============================================================================
+
+@test
+async fn test_memory_cache_ttl_expiry_and_set_if_absent_reuse() {
+    let cache = MemoryCache.new();
+    let k = "ephemeral".to_text();
+    cache.set(&k, &CacheValue.TextValue("v1".to_text()), &CacheTtl.Millis(20)).await.unwrap();
+    assert_eq(cache.get(&k).await.unwrap(), Maybe.Some(CacheValue.TextValue("v1".to_text())));
+
+    Time.sleep_ms(40);
+    assert(cache.get(&k).await.unwrap() is Maybe.None);
+    assert_eq(cache.len(), 0);
+
+    // Expired key can be re-acquired via set_if_absent.
+    cache.set(&k, &CacheValue.TextValue("v2".to_text()), &CacheTtl.Millis(20)).await.unwrap();
+    Time.sleep_ms(40);
+    assert(cache.set_if_absent(&k, &CacheValue.TextValue("v3".to_text()), &CacheTtl.Persistent).await.unwrap());
+    assert_eq(cache.get(&k).await.unwrap(), Maybe.Some(CacheValue.TextValue("v3".to_text())));
+}
+
+@test
+async fn test_memory_cache_expire_and_purge_expired() {
+    let cache = MemoryCache.new();
+    let k1 = "k1".to_text();
+    let k2 = "k2".to_text();
+
+    assert(!cache.expire(&k1, &CacheTtl.Seconds(10)).await.unwrap());
+
+    cache.set(&k1, &CacheValue.Counter(1), &CacheTtl.Millis(20)).await.unwrap();
+    cache.set(&k2, &CacheValue.Counter(2), &CacheTtl.Millis(20)).await.unwrap();
+
+    // Promote k1 to Persistent so only k2 expires.
+    assert(cache.expire(&k1, &CacheTtl.Persistent).await.unwrap());
+    Time.sleep_ms(40);
+
+    let purged = cache.purge_expired();
+    assert_eq(purged, 1);
+    assert_eq(cache.len(), 1);
+    assert_eq(cache.get(&k1).await.unwrap(), Maybe.Some(CacheValue.Counter(1)));
+    assert(cache.get(&k2).await.unwrap() is Maybe.None);
+
+    cache.clear();
+    assert(cache.is_empty());
+}
+
+// =============================================================================
+// Section 6: Generic async helpers over MemoryCache
+// =============================================================================
+
+@test
+async fn test_generic_helpers_over_memory_cache() {
+    let cache = MemoryCache.new();
+
+    // set_text / get_text
+    set_text(&cache, &"greeting".to_text(), "hello verum".to_text(), &CacheTtl.Persistent).await.unwrap();
+    assert_eq(get_text(&cache, &"greeting".to_text()).await.unwrap(), Maybe.Some("hello verum".to_text()));
+
+    // set_bytes / get_bytes / get_text UTF-8 decoding
+    let raw: List<Byte> = [118_u8, 101_u8, 114_u8, 117_u8, 109_u8];
+    set_bytes(&cache, &"raw".to_text(), raw.clone(), &CacheTtl.Persistent).await.unwrap();
+    let got_bytes = get_bytes(&cache, &"raw".to_text()).await.unwrap().unwrap();
+    assert_eq(got_bytes, raw);
+    assert_eq(get_text(&cache, &"raw".to_text()).await.unwrap(), Maybe.Some("verum".to_text()));
+
+    // get_text rejects non-UTF-8 Bytes with Encoding error
+    let bad: List<Byte> = [0xFF_u8, 0xFE_u8];
+    set_bytes(&cache, &"bad_utf8".to_text(), bad, &CacheTtl.Persistent).await.unwrap();
+    assert(get_text(&cache, &"bad_utf8".to_text()).await is Result.Err(CacheError.Encoding(_)));
+
+    // get_bytes rejects TextValue with TypeMismatch
+    assert(get_bytes(&cache, &"greeting".to_text()).await is Result.Err(CacheError.TypeMismatch { .. }));
+
+    // get_and_delete consumes entry once
+    let popped = get_and_delete(&cache, &"greeting".to_text()).await.unwrap();
+    assert_eq(popped, Maybe.Some(CacheValue.TextValue("hello verum".to_text())));
+    assert(get_and_delete(&cache, &"greeting".to_text()).await.unwrap() is Maybe.None);
+}
+
+fn main() {}

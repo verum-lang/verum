@@ -9,9 +9,9 @@
 // construction.
 //
 // Layered design:
-//   - `types.vr`           — `CacheBackend` protocol + value/error model
-//   - `adapters/redis.vr`  — adapter over `core.redis`
-//   - `adapters/<other>.vr` — future: memcached, in-memory LRU, etc.
+//   - `types.vr`            — `CacheBackend` protocol + value/error model
+//   - `adapters/memory.vr`  — thread-safe in-memory LRU + TTL adapter
+//   - `adapters/redis.vr`   — adapter over `core.redis`
 //
 // Composition discipline: adapters NEVER re-implement protocol-level
 // concerns; they delegate to the underlying multi-purpose
@@ -46,3 +46,4 @@ public mount .types.{
     get_text, get_bytes, set_text, set_bytes, get_and_delete,
     cache_value_kind, ttl_to_seconds, ttl_to_millis,
 };
+public mount .adapters.memory.{MemoryCache};

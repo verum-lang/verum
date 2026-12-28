@@ -1,0 +1,100 @@
+// =============================================================================
+// core-tests/mac/poly1305/unit_test.vr
+// =============================================================================
+//
+// RFC 8439 §2.5.2 Poly1305 conformance tests: canonical known-answer vector,
+// streaming chunk-split parity, key-clamping invariance, empty message, and
+// constant-time verify positive & single-bit-tamper negative controls.
+// =============================================================================
+
+mount core.mac.poly1305.{
+    Poly1305, Poly1305Key, Poly1305Tag,
+    poly1305_mac, poly1305_verify, KEY_SIZE, TAG_SIZE,
+};
+
+fn rfc8439_key() -> Poly1305Key {
+    [
+        0x85_u8, 0xd6_u8, 0xbe_u8, 0x78_u8, 0x57_u8, 0x55_u8, 0x6d_u8, 0x33_u8,
+        0x7f_u8, 0x44_u8, 0x52_u8, 0xfe_u8, 0x42_u8, 0xd5_u8, 0x06_u8, 0xa8_u8,
+        0x01_u8, 0x03_u8, 0x80_u8, 0x8a_u8, 0xfb_u8, 0x0d_u8, 0xb2_u8, 0xfd_u8,
+        0x4a_u8, 0xbf_u8, 0xf6_u8, 0xaf_u8, 0x41_u8, 0x49_u8, 0xf5_u8, 0x1b_u8,
+    ]
+}
+
+fn rfc8439_expected_tag() -> Poly1305Tag {
+    [
+        0xa8_u8, 0x06_u8, 0x1d_u8, 0xc1_u8, 0x30_u8, 0x51_u8, 0x36_u8, 0xc6_u8,
+        0xc2_u8, 0x2b_u8, 0x8b_u8, 0xaf_u8, 0x0c_u8, 0x01_u8, 0x27_u8, 0xa9_u8,
+    ]
+}
+
+@test
+fn test_poly1305_rfc8439_vector_and_verify() {
+    assert_eq(KEY_SIZE, 32);
+    assert_eq(TAG_SIZE, 16);
+
+    let key = rfc8439_key();
+    let msg: &[Byte] = b"Cryptographic Forum Research Group";
+    let expected = rfc8439_expected_tag();
+
+    let tag = poly1305_mac(&key, msg);
+    let mut i: Int = 0;
+    while i < 16 {
+        assert_eq(tag[i], expected[i]);
+        i = i + 1;
+    }
+
+    assert(poly1305_verify(&key, msg, &expected));
+
+    let mut bad = expected;
+    bad[15] = bad[15] ^ 0x01_u8;
+    assert(!poly1305_verify(&key, msg, &bad));
+}
+
+@test
+fn test_poly1305_streaming_chunk_parity_and_verify() {
+    let key = rfc8439_key();
+    let expected = rfc8439_expected_tag();
+
+    // Split across 16-byte block boundaries irregularly (5 + 13 + 9 + 7 = 34 bytes).
+    let mut p = Poly1305.new(&key);
+    p.update(b"Crypt");
+    p.update(b"ographic Foru");
+    p.update(b"m Researc");
+    p.update(b"h Group");
+    assert(p.verify(&expected));
+}
+
+@test
+fn test_poly1305_r_clamping_invariance() {
+    let mut key = rfc8439_key();
+    // Flip bits in r that RFC 8439 §2.5 requires to be masked out:
+    // top 4 bits of bytes 3, 7, 11, 15 and bottom 2 bits of bytes 4, 8, 12.
+    key[3] = key[3] | 0xF0_u8;
+    key[7] = key[7] | 0xF0_u8;
+    key[11] = key[11] | 0xF0_u8;
+    key[15] = key[15] | 0xF0_u8;
+    key[4] = key[4] | 0x03_u8;
+    key[8] = key[8] | 0x03_u8;
+    key[12] = key[12] | 0x03_u8;
+
+    let msg: &[Byte] = b"Cryptographic Forum Research Group";
+    let expected = rfc8439_expected_tag();
+    assert(poly1305_verify(&key, msg, &expected));
+}
+
+@test
+fn test_poly1305_empty_message_equals_s() {
+    let key = rfc8439_key();
+    let empty: &[Byte] = b"";
+    let tag = poly1305_mac(&key, empty);
+    // For empty message, accumulator a = 0, so Tag = (0 + s) mod 2^128 = key[16..32].
+    let mut i: Int = 0;
+    while i < 16 {
+        assert_eq(tag[i], key[16 + i]);
+        i = i + 1;
+    }
+    assert(poly1305_verify(&key, empty, &tag));
+}
+
+fn main() {}

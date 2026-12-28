@@ -65,8 +65,18 @@ implement LabelSet {
         }
         true
     }
+}
 
-    public fn clone(&self) -> LabelSet {
+implement PartialEq for LabelSet {
+    fn eq(&self, other: &LabelSet) -> Bool {
+        self.equals(other)
+    }
+}
+
+implement Eq for LabelSet {}
+
+implement Clone for LabelSet {
+    fn clone(@noescape &self) -> LabelSet {
         let mut out: List<LabelValue> = List.with_capacity(self.values.len());
         let mut i = 0;
         while i < self.values.len() {
@@ -74,5 +84,28 @@ implement LabelSet {
             i = i + 1;
         }
         LabelSet { values: out }
+    }
+}
+
+implement Default for LabelSet {
+    fn default() -> LabelSet {
+        LabelSet.new()
+    }
+}
+
+implement Debug for LabelSet {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str("LabelSet([")?;
+        let mut i = 0;
+        while i < self.values.len() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str("\"")?;
+            f.write_str(self.values[i].as_str())?;
+            f.write_str("\"")?;
+            i = i + 1;
+        }
+        f.write_str("])")
     }
 }

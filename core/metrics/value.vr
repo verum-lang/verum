@@ -56,6 +56,16 @@ implement AtomicF64 {
     }
 }
 
+implement Send for AtomicF64 {}
+implement Sync for AtomicF64 {}
+
+implement Debug for AtomicF64 {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let v = self.load(MemoryOrdering.Relaxed);
+        f.write_str(f"AtomicF64({v})".as_str())
+    }
+}
+
 // =============================================================================
 // Bit encoding helpers (IEEE 754 double)
 // =============================================================================

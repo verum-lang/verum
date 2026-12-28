@@ -1,0 +1,107 @@
+// =============================================================================
+// core-tests/metrics/instrument/unit_test.vr
+// =============================================================================
+//
+// Conformance tests for `core.metrics.instrument` (Counter, UpDownCounter,
+// Gauge) including NaN/Inf filtering, negative counter delta panic, Default,
+// Debug, and Send/Sync markers.
+// =============================================================================
+
+mount core.metrics.instrument.{Counter, UpDownCounter, Gauge};
+mount core.metrics.value.{AtomicF64};
+
+fn assert_send<T: Send>(_v: &T) {}
+fn assert_sync<T: Sync>(_v: &T) {}
+
+@test
+fn test_counter_monotonic_and_nan_inf_guards() {
+    let c = Counter.new();
+    assert_eq(c.value(), 0.0);
+    assert_send(&c);
+    assert_sync(&c);
+
+    c.inc();
+    c.add(2.5);
+    assert_eq(c.value(), 3.5);
+
+    // Zero delta is valid.
+    c.add(0.0);
+    assert_eq(c.value(), 3.5);
+
+    // NaN and infinities are silently dropped.
+    let nan = 0.0 / 0.0;
+    let pos_inf = 1.0 / 0.0;
+    let neg_inf = -1.0 / 0.0;
+    c.add(nan);
+    c.add(pos_inf);
+    c.add(neg_inf);
+    assert_eq(c.value(), 3.5);
+
+    let d: Counter = Counter.default();
+    assert_eq(d.value(), 0.0);
+}
+
+@test
+@should_panic(expected = "negative delta")
+fn test_counter_rejects_negative_delta() {
+    let c = Counter.new();
+    c.add(-0.5);
+}
+
+@test
+fn test_up_down_counter_bidirectional_and_guards() {
+    let u = UpDownCounter.new();
+    assert_eq(u.value(), 0.0);
+    assert_send(&u);
+    assert_sync(&u);
+
+    u.inc();
+    u.add(4.0);
+    u.dec();
+    u.sub(6.5);
+    assert_eq(u.value(), -2.5);
+
+    let nan = 0.0 / 0.0;
+    let inf = 1.0 / 0.0;
+    u.add(nan);
+    u.sub(inf);
+    assert_eq(u.value(), -2.5);
+
+    let d: UpDownCounter = UpDownCounter.default();
+    assert_eq(d.value(), 0.0);
+}
+
+@test
+fn test_gauge_set_inc_dec_and_guards() {
+    let g = Gauge.new();
+    assert_eq(g.value(), 0.0);
+    assert_send(&g);
+    assert_sync(&g);
+
+    g.set(12.0);
+    g.inc();
+    g.add(2.5);
+    g.dec();
+    g.sub(4.5);
+    assert_eq(g.value(), 10.0);
+
+    let nan = 0.0 / 0.0;
+    let inf = 1.0 / 0.0;
+    g.set(nan);
+    g.set(inf);
+    g.add(nan);
+    g.sub(inf);
+    assert_eq(g.value(), 10.0);
+
+    let d: Gauge = Gauge.default();
+    assert_eq(d.value(), 0.0);
+}
+
+@test
+fn test_atomic_f64_send_sync() {
+    let a = AtomicF64.new(1.5);
+    assert_send(&a);
+    assert_sync(&a);
+}
+
+fn main() {}

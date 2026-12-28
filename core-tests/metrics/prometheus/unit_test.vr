@@ -1,0 +1,125 @@
+// =============================================================================
+// core-tests/metrics/prometheus/unit_test.vr
+// =============================================================================
+//
+// Conformance tests for `core.metrics.prometheus` (`encode`, `encode_into`)
+// and standard protocol implementations across `core.metrics` types.
+// =============================================================================
+
+mount core.metrics.{
+    Registry, CounterConfig, UpDownCounterConfig, GaugeConfig, HistogramConfig,
+    HistogramBuckets, LabelSet, MetricKind, ExportResult, encode, encode_into,
+};
+
+fn assert_send<T: Send>(_v: &T) {}
+fn assert_sync<T: Sync>(_v: &T) {}
+
+@test
+fn test_prometheus_empty_registry() {
+    let reg = Registry.new();
+    assert_send(&reg);
+    assert_sync(&reg);
+    assert_eq(encode(&reg), "");
+}
+
+@test
+fn test_prometheus_counter_gauge_updown_and_escaping() {
+    let reg: Registry = Registry.default();
+    let reqs = reg.counter(CounterConfig {
+        name: "http_requests_total".to_text(),
+        help: "Line1\nLine2 with \\slash".to_text(),
+        labels: ["method".to_text(), "note".to_text()],
+    });
+    let active = reg.up_down_counter(UpDownCounterConfig {
+        name: "active_conns".to_text(),
+        help: "Active connections".to_text(),
+        labels: [],
+    });
+    let depth = reg.gauge(GaugeConfig {
+        name: "queue_depth".to_text(),
+        help: "Queue depth".to_text(),
+        labels: [],
+    });
+
+    let m = "GET".to_text();
+    let note = "a\"b\\c\nd".to_text();
+    reqs.with(&[&m, &note]).get().add(5.0);
+    active.unlabeled().get().add(3.0);
+    active.unlabeled().get().dec();
+    depth.unlabeled().get().set(42.0);
+
+    let body = encode(&reg);
+    assert(body.contains("# HELP http_requests_total Line1\\nLine2 with \\\\slash\n"));
+    assert(body.contains("# TYPE http_requests_total counter\n"));
+    assert(body.contains("http_requests_total{method=\"GET\",note=\"a\\\"b\\\\c\\nd\"} 5\n"));
+    assert(body.contains("# TYPE active_conns gauge\n"));
+    assert(body.contains("active_conns 2\n"));
+    assert(body.contains("# TYPE queue_depth gauge\n"));
+    assert(body.contains("queue_depth 42\n"));
+}
+
+@test
+fn test_prometheus_histogram_cumulative_buckets_and_encode_into() {
+    let reg = Registry.new();
+    let bounds: [Float; 3] = [0.1, 0.5, 1.0];
+    let lat = reg.histogram(HistogramConfig {
+        name: "req_seconds".to_text(),
+        help: "Request latency".to_text(),
+        labels: ["route".to_text()],
+        buckets: HistogramBuckets.custom(&bounds[..]),
+    });
+
+    let r = "/health".to_text();
+    let h = lat.with(&[&r]);
+    h.get().observe(0.05);
+    h.get().observe(0.4);
+    h.get().observe(2.0);
+
+    let mut buf = "# header\n".to_text();
+    encode_into(&reg, &mut buf);
+
+    assert(buf.starts_with("# header\n"));
+    assert(buf.contains("# TYPE req_seconds histogram\n"));
+    assert(buf.contains("req_seconds_bucket{route=\"/health\",le=\"0.1\"} 1\n"));
+    assert(buf.contains("req_seconds_bucket{route=\"/health\",le=\"0.5\"} 2\n"));
+    assert(buf.contains("req_seconds_bucket{route=\"/health\",le=\"1\"} 2\n"));
+    assert(buf.contains("req_seconds_bucket{route=\"/health\",le=\"+Inf\"} 3\n"));
+    assert(buf.contains("req_seconds_count{route=\"/health\"} 3\n"));
+    assert(buf.contains("req_seconds_sum{route=\"/health\"} 2.45\n"));
+}
+
+@test
+fn test_metrics_protocol_impls_eq_clone_display() {
+    let mut v1: List<Text> = List.new();
+    v1.push("GET".to_text());
+    v1.push("200".to_text());
+    let l1 = LabelSet.from_list(v1);
+    let l2 = l1.clone();
+    let mut v3: List<Text> = List.new();
+    v3.push("POST".to_text());
+    v3.push("200".to_text());
+    let l3 = LabelSet.from_list(v3);
+    assert_eq(l1, l2);
+    assert(l1 != l3);
+    assert_eq(LabelSet.new(), LabelSet.default());
+
+    assert_eq(MetricKind.KCounter, MetricKind.KCounter);
+    assert(MetricKind.KCounter != MetricKind.KGauge);
+    let kind = MetricKind.KHistogram;
+    assert_eq(f"{kind}", "histogram");
+
+    let ok = ExportResult.Success;
+    let fail = ExportResult.Failure("timeout".to_text());
+    assert_eq(ok.clone(), ExportResult.Success);
+    assert_eq(fail.clone(), ExportResult.Failure("timeout".to_text()));
+    assert(ok != fail);
+    assert_eq(f"{ok}", "success");
+    assert_eq(f"{fail}", "failure: timeout");
+
+    let raw_bounds: [Float; 4] = [3.0, 1.0, 2.0, 2.0];
+    let b1 = HistogramBuckets.linear(1.0, 1.0, 3);
+    let b2 = HistogramBuckets.custom(&raw_bounds[..]);
+    assert_eq(b1, b2);
+}
+
+fn main() {}

@@ -258,3 +258,23 @@ implement PartialEq for CacheError {
 }
 
 implement Eq for CacheError {}
+
+implement Clone for CacheError {
+    fn clone(@noescape &self) -> CacheError {
+        match self {
+            CacheError.NotFound(k) => CacheError.NotFound(k.clone()),
+            CacheError.Network(r) => CacheError.Network(r.clone()),
+            CacheError.Encoding(r) => CacheError.Encoding(r.clone()),
+            CacheError.TypeMismatch { expected, found } => CacheError.TypeMismatch {
+                expected: expected.clone(),
+                found: found.clone(),
+            },
+            CacheError.TooLarge { size, limit } => CacheError.TooLarge {
+                size: *size,
+                limit: *limit,
+            },
+            CacheError.InvalidKey(r) => CacheError.InvalidKey(r.clone()),
+            CacheError.Backend(r) => CacheError.Backend(r.clone()),
+        }
+    }
+}

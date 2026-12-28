@@ -2,9 +2,9 @@
 // cache/adapters/mod.vr — concrete cache backends
 // =============================================================================
 // Re-exports adapters that implement `core.cache.types.CacheBackend`
-// over concrete data stores. Each adapter is a thin wrapper —
-// the heavy lifting lives in the underlying subsystem
-// (`core.redis`, `core.memcached`, future in-memory LRU).
+// over concrete data stores (`core.cache.adapters.memory` for local
+// bounded-LRU in-memory caching, `core.cache.adapters.redis` over
+// `core.redis`).
 // =============================================================================
 
 @arch_module(
@@ -26,6 +26,8 @@
 )
 module core.cache.adapters;
 
+public module memory;
 public module redis;
 
+public mount .memory.{MemoryCache};
 public mount .redis.{RedisCacheAdapter, from_client, connect_url};

@@ -1,0 +1,410 @@
+// =============================================================================
+// cache/adapters/memory.vr — in-memory LRU + TTL CacheBackend adapter
+// =============================================================================
+// Layer: 4 (Cache)
+// Dependencies: core, base, collections, sync, time, cache/types
+// =============================================================================
+//
+// **Purpose.** Thread-safe, zero-network in-memory implementation of
+// `core.cache.types.CacheBackend` with monotonic-clock TTL expiration
+// and optional bounded-capacity least-recently-used (LRU) eviction.
+//
+// Suitable for single-process caching, local development, deterministic
+// unit tests of generic `C: CacheBackend` code, and L1 layers in
+// multi-tier caching architectures.
+// =============================================================================
+
+@arch_module(
+    foundation:    Foundation.ZfcTwoInacc,
+    stratum:       MsfsStratum.LCls,
+    lifecycle:     Lifecycle.Definition,
+    declarations: ShapeDeclarations {
+        purpose: Maybe.Some(Purpose {
+            role: "thread-safe in-memory LRU + TTL adapter implementing core.cache.types.CacheBackend".to_text(),
+            k_min: CveThresholdK.FullWitness,
+            v_min: CveThresholdV.NamedCertification,
+            e_min: CveThresholdE.StructurallyReady,
+        }),
+        substrate:      Maybe.Some(CognitiveSubstrate.AnalyticDecompositional),
+        anchoring:      Maybe.Some(FormalAnchoring.CurryHowardLawvere),
+        e_sense:        Maybe.Some(ExecutabilitySense.StructuralReadiness),
+        self_reference: Maybe.None,
+    }
+)
+module core.cache.adapters.memory;
+
+mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int};
+mount collections.List;
+mount core.sync.mutex.Mutex;
+mount core.time.instant.Instant;
+mount core.time.duration.Duration;
+mount core.cache.types.{
+    CacheBackend, CacheError, CacheValue, CacheTtl,
+    cache_value_kind,
+};
+
+// =============================================================================
+// Internal state
+// =============================================================================
+
+type MemoryEntry is {
+    key: Text,
+    value: CacheValue,
+    /// Monotonic-clock deadline in nanoseconds; `Maybe.None` for Persistent.
+    expires_at_nanos: Maybe<Int>,
+    /// Monotonically increasing touch counter used for LRU eviction.
+    last_access: Int,
+};
+
+type MemoryCacheState is {
+    entries: List<MemoryEntry>,
+    max_entries: Maybe<Int>,
+    tick: Int,
+};
+
+// =============================================================================
+// MemoryCache
+// =============================================================================
+
+/// Thread-safe in-memory `CacheBackend` supporting monotonic TTL expiry
+/// and optional bounded-capacity LRU eviction.
+public type MemoryCache is {
+    state: Mutex<MemoryCacheState>,
+};
+
+implement MemoryCache {
+    /// Create an unbounded in-memory cache.
+    public fn new() -> MemoryCache {
+        MemoryCache {
+            state: Mutex.new(MemoryCacheState {
+                entries: List.new(),
+                max_entries: Maybe.None,
+                tick: 0,
+            }),
+        }
+    }
+
+    /// Create an in-memory cache bounded to at most `max_entries` live
+    /// entries. When full, expired entries are reclaimed first; if space
+    /// is still needed, the least recently accessed entry is evicted.
+    ///
+    /// Panics if `max_entries < 1`.
+    public fn with_capacity(max_entries: Int) -> MemoryCache {
+        if max_entries < 1 {
+            panic("MemoryCache.with_capacity: max_entries must be >= 1");
+        }
+        MemoryCache {
+            state: Mutex.new(MemoryCacheState {
+                entries: List.with_capacity(max_entries),
+                max_entries: Maybe.Some(max_entries),
+                tick: 0,
+            }),
+        }
+    }
+
+    /// Number of currently live (non-expired) entries in the cache.
+    public fn len(&self) -> Int {
+        let now = Instant.now().as_nanos();
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemoryCacheState = &mut *guard;
+        let _ = purge_expired_locked(st, now);
+        st.entries.len()
+    }
+
+    /// Return `true` iff no live (non-expired) entries are stored.
+    public fn is_empty(&self) -> Bool {
+        self.len() == 0
+    }
+
+    /// Maximum entry capacity, or `Maybe.None` if unbounded.
+    public fn capacity(&self) -> Maybe<Int> {
+        let guard = self.state.lock_recover();
+        let st: &MemoryCacheState = &*guard;
+        st.max_entries
+    }
+
+    /// Remove all entries from the cache.
+    public fn clear(&self) {
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemoryCacheState = &mut *guard;
+        st.entries.clear();
+    }
+
+    /// Remove all expired entries and return how many were reclaimed.
+    public fn purge_expired(&self) -> Int {
+        let now = Instant.now().as_nanos();
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemoryCacheState = &mut *guard;
+        purge_expired_locked(st, now)
+    }
+}
+
+implement Default for MemoryCache {
+    fn default() -> MemoryCache {
+        MemoryCache.new()
+    }
+}
+
+implement Debug for MemoryCache {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let count = self.len();
+        match self.capacity() {
+            Maybe.Some(cap) => f.write_str(f"MemoryCache {{ len: {count}, capacity: {cap} }}".as_str()),
+            Maybe.None => f.write_str(f"MemoryCache {{ len: {count}, capacity: unbounded }}".as_str()),
+        }
+    }
+}
+
+implement Send for MemoryCache {}
+implement Sync for MemoryCache {}
+
+// =============================================================================
+// CacheBackend implementation
+// =============================================================================
+
+implement CacheBackend for MemoryCache {
+    async fn get(&self, key: &Text) -> Result<Maybe<CacheValue>, CacheError> {
+        let now = Instant.now().as_nanos();
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemoryCacheState = &mut *guard;
+        let idx = find_key(&st.entries, key);
+        if idx < 0 {
+            return Result.Ok(Maybe.None);
+        }
+        if is_expired(&st.entries[idx], now) {
+            let _ = st.entries.remove(idx);
+            return Result.Ok(Maybe.None);
+        }
+        st.tick = st.tick + 1;
+        st.entries[idx].last_access = st.tick;
+        Result.Ok(Maybe.Some(st.entries[idx].value.clone()))
+    }
+
+    async fn set(
+        &self,
+        key:   &Text,
+        value: &CacheValue,
+        ttl:   &CacheTtl,
+    ) -> Result<(), CacheError> {
+        let now = Instant.now().as_nanos();
+        let deadline = deadline_for(ttl, now);
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemoryCacheState = &mut *guard;
+        st.tick = st.tick + 1;
+        let tick = st.tick;
+        let idx = find_key(&st.entries, key);
+        if idx >= 0 {
+            st.entries[idx].value = value.clone();
+            st.entries[idx].expires_at_nanos = deadline;
+            st.entries[idx].last_access = tick;
+            return Result.Ok(());
+        }
+        ensure_capacity_for_insert(st, now);
+        st.entries.push(MemoryEntry {
+            key: key.clone(),
+            value: value.clone(),
+            expires_at_nanos: deadline,
+            last_access: tick,
+        });
+        Result.Ok(())
+    }
+
+    async fn set_if_absent(
+        &self,
+        key:   &Text,
+        value: &CacheValue,
+        ttl:   &CacheTtl,
+    ) -> Result<Bool, CacheError> {
+        let now = Instant.now().as_nanos();
+        let deadline = deadline_for(ttl, now);
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemoryCacheState = &mut *guard;
+        let idx = find_key(&st.entries, key);
+        if idx >= 0 {
+            if !is_expired(&st.entries[idx], now) {
+                return Result.Ok(false);
+            }
+            let _ = st.entries.remove(idx);
+        }
+        ensure_capacity_for_insert(st, now);
+        st.tick = st.tick + 1;
+        let tick = st.tick;
+        st.entries.push(MemoryEntry {
+            key: key.clone(),
+            value: value.clone(),
+            expires_at_nanos: deadline,
+            last_access: tick,
+        });
+        Result.Ok(true)
+    }
+
+    async fn delete(&self, key: &Text) -> Result<Int, CacheError> {
+        let now = Instant.now().as_nanos();
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemoryCacheState = &mut *guard;
+        let idx = find_key(&st.entries, key);
+        if idx < 0 {
+            return Result.Ok(0);
+        }
+        let expired = is_expired(&st.entries[idx], now);
+        let _ = st.entries.remove(idx);
+        if expired { Result.Ok(0) } else { Result.Ok(1) }
+    }
+
+    async fn mget(&self, keys: &List<Text>) -> Result<List<Maybe<CacheValue>>, CacheError> {
+        let now = Instant.now().as_nanos();
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemoryCacheState = &mut *guard;
+        let mut out: List<Maybe<CacheValue>> = List.with_capacity(keys.len());
+        let mut i: Int = 0;
+        while i < keys.len() {
+            let idx = find_key(&st.entries, &keys[i]);
+            if idx < 0 {
+                out.push(Maybe.None);
+            } else if is_expired(&st.entries[idx], now) {
+                let _ = st.entries.remove(idx);
+                out.push(Maybe.None);
+            } else {
+                st.tick = st.tick + 1;
+                st.entries[idx].last_access = st.tick;
+                out.push(Maybe.Some(st.entries[idx].value.clone()));
+            }
+            i = i + 1;
+        }
+        Result.Ok(out)
+    }
+
+    async fn incr_by(&self, key: &Text, delta: Int) -> Result<Int, CacheError> {
+        let now = Instant.now().as_nanos();
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemoryCacheState = &mut *guard;
+        let idx = find_key(&st.entries, key);
+        if idx >= 0 {
+            if is_expired(&st.entries[idx], now) {
+                let _ = st.entries.remove(idx);
+            } else {
+                let existing_counter: Result<Int, CacheError> = match &st.entries[idx].value {
+                    CacheValue.Counter(cur) => Result.Ok(*cur),
+                    other => Result.Err(CacheError.TypeMismatch {
+                        expected: "Counter".to_text(),
+                        found: cache_value_kind(other),
+                    }),
+                };
+                let cur = existing_counter?;
+                let next = cur + delta;
+                st.tick = st.tick + 1;
+                st.entries[idx].value = CacheValue.Counter(next);
+                st.entries[idx].last_access = st.tick;
+                return Result.Ok(next);
+            }
+        }
+        ensure_capacity_for_insert(st, now);
+        st.tick = st.tick + 1;
+        let tick = st.tick;
+        st.entries.push(MemoryEntry {
+            key: key.clone(),
+            value: CacheValue.Counter(delta),
+            expires_at_nanos: Maybe.None,
+            last_access: tick,
+        });
+        Result.Ok(delta)
+    }
+
+    async fn expire(&self, key: &Text, ttl: &CacheTtl) -> Result<Bool, CacheError> {
+        let now = Instant.now().as_nanos();
+        let deadline = deadline_for(ttl, now);
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemoryCacheState = &mut *guard;
+        let idx = find_key(&st.entries, key);
+        if idx < 0 {
+            return Result.Ok(false);
+        }
+        if is_expired(&st.entries[idx], now) {
+            let _ = st.entries.remove(idx);
+            return Result.Ok(false);
+        }
+        st.entries[idx].expires_at_nanos = deadline;
+        Result.Ok(true)
+    }
+
+    async fn ping(&self) -> Result<(), CacheError> {
+        Result.Ok(())
+    }
+}
+
+// =============================================================================
+// Internal helpers
+// =============================================================================
+
+fn find_key(entries: &List<MemoryEntry>, key: &Text) -> Int {
+    let mut i: Int = 0;
+    while i < entries.len() {
+        if entries[i].key == *key {
+            return i;
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+fn is_expired(entry: &MemoryEntry, now_nanos: Int) -> Bool {
+    match entry.expires_at_nanos {
+        Maybe.Some(deadline) => now_nanos >= deadline,
+        Maybe.None => false,
+    }
+}
+
+fn deadline_for(ttl: &CacheTtl, now_nanos: Int) -> Maybe<Int> {
+    let base = Instant.from_nanos(now_nanos);
+    match ttl {
+        CacheTtl.Persistent => Maybe.None,
+        CacheTtl.Seconds(s) => match base.checked_add(Duration.from_secs(*s)) {
+            Maybe.Some(t) => Maybe.Some(t.as_nanos()),
+            Maybe.None => Maybe.None,
+        },
+        CacheTtl.Millis(ms) => match base.checked_add(Duration.from_millis(*ms)) {
+            Maybe.Some(t) => Maybe.Some(t.as_nanos()),
+            Maybe.None => Maybe.None,
+        },
+    }
+}
+
+fn purge_expired_locked(st: &mut MemoryCacheState, now_nanos: Int) -> Int {
+    let mut removed: Int = 0;
+    let mut i: Int = 0;
+    while i < st.entries.len() {
+        if is_expired(&st.entries[i], now_nanos) {
+            let _ = st.entries.remove(i);
+            removed = removed + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    removed
+}
+
+fn ensure_capacity_for_insert(st: &mut MemoryCacheState, now_nanos: Int) {
+    match st.max_entries {
+        Maybe.None => {}
+        Maybe.Some(limit) => {
+            if st.entries.len() < limit {
+                return;
+            }
+            let _ = purge_expired_locked(st, now_nanos);
+            if st.entries.len() < limit || st.entries.is_empty() {
+                return;
+            }
+            let mut lru_idx: Int = 0;
+            let mut min_tick: Int = st.entries[0].last_access;
+            let mut i: Int = 1;
+            while i < st.entries.len() {
+                if st.entries[i].last_access < min_tick {
+                    min_tick = st.entries[i].last_access;
+                    lru_idx = i;
+                }
+                i = i + 1;
+            }
+            let _ = st.entries.remove(lru_idx);
+        }
+    }
+}

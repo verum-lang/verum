@@ -73,6 +73,7 @@ mount core.hash.crypto.sha512;
 // Reached through ambient visibility rather than a request
 // until now (T0780 census).
 mount core.collections.list.{List};
+mount core.subtle.constant_time.{constant_time_eq};
 
 // =============================================================================
 // HMAC constants — RFC 2104
@@ -138,6 +139,12 @@ implement HmacSha256 {
         outer.update(&inner_digest);
         outer.finalize()
     }
+
+    /// Finalize and compare against `expected` in constant time.
+    public fn verify(self, expected: &[Byte; 32]) -> Bool {
+        let computed = self.finalize();
+        constant_time_eq(&computed[..], &expected[..])
+    }
 }
 
 /// The RFC 2104 section 4 precomputed inner and outer hash states for
@@ -164,6 +171,12 @@ implement PreparedHmacSha256 {
         outer.update(&digest);
         outer.finalize()
     }
+
+    /// Compute HMAC-SHA-256 over `data` and compare against `expected` in constant time.
+    public fn verify(&self, data: &[Byte], expected: &[Byte; 32]) -> Bool {
+        let computed = self.mac(data);
+        constant_time_eq(&computed[..], &expected[..])
+    }
 }
 
 /// One-shot HMAC-SHA-256. RFC 4231 vectors pass byte-exact.
@@ -172,6 +185,13 @@ public fn hmac_sha256(key: &[Byte], data: &[Byte]) -> [Byte; 32] {
     let mut h = HmacSha256.new(key);
     h.update(data);
     h.finalize()
+}
+
+/// One-shot constant-time HMAC-SHA-256 tag verification.
+@inline
+public fn verify_hmac_sha256(key: &[Byte], data: &[Byte], expected: &[Byte; 32]) -> Bool {
+    let computed = hmac_sha256(key, data);
+    constant_time_eq(&computed[..], &expected[..])
 }
 
 // =============================================================================
@@ -221,6 +241,12 @@ implement HmacSha384 {
         outer.update(&inner_digest);
         outer.finalize()
     }
+
+    /// Finalize and compare against `expected` in constant time.
+    public fn verify(self, expected: &[Byte; 48]) -> Bool {
+        let computed = self.finalize();
+        constant_time_eq(&computed[..], &expected[..])
+    }
 }
 
 /// One-shot HMAC-SHA-384. RFC 4231 vectors pass byte-exact.
@@ -229,6 +255,13 @@ public fn hmac_sha384(key: &[Byte], data: &[Byte]) -> [Byte; 48] {
     let mut h = HmacSha384.new(key);
     h.update(data);
     h.finalize()
+}
+
+/// One-shot constant-time HMAC-SHA-384 tag verification.
+@inline
+public fn verify_hmac_sha384(key: &[Byte], data: &[Byte], expected: &[Byte; 48]) -> Bool {
+    let computed = hmac_sha384(key, data);
+    constant_time_eq(&computed[..], &expected[..])
 }
 
 // =============================================================================
@@ -278,6 +311,12 @@ implement HmacSha512 {
         outer.update(&inner_digest);
         outer.finalize()
     }
+
+    /// Finalize and compare against `expected` in constant time.
+    public fn verify(self, expected: &[Byte; 64]) -> Bool {
+        let computed = self.finalize();
+        constant_time_eq(&computed[..], &expected[..])
+    }
 }
 
 /// One-shot HMAC-SHA-512. RFC 4231 vectors pass byte-exact.
@@ -286,6 +325,13 @@ public fn hmac_sha512(key: &[Byte], data: &[Byte]) -> [Byte; 64] {
     let mut h = HmacSha512.new(key);
     h.update(data);
     h.finalize()
+}
+
+/// One-shot constant-time HMAC-SHA-512 tag verification.
+@inline
+public fn verify_hmac_sha512(key: &[Byte], data: &[Byte], expected: &[Byte; 64]) -> Bool {
+    let computed = hmac_sha512(key, data);
+    constant_time_eq(&computed[..], &expected[..])
 }
 
 // =============================================================================
@@ -354,6 +400,12 @@ implement HmacSha1 {
         outer.update(&inner_digest);
         outer.finalize()
     }
+
+    /// Finalize and compare against `expected` in constant time.
+    public fn verify(self, expected: &[Byte; 20]) -> Bool {
+        let computed = self.finalize();
+        constant_time_eq(&computed[..], &expected[..])
+    }
 }
 
 /// One-shot HMAC-SHA-1. RFC 2202 test vectors pass byte-exact.
@@ -367,4 +419,11 @@ public fn hmac_sha1(key: &[Byte], data: &[Byte]) -> [Byte; 20] {
     let mut h = HmacSha1.new(key);
     h.update(data);
     h.finalize()
+}
+
+/// One-shot constant-time HMAC-SHA-1 tag verification.
+@inline
+public fn verify_hmac_sha1(key: &[Byte], data: &[Byte], expected: &[Byte; 20]) -> Bool {
+    let computed = hmac_sha1(key, data);
+    constant_time_eq(&computed[..], &expected[..])
 }

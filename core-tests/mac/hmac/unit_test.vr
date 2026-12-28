@@ -1,0 +1,207 @@
+// =============================================================================
+// core-tests/mac/hmac/unit_test.vr
+// =============================================================================
+//
+// RFC 4231 (HMAC-SHA-256 / 384 / 512) & RFC 2202 (HMAC-SHA-1) known-answer
+// conformance vectors, streaming chunk-split parity, long-key (> block size)
+// pre-hashing, PreparedHmacSha256 reuse, and constant-time verify positive
+// and single-bit-tamper negative controls.
+// =============================================================================
+
+mount core.mac.hmac.{
+    HmacSha1, HmacSha256, HmacSha384, HmacSha512, PreparedHmacSha256,
+    hmac_sha1, hmac_sha256, hmac_sha384, hmac_sha512,
+    verify_hmac_sha1, verify_hmac_sha256, verify_hmac_sha384, verify_hmac_sha512,
+};
+
+fn assert_bytes_eq(a: &[Byte], b: &[Byte]) {
+    assert_eq(a.len(), b.len());
+    let mut i: Int = 0;
+    while i < a.len() {
+        assert_eq(a[i], b[i]);
+        i = i + 1;
+    }
+}
+
+// =============================================================================
+// Section 1: RFC 4231 / RFC 2202 Case 1 (20x 0x0b, "Hi There")
+// =============================================================================
+
+@test
+fn test_hmac_sha256_rfc4231_case1_and_verify() {
+    let key: [Byte; 20] = [0x0b_u8; 20];
+    let data: &[Byte] = b"Hi There";
+    let expected: [Byte; 32] = [
+        0xb0_u8, 0x34_u8, 0x4c_u8, 0x61_u8, 0xd8_u8, 0xdb_u8, 0x38_u8, 0x53_u8,
+        0x5c_u8, 0xa8_u8, 0xaf_u8, 0xce_u8, 0xaf_u8, 0x0b_u8, 0xf1_u8, 0x2b_u8,
+        0x88_u8, 0x1d_u8, 0xc2_u8, 0x00_u8, 0xc9_u8, 0x83_u8, 0x3d_u8, 0xa7_u8,
+        0x26_u8, 0xe9_u8, 0x37_u8, 0x6c_u8, 0x2e_u8, 0x32_u8, 0xcf_u8, 0xf7_u8,
+    ];
+
+    let tag = hmac_sha256(&key[..], data);
+    assert_bytes_eq(&tag[..], &expected[..]);
+    assert(verify_hmac_sha256(&key[..], data, &expected));
+
+    // Streaming split + HmacSha256.verify
+    let mut s = HmacSha256.new(&key[..]);
+    s.update(b"Hi ");
+    s.update(b"There");
+    assert(s.verify(&expected));
+
+    // Single-bit flip must fail verification.
+    let mut bad = expected;
+    bad[31] = bad[31] ^ 0x01_u8;
+    assert(!verify_hmac_sha256(&key[..], data, &bad));
+}
+
+@test
+fn test_hmac_sha384_rfc4231_case1_and_verify() {
+    let key: [Byte; 20] = [0x0b_u8; 20];
+    let data: &[Byte] = b"Hi There";
+    let expected: [Byte; 48] = [
+        0xaf_u8, 0xd0_u8, 0x39_u8, 0x44_u8, 0xd8_u8, 0x48_u8, 0x95_u8, 0x62_u8,
+        0x6b_u8, 0x08_u8, 0x25_u8, 0xf4_u8, 0xab_u8, 0x46_u8, 0x90_u8, 0x7f_u8,
+        0x15_u8, 0xf9_u8, 0xda_u8, 0xdb_u8, 0xe4_u8, 0x10_u8, 0x1e_u8, 0xc6_u8,
+        0x82_u8, 0xaa_u8, 0x03_u8, 0x4c_u8, 0x7c_u8, 0xeb_u8, 0xc5_u8, 0x9c_u8,
+        0xfa_u8, 0xea_u8, 0x9e_u8, 0xa9_u8, 0x07_u8, 0x6e_u8, 0xde_u8, 0x7f_u8,
+        0x4a_u8, 0xf1_u8, 0x52_u8, 0xe8_u8, 0xb2_u8, 0xfa_u8, 0x9c_u8, 0xb6_u8,
+    ];
+
+    let tag = hmac_sha384(&key[..], data);
+    assert_bytes_eq(&tag[..], &expected[..]);
+    assert(verify_hmac_sha384(&key[..], data, &expected));
+
+    let mut s = HmacSha384.new(&key[..]);
+    s.update(b"Hi");
+    s.update(b" There");
+    assert(s.verify(&expected));
+
+    let mut bad = expected;
+    bad[0] = bad[0] ^ 0x80_u8;
+    assert(!verify_hmac_sha384(&key[..], data, &bad));
+}
+
+@test
+fn test_hmac_sha512_rfc4231_case1_and_verify() {
+    let key: [Byte; 20] = [0x0b_u8; 20];
+    let data: &[Byte] = b"Hi There";
+    let expected: [Byte; 64] = [
+        0x87_u8, 0xaa_u8, 0x7c_u8, 0xde_u8, 0xa5_u8, 0xef_u8, 0x61_u8, 0x9d_u8,
+        0x4f_u8, 0xf0_u8, 0xb4_u8, 0x24_u8, 0x1a_u8, 0x1d_u8, 0x6c_u8, 0xb0_u8,
+        0x23_u8, 0x79_u8, 0xf4_u8, 0xe2_u8, 0xce_u8, 0x4e_u8, 0xc2_u8, 0x78_u8,
+        0x7a_u8, 0xd0_u8, 0xb3_u8, 0x05_u8, 0x45_u8, 0xe1_u8, 0x7c_u8, 0xde_u8,
+        0xda_u8, 0xa8_u8, 0x33_u8, 0xb7_u8, 0xd6_u8, 0xb8_u8, 0xa7_u8, 0x02_u8,
+        0x03_u8, 0x8b_u8, 0x27_u8, 0x4e_u8, 0xae_u8, 0xa3_u8, 0xf4_u8, 0xe4_u8,
+        0xbe_u8, 0x9d_u8, 0x91_u8, 0x4e_u8, 0xeb_u8, 0x61_u8, 0xf1_u8, 0x70_u8,
+        0x2e_u8, 0x69_u8, 0x6c_u8, 0x20_u8, 0x3a_u8, 0x12_u8, 0x68_u8, 0x54_u8,
+    ];
+
+    let tag = hmac_sha512(&key[..], data);
+    assert_bytes_eq(&tag[..], &expected[..]);
+    assert(verify_hmac_sha512(&key[..], data, &expected));
+
+    let mut s = HmacSha512.new(&key[..]);
+    s.update(b"Hi There");
+    assert(s.verify(&expected));
+
+    let mut bad = expected;
+    bad[63] = bad[63] ^ 0x01_u8;
+    assert(!verify_hmac_sha512(&key[..], data, &bad));
+}
+
+@test
+fn test_hmac_sha1_rfc2202_case1_and_verify() {
+    let key: [Byte; 20] = [0x0b_u8; 20];
+    let data: &[Byte] = b"Hi There";
+    let expected: [Byte; 20] = [
+        0xb6_u8, 0x17_u8, 0x31_u8, 0x86_u8, 0x55_u8, 0x05_u8, 0x72_u8, 0x64_u8,
+        0xe2_u8, 0x8b_u8, 0xc0_u8, 0xb6_u8, 0xfb_u8, 0x37_u8, 0x8c_u8, 0x8e_u8,
+        0xf1_u8, 0x46_u8, 0xbe_u8, 0x00_u8,
+    ];
+
+    let tag = hmac_sha1(&key[..], data);
+    assert_bytes_eq(&tag[..], &expected[..]);
+    assert(verify_hmac_sha1(&key[..], data, &expected));
+
+    let mut s = HmacSha1.new(&key[..]);
+    s.update(b"Hi ");
+    s.update(b"There");
+    assert(s.verify(&expected));
+
+    let mut bad = expected;
+    bad[10] = bad[10] ^ 0x04_u8;
+    assert(!verify_hmac_sha1(&key[..], data, &bad));
+}
+
+// =============================================================================
+// Section 2: RFC 4231 Case 2 ("Jefe") + PreparedHmacSha256 reuse
+// =============================================================================
+
+@test
+fn test_prepared_hmac_sha256_reuse_and_rfc4231_case2() {
+    let key: &[Byte] = b"Jefe";
+    let data: &[Byte] = b"what do ya want for nothing?";
+    let expected: [Byte; 32] = [
+        0x5b_u8, 0xdc_u8, 0xc1_u8, 0x46_u8, 0xbf_u8, 0x60_u8, 0x75_u8, 0x4e_u8,
+        0x6a_u8, 0x04_u8, 0x24_u8, 0x26_u8, 0x08_u8, 0x95_u8, 0x75_u8, 0xc7_u8,
+        0x5a_u8, 0x00_u8, 0x3f_u8, 0x08_u8, 0x9d_u8, 0x27_u8, 0x39_u8, 0x83_u8,
+        0x9d_u8, 0xec_u8, 0x58_u8, 0xb9_u8, 0x64_u8, 0xec_u8, 0x38_u8, 0x43_u8,
+    ];
+
+    let prep = PreparedHmacSha256.new(key);
+    let tag1 = prep.mac(data);
+    let tag2 = prep.mac(data);
+    assert_bytes_eq(&tag1[..], &expected[..]);
+    assert_bytes_eq(&tag2[..], &expected[..]);
+    assert(prep.verify(data, &expected));
+
+    // Different message under same prepared key must not verify against expected.
+    assert(!prep.verify(b"different payload", &expected));
+}
+
+// =============================================================================
+// Section 3: RFC 4231 Case 6 (131-byte key > block size for all 4 hashes)
+// =============================================================================
+
+@test
+fn test_hmac_long_key_prehash_all_four_variants() {
+    let key: [Byte; 131] = [0xaa_u8; 131];
+    let data: &[Byte] = b"Test Using Larger Than Block-Size Key - Hash Key First";
+
+    let exp1: [Byte; 20] = [
+        0x90_u8, 0xd0_u8, 0xda_u8, 0xce_u8, 0x1c_u8, 0x1b_u8, 0xdc_u8, 0x95_u8,
+        0x73_u8, 0x39_u8, 0x30_u8, 0x78_u8, 0x03_u8, 0x16_u8, 0x03_u8, 0x35_u8,
+        0xbd_u8, 0xe6_u8, 0xdf_u8, 0x2b_u8,
+    ];
+    let exp256: [Byte; 32] = [
+        0x60_u8, 0xe4_u8, 0x31_u8, 0x59_u8, 0x1e_u8, 0xe0_u8, 0xb6_u8, 0x7f_u8,
+        0x0d_u8, 0x8a_u8, 0x26_u8, 0xaa_u8, 0xcb_u8, 0xf5_u8, 0xb7_u8, 0x7f_u8,
+        0x8e_u8, 0x0b_u8, 0xc6_u8, 0x21_u8, 0x37_u8, 0x28_u8, 0xc5_u8, 0x14_u8,
+        0x05_u8, 0x46_u8, 0x04_u8, 0x0f_u8, 0x0e_u8, 0xe3_u8, 0x7f_u8, 0x54_u8,
+    ];
+    let exp384: [Byte; 48] = [
+        0x4e_u8, 0xce_u8, 0x08_u8, 0x44_u8, 0x85_u8, 0x81_u8, 0x3e_u8, 0x90_u8,
+        0x88_u8, 0xd2_u8, 0xc6_u8, 0x3a_u8, 0x04_u8, 0x1b_u8, 0xc5_u8, 0xb4_u8,
+        0x4f_u8, 0x9e_u8, 0xf1_u8, 0x01_u8, 0x2a_u8, 0x2b_u8, 0x58_u8, 0x8f_u8,
+        0x3c_u8, 0xd1_u8, 0x1f_u8, 0x05_u8, 0x03_u8, 0x3a_u8, 0xc4_u8, 0xc6_u8,
+        0x0c_u8, 0x2e_u8, 0xf6_u8, 0xab_u8, 0x40_u8, 0x30_u8, 0xfe_u8, 0x82_u8,
+        0x96_u8, 0x24_u8, 0x8d_u8, 0xf1_u8, 0x63_u8, 0xf4_u8, 0x49_u8, 0x52_u8,
+    ];
+    let exp512: [Byte; 64] = [
+        0x80_u8, 0xb2_u8, 0x42_u8, 0x63_u8, 0xc7_u8, 0xc1_u8, 0xa3_u8, 0xeb_u8,
+        0xb7_u8, 0x14_u8, 0x93_u8, 0xc1_u8, 0xdd_u8, 0x7b_u8, 0xe8_u8, 0xb4_u8,
+        0x9b_u8, 0x46_u8, 0xd1_u8, 0xf4_u8, 0x1b_u8, 0x4a_u8, 0xee_u8, 0xc1_u8,
+        0x12_u8, 0x1b_u8, 0x01_u8, 0x37_u8, 0x83_u8, 0xf8_u8, 0xf3_u8, 0x52_u8,
+        0x6b_u8, 0x56_u8, 0xd0_u8, 0x37_u8, 0xe0_u8, 0x5f_u8, 0x25_u8, 0x98_u8,
+        0xbd_u8, 0x0f_u8, 0xd2_u8, 0x21_u8, 0x5d_u8, 0x6a_u8, 0x1e_u8, 0x52_u8,
+        0x95_u8, 0xe6_u8, 0x4f_u8, 0x73_u8, 0xf6_u8, 0x3f_u8, 0x0a_u8, 0xec_u8,
+        0x8b_u8, 0x91_u8, 0x5a_u8, 0x98_u8, 0x5d_u8, 0x78_u8, 0x65_u8, 0x98_u8,
+    ];
+
+    assert(verify_hmac_sha1(&key[..], data, &exp1));
+    assert(verify_hmac_sha256(&key[..], data, &exp256));
+    assert(verify_hmac_sha384(&key[..], data, &exp384));
+    assert(verify_hmac_sha512(&key[..], data, &exp512));
+}
+
+fn main() {}
