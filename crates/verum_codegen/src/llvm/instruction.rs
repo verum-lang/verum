@@ -89,9 +89,9 @@ fn emit_abort_site<'ctx>(
     message: &str,
     name: &str,
 ) -> Result<verum_llvm::values::CallSiteValue<'ctx>> {
-    let message_ptr = ctx.builder().build_global_string_ptr(message, name).or_llvm_err()?;
+    let message_ptr = literal_bytes(ctx, message.as_bytes(), name);
     let length = ctx.llvm_context().i64_type().const_int(message.len() as u64, false);
-    emit_panic_bytes(ctx, message_ptr.as_pointer_value(), length)
+    emit_panic_bytes(ctx, message_ptr, length)
 }
 
 /// A shared generic template has no native frame witness. Reaching an
@@ -41746,6 +41746,23 @@ fn propagate_value_type_facts<'ctx>(
     }
 }
 
+/// Keep every source byte, including interior zeros, plus one trailing NUL
+/// outside the logical length. A C-string builder truncates the storage while
+/// the Text and slice descriptors still advertise the complete byte count.
+fn literal_bytes<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    bytes: &[u8],
+    name: &str,
+) -> PointerValue<'ctx> {
+    let storage = ctx.llvm_context().const_string(bytes, true);
+    let data = ctx.get_module().add_global(storage.get_type(), None, name);
+    data.set_initializer(&storage);
+    data.set_constant(true);
+    data.set_linkage(verum_llvm::module::Linkage::Private);
+    data.set_unnamed_addr(true);
+    data.as_pointer_value()
+}
+
 /// Each Text value owns a mutable descriptor over shared immutable literal bytes.
 /// Its receipt preserves the pool's ownership without copying the byte buffer.
 fn static_text<'ctx>(ctx: &FunctionContext<'_, 'ctx>, text: &str, key: &str) -> Result<IntValue<'ctx>> {
@@ -41755,7 +41772,7 @@ fn static_text<'ctx>(ctx: &FunctionContext<'_, 'ctx>, text: &str, key: &str) -> 
     let pointer = if let Some(existing) = module.get_global(&global_name) {
         existing.as_pointer_value()
     } else {
-        ctx.builder().build_global_string_ptr(text, &global_name).or_llvm_err()?.as_pointer_value()
+        literal_bytes(ctx, text.as_bytes(), &global_name)
     };
     let borrow = super::error::get_or_declare_function(module, "verum_text_borrow",
         i64_type.fn_type(&[ctx.types().ptr_type().into(), i64_type.into()], false));
@@ -41908,12 +41925,7 @@ fn lower_load_const<'ctx>(
                 let llvm = ctx.llvm_context();
                 let i32_ty = llvm.i32_type();
                 let i64_ty = llvm.i64_type();
-                let storage = llvm.const_string(bytes, true);
-                let data = module.add_global(storage.get_type(), None, &format!("{name}_data"));
-                data.set_initializer(&storage);
-                data.set_constant(true);
-                data.set_linkage(verum_llvm::module::Linkage::Private);
-                data.set_unnamed_addr(true);
+                let data = literal_bytes(ctx, bytes, &format!("{name}_data"));
                 // Same stamped header and two payload words as Text.as_bytes().
                 let descriptor = llvm.const_struct(
                     &[
@@ -41922,7 +41934,7 @@ fn lower_load_const<'ctx>(
                         i32_ty.const_zero().into(),
                         i32_ty.const_int(2 * verum_common::layout::VALUE_SLOT_SIZE, false).into(),
                         i64_ty.const_zero().into(),
-                        data.as_pointer_value().const_to_int(i64_ty).into(),
+                        data.const_to_int(i64_ty).into(),
                         i64_ty.const_int(bytes.len() as u64, false).into(),
                     ],
                     false,

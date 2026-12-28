@@ -150,16 +150,23 @@ fn direct_and_serialized_wide_register_folds_observe_only_the_slice() {
 fn jit_source_folds_the_real_text_pack_past_an_embedded_zero() {
     let prefix = "é".repeat(64);
     let text = format!("{prefix}\0z雪");
-    let hash = text.as_bytes().iter().fold(19u64, |x, &byte| {
-        (x.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517c_c1b7_2722_0a95)
-    });
-    assert!(hash <= i64::MAX as u64);
+    let other = format!("{prefix}\0z\0雪");
+    let expected = |s: &str| {
+        s.bytes().fold(19u64, |x, byte| {
+            (x.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517c_c1b7_2722_0a95)
+        })
+    };
+    let (hash, second) = (expected(&text), expected(&other));
+    assert!(hash <= i64::MAX as u64 && second <= i64::MAX as u64);
+    assert_ne!(hash, second);
     let input = source_image::specialize(source_image::module(&format!(
         r#"
         fn main() -> Int {{
             let text: Text = "{prefix}\0z雪";
             let value = @intrinsic("fxhash_bytes", 19, text.as_bytes());
-            if value == {hash} {{ 73 }} else {{ 1 }}
+            let other: Text = "{prefix}\0z\0雪";
+            let next = @intrinsic("fxhash_bytes", 19, other.as_bytes());
+            if value == {hash} && next == {second} {{ 73 }} else {{ 1 }}
         }}"#
     )));
     let id = input.find_function_by_name("main").unwrap();
@@ -182,6 +189,28 @@ fn jit_source_folds_the_real_text_pack_past_an_embedded_zero() {
     );
     lower.lower_module(&input).unwrap();
     lower.module().verify().unwrap();
+    // Inspect storage before execution. A truncated backing paired with the
+    // correct logical length would make the JIT read outside the global.
+    for literal in [&text, &other] {
+        let index = input
+            .constants
+            .iter()
+            .position(|constant| {
+                matches!(constant, verum_vbc::module::Constant::String(id)
+                if input.get_string(*id) == Some(literal.as_str()))
+            })
+            .expect("complete UTF-8 literal in reloaded VBC");
+        let data = lower
+            .module()
+            .get_global(&format!("verum_text_data_const_{index}"))
+            .unwrap();
+        assert!(data.is_constant() && data.has_unnamed_addr());
+        assert_eq!(data.get_linkage(), verum_llvm::module::Linkage::Private);
+        let initializer = data.get_initializer().unwrap().into_array_value();
+        let mut bytes = literal.as_bytes().to_vec();
+        bytes.push(0);
+        assert_eq!(initializer.as_const_string(), Some(bytes.as_slice()));
+    }
     let ir = lower.module().print_to_string().to_string();
     let stamp = format!("store i32 {},", TypeId::BYTE_SLICE.0);
     assert!(

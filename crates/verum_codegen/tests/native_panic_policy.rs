@@ -148,6 +148,41 @@ fn explicit_panic_calls_canonical_runtime_abi() {
 }
 
 #[test]
+fn explicit_panic_retains_the_complete_counted_source_literal() {
+    let ast = verum_fast_parser::Parser::new(r#"fn probe() { panic("é\0tail\0雪"); }"#)
+        .parse_module()
+        .unwrap();
+    let vbc = verum_vbc::codegen::VbcCodegen::new()
+        .compile_module(&ast)
+        .unwrap();
+    let id = vbc.find_function_by_name("probe").unwrap();
+    let body = vbc.get_function(id).unwrap();
+    let start = body.bytecode_offset as usize;
+    let code = &vbc.bytecode[start..start + body.bytecode_length as usize];
+    let ops = verum_vbc::bytecode::decode_instructions(code).unwrap();
+    let panic = ops
+        .iter()
+        .find(|op| matches!(op, Instruction::Panic { .. }))
+        .unwrap();
+    let context = Context::create();
+    let module = context.create_module("counted_panic");
+    let function = module.add_function("probe", context.void_type().fn_type(&[], false), None);
+    let mut ctx = FunctionContext::with_vbc_module(&context, &module, &vbc, function, "probe");
+    ctx.builder()
+        .position_at_end(context.append_basic_block(function, "entry"));
+    lower_instruction(&mut ctx, panic).unwrap();
+    module.verify().unwrap();
+    let data = module.get_global("panic_msg").unwrap();
+    let bytes = data.get_initializer().unwrap().into_array_value();
+    assert_eq!(bytes.as_const_string(), Some("é\0tail\0雪\0".as_bytes()));
+    let ir = function.print_to_string().to_string();
+    assert!(
+        ir.contains("@verum_panic(ptr @panic_msg, i64 11, ptr null, i32 0)"),
+        "{ir}"
+    );
+}
+
+#[test]
 fn assertion_failure_uses_counted_stderr_and_keeps_exit_one() {
     use verum_llvm::targets::TargetTriple;
 
