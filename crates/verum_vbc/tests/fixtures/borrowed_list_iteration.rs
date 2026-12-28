@@ -34,7 +34,7 @@ pub fn try_module_with_client(
         ("base/memory.vr", "swap replace"),
         (
             "collections/list.vr",
-            "List list_max_len List<T>.push List<T>.grow List<T>.next_cap List<T>.resize_buffer List<T>.len List<T>.raw_data_offset List<T>.as_ptr List<T>.as_mut_ptr ListIter ListIterMut List<T>.iter_mut Iterator@ListIterMut<T>.next Iterator@ListIterMut<T>.size_hint IntoIterator@ListIterMut<T>.into_iter DoubleEndedIterator@ListIterMut<T>.next_back ExactSizeIterator@ListIterMut<T>.len Drop@List<T>.drop List<T>.clear List<T>.truncate List<T>.free_buffer List<T>.iter Iterator@ListIter<T>.next Iterator@ListIter<T>.size_hint IntoIterator@ListIter<T>.into_iter DoubleEndedIterator@ListIter<T>.next_back ExactSizeIterator@ListIter<T>.len",
+            "List list_max_len List<T>.push List<T>.append_within_capacity List<T>.grow List<T>.next_cap List<T>.resize_buffer List<T>.len List<T>.raw_data_offset List<T>.as_ptr List<T>.as_mut_ptr ListIter ListIterMut List<T>.iter_mut Iterator@ListIterMut<T>.next Iterator@ListIterMut<T>.size_hint IntoIterator@ListIterMut<T>.into_iter DoubleEndedIterator@ListIterMut<T>.next_back ExactSizeIterator@ListIterMut<T>.len Drop@List<T>.drop List<T>.clear List<T>.truncate List<T>.free_buffer List<T>.iter Iterator@ListIter<T>.next Iterator@ListIter<T>.size_hint IntoIterator@ListIter<T>.into_iter DoubleEndedIterator@ListIter<T>.next_back ExactSizeIterator@ListIter<T>.len",
         ),
     ];
     let mut units: verum_common::List<_> = selection
