@@ -3,8 +3,11 @@
 #![cfg(unix)]
 
 use serde_json::json;
+mod columns;
 #[path = "support/fixture.rs"]
 mod fixture;
+#[path = "support/lean.rs"]
+mod lean;
 #[path = "support/mixed.rs"]
 mod mixed;
 use fixture::{config, owners, pair, reject_native, wide_inputs};

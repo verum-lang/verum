@@ -164,6 +164,51 @@ evidence pass an independent native process. `Plan::request` exposes the
 source, and `Plan::evidence` exposes the report, judgment or counterexample
 and actual worker ceilings for a single segment.
 
+### Concrete column dictionaries
+
+The [column test](tests/columns/mod.rs) inspects two events produced by
+`Event::plan` and checked by `Plan::evidence`. Both have five candidate
+IDs in order, one projection at index zero, observation `[9]` and a
+single retained candidate at ID 2. Its output equals the proposed
+decision, either `[9,0]` or `[9]`. The other outputs are `[]`, `[0]`,
+`[2,9]` and `[2,18446744073709551615]`. The second decision therefore
+needs a gap at index one. In both events the two full columns have
+equally many tags with different meanings.
+
+For each column the test reads the emitted declaration in source order
+and recovers the actual row and target tables from the admitted predicate.
+It independently constructs the set of supported atoms from the original
+outputs, the target, the gap and a present zero. The test binds these
+values to a common finite type for the event. The [native proofs](tests/columns/proof.rs)
+check four universal equations by finite induction and one closed equation.
+
+| Domain | Equation | Changed claim |
+| --- | --- | --- |
+| Supported atoms | Decoding after encoding recovers the atom. | Decode with the neighboring dictionary. |
+| All owners | The stored tag equals the encoding of the original coordinate. | Swap two different owner values. |
+| All owners | Decoding the stored tag recovers the original coordinate. | Replace a gap with a present zero. |
+| All tags | The comparison arm selects precisely the decoded target. | Change the decision coordinate. |
+| Selected tag | The unique true arm names the encoding of the target. | Use a different target. |
+
+Each universal proof is also applied to an entry where the changed
+claim disagrees after reduction. Across the four dictionaries this gives
+16 universal and 20 concrete checks. For each, both copies of the type
+are changed together while keeping the proof fixed. The negative control
+requires a type mismatch. With `VERUM_LEAN_REPLAY` set, the same 36 pairs
+must also pass the independent Lean checker. Use the pinned workers from
+the reproduction steps above and a built [Lean checker](../../../verification/external/lean/README.md).
+
+```sh
+export VERUM_LEAN_REPLAY="$PWD/verification/external/lean/.lake/build/bin/verum_replay_checker"
+cargo test --locked --manifest-path "$manifest" --test gst_reduction columns:: -- --test-threads=1
+```
+
+These are concrete checks of the data used by
+[columns_iff](../../../crates/verum_source_proof/tests/gst_columns/columns_iff.vr).
+The host still maps source labels and input coordinates to constructors.
+This test does not instantiate the general theorem, prove correctness
+of the Rust encoder for other events or change the production verdict.
+
 ## From a finite certificate to logical rows
 
 [`Plan::replay_rows`](src/rows.rs) adds a separate native judgment for
