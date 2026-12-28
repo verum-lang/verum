@@ -113,6 +113,105 @@ fn replacing_tail_contents_cannot_erase_a_previous_slot_loan() {
 }
 
 #[test]
+fn tail_calls_keep_receiver_history_across_partly_filled_windows() {
+    use crate::{
+        FunctionDescriptor, Instruction as I, RegRange, TypeId, TypeRef, VbcModule,
+        bytecode::encode_instructions_with_fixup,
+        interpreter::{
+            DebugControl, DebugRunOutcome, Interpreter, dispatch_loop_debug, dispatch_loop_table,
+        },
+        module::ParamDescriptor,
+    };
+
+    let mut module = VbcModule::new("tail_loans".into());
+    let mut append = |name: &str, width: u16, code: &[I]| {
+        let mut f = FunctionDescriptor::new(module.intern_string(name));
+        f.id = FunctionId(module.functions.len() as u32);
+        f.register_count = width;
+        f.return_type = TypeRef::Concrete(TypeId::INT);
+        if f.id != FunctionId(0) {
+            f.params.push(ParamDescriptor {
+                name: module.intern_string("input"),
+                type_ref: TypeRef::Concrete(TypeId::INT),
+                ..Default::default()
+            });
+        }
+        f.bytecode_offset = module.bytecode.len() as u32;
+        f.bytecode_length = encode_instructions_with_fixup(code, &mut module.bytecode) as u32;
+        module.add_function(f);
+    };
+    append(
+        "start",
+        128,
+        &[
+            I::LoadI {
+                dst: Reg(4),
+                value: -1,
+            },
+            I::LoadI {
+                dst: Reg(76),
+                value: 47,
+            },
+            I::TailCall {
+                func_id: 1,
+                args: RegRange::new(Reg(76), 1),
+            },
+        ],
+    );
+    append(
+        "narrow",
+        5,
+        &[
+            I::Mov {
+                dst: Reg(4),
+                src: Reg(0),
+            },
+            I::TailCall {
+                func_id: 2,
+                args: RegRange::new(Reg(4), 1),
+            },
+        ],
+    );
+    append("wide", 128, &[I::Ret { value: Reg(0) }]);
+    module.header.function_table_count = module.functions.len() as u32;
+    let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+    let state = &mut vm.state;
+    state
+        .call_stack
+        .push_frame(FunctionId(0), 128, 0, Reg(0))
+        .unwrap();
+    state.registers.try_push_frame(128).unwrap();
+    // Mark the source slot of each transfer. Only the argument value
+    // moves to r0. The history belongs to the original physical slot.
+    for (target, width, source) in [(FunctionId(1), 5, 76), (FunctionId(2), 128, 4)] {
+        state.call_stack.borrow_receiver(Reg(source)).unwrap();
+        let result = dispatch_loop_debug(state, |_, id, pc| {
+            if id == target && pc == 0 {
+                DebugControl::Stop
+            } else {
+                DebugControl::Continue
+            }
+        })
+        .unwrap();
+        assert!(
+            matches!(result, DebugRunOutcome::Stopped { function, pc: 0 } if function == target)
+        );
+        assert_eq!(state.call_stack.depth(), 1);
+        assert_eq!(state.call_stack.current().unwrap().reg_count, width);
+        assert_eq!(state.registers.top(), usize::from(width));
+        assert_eq!(state.get_reg(Reg(0)).try_as_i64(), Some(47));
+        assert!((1..width).all(|i| state.get_reg(Reg(i)).is_unit()));
+        assert!(!marked(&state.call_stack, 0));
+    }
+    // All three indices share the same inline bucket.
+    assert!(marked(&state.call_stack, 76));
+    assert!(marked(&state.call_stack, 4));
+    assert!(!marked(&state.call_stack, 28));
+    assert_eq!(dispatch_loop_table(state).unwrap().try_as_i64(), Some(47));
+    assert!(state.call_stack.is_empty());
+}
+
+#[test]
 fn no_proof_for_absent_or_out_of_range_receivers() {
     let mut stack = CallStack::new();
     assert!(marked(&stack, 0));
