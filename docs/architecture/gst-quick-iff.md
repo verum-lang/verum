@@ -9,8 +9,9 @@ relates a check on each merged slot to a global decision policy.
 then lets us quantify over the local slots of each segment. The
 [merge proof](../../crates/verum_source_proof/tests/gst_merged/source.rs)
 relates these rows to candidate-level validity given an explicit slot
-relation. Applying it to generated certificates still requires evidence
-about the particular merge and its encoded predicates.
+relation. A [refutation](../../crates/verum_source_proof/tests/gst_merged/failed_event.vr)
+uses the failing bit at one local index. Applying it to generated certificates
+still requires evidence about the particular merge and its encoded predicates.
 
 ## Reference
 
@@ -387,6 +388,54 @@ the segment-specific owner type and show that its finite predicate at
 local slot refutes the universal claim by specialization. Failure to
 type-check a proposed universal proof supplies no such instance.
 
+## When a false bit rules out validity
+
+[false_row](../../crates/verum_source_proof/tests/gst_merged/false_row.vr)
+uses a bit type with exhaustive cases, distinct values and a selector
+`sel(b,x,y)` satisfying the two branch equations. The following notation
+expands to the selector tree in the
+[reconstructed segment goal](../../scripts/gst/reduction/src/judgment.rs)
+after substituting the local bindings.
+
+```text
+neg(x)      = sel(x,no,yes)
+and(x,y)    = sel(x,y,no)
+imp(x,y)    = sel(neg(x),yes,y)
+live        = and(present,imp(seen,matched))
+exact       = sel(kept,live,neg(live))
+permission  = and(and(and(seen,neg(field_only)),imp(required,live)),imp(live,full))
+result      = and(exact,imp(active,permission))
+post        = sel(yes,and(yes,result),yes)
+```
+
+For a fixed `o = owner(j,k)`, the caller supplies four links.
+
+| Bits at this position | Required evidence |
+| --- | --- |
+| Retention | `kept = yes ↔ K(o)` |
+| Presence and projection | `live = yes ↔ S(o)` |
+| Anchor marker | `required = yes → o = a` |
+| Complete output comparison | `active = yes → S(o) → F(o) → full = yes` |
+
+The last two links are one-way. A comparison over an empty set of
+columns may succeed even in a slot without a candidate. The proof needs
+its result only for a survivor under an active decision. When `seen = no`,
+the implication inside `live` succeeds independently of the match bit.
+
+Given the links, `false_row` shows that a proof of the row proposition
+would force the very same postcondition to be true, contradicting
+`post = no`. The [failed_event proof](../../crates/verum_source_proof/tests/gst_merged/failed_event.vr)
+instantiates that result with the displayed definition of `live` and
+applies `covered_iff` at the same `j,k`. Under its global premises and
+the local links, it establishes `post = no → Valid → Void`.
+
+This proves the refutation direction. Turning a true bit into a row
+proof would require additional evidence, including that the actual
+anchor is marked and that a successful comparison on a surviving row
+under an active decision implies full agreement. The theorem still
+needs an interpretation of the particular table reads. It does not
+identify a local failure with the Lean function `quick e` returning false.
+
 ## One term over all segment carriers
 
 [`Plan::compose`](../../scripts/gst/reduction/src/compose.rs) replays a
@@ -453,9 +502,11 @@ and [owner statements](../../crates/verum_source_proof/tests/gst_support/owner.r
 They require a bound module receipt and native acceptance of each node.
 The partition test checks a standalone source theorem and a native
 application to the two concrete blocks.
-The six-module merge test independently constructs the
-[two composite statements](../../crates/verum_source_proof/tests/gst_merged/statement.rs)
-and repeats the checks for all four imports in their dependency graph.
+The eight-module merge test independently constructs the
+[four statements](../../crates/verum_source_proof/tests/gst_merged/statement.rs)
+for `merged_iff`, `covered_iff`, `false_row` and `failed_event` and checks
+the four other dependencies. It shifts a failed index within the same
+segment and changes the anchor, observation and full comparison separately.
 Source mutations change witness scope, order, presence, nonemptiness,
 unanimity, the second decision, and the anchor premise. Separate native
 controls keep the proof term fixed while replacing both copies of its type.
@@ -469,7 +520,7 @@ export VERUM_LEAN_REPLAY="$PWD/verification/external/lean/.lake/build/bin/verum_
 python3 -B scripts/gst/check_transfers.py "$CARGO_TARGET_DIR" "$VERUM_LEAN_REPLAY"
 ```
 
-The required verdicts are acceptance of each original and `TypeMismatch`
+The 31 pairs each require acceptance of the original and `TypeMismatch`
 on its changed claim. Process failure, resource exhaustion or unsupported
 syntax leave the goal open. This checks the exported terms. Equivalence to
 Lean's source definitions remains a separate translation obligation.
@@ -561,11 +612,12 @@ changes the manifest digest and hence the nominal sum type.
 3. Discharge the premises of `covered_iff` for the actual union of keys,
    including unknown IDs and the sentinel. Prove preservation of all inputs
    by interning, retained-ID ordering, merging and segment partitioning.
-4. Connect generated slot expressions and their finite certificates to the
-   predicates above. Prove that decoding, projection columns, padding for
-   full outputs, local indices, segment boundaries and the final receipt
-   preserve the exact event. A checked finite instance alone gives no
-   generic correctness theorem for the Rust producer.
+4. Supply the local links of `failed_event` for generated table reads and
+   prove the converse links needed for successful rows. Connect finite
+   certificates to both rules. Prove that decoding, projection columns,
+   padding for full outputs, local indices, segment boundaries and the
+   final receipt preserve the exact event. A checked finite instance alone
+   gives no generic correctness theorem for the Rust producer.
 
 The [JSON frontend](../../scripts/gst/reduction/src/case.rs) accepts one
 non-service case within the reducer's bounds. A typed `Event` permits a

@@ -1,0 +1,88 @@
+// One-way soundness. Full comparison need only be reflected when this
+// owner survives and a full decision is actually present.
+public theorem false_row(
+    B:Type, yes:B, no:B, void:Type, absurd:fn<t:meta Type>(void)->t,
+    clash:fn(Path<B>(no,yes))->void,
+    bits:fn<x:meta B,t:meta Type>(fn(Path<B>(x,yes))->t,fn(Path<B>(x,no))->t)->t,
+    sel:fn(B,B,B)->B,
+    on:fn<x:meta B,y:meta B>()->Path<B>(sel(yes,x,y),x),
+    off:fn<x:meta B,y:meta B>()->Path<B>(sel(no,x,y),y),
+    Kept:Type, Survives:Type, Required:Type, Agrees:Type,
+    kept:B, live:B, required:B, full:B,
+    seen:B, active:B, field_only:B,
+    read_k:fn(Path<B>(kept,yes))->Kept,
+    make_k:fn(Kept)->Path<B>(kept,yes),
+    read_s:fn(Path<B>(live,yes))->Survives,
+    make_s:fn(Survives)->Path<B>(live,yes),
+    required_if:fn(Path<B>(required,yes))->Required,
+    full_if:fn(Path<B>(active,yes),Survives,Agrees)->Path<B>(full,yes)
+): (sel(yes,sel(yes,
+        sel(sel(kept,live,
+                sel(live,no,yes)),
+            sel(sel(active,no,yes),yes,
+                sel(sel(sel(seen,sel(field_only,no,yes),no),
+                        sel(sel(required,no,yes),yes,live),no),
+                    sel(sel(live,no,yes),yes,full),no)),no),
+        no),yes) == no) implies
+    (|a:Type| |b:Type| exists x:a. b)((|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(Kept,Survives),
+        ((active == yes) implies (|a:Type| |b:Type| exists x:a. b)((seen == yes),
+            (|a:Type| |b:Type| exists x:a. b)((field_only == no),(|a:Type| |b:Type| exists x:a. b)(
+                (Required implies Survives),(Survives implies Agrees)))))) implies void
+proof {
+    // The outer guards come from the postcondition for a function
+    // with no preconditions and one "ensures result" clause.
+    have conflict: forall b:B. (sel(yes,sel(yes,b,no),yes) == no) implies (b == yes) implies void
+        by intro(b), rewrite(on(sel(yes,b,no),yes)), rewrite(on(b,no)),
+            intro(e), rewrite(e), exact(clash);
+    have both: forall x:B. forall y:B. (x == yes) implies (y == yes) implies sel(x,y,no) == yes
+        by intro(x,y,h), rewrite(h), rewrite(on(y,no)), intro(k), exact(k);
+    have not_yes: forall x:B. (x == no) implies sel(x,no,yes) == yes
+        by intro(x,e), rewrite(e), exact(off(no,yes));
+    have pos: forall x:B. forall y:B. (x == yes) implies
+        ((x == yes) implies y == yes) implies sel(sel(x,no,yes),yes,y) == yes
+        by intro(x,y,e), rewrite(e), rewrite(on(no,yes)), rewrite(off(yes,y)),
+            intro(f), exact(f(@builtin_refl(yes)));
+    have neg: forall x:B. forall y:B. (x == no) implies sel(sel(x,no,yes),yes,y) == yes
+        by intro(x,y,e), rewrite(e), rewrite(off(no,yes)), exact(on(yes,y));
+    have arrow: forall x:B. forall y:B. ((x == yes) implies y == yes) implies
+        sel(sel(x,no,yes),yes,y) == yes
+        by intro(x,y,f), exact(bits(x,(sel(sel(x,no,yes),yes,y) == yes),
+            |h:Path<B>(x,yes)| pos(x,y,h,f),neg(x,y)));
+    have same_true: forall x:B. forall y:B. (x == yes) implies
+        ((x == yes) implies y == yes) implies sel(x,y,sel(y,no,yes)) == yes
+        by intro(x,y,e), rewrite(e), rewrite(on(y,sel(y,no,yes))), intro(f), exact(f(@builtin_refl(yes)));
+    have same_false: forall x:B. forall y:B. (x == no) implies
+        ((y == yes) implies x == yes) implies sel(x,y,sel(y,no,yes)) == yes
+        by intro(x,y,e), rewrite(e), rewrite(off(y,sel(y,no,yes))), intro(g),
+            exact(bits(y,(sel(y,no,yes) == yes),
+                |h:Path<B>(y,yes)| absurd((sel(y,no,yes) == yes),clash(g(h))),not_yes(y)));
+    have same: forall x:B. forall y:B. ((x == yes) implies y == yes) implies
+        ((y == yes) implies x == yes) implies sel(x,y,sel(y,no,yes)) == yes
+        by intro(x,y,f,g), exact(bits(x,(sel(x,y,sel(y,no,yes)) == yes),
+            |h:Path<B>(x,yes)| same_true(x,y,h,f),
+            |h:Path<B>(x,no)| same_false(x,y,h,g)));
+    intro(failed,r);
+    have equal_bits: sel(kept,live,sel(live,no,yes)) == yes
+        by exact(same(kept,live,|h:Path<B>(kept,yes)| make_s(r.0.0(read_k(h))),
+            |h:Path<B>(live,yes)| make_k(r.0.1(read_s(h)))));
+    have guard: (active == yes) implies sel(
+        sel(sel(seen,sel(field_only,no,yes),no),sel(sel(required,no,yes),yes,live),no),
+        sel(sel(live,no,yes),yes,full),no) == yes
+        by intro(d), exact(both(
+            sel(sel(seen,sel(field_only,no,yes),no),sel(sel(required,no,yes),yes,live),no),
+            sel(sel(live,no,yes),yes,full),
+            both(sel(seen,sel(field_only,no,yes),no),sel(sel(required,no,yes),yes,live),
+                both(seen,sel(field_only,no,yes),r.1(d).0,not_yes(field_only,r.1(d).1.0)),
+                arrow(required,live,|h:Path<B>(required,yes)| make_s(r.1(d).1.1.0(required_if(h))))),
+            arrow(live,full,|h:Path<B>(live,yes)| full_if(d,read_s(h),r.1(d).1.1.1(read_s(h))))));
+    exact(conflict(sel(sel(kept,live,sel(live,no,yes)),sel(sel(active,no,yes),yes,
+            sel(sel(sel(seen,sel(field_only,no,yes),no),sel(sel(required,no,yes),yes,live),no),
+                sel(sel(live,no,yes),yes,full),no)),no),failed,
+        both(sel(kept,live,sel(live,no,yes)),
+        sel(sel(active,no,yes),yes,
+            sel(sel(sel(seen,sel(field_only,no,yes),no),sel(sel(required,no,yes),yes,live),no),
+                sel(sel(live,no,yes),yes,full),no)),equal_bits,
+        arrow(active,
+            sel(sel(sel(seen,sel(field_only,no,yes),no),sel(sel(required,no,yes),yes,live),no),
+                sel(sel(live,no,yes),yes,full),no),guard))));
+}

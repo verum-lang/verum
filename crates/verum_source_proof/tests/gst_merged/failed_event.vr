@@ -1,0 +1,68 @@
+mount gst.covered.covered_iff;
+mount gst.falsebit.false_row;
+// Evidence about one actual index suffices for a refutation.
+// The false bit and the semantic links must use the very same row.
+public theorem failed_event(
+    C:Type, I:Type, O:Type, key:fn(C)->I,
+    candidate:fn(C)->Type, compatible:fn(C)->Type, retained:fn(I)->Type,
+    agrees:fn(C)->Type, slot:fn(O,I)->Type,
+    unique:fn<p:meta C,q:meta C>(candidate(p),candidate(q),Path<I>(key(p),key(q)))->Path<C>(p,q),
+    single:fn<o:meta O,i:meta I,j:meta I>(slot(o,i),slot(o,j))->Path<I>(i,j),
+    anchor:O, B:Type, yes:B, no:B, void:Type, absurd:fn<t:meta Type>(void)->t,
+    clash:fn(Path<B>(no,yes))->void,
+    bits:fn<x:meta B,t:meta Type>(fn(Path<B>(x,yes))->t,fn(Path<B>(x,no))->t)->t,
+    seen:B, active:B, field_only:B, J:Type, K:fn(J)->Type,
+    owner:fn<j:meta J>(K(j))->O
+): (forall p:C. candidate(p) implies (exists o:O. slot(o,key(p)))) implies
+    (forall i:I. retained(i) implies (exists o:O. slot(o,i))) implies
+    ((exists o:O. (exists i:I. exists h:slot(o,i). retained(i))) implies
+        (|o:O| (exists i:I. exists h:slot(o,i). retained(i)))(anchor)) implies
+    (forall o:O. exists j:J. exists k:K(j). owner(j,k) == o) implies
+    forall j:J. forall k:K(j).
+    forall sel:fn(B,B,B)->B.
+    forall on:fn<x:meta B,y:meta B>()->Path<B>(sel(yes,x,y),x).
+    forall off:fn<x:meta B,y:meta B>()->Path<B>(sel(no,x,y),y).
+    forall kept:B. forall present:B. forall matched:B. forall required:B. forall full:B.
+    ((kept == yes) implies (|o:O| (exists i:I. exists h:slot(o,i). retained(i)))(owner(j,k))) implies
+    ((|o:O| (exists i:I. exists h:slot(o,i). retained(i)))(owner(j,k)) implies kept == yes) implies
+    ((sel(present,sel(sel(seen,no,yes),yes,matched),no) == yes) implies
+        (|o:O| (exists p:C. exists m:candidate(p). exists h:slot(o,key(p)). compatible(p)))(owner(j,k))) implies
+    ((|o:O| (exists p:C. exists m:candidate(p). exists h:slot(o,key(p)). compatible(p)))(owner(j,k)) implies
+        sel(present,sel(sel(seen,no,yes),yes,matched),no) == yes) implies
+    ((required == yes) implies owner(j,k) == anchor) implies
+    ((active == yes) implies
+        (|o:O| (exists p:C. exists m:candidate(p). exists h:slot(o,key(p)). compatible(p)))(owner(j,k)) implies
+        (|o:O| (exists p:C. exists m:candidate(p). exists h:slot(o,key(p)). agrees(p)))(owner(j,k)) implies
+        full == yes) implies
+    (sel(yes,sel(yes,
+        sel(sel(kept,sel(present,sel(sel(seen,no,yes),yes,matched),no),
+                sel(sel(present,sel(sel(seen,no,yes),yes,matched),no),no,yes)),
+            sel(sel(active,no,yes),yes,
+                sel(sel(sel(seen,sel(field_only,no,yes),no),
+                        sel(sel(required,no,yes),yes,sel(present,sel(sel(seen,no,yes),yes,matched),no)),no),
+                    sel(sel(sel(present,sel(sel(seen,no,yes),yes,matched),no),no,yes),yes,full),no)),no),
+        no),yes) == no) implies
+    (|a:Type| |b:Type| exists x:a. b)((|a:Type| |b:Type| exists x:a. b)(
+        (forall p:C. candidate(p) implies (|a:Type| |b:Type| exists f:fn(a)->b. b implies a)(
+            (exists i:I. exists m:retained(i). i == key(p)),compatible(p))),
+        (forall i:I. retained(i) implies (exists p:C. exists m:candidate(p). key(p) == i))),
+    (|a:Type| |b:Type| exists x:a. b)(
+        ((active == yes) implies
+            (|a:Type| |b:Type| exists x:a. b)((seen == yes),
+               (|a:Type| |b:Type| exists x:a. b)((exists p:C. exists m:candidate(p). compatible(p)),
+                   (forall p:C. candidate(p) implies compatible(p) implies agrees(p))))),
+        ((field_only == yes) implies active == no))) implies void
+proof {
+    intro(locate,locate_id,pick,cover,j,k,sel,on,off,kept,present,matched,required,full,
+        read_k,make_k,read_s,make_s,required_if,full_if,failed);
+    exact(covered_iff(C,I,O,key,candidate,compatible,retained,agrees,slot,unique,single,anchor,
+        B,yes,no,void,absurd,clash,bits,seen,active,field_only,
+        J,K,owner,locate,locate_id,pick,cover).1(j,k,
+        false_row(B,yes,no,void,absurd,clash,bits,sel,on,off,
+            (|o:O| (exists i:I. exists h:slot(o,i). retained(i)))(owner(j,k)),
+            (|o:O| (exists p:C. exists m:candidate(p). exists h:slot(o,key(p)). compatible(p)))(owner(j,k)),
+            (owner(j,k) == anchor),
+            (|o:O| (exists p:C. exists m:candidate(p). exists h:slot(o,key(p)). agrees(p)))(owner(j,k)),
+            kept,sel(present,sel(sel(seen,no,yes),yes,matched),no),required,full,seen,active,field_only,
+            read_k,make_k,read_s,make_s,required_if,full_if,failed)));
+}

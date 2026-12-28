@@ -5,6 +5,8 @@
 //! The caller still owes coverage of both inputs, unique candidate keys,
 //! selection of the global anchor, and coverage by the actual blocks.
 //! Compatibility and complete-output agreement are independent predicates.
+//! The failed row supplies explicit links from its actual lookup bits to
+//! these same predicates. Proving the links for an encoder is a separate task.
 #[path = "gst_support/exact.rs"]
 mod exact;
 #[path = "gst_support/owner.rs"]
@@ -35,7 +37,7 @@ struct Node {
     imports: &'static [&'static str],
 }
 
-fn nodes() -> [Node; 6] {
+fn nodes() -> [Node; 8] {
     [
         Node {
             name: "gst.anchor",
@@ -73,6 +75,18 @@ fn nodes() -> [Node; 6] {
             source: source::covered(),
             imports: &["gst.merged", "gst.partition", "gst.segmented"],
         },
+        Node {
+            name: "gst.falsebit",
+            symbol: "false_row",
+            source: include_str!("gst_merged/false_row.vr").into(),
+            imports: &[],
+        },
+        Node {
+            name: "gst.failure",
+            symbol: "failed_event",
+            source: include_str!("gst_merged/failed_event.vr").into(),
+            imports: &["gst.covered", "gst.falsebit"],
+        },
     ]
 }
 
@@ -80,7 +94,7 @@ fn request(nodes: &[Node]) -> ModuleRequest {
     ModuleRequest {
         schema: modules::REQUEST_SCHEMA.into(),
         profile: PROFILE.into(),
-        root: "gst.covered".into(),
+        root: "gst.failure".into(),
         modules: nodes
             .iter()
             .map(|n| ModuleInput {
@@ -95,6 +109,8 @@ fn expected(symbol: &str) -> Term {
     match symbol {
         "merged_iff" => statement::merged_iff(false),
         "covered_iff" => statement::covered_iff(false),
+        "false_row" => statement::false_row(false),
+        "failed_event" => statement::failed_event(false),
         "exact_membership" => exact::statement(false),
         _ => owner::expected(symbol, false),
     }
@@ -109,7 +125,7 @@ fn coverage_transports_both_directions_and_a_local_refutation() {
     let nodes = nodes();
     let bytes = serde_json::to_vec(&request(&nodes)).unwrap();
     let review = modules::review(source, &bytes).unwrap();
-    assert_eq!(review.goal.root, "gst.covered");
+    assert_eq!(review.goal.root, "gst.failure");
     assert_eq!(review.evidence.len(), nodes.len());
     for spec in &nodes {
         let node = review
@@ -144,6 +160,8 @@ fn coverage_transports_both_directions_and_a_local_refutation() {
     for (symbol, substitution) in [
         ("merged_iff", statement::merged_iff(true)),
         ("covered_iff", statement::covered_iff(true)),
+        ("false_row", statement::false_row(true)),
+        ("failed_event", statement::failed_event(true)),
     ] {
         let node = review
             .evidence
@@ -228,6 +246,47 @@ fn the_refuted_index_and_global_policy_cannot_change() {
                 "deny(backward(event,j,k))",
                 "deny(backward(event,j,shift(j,k)))",
             ),
+        ],
+    );
+}
+
+#[test]
+fn a_false_bit_requires_the_actual_decision_tree_and_slot() {
+    for change in [
+        ("sel(kept,live,", "sel(kept,required,"),
+        ("sel(field_only,no,yes)", "sel(seen,no,yes)"),
+        (
+            "sel(sel(live,no,yes),yes,full)",
+            "sel(sel(live,no,yes),yes,required)",
+        ),
+        ("make_s(r.0.0(read_k(h)))", "h"),
+        ("make_k(r.0.1(read_s(h)))", "h"),
+        ("full_if(d,read_s(h),r.1(d).1.1.1(read_s(h)))", "h"),
+    ] {
+        reject("gst.falsebit", &[change]);
+    }
+    for change in [
+        ("owner(j,k) == anchor", "owner(j,k) == owner(j,k)"),
+        (
+            "sel(present,sel(sel(seen,no,yes),yes,matched),no) == yes",
+            "present == yes",
+        ),
+        (
+            "present,sel(sel(seen,no,yes),yes,matched)",
+            "present,matched",
+        ),
+        ("required,full,seen,active", "full,required,seen,active"),
+    ] {
+        reject("gst.failure", &[change]);
+    }
+    reject(
+        "gst.failure",
+        &[
+            (
+                "owner:fn<j:meta J>(K(j))->O",
+                "owner:fn<j:meta J>(K(j))->O, shift:fn<j:meta J>(K(j))->K(j)",
+            ),
+            ("pick,cover).1(j,k,", "pick,cover).1(j,shift(j,k),"),
         ],
     );
 }
