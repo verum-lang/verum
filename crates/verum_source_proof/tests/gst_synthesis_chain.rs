@@ -88,6 +88,93 @@ fn aliases(count: usize) -> Text {
     text.into()
 }
 
+fn aliases_with_binary_tail(count: usize, prefix: usize) -> Text {
+    let mut params = "x: A, f: fn(A, A) -> A".to_owned();
+    for i in 3..prefix {
+        params.push_str(&format!(", d{i}: A"));
+    }
+    let last = count - 1;
+    aliases(count)
+        .replace("x: A", &params)
+        .replace(
+            &format!("exact(s{last});"),
+            &format!("exact(f(s{last}, s{last}));"),
+        )
+        .into()
+}
+
+#[test]
+fn a_deeper_final_application_fits_when_the_cut_accounts_for_leaf_height() {
+    // With two aliases the only fitting tree is Let(Let(x, s0), f(s1, s1)).
+    // With seven aliases even reversing a midpoint tie cannot fix the split.
+    for (count, prefix) in [(2, 125), (7, 124)] {
+        let source = aliases_with_binary_tail(count, prefix);
+        let j = verified(&source);
+        let (call, bindings) = final_call(body(&j));
+        assert!(bindings > 0);
+        assert_eq!(
+            *call,
+            Term::app(
+                Term::app(Term::var(prefix - 3 + bindings), Term::var(0)),
+                Term::var(0)
+            )
+        );
+        if count == 2 {
+            let Term::Let { value, .. } = body(&j) else {
+                panic!("missing cut for the final application");
+            };
+            assert_eq!(
+                **value,
+                Term::Let {
+                    value: Box::new(Term::var(prefix - 2)),
+                    body: Box::new(Term::var(0)),
+                }
+            );
+        }
+        let last = count - 1;
+        reject_pi(
+            NAME,
+            &source,
+            &format!("f(s{last}, s{last})"),
+            &format!("f(s{last}, f)"),
+        );
+    }
+}
+
+#[test]
+fn existing_midpoint_certificate_keeps_its_exact_shape_with_spare_depth() {
+    // The direct proof is too deep. The old midpoint split 2|2 reaches
+    // exactly the limit. A split 3|1 would be shallower but change the term.
+    let j = verified(&aliases_with_binary_tail(3, 124));
+    assert_eq!(
+        *body(&j),
+        Term::Let {
+            value: Box::new(Term::Let {
+                value: Box::new(Term::var(122)),
+                body: Box::new(Term::var(0)),
+            }),
+            body: Box::new(Term::Let {
+                value: Box::new(Term::var(0)),
+                body: Box::new(Term::app(
+                    Term::app(Term::var(123), Term::var(0)),
+                    Term::var(0),
+                )),
+            }),
+        }
+    );
+}
+
+#[test]
+fn a_binary_tail_without_room_for_its_cut_is_inconclusive() {
+    // At most two levels remain. The application already needs both, even
+    // before the one mandatory binding for its shared input.
+    let source = aliases_with_binary_tail(2, 126);
+    let report = check(PROFILE, NAME, &source, SourceOutcome::Inconclusive);
+    let native = report.native.unwrap();
+    assert_eq!(native.outcome, ReplayOutcome::ResourceExhausted);
+    assert_eq!(native.diagnostic.unwrap().code, "structural_limit");
+}
+
 #[test]
 fn aliases_keep_every_definition_and_the_final_reference() {
     let goal = Term::pi(Term::universe(0), Term::pi(Term::var(0), Term::var(1)));
@@ -342,4 +429,73 @@ fn smaller_policy_and_an_overdeep_statement_are_not_refutations() {
     let diagnostic = native.diagnostic.unwrap();
     assert_eq!(diagnostic.stage, "admission");
     assert_eq!(diagnostic.code, "structural_limit");
+}
+
+// T6158: 110 calls create 1 + 110 * 16 + 1 leaves. The previous
+// schedule fits, but 1,763 boundaries times 39 rows exceeds MAX_NODES.
+#[test]
+fn a_wide_chain_keeps_the_admitted_schedule_and_the_order_of_every_operand() {
+    const WIDTH: usize = 16;
+    const CALLS: usize = 110;
+    const LAST: usize = CALLS * WIDTH + 1;
+
+    for distinct in [false, true] {
+        let mut params = "A: Type, x: A".to_owned();
+        let mut extra = List::new();
+        for i in 1..WIDTH {
+            if distinct {
+                params.push_str(&format!(", d{i}: A"));
+                extra.push(format!("d{i}"));
+            } else {
+                extra.push("x".to_owned());
+            }
+        }
+        let domains = ["A"; WIDTH].join(", ");
+        let tail = extra.join(", ");
+        let mut source = format!(
+            "public theorem {NAME}({params}, f: fn({domains}) -> A): A\nproof {{\n    have s0: A by exact(x);\n"
+        );
+        for i in 1..=CALLS {
+            source.push_str(&format!(
+                "    have s{i}: A by exact(f(s{}, {tail}));\n",
+                i - 1
+            ));
+        }
+        source.push_str(&format!("    exact(s{CALLS});\n}};\n"));
+        let j = verified(&source);
+        let mut work = List::from_iter([(body(&j), 0usize)]);
+        let mut index = 0;
+        while let Some((mut term, bindings)) = work.pop() {
+            if let Term::Let { value, body } = term {
+                work.push((body.as_ref(), bindings + 1));
+                work.push((value.as_ref(), bindings));
+                continue;
+            }
+            let slot = index % WIDTH;
+            if index == LAST {
+                assert_eq!(*term, Term::var(0));
+            } else if index != 0 && slot == 0 {
+                // A call consumes the previous result and the fifteen local
+                // operands in order. App is left-associative, so peel backwards.
+                assert!(bindings >= WIDTH);
+                for operand in 0..WIDTH {
+                    let Term::App(fun, arg) = term else {
+                        panic!("missing operand at leaf {index}");
+                    };
+                    assert_eq!(**arg, Term::var(operand));
+                    term = fun.as_ref();
+                }
+                assert_eq!(*term, Term::var(bindings)); // f
+            } else {
+                // x, d1, ..., d15, f are adjacent in the outer telescope.
+                let outer = if distinct { WIDTH - slot } else { 1 };
+                assert_eq!(*term, Term::var(bindings + outer));
+            }
+            index += 1;
+        }
+        assert_eq!(index, LAST + 1);
+        let good = format!("f(s{}, {tail})", CALLS - 1);
+        let bad = format!("f(f, {tail})");
+        reject_pi(NAME, &source, &good, &bad);
+    }
 }

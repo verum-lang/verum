@@ -159,51 +159,138 @@ fn steps(elab: &mut Elab, mut proof: &Ir) -> Maybe<List<Step>> {
     }
 }
 
-/// For a split [lo, k) | [k, hi), only step k-1 will be visible on the
-/// right. Every earlier definition made on the left must die before k.
-/// The result types contain no local references, so last uses are complete.
-fn schedule(mut plan: List<Step>, budget: usize) -> Maybe<Ir> {
-    enum Region {
-        Build(usize, usize, usize),
-        Join(BinderId),
+/// Of the definitions in [lo, k), only k-1 is in scope on the right.
+/// For each boundary k record the first permissible lo, just beyond the
+/// latest earlier definition still used at or after k. Once a definition
+/// expires, it cannot constrain any later boundary.
+fn cut_starts(plan: &[Step]) -> List<usize> {
+    let mut live = List::new();
+    let mut starts = List::with_capacity(plan.len() + 1);
+    starts.push(0);
+    for k in 1..=plan.len() {
+        if k >= 2 {
+            live.push(k - 2);
+        }
+        while live.last().is_some_and(|&i| plan[i].last_use < k) {
+            live.pop();
+        }
+        starts.push(live.last().map_or(0, |&i| i + 1));
     }
-    let mut work = List::from_iter([Region::Build(0, plan.len(), budget)]);
-    let mut results = List::new();
-    let mut remaining = MAX_NODES;
-    while let Some(region) = work.pop() {
-        match region {
-            Region::Join(id) => {
-                let body = Box::new(results.pop()?);
-                let value = Box::new(results.pop()?);
-                results.push(Ir::Let { id, value, body });
-            }
-            Region::Build(lo, hi, depth) if hi == lo + 1 => {
-                let step = plan.get_mut(lo)?;
-                if step.height > depth {
-                    return None;
+    starts
+}
+
+/// reach[d][lo] is the exclusive end of the longest schedulable interval
+/// starting at lo with height at most d. Trimming either edge preserves
+/// every remaining cut and cannot increase height. Thus a row is monotone
+/// in lo, and the rightmost legal split reachable by the left child gives
+/// the furthest possible end for the right child. Scanning lo backwards
+/// moves this split only left, so each row takes linear work.
+fn reachable(plan: &[Step], starts: &[usize], budget: usize) -> Maybe<List<List<usize>>> {
+    let n = plan.len();
+    let mut rows = List::<List<usize>>::new();
+    for depth in 0..=budget {
+        // Bound both scratch space and computation independently of admission.
+        if (n + 1).checked_mul(depth + 1)? > MAX_NODES {
+            return None;
+        }
+        let mut row = List::from_iter(0..=n);
+        let mut cut = n;
+        for lo in (0..n).rev() {
+            if let Some(prev) = rows.last() {
+                cut = cut.min(prev[lo]);
+                while cut > lo && starts[cut] > lo {
+                    cut -= 1;
                 }
-                results.push(step.value.take()?);
+                row[lo] = prev[cut];
             }
-            Region::Build(lo, hi, depth) => {
-                let child = depth.checked_sub(1)?;
-                let mut cut = lo + 1;
-                let mut latest = lo;
-                for k in lo + 1..hi {
-                    remaining = remaining.checked_sub(1)?;
-                    if latest < k && (k - lo).max(hi - k) < (cut - lo).max(hi - cut) {
-                        cut = k;
-                    }
-                    latest = latest.max(plan.get(k - 1)?.last_use);
-                }
-                work.push(Region::Join(plan.get(cut - 1)?.id));
-                work.push(Region::Build(cut, hi, child));
-                work.push(Region::Build(lo, cut, child));
+            if plan[lo].height <= depth {
+                row[lo] = row[lo].max(lo + 1);
             }
         }
+        let fits = row[0] == n;
+        rows.push(row);
+        if fits {
+            return Some(rows);
+        }
+    }
+    None
+}
+
+enum Piece {
+    Leaf(usize),
+    Join(BinderId),
+}
+
+/// Describe the tree in preorder without taking or cloning any proof term.
+/// The first pass keeps the original midpoint policy. A tighter search only
+/// restricts the available boundaries, never the checks on binder scope.
+fn layout(
+    plan: &[Step],
+    starts: &[usize],
+    budget: usize,
+    reach: Maybe<&[List<usize>]>,
+) -> Maybe<List<Piece>> {
+    let mut work = List::from_iter([(0, plan.len(), budget)]);
+    let mut order = List::new();
+    let mut remaining = MAX_NODES;
+    while let Some((lo, hi, depth)) = work.pop() {
+        if hi == lo + 1 {
+            if plan[lo].height > depth {
+                return None;
+            }
+            order.push(Piece::Leaf(lo));
+            continue;
+        }
+        let child = depth.checked_sub(1)?;
+        // During the retry, depth comes from the first feasible root row.
+        let ends = reach.map(|rows| &rows[child]);
+        let last = ends.map_or(hi - 1, |row| row[lo].min(hi - 1));
+        let mut best = None;
+        let mut widest = hi - lo;
+        for k in lo + 1..=last {
+            remaining = remaining.checked_sub(1)?;
+            let width = (k - lo).max(hi - k);
+            if width < widest && starts[k] <= lo && ends.is_none_or(|row| hi <= row[k]) {
+                best = Some(k);
+                widest = width;
+            }
+        }
+        let cut = best?;
+        order.push(Piece::Join(plan[cut - 1].id));
+        work.push((cut, hi, child));
+        work.push((lo, cut, child));
+    }
+    Some(order)
+}
+
+fn schedule(mut plan: List<Step>, budget: usize) -> Maybe<Ir> {
+    let steps = plan.as_slice();
+    let starts = cut_starts(steps);
+    // Width alone must never cause an already admissible proof to require
+    // a table of endpoints. Only retry a schedule which did not fit.
+    let mut order = layout(steps, starts.as_slice(), budget, None).or_else(|| {
+        let reach = reachable(steps, starts.as_slice(), budget)?;
+        layout(
+            steps,
+            starts.as_slice(),
+            reach.len() - 1,
+            Some(reach.as_slice()),
+        )
+    })?;
+    let mut results = List::new();
+    while let Some(piece) = order.pop() {
+        let term = match piece {
+            Piece::Leaf(index) => plan.get_mut(index)?.value.take()?,
+            Piece::Join(id) => Ir::Let {
+                id,
+                value: Box::new(results.pop()?),
+                body: Box::new(results.pop()?),
+            },
+        };
+        results.push(term);
     }
     results.pop()
 }
-
 pub(super) fn rebalance(elab: &mut Elab, proof: &Ir, goal: &Ir) -> Maybe<Ir> {
     let Ir::Var(target) = goal else { return None };
     let prefix = elab.stack.len();
