@@ -428,8 +428,8 @@ fn a_later_name_registration_preserves_remapped_nominal_signatures() {
     );
     assert!(codegen.ctx_mut().lookup_function("alpha.echo").is_none());
 
-    // The first supplemental wave merges the complete entry. This later
-    // wave may add only names/signatures, but they still need consumer IDs.
+    // The later wave can reach an owner already admitted by an earlier
+    // request. New names and signatures still need consumer IDs.
     cache
         .apply_lazy_supplemental(
             &mut codegen,
@@ -491,4 +491,92 @@ fn resetting_the_same_codegen_starts_a_new_archive_identity_space() {
     supplement(&cache, &mut codegen, "alpha.later");
     assert_eq!(id(&mut codegen, "alpha.original"), current);
     assert_result(&finish(&mut codegen), "alpha.later", 42);
+}
+
+// T6624. Turn one local, nullary Int call in a real producer into a named
+// archive reference. Keep the other declarations and their local IDs intact.
+fn with_external_call(target: &str, external: u32) -> VbcModule {
+    use verum_vbc::bytecode::{decode_instructions, encode_instructions};
+
+    let mut module = source("alpha", 37);
+    let caller = wire_id(&module, "alpha.latest");
+    let callee = wire_id(&module, "alpha.later");
+    let descriptor = function(&module, caller);
+    let start = descriptor.bytecode_offset as usize;
+    let end = start + descriptor.bytecode_length as usize;
+    let mut body = decode_instructions(&module.bytecode[start..end]).unwrap();
+    let mut changed = 0;
+    for instruction in &mut body {
+        if let Instruction::Call { func_id, .. } = instruction {
+            assert_eq!(*func_id, callee.0);
+            *func_id = external;
+            changed += 1;
+        }
+    }
+    assert_eq!(changed, 1);
+    let offset = module.bytecode.len();
+    encode_instructions(&body, &mut module.bytecode);
+    let length = module.bytecode.len() - offset;
+    let descriptor = module.get_function_mut(caller).unwrap();
+    descriptor.bytecode_offset = offset.try_into().unwrap();
+    descriptor.bytecode_length = length.try_into().unwrap();
+    descriptor.instructions = None;
+    let name = module.intern_string(target);
+    module
+        .external_function_names
+        .push((FunctionId(external), name));
+    module
+}
+
+#[test]
+fn supplemental_cross_entry_calls_keep_the_exact_owner_in_either_order() {
+    for reverse in [false, true] {
+        let alpha = with_external_call("beta.later", verum_vbc::stub_ranges::STAGE3_BASE);
+        let mut producers = [alpha, source("beta", 99)];
+        if reverse {
+            producers.reverse();
+        }
+        let archive = archive(&producers);
+        let cache = cache(&archive);
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new("consumer"));
+        supplement(&cache, &mut codegen, "alpha.original");
+        let original = id(&mut codegen, "alpha.original");
+        let preference = codegen.ctx_mut().prefer_existing_functions;
+        let watermark = codegen.archive_merged_fn_watermark;
+        supplement(&cache, &mut codegen, "alpha.latest");
+        assert_eq!(codegen.ctx_mut().prefer_existing_functions, preference);
+        assert_eq!(codegen.archive_merged_fn_watermark, watermark);
+        assert_eq!(id(&mut codegen, "alpha.original"), original);
+        assert_eq!(id(&mut codegen, "original"), original);
+        let module = finish(&mut codegen);
+        assert!(call_targets(&module, "alpha.latest").contains(&wire_id(&module, "beta.later").0));
+        assert_result(&module, "alpha.original", 37);
+        assert_result(&module, "alpha.latest", 105);
+    }
+}
+
+#[test]
+fn a_dead_sibling_does_not_import_its_unresolved_calls_but_a_live_one_fails() {
+    use verum_vbc::{VbcError, stub_ranges::STAGE1_BASE, validate::validate_module};
+
+    let archive = archive(&[with_external_call("absent.Counter.make", STAGE1_BASE)]);
+    let cache = cache(&archive);
+    let mut live = VbcCodegen::with_config(CodegenConfig::new("consumer"));
+    supplement(&cache, &mut live, "alpha.latest");
+    let module = live
+        .finalize_module_from_state()
+        .expect("assemble unresolved import");
+    let err = validate_module(&module).expect_err("a live missing call cannot be admitted");
+    let missing = |err: &VbcError| matches!(err, VbcError::InvalidFunctionId(_));
+    assert!(
+        missing(&err)
+            || matches!(&err, VbcError::MultipleErrors(errors) if errors.iter().any(missing)),
+        "{err:?}"
+    );
+
+    let mut dead = VbcCodegen::with_config(CodegenConfig::new("consumer"));
+    supplement(&cache, &mut dead, "alpha.later");
+    let module = finish(&mut dead);
+    validate_module(&module).expect("no reference from an unrelated declaration");
+    assert_result(&module, "alpha.later", 42);
 }

@@ -2616,6 +2616,14 @@ enum ArchiveSource<'a> {
     Shared(std::sync::Arc<VbcArchive>),
 }
 
+/// The first two counters are for the primary loader. A subsequent request
+/// counts entries that actually supplied new bodies, not alias registrations.
+struct MergeCounts {
+    fn_modules: usize,
+    type_modules: usize,
+    merged_entries: usize,
+}
+
 /// Declaration and reachability caches belong to exactly one immutable archive.
 /// Compilation contexts remain per-run; only archive-derived data is shared.
 pub struct ArchiveCtxCache<'a> {
@@ -3076,30 +3084,18 @@ impl<'a> ArchiveCtxCache<'a> {
                 names
             );
         }
-        let next_id_ptr: *mut u32 = codegen.next_func_id_mut() as *mut u32;
-        let mut merged_entries = 0usize;
-        for (entry_name, module) in &decoded {
-            let next_id_ref: &mut u32 = unsafe { &mut *next_id_ptr };
-            // The context owns stable archive-local to consumer IDs, so
-            // registering another alias cannot detach an existing body.
-            let (func_id_remap, _registered) = register_module_filtered(
-                module,
-                entry_name,
-                codegen.ctx_mut(),
-                &wanted,
-                next_id_ref,
-            )?;
-            if !module.types.is_empty() {
-                import_module_types(codegen, module)?;
-            }
-            // Keep the total call-target map, including already-emitted
-            // callees. The merger always remaps signatures before its
-            // codegen-owned emitted-body check; names can be new even when
-            // all bodies from this entry were loaded by an earlier wave.
-            if merge_module_bodies(codegen, module, &func_id_remap)? > 0 {
-                merged_entries += 1;
-            }
-        }
+        // T6624: an inherited body and a resolved selector both introduce
+        // ordinary archive roots. Copying entire entries here would pull in
+        // unrelated calls whose owners the graph was never asked to load.
+        // Preserve pre-existing lexical bindings even after a failed import.
+        let prefixes = target_entries.into_iter().map(|(_, name)| name).collect();
+        let previous = codegen.ctx_mut().prefer_existing_functions;
+        codegen.set_prefer_existing_functions(true);
+        let result = self.merge_selected(
+            codegen, &decoded, &wanted, &reached_qualified, prefixes, None,
+        );
+        codegen.set_prefer_existing_functions(previous);
+        let merged_entries = result?.merged_entries;
         // The graph supplies reachability only. Bind the dispatch alias
         // from the imported declaration after its signature and body have
         // been remapped. A similarly named module function is not a method.
@@ -3546,8 +3542,6 @@ impl<'a> ArchiveCtxCache<'a> {
         for name in &reached_qualified {
             wanted.insert(name.clone());
         }
-        let mut fn_modules = 0usize;
-        let mut type_modules = 0usize;
         // **Cold-start optimisation**: parallelise the decode step.
         // `archive.load_module` is pure (decompress + deserialise from
         // immutable archive bytes) so the heavy CPU work parallelises
@@ -3587,11 +3581,57 @@ impl<'a> ArchiveCtxCache<'a> {
         let first_wave = loadcost::timed("decode_entries", || {
             decode_archive_entries(archive, &target_entries)
         })?;
-        // Split borrows: ctx and next_func_id are separate fields, but
-        // both need &mut from VbcCodegen.  Re-using the same raw-ptr
-        // round-trip discipline as the apply_lazy call site in
-        // `pipeline/vbc_codegen.rs`.
-        let next_id_ptr: *mut u32 = codegen.next_func_id_mut() as *mut u32;
+        let MergeCounts { fn_modules, type_modules, .. } = self.merge_selected(
+            codegen,
+            &first_wave,
+            &wanted,
+            &reached_qualified,
+            wanted_module_prefixes,
+            Some(&bare_method_seeds),
+        )?;
+        loadcost::report("apply_lazy_with_types", t_load.elapsed());
+        if std::env::var("VERUM_TRACE_WANTED").is_ok() {
+            eprintln!(
+                "[wanted] loaded fn_modules={fn_modules} type_modules={type_modules} \
+                 registered_fns={}",
+                codegen.function_count()
+            );
+        }
+        Ok((fn_modules, type_modules))
+    }
+
+    /// Close the selected declarations over exact owners before the first
+    /// body rewrite, regardless of which pass discovered the roots. Only a
+    /// source harvest (Some, including an empty set) establishes lexical
+    /// mounts, moves the user-code watermark and runs the bare-name pass.
+    fn merge_selected(
+        &self,
+        codegen: &mut verum_vbc::codegen::VbcCodegen,
+        first_wave: &[(String, VbcModule)],
+        wanted: &HashSet<String>,
+        reached_qualified: &HashSet<String>,
+        mut wanted_module_prefixes: HashSet<String>,
+        bare_method_seeds: Maybe<&HashSet<String>>,
+    ) -> Result<MergeCounts, CtxLoadError> {
+        let archive = self.archive();
+        let graph = self.graph()?;
+        let mut fn_modules = 0usize;
+        let mut type_modules = 0usize;
+        let mut merged_entries = 0usize;
+        // Registration only touches the context and advances a scalar ID
+        // counter. Publish its progress before any later codegen call, even
+        // on error, without aliasing two mutable borrows of the generator.
+        let register = |codegen: &mut verum_vbc::codegen::VbcCodegen,
+                        module: &VbcModule,
+                        name: &str,
+                        names: &HashSet<String>| {
+            let mut next_id = *codegen.next_func_id_mut();
+            let result = register_module_filtered(
+                module, name, codegen.ctx_mut(), names, &mut next_id,
+            );
+            *codegen.next_func_id_mut() = next_id;
+            result
+        };
         // **Two-phase merge** (task #12 fix).
         //
         // Pre-fix this loop ran register → types → merge per archive
@@ -3644,7 +3684,7 @@ impl<'a> ArchiveCtxCache<'a> {
         let mut storage = List::new();
         storage.resize_with(archive.index.len() - primary, || None);
         let mut slots = storage.iter_mut();
-        let mut wave = first_wave.as_slice();
+        let mut wave = first_wave;
         let mut index = RetentionIndex::new(primary);
         let mut bodies = Bodies::new((archive.header.version_major, archive.header.version_minor));
         let dependency_only = HashSet::new();
@@ -3655,22 +3695,12 @@ impl<'a> ArchiveCtxCache<'a> {
             // their bodies are selected by the keep closure below. Registering
             // aliases from the client's loose method names here could expose a
             // constant whose body was never selected (T5814).
-            let visible = if index.entries.len() < primary { &wanted } else { &dependency_only };
+            let visible = if index.entries.len() < primary { wanted } else { &dependency_only };
             for (entry_name, module) in wave {
                 // Function side first so Pass 4 (variant ctors) sees
                 // the stable function-id namespace.
-                // SAFETY: ctx and next_func_id are non-overlapping fields
-                // on the same VbcCodegen — splitting via raw pointer keeps
-                // the borrow checker out of the way without breaking
-                // aliasing rules.
-                let next_id_ref: &mut u32 = unsafe { &mut *next_id_ptr };
-                let (func_id_remap, registered_ids) = register_module_filtered(
-                    module,
-                    entry_name,
-                    codegen.ctx_mut(),
-                    visible,
-                    next_id_ref,
-                )?;
+                let (func_id_remap, registered_ids) =
+                    register(codegen, module, entry_name, visible)?;
                 fn_modules += 1;
                 registered_ids_by_entry.insert(entry_name.clone(), registered_ids);
                 per_archive_remaps.push((entry_name.clone(), func_id_remap));
@@ -3680,11 +3710,15 @@ impl<'a> ArchiveCtxCache<'a> {
             let mut owners = RequiredArchiveOwners::default();
             let kept = loadcost::timed("keep_set_fixpoint", || {
                 compute_merge_keep_sets_with_graph(
-                    retention_trace::Probe::from_env("primary"),
+                    retention_trace::Probe::from_env(if bare_method_seeds.is_some() {
+                        "primary"
+                    } else {
+                        "dispatch"
+                    }),
                     &index,
                     &registered_ids_by_entry,
-                    &reached_qualified,
-                    &wanted,
+                    reached_qualified,
+                    wanted,
                     &mut owners,
                     prune_disabled,
                     Some(graph),
@@ -3822,7 +3856,9 @@ impl<'a> ArchiveCtxCache<'a> {
             // silently skip — matching the rest of the loader's filter
             // discipline (alias targets are always REGISTERED functions,
             // which the keep set includes by construction).
-            replay_mount_aliases(module, entry_name, pruned_remap, codegen);
+            if bare_method_seeds.is_some() {
+                replay_mount_aliases(module, entry_name, pruned_remap, codegen);
+            }
         }
         loadcost::record("mount_aliases", t_aliases.elapsed());
         // Phase 2: body merges now see every loaded archive's name
@@ -3852,11 +3888,16 @@ impl<'a> ArchiveCtxCache<'a> {
         // set, and the live type surface.
         let t_merge = std::time::Instant::now();
         for (entry_name, pruned_remap) in &pruned_remaps {
-            if let Some(module) = module_by_name.get(entry_name.as_str()).copied() {
-                merge_module_bodies(codegen, module, pruned_remap)?;
+            if let Some(module) = module_by_name.get(entry_name.as_str()).copied()
+                && merge_module_bodies(codegen, module, pruned_remap)? > 0
+            {
+                merged_entries += 1;
             }
         }
         loadcost::record("merge_bodies", t_merge.elapsed());
+        let Some(bare_method_seeds) = bare_method_seeds else {
+            return Ok(MergeCounts { fn_modules, type_modules, merged_entries });
+        };
         // T0711: everything below this index is archive-merged; the
         // post-codegen dispatch-name collector scans only past it.
         codegen.archive_merged_fn_watermark = codegen.function_count() as usize;
@@ -3909,7 +3950,6 @@ impl<'a> ArchiveCtxCache<'a> {
                 std::collections::HashMap<u32, verum_vbc::module::FunctionId>,
             > = Vec::with_capacity(matched_modules.len());
             for (entry_name, module) in matched_modules.iter_mut() {
-                let next_id_ref: &mut u32 = unsafe { &mut *next_id_ptr };
                 // UMBRELLA-MOUNT-PRUNE-1: the second pass keeps the
                 // TOTAL-remap merge (unchanged semantics) — these
                 // modules were pulled by live bare-name references and
@@ -3917,13 +3957,8 @@ impl<'a> ArchiveCtxCache<'a> {
                 // pass-2-tightening leg.  The supplemental wave BELOW
                 // re-opens the primary pass's keep sets for anything
                 // these bodies call into.
-                let (func_id_remap, _registered_ids) = register_module_filtered(
-                    module,
-                    entry_name,
-                    codegen.ctx_mut(),
-                    &unqualified_wanted,
-                    next_id_ref,
-                )?;
+                let (func_id_remap, _registered_ids) =
+                    register(codegen, module, entry_name, &unqualified_wanted)?;
                 fn_modules += 1;
                 // ALSO import the parent type's descriptor so the
                 // typed-form `MakeVariantTyped` gate at
@@ -4035,7 +4070,7 @@ impl<'a> ArchiveCtxCache<'a> {
                     &index,
                     &registered_ids_by_entry,
                     &supplemental_seeds,
-                    &wanted,
+                    wanted,
                     &mut Default::default(),
                     prune_disabled,
                     Some(graph),
@@ -4105,15 +4140,7 @@ impl<'a> ArchiveCtxCache<'a> {
                 );
             }
         }
-        loadcost::report("apply_lazy_with_types", t_load.elapsed());
-        if std::env::var("VERUM_TRACE_WANTED").is_ok() {
-            eprintln!(
-                "[wanted] loaded fn_modules={fn_modules} type_modules={type_modules} \
-                 registered_fns={}",
-                codegen.function_count()
-            );
-        }
-        Ok((fn_modules, type_modules))
+        Ok(MergeCounts { fn_modules, type_modules, merged_entries })
     }
 }
 
