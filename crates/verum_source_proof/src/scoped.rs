@@ -8,6 +8,7 @@ use verum_common::{List, Maybe, OrderedMap, Text, span::Span};
 use verum_proof::admission::MAX_DEPTH;
 use verum_proof::proof_checker::{self as k, Certificate, Context, Level, Term};
 
+mod cuts;
 mod imports;
 mod structured;
 mod tactics;
@@ -923,7 +924,10 @@ fn elaborate_in(
         .map_err(|error| e.locate(error, theorem.proposition.span))?;
     let proof = match &theorem.proof {
         Maybe::Some(p) if !imports.is_empty() => e.importing_proof(p, &goal, imports)?,
-        Maybe::Some(p) => e.proof(p, &goal)?,
+        Maybe::Some(p) => {
+            let proof = e.proof(p, &goal)?;
+            cuts::rebalance(e, &proof, &goal).unwrap_or(proof)
+        }
         _ => return Err(unsupported("proof body missing")),
     };
     let telescope = e.stack.clone();
