@@ -45799,50 +45799,6 @@ mod ffi_placeholder_arms_never_fake_success {
         );
     }
 
-    /// `CreateCallback`'s operands are `dst:reg, fn_id:u32, signature_idx:u32`.
-    /// The old arm read `op_reg(operands, 1)` — the first byte of `fn_id`, not
-    /// a register — and passed that register's contents to C as the callback
-    /// address. With `fn_id = 0x01020304` that is register 4, so r4's decoy
-    /// value below is precisely what C would have been asked to CALL.
-    ///
-    /// The lowering still succeeds: the baked stdlib carries this instruction
-    /// (`DarwinThread.spawn` → `pthread_create`), so failing it would break
-    /// every AOT build rather than the programs that create a callback. What
-    /// must not survive is the fabricated function pointer.
-    #[test]
-    fn create_callback_aborts_instead_of_passing_an_arbitrary_register_to_c() {
-        let context = Context::create();
-        let module = context.create_module("t0110_create_cb");
-        let fn_type = context.void_type().fn_type(&[], false);
-        let function = module.add_function("t0110_create_cb_fn", fn_type, None);
-        let entry = context.append_basic_block(function, "entry");
-        let mut ctx = FunctionContext::new(&context, &module, function, "t0110_create_cb_fn");
-        ctx.builder().position_at_end(entry);
-
-        let decoy = context.i64_type().const_int(0xDEAD, false);
-        ctx.set_register(4, decoy.into());
-
-        let mut operands = vec![3u8];
-        operands.extend_from_slice(&0x0102_0304u32.to_le_bytes());
-        operands.extend_from_slice(&5u32.to_le_bytes());
-        lower_ffi_extended(&mut ctx, SystemSubOpcode::CreateCallback as u8, &operands)
-            .expect("CreateCallback lowers to a runtime abort, not a lowering failure");
-
-        let ir = module.print_to_string().to_string();
-        assert!(
-            ir.contains("verum_panic") && ir.contains("CreateCallback") && ir.contains("16909060"),
-            "CreateCallback must emit a panic naming the operation and the Verum \
-             function id; IR was:\n{ir}"
-        );
-        let dst = ctx.get_register(3).expect("destination register is defined");
-        assert!(
-            !(dst.is_int_value()
-                && dst.into_int_value().get_zero_extended_constant() == Some(0xDEAD)),
-            "the destination must not receive the contents of r4 — that is the \
-             operand misread this pin exists for"
-        );
-    }
-
     /// `FreeCallback`'s single operand is the trampoline register — there is
     /// no destination. Sharing `CreateCallback`'s arm made the lowering treat
     /// it as one and store null over the caller's live value.
@@ -45970,3 +45926,7 @@ mod ffi_placeholder_arms_never_fake_success {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/llvm/ffi_callback_layout.rs"]
+mod ffi_callback_layout;
