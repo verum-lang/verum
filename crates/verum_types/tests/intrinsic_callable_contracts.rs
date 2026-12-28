@@ -176,6 +176,24 @@ fn unknown_intrinsic_properties_do_not_satisfy_a_callback_bound() {
 }
 
 #[test]
+fn byte_fold_accepts_a_synchronous_handler_but_cannot_close_an_async_call() {
+    let source = r#"
+        async fn later(n: Int) -> Int { n }
+        static mut LATER: async fn(Int) -> Int = later;
+        fn handler(seed: Int) -> Int {
+            let start = seed;
+            @intrinsic("fxhash_bytes", start, b"payload")
+        }
+        fn register(h: fn(Int) -> Int) -> Int { h(11) }
+        fn probe() -> Int { register(handler) }
+    "#;
+    let accepted = errors(source);
+    assert!(accepted.is_empty(), "{accepted:?}");
+    let open = source.replace("let start = seed;", "let start = unsafe { LATER(seed) };");
+    assert_open_callback_rejected(&open, "handler", List::from_single(Type::Int));
+}
+
+#[test]
 fn process_environment_reads_satisfy_synchronous_callbacks_without_proving_purity() {
     let declarations = r#"
         type Maybe<T> is None | Some(T);

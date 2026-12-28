@@ -8,6 +8,22 @@ use verum_vbc::{
 };
 
 #[test]
+fn byte_fold_bound_belongs_to_the_checked_operation() {
+    let mut fold = lookup_intrinsic("fxhash_bytes").unwrap().intrinsic.clone();
+    assert_eq!(fold.call_bound(), IntrinsicCallBound::Synchronous);
+    fold.name = "renamed_byte_fold";
+    assert_eq!(fold.call_bound(), IntrinsicCallBound::Synchronous);
+    fold.param_count = 1;
+    assert_eq!(fold.call_bound(), IntrinsicCallBound::Unknown);
+    fold.param_count = 2;
+    fold.return_count = 0;
+    assert_eq!(fold.call_bound(), IntrinsicCallBound::Unknown);
+    fold.return_count = 1;
+    fold.strategy = CodegenStrategy::RuntimeCall;
+    assert_eq!(fold.call_bound(), IntrinsicCallBound::Unknown);
+}
+
+#[test]
 fn lock_operations_are_synchronous_but_not_pure() {
     for name in ["spinlock_try_lock", "spinlock_lock", "spinlock_unlock", "spinlock_is_locked"] {
         let mut operation = lookup_intrinsic(name).expect(name).intrinsic.clone();

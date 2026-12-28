@@ -656,32 +656,56 @@ fn checked_word_list(
     .then_some(())
 }
 
-/// Both tiers read the two registers locally. A pointer null test never
-/// calls a method on the pointee. Only these exact queries are covered,
-/// independently of subsequent calls, writes and destructor dispatch.
+/// These operations cannot call user code in either tier. This says nothing
+/// about subsequent calls, writes, destructor dispatch or purity.
 fn local_register_query(register_count: u16, instruction: &Instruction) -> bool {
-    let operands = match instruction {
+    let (operands, registers) = match instruction {
         Instruction::CbgrExtended { sub_op, operands }
             if matches!(
                 CbgrSubOpcode::from_byte(*sub_op),
                 Some(CbgrSubOpcode::Unslice | CbgrSubOpcode::SliceLen)
-            ) => operands,
+            ) => (operands, 2),
         Instruction::MemExtended { sub_op, operands }
-            if MemSubOpcode::from_byte(*sub_op) == Some(MemSubOpcode::PtrIsNull) => operands,
+            if MemSubOpcode::from_byte(*sub_op) == Some(MemSubOpcode::PtrIsNull) => (operands, 2),
         Instruction::SysExtended { sub_op, operands }
             if matches!(
                 SysSubOpcode::from_byte(*sub_op),
                 Some(SysSubOpcode::ContextSlotGetPointer | SysSubOpcode::ContextSlotPresent)
-            ) => operands,
+            ) => (operands, 2),
+        Instruction::ArithExtended { sub_op, operands }
+            if *sub_op == verum_vbc::ArithSubOpcode::FxHashBytes as u8 =>
+        {
+            use verum_vbc::intrinsics::registry::{
+                CodegenStrategy, INTRINSIC_REGISTRY, IntrinsicCallBound, OpcodeType,
+            };
+            use verum_vbc::{ArithSubOpcode, TypeId};
+            let Some(fold) = INTRINSIC_REGISTRY.lookup("fxhash_bytes") else {
+                return false;
+            };
+            // Check the operation signature, not the enclosing method's ABI:
+            // a fold may consume a field and assign its result back to it.
+            if !matches!(fold.strategy, CodegenStrategy::ArithExtendedOpcode(ArithSubOpcode::FxHashBytes))
+                || fold.call_bound() != IntrinsicCallBound::Synchronous
+                || !matches!(
+                    fold.opcode_signature(),
+                    Some(([OpcodeType::Scalar(TypeId::INT), OpcodeType::ByteSlice], OpcodeType::Scalar(TypeId::INT)))
+                )
+            {
+                return false;
+            }
+            (operands, 3)
+        }
         _ => return false,
     };
     let mut cursor = 0;
-    for _ in 0..2 {
+    for _ in 0..registers {
         let start = cursor;
         let Ok(reg) = verum_vbc::encoding::decode_reg(operands, &mut cursor) else {
             return false;
         };
-        if reg.0 >= register_count || cursor - start != 1 + usize::from(reg.0 >= 128) {
+        if reg.0 > verum_vbc::Reg::MAX || reg.0 >= register_count
+            || cursor - start != verum_vbc::encoding::reg_size(reg)
+        {
             return false;
         }
     }

@@ -116,6 +116,16 @@ that belong to the linked unit. Individual sections can use bincode.
 Applying bincode directly to the entire member bypasses the VBC header
 and section layout.
 
+#### VBC 2.158 borrowed byte fold
+
+`ArithExtended` subopcode `0x59` takes three canonical register indices in
+destination, seed, byte slice order. It consumes the complete borrowed
+`&[Byte]` in order and returns an `Int` hash state. An empty slice returns
+the seed. Both the interpreter and LLVM lowering complete the operation
+synchronously. Protocol implementations that override byte handling
+retain their own dispatch. Rebuild archives and script images when
+changing wire version.
+
 #### VBC 2.157 source declarations
 
 Every module reader requires the 96-byte `VBC1` header with little-endian

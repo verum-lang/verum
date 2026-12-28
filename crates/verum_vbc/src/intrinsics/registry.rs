@@ -2034,6 +2034,13 @@ impl Intrinsic {
             return IntrinsicCallBound::Synchronous;
         }
         match self.strategy {
+            // Both tiers consume a borrowed byte view on the current stack.
+            // Invalid views can fail, but no arm invokes a callback or awaits.
+            CodegenStrategy::ArithExtendedOpcode(ArithSubOpcode::FxHashBytes)
+                if self.param_count == 2 && self.return_count == 1 =>
+            {
+                IntrinsicCallBound::Synchronous
+            }
             CodegenStrategy::TensorExtendedOpcode(op)
                 if self.return_count == 1 && synchronous_storage_inputs(op, None) == Some(self.param_count) =>
             {

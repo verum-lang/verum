@@ -252,7 +252,8 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.156 defines the shared function signature table. Earlier descriptors
 /// have a different layout and must be rebuilt before any table is read.
 /// VBC 2.157 uses the bounded binary source implementation envelope.
-pub const VERSION_MINOR: u16 = 157;
+/// VBC 2.158 adds the synchronous FxHashBytes instruction over borrowed bytes.
+pub const VERSION_MINOR: u16 = 158;
 
 pub(crate) const fn is_current_version(major: u16, minor: u16) -> bool {
     major == VERSION_MAJOR && minor == VERSION_MINOR
