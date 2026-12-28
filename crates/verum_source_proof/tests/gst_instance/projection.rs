@@ -41,13 +41,6 @@ pub(super) enum Payload {
 }
 
 impl Payload {
-    pub(super) fn candidates(self) -> Term {
-        match self {
-            Self::Atom => literal(&[0, 1, 2]),
-            Self::WithId | Self::WithOne => literal(&[1, 2]),
-        }
-    }
-
     pub(super) fn carrier(self) -> Term {
         match self {
             Self::Atom => nat(),
@@ -55,10 +48,10 @@ impl Payload {
         }
     }
 
-    pub(super) fn compare(self) -> Term {
+    pub(super) fn compare(self, list_equality: &Term) -> Term {
         match self {
             Self::Atom => Shape::Number.compare(),
-            Self::WithId | Self::WithOne => Shape::Sequence.compare(),
+            Self::WithId | Self::WithOne => list_equality.clone(),
         }
     }
 

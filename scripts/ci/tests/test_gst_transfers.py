@@ -30,7 +30,8 @@ NAMES = ("exact_membership", "compose_descents", "no_common_source",
          "check_exact", "quick_iff", "anchor_iff", "segmented_iff", "partition_iff",
          "check_exact_kept", "check_exact_missing_extra",
          "quick_iff_kept", "quick_iff_forbidden",
-         "quick_iff_agreement", "quick_iff_disagreement")
+         "quick_iff_agreement", "quick_iff_disagreement",
+         "quick_iff_shared_agreement", "quick_iff_shared_disagreement")
 
 INSTANCES = {
     "strict_order_nat": "strict_order",
@@ -41,6 +42,8 @@ INSTANCES = {
     "quick_iff_forbidden": "quick_iff",
     "quick_iff_agreement": "quick_iff",
     "quick_iff_disagreement": "quick_iff",
+    "quick_iff_shared_agreement": "quick_iff",
+    "quick_iff_shared_disagreement": "quick_iff",
 }
 
 
@@ -56,10 +59,15 @@ def exports():
             body = term
             if INSTANCES[name] == "quick_iff":
                 body = {"Var": 0}
-                for _ in range(70):
-                    body = {"App": [body, universe]}
+                shared = name.startswith("quick_iff_shared_")
+                comparator = {"Var": 1} if shared else {"Var": 5}
+                for i in range(70):
+                    argument = comparator if i in (51, 53, 55) else universe
+                    body = {"App": [body, argument]}
             app = {"App": [{"Lam": [source["statement"], body]}, source["certificate"]["term"]]}
             term = {"Let": {"value": app, "body": term}} if INSTANCES[name] == "quick_iff" else app
+            if name.startswith("quick_iff_shared_"):
+                term = {"Let": {"value": {"Var": 5}, "body": term}}
         pairs[name] = {}
         for index, case in enumerate(("original", "substitution")):
             statement = {"Pi": [universe, {"Universe": {"Concrete": level + index}}]}
@@ -226,6 +234,23 @@ class TransferTests(unittest.TestCase):
             write(self.root, pairs)
             with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, name):
                 gate.collect(self.root)
+
+    def test_shared_equality_has_the_same_definition_and_three_correct_references(self):
+        for name in ("quick_iff_shared_agreement", "quick_iff_shared_disagreement"):
+            for edit in ("definition", 51, 53, 55):
+                pairs = exports()
+                for row in pairs[name].values():
+                    binding = row["certificate"]["term"]["Let"]
+                    if edit == "definition":
+                        binding["value"] = {"Var": 7}
+                    else:
+                        spine = binding["body"]["Let"]["value"]["App"][0]["Lam"][1]
+                        for _ in range(69 - edit):
+                            spine = spine["App"][0]
+                        spine["App"][1] = {"Var": 0}
+                write(self.root, pairs)
+                with self.subTest(name=name, edit=edit), self.assertRaisesRegex(ValueError, name):
+                    gate.collect(self.root)
 
     def test_failed_cargo_run_cannot_pass_on_preexisting_files(self):
         native = self.root / "debug" / "verum-proof"

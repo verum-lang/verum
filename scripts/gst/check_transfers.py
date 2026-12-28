@@ -45,6 +45,8 @@ TESTS = {
     "quick_iff_forbidden": "gst_instance",
     "quick_iff_agreement": "gst_instance",
     "quick_iff_disagreement": "gst_instance",
+    "quick_iff_shared_agreement": "gst_instance",
+    "quick_iff_shared_disagreement": "gst_instance",
 }
 SPECIALIZATIONS = {
     "strict_order_nat": "strict_order",
@@ -55,6 +57,12 @@ SPECIALIZATIONS = {
     "quick_iff_forbidden": "quick_iff",
     "quick_iff_agreement": "quick_iff",
     "quick_iff_disagreement": "quick_iff",
+    "quick_iff_shared_agreement": "quick_iff",
+    "quick_iff_shared_disagreement": "quick_iff",
+}
+SHARED = {
+    "quick_iff_shared_agreement": "quick_iff_agreement",
+    "quick_iff_shared_disagreement": "quick_iff_disagreement",
 }
 CASES = ("original", "substitution")
 
@@ -68,6 +76,22 @@ def operands(term, tag, name):
             and isinstance(term[tag], list) and len(term[tag]) == 2,
             f"{name}: expected {tag} in native specialization")
     return term[tag]
+
+
+def binding(term, name):
+    require(isinstance(term, dict) and set(term) == {"Let"}
+            and isinstance(term["Let"], dict) and set(term["Let"]) == {"value", "body"},
+            f"{name}: expected a local definition")
+    return term["Let"]["value"], term["Let"]["body"]
+
+
+def quick_arguments(applied, name):
+    args = []
+    for _ in range(70):
+        applied, argument = operands(applied, "App", name)
+        args.append(argument)
+    same(applied, {"Var": 0}, f"{name}: expected all arguments of the bound proof")
+    return args[::-1]
 
 
 def collect(directory):
@@ -108,26 +132,31 @@ def collect(directory):
             types.add(fingerprint)
             hashes[name][case] = fingerprint
             vectors.append(dict(id=label, profile=NATIVE, term=term, claimed_type=statement))
+    applications = {}
+    comparators = {}
     for name, source in SPECIALIZATIONS.items():
         # (λ proof : source.statement. body) source.term. Lean checks
         # the complete application, including all arguments in body.
         term = originals[name]["certificate"]["term"]
+        if name in SHARED:
+            comparators[name], term = binding(term, name)
         if source == "quick_iff":
             # Share the computed decision pair. The body consumes it to prove
             # validity or its negation. Never search arbitrary subterms for a
             # copy of the theorem that could be unrelated to that decision.
-            require(isinstance(term, dict) and set(term) == {"Let"}
-                    and isinstance(term["Let"], dict) and set(term["Let"]) == {"value", "body"},
-                    f"{name}: expected a shared decision")
-            term = term["Let"]["value"]
+            term, _ = binding(term, name)
         function, proof = operands(term, "App", name)
         domain, applied = operands(function, "Lam", name)
         if source == "quick_iff":
-            for _ in range(70):
-                applied, _ = operands(applied, "App", name)
-            same(applied, {"Var": 0}, f"{name}: expected all arguments of the bound proof")
+            applications[name] = quick_arguments(applied, name)
         same(proof, originals[source]["certificate"]["term"], f"{name}: source term")
         same(domain, originals[source]["statement"], f"{name}: source statement")
+    # In the three-owner specialization list equality is bound outside the
+    # theorem lambda. All three uses must point past the theorem itself.
+    for name, direct in SHARED.items():
+        for index in (51, 53, 55):
+            same(applications[name][index], {"Var": 1}, f"{name}: reference {index}")
+            same(comparators[name], applications[direct][index], f"{name}: comparison {index}")
     return vectors, hashes
 
 

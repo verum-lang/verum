@@ -219,12 +219,43 @@ and its view against explicit literals.
 The exported pair `quick_iff_disagreement` changes the first refutation's
 claim to a refutation of the second event. The pair `quick_iff_agreement`
 tries to use the proof of the second event for the first. Both
-substitutions must fail. The two-owner scope is deliberate. A trial with
-the additional filtered-out ID 0 in this list-valued model reached
-`resource_exhausted / normalization_limit` during substitution. That
-larger application has no verdict. The order and equality procedures
-remain general, while the filter equations here use a fixed position
-and a fixed family of outputs.
+substitutions must fail.
+
+## Sharing the decision procedure across three comparisons
+
+Add candidate 0 and keep the submitted IDs `[1,2]`. Candidate 0 emits
+`[0,0]` when the second coordinate is the ID and `[0,1]` when it is always
+1. Neither output fits the observation. The filter has to exclude 0 in
+both applications. Agreement still depends on the full outputs of 1 and 2.
+
+In the [three-candidate test](../../crates/verum_source_proof/tests/gst_instance/quick.rs)
+one outer `let` binds the closed decision procedure for equality of lists
+of naturals. Inside the lambda taking the reviewed `quick_iff` proof, the
+proof is variable 0 and the comparator is variable 1. The same variable
+supplies arguments 51, 53 and 55 (counting from zero), for IDs, complete
+outputs and encoded views. Each comparison gets its own operands and
+produces its own evidence. The inner `let` still binds the result of the
+70-argument application. Both links use ordinary native proof rules.
+
+| Judgment | Three copies, bytes | Outer binding, bytes | Required result |
+| --- | ---: | ---: | --- |
+| `quick_iff_shared_agreement` | 853874 | 730299 | `Valid` |
+| `quick_iff_shared_disagreement` | 885263 | 761688 | `Valid → Void` |
+
+These are compact JSON sizes of the original native judgments including
+the statement, certificate and metadata. Sharing saves 123575 bytes in
+each case. The test compares sizes at equal statements and metadata, then
+replays the shared terms and their changed claims under the standard limits.
+
+In a separate experiment the expanded agreement case exhausted the
+substitution checker's normalization budget. The expanded disagreement
+case succeeded. Binding the comparator *inside* the proof lambda saved
+the same bytes but still exhausted normalization on agreement. Moving
+the binding outside lets beta reduction substitute small references for
+repeated parameters. The [head reducer](../../crates/verum_proof/src/proof_checker/head.rs)
+charges for extra copies at substitution. Serialized size alone does
+not predict this cost. These examples leave open arbitrary list lengths,
+positions and output families.
 
 ## Why a single required slot suffices
 
