@@ -1542,7 +1542,9 @@ pub struct TypeDescriptor {
     /// Fields (for record types).
     pub fields: SmallVec<[FieldDescriptor; 4]>,
     /// Variants (for sum types).
-    pub variants: SmallVec<[VariantDescriptor; 4]>,
+    /// A variant itself holds inline fields. Keep this list out of line so
+    /// records, aliases and primitives do not reserve four full payloads.
+    pub variants: SmallVec<[VariantDescriptor; 0]>,
     /// Size in bytes (0 for generic types - computed at instantiation).
     pub size: u32,
     /// Alignment in bytes.

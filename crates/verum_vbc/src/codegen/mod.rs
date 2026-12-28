@@ -25915,8 +25915,7 @@ impl VbcCodegen {
         // space: bootstrap has already remapped them, while ordinary archive
         // import supplies source-local references. Only StringIds translate
         // here; applying a source TypeId map again would corrupt bootstrap.
-        let mut new_variants: smallvec::SmallVec<[crate::types::VariantDescriptor; 4]> =
-            smallvec::SmallVec::new();
+        let mut new_variants = smallvec::SmallVec::with_capacity(ty.variants.len());
         for v in ty.variants.iter() {
             let mut v_fields: smallvec::SmallVec<[crate::types::FieldDescriptor; 4]> =
                 smallvec::SmallVec::new();

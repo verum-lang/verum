@@ -973,15 +973,22 @@ impl<'a> Deserializer<'a> {
  }
 
  // Variants
- let variants_count = decode_varint(self.data, &mut self.offset)? as usize;
- if variants_count > MAX_VARIANTS_PER_DESCRIPTOR {
- return Err(VbcError::TableTooLarge {
- field: "variants_count",
- count: variants_count.min(u32::MAX as usize) as u32,
- max: MAX_VARIANTS_PER_DESCRIPTOR as u32,
- });
+ let variants_count = decode_varint(self.data, &mut self.offset)?;
+ if variants_count > MAX_VARIANTS_PER_DESCRIPTOR as u64 {
+     return Err(VbcError::TableTooLarge {
+         field: "variants_count",
+         count: variants_count.min(u32::MAX as u64) as u32,
+         max: MAX_VARIANTS_PER_DESCRIPTOR as u32,
+     });
  }
- let mut variants = SmallVec::with_capacity(variants_count);
+ // Even an empty legacy arm consumes a name, a tag, kind, arity, a
+ // payload flag and a field count. Limit the reservation to what fits.
+ // Parse each row in order to preserve the first structural diagnostic.
+ let variants_count = variants_count as usize;
+ let possible = self.data.len().saturating_sub(self.offset) / 12;
+ let mut variants = SmallVec::new();
+ variants.try_reserve_exact(variants_count.min(possible))
+     .map_err(|_| VbcError::Deserialization("variant table allocation failed".into()))?;
  for _ in 0..variants_count {
  variants.push(self.parse_variant()?);
  }

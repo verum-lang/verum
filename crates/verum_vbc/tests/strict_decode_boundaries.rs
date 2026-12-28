@@ -238,3 +238,97 @@ fn program_tables_round_trip_through_strict_decode() {
     assert_eq!(decoded.user_function_start, module.user_function_start);
     assert_eq!(decoded.cfg_keys, module.cfg_keys);
 }
+
+#[test]
+fn variant_descriptors_are_out_of_line_and_keep_the_same_wire_order() {
+    use verum_vbc::{
+        interpreter::InterpreterImage,
+        serialize::serialize_interpreter_cache,
+        types::{FieldDescriptor, VariantDescriptor, VariantKind},
+    };
+    let empty = TypeDescriptor::default();
+    assert_eq!(empty.variants.capacity(), 0);
+    assert!(std::mem::size_of_val(&empty.variants) < size_of::<VariantDescriptor>());
+
+    for count in [1u32, 4, 5, 4096] {
+        let mut module = VbcModule::new("variant_layout".into());
+        let name = module.intern_string("Choice");
+        let field_name = module.intern_string("value");
+        let mut desc = TypeDescriptor {
+            id: TypeId(TypeId::FIRST_USER),
+            name,
+            kind: TypeKind::Sum,
+            ..Default::default()
+        };
+        desc.variants.reserve_exact(count as usize);
+        for tag in 0..count {
+            let mut variant = VariantDescriptor {
+                name: module.intern_string(&format!("Case{tag}")),
+                tag,
+                ..Default::default()
+            };
+            if tag == count - 1 {
+                variant.kind = VariantKind::Record;
+                variant.fields.push(FieldDescriptor {
+                    name: field_name,
+                    type_ref: TypeRef::Concrete(TypeId::INT),
+                    ..Default::default()
+                });
+            }
+            desc.variants.push(variant);
+        }
+        module.add_type(desc);
+        let wire = serialize_module(&module).unwrap();
+        let decoded = deserialize_module_validated(&wire).unwrap();
+        assert_eq!(decoded.types[0].variants, module.types[0].variants);
+        assert_eq!(serialize_module(&decoded).unwrap(), wire);
+        let executable = serialize_interpreter_cache(&mut module).unwrap();
+        let image = InterpreterImage::decode_cache(&executable).unwrap();
+        assert_eq!(image.module().types[0].variants, decoded.types[0].variants);
+    }
+}
+
+#[test]
+fn excessive_variant_counts_are_rejected_before_narrowing() {
+    let mut module = VbcModule::new("variant_layout".into());
+    let name = module.intern_string("Choice");
+    module.add_type(TypeDescriptor {
+        id: TypeId(TypeId::FIRST_USER),
+        name,
+        ..Default::default()
+    });
+    let wire = serialize_module(&module).unwrap();
+    let header = deserialize_module_validated(&wire).unwrap().header;
+    // ID, name, kind, visibility, size, alignment, no parameters or fields.
+    let at = header.type_table_offset as usize + 4 + 4 + 1 + 1 + 4 + 4 + 1 + 1;
+    assert_eq!(&wire[at - 2..=at], &[0, 0, 0]);
+    for count in [4097u64, 1 << 32, u64::MAX] {
+        let mut invalid = wire.clone();
+        let mut encoded = verum_common::List::new();
+        verum_vbc::encoding::write_varint(count, &mut encoded).unwrap();
+        invalid[at..at + encoded.len()].copy_from_slice(&encoded);
+        for result in [
+            deserialize_module(&invalid),
+            deserialize_module_validated(&invalid),
+        ] {
+            assert!(matches!(result,
+                Err(VbcError::TableTooLarge { field: "variants_count", count: observed, max: 4096 })
+                    if observed == count.min(u32::MAX as u64) as u32));
+        }
+    }
+
+    // A bounded but unfulfillable count must still report the first bad arm.
+    let mut short = wire;
+    let mut encoded = verum_common::List::new();
+    verum_vbc::encoding::write_varint(4096, &mut encoded).unwrap();
+    let row = at + encoded.len();
+    short[at..row].copy_from_slice(&encoded);
+    short[row + 8] = u8::MAX;
+    assert!(matches!(
+        deserialize_module_validated(&short),
+        Err(VbcError::InvalidHeader {
+            field: "variant_kind",
+            ..
+        })
+    ));
+}
