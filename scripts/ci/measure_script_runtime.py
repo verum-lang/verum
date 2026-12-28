@@ -121,8 +121,8 @@ def validate_packaged_trace(p, cached):
                            f"stdout={p.stdout[:200]!r}, routes={markers[:3]!r}: {p.stderr[:1500]!r}")
 
 
-def startup_intervals(stderr, cached):
-    """Attribute the two Unit-returning disk controls with private cache homes.
+def startup_intervals(stderr, cached, *, project=False):
+    """Parse one complete, Unit-returning invocation with an isolated cache.
 
     entry_call includes preparing the application arguments. The residual outside
     this trace includes OS startup, exit, pipe handling and parent scheduling.
@@ -132,11 +132,16 @@ def startup_intervals(stderr, cached):
     if not rows:
         return None
     order = ("main arguments_begin arguments_end runtime_begin runtime_ready "
-             "worker_spawn worker_start lookup_begin lookup_end admission_end ").split()
+             "worker_spawn worker_start").split()
+    # ProjectCache does not emit the script lookup and publication boundaries.
+    # Do not report those unobserved steps as taking zero time.
+    if not project:
+        order.extend(("lookup_begin", "lookup_end", "admission_end"))
     if cached:
         order.extend(("dispatch_begin", "dispatch_ready"))
     order.extend(("vm_begin", "constructors_begin", "entry_call", "entry_return"))
-    order.extend(["cached_return"] if cached else ["compiled_return", "publication_begin", "publication_end"])
+    if not project:
+        order.extend(["cached_return"] if cached else ["compiled_return", "publication_begin", "publication_end"])
     order.extend(("worker_return", "main_return"))
     if len(rows) != len(order):
         raise RuntimeError(f"incomplete or ambiguous startup trace: {rows[:24]!r}")
@@ -150,6 +155,40 @@ def startup_intervals(stderr, cached):
         intervals[key] = now - previous
         previous = now
     return intervals
+
+
+def startup_breakdown(stderr, *, project, cached, process_ns):
+    """Partition one successful traced run after the caller has checked stdout and exit.
+
+    The child has its own monotonic epoch. Use only differences on that clock.
+    First stdout can occur anywhere in the entry call and is not a phase boundary.
+    """
+    if type(process_ns) is not int or process_ns <= 0:
+        raise ValueError("expected a positive process lifetime in nanoseconds")
+    route = ("Project" if project else "") + ("CachedVbc" if cached else "Interpreter")
+    markers = [line.strip() for line in stderr.splitlines() if b"Run route" in line]
+    if len(markers) != 1 or not re.fullmatch(
+            rb"Run route " + route.encode() + rb" \([^)]+\) \d+(?:\.\d+)? ms", markers[0]):
+        raise RuntimeError(f"expected exactly one timed {route} route")
+    intervals = startup_intervals(stderr, cached, project=project)
+    if not intervals:
+        raise RuntimeError("missing VERUM_TRACE_PHASES=startup boundaries")
+    elapsed = sum(intervals.values())
+    if elapsed > process_ns:
+        raise RuntimeError("child startup trace exceeds observed process lifetime")
+    phases = {}
+    pending = 0
+    ends = {"vm_begin": "before_vm", "constructors_begin": "vm_setup",
+            "entry_call": "constructors", "entry_return": "entry",
+            "main_return": "after_entry"}
+    for key, duration in intervals.items():
+        pending += duration
+        if key in ends:
+            phases[ends[key]] = pending
+            pending = 0
+    phases["outside_trace"] = process_ns - elapsed
+    return {"route": route, "process_ns": process_ns, "phases_ns": phases,
+            "intervals_ending_at_ns": intervals}
 
 
 def trace_startup(exe, root, cached, timeout, *, packaged=False):
@@ -202,13 +241,14 @@ def trace_startup(exe, root, cached, timeout, *, packaged=False):
     # Each traced pair has its own home and one workload. Inspect the payloads
     # outside the timed process, never walk the developer's configured cache.
     payloads = sorted(p.stat().st_size for p in (root / ".verum" / "script-cache").glob("*/cog.vbc"))
-    intervals = startup_intervals(err, cached)
-    if intervals is not None and sum(intervals.values()) > end - start:
-        raise RuntimeError("child startup trace exceeds observed process lifetime")
+    breakdown = None
+    if any(line.startswith(b"[startup]") for line in err.splitlines()):
+        breakdown = startup_breakdown(err, project=False, cached=cached, process_ns=end - start)
     return {
         "cached": cached,
-        "intervals_ending_at_ns": intervals,
-        "outside_trace_ns": None if intervals is None else end - start - sum(intervals.values()),
+        "intervals_ending_at_ns": breakdown["intervals_ending_at_ns"] if breakdown else None,
+        "phases_ns": breakdown["phases_ns"] if breakdown else None,
+        "outside_trace_ns": breakdown["phases_ns"]["outside_trace"] if breakdown else None,
         "first_stderr_ms": (err_seen - start) / 1e6,
         "first_stdout_ms": (out_seen - start) / 1e6,
         "process_ms": (end - start) / 1e6,

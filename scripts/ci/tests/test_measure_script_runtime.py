@@ -11,6 +11,46 @@ import measure_script_runtime as bench
 
 
 class RuntimeMeasurementTests(unittest.TestCase):
+    def test_startup_breakdown_counts_every_nanosecond_once(self):
+        for project in (False, True):
+            for cached in (False, True):
+                with self.subTest(project=project, cached=cached):
+                    stages = ["main", "arguments_begin", "arguments_end", "runtime_begin",
+                              "runtime_ready", "worker_spawn", "worker_start"]
+                    if not project:
+                        stages += ["lookup_begin", "lookup_end", "admission_end"]
+                    if cached:
+                        stages += ["dispatch_begin", "dispatch_ready"]
+                    stages += ["vm_begin", "constructors_begin", "entry_call", "entry_return"]
+                    if not project:
+                        stages += ["cached_return"] if cached else [
+                            "compiled_return", "publication_begin", "publication_end"]
+                    stages += ["worker_return", "main_return"]
+                    route = ("Project" if project else "") + ("CachedVbc" if cached else "Interpreter")
+                    rows = [f"[startup] {name} {i*i}" for i, name in enumerate(stages, 1)]
+                    marker = f"  Run route {route} (through VM execution) 0.001 ms"
+                    rows.insert(-2, marker)
+                    trace = "\n".join(rows).encode()
+                    elapsed = len(stages)**2
+                    kwargs = dict(project=project, cached=cached, process_ns=elapsed + 123)
+                    result = bench.startup_breakdown(trace, **kwargs)
+                    self.assertEqual(result["route"], route)
+                    self.assertEqual("lookup_end" in result["intervals_ending_at_ns"], not project)
+                    phases = result["phases_ns"]
+                    vm = stages.index("vm_begin") + 1
+                    self.assertEqual(phases, {
+                        "before_vm": vm**2, "vm_setup": 2*vm + 1, "constructors": 2*vm + 3,
+                        "entry": 2*vm + 5, "after_entry": elapsed - (vm + 3)**2, "outside_trace": 123,
+                    })
+                    self.assertEqual(sum(phases.values()), result["process_ns"])
+                    for bad in (trace.replace(route.encode(), b"CompiledAot"), marker.encode(),
+                                trace + b"\n" + marker.encode(), trace.replace(marker.encode(), b""),
+                                trace.replace(b"[startup] vm_begin", b"[startup] entry_return")):
+                        with self.assertRaises(RuntimeError):
+                            bench.startup_breakdown(bad, **kwargs)
+                    with self.assertRaises(RuntimeError):
+                        bench.startup_breakdown(trace, project=project, cached=cached, process_ns=elapsed - 1)
+
     def test_startup_intervals_are_consecutive_and_route_specific(self):
         self.assertIsNone(bench.startup_intervals(b"legacy\n", False))
         for cached in (False, True):
