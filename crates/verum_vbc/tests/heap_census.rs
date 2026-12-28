@@ -125,6 +125,82 @@ fn census_budget_never_limits_guest_allocations_and_clear_starts_a_new_interval(
 }
 
 #[test]
+fn registered_shapes_count_paged_and_standalone_payloads_even_with_missing_origins() {
+    let mut heap = Heap::new();
+    assert!(heap.set_census_limit(1));
+    assert!(heap.registered_shapes().unwrap().is_empty());
+    let first = heap.alloc(TypeId::INT, 8).unwrap();
+    let second = heap.alloc(TypeId::INT, 8).unwrap();
+    let empty = heap.alloc(TypeId::UNIT, 0).unwrap();
+    let odd = heap.alloc(TypeId::U8, 3).unwrap();
+    let large = heap.alloc(TypeId::U8, 72).unwrap();
+    let report = heap.census();
+    assert!(!report.complete);
+    assert_eq!((report.tracked_objects, report.dropped), (1, 4));
+    let rows = heap.registered_shapes().unwrap();
+    assert_eq!(
+        rows.as_slice(),
+        &[
+            (TypeId::UNIT.0, 0, 1),
+            (TypeId::INT.0, 8, 2),
+            (TypeId::U8.0, 3, 1),
+            (TypeId::U8.0, 72, 1),
+        ]
+    );
+    assert_eq!(heap.allocated(), 5 * OBJECT_HEADER_SIZE + 91);
+    let slot = first.as_ptr().addr();
+    // SAFETY: the first slot and both standalone objects are uniquely owned.
+    unsafe {
+        heap.free(first);
+        heap.free(odd);
+        heap.free(large);
+    }
+    let replacement = heap.alloc(TypeId::FLOAT, 8).unwrap();
+    assert_eq!(replacement.as_ptr().addr(), slot);
+    assert_eq!(
+        heap.registered_shapes().unwrap().as_slice(),
+        &[
+            (TypeId::UNIT.0, 0, 1),
+            (TypeId::INT.0, 8, 1),
+            (TypeId::FLOAT.0, 8, 1),
+        ]
+    );
+    assert_eq!(heap.allocated(), 3 * OBJECT_HEADER_SIZE + 16);
+    // SAFETY: there are no outstanding references to these three objects.
+    unsafe {
+        heap.free(empty);
+        heap.free(second);
+        heap.free(replacement);
+    }
+    assert!(heap.registered_shapes().unwrap().is_empty());
+    assert!(!heap.census().complete);
+}
+
+#[test]
+fn shape_limit_counts_distinct_groups_and_refuses_partial_snapshots() {
+    const LIMIT: u32 = 16_384;
+    let mut heap = Heap::new();
+    assert!(heap.set_census_limit(0));
+    let owner = |n: u32| TypeId(65_536 + n);
+    for i in 0..LIMIT {
+        heap.alloc(owner(i), 0).unwrap();
+    }
+    heap.alloc(owner(0), 0).unwrap();
+    let rows = heap.registered_shapes().unwrap();
+    assert_eq!(rows.len(), LIMIT as usize);
+    assert_eq!(rows[0], (owner(0).0, 0, 2));
+    let extra = heap.alloc(owner(LIMIT), 0).unwrap();
+    assert_eq!(
+        heap.registered_shapes().unwrap_err(),
+        "heap shape group budget exceeded"
+    );
+    assert_eq!(heap.object_count(), LIMIT as usize + 2);
+    // SAFETY: the extra registration has not been shared.
+    unsafe { heap.free(extra) };
+    assert_eq!(heap.registered_shapes().unwrap(), rows);
+}
+
+#[test]
 fn address_reuse_replaces_the_old_site_and_generation() {
     let mut heap = Heap::new();
     let allocate = |heap: &mut Heap| heap.alloc(TypeId::INT, 8).unwrap();

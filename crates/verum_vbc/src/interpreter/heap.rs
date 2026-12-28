@@ -1652,6 +1652,40 @@ impl Heap {
         self.objects.len()
     }
 
+    /// Snapshot of registered (type ID, payload bytes, object count).
+    /// Includes both standalone allocations and the occupied slots of pages.
+    /// A registration does not prove reachability or authorize retirement.
+    #[cfg(feature = "heap_census")]
+    pub fn registered_shapes(&self) -> Result<verum_common::List<(u32, u32, usize)>, &'static str> {
+        const MAX_GROUPS: usize = 16_384;
+        let mut groups = verum_common::OrderedMap::new();
+        let mut bytes = 0usize;
+        let mut objects = 0usize;
+        for ptr in self.objects.iter() {
+            // Iteration holds a shared borrow of the registry for the entire
+            // snapshot. Only initialized, occupied headers are inspected.
+            let object = Object { ptr };
+            let key = (object.type_id().0, object.size());
+            if groups.len() == MAX_GROUPS && !groups.contains_key(&key) {
+                return Err("heap shape group budget exceeded");
+            }
+            let count = groups.entry(key).or_insert(0usize);
+            *count = count.checked_add(1).ok_or("heap shape group overflow")?;
+            objects = objects.checked_add(1).ok_or("heap shape count overflow")?;
+            bytes = bytes
+                .checked_add(OBJECT_HEADER_SIZE)
+                .and_then(|n| n.checked_add(key.1 as usize))
+                .ok_or("heap shape byte overflow")?;
+        }
+        if objects != self.object_count() || bytes != self.allocated() {
+            return Err("heap shape snapshot does not reconcile with live objects");
+        }
+        Ok(groups
+            .into_iter()
+            .map(|((id, size), count)| (id, size, count))
+            .collect())
+    }
+
     /// Returns true iff `ptr` was produced by this heap's allocator (i.e. is a
     /// tracked object whose first 24 bytes are a real `ObjectHeader`).
     ///

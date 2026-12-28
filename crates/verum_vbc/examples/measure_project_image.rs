@@ -19,6 +19,14 @@
 //! complete snapshots. The diagnostic ledger affects timing and RSS.
 //! Use the ordinary build for performance comparisons.
 //!
+//! The same `heap_census` build also walks the live allocation registry
+//! after constructors and each ordinary entry. Each row holds a type ID,
+//! payload bytes and object count. Add `header_bytes` per object to recover
+//! charged live bytes. No addresses or guest payloads are exported. This
+//! reports current registrations only, without any provenance or evidence of
+//! eligibility for reclamation. At most 16,384 distinct shapes are admitted.
+//! Keep these diagnostic runs out of timing and RSS comparisons.
+//!
 //! Use `--discard-image-facts` for a paired control. Both modes decode and
 //! strictly validate the same bytes. The control gives the VM just the same
 //! module, without the derived context slots or verified function prefix.
@@ -378,6 +386,8 @@ fn measure() -> Result<()> {
         eprintln!("{summary}");
         return Ok(());
     }
+    #[cfg(feature = "heap_census")]
+    let ctor_shapes = vm.state.heap.registered_shapes()?;
     let ready = Mark::now();
     let mut previous_steps = ctor_steps;
     for invocation in 1..=entries {
@@ -437,6 +447,17 @@ fn measure() -> Result<()> {
             summary["heap_census"] = serde_json::json!({
                 "after_ctors": &ctor_census,
                 "after_entry": vm.state.heap.census(),
+            });
+            summary
+        };
+        #[cfg(feature = "heap_census")]
+        let summary = {
+            let mut summary = summary;
+            let entry_shapes = vm.state.heap.registered_shapes()?;
+            summary["registered_shapes"] = serde_json::json!({
+                "header_bytes": verum_common::layout::OBJECT_HEADER_SIZE,
+                "after_ctors": ctor_shapes.as_slice(),
+                "after_entry": entry_shapes.as_slice(),
             });
             summary
         };
