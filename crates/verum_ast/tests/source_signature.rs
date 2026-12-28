@@ -1133,6 +1133,79 @@ fn t5591_json_nesting_depth_guard_enforces_exact_boundary_and_ignores_strings() 
 }
 
 #[test]
+fn explicit_evidence_keeps_variance_and_depth_without_materializing_names() {
+    use verum_ast::source_signature::{
+        NominalPureOutputs, can_supply_nominal_pure_output, needs_pure_write_evidence,
+    };
+    let mut f = function();
+    f.is_pure = false;
+    let pure = Type::new(TypeKind::PureCallable(Heap::new(callable_universe())), Span::dummy());
+    f.params.push(parameter(pure.clone()));
+    assert!(!needs_pure_write_evidence(&f));
+    f.return_type = Some(pure);
+    assert!(needs_pure_write_evidence(&f));
+
+    // A path hidden by the type binder still consumes one type node.
+    f.params.clear();
+    f.generics.push(ordinary("T"));
+    let bindings = Default::default();
+    let catalog = NominalPureOutputs::new(&bindings, true);
+    for (layers, exceeded) in [(127, false), (128, true)] {
+        let mut ty = Type::new(TypeKind::Path(Path::single(ident("T"))), Span::dummy());
+        for _ in 0..layers {
+            ty = Type::new(
+                TypeKind::Reference { mutable: true, inner: Heap::new(ty) },
+                Span::dummy(),
+            );
+        }
+        f.return_type = Some(ty);
+        assert!(!can_supply_nominal_pure_output(&f));
+        assert_eq!(needs_pure_write_evidence(&f), exceeded);
+        assert_eq!(catalog.check("lib", &f, None, false).is_err(), exceeded);
+    }
+}
+
+#[test]
+fn nominal_keys_follow_declaring_scope_and_exact_parameter_segments() {
+    use verum_ast::{source_signature::NominalPureOutputs, ty::PathSegment};
+    use verum_common::{OrderedMap, Text};
+    let path = |name: &str| {
+        let parts = name.split('.').map(|s| PathSegment::Name(ident(s))).collect();
+        Type::new(TypeKind::Path(Path::new(parts, Span::dummy())), Span::dummy())
+    };
+    let mut bindings = OrderedMap::new();
+    for (scope, target) in [("client", "other.Leaf"), ("lib", "lib.Leaf")] {
+        let mut local = OrderedMap::new();
+        local.insert(Text::from("Tag"), Some(Text::from(target)));
+        bindings.insert(Text::from(scope), local);
+    }
+    let mut catalog = NominalPureOutputs::new(&bindings, true);
+    let mut f = function();
+    f.generics.push(ordinary("T"));
+    let pure = Type::new(TypeKind::PureCallable(Heap::new(callable_universe())), Span::dummy());
+    catalog.add_archived_storage("lib.Leaf".into(), List::from_single(pure), List::new(), true);
+    catalog.add_archived_storage(
+        "lib.Container".into(),
+        List::from_iter([path("T"), path("T.Item"), path("Tag")]),
+        List::from_single("T".into()),
+        true,
+    );
+    for _ in 0..2 {
+        for name in ["T", "T.Item"] {
+            f.return_type = Some(path(name));
+            catalog.check("client", &f, None, false).unwrap();
+        }
+        f.return_type = Some(path("Tag"));
+        assert!(catalog.check("client", &f, None, false).is_err());
+        catalog.add_archived_storage("other.Leaf".into(), List::new(), List::new(), true);
+        catalog.check("client", &f, None, false).unwrap();
+        f.return_type = Some(path("lib.Container"));
+        assert!(catalog.check("client", &f, None, false).is_err());
+        catalog.add_archived_storage("other.Leaf".into(), List::new(), List::new(), false);
+    }
+}
+
+#[test]
 fn nominal_shapes_preserve_direction_scope_and_receiver_on_reuse() {
     use verum_ast::source_signature::NominalPureOutputs;
     use verum_common::{OrderedMap, Text};

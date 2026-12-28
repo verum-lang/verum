@@ -4,7 +4,12 @@ use crate::{
     ty::{GenericParam, GenericParamKind},
     visitor::{Visitor, walk_type},
 };
-use std::{borrow::Borrow, ops::Deref, sync::OnceLock};
+use std::{
+    borrow::{Borrow, Cow},
+    hash::Hash,
+    ops::Deref,
+    sync::OnceLock,
+};
 use verum_common::{List, Map, OrderedMap, Set, Text};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -26,7 +31,7 @@ impl Position {
 }
 
 #[derive(Debug, Default)]
-struct Shape {
+struct Shape<const PATHS: bool = true> {
     pure: bool,
     paths: Set<(Text, Position)>,
     position: Position,
@@ -35,7 +40,7 @@ struct Shape {
     exceeded: bool,
 }
 
-impl Visitor for Shape {
+impl<const PATHS: bool> Visitor for Shape<PATHS> {
     fn visit_type(&mut self, ty: &Type) {
         if self.pure || self.exceeded {
             return;
@@ -108,6 +113,7 @@ impl Visitor for Shape {
                     }
                 }
             }
+            TypeKind::Path(_) if !PATHS => {}
             TypeKind::Path(path) => {
                 let mut name = Text::new();
                 path.write_source(|part| name.push_str(part));
@@ -123,15 +129,22 @@ impl Visitor for Shape {
     fn visit_expr(&mut self, _: &crate::Expr) {}
 }
 
-impl Shape {
+impl<const PATHS: bool> Shape<PATHS> {
     fn remove_parameters(&mut self, parameters: &[GenericParam]) {
         for parameter in parameters {
             if let GenericParamKind::Type { name, .. } = &parameter.kind {
-                let prefix = format!("{}.", name.name);
-                self.paths
-                    .retain(|(path, _)| path != &name.name && !path.starts_with(&prefix));
+                self.remove_parameter(&name.name);
             }
         }
+    }
+
+    fn remove_parameter(&mut self, name: &str) {
+        self.paths.retain(|(path, _)| {
+            !path
+                .as_str()
+                .strip_prefix(name)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with('.'))
+        });
     }
 
     fn boundary(function: &FunctionDecl) -> Self {
@@ -143,6 +156,7 @@ impl Shape {
         for parameter in &function.params {
             match &parameter.kind {
                 FunctionParamKind::Regular { ty, .. } => shape.visit_type(ty),
+                _ if !PATHS => {}
                 FunctionParamKind::SelfRefMut
                 | FunctionParamKind::SelfRefCheckedMut
                 | FunctionParamKind::SelfRefUnsafeMut
@@ -154,7 +168,9 @@ impl Shape {
                 }
             }
         }
-        shape.remove_parameters(&function.generics);
+        if PATHS {
+            shape.remove_parameters(&function.generics);
+        }
         shape
     }
 
@@ -202,26 +218,32 @@ impl Shape {
 }
 
 pub(super) fn explicit_pure_result(function: &FunctionDecl) -> bool {
-    let shape = Shape::boundary(function);
+    // The explicit evidence check observes only purity and traversal limits.
+    // Keep visiting every nested type, without spelling nominal paths that
+    // are resolved independently by the caller's declaration catalog.
+    let shape = Shape::<false>::boundary(function);
     shape.pure || shape.exceeded
 }
 
 pub fn can_supply_nominal_pure_output(function: &FunctionDecl) -> bool {
-    !Shape::boundary(function).paths.is_empty()
+    !Shape::<true>::boundary(function).paths.is_empty()
 }
 
 /// Traverse only data representations. Visiting a nominal once per direction
 /// closes recursive records while keeping callback arguments contravariant.
-fn follows_pure_value<S: Borrow<Shape>>(
+fn follows_pure_value<S: Borrow<Shape>, K: Eq + Hash, Scope: AsRef<str>>(
     function: &FunctionDecl,
     owner: &str,
-    mut expand: impl FnMut(&Text, &Text, Position) -> Option<(Text, Text, S)>,
+    mut expand: impl FnMut(&Text, &Text, Position) -> Option<(Scope, K, S)>,
     require_resolved: bool,
 ) -> bool {
     let mut pending = List::new();
     let mut visited = Set::new();
-    let mut scope: Text = owner.into();
     let boundary = Shape::boundary(function);
+    if boundary.paths.is_empty() {
+        return boundary.pure || boundary.exceeded;
+    }
+    let mut scope: Text = owner.into();
     let mut current: Option<S> = None;
     let mut nodes = 0;
     loop {
@@ -254,7 +276,8 @@ fn follows_pure_value<S: Borrow<Shape>>(
         let Some(next) = pending.pop() else {
             return false;
         };
-        scope = next.0;
+        scope.clear();
+        scope.push_str(next.0.as_ref());
         current = Some(next.1);
     }
 }
@@ -305,6 +328,10 @@ impl<T> Representation<T> {
         let cell = &self.shapes[position as usize];
         cell.get_or_init(|| Box::new(build(&self.data)))
     }
+}
+
+fn declaring_scope(key: &Text) -> &str {
+    key.rsplit_once('.').map_or("", |(scope, _)| scope)
 }
 
 type Storage = (List<Type>, List<Text>, bool);
@@ -385,14 +412,17 @@ impl<'a> NominalPureOutputs<'a> {
             |scope, name, position| {
                 let binding = self.bindings.get(scope).and_then(|names| names.get(name));
                 let key = match (name.as_str(), binding) {
-                    ("Self", _) => receiver()?,
-                    (_, Some(Some(qualified))) => qualified.clone(),
+                    ("Self", _) => Cow::Owned(receiver()?),
+                    (_, Some(Some(qualified))) => Cow::Borrowed(qualified),
                     (_, Some(None)) => return None,
-                    _ if name.contains(".") => name.clone(),
-                    _ => verum_common::qualified_name::qualify_module_name(scope, name),
+                    _ if name.contains(".") => Cow::Borrowed(name),
+                    _ => Cow::Owned(verum_common::qualified_name::qualify_module_name(
+                        scope, name,
+                    )),
                 };
-                let declaring_scope = key.rsplit_once('.').map_or("", |(scope, _)| scope).into();
-                if let Some(storage) = self.archived_storage.get(&key) {
+                // Borrow only immutable catalog keys. Lookups still use the
+                // current scope, receiver and direction for every edge.
+                if let Some((key, storage)) = self.archived_storage.get_key_value(&key) {
                     let shape = storage.shape(position, |(fields, parameters, complete)| {
                         let mut shape = Shape {
                             position,
@@ -403,17 +433,14 @@ impl<'a> NominalPureOutputs<'a> {
                             shape.visit_type(field);
                         }
                         for name in parameters {
-                            let prefix = format!("{name}.");
-                            shape
-                                .paths
-                                .retain(|(path, _)| path != name && !path.starts_with(&prefix));
+                            shape.remove_parameter(name);
                         }
                         shape
                     });
-                    return Some((declaring_scope, key, shape));
+                    return Some((declaring_scope(key), Cow::Borrowed(key), shape));
                 }
-                let declaration = match self.declarations.get(&key) {
-                    Some(declaration) => declaration,
+                let (key, declaration) = match self.declarations.get_key_value(&key) {
+                    Some(row) => row,
                     None if self.complete_catalog
                         && position != Position::Receives
                         && binding.is_some()
@@ -421,12 +448,13 @@ impl<'a> NominalPureOutputs<'a> {
                             .rsplit_once('.')
                             .is_some_and(|(module, _)| module != scope) =>
                     {
-                        return Some((scope.clone(), key, &unresolved));
+                        // An exceeded shape has no further paths to resolve.
+                        return Some(("", Cow::Owned(key.into_owned()), &unresolved));
                     }
                     None => return None,
                 };
                 let shape = declaration.shape(position, |ty| Shape::stored(ty, position));
-                Some((declaring_scope, key, shape))
+                Some((declaring_scope(key), Cow::Borrowed(key), shape))
             },
             self.complete_catalog,
         );
