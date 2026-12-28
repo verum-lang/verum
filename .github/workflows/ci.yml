@@ -1014,6 +1014,7 @@ jobs:
         run: |
           python3 -B scripts/ci/tests/test_measure_script_runtime.py
           python3 -B scripts/ci/tests/test_measure_interpreter_workloads.py
+          python3 -B scripts/ci/tests/test_measure_native_project.py
           python3 -B scripts/ci/tests/test_analyze_vbc_samples.py
           python3 -B scripts/ci/tests/test_measure_vbc_calls.py
           python3 -B scripts/ci/tests/test_measure_interpreter_examples.py
