@@ -4,13 +4,13 @@ use super::application::Nominal;
 use crate::interpreter::stack::ConcreteArguments;
 use super::{Arc, BoundCache, FunctionId, Maybe, SLOTS, TypeRef, VbcModule};
 use crate::instruction::{Reg, RegRange};
-use crate::interpreter::InterpreterState;
+use crate::interpreter::{InterpreterState, dispatch_table::conventions::Receiver};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Origin {
     BindMethod,
     BindProtocol,
-    PlainInteger,
+    PlainNumeric,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,8 +38,8 @@ impl Site {
 
     /// PC is the first register operand of an unprefixed CallM.
     #[inline]
-    pub(in crate::interpreter) fn integer(state: &InterpreterState) -> Maybe<Self> {
-        let site = Self::at(state, Origin::PlainInteger)?;
+    pub(in crate::interpreter) fn numeric(state: &InterpreterState) -> Maybe<Self> {
+        let site = Self::at(state, Origin::PlainNumeric)?;
         (site.limit == u32::MAX && !state.grad_recording && state.scalar_recording.is_none())
             .then_some(site)
     }
@@ -73,10 +73,23 @@ impl Site {
     }
 }
 
+/// Immutable declaration facts, obtained only after full selection. The
+/// plain cases still require a matching live value on every invocation.
+/// Receiver convention covers only the first argument, not admission of
+/// the frame or the caller/callee parameter-convention check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::interpreter) enum Entry {
+    Bound { shape: Receiver, unary: bool },
+    Integer,
+    Float,
+}
+
 /// No receiver value, address, slot generation or frame-specific permission.
 #[derive(Clone, Debug)]
 pub(in crate::interpreter) struct Plan {
     pub target: FunctionId,
+    pub entry: Entry,
+    pub registers: u16,
     pub resume: u32,
     pub receiver: Reg,
     pub args: RegRange,
@@ -85,6 +98,14 @@ pub(in crate::interpreter) struct Plan {
 }
 
 impl Plan {
+    /// Shape alone cannot authorize reentry. Check all live conditions at
+    /// the actual call, including the current frame, ABI and receiver.
+    #[inline]
+    pub(in crate::interpreter) fn can_repeat(&self) -> bool {
+        matches!(self.entry, Entry::Bound { shape: Receiver::Mutable, unary: true })
+            && self.args.count == 0 && self.witnesses.is_none()
+    }
+
     pub(in crate::interpreter) fn accepts(witnesses: &[TypeRef]) -> bool {
         ConcreteArguments::from_witnesses(witnesses).is_some()
     }

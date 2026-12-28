@@ -249,7 +249,7 @@ pub(super) fn run(
         return None;
     }
     let base = frame.reg_base;
-    let allow_cast = Site::integer(state).is_some();
+    let allow_cast = Site::numeric(state).is_some();
     let watched = state.transient.watched_result();
     let plan = state
         .transient

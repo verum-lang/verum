@@ -25,7 +25,7 @@ use verum_common::well_known_types::WellKnownType as WKT;
 
 // Re-import bytecode I/O functions
 use super::bytecode_io::{read_operand_group, read_type_ref, read_u8};
-use crate::interpreter::bound_cache::prefix::{Plan, Site};
+use crate::interpreter::bound_cache::prefix::{Entry, Plan, Site};
 
 // Re-import string helper functions
 use super::string_helpers::{
@@ -447,7 +447,7 @@ struct DeclaredNumericMethod {
     borrows_self: bool,
     mutable_self: bool,
     float_self: bool,
-    plain_integer: bool,
+    plain_numeric: bool,
 }
 
 fn declared_numeric_method(
@@ -485,8 +485,9 @@ fn numeric_target(
                 mutability: crate::types::Mutability::Mutable, ..
             }),
             float_self: matches!(receiver_type, crate::types::TypeRef::Concrete(id) if id.is_float()),
-            plain_integer: !borrows_self && function.type_params.is_empty()
-                && matches!(receiver_type, crate::types::TypeRef::Concrete(id) if id.is_integer()),
+            plain_numeric: !borrows_self && function.type_params.is_empty()
+                && matches!(receiver_type, crate::types::TypeRef::Concrete(id)
+                    if id.is_integer() || id.is_float()),
         })
 }
 
@@ -724,9 +725,9 @@ fn checked_set_operand_ptr(other_val: Value, op: &'static str) -> InterpreterRes
 pub(in super::super) fn handle_call_method(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let site = Site::integer(state);
+    let site = Site::numeric(state);
     if let Some(key) = site
-        && let Some((plan, target, receiver)) = prepared_integer_call(state, key)
+        && let Some((plan, target, receiver)) = prepared_numeric_call(state, key)
     {
         state.set_pc(plan.resume);
         if let Some(watch) = state.transient.take_watch()
@@ -739,7 +740,7 @@ pub(in super::super) fn handle_call_method(
             state, target, receiver, Some(slot), &plan.args, plan.dst, None,
         );
     }
-    // A prepared integer frame above consumes just the declared operands.
+    // A prepared numeric frame above consumes just the declared operands.
     // On a miss, require the actual selection to discharge the array guard.
     let plain = site.is_some() && state.pending_deref_receiver.is_none()
         && state.pending_call_witness.is_none();
@@ -753,7 +754,7 @@ pub(in super::super) fn handle_call_method(
 /// The caller can still supply a reference, a token or a different carrier.
 /// Leave the PC untouched on every miss so all intercepts run in normal order.
 #[inline]
-fn prepared_integer_call(
+fn prepared_numeric_call(
     state: &InterpreterState,
     site: Site,
 ) -> Option<(Plan, DeclaredNumericMethod, Value)> {
@@ -766,11 +767,20 @@ fn prepared_integer_call(
         return None;
     }
     let receiver = state.get_reg(plan.receiver);
-    if !receiver.is_inline_int() {
-        return None;
-    }
-    let target = numeric_target(plan.target, state.module.get_function(plan.target)?)?;
-    target.plain_integer.then_some((plan, target, receiver))
+    let float_self = match plan.entry {
+        Entry::Integer if receiver.is_inline_int() => false,
+        Entry::Float if receiver.is_float() => true,
+        _ => return None,
+    };
+    let target = DeclaredNumericMethod {
+        function: plan.target,
+        register_count: plan.registers,
+        borrows_self: false,
+        mutable_self: false,
+        float_self,
+        plain_numeric: true,
+    };
+    Some((plan, target, receiver))
 }
 
 #[cfg(test)]
@@ -787,7 +797,9 @@ pub(super) fn handle_bound_method(
     if let Some(key) = site
         && let Some(plan) = state.bound_cache.prefix(&state.module, key)
     {
-        if let Some(hint) = super::iteration::Backedge::lookup(state, &plan)
+        // Only a witness-free unary mutable receiver can form a batch.
+        if plan.can_repeat()
+            && let Some(hint) = super::iteration::Backedge::lookup(state, &plan)
             && hint.resume(state, &plan)?
         {
             return Ok(DispatchResult::Continue);
@@ -896,9 +908,24 @@ pub(super) fn enter_resolved_method(
     dst: Reg,
     witnesses: Option<Box<[crate::types::TypeRef]>>,
 ) -> InterpreterResult<DispatchResult> {
+    let (registers, shape, _) = method_layout(state, target)?;
     enter_method_frame(
-        state, target, receiver, receiver_reg, args, dst, witnesses.map(WitnessTable::Owned),
+        state, target, (registers, shape), receiver, receiver_reg, args, dst, witnesses.map(WitnessTable::Owned),
     )
+}
+
+#[inline]
+fn method_layout(
+    state: &mut InterpreterState, target: FunctionId,
+) -> InterpreterResult<(u16, Receiver, bool)> {
+    let function = state.module.get_function(target)
+        .ok_or(InterpreterError::FunctionNotFound(target))?;
+    let unary = function.params.len() == 1
+        && function.closure_capture_count.unwrap_or(0) == 0
+        && !function.is_generator;
+    let shape = state.conventions.receiver(&state.module, target)
+        .ok_or(InterpreterError::FunctionNotFound(target))?;
+    Ok((function.register_count, shape, unary))
 }
 
 pub(super) fn enter_planned_method(
@@ -906,8 +933,11 @@ pub(super) fn enter_planned_method(
     receiver: Value,
     plan: Plan,
 ) -> InterpreterResult<DispatchResult> {
+    let Entry::Bound { shape, .. } = plan.entry else {
+        unreachable!("numeric and bound prefixes have distinct site keys");
+    };
     enter_method_frame(
-        state, plan.target, receiver, plan.receiver, plan.args, plan.dst,
+        state, plan.target, (plan.registers, shape), receiver, plan.receiver, plan.args, plan.dst,
         plan.witnesses.map(WitnessTable::Shared),
     )
 }
@@ -916,17 +946,13 @@ pub(super) fn enter_planned_method(
 fn enter_method_frame(
     state: &mut InterpreterState,
     target: FunctionId,
+    (reg_count, shape): (u16, Receiver),
     receiver: Value,
     receiver_reg: Reg,
     args: RegRange,
     dst: Reg,
     witnesses: Option<WitnessTable>,
 ) -> InterpreterResult<DispatchResult> {
-    let function = state.module.get_function(target)
-        .ok_or(InterpreterError::FunctionNotFound(target))?;
-    let reg_count = function.register_count;
-    let shape = state.conventions.receiver(&state.module, target)
-        .ok_or(InterpreterError::FunctionNotFound(target))?;
     let takes_self = shape.takes_receiver();
     let self_value = match shape {
         Receiver::Shared | Receiver::Mutable =>
@@ -1019,8 +1045,11 @@ fn execute_method_call(
             if let Some(key) = site
                 && Plan::accepts(&arguments)
             {
+                let (registers, shape, unary) = method_layout(state, target)?;
                 let plan = Plan {
                     target,
+                    entry: Entry::Bound { shape, unary },
+                    registers,
                     resume: state.pc(),
                     receiver: receiver_reg,
                     args,
@@ -1393,7 +1422,8 @@ fn execute_method_call(
         // can reuse this selection. Trace flags are fixed at process startup.
         use crate::interpreter::env_flags::{Flag, is_set};
         let record = site.filter(|_| {
-            declared_receiver.is_none() && target.plain_integer && receiver.is_inline_int()
+            declared_receiver.is_none() && target.plain_numeric
+                && (if target.float_self { receiver.is_float() } else { receiver.is_inline_int() })
                 && target.register_count > u16::from(args.count)
                 && !is_set(Flag::TraceCallmEq) && !is_set(Flag::TraceTcp)
         });
@@ -1403,6 +1433,8 @@ fn execute_method_call(
         )?;
         if let Some(key) = record {
             state.bound_cache.record_prefix(&state.module, key, Plan {
+                entry: if target.float_self { Entry::Float } else { Entry::Integer },
+                registers: target.register_count,
                 target: target.function, resume, receiver: receiver_reg, args, dst, witnesses: None,
             });
         }

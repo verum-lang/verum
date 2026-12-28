@@ -1,5 +1,5 @@
 //! Run the ordinary CallM handler and stop at the same frame boundary on hits and misses.
-use super::{Site, prepared_integer_call};
+use super::{Site, prepared_numeric_call};
 use crate::bytecode::encode_instruction;
 use crate::instruction::{Instruction, Opcode, Reg, RegRange};
 use crate::interpreter::{
@@ -73,8 +73,8 @@ fn start(module: VbcModule) -> InterpreterState {
 }
 
 fn hit(s: &InterpreterState) -> bool {
-    Site::integer(s)
-        .and_then(|site| prepared_integer_call(s, site))
+    Site::numeric(s)
+        .and_then(|site| prepared_numeric_call(s, site))
         .is_some()
 }
 
@@ -200,6 +200,89 @@ fn prepared_call_reads_live_values_and_respects_polymorphic_receivers() {
     assert_eq!(s.get_reg(RECEIVER).to_bits(), borrowed.to_bits());
     s.set_reg(RECEIVER, Value::from_i64(9));
     assert!(hit(&s));
+}
+
+#[test]
+fn plain_float_plan_rechecks_carrier_and_uses_the_current_frame_layout() {
+    let ty = TypeRef::Concrete(TypeId::FLOAT);
+    let mut s = start(image("Float.probe", RECEIVER, ty.clone()));
+    for (index, x) in [1.5, -0.0, f64::INFINITY, -7.25].into_iter().enumerate() {
+        let value = Value::from_f64(x);
+        s.set_reg(RECEIVER, value);
+        s.set_reg(ARG, Value::from_i64(index as i64));
+        assert_eq!(hit(&s), index > 0);
+        invoke(&mut s).unwrap();
+        assert_eq!(s.get_reg(Reg(0)).bits(), value.bits());
+        assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(index as i64));
+        assert_eq!(s.call_stack.current().unwrap().reg_count, 2);
+        leave(&mut s);
+    }
+    let slot = u32::from(OTHER.0);
+    for other in [
+        Value::from_i64(1),
+        Value::from_i64(i64::MAX),
+        Value::cbgr_regref(slot, s.registers.get_generation(slot), false),
+    ] {
+        s.set_reg(RECEIVER, other);
+        assert!(!hit(&s));
+    }
+    s.set_reg(RECEIVER, Value::from_f64(2.0));
+    assert!(hit(&s));
+    Arc::make_mut(&mut s.module).functions[1].register_count = 4;
+    for cached in [false, true] {
+        assert_eq!(hit(&s), cached);
+        invoke(&mut s).unwrap();
+        assert_eq!(s.call_stack.current().unwrap().reg_count, 4);
+        leave(&mut s);
+    }
+    let body = &mut Arc::make_mut(&mut s.module).functions[1];
+    body.params[0].type_ref = TypeRef::reference(ty, Mutability::Mutable, CbgrTier::Tier0);
+    for _ in 0..2 {
+        assert!(!hit(&s));
+        invoke(&mut s).unwrap();
+        let receiver = s.get_reg(Reg(0));
+        assert!(receiver.is_cbgr_regref() && receiver.cbgr_regref_is_mut());
+        assert_eq!(receiver.cbgr_regref_abs(), u32::from(RECEIVER.0));
+        leave(&mut s);
+    }
+}
+
+#[test]
+fn float_plan_preserves_observers_and_never_grants_a_generic_call() {
+    let ty = TypeRef::Concrete(TypeId::FLOAT);
+    let mut generic = image("Float.probe", RECEIVER, ty.clone());
+    let param = TypeParamDescriptor {
+        name: generic.intern_string("T"),
+        id: TypeParamId(0),
+        ..Default::default()
+    };
+    generic.functions[1].type_params.push(param);
+    let mut s = start(generic);
+    s.set_reg(RECEIVER, Value::from_f64(5.5));
+    invoke(&mut s).unwrap();
+    leave(&mut s);
+    assert!(!hit(&s));
+    *Arc::make_mut(&mut s.module) = image("Float.probe", RECEIVER, ty);
+    invoke(&mut s).unwrap();
+    leave(&mut s);
+    assert!(hit(&s));
+    s.grad_recording = true;
+    assert!(!hit(&s));
+    s.grad_recording = false;
+    s.pending_deref_receiver = Some(Value::from_f64(3.25));
+    assert!(!hit(&s));
+    invoke(&mut s).unwrap();
+    assert_eq!(s.get_reg(Reg(0)).bits(), Value::from_f64(3.25).bits());
+    leave(&mut s);
+    assert!(hit(&s));
+    s.enable_method_dispatch_profile(2).unwrap();
+    assert!(!hit(&s));
+    invoke(&mut s).unwrap();
+    leave(&mut s);
+    let report = s.method_dispatch_report().unwrap();
+    assert_eq!(report.rows.len(), 1);
+    assert_eq!(report.rows[0].pc, 0);
+    assert_eq!(report.rows[0].count, 1);
 }
 
 #[test]

@@ -63,18 +63,13 @@ impl Batch {
     ) -> Maybe<Self> {
         let call = &edge.call;
         let parent = state.call_stack.current()?;
-        let f = state.module.get_function(call.target)?;
-        let width = f.register_count;
+        let width = call.registers;
         let base = parent.reg_base.checked_add(u32::from(parent.reg_count))?;
         let depth = state.call_stack.depth();
-        if call.args.count != 0
-            || call.witnesses.is_some()
+        if !call.can_repeat()
             || call.receiver.0 >= parent.reg_count
             || call.receiver == call.dst
             || !parent.receiver_may_be_borrowed(call.receiver)
-            || f.params.len() != 1
-            || f.closure_capture_count.unwrap_or(0) != 0
-            || f.is_generator
             || !state.call_stack.can_push()
             || !state
                 .conventions

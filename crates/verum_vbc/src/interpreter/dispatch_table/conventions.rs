@@ -10,7 +10,7 @@ use verum_common::{List, Map, Maybe, Text};
 /// parameter gets a receiver at ordinary entry, but cannot request a borrow
 /// or establish an explicitly named receiver for static method resolution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Receiver {
+pub(in crate::interpreter) enum Receiver {
     Absent,
     Unnamed,
     Other,
