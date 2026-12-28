@@ -325,25 +325,8 @@ fn resolve_call(
             .map(|s| s.to_string())
             .unwrap_or_default();
         if !func_name.is_empty() {
-            if let Some(result) =
-                super::hasher_runtime::try_intercept_default_hasher(
-                    state,
-                    &func_name,
-                    args.start.0,
-                    args.count,
-                    caller_base,
-                )?
-            {
-                state.set_reg(dst, result);
-                return Ok(DispatchResult::Continue);
-            }
-            // `Char.make_ascii_uppercase` / `make_ascii_lowercase` —
-            // precompiled stdlib body's `*self = X` DerefMut is lost
-            // (task #14, same architectural class as hasher_runtime).
-            // The intercept writes through the CBGR ref to the
-            // caller's Char slot directly.  Must fire before
-            // file_runtime for the same qualifier-precedence reason
-            // hasher_runtime does.
+            // Char mutators write through the caller's slot before
+            // filesystem dispatch. Hashers use their ordinary VBC bodies.
             if let Some(result) = super::char_runtime::try_intercept_char_mutator(
                 state,
                 &func_name,
@@ -367,7 +350,7 @@ fn resolve_call(
             }
             // NB: V-LLSI context-system + defer raw intrinsics
             // (`__ctx_*_raw` / `__defer_*_raw`) used to be intercepted
-            // here as a sibling to hasher_runtime / char_runtime.  The
+            // here as a sibling to char_runtime.  The
             // widened bytecode_length gate below (`is_intrinsic_stub`)
             // now routes them through `try_dispatch_intrinsic_function`
             // directly.  See the `is_intrinsic_stub` comment for

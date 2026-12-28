@@ -172,3 +172,35 @@ fn text_byte_views_supply_only_their_declared_immutable_elements() {
         );
     }
 }
+
+#[test]
+fn record_name_and_size_do_not_override_user_scalar_methods() {
+    let parsed = Parser::new(
+        r#"
+        type DefaultHasher is { state: Int };
+        implement DefaultHasher {
+            fn write_byte(&mut self, b: Byte) { self.state += (b as Int) + 1; }
+            fn write_int(&mut self, n: Int) { self.state += n * 3; }
+            fn finish(&self) -> Int { self.state + 5 }
+        }
+        fn probe(seed: Int) -> Int {
+            let mut h = DefaultHasher { state: seed };
+            h.write_byte(7 as Byte);
+            h.write_int(2);
+            h.finish()
+        }
+    "#,
+    )
+    .parse_module()
+    .unwrap();
+    let image = VbcCodegen::new().compile_module(&parsed).unwrap();
+    let module = deserialize_module_validated(&serialize_module(&image).unwrap()).unwrap();
+    let probe = module.find_function_by_name("probe").unwrap();
+    let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+    for seed in [23, 1, -5, 23] {
+        let result = vm
+            .execute_function_with_args(probe, &[Value::from_i64(seed)])
+            .unwrap();
+        assert_eq!(result.as_i64(), seed + 19);
+    }
+}

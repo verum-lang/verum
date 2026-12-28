@@ -96,20 +96,12 @@ pub(super) mod path_ops_runtime;
 // returns the canonical empty-or-built Text value.
 pub(super) mod text_static_runtime;
 
-// High-level Rust intercepts for `core.base.protocols.DefaultHasher`.
-// Closes the precompiled-stdlib-body SetF-loss defect (task #11) by
-// running the canonical FxHash 64-bit step directly on the heap
-// record, bypassing the broken user-side body until the codegen-level
-// fix lands.  See `hasher_runtime` doc comment for rationale.
-pub(super) mod hasher_runtime;
-
 // High-level Rust intercepts for `core.text.char.Char` `&mut self`
 // mutators.  Closes the precompiled stdlib body's DerefMut-emit
 // defect (task #14) — `*self = self.to_ascii_uppercase()` inside the
 // `&mut self` method body emits Mov instead of DerefMut at precompile
 // time, losing the mutation.  The intercept operates directly on the
-// caller's slot via the CBGR-ref writeback discipline (same pattern
-// as hasher_runtime).  See `char_runtime` doc comment for rationale.
+// caller's slot via the CBGR-ref writeback discipline.  See `char_runtime` doc comment for rationale.
 pub(super) mod char_runtime;
 // Heap<T>/Shared<T> wrapper methods over their Tier-0 runtime reprs
 // (CBGR data ptr / [refcount, value] object) — statically-resolved

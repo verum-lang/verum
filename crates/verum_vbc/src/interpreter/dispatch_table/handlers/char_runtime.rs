@@ -8,11 +8,8 @@
 //! interpreter path the precompiled body fails to emit a
 //! `DerefMut` (verified via diagnostic trace `[deref-mut-rt]`
 //! never firing for `c.make_ascii_uppercase()`), so the mutation
-//! is silently lost.  Same architectural class as the
-//! `DefaultHasher.write` defect closed by `hasher_runtime` — a
-//! Tier-0 intercept that operates directly on the caller's slot
-//! via the CBGR-ref writeback discipline is the canonical fix
-//! until the body-side codegen is repaired.
+//! is silently lost.  The interpreter writes through the caller's
+//! slot using the CBGR reference until lowering handles this assignment.
 //!
 //! The call site emits `RefMut(ref_reg, c_reg)` so the receiver
 //! arrives at the call as a CBGR ref to the caller's Char slot —

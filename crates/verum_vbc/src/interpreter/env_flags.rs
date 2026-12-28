@@ -56,7 +56,6 @@ interpreter_flags! {
     TraceFieldaddr => "VERUM_TRACE_FIELDADDR",
     TraceGetf => "VERUM_TRACE_GETF",
     TraceGvd => "VERUM_TRACE_GVD",
-    TraceHasher => "VERUM_TRACE_HASHER",
     TraceListrepr => "VERUM_TRACE_LISTREPR",
     TraceMatchtag => "VERUM_TRACE_MATCHTAG",
     TracePc => "VERUM_TRACE_PC",
