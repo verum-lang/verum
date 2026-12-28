@@ -103,6 +103,64 @@ fn indexed_alias_sees_each_private_store_before_the_next_receiver_read() {
 }
 
 #[test]
+fn repeated_reads_recheck_each_index_and_leave_the_exact_unpaid_prefix_on_miss() {
+    use crate::TypeId;
+    let mut vm = fixture(98, Loop::BorrowedShort);
+    let s = &mut vm.state;
+    // The caller reads at indices 0, 2, 4, then 6. The first turn is
+    // physical. Two private turns must see different elements, and the
+    // last one must decline before publishing any indexed arithmetic.
+    let mut words = |ty, values: &[Value]| {
+        let object = s
+            .heap
+            .alloc_with_init(ty, size_of_val(values), |bytes| {
+                for (to, value) in bytes.chunks_exact_mut(size_of::<Value>()).zip(values) {
+                    to.copy_from_slice(&value.bits().to_ne_bytes());
+                }
+            })
+            .unwrap();
+        Value::from_ptr(object.as_ptr())
+    };
+    let data = words(TypeId::UNIT, &[1., 2., 3., 4., 5., 6.].map(Value::from_f64));
+    let six = Value::from_i64(6);
+    let owner = words(TypeId::LIST, &[six, six, data]);
+    s.set_reg(Reg(5), owner);
+    let (edge, slot) = first_turn(s);
+    batch::run(s, &edge, slot, 4, ROUND, false)
+        .unwrap()
+        .expect("two completed reads followed by an out-of-bounds projection");
+    assert_eq!(s.global_instruction_count, 4 * ROUND - 9);
+    assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(6));
+    // Last complete turn used values 5 and 2. Its final r3 is
+    // (5 + 2) + (((5 + 2) + 5) + 2).
+    assert_eq!(s.get_reg(Reg(3)).bits(), Value::from_f64(21.).bits());
+    let parent = s.call_stack.current().unwrap().function;
+    let start = s.module.get_function(parent).unwrap().bytecode_offset as usize;
+    let mut pc = start + s.pc() as usize;
+    assert!(matches!(
+        decode_instruction(&s.module.bytecode, &mut pc).unwrap(),
+        Instruction::LoadI { dst: Reg(4), .. }
+    ));
+}
+
+#[test]
+fn a_new_batch_cannot_reuse_checked_storage_after_the_owner_becomes_a_projection() {
+    let mut vm = fixture(98, Loop::Borrowed);
+    let s = &mut vm.state;
+    warm(s);
+    let owner = s.get_reg(Reg(5));
+    let address = owner.as_ptr::<u8>().addr();
+    assert!(s.cbgr_mutable_ptrs.insert(address));
+    s.config.max_instructions = WARM + 2 * ROUND;
+    charge_bind(s);
+    assert!(s.cbgr_mutable_ptrs.remove(&address));
+    assert_eq!(s.global_instruction_count, WARM + ROUND - 9);
+    assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(8));
+    let cursor = super::super::memory_collections::direct_record(s, s.get_reg(Reg(0))).unwrap();
+    assert_eq!(cursor.field(0).unwrap().try_as_i64(), Some(10));
+}
+
+#[test]
 fn projection_rebinding_an_active_loan_stops_before_the_second_private_store() {
     let mut vm = fixture(98, Loop::BorrowedRebind);
     let s = &mut vm.state;

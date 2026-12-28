@@ -4,7 +4,7 @@
 use super::super::{
     cbgr_helpers,
     list_storage::DirectList,
-    memory_collections::{DirectRecord, direct_record},
+    memory_collections::{DirectRecord, RepeatedReads, direct_record},
 };
 use super::{
     InterpreterState, POLL_MASK, arithmetic, float_arith, float_region::Continuation,
@@ -151,7 +151,12 @@ impl Plan {
 
     /// Preflight is side-effect free. Even intermediate integers must fit the
     /// immediate representation: boxing one would mutate the global box table.
-    fn evaluate(&self, state: &InterpreterState, values: &mut [Value; VALUES]) -> Maybe<()> {
+    fn evaluate(
+        &self,
+        state: &InterpreterState,
+        values: &mut [Value; VALUES],
+        mut reads: Maybe<&mut RepeatedReads>,
+    ) -> Maybe<()> {
         let mut lists = [const { None }; LISTS];
         let mut fields = [Value::unit(); LISTS];
         let mut sources = [0; LISTS];
@@ -174,7 +179,12 @@ impl Plan {
             sources[slot] = match source {
                 Some(previous) => previous,
                 None => {
-                    lists[slot] = Some(DirectList::borrow(state, value)?);
+                    lists[slot] = Some(DirectList::borrow_for_read(
+                        state,
+                        value,
+                        slot,
+                        reads.as_deref_mut(),
+                    )?);
                     slot
                 }
             };
@@ -465,7 +475,12 @@ impl ProjectionEdge {
     /// Publish each affordable prefix before trying the next. In particular,
     /// a failed read resumes at the read region, never at the cursor update.
     #[inline]
-    pub(in crate::interpreter) fn resume(self, state: &mut InterpreterState, value: Value) {
+    pub(in super::super) fn resume(
+        self,
+        state: &mut InterpreterState,
+        value: Value,
+        reads: Maybe<&mut RepeatedReads>,
+    ) {
         let count = state.global_instruction_count;
         if count & POLL_MASK == POLL_MASK
             || (state.config.max_instructions != 0 && count >= state.config.max_instructions)
@@ -480,7 +495,7 @@ impl ProjectionEdge {
             && state.config.typed_copy_limits.max_work != 0
         {
             // The move above was the only charged instruction in this prefix.
-            let _ = execute_slot(state, base, usize::from(slot), 1);
+            let _ = execute_slot(state, base, usize::from(slot), 1, reads);
         }
     }
 }
@@ -523,10 +538,16 @@ fn execute(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) ->
         .transient
         .indexed_reads
         .find(id, code, pc, frame.reg_count)?;
-    execute_slot(state, base, slot, prefix)
+    execute_slot(state, base, slot, prefix, None)
 }
 
-fn execute_slot(state: &mut InterpreterState, base: u32, slot: usize, prefix: u64) -> Maybe<()> {
+fn execute_slot(
+    state: &mut InterpreterState,
+    base: u32,
+    slot: usize,
+    prefix: u64,
+    reads: Maybe<&mut RepeatedReads>,
+) -> Maybe<()> {
     let plan = state.transient.indexed_reads.sites[slot]
         .as_ref()?
         .2
@@ -543,7 +564,7 @@ fn execute_slot(state: &mut InterpreterState, base: u32, slot: usize, prefix: u6
     }
 
     let mut values = [Value::unit(); VALUES];
-    plan.evaluate(state, &mut values)?;
+    plan.evaluate(state, &mut values, reads)?;
     // No live storage borrows or fallible operations remain. In this mode
     // plain register writes have no observer, generation change, or AD hook.
     let mut unlink = false;

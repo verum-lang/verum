@@ -413,8 +413,15 @@ pub(super) fn take_owned_elements<'plan>(
     Ok(Some((element, elements)))
 }
 
+/// Only the closed RepeatedUpdate region retains this descriptor. No
+/// reference to the elements or their values is stored between reads.
+pub(super) struct ListReceipt {
+    owner: Value,
+    data: std::ptr::NonNull<Value>,
+    len: usize,
+}
+
 /// Only a managed, direct List can be borrowed over several scalar reads.
-/// No reference resolution, bridge lookup, or address survives a state write.
 pub(super) struct DirectList<'a> {
     data: std::ptr::NonNull<Value>,
     len: usize,
@@ -422,6 +429,47 @@ pub(super) struct DirectList<'a> {
 }
 
 impl<'a> DirectList<'a> {
+    #[inline]
+    pub(super) fn borrow_for_read(
+        state: &'a InterpreterState,
+        owner: Value,
+        slot: usize,
+        reads: Option<&mut super::memory_collections::RepeatedReads>,
+    ) -> Option<Self> {
+        let Some((write, entry)) = reads.and_then(|r| r.entry(state, slot)) else {
+            return Self::borrow(state, owner);
+        };
+        // Re-read the root on every turn. A register can be overwritten
+        // without changing its generation. No live object can be released,
+        // reallocated, projected or resized inside this exclusive region.
+        if let Some(saved) = entry.as_ref()
+            && saved.owner.bits() == owner.bits()
+        {
+            return Some(Self {
+                data: saved.data,
+                len: saved.len,
+                _state: std::marker::PhantomData,
+            });
+        }
+        let list = Self::borrow(state, owner)?;
+        // The only inter-turn store is an aligned Value. Both the managed
+        // descriptor and its initialized prefix are Value-aligned too. An
+        // alias remains legal, but must repeat the ordinary checks.
+        let hits = |base: usize, slots: usize| {
+            write.wrapping_sub(base) / size_of::<Value>() < slots
+        };
+        if !hits(owner.as_ptr::<u8>().addr(), (heap::OBJECT_HEADER_SIZE / size_of::<Value>()) + 3)
+            && !hits(list.data.as_ptr().addr(), list.len)
+        {
+            *entry = Some(ListReceipt {
+                owner,
+                data: list.data,
+                len: list.len,
+            });
+        }
+        Some(list)
+    }
+
     #[inline]
     pub(super) fn borrow(state: &'a InterpreterState, owner: Value) -> Option<Self> {
         // Same direct case as resolve_receiver_place. Any other representation

@@ -282,13 +282,35 @@ impl<'a> RecordUpdate<'a> {
     }
 }
 
-pub(super) use repeated_update::RepeatedUpdate;
+pub(super) use repeated_update::{RepeatedReads, RepeatedUpdate};
 
 mod repeated_update {
+    use super::super::list_storage::ListReceipt;
     use super::{InterpreterState, Maybe, RecordUpdate, Value, decode_cbgr_ref, is_cbgr_ref};
     #[cfg(feature = "heap_census")]
     use crate::interpreter::heap::census::HeapOrigin;
     use crate::interpreter::{bound_cache::prefix::Plan, dispatch_table::POLL_MASK, transient};
+
+    /// Only the private producer below can create this set. Its lifetime
+    /// ends at the first exit to dispatch, even on a successful backedge.
+    pub(in super::super) struct RepeatedReads {
+        vm: *const InterpreterState,
+        write: usize,
+        lists: [Maybe<ListReceipt>; 4],
+    }
+
+    impl RepeatedReads {
+        pub(in super::super) fn entry(
+            &mut self,
+            state: &InterpreterState,
+            slot: usize,
+        ) -> Maybe<(usize, &mut Maybe<ListReceipt>)> {
+            if !std::ptr::eq(self.vm, state) {
+                return None;
+            }
+            Some((self.write, self.lists.get_mut(slot)?))
+        }
+    }
 
     /// A single uninterrupted producer/consumer region. Do not expose &mut state
     /// or run arbitrary continuations under this loan. Each exit, including a
@@ -300,6 +322,7 @@ mod repeated_update {
         slot: u32,
         version: (u32, u16),
         epoch: u16,
+        reads: RepeatedReads,
     }
 
     impl<'a> RepeatedUpdate<'a> {
@@ -323,6 +346,11 @@ mod repeated_update {
             let owner = state.registers.get_absolute(slot);
             let version = state.registers.get_generation_epoch(slot);
             let epoch = state.heap.current_epoch();
+            let reads = RepeatedReads {
+                vm: std::ptr::from_ref(&*state),
+                write: field.addr(),
+                lists: [const { None }; 4],
+            };
             Some((
                 Self {
                     state,
@@ -331,6 +359,7 @@ mod repeated_update {
                     slot,
                     version,
                     epoch,
+                    reads,
                 },
                 inputs,
             ))
@@ -387,7 +416,10 @@ mod repeated_update {
             }
             let window = projection.commit(state, payload, due, POLL_MASK)?;
             state.set_reg(call.dst, Value::unit());
-            super::super::extended::publish_projection(state, &window);
+            // A folded constructor can roll the heap epoch. Finish that
+            // turn using fresh checks. store() then declines the next turn.
+            let reads = (state.heap.current_epoch() == self.epoch).then_some(&mut self.reads);
+            super::super::extended::publish_projection(state, &window, reads);
             Some(window)
         }
     }

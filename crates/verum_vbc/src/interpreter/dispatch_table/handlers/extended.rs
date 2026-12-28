@@ -51,13 +51,17 @@ fn finish_transient(
     if !matches!(result, DispatchResult::Continue) {
         return Ok(result);
     }
-    publish_projection(state, &window);
+    publish_projection(state, &window, None);
     Ok(DispatchResult::Continue)
 }
 
 /// Complete the same caller-side projection for physical and private frames.
 #[inline]
-pub(super) fn publish_projection(state: &mut InterpreterState, window: &transient::Committed) {
+pub(super) fn publish_projection(
+    state: &mut InterpreterState,
+    window: &transient::Committed,
+    reads: Maybe<&mut super::memory_collections::RepeatedReads>,
+) {
     let base = state.reg_base();
     if window
         .projection
@@ -77,7 +81,7 @@ pub(super) fn publish_projection(state: &mut InterpreterState, window: &transien
     if let Some(edge) = window.edge
         && let Some((_, value)) = window.projection
     {
-        edge.resume(state, value);
+        edge.resume(state, value, reads);
     }
 }
 
