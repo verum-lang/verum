@@ -679,7 +679,7 @@ impl Candidate {
         if let Some(prefix) = &w.numeric {
             #[cfg(feature = "heap_census")]
             state.heap.variant_guard(Refusal::NumericGuard);
-            prefix.check(state, self.base, self.due, poll_mask)?;
+            prefix.check(state, self.base, self.payload, self.due, poll_mask)?;
         }
         #[cfg(feature = "heap_census")]
         state.heap.variant_guard(Refusal::HeapGuard);

@@ -1,21 +1,31 @@
-//! Prove the operands of a future call without speculatively executing it.
+//! Prove the operands or the guarded bypass of a future method call.
+//! A bypass is checked afresh on the return from each producer frame.
 //! An observed unary projection fixes the route for a raw inline integer at
 //! this exact unbound site. The same selector on any other carrier is open.
 use super::{Body, I, Reg, VbcModule, decode_instruction};
 use crate::{
-    instruction::BinaryIntOp,
+    instruction::{BinaryIntOp, CompareOp},
     interpreter::{
         InterpreterState,
         env_flags::{self, Flag},
         transient::MethodGuards,
     },
     module::{ConstId, Constant},
-    value::{MAX_SMALL_INT, MIN_SMALL_INT},
+    value::{MAX_SMALL_INT, MIN_SMALL_INT, Value},
 };
 use verum_common::{List, Maybe};
 
 #[derive(Clone, Copy)]
+enum Source {
+    // Pre-return caller register, or the incoming projection. A move
+    // copies this provenance, not a pointer to a mutable register.
+    Input(Reg),
+    Projected,
+}
+
+#[derive(Clone, Copy)]
 enum Word {
+    Source(Source),
     Inline,
     Literal(i64),
     // Signed arithmetic can allocate a boxed i64 in the value table.
@@ -23,11 +33,26 @@ enum Word {
     Signed,
 }
 
+#[derive(Clone, Copy)]
+enum Obligation {
+    Method {
+        pc: u32,
+        resume: u32,
+        confirmed: bool,
+    },
+    // A live condition can bypass the entire method arm. A cached proof
+    // authenticates the edge only, never the values deciding that edge.
+    Bypass {
+        left: Source,
+        right: Source,
+        op: CompareOp,
+        on_true: bool,
+    },
+}
+
 pub(in crate::interpreter::transient) struct Prefix {
-    pc: u32,
-    resume: u32,
+    obligation: Obligation,
     distance: u64,
-    confirmed: bool,
     inputs: List<Reg>,
     literals: List<ConstId>,
 }
@@ -48,11 +73,11 @@ impl Prefix {
         let [resume, 0] = methods.resumes else {
             return None;
         };
-        if resume == 0 || methods.skip_edge.is_some() {
+        if resume == 0 {
             return None;
         }
         let mut facts = List::new();
-        facts.push((projection, Word::Inline));
+        facts.push((projection, Word::Source(Source::Projected)));
         let mut inputs = List::new();
         let mut literals = List::new();
         for distance in 1..=32 {
@@ -67,10 +92,47 @@ impl Prefix {
                 if !inputs.contains(&reg) {
                     inputs.push(reg);
                 }
-                Some(Word::Inline)
+                Some(Word::Source(Source::Input(reg)))
             };
             let (dst, kind) = match decode_instruction(body.wire, &mut pc).ok()? {
                 I::Mov { dst, src } => (dst, read(src)?),
+                I::CmpI { dst, op, a, b } if methods.skip_edge.is_some() => {
+                    let (from, to) = methods.skip_edge?;
+                    let (offset, on_true) = match decode_instruction(body.wire, &mut pc).ok()? {
+                        I::JmpIf { cond, offset } if cond == dst => (offset, true),
+                        I::JmpNot { cond, offset } if cond == dst => (offset, false),
+                        _ => return None,
+                    };
+                    // Exactly the forward edge checked by method_region.
+                    // Its destination was walked with the usual handler
+                    // roots and cannot reach a method before replacement.
+                    if dst == result
+                        || pc != usize::from(from)
+                        || from >= resume
+                        || to < resume
+                        || pc.checked_add_signed(offset as isize)? != usize::from(to)
+                    {
+                        return None;
+                    }
+                    let (Word::Source(left), Word::Source(right)) = (read(a)?, read(b)?) else {
+                        return None;
+                    };
+                    return Some(Self {
+                        obligation: Obligation::Bypass {
+                            left,
+                            right,
+                            op,
+                            on_true,
+                        },
+                        distance: distance + 1,
+                        inputs,
+                        literals,
+                    });
+                }
+                // Only moves of register values may precede the comparison.
+                // Neither boxed arithmetic nor a potentially shadowed load
+                // is speculated on the other side of a frame return.
+                _ if methods.skip_edge.is_some() => return None,
                 I::LoadI { dst, value } => (dst, Word::Literal(value)),
                 I::LoadK { dst, const_id } => {
                     let id = ConstId(const_id);
@@ -96,10 +158,12 @@ impl Prefix {
                         return None;
                     }
                     return Some(Self {
-                        pc: at.try_into().ok()?,
-                        resume: u32::from(resume),
+                        obligation: Obligation::Method {
+                            pc: at.try_into().ok()?,
+                            resume: u32::from(resume),
+                            confirmed: false,
+                        },
                         distance,
-                        confirmed: false,
                         inputs,
                         literals,
                     });
@@ -117,8 +181,15 @@ impl Prefix {
     }
 
     pub(in crate::interpreter::transient) fn confirm(&mut self, pc: u32, resume: u32) {
-        if self.pc == pc && self.resume == resume {
-            self.confirmed = true;
+        if let Obligation::Method {
+            pc: at,
+            resume: end,
+            confirmed,
+        } = &mut self.obligation
+            && *at == pc
+            && *end == resume
+        {
+            *confirmed = true;
         }
     }
 
@@ -127,15 +198,21 @@ impl Prefix {
         &self,
         state: &InterpreterState,
         base: u32,
+        payload: Maybe<Value>,
         due: u64,
         poll_mask: u64,
     ) -> Maybe<()> {
-        // No crossing a stop between the projection and the selection that
-        // normally retires the owner. In particular a fuel stop must leave
+        // No crossing a stop between the projection and the selection or
+        // branch that normally retires the owner. In particular a fuel stop must leave
         // the same materialized owner live in the same slot.
         let end = due.checked_add(self.distance)?;
-        if !self.confirmed
-            || end & !poll_mask != due & !poll_mask
+        if matches!(
+            self.obligation,
+            Obligation::Method {
+                confirmed: false,
+                ..
+            }
+        ) || end & !poll_mask != due & !poll_mask
             || (state.config.max_instructions != 0 && end > state.config.max_instructions)
             || state.pending_call_witness.is_some()
             || state.pending_deref_receiver.is_some()
@@ -153,6 +230,34 @@ impl Prefix {
                 .all(|&reg| state.registers.get(base, reg).is_inline_int())
         {
             return None;
+        }
+        if let Obligation::Bypass {
+            left,
+            right,
+            op,
+            on_true,
+        } = self.obligation
+        {
+            // The normal dispatcher still executes every move, comparison
+            // and branch. Nothing can invoke user code or inspect the dead
+            // shell before this exact edge. The poll and fuel bounds above
+            // include the branch. A miss retains ordinary materialization.
+            let read = |word| match word {
+                Source::Input(reg) => Some(state.registers.get(base, reg).as_i64()),
+                Source::Projected => payload.filter(Value::is_inline_int).map(|v| v.as_i64()),
+            };
+            let (a, b) = (read(left)?, read(right)?);
+            let truth = match op {
+                CompareOp::Eq => a == b,
+                CompareOp::Ne => a != b,
+                CompareOp::Lt => a < b,
+                CompareOp::Le => a <= b,
+                CompareOp::Gt => a > b,
+                CompareOp::Ge => a >= b,
+            };
+            if truth != on_true {
+                return None;
+            }
         }
         Some(())
     }
