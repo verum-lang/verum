@@ -194,8 +194,7 @@ fn constructor(
 ) -> Option<ReturnedValue> {
     use Instruction::*;
     let bytes = code(module, f)?;
-    let mut ops = decode_instructions(bytes).ok()?;
-    verum_vbc::bytecode::jump_offsets_to_instr_indices(&mut ops);
+    let ops = verum_vbc::bytecode::decode_relocatable(bytes).ok()?;
     // The final formal is the only input requiring a generic handoff.
     // A preceding numeric scalar can be stored directly from its argument.
     let payload = Reg(u16::try_from(f.params.len().checked_sub(1)?).ok()?);

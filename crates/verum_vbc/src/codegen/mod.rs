@@ -25211,7 +25211,9 @@ impl VbcCodegen {
         }
 
         // The ordinary dispatch resolver needs the complete implementation set,
-        // including bodies later in the table. Encode each final body just once.
+        // including bodies later in the table. Encode into the final byte arena.
+        // Only the instruction boundaries and control patches are temporary.
+        let mut layout = crate::bytecode::RelocationLayout::default();
         for (index, func) in self.functions.iter().enumerate() {
             if let Some(sites) = self.cursor_sites.get(&func.descriptor.id) {
                 sites.apply(&mut module, func, index, |id| {
@@ -25219,18 +25221,23 @@ impl VbcCodegen {
                 });
             }
             let body = module.functions[index].instructions.as_deref().expect("relocated body");
-            let mut bytecode = Vec::new();
-            crate::bytecode::encode_instructions_with_fixup(body, &mut bytecode);
-            let offset = module.append_bytecode(&bytecode);
+            let start = module.bytecode.len();
+            if !layout.append(body, &mut module.bytecode) {
+                return Err(CodegenError::internal(format!("invalid control target in function {}", func.descriptor.id.0)));
+            }
+            if module.bytecode.len() > u32::MAX as usize {
+                return Err(CodegenError::internal("relocated module exceeds VBC address space".to_owned()));
+            }
+            let bytecode = &module.bytecode[start..];
             let descriptor = &mut module.functions[index];
-            descriptor.bytecode_offset = offset;
+            descriptor.bytecode_offset = start as u32;
             descriptor.bytecode_length = bytecode.len() as u32;
             descriptor.value_uses = descriptor.value_uses.take()
                 .filter(|plan| plan.matches_body(&func.instructions)
                     && plan.matches_signature(&func.descriptor))
                 .map(|mut plan| {
                     // Relocation and cursor cleanup preserve instruction positions.
-                    plan.body_hash = *blake3::hash(&bytecode).as_bytes();
+                    plan.body_hash = *blake3::hash(bytecode).as_bytes();
                     plan
                 });
         }
@@ -28332,12 +28339,8 @@ fn archive_body<'a>(
         .get(descriptor.bytecode_offset as usize..)
         .and_then(|bytes| bytes.get(..descriptor.bytecode_length as usize))
         .ok_or_else(|| CodegenError::internal(format!("archive function {id} has an invalid code range")))?;
-    let mut decoded = crate::bytecode::decode_instructions(region)
+    let decoded = crate::bytecode::decode_relocatable(region)
         .map_err(|error| CodegenError::internal(format!("archive function {id} has invalid code: {error}")))?;
-    crate::bytecode::checked_jump_offsets_to_instr_indices(&mut decoded)
-        .map_err(|offset| CodegenError::internal(format!(
-            "archive function {id} has an invalid control target at byte {offset}"
-        )))?;
     Ok(Some(Cow::Owned(decoded)))
 }
 

@@ -488,10 +488,9 @@ fn owned_slot_exchange(module: &VbcModule, f: &FunctionDescriptor) -> Option<()>
     {
         return None;
     }
-    let mut ops = decode_instructions(code(module, f)?).ok()?;
+    let ops = verum_vbc::bytecode::decode_relocatable(code(module, f)?).ok()?;
     // The slot proof validated wire destinations. Compare the canonical body
     // and signature with the producer's seals before reading its use site.
-    verum_vbc::bytecode::jump_offsets_to_instr_indices(&mut ops);
     let plan = f.value_uses.as_ref()?;
     let [usage] = plan.uses.as_slice() else {
         return None;

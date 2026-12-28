@@ -99,13 +99,12 @@ impl VbcModule {
         for &(id, _) in &self.global_ctors {
             let Some(descriptor) = self.get_function(id) else { continue };
             if !self.get_string(descriptor.name).is_some_and(|s| s.starts_with("__tls_init_")) { continue; }
-            let mut decoded;
+            let decoded;
             let body = if descriptor.bytecode_length > 0 {
                 let bytes = self.bytecode.get(descriptor.bytecode_offset as usize..)
                     .and_then(|b| b.get(..descriptor.bytecode_length as usize))
                     .ok_or_else(|| Text::from("invalid source static initializer bytecode range"))?;
-                decoded = crate::bytecode::decode_instructions(bytes).map_err(|e| Text::from(e.to_string()))?;
-                crate::bytecode::jump_offsets_to_instr_indices(&mut decoded);
+                decoded = crate::bytecode::decode_relocatable(bytes).map_err(|e| Text::from(e.to_string()))?;
                 decoded.as_slice()
             } else if let Some(instructions) = &descriptor.instructions {
                 instructions.as_slice()

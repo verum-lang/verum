@@ -95,6 +95,11 @@ pub enum LinkError {
     },
     /// The implementation bound references strings of the wrong grammatical kind.
     InvalidImplementationBound,
+    /// The encoded branch does not name a boundary in its source body.
+    InvalidControlTarget {
+        /// Byte position of the instruction in its original body.
+        offset: usize,
+    },
     /// Two linked archive entries provided conflicting concrete hooks or
     /// protocol method implementations for the same declaration slot (T2405).
     ConflictingImplementation {
@@ -136,6 +141,9 @@ impl std::fmt::Display for LinkError {
             Self::DanglingReference { kind, source_id } => {
                 write!(f, "linker: dangling {} reference #{}", kind, source_id)
             }
+            Self::InvalidControlTarget { offset } => write!(
+                f, "linker: invalid control target from source byte {offset}"
+            ),
             Self::TruncatedBytecode { offset, want } => write!(
                 f,
                 "linker: truncated bytecode at offset {} (need {} more bytes)",
@@ -1520,8 +1528,10 @@ impl VbcLinker {
         // `decode_instructions` discarded the offset, making decoder
         // gaps practically untraceable through the linker boundary.
         let mut instructions = Vec::new();
+        let mut positions = verum_common::List::new();
         let mut offset = 0;
         while offset < src_bytes.len() {
+            positions.push(offset);
             let start = offset;
             match decode_instruction(src_bytes, &mut offset) {
                 Ok(instr) => instructions.push(instr),
@@ -1552,7 +1562,9 @@ impl VbcLinker {
                 }
             }
         }
-        crate::bytecode::jump_offsets_to_instr_indices(&mut instructions);
+        positions.push(offset);
+        crate::bytecode::resolve_control_targets(&mut instructions, positions.as_slice())
+            .map_err(|offset| LinkError::InvalidControlTarget { offset })?;
         for instr in instructions.iter_mut() {
             crate::bytecode_remap::rewrite_named_operands(instr, |id| {
                 remap.map_string(StringId(id)).ok().map(|mapped| mapped.0)

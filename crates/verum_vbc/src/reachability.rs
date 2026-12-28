@@ -624,7 +624,7 @@ fn analyze_body_roots_with_sites<'a>(
         if let Some(name) = module.strings.get(f.name) {
             out.reachable_names.insert(name.to_string());
         }
-        let mut decoded;
+        let decoded;
         let instrs = if let Some(body) = f.instructions.as_deref() {
             body
         } else {
@@ -635,14 +635,11 @@ fn analyze_body_roots_with_sites<'a>(
                     offset: end.unwrap_or(u32::MAX),
                     size: u32::try_from(module.bytecode.len()).unwrap_or(u32::MAX),
                 })?;
-            decoded = crate::bytecode::decode_instructions(bytes)?;
-            if mode == DiscoveryMode::Native {
-                crate::bytecode::checked_jump_offsets_to_instr_indices(&mut decoded)
-                    .map_err(|offset| VbcError::InvalidInstructionEncoding {
-                        offset,
-                        reason: "invalid native branch target".into(),
-                    })?;
-            }
+            decoded = if mode == DiscoveryMode::Native {
+                crate::bytecode::decode_relocatable(bytes)?
+            } else {
+                crate::bytecode::decode_instructions(bytes)?
+            };
             decoded.as_slice()
         };
         visit_body(id, trace, instrs, f.func_id_base, f.bytecode_offset as usize, out, queue, called_arities, pending_methods)

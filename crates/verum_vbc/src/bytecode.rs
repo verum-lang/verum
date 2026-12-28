@@ -71,10 +71,28 @@ use crate::types::{CbgrTier, ContextRef, Mutability, TypeId, TypeParamId, TypeRe
 // Instruction Encoding
 // ============================================================================
 
+mod relocation;
+pub(crate) use relocation::Layout as RelocationLayout;
+
 /// Encodes an instruction to bytecode.
 ///
 /// Appends the encoded bytes to `output` and returns the number of bytes written.
 pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
+    encode_one(instr, output, None)
+}
+
+fn encode_one(
+    instr: &Instruction,
+    output: &mut Vec<u8>,
+    mut layout: Option<&mut RelocationLayout>,
+) -> usize {
+    let mut displacement = |offset: i32, bytes: &mut Vec<u8>| {
+        if let Some(plan) = layout.as_deref_mut() {
+            plan.record(offset, bytes);
+        } else {
+            encode_signed_varint(i64::from(offset), bytes);
+        }
+    };
     let start_len = output.len();
 
     match instr {
@@ -115,7 +133,7 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
             output.extend([Opcode::Extended.to_byte(), ExtendedSubOpcode::ProvideContextMethods.to_byte()]);
             encode_varint(u64::from(*ctx_type), output);
             encode_reg(*value, output);
-            encode_signed_varint(i64::from(*body_offset), output);
+            displacement(*body_offset, output);
             encode_type_ref(receiver, output);
             encode_varint(methods.len() as u64, output);
             for method in methods { encode_varint(u64::from(method.0), output); }
@@ -452,26 +470,26 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
         // ====================================================================
         Instruction::Jmp { offset } => {
             output.push(Opcode::Jmp.to_byte());
-            encode_signed_varint(*offset as i64, output);
+            displacement(*offset, output);
         }
 
         Instruction::JmpIf { cond, offset } => {
             output.push(Opcode::JmpIf.to_byte());
             encode_reg(*cond, output);
-            encode_signed_varint(*offset as i64, output);
+            displacement(*offset, output);
         }
 
         Instruction::JmpNot { cond, offset } => {
             output.push(Opcode::JmpNot.to_byte());
             encode_reg(*cond, output);
-            encode_signed_varint(*offset as i64, output);
+            displacement(*offset, output);
         }
 
         Instruction::JmpCmp { op, a, b, offset } => {
             output.push(jmp_cmp_op_to_opcode(*op).to_byte());
             encode_reg(*a, output);
             encode_reg(*b, output);
-            encode_signed_varint(*offset as i64, output);
+            displacement(*offset, output);
         }
 
         Instruction::Ret { value } => {
@@ -735,11 +753,11 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
         } => {
             output.push(Opcode::Switch.to_byte());
             encode_reg(*value, output);
-            encode_signed_varint(*default_offset as i64, output);
+            displacement(*default_offset, output);
             encode_varint(cases.len() as u64, output);
             for (case_val, offset) in cases {
                 encode_varint(*case_val as u64, output);
-                encode_signed_varint(*offset as i64, output);
+                displacement(*offset, output);
             }
         }
 
@@ -876,7 +894,7 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
             output.push(Opcode::CtxProvide.to_byte());
             encode_varint(*ctx_type as u64, output);
             encode_reg(*value, output);
-            encode_signed_varint(*body_offset as i64, output);
+            displacement(*body_offset, output);
         }
 
         // ====================================================================
@@ -896,7 +914,7 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
             output.push(Opcode::Guard.to_byte());
             encode_reg(*reg, output);
             encode_varint(*expected_type as u64, output);
-            encode_signed_varint(*deopt_offset as i64, output);
+            displacement(*deopt_offset, output);
         }
 
         Instruction::Assert { cond, message_id } => {
@@ -2574,7 +2592,7 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
 
         Instruction::TryBegin { handler_offset } => {
             output.push(Opcode::TryBegin.to_byte());
-            encode_signed_varint(*handler_offset as i64, output);
+            displacement(*handler_offset, output);
         }
 
         Instruction::TryEnd => {
@@ -7212,6 +7230,30 @@ pub(crate) fn checked_jump_offsets_to_instr_indices(
         cur += encode_instruction(instr, &mut scratch);
     }
     byte_offsets.push(cur); // end sentinel: "jump past last instruction"
+    resolve_control_targets(instructions, &byte_offsets)
+}
+
+/// Decode for relocation from the actual wire boundaries, before changing
+/// any variable-width operand. Re-encoding decoded values cannot recover
+/// the source widths when a valid operand used a non-minimal spelling.
+pub fn decode_relocatable(data: &[u8]) -> VbcResult<Vec<Instruction>> {
+    let mut instructions = Vec::new();
+    let mut positions = verum_common::List::new();
+    let mut offset = 0;
+    while offset < data.len() {
+        positions.push(offset);
+        instructions.push(decode_instruction(data, &mut offset)?);
+    }
+    positions.push(offset);
+    resolve_control_targets(&mut instructions, positions.as_slice())
+        .map_err(|offset| VbcError::InvalidInstructionEncoding {
+            offset,
+            reason: "invalid control target in relocatable body".into(),
+        })?;
+    Ok(instructions)
+}
+
+pub(crate) fn resolve_control_targets(instructions: &mut [Instruction], byte_offsets: &[usize]) -> Result<(), usize> {
     let byte_to_idx = |byte: i64| -> Option<i32> {
         if byte < 0 {
             return None;
@@ -7249,65 +7291,7 @@ pub fn fixup_jump_offsets(instructions: &mut [Instruction]) {
     // Start valid displacements at their shortest encoding. Increasing any
     // instruction's width can only increase the magnitude of a displacement
     // spanning it. Every signed i32 varint has at most five bytes.
-    let _ = relocate_jump_offsets(instructions);
-}
-
-/// Relocate an owned instruction view. Builders can keep diagnosing bad
-/// indices later, but a consumer proving correspondence to executable bytes
-/// must reject them even if the unchanged integer is a legal byte offset.
-pub(crate) fn relocate_jump_offsets(instructions: &mut [Instruction]) -> bool {
-    let count = instructions.len();
-    let mut targets = Vec::new();
-    for (pc, instruction) in instructions.iter_mut().enumerate() {
-        map_control_offsets(instruction, |offset| {
-            let target = pc
-                .checked_add_signed(offset as isize)
-                .filter(|target| *target <= count);
-            targets.push(target);
-            if target.is_some() { 0 } else { offset }
-        });
-    }
-    if targets.is_empty() {
-        return true;
-    }
-    let complete = targets.iter().all(Option::is_some);
-    let mut scratch = Vec::new();
-    let mut widths: Vec<usize> = instructions
-        .iter()
-        .map(|instruction| {
-            scratch.clear();
-            encode_instruction(instruction, &mut scratch)
-        })
-        .collect();
-    let mut positions = Vec::with_capacity(count + 1);
-    loop {
-        positions.clear();
-        positions.push(0usize);
-        for width in &widths {
-            positions.push(positions.last().copied().unwrap() + width);
-        }
-        let mut targets = targets.iter();
-        let mut wider = false;
-        for (pc, instruction) in instructions.iter_mut().enumerate() {
-            map_control_offsets(instruction, |prior| {
-                let Some(&Some(target)) = targets.next() else {
-                    return prior;
-                };
-                // Executable VBC bytecode is bounded below the signed-PC domain.
-                let offset = (positions[target] as i64 - positions[pc + 1] as i64) as i32;
-                let previous_width = crate::encoding::signed_varint_size(i64::from(prior));
-                let width = crate::encoding::signed_varint_size(i64::from(offset));
-                if width > previous_width {
-                    widths[pc] += width - previous_width;
-                    wider = true;
-                }
-                offset
-            });
-        }
-        if !wider {
-            return complete;
-        }
-    }
+    relocation::apply(instructions);
 }
 
 /// Encodes instructions with proper jump offset fixup.
@@ -7315,9 +7299,9 @@ pub(crate) fn relocate_jump_offsets(instructions: &mut [Instruction]) -> bool {
 /// This is the preferred way to encode instructions as it handles
 /// the conversion from instruction-level to byte-level jump offsets.
 pub fn encode_instructions_with_fixup(instructions: &[Instruction], output: &mut Vec<u8>) -> usize {
-    let mut fixed = instructions.to_vec();
-    fixup_jump_offsets(&mut fixed);
-    encode_instructions(&fixed, output)
+    let start = output.len();
+    RelocationLayout::default().append(instructions, output);
+    output.len() - start
 }
 
 // ============================================================================

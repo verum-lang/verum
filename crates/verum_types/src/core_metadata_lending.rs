@@ -57,8 +57,7 @@ fn selected<'a, M: crate::core_metadata_index::MetadataLookup>(
     {
         return None;
     }
-    let mut ops = decode_instructions(body_bytes(m, f)?).ok()?;
-    bytecode::jump_offsets_to_instr_indices(&mut ops);
+    let ops = verum_vbc::bytecode::decode_relocatable(body_bytes(m, f)?).ok()?;
     let plan = f.value_uses.as_ref()?;
     if !plan.matches_body(&ops) || !plan.matches_signature(f) {
         return None;
@@ -256,8 +255,7 @@ fn replay_lending_write_impl<M: crate::core_metadata_index::MetadataLookup>(
             return None;
         }
         let bytes = body_bytes(&m, f)?;
-        let mut ops = decode_instructions(bytes).ok()?;
-        bytecode::jump_offsets_to_instr_indices(&mut ops);
+        let ops = verum_vbc::bytecode::decode_relocatable(bytes).ok()?;
         let mut wire = List::new().into();
         bytecode::encode_instructions_with_fixup(&ops, &mut wire);
         if wire.as_slice() != bytes {

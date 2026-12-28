@@ -399,13 +399,12 @@ impl<'a> BytecodeSpecializer<'a> {
         // form → transform instruction VALUES → recompute byte offsets
         // against the new widths → encode.  Undecodable bodies fail
         // typed (same contract as before).
-        let mut instrs = crate::bytecode::decode_instructions(bytecode).map_err(|e| {
+        let mut instrs = crate::bytecode::decode_relocatable(bytecode).map_err(|e| {
             SpecializationError::InvalidBytecode {
                 offset: start,
                 message: format!("canonical decode failed: {e:?}"),
             }
         })?;
-        crate::bytecode::jump_offsets_to_instr_indices(&mut instrs);
         // Resolve legacy local/band function IDs once before producing a new
         // body in the merged module's function namespace.
         struct Calls<'a> {

@@ -163,10 +163,10 @@ impl InterpreterImage {
 // relocation as code generation. Bitwise comparison also distinguishes signed
 // zeroes and accepts matching NaN payloads. Reuse one buffer across functions.
 fn discard_matching_views(module: &mut VbcModule) -> VbcResult<()> {
-    use crate::bytecode::{encode_instructions, relocate_jump_offsets};
+    let mut layout = crate::bytecode::RelocationLayout::default();
     let mut scratch = Default::default();
     for function in &mut module.functions {
-        let Some(mut ops) = function.instructions.take() else { continue };
+        let Some(ops) = function.instructions.take() else { continue };
         let start = function.bytecode_offset as usize;
         let mismatch = || VbcError::InvalidInstructionEncoding {
             offset: start,
@@ -175,10 +175,9 @@ fn discard_matching_views(module: &mut VbcModule) -> VbcResult<()> {
         let wire = module.bytecode.as_slice().get(start..)
             .and_then(|tail| tail.get(..function.bytecode_length as usize))
             .ok_or_else(mismatch)?;
-        if ops.len() > wire.len() || !relocate_jump_offsets(&mut ops) {
+        if ops.len() > wire.len() || !layout.append(&ops, &mut scratch) {
             return Err(mismatch());
         }
-        encode_instructions(&ops, &mut scratch);
         if scratch.as_slice() != wire {
             return Err(mismatch());
         }

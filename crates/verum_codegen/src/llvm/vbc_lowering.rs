@@ -6166,12 +6166,11 @@ fn prepare_wire_bodies(module: &VbcModule) -> Result<VbcModule> {
             .ok_or_else(|| LlvmLoweringError::VerificationFailed(
                 format!("Invalid VBC body range for function {}", function.id.0).into(),
             ))?;
-        let mut body = verum_vbc::bytecode::decode_instructions(bytes).map_err(|error| {
+        let body = verum_vbc::bytecode::decode_relocatable(bytes).map_err(|error| {
             LlvmLoweringError::VerificationFailed(
                 format!("Invalid VBC body for function {}: {error}", function.id.0).into(),
             )
         })?;
-        verum_vbc::bytecode::jump_offsets_to_instr_indices(&mut body);
         function.instructions = Some(body);
     }
     Ok(prepared)
