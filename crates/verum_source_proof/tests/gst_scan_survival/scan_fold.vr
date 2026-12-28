@@ -1,0 +1,58 @@
+// A left fold over positions carrying the first marked position, initially
+// vacant. Only the update at one position and the fold equations are given.
+// A miss never writes. In particular a sentinel with no key is a miss.
+public theorem scan_fold(
+    O:Type, L:Type, nil:L, cons:fn(O,L)->L,
+    lists:fn<pred:meta fn(L)->Type>(
+        pred(nil),fn<x:meta O,xs:meta L>(pred(xs))->pred(cons(x,xs))
+    )->fn<xs:meta L>()->pred(xs),
+    I:Type, slot:fn(O,I)->Type, kept:fn(I)->Type, void:Type,
+    decide:fn<x:meta O,t:meta Type>(
+        fn<i:meta I>(slot(x,i),kept(i))->t,
+        fn(fn<i:meta I>(slot(x,i),kept(i))->void)->t)->t,
+    S:Type, vacant:S, taken:fn(O)->S, insert:fn(S,O)->S,
+    fill:fn<x:meta O>()->Path<S>(insert(vacant,x),taken(x)),
+    keep:fn<p:meta O,x:meta O>()->Path<S>(insert(taken(p),x),taken(p)),
+    update:fn(S,O)->S,
+    mark:fn<s:meta S,x:meta O,i:meta I>(slot(x,i),kept(i))->Path<S>(update(s,x),insert(s,x)),
+    miss:fn<s:meta S,x:meta O>(fn<i:meta I>(slot(x,i),kept(i))->void)->Path<S>(update(s,x),s),
+    fold:fn(L,S)->S,
+    done:fn<s:meta S>()->Path<S>(fold(nil,s),s),
+    step:fn<x:meta O,xs:meta L,s:meta S>()->Path<S>(fold(cons(x,xs),s),fold(xs,update(s,x))),
+    fallback:O, finish:fn(S)->O,
+    defaulted:Path<O>(finish(vacant),fallback),
+    found:fn<p:meta O>()->Path<O>(finish(taken(p)),p)
+): (|r:Type| |s:Type| exists h:r. s)(
+    (forall xs:L. forall p:O. fold(xs,taken(p)) == taken(p)),
+    (|r:Type| |s:Type| exists h:r. s)(
+        (finish(fold(nil,vacant)) == fallback),
+        (|r:Type| |s:Type| exists h:r. s)(
+            (forall x:O. forall xs:L. forall i:I. slot(x,i) implies kept(i) implies
+                finish(fold(cons(x,xs),vacant)) == x),
+            (forall x:O. forall xs:L. (forall i:I. slot(x,i) implies kept(i) implies void) implies
+                finish(fold(cons(x,xs),vacant)) == finish(fold(xs,vacant))))))
+proof {
+    have marked: forall p:O. forall x:O. forall i:I. slot(x,i) implies kept(i) implies
+        update(taken(p),x) == taken(p)
+        by intro(p,x,i,h,k), rewrite(mark(taken(p),x,i,h,k)), exact(keep(p,x));
+    have stable: forall p:O. forall x:O. update(taken(p),x) == taken(p)
+        by intro(p,x), exact(decide(x,(update(taken(p),x) == taken(p)),marked(p,x),miss(taken(p),x)));
+    have next: forall x:O. forall xs:L.
+        (forall p:O. fold(xs,taken(p)) == taken(p)) implies
+        forall p:O. fold(cons(x,xs),taken(p)) == taken(p)
+        by intro(x,xs,ih,p), rewrite(step(x,xs,taken(p))), rewrite(stable(p,x)), exact(ih(p));
+    have fixed: forall xs:L. forall p:O. fold(xs,taken(p)) == taken(p)
+        by exact(lists(|ys:L| forall p:O. fold(ys,taken(p)) == taken(p),
+            |p:O| done(taken(p)),next));
+    have base: finish(fold(nil,vacant)) == fallback
+        by rewrite(done(vacant)), exact(defaulted);
+    have hit: forall x:O. forall xs:L. forall i:I. slot(x,i) implies kept(i) implies
+        finish(fold(cons(x,xs),vacant)) == x
+        by intro(x,xs,i,h,k), rewrite(step(x,xs,vacant)), rewrite(mark(vacant,x,i,h,k)),
+            rewrite(fill(x)), rewrite(fixed(xs,x)), exact(found(x));
+    have skip: forall x:O. forall xs:L. (forall i:I. slot(x,i) implies kept(i) implies void) implies
+        finish(fold(cons(x,xs),vacant)) == finish(fold(xs,vacant))
+        by intro(x,xs,z), rewrite(step(x,xs,vacant)), rewrite(miss(vacant,x,z)),
+            exact(@builtin_refl(finish(fold(xs,vacant))));
+    exact((fixed,(base,(hit,skip))));
+}

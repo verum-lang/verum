@@ -54,6 +54,10 @@ TESTS = {
     "true_row": "gst_merged",
     "post_iff": "gst_merged",
     "first_retained": "gst_first_retained",
+    "scan_anchor": "gst_scan_anchor",
+    "scan_survival": "gst_scan_survival",
+    "scan_fold": "gst_scan_survival",
+    "fold_survival": "gst_scan_survival",
 }
 SPECIALIZATIONS = {
     "strict_order_nat": "strict_order",

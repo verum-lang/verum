@@ -1,0 +1,76 @@
+// Discharge the common anchor premise of covered_iff and the existential
+// test for a permitted decision. Neither the retained keys nor the
+// survival predicate are required to be inhabited.
+mount gst.first.first_retained;
+mount gst.scan.scan_anchor;
+
+public theorem scan_survival(
+    I:Type, L:Type, nil:L, cons:fn(I,L)->L,
+    lists:fn<pred:meta fn(L)->Type>(
+        pred(nil),fn<x:meta I,xs:meta L>(pred(xs))->pred(cons(x,xs))
+    )->fn<xs:meta L>()->pred(xs),
+    next:fn(I)->I, le:fn(I,I)->Type,
+    rise:fn<i:meta I>()->le(i,next(i)),
+    trans:fn<i:meta I,j:meta I,k:meta I>(le(i,j),le(j,k))->le(i,k),
+    ordered:fn(I,L)->Type,
+    bound:fn<lo:meta I,i:meta I,xs:meta L>(ordered(lo,cons(i,xs)))->le(lo,i),
+    suffix:fn<lo:meta I,i:meta I,xs:meta L>(ordered(lo,cons(i,xs)))->ordered(next(i),xs),
+    mem:fn(L,I)->Type, void:Type, absurd:fn<t:meta Type>(void)->t,
+    empty:fn<i:meta I>(mem(nil,i))->void,
+    head:fn<i:meta I,xs:meta L>()->mem(cons(i,xs),i),
+    split:fn<i:meta I,xs:meta L,j:meta I,t:meta Type>(
+        mem(cons(i,xs),j),fn(Path<I>(j,i))->t,fn(mem(xs,j))->t)->t,
+    no_back:fn<i:meta I>(le(next(i),i))->void,
+    O:Type, fallback:O, slot:fn(O,I)->Type,
+    single:fn<o:meta O,i:meta I,j:meta I>(slot(o,i),slot(o,j))->Path<I>(i,j)
+): forall ids:L. (exists lo:I. ordered(lo,ids)) implies
+    (forall i:I. mem(ids,i) implies (exists o:O. slot(o,i))) implies
+    forall ol:Type. forall end:ol. forall push:fn(O,ol)->ol.
+    forall positions:fn<pred:meta fn(ol)->Type>(
+        pred(end),fn<x:meta O,xs:meta ol>(pred(xs))->pred(push(x,xs))
+    )->fn<xs:meta ol>()->pred(xs).
+    forall at:fn(ol,O)->Type.
+    forall absent:fn<o:meta O>(at(end,o))->void.
+    forall unpack:fn<x:meta O,xs:meta ol,o:meta O,t:meta Type>(
+        at(push(x,xs),o),fn(Path<O>(o,x))->t,fn(at(xs,o))->t)->t.
+    forall sorted:fn(ol)->Type.
+    forall tail:fn<x:meta O,xs:meta ol>(sorted(push(x,xs)))->sorted(xs).
+    forall before:fn<x:meta O,xs:meta ol,o:meta O,i:meta I,j:meta I>(
+        sorted(push(x,xs)),at(xs,o),slot(x,i),slot(o,j))->le(next(i),j).
+    forall scan:fn(ol)->O.
+    (scan(end) == fallback) implies
+    (forall x:O. forall xs:ol. forall i:I. slot(x,i) implies mem(ids,i) implies scan(push(x,xs)) == x) implies
+    (forall x:O. forall xs:ol. (forall i:I. slot(x,i) implies mem(ids,i) implies void) implies
+        scan(push(x,xs)) == scan(xs)) implies
+    forall decide:fn<x:meta O,t:meta Type>(
+        fn<i:meta I>(slot(x,i),mem(ids,i))->t,
+        fn(fn<i:meta I>(slot(x,i),mem(ids,i))->void)->t)->t.
+    forall ys:ol. sorted(ys) implies
+    (forall o:O. forall i:I. slot(o,i) implies mem(ids,i) implies at(ys,o)) implies
+    forall survives:fn(O)->Type. (|r:Type| |s:Type| exists h:r. s)(
+        ((exists o:O. exists i:I. exists t:slot(o,i). mem(ids,i)) implies
+            (exists i:I. exists t:slot(scan(ys),i). mem(ids,i))),
+        ((forall p:O. (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)(
+                (exists i:I. exists t:slot(p,i). mem(ids,i)),survives(p))) implies
+            (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)(
+                (exists p:O. survives(p)),survives(scan(ys)))))
+proof {
+    intro(ids,s,c,ol,end,push,positions,at,absent,unpack,sorted,tail,before,
+        scan,base,hit,skip,decide,ys,r,h);
+    have choice: exists a:O. forall survives:fn(O)->Type. (|r:Type| |s:Type| exists h:r. s)(
+        ((exists o:O. exists i:I. exists t:slot(o,i). mem(ids,i)) implies (exists i:I. exists t:slot(a,i). mem(ids,i))),
+        (|r:Type| |s:Type| exists h:r. s)(((forall i:I. mem(ids,i) implies void) implies a == fallback),
+        (|r:Type| |s:Type| exists h:r. s)((forall i:I. mem(ids,i) implies (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)(slot(a,i),(forall j:I. mem(ids,j) implies le(next(j),i) implies void))),
+            ((forall p:O. (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)((exists i:I. exists t:slot(p,i). mem(ids,i)),survives(p))) implies
+            (|r:Type| |s:Type| exists f:fn(r)->s. s implies r)((exists p:O. survives(p)),survives(a))))))
+        by exact(first_retained(I,L,nil,cons,lists,next,le,rise,trans,ordered,bound,suffix,mem,
+            void,absurd,empty,head,split,no_back,O,fallback,slot,single,ids,s,c));
+    have index: scan(ys) == choice.0
+        by exact(scan_anchor(O,ol,end,push,positions,I,|i:I| |j:I| le(next(i),j),slot,mem(ids),
+            void,absurd,at,absent,unpack,sorted,tail,before,fallback,scan,base,hit,skip,decide,
+            choice.0,c,choice.1(|x:O| void).0,choice.1(|x:O| void).1.0,
+            |i:I| |m:mem(ids,i)| choice.1(|x:O| void).1.1.0(i,m).0,ys,r,h));
+    intro(survives);
+    rewrite(index);
+    exact((choice.1(survives).0,choice.1(survives).1.1.1));
+}

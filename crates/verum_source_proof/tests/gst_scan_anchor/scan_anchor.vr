@@ -1,0 +1,81 @@
+// Scan the emitted positions, including dropped keys. A hit commits
+// the current position and a miss continues with the original positions
+// of the suffix. The empty scan and the empty retained list use the same
+// fallback. Neither the scan equations nor the decision mention a.
+public theorem scan_anchor(
+    O:Type, L:Type, nil:L, cons:fn(O,L)->L,
+    lists:fn<pred:meta fn(L)->Type>(
+        pred(nil),fn<x:meta O,xs:meta L>(pred(xs))->pred(cons(x,xs))
+    )->fn<xs:meta L>()->pred(xs),
+    I:Type, lt:fn(I,I)->Type, slot:fn(O,I)->Type, kept:fn(I)->Type,
+    void:Type, absurd:fn<t:meta Type>(void)->t,
+    mem:fn(L,O)->Type,
+    empty:fn<o:meta O>(mem(nil,o))->void,
+    split:fn<x:meta O,xs:meta L,o:meta O,t:meta Type>(
+        mem(cons(x,xs),o),fn(Path<O>(o,x))->t,fn(mem(xs,o))->t)->t,
+    sorted:fn(L)->Type,
+    suffix:fn<x:meta O,xs:meta L>(sorted(cons(x,xs)))->sorted(xs),
+    before:fn<x:meta O,xs:meta L,o:meta O,i:meta I,j:meta I>(
+        sorted(cons(x,xs)),mem(xs,o),slot(x,i),slot(o,j))->lt(i,j),
+    fallback:O, scan:fn(L)->O,
+    base:Path<O>(scan(nil),fallback),
+    hit:fn<x:meta O,xs:meta L,i:meta I>(slot(x,i),kept(i))->Path<O>(scan(cons(x,xs)),x),
+    skip:fn<x:meta O,xs:meta L>(
+        fn<i:meta I>(slot(x,i),kept(i))->void)->Path<O>(scan(cons(x,xs)),scan(xs)),
+    decide:fn<x:meta O,t:meta Type>(
+        fn<i:meta I>(slot(x,i),kept(i))->t,
+        fn(fn<i:meta I>(slot(x,i),kept(i))->void)->t)->t,
+    a:O
+): (forall i:I. kept(i) implies (exists o:O. slot(o,i))) implies
+    ((exists o:O. exists i:I. exists t:slot(o,i). kept(i)) implies
+        (exists i:I. exists t:slot(a,i). kept(i))) implies
+    ((forall i:I. kept(i) implies void) implies a == fallback) implies
+    (forall i:I. kept(i) implies slot(a,i) implies forall j:I. kept(j) implies lt(j,i) implies void) implies
+    forall ys:L. sorted(ys) implies
+    (forall o:O. forall i:I. slot(o,i) implies kept(i) implies mem(ys,o)) implies
+    scan(ys) == a
+proof {
+    intro(cover,pick,otherwise,minimum);
+    have reverse: forall x:O. forall y:O. (x == y) implies y == x
+        by intro(x,y,e), rewrite(e), exact(@builtin_refl(y));
+    have none: sorted(nil) implies
+        (forall o:O. forall i:I. slot(o,i) implies kept(i) implies mem(nil,o)) implies
+        scan(nil) == a
+        by intro(s,c), rewrite(base), exact(reverse(a,fallback,otherwise(
+            |i:I| |k:kept(i)| empty(cover(i,k).0,c(cover(i,k).0,i,cover(i,k).1,k)))));
+    have first: forall x:O. forall xs:L. sorted(cons(x,xs)) implies
+        (forall o:O. forall i:I. slot(o,i) implies kept(i) implies mem(cons(x,xs),o)) implies
+        forall i:I. slot(x,i) implies kept(i) implies
+        forall j:I. slot(a,j) implies kept(j) implies x == a
+        by intro(x,xs,s,c,i,h,k,j,g,p), exact(split(x,xs,a,(x == a),c(a,j,g,p),
+            reverse(a,x),|m:mem(xs,a)| absurd((x == a),minimum(j,p,g,i,k,before(x,xs,a,i,j,s,m,h,g)))));
+    have stop: forall x:O. forall xs:L. sorted(cons(x,xs)) implies
+        (forall o:O. forall i:I. slot(o,i) implies kept(i) implies mem(cons(x,xs),o)) implies
+        forall i:I. slot(x,i) implies kept(i) implies scan(cons(x,xs)) == a
+        by intro(x,xs,s,c,i,h,k), rewrite(hit(x,xs,i,h,k)), exact(first(x,xs,s,c,i,h,k,
+            pick((x,(i,(h,k)))).0,pick((x,(i,(h,k)))).1.0,pick((x,(i,(h,k)))).1.1));
+    have move_slot: forall o:O. forall x:O. (o == x) implies forall i:I. slot(o,i) implies slot(x,i)
+        by intro(o,x,e), rewrite(e), intro(i,h), exact(h);
+    have rest: forall x:O. forall xs:L.
+        (forall o:O. forall i:I. slot(o,i) implies kept(i) implies mem(cons(x,xs),o)) implies
+        (forall i:I. slot(x,i) implies kept(i) implies void) implies
+        forall o:O. forall i:I. slot(o,i) implies kept(i) implies mem(xs,o)
+        by intro(x,xs,c,z,o,i,h,k), exact(split(x,xs,o,mem(xs,o),c(o,i,h,k),
+            |e:Path<O>(o,x)| absurd(mem(xs,o),z(i,move_slot(o,x,e,i,h),k)),|m:mem(xs,o)| m));
+    have advance: forall x:O. forall xs:L.
+        (forall i:I. slot(x,i) implies kept(i) implies void) implies
+        (scan(xs) == a) implies scan(cons(x,xs)) == a
+        by intro(x,xs,z,e), rewrite(skip(x,xs,z)), exact(e);
+    have step: forall x:O. forall xs:L.
+        (sorted(xs) implies
+            (forall o:O. forall i:I. slot(o,i) implies kept(i) implies mem(xs,o)) implies
+            scan(xs) == a) implies
+        sorted(cons(x,xs)) implies
+        (forall o:O. forall i:I. slot(o,i) implies kept(i) implies mem(cons(x,xs),o)) implies
+        scan(cons(x,xs)) == a
+        by intro(x,xs,ih,s,c), exact(decide(x,(scan(cons(x,xs)) == a),stop(x,xs,s,c),
+            |z:fn<i:meta I>(slot(x,i),kept(i))->void| advance(x,xs,z,ih(suffix(x,xs,s),rest(x,xs,c,z)))));
+    exact(lists(|ys:L| sorted(ys) implies
+        (forall o:O. forall i:I. slot(o,i) implies kept(i) implies mem(ys,o)) implies
+        scan(ys) == a,none,step));
+}

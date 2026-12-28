@@ -288,8 +288,36 @@ slot before quantifying over survival predicates. If the list is empty,
 the slot is the supplied fallback. Otherwise, among retained keys the
 selected slot represents exactly the key with no smaller retained member.
 The theorem uses the abstract order and list laws of the source proof.
-Identifying the chosen slot with the index emitted by the concrete merge
-still requires a correspondence proof.
+
+[scan_anchor](../../crates/verum_source_proof/tests/gst_scan_anchor/scan_anchor.vr)
+identifies this witness with the result of a scan over ordered slots.
+The empty scan returns the fallback. A retained head ends the scan.
+A head without a retained key is skipped. The proof needs strict ordering
+of represented keys and coverage of every retained slot, including when
+the first slot is skipped. This additional ordering premise excludes
+duplicate retained slots for a key.
+
+[scan_survival](../../crates/verum_source_proof/tests/gst_scan_survival/scan_survival.vr)
+imports both proofs through the module graph. If retention agrees with
+survival at every slot, a survivor exists exactly when the slot returned
+by the scan survives. In particular the empty input does not yield a
+survivor just because a fallback exists.
+
+[scan_fold](../../crates/verum_source_proof/tests/gst_scan_survival/scan_fold.vr)
+derives the three scan equations from a left fold over global positions.
+On a miss the accumulator is unchanged. On a hit insertion fills an
+empty accumulator and preserves a previous selection. By induction the
+fold over any suffix preserves an occupied accumulator. The fallback
+is applied only after the complete fold. Renumbering positions when
+taking a suffix would change the statement.
+
+The eight-module graph rooted at
+[fold_survival](../../crates/verum_source_proof/tests/gst_scan_survival/fold_survival.vr)
+uses those equations to derive the anchor condition and the existential
+test directly from the fold. No selected position or global scan law
+is supplied. Connecting the concrete two-cursor merge to the ordered
+positions, including coverage and conversion to local segment indices,
+remains a separate obligation.
 
 Under `∀ i, K(i) ↔ S(i)`, [anchor_iff](../../crates/verum_source_proof/tests/gst_anchor/anchor_iff.vr)
 proves `(∃ i, S(i)) ↔ S(a)`. Transfer any witness to `K`, apply the
@@ -563,7 +591,7 @@ cargo build --locked -p verum_proof --features process --bin verum-proof
 export VERUM_NATIVE_WORKER="$CARGO_TARGET_DIR/debug/verum-proof"
 cargo test --locked -p verum_source_proof --test gst_quick --test gst_anchor \
   --test gst_partition --test gst_instance --test gst_bounds --test gst_merged \
-  --test gst_first_retained \
+  --test gst_first_retained --test gst_scan_anchor --test gst_scan_survival \
   -- --test-threads=1
 ```
 
@@ -596,7 +624,7 @@ export VERUM_LEAN_REPLAY="$PWD/verification/external/lean/.lake/build/bin/verum_
 python3 -B scripts/gst/check_transfers.py "$CARGO_TARGET_DIR" "$VERUM_LEAN_REPLAY"
 ```
 
-The 34 pairs each require acceptance of the original and `TypeMismatch`
+The 38 pairs each require acceptance of the original and `TypeMismatch`
 on its changed claim. Process failure, resource exhaustion or unsupported
 syntax leave the goal open. This checks the exported terms. Equivalence to
 Lean's source definitions remains a separate translation obligation.
