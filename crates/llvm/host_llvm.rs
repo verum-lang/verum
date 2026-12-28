@@ -524,6 +524,72 @@ pub fn system_inputs(input: &str) -> Result<Vec<LinkInput>, String> {
     Ok(result)
 }
 
+fn is_ffi(input: &str) -> bool {
+    let file = input
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap()
+        .trim_start_matches(':');
+    let name = file.strip_prefix("lib").unwrap_or(file);
+    if matches!(
+        name,
+        "ffi" | "ffi.a" | "ffi.lib" | "ffi.so" | "ffi.dylib" | "ffi.tbd"
+    ) {
+        return true;
+    }
+    name.strip_prefix("ffi.so.")
+        .or_else(|| name.strip_prefix("ffi.")?.strip_suffix(".dylib"))
+        .is_some_and(|v| {
+            v.split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// LLVM 23 exports FFI::ffi for LLVMInterpreter in CMake, but llvm-config
+/// can omit it from --system-libs. Only repair the selected static closure.
+pub fn sdk_system_inputs(
+    lib_dir: &Path,
+    archives: &[String],
+    flags: &str,
+) -> Result<Vec<LinkInput>, String> {
+    let mut inputs = system_inputs(flags)?;
+    let mut names = archives
+        .iter()
+        .filter_map(|s| archive_name(s.rsplit(['/', '\\']).next()?));
+    if !names.clone().any(|s| s == "LLVMInterpreter")
+        || names.any(is_ffi)
+        || inputs
+            .iter()
+            .any(|input| matches!(input, LinkInput::Library(s) if is_ffi(s)))
+    {
+        return Ok(inputs);
+    }
+    let path = lib_dir.join("cmake/llvm/LLVMConfig.cmake");
+    let cmake = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(inputs),
+        Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
+    };
+    require(&path);
+    // Only accept a literal assignment from the installed LLVMConfig.cmake.
+    if cmake.lines().any(|line| {
+        let Some(args) = line
+            .trim()
+            .strip_prefix("set(")
+            .and_then(|s| s.strip_suffix(')'))
+        else {
+            return false;
+        };
+        let mut fields = args.split_whitespace();
+        fields.next() == Some("LLVM_ENABLE_FFI")
+            && matches!(fields.next(), Some("TRUE" | "ON" | "1"))
+            && fields.next().is_none()
+    }) {
+        inputs.push(LinkInput::Library("ffi".into()));
+    }
+    Ok(inputs)
+}
+
 pub fn link_llvm(dir: &Path, exe: &Path, components: &[&str]) {
     let lib_dir = dir.join("lib");
     let args = |flag| [&["--link-static", flag][..], components].concat();
@@ -533,8 +599,8 @@ pub fn link_llvm(dir: &Path, exe: &Path, components: &[&str]) {
         !names.is_empty(),
         "llvm-config returned no static archives for {components:?}"
     );
-    for filename in names {
-        let path = Path::new(&filename);
+    for filename in &names {
+        let path = Path::new(filename);
         let file = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -556,7 +622,8 @@ pub fn link_llvm(dir: &Path, exe: &Path, components: &[&str]) {
         println!("cargo:rustc-link-lib=static={name}");
     }
     let flags = config(exe, &args("--system-libs"));
-    for entry in system_inputs(&flags).expect("invalid llvm-config --system-libs") {
+    for entry in sdk_system_inputs(&lib_dir, &names, &flags).expect("invalid LLVM system libraries")
+    {
         match entry {
             LinkInput::Framework(name) => println!("cargo:rustc-link-lib=framework={name}"),
             LinkInput::FrameworkSearch(path) => {

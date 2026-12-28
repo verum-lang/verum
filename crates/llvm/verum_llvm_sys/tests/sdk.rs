@@ -219,3 +219,71 @@ fn z3_static_msvc_archive_cannot_bypass_the_sdk_version_check() {
         assert!(!is_z3(name), "{name}");
     }
 }
+
+#[test]
+fn interpreter_ffi_requires_both_the_archive_and_the_sdk_setting() {
+    let sdk = tempfile::tempdir().unwrap();
+    let lib = sdk.path().join("lib");
+    let config = lib.join("cmake/llvm/LLVMConfig.cmake");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let flags = "-lm /external/lib/libz3.dylib -lz -lzstd -lxml2";
+    let inputs = |list| sdk_system_inputs(&lib, &config_words(list).unwrap(), flags).unwrap();
+    let selected = "/sdk/lib/libLLVMInterpreter.a libLLVMExecutionEngine.a libLLVMSupport.a";
+    let original = system_inputs(flags).unwrap();
+    assert_eq!(inputs(selected), original);
+    for setting in [
+        "set(LLVM_ENABLE_FFI OFF)",
+        "# set(LLVM_ENABLE_FFI TRUE)",
+        "set(OTHER_ENABLE_FFI TRUE)",
+    ] {
+        std::fs::write(&config, setting).unwrap();
+        assert_eq!(inputs(selected), original);
+    }
+    std::fs::write(
+        &config,
+        "set(LLVM_ENABLE_FFI TRUE)\nif(LLVM_ENABLE_FFI)\n  find_package(FFI)\nendif()\n",
+    )
+    .unwrap();
+    assert_eq!(
+        inputs("libLLVMTableGen.a libLLVMSupport.a libLLVMDemangle.a"),
+        original
+    );
+    assert_eq!(
+        inputs("libLLVMInterpreterExtra.a libLLVMExecutionEngine.a"),
+        original
+    );
+    assert_eq!(inputs("libLLVMInterpreter.a libffi.a"), original);
+    let mut expected = original;
+    expected.push(LinkInput::Library("ffi".into()));
+    assert_eq!(inputs(selected), expected);
+    assert_eq!(inputs("LLVMInterpreter.lib LLVMSupport.lib"), expected);
+}
+
+#[test]
+fn interpreter_ffi_respects_explicit_system_libraries() {
+    let sdk = tempfile::tempdir().unwrap();
+    let lib = sdk.path().join("lib");
+    let config = lib.join("cmake/llvm/LLVMConfig.cmake");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(config, "set(LLVM_ENABLE_FFI ON)").unwrap();
+    let archives = ["libLLVMInterpreter.a".into()];
+    for flags in [
+        "-lffi",
+        "-l ffi",
+        "-l:libffi.a",
+        "/sdk/libffi.so.8.1",
+        "/sdk/libffi.8.dylib",
+        "/sdk/libffi.tbd",
+        r#""C:\Program Files\ffi.lib""#,
+    ] {
+        assert_eq!(
+            sdk_system_inputs(&lib, &archives, flags).unwrap(),
+            system_inputs(flags).unwrap(),
+            "{flags}"
+        );
+    }
+    let flags = "-L /sdk/libffi -framework ffi -lffibackend";
+    let mut expected = system_inputs(flags).unwrap();
+    expected.push(LinkInput::Library("ffi".into()));
+    assert_eq!(sdk_system_inputs(&lib, &archives, flags).unwrap(), expected);
+}
