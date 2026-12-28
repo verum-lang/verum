@@ -37382,9 +37382,8 @@ fn indexed_storage_access<'ctx>(
         llvm,
         heap_floor: super::target_triple::heap_floor(ctx.get_module()),
     };
-    let builder = ctx.builder();
     let view = env.view(
-        builder,
+        ctx.builder(),
         owner,
         u64::from(TypeId::TUPLE.0),
         u64::from(TypeId::BYTE_SLICE.0),
@@ -37392,6 +37391,17 @@ fn indexed_storage_access<'ctx>(
         super::runtime::LIST_PTR_OFFSET,
         tag,
     )?;
+    // The storage helpers admit spare capacity for initialization. GetE and
+    // SetE may only access initialized elements of the selected List or slice.
+    // A recorded bound was already checked on this index by typed_array_index.
+    if !ctx.array_storage.table_bounds.contains_key(&ctx.current_vbc_instr_idx()) {
+        let in_bounds = ctx
+            .builder()
+            .build_int_compare(IntPredicate::ULT, index, view.len, "array_storage_in_bounds")
+            .or_llvm_err()?;
+        guard_array_storage(ctx, in_bounds)?;
+    }
+    let builder = ctx.builder();
     let list = llvm.append_basic_block(ctx.function(), "index_owned_list");
     let slice = llvm.append_basic_block(ctx.function(), "index_slice");
     let done = llvm.append_basic_block(ctx.function(), "index_done");

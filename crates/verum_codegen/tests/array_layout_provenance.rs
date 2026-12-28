@@ -341,3 +341,46 @@ fn native_repeated_list_guards_the_initialized_extent_on_write_and_read() {
         }
     }
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn native_list_indexing_stops_at_length_even_with_spare_capacity() {
+    use verum_vbc::interpreter::{Interpreter, InterpreterError};
+
+    // With no packed producer or fixed-array formal the generic List route
+    // needs its own length check. Slot five is within the first allocation.
+    const PROBE: &str = r#"
+        fn access_samples(write_at: Int, read_at: Int) -> Int {
+            let mut samples = [0.0; 5];
+            samples[write_at] = 3.5;
+            assert_eq(samples[read_at], 3.5);
+            73
+        }
+    "#;
+    for (write_at, read_at) in [(4, 4), (5, 5), (5, 4), (4, 5), (-1, 4), (4, -1)] {
+        let wire = source_image::module(&format!(
+            "{PROBE} fn main() -> Int {{ access_samples({write_at}, {read_at}) }}"
+        ));
+        let entry = wire.find_function_by_name("main").unwrap();
+        let mut vm = Interpreter::try_new_validated(wire.clone().into()).unwrap();
+        let result = vm.execute_function(entry);
+        let out = source_image::execute_module(wire, |_| {});
+        if (write_at, read_at) == (4, 4) {
+            assert_eq!(result.unwrap().try_as_i64(), Some(73));
+            assert_eq!(out.status.code(), Some(73), "{out:?}");
+        } else {
+            let bad_index = if write_at == 4 { read_at } else { write_at };
+            assert!(
+                matches!(&result, Err(InterpreterError::IndexOutOfBounds { index, length: 5 })
+                    if *index == bad_index),
+                "write={write_at}, read={read_at}: {result:?}"
+            );
+            assert!(
+                !out.status.success()
+                    && verum_common::Text::from_utf8_lossy(&out.stderr)
+                        .contains("Array index out of bounds"),
+                "write={write_at}, read={read_at}: {out:?}"
+            );
+        }
+    }
+}
