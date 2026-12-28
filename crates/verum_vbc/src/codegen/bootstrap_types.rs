@@ -1740,6 +1740,31 @@ impl VbcCodegen {
                 None => break,
             };
         }
+        // The checker spells the anonymous unit's root `cog` when publishing
+        // closed local applications. Only an actual claim in this lexical
+        // tree can supply that identity. A named or imported cog namespace
+        // keeps authority over misses and visibility failures as well.
+        if owner.is_empty() && head == "cog"
+            && self.source_type_visibility.contains_key(tail)
+            && self.source_module_owners.namespace(head, owner, owner).is_none()
+            && !self.type_name_to_id.contains_key(name)
+            && !name.match_indices('.').any(|(end, _)|
+                self.imported_declaration_type_bindings.get_borrowed(&name[..end]).is_some())
+        {
+            let Some((mut child, _)) = tail.rsplit_once('.') else {
+                // The bare slot may have been rebound by a same-named child.
+                return self.type_name_to_id.get(&format!(".{tail}")).copied();
+            };
+            // A file with the same dotted owner is not an inline child.
+            while !child.is_empty() {
+                let parent = child.rsplit_once('.').map_or("", |(parent, _)| parent);
+                if self.lexical_type_parent(child) != Some(Some(parent)) {
+                    return None;
+                }
+                child = parent;
+            }
+            return self.canonical_source_export_type_id(tail, scope);
+        }
         // The export graph and imported descriptors already carry exact owners,
         // including inline modules and bootstrap dependencies. No namespace
         // prefix may be invented for an otherwise unbound qualified spelling.
