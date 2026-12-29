@@ -47,6 +47,13 @@ pub(super) fn closed_operands(m: &VbcModule, op: &I) -> bool {
         | I::RethrowException
         | I::Ret { .. }
         | I::RetV => true,
+        // The Views decoder checks the complete operand envelope. Neither
+        // byte operation can export an address, but a read in *any* position
+        // must still reject a builder or a live alias in the graph below.
+        I::MemExtended { sub_op, .. } => {
+            m.header.version_minor >= crate::format::BYTES_SPAN_OPS_VERSION
+                && Step::byte_span_reads(*sub_op).is_some()
+        }
         I::TextExtended { sub_op, .. } => matches!(
             super::TextSubOpcode::from_byte(*sub_op),
             Some(super::TextSubOpcode::AsBytes | super::TextSubOpcode::ByteLen)
@@ -160,7 +167,7 @@ impl AppendPlan {
                     return None;
                 }
                 let mut step = Step::decode(at, pc, &call, width, super::Vocabulary::Views)?;
-                step.reads = [None; 3]; // Receiver is freshly defined. Explicit args remain live.
+                step.reads.fill(None); // Receiver is freshly defined. Explicit args remain live.
                 sites.push((from as u32, pc as u32));
                 (step, Some(dst))
             } else {

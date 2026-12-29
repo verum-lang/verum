@@ -40,7 +40,7 @@ pub(crate) enum Vocabulary {
 pub(crate) struct Step {
     pub(crate) prefix: Prefix,
     pub(crate) pc: usize,
-    pub(crate) reads: [Maybe<Reg>; 3],
+    pub(crate) reads: [Maybe<Reg>; 6],
     pub(crate) args: Maybe<RegRange>,
     pub(crate) receiver: Maybe<Reg>,
     pub(crate) borrow: Maybe<Reg>,
@@ -53,6 +53,17 @@ pub(crate) struct Step {
 }
 
 impl Step {
+    // Shared with the descriptor analysis. No address escapes the
+    // synchronous operation. Every scalar range operand is still a read.
+    pub(crate) fn byte_span_reads(sub_op: u8) -> Maybe<u8> {
+        use crate::instruction::MemSubOpcode;
+        match MemSubOpcode::from_byte(sub_op)? {
+            MemSubOpcode::BytesFindByte => Some(4),
+            MemSubOpcode::BytesCmp => Some(6),
+            _ => None,
+        }
+    }
+
     // Only operations with known control flow and address behavior. A
     // borrow can outlive the slot's old contents across a loop back edge.
     pub(crate) fn decode(
@@ -78,7 +89,7 @@ impl Step {
                 _ => Prefix::Barrier,
             },
             pc,
-            reads: [None; 3],
+            reads: [None; 6],
             args: None,
             receiver: None,
             borrow: None,
@@ -176,6 +187,27 @@ impl Step {
             }
             I::Deref { dst, ref_reg } if vocabulary == Vocabulary::Detached => {
                 inputs(&[ref_reg]);
+                Some(dst)
+            }
+            I::MemExtended {
+                sub_op,
+                ref operands,
+            } if views => {
+                let arity = Self::byte_span_reads(sub_op)?;
+                let mut cursor = 0;
+                let mut register = || {
+                    let at = cursor;
+                    let r = decode_reg(operands, &mut cursor).ok()?;
+                    (r.0 <= Reg::MAX && cursor - at == reg_size(r)).then_some(r)
+                };
+                let dst = register()?;
+                for input in step.reads.get_mut(..usize::from(arity))? {
+                    *input = Some(register()?);
+                }
+                if cursor != operands.len() {
+                    return None;
+                }
+                step.prefix = Prefix::Observer;
                 Some(dst)
             }
             I::TextExtended {

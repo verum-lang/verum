@@ -1,7 +1,7 @@
 //! A builder cannot certify a reader by itself. Require both actual
 //! append receipts and a path on which no descriptor can escape.
 use super::*;
-use verum_vbc::instruction::RegRange;
+use verum_vbc::instruction::{MemSubOpcode, RegRange};
 use verum_vbc::interpreter::OBJECT_HEADER_SIZE;
 
 #[derive(Clone, Copy, Debug)]
@@ -10,6 +10,8 @@ enum Exit {
     Joined,
     Publish,
     ImplicitArgument,
+    ByteReads,
+    LateAlias,
 }
 
 fn fixture(verified: bool, mode: Exit) -> Interpreter {
@@ -66,7 +68,11 @@ fn fixture(verified: bool, mode: Exit) -> Interpreter {
         },
         I::JmpIf {
             cond: Reg(10),
-            offset: 3,
+            offset: if matches!(mode, Exit::ByteReads | Exit::LateAlias) {
+                4
+            } else {
+                3
+            },
         },
         I::Ref {
             dst: Reg(11),
@@ -92,6 +98,47 @@ fn fixture(verified: bool, mode: Exit) -> Interpreter {
             type_ref: bytes.clone(),
         },
     ]);
+    if matches!(mode, Exit::ByteReads | Exit::LateAlias) {
+        // Behind the Ref, this path is opaque to descriptor retirement.
+        // Append must still check the last read on that cold path. Only
+        // the length register differs between the two images.
+        let after_ref = code
+            .iter()
+            .position(|op| matches!(op, I::Ref { .. }))
+            .unwrap()
+            + 1;
+        let last = if matches!(mode, Exit::LateAlias) {
+            3
+        } else {
+            9
+        };
+        code.insert(
+            after_ref,
+            I::MemExtended {
+                sub_op: MemSubOpcode::BytesCmp as u8,
+                operands: vec![11, 5, 8, 8, 7, 9, last],
+            },
+        );
+        code.push(I::LoadI {
+            dst: Reg(11),
+            value: 0,
+        });
+        // Equal inputs yield offset zero. Find the first byte at that
+        // offset and read the element through the resulting index.
+        code.push(I::MemExtended {
+            sub_op: MemSubOpcode::BytesCmp as u8,
+            operands: vec![11, 5, 11, 8, 7, 11, 9],
+        });
+        code.push(I::MemExtended {
+            sub_op: MemSubOpcode::BytesFindByte as u8,
+            operands: vec![11, 5, 11, 8, 10],
+        });
+        code.push(I::GetE {
+            dst: Reg(10),
+            arr: Reg(5),
+            idx: Reg(11),
+        });
+    }
     if matches!(mode, Exit::ImplicitArgument) {
         // An unbound call with zero declared arguments need not select
         // a normal frame and can never license hidden register reads.
@@ -171,6 +218,8 @@ fn independent_early_returns_can_retire_both_lent_descriptors() {
         Exit::Joined,
         Exit::Publish,
         Exit::ImplicitArgument,
+        Exit::ByteReads,
+        Exit::LateAlias,
     ] {
         for verified in [false, true] {
             let mut vm = fixture(verified, mode);
@@ -189,7 +238,7 @@ fn independent_early_returns_can_retire_both_lent_descriptors() {
                 } else {
                     assert_eq!(entry.try_as_i64(), Some(i64::from(sample.as_bytes()[0])));
                 }
-                let released = verified && matches!(mode, Exit::Separate);
+                let released = verified && matches!(mode, Exit::Separate | Exit::ByteReads);
                 assert_eq!(
                     vm.state.heap.stats().total_frees - before,
                     if released { 2 } else { 0 },

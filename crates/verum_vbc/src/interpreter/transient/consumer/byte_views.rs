@@ -54,6 +54,7 @@ enum Transfer {
     Copy,
     Constant(Fact),
     Bytes,
+    ByteSpan(u8),
     Length,
     Arithmetic,
     Comparison,
@@ -99,6 +100,9 @@ impl Analysis {
                 TextSubOpcode::ByteLen => Transfer::Length,
                 _ => return None,
             },
+            I::MemExtended { sub_op, .. } => {
+                Transfer::ByteSpan(super::Step::byte_span_reads(*sub_op)?)
+            }
             I::Mov { .. } => Transfer::Copy,
             I::LoadI { .. } => Transfer::Constant(Fact::Int),
             I::LoadTrue { .. } | I::LoadFalse { .. } => Transfer::Constant(Fact::Bool),
@@ -462,6 +466,28 @@ impl ViewPlan {
                     if scanning && read(0)? == Fact::Int && read(1)? == Fact::Int =>
                 {
                     Fact::Bool
+                }
+                // Check both view origins and every range operand on every
+                // incoming edge. The interpreter still validates backing,
+                // rights, bounds and Byte representation before each read.
+                Transfer::ByteSpan(arity)
+                    if !scanning
+                        && !plan.length_only
+                        && module.header.version_minor >= crate::format::BYTES_SPAN_OPS_VERSION
+                        && matches!(read(0)?, Fact::View(_))
+                        && read(1)? == Fact::Int
+                        && read(2)? == Fact::Int
+                        && match arity {
+                            4 => read(3)? == Fact::Int,
+                            6 => {
+                                matches!(read(3)?, Fact::View(_))
+                                    && read(4)? == Fact::Int
+                                    && read(5)? == Fact::Int
+                            }
+                            _ => false,
+                        } =>
+                {
+                    Fact::Int
                 }
                 Transfer::Index if matches!(read(0)?, Fact::View(_)) && read(1)? == Fact::Int => {
                     Fact::Int

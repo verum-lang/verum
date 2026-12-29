@@ -72,3 +72,58 @@ fn a_wider_field_cannot_authorize_a_field_zero_projection() {
     module.bytecode[high] = 0x10;
     assert_eq!(projection(&module, &caller), None);
 }
+
+#[test]
+fn view_proof_decodes_all_and_only_canonical_span_operands() {
+    use super::{Step, Vocabulary};
+    use crate::instruction::MemSubOpcode::{BytesCmp, BytesFindByte};
+
+    for (op, regs) in [
+        (BytesFindByte, &[0, 1, 2, 3, 4][..]),
+        (BytesCmp, &[0, 1, 2, 3, 4, 5, 6][..]),
+    ] {
+        let decode = |bytes: &[u8], width, kind| {
+            let op = I::MemExtended {
+                sub_op: op.to_byte(),
+                operands: bytes.to_vec(),
+            };
+            Step::decode(0, 3 + bytes.len(), &op, width, kind)
+        };
+        let width = regs.len() as u16;
+        let step = decode(regs, width, Vocabulary::Views).unwrap();
+        assert_eq!(step.writes, Some(Reg(0)));
+        assert!(!step.operand(Reg(0)));
+        for src in 1..width {
+            assert!(step.operand(Reg(src)));
+        }
+        for other in [
+            Vocabulary::Ordinary,
+            Vocabulary::Detached,
+            Vocabulary::LastUse,
+            Vocabulary::Iteration,
+        ] {
+            assert!(decode(regs, width, other).is_none());
+        }
+        // In particular, the last operands exceed a three-read instruction.
+        assert!(decode(regs, width - 1, Vocabulary::Views).is_none());
+        let short = &regs[..regs.len() - 1];
+        assert!(decode(short, width, Vocabulary::Views).is_none());
+        let mut extra = regs.to_vec();
+        extra.push(0);
+        assert!(decode(&extra, width, Vocabulary::Views).is_none());
+        let mut wide = short.to_vec();
+        wide.extend([0x80, 1]);
+        assert!(decode(&wide, width, Vocabulary::Views).is_none());
+        wide[short.len()] = 0x81;
+        assert!(
+            decode(&wide, 258, Vocabulary::Views)
+                .unwrap()
+                .operand(Reg(257))
+        );
+    }
+    let unrelated = I::MemExtended {
+        sub_op: 0xff,
+        operands: vec![0, 1, 2, 3, 4],
+    };
+    assert!(Step::decode(0, 8, &unrelated, 5, Vocabulary::Views).is_none());
+}
