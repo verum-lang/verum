@@ -1,0 +1,36 @@
+// =============================================================================
+// core-tests/shell/script/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.shell.script`:
+//   * bootstrap(source) parses `// !@permission(...)` frontmatter and legacy
+//     scripts into configured ShellContext values
+//   * bootstrap_from_file(path) returns SpawnFailed on missing files
+//   * args() / args_count() / arg(n) safe read-only bounds behavior
+// =============================================================================
+
+mount core.prelude.*;
+mount core.io.path.Path;
+mount core.shell.script.{bootstrap, bootstrap_from_file, args, arg, args_count};
+
+@test
+fn test_script_bootstrap_frontmatter_and_legacy() {
+    let src = "// !@permission(run: [\"git\"], env: [\"CI\"])\n// !@permission(net: [\"api.github.com:443\"])\nfn main() {}\n".to_text();
+    let ctx = bootstrap(&src).unwrap();
+    assert(!ctx.resolve_shell().is_empty());
+    assert(!ctx.shell_command_flag().is_empty());
+
+    let legacy = "// plain verum script\nfn main() {}\n".to_text();
+    let ctx_legacy = bootstrap(&legacy).unwrap();
+    assert(!ctx_legacy.resolve_shell().is_empty());
+}
+
+@test
+fn test_script_bootstrap_from_missing_file_and_arg_bounds() {
+    let missing = Path.from_str("/nonexistent/verum_script_bootstrap_99999.vr");
+    assert(bootstrap_from_file(&missing).is_err());
+
+    let n = args_count();
+    assert_eq(n, args().len() as Int);
+    assert(arg(-1).is_none());
+    assert(arg(n + 10).is_none());
+}

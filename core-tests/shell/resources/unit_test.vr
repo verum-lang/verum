@@ -1,0 +1,50 @@
+// =============================================================================
+// core-tests/shell/resources/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.shell.resources`:
+//   * TempFile.new() creates a real temporary file and auto-unlinks on drop
+//   * TempFile.persist() keeps the path after drop (cleaned up explicitly)
+//   * FileLock exclusive acquire, try_lock_exclusive, and explicit release
+// =============================================================================
+
+mount core.prelude.*;
+mount core.io.fs.{exists, remove_file};
+mount core.shell.resources.{TempFile, FileLock, LockKind};
+
+@test
+fn test_temp_file_auto_cleanup_and_persist() {
+    let auto_path = {
+        let mut tf = TempFile.new().unwrap();
+        assert(tf.file().is_some());
+        let p = tf.path().clone();
+        assert(exists(&p.as_path()));
+        p
+    };
+    assert(!exists(&auto_path.as_path()));
+
+    let kept = {
+        let tf = TempFile.new().unwrap();
+        tf.persist()
+    };
+    assert(exists(&kept.as_path()));
+    let _ = remove_file(&kept.as_path());
+    assert(!exists(&kept.as_path()));
+}
+
+@test
+fn test_file_lock_exclusive_and_shared_lifecycle() {
+    let k = LockKind.Exclusive;
+    assert(k is LockKind.Exclusive);
+
+    let tf = TempFile.new().unwrap();
+    let p = tf.path().as_path();
+    let lock = FileLock.lock_exclusive(&p).unwrap();
+    lock.release();
+
+    let maybe_lock = FileLock.try_lock_exclusive(&p).unwrap();
+    let l = maybe_lock.unwrap();
+    l.release();
+
+    let shared = FileLock.lock_shared(&p).unwrap();
+    shared.release();
+}

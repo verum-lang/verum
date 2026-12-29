@@ -1,0 +1,129 @@
+// =============================================================================
+// core-tests/net/tls13/keyschedule/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.net.tls13.keyschedule` (RFC 8446 §7.1):
+//   * encode_hkdf_label wire layout (`uint16 len || "tls13 " + label || ctx`)
+//   * hkdf_expand_label & derive_secret across SHA-256 and SHA-384
+//   * Full EarlySecret -> HandshakeSecret -> MasterSecret -> TrafficSecret chain
+//   * TrafficSecret.derive_keys (16/32B key + 12B IV + invalid IV rejection),
+//     finished_key, and KeyUpdate next_generation rotation distinctness
+// =============================================================================
+
+mount core.prelude.*;
+mount core.net.tls13.cipher_suite.HashKind;
+mount core.net.tls13.keyschedule.hkdf_label.{encode_hkdf_label, hkdf_expand_label};
+mount core.net.tls13.keyschedule.derive_secret.{
+    derive_secret, derive_secret_with_empty_transcript,
+    LABEL_CLIENT_HS_TRAFFIC, LABEL_SERVER_HS_TRAFFIC, LABEL_DERIVED,
+};
+mount core.net.tls13.keyschedule.schedule.{
+    EarlySecret, HandshakeSecret, MasterSecret, SecretBytes,
+};
+
+@test
+fn test_encode_hkdf_label_wire_layout() {
+    // RFC 8446 §7.1: uint16(32) || u8(18) || "tls13 c hs traffic" || u8(2) || [0xAA, 0xBB]
+    let ctx: [Byte; 2] = [0xAA_u8, 0xBB_u8];
+    let encoded = encode_hkdf_label(32, &LABEL_CLIENT_HS_TRAFFIC, &ctx);
+    assert_eq(encoded.len(), 2 + 1 + 6 + 12 + 1 + 2);
+    assert_eq(encoded[0], 0x00_u8);
+    assert_eq(encoded[1], 0x20_u8);
+    assert_eq(encoded[2], 18_u8);
+    // "tls13 " prefix
+    assert_eq(encoded[3], 0x74_u8);
+    assert_eq(encoded[4], 0x6C_u8);
+    assert_eq(encoded[5], 0x73_u8);
+    assert_eq(encoded[6], 0x31_u8);
+    assert_eq(encoded[7], 0x33_u8);
+    assert_eq(encoded[8], 0x20_u8);
+    // context length + bytes
+    assert_eq(encoded[21], 2_u8);
+    assert_eq(encoded[22], 0xAA_u8);
+    assert_eq(encoded[23], 0xBB_u8);
+}
+
+fn slices_equal(a: &[Byte], b: &[Byte]) -> Bool {
+    if a.len() != b.len() { return false; }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+@test
+fn test_full_tls13_key_schedule_sha256_and_key_update() {
+    let early = EarlySecret.derive_no_psk(HashKind.Sha256).unwrap();
+    let hs_in = early.to_handshake_input().unwrap();
+    assert_eq(hs_in.len(), 32);
+
+    let dhe: [Byte; 32] = [0x42_u8; 32];
+    let hs = HandshakeSecret.derive(HashKind.Sha256, hs_in.as_slice(), &dhe).unwrap();
+
+    let th_sh: [Byte; 32] = [0x11_u8; 32];
+    let c_hs = hs.client_traffic(&th_sh).unwrap();
+    let s_hs = hs.server_traffic(&th_sh).unwrap();
+
+    // Client and server handshake traffic secrets must derive distinct finished keys
+    let c_fin = c_hs.finished_key().unwrap();
+    let s_fin = s_hs.finished_key().unwrap();
+    assert_eq(c_fin.len(), 32);
+    assert_eq(s_fin.len(), 32);
+    assert(!slices_equal(c_fin.as_slice(), s_fin.as_slice()));
+
+    // Advance to MasterSecret
+    let ms_in = hs.to_master_input().unwrap();
+    assert_eq(ms_in.len(), 32);
+    let ms = MasterSecret.derive(HashKind.Sha256, ms_in.as_slice()).unwrap();
+
+    let th_sf: [Byte; 32] = [0x22_u8; 32];
+    let th_cf: [Byte; 32] = [0x33_u8; 32];
+    let c_ap0 = ms.client_traffic(&th_sf).unwrap();
+    let s_ap0 = ms.server_traffic(&th_sf).unwrap();
+    let exp_m = ms.exporter_master(&th_sf).unwrap();
+    let res_m = ms.resumption_master(&th_cf).unwrap();
+    assert_eq(exp_m.len(), 32);
+    assert_eq(res_m.len(), 32);
+    assert(!slices_equal(exp_m.as_slice(), res_m.as_slice()));
+
+    // Derive AEAD keys & reject non-12B IV
+    let keys16 = c_ap0.derive_keys(16, 12).unwrap();
+    let _k_ref = keys16;
+    assert(c_ap0.derive_keys(16, 8).is_err());
+
+    // KeyUpdate rotates application traffic secret deterministically to a fresh secret
+    let c_ap1 = c_ap0.next_generation().unwrap();
+    let c_ap1_repeat = c_ap0.next_generation().unwrap();
+    let f0 = c_ap0.finished_key().unwrap();
+    let f1 = c_ap1.finished_key().unwrap();
+    let f1r = c_ap1_repeat.finished_key().unwrap();
+    assert(!slices_equal(f0.as_slice(), f1.as_slice()));
+    assert(slices_equal(f1.as_slice(), f1r.as_slice()));
+
+    let s_fin0 = s_ap0.finished_key().unwrap();
+    assert(!slices_equal(s_fin0.as_slice(), f0.as_slice()));
+}
+
+@test
+fn test_tls13_key_schedule_sha384_and_psk_early_secrets() {
+    let psk: [Byte; 48] = [0x5A_u8; 48];
+    let early = EarlySecret.derive_with_psk(HashKind.Sha384, &psk).unwrap();
+
+    let th_ch: [Byte; 48] = [0x77_u8; 48];
+    let e_exp = early.early_exporter_master(&th_ch).unwrap();
+    assert_eq(e_exp.len(), 48);
+
+    let c_early = early.client_early_traffic(&th_ch).unwrap();
+    let early_fin = c_early.finished_key().unwrap();
+    assert_eq(early_fin.len(), 48);
+
+    let derived = derive_secret_with_empty_transcript(HashKind.Sha384, &psk, &LABEL_DERIVED).unwrap();
+    assert_eq(derived.len(), 48);
+
+    let expanded = hkdf_expand_label(HashKind.Sha384, &psk, &LABEL_SERVER_HS_TRAFFIC, &th_ch, 32).unwrap();
+    assert_eq(expanded.len(), 32);
+
+    let direct = derive_secret(HashKind.Sha384, &psk, &LABEL_SERVER_HS_TRAFFIC, &th_ch).unwrap();
+    assert_eq(direct.len(), 48);
+}

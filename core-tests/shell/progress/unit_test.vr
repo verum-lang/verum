@@ -1,0 +1,29 @@
+// =============================================================================
+// core-tests/shell/progress/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.shell.progress`:
+//   * Progress.new, with_style across Bar / Bar2 / Counter / Percent
+//   * advance, set, done lifecycle and zero-total boundary
+// =============================================================================
+
+mount core.prelude.*;
+mount core.shell.progress.{Progress, ProgressStyle};
+
+@test
+fn test_progress_styles_and_lifecycle() {
+    let s1 = ProgressStyle.Bar;
+    let s2 = s1.clone();
+    assert(s2 is ProgressStyle.Bar);
+
+    let mut p = Progress.new("sync".to_text(), 3).with_style(ProgressStyle.Counter);
+    p.advance();
+    p.set(2);
+    p.done("".to_text());
+
+    let mut p2 = Progress.new("zero".to_text(), 0).with_style(ProgressStyle.Percent);
+    p2.done("complete".to_text());
+
+    let mut p3 = Progress.new("blocks".to_text(), 2).with_style(ProgressStyle.Bar2);
+    p3.advance();
+    p3.done("".to_text());
+}

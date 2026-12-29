@@ -1,0 +1,23 @@
+// =============================================================================
+// core-tests/shell/glob/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.shell.glob`:
+//   * glob_in rejects invalid glob syntax with ShellError.SpawnFailed
+//   * glob_in returns empty list gracefully on nonexistent base directories
+// =============================================================================
+
+mount core.prelude.*;
+mount core.io.path.PathBuf;
+mount core.shell.glob.glob_in;
+
+@test
+fn test_glob_in_invalid_pattern_and_missing_dir() {
+    let base = PathBuf.from_str(".");
+    let bad = "[unclosed".to_text();
+    assert(glob_in(&base, &bad, false).is_err());
+
+    let missing = PathBuf.from_str("/nonexistent/verum_shell_glob_test_dir_99999");
+    let pat = "*.vr".to_text();
+    let found = glob_in(&missing, &pat, false).unwrap();
+    assert_eq(found.len(), 0);
+}
