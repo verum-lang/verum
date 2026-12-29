@@ -368,7 +368,7 @@ fn volatile_block(state: &mut InterpreterState, copy: bool) -> InterpreterResult
         let backing = state.heap.backing_view(pointer);
         let bridge_room = super::cbgr::bridge_extent_room(state, start).or_else(|| {
             // The one-past address cannot begin a nonempty transfer.
-            let (&base, &len) = state.cbgr_bridge_extents.range(..=start).next_back()?;
+            let (&base, &len) = state.cbgr_bridge_extents.entries().range(..=start).next_back()?;
             (start - base == len).then_some(0)
         });
         if bridge_room.is_some_and(|room| room < bytes)

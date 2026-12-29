@@ -20,6 +20,8 @@
 //! between interpreter (Tier 0) and JIT/AOT (Tier 1-3) execution.
 
 mod ambient_roots;
+mod bridge_extents;
+pub use bridge_extents::BridgeExtents;
 #[cfg(feature = "heap_census")]
 mod cbgr_user_census;
 
@@ -942,7 +944,7 @@ pub struct InterpreterState {
     /// cannot drift.  Consumed by `handle_deref` / `handle_deref_mut` to tell
     /// an Int-tagged **bridge address** (raw packed bytes) from an Int-tagged
     /// plain integer — the two worlds a single `*const T` fronts (T0108).
-    pub cbgr_bridge_extents: std::collections::BTreeMap<usize, usize>,
+    pub cbgr_bridge_extents: BridgeExtents,
     #[cfg(feature = "heap_census")]
     pub(super) cbgr_user_traffic: cbgr_user_census::Ledger,
 
@@ -3069,7 +3071,7 @@ impl InterpreterState {
             cbgr_allocations: HashSet::new(),
             heap_cell_elements: Default::default(),
             source_heap_slots: Default::default(),
-            cbgr_bridge_extents: std::collections::BTreeMap::new(),
+            cbgr_bridge_extents: BridgeExtents::default(),
             #[cfg(feature = "heap_census")]
             cbgr_user_traffic: Default::default(),
             user_tls_slots: std::collections::HashMap::new(),

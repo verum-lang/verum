@@ -140,12 +140,12 @@ fn span(
         check_bridge_access(state, base, required)?;
         packed = !state.heap.has_projections(base) && !state.source_heap_slots.contains_key(&base);
     } else {
-        if let Some((&base, &len)) = state.cbgr_bridge_extents.range(..=address).next_back()
+        if let Some((&base, &len)) = state.cbgr_bridge_extents.entries().range(..=address).next_back()
             && address - base == len
         {
             return Err(invalid("byte span begins one past live storage"));
         }
-        if let Some((&next, _)) = state.cbgr_bridge_extents.range(address..).next() {
+        if let Some((&next, _)) = state.cbgr_bridge_extents.entries().range(address..).next() {
             let header = if cbgr_user_header_generation(state, next as i64).is_some() {
                 verum_common::layout::ALLOCATION_HEADER_SIZE as usize
             } else {

@@ -136,7 +136,7 @@ impl InterpreterState {
         let ledger = &self.cbgr_user_traffic;
         let mut t = ledger.totals;
         t.indexed_count = self.cbgr_bridge_extents.len() as u64;
-        for (&user, &size) in &self.cbgr_bridge_extents {
+        for (&user, &size) in self.cbgr_bridge_extents.entries() {
             t.indexed_bytes = t.indexed_bytes.saturating_add(size as u64);
             if size == 0
                 || ledger.sizes.get(&user) != Some(&size)

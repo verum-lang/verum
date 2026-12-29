@@ -127,6 +127,70 @@ fn invalid_lengths_bounds_addresses_and_overlaps_do_not_change_the_buffer() {
 }
 
 #[test]
+fn repeated_interior_access_rechecks_current_owner_rights() {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use verum_common::layout::{ALLOCATION_HEADER_CAPABILITIES_OFFSET, ALLOCATION_HEADER_SIZE};
+
+    let mut vm = fixture();
+    let n = Value::from_i64;
+    let allocation = run(&mut vm, "allocate", [n(8), n(8), n(0)]).unwrap();
+    let base = allocation.try_as_i64().unwrap();
+    assert!(base > 0);
+    let header = base as usize - ALLOCATION_HEADER_SIZE as usize;
+    assert!(vm.state.cbgr_allocations.contains(&header));
+    let interior = n(base + 3);
+    for _ in 0..2 {
+        run(&mut vm, "fill", [interior, n(71), n(5)]).unwrap();
+    }
+
+    // SAFETY: AllocateUser issued this live, aligned header. Only the fixture
+    // changes these rights, with no guest call or release during each swap.
+    let set_rights = |bits| unsafe {
+        let ptr = (header + ALLOCATION_HEADER_CAPABILITIES_OFFSET as usize) as *const AtomicU16;
+        (*ptr).swap(bits, Ordering::SeqCst)
+    };
+    let original = set_rights(Capabilities::READ_ONLY.0);
+    let write = run(&mut vm, "fill", [interior, n(99), n(5)]);
+    let mut before = [0u8; 5];
+    let dest = Value::from_ptr(before.as_mut_ptr());
+    let read = run(&mut vm, "copy", [dest, interior, n(5)]);
+    set_rights(original);
+    assert!(matches!(
+        write,
+        Err(InterpreterError::CapabilityDenied { .. })
+    ));
+    read.unwrap();
+    assert_eq!(before, [71; 5]);
+    run(&mut vm, "fill", [interior, n(99), n(5)]).unwrap();
+    run(&mut vm, "free", [allocation, n(0), n(0)]).unwrap();
+}
+
+#[test]
+fn inserting_a_predecessor_can_turn_a_cached_hit_into_a_one_past_miss() {
+    let mut vm = fixture();
+    let n = Value::from_i64;
+    let mut memory = [0u8; 16];
+    let base = memory.as_mut_ptr() as usize;
+    let mark = n((base + 6) as i64);
+    vm.state.cbgr_bridge_extents.insert(base, memory.len());
+    run(&mut vm, "fill", [mark, n(41), n(4)]).unwrap();
+
+    // The closer entry shadows the first, even where its payload ends.
+    vm.state.cbgr_bridge_extents.insert(base + 2, 4);
+    for _ in 0..2 {
+        assert!(matches!(
+            run(&mut vm, "fill", [mark, n(97), n(4)]),
+            Err(InterpreterError::InvalidOperand { message }) if message.contains("one past")
+        ));
+    }
+    assert_eq!(&memory[6..10], &[41; 4]);
+    vm.state.cbgr_bridge_extents.remove(&(base + 2));
+    run(&mut vm, "fill", [mark, n(97), n(4)]).unwrap();
+    assert_eq!(&memory[6..10], &[97; 4]);
+    vm.state.cbgr_bridge_extents.remove(&base);
+}
+
+#[test]
 fn interior_addresses_lose_access_when_the_bridge_is_retired() {
     let mut vm = fixture();
     let n = Value::from_i64;

@@ -2470,7 +2470,7 @@ where
     /// here and O(n) there, and the question is asked on the failure
     /// path of name resolution, where a linear scan per unresolved call
     /// is exactly the shape that turns a diagnostic into a slowdown.
-    pub fn range<T, R>(&self, range: R) -> impl Iterator<Item = (&K, &V)> + '_
+    pub fn range<T, R>(&self, range: R) -> impl DoubleEndedIterator<Item = (&K, &V)> + '_
     where
         T: Ord + ?Sized,
         K: std::borrow::Borrow<T> + Ord,

@@ -447,15 +447,10 @@ fn bridge_scalar_slot(
     addr: usize,
     op: &'static str,
 ) -> InterpreterResult<Option<*mut u64>> {
-    let Some((&user, &len)) = state.cbgr_bridge_extents.range(..=addr).next_back() else {
+    let Some((user, len)) = bridge_extent(state, addr) else {
         return Ok(None);
     };
     let offset = addr - user;
-    if offset >= len {
-        // The nearest block below `addr` ends before it: `addr` belongs to
-        // no live bridge allocation.
-        return Ok(None);
-    }
     if len - offset < BRIDGE_SLOT_BYTES {
         return Err(InterpreterError::InvalidOperand {
             message: format!(
@@ -489,12 +484,7 @@ pub(super) fn bridge_extent_room(
 /// Physical bounds only. A retired allocation remains present until guards
 /// have drained and the allocator can release it.
 pub(super) fn bridge_extent(state: &InterpreterState, addr: usize) -> Option<(usize, usize)> {
-    let (&user, &len) = state.cbgr_bridge_extents.range(..=addr).next_back()?;
-    let offset = addr.checked_sub(user)?;
-    if offset >= len {
-        return None;
-    }
-    Some((user, len))
+    state.cbgr_bridge_extents.containing(addr)
 }
 
 /// An address outside the bridge may have a managed owner. A retired
@@ -527,7 +517,7 @@ pub(super) fn bridge_projection_extent(
 /// extent" cannot say which, and on T1196 that single word carried an
 /// entire investigation in the wrong direction.
 pub(super) fn bridge_extent_miss(state: &InterpreterState, addr: usize) -> String {
-    match state.cbgr_bridge_extents.range(..=addr).next_back() {
+    match state.cbgr_bridge_extents.entries().range(..=addr).next_back() {
         None => "no registered block at or below this address".to_string(),
         Some((&user, &len)) => {
             let offset = addr.wrapping_sub(user);
