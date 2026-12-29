@@ -514,6 +514,9 @@ pub struct InterpreterState {
     /// Cached bytecode slice for the active function frame (Track D4).
     pub(super) bc_cache: ActiveBytecodeCache,
 
+    /// Cold side-slot for the 1-byte `DispatchStatus` return channel (T6604).
+    pub(super) dispatch_return: super::dispatch_table::return_channel::DispatchReturnSlot,
+
     /// Declaration-only parameter layouts for the active linked image.
     pub(super) conventions: super::dispatch_table::conventions::Conventions,
     /// Declaration-only cleanup plans. Carries no allocation authority.
@@ -3054,6 +3057,7 @@ impl InterpreterState {
             cache_image: Arc::downgrade(&module),
             module,
             bc_cache: ActiveBytecodeCache::default(),
+            dispatch_return: Default::default(),
             conventions: Default::default(),
             drop_plans: None,
             typed_call: None,
@@ -3829,6 +3833,7 @@ impl InterpreterState {
     /// address registration alone does not transfer allocator ownership.
     pub fn reset(&mut self) {
         self.bc_cache.invalidate();
+        self.dispatch_return.clear();
         self.conventions = Default::default();
         self.drop_plans = None;
         self.typed_call = None;

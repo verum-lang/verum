@@ -65,6 +65,20 @@ impl DispatchReturnSlot {
     pub fn record(&mut self, outcome: InterpreterResult<DispatchResult>) -> DispatchStatus {
         match outcome {
             Ok(DispatchResult::Continue) => DispatchStatus::Continue,
+            other => self.record_non_continue(other),
+        }
+    }
+
+    /// Cold out-of-line encoder for non-`Continue` outcomes so hot opcode
+    /// thunks only emit `mov w0, #0; ret` on the common fall-through path.
+    #[cold]
+    #[inline(never)]
+    pub fn record_non_continue(
+        &mut self,
+        outcome: InterpreterResult<DispatchResult>,
+    ) -> DispatchStatus {
+        match outcome {
+            Ok(DispatchResult::Continue) => DispatchStatus::Continue,
             Ok(DispatchResult::Return(v)) => {
                 self.pending = Some(PendingDispatchOutcome::Return(v));
                 DispatchStatus::ControlFlow
@@ -86,6 +100,12 @@ impl DispatchReturnSlot {
                 DispatchStatus::Fault
             }
         }
+    }
+
+    /// Clear any pending cold outcome (used on interpreter reset).
+    #[inline]
+    pub fn clear(&mut self) {
+        self.pending = None;
     }
 
     /// Decode a non-`Continue` status back into the exact `InterpreterResult<DispatchResult>`.

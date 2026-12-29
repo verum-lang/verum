@@ -192,361 +192,317 @@ pub enum DispatchResult {
 pub(super) mod task_turn;
 use task_turn::wait_for_task;
 
-/// Handler function type for opcode dispatch.
-///
-/// Each handler reads its operands from bytecode (via state), executes the
-/// operation, and returns a DispatchResult indicating what the loop should do.
+/// Handler function type for opcode dispatch (legacy 80B test/reference surface).
+#[cfg_attr(not(test), allow(dead_code))]
 pub type Handler = fn(&mut InterpreterState) -> InterpreterResult<DispatchResult>;
 
-// ============================================================================
-// Dispatch Table
-// ============================================================================
-
-/// Static dispatch table mapping opcode bytes to handler functions.
+/// Narrow 1-byte handler function type for hot opcode dispatch (T6604).
 ///
-/// This is a 256-entry array for O(1) lookup. Unimplemented opcodes map to
-/// `handle_not_implemented` which returns an appropriate error.
-pub static DISPATCH_TABLE: [Handler; 256] = build_dispatch_table();
+/// Avoids returning the 80-byte `Result<DispatchResult, InterpreterError>`
+/// across every indirect opcode call; rare `ControlFlow` / `Fault` payloads
+/// travel via `state.dispatch_return`.
+pub type NarrowHandler = fn(&mut InterpreterState) -> return_channel::DispatchStatus;
 
-/// Builds the dispatch table at compile time.
-///
-/// CRITICAL: Opcode mappings MUST match instruction.rs definitions exactly.
-/// See instruction.rs for the authoritative opcode layout.
-const fn build_dispatch_table() -> [Handler; 256] {
-    let mut table: [Handler; 256] = [handle_not_implemented; 256];
+/// Populate both `DISPATCH_TABLE` (legacy 80B test/reference surface) and
+/// `NARROW_DISPATCH_TABLE` (live 1B hot dispatch table) from ONE opcode roster
+/// so the two tables can never drift out of sync.
+macro_rules! define_dispatch_tables {
+    ( $( $code:literal => $handler:path ),* $(,)? ) => {
+        /// Static dispatch table mapping opcode bytes to legacy handler functions.
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub static DISPATCH_TABLE: [Handler; 256] = {
+            let mut table: [Handler; 256] = [handle_not_implemented; 256];
+            $(
+                table[$code] = $handler;
+            )*
+            table
+        };
 
-    // ========================================================================
-    // Data Movement (0x00-0x0F) - matches instruction.rs
-    // ========================================================================
-    table[0x00] = handle_mov; // Mov = 0x00
-    table[0x01] = handle_loadk; // LoadK = 0x01
-    table[0x02] = handle_loadi; // LoadI = 0x02
-    table[0x03] = handle_loadf; // LoadF = 0x03
-    table[0x04] = handle_load_true; // LoadTrue = 0x04
-    table[0x05] = handle_load_false; // LoadFalse = 0x05
-    table[0x06] = handle_load_unit; // LoadUnit = 0x06
-    table[0x07] = handle_loadt; // LoadT = 0x07
-    table[0x08] = handle_load_smalli; // LoadSmallI = 0x08
-    table[0x09] = handle_load_nil; // LoadNil = 0x09
-    table[0x0A] = handle_nop; // Nop = 0x0A
-    table[0x0B] = handle_cvt_if; // CvtIF = 0x0B
-    table[0x0C] = handle_cvt_fi; // CvtFI = 0x0C
-    table[0x0D] = handle_cvt_ic; // CvtIC = 0x0D
-    table[0x0E] = handle_cvt_ci; // CvtCI = 0x0E
-    table[0x0F] = handle_cvt_bi; // CvtBI = 0x0F
+        /// Live 1-byte return-channel dispatch table used by `dispatch_loop_table`
+        /// and `dispatch_loop_debug` (T6604).
+        pub static NARROW_DISPATCH_TABLE: [NarrowHandler; 256] = {
+            fn narrow_not_implemented(state: &mut InterpreterState) -> return_channel::DispatchStatus {
+                let outcome = handle_not_implemented(state);
+                state.dispatch_return.record_non_continue(outcome)
+            }
+            let mut table: [NarrowHandler; 256] = [narrow_not_implemented; 256];
+            $(
+                table[$code] = {
+                    fn thunk(state: &mut InterpreterState) -> return_channel::DispatchStatus {
+                        match $handler(state) {
+                            Ok(DispatchResult::Continue) => return_channel::DispatchStatus::Continue,
+                            other => state.dispatch_return.record_non_continue(other),
+                        }
+                    }
+                    thunk
+                };
+            )*
+            table
+        };
+    };
+}
 
-    // ========================================================================
-    // Integer Arithmetic (0x10-0x1F) - matches instruction.rs
-    // ========================================================================
-    table[0x10] = handle_addi; // AddI = 0x10
-    table[0x11] = handle_subi; // SubI = 0x11
-    table[0x12] = handle_muli; // MulI = 0x12
-    table[0x13] = handle_divi; // DivI = 0x13
-    table[0x14] = handle_modi; // ModI = 0x14
-    table[0x15] = handle_negi; // NegI = 0x15
-    table[0x16] = handle_absi; // AbsI = 0x16
-    table[0x17] = handle_powi; // PowI = 0x17
-    table[0x18] = handle_inc; // Inc = 0x18
-    table[0x19] = handle_dec; // Dec = 0x19
-    table[0x1A] = handle_cvt_toi; // CvtToI = 0x1A (dynamic int conversion)
-    table[0x1B] = handle_udivi; // UDivI = 0x1B (unsigned i64-as-u64 division)
-    table[0x1C] = handle_umodi; // UModI = 0x1C (unsigned i64-as-u64 modulo)
-    // 0x1D-0x1E: Reserved integer arithmetic
-    table[0x1F] = handle_extended; // Extended = 0x1F (#167 Part A)
+define_dispatch_tables! {
+    // Data Movement (0x00-0x0F)
+    0x00 => handle_mov,
+    0x01 => handle_loadk,
+    0x02 => handle_loadi,
+    0x03 => handle_loadf,
+    0x04 => handle_load_true,
+    0x05 => handle_load_false,
+    0x06 => handle_load_unit,
+    0x07 => handle_loadt,
+    0x08 => handle_load_smalli,
+    0x09 => handle_load_nil,
+    0x0A => handle_nop,
+    0x0B => handle_cvt_if,
+    0x0C => handle_cvt_fi,
+    0x0D => handle_cvt_ic,
+    0x0E => handle_cvt_ci,
+    0x0F => handle_cvt_bi,
 
-    // ========================================================================
-    // Float Arithmetic (0x20-0x2F) - matches instruction.rs
-    // ========================================================================
-    table[0x20] = handle_addf; // AddF = 0x20
-    table[0x21] = handle_subf; // SubF = 0x21
-    table[0x22] = handle_mulf; // MulF = 0x22
-    table[0x23] = handle_divf; // DivF = 0x23
-    table[0x24] = handle_modf; // ModF = 0x24
-    table[0x25] = handle_negf; // NegF = 0x25
-    table[0x26] = handle_absf; // AbsF = 0x26
-    table[0x27] = handle_powf; // PowF = 0x27
-    table[0x28] = handle_cvt_tof; // CvtToF = 0x28 (dynamic float conversion)
+    // Integer Arithmetic (0x10-0x1F)
+    0x10 => handle_addi,
+    0x11 => handle_subi,
+    0x12 => handle_muli,
+    0x13 => handle_divi,
+    0x14 => handle_modi,
+    0x15 => handle_negi,
+    0x16 => handle_absi,
+    0x17 => handle_powi,
+    0x18 => handle_inc,
+    0x19 => handle_dec,
+    0x1A => handle_cvt_toi,
+    0x1B => handle_udivi,
+    0x1C => handle_umodi,
+    0x1F => handle_extended,
 
-    // Math Extended (0x29) - Transcendental and special math functions
-    table[0x29] = handle_math_extended;
-    // SIMD Extended (0x2A) - Platform-agnostic SIMD operations
-    table[0x2A] = handle_simd_extended;
-    // Char Extended (0x2B) - Character classification and conversion
-    table[0x2B] = handle_char_extended;
-    // 0x2C-0x2F: Reserved float arithmetic
+    // Float Arithmetic + Math/SIMD/Char Extended (0x20-0x2B)
+    0x20 => handle_addf,
+    0x21 => handle_subf,
+    0x22 => handle_mulf,
+    0x23 => handle_divf,
+    0x24 => handle_modf,
+    0x25 => handle_negf,
+    0x26 => handle_absf,
+    0x27 => handle_powf,
+    0x28 => handle_cvt_tof,
+    0x29 => handle_math_extended,
+    0x2A => handle_simd_extended,
+    0x2B => handle_char_extended,
 
-    // ========================================================================
-    // Bitwise + Generic Arithmetic (0x30-0x3F) - matches instruction.rs
-    // ========================================================================
-    table[0x30] = handle_band; // Band = 0x30
-    table[0x31] = handle_bor; // Bor = 0x31
-    table[0x32] = handle_bxor; // Bxor = 0x32
-    table[0x33] = handle_bnot; // Bnot = 0x33
-    table[0x34] = handle_shl; // Shl = 0x34
-    table[0x35] = handle_shr; // Shr = 0x35 (arithmetic)
-    table[0x36] = handle_ushr; // Ushr = 0x36 (logical)
-    // 0x37: Reserved bitwise
-    table[0x38] = handle_addg; // AddG = 0x38 (generic add via Add protocol)
-    table[0x39] = handle_subg; // SubG = 0x39 (generic sub via Sub protocol)
-    table[0x3A] = handle_mulg; // MulG = 0x3A (generic mul via Mul protocol)
-    table[0x3B] = handle_divg; // DivG = 0x3B (generic div via Div protocol)
-    // 0x3C-0x3F: Reserved generic arithmetic
+    // Bitwise + Generic Arithmetic (0x30-0x3B)
+    0x30 => handle_band,
+    0x31 => handle_bor,
+    0x32 => handle_bxor,
+    0x33 => handle_bnot,
+    0x34 => handle_shl,
+    0x35 => handle_shr,
+    0x36 => handle_ushr,
+    0x38 => handle_addg,
+    0x39 => handle_subg,
+    0x3A => handle_mulg,
+    0x3B => handle_divg,
 
-    // ========================================================================
-    // Comparison (0x40-0x4F) - matches instruction.rs
-    // ========================================================================
-    table[0x40] = handle_eqi; // EqI = 0x40
-    table[0x41] = handle_nei; // NeI = 0x41
-    table[0x42] = handle_lti; // LtI = 0x42
-    table[0x43] = handle_lei; // LeI = 0x43
-    table[0x44] = handle_gti; // GtI = 0x44
-    table[0x45] = handle_gei; // GeI = 0x45
-    table[0x46] = handle_eqf; // EqF = 0x46
-    table[0x47] = handle_nef; // NeF = 0x47
-    table[0x48] = handle_ltf; // LtF = 0x48
-    table[0x49] = handle_lef; // LeF = 0x49
-    table[0x4A] = handle_gtf; // GtF = 0x4A
-    table[0x4B] = handle_gef; // GeF = 0x4B
-    table[0x4C] = handle_eqg; // EqG = 0x4C (generic equality via Eq protocol)
-    table[0x4D] = handle_cmpg; // CmpG = 0x4D (generic compare via Ord protocol)
-    table[0x4E] = handle_eqref; // EqRef = 0x4E (reference equality)
-    table[0x4F] = handle_cmp_extended; // CmpExtended = 0x4F (unsigned comparisons)
+    // Comparison (0x40-0x4F)
+    0x40 => handle_eqi,
+    0x41 => handle_nei,
+    0x42 => handle_lti,
+    0x43 => handle_lei,
+    0x44 => handle_gti,
+    0x45 => handle_gei,
+    0x46 => handle_eqf,
+    0x47 => handle_nef,
+    0x48 => handle_ltf,
+    0x49 => handle_lef,
+    0x4A => handle_gtf,
+    0x4B => handle_gef,
+    0x4C => handle_eqg,
+    0x4D => handle_cmpg,
+    0x4E => handle_eqref,
+    0x4F => handle_cmp_extended,
 
-    // ========================================================================
-    // Control Flow (0x50-0x5F) - matches instruction.rs
-    // ========================================================================
-    table[0x50] = handle_jump; // Jmp = 0x50
-    table[0x51] = handle_jump_if; // JmpIf = 0x51
-    table[0x52] = handle_jump_if_not; // JmpNot = 0x52
-    table[0x53] = handle_jump_eq; // JmpEq = 0x53 (fused compare-jump)
-    table[0x54] = handle_jump_ne; // JmpNe = 0x54
-    table[0x55] = handle_jump_lt; // JmpLt = 0x55
-    table[0x56] = handle_jump_le; // JmpLe = 0x56
-    table[0x57] = handle_jump_gt; // JmpGt = 0x57
-    table[0x58] = handle_jump_ge; // JmpGe = 0x58
-    table[0x59] = handle_return; // Ret = 0x59
-    table[0x5A] = handle_return_unit; // RetV = 0x5A
-    table[0x5B] = handle_call; // Call = 0x5B
-    table[0x5C] = handle_tail_call_op; // TailCall = 0x5C
-    table[0x5D] = handle_call_method; // CallM = 0x5D
-    table[0x5E] = handle_call_closure; // CallClosure = 0x5E
-    table[0x5F] = handle_call_indirect; // CallR = 0x5F (indirect call via register)
+    // Control Flow (0x50-0x5F)
+    0x50 => handle_jump,
+    0x51 => handle_jump_if,
+    0x52 => handle_jump_if_not,
+    0x53 => handle_jump_eq,
+    0x54 => handle_jump_ne,
+    0x55 => handle_jump_lt,
+    0x56 => handle_jump_le,
+    0x57 => handle_jump_gt,
+    0x58 => handle_jump_ge,
+    0x59 => handle_return,
+    0x5A => handle_return_unit,
+    0x5B => handle_call,
+    0x5C => handle_tail_call_op,
+    0x5D => handle_call_method,
+    0x5E => handle_call_closure,
+    0x5F => handle_call_indirect,
 
-    // ========================================================================
-    // Memory + Collections (0x60-0x6F) - matches instruction.rs
-    // ========================================================================
-    table[0x60] = handle_new; // New = 0x60
-    table[0x61] = handle_new_generic; // NewG = 0x61
-    table[0x62] = handle_get_field; // GetF = 0x62
-    table[0x63] = handle_set_field; // SetF = 0x63
-    table[0x64] = handle_get_index; // GetE = 0x64
-    table[0x65] = handle_set_index; // SetE = 0x65
-    table[0x66] = handle_array_len; // Len = 0x66
-    table[0x67] = handle_new_array; // NewArray = 0x67
-    table[0x68] = handle_new_list; // NewList = 0x68
-    table[0x69] = handle_list_push; // ListPush = 0x69
-    table[0x6A] = handle_list_pop; // ListPop = 0x6A
-    table[0x6B] = handle_new_map; // NewMap = 0x6B
-    table[0x6C] = handle_map_get; // MapGet = 0x6C
-    table[0x6D] = handle_map_set; // MapSet = 0x6D
-    table[0x6E] = handle_map_contains; // MapContains = 0x6E
-    table[0x6F] = handle_clone; // Clone = 0x6F
+    // Memory + Collections (0x60-0x6F)
+    0x60 => handle_new,
+    0x61 => handle_new_generic,
+    0x62 => handle_get_field,
+    0x63 => handle_set_field,
+    0x64 => handle_get_index,
+    0x65 => handle_set_index,
+    0x66 => handle_array_len,
+    0x67 => handle_new_array,
+    0x68 => handle_new_list,
+    0x69 => handle_list_push,
+    0x6A => handle_list_pop,
+    0x6B => handle_new_map,
+    0x6C => handle_map_get,
+    0x6D => handle_map_set,
+    0x6E => handle_map_contains,
+    0x6F => handle_clone,
 
-    // ========================================================================
-    // CBGR Instructions (0x70-0x7F) - matches instruction.rs
-    // ========================================================================
-    table[0x70] = handle_ref_create; // Ref = 0x70 (create immutable reference)
-    table[0x71] = handle_ref_mut; // RefMut = 0x71 (create mutable reference)
-    table[0x72] = handle_deref; // Deref = 0x72 (dereference)
-    table[0x73] = handle_deref_mut; // DerefMut = 0x73 (dereference mutable)
-    table[0x74] = handle_chk_ref; // ChkRef = 0x74 (CBGR validation check)
-    table[0x75] = handle_ref_checked::<false>; // RefChecked = 0x75 (create checked reference)
-    table[0x76] = handle_ref_unsafe::<false>; // RefUnsafe = 0x76 (create unsafe reference)
-    table[0x77] = handle_drop_ref; // DropRef = 0x77 (drop reference)
-    table[0x78] = handle_cbgr_extended; // CbgrExtended = 0x78 (CBGR extended ops)
-    table[0x79] = handle_text_extended; // TextExtended = 0x79 (text parsing/conversion ops)
-    // Typed reference splits (Pillar 1): same operand shape as RefMut and
-    // BOTH execute the existing RefMut path — the referent-class tag is
-    // Tier-1 lowering information only; Tier-0 CBGR semantics are unchanged
-    // by contract (zero interp risk).
-    table[0x7A] = handle_ref_mut; // RefLocal = 0x7A (typed: stack-local scalar referent)
-    table[0x7B] = handle_ref_mut; // RefObj = 0x7B (typed: heap-object referent)
-    table[0x7C] = handle_ref_checked::<true>;
-    table[0x7D] = handle_ref_unsafe::<true>;
-    // 0x7E-0x7F: Reserved CBGR
+    // CBGR + TextExtended (0x70-0x7D)
+    0x70 => handle_ref_create,
+    0x71 => handle_ref_mut,
+    0x72 => handle_deref,
+    0x73 => handle_deref_mut,
+    0x74 => handle_chk_ref,
+    0x75 => handle_ref_checked::<false>,
+    0x76 => handle_ref_unsafe::<false>,
+    0x77 => handle_drop_ref,
+    0x78 => handle_cbgr_extended,
+    0x79 => handle_text_extended,
+    0x7A => handle_ref_mut,
+    0x7B => handle_ref_mut,
+    0x7C => handle_ref_checked::<true>,
+    0x7D => handle_ref_unsafe::<true>,
 
-    // ========================================================================
-    // Generic + Variant (0x80-0x8F) - matches instruction.rs
-    // ========================================================================
-    table[0x80] = handle_call_generic; // CallG = 0x80 (generic function call)
-    table[0x81] = handle_call_virtual; // CallV = 0x81 (virtual dispatch)
-    // 0x82 is retired. The default handler reports InvalidOpcode at the call site.
-    table[0x83] = handle_size_of; // SizeOfG = 0x83 (size of generic type)
-    table[0x84] = handle_align_of; // AlignOfG = 0x84 (align of generic type)
-    table[0x85] = handle_specialize; // Instantiate = 0x85 (instantiate generic)
-    table[0x86] = handle_make_variant; // MakeVariant = 0x86 (create variant with tag)
-    table[0x87] = handle_set_variant_data; // SetVariantData = 0x87
-    table[0x88] = handle_get_variant_data; // GetVariantData = 0x88
-    table[0x89] = handle_get_tag; // GetTag = 0x89 (get variant/enum tag)
-    table[0x8A] = handle_new_closure; // NewClosure = 0x8A
-    table[0x8B] = handle_get_variant_data_ref; // GetVariantDataRef = 0x8B (ref to field)
-    table[0x8C] = handle_type_of; // TypeOf = 0x8C (runtime type tag)
-    table[0x8D] = handle_make_pi; // MakePi = 0x8D (Π-value packaging)
-    table[0x8E] = handle_make_sigma; // MakeSigma = 0x8E (Σ-pair packaging)
-    table[0x8F] = handle_make_witness; // MakeWitness = 0x8F (refined + proof hash)
+    // Generic + Variant (0x80-0x8F)
+    0x80 => handle_call_generic,
+    0x81 => handle_call_virtual,
+    0x83 => handle_size_of,
+    0x84 => handle_align_of,
+    0x85 => handle_specialize,
+    0x86 => handle_make_variant,
+    0x87 => handle_set_variant_data,
+    0x88 => handle_get_variant_data,
+    0x89 => handle_get_tag,
+    0x8A => handle_new_closure,
+    0x8B => handle_get_variant_data_ref,
+    0x8C => handle_type_of,
+    0x8D => handle_make_pi,
+    0x8E => handle_make_sigma,
+    0x8F => handle_make_witness,
 
-    // ========================================================================
-    // Pattern Matching + Logic (0x90-0x9F) - matches instruction.rs
-    // ========================================================================
-    table[0x90] = handle_match_tag; // IsVar = 0x90 (check variant)
-    table[0x91] = handle_as_var; // AsVar = 0x91 (extract variant payload)
-    table[0x92] = handle_unpack; // Unpack = 0x92 (unpack tuple)
-    table[0x93] = handle_pack; // Pack = 0x93 (pack into tuple)
-    table[0x94] = handle_switch; // Switch = 0x94 (switch/jump table)
-    table[0x95] = handle_match_guard; // MatchGuard = 0x95 (match guard check)
-    table[0x96] = handle_land; // And = 0x96 (logical AND)
-    table[0x97] = handle_lor; // Or = 0x97 (logical OR)
-    table[0x98] = handle_lxor; // Xor = 0x98 (logical XOR)
-    table[0x99] = handle_lnot;
-    table[0x9A] = handle_is_type; // IsType = 0x9A (runtime type test, T1425) // Not = 0x99 (boolean not)
-    // 0x9A-0x9F: Reserved pattern/logic
+    // Pattern Matching + Logic (0x90-0x9A)
+    0x90 => handle_match_tag,
+    0x91 => handle_as_var,
+    0x92 => handle_unpack,
+    0x93 => handle_pack,
+    0x94 => handle_switch,
+    0x95 => handle_match_guard,
+    0x96 => handle_land,
+    0x97 => handle_lor,
+    0x98 => handle_lxor,
+    0x99 => handle_lnot,
+    0x9A => handle_is_type,
 
-    // ========================================================================
-    // Async + Nursery (0xA0-0xAF) - matches instruction.rs
-    // ========================================================================
-    table[0xA0] = handle_spawn; // Spawn = 0xA0
-    table[0xA1] = handle_await; // Await = 0xA1
-    table[0xA2] = handle_generator_yield; // Yield = 0xA2
-    table[0xA3] = handle_select; // Select = 0xA3
-    table[0xA4] = handle_join; // Join = 0xA4
-    table[0xA5] = handle_future_ready; // FutureReady = 0xA5
-    table[0xA6] = handle_future_get; // FutureGet = 0xA6
-    table[0xA7] = handle_async_next; // AsyncNext = 0xA7
-    table[0xA8] = handle_nursery_init; // NurseryInit = 0xA8
-    table[0xA9] = handle_nursery_spawn; // NurserySpawn = 0xA9
-    table[0xAA] = handle_nursery_await; // NurseryAwait = 0xAA
-    table[0xAB] = handle_nursery_cancel; // NurseryCancel = 0xAB
-    table[0xAC] = handle_nursery_config; // NurseryConfig = 0xAC
-    table[0xAD] = handle_nursery_error; // NurseryError = 0xAD
-    table[0xAE] = handle_async_yield; // AsyncYield = 0xAE (T-DEFER-ASYNC-FN-SM V0)
-    // 0xAF: Reserved async
+    // Async + Nursery (0xA0-0xAE)
+    0xA0 => handle_spawn,
+    0xA1 => handle_await,
+    0xA2 => handle_generator_yield,
+    0xA3 => handle_select,
+    0xA4 => handle_join,
+    0xA5 => handle_future_ready,
+    0xA6 => handle_future_get,
+    0xA7 => handle_async_next,
+    0xA8 => handle_nursery_init,
+    0xA9 => handle_nursery_spawn,
+    0xAA => handle_nursery_await,
+    0xAB => handle_nursery_cancel,
+    0xAC => handle_nursery_config,
+    0xAD => handle_nursery_error,
+    0xAE => handle_async_yield,
 
-    // ========================================================================
-    // Context + Meta (0xB0-0xBF) - matches instruction.rs
-    // ========================================================================
-    table[0xB0] = handle_ctx_get; // CtxGet = 0xB0
-    table[0xB1] = handle_ctx_provide; // CtxProvide = 0xB1
-    table[0xB2] = handle_ctx_pop; // CtxEnd = 0xB2
-    table[0xB3] = handle_ctx_push; // PushContext = 0xB3
-    table[0xB4] = handle_ctx_pop_named; // PopContext = 0xB4
-    table[0xB5] = handle_attenuate; // Attenuate = 0xB5
-    table[0xB6] = handle_has_capability; // HasCapability = 0xB6
-    table[0xB7] = handle_require_capability; // RequireCapability = 0xB7
+    // Context + Meta + Extended (0xB0-0xBF)
+    0xB0 => handle_ctx_get,
+    0xB1 => handle_ctx_provide,
+    0xB2 => handle_ctx_pop,
+    0xB3 => handle_ctx_push,
+    0xB4 => handle_ctx_pop_named,
+    0xB5 => handle_attenuate,
+    0xB6 => handle_has_capability,
+    0xB7 => handle_require_capability,
+    0xB8 => handle_meta_eval,
+    0xB9 => handle_meta_quote,
+    0xBA => handle_meta_splice,
+    0xBB => handle_meta_reflect,
+    0xBC => handle_ffi_extended,
+    0xBD => handle_arith_extended,
+    0xBE => handle_log_extended,
+    0xBF => handle_mem_extended,
 
-    // Meta Operations (0xB8-0xBB)
-    table[0xB8] = handle_meta_eval;
-    table[0xB9] = handle_meta_quote;
-    table[0xBA] = handle_meta_splice;
-    table[0xBB] = handle_meta_reflect;
+    // Iterator + Generator + String + Set (0xC0-0xCF)
+    0xC0 => handle_iter_new,
+    0xC1 => handle_iter_next,
+    0xC2 => handle_generator_create,
+    0xC3 => handle_generator_next,
+    0xC4 => handle_generator_has_next,
+    0xC5 => handle_to_string,
+    0xC6 => handle_concat,
+    0xC7 => handle_new_set,
+    0xC8 => handle_set_insert,
+    0xC9 => handle_set_contains,
+    0xCA => handle_set_remove,
+    0xCB => handle_char_to_str,
+    0xCC => handle_new_range,
+    0xCD => handle_new_deque,
+    0xCE => handle_push,
+    0xCF => handle_pop,
 
-    // FFI Extended (0xBC)
-    table[0xBC] = handle_ffi_extended;
+    // Exception + Debug + Verify (0xD0-0xDE)
+    0xD0 => handle_throw,
+    0xD1 => handle_try_begin,
+    0xD2 => handle_try_end,
+    0xD3 => handle_get_exception,
+    0xD4 => handle_spec,
+    0xD5 => handle_guard,
+    0xD6 => handle_assert,
+    0xD7 => handle_panic,
+    0xD8 => handle_unreachable,
+    0xD9 => handle_debug_print,
+    0xDA => handle_requires,
+    0xDB => handle_ensures,
+    0xDC => handle_invariant,
+    0xDD => handle_new_channel,
+    0xDE => handle_cubical_extended,
 
-    // Arithmetic Extended (0xBD)
-    table[0xBD] = handle_arith_extended;
+    // System (V-LLSI) + Autodiff (0xE0-0xEF)
+    0xE0 => handle_syscall,
+    0xE1 => handle_mmap,
+    0xE2 => handle_munmap,
+    0xE3 => handle_atomic_load,
+    0xE4 => handle_atomic_store,
+    0xE5 => handle_atomic_cas,
+    0xE6 => handle_atomic_fence,
+    0xE7 => handle_io_submit,
+    0xE8 => handle_io_poll,
+    0xE9 => handle_tls_get,
+    0xEA => handle_tls_set,
+    0xEB => handle_grad_begin,
+    0xEC => handle_grad_end,
+    0xED => handle_grad_checkpoint,
+    0xEE => handle_grad_accumulate,
+    0xEF => handle_grad_stop,
 
-    // Log Extended (0xBE) - Structured logging operations
-    table[0xBE] = handle_log_extended;
-
-    // Memory Extended (0xBF) - Heap allocation operations
-    table[0xBF] = handle_mem_extended;
-
-    // Iterator + Generator + String + Set ops (0xC0-0xCF)
-    table[0xC0] = handle_iter_new; // IterNew = 0xC0
-    table[0xC1] = handle_iter_next; // IterNext = 0xC1
-    table[0xC2] = handle_generator_create; // GenCreate = 0xC2
-    table[0xC3] = handle_generator_next; // GenNext = 0xC3
-    table[0xC4] = handle_generator_has_next; // GenHasNext = 0xC4
-    table[0xC5] = handle_to_string; // ToString = 0xC5
-    table[0xC6] = handle_concat; // Concat = 0xC6
-    table[0xC7] = handle_new_set; // NewSet = 0xC7
-    table[0xC8] = handle_set_insert; // SetInsert = 0xC8
-    table[0xC9] = handle_set_contains; // SetContains = 0xC9
-    table[0xCA] = handle_set_remove; // SetRemove = 0xCA
-    table[0xCB] = handle_char_to_str; // CharToStr = 0xCB
-    table[0xCC] = handle_new_range; // NewRange = 0xCC
-    table[0xCD] = handle_new_deque; // NewDeque = 0xCD
-    table[0xCE] = handle_push; // Push = 0xCE
-    table[0xCF] = handle_pop; // Pop = 0xCF
-
-    // Exception + Debug + Verify (0xD0-0xDF)
-    table[0xD0] = handle_throw; // Throw = 0xD0
-    table[0xD1] = handle_try_begin; // TryBegin = 0xD1
-    table[0xD2] = handle_try_end; // TryEnd = 0xD2
-    table[0xD3] = handle_get_exception; // GetException = 0xD3
-    table[0xD4] = handle_spec; // Spec = 0xD4
-    table[0xD5] = handle_guard; // Guard = 0xD5
-    table[0xD6] = handle_assert; // Assert = 0xD6
-    table[0xD7] = handle_panic; // Panic = 0xD7
-    table[0xD8] = handle_unreachable; // Unreachable = 0xD8
-    table[0xD9] = handle_debug_print; // DebugPrint = 0xD9
-    table[0xDA] = handle_requires; // Requires = 0xDA
-    table[0xDB] = handle_ensures; // Ensures = 0xDB
-    table[0xDC] = handle_invariant; // Invariant = 0xDC
-    table[0xDD] = handle_new_channel; // NewChannel = 0xDD
-    table[0xDE] = handle_cubical_extended; // CubicalExtended = 0xDE
-    // DebugDF = 0xDF (reserved)
-
-    // ========================================================================
-    // System (V-LLSI) + Autodiff (0xE0-0xEF) - matches instruction.rs
-    // ========================================================================
-    table[0xE0] = handle_syscall; // SyscallLinux = 0xE0
-    table[0xE1] = handle_mmap; // Mmap = 0xE1
-    table[0xE2] = handle_munmap; // Munmap = 0xE2
-    table[0xE3] = handle_atomic_load; // AtomicLoad = 0xE3
-    table[0xE4] = handle_atomic_store; // AtomicStore = 0xE4
-    table[0xE5] = handle_atomic_cas; // AtomicCas = 0xE5
-    table[0xE6] = handle_atomic_fence; // AtomicFence = 0xE6
-    table[0xE7] = handle_io_submit; // IoSubmit = 0xE7
-    table[0xE8] = handle_io_poll; // IoPoll = 0xE8
-    table[0xE9] = handle_tls_get; // TlsGet = 0xE9
-    table[0xEA] = handle_tls_set; // TlsSet = 0xEA
-    table[0xEB] = handle_grad_begin; // GradBegin = 0xEB
-    table[0xEC] = handle_grad_end; // GradEnd = 0xEC
-    table[0xED] = handle_grad_checkpoint; // GradCheckpoint = 0xED
-    table[0xEE] = handle_grad_accumulate; // GradAccumulate = 0xEE
-    table[0xEF] = handle_grad_stop; // GradStop = 0xEF
-
-    // ========================================================================
-    // Family gateways (0xF0-0xF3) — T0852 opcode-map audit.  The
-    // legacy top-level Tensor* opcodes that used to sit on 0xF0-0xF7
-    // were reclaimed by Phase 4 of the sub-opcode refactor (their
-    // enum variants are gone; the old rows here were dead entries the
-    // enum could never produce).  0xF4-0xF7 stay on the unimplemented
-    // handler as the growth reserve.
-    // ========================================================================
-    table[0xF0] = handle_time_extended; // TimeExtended = 0xF0
-    table[0xF1] = handle_sys_extended; // SysExtended = 0xF1
-    table[0xF2] = handle_mach_extended; // MachExtended = 0xF2
-    table[0xF3] = handle_sync_extended; // SyncExtended = 0xF3
-
-    // GPU Operations (0xF8-0xFB)
-    table[0xF8] = handle_gpu_extended; // GpuExtended = 0xF8
-    table[0xF9] = handle_gpu_sync; // GpuSync = 0xF9
-    table[0xFA] = handle_gpu_memcpy; // GpuMemcpy = 0xFA
-    table[0xFB] = handle_gpu_alloc; // GpuAlloc = 0xFB
-
-    // Tensor Extended Opcode (0xFC)
-    table[0xFC] = handle_tensor_extended; // TensorExtended = 0xFC
-
-    // ML Extended Opcode (0xFD)
-    table[0xFD] = handle_ml_extended; // MlExtended = 0xFD
-
-    // 0xFE-0xFF: reclaimed (Phase 4) — stay on handle_not_implemented.
-    // The legacy TensorFull / TensorFromSlice rows were dead entries:
-    // their enum variants no longer exist, so nothing could emit them.
-
-    table
+    // Family gateways + GPU + Tensor + ML (0xF0-0xFD)
+    0xF0 => handle_time_extended,
+    0xF1 => handle_sys_extended,
+    0xF2 => handle_mach_extended,
+    0xF3 => handle_sync_extended,
+    0xF8 => handle_gpu_extended,
+    0xF9 => handle_gpu_sync,
+    0xFA => handle_gpu_memcpy,
+    0xFB => handle_gpu_alloc,
+    0xFC => handle_tensor_extended,
+    0xFD => handle_ml_extended,
 }
 
 // ============================================================================
@@ -1835,36 +1791,53 @@ fn dispatch_until_return_inner(
                     run_dispatch_trace_hooks(state, trace_mask, pc, opcode_byte, cached_bc);
                 }
 
-                // Dispatch via table lookup - O(1) array indexing
-                let handler = DISPATCH_TABLE[opcode_byte as usize];
-                let dispatched = if state.cbgr_diagnostics.is_none() {
-                    handler(state)
+                // Dispatch via 1-byte narrow return-channel table (T6604):
+                // avoids 80-byte `sret` copies on every hot `Continue` opcode.
+                let handler = NARROW_DISPATCH_TABLE[opcode_byte as usize];
+                let diagnostic_site = if state.cbgr_diagnostics.is_none() {
+                    None
                 } else {
-                    let diagnostic_site = state.cbgr_dispatch_site(pc as u32, opcode_byte);
-                    match handler(state) {
-                        Ok(res) => Ok(res),
-                        Err(error) => {
-                            #[cfg(feature = "dispatch_samples")]
-                            {
-                                sample.site(pc, opcode_byte);
-                                samples::fault(state, "handler");
-                            }
-                            if handle_dispatch_error(
-                                state,
-                                entry_depth,
-                                diagnostic_site,
-                                pc,
-                                opcode_byte,
-                                error,
-                            )? {
-                                #[cfg(feature = "dispatch_samples")]
-                                sample.complete(state, "table", "caught");
-                                continue 'step;
-                            }
-                            unreachable!()
-                        }
-                    }
+                    state.cbgr_dispatch_site(pc as u32, opcode_byte)
                 };
+                let status = handler(state);
+                if status == return_channel::DispatchStatus::Continue {
+                    #[cfg(feature = "dispatch_samples")]
+                    {
+                        sample.site(pc, opcode_byte);
+                        sample.finish(state, "continue");
+                    }
+                    if !(state.task_may_suspend && state.turn_yielded)
+                        && (entry_depth == 0 || state.call_stack.depth() > entry_depth)
+                    {
+                        continue 'step;
+                    }
+                    if state.task_may_suspend && state.turn_yielded {
+                        return Ok(DispatchExit::Returned(Value::unit()));
+                    }
+                    let ret_val = state.get_reg(Reg(0));
+                    return Ok(DispatchExit::Returned(ret_val));
+                }
+                let dispatched = state.dispatch_return.take(status);
+                if let Err(error) = dispatched {
+                    #[cfg(feature = "dispatch_samples")]
+                    {
+                        sample.site(pc, opcode_byte);
+                        samples::fault(state, "handler");
+                    }
+                    if handle_dispatch_error(
+                        state,
+                        entry_depth,
+                        diagnostic_site,
+                        pc,
+                        opcode_byte,
+                        error,
+                    )? {
+                        #[cfg(feature = "dispatch_samples")]
+                        sample.complete(state, "table", "caught");
+                        continue 'step;
+                    }
+                    unreachable!()
+                }
                 (pc, opcode_byte, dispatched)
             };
             #[cfg(feature = "dispatch_samples")]
@@ -2084,26 +2057,23 @@ where
                 run_dispatch_trace_hooks(state, trace_mask, pc, opcode_byte, cached_bc);
             }
 
-            let handler = DISPATCH_TABLE[opcode_byte as usize];
-            let dispatched = if state.cbgr_diagnostics.is_none() {
-                handler(state)
+            let handler = NARROW_DISPATCH_TABLE[opcode_byte as usize];
+            let diagnostic_site = if state.cbgr_diagnostics.is_none() {
+                None
             } else {
-                let diagnostic_site = state.cbgr_dispatch_site(pc as u32, opcode_byte);
-                match handler(state) {
-                    Ok(res) => Ok(res),
-                    Err(error) => {
-                        if handle_dispatch_error(state, 0, diagnostic_site, pc, opcode_byte, error)?
-                        {
-                            continue;
-                        }
-                        unreachable!()
-                    }
-                }
+                state.cbgr_dispatch_site(pc as u32, opcode_byte)
             };
-            let result = match dispatched {
+            let status = handler(state);
+            if status == return_channel::DispatchStatus::Continue {
+                if state.task_may_suspend && state.turn_yielded {
+                    return Ok(DebugRunOutcome::Terminated(Value::unit()));
+                }
+                continue;
+            }
+            let result = match state.dispatch_return.take(status) {
                 Ok(res) => res,
                 Err(error) => {
-                    if handle_dispatch_error(state, 0, None, pc, opcode_byte, error)? {
+                    if handle_dispatch_error(state, 0, diagnostic_site, pc, opcode_byte, error)? {
                         continue;
                     }
                     unreachable!()
