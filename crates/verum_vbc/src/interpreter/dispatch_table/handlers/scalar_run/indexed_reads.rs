@@ -30,7 +30,7 @@ const STEPS: usize = 32;
 const VALUES: usize = 2 * STEPS;
 const LISTS: usize = 6;
 type Id = u8;
-const _: () = assert!(VALUES <= u64::BITS as usize);
+const _: () = assert!(VALUES <= u64::BITS as usize && LISTS <= u8::BITS as usize);
 
 /// A value number consumed as an integer. Its producer must establish the
 /// representation before any use, including uses through Mov and CloneTyped.
@@ -95,6 +95,10 @@ struct Plan {
     outputs: List<(Reg, Id)>,
     // Bit i constrains the dynamic result of Read i, not its source register.
     integer_reads: u64,
+    // Rights are attached to the original operand, before equal owners
+    // share storage. Only graph blocks have a proved producer cursor.
+    store_owners: u8,
+    cursor: Maybe<Reg>,
     stores: u8,
     steps: u8,
     resume: u32,
@@ -259,6 +263,7 @@ impl Plan {
                     None => self.intern(ValueDef::Input(value))?,
                 };
                 self.intern(ValueDef::Store(owner, index, source, self.stores))?;
+                self.store_owners |= 1 << owner;
                 self.stores += 1;
                 self.steps += 1;
                 return Some(());
@@ -321,6 +326,32 @@ impl Plan {
         Some(())
     }
 
+    /// Resolve a single immutable register borrow. Never follow a reference
+    /// to this block's outputs or carry a physical slot across an edge.
+    fn frame_input<'s>(
+        &self,
+        state: &'s InterpreterState,
+        slot: usize,
+        reference: Value,
+    ) -> Maybe<(Value, DirectList<'s>, usize)> {
+        let cursor = self.cursor?;
+        if self.store_owners & (1 << slot) != 0
+            || !state.config.cbgr_enabled
+            || !state.registers.direct_access()
+            || cbgr_helpers::is_cbgr_ref_mutable(reference)
+            || cbgr_helpers::decode_cbgr_ref(reference).1 == cbgr_helpers::CBGR_NO_CHECK_GENERATION
+        {
+            return None;
+        }
+        let absolute = cbgr_helpers::live_register_slot(state, reference).ok()??;
+        if absolute >= state.reg_base() {
+            return None;
+        }
+        let owner = state.registers.get_absolute(absolute);
+        let (list, backing) = DirectList::borrow_frame_input(state, owner, state.get_reg(cursor))?;
+        Some((owner, list, backing))
+    }
+
     /// Preflight is side-effect free. Even intermediate integers must fit the
     /// immediate representation: boxing one would mutate the global box table.
     fn evaluate(
@@ -334,11 +365,26 @@ impl Plan {
         let mut lists = [const { None }; LISTS];
         let mut fields = [Value::unit(); LISTS];
         let mut sources = [0; LISTS];
-        let mut records = [0; LISTS];
+        // A slot protects its projecting record OR its borrowed backing.
+        // fields[] protects the List descriptor in both cases.
+        let mut protected = [0; LISTS];
         let mut record: Maybe<(Reg, DirectRecord<'_>)> = None;
         for (slot, &owner) in self.owners.iter().enumerate() {
             let value = match owner {
-                Owner::Register(reg) => state.get_reg(reg),
+                Owner::Register(reg) => {
+                    let value = state.get_reg(reg);
+                    if cbgr_helpers::is_cbgr_ref(&value) {
+                        // Never issue a cross-turn receipt for a register loan.
+                        // Re-read its referent even if the generation is unchanged.
+                        let (owner, list, backing) = self.frame_input(state, slot, value)?;
+                        fields[slot] = owner;
+                        lists[slot] = Some(list);
+                        sources[slot] = slot;
+                        protected[slot] = backing;
+                        continue;
+                    }
+                    value
+                }
                 Owner::Field(reg, field) => {
                     // Reuse the checked record only for the same unmodified
                     // receiver. No borrow escapes this read-only evaluation.
@@ -346,7 +392,7 @@ impl Plan {
                         record = Some((reg, owner.record(state)?));
                     }
                     let record = &record.as_ref()?.1;
-                    records[slot] = record.address();
+                    protected[slot] = record.address();
                     record.field(field as usize)?
                 }
             };
@@ -435,7 +481,7 @@ impl Plan {
                         idx.get(values),
                         values[usize::from(source)],
                         &fields[..self.owners.len()],
-                        &records[..self.owners.len()],
+                        &protected[..self.owners.len()],
                     )?;
                     Value::unit()
                 }
@@ -873,3 +919,7 @@ fn execute_slot(
 #[cfg(test)]
 #[path = "../../../../../tests/interpreter/indexed_reads.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../../../tests/interpreter/indexed_borrow.rs"]
+mod indexed_borrow;

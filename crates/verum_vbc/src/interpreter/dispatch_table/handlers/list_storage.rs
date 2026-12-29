@@ -492,6 +492,42 @@ impl<'a> DirectList<'a> {
         })
     }
 
+    /// Borrow only for this block. A register loan carries no write access.
+    /// The caller must protect both the descriptor and the backing allocation,
+    /// even if a second descriptor names the payload instead of the header.
+    pub(super) fn borrow_frame_input(
+        state: &'a InterpreterState,
+        owner: Value,
+        cursor: Value,
+    ) -> Option<(Self, usize)> {
+        let list = Self::borrow(state, owner)?;
+        let fields = owner.as_ptr::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE);
+        let descriptor = state.heap.get_object(fields)?;
+        let buffer = state.heap.get_object(list.data.as_ptr().cast())?;
+        if !cursor.is_regular_ptr()
+            || descriptor.as_ptr() == buffer.as_ptr()
+            || descriptor.size() as usize != 3 * size_of::<Value>()
+            || !matches!(buffer.type_id(), crate::TypeId::LIST | crate::TypeId::UNIT)
+        {
+            return None;
+        }
+        let cursor = cursor.as_ptr::<u8>().addr();
+        for object in [&descriptor, &buffer] {
+            let addr = object.as_ptr().addr();
+            let data = object.data_ptr().addr();
+            if !object.header().flags.is_empty()
+                || !object.has_capability(Capabilities::READ)
+                || state.heap.has_projections(addr)
+                || state.cbgr_mutable_ptrs.contains(&addr)
+                || state.cbgr_mutable_ptrs.contains(&data)
+                || cursor == addr || cursor == data
+            {
+                return None;
+            }
+        }
+        Some((list, buffer.as_ptr().addr()))
+    }
+
     #[inline]
     pub(super) fn len(&self) -> usize {
         self.len
@@ -649,7 +685,7 @@ impl DirectStores<'_> {
         index: i64,
         value: Value,
         owners: &[Value],
-        records: &[usize],
+        protected: &[usize],
     ) -> Option<()> {
         if !(value.is_inline_int() || value.is_float() || value.is_bool()) {
             return None;
@@ -657,13 +693,13 @@ impl DirectStores<'_> {
         let storage = Storage::writable(self.state, owner)?;
         let index = usize::try_from(index).ok()?;
         // A managed read can alias a write through another List descriptor.
-        // The descriptor itself, its projecting record, and a producer's
-        // cursor must remain invariant. Each backing is a complete allocation.
+        // Protect every descriptor, projecting record, immutable loan's
+        // backing and producer cursor. Each backing is a complete allocation.
         if index >= storage.len
             || self.cursor.bits() == storage.backing.bits()
             || self.cursor.bits() == owner.bits()
             || owners.iter().any(|v| v.bits() == storage.backing.bits())
-            || records.contains(&storage.backing.as_ptr::<u8>().addr())
+            || protected.contains(&storage.backing.as_ptr::<u8>().addr())
             || self.cursor_field.is_some_and(|field| {
                 field.wrapping_sub(storage.data.addr()) / size_of::<Value>() < storage.capacity
             })

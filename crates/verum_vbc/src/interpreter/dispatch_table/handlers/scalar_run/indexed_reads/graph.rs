@@ -128,7 +128,10 @@ impl Flow {
                 let index = leaders.iter().position(|&at| at == target)?;
                 (index > i).then_some(index as u8)
             };
-            let mut plan = Plan::default();
+            let mut plan = Plan {
+                cursor: Some(scope.receiver),
+                ..Plan::default()
+            };
             let mut drops = List::new();
             let mut carrier = None;
             let mut pc = entry;
