@@ -376,7 +376,18 @@ mod repeated_update {
         }
 
         #[inline]
-        pub(in super::super) fn store(&mut self, value: Value) -> bool {
+        pub(in super::super) fn store(&mut self, value: Value, due: u64) -> bool {
+            // The first materialization point is SetF. Check a crossing
+            // before this write, while Bind can still resume unchanged.
+            // The subsequent indexed region polls for its own instructions.
+            if !super::super::scalar_run::may_publish(
+                &self.state.config,
+                self.state.dispatch_deadline,
+                self.state.global_instruction_count,
+                due,
+            ) {
+                return false;
+            }
             // A scalar output or Mov can overwrite the root even with identical
             // slot generations. Fail before SetF and re-enter at the original Bind.
             let registers = &self.state.registers;
@@ -430,7 +441,6 @@ mod repeated_update {
                 && let Some((_, output)) = &mut window.projection
                 && payload.is_inline_int()
                 && state.heap.current_epoch() == self.epoch
-                && due & !POLL_MASK == state.global_instruction_count & !POLL_MASK
                 && (state.config.max_instructions == 0 || due <= state.config.max_instructions)
                 && state.heap.repeat_private_return()
             {

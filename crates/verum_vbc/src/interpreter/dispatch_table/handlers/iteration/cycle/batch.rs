@@ -244,7 +244,7 @@ pub(super) fn run(
     cost: u64,
     bind_paid: bool,
 ) -> InterpreterResult<Maybe<(usize, Opcode)>> {
-    let turns = turns as u16; // bounded by POLL_MASK
+    let turns = u16::try_from(turns).expect("bounded iteration schedule");
     let Some(batch) = Batch::link(state, edge, slot, turns, cost) else {
         return Ok(None);
     };
@@ -282,7 +282,7 @@ pub(super) fn run(
         let Some(values) = batch.advance(receiver, inputs) else {
             break;
         };
-        if !record.store(values.computed) {
+        if !record.store(values.computed, due) {
             break;
         }
         let Some(()) = record.project(

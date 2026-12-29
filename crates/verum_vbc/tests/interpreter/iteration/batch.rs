@@ -303,8 +303,8 @@ fn every_new_loan_rechecks_register_generation_and_live_address_authority() {
     assert!(s.cbgr_mutable_ptrs.remove(&address));
     let (mut loan, inputs) = RepeatedUpdate::borrow(s, fresh, [0, 1], 0).unwrap();
     assert_eq!(inputs[0].try_as_i64(), Some(2));
-    assert!(!loan.store(Value::from_f64(9.0)));
-    assert!(loan.store(Value::from_i64(11)));
+    assert!(!loan.store(Value::from_f64(9.0), 1));
+    assert!(loan.store(Value::from_i64(11), 1));
     let record = super::super::memory_collections::direct_record(s, owner).unwrap();
     assert_eq!(record.field(0).unwrap().try_as_i64(), Some(11));
 }
@@ -449,6 +449,49 @@ fn warm_bind_counts_the_paid_instruction_once_and_skips_the_first_frame() {
             assert_eq!(u64::from(warm.full_turns), turns);
             assert_eq!(warm.charged_steps, turns * ROUND - 1);
         }
+    }
+}
+
+#[test]
+fn warmed_loans_cross_only_unobserved_or_live_clock_boundaries() {
+    use std::{
+        sync::{Arc, atomic::AtomicBool},
+        time::{Duration, Instant},
+    };
+
+    for (mode, turns) in [
+        ("plain", 26),
+        ("deadline", 26),
+        ("expired", 5),
+        ("uninstalled", 5),
+        ("flag", 5),
+    ] {
+        let mut vm = fixture(98, Loop::Borrowed);
+        let s = &mut vm.state;
+        warm(s);
+        // The sixth turn starts at 252. Its cursor store crosses the
+        // first polling boundary. A refusal must leave the cursor intact.
+        s.config.max_instructions = WARM + 26 * ROUND;
+        match mode {
+            "plain" => s.config.timeout_ms = 0,
+            "flag" => {
+                s.config.timeout_ms = 0;
+                s.config.cancel_flag = Some(Arc::new(AtomicBool::new(false)));
+            }
+            "deadline" => s.dispatch_deadline = Some(Instant::now() + Duration::from_secs(60)),
+            "expired" => s.dispatch_deadline = Some(Instant::now()),
+            "uninstalled" => s.config.timeout_ms = 1000,
+            _ => unreachable!(),
+        }
+        charge_bind(s);
+        assert_eq!(s.global_instruction_count, WARM + turns * ROUND, "{mode}");
+        assert_eq!((s.call_stack.depth(), s.pc()), (1, 0));
+        let record = super::super::memory_collections::direct_record(s, s.get_reg(Reg(0))).unwrap();
+        assert_eq!(
+            record.field(0).unwrap().try_as_i64(),
+            Some(8 + 2 * turns as i64),
+            "{mode}"
+        );
     }
 }
 

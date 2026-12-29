@@ -72,7 +72,27 @@ impl Backedge {
             header: self.header,
             call: call.clone(),
         };
-        Ok(batch::run(state, &edge, slot, left / width, cost, true)?.is_some())
+        // A warmed private loop need not rebuild the whole call frame at
+        // every clock tick. Keep the first return within this poll interval.
+        // Only the uninterrupted, already admitted scalar path can continue
+        // further, with a fresh deadline check before each crossing store.
+        // A mutable cancellation flag always requires the dispatcher's poll.
+        let turns = if state.config.cancel_flag.is_none()
+            && (state.config.timeout_ms == 0 || state.dispatch_deadline.is_some())
+        {
+            const MAX_TURNS: u64 = 64;
+            let limit = match state.config.max_instructions {
+                0 => u64::MAX,
+                limit => limit,
+            };
+            let budget = limit
+                .saturating_sub(state.global_instruction_count)
+                .saturating_add(1);
+            MAX_TURNS.min(budget / width)
+        } else {
+            left / width
+        };
+        Ok(batch::run(state, &edge, slot, turns, cost, true)?.is_some())
     }
 }
 

@@ -95,7 +95,7 @@ pub(super) fn binary(op: Opcode, a: Value, b: Value) -> Maybe<Value> {
 /// stop, even when it is currently clear. A configured but unarmed timeout
 /// cannot authorize execution outside the ordinary dispatcher.
 #[inline]
-fn may_publish(
+pub(super) fn may_publish(
     config: &crate::interpreter::InterpreterConfig,
     deadline: Maybe<std::time::Instant>,
     count: u64,
