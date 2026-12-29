@@ -834,6 +834,11 @@ impl InstructionFlow {
             Map::<Reg, SelectedContainer>::new(),
             &Map::new(),
             |block, state| {
+                // Only a selected List load needs local index evidence. Advance
+                // the straight-line facts once per visited prefix, never across
+                // an incoming edge. The emitter still checks the live length.
+                let mut observed = block.start;
+                let mut local = None;
                 for pc in block {
                     let op = &body[pc];
                     if let Some([dst, src]) = crate::llvm::array_storage::text_extent_registers(op) {
@@ -879,9 +884,29 @@ impl InstructionFlow {
                                 I::Len { dst, .. } => { state.remove(dst); }
                                 // The selected packed load checks its index and
                                 // reads a scalar. Only its destination changes.
-                                // List reads and stores may run ownership code.
                                 I::GetE { dst, idx, .. } if packed && scalar(state.get(idx)) => {
                                     state.remove(dst);
+                                }
+                                // indexed_storage_access lowers this to a checked
+                                // word load, with no ownership operation. Preserve
+                                // the selected header only for a known integer
+                                // index and a destination distinct from its aliases.
+                                I::GetE { dst, idx, .. }
+                                    if matches!(state.get(arr),
+                                        Some(SelectedContainer::Array(ArrayResultFact::List)))
+                                        && scalar(state.get(idx))
+                                        && scalar(state.get(dst)) =>
+                                {
+                                    let facts = local.get_or_insert_with(ArrayResultFacts::default);
+                                    for previous in &body[observed..pc] {
+                                        facts.observe(previous);
+                                    }
+                                    observed = pc;
+                                    if matches!(facts.get(*idx), Some(ArrayResultFact::Integer(_))) {
+                                        state.remove(dst);
+                                    } else {
+                                        state.clear();
+                                    }
                                 }
                                 _ => state.clear(),
                             }

@@ -487,6 +487,76 @@ fn native_list_indexing_stops_at_length_even_with_spare_capacity() {
     }
 }
 
+#[test]
+#[cfg(target_os = "macos")]
+fn a_selected_list_survives_short_circuit_reads_with_live_length_checks() {
+    use verum_llvm::values::AnyValue;
+    use verum_vbc::interpreter::{Interpreter, InterpreterError};
+
+    for index in [2, 3, -1] {
+        let wire = source_image::module(&format!(
+            r#"
+            fn make_group(seed: Int) -> [Int; 3] {{
+                [seed, seed + 1, seed + 2]
+            }}
+            fn has_sample(seed: Int, wanted: Int, last: Int) -> Bool {{
+                let samples = make_group(seed);
+                (wanted == samples[0]) || (wanted == samples[1]) || (wanted == samples[last])
+            }}
+            fn main() -> Int {{
+                assert(has_sample(6, 6, 3));
+                assert(has_sample(6, 7, 3));
+                assert(!has_sample(6, 9, 2));
+                assert(has_sample(6, 8, {index}));
+                73
+            }}
+            "#
+        ));
+        let selected = source_image::specialize(wire.clone());
+        let producer = selected.find_function_by_name("make_group").unwrap();
+        let ops = selected
+            .get_function(producer)
+            .unwrap()
+            .instructions
+            .as_deref()
+            .unwrap();
+        assert_eq!(
+            verum_vbc::array_storage::straight_line_array_return(ops),
+            Some(verum_vbc::array_storage::ArrayResultFact::List)
+        );
+        let entry = wire.find_function_by_name("main").unwrap();
+        let mut vm = Interpreter::try_new_validated(wire.clone().into()).unwrap();
+        let result = vm.execute_function(entry);
+        let out = source_image::execute_module(wire, |native| {
+            let ir = native
+                .get_function("has_sample")
+                .unwrap()
+                .print_to_string()
+                .to_string();
+            let guards = ir.lines().filter(|line| {
+                line.contains("array_storage_in_bounds") && line.contains("icmp ult i64")
+            });
+            assert_eq!(guards.count(), 3, "{ir}");
+        });
+        if index == 2 {
+            assert_eq!(result.unwrap().try_as_i64(), Some(73));
+            assert_eq!(out.status.code(), Some(73), "{out:?}");
+        } else {
+            assert!(
+                matches!(&result, Err(InterpreterError::IndexOutOfBounds { index: actual, length: 3 })
+                    if *actual == index),
+                "{result:?}"
+            );
+            assert!(!out.status.success());
+            assert!(
+                verum_common::Text::from_utf8_lossy(&out.stderr)
+                    .contains("Array index out of bounds"),
+                "{out:?}"
+            );
+        }
+    }
+}
+
 // The VBC producer selects a repeated List only without an explicit packed
 // annotation. Use a word from that array as the reader's dynamic index.
 fn word_loan_image(index: i64) -> VbcModule {

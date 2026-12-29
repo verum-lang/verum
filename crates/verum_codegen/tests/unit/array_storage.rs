@@ -2311,6 +2311,65 @@ fn selected_byte_initializer_survives_only_local_bounds_setup() {
 }
 
 #[test]
+fn selected_list_reads_preserve_only_an_unchanged_owner_and_known_index() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::instruction::{Instruction as I, RegRange};
+
+    let module = VbcModule::new("selected_reads".into());
+    let inspect = |body: &[I]| {
+        let flow = InstructionFlow::build(&module, body).unwrap();
+        flow.selected_container_inputs(body, |id, count| {
+            (id == 7 && count == 1).then_some(SelectedContainer::Array(ArrayResultFact::List))
+        })
+        .unwrap()
+        .inputs
+    };
+    let read = I::GetE { dst: Reg(7), arr: Reg(3), idx: Reg(6) };
+    let body = [
+        I::Call { dst: Reg(2), func_id: 7, args: RegRange::new(Reg(0), 1) },
+        I::Mov { dst: Reg(3), src: Reg(2) },
+        I::LoadI { dst: Reg(6), value: 0 },
+        read.clone(),
+        I::JmpIf { cond: Reg(1), offset: 2 },
+        I::Nop,
+        I::LoadSmallI { dst: Reg(6), value: 1 },
+        I::Mov { dst: Reg(8), src: Reg(6) },
+        I::GetE { dst: Reg(7), arr: Reg(3), idx: Reg(8) },
+        I::JmpIf { cond: Reg(1), offset: 3 },
+        I::LoadI { dst: Reg(6), value: 2 },
+        read,
+        I::RetV,
+    ];
+    let inputs = inspect(&body).expect("three reads after one selected call");
+    for pc in [3, 8, 11] {
+        assert_eq!(inputs.get(&pc), Some(&(Reg(3), Some(ArrayResultFact::List))));
+    }
+    for (pc, op) in [
+        // Overwrite the original owner or a second name for it.
+        (3, I::GetE { dst: Reg(3), arr: Reg(3), idx: Reg(6) }),
+        (3, I::GetE { dst: Reg(2), arr: Reg(3), idx: Reg(6) }),
+        // The index has no local producer, or the producer was overwritten.
+        (2, I::Nop),
+        (7, I::LoadUnit { dst: Reg(8) }),
+        // Only one arm loses the proof. The join must reject it anyway.
+        (5, I::Mov { dst: Reg(3), src: Reg(4) }),
+        (5, I::RefMut { dst: Reg(4), src: Reg(2) }),
+        (5, I::SetE { arr: Reg(3), idx: Reg(6), value: Reg(7) }),
+        (5, I::Call { dst: Reg(4), func_id: 8, args: RegRange::new(Reg(3), 1) }),
+    ] {
+        let mut changed = body.clone();
+        changed[pc] = op;
+        assert!(inspect(&changed).is_none(), "{changed:?}");
+    }
+    let mut loop_body = verum_common::List::from_iter(body[..6].iter().cloned());
+    loop_body.push(I::JmpIf { cond: Reg(1), offset: -4 });
+    loop_body.push(I::RetV);
+    assert!(inspect(&loop_body).is_some());
+    loop_body[5] = I::Mov { dst: Reg(3), src: Reg(4) };
+    assert!(inspect(&loop_body).is_none());
+}
+
+#[test]
 fn packed_scalar_reads_preserve_the_selected_layout_across_backedges() {
     use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
     use verum_vbc::instruction::{BitwiseOp, Instruction as I, RegRange};
