@@ -133,7 +133,7 @@ impl<'a> Edges<'a> {
 /// leak stale register provenance across register reuse (T5640).
 fn overwrites_register(op: &Instruction, target: verum_vbc::Reg) -> bool {
     use crate::llvm::array_storage::operands::{Assignment, Operands};
-    use verum_vbc::Instruction as I;
+    use verum_vbc::instruction::{ArithCategory, ArithSubOpcode, Instruction as I};
 
     match op {
         I::Mov { dst, .. }
@@ -367,6 +367,16 @@ fn overwrites_register(op: &Instruction, target: verum_vbc::Reg) -> bool {
                 return verum_vbc::encoding::decode_reg(operands, &mut 0).ok() == Some(target);
             }
             op.intrinsic_result_type().is_some_and(|(dst, _)| dst == target)
+        }
+        // Conversions can replace an address or variant without declaring
+        // a result type. A malformed payload never certifies a kill, even
+        // when a result type can be inferred from the sub-opcode alone.
+        I::ArithExtended { sub_op, operands }
+            if let Some(kind) = ArithSubOpcode::from_byte(*sub_op)
+                && kind.meta().category == ArithCategory::TypeConversions =>
+        {
+            Operands::arithmetic_conversion(kind, operands)
+                .is_some_and(|(dst, _)| dst == target)
         }
         I::MemExtended { .. }
         | I::TextExtended { .. }

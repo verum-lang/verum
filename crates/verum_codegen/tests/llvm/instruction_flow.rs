@@ -1,7 +1,10 @@
 //! Control-flow admission remains structural even for unreachable instructions.
 use super::InstructionFlow;
 use verum_common::List;
-use verum_vbc::{Instruction as I, Reg, VbcModule, instruction::CompareOp};
+use verum_vbc::{
+    Instruction as I, Reg, VbcModule,
+    instruction::{ArithSubOpcode as Arithmetic, CompareOp},
+};
 
 fn flow(instructions: &[I]) -> crate::llvm::Result<InstructionFlow> {
     InstructionFlow::build(&VbcModule::new("flow".into()), instructions)
@@ -220,6 +223,156 @@ fn field_borrow_survives_only_along_paths_that_keep_its_register_or_a_copy() {
             !super::field_borrow_needs_address(&try_acquire_shape, 0, Reg(7)).unwrap(),
             "reused RefField register overwritten by Sub/LoadFalse must not demand slot address"
         );
+    }
+}
+
+const EXTENDED_CONVERSIONS: [(Arithmetic, &[u8]); 9] = [
+    (Arithmetic::SextI, &[8, 64]),
+    (Arithmetic::ZextI, &[16, 32]),
+    (Arithmetic::FptruncF, &[]),
+    (Arithmetic::FpextF, &[]),
+    (Arithmetic::IntTrunc, &[8]),
+    (Arithmetic::F32ToBits, &[]),
+    (Arithmetic::F32FromBits, &[]),
+    (Arithmetic::F64ToBits, &[]),
+    (Arithmetic::F64FromBits, &[]),
+];
+
+fn conversion(kind: Arithmetic, dst: Reg, src: Reg, tail: &[u8]) -> I {
+    let mut operands = List::new().into();
+    verum_vbc::encoding::encode_reg(dst, &mut operands);
+    verum_vbc::encoding::encode_reg(src, &mut operands);
+    operands.extend_from_slice(tail);
+    I::ArithExtended { sub_op: kind.to_byte(), operands }
+}
+
+#[test]
+fn extended_conversion_roles_are_exact_for_every_opcode() {
+    use crate::llvm::array_storage::operands::{Assignment, Operands};
+    use verum_common::Set;
+    use verum_vbc::instruction::ArithCategory;
+
+    let declared = (0..=u8::MAX)
+        .filter_map(Arithmetic::from_byte)
+        .filter(|op| op.meta().category == ArithCategory::TypeConversions);
+    for kind in declared {
+        assert!(EXTENDED_CONVERSIONS.iter().any(|(op, _)| *op == kind), "{kind:?}");
+    }
+    for (kind, tail) in EXTENDED_CONVERSIONS {
+        assert_eq!(kind.meta().category, ArithCategory::TypeConversions);
+        for (dst, src) in [(4, 1), (127, 128), (128, 127), (270, 257), (270, 270), (Reg::MAX, 0)] {
+            let (dst, src) = (Reg(dst), Reg(src));
+            let op = conversion(kind, dst, src, tail);
+            let roles = Operands::for_returned_projection(&op).unwrap();
+            assert!(matches!(roles.assignment, Assignment::Overwrite(r) if r == dst), "{op:?}");
+            assert_eq!(roles.escapes.as_slice(), &[src], "{op:?}");
+            assert!(!roles.preserves_slice_parameters(&Set::from_iter([src])), "{op:?}");
+            assert!(!roles.preserves_slice_parameters(&Set::from_iter([dst])), "{op:?}");
+            assert!(roles.preserves_slice_parameters(&Set::from_iter([Reg(2)])), "{op:?}");
+            assert!(super::overwrites_register(&op, dst), "{op:?}");
+            assert_eq!(super::overwrites_register(&op, src), src == dst, "{op:?}");
+            assert!(!super::overwrites_register(&op, Reg(2)), "{op:?}");
+            assert_eq!(
+                Operands::float_truncation(&op),
+                (kind == Arithmetic::FptruncF).then_some((dst, src))
+            );
+        }
+    }
+    // A matching byte count is insufficient to classify an unrelated unary op.
+    let other = conversion(Arithmetic::CheckedNeg, Reg(4), Reg(1), &[]);
+    assert!(Operands::scalar_conversion(&other).is_none());
+}
+
+#[test]
+fn extended_conversion_rejects_malformed_registers_and_widths() {
+    use crate::llvm::array_storage::operands::Operands;
+
+    let reject = |op: I| {
+        assert!(Operands::for_returned_projection(&op).is_none(), "{op:?}");
+        assert!(!super::overwrites_register(&op, Reg(4)), "{op:?}");
+        let body = [op, I::Ret { value: Reg(4) }];
+        assert!(super::register_reaches_return(&body, 0, Reg(4)).unwrap(), "{body:?}");
+    };
+    for (kind, tail) in EXTENDED_CONVERSIONS {
+        for raw in [vec![], vec![0x81], vec![4], vec![4, 0x81]] {
+            reject(I::ArithExtended { sub_op: kind.to_byte(), operands: raw });
+        }
+        // Nonminimal and out-of-range encodings of each operand.
+        for mut raw in [
+            vec![0x80, 4, 1], vec![4, 0x80, 1], vec![0xc0, 0, 1], vec![4, 0xc0, 0],
+        ] {
+            raw.extend_from_slice(tail);
+            reject(I::ArithExtended { sub_op: kind.to_byte(), operands: raw });
+        }
+        let mut trailing = conversion(kind, Reg(4), Reg(257), tail);
+        if let I::ArithExtended { operands, .. } = &mut trailing {
+            operands.push(0);
+        }
+        reject(trailing);
+    }
+    for kind in [Arithmetic::SextI, Arithmetic::ZextI] {
+        for tail in [&[][..], &[16], &[0, 64], &[7, 64], &[8, 0], &[16, 128], &[64, 16]] {
+            reject(conversion(kind, Reg(4), Reg(1), tail));
+        }
+        for width in [8, 16, 32, 64] {
+            let op = conversion(kind, Reg(4), Reg(1), &[width, width]);
+            assert!(super::overwrites_register(&op, Reg(4)), "{op:?}");
+        }
+    }
+    for tail in [&[][..], &[0], &[65], &[255]] {
+        reject(conversion(Arithmetic::IntTrunc, Reg(4), Reg(1), tail));
+    }
+    for width in [1, 64] {
+        let op = conversion(Arithmetic::IntTrunc, Reg(4), Reg(1), &[width]);
+        assert!(super::overwrites_register(&op, Reg(4)), "{op:?}");
+    }
+}
+
+#[test]
+fn extended_conversion_kills_only_the_replaced_borrow_on_each_path() {
+    use super::{SlotAddressFate, caller_slot_address_fate, field_borrow_needs_address};
+    use verum_vbc::instruction::{CbgrSubOpcode, RegRange};
+
+    let field = I::CbgrExtended {
+        sub_op: CbgrSubOpcode::RefField.to_byte(),
+        operands: vec![4, 0, 0],
+    };
+    let call = I::Call { dst: Reg(4), func_id: 0, args: RegRange::new(Reg(0), 0) };
+    let branch = I::JmpIf { cond: Reg(2), offset: 2 };
+    let ret = I::Ret { value: Reg(4) };
+    for (kind, tail) in EXTENDED_CONVERSIONS {
+        let write = |dst| conversion(kind, Reg(dst), Reg(1), tail);
+        let fate = |op| caller_slot_address_fate(&[call.clone(), op, ret.clone()], 0, Reg(4));
+        assert_eq!(fate(write(4)), SlotAddressFate::Dropped, "{kind:?}");
+        assert_eq!(fate(write(3)), SlotAddressFate::Returned, "{kind:?}");
+        let direct = [field.clone(), write(4), ret.clone()];
+        assert!(!field_borrow_needs_address(&direct, 0, Reg(4)).unwrap(), "{kind:?}");
+
+        // The variant register is reusable as a scalar. No caller should
+        // receive an address solely because the same register reaches Ret.
+        let escapes = |suffix: &[I]| {
+            let mut body = List::from_iter([
+                field.clone(),
+                I::MakeVariant { dst: Reg(6), tag: 0, field_count: 1 },
+                I::SetVariantData { variant: Reg(6), field: 0, value: Reg(4) },
+            ]);
+            body.extend_from_slice(suffix);
+            field_borrow_needs_address(&body, 0, Reg(4)).unwrap()
+        };
+        let returned = I::Ret { value: Reg(6) };
+        assert!(!escapes(&[write(6), returned.clone()]), "{kind:?}");
+        assert!(escapes(&[write(3), returned.clone()]), "{kind:?}");
+        assert!(escapes(&[branch.clone(), write(6), returned.clone()]), "{kind:?}");
+        assert!(!escapes(&[
+            write(6), I::JmpIf { cond: Reg(2), offset: -1 }, returned.clone(),
+        ]), "{kind:?}");
+        assert!(!escapes(&[
+            I::JmpIf { cond: Reg(2), offset: 3 }, write(6), I::Jmp { offset: 2 },
+            write(6), returned,
+        ]), "{kind:?}");
+        assert!(escapes(&[
+            I::Mov { dst: Reg(5), src: Reg(6) }, write(6), I::Ret { value: Reg(5) },
+        ]), "{kind:?}");
     }
 }
 

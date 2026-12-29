@@ -2,7 +2,10 @@
 use smallvec::{SmallVec, smallvec};
 use verum_common::{Maybe, Set};
 use verum_vbc::{
-    encoding::{PackedArrayLayout, SliceProjectionLayout, decode_reg},
+    encoding::{
+        PackedArrayLayout, SliceProjectionLayout, decode_conversion_registers,
+        decode_integer_extension, decode_reg,
+    },
     instruction::{ArithSubOpcode, CbgrSubOpcode, Instruction as I, MemSubOpcode, Reg, RegRange},
 };
 
@@ -39,6 +42,34 @@ impl Operands {
             | I::CvtBI { dst, src }
             | I::CvtToF { dst, src }
             | I::CvtToI { dst, src } => Some((dst, src)),
+            I::ArithExtended { sub_op, ref operands } => {
+                Self::arithmetic_conversion(ArithSubOpcode::from_byte(sub_op)?, operands)
+            }
+            _ => None,
+        }
+    }
+
+    /// A register prefix alone cannot prove a write. Check the entire
+    /// conversion before killing an alias, including its width immediates.
+    pub(in crate::llvm) fn arithmetic_conversion(
+        kind: ArithSubOpcode,
+        operands: &[u8],
+    ) -> Maybe<(Reg, Reg)> {
+        use ArithSubOpcode as A;
+        match kind {
+            A::SextI | A::ZextI => {
+                let (dst, src, _, _) = decode_integer_extension(operands).ok()?;
+                Some((dst, src))
+            }
+            A::IntTrunc => {
+                let (dst, src, tail) = decode_conversion_registers(operands).ok()?;
+                matches!(tail, [1..=64]).then_some((dst, src))
+            }
+            A::FptruncF | A::FpextF | A::F32ToBits | A::F32FromBits | A::F64ToBits
+            | A::F64FromBits => {
+                let (dst, src, tail) = decode_conversion_registers(operands).ok()?;
+                tail.is_empty().then_some((dst, src))
+            }
             _ => None,
         }
     }
@@ -48,10 +79,7 @@ impl Operands {
         if *sub_op != ArithSubOpcode::FptruncF.to_byte() {
             return None;
         }
-        let mut cursor = 0;
-        let dst = decode_reg(operands, &mut cursor).ok()?;
-        let src = decode_reg(operands, &mut cursor).ok()?;
-        (cursor == operands.len()).then_some((dst, src))
+        Self::arithmetic_conversion(ArithSubOpcode::FptruncF, operands)
     }
 
     pub(in crate::llvm) fn preserves_slice_parameters(&self, inputs: &Set<Reg>) -> bool {
@@ -354,25 +382,6 @@ impl Operands {
                     }
                     _ => return Option::None,
                 }
-            }
-            I::ArithExtended { .. } if let Some((dst, src)) = Self::float_truncation(op) => {
-                escapes.push(src);
-                Overwrite(dst)
-            }
-            I::ArithExtended { sub_op, operands }
-                if matches!(
-                    ArithSubOpcode::from_byte(*sub_op),
-                    Some(ArithSubOpcode::SextI | ArithSubOpcode::ZextI)
-                ) =>
-            {
-                let mut cursor = 0;
-                let dst = decode_reg(operands, &mut cursor).ok()?;
-                let src = decode_reg(operands, &mut cursor).ok()?;
-                if cursor + 2 != operands.len() {
-                    return Option::None;
-                }
-                escapes.push(src);
-                Overwrite(dst)
             }
             I::CbgrExtended { sub_op, operands } => {
                 let mut cursor = 0;
