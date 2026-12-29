@@ -35,6 +35,42 @@ fn erasing_text_requires_exclusive_access_and_returns_its_receipt_status() {
 }
 
 #[test]
+fn reserved_text_append_requires_two_borrows_and_a_synchronous_unit_result() {
+    let accepted = errors(r#"
+        @intrinsic("text_append_reserved") fn join_bytes(target: &mut Text, source: &Text);
+        fn add(target: &mut Text, source: &Text) {
+            @intrinsic("text_append_reserved", target, source);
+            join_bytes(target, source);
+        }
+    "#);
+    assert!(accepted.is_empty(), "{accepted:?}");
+    for signature in [
+        "fn wrong(target: &Text, source: &Text)",
+        "fn wrong(target: &mut Text, source: &mut Text)",
+        "fn wrong(target: &mut Text, source: &Int)",
+        "fn wrong(target: &mut Text, source: &Text) -> Bool",
+        "async fn wrong(target: &mut Text, source: &Text)",
+        "fn wrong(target: &mut Text)",
+    ] {
+        let source = format!(r#"@intrinsic("text_append_reserved") {signature};"#);
+        assert!(!errors(&source).is_empty(), "{source}");
+    }
+    for arguments in ["target", "source, target", "target, number", "target, source, source"] {
+        let source = format!(r#"
+            fn wrong(target: &mut Text, source: &Text, number: &Int) {{
+                @intrinsic("text_append_reserved", {arguments});
+            }}
+        "#);
+        assert!(!errors(&source).is_empty(), "{source}");
+    }
+    let rejected = errors(r#"
+        @intrinsic("text_append_reserved") pure fn renamed(target: &mut Text, source: &Text);
+        pure fn add(target: &mut Text, source: &Text) { renamed(target, source); }
+    "#);
+    assert!(rejected.iter().any(|message| message.contains("ImpurePureFunction")), "{rejected:?}");
+}
+
+#[test]
 fn recording_checks_the_operand_and_exposes_only_its_declared_result() {
     let accepted = errors(r#"
         fn record<T>(value: T) -> Int {

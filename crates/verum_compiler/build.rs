@@ -2011,7 +2011,8 @@ pub(crate) const PRECOMPILE_SCHEMA_VERSION: &str =
     // An archive of earlier members cannot be reused, even on bake failure.
     // v122: VBC 2.157 stores bounded binary implementation declarations.
     // v123: the standard hasher now emits ArithExtended.FxHashBytes.
-    "v123-borrowed-byte-fold-vbc2.158-vrmeta2-v51";
+    // v124: Text.push_str uses TextExtended.AppendReserved in VBC 2.159.
+    "v124-reserved-text-append-vbc2.159-vrmeta2-v51";
 
 /// T3: blake3 hash of every `core/**/*.vr` file's content, sorted
 /// by relative path, mixed with [`PRECOMPILE_SCHEMA_VERSION`].

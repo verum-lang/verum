@@ -1456,6 +1456,21 @@ impl<'a> Validator<'a> {
                 }
             }
             Instruction::TextExtended { sub_op, operands }
+                if *sub_op == crate::instruction::TextSubOpcode::AppendReserved.to_byte() =>
+            {
+                if self.module.header.version_minor < crate::format::TEXT_APPEND_RESERVED_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "reserved Text append requires VBC 2.159".into(),
+                    });
+                }
+                match crate::encoding::decode_text_append(operands) {
+                    Ok(registers) => {
+                        for register in registers { self.check_reg(register, max_reg, &func_name); }
+                    }
+                    Err(error) => self.errors.push(error),
+                }
+            }
+            Instruction::TextExtended { sub_op, operands }
                 if *sub_op == crate::instruction::TextSubOpcode::TryZeroOwned.to_byte() =>
             {
                 if self.module.header.version_minor < crate::format::TEXT_ERASURE_VERSION {

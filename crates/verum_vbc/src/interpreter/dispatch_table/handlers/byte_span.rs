@@ -57,12 +57,28 @@ impl Span {
     }
 }
 
-fn require(actual: u16, required: u16) -> InterpreterResult<()> {
+pub(super) fn require(actual: u16, required: u16) -> InterpreterResult<()> {
     if actual & required != required {
         return Err(InterpreterError::CapabilityDenied {
             required: required.into(),
             actual: actual.into(),
         });
+    }
+    Ok(())
+}
+
+/// A descriptor's byte bounds do not imply permission to access the
+/// allocation. Check the current CBGR owner, including for interior bytes.
+pub(super) fn check_bridge_access(
+    state: &InterpreterState,
+    base: usize,
+    required: u16,
+) -> InterpreterResult<()> {
+    if let Some((generation, epoch)) = cbgr_user_header_generation(state, base as i64) {
+        let owner = ThinRef::new(base as *mut u8, generation, epoch, Capabilities::FULL);
+        let access = cbgr_helpers::bridge_reference_capabilities(state, owner)?;
+        require(access.0, required)?;
+        cbgr::validate_reference(state, Value::from_ptr(owner.ptr))?;
     }
     Ok(())
 }
@@ -121,14 +137,7 @@ fn span(
     }
     if let Some((base, len)) = cbgr::bridge_extent(state, address) {
         extent(len - (address - base), count)?;
-        if let Some((generation, epoch)) = cbgr_user_header_generation(state, base as i64) {
-            // Interior raw addresses inherit the current owner's rights.
-            // Thin references additionally passed their own snapshot check.
-            let owner = ThinRef::new(base as *mut u8, generation, epoch, Capabilities::FULL);
-            let access = cbgr_helpers::bridge_reference_capabilities(state, owner)?;
-            require(access.0, required)?;
-            cbgr::validate_reference(state, Value::from_ptr(owner.ptr))?;
-        }
+        check_bridge_access(state, base, required)?;
         packed = !state.heap.has_projections(base) && !state.source_heap_slots.contains_key(&base);
     } else {
         if let Some((&base, &len)) = state.cbgr_bridge_extents.range(..=address).next_back()

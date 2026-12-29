@@ -121,14 +121,7 @@ pub(super) fn intrinsic_unit_result(declaration: &FunctionDecl) -> Option<Type> 
     }
     let name = crate::core_pipeline::extract_intrinsic_name(declaration)?;
     let operation = lookup_intrinsic(&name)?.intrinsic;
-    use verum_vbc::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
-    // Both tiers complete these storage operations without a result value.
-    // A zero result-register count alone also describes diverging operations.
-    (matches!(operation.strategy,
-        CodegenStrategy::OpcodeWithSize(verum_vbc::instruction::Opcode::AtomicStore, 1 | 2 | 4 | 8)
-        | CodegenStrategy::InlineSequence(
-            InlineSequenceId::CbgrDeallocUser | InlineSequenceId::CbgrInvalidateUser
-        ))
+    (operation.implicit_storage_unit()
         && usize::from(operation.param_count) == declaration.params.len()
         && !has_implicit_call_computation(declaration))
         .then_some(Type::Unit)

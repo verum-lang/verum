@@ -9882,10 +9882,13 @@ pub enum TextSubOpcode {
     /// Volatile-zero the initialized bytes of an exclusively borrowed Text.
     /// Returns false for storage owned by another producer: dst:reg, text:reg.
     TryZeroOwned = 0x36,
+    /// Append a borrowed Text to an exclusive Text with sufficient storage.
+    /// Format: dst:reg (Unit), destination:reg (&mut Text), source:reg (&Text).
+    AppendReserved = 0x37,
 }
 
 // =========================================================================
-// TextSubOpcode metadata — single source of truth for the 10 variants.
+// TextSubOpcode metadata — single source of truth for the variants.
 //
 // Same drift-collapse pattern as the rest of the sub-opcode meta()
 // series.  Variants are scattered across four byte ranges
@@ -9964,6 +9967,7 @@ impl TextSubOpcode {
             0x34 => Some(Self::AsBytes),
             0x35 => Some(Self::Capacity),
             0x36 => Some(Self::TryZeroOwned),
+            0x37 => Some(Self::AppendReserved),
             _ => None,
         }
     }
@@ -10009,6 +10013,7 @@ impl TextSubOpcode {
             Self::IsUtf8       => m!("TEXT_IS_UTF8",        Manipulation,   rtext=false, parse=false),
             Self::Capacity     => m!("TEXT_CAPACITY",       Manipulation,   rtext=false, parse=false),
             Self::TryZeroOwned => m!("TEXT_TRY_ZERO_OWNED", Manipulation,   rtext=false, parse=false),
+            Self::AppendReserved => m!("TEXT_APPEND_RESERVED", Manipulation, rtext=false, parse=false),
             Self::AsBytes      => m!("TEXT_AS_BYTES",       Manipulation,   rtext=false, parse=false),
         }
     }
@@ -18893,7 +18898,7 @@ mod tests {
         }
     }
 
-    const TEXT_WIRE_SUB_OPS: [(TextSubOpcode, u8); 15] = [
+    const TEXT_WIRE_SUB_OPS: [(TextSubOpcode, u8); 16] = [
         (TextSubOpcode::Copy, 0x00),
         (TextSubOpcode::AdoptOwned, 0x01),
         (TextSubOpcode::ReleaseStorage, 0x02),
@@ -18909,6 +18914,7 @@ mod tests {
         (TextSubOpcode::AsBytes, 0x34),
         (TextSubOpcode::Capacity, 0x35),
         (TextSubOpcode::TryZeroOwned, 0x36),
+        (TextSubOpcode::AppendReserved, 0x37),
     ];
 
     #[test]
@@ -18935,7 +18941,8 @@ mod tests {
                 // descriptor; its wire slot does not make it a constructor.
                 TextSubOpcode::ReleaseStorage | TextSubOpcode::ByteLen | TextSubOpcode::CharLen
                 | TextSubOpcode::IsEmpty | TextSubOpcode::IsUtf8 | TextSubOpcode::AsBytes
-                | TextSubOpcode::Capacity | TextSubOpcode::TryZeroOwned => TextCategory::Manipulation,
+                | TextSubOpcode::Capacity | TextSubOpcode::TryZeroOwned
+                | TextSubOpcode::AppendReserved => TextCategory::Manipulation,
             };
             assert_eq!(op.meta().category, expected);
             assert_eq!(op.category(), expected.as_str());

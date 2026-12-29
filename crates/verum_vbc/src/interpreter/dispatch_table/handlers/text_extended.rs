@@ -21,6 +21,7 @@ use crate::value::Value;
 /// - 0x31: CharLen - Get Text length in characters
 /// - 0x32: IsEmpty - Check if Text is empty
 /// - 0x33: IsUtf8 - Check if Text is valid UTF-8
+/// - 0x37: AppendReserved - Copy a borrowed Text into reserved storage
 ///
 /// Performance: ~2ns dispatch via Rust match (vs ~15ns for LibraryCall)
 pub(in super::super) fn handle_text_extended(
@@ -41,9 +42,29 @@ fn text_extended_body(
     use crate::instruction::TextSubOpcode;
 
     let sub_op = TextSubOpcode::from_byte(sub_op_byte);
+    if sub_op == Some(TextSubOpcode::AppendReserved) {
+        let pc = state.pc() as usize;
+        let [dst, destination, source] = read_operand(state, |bytes, cursor| {
+            let regs = crate::encoding::decode_text_append(&bytes[*cursor..])?;
+            *cursor = bytes.len();
+            Ok(regs)
+        })?;
+        let function = state.call_stack.current().and_then(|frame| state.module.get_function(frame.function));
+        if state.module.header.version_minor < crate::format::TEXT_APPEND_RESERVED_VERSION
+            || !function.is_some_and(|f| [dst, destination, source].iter().all(|r| r.0 < f.register_count))
+        {
+            return Err(InterpreterError::InvalidBytecode {
+                pc, message: "reserved Text append requires VBC 2.159 and three in-frame registers".into(),
+            });
+        }
+        super::text_storage::append_reserved(state, state.get_reg(destination), state.get_reg(source))?;
+        state.set_reg(dst, Value::unit());
+        return Ok(DispatchResult::Continue);
+    }
     let dst = read_reg(state)?;
 
     match sub_op {
+        Some(TextSubOpcode::AppendReserved) => unreachable!("complete envelope consumed above"),
         Some(TextSubOpcode::AdoptOwned) => {
             let pointer = read_reg(state)?;
             let len = read_reg(state)?;

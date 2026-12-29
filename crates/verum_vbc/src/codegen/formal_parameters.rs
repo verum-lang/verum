@@ -261,6 +261,20 @@ impl VbcCodegen {
         self.declared_output(function, scope, declared_ids)
     }
 
+    /// An omitted result is determined by an explicit storage operation.
+    /// A plain forward declaration has no such evidence.
+    pub(super) fn storage_intrinsic_result(&self, function: &FunctionDecl) -> Option<TypeRef> {
+        if function.body.is_some() || function.return_type.is_some() || function.is_generator
+            || function.is_async || !function.contexts.is_empty() || function.throws_clause.is_some()
+        {
+            return None;
+        }
+        let name = self.extract_intrinsic_name(function)?;
+        let op = crate::intrinsics::lookup_intrinsic(&name)?.intrinsic;
+        (op.implicit_storage_unit() && usize::from(op.param_count) == function.params.len())
+            .then_some(TypeRef::Concrete(TypeId::UNIT))
+    }
+
     pub(super) fn source_semantic_result(
         &self,
         function: &FunctionDecl,
@@ -272,6 +286,9 @@ impl VbcCodegen {
         }
         if function.return_type.is_some() {
             return self.declared_output(function, scope, declared_ids);
+        }
+        if function.body.is_none() {
+            return self.storage_intrinsic_result(function);
         }
         // A written empty block has one possible result. An omitted type on
         // a forward declaration or a body with a value still needs evidence.

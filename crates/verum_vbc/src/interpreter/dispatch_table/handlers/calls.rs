@@ -1647,6 +1647,14 @@ fn try_dispatch_intrinsic_function(
                 return super::char_extended::general_category(arg, state.pc() as usize).map(Some);
             }
             if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
+                crate::intrinsics::registry::InlineSequenceId::TextAppendReserved))
+            {
+                let destination = state.registers.get(caller_base, args_start);
+                let source = state.registers.get(caller_base, Reg(args_start.0 + 1));
+                super::text_storage::append_reserved(state, destination, source)?;
+                return Ok(Some(Value::unit()));
+            }
+            if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
                 crate::intrinsics::registry::InlineSequenceId::TextTryZeroOwned))
             {
                 let receiver = state.registers.get(caller_base, args_start);

@@ -11359,7 +11359,8 @@ impl VbcCodegen {
         self.validate_source_parameter_types(func, &signature_scope)?;
         let return_type = func.return_type.as_ref()
             .map(|ty| self.resolve_callable_result_type(ty, &signature_scope, intrinsic_name.as_deref()))
-            .transpose()?;
+            .transpose()?
+            .or_else(|| self.storage_intrinsic_result(func));
         let semantic_params = self.source_semantic_parameters(
             func, &signature_scope, &dense, &Self::ordered_generic_param_ids(&dense, &shadow),
         );

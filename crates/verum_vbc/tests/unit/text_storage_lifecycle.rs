@@ -171,3 +171,125 @@ fn replacement_publishes_before_retiring_old_storage_and_allows_identity() {
     TextStorage::checked(&vm.state, replacement).unwrap().destroy(&mut vm.state).unwrap();
     assert!(vm.state.cbgr_bridge_extents.is_empty());
 }
+
+fn assert_storage(vm: &Interpreter, owner: Value, expected: &[u8], capacity: usize) {
+    let live = TextStorage::checked(&vm.state, owner).unwrap();
+    assert_eq!((live.len, live.capacity), (expected.len(), capacity));
+    // SAFETY: the live reserved buffer includes the terminator slot.
+    let bytes = unsafe { std::slice::from_raw_parts(live.data, live.len + 1) };
+    assert_eq!(&bytes[..live.len], expected);
+    assert_eq!(bytes[live.len], 0);
+}
+
+#[test]
+fn reserved_append_never_materializes_the_source_or_replaces_the_owner() {
+    let mut vm = vm();
+    for text in ["", "\n", "é", "abc", "🚀", "abcde", "ééé", "ééé!", "a\0b\0"] {
+        let capacity = 1 + text.len();
+        let destination = owned(&mut vm, b">", capacity);
+        let source = Value::from_small_string(text).unwrap_or_else(|| {
+            let object = vm.state.heap.alloc_text(text.as_bytes()).unwrap();
+            Value::from_ptr(object.as_ptr())
+        });
+        let initial = TextStorage::checked(&vm.state, destination).unwrap().data;
+        let allocations = vm.state.heap.stats().total_allocs;
+        let frees = vm.state.heap.stats().total_frees;
+        append_reserved(&vm.state, destination, source).unwrap();
+        assert_eq!(vm.state.heap.stats().total_allocs, allocations);
+        assert_eq!(vm.state.heap.stats().total_frees, frees);
+        assert_eq!(vm.state.cbgr_bridge_extents.len(), 1);
+        assert_storage(&vm, destination, format!(">{text}").as_bytes(), capacity);
+        let live = TextStorage::checked(&vm.state, destination).unwrap();
+        assert_eq!(live.data, initial);
+        live.destroy(&mut vm.state).unwrap();
+        if !source.is_small_string() {
+            let live = TextStorage::checked(&vm.state, source).unwrap();
+            // SAFETY: checked confirms the source's initialized byte prefix.
+            assert_eq!(unsafe { std::slice::from_raw_parts(live.data, live.len) }, text.as_bytes());
+            live.destroy(&mut vm.state).unwrap();
+        }
+        assert!(vm.state.cbgr_bridge_extents.is_empty());
+        assert_eq!(vm.state.heap.object_count(), 0);
+    }
+}
+
+#[test]
+fn reserved_append_checks_the_whole_storage_and_never_writes_on_refusal() {
+    let mut vm = vm();
+    let destination = owned(&mut vm, b"seed", 12);
+    let short = Value::from_small_string("x").unwrap();
+    let empty = Value::from_small_string("").unwrap();
+    append_reserved(&vm.state, empty, empty).unwrap();
+    let source = owned(&mut vm, b"", 9);
+    append_reserved(&vm.state, source, source).unwrap();
+    assert_storage(&vm, source, b"", 9);
+    let too_long = owned(&mut vm, b"123456789", 9);
+    let literal = Value::from_ptr(vm.state.heap.alloc_text(b"borrowed").unwrap().as_ptr());
+    for (out, input) in [(destination, destination), (destination, too_long), (literal, short),
+                         (short, short), (destination, Value::from_i64(7)), (Value::nil(), empty)] {
+        assert!(append_reserved(&vm.state, out, input).is_err());
+    }
+    let storage = TextStorage::checked(&vm.state, destination).unwrap();
+    let view = vm.state.heap.alloc(TypeId::TEXT, heap::TEXT_RECORD_SIZE).unwrap();
+    // SAFETY: a complete borrowed descriptor pointing into the destination's
+    // spare bytes, disjoint from the actual write but inside its reservation.
+    let fields = view.data_ptr().cast::<Value>();
+    unsafe {
+        fields.write(Value::from_ptr(storage.data.add(10).cast_mut()));
+        fields.add(1).write(Value::from_i64(2));
+        fields.add(2).write(Value::from_i64(0));
+        (*view.as_ptr()).flags.insert(heap::ObjectFlags::TEXT_BORROWED);
+    }
+    let view = Value::from_ptr(view.as_ptr());
+    let error = append_reserved(&vm.state, destination, view).unwrap_err();
+    assert!(matches!(error, InterpreterError::InvalidOperand { message } if message.contains("disjoint")));
+    // SAFETY: only the length of the live descriptor is forged. The source
+    // would exceed the backing by one byte and must fail before any read.
+    unsafe { fields.add(1).write(Value::from_i64(4)) };
+    assert!(append_reserved(&vm.state, destination, view).is_err());
+    assert_storage(&vm, destination, b"seed", 12);
+    assert_storage(&vm, too_long, b"123456789", 9);
+    for owner in [destination, source, too_long] {
+        TextStorage::checked(&vm.state, owner).unwrap().destroy(&mut vm.state).unwrap();
+    }
+}
+
+#[test]
+fn reserved_append_validates_both_borrows_before_publishing_any_byte() {
+    use super::super::cbgr_helpers::{encode_cbgr_ref, encode_cbgr_ref_mut};
+    let mut vm = vm();
+    vm.state.config.cbgr_enabled = true;
+    let destination = owned(&mut vm, b"seed", 12);
+    let source = owned(&mut vm, b"!", 1);
+    let slot = vm.state.registers.push_frame(2);
+    vm.state.registers.set_absolute(slot, destination);
+    vm.state.registers.set_absolute(slot + 1, source);
+    let readonly = encode_cbgr_ref(slot, vm.state.registers.get_generation(slot));
+    let writable = encode_cbgr_ref_mut(slot, vm.state.registers.get_generation(slot));
+    let old = encode_cbgr_ref(slot + 1, vm.state.registers.get_generation(slot + 1));
+    vm.state.registers.bump_generation(slot + 1);
+    let projection_owner = vm.state.heap.alloc_array(TypeId::TUPLE, 1).unwrap();
+    // SAFETY: the fixture initializes one Value in its fresh tuple.
+    unsafe { projection_owner.data_ptr().cast::<Value>().write(source) };
+    let projection = vm.state.heap.project_object_field(
+        projection_owner.as_ptr() as usize, 0, Capabilities::READ_ONLY,
+    ).unwrap();
+    // SAFETY: retire the container, retaining its old projection only for rejection.
+    unsafe { vm.state.heap.free(projection_owner) };
+    assert!(matches!(append_reserved(&vm.state, readonly, source), Err(InterpreterError::CapabilityDenied { .. })));
+    for stale in [old, projection] {
+        assert!(append_reserved(&vm.state, writable, stale).is_err());
+    }
+    let original = TextStorage::checked(&vm.state, source).unwrap();
+    let rights = original.object.header().capabilities;
+    // SAFETY: the fixture temporarily restricts its own live descriptor.
+    unsafe { (*original.object.as_ptr()).capabilities = Capabilities::WRITE };
+    assert!(matches!(append_reserved(&vm.state, writable, source), Err(InterpreterError::CapabilityDenied { .. })));
+    // SAFETY: restore the descriptor before testing the backing separately.
+    unsafe { (*original.object.as_ptr()).capabilities = rights };
+    assert!(super::super::ffi_extended::cbgr_user_invalidate(&mut vm.state, original.data as i64).is_some());
+    assert!(append_reserved(&vm.state, writable, source).is_err());
+    assert_storage(&vm, destination, b"seed", 12);
+    original.destroy(&mut vm.state).unwrap();
+    TextStorage::checked(&vm.state, destination).unwrap().destroy(&mut vm.state).unwrap();
+}

@@ -27,6 +27,7 @@ const CASE_ENV: &str = "VERUM_TEST_TEXT_STORAGE_CASE";
 const DESCRIPTOR_BYTES: u64 = verum_common::layout::TEXT_SIZE + verum_common::layout::POINTER_SIZE;
 type Allocate = unsafe extern "C" fn(u64, u64) -> *mut u8;
 type Adopt = unsafe extern "C" fn(*mut u8, u64, u64) -> u64;
+type Append = unsafe extern "C" fn(u64, u64) -> u64;
 type Release = unsafe extern "C" fn(u64);
 type Literal = unsafe extern "C" fn() -> u64;
 type Duplicate = unsafe extern "C" fn(u64) -> u64;
@@ -36,6 +37,8 @@ struct Native {
     allocate: Allocate,
     adopt: Adopt,
     adopt_wide: Adopt,
+    append: Append,
+    append_wide: Append,
     release: Release,
     release_wide: Release,
     erase: unsafe extern "C" fn(u64) -> u64,
@@ -61,6 +64,8 @@ impl Native {
                 allocate: *library.get(b"allocate").unwrap(),
                 adopt: *library.get(b"adopt").unwrap(),
                 adopt_wide: *library.get(b"adopt_wide").unwrap(),
+                append: *library.get(b"append").unwrap(),
+                append_wide: *library.get(b"append_wide").unwrap(),
                 release: *library.get(b"release").unwrap(),
                 release_wide: *library.get(b"release_wide").unwrap(),
                 erase: *library.get(b"erase").unwrap(),
@@ -135,12 +140,14 @@ fn operations<'ctx>(context: &'ctx Context, module: &Module<'ctx>, wire: &VbcMod
     for base in [0, 128] {
         for (name, operation, arity) in [
             (if base == 0 { "adopt" } else { "adopt_wide" }, TextSubOpcode::AdoptOwned, 3),
+            (if base == 0 { "append" } else { "append_wide" }, TextSubOpcode::AppendReserved, 2),
             (if base == 0 { "release" } else { "release_wide" }, TextSubOpcode::ReleaseStorage, 1),
             (if base == 0 { "copy" } else { "copy_wide" }, TextSubOpcode::Copy, 1),
             (if base == 0 { "erase" } else { "erase_wide" }, TextSubOpcode::TryZeroOwned, 1),
         ] {
             let params = [context.ptr_type(Default::default()).into(), word.into(), word.into()];
             let ty = if matches!(operation, TextSubOpcode::Copy | TextSubOpcode::TryZeroOwned) { word.fn_type(&[word.into()], false) }
+                else if arity == 2 { word.fn_type(&[word.into(), word.into()], false) }
                 else if arity == 3 { word.fn_type(&params, false) }
                 else { context.void_type().fn_type(&[word.into()], false) };
             let function = module.add_function(name, ty, None);
@@ -306,7 +313,7 @@ fn with_native_profile(optimized: bool, run: impl FnOnce(&Native, &Path)) {
     machine.write_to_file(module, FileType::Object, &object).unwrap();
     let mut linker = Command::new("cc");
     linker.arg(&object).args(["-dynamiclib", "-nostdlib", "-lSystem", "-Wl,-dead_strip"]);
-    for name in ["allocate", "adopt", "adopt_wide", "release", "release_wide", "erase", "destroy", "destroy_helper", "replace", "exchange", "exchange_word", "literal", "duplicate", "copy", "copy_wide", "from_cstr", "snapshot", "arm"] {
+    for name in ["allocate", "adopt", "adopt_wide", "append", "append_wide", "release", "release_wide", "erase", "destroy", "destroy_helper", "replace", "exchange", "exchange_word", "literal", "duplicate", "copy", "copy_wide", "from_cstr", "snapshot", "arm"] {
         linker.arg(format!("-Wl,-exported_symbol,_{name}"));
     }
     let output = linker.arg("-o").arg(&image).output().unwrap();
@@ -531,13 +538,67 @@ fn native_replace_returns_the_displaced_text_and_transfers_capacity() {
     });
 }
 
+#[test]
+fn reserved_append_keeps_the_buffer_and_consumes_neither_borrow() {
+    for optimized in [false, true] {
+        with_native_profile(optimized, |native, _| {
+            // SAFETY: all allocations have capacity + 1 bytes. Descriptors
+            // and their buffers stay live until the final, unique destroy.
+            unsafe {
+                let data = (native.allocate)(11, 1);
+                let part = (native.allocate)(4, 1);
+                assert!(!data.is_null() && !part.is_null());
+                data.write_bytes(0xaa, 11);
+                data.write(b'-');
+                part.copy_from_nonoverlapping(b"\xc3\xa9\0".as_ptr(), 3);
+                let out = (native.adopt)(data, 1, 10);
+                let src = (native.adopt)(part, 3, 3);
+                let literal = (native.literal)();
+                let empty = (native.adopt)((native.allocate)(2, 1), 0, 1);
+                let before = native.counts();
+                assert_eq!((native.append)(empty, empty), 0);
+                assert_eq!((native.append)(out, src), 0);
+                assert_eq!(std::slice::from_raw_parts(data, 6), b"-\xc3\xa9\0\0\xaa");
+                assert_eq!((native.append_wide)(out, literal), 0);
+                assert_eq!((native.append)(out, empty), 0);
+                assert_eq!(std::slice::from_raw_parts(data, 11), b"-\xc3\xa9\0pooled\0");
+                assert_eq!(std::slice::from_raw_parts(out as *const u64, 3), &[data as u64, 10, 10]);
+                assert_eq!(std::slice::from_raw_parts(part, 4), b"\xc3\xa9\0\0");
+                assert_eq!(native.counts(), before);
+                for item in [out, literal, src, empty] {
+                    (native.destroy)(item);
+                }
+            }
+        });
+    }
+}
+
 fn refused_case(native: &Native, case: &str) {
     // SAFETY: even the negative cases use real live allocations. Only the
     // declared dimensions or receipt are corrupted, never the pointer origin.
     unsafe {
         let data = (native.allocate)(9, 1);
         assert!(!data.is_null());
-        if case == "exchange_alias" {
+        if case.starts_with("append") {
+            let out = (native.adopt)(data, if case == "append_capacity" { 3 } else { 1 }, 8);
+            let src = (native.literal)();
+            let pair = match case {
+                "append_capacity" => (out, src),
+                "append_alias" => (out, out),
+                "append_borrowed" => (src, out),
+                "append_receipt" => {
+                    (src as *mut u64).add(3).write(u64::MAX);
+                    (out, src)
+                }
+                "append_overlap" => {
+                    (src as *mut u64).write(data.add(2) as u64);
+                    (out, src)
+                }
+                _ => panic!("unknown append refusal {case}"),
+            };
+            (native.arm)();
+            (native.append)(pair.0, pair.1);
+        } else if case == "exchange_alias" {
             let owner = (native.adopt)(data, 1, 8);
             (native.arm)();
             (native.exchange)(owner, owner);
@@ -588,7 +649,8 @@ fn native_storage_rejects_invalid_receipts_and_shapes_before_side_effects() {
         return;
     }
     with_native(|_, image| {
-        for case in ["exchange_alias", "replace_receipt", "replace_static", "replace_shape", "receipt_release", "receipt_destroy", "receipt_helper", "negative_length", "negative_capacity", "length_exceeds_capacity", "null_nonempty", "null_reserved", "extent_exceeds_limit"] {
+        for case in ["append_alias", "append_capacity", "append_borrowed", "append_receipt", "append_overlap",
+            "exchange_alias", "replace_receipt", "replace_static", "replace_shape", "receipt_release", "receipt_destroy", "receipt_helper", "negative_length", "negative_capacity", "length_exceeds_capacity", "null_nonempty", "null_reserved", "extent_exceeds_limit"] {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "native_storage_rejects_invalid_receipts_and_shapes_before_side_effects", "--nocapture"])
                 .env(IMAGE_ENV, image).env(CASE_ENV, case).output().unwrap();

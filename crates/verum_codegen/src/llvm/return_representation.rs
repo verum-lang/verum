@@ -1183,7 +1183,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     Some(TextSubOpcode::ByteLen | TextSubOpcode::IsEmpty | TextSubOpcode::Capacity)));
             let reads_text_object = reads_text_extent
                 || matches!(instruction, I::TextExtended { sub_op, .. }
-                    if matches!(TextSubOpcode::from_byte(*sub_op), Some(TextSubOpcode::Copy | TextSubOpcode::AsBytes)))
+                    if matches!(TextSubOpcode::from_byte(*sub_op), Some(TextSubOpcode::Copy | TextSubOpcode::AsBytes | TextSubOpcode::AppendReserved)))
                 || matches!(instruction, I::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. })
                 || matches!(instruction, I::Extended { sub_op, .. }
                     if *sub_op == verum_vbc::instruction::ExtendedSubOpcode::WriteStderr.to_byte());
@@ -1705,6 +1705,24 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         _ => R::Unknown,
                     };
                     write = Some((dst, value));
+                }
+                I::TextExtended { sub_op, operands } if *sub_op == TextSubOpcode::AppendReserved as u8 => {
+                    let Ok([dst, out, src]) = verum_vbc::encoding::decode_text_append(operands) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    if [dst, out, src].iter().any(|r| r.0 >= fd.register_count) {
+                        return BodyFacts::unknown(instructions.len());
+                    }
+                    // Both borrows end inside the operation. The descriptor
+                    // address stays stable, but its old extent is invalid.
+                    for reg in [out, src] {
+                        let descriptor = sites.get(&pc).is_some_and(|site|
+                            site.contains(&ReferenceSiteKind::ValueInput(reg.0)));
+                        use_input(reg, if descriptor { 1 } else { 8 }, &state);
+                    }
+                    may_write = true;
+                    state.invalidate_storage();
+                    write = Some((dst, R::Value));
                 }
                 I::TextExtended { sub_op, operands } if *sub_op == TextSubOpcode::AdoptOwned as u8 => {
                     let Ok([dst, buffer, len, capacity]) = super::instruction::exact_operand_registers(operands) else {

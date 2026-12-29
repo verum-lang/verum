@@ -4,7 +4,7 @@
 use super::super::super::{
     error::{InterpreterError, InterpreterResult}, heap, state::InterpreterState,
 };
-use crate::{types::TypeId, value::Value};
+use crate::{types::TypeId, value::{Capabilities, Value}};
 
 fn invalid(message: &str) -> InterpreterError {
     InterpreterError::InvalidOperand { message: message.into() }
@@ -133,6 +133,59 @@ pub(super) fn try_zero_owned(state: &mut InterpreterState, receiver: Value) -> I
     Ok(true)
 }
 
+/// Consume both borrows synchronously. In particular, the six inline bytes
+/// stay in a local value throughout the copy and never become a guest address.
+pub(super) fn append_reserved(
+    state: &InterpreterState, destination: Value, source: Value,
+) -> InterpreterResult<()> {
+    use super::cbgr_helpers::resolve_receiver_place;
+
+    let out = resolve_receiver_place(state, destination)?.into_record(state)?;
+    out.require_write()?;
+    let input = resolve_receiver_place(state, source)?.into_record(state)?;
+    let small;
+    let (data, count, extent) = if input.value.is_small_string() {
+        small = input.value.as_small_string();
+        (small.as_bytes().as_ptr(), small.len(), small.len())
+    } else {
+        let storage = TextStorage::checked(state, input.value)?;
+        let extent = storage.append_extent(state, Capabilities::READ)?;
+        (storage.data, storage.len, extent)
+    };
+    if count > super::ffi_extended::MAX_FFI_ALLOCATION_SIZE {
+        return Err(invalid("Text append exceeds the byte copy limit"));
+    }
+    if out.value.is_small_string() {
+        return if count == 0 { Ok(()) } else { Err(invalid("inline Text has no reserved storage")) };
+    }
+    let target = TextStorage::checked(state, out.value)?;
+    if count == 0 {
+        target.append_extent(state, Capabilities::READ)?;
+        return Ok(());
+    }
+    let room = target.append_extent(state, Capabilities::READ | Capabilities::WRITE)?;
+    let new_len = target.len.checked_add(count)
+        .filter(|len| *len <= target.capacity)
+        .ok_or_else(|| invalid("Text append exceeds reserved capacity"))?;
+    let src = data.addr();
+    let dst = target.data.addr();
+    // Compare the full storage intervals, including spare bytes and the
+    // terminator, without forming a potentially wrapping end address.
+    if (src <= dst && dst - src < extent) || (dst < src && src - dst < room) {
+        return Err(invalid("Text append requires disjoint storage"));
+    }
+    // SAFETY: both byte ranges are live, checked and disjoint. The exclusive
+    // storage covers capacity + 1 and the descriptor contains a length slot.
+    // No callback or allocation can intervene before the length is published.
+    unsafe {
+        let bytes = target.data.cast_mut();
+        std::ptr::copy_nonoverlapping(data, bytes.add(target.len), count);
+        bytes.add(new_len).write(0);
+        target.object.data_ptr().cast::<Value>().add(1).write(Value::from_i64(new_len as i64));
+    }
+    Ok(())
+}
+
 /// A read capability obtained from live storage, valid until the next mutation.
 pub(super) struct TextStorage {
     pub object: heap::Object,
@@ -144,14 +197,19 @@ pub(super) struct TextStorage {
 
 impl TextStorage {
     pub fn checked(state: &InterpreterState, value: Value) -> InterpreterResult<Self> {
-        if !value.is_regular_ptr() || value.is_nil() || !state.heap.contains(value.as_ptr()) {
+        if !value.is_regular_ptr() || value.is_nil() {
             return Err(invalid("Text requires a live record allocation"));
         }
         let pointer = value.as_ptr::<heap::ObjectHeader>();
+        let backing = state.heap.backing_view(pointer.cast());
+        if backing.owner != Some(pointer.cast()) {
+            return Err(invalid("Text requires a live record allocation"));
+        }
         // SAFETY: exact live allocation membership precedes all reads.
         let header = unsafe { &*pointer };
         if !header.is_valid() || header.type_id != TypeId::TEXT
             || (header.size as usize) < heap::TEXT_RECORD_SIZE
+            || backing.payload_size != Some(header.size as usize)
         {
             return Err(invalid("Text requires its complete declared record"));
         }
@@ -192,6 +250,36 @@ impl TextStorage {
         let object = unsafe { heap::Object::from_raw(pointer) }
             .ok_or_else(|| invalid("Text record pointer is null"))?;
         Ok(Self { object, data, len, capacity, inline })
+    }
+
+    /// Validate both the descriptor and its backing allocation. Bounds and
+    /// receipt alone do not grant access to a retired or restricted buffer.
+    fn append_extent(&self, state: &InterpreterState, access: u16) -> InterpreterResult<usize> {
+        use super::byte_span::{check_bridge_access, require};
+
+        self.validate_release(state)?;
+        let header = self.object.header();
+        require(header.capabilities, access)?;
+        let writing = access & Capabilities::WRITE != 0;
+        if writing && (self.capacity == 0 || header.flags.intersects(
+            heap::ObjectFlags::MODULE_LITERAL | heap::ObjectFlags::TEXT_BORROWED,
+        )) {
+            return Err(invalid("Text append requires exclusive reserved storage"));
+        }
+        let extent = if self.capacity == 0 { self.len } else { self.capacity + 1 };
+        if !self.inline && extent != 0 {
+            if let Some((base, _)) = super::cbgr::bridge_extent(state, self.data.addr()) {
+                check_bridge_access(state, base, access)?;
+                if state.heap.has_projections(base) || state.source_heap_slots.contains_key(&base) {
+                    return Err(invalid("Text append requires unprojected byte storage"));
+                }
+            } else {
+                let owner = state.heap.get_object(self.data.cast_mut())
+                    .ok_or_else(|| invalid("Text append requires live byte storage"))?;
+                require(owner.header().capabilities, access)?;
+            }
+        }
+        Ok(extent)
     }
 
     /// Only a storage producer can set these flags. In particular neither a

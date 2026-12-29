@@ -251,6 +251,44 @@ fn direct_local_text_append() {
 }
 
 #[test]
+fn reserved_append_keeps_sources_across_growth_and_inline_boundaries() {
+    check(r#"
+        let mut word = "seed";
+        let short = "ééé";
+        let long = "ééé!";
+        word.push_str("");
+        word.push_str("a");
+        word.push_str(&short);
+        word.push_str(&long);
+        word.push_str(&short);
+        assert(short == "ééé"); assert(long == "ééé!");
+        word
+    "#, "seedaéééééé!ééé");
+}
+
+#[test]
+fn ordinary_escaped_inline_addresses_survive_later_calls_growth_and_allocations() {
+    check_with_declarations(r#"
+        @intrinsic("load_byte") fn read_byte(address: Int) -> Int;
+        type Saved is { pointer: &unsafe Byte, address: Int };
+        fn expose(source: &Text) -> &unsafe Byte { source.as_ptr() }
+    "#, r#"
+        let first = "abc";
+        let second = "def";
+        let returned = expose(&first);
+        let saved = Saved { pointer: expose(&second), address: first.as_ptr() as Int };
+        let mut output = Text.new();
+        output.push_str(&first);
+        output.push_str("a longer fragment that forces growth");
+        output.push_str(&second);
+        assert(read_byte(returned as Int) == 97);
+        assert(read_byte(saved.pointer as Int + 1) == 101);
+        assert(read_byte(saved.address + 2) == 99);
+        output
+    "#, "abca longer fragment that forces growthdef");
+}
+
+#[test]
 fn forwarded_local_text_append() {
     check(
         r#"let mut word = "seed"; forward(&mut word); word"#,

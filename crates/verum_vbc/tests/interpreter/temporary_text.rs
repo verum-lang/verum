@@ -265,6 +265,14 @@ fn temporary_text_selected_leaf_must_confine_the_pointer() {
         I::Ret { value: Reg(0) },
     ];
     assert!(prove(&leaf, 3, Role::Span).is_some());
+    // A Text append establishes neither the original byte address nor a
+    // fresh slice destination, even if all three encoded registers match.
+    let append = I::TextExtended {
+        sub_op: crate::instruction::TextSubOpcode::AppendReserved as u8,
+        operands: vec![0, 1, 2],
+    };
+    assert!(prove(&[append.clone(), leaf[1].clone()], 3, Role::Span).is_none());
+    assert!(prove(&[leaf[0].clone(), append, leaf[1].clone()], 3, Role::Span).is_none());
     leaf[1] = I::Ret { value: Reg(1) };
     assert!(prove(&leaf, 3, Role::Span).is_none());
     leaf[1] = I::Ret { value: Reg(0) };

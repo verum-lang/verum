@@ -53,7 +53,7 @@ mount core.intrinsics.runtime.text.{
     char_to_uppercase, char_to_lowercase,
     text_byte_len, text_capacity,
     text_as_bytes,
-    text_adopt_owned, text_release_storage,
+    text_adopt_owned, text_release_storage, text_append_reserved,
 };
 
 // =============================================================================
@@ -1098,25 +1098,15 @@ implement Text {
         }
     }
 
-    /// Push a string.
+    /// Append a string in one bulk copy after reserving storage.
     ///
-
-    /// Pre-reserves capacity then bulk-copies via `memcpy`, instead of
-    /// looping `push_byte` which paid the per-byte capacity probe and
-    /// null-terminator memset on every byte. For an N-byte append the
-    /// new path is one growth + one memcpy + one terminator write,
-    /// not N grows + N writes + N terminators.
+    /// Resolve both byte ranges after growth so the copy can consume
+    /// inline source bytes directly without exposing a raw address.
     public fn push_str(&mut self, s: &Text) {
-        let n = s.as_bytes().len();
+        let n = text_byte_len(s);
         if n == 0 { return; }
         self.reserve(n);
-        unsafe {
-            memcpy_addr(ptr_offset(self.ptr, self.len) as Int, s.as_ptr() as Int, n);
-        }
-        self.len = self.len + n;
-        unsafe {
-            memset_addr(ptr_offset(self.ptr, self.len) as Int, 0 as Byte, 1);
-        }
+        text_append_reserved(self, s);
     }
 
     /// Grow storage to fit at least one more byte.

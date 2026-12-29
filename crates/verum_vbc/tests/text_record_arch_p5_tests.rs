@@ -529,6 +529,86 @@ fn erasure_wire_checks_the_version_and_both_registers_before_execution() {
     }
 }
 
+#[test]
+fn reserved_append_checks_the_entire_wire_before_mutation() {
+    use verum_vbc::{encoding::decode_text_append, format::VERSION_MINOR, serialize::serialize_module};
+    let wide = [0x81, 0, 0x81, 1, 0x81, 2];
+    assert_eq!(decode_text_append(&wide).unwrap(), [Reg(256), Reg(257), Reg(258)]);
+    for end in 0..wide.len() {
+        assert!(decode_text_append(&wide[..end]).is_err());
+    }
+    for wire in [[0x80, 0, 1, 2], [0, 0x80, 1, 2], [0, 1, 0x80, 2], [0, 1, 0xc0, 0], [0, 1, 2, 0]] {
+        assert!(decode_text_append(&wire).is_err(), "{wire:?}");
+    }
+    let body = |bytes: &[u8]| encode(&[
+        Instruction::TextExtended {
+            sub_op: TextSubOpcode::AppendReserved.to_byte(),
+            operands: bytes.to_vec(),
+        },
+        Instruction::Ret { value: Reg(0) },
+    ]);
+    let (mut wide_module, _) = create_module(body(&wide), &[]);
+    Arc::make_mut(&mut wide_module).functions[0].register_count = 259;
+    let wire = serialize_module(&wide_module).unwrap();
+    wire_version::probe_floor(&wire, VERSION_MINOR).unwrap();
+    assert!(wire_version::probe_floor(&wire, 158).is_err());
+
+    for invalid in [&[2, 0][..], &[2, 0, 1, 7], &[2, 0, 0x80, 1], &[32, 0, 1], &[2, 32, 1], &[2, 0, 32]] {
+        let (module, _) = create_module(body(invalid), &[]);
+        let wire = serialize_module(&module).unwrap();
+        assert!(wire_version::probe_floor(&wire, VERSION_MINOR).is_err(), "{invalid:?}");
+        let mut vm = Interpreter::new(module);
+        let target = Value::from_ptr(vm.state.heap.alloc_text_with_capacity(b"old", 20).unwrap().as_ptr());
+        let input = Value::from_small_string("x").unwrap();
+        assert!(vm.execute_function_with_args(FunctionId(0), &[target, input]).is_err(), "{invalid:?}");
+        assert_canonical_record(&target, "old");
+    }
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn reserved_append_through_a_function_value_obeys_the_same_checked_abi() {
+    use verum_vbc::types::{CbgrTier, Mutability, TypeRef};
+    use verum_vbc::{codegen::VbcCodegen, deserialize::deserialize_module_validated, serialize::serialize_module};
+    let ast = verum_fast_parser::Parser::new(r#"
+        module reserve_copy;
+        @intrinsic("text_append_reserved") fn renamed(output: &mut Text, input: &Text);
+        fn apply(operation: fn(&mut Text, &Text), output: &mut Text, input: &Text) { operation(output, input); }
+        fn indirect(output: &mut Text, input: &Text) { apply(renamed, output, input); }
+        fn direct(output: &mut Text, input: &Text) { renamed(output, input); }
+    "#).parse_module().unwrap();
+    let source = VbcCodegen::new().compile_module(&ast).unwrap();
+    let decoded = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+    for module in [source, decoded] {
+        let intrinsic = module.find_function_by_name("reserve_copy.renamed").unwrap();
+        for name in ["reserve_copy.direct", "reserve_copy.indirect"] {
+            let invoke = module.find_function_by_name(name).unwrap();
+            let mut vm = Interpreter::try_new_validated(module.clone().into()).unwrap();
+            let target = Value::from_ptr(vm.state.heap.alloc_text_with_capacity(b"old", 6).unwrap().as_ptr());
+            let input = Value::from_small_string("✓").unwrap();
+            assert!(vm.execute_function_with_args(invoke, &[target, input]).unwrap().is_unit());
+            assert_canonical_record(&target, "old✓");
+            assert!(vm.execute_function_with_args(invoke, &[target, input]).is_err());
+            assert_canonical_record(&target, "old✓");
+        }
+        for index in 0..3 {
+            let mut malformed = module.clone();
+            let function = malformed.get_function_mut(intrinsic).unwrap();
+            if index == 2 {
+                function.semantic_return = Some(TypeRef::Concrete(TypeId::INT));
+            } else {
+                function.params[index].type_ref = TypeRef::Reference {
+                    inner: Box::new(TypeRef::Concrete(TypeId::TEXT)),
+                    mutability: if index == 0 { Mutability::Immutable } else { Mutability::Mutable },
+                    tier: CbgrTier::Tier0,
+                };
+            }
+            let error = deserialize_module_validated(&serialize_module(&malformed).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("requires (&mut Text, &Text)"), "{error}");
+        }
+    }
+}
+
 // =============================================================================
 // as_bytes composition (BYTE_SLICE over the record's inline bytes)
 // =============================================================================

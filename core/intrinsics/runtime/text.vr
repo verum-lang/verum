@@ -46,6 +46,12 @@ public fn text_release_storage(text: &mut Text);
 @intrinsic("text_try_zero_owned")
 pub(in core) fn text_try_zero_owned(text: &mut Text) -> Bool;
 
+/// Append the initialized bytes of source into reserved Text storage.
+/// A nonempty source requires disjoint buffers and sufficient owned capacity.
+/// The operation neither grows the receiver nor retains either borrow.
+@intrinsic("text_append_reserved")
+pub(in core) fn text_append_reserved(destination: &mut Text, source: &Text);
+
 /// Get byte length of Text.
 ///
 

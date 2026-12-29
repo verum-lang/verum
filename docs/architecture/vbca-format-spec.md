@@ -116,6 +116,22 @@ that belong to the linked unit. Individual sections can use bincode.
 Applying bincode directly to the entire member bypasses the VBC header
 and section layout.
 
+#### VBC 2.159 reserved Text append
+
+The current VBC1 header encodes major 2 and minor 159. Rebuild older
+archives and script images from source. `TextExtended` subopcode `0x37`
+takes exactly three canonical register indices in order, a Unit result,
+a mutable Text destination and a shared Text source. Both borrows last
+through the operation. Growth must finish before taking either byte span.
+
+The operation validates both descriptors. Empty input leaves the
+destination unchanged. Otherwise the destination must own its writable
+storage and have sufficient spare capacity. The full owned allocation
+including the terminator must be disjoint from the source storage.
+Copy the exact source bytes including any embedded zeros, write the
+trailing zero and publish the new byte length last. No source address
+escapes. An invalid operation fails before the first write.
+
 #### VBC 2.158 borrowed byte fold
 
 `ArithExtended` subopcode `0x59` takes three canonical register indices in
@@ -129,8 +145,8 @@ changing wire version.
 #### VBC 2.157 source declarations
 
 Every module reader requires the 96-byte `VBC1` header with little-endian
-`u16` major 2 at offset 4 and minor 157 at offset 6. Reject any other
-pair with `UnsupportedVersion` before reading tables. Rebuild older modules
+`u16` major at offset 4 and minor at offset 6. Reject any pair other than
+the current version with `UnsupportedVersion` before reading tables. Rebuild older modules
 from source. Rewriting the minor alone leaves incompatible descriptors.
 The diagnostic command `verum vbc-version --raw` can report
 `compatible=false` from a header alone. It does not validate the payload.

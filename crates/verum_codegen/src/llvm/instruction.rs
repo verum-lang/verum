@@ -23732,6 +23732,29 @@ fn lower_text_extended<'ctx>(
             ctx.set_register(destination.0, ctx.types().i64_type().const_zero().into());
             Ok(())
         }
+        code if code == verum_vbc::instruction::TextSubOpcode::AppendReserved as u8 => {
+            let [dst, out, src] = verum_vbc::encoding::decode_text_append(operands)
+                .map_err(|e| LlvmLoweringError::unsupported(format!("invalid Text append: {e}")))?;
+            if ctx.body_register_count.is_some_and(|n| [dst, out, src].iter().any(|r| r.0 >= n)) {
+                return Err(LlvmLoweringError::unsupported("Text append register outside the function"));
+            }
+            let mut descriptor = |reg: Reg| -> Result<_> {
+                let value = ctx.get_register(reg.0)?;
+                if !matches!(value, BasicValueEnum::PointerValue(_))
+                    && !matches!(value, BasicValueEnum::IntValue(v) if v.get_type().get_bit_width() == 64)
+                {
+                    return Err(LlvmLoweringError::unsupported("Text append requires descriptor words"));
+                }
+                let value = ctx.reference_value_view(reg.0, value)?;
+                as_i64(ctx, value, "append_descriptor")
+            };
+            let target = descriptor(out)?;
+            let source = descriptor(src)?;
+            let append = super::text_storage::append::define(ctx.llvm_context(), ctx.get_module())?;
+            ctx.builder().build_call(append, &[target.into(), source.into()], "").or_llvm_err()?;
+            ctx.set_register(dst.0, ctx.types().i64_type().const_zero().into());
+            Ok(())
+        }
         code if code == verum_vbc::instruction::TextSubOpcode::TryZeroOwned as u8 => {
             let [destination, receiver] = exact_operand_registers(operands)?;
             let value = ctx.get_register(receiver.0)?;

@@ -423,22 +423,42 @@ pub fn decode_tensor_reduction_operands(bytes: &[u8], cursor: &mut usize) -> Vbc
     Ok(TensorReductionOperands { dst, storage, operation, axis, keep: mode == 2 })
 }
 
-/// Decode the canonical destination and source of an arithmetic conversion.
-/// The caller supplies just the operand envelope and owns its immediate suffix.
-pub fn decode_conversion_registers(bytes: &[u8]) -> VbcResult<(Reg, Reg, &[u8])> {
+fn canonical_register_prefix<const N: usize>(
+    bytes: &[u8], operation: &str,
+) -> VbcResult<([Reg; N], usize)> {
     let mut cursor = 0;
-    let mut registers = [Reg(0); 2];
+    let mut registers = [Reg(0); N];
     for register in &mut registers {
         let start = cursor;
         *register = decode_reg(bytes, &mut cursor)?;
         if register.0 > Reg::MAX || cursor - start != reg_size(*register) {
             return Err(VbcError::InvalidInstructionEncoding {
                 offset: start,
-                reason: "invalid conversion register".into(),
+                reason: format!("invalid {operation} register"),
             });
         }
     }
-    Ok((registers[0], registers[1], &bytes[cursor..]))
+    Ok((registers, cursor))
+}
+
+/// Decode the canonical destination and source of an arithmetic conversion.
+/// The caller supplies just the operand envelope and owns its immediate suffix.
+pub fn decode_conversion_registers(bytes: &[u8]) -> VbcResult<(Reg, Reg, &[u8])> {
+    let ([dst, src], cursor) = canonical_register_prefix(bytes, "conversion")?;
+    Ok((dst, src, &bytes[cursor..]))
+}
+
+/// Decode the complete AppendReserved envelope: Unit destination, exclusive
+/// Text receiver and borrowed source. The caller checks the current frame.
+pub fn decode_text_append(operands: &[u8]) -> VbcResult<[Reg; 3]> {
+    let (registers, cursor) = canonical_register_prefix(operands, "Text append")?;
+    if cursor != operands.len() {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: cursor,
+            reason: "unexpected trailing Text append operands".into(),
+        });
+    }
+    Ok(registers)
 }
 
 /// Decode the entire integer extension envelope, including both widths.

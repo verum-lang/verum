@@ -794,6 +794,8 @@ pub enum InlineSequenceId {
     TextReleaseStorage,
     /// Volatile-zero the initialized bytes when the Text owns them.
     TextTryZeroOwned,
+    /// Copy a borrowed Text into pre-reserved exclusive storage.
+    TextAppendReserved,
     /// utf8_decode_char: decode UTF-8 character
     Utf8DecodeChar,
     /// text_parse_int: parse integer from text
@@ -1738,6 +1740,8 @@ pub enum OpcodeType {
     Scalar(crate::types::TypeId),
     /// Mutable Tier 0 reference to a `Text` value.
     MutableText,
+    /// Shared Tier 0 reference to a Text value.
+    BorrowedText,
     /// Read-only Tier 0 reference to a byte slice.
     ByteSlice,
     /// By-value `List<Byte>` operand or result.
@@ -1782,8 +1786,9 @@ impl OpcodeType {
             (Self::Scalar(id), Some(TypeRef::Concrete(actual))) => *actual == id,
             (Self::MutableText, Some(TypeRef::Reference {
                 inner, mutability: Mutability::Mutable, tier: CbgrTier::Tier0,
-            })) => matches!(inner.as_ref(), TypeRef::Concrete(id) if *id == TypeId::TEXT
-                || carrier(*id) == Some(verum_common::well_known_types::WellKnownType::Text)),
+            })) | (Self::BorrowedText, Some(TypeRef::Reference {
+                inner, mutability: Mutability::Immutable, tier: CbgrTier::Tier0,
+            })) => Self::Scalar(TypeId::TEXT).accepts(Some(inner), carrier),
             (Self::ByteList, Some(TypeRef::Instantiated { base, args })) =>
                 (*base == TypeId::LIST || carrier(*base) == Some(verum_common::well_known_types::WellKnownType::List))
                     && args.as_slice() == [TypeRef::Concrete(TypeId::BYTE)],
@@ -1813,6 +1818,7 @@ impl OpcodeType {
             Self::ByteArray32 => "[Byte; 32]",
             Self::Scalar(id) => id.well_known_name().expect("fixed scalar has a source name"),
             Self::MutableText => "&mut Text",
+            Self::BorrowedText => "&Text",
             Self::ByteSlice => "&[Byte]",
             Self::ByteList => "List<Byte>",
             Self::FloatList => "List<Float>",
@@ -1825,6 +1831,17 @@ impl OpcodeType {
 }
 
 impl Intrinsic {
+    /// Bodyless storage procedures that infer Unit when the result is
+    /// omitted. Zero result registers alone also cover diverging operations.
+    pub fn implicit_storage_unit(&self) -> bool {
+        matches!(self.strategy,
+            CodegenStrategy::OpcodeWithSize(Opcode::AtomicStore, 1 | 2 | 4 | 8)
+            | CodegenStrategy::InlineSequence(
+                InlineSequenceId::CbgrDeallocUser | InlineSequenceId::CbgrInvalidateUser
+                | InlineSequenceId::TextAppendReserved
+            ))
+    }
+
     /// The selector takes the syscall number followed by zero to six Int
     /// words. The raw result, including a negative errno, is another Int.
     /// Keep this separate from opcode_signature: a first-class syscall
@@ -1906,6 +1923,8 @@ impl Intrinsic {
             CodegenStrategy::InlineSequence(InlineSequenceId::CharGeneralCategory) => Some((&[Scalar(TypeId::CHAR)], INT)),
             CodegenStrategy::InlineSequence(InlineSequenceId::TextTryZeroOwned) =>
                 Some((&[OpcodeType::MutableText], Scalar(TypeId::BOOL))),
+            CodegenStrategy::InlineSequence(InlineSequenceId::TextAppendReserved) =>
+                Some((&[OpcodeType::MutableText, OpcodeType::BorrowedText], UNIT)),
             _ => None,
         }
     }
@@ -1966,6 +1985,11 @@ impl Intrinsic {
             && module.header.version_minor < crate::format::TEXT_ERASURE_VERSION
         {
             return Some("owned Text erasure requires VBC minor 85 or newer".into());
+        }
+        if matches!(self.strategy, CodegenStrategy::InlineSequence(InlineSequenceId::TextAppendReserved))
+            && module.header.version_minor < crate::format::TEXT_APPEND_RESERVED_VERSION
+        {
+            return Some("reserved Text append requires VBC 2.159".into());
         }
         let abi = || declaration.params.iter().map(|p| Some(&p.type_ref));
         let result = Some(&declaration.return_type);
@@ -2179,7 +2203,7 @@ impl Intrinsic {
             // These operate on a Text byte buffer directly on both tiers.
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::TextAdoptOwned | InlineSequenceId::TextReleaseStorage
-                | InlineSequenceId::TextTryZeroOwned,
+                | InlineSequenceId::TextTryZeroOwned | InlineSequenceId::TextAppendReserved,
             )
             // CBGR issues raw storage and constructs the allocation result on
             // the calling stack. Neither tier runs a user allocation callback.
@@ -3367,6 +3391,16 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::TextTryZeroOwned),
         mlir_op: Some("verum.text.try_zero_owned"),
         doc: "Volatile-zero the initialized bytes of owned Text, returning false for borrowed storage",
+    },
+    Intrinsic {
+        name: "text_append_reserved",
+        category: IntrinsicCategory::Memory,
+        hints: &[],
+        param_count: 2,
+        return_count: 0,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::TextAppendReserved),
+        mlir_op: Some("verum.text.append_reserved"),
+        doc: "Append a borrowed Text to disjoint, exclusively owned reserved storage",
     },
     Intrinsic {
         name: "text_copy",

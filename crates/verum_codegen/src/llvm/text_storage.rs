@@ -1,5 +1,7 @@
 //! Native Text storage receipts are issued by the allocating operation.
 //! The first three words remain the source-visible ptr/len/cap payload.
+pub(super) mod append;
+
 use verum_common::Maybe;
 use verum_llvm::{
     AddressSpace, IntPredicate,

@@ -253,12 +253,15 @@ pub const VERSION_MAJOR: u16 = 2;
 /// have a different layout and must be rebuilt before any table is read.
 /// VBC 2.157 uses the bounded binary source implementation envelope.
 /// VBC 2.158 adds the synchronous FxHashBytes instruction over borrowed bytes.
-pub const VERSION_MINOR: u16 = 158;
+/// VBC 2.159 adds checked Text append into reserved storage.
+pub const VERSION_MINOR: u16 = 159;
 
 pub(crate) const fn is_current_version(major: u16, minor: u16) -> bool {
     major == VERSION_MAJOR && minor == VERSION_MINOR
 }
 
+/// First version with TextExtended.AppendReserved.
+pub const TEXT_APPEND_RESERVED_VERSION: u16 = 159;
 /// First version that assigns the high function flag to `@device(gpu)`.
 pub const GPU_ONLY_FUNCTION_VERSION: u16 = 155;
 pub(crate) const FUNCTION_GPU_ONLY: u8 = 0x80;

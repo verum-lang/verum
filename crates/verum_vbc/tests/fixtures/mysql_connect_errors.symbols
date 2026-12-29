@@ -4,4 +4,4 @@ database/common/error.vr DbError DbError.from_connect_io AdapterId AdapterSpecif
 io/mod.vr IoError
 io/protocols.vr IoErrorKind StreamError StreamError.kind StreamError.message StreamError.new StreamError.with_message Display@IoErrorKind.fmt
 text/text.vr Text Text.len Clone@Text.clone Text.from Text.new Text.char_count Text.as_bytes utf8_char_len Text.push_str Text.reserve Text.grow Text.push Text.push_byte Text.as_ptr Text.capacity Text.with_capacity Text.try_with_capacity Text.chars Chars Chars.next Iterator@Chars.next IntoIterator@Chars.into_iter utf8_decode_char_len Text.from_utf8_unchecked
-intrinsics/runtime/text.vr text_byte_len text_copy text_adopt_owned text_capacity text_as_bytes char_encode_utf8 utf8_decode_char
+intrinsics/runtime/text.vr text_byte_len text_copy text_adopt_owned text_append_reserved text_capacity text_as_bytes char_encode_utf8 utf8_decode_char

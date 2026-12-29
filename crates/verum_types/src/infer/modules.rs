@@ -10178,23 +10178,31 @@ impl TypeChecker {
         self.source_type_registration.type_equalities.extend(type_equalities.iter().cloned());
 
         let (param_types, declared_output) = self.callable_term_telescope(func, true)?;
-        if func.body.is_none()
-            && crate::core_pipeline::extract_intrinsic_name(func)
-                .and_then(|name| verum_vbc::intrinsics::lookup_intrinsic(&name))
-                .is_some_and(|entry| matches!(entry.intrinsic.strategy,
-                    verum_vbc::intrinsics::registry::CodegenStrategy::InlineSequence(
-                        verum_vbc::intrinsics::registry::InlineSequenceId::TextTryZeroOwned)))
-            && (param_types.as_slice() != [Type::reference(true, Type::text())]
-                || declared_output.as_ref() != Some(&Type::bool())
-                || func.is_async || func.is_generator || !func.contexts.is_empty())
-        {
-            return Err(TypeError::OtherWithCodeSpanned {
-                code: "E400".into(),
-                msg: "Text erasure requires the synchronous intrinsic signature fn(&mut Text) -> Bool".into(),
-                span: func.span,
-            });
-        }
         let explicit_return_type = declared_output.or_else(|| super::callable_properties::intrinsic_unit_result(func));
+        if func.body.is_none()
+            && let Some(entry) = crate::core_pipeline::extract_intrinsic_name(func)
+                .and_then(|name| verum_vbc::intrinsics::lookup_intrinsic(&name))
+        {
+            use verum_vbc::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
+            let synchronous = !func.is_async && !func.is_generator && func.contexts.is_empty();
+            let error = match entry.intrinsic.strategy {
+                CodegenStrategy::InlineSequence(InlineSequenceId::TextTryZeroOwned)
+                    if !synchronous || param_types.as_slice() != [Type::reference(true, Type::text())]
+                        || explicit_return_type.as_ref() != Some(&Type::bool()) =>
+                    Some("Text erasure requires the synchronous intrinsic signature fn(&mut Text) -> Bool"),
+                CodegenStrategy::InlineSequence(InlineSequenceId::TextAppendReserved)
+                    if !synchronous || param_types.as_slice() != [
+                        Type::reference(true, Type::text()), Type::reference(false, Type::text()),
+                    ] || explicit_return_type.as_ref() != Some(&Type::Unit) =>
+                    Some("Text append requires the synchronous intrinsic signature fn(&mut Text, &Text) -> Unit"),
+                _ => None,
+            };
+            if let Some(message) = error {
+                return Err(TypeError::OtherWithCodeSpanned {
+                    code: "E400".into(), msg: message.into(), span: func.span,
+                });
+            }
+        }
         let term_owner = (param_types.iter().any(Type::contains_term_parameter)
             || explicit_return_type.as_ref().is_some_and(Type::contains_term_parameter))
             .then(|| self.term_owner(func));
