@@ -893,6 +893,7 @@ fn read_method_call(
 /// the value. A Deref redispatch can supply a different place from that slot.
 pub(super) fn borrow_method_receiver(
     state: &mut InterpreterState, receiver: Value, register: Reg, mutable: bool,
+    unary_target: verum_common::Maybe<FunctionId>,
 ) -> InterpreterResult<Value> {
     use super::cbgr_helpers::{encode_cbgr_ref, encode_cbgr_ref_mut, strip_cbgr_ref_mutability};
     if is_cbgr_ref(&receiver) {
@@ -910,6 +911,9 @@ pub(super) fn borrow_method_receiver(
     let generation = state.registers.get_generation(slot);
     // This is where dispatch actually forms a reference into the caller.
     // Passing an existing place through above does not expose its slot.
+    if state.call_stack.depth() == 1 {
+        super::memory_collections::Locals::issuing_receiver(state, register, unary_target.filter(|_| !mutable));
+    }
     state.call_stack.borrow_receiver(register)?;
     Ok(if mutable { encode_cbgr_ref_mut(slot, generation) } else { encode_cbgr_ref(slot, generation) })
 }
@@ -983,7 +987,10 @@ fn enter_method_frame(
     );
     let self_value = match shape {
         Receiver::Shared | Receiver::Mutable =>
-            borrow_method_receiver(state, receiver, receiver_reg, shape == Receiver::Mutable)?,
+            borrow_method_receiver(
+                state, receiver, receiver_reg, shape == Receiver::Mutable,
+                (args.count == 0 && witnesses.is_none()).then_some(target),
+            )?,
         _ => receiver,
     };
     super::memory_collections::Locals::selected_text_receiver(
@@ -1482,7 +1489,7 @@ fn execute_method_call(
         let slot = state.registers.physical_slot(state.reg_base() + u32::from(receiver_reg.0));
         let receiver_slot = (!target.borrows_self).then_some(slot);
         let receiver = if target.borrows_self {
-            borrow_method_receiver(state, receiver, receiver_reg, target.mutable_self)?
+            borrow_method_receiver(state, receiver, receiver_reg, target.mutable_self, None)?
         } else {
             receiver
         };
@@ -2125,11 +2132,12 @@ fn execute_method_call(
             .find(|(_, f)| f.params.len() == 1 && f.bytecode_length > 0)
             .map(|(id, _)| id);
         if let Some(fid) = concrete {
+            let witness = take_witness(&state.module, fid)?;
+            if text_receiver && state.call_stack.depth() == 2 {
+                super::memory_collections::Locals::forwarding_value(state, receiver_reg, dst, clone_target);
+            }
             let result = super::super::call_function_sync_with_witnesses(
-                state,
-                fid,
-                &[clone_target],
-                take_witness(&state.module, fid)?,
+                state, fid, &[clone_target], witness,
             )?;
             state.set_reg(dst, result);
             return Ok(DispatchResult::Continue);

@@ -14,6 +14,8 @@ use verum_common::List;
 
 #[path = "terminal.rs"]
 pub(in super::super) mod terminal;
+#[path = "graph.rs"]
+mod graph;
 
 const CELL: TypeId = TypeId(TypeId::FIRST_USER + 1);
 const STEP: TypeId = TypeId(TypeId::FIRST_USER + 2);

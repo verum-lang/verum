@@ -17,12 +17,13 @@ use crate::value::Value;
 /// (`Text.with_capacity`, `Text.new`, …).  Names that don't begin
 /// with `Text.` short-circuit in the cold path so the hot path's
 /// match-statement stays inlinable.
-pub(in super::super) fn try_intercept_text_static_runtime(
+pub(super) fn try_intercept_text_static_runtime(
     state: &mut InterpreterState,
     func_name: &str,
     args_start_reg: u16,
     arg_count: u8,
     caller_base: u32,
+    selection: &mut super::calls::DirectSelection,
 ) -> InterpreterResult<Option<Value>> {
     // The runtime stores qualified names with the full module
     // path (`core.text.Text.with_capacity`), so match against
@@ -38,6 +39,9 @@ pub(in super::super) fn try_intercept_text_static_runtime(
     };
     match method {
         "new" if arg_count == 0 => {
+            // No caller register is read, not even the start of the
+            // (empty) range. All other intercepts remain unconfirmed.
+            *selection = super::calls::DirectSelection::Constant;
             Ok(Some(empty_text()))
         }
         // Instance-method intercept: `Text.reserve(&mut self, additional: Int)`.

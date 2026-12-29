@@ -22,6 +22,7 @@ use crate::{
 use verum_common::{Heap, List, Maybe};
 
 mod carry;
+mod graph;
 pub(in crate::interpreter) use carry::TurnValues;
 use carry::{Backedge, Turn};
 
@@ -50,8 +51,10 @@ enum ValueDef {
     Arithmetic(Opcode, Integer, Integer),
     Field(u8),
     Read(u8, Integer),
-    FloatInput(Reg),
+    Input(Reg),
     FloatArithmetic(Opcode, Id, Id),
+    Unit,
+    Equal(Integer, Integer, bool),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -110,9 +113,10 @@ impl Plan {
         for (id, node) in self.values.iter().enumerate() {
             let invariant = |lane: Id| stable & (1_u64 << lane) != 0;
             let keep = match *node {
-                ValueDef::IntegerInput(r) | ValueDef::FloatInput(r) => !written(r),
-                ValueDef::Literal(_) => true,
+                ValueDef::IntegerInput(r) | ValueDef::Input(r) => !written(r),
+                ValueDef::Literal(_) | ValueDef::Unit => true,
                 ValueDef::Arithmetic(_, Integer(a), Integer(b))
+                | ValueDef::Equal(Integer(a), Integer(b), _)
                 | ValueDef::FloatArithmetic(_, a, b) => invariant(a) && invariant(b),
                 ValueDef::Read(..) | ValueDef::Field(_) => false,
             };
@@ -147,11 +151,9 @@ impl Plan {
             return self.intern(ValueDef::IntegerInput(reg)).map(Integer);
         };
         match self.values[id as usize] {
-            ValueDef::Field(_) | ValueDef::FloatInput(_) | ValueDef::FloatArithmetic(..) => {
-                return None;
-            }
             ValueDef::Read(..) => self.integer_reads |= 1u64 << id,
             ValueDef::IntegerInput(_) | ValueDef::Literal(_) | ValueDef::Arithmetic(..) => {}
+            _ => return None,
         }
         Some(Integer(id))
     }
@@ -159,10 +161,10 @@ impl Plan {
     fn float(&mut self, reg: Reg) -> Maybe<Id> {
         match self.current(reg) {
             Some(id) => match self.values[id as usize] {
-                ValueDef::Read(..) | ValueDef::FloatArithmetic(..) => Some(id),
+                ValueDef::Read(..) | ValueDef::Input(_) | ValueDef::FloatArithmetic(..) => Some(id),
                 _ => None,
             },
-            None => self.intern(ValueDef::FloatInput(reg)),
+            None => self.intern(ValueDef::Input(reg)),
         }
     }
 
@@ -179,6 +181,113 @@ impl Plan {
         let slot = self.owners.len() as u8;
         self.owners.push(owner);
         Some(slot)
+    }
+
+    /// Common SSA builder. Only a closed block has a retirement schedule
+    /// and may import a raw register version for a move across a join.
+    fn append(
+        &mut self,
+        op: Opcode,
+        inst: I,
+        slots: u16,
+        carrier: &mut Maybe<(Reg, u8)>,
+        drops: Maybe<&mut List<Reg>>,
+    ) -> Maybe<()> {
+        let (dst, id) = match inst {
+            I::GetF {
+                dst,
+                obj,
+                field_idx,
+            } if obj.0 < slots => {
+                let owner = self.owner(Owner::Field(obj, field_idx))?;
+                *carrier = Some((dst, owner));
+                (dst, self.intern(ValueDef::Field(owner))?)
+            }
+            I::BinaryF { dst, a, b, .. } if a.0 < slots && b.0 < slots => {
+                let left = self.float(a)?;
+                let right = self.float(b)?;
+                (
+                    dst,
+                    self.intern(ValueDef::FloatArithmetic(op, left, right))?,
+                )
+            }
+            I::LoadI { dst, value } => {
+                (dst, self.intern(ValueDef::Literal(value.try_into().ok()?))?)
+            }
+            I::BinaryI { dst, a, b, .. } if a.0 < slots && b.0 < slots => {
+                let left = self.integer(a)?;
+                let right = self.integer(b)?;
+                (dst, self.intern(ValueDef::Arithmetic(op, left, right))?)
+            }
+            I::GetE { dst, arr, idx } if arr.0 < slots && idx.0 < slots => {
+                let owner = if let Some((pending, owner)) = carrier.take() {
+                    if pending != arr {
+                        return None;
+                    }
+                    owner
+                } else {
+                    self.owner(Owner::Register(arr))?
+                };
+                let index = self.integer(idx)?;
+                let read = self.intern(ValueDef::Read(owner, index))?;
+                (dst, read)
+            }
+            I::Mov { dst, src } => {
+                let id = match self.current(src) {
+                    Some(id) => id,
+                    None if drops.is_some() => self.intern(ValueDef::Input(src))?,
+                    None => return None,
+                };
+                if matches!(self.values[id as usize], ValueDef::Field(_)) {
+                    return None;
+                }
+                (dst, id)
+            }
+            I::CloneTyped { dst, src, type_ref }
+                if matches!(type_ref, TypeRef::Concrete(TypeId::INT | TypeId::FLOAT))
+                    && matches!(copy_plan::direct_node(&type_ref), Some(CopyNode::Identity)) =>
+            {
+                (dst, self.current(src)?)
+            }
+            I::CmpI { dst, a, b, .. }
+                if matches!(op, Opcode::EqI | Opcode::NeI) && a.0 < slots && b.0 < slots =>
+            {
+                use crate::interpreter::env_flags::{self, Flag};
+                if op == Opcode::EqI && env_flags::is_set(Flag::TraceEqRuntime) {
+                    return None;
+                }
+                let left = self.integer(a)?;
+                let right = self.integer(b)?;
+                (
+                    dst,
+                    self.intern(ValueDef::Equal(left, right, op == Opcode::NeI))?,
+                )
+            }
+            I::LoadUnit { dst } => (dst, self.intern(ValueDef::Unit)?),
+            I::DropTyped { src, type_ref }
+                if matches!(type_ref, TypeRef::Concrete(TypeId::INT | TypeId::FLOAT))
+                    && crate::drop_plan::has_trivial_cleanup(&type_ref) =>
+            {
+                drops?.push(src);
+                (src, self.intern(ValueDef::Unit)?)
+            }
+            _ => return None,
+        };
+        // A scalar overwrite changes the value number. Only the GetF
+        // itself may write a projected carrier before its GetE.
+        if dst.0 >= slots
+            || self.owners.iter().any(|owner| owner.root() == dst)
+            || (op != Opcode::GetF && carrier.is_some_and(|(pending, _)| pending == dst))
+        {
+            return None;
+        }
+        if let Some((_, old)) = self.outputs.iter_mut().find(|(r, _)| *r == dst) {
+            *old = id;
+        } else {
+            self.outputs.push((dst, id));
+        }
+        self.steps += 1;
+        Some(())
     }
 
     /// Preflight is side-effect free. Even intermediate integers must fit the
@@ -223,7 +332,10 @@ impl Plan {
             };
             fields[slot] = value;
         }
-        let mut pending = (u64::MAX >> (VALUES - self.values.len())) & !ready;
+        let mut pending = u64::MAX
+            .checked_shr((VALUES - self.values.len()) as u32)
+            .unwrap_or(0)
+            & !ready;
         while pending != 0 {
             let i = pending.trailing_zeros() as usize;
             pending &= pending - 1;
@@ -237,7 +349,11 @@ impl Plan {
                     value
                 }
                 ValueDef::Field(owner) => fields[owner as usize],
-                ValueDef::FloatInput(reg) => state.get_reg(reg),
+                ValueDef::Input(reg) => state.get_reg(reg),
+                ValueDef::Unit => Value::unit(),
+                ValueDef::Equal(a, b, negate) => {
+                    Value::from_bool((a.get(values) == b.get(values)) ^ negate)
+                }
                 ValueDef::FloatArithmetic(op, a, b) => {
                     float_arith::direct_binary(op, values[usize::from(a)], values[usize::from(b)])?
                 }
@@ -321,98 +437,33 @@ fn prepare(code: &[u8], start: usize, slots: u16) -> Maybe<Plan> {
             _ => break,
         }
         let before = pc;
-        let (dst, id) = match decode_instruction(code, &mut pc).ok()? {
-            I::GetF {
-                dst,
-                obj,
-                field_idx,
-            } if obj.0 < slots => {
-                let owner = plan.owner(Owner::Field(obj, field_idx))?;
-                carrier = Some((dst, owner));
-                (dst, plan.intern(ValueDef::Field(owner))?)
-            }
-            I::BinaryF { dst, a, b, .. } if a.0 < slots && b.0 < slots => {
-                // Keep a lone consumer at its own PC. Growing a guarded
-                // transaction for one instruction adds a new failure point
-                // without avoiding an intervening dispatch.
-                if !mixed
-                    && !matches!(
-                        code.get(pc).and_then(|&byte| Opcode::from_byte(byte)),
-                        Some(
-                            Opcode::GetF
-                                | Opcode::AddF
-                                | Opcode::SubF
-                                | Opcode::MulF
-                                | Opcode::DivF
-                                | Opcode::Mov
-                                | Opcode::Jmp
-                        )
+        let inst = decode_instruction(code, &mut pc).ok()?;
+        if matches!(inst, I::BinaryF { .. }) {
+            // Keep a lone consumer at its own PC. Growing a guarded
+            // transaction for one instruction adds a new failure point
+            // without avoiding an intervening dispatch.
+            if !mixed
+                && !matches!(
+                    code.get(pc).and_then(|&byte| Opcode::from_byte(byte)),
+                    Some(
+                        Opcode::GetF
+                            | Opcode::AddF
+                            | Opcode::SubF
+                            | Opcode::MulF
+                            | Opcode::DivF
+                            | Opcode::Mov
+                            | Opcode::Jmp
                     )
-                {
-                    // The wire decoder may have consumed multi-byte registers.
-                    pc = before;
-                    break;
-                }
-                let left = plan.float(a)?;
-                let right = plan.float(b)?;
-                mixed = true;
-                (
-                    dst,
-                    plan.intern(ValueDef::FloatArithmetic(op, left, right))?,
                 )
-            }
-            I::LoadI { dst, value } => {
-                (dst, plan.intern(ValueDef::Literal(value.try_into().ok()?))?)
-            }
-            I::BinaryI { dst, a, b, .. } if a.0 < slots && b.0 < slots => {
-                let left = plan.integer(a)?;
-                let right = plan.integer(b)?;
-                (dst, plan.intern(ValueDef::Arithmetic(op, left, right))?)
-            }
-            I::GetE { dst, arr, idx } if arr.0 < slots && idx.0 < slots => {
-                let owner = if projected {
-                    let (pending, owner) = carrier.take()?;
-                    if pending != arr {
-                        return None;
-                    }
-                    owner
-                } else {
-                    plan.owner(Owner::Register(arr))?
-                };
-                let index = plan.integer(idx)?;
-                let read = plan.intern(ValueDef::Read(owner, index))?;
-                reads += 1;
-                (dst, read)
-            }
-            I::Mov { dst, src } => {
-                let id = plan.current(src)?;
-                if matches!(plan.values[id as usize], ValueDef::Field(_)) {
-                    return None;
-                }
-                (dst, id)
-            }
-            I::CloneTyped { dst, src, type_ref }
-                if matches!(type_ref, TypeRef::Concrete(TypeId::INT | TypeId::FLOAT))
-                    && matches!(copy_plan::direct_node(&type_ref), Some(CopyNode::Identity)) =>
             {
-                (dst, plan.current(src)?)
+                // The wire decoder may have consumed multi-byte registers.
+                pc = before;
+                break;
             }
-            _ => return None,
-        };
-        // A scalar overwrite changes the value number. Only the GetF
-        // itself may write a projected carrier before its GetE.
-        if dst.0 >= slots
-            || plan.owners.iter().any(|owner| owner.root() == dst)
-            || (op != Opcode::GetF && carrier.is_some_and(|(pending, _)| pending == dst))
-        {
-            return None;
+            mixed = true;
         }
-        if let Some((_, old)) = plan.outputs.iter_mut().find(|(r, _)| *r == dst) {
-            *old = id;
-        } else {
-            plan.outputs.push((dst, id));
-        }
-        plan.steps += 1;
+        reads += usize::from(op == Opcode::GetE);
+        plan.append(op, inst, slots, &mut carrier, None)?;
     }
     if carrier.is_some() || reads < 2 || (!mixed && reads <= plan.owners.len()) {
         return None;
@@ -433,6 +484,9 @@ pub(in crate::interpreter) struct Cache {
     // batches. Only TurnValues can authorize a read from a previous turn.
     spare: Maybe<Heap<[[Value; VALUES]; 2]>>,
     sites: List<Maybe<(FunctionId, usize, Maybe<Plan>)>>,
+    // Append-only, at most one per admitted return proof. ProjectionEdge
+    // owns its index, and Sites::admit resets both tables together.
+    graphs: List<graph::Flow>,
 }
 
 /// A caller's first use of the private result. The edge carries neither the
@@ -443,6 +497,7 @@ pub(in crate::interpreter) struct ProjectionEdge {
     dst: Reg,
     next: u32,
     reads: Maybe<u8>,
+    graph: Maybe<u8>,
     invariant: u64,
     linked: bool,
 }
@@ -458,6 +513,7 @@ impl Cache {
         end: u32,
         output: Reg,
         [result, condition]: [Reg; 2],
+        cycle: Maybe<transient::Cycle>,
     ) -> Maybe<ProjectionEdge> {
         let f = module.get_function(caller)?;
         let start = f.bytecode_offset as usize;
@@ -481,6 +537,22 @@ impl Cache {
             _ => None,
         };
         let incoming = [result, condition, output, dst];
+        let graph = cycle.and_then(|scope| {
+            // Keep a previously joined, banked scalar continuation. Only
+            // prove a graph here when the linear plan ends short of the loop.
+            if incoming.contains(&scope.receiver)
+                || reads
+                    .and_then(|i| self.sites[i as usize].as_ref()?.2.as_ref())
+                    .is_some_and(|p| p.continuation.is_some() || p.resume as usize == scope.header)
+            {
+                return None;
+            }
+            let i = u8::try_from(self.graphs.len()).ok()?;
+            self.graphs
+                .push(graph::Flow::link(code, pc, f.register_count, scope)?);
+            Some(i)
+        });
+        let reads = reads.filter(|_| graph.is_none());
         let linked = reads
             .and_then(|i| self.sites[i as usize].as_mut()?.2.as_mut())
             .is_some_and(|p| {
@@ -491,6 +563,7 @@ impl Cache {
             });
         Some(ProjectionEdge {
             linked,
+            graph,
             dst,
             next: pc.try_into().ok()?,
             reads,
@@ -526,6 +599,23 @@ impl Cache {
 }
 
 impl ProjectionEdge {
+    pub(in crate::interpreter) fn paths(
+        self,
+        state: &InterpreterState,
+        header: u32,
+        receiver: Reg,
+    ) -> Maybe<Maybe<[u16; 2]>> {
+        let Some(index) = self.graph else {
+            return Some(None);
+        };
+        let flow = state
+            .transient
+            .indexed_reads
+            .graphs
+            .get(usize::from(index))?;
+        flow.paths(header, receiver).map(Some)
+    }
+
     /// Only after a committed private return. Its guards cover both frames,
     /// recording modes, tracing, and the projection, but no later instruction.
     /// Publish each affordable prefix before trying the next. In particular,
@@ -555,9 +645,16 @@ impl ProjectionEdge {
         state.registers.set(base, self.dst, value);
         state.set_pc(self.next);
         state.global_instruction_count = after;
-        if let Some(slot) = self.reads
-            && state.config.typed_copy_limits.max_work != 0
-        {
+        if state.config.typed_copy_limits.max_work == 0 {
+            return;
+        }
+        if let Some(index) = self.graph {
+            let sources = reads.map(|(sources, bank)| {
+                bank.flush(state);
+                sources
+            });
+            graph::run(state, base, index, sources);
+        } else if let Some(slot) = self.reads {
             // The move above was the only charged instruction in this prefix.
             if let Some((sources, bank)) = reads {
                 bank.run(state, base, slot, sources, self.invariant, self.linked);

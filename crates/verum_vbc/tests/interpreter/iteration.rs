@@ -790,8 +790,9 @@ fn configured_return(
     let s = &mut vm.state;
     assert!(!s.transient.enter(0, &s.module));
     s.config.count_instructions = false;
-    s.call_stack.push_frame(CALLER, SLOTS, 0, Reg(0)).unwrap();
-    s.registers.push_frame(SLOTS);
+    let slots = s.module.get_function(CALLER).unwrap().register_count;
+    s.call_stack.push_frame(CALLER, slots, 0, Reg(0)).unwrap();
+    s.registers.push_frame(slots);
     validate_frame_parameter_convention(s).unwrap();
     vm
 }

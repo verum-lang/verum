@@ -233,7 +233,8 @@ impl Composition {
     }
 }
 
-const REGIONS: [&str; 9] = [
+// One bit per publication kind in Interval::regions. Keep the fallback last.
+const REGIONS: [&str; 10] = [
     "integer",
     "integer_float",
     "float",
@@ -241,9 +242,11 @@ const REGIONS: [&str; 9] = [
     "indexed_reads",
     "indexed_reads_float",
     "indexed_reads_unlink",
+    "indexed_cycle",
     "iteration_batch",
     "other",
 ];
+const _: () = assert!(REGIONS.len() <= u16::BITS as usize);
 
 struct Capture {
     report: Report,

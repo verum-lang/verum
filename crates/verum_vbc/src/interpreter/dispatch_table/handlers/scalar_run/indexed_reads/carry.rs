@@ -45,7 +45,7 @@ impl Backedge {
         for (id, node) in plan.values.iter().enumerate() {
             match *node {
                 ValueDef::IntegerInput(r) if edge.defines(r) => return None,
-                ValueDef::FloatInput(r) => edge.bind(r, id),
+                ValueDef::Input(r) => edge.bind(r, id),
                 _ => {}
             }
         }

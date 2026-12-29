@@ -448,7 +448,7 @@ impl Locals {
     pub(in crate::interpreter) fn suspended_origin(
         state: &InterpreterState,
         depth: usize,
-    ) -> Maybe<(FunctionId, u32)> {
+    ) -> Maybe<(FunctionId, u32, u64)> {
         let locals = &state.transient.local_lists;
         if depth == 0 || locals.text.active.is_some() {
             return None;
@@ -456,13 +456,13 @@ impl Locals {
         let id = locals.text_origin()?;
         let f = state.call_stack.at(0)?;
         (f.function == id && f.reg_base == 0 && f.parameter_convention_checked)
-            .then_some((id, f.pc))
+            .then_some((id, f.pc, locals.receivers.by_value))
     }
 
     pub(in crate::interpreter) fn resume_origin(
         state: &mut InterpreterState,
         depth: usize,
-        (id, pc): (FunctionId, u32),
+        (id, pc, history): (FunctionId, u32, u64),
     ) {
         if state.call_stack.depth() == depth
             && state.call_stack.at(0).is_some_and(|f| {
@@ -471,6 +471,7 @@ impl Locals {
             && crate::interpreter::transient::verified_entry(state, id)
         {
             state.transient.local_lists.text.origin = Some(id);
+            state.transient.local_lists.receivers.resume(history);
         }
     }
 

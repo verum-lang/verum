@@ -1,6 +1,12 @@
 //! Only a sealed producer, consumer and completed owning destructor may
 //! retire the managed backing. All bytecode runs on both dispatch paths.
 use verum_common::List;
+#[path = "detached_list_storage/last_reader.rs"]
+mod last_reader;
+#[path = "detached_list_storage/previous.rs"]
+mod previous;
+#[path = "detached_list_storage/multiple.rs"]
+mod multiple;
 use verum_vbc::{
     bytecode::encode_instructions_with_fixup,
     instruction::{
@@ -102,6 +108,7 @@ impl Entry {
 
 #[derive(Clone, Copy, Debug)]
 enum Mode {
+    Last(last_reader::Case),
     Wide(Wide),
     Outlined(Prologue),
     Entry(Entry),
@@ -594,39 +601,43 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
             offset: 1 - ops.len() as i32,
         });
     }
-    append(&mut m, caller, &ops);
-    let mut make = FunctionDescriptor::new(m.intern_string("produce"));
-    make.return_type = owner.clone();
-    let method_id = m.intern_string("push").0;
-    append(
-        &mut m,
-        make,
-        &[
-            I::NewList {
-                dst: Reg(0),
-                capacity_hint: 4,
-            },
-            I::Mov {
-                dst: Reg(1),
-                src: Reg(0),
-            },
-            I::LoadI {
-                dst: Reg(3),
-                value: 42,
-            },
-            I::RefLocal {
-                dst: Reg(2),
-                src: Reg(1),
-            },
-            I::CallM {
-                method_id,
-                dst: Reg(4),
-                receiver: Reg(2),
-                args: RegRange::new(Reg(3), 1),
-            },
-            I::Ret { value: Reg(1) },
-        ],
-    );
+    if let Mode::Last(case) = mode {
+        last_reader::install(&mut m, caller, &owner, case);
+    } else {
+        append(&mut m, caller, &ops);
+        let mut make = FunctionDescriptor::new(m.intern_string("produce"));
+        make.return_type = owner.clone();
+        let method_id = m.intern_string("push").0;
+        append(
+            &mut m,
+            make,
+            &[
+                I::NewList {
+                    dst: Reg(0),
+                    capacity_hint: 4,
+                },
+                I::Mov {
+                    dst: Reg(1),
+                    src: Reg(0),
+                },
+                I::LoadI {
+                    dst: Reg(3),
+                    value: 42,
+                },
+                I::RefLocal {
+                    dst: Reg(2),
+                    src: Reg(1),
+                },
+                I::CallM {
+                    method_id,
+                    dst: Reg(4),
+                    receiver: Reg(2),
+                    args: RegRange::new(Reg(3), 1),
+                },
+                I::Ret { value: Reg(1) },
+            ],
+        );
+    }
     let mut glue = FunctionDescriptor::new(m.intern_string("retire"));
     let receiver = TypeRef::Reference {
         inner: Box::new(owner.clone()),
@@ -656,7 +667,7 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
         field_idx: 0,
         value: Reg(1),
     });
-    if !matches!(mode, Mode::NoResize) {
+    if !matches!(mode, Mode::NoResize | Mode::Last(last_reader::Case::NoResize)) {
         ops.push(I::CallG {
             dst: Reg(2),
             func_id: 3,
@@ -664,7 +675,10 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
             args: RegRange::new(Reg(0), 2),
         });
     }
-    if matches!(mode, Mode::MutateAfterResize) {
+    if matches!(
+        mode,
+        Mode::MutateAfterResize | Mode::Last(last_reader::Case::MutateAfterResize)
+    ) {
         // The resize did commit, but the final state of the owner is
         // inconsistent. A normal RetV cannot certify that transaction.
         ops.push(I::LoadI {
@@ -677,7 +691,10 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
             value: Reg(1),
         });
     }
-    ops.push(if matches!(mode, Mode::ThrowAfterResize | Mode::Entry(Entry::NestedFault)) {
+    ops.push(if matches!(
+        mode,
+        Mode::ThrowAfterResize | Mode::Entry(Entry::NestedFault) | Mode::Last(last_reader::Case::ThrowAfterResize)
+    ) {
         I::Throw { error: Reg(1) }
     } else {
         I::RetV
@@ -722,6 +739,29 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
     });
     body.push(I::Ret { value: Reg(2) });
     append(&mut m, leaf, &body);
+    if let Mode::Last(last_reader::Case::UncachedDirect) = mode {
+        // An unused type parameter keeps the actual frame out of the
+        // monomorphic direct-call cache. The range still has one input.
+        let mut helper = FunctionDescriptor::new(m.intern_string("observe_argument"));
+        helper.is_generic = true;
+        helper.type_params.push(TypeParamDescriptor {
+            id: TypeParamId(0),
+            name: m.intern_string("T"),
+            ..Default::default()
+        });
+        helper.params.push(ParamDescriptor {
+            name: m.intern_string("n"),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+        helper.return_type = TypeRef::Concrete(TypeId::INT);
+        append(&mut m, helper, &[I::Nop, I::Ret { value: Reg(0) }]);
+    } else if let Mode::Last(last_reader::Case::Constant) = mode {
+        // Only the executed zero-input constant producer can succeed here.
+        let mut helper = FunctionDescriptor::new(m.intern_string("Text.new"));
+        helper.return_type = TypeRef::Concrete(TypeId::TEXT);
+        append(&mut m, helper, &[I::LoadI { dst: Reg(0), value: 7 }, I::Throw { error: Reg(0) }]);
+    }
     if let Mode::Wide(case) = mode {
         assert!(m.functions[0].bytecode_length > 4096);
         if case.calls_observer() {

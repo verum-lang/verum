@@ -76,10 +76,19 @@ pub(in super::super) fn handle_call(
     direct_call(state)
 }
 
+pub(super) enum DirectSelection {
+    Unknown,
+    Frame(Body),
+    // Issued only by an executed constant producer, never inferred from
+    // an empty range, a declaration name or the result value.
+    Constant,
+}
+
 fn direct_call(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
     // A sidecar belongs only to the immediately following method call.
     state.pending_call_witness = None;
     let site = Sites::current(state);
+    let depth = state.call_stack.depth();
     let trace = crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceCalls);
     if !trace
         && let Some(site) = site
@@ -87,38 +96,55 @@ fn direct_call(state: &mut InterpreterState) -> InterpreterResult<DispatchResult
         && state.intercept_verdicts.get(body.target.0 as usize) == Some(&IV_NONE)
     {
         state.set_pc(body.resume);
-        return enter_body(state, body);
+        let result = enter_body(state, body)?;
+        confirm_direct_frame(state, depth, DirectSelection::Frame(body));
+        return Ok(result);
     }
     // Only the resolved frame above is known to use exactly its
     // declared argument range. Revoke before trying implicit intercepts.
-    let depth = state.call_stack.depth();
     state.transient.local_lists.unresolved_call(depth);
-    let result = resolve_call(state, site, trace)?;
-    // Only a cacheable cold selection that entered the promised frame
-    // discharges a local builder. An intercept cannot stand in for it.
-    if depth == 1 {
-        let selected = site
-            .and_then(|s| state.direct_calls.lookup(s))
-            .is_some_and(|body| {
-                !trace
-                    && state.call_stack.depth() == 2
-                    && state.intercept_verdicts.get(body.target.0 as usize) == Some(&IV_NONE)
-                    && state.call_stack.current().is_some_and(|f| {
-                        f.function == body.target && f.return_pc == body.resume && f.pc == 0
-                    })
-            });
-        state
-            .transient
-            .local_lists
-            .direct_append_frame(depth, selected);
-    }
+    let mut entered = DirectSelection::Unknown;
+    let result = resolve_call(state, site, trace, &mut entered)?;
+    confirm_direct_frame(state, depth, entered);
     Ok(result)
+}
+
+// The handoff is between execution frames, not cache entries. A monomorphic
+// cache hit and an uncached generic body must both have entered exactly the
+// decoded frame. Neither an intercept nor a scalar leaf can stand in for it.
+#[inline]
+fn confirm_direct_frame(state: &mut InterpreterState, depth: usize, selection: DirectSelection) {
+    if !state.transient.local_lists.check_append_frame(depth) {
+        return;
+    }
+    let entered = match selection {
+        DirectSelection::Constant if depth == 2 && state.call_stack.depth() == depth => return,
+        DirectSelection::Frame(body) => Some(body),
+        _ => None,
+    };
+    let selected = entered.is_some_and(|body| {
+        state.call_stack.depth() == depth + 1
+            && state.intercept_verdicts.get(body.target.0 as usize) == Some(&IV_NONE)
+            && state.call_stack.current().is_some_and(|f| {
+                f.function == body.target && f.return_pc == body.resume && f.pc == 0
+                    && f.return_reg == body.dst && f.reg_count == body.registers
+            })
+            && state.module.get_function(body.target).is_some_and(|f| {
+                f.id == body.target && f.register_count == body.registers && f.bytecode_length != 0
+                    && !f.requires_intrinsic_implementation() && !f.is_generator
+                    && f.closure_capture_count.is_none() && f.contexts.is_empty()
+                    && f.params.len() == usize::from(body.args.count)
+                    && f.register_count >= u16::from(body.args.count)
+            })
+    });
+    state.transient.local_lists.direct_append_frame(depth, selected);
 }
 
 fn resolve_call(
     state: &mut InterpreterState,
     site: verum_common::Maybe<Site>,
     trace: bool,
+    entered: &mut DirectSelection,
 ) -> InterpreterResult<DispatchResult> {
     let (dst, func_id, args) = read_call_operands(state)?;
 
@@ -474,6 +500,7 @@ fn resolve_call(
                 args.start.0,
                 args.count,
                 caller_base,
+                entered,
             )? {
                 state.set_reg(dst, result);
                 return Ok(DispatchResult::Continue);
@@ -630,6 +657,9 @@ fn resolve_call(
 
     let body = Body { target: func_id, resume: state.pc(), dst, registers: reg_count, args };
     let result = enter_body(state, body)?;
+    if !trace && !declared_intrinsic {
+        *entered = DirectSelection::Frame(body);
+    }
     if ordinary && let Some(site) = site
         && state.intercept_verdicts.get(func_id.0 as usize) == Some(&IV_NONE)
     {

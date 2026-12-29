@@ -104,6 +104,15 @@ struct Site {
     result: Reg,
 }
 
+/// Caller-side bounds from the verified predecessor/successor walk.
+/// Only used while linking a proof, never borrowed by a running frame.
+pub(super) struct Cycle {
+    pub header: usize,
+    pub receiver: Reg,
+    pub close: usize,
+    pub leaders: List<usize>,
+}
+
 struct Plan {
     #[cfg(feature = "heap_census")]
     no_window: Refusal,
@@ -326,24 +335,13 @@ impl Sites {
         #[cfg(feature = "heap_census")]
         let i = self.cache.facts.len();
         self.cache.slot(hint, site, || {
-            let mut plan = prove(
+            prove(
                 module,
                 site,
+                &mut self.indexed_reads,
                 #[cfg(feature = "heap_census")]
                 || self.reached_consumer[i / 64] |= 1 << (i % 64),
-            )?;
-            if let Some(window) = &mut plan.window
-                && let Some(output) = window.projection
-            {
-                window.edge = self.indexed_reads.link_projection(
-                    module,
-                    site.caller,
-                    plan.after_use,
-                    output,
-                    [site.result, window.condition],
-                );
-            }
-            Some(plan)
+            )
         })
     }
 
@@ -544,6 +542,7 @@ pub(super) struct RepeatedReturn {
     slot: u8,
     pub payload: Reg,
     pub distance: u64,
+    pub paths: Maybe<[u16; 2]>,
 }
 
 /// The terminal constructor has its own proof and no payload slot. Its
@@ -606,6 +605,7 @@ impl RepeatedReturn {
     pub(super) fn link(
         state: &mut InterpreterState,
         call: &super::bound_cache::prefix::Plan,
+        header: u32,
         after_make: u32,
         dst: Reg,
         owner: TypeId,
@@ -613,12 +613,17 @@ impl RepeatedReturn {
         width: u16,
     ) -> Maybe<Self> {
         let (slot, plan) = link_return::<true>(state, call, after_make, dst, owner, tag, width)?;
-        // The only continuation is a projection and indexed scalar reads.
         // No call, handler, new receiver site or image change can intervene.
+        let (payload, distance, edge) = (plan.payload?, plan.distance, plan.window.as_ref()?.edge);
+        let paths = match edge {
+            Some(edge) => edge.paths(state, header, call.receiver)?,
+            None => None,
+        };
         Some(Self {
             slot,
-            payload: plan.payload?,
-            distance: plan.distance,
+            payload,
+            distance,
+            paths,
         })
     }
 
@@ -997,6 +1002,7 @@ fn release(state: &mut InterpreterState, t: Ticket, value: Value) {
 fn prove(
     module: &VbcModule,
     site: Site,
+    reads: &mut super::dispatch_table::handlers::scalar_run::ReadCache,
     #[cfg(feature = "heap_census")] mut reached_consumer: impl FnMut(),
 ) -> Maybe<Plan> {
     let producer = module.get_function(site.producer)?;
@@ -1111,6 +1117,9 @@ fn prove(
                     // The folded suffix can reproduce exactly one projection.
                     // Keep the real owner for every instruction in a longer chain.
                     window: window.filter(|_| usage.foldable || usage.numeric.is_some()).map(|w| Window {
+                        edge: usage.projection.and_then(|out| reads.link_projection(
+                            module, site.caller, usage.end, out, [site.result, usage.condition], usage.cycle,
+                        )),
                         numeric: usage.numeric,
                         condition: usage.condition,
                         projection: usage.projection,

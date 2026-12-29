@@ -6,17 +6,38 @@ use super::{
     Allocation, FunctionId, Growth, InterpreterState, Maybe, OBJECT_HEADER_SIZE, Object, Reg,
     Value, eligible, slot_generation,
 };
+use crate::interpreter::dispatch_table::handlers::cbgr_helpers::checked_operand_generation;
 use crate::interpreter::transient::{Deferred, ListPlan};
 use verum_common::{List, Map};
 
 mod append;
 mod byte_views;
 mod detach;
+mod receiver_history;
 mod records;
 mod returns;
 mod temporary_text;
 mod terminal;
 mod transfer;
+
+// An unrelated operand can carry the current generation exactly, including
+// when that number happens to equal the no-check marker. After truncation,
+// require a checked encoding. Never treat the marker as a wildcard. This
+// answers only which live slot a disjoint operand reads. Owners still need
+// their full physical generation, epoch and allocation identity.
+#[inline]
+fn current_operand(state: &InterpreterState, value: Value) -> bool {
+    let slot = value.cbgr_regref_abs();
+    if !value.is_cbgr_regref()
+        || slot as usize >= state.registers.top()
+        || !state.registers.is_live_slot(slot)
+    {
+        return false;
+    }
+    let current = state.registers.get_generation(slot);
+    let encoded = value.cbgr_regref_generation();
+    encoded == current || checked_operand_generation(encoded, current)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Site(FunctionId, Reg, u32);
@@ -87,6 +108,7 @@ pub(in crate::interpreter) struct Locals {
     detach: detach::Detach,
     views: byte_views::Views,
     text: temporary_text::Owners,
+    receivers: receiver_history::History,
     records: records::Records,
     transfers: transfer::Cache,
     returned: returns::Returns,
@@ -113,6 +135,7 @@ impl Locals {
         self.append.entry = None;
         self.views.interrupt();
         self.text.cancel();
+        self.receivers.resume(0);
         self.records.interrupt();
         self.returned.interrupt();
         self.deferred = Deferred::default();
@@ -144,6 +167,9 @@ impl Locals {
         self.append.begin_method(depth, plain);
         self.views.begin_method(depth, plain);
         self.text.begin(depth);
+        if depth == 1 {
+            self.receivers.next_call();
+        }
         self.records.begin(depth, plain);
         self.returned.begin(depth, plain);
         self.deferred.begin_method(depth, plain);

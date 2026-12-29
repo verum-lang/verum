@@ -355,6 +355,9 @@ fn dispatch_samples_windows_suspend_parent_and_detect_return_to_same_frame() {
         parent.global_instruction_count += 1;
         {
             let mut ticket = dispatch.begin(&parent);
+            // Several completed backedges can belong to one physical batch.
+            region("indexed_cycle");
+            region("indexed_cycle");
             region("iteration_batch");
             dispatch_loop_table(&mut child).unwrap();
             region("float");
@@ -371,6 +374,7 @@ fn dispatch_samples_windows_suspend_parent_and_detect_return_to_same_frame() {
     assert_eq!(w.dispatches, 2);
     assert_eq!(w.records.len(), 2);
     let outer = &w.records[1];
+    assert!(!outer.nested);
     assert_eq!(outer.resume, Some(outer.start));
     assert_eq!(outer.segments, 2);
     assert_eq!(outer.logical_steps, None);
@@ -378,7 +382,10 @@ fn dispatch_samples_windows_suspend_parent_and_detect_return_to_same_frame() {
     let c = outer.composition.as_ref().unwrap();
     assert!(c.crossed_frame && c.mixed);
     assert_eq!(c.runs.len(), 3);
-    assert_eq!(c.regions.as_slice(), &["float", "iteration_batch"]);
+    assert_eq!(
+        c.regions.as_slice(),
+        &["float", "indexed_cycle", "iteration_batch"]
+    );
     let inner = &w.records[0];
     assert!(inner.nested);
     assert_eq!(inner.segments, 1);

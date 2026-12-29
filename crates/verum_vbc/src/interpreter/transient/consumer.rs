@@ -154,6 +154,55 @@ impl<'a> Body<'a> {
             .ok()
     }
 
+    /// Restrict the scalar continuation to the actual binding which
+    /// returned here. Targets in this body are already instruction indices,
+    /// including exceptional edges. Keep one entry and a single backedge.
+    fn cycle(&self, resume: usize, start: usize, result: Reg, producer: FunctionId) -> Maybe<super::Cycle> {
+        let header = self.index(resume)?.checked_sub(1)?;
+        let call = self.steps.get(header)?;
+        let receiver = call.receiver?;
+        if call.plain_method
+            || call.writes != Some(result)
+            || call.args?.count != 0
+            || call.exact_call.is_some_and(|id| id != producer)
+            || self.wire.get(call.pc) != Some(&(Opcode::Extended as u8))
+        {
+            return None;
+        }
+        let close = start + self.steps.as_slice().get(start..)?.iter().position(|s| s.target == Some(header))?;
+        if self.steps[close].fallthrough || self.steps[close].handler {
+            return None;
+        }
+        let mut leaders = List::new();
+        let mut branch = false;
+        for (i, step) in self.steps.iter().enumerate() {
+            if !(start..close).contains(&i) {
+                if step.target.is_some_and(|to| header < to && to <= close) {
+                    return None;
+                }
+                continue;
+            }
+            if let Some(to) = step.target {
+                if step.handler || to <= i || to > close || leaders.len() >= 3 {
+                    return None;
+                }
+                leaders.push(self.steps[to].pc);
+                if step.fallthrough {
+                    if branch || leaders.len() >= 3 {
+                        return None;
+                    }
+                    branch = true;
+                    leaders.push(self.steps[i + 1].pc);
+                }
+            } else if !step.fallthrough {
+                return None;
+            }
+        }
+        leaders.sort_unstable();
+        leaders.dedup();
+        Some(super::Cycle { header: call.pc, receiver, close: self.steps[close].pc, leaders })
+    }
+
     // Require a real witnessed consumer on the projection arm, including
     // when certifying the sibling empty edge. A witness in a different
     // block (for instance after Ret) must never enlarge the vocabulary.
@@ -587,6 +636,7 @@ pub(super) fn private_slots(module: &VbcModule, f: &Function) -> bool {
 
 pub(super) struct Consumption {
     pub end: u32,
+    pub cycle: Maybe<super::Cycle>,
     pub reads: u64,
     pub foldable: bool,
     pub numeric: Maybe<numeric::Prefix>,
@@ -901,15 +951,21 @@ pub(super) fn last_use(
     } else {
         None
     };
+    let foldable = !methods.witnessed
+        && !methods.deferred
+        && last == start
+        && methods.last().is_none()
+        && methods.skip_edge.is_none();
     Some(Consumption {
         end: pc.try_into().ok()?,
+        cycle: if foldable && projection.is_some() && numeric.is_none() {
+            body.cycle(return_pc, start, reg, producer.id)
+        } else {
+            None
+        },
         reads: reads + (last - start) as u64,
         numeric,
-        foldable: !methods.witnessed
-            && !methods.deferred
-            && last == start
-            && methods.last().is_none()
-            && methods.skip_edge.is_none(),
+        foldable,
         condition: dst,
         projection,
         direct_operands,

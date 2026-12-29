@@ -6,6 +6,9 @@ use super::{
     Body, FunctionId, I, List, Maybe, Reg, RegRange, VbcModule, Vocabulary, decode_instruction,
 };
 
+mod last_reader;
+mod successor;
+
 const WORD_BITS: usize = u64::BITS as usize;
 const WORDS: usize = 16;
 
@@ -14,6 +17,9 @@ const WORDS: usize = 16;
 #[derive(Clone, Copy, Default)]
 pub(in crate::interpreter) struct DetachedSlots {
     words: [u64; WORDS],
+    // Only a constructor slot with a proven earlier value handoff can
+    // account for an old implicit receiver bit. Any new grant revokes it.
+    pub constructor: Maybe<Reg>,
     // Only a unary method can be discharged by the numeric hook.
     pub has_plain_arguments: bool,
     // A preceding call or a witnessed consumer also needs the history
@@ -27,6 +33,10 @@ pub(in crate::interpreter) struct DetachedSlots {
 
 impl DetachedSlots {
     pub const LIMIT: usize = WORDS * WORD_BITS;
+
+    pub fn intersects(&self, other: &Self) -> bool {
+        self.words.iter().zip(&other.words).any(|(a, b)| a & b != 0)
+    }
 
     pub fn contains(&self, reg: Reg) -> bool {
         let i = usize::from(reg.0);
@@ -212,7 +222,8 @@ impl DetachedSlots {
                     // Refuse even a hidden first argument overlapping the
                     // owner. Require positive dispatch evidence at this
                     // particular site, not just another call of equal arity.
-                    if owner(args.start) || usize::from(args.start.0) >= width
+                    if owner(args.start)
+                        || usize::from(args.start.0) >= width
                         || witnessed_unary.is_some()
                     {
                         return None;
@@ -267,9 +278,10 @@ impl DetachedSlots {
         body.walk_from(drops, true, None, |step| {
             // No reference dispatch guard survives retirement either.
             let mut pc = step.pc;
-            if matches!(decode_instruction(body.wire, &mut pc).ok()?,
-                I::ChkRef { .. } | I::Deref { .. })
-            {
+            if matches!(
+                decode_instruction(body.wire, &mut pc).ok()?,
+                I::ChkRef { .. } | I::Deref { .. }
+            ) {
                 return None;
             }
             // No grant survives the owning drop. A later unresolved call

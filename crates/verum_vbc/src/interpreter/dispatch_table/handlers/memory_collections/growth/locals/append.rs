@@ -166,11 +166,12 @@ impl Locals {
         let root_slot = slot_generation(state, frame.reg_base, root)?;
         let mut receivers = protected;
         if protected != 0 {
-            // Only a completed loan on the very slot being replaced
-            // accounts for its old implicit receiver bit. The plan forbids
-            // any subsequent use of the constructor slot through growth.
-            // Keep checking all explicit references, including this slot.
-            if retired.is_some_and(|old| old.slot == root && old.generation == root_slot) {
+            // A retired loan or a proven value handoff accounts for the
+            // old implicit receiver bit on this constructor slot only.
+            // Keep checking explicit references and the entire prefix.
+            if retired.is_some_and(|old| old.slot == root && old.generation == root_slot)
+                || state.transient.local_lists.receivers.by_value & (1 << root.0) != 0
+            {
                 receivers &= !(1u64 << root.0);
             }
             if !entry
@@ -201,6 +202,9 @@ impl Locals {
             capacity,
             pending: None,
         };
+        if protected != 0 && state.transient.local_lists.append.entry.is_some() {
+            Self::park_previous(state, protected);
+        }
         let ledger = &mut state.transient.local_lists.append;
         if protected != 0 {
             ledger.entry = Some(verum_common::Heap::new(entry::Entry::new(

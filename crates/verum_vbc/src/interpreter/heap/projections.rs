@@ -8,6 +8,10 @@ use verum_common::Map;
 
 #[derive(Debug, Default)]
 pub(super) struct ProjectionTable {
+    // Address-bearing exports cannot be revoked by invalidating projection
+    // tickets. A private buffer reader must observe the same unsaturated
+    // counter before and after its call, even if individual tickets expired.
+    address_exports: std::sync::atomic::AtomicU64,
     owners: Map<usize, OwnerProjections>,
     slots: Map<u64, HeapSlotRef>,
     /// Physical addresses exported to unsafe code remain usable by the native
@@ -141,6 +145,38 @@ enum SlotStorage {
 }
 
 impl Heap {
+    pub(in crate::interpreter) fn projection_export_stamp(&self) -> Option<u64> {
+        let stamp = self.projections.address_exports.load(std::sync::atomic::Ordering::Relaxed);
+        (stamp != u64::MAX).then_some(stamp)
+    }
+
+    fn export_slot(&self, target: HeapSlotRef) -> InterpreterResult<ThinRef> {
+        let slot = self.resolve_slot(target)?;
+        if target.container.is_some() {
+            let order = std::sync::atomic::Ordering::Relaxed;
+            let _ = self.projections.address_exports.try_update(order, order, |n| n.checked_add(1));
+        }
+        Ok(slot)
+    }
+
+    // A projected element is a revocable handle, not a raw storage export.
+    // Only shared Value slots and their parent view of this exact allocation
+    // may remain when its owner's resize is about to revoke the handles.
+    pub(in crate::interpreter) fn only_shared_sequence_views(&self, owner: usize, backing: usize) -> bool {
+        !self.projections.exposed_value_arrays.contains_key(&owner)
+            && self.projections.owners.get(&owner).is_none_or(|issued| {
+                !issued.exclusive && issued.slots.iter().all(|(place, grants)| {
+                    place.container.is_some_and(|c| c.owner == owner && c.backing_field == 2
+                        && c.backing_value.is_regular_ptr() && c.backing_value.as_ptr::<u8>().addr() == backing)
+                        && matches!(place.storage, SlotStorage::Object { backing: b, backing_field: None, .. } if b == backing)
+                        && matches!(place.shape, ProjectionShape::Element(ProjectionEncoding::Value)
+                            | ProjectionShape::Slice { encoding: ProjectionEncoding::Value, .. })
+                        && self.resolve_slot(*place).is_ok()
+                        && grants.iter().all(|(caps, _)| caps.0 & !Capabilities::READ_ONLY.0 == 0)
+                })
+            })
+    }
+
     /// Project a checked Value slot. The producer has proved the allocation
     /// path and passes owner/backing bases and a byte offset, never an
     /// unchecked interior pointer in the returned handle.
@@ -231,7 +267,7 @@ impl Heap {
             let ProjectionShape::Slice { len, encoding } = target.shape else {
                 return Err(invalid("fixed array copy requires a sequence view"));
             };
-            let reference = self.resolve_slot(target)?;
+            let reference = self.export_slot(target)?;
             require(reference.capabilities(), Capabilities::READ)?;
             return Ok(Some((reference.ptr, len, encoding)));
         }
@@ -650,7 +686,7 @@ impl Heap {
             if slot.shape != ProjectionShape::Element(ProjectionEncoding::Value) {
                 return Err(invalid("typed sequence projection is not a Value slot"));
             }
-            return self.resolve_slot(*slot);
+            return self.export_slot(*slot);
         }
         value.raw_thin_ref()
     }
@@ -754,7 +790,7 @@ impl Heap {
     /// Validate the issuing owner and observe the address without reading the pointee.
     pub(crate) fn projection_address(&self, value: Value) -> InterpreterResult<Option<usize>> {
         value.projection_id().map(|id| {
-            self.resolve_slot(self.projection_target(id)?).map(|reference| reference.ptr as usize)
+            self.export_slot(self.projection_target(id)?).map(|reference| reference.ptr as usize)
         }).transpose()
     }
 
@@ -952,7 +988,7 @@ impl Heap {
         let ProjectionShape::Element(encoding) = target.shape else {
             return Err(invalid("a sequence view is not an element slot"));
         };
-        let slot = self.resolve_slot(target)?;
+        let slot = self.export_slot(target)?;
         if required & Capabilities::WRITE != 0 && target.container.is_some() {
             required |= Capabilities::EXCLUSIVE;
         }

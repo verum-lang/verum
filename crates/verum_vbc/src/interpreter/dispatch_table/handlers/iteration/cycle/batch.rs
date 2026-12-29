@@ -39,6 +39,7 @@ struct Batch {
     payload: Input,
     projection: transient::RepeatedReturn,
     prefix: u64,
+    costs: [u64; 2],
     #[cfg(feature = "heap_census")]
     run: crate::interpreter::IterationRun,
     #[cfg(feature = "heap_census")]
@@ -116,13 +117,18 @@ impl Batch {
         let projection = transient::RepeatedReturn::link(
             state,
             call,
+            edge.header,
             sum.end,
             sum.dst,
             sum.type_id,
             sum.tag,
             width,
         )?;
-        if prefix.checked_add(projection.distance)? > cost {
+        let through_return = prefix.checked_add(projection.distance)?;
+        let costs = projection.paths.map_or([cost; 2], |paths| {
+            paths.map(|steps| through_return + u64::from(steps))
+        });
+        if through_return > cost || !costs.contains(&cost) {
             return None;
         }
         let plan = state.transient.iterations.selected(slot);
@@ -141,6 +147,7 @@ impl Batch {
             payload,
             projection,
             prefix,
+            costs,
             #[cfg(feature = "heap_census")]
             early: None,
             #[cfg(feature = "heap_census")]
@@ -157,7 +164,7 @@ impl Batch {
                 forwarded_lanes: 0,
                 saved_writes: 0,
                 exit_pc: edge.header,
-                scheduled_steps: cost,
+                scheduled_steps: costs[0].max(costs[1]),
                 charged_steps: 0,
             },
         })
@@ -382,8 +389,24 @@ pub(super) fn run(
         }
         return Ok(None);
     };
+    // The first physical turn may have taken the shorter branch. Reserve
+    // the longer path before the first store, then charge each chosen path.
+    let width = batch.costs[0].max(batch.costs[1]);
+    let turns = if width > cost {
+        let reserved = super::private_turns(state, width, super::remaining(state), bind_paid);
+        if reserved == 0 {
+            return Ok(None);
+        }
+        turns.min(reserved as u16)
+    } else {
+        turns
+    };
     #[cfg(feature = "heap_census")]
-    let mut batch = batch;
+    let mut batch = {
+        let mut batch = batch;
+        batch.run.requested_turns = turns;
+        batch
+    };
     // The producer body can only write one inline integer. The consumer can
     // read its owner through other roots, so publish *every* SetF. Forward
     // its value to all matching reads, retaining the pre-store SSA versions
@@ -395,7 +418,7 @@ pub(super) fn run(
         edge.probe(state, "batch_owner");
         return Ok(None);
     }
-    let Ok(receiver) = method_dispatch::borrow_method_receiver(state, owner, reg, true) else {
+    let Ok(receiver) = method_dispatch::borrow_method_receiver(state, owner, reg, true, None) else {
         #[cfg(feature = "heap_census")]
         edge.probe(state, "batch_borrow");
         return Ok(None);
@@ -478,7 +501,7 @@ pub(super) fn run(
             batch.run.exit_pc = pc;
             batch.run.charged_steps += end - start;
         }
-        if pc != edge.header || end - start + paid != cost {
+        if pc != edge.header || !batch.costs.contains(&(end - start + paid)) {
             break;
         }
         #[cfg(feature = "heap_census")]
@@ -519,7 +542,7 @@ pub(super) fn run(
         state.transient.iterations.selected_mut(slot).backedge = Some(Backedge {
             caller,
             header: edge.header,
-            cost: cost as u16, // bounded by the current poll window
+            cost: width as u16, // bounded by the current poll window
         });
     }
     let site = terminal
