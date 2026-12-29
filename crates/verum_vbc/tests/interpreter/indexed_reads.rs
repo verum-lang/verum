@@ -1411,8 +1411,8 @@ fn a_wide_read_exit_preserves_every_version_across_commit_fuel_and_unlink() {
     let mut sequence = code();
     sequence.pop();
     // Fourteen distinct prefix outputs. The suffix replaces one destination,
-    // retires another twice and publishes five values. The successful map
-    // therefore needs seventeen entries, beyond the inline float capacity.
+    // retires another twice and publishes five values. Together the two stages
+    // must preserve seventeen live results on the successful exit.
     for dst in [7, 8, 9, 14, 15, 16, 18, 19] {
         sequence.push(I::Mov {
             dst: Reg(dst),
@@ -1515,68 +1515,4 @@ fn an_empty_success_map_still_retires_each_slot_and_keeps_the_prefix_on_a_miss()
     }
     assert_eq!(vm.state.get_reg(Reg(6)).as_f64(), 10.);
     assert_eq!(vm.state.get_reg(Reg(7)).as_f64(), 10.);
-}
-
-#[test]
-fn ordered_value_writes_match_set_for_flat_paged_and_exposed_registers() {
-    use crate::interpreter::{RegisterFile, registers::TaskRegisters};
-    use crate::module::CType;
-    let values = [
-        Value::from_f64(-0.),
-        Value::from_i64(74),
-        Value::unit(),
-        Value::from_f64(0.5),
-    ];
-    let writes = [
-        (Reg(1), 0_u8),
-        (Reg(u16::MAX), 3),
-        (Reg(0), 1),
-        (Reg(2), 0),
-        (Reg(1), 2),
-        (Reg(3), 3),
-    ];
-    for (paged, exposed) in [(false, false), (true, false), (false, true)] {
-        let setup = || {
-            let mut file = RegisterFile::new();
-            let mut root = TaskRegisters::default();
-            file.push_frame(9);
-            file.set(0, Reg(6), Value::from_i64(77));
-            if paged {
-                file.switch_task(&mut root);
-            }
-            file.push_frame(3);
-            let base = file.push_frame(4);
-            file.set(base, Reg(1), Value::from_f64(2.));
-            if exposed {
-                file.expose_scalar(base + 1, CType::F64, 8).unwrap();
-            }
-            assert_eq!(file.direct_access(), !paged && !exposed);
-            (file, root, base)
-        };
-        let (mut actual, mut root, base) = setup();
-        let (mut reference, _, _) = setup();
-        // The first native-cell update keeps the cell alive. A subsequent
-        // non-numeric store retires it and may enable direct stores again.
-        for part in [&writes[..3], &writes[3..]] {
-            actual.publish_values(base, part, &values);
-            for &(reg, lane) in part {
-                reference.set(base, reg, values[usize::from(lane)]);
-            }
-            for reg in (0..4).map(Reg) {
-                assert_eq!(
-                    actual.get(base, reg).bits(),
-                    reference.get(base, reg).bits()
-                );
-            }
-            assert_eq!(actual.direct_access(), reference.direct_access());
-            assert_eq!(
-                actual.exposed_scalar(base + 1).is_some(),
-                reference.exposed_scalar(base + 1).is_some()
-            );
-        }
-        if paged {
-            actual.switch_task(&mut root);
-            assert_eq!(actual.get(0, Reg(6)).as_i64(), 77);
-        }
-    }
 }

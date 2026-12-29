@@ -78,11 +78,6 @@ impl Plan {
         for &(reg, id) in &self.outputs {
             registers.set(base, reg, values[usize::from(id)]);
         }
-        self.retire(registers, base);
-    }
-
-    #[inline]
-    fn retire(&self, registers: &mut RegisterFile, base: u32) {
         for &reg in &self.drops {
             cbgr::retire_register(registers, base, reg);
         }
@@ -269,6 +264,7 @@ impl Conversion {
 pub(super) struct Continuation {
     plan: Plan,
     first_input: usize,
+    retained: usize,
 }
 
 impl Continuation {
@@ -325,13 +321,11 @@ impl Continuation {
                 retained += 1;
             }
         }
-        // Prepare the successful exit once, in the original write order.
-        // The prefix keeps its own complete map for every side exit.
-        if retained != 0 {
-            plan.outputs.extend_from_slice(&outputs[..retained]);
-            plan.outputs.rotate_right(retained);
-        }
-        Some(Heap::new(Self { plan, first_input }))
+        Some(Heap::new(Self {
+            plan,
+            first_input,
+            retained,
+        }))
     }
 
     pub(super) fn steps(&self) -> u64 {
@@ -353,9 +347,17 @@ impl Continuation {
     }
 
     #[inline]
-    pub(super) fn publish(&self, registers: &mut RegisterFile, base: u32, values: &[Value]) -> u32 {
-        registers.publish_values(base, &self.plan.outputs, values);
-        self.plan.retire(registers, base);
+    pub(super) fn publish(
+        &self,
+        registers: &mut RegisterFile,
+        base: u32,
+        values: &[Value],
+        outputs: &[(Reg, u8)],
+    ) -> u32 {
+        for &(dst, id) in &outputs[..self.retained] {
+            registers.set(base, dst, values[usize::from(id)]);
+        }
+        self.plan.publish(registers, base, values);
         self.plan.resume
     }
 }

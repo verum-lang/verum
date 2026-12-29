@@ -572,7 +572,7 @@ fn execute_slot(
     {
         if edge.evaluate(&state.registers, base, &mut values).is_some() {
             if super::may_publish(&state.config, state.dispatch_deadline, count, after) {
-                let resume = edge.publish(&mut state.registers, base, &values);
+                let resume = edge.publish(&mut state.registers, base, &values, &plan.outputs);
                 state.global_instruction_count = after;
                 state.set_pc(resume);
                 #[cfg(feature = "dispatch_samples")]
@@ -590,7 +590,9 @@ fn execute_slot(
         return None;
     }
     // Publish every final slot, including scratch registers read by successors.
-    state.registers.publish_values(base, &plan.outputs, &values);
+    for &(dst, value) in &plan.outputs {
+        state.registers.set(base, dst, values[value as usize]);
+    }
     let resume = plan.resume;
     if unlink && let Some((_, _, Some(entry))) = &mut state.transient.indexed_reads.sites[slot] {
         entry.continuation = None;
