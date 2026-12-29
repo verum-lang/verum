@@ -372,3 +372,186 @@ audit found a loop that could time instruction exhaustion, plus a boxed
 integer workload that retained storage between iterations. Regression
 tests now check the work count, completion, result and storage lifecycle.
 Timing failed or incomplete work invalidates the comparison.
+
+## Separating frame, allocation and decoder costs (T6753, T6534, T6369, T6652)
+
+The 2.160 comparison used separate release executors with the same Cargo
+profile, a fresh process per entry and one pinned LZ4 image per application.
+Inputs, payload digests, entry points, instruction counts and output matched
+within each pair. The executors read the same re-encoded program bodies.
+We alternated launch order on a shared macOS arm64 host and left the
+system file cache intact. No timing includes heap census instrumentation.
+
+### Image loading
+
+The LZ4 regression appeared across builds with unchanged codec sources.
+In the arm64 binaries inspected here, the literal copy changed from one
+16-byte load and store to two calls copying eight bytes each. Isolating
+the bounded decoder in `6f056f372` restored the vector copy in the test
+executor. Digest checks precede allocation. Length checks cover the
+declared output, the compressed section and the actual bytes written.
+A truncated header cannot consume the next section.
+
+Four pairs per application differed only in the decoder source. These are
+medians of paired changes in milliseconds. The last column uses elapsed
+time for the whole process. All other columns use CPU time. Loading
+includes verification through VM preparation. Independent medians need
+not sum to the totals.
+
+| Workload | Verify | LZ4 | Decode + validate | Dispatch | VM | Load | Execute | Process wall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| UHM8 | −0.356 | −3.388 | −4.972 | +0.375 | −0.055 | −7.510 | −1.851 | −399.345 |
+| Routes | −0.242 | −6.793 | −5.562 | +0.910 | +0.206 | −12.445 | −163.322 | −271.976 |
+| Outlines | −0.137 | −4.773 | +6.351 | +1.627 | +0.144 | −0.958 | −30.803 | −135.173 |
+
+Decompression CPU fell in all 12 pairs. Elapsed decompression time fell
+in 10 and total process time fell in 8. The corresponding median CPU
+reductions for LZ4 alone were 30.05%, 32.77% and 24.58%. Dispatch
+preparation CPU increased in 10 pairs. Changes outside the measured
+decoder interval cannot be attributed to the new copy sequence.
+
+A second comparison using `scripts/ci/compare_vm_load.py` recorded two
+opposite-order pairs per case. Major page faults were zero. Median
+changes in minor faults were +2.5, −52 and −101. Decompression saved
+3.09, 4.93 and 3.80 ms of CPU, respectively. Total load CPU changed by
+−4.75, −4.46 and **+12.17 ms**. Outlines spent 15.16 ms more decoding
+and validating the image. This is a separate cost from decompression.
+
+### Execution and ownership
+
+Six further pairs per case compared the initial executor with the combined
+2.160 changes, including checked method calls, caller ownership transfer
+and projection. Each percentage is the median of the six paired changes.
+The last column counts strict CPU improvements.
+
+| Application | Execution CPU | Execution elapsed | Process elapsed | Peak RSS | CPU wins |
+|---|---:|---:|---:|---:|---:|
+| UHM M1 | −8.76% | −7.16% | −5.47% | +0.33% | 6/6 |
+| Routes | +1.88% | −0.13% | −0.42% | −0.07% | 1/6 |
+| Outlines | +3.46% | +6.95% | +2.83% | −0.21% | 2/6 |
+
+The text applications did not use the measured method projections. Their
+CPU regressions remain open. Binary layout and inlining also changed.
+These timings do not isolate a single responsible function.
+
+In a separate diagnostic run, UHM executed 554,018,650 logical instructions
+per entry. The second entry used 1,399,995 checked method projections.
+Three method sites accounted for about 8.58% of logical instructions.
+This fraction measures coverage and says nothing about the share of CPU
+time. On the second entry the number of physical `Maybe` objects fell
+from 1,151,380 to 661,380. That saved 19,600,000 allocated bytes. The
+live VM heap after each entry was 16,853 bytes. Physical `Range` objects
+remained at 1,029,000 per entry.
+
+An intermediate change retained a buffer when a surviving reader could
+observe it. Accounting for observers before handing off ownership removed
+the measured growth. The fix also guards method frames with numeric
+parameters in the 2.161 tree. The latter change was checked separately
+and is outside the 2.160 package.
+
+### Guarded method edge in main, measured separately
+
+The next change, `96447574a`, stores the original source of each copy
+before a comparison. At execution it reads those sources afresh. When a
+branch selects the method, the existing checked graph stages its writes
+and completes the exact call before publishing any change. A missed guard
+resumes ordinary execution. This handles both branch directions and keeps
+the previous contents of overwritten inputs available to the comparison.
+
+On diagnostic 2.161 images with the same instruction bodies, the second
+UHM entry created **246,274** physical `Maybe` objects, down from 661,380.
+It avoided another 16,604,240 bytes of traffic. The number of method
+projections stayed at 1,399,995, of which 1,395,106 now ran without
+publishing the intermediate object. On the previous build, the largest
+remaining site had 415,111 method edges and 5,981 poll boundaries.
+The new path still published 5,986 objects there.
+
+A separate six-pair experiment applied just the same execution changes
+to the final 2.160 executor. Median CPU changed by +0.90% on UHM (one
+win), −0.48% on routes (four wins) and −1.44% on outlines (four wins).
+This establishes an allocation benefit. It does not establish a CPU or RSS
+benefit for UHM. The production CLI below predates this additional change.
+
+In a diagnostic experiment before `New`, the interpreter recognized
+480,000 complete computation paths out of 490,000 candidates at the
+largest range construction site on each entry. All 490,000 still
+allocated. The 475-step path crosses one or two dispatch polls. Removing
+the allocation requires the surviving register values, exact generation
+increments, frame maps at observable exits, and reservation of all required
+slots before any write. A mask of modified registers cannot provide this.
+
+### Packaged release check
+
+The production 2.160 snapshot used `64e1999c2`, the 11 files selected
+from `fcffb1335` and an audited overlay for byte-intrinsic purity,
+owner checks and projections. The main branch advanced to 2.161 while the
+2.160 qualification was in progress. The SHA-256 of the overlay is
+`0235aa0b26967dcabbc17beed0dde60a530015db01dd0ee334f16f5f9bb90c40`.
+The original bake rejected two pure text methods. A fresh bake with
+the corrected declarations and purity evidence produced 587 modules
+and 53,880 functions. The producer and independent archive checks found
+zero unavailable-operation markers and zero generated panic stubs.
+Typed capability refusals remain separate, including SQLite's unsupported
+scrypt selection and descriptor passing outside supported targets.
+
+The packaged macOS arm64 executable was 348,694,960 bytes. Its SHA-256
+is `a618808aaf6148af51c147fed3e09e8039c61ddf4feaeec1a48a696b409b3b17`.
+The vector copy was present in the matching unstripped executable.
+The 2.160 archive was 27,868,003 bytes. Its SHA-256 is
+`8e066b55d3527661c9767ba37bee5581f5d1f650db35143b1c3d37b7950976fb`.
+
+Each M1 implementation ran in a fresh process six times, once with a
+clean application cache and five times with reuse. Every result matched
+its pinned output. The shared machine had other work in flight.
+
+| Verum, interpreter | CPython 3.14 | Node 24, JIT disabled | Node 24 | Deno 2.9 | Bun 1.5 |
+|---:|---:|---:|---:|---:|---:|
+| 2,771.6 ms | 1,009.4 ms | 621.2 ms | 56.0 ms | 37.5 ms | 32.9 ms |
+
+This comparison uses the nine-file M1 workload. It does not measure the
+entire scientific codebase or establish a general language ranking.
+
+The previous packaged CLI (SHA-256 prefix `781dfc7da143`) ran the same
+six inputs as this package. The first process on each side filled a
+separate empty application cache. Six more fresh processes per side
+reused that cache in balanced order. The last two columns report the
+paired median and the number of lower elapsed times, respectively.
+
+| Workload | Previous median ms | Build 132 median ms | Paired change | Wins |
+|---|---:|---:|---:|---:|
+| UHM8 | 3,154.46 | 2,745.66 | −13.03% | 6/6 |
+| Routes, large | 2,897.82 | 2,833.99 | −3.03% | 5/6 |
+| Outlines, large | 1,611.63 | 1,452.12 | −9.90% | 6/6 |
+| Routes, small | 287.05 | 291.68 | +0.82% | 1/6 |
+| Outlines, small | 295.56 | 295.34 | +0.06% | 3/6 |
+| Hello | 23.90 | 23.91 | −0.38% | 4/6 |
+
+The package comparison includes compiler, library and execution changes.
+It cannot isolate decoder costs. The short cases remain mixed (T6370).
+
+### Why freshly compiled images matter (T6760)
+
+Re-encoding old bodies preserved their old instructions. Fresh compilation
+against the new library introduced `BytesCmp` and `BytesFindByte`. A
+conservative ownership analysis rejected the unfamiliar instructions and
+kept temporary byte views and split builders alive. Every additional entry
+retained 10,788,212 bytes on routes and 16,464,777 bytes on outlines.
+
+Change `2fcb7d9a0` checks the complete read set, including the final
+range bound. A builder alias in any source operand blocks reclamation.
+The dynamic access checks still run. Replaying the exact same three
+fresh images through an optimized executor with this fix produced the
+following live VM heap sizes after all eight entries in each process.
+
+| Application | Original entry 1 | Original entry 8 | Fixed entries 1 through 8 |
+|---|---:|---:|---:|
+| Routes, 19,321 paths | 10,839,497 | 86,356,981 | 51,285 |
+| Outlines, 129 documents | 16,515,912 | 131,769,351 | 51,135 |
+| UHM8 | 16,853 | 16,853 | 16,853 |
+
+Output, instruction counts and cumulative allocation traffic matched.
+This fix changes reclamation. The application still allocates each view.
+Separate single-entry process pairs showed lower peak RSS for both text
+applications in all six pairs (−8.38% and −9.15% respectively). Outlines
+used more execution CPU in all six pairs, with a median increase of 3.68%.
+These observations do not measure the RSS slope of a long-running service.
