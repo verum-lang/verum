@@ -358,6 +358,9 @@ fn dispatch_samples_windows_suspend_parent_and_detect_return_to_same_frame() {
             // Several completed backedges can belong to one physical batch.
             region("indexed_cycle");
             region("indexed_cycle");
+            region("indexed_store");
+            region("indexed_header");
+            region("indexed_call");
             region("iteration_batch");
             dispatch_loop_table(&mut child).unwrap();
             region("float");
@@ -384,7 +387,14 @@ fn dispatch_samples_windows_suspend_parent_and_detect_return_to_same_frame() {
     assert_eq!(c.runs.len(), 3);
     assert_eq!(
         c.regions.as_slice(),
-        &["float", "indexed_cycle", "iteration_batch"]
+        &[
+            "float",
+            "indexed_cycle",
+            "indexed_header",
+            "indexed_store",
+            "indexed_call",
+            "iteration_batch",
+        ]
     );
     let inner = &w.records[0];
     assert!(inner.nested);

@@ -162,6 +162,13 @@ pub(in crate::interpreter) struct DirectRecord<'a> {
 }
 
 impl DirectRecord<'_> {
+    /// An indexed update must not write a record from which it hoisted
+    /// a List descriptor. The allocation base suffices for this comparison.
+    #[inline]
+    pub(super) fn address(&self) -> usize {
+        std::ptr::from_ref(self.header).addr()
+    }
+
     #[inline]
     pub(in crate::interpreter) fn field(&self, index: usize) -> Maybe<Value> {
         if index >= self.header.size as usize / std::mem::size_of::<Value>()
@@ -302,6 +309,13 @@ mod repeated_update {
     }
 
     impl RepeatedReads {
+        /// Writing blocks take fresh storage loans and issue no receipts.
+        /// Keep the whole cursor allocation disjoint from every such write.
+        pub(in super::super) fn store_guard(&self, state: &InterpreterState) -> Maybe<usize> {
+            (std::ptr::eq(self.vm, state) && self.lists.iter().all(Option::is_none))
+                .then_some(self.write)
+        }
+
         pub(in super::super) fn entry(
             &mut self,
             state: &InterpreterState,
@@ -414,7 +428,8 @@ mod repeated_update {
             }
             // SAFETY: scalar_field established WRITE on the entire managed slot.
             // This type exclusively borrows the VM, exposes neither the address
-            // nor mutable state, and project() never mutates a live heap object.
+            // nor mutable state. Indexed writes in project() exclude this
+            // entire allocation and cannot resize, retire or project storage.
             // The exact backing place and CBGR lifetime still match above.
             unsafe { self.field.write(value) };
             true
@@ -448,8 +463,9 @@ mod repeated_update {
             // The *only* inter-store operations. transient_variant visits a vacant
             // slot on an existing page or fails without allocation or relocation.
             // publish_projection writes registers and optionally runs indexed
-            // reads and scalar arithmetic. It may observe the just-published field
-            // through an alias, but cannot register, mutate or free a live object.
+            // reads and scalar arithmetic. A writing graph excludes the cursor
+            // and cached reads before replacing an initialized numeric slot.
+            // No path may register, resize or free a live object.
             let state = &mut *self.state;
             #[cfg(feature = "heap_census")]
             {

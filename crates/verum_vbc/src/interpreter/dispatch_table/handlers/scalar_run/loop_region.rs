@@ -2,6 +2,9 @@
 //! The wire PC remains at the header. Only complete rounds count, including
 //! the closing jump. On exit the table executes the first unfinished round
 //! from its original PC, with exactly the previous round's register file.
+//! Indexed headers instead link a guarded read to a bounded fallthrough
+//! graph. Each committed side exit resumes at its own original wire PC.
+pub(super) mod indexed;
 mod storage;
 mod words;
 use super::{
@@ -484,9 +487,18 @@ struct Site {
     plan: Maybe<Heap<Plan>>,
 }
 
-#[derive(Default)]
 pub(in crate::interpreter) struct Cache {
     sites: List<Maybe<Site>>,
+    indexed: super::SiteCache<verum_common::Shared<indexed::Plan>>,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            sites: List::new(),
+            indexed: super::SiteCache { sites: List::new() },
+        }
+    }
 }
 
 /// The dispatcher has already charged the closing jump and set PC to head.
@@ -496,6 +508,10 @@ pub(super) fn repeat(
     head: usize,
     end: usize,
 ) -> Maybe<()> {
+    if *code.get(head)? == Opcode::Len as u8 {
+        // The dispatcher's indexed entry can propagate fallible copy nodes.
+        return None;
+    }
     if *code.get(head)? == Opcode::Extended as u8 {
         scalar_extension(*code.get(head + 1)?)?;
     }

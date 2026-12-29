@@ -1137,8 +1137,28 @@ fn execute(
     plan: &CopyPlan,
     limits: CopyLimits,
 ) -> InterpreterResult<Value> {
+    if let [CopyNode::Text] = plan.nodes.as_slice() {
+        return copy_text(state, source, limits);
+    }
     let schedule = preflight(state, source, plan, limits)?;
     execute_schedule(state, schedule).map(|values| values[0])
+}
+
+// A single Text root has no edges, retains or owner-cycle check. Keep the
+// same budget, storage validation and allocation journal as a nested Text
+// without constructing the traversal stack, schedule or output vectors.
+fn copy_text(state: &mut InterpreterState, source: Value, limits: CopyLimits)
+    -> InterpreterResult<Value>
+{
+    let mut budget = Budget::new(limits);
+    budget.step()?;
+    let (operation, allocations) = text(state, source, &mut budget)?;
+    if let Operation::Identity(value) = operation {
+        return Ok(value);
+    }
+    transact(state, allocations, |transaction, state| {
+        transaction.prepare(state, &operation).map(|output| output.value)
+    })
 }
 
 fn execute_schedule(state: &mut InterpreterState, schedule: Schedule) -> InterpreterResult<List<Value>> {
@@ -1151,8 +1171,7 @@ fn execute_schedule(state: &mut InterpreterState, schedule: Schedule) -> Interpr
     outputs
         .try_reserve_exact(schedule.steps.len())
         .map_err(|_| failed(CopyFailure::AllocationFailure))?;
-    let mut transaction = Transaction::new(schedule.allocations)?;
-    let prepared = (|| {
+    transact(state, schedule.allocations, |transaction, state| {
         for step in &schedule.steps {
             let output = transaction.prepare(state, &step.operation)?;
             let destination = match step.destination {
@@ -1169,9 +1188,20 @@ fn execute_schedule(state: &mut InterpreterState, schedule: Schedule) -> Interpr
             }
             outputs.push(output);
         }
-        transaction.commit(state)?;
         Ok(roots)
-    })();
+    })
+}
+
+fn transact<T>(
+    state: &mut InterpreterState,
+    allocations: usize,
+    prepare: impl FnOnce(&mut Transaction, &mut InterpreterState) -> InterpreterResult<T>,
+) -> InterpreterResult<T> {
+    let mut transaction = Transaction::new(allocations)?;
+    let prepared = prepare(&mut transaction, state).and_then(|value| {
+        transaction.commit(state)?;
+        Ok(value)
+    });
     match prepared {
         Ok(value) => {
             transaction.publish();
@@ -1208,12 +1238,7 @@ pub(in super::super) fn handle(state: &mut InterpreterState) -> InterpreterResul
         state.set_pc(next);
         let source = state.get_reg(src);
         let limits = state.config.typed_copy_limits;
-        let result = if source.is_small_string() && matches!(plan.nodes.first(), Some(CopyNode::Text)) {
-            Budget::new(limits).step()?;
-            source
-        } else {
-            execute(state, source, &plan, limits)?
-        };
+        let result = execute(state, source, &plan, limits)?;
         publish_copy(state, dst, src, result);
         return Ok(DispatchResult::Continue);
     }
@@ -1229,7 +1254,7 @@ pub(in super::super) fn handle(state: &mut InterpreterState) -> InterpreterResul
 }
 
 #[inline(always)]
-fn publish_copy(state: &mut InterpreterState, dst: Reg, src: Reg, result: Value) {
+pub(super) fn publish_copy(state: &mut InterpreterState, dst: Reg, src: Reg, result: Value) {
     state.set_reg(dst, result);
     super::super::super::autodiff_record::propagate_typed_copy(state, src, dst);
 }
@@ -1281,6 +1306,9 @@ fn copy_declared_at(
         // a one-node plan, traversal stack, schedule and output buffers.
         Budget::new(limits).step()?;
         return Ok(source);
+    }
+    if site.is_none() && matches!(copy_plan::direct_node(declared), Some(CopyNode::Text)) {
+        return copy_text(state, source, limits);
     }
     let plan = copy_plan::build(&state.module, declared).map_err(invalid)?;
     if let Some((site, dst, src)) = site && super::typed_sites::compact(&plan) {

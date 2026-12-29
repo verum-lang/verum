@@ -299,6 +299,10 @@ fn type_site_and_poll_failures_do_not_commit_or_allocate() {
     assert!(terminal_return(state, ROOT).is_none());
     assert_eq!(Value::from_i64(i64::MAX).bits(), before + 1);
     state.config.cancel_flag = None;
+    // A configured timeout without a live dispatcher cannot skip a poll.
+    assert!(state.config.timeout_ms > 0 && state.dispatch_deadline.is_none());
+    assert!(terminal_return(state, ROOT).is_none());
+    assert_eq!(state.global_instruction_count, POLL_MASK - 1);
     state.dispatch_deadline = Some(std::time::Instant::now());
     assert!(terminal_return(state, ROOT).is_none());
     assert_eq!(state.global_instruction_count, POLL_MASK - 1);
@@ -330,6 +334,11 @@ fn quiet_nan_tag_collision_is_replayed_as_an_error_in_the_callee() {
 fn caller_gets_only_the_result_and_unchanged_live_operands_across_many_returns() {
     let mut vm = machine(BitwiseOp::Xor, SIGN);
     let s = &mut vm.state;
+    // This test drives the frame directly. Arm the same deadline that
+    // ordinary dispatch installs before the first instruction.
+    s.dispatch_deadline = Some(
+        std::time::Instant::now() + std::time::Duration::from_millis(s.config.timeout_ms),
+    );
     assert!(!s.transient.enter(0, &s.module));
     s.call_stack.push_frame(ROOT, WIDTH, 0, Reg(0)).unwrap();
     s.registers.push_frame(WIDTH);
@@ -503,6 +512,105 @@ fn a_selected_edge_cannot_hide_a_nested_stack_or_instruction_limit() {
 }
 
 const FLOAT_CALLER: FunctionId = FunctionId(1);
+
+fn selection_program(result: TypeId) -> Interpreter {
+    use crate::instruction::CompareOp;
+    let mut module = VbcModule::new("selection".into());
+    let move_to_result = |src| I::Mov {
+        dst: Reg(3),
+        src: Reg(src),
+    };
+    function(
+        &mut module,
+        "pick",
+        TypeId::FLOAT,
+        result,
+        WIDTH,
+        &[
+            I::CmpF {
+                op: CompareOp::Lt,
+                dst: Reg(4),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            I::JmpNot {
+                cond: Reg(4),
+                offset: 3,
+            },
+            move_to_result(1),
+            I::Jmp { offset: 6 },
+            I::CmpF {
+                op: CompareOp::Gt,
+                dst: Reg(4),
+                a: Reg(0),
+                b: Reg(2),
+            },
+            I::JmpIf {
+                cond: Reg(4),
+                offset: 3,
+            },
+            move_to_result(0),
+            I::Jmp { offset: 2 },
+            move_to_result(2),
+            I::Ret { value: Reg(3) },
+        ],
+    );
+    for name in ["low", "high"] {
+        let name = module.intern_string(name);
+        module.functions[0].params.push(ParamDescriptor {
+            name,
+            type_ref: TypeRef::Concrete(TypeId::FLOAT),
+            ..Default::default()
+        });
+    }
+    cold(module)
+}
+
+#[test]
+fn selected_argument_must_match_the_declared_result() {
+    let vm = selection_program(TypeId::U64);
+    let f = vm.state.module.get_function(ROOT).unwrap();
+    assert!(super::Plan::build(&vm.state, f).is_none());
+}
+
+#[test]
+fn selected_argument_keeps_original_nan_and_zero_bits_and_charges_only_the_taken_path() {
+    for (bits, selected, cost) in [
+        ((-1.0f64).to_bits(), 1, 5),
+        (2.0f64.to_bits(), 2, 6),
+        ((-0.0f64).to_bits(), 0, 7),
+        (0x7ff0_0000_0000_0001, 0, 7),
+        (0xfff8_0000_0000_0001, 0, 7),
+    ] {
+        let args = [
+            Value::try_from_f64_bits(bits).unwrap(),
+            Value::from_f64(0.),
+            Value::from_f64(1.),
+        ];
+        let mut fast = selection_program(TypeId::FLOAT);
+        let mut slow = selection_program(TypeId::FLOAT);
+        let s = enter(&mut fast, args[0]);
+        let reference = enter(&mut slow, args[0]);
+        for state in [&mut *s, &mut *reference] {
+            state.set_reg(Reg(1), args[1]);
+            state.set_reg(Reg(2), args[2]);
+        }
+        let (steps, expected) = sequential(reference);
+        assert_eq!(steps, cost);
+        assert_eq!(expected.bits(), args[selected].bits());
+        assert!(terminal_return(s, ROOT).is_none()); // cold
+        s.config.max_instructions = steps - 1;
+        assert!(terminal_return(s, ROOT).is_none());
+        assert_eq!((s.pc(), s.global_instruction_count), (0, 1));
+        s.config.max_instructions = steps;
+        let (_, out) = terminal_return(s, ROOT).expect("hot comparison tree");
+        let DispatchResult::FinalReturn(result) = out.unwrap() else {
+            panic!("missing return")
+        };
+        assert_eq!(result.bits(), expected.bits());
+        assert_eq!(s.global_instruction_count, steps);
+    }
+}
 
 fn float_module(op: BinaryFloatOp, literal: f64) -> VbcModule {
     let mut module = VbcModule::new("floating_edge".into());

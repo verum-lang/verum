@@ -1,9 +1,9 @@
-//! Short read-only regions over the unchanged wire image. Number scalar values
+//! Short indexed regions over the unchanged wire image. Number scalar values
 //! (not registers) within a single straight-line entry. A branch to the middle
 //! starts with its own PC and its actual inputs, never a predecessor's values.
 use super::super::{
     cbgr_helpers,
-    list_storage::DirectList,
+    list_storage::{DirectList, DirectStores, STORE_LIMIT},
     memory_collections::{DirectRecord, RepeatedReads, direct_record},
 };
 use super::{
@@ -15,7 +15,7 @@ use crate::{
     copy_plan::{self, CopyNode},
     instruction::{ExtendedSubOpcode, Instruction as I, Opcode, Reg},
     interpreter::transient,
-    module::{FunctionId, VbcModule},
+    module::{ConstId, Constant, FunctionId, VbcModule},
     types::{TypeId, TypeRef},
     value::{MAX_SMALL_INT, MIN_SMALL_INT, Value},
 };
@@ -28,7 +28,7 @@ use carry::{Backedge, Turn};
 
 const STEPS: usize = 32;
 const VALUES: usize = 2 * STEPS;
-const LISTS: usize = 4;
+const LISTS: usize = 6;
 type Id = u8;
 const _: () = assert!(VALUES <= u64::BITS as usize);
 
@@ -50,8 +50,11 @@ enum ValueDef {
     Literal(i32),
     Arithmetic(Opcode, Integer, Integer),
     Field(u8),
-    Read(u8, Integer),
+    // The memory version changes on every SetE, including through aliases.
+    Read(u8, Integer, u8),
+    Store(u8, Integer, Id, u8),
     Input(Reg),
+    FloatConstant(u32),
     FloatArithmetic(Opcode, Id, Id),
     Unit,
     Equal(Integer, Integer, bool),
@@ -92,6 +95,7 @@ struct Plan {
     outputs: List<(Reg, Id)>,
     // Bit i constrains the dynamic result of Read i, not its source register.
     integer_reads: u64,
+    stores: u8,
     steps: u8,
     resume: u32,
     continuation: Maybe<Heap<Continuation>>,
@@ -118,7 +122,10 @@ impl Plan {
                 ValueDef::Arithmetic(_, Integer(a), Integer(b))
                 | ValueDef::Equal(Integer(a), Integer(b), _)
                 | ValueDef::FloatArithmetic(_, a, b) => invariant(a) && invariant(b),
-                ValueDef::Read(..) | ValueDef::Field(_) => false,
+                ValueDef::Read(..)
+                | ValueDef::Field(_)
+                | ValueDef::Store(..)
+                | ValueDef::FloatConstant(_) => false,
             };
             if keep {
                 stable |= 1_u64 << id;
@@ -161,7 +168,10 @@ impl Plan {
     fn float(&mut self, reg: Reg) -> Maybe<Id> {
         match self.current(reg) {
             Some(id) => match self.values[id as usize] {
-                ValueDef::Read(..) | ValueDef::Input(_) | ValueDef::FloatArithmetic(..) => Some(id),
+                ValueDef::Read(..)
+                | ValueDef::Input(_)
+                | ValueDef::FloatArithmetic(..)
+                | ValueDef::FloatConstant(_) => Some(id),
                 _ => None,
             },
             None => self.intern(ValueDef::Input(reg)),
@@ -181,6 +191,13 @@ impl Plan {
         let slot = self.owners.len() as u8;
         self.owners.push(owner);
         Some(slot)
+    }
+
+    fn list_operand(&mut self, arr: Reg, carrier: &mut Maybe<(Reg, u8)>) -> Maybe<u8> {
+        match carrier.take() {
+            Some((pending, owner)) => (pending == arr).then_some(owner),
+            None => self.owner(Owner::Register(arr)),
+        }
     }
 
     /// Common SSA builder. Only a closed block has a retirement schedule
@@ -214,25 +231,39 @@ impl Plan {
             I::LoadI { dst, value } => {
                 (dst, self.intern(ValueDef::Literal(value.try_into().ok()?))?)
             }
+            I::LoadK { dst, const_id } if drops.is_some() => {
+                (dst, self.intern(ValueDef::FloatConstant(const_id))?)
+            }
             I::BinaryI { dst, a, b, .. } if a.0 < slots && b.0 < slots => {
                 let left = self.integer(a)?;
                 let right = self.integer(b)?;
                 (dst, self.intern(ValueDef::Arithmetic(op, left, right))?)
             }
             I::GetE { dst, arr, idx } if arr.0 < slots && idx.0 < slots => {
-                let owner = if let Some((pending, owner)) = carrier.take() {
-                    if pending != arr {
-                        return None;
-                    }
-                    owner
-                } else {
-                    self.owner(Owner::Register(arr))?
-                };
+                let owner = self.list_operand(arr, carrier)?;
                 let index = self.integer(idx)?;
-                let read = self.intern(ValueDef::Read(owner, index))?;
+                let read = self.intern(ValueDef::Read(owner, index, self.stores))?;
                 (dst, read)
             }
-            I::Mov { dst, src } => {
+            I::SetE { arr, idx, value }
+                if drops.is_some()
+                    && usize::from(self.stores) < STORE_LIMIT
+                    && arr.0 < slots
+                    && idx.0 < slots
+                    && value.0 < slots =>
+            {
+                let owner = self.list_operand(arr, carrier)?;
+                let index = self.integer(idx)?;
+                let source = match self.current(value) {
+                    Some(id) => id,
+                    None => self.intern(ValueDef::Input(value))?,
+                };
+                self.intern(ValueDef::Store(owner, index, source, self.stores))?;
+                self.stores += 1;
+                self.steps += 1;
+                return Some(());
+            }
+            I::Mov { dst, src } if src.0 < slots => {
                 let id = match self.current(src) {
                     Some(id) => id,
                     None if drops.is_some() => self.intern(ValueDef::Input(src))?,
@@ -274,7 +305,7 @@ impl Plan {
             _ => return None,
         };
         // A scalar overwrite changes the value number. Only the GetF
-        // itself may write a projected carrier before its GetE.
+        // itself may write a projected carrier before its GetE or SetE.
         if dst.0 >= slots
             || self.owners.iter().any(|owner| owner.root() == dst)
             || (op != Opcode::GetF && carrier.is_some_and(|(pending, _)| pending == dst))
@@ -298,10 +329,12 @@ impl Plan {
         values: &mut [Value; VALUES],
         mut reads: Maybe<&mut RepeatedReads>,
         ready: u64,
+        mut writes: Maybe<&mut DirectStores<'_>>,
     ) -> Maybe<()> {
         let mut lists = [const { None }; LISTS];
         let mut fields = [Value::unit(); LISTS];
         let mut sources = [0; LISTS];
+        let mut records = [0; LISTS];
         let mut record: Maybe<(Reg, DirectRecord<'_>)> = None;
         for (slot, &owner) in self.owners.iter().enumerate() {
             let value = match owner {
@@ -312,7 +345,9 @@ impl Plan {
                     if !matches!(&record, Some((root, _)) if *root == reg) {
                         record = Some((reg, owner.record(state)?));
                     }
-                    record.as_ref()?.1.field(field as usize)?
+                    let record = &record.as_ref()?.1;
+                    records[slot] = record.address();
+                    record.field(field as usize)?
                 }
             };
             // Distinct slots may refer to the very same List. Equality of
@@ -350,6 +385,15 @@ impl Plan {
                 }
                 ValueDef::Field(owner) => fields[owner as usize],
                 ValueDef::Input(reg) => state.get_reg(reg),
+                ValueDef::FloatConstant(id) => {
+                    if matches!(state.literal_cache.get(id as usize), Some(Some(_))) {
+                        return None;
+                    }
+                    match state.module.get_constant(ConstId(id))? {
+                        Constant::Float(n) if n.is_finite() => Value::from_f64(*n),
+                        _ => return None,
+                    }
+                }
                 ValueDef::Unit => Value::unit(),
                 ValueDef::Equal(a, b, negate) => {
                     Value::from_bool((a.get(values) == b.get(values)) ^ negate)
@@ -365,16 +409,35 @@ impl Plan {
                     }
                     Value::from_i64(n)
                 }
-                ValueDef::Read(owner, idx) => {
-                    let value = lists[sources[owner as usize]]
-                        .as_ref()?
-                        .get(idx.get(values))?;
+                ValueDef::Read(owner, idx, _) => {
+                    let list = lists[sources[owner as usize]].as_ref()?;
+                    let index = idx.get(values);
+                    let value = match writes.as_deref() {
+                        Some(batch) => batch.read(list, index)?,
+                        None => list.get(index)?,
+                    };
                     if !value.is_inline_int()
                         && (self.integer_reads & (1u64 << i) != 0 || !value.is_float())
                     {
                         return None;
                     }
                     value
+                }
+                ValueDef::Store(owner, idx, source, _) => {
+                    let slot = usize::from(owner);
+                    if let Owner::Field(root, _) = self.owners[slot] {
+                        // direct_record checked the live generation. A
+                        // projected store additionally needs write authority.
+                        cbgr_helpers::require_reference_write(state, state.get_reg(root)).ok()?;
+                    }
+                    writes.as_deref_mut()?.stage(
+                        fields[slot],
+                        idx.get(values),
+                        values[usize::from(source)],
+                        &fields[..self.owners.len()],
+                        &records[..self.owners.len()],
+                    )?;
+                    Value::unit()
                 }
             }
         }
@@ -741,7 +804,7 @@ fn execute_slot(
         return None;
     }
 
-    plan.evaluate(state, values, reads, turn.ready)?;
+    plan.evaluate(state, values, reads, turn.ready, None)?;
     // No live storage borrows or fallible operations remain. In this mode
     // plain register writes have no observer, generation change, or AD hook.
     let mut unlink = false;

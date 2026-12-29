@@ -493,6 +493,11 @@ impl<'a> DirectList<'a> {
     }
 
     #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
     pub(super) fn get(&self, index: i64) -> Option<Value> {
         let index = usize::try_from(index).ok()?;
         if index >= self.len {
@@ -505,19 +510,10 @@ impl<'a> DirectList<'a> {
     }
 }
 
-/// An exclusive, non-growing ListPush window. Reacquire after every return
-/// to dispatch, especially after a push that may replace the backing.
-pub(super) struct DirectAppend<'a> {
-    storage: Storage,
-    length: *mut Value,
-    _state: std::marker::PhantomData<&'a mut InterpreterState>,
-}
-
-impl<'a> DirectAppend<'a> {
-    pub(super) fn borrow(
-        state: &'a mut InterpreterState,
-        owner: Value,
-    ) -> verum_common::Maybe<Self> {
+impl Storage {
+    /// Common physical owner and backing proof for non-growing scalar writes.
+    /// Only valid inside the exclusive state loan of DirectAppend or DirectStores.
+    fn writable(state: &InterpreterState, owner: Value) -> Option<Self> {
         use crate::TypeId;
         use crate::interpreter::env_flags;
         if !owner.is_regular_ptr()
@@ -527,7 +523,7 @@ impl<'a> DirectAppend<'a> {
             return None;
         }
         let storage = Storage::from_owner(state, owner, Extent::ManagedRead).ok()?;
-        if storage.len == storage.capacity || storage.width != size_of::<Value>() {
+        if storage.width != size_of::<Value>() {
             return None;
         }
         let fields = owner.as_ptr::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE);
@@ -555,9 +551,30 @@ impl<'a> DirectAppend<'a> {
                 return None;
             }
         }
+        Some(storage)
+    }
+}
+
+/// An exclusive, non-growing ListPush window. Reacquire after every return
+/// to dispatch, especially after a push that may replace the backing.
+pub(super) struct DirectAppend<'a> {
+    storage: Storage,
+    length: *mut Value,
+    _state: std::marker::PhantomData<&'a mut InterpreterState>,
+}
+
+impl<'a> DirectAppend<'a> {
+    pub(super) fn borrow(
+        state: &'a mut InterpreterState,
+        owner: Value,
+    ) -> verum_common::Maybe<Self> {
+        let storage = Storage::writable(state, owner)?;
+        if storage.len == storage.capacity {
+            return None;
+        }
         Some(Self {
             storage,
-            length: list.data_ptr().cast(),
+            length: owner.as_ptr::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE).cast(),
             _state: std::marker::PhantomData,
         })
     }
@@ -577,6 +594,104 @@ impl<'a> DirectAppend<'a> {
             self.length.write_unaligned(Value::from_i64(s.len as i64));
         }
         true
+    }
+}
+
+/// A small ordered write set for one scalar block. Only run() can construct
+/// or publish it. A cached plan never contains addresses or access rights.
+pub(super) const STORE_LIMIT: usize = 4;
+
+pub(super) struct DirectStores<'a> {
+    state: &'a InterpreterState,
+    cursor: Value,
+    cursor_field: Option<usize>,
+    pending: [(*mut Value, Value); STORE_LIMIT],
+    count: usize,
+}
+
+impl DirectStores<'_> {
+    pub(super) fn run(
+        state: &mut InterpreterState,
+        cursor: Value,
+        reads: Option<&super::memory_collections::RepeatedReads>,
+        prepare: impl FnOnce(&InterpreterState, &mut DirectStores<'_>) -> Option<()>,
+    ) -> Option<()> {
+        // A physical return or an epoch boundary has no cross-turn receipt.
+        // Protect the direct receiver even on these edges.
+        if !cursor.is_regular_ptr() {
+            return None;
+        }
+        let cursor_field = match reads {
+            Some(receipt) => Some(receipt.store_guard(state)?),
+            None => None,
+        };
+        let mut batch = DirectStores {
+            state,
+            cursor,
+            cursor_field,
+            pending: [(std::ptr::null_mut(), Value::unit()); STORE_LIMIT],
+            count: 0,
+        };
+        prepare(state, &mut batch)?;
+        // No calls, reads, polls or fallible work after the first store.
+        for &(slot, value) in &batch.pending[..batch.count] {
+            // SAFETY: stage checked each live initialized Value inside this
+            // exclusive VM loan. No storage or descriptor can change during
+            // preflight. Overlapping stores are replayed in wire order.
+            unsafe { slot.write_unaligned(value) };
+        }
+        Some(())
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        owner: Value,
+        index: i64,
+        value: Value,
+        owners: &[Value],
+        records: &[usize],
+    ) -> Option<()> {
+        if !(value.is_inline_int() || value.is_float() || value.is_bool()) {
+            return None;
+        }
+        let storage = Storage::writable(self.state, owner)?;
+        let index = usize::try_from(index).ok()?;
+        // A managed read can alias a write through another List descriptor.
+        // The descriptor itself, its projecting record, and a producer's
+        // cursor must remain invariant. Each backing is a complete allocation.
+        if index >= storage.len
+            || self.cursor.bits() == storage.backing.bits()
+            || self.cursor.bits() == owner.bits()
+            || owners.iter().any(|v| v.bits() == storage.backing.bits())
+            || records.contains(&storage.backing.as_ptr::<u8>().addr())
+            || self.cursor_field.is_some_and(|field| {
+                field.wrapping_sub(storage.data.addr()) / size_of::<Value>() < storage.capacity
+            })
+        {
+            return None;
+        }
+        let slot = storage.data.cast::<Value>().wrapping_add(index);
+        if self.state.cbgr_mutable_ptrs.contains(&slot.addr()) {
+            return None;
+        }
+        *self.pending.get_mut(self.count)? = (slot, value);
+        self.count += 1;
+        Some(())
+    }
+
+    #[inline]
+    pub(super) fn read(&self, list: &DirectList<'_>, index: i64) -> Option<Value> {
+        let index = usize::try_from(index).ok()?;
+        if index >= list.len {
+            return None;
+        }
+        let slot = list.data.as_ptr().wrapping_add(index);
+        for &(written, value) in self.pending[..self.count].iter().rev() {
+            if written == slot {
+                return Some(value);
+            }
+        }
+        list.get(index as i64)
     }
 }
 

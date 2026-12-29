@@ -16,6 +16,8 @@ use crate::{
     parameter_convention::ParameterConvention,
 };
 
+mod selection;
+
 const SLOTS: usize = 24;
 const STEPS: usize = 48;
 // Cap operand-byte copies independently of the instruction count. In
@@ -87,6 +89,7 @@ struct Plan {
     // children. An already entered outer frame retires only the suffix.
     increments: List<u16>,
     drops: List<Reg>,
+    selection: Maybe<verum_common::Heap<selection::Tree>>,
 }
 
 struct Frame {
@@ -315,6 +318,23 @@ impl Plan {
         {
             return None;
         }
+        let start = f.bytecode_offset as usize;
+        let code = state
+            .module
+            .bytecode
+            .get(start..start.checked_add(f.bytecode_length as usize)?)?;
+        if selection::candidate(*code.first()?) {
+            // Every leaf selects a Float parameter. A scalar signature
+            // alone would also admit a word-valued result.
+            if f.return_type != TypeRef::Concrete(TypeId::FLOAT) {
+                return None;
+            }
+            let (tree, ret) = selection::Tree::build(code, plan.inputs, plan.width)?;
+            plan.selection = Some(verum_common::Heap::new(tree));
+            plan.return_pc = ret;
+            plan.end = f.bytecode_length;
+            return Some(plan);
+        }
         plan.output = plan.lower(state, f, frame, true)?.float()?;
         (!plan.ops.is_empty()).then_some(plan)
     }
@@ -421,18 +441,34 @@ fn eligible(state: &InterpreterState, id: FunctionId) -> bool {
         && !env_flags::is_set(Flag::TraceExceptions)
 }
 
+// A physical frame has already paid for its first instruction. A normal
+// call handler has paid only for Call. A linked graph is still at Call.
+#[derive(Clone, Copy)]
+enum Entry {
+    Frame,
+    Handler,
+    Graph,
+}
+
 impl Plan {
-    // 'entered' says whether the outer frame is real, with its first
-    // instruction already charged. Otherwise only Call itself was charged.
     fn complete(
         &self,
         state: &InterpreterState,
         id: FunctionId,
-        entered: bool,
+        entry: Entry,
         input: impl Fn(u16) -> Value,
     ) -> Maybe<(Value, u64)> {
         let count = state.global_instruction_count;
-        let end = count.checked_add(u64::from(self.steps) - u64::from(entered))?;
+        let entered = matches!(entry, Entry::Frame);
+        let selected = match &self.selection {
+            Some(_) if state.transient.observes_branch() => return None,
+            Some(tree) => Some(tree.select(self.inputs, &input)?),
+            None => None,
+        };
+        let executed = selected.map_or(self.steps, |(_, steps)| steps);
+        let steps =
+            u64::from(executed) + u64::from(matches!(entry, Entry::Graph)) - u64::from(entered);
+        let end = count.checked_add(steps)?;
         let depth = state.call_stack.depth();
         let outer = depth + usize::from(!entered);
         if !state
@@ -452,14 +488,17 @@ impl Plan {
         {
             return None;
         }
-        let value = self.evaluate(state, input)?;
+        let value = match selected {
+            Some((v, _)) => v,
+            None => self.evaluate(state, input)?,
+        };
         // Never skip a mutable cancellation poll. An expired deadline
         // replays at its precise wire instruction.
-        if crate::interpreter::dispatch_table::requires_wire_poll(
+        if !crate::interpreter::dispatch_table::may_publish(
+            &state.config,
+            state.dispatch_deadline,
             count,
             end,
-            state.config.cancel_flag.is_some(),
-            state.dispatch_deadline,
         ) {
             return None;
         }
@@ -478,6 +517,30 @@ pub(in crate::interpreter::dispatch_table::handlers) fn selected_call(
     receiver: Maybe<Value>,
     args: RegRange,
     dst: Reg,
+) -> bool {
+    call(state, id, receiver, args, dst, Entry::Handler)
+}
+
+/// A graph may only select a complete direct call with no implicit inputs.
+/// The first observable effect charges Call together with the whole body.
+#[inline]
+pub(in crate::interpreter::dispatch_table::handlers) fn linked_call(
+    state: &mut InterpreterState,
+    id: FunctionId,
+    args: RegRange,
+    dst: Reg,
+) -> bool {
+    call(state, id, None, args, dst, Entry::Graph)
+}
+
+#[inline]
+fn call(
+    state: &mut InterpreterState,
+    id: FunctionId,
+    receiver: Maybe<Value>,
+    args: RegRange,
+    dst: Reg,
+    entry: Entry,
 ) -> bool {
     let cache = &state.transient.leaves.terminal;
     let Some(&slot) = cache.index.get(id.0 as usize) else {
@@ -519,7 +582,7 @@ pub(in crate::interpreter::dispatch_table::handlers) fn selected_call(
         }
         state.get_reg(Reg(args.start.0 + (i - has_receiver)))
     };
-    let Some((value, end)) = plan.complete(state, id, false, read) else {
+    let Some((value, end)) = plan.complete(state, id, entry, read) else {
         return false;
     };
     if !state
@@ -562,7 +625,7 @@ pub(in crate::interpreter::dispatch_table) fn terminal_return(
     {
         return None;
     }
-    let (value, end) = plan.complete(state, id, true, |i| state.get_reg(Reg(i)))?;
+    let (value, end) = plan.complete(state, id, Entry::Frame, |i| state.get_reg(Reg(i)))?;
     if !state.registers.try_retire_scalar_frames(
         child,
         &plan.increments.as_slice()[usize::from(plan.width)..],

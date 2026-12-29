@@ -275,9 +275,9 @@ pub struct IterationEarlyExits {
 pub struct IterationProbe {
     /// Current caller in this image.
     pub caller: FunctionId,
-    /// Function-relative Bind PC, or candidate backedge PC on a failed link.
+    /// Function-relative site (Bind, backedge, indexed header, store block or Call).
     pub header: u32,
-    /// Actual selected producer.
+    /// Selected producer or callee. Local operations use the caller.
     pub target: FunctionId,
     /// One event within its gate. Gates along the same path overlap.
     pub reason: &'static str,

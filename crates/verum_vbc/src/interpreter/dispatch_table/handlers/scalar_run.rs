@@ -3,7 +3,8 @@
 //! There are no relocated branch targets or cached register addresses.
 //! A failed guard leaves the first unconsumed opcode to normal dispatch.
 //! Backward jumps can also run complete numeric rounds before returning.
-//! Never enter a call, destructor or other reentrant operation here.
+//! A linked direct call must complete through a checked private return.
+//! Never enter a physical frame or other reentrant operation here.
 use super::super::{InterpreterState, POLL_MASK};
 use super::{arith_helpers::inline_int_i64, cbgr, copy_typed, data_movement, float_arith};
 use crate::encoding;
@@ -13,6 +14,7 @@ use crate::types::{TypeId, TypeRef};
 use crate::value::{MAX_SMALL_INT, MIN_SMALL_INT, Value};
 use verum_common::{Heap, List, Maybe};
 
+mod direct_call;
 mod float_region;
 mod indexed_reads;
 mod integer_region;
@@ -22,6 +24,7 @@ pub(in crate::interpreter) use indexed_reads::{Cache as ReadCache, ProjectionEdg
 pub(in crate::interpreter) use integer_region::Cache as IntegerCache;
 pub(super) use integer_region::{confirm_float_conversion, integer_to_float};
 pub(in crate::interpreter) use loop_region::Cache as LoopCache;
+pub(in super::super) use loop_region::indexed::run as run_indexed;
 
 struct Site<P> {
     function: FunctionId,

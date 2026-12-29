@@ -234,7 +234,7 @@ impl Composition {
 }
 
 // One bit per publication kind in Interval::regions. Keep the fallback last.
-const REGIONS: [&str; 10] = [
+const REGIONS: [&str; 13] = [
     "integer",
     "integer_float",
     "float",
@@ -243,6 +243,9 @@ const REGIONS: [&str; 10] = [
     "indexed_reads_float",
     "indexed_reads_unlink",
     "indexed_cycle",
+    "indexed_header",
+    "indexed_store",
+    "indexed_call",
     "iteration_batch",
     "other",
 ];

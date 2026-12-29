@@ -1221,3 +1221,294 @@ fn mixed_words_recheck_each_float_element_before_committing_a_round() {
     assert_eq!(plan.run::<i64>(s, 0, 1), Some(0));
     assert_eq!(snapshot(s), before);
 }
+
+fn guarded_read() -> List<I> {
+    vec![
+        I::Len {
+            dst: Reg(1),
+            arr: LIST,
+            type_hint: 1,
+        },
+        I::CmpI {
+            op: CompareOp::Lt,
+            dst: Reg(2),
+            a: Reg(0),
+            b: Reg(1),
+        },
+        I::DropTyped {
+            src: Reg(1),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        },
+        I::JmpNot {
+            cond: Reg(2),
+            offset: 13,
+        },
+        I::GetE {
+            dst: Reg(2),
+            arr: LIST,
+            idx: Reg(0),
+        },
+        I::CloneTyped {
+            dst: Reg(1),
+            src: Reg(2),
+            type_ref: TypeRef::Concrete(TypeId::TEXT),
+        },
+        I::Mov {
+            dst: Reg(3),
+            src: Reg(1),
+        },
+        I::TryBegin { handler_offset: 9 },
+        I::TextExtended {
+            sub_op: crate::instruction::TextSubOpcode::ByteLen as u8,
+            operands: vec![4, 3],
+        },
+        I::LoadI {
+            dst: Reg(5),
+            value: 0,
+        },
+        I::CmpI {
+            op: CompareOp::Gt,
+            dst: Reg(6),
+            a: Reg(4),
+            b: Reg(5),
+        },
+        I::DropTyped {
+            src: Reg(5),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        },
+        I::JmpNot {
+            cond: Reg(6),
+            offset: 3,
+        },
+        I::CloneTyped {
+            dst: Reg(2),
+            src: Reg(3),
+            type_ref: TypeRef::Concrete(TypeId::TEXT),
+        },
+        I::Mov {
+            dst: Reg(5),
+            src: Reg(2),
+        },
+        I::TryEnd,
+        I::Ret { value: Reg(4) },
+    ]
+    .into()
+}
+
+fn indexed_frame(seq: &[I], item: &str) -> Interpreter {
+    let (mut vm, _, _) = frame(seq, 0);
+    let item = Value::from_small_string(item).unwrap_or_else(|| {
+        let object = vm.state.heap.alloc_text(item.as_bytes()).unwrap();
+        Value::from_ptr(object.as_ptr().cast::<u8>())
+    });
+    let list = vm.alloc_list(&[item]).unwrap();
+    vm.state.set_reg(LIST, list);
+    vm
+}
+
+#[test]
+fn indexed_header_matches_counted_dispatch_at_each_poll_and_fuel_boundary() {
+    use crate::interpreter::{InterpreterError, dispatch_loop_table};
+    use std::sync::{Arc, atomic::AtomicBool};
+    let seq = guarded_read();
+    for cancel in [false, true] {
+        for steps in 1..=15 {
+            let mut vm = indexed_frame(&seq, "λ");
+            let mut oracle = indexed_frame(&seq, "λ");
+            for (s, counted) in [(&mut vm.state, false), (&mut oracle.state, true)] {
+                s.transient.leave(false);
+                s.global_instruction_count = POLL_MASK - steps;
+                s.config.count_instructions = counted;
+                s.config.max_instructions = POLL_MASK;
+                s.config.cancel_flag = Some(Arc::new(AtomicBool::new(cancel)));
+                let error = dispatch_loop_table(s).unwrap_err();
+                assert!(
+                    matches!(error, InterpreterError::InstructionLimitExceeded { count, limit }
+                    if count == POLL_MASK + 1 && limit == if cancel { 0 } else { POLL_MASK })
+                );
+                assert_eq!(s.transient.numeric_loops.indexed.sites.is_empty(), counted);
+            }
+            compare_lists(&vm.state, &oracle.state);
+            let handler = |s: &InterpreterState| s.exception_handlers.peek().map(|h| h.handler_pc);
+            assert_eq!(handler(&vm.state), handler(&oracle.state));
+            assert_eq!(vm.state.exception_handlers.len(), usize::from(steps >= 8));
+        }
+    }
+}
+
+#[test]
+fn indexed_header_exits_before_a_barrier_and_rechecks_the_actual_owner_and_index() {
+    let mut seq = guarded_read();
+    seq[1] = I::CmpI {
+        op: CompareOp::Gt,
+        dst: Reg(2),
+        a: Reg(1),
+        b: Reg(0),
+    };
+    seq[5] = I::Nop;
+    let mut vm = indexed_frame(&seq, "one");
+    let image = vm.state.module.clone();
+    let second = vm.alloc_list(&[Value::from_i64(42)]).unwrap();
+    let s = &mut vm.state;
+    let run = |s: &mut InterpreterState| indexed::run(s, &image.bytecode, 0);
+    assert!(matches!(
+        run(s),
+        Some((0, Opcode::Len, Ok(DispatchResult::Continue)))
+    ));
+    assert_eq!(image.bytecode[s.pc() as usize], Opcode::Nop as u8);
+    assert_eq!(s.get_reg(Reg(2)), Value::from_small_string("one").unwrap());
+    assert_eq!(s.global_instruction_count, 5);
+    s.set_pc(0);
+    s.set_reg(LIST, second);
+    s.set_reg(Reg(0), Value::from_i64(-1));
+    let before = snapshot(s);
+    assert!(run(s).is_none());
+    assert_eq!(snapshot(s), before);
+    s.set_reg(Reg(0), Value::from_i64(0));
+    s.set_reg(LIST, Value::unit());
+    let before = snapshot(s);
+    assert!(run(s).is_none());
+    assert_eq!(snapshot(s), before);
+    s.set_reg(LIST, second);
+    assert!(run(s).is_some());
+    assert_eq!(s.get_reg(Reg(2)), Value::from_i64(42));
+    s.set_pc(0);
+    s.set_reg(Reg(0), Value::from_i64(1));
+    assert!(run(s).is_some());
+    assert_eq!(image.bytecode[s.pc() as usize], Opcode::Ret as u8);
+    assert_eq!(s.get_reg(Reg(2)), Value::from_bool(false));
+    s.set_pc(0);
+    // Expose the live integer index. A direct read would otherwise succeed.
+    s.set_reg(Reg(0), Value::from_i64(0));
+    s.registers
+        .expose_scalar(0, crate::module::CType::I8, 1)
+        .unwrap();
+    let before = snapshot(s);
+    assert!(run(s).is_none());
+    assert_eq!(snapshot(s), before);
+}
+
+#[test]
+fn indexed_header_commits_the_taken_text_edge_and_copies_each_heap_owner_independently() {
+    let seq = guarded_read();
+    for input in ["", "读", "an independent buffer"] {
+        let mut vm = indexed_frame(&seq, input);
+        let s = &mut vm.state;
+        let image = s.module.clone();
+        let initial = s.heap.stats().total_allocs;
+        let original = Value::from_bits(elements(s)[0]);
+        assert!(matches!(
+            indexed::run(s, &image.bytecode, 0),
+            Some((0, Opcode::Len, Ok(DispatchResult::Continue)))
+        ));
+        assert_eq!(
+            s.global_instruction_count,
+            if input.is_empty() { 13 } else { 15 }
+        );
+        assert_eq!(image.bytecode[s.pc() as usize], Opcode::TryEnd as u8);
+        assert_eq!(s.exception_handlers.len(), 1);
+        assert_eq!(s.get_reg(Reg(4)).as_i64(), input.len() as i64);
+        assert_eq!(s.get_reg(Reg(1)), s.get_reg(Reg(3)));
+        if original.is_small_string() {
+            assert_eq!(s.get_reg(Reg(1)), original);
+            assert_eq!(s.heap.stats().total_allocs, initial);
+        } else {
+            let first = s.get_reg(Reg(1));
+            let second = s.get_reg(Reg(2));
+            assert_ne!(first, original);
+            assert_ne!(second, first);
+            assert_ne!(second, original);
+            assert_eq!(second, s.get_reg(Reg(5)));
+            assert_eq!(s.heap.stats().total_allocs, initial + 2);
+            let buffers = [original, first, second].map(|value| {
+                let (ptr, len) = crate::interpreter::heap::value_as_text_record(&value).unwrap();
+                assert_eq!(len, input.len());
+                // SAFETY: the input and both copies are live independent Text
+                // records. No mutation occurs while the bytes are borrowed.
+                assert_eq!(
+                    unsafe { std::slice::from_raw_parts(ptr, len) },
+                    input.as_bytes()
+                );
+                ptr
+            });
+            assert_ne!(buffers[0], buffers[1]);
+            assert_ne!(buffers[1], buffers[2]);
+            assert_ne!(buffers[0], buffers[2]);
+        }
+        ordinary(s, 1);
+        assert_eq!(s.exception_handlers.len(), 0);
+    }
+}
+
+#[test]
+fn indexed_header_copy_failure_is_charged_once_at_the_original_extended_opcode() {
+    let seq = guarded_read();
+    let mut vm = indexed_frame(&seq, "longer than six");
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    let mut copy_pc = 0;
+    for _ in 0..5 {
+        decode_instruction(&image.bytecode, &mut copy_pc).unwrap();
+    }
+    let mut resume = copy_pc;
+    decode_instruction(&image.bytecode, &mut resume).unwrap();
+    let before = s.heap.stats().total_allocs;
+    s.config.typed_copy_limits.max_allocation_bytes = 0;
+    let (site, op, result) = indexed::run(s, &image.bytecode, 0).unwrap();
+    assert_eq!((site, op), (copy_pc, Opcode::Extended));
+    let Err(error) = result else {
+        panic!("unbudgeted copy succeeded")
+    };
+    assert!(
+        error
+            .to_string()
+            .contains(copy_plan::CopyFailure::AllocationLimit.message())
+    );
+    assert_eq!(s.pc(), resume as u32);
+    assert_eq!(s.global_instruction_count, 6);
+    assert_eq!(s.heap.stats().total_allocs, before);
+    assert_eq!(s.exception_handlers.len(), 0);
+    assert!(s.get_reg(Reg(1)).is_unit());
+    assert_eq!(s.get_reg(Reg(2)).to_bits(), elements(s)[0]);
+}
+
+#[test]
+fn indexed_header_text_query_uses_the_post_retirement_generation_inside_try() {
+    use crate::interpreter::InterpreterError;
+    let mut seq = guarded_read();
+    seq[8] = I::TextExtended {
+        sub_op: crate::instruction::TextSubOpcode::ByteLen as u8,
+        operands: vec![4, 6],
+    };
+    let mut vm = indexed_frame(&seq, "abc");
+    let mut oracle = indexed_frame(&seq, "abc");
+    for s in [&mut vm.state, &mut oracle.state] {
+        s.config.cbgr_enabled = true;
+        // The header retires slot 1, then the first copy reuses the slot.
+        let stale = Value::cbgr_regref(1, s.registers.get_generation(1), false);
+        s.set_reg(Reg(6), stale);
+    }
+    let state = &mut vm.state;
+    let image = state.module.clone();
+    let (site, op, result) = indexed::run(state, &image.bytecode, 0).unwrap();
+    let Err(error @ InterpreterError::CbgrPanic { .. }) = result else {
+        panic!("retired source must fail at ByteLen");
+    };
+    let reference = &mut oracle.state;
+    reference.global_instruction_count = 0;
+    ordinary(reference, 8);
+    assert_eq!((site, op), (reference.pc() as usize, Opcode::TextExtended));
+    reference.global_instruction_count += 1;
+    reference.set_pc(reference.pc() + 1);
+    let Err(expected) = DISPATCH_TABLE[op as usize](reference) else {
+        panic!("individual ByteLen accepted a stale register");
+    };
+    assert_eq!(error.to_string(), expected.to_string());
+    compare_lists(state, reference);
+    assert_eq!(state.exception_handlers.len(), 1);
+    assert_eq!(
+        state.exception_handlers.peek().unwrap().handler_pc,
+        reference.exception_handlers.peek().unwrap().handler_pc
+    );
+    assert_eq!(state.call_stack.current().unwrap().operand_end, u32::MAX);
+}

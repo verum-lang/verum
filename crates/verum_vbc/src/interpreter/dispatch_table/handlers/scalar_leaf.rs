@@ -21,8 +21,8 @@ use verum_common::{List, Maybe};
 
 mod region;
 mod terminal;
-pub(super) use terminal::selected_call;
 pub(in super::super) use terminal::terminal_return;
+pub(super) use terminal::{linked_call, selected_call};
 
 const SLOTS: usize = 8;
 const MAX_STEPS: usize = 16;

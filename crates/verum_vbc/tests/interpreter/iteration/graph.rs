@@ -269,12 +269,14 @@ fn skipped_invalid_index_and_late_fault_charge_the_committed_store_once() {
 }
 
 #[test]
-fn a_consumer_store_is_a_barrier_even_when_it_preserves_the_element() {
+fn a_consumer_store_can_preserve_an_element_on_an_exclusive_owner() {
     let mut vm = image(Shape::Store, 2, 7);
     let s = &mut vm.state;
+    let fuel = 4 * (PREFIX + 3);
+    s.config.max_instructions = fuel;
     enter_cycle(s);
-    assert_eq!(s.global_instruction_count, PREFIX);
-    assert!(matches!(next(s), I::GetE { .. }));
+    assert_eq!((s.pc(), s.global_instruction_count), (0, fuel));
+    assert_eq!(s.get_reg(Reg(135)).try_as_f64(), Some(7.));
 }
 
 #[test]

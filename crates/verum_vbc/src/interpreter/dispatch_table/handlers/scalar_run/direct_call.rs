@@ -1,0 +1,90 @@
+//! A taken graph edge can finish an already observed scalar call. The
+//! predecessor has published its registers and ended all storage borrows.
+//! A miss leaves the original Call uncharged, even when it aliases an input.
+
+use super::super::{direct_calls::Sites, scalar_leaf};
+use super::{InterpreterState, Maybe, Reg};
+use crate::instruction::RegRange;
+
+/// Wire facts only. The selected target and its parameter convention belong
+/// to this execution of the current image, never to the linked graph.
+#[derive(Clone, Copy)]
+pub(super) struct Site {
+    operand: u16,
+    resume: u32,
+    dst: Reg,
+    function: u32,
+    args: RegRange,
+}
+
+impl Site {
+    pub(super) fn link(
+        here: usize,
+        resume: usize,
+        dst: Reg,
+        function: u32,
+        args: RegRange,
+        slots: u16,
+        receiver: Reg,
+    ) -> Maybe<Self> {
+        let operand = here.checked_add(1)?;
+        if resume <= operand
+            || dst == receiver
+            || dst.0 >= slots
+            || (args.count != 0 && args.start.0.checked_add(u16::from(args.count))? > slots)
+        {
+            return None;
+        }
+        Some(Self {
+            operand: operand.try_into().ok()?,
+            resume: resume.try_into().ok()?,
+            dst,
+            function,
+            args,
+        })
+    }
+
+    #[inline]
+    pub(super) fn pc(self) -> u32 {
+        u32::from(self.operand) - 1
+    }
+
+    #[inline]
+    pub(super) fn run(self, state: &mut InterpreterState) -> bool {
+        let Some(frame) = state.call_stack.current() else {
+            return false;
+        };
+        let depth = state.call_stack.depth();
+        let locals = &state.transient.local_lists;
+        // Frame handoffs require the ordinary handler and its observation
+        // hooks. A virtual callee must never confirm or consume a live loan.
+        if frame.pc != self.pc()
+            || state.transient.observes_branch()
+            || locals.departing(depth)
+            || locals.check_direct_frame(depth)
+            || locals.check_text_call(depth)
+        {
+            return false;
+        }
+        let caller = frame.function;
+        let Some(body) = Sites::plain_body(state, caller, self.operand) else {
+            return false;
+        };
+        if body.target != state.module.resolved_function_id(self.function)
+            || body.resume != self.resume
+            || body.dst != self.dst
+            || body.args != self.args
+            || !scalar_leaf::linked_call(state, body.target, body.args, body.dst)
+        {
+            return false;
+        }
+        state.set_pc(self.resume);
+        #[cfg(feature = "heap_census")]
+        state
+            .heap
+            .census_iteration_probe(caller, self.pc(), body.target, "graph_call");
+        #[cfg(feature = "dispatch_samples")]
+        crate::interpreter::samples::region("indexed_call");
+        true
+    }
+}

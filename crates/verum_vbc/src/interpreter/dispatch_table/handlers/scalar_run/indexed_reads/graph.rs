@@ -1,16 +1,17 @@
 //! Acyclic scalar blocks between a proved projection and its own Bind.
 //! The register file is the join. Only the taken block checks its operands,
 //! and its entire exit (including the branch) is published or left unpaid.
-use super::super::{cbgr, may_publish};
+use super::super::{cbgr, direct_call, may_publish};
 use super::{
-    I, Id, InterpreterState, Maybe, Opcode, Plan, Reg, RepeatedReads, STEPS, VALUES, Value,
-    ValueDef, decode_instruction, transient,
+    DirectStores, ExtendedSubOpcode, I, Id, InterpreterState, Maybe, Opcode, Plan, Reg,
+    RepeatedReads, STEPS, VALUES, Value, ValueDef, decode_instruction, transient,
 };
 use verum_common::List;
 
 enum Exit {
     Next(u8),
     Branch { test: Id, arms: [u8; 2] },
+    Call { site: direct_call::Site, next: u8 },
     Back,
 }
 
@@ -26,6 +27,50 @@ pub(super) struct Flow {
     receiver: Reg,
     blocks: List<Block>,
     costs: [u16; 2],
+    calls: bool,
+    writes: bool,
+}
+
+// Admit only simple operand encodings before entering the full decoder.
+fn decode(code: &[u8], pc: &mut usize) -> Maybe<(Opcode, I)> {
+    let op = Opcode::from_byte(*code.get(*pc)?)?;
+    match op {
+        Opcode::Extended => {
+            let sub = *code.get(*pc + 1)?;
+            let mut at = *pc + 2;
+            if sub == ExtendedSubOpcode::CloneTyped as u8 {
+                crate::encoding::decode_reg(code, &mut at).ok()?;
+            } else if sub != ExtendedSubOpcode::DropTyped as u8 {
+                return None;
+            }
+            crate::encoding::decode_reg(code, &mut at).ok()?;
+            if *code.get(at)? != crate::bytecode::CONCRETE_TYPE_TAG {
+                return None;
+            }
+        }
+        Opcode::Jmp
+        | Opcode::JmpIf
+        | Opcode::JmpNot
+        | Opcode::Call
+        | Opcode::GetF
+        | Opcode::GetE
+        | Opcode::SetE
+        | Opcode::Mov
+        | Opcode::LoadI
+        | Opcode::LoadK
+        | Opcode::LoadUnit
+        | Opcode::AddI
+        | Opcode::SubI
+        | Opcode::MulI
+        | Opcode::EqI
+        | Opcode::NeI
+        | Opcode::AddF
+        | Opcode::SubF
+        | Opcode::MulF
+        | Opcode::DivF => {}
+        _ => return None,
+    }
+    Some((op, decode_instruction(code, pc).ok()?))
 }
 
 impl Flow {
@@ -48,8 +93,35 @@ impl Flow {
             return None;
         }
         leaders.insert(0, start);
+        // A direct call is a separate, independently charged transition.
+        // Split before resolving branch indices, including a jump over calls.
+        let mut calls = 0;
+        if code
+            .get(start..scope.close)?
+            .contains(&(Opcode::Call as u8))
+        {
+            let mut pc = start;
+            for _ in 0..(6 * (STEPS + 1)) {
+                if pc >= scope.close {
+                    break;
+                }
+                if decode(code, &mut pc)?.0 == Opcode::Call {
+                    calls += 1;
+                    if calls > 2 || pc > scope.close {
+                        return None;
+                    }
+                    leaders.push(pc);
+                }
+            }
+            if pc != scope.close {
+                return None;
+            }
+            leaders.sort_unstable();
+            leaders.dedup();
+        }
         let mut blocks = List::with_capacity(leaders.len());
         let mut reads = false;
+        let mut writes = false;
         let mut branches = 0;
         for (i, &entry) in leaders.iter().enumerate() {
             let successor = |target| {
@@ -69,8 +141,7 @@ impl Flow {
                     return None;
                 }
                 let here = pc;
-                let op = Opcode::from_byte(*code.get(pc)?)?;
-                let inst = decode_instruction(code, &mut pc).ok()?;
+                let (op, inst) = decode(code, &mut pc)?;
                 if here == scope.close {
                     let I::Jmp { offset } = inst else {
                         return None;
@@ -82,6 +153,24 @@ impl Flow {
                     break Exit::Back;
                 }
                 match inst {
+                    I::Call { dst, func_id, args } => {
+                        if limit != Some(pc) {
+                            return None;
+                        }
+                        let site = direct_call::Site::link(
+                            here,
+                            pc,
+                            dst,
+                            func_id,
+                            args,
+                            slots,
+                            scope.receiver,
+                        )?;
+                        break Exit::Call {
+                            site,
+                            next: successor(pc)?,
+                        };
+                    }
                     I::Jmp { offset } => {
                         if limit != Some(pc) {
                             return None;
@@ -111,29 +200,12 @@ impl Flow {
                     _ => {
                         if usize::from(plan.steps) == STEPS
                             || (op == Opcode::GetF && carrier.is_some())
-                            || !matches!(
-                                op,
-                                Opcode::GetF
-                                    | Opcode::GetE
-                                    | Opcode::Mov
-                                    | Opcode::LoadI
-                                    | Opcode::LoadUnit
-                                    | Opcode::AddI
-                                    | Opcode::SubI
-                                    | Opcode::MulI
-                                    | Opcode::EqI
-                                    | Opcode::NeI
-                                    | Opcode::AddF
-                                    | Opcode::SubF
-                                    | Opcode::MulF
-                                    | Opcode::DivF
-                                    | Opcode::Extended
-                            )
                         {
                             return None;
                         }
                         plan.append(op, inst, slots, &mut carrier, Some(&mut drops))?;
                         reads |= op == Opcode::GetE;
+                        writes |= op == Opcode::SetE;
                     }
                 }
             };
@@ -147,7 +219,7 @@ impl Flow {
                 exit,
             });
         }
-        if !reads {
+        if !reads && !writes {
             return None;
         }
         // Edges are strictly forward except Back. Count original instructions,
@@ -163,6 +235,10 @@ impl Flow {
                 at = usize::from(match block.exit {
                     Exit::Next(n) => n,
                     Exit::Branch { arms, .. } => arms[choice],
+                    Exit::Call { next, .. } => {
+                        *cost += 1;
+                        next
+                    }
                     Exit::Back => break,
                 });
             }
@@ -175,11 +251,13 @@ impl Flow {
             receiver: scope.receiver,
             blocks,
             costs,
+            calls: calls != 0,
+            writes,
         })
     }
 
     pub(super) fn paths(&self, header: u32, receiver: Reg) -> Maybe<[u16; 2]> {
-        (self.header == header && self.receiver == receiver).then_some(self.costs)
+        (!self.calls && self.header == header && self.receiver == receiver).then_some(self.costs)
     }
 }
 
@@ -193,23 +271,54 @@ pub(super) fn run(
     if state.transient.observes_branch() {
         return;
     }
-    let flow = &state.transient.indexed_reads.graphs[usize::from(index)];
+    let index = usize::from(index);
+    let flow = &state.transient.indexed_reads.graphs[index];
+    if reads.is_some() && flow.calls {
+        return;
+    }
     let mut values = [Value::unit(); VALUES];
-    let mut block = &flow.blocks[0];
+    let mut at = 0;
     loop {
+        let flow = &state.transient.indexed_reads.graphs[index];
+        let block = &flow.blocks[at];
         let count = state.global_instruction_count;
         let Some(due) = count.checked_add(u64::from(block.plan.steps)) else {
             return;
         };
-        if (state.config.max_instructions != 0 && due > state.config.max_instructions)
-            || block
-                .plan
-                .evaluate(state, &mut values, reads.as_deref_mut(), 0)
-                .is_none()
-            || !may_publish(&state.config, state.dispatch_deadline, count, due)
-        {
+        if state.config.max_instructions != 0 && due > state.config.max_instructions {
             return;
         }
+        if block.plan.stores != 0 {
+            // The live VM owns all addresses. Leave the entire block at
+            // its first opcode on any miss, even after staging other stores.
+            let cursor = state.get_reg(flow.receiver);
+            if DirectStores::run(state, cursor, reads.as_deref(), |s, batch| {
+                let plan = &s.transient.indexed_reads.graphs[index].blocks[at].plan;
+                plan.evaluate(s, &mut values, None, 0, Some(batch))?;
+                may_publish(&s.config, s.dispatch_deadline, count, due).then_some(())
+            })
+            .is_none()
+            {
+                return;
+            }
+        } else {
+            // A graph capable of writes never creates a cross-turn receipt.
+            let sources = if flow.writes {
+                None
+            } else {
+                reads.as_deref_mut()
+            };
+            if block
+                .plan
+                .evaluate(state, &mut values, sources, 0, None)
+                .is_none()
+                || !may_publish(&state.config, state.dispatch_deadline, count, due)
+            {
+                return;
+            }
+        }
+        let flow = &state.transient.indexed_reads.graphs[index];
+        let block = &flow.blocks[at];
         // A trivial retirement changes the generation even if a later
         // write replaces Unit. No references to this frame can be followed
         // by a block. Only the final versions are visible at its exit.
@@ -220,9 +329,28 @@ pub(super) fn run(
             state.registers.set(base, dst, values[usize::from(id)]);
         }
         state.global_instruction_count = due;
+        #[cfg(any(feature = "heap_census", feature = "dispatch_samples"))]
+        if block.plan.stores != 0 {
+            #[cfg(feature = "heap_census")]
+            if let Some(frame) = state.call_stack.current() {
+                let caller = frame.function;
+                state
+                    .heap
+                    .census_iteration_probe(caller, block.pc, caller, "graph_store_block");
+            }
+            #[cfg(feature = "dispatch_samples")]
+            crate::interpreter::samples::region("indexed_store");
+        }
         let next = match block.exit {
             Exit::Next(n) => n,
             Exit::Branch { test, arms } => arms[usize::from(values[usize::from(test)].is_truthy())],
+            Exit::Call { site, next } => {
+                state.set_pc(site.pc());
+                if !site.run(state) {
+                    return;
+                }
+                next
+            }
             Exit::Back => {
                 state.call_stack.set_pc(flow.header);
                 #[cfg(feature = "dispatch_samples")]
@@ -230,7 +358,9 @@ pub(super) fn run(
                 return;
             }
         };
-        block = &flow.blocks[usize::from(next)];
-        state.call_stack.set_pc(block.pc);
+        at = usize::from(next);
+        state
+            .call_stack
+            .set_pc(state.transient.indexed_reads.graphs[index].blocks[at].pc);
     }
 }

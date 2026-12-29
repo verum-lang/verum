@@ -12,10 +12,14 @@ use crate::{
 use std::sync::atomic::AtomicBool;
 use verum_common::List;
 
-#[path = "terminal.rs"]
-pub(in super::super) mod terminal;
+#[path = "direct_calls.rs"]
+mod direct_calls;
 #[path = "graph.rs"]
 mod graph;
+#[path = "stores.rs"]
+mod stores;
+#[path = "terminal.rs"]
+pub(in super::super) mod terminal;
 
 const CELL: TypeId = TypeId(TypeId::FIRST_USER + 1);
 const STEP: TypeId = TypeId(TypeId::FIRST_USER + 2);

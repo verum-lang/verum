@@ -1574,6 +1574,7 @@ fn handle_dispatch_error(
 static SCALAR_START: [bool; 256] = {
     use crate::instruction::Opcode;
     let mut eligible = [false; 256];
+    eligible[Opcode::Len as usize] = true;
     eligible[Opcode::Mov as usize] = true;
     eligible[Opcode::Jmp as usize] = true;
     eligible[Opcode::GetF as usize] = true;
@@ -1802,22 +1803,27 @@ fn dispatch_until_return_inner(
                     }
                 }
 
-                // A scalar window has only Continue exits. Do not batch past
-                // an observable return to an outer dispatcher or a pending yield.
+                // Do not batch past an observable return to an outer dispatcher
+                // or a pending yield. A fallible node reports its own wire site.
                 let opcode_byte = cached_bc[pc];
                 if scalar_runs
                     && SCALAR_START[opcode_byte as usize]
                     && (entry_depth == 0 || state.call_stack.depth() > entry_depth)
                     && !(state.task_may_suspend && state.turn_yielded)
-                    && {
-                        #[cfg(feature = "dispatch_samples")]
-                        sample.route("scalar_attempt");
-                        handlers::scalar_run::run(state, cached_bc, pc)
-                    }
                 {
                     #[cfg(feature = "dispatch_samples")]
-                    sample.complete(state, "scalar", "continue");
-                    continue 'step;
+                    sample.route("scalar_attempt");
+                    if opcode_byte == crate::instruction::Opcode::Len as u8 {
+                        if let Some((site, op, result)) = handlers::scalar_run::run_indexed(state, cached_bc, pc) {
+                            #[cfg(feature = "dispatch_samples")]
+                            sample.route("indexed_header");
+                            break 'dispatch (site, op as u8, result);
+                        }
+                    } else if handlers::scalar_run::run(state, cached_bc, pc) {
+                        #[cfg(feature = "dispatch_samples")]
+                        sample.complete(state, "scalar", "continue");
+                        continue 'step;
+                    }
                 }
                 #[cfg(feature = "dispatch_samples")]
                 sample.table();
