@@ -1015,6 +1015,7 @@ jobs:
           python3 -B scripts/ci/tests/test_measure_script_runtime.py
           python3 -B scripts/ci/tests/test_measure_interpreter_workloads.py
           python3 -B scripts/ci/tests/test_check_vm_retention.py
+          python3 -B scripts/ci/tests/test_compare_vm_load.py
           python3 -B scripts/ci/tests/test_measure_native_project.py
           python3 -B scripts/ci/tests/test_analyze_vbc_samples.py
           python3 -B scripts/ci/tests/test_measure_vbc_calls.py

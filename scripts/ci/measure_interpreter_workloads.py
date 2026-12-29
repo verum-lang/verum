@@ -119,8 +119,10 @@ def read_pipes(child, start, remaining):
     return first, bytes(stdout), bytes(stderr)
 
 
-def observe(cmd, cwd, home, timeout, *, environment=child_environment):
+def observe(cmd, cwd, home, timeout, *, environment=child_environment, record_faults=False):
     """Wait for this PID only. A cumulative child high-water mark would hide smaller samples."""
+    faults = {}
+
     def reap():
         if not hasattr(os, "wait4"):
             child.wait()
@@ -128,6 +130,8 @@ def observe(cmd, cwd, home, timeout, *, environment=child_environment):
         _, status, usage = os.wait4(child.pid, 0)
         elapsed = (time.perf_counter_ns() - start) / 1e6
         child.returncode = os.waitstatus_to_exitcode(status)
+        if record_faults:
+            faults.update(minor_faults=usage.ru_minflt, major_faults=usage.ru_majflt)
         rss = usage.ru_maxrss if sys.platform == "darwin" else usage.ru_maxrss * 1024
         return elapsed, (usage.ru_utime + usage.ru_stime) * 1000, rss
 
@@ -174,7 +178,7 @@ def observe(cmd, cwd, home, timeout, *, environment=child_environment):
                 concurrent.futures.wait([waiter])
                 raise
     return dict(rc=child.returncode, process_ms=elapsed, first_stdout_ms=first,
-                cpu_ms=cpu, peak_rss_bytes=rss), stdout, stderr
+                cpu_ms=cpu, peak_rss_bytes=rss, **faults), stdout, stderr
 
 
 def confirm(sample, stdout, stderr, expected, project, phase, project_cache=False):

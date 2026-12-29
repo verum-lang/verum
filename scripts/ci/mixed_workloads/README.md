@@ -61,6 +61,40 @@ on a chosen mix of applications. For a real project, use
 `scripts/ci/measure_interpreter_workloads.py` with that project's source and
 expected output, and validate any equivalent implementation independently.
 
+## Compare load phases on one pinned image
+
+Use two trusted release builds of [measure_project_image](../../../crates/verum_vbc/examples/measure_project_image.rs).
+Record their toolchain, target, features, build profile and SHA-256 digests.
+Keep the probe source, build settings and application inputs identical.
+Use an independently trusted JSON manifest for one compressed cache image.
+It contains `payload_blake3`, `vbc_len`, `decoded_len` and `entry` from the
+cache metadata, `image_sha256` for the stored bytes, `result` for the
+SHA-256 of the reference stdout and `inputs` mapping relative input paths
+to SHA-256 digests. Use lowercase hex and `@script` or the qualified main
+name. Pin the manifest SHA-256 independently of the artifacts under test.
+
+```sh
+python3 -B scripts/ci/compare_vm_load.py \
+  --base "$base" "$base_sha256" --candidate "$candidate" "$candidate_sha256" \
+  --manifest "$manifest" "$manifest_sha256" --app "$app" \
+  --image "$image" --expected "$expected" --rounds 4 > load.json
+```
+
+Each pair runs one entry per build in alternating order. Each process gets
+a fresh home and a copy of only the listed inputs. The OS page cache stays
+intact. Only run trusted fixtures. Each run checks exact stdout, step counts,
+heap consistency and phase totals. JSON includes the raw pairs and medians.
+`delta` is the median candidate minus baseline difference per pair. `ratio`
+is the median paired candidate/baseline ratio and is null for any zero
+denominator. A missing clock leaves its comparison null. `decompress_cpu_ns`
+covers bounded LZ4 expansion including output allocation. CPU and elapsed
+nanoseconds are separate for each phase. Process times are milliseconds.
+Where wait4 is available, RSS and fault counts cover the whole process.
+Exit 0 means comparable runs, including slowdowns. Invalid evidence exits 2.
+Measure the packaged CLI and short scripts separately.
+
+Run `python3 -B scripts/ci/tests/test_compare_vm_load.py` without a Rust build.
+
 ## Retained memory across invocations in one VM
 
 Use a deterministic entry and a trusted byte-for-byte reference for **one**
