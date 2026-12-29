@@ -118,6 +118,7 @@ pub fn execute(
     // install already happened when the manifest was parsed — one
     // place, so no verifying command can forget it — and this only
     // reports, and only when the user set something.
+    #[cfg(feature = "embedded-verify")]
     crate::commands::verify::report_solver_config(&manifest.verify.solver);
     manifest.validate()?;
 
@@ -532,11 +533,18 @@ Must be one of: none, runtime, static, fast, formal, proof, thorough, reliable, 
         manifest.verify.enable_telemetry,
     ) {
         SmtStatsDecision::Persist => {
-            let json = session.routing_stats().as_json();
-            if let Err(e) = crate::commands::smt_stats::persist_stats(&json) {
-                ui::warn(&format!("Failed to persist SMT stats: {}", e));
-            } else {
-                ui::detail("SMT stats", "written — run `verum smt-stats` to view");
+            #[cfg(feature = "embedded-verify")]
+            {
+                let json = session.routing_stats().as_json();
+                if let Err(e) = crate::commands::smt_stats::persist_stats(&json) {
+                    ui::warn(&format!("Failed to persist SMT stats: {}", e));
+                } else {
+                    ui::detail("SMT stats", "written — run `verum smt-stats` to view");
+                }
+            }
+            #[cfg(not(feature = "embedded-verify"))]
+            {
+                ui::warn("--smt-stats requires the embedded formal-verification engine");
             }
         }
         SmtStatsDecision::CliOverridden => {

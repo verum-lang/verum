@@ -20,7 +20,7 @@ class RuntimeComponents(unittest.TestCase):
         self.root = Path(temp.name)
         self.output = self.root / "fresh runtime"
         self.files = {}
-        for name in ("verum", "aot", "studio", "vbca", "metadata"):
+        for name in ("verum", "aot", "studio", "verify_worker", "vbca", "metadata"):
             source = self.root / ("input " + name)
             source.write_bytes(b"\xcf\xfa\xed\xfe\0" + name.encode() + b"\xff\n")
             self.files[name] = source
@@ -31,17 +31,17 @@ class RuntimeComponents(unittest.TestCase):
     def test_component_combinations_survive_relocation(self):
         for suffix in ("", ".exe"):
             sources = self.files.copy()
-            for name in ("verum", "aot", "studio"):
+            for name in ("verum", "aot", "studio", "verify_worker"):
                 sources[name] = self.files[name].with_suffix(suffix)
                 if suffix:
                     shutil.copyfile(self.files[name], sources[name])
-            for mask in range(4):
+            for mask in range(8):
                 chosen = sources.copy()
                 expected = {"verum" + suffix: "verum", "stdlib/runtime.vbca": "vbca",
                             "stdlib/runtime.core_metadata": "metadata"}
-                for bit, key in enumerate(("aot", "studio")):
+                for bit, (key, bin_name) in enumerate((("aot", "verum-aot"), ("studio", "verum-studio"), ("verify_worker", "verum-verify"))):
                     if mask & (1 << bit):
-                        expected[f"verum-{key}{suffix}"] = key
+                        expected[f"{bin_name}{suffix}"] = key
                     else:
                         del chosen[key]
                 staged = package.stage(self.output, **chosen)
@@ -57,7 +57,7 @@ class RuntimeComponents(unittest.TestCase):
                     self.assertFalse(path.samefile(sources[key]))
                     self.assertEqual(checked["files"][rel], {
                         "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()})
-                    if os.name != "nt" and not suffix and key in {"verum", "aot", "studio"}:
+                    if os.name != "nt" and not suffix and key in {"verum", "aot", "studio", "verify_worker"}:
                         self.assertEqual(path.stat().st_mode & 0o777, 0o755)
 
     def test_existing_output_is_never_replaced_or_cleaned(self):

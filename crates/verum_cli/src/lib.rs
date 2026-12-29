@@ -33,6 +33,7 @@ pub use registry::types::{CogMetadata, CogSource, DependencySpec, TierArtifacts}
 
 // Re-export command modules for backward compatibility with tests
 pub use commands::add;
+#[cfg(feature = "embedded-verify")]
 pub use commands::audit;
 pub use commands::publish;
 pub use commands::remove;
@@ -47,6 +48,7 @@ pub use registry::{
 };
 
 // Re-export command option types for tests
+#[cfg(feature = "embedded-verify")]
 pub use commands::audit::AuditOptions;
 pub use commands::publish::PublishOptions;
 pub use commands::remove::RemoveOptions;

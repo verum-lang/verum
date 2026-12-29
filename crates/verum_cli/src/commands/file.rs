@@ -24,8 +24,9 @@ use verum_compiler::{
     pipeline::CompilationPipeline,
     repl::Repl,
     session::{ProjectLocation, ScriptProjectInputs, Session},
-    verify_cmd::VerifyCommand,
 };
+#[cfg(feature = "embedded-verify")]
+use verum_compiler::verify_cmd::VerifyCommand;
 
 /// Parse verify mode from string.
 ///
@@ -2203,6 +2204,8 @@ fn print_phase_timings(session: &Session) {
 }
 
 /// Verify refinement types in single file
+/// Verify a single `.vr` file directly (requires `embedded-verify`).
+#[cfg(feature = "embedded-verify")]
 pub fn verify(
     file: &str,
     mode: &str,

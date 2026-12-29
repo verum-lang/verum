@@ -70,7 +70,7 @@ tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors", "trace"] }
 
 # For compilation
-verum_compiler = { path = "../verum_compiler", default-features = false, features = ["embed-stdlib-source", "smt-verification"] }
+verum_compiler = { path = "../verum_compiler", default-features = false }
 verum_workbench = { path = "../verum_workbench", default-features = false, optional = true }
 verum_modules = { workspace = true }
 # Direct dep on verum_llvm_sys ensures LLVM link directives reach the binary
@@ -81,23 +81,23 @@ verum_llvm_sys = { workspace = true, optional = true }
 # the fix for the `phase_generate_native` SIGSEGV race on arm64 macOS.
 verum_llvm = { workspace = true, optional = true }
 verum_fast_parser = { workspace = true }
-verum_types = { workspace = true }
+verum_types = { path = "../verum_types", default-features = false }
 verum_codegen = { workspace = true, optional = true }
-verum_cbgr = { workspace = true }
-verum_smt = { workspace = true }
-verum_verification = { workspace = true }
+verum_cbgr = { path = "../verum_cbgr", default-features = false }
+verum_smt = { workspace = true, optional = true }
+verum_verification = { workspace = true, optional = true }
 verum_kernel = { workspace = true }
 verum_lexer = { workspace = true }
 verum_ast = { workspace = true }
 verum_common = { workspace = true, features = ["lsp"] }
-verum_lsp = { workspace = true }
+verum_lsp = { workspace = true, optional = true }
 verum_diagnostics = { workspace = true }
-verum_dap = { workspace = true }
+verum_dap = { workspace = true, optional = true }
 verum_vbc = { path = "../verum_vbc", default-features = false, features = ["compression", "table_dispatch"] }
 verum_error = { workspace = true }
 
 # LSP support
-tower-lsp = "0.20.0"
+tower-lsp = { version = "0.20.0", optional = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
@@ -134,13 +134,42 @@ default = ["runtime", "embedded-aot", "embedded-studio"]
 # Keep all verification and script services in both products. A host without
 # native codegen must not re-enable MLIR through DAP or the editor.
 embedded-aot = ["verum_compiler/aot", "dep:verum_codegen", "dep:verum_llvm", "dep:verum_llvm_sys", "verum_workbench?/mlir-jit"]
-embedded-studio = ["dep:verum_workbench"]
+embedded-studio = ["dep:verum_workbench", "embedded-ide"]
+embedded-verify = [
+    "dep:verum_smt",
+    "dep:verum_verification",
+    "verum_compiler/smt-verification",
+    "verum_types/smt",
+    "verum_cbgr/smt",
+    "verification",
+]
+embedded-ide = [
+    "dep:verum_lsp",
+    "dep:verum_dap",
+    "dep:tower-lsp",
+    "verum_common/lsp",
+    "embedded-verify",
+]
+embed-stdlib-source = ["verum_compiler/embed-stdlib-source"]
 stdlib-sidecar = ["verum_compiler/stdlib-sidecar"]
+# Thin portable runtime (T6608): zero LLVM, zero Studio, zero solver C++
+# libraries (`verum_smt`/Z3/CVC5), zero LSP/DAP, and verified sidecar stdlib.
+# Heavy commands delegate to pinned sibling workers (`verum-aot`, `verum-studio`,
+# `verum-verify`).
+portable-runtime = [
+    "parallel-compilation",
+    "incremental",
+    "profiling",
+    "ipfs",
+    "stdlib-sidecar",
+]
 runtime = [
     "parallel-compilation",
     "incremental",
     "profiling",
-    "verification",
+    "embedded-verify",
+    "embedded-ide",
+    "embed-stdlib-source",
     "distributed-cache",
     "redis-cache",
     "ipfs",
@@ -148,12 +177,7 @@ runtime = [
 parallel-compilation = []
 incremental = []
 profiling = []
-# `verification` is kept as a feature name only for historical config reasons —
-# verum_smt is now an unconditional dependency (always compiled). The feature
-# flag still exists so `#[cfg(feature = "verification")]` sites keep compiling
-# and so downstream tooling scripts that reference it don't break. It is ON by
-# default and should not be disabled in production builds.
 verification = []
-distributed-cache = ["verum_smt/distributed-cache"]
-redis-cache = ["verum_smt/redis-cache"]
+distributed-cache = ["verum_smt?/distributed-cache"]
+redis-cache = ["verum_smt?/redis-cache"]
 ipfs = []

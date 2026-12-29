@@ -6,7 +6,9 @@ use std::process::Command;
 /// Only a real sibling of the resolved runtime can launch. The installation
 /// directory itself is a trust boundary shared with the running executable.
 pub(crate) fn sibling(runtime: &Path, name: &str) -> Result<Command> {
-    if !runtime.is_absolute() || !matches!(name, "verum-studio" | "verum-aot") {
+    if !runtime.is_absolute()
+        || !matches!(name, "verum-studio" | "verum-aot" | "verum-verify")
+    {
         return Err(CliError::Custom(
             "Invalid Verum component path or name".into(),
         ));

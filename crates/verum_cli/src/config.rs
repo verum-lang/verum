@@ -400,8 +400,19 @@ pub struct VerifyConfig {
     ///
     /// The sub-tables are `verum_smt`'s own config structs, held by
     /// reference rather than re-declared here. See `SolverConfig`.
+    #[cfg(feature = "embedded-verify")]
     #[serde(default)]
     pub solver: verum_smt::config::SolverConfig,
+    /// Preserves `[verify.solver.*]` tables losslessly when built without the
+    /// embedded formal-verification engine (`portable-runtime`, T6608).
+    #[cfg(not(feature = "embedded-verify"))]
+    #[serde(default = "default_raw_solver_table")]
+    pub solver: toml::Value,
+}
+
+#[cfg(not(feature = "embedded-verify"))]
+fn default_raw_solver_table() -> toml::Value {
+    toml::Value::Table(toml::map::Map::new())
 }
 
 /// Per-profile override block in the `[verify.profiles.<name>]` section.
@@ -543,7 +554,10 @@ impl Default for VerifyConfig {
             profile_slow_functions: true,
             profile_threshold: None,
             profiles: Map::new(),
+            #[cfg(feature = "embedded-verify")]
             solver: verum_smt::config::SolverConfig::default(),
+            #[cfg(not(feature = "embedded-verify"))]
+            solver: default_raw_solver_table(),
         }
     }
 }
@@ -1741,6 +1755,7 @@ impl Manifest {
         // installs a configuration nobody then reads, which costs
         // nothing. The commands that verify report what happened —
         // see `verify::report_solver_config`.
+        #[cfg(feature = "embedded-verify")]
         let _ = verum_smt::config::install(manifest.verify.solver.clone());
 
         Ok(manifest)

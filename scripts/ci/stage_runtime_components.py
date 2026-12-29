@@ -18,7 +18,7 @@ import sys
 
 MANIFEST = "manifest.json"
 DATA = ("stdlib/runtime.vbca", "stdlib/runtime.core_metadata")
-WORKERS = ("verum-aot", "verum-studio")
+WORKERS = ("verum-aot", "verum-studio", "verum-verify")
 
 
 def _plain(path: Path, *, directory=False, installed=False) -> os.stat_result:
@@ -102,11 +102,12 @@ def verify(root: Path, manifest_sha256: str | None = None) -> dict:
 
 
 def stage(output: Path, verum: Path, vbca: Path, metadata: Path,
-          aot: Path | None = None, studio: Path | None = None) -> dict:
+          aot: Path | None = None, studio: Path | None = None,
+          verify_worker: Path | None = None) -> dict:
     _plain(output.parent, directory=True)
     suffix = ".exe" if verum.suffix.lower() == ".exe" else ""
     inputs = {"verum" + suffix: verum, DATA[0]: vbca, DATA[1]: metadata}
-    for name, worker in zip(WORKERS, (aot, studio)):
+    for name, worker in zip(WORKERS, (aot, studio, verify_worker)):
         if worker is not None:
             if (worker.suffix.lower() == ".exe") != bool(suffix):
                 raise ValueError(f"mixed executable suffixes: {verum}, {worker}")
@@ -136,15 +137,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("stage", allow_abbrev=False)
-    for name in ("output", "verum", "vbca", "metadata", "aot", "studio"):
-        create.add_argument("--" + name, type=Path, required=name not in {"aot", "studio"})
+    for name in ("output", "verum", "vbca", "metadata", "aot", "studio", "verify"):
+        create.add_argument("--" + name, type=Path, required=name not in {"aot", "studio", "verify"})
     check = commands.add_parser("verify", allow_abbrev=False)
     check.add_argument("directory", type=Path)
     check.add_argument("--manifest-sha256")
     args = parser.parse_args()
     try:
         if args.command == "stage":
-            result = stage(args.output, args.verum, args.vbca, args.metadata, args.aot, args.studio)
+            result = stage(args.output, args.verum, args.vbca, args.metadata,
+                           args.aot, args.studio, args.verify)
         else:
             result = verify(args.directory, args.manifest_sha256)
     except (OSError, ValueError) as error:

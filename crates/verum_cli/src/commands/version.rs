@@ -29,7 +29,10 @@ pub fn execute(verbose: bool) -> Result<()> {
         println!("  Interpreter:    {}", "VBC Tier 0".green());
         #[cfg(feature = "embedded-aot")]
         println!("  GPU backend:    {}", "MLIR (optional)".yellow());
+        #[cfg(feature = "embedded-verify")]
         println!("  Proof engine:   {}", "Verum formal verifier".green());
+        #[cfg(not(feature = "embedded-verify"))]
+        println!("  Proof engine:   external (verum-verify)");
         println!(
             "  Verification:   {}",
             "refinement + dependent types".green()

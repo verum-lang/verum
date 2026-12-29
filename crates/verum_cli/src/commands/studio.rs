@@ -3,7 +3,7 @@
 use crate::error::{CliError, Result};
 use std::path::PathBuf;
 use verum_common::{List, Maybe, Text};
-use verum_lsp::lsp_config::PinnedRuntime;
+use super::developer::PinnedRuntime;
 
 pub(super) fn launch(
     runtime: PinnedRuntime,

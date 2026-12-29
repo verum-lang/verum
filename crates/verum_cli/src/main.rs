@@ -36,6 +36,7 @@ mod config;
 mod error;
 mod feature_overrides;
 mod native_worker;
+mod verify_worker;
 pub mod registry;
 mod runtime_diagnostics;
 mod script;
@@ -3017,26 +3018,31 @@ fn main_inner() {
     mark("arguments_begin");
     // Use the same command tree for script detection and parsing. Drop
     // argument storage before loading the compiler or the interpreter.
-    let (cli, invocation, worker) = {
+    let (cli, invocation, worker, verify_worker) = {
         let command = Cli::command();
-        let (argv, invocation, worker) = {
+        let (argv, invocation, worker, verify_worker) = {
             let names: List<&str> = command.get_subcommands().map(|s| s.get_name()).collect();
             let mut argv: List<_> = std::env::args_os().collect();
             let worker = native_worker::Request::take(&mut argv).unwrap_or_else(|error| {
                 eprintln!("error: {error}");
                 process::exit(error.exit_code());
             });
+            let verify_worker =
+                verify_worker::VerifyRequest::take(&mut argv).unwrap_or_else(|error| {
+                    eprintln!("error: {error}");
+                    process::exit(error.exit_code());
+                });
             let invocation = script::Invocation::classify(&argv, &names);
             if let Some(msg) = invocation.advisory(&argv) {
                 eprintln!("error: {msg}");
                 process::exit(2);
             }
-            (invocation.rewrite(argv.into()), invocation, worker)
+            (invocation.rewrite(argv.into()), invocation, worker, verify_worker)
         };
         let mut matches = command.get_matches_from(argv);
         let cli = <Cli as clap::FromArgMatches>::from_arg_matches_mut(&mut matches)
             .unwrap_or_else(|err| err.format(&mut Cli::command()).exit());
-        (cli, invocation, worker)
+        (cli, invocation, worker, verify_worker)
     };
     mark("arguments_end");
 
@@ -3070,6 +3076,10 @@ fn main_inner() {
         Some(Commands::Studio { .. }) => cfg!(feature = "embedded-studio"),
         _ => true,
     };
+    if let Err(error) = verify_worker.dispatch(cli.command.as_ref()) {
+        ui::error(&error.to_string());
+        process::exit(error.exit_code());
+    }
     if needs_runtime && let Err(error) = verum_compiler::embedded_stdlib_vbc::prepare_runtime() {
         ui::error(&format!("Cannot load the Verum standard library: {error}"));
         process::exit(74);
@@ -3944,6 +3954,7 @@ fn run_command(
                 output: output.as_deref(),
             })
         }
+        #[cfg(feature = "embedded-verify")]
         Commands::Verify {
             file,
             mode,
@@ -4108,6 +4119,10 @@ fn run_command(
                 )
             }
         }
+        #[cfg(not(feature = "embedded-verify"))]
+        Commands::Verify { .. } => Err(CliError::Custom(
+            "formal verification requires the matching verum-verify component".into(),
+        )),
         Commands::Analyze {
             escape,
             context,
@@ -4120,6 +4135,7 @@ fn run_command(
             llvm,
             all,
         } => commands::file::info(features, llvm, all),
+        #[cfg(feature = "embedded-ide")]
         Commands::Dap {
             transport,
             port,
@@ -4204,6 +4220,7 @@ fn run_command(
             };
             DeveloperTool::Dap(transport_mode).run()
         }
+        #[cfg(feature = "embedded-ide")]
         Commands::Lsp {
             transport,
             port,
@@ -4233,6 +4250,11 @@ fn run_command(
             }
             .run()
         }
+        #[cfg(not(feature = "embedded-ide"))]
+        Commands::Dap { .. } | Commands::Lsp { .. } => Err(CliError::Custom(
+            "IDE protocol servers require the matching verum-verify component".into(),
+        )),
+        #[cfg(feature = "embedded-verify")]
         Commands::ProofDraft {
             theorem,
             goal,
@@ -4246,12 +4268,14 @@ fn run_command(
             max,
             format,
         } => commands::proof_repair::run_proof_repair(&kind, &field, max, &format),
+        #[cfg(feature = "embedded-verify")]
         Commands::ForeignImport {
             from,
             file,
             out,
             format,
         } => commands::foreign_import::run_import(&from, &file, out.as_ref(), &format),
+        #[cfg(feature = "embedded-verify")]
         Commands::Cubical { sub } => match sub {
             CubicalSub::Primitives { category, output } => {
                 commands::cubical::run_primitives(category.as_deref(), &output)
@@ -4260,6 +4284,7 @@ fn run_command(
             CubicalSub::Rules { output } => commands::cubical::run_rules(&output),
             CubicalSub::Face { formula, output } => commands::cubical::run_face(&formula, &output),
         },
+        #[cfg(feature = "embedded-verify")]
         Commands::CogRegistry { sub } => match sub {
             CogRegistrySub::Publish {
                 manifest,
@@ -4322,6 +4347,7 @@ fn run_command(
             } => commands::cog_registry::run_consensus(&name, &version, &mirror, &output),
             CogRegistrySub::SeedDemo { output } => commands::cog_registry::run_seed_demo(&output),
         },
+        #[cfg(feature = "embedded-verify")]
         Commands::CertReplay { sub } => match sub {
             CertReplaySub::Replay {
                 backend,
@@ -4362,6 +4388,7 @@ fn run_command(
             CertReplaySub::Formats { output } => commands::cert_replay::run_formats(&output),
             CertReplaySub::Backends { output } => commands::cert_replay::run_backends(&output),
         },
+        #[cfg(feature = "embedded-verify")]
         Commands::Benchmark { sub } => match sub {
             BenchmarkSub::Run {
                 system,
@@ -4377,6 +4404,7 @@ fn run_command(
             } => commands::benchmark::run_compare(&system, &suite_name, &theorem, &format),
             BenchmarkSub::Metrics { format } => commands::benchmark::run_metrics(&format),
         },
+        #[cfg(feature = "embedded-verify")]
         Commands::ProofRepl { sub } => match sub {
             ProofReplSub::Batch {
                 theorem,
@@ -4400,6 +4428,7 @@ fn run_command(
                 apply,
             } => commands::proof_repl::run_tree_cli(&theorem, &goal, &lemma, &apply),
         },
+        #[cfg(feature = "embedded-verify")]
         Commands::LlmTactic { sub } => match sub {
             LlmTacticSub::Propose {
                 theorem,
@@ -4429,6 +4458,7 @@ fn run_command(
             }
             LlmTacticSub::Models { format } => commands::llm_tactic::run_models(&format),
         },
+        #[cfg(feature = "embedded-verify")]
         Commands::DocRender { sub } => match sub {
             DocRenderSub::Render {
                 format,
@@ -4442,6 +4472,7 @@ fn run_command(
                 commands::doc_render::run_check_refs(&format, public)
             }
         },
+        #[cfg(feature = "embedded-verify")]
         Commands::CacheClosure { sub } => match sub {
             CacheClosureSub::Stat { root, format } => {
                 commands::cache_closure::run_stat(root.as_deref(), &format)
@@ -4475,6 +4506,7 @@ fn run_command(
                 &format,
             ),
         },
+        #[cfg(feature = "embedded-verify")]
         Commands::Tactic { sub } => match sub {
             TacticSub::List { format, category } => {
                 commands::tactic::run_list(&format, category.as_deref())
@@ -4482,6 +4514,7 @@ fn run_command(
             TacticSub::Explain { name, format } => commands::tactic::run_explain(&name, &format),
             TacticSub::Laws { format } => commands::tactic::run_laws(&format),
         },
+        #[cfg(feature = "embedded-verify")]
         Commands::Audit {
             details,
             direct_only,
@@ -4692,6 +4725,7 @@ fn run_command(
                 }
             }
         }
+        #[cfg(feature = "embedded-verify")]
         Commands::Export {
             to,
             input,
@@ -4731,9 +4765,28 @@ fn run_command(
                 output,
             })
         }
+        #[cfg(feature = "embedded-verify")]
         Commands::Extract { input, output } => {
             commands::extract::run(commands::extract::ExtractOptions { input, output })
         }
+        #[cfg(not(feature = "embedded-verify"))]
+        Commands::ProofDraft { .. }
+        | Commands::ForeignImport { .. }
+        | Commands::Cubical { .. }
+        | Commands::CogRegistry { .. }
+        | Commands::CertReplay { .. }
+        | Commands::Benchmark { .. }
+        | Commands::ProofRepl { .. }
+        | Commands::LlmTactic { .. }
+        | Commands::DocRender { .. }
+        | Commands::CacheClosure { .. }
+        | Commands::Tactic { .. }
+        | Commands::Audit { .. }
+        | Commands::Export { .. }
+        | Commands::ExportProofs { .. }
+        | Commands::Extract { .. } => Err(CliError::Custom(
+            "this command requires the matching verum-verify component".into(),
+        )),
         Commands::Tree { duplicates, depth } => {
             let options = commands::tree::TreeOptions {
                 duplicates,
@@ -4842,6 +4895,7 @@ fn run_command(
                 commands::arch::query(&at, json)
                     .map_err(|e| CliError::Custom(e.to_string()))
             }
+            #[cfg(feature = "embedded-verify")]
             ArchCommands::Explain { cog, format } => {
                 let output_format = match format.as_str() {
                     "plain" => commands::audit::AuditFormat::Plain,
@@ -4854,6 +4908,7 @@ fn run_command(
                 };
                 commands::audit::arch_explain(cog.as_deref(), output_format)
             }
+            #[cfg(feature = "embedded-verify")]
             ArchCommands::Catalog {
                 format,
                 mtac_only,
@@ -4870,6 +4925,7 @@ fn run_command(
                 };
                 commands::audit::arch_catalog(output_format, mtac_only, season)
             }
+            #[cfg(feature = "embedded-verify")]
             ArchCommands::Check {
                 file,
                 format,
@@ -4886,6 +4942,13 @@ fn run_command(
                 };
                 commands::audit::arch_check(&file, output_format, strict)
             }
+            #[cfg(not(feature = "embedded-verify"))]
+            ArchCommands::Explain { .. }
+            | ArchCommands::Catalog { .. }
+            | ArchCommands::Check { .. } => Err(CliError::Custom(
+                "architecture verification commands require the matching verum-verify component"
+                    .into(),
+            )),
         },
     }
 }
