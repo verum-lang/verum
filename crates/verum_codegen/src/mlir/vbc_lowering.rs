@@ -36,7 +36,8 @@ use verum_mlir::{
 
 use verum_vbc::{
     instruction::{
-        BinaryFloatOp, BinaryIntOp, Instruction, Opcode, Reg, TensorDType, UnaryFloatOp, UnaryIntOp,
+        BinaryFloatOp, BinaryIntOp, BitwiseOp, Instruction, Opcode, Reg, TensorDType, UnaryFloatOp,
+        UnaryIntOp,
     },
     module::{CallingConvention, VbcModule},
     types::{TypeId, TypeRef},
@@ -1188,6 +1189,57 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                     });
                 };
                 self.float_integral(values, *dst, *src, mode, location)?;
+            }
+            Instruction::Bitwise { op, dst, a, b } => {
+                use BitwiseOp as Bit;
+                // Read the old SSA bindings before a destination alias is rebound.
+                // BNot reserves an encoding slot for b but never consumes it.
+                let int = |reg: Reg| {
+                    let value = values.get(reg)?;
+                    if value.r#type() != self.i64_type() {
+                        return Err(VbcMlirError::TypeConversionFailed {
+                            vbc_type: format!("r{} ({})", reg.0, value.r#type()),
+                            reason: format!("{op:?} requires an Int"),
+                        });
+                    }
+                    Ok(value)
+                };
+                values.check_register(*dst)?;
+                let lhs = int(*a)?;
+                let constant = |n| {
+                    block.append_operation(arith::constant(
+                        self.context,
+                        IntegerAttribute::new(self.i64_type(), n).into(),
+                        location,
+                    ))
+                };
+                let operation = match op {
+                    Bit::And => arith::andi(lhs, int(*b)?, location),
+                    Bit::Or => arith::ori(lhs, int(*b)?, location),
+                    Bit::Xor => arith::xori(lhs, int(*b)?, location),
+                    Bit::Not => {
+                        let ones = constant(-1).result(0)?.into();
+                        self.stats.mlir_ops_generated += 1;
+                        arith::xori(lhs, ones, location)
+                    }
+                    Bit::Shl | Bit::Shr | Bit::Ushr => {
+                        // VBC wraps signed counts modulo the word width. Out-of-range
+                        // counts must never reach a native shift (LLVM poison).
+                        let rhs = int(*b)?;
+                        let mask = constant(63).result(0)?.into();
+                        let count = block.append_operation(arith::andi(rhs, mask, location));
+                        self.stats.mlir_ops_generated += 2;
+                        let count = count.result(0)?.into();
+                        match op {
+                            Bit::Shl => arith::shli(lhs, count, location),
+                            Bit::Shr => arith::shrsi(lhs, count, location),
+                            Bit::Ushr => arith::shrui(lhs, count, location),
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+                let result = block.append_operation(operation);
+                values.set(*dst, result.result(0)?.into())?;
             }
             Instruction::BinaryI { dst, a, b, .. } | Instruction::BinaryF { dst, a, b, .. } => {
                 use BinaryFloatOp as F;

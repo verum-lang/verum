@@ -10,7 +10,9 @@ use verum_mlir::ir::{
 };
 use verum_vbc::{
     Instruction, VbcModule, bytecode,
-    instruction::{BinaryFloatOp, BinaryIntOp, GpuSubOpcode, Reg, UnaryFloatOp, UnaryIntOp},
+    instruction::{
+        BinaryFloatOp, BinaryIntOp, BitwiseOp, GpuSubOpcode, Reg, UnaryFloatOp, UnaryIntOp,
+    },
     module::{FunctionDescriptor, FunctionId, ParamDescriptor},
     types::{TypeId, TypeRef},
 };
@@ -935,6 +937,109 @@ fn reject_instruction(
     assert!(codegen.gpu_stats().is_none());
     assert!(codegen.module().is_err());
     assert!(codegen.into_module().is_err());
+}
+
+#[cfg(feature = "aot")]
+#[test]
+fn bitwise_registers_execute_with_wrapping_shift_counts_in_optimized_llvm() {
+    use BitwiseOp as Bit;
+    use verum_codegen::mlir::aot::{AotCompiler, AotConfig};
+    use verum_llvm::{
+        OptimizationLevel, context::Context, memory_buffer::MemoryBuffer, module::Module,
+    };
+
+    let owner = MlirContext::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let compiler = AotCompiler::new(&owner, AotConfig::new().with_optimization_level(3));
+    let path = dir.path().join("bitwise.bc");
+    for op in [
+        Bit::And,
+        Bit::Or,
+        Bit::Xor,
+        Bit::Not,
+        Bit::Shl,
+        Bit::Shr,
+        Bit::Ushr,
+    ] {
+        let (a, dst) = (Reg(0), Reg(1));
+        let b = if op == Bit::Not { Reg(127) } else { dst };
+        let code = [
+            Instruction::Bitwise { op, dst, a, b },
+            Instruction::Ret { value: dst },
+        ];
+        let image = scalar_module(&[TypeId::INT; 2], TypeId::INT, &code);
+        assert_eq!(
+            bytecode::decode_instruction(&image.bytecode, &mut 0).unwrap(),
+            code[0]
+        );
+        let mut cg = MlirCodegen::new(&owner, MlirConfig::default()).unwrap();
+        cg.lower_vbc_module(&image, GpuTarget::Cuda).unwrap();
+        cg.validate_gpu_partition(GpuTarget::Cuda).unwrap();
+        cg.optimize().unwrap();
+        compiler
+            .compile_to_bitcode(cg.module().unwrap(), &path)
+            .unwrap();
+        let buffer = MemoryBuffer::create_from_file(&path).unwrap();
+        let llvm = Context::create();
+        let ir = Module::parse_bitcode_from_buffer(&buffer, &llvm).unwrap();
+        ir.verify().unwrap();
+        let probe = ir.get_function("scalar_probe").unwrap();
+        let int = llvm.i64_type();
+        assert_eq!(
+            probe.get_type(),
+            int.fn_type(&[int.into(), int.into()], false)
+        );
+        assert_eq!(probe.get_call_conventions(), 0);
+        let engine = ir
+            .create_jit_execution_engine(OptimizationLevel::None)
+            .unwrap();
+        // SAFETY: The verified function has the exact integer ABI and C convention checked above.
+        let function =
+            unsafe { engine.get_function::<unsafe extern "C" fn(i64, i64) -> i64>("scalar_probe") }
+                .unwrap();
+        for x in [i64::MIN, -37, 0, 73, i64::MAX] {
+            for y in [i64::MIN, -65, -1, 0, 1, 62, 63, 64, 65, i64::MAX] {
+                let expected = match op {
+                    Bit::And => x & y,
+                    Bit::Or => x | y,
+                    Bit::Xor => x ^ y,
+                    Bit::Not => !x,
+                    Bit::Shl => x.wrapping_shl(y as u32),
+                    Bit::Shr => x.wrapping_shr(y as u32),
+                    Bit::Ushr => (x as u64).wrapping_shr(y as u32) as i64,
+                };
+                // SAFETY: The checked function, engine and context are live for the call.
+                assert_eq!(unsafe { function.call(x, y) }, expected, "{op:?} {x} {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bitwise_requires_defined_integer_operands_before_emission() {
+    let owner = MlirContext::new().unwrap();
+    for (op, types, reason) in [
+        (BitwiseOp::Not, &[TypeId::FLOAT][..], "requires an Int"),
+        (
+            BitwiseOp::Shr,
+            &[TypeId::INT, TypeId::FLOAT],
+            "requires an Int",
+        ),
+        (BitwiseOp::Or, &[TypeId::INT], "undefined register r1"),
+    ] {
+        reject_instruction(
+            &owner,
+            GpuTarget::Cuda,
+            types,
+            Instruction::Bitwise {
+                op,
+                dst: Reg(0),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            &[reason],
+        );
+    }
 }
 
 #[test]
