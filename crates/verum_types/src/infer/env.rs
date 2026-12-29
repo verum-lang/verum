@@ -10101,8 +10101,20 @@ impl TypeChecker {
     /// Type check a statement.
     /// Returns whether the statement diverges (has type Never).
     pub fn check_stmt(&mut self, stmt: &Stmt) -> Result<bool> {
+        self.check_stmt_with_annotation(stmt, &mut None)
+    }
+
+    /// Block recovery can reuse a resolved annotation on initializer failure.
+    /// Keep it local to this statement, including across nested block checks.
+    pub(super) fn check_stmt_with_annotation(
+        &mut self,
+        stmt: &Stmt,
+        failed_initializer: &mut Maybe<Heap<Type>>,
+    ) -> Result<bool> {
         let _depth_guard = self.inc_inference_depth("check_stmt")?;
-        let outcome = self.with_value_obligation_scope(false, |checker| checker.check_stmt_inner(stmt));
+        let outcome = self.with_value_obligation_scope(false, |checker| {
+            checker.check_stmt_inner(stmt, failed_initializer)
+        });
         self.check_analysis_control()?;
         outcome
     }
@@ -10124,6 +10136,7 @@ impl TypeChecker {
         &mut self,
         ty_ast: &verum_ast::Type,
         val: &Expr,
+        failed_initializer: &mut Maybe<Heap<Type>>,
     ) -> Result<(Type, Maybe<Heap<TypeScheme>>)> {
         #[cfg(debug_assertions)]
         {
@@ -10141,7 +10154,15 @@ impl TypeChecker {
             let _ = std::io::stderr().flush();
         }
         // Use check_expr to propagate expected type into the expression
-        let value_result = self.check_expr(val, &expected)?;
+        let value_result = match self.check_expr(val, &expected) {
+            Ok(result) => result,
+            Err(error) => {
+                // Re-elaborating the annotation could create different inference
+                // variables or duplicate diagnostics and obligations.
+                *failed_initializer = Some(Heap::new(expected));
+                return Err(error);
+            }
+        };
         let value_ty = value_result.ty;
         self.check_binding_compatibility(&value_ty, &expected, val.span)?;
 
@@ -10513,7 +10534,11 @@ impl TypeChecker {
     }
 
     /// Inner implementation of check_stmt
-    fn check_stmt_inner(&mut self, stmt: &Stmt) -> Result<bool> {
+    fn check_stmt_inner(
+        &mut self,
+        stmt: &Stmt,
+        failed_initializer: &mut Maybe<Heap<Type>>,
+    ) -> Result<bool> {
         match &stmt.kind {
             StmtKind::Let { pattern, ty, value } => {
                 // A REFUTABLE PATTERN IN A PLAIN `let` MUST ALWAYS MATCH.
@@ -10601,7 +10626,7 @@ impl TypeChecker {
                         let _ = std::io::stderr().flush();
                     }
                     let (actual_ty, qualified_constructor) = if let Some(ty_ast) = ty {
-                        self.check_typed_let_initializer(ty_ast, val)?
+                        self.check_typed_let_initializer(ty_ast, val, failed_initializer)?
                     } else {
                         // No type annotation - synthesize the type
                         #[cfg(debug_assertions)]

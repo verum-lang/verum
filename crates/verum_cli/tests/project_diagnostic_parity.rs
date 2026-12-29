@@ -310,3 +310,53 @@ fn native_project_still_executes_the_imported_bodies() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(Text::from_utf8_lossy(&output.stdout).trim(), "42");
 }
+
+#[test]
+fn rejected_map_entries_do_not_change_later_index_diagnostics() {
+    for (entry, expected, column, wrong_key) in [
+        ("73: 7", "expected 'Text', found 'Int'", 36, false),
+        (r#""Ada": false"#, "expected 'Int', found 'Bool'", 43, false),
+        (r#""Ada": false"#, "expected 'Int', found 'Bool'", 43, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("verum.toml"),
+            "[cog]\nname=\"tabletest\"\nversion=\"0.1.0\"\n[language]\nprofile=\"research\"\n",
+        )
+        .unwrap();
+        let later = if wrong_key {
+            "let bad = scores[19];"
+        } else {
+            ""
+        };
+        fs::write(
+            dir.path().join("src/main.vr"),
+            format!(
+                r#"
+fn main() -> Int {{
+    let scores: Map<Text, Int> = {{ {entry} }};
+    {later}
+    if scores["Ada"] == 7 && scores["Lin"] == 11 {{ 73 }} else {{ 11 }}
+}}
+"#
+            ),
+        )
+        .unwrap();
+        for args in [&["check"][..], &["run", "--interp", "."]] {
+            let log = invoke(&dir, args, false);
+            assert_eq!(
+                log.matches("error<").count(),
+                1 + usize::from(wrong_key),
+                "{log}"
+            );
+            assert!(
+                log.contains(&format!("error<E400>: Type mismatch: {expected}")),
+                "{log}"
+            );
+            assert!(log.contains(&format!("main.vr:3:{column}")), "{log}");
+            assert_eq!(log.contains("main.vr:4:"), wrong_key, "{log}");
+            assert!(!log.contains("main.vr:5:"), "{log}");
+        }
+    }
+}

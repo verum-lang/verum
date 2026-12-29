@@ -622,8 +622,7 @@ fn subscript_selects_its_protocol_application_by_key() {
     }
 }
 
-#[test]
-fn concrete_index_owns_its_key_domain_and_output_but_not_mutable_access() {
+fn indexed_map_modules() -> [(&'static str, &'static str); 2] {
     let protocols = ("core.base.protocols", r#"
         public type Index<K> is protocol { type Output; fn index(&self, k: K) -> &Self.Output; };
         public type IndexMut<K> is protocol extends Index<K> { fn index_mut(&mut self, k: K) -> &mut Self.Output; };
@@ -636,6 +635,77 @@ fn concrete_index_owns_its_key_domain_and_output_but_not_mutable_access() {
             fn index(&self, k: K) -> &V { &self.value }
         }
     "#);
+    [protocols, provider]
+}
+
+#[test]
+fn rejected_map_entry_keeps_the_declared_index_contract() {
+    use verum_types::TypeError;
+
+    for (entry, token, want, got) in [
+        ("73: 7", "73", "Text", "Int"),
+        (r#""Ada": false"#, "false", "Int", "Bool"),
+    ] {
+        // The annotated function checks its body. The unannotated nested
+        // binding synthesizes the type of its initializer block.
+        for (prefix, suffix) in [("", ""), ("let result = { ", " }; result")] {
+            let source = format!(
+                r#"mount core.collections.map.Map;
+                   fn read() -> Int {{
+                       {prefix}let scores: Map<Text, Int> = {{ {entry} }};
+                       if scores["Ada"] == 7 && scores["Lin"] == 11 {{ 73 }} else {{ 11 }}{suffix}
+                   }}"#
+            );
+            let found = inspect(&source, &indexed_map_modules(), |checker, _| {
+                let errors = checker.diagnostic_sources();
+                let [TypeError::Mismatch { expected, actual, span, .. }] = errors.as_slice() else {
+                    panic!("{source}: {errors:#?}");
+                };
+                assert_eq!((expected.as_str(), actual.as_str()), (want, got), "{source}");
+                let start = source.find(token).unwrap() as u32;
+                assert_eq!((span.start, span.end), (start, start + token.len() as u32));
+            });
+            assert_eq!(found.len(), 1, "{source}: {found:#?}");
+            assert!(found[0].contains("E400"), "{source}: {found:#?}");
+        }
+    }
+}
+
+#[test]
+fn recovered_map_binding_still_checks_the_key_and_output() {
+    for use_site in [r#"let bad = scores[19];"#, r#"let bad: Bool = scores["Ada"];"#] {
+        let mut at_use = List::new();
+        for (value, count) in [("7", 1), ("false", 2)] {
+            let source = format!(
+                r#"mount core.collections.map.Map as Scores;
+                   fn read() -> Int {{
+                       let scores: Scores<Text, Int> = {{ "Ada": {value} }};
+                       {use_site}
+                       0
+                   }}"#
+            );
+            let found = inspect(&source, &indexed_map_modules(), |checker, _| {
+                let start = source.find(use_site).unwrap() as u32;
+                let errors = checker.diagnostic_sources();
+                let mut matches = errors.iter().filter(|e| {
+                    e.span().start >= start && e.span().end <= start + use_site.len() as u32
+                });
+                let Some(verum_types::TypeError::Mismatch { expected, actual, span, .. }) = matches.next() else {
+                    panic!("{source}: no type mismatch at use: {errors:#?}");
+                };
+                assert!(matches.next().is_none(), "{source}: duplicate error at use: {errors:#?}");
+                // Changing the literal shifts the use site, but its diagnostic must stay the same.
+                at_use.push((expected.clone(), actual.clone(), span.start - start, span.end - start));
+            });
+            assert_eq!(found.len(), count, "{source}: {found:#?}");
+        }
+        assert_eq!(at_use[0], at_use[1], "{use_site}");
+    }
+}
+
+#[test]
+fn concrete_index_owns_its_key_domain_and_output_but_not_mutable_access() {
+    let [protocols, provider] = indexed_map_modules();
     for (body, accepted) in [
         ("fn read(scores: Map<Int, Int>) -> Int { scores[-1] }", true),
         ("fn read(scores: &Map<Int, Bool>) -> Bool { scores[-1] }", true),
@@ -1031,4 +1101,12 @@ fn checked_map_literal_retains_its_construction_before_a_call_conversion() {
         });
         assert!(found.is_empty(), "{source}: {found:?}");
     }
+}
+
+#[test]
+fn a_failed_initializer_does_not_produce_a_live_linear_value() {
+    let found = errors(
+        "type linear Token is { id: Int }; fn main() { let token: Token = false; }", &[]);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].contains("Token") && found[0].contains("Bool"), "{found:#?}");
 }

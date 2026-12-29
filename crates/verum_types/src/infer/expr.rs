@@ -14983,7 +14983,7 @@ impl TypeChecker {
         // independent defects reported exactly 1 (ambiguous_types.vr).
         // Statement-boundary recovery is sound for every TypeError: the
         // inference-depth guard unwinds with its RAII drop, and a failed
-        // `let` binds its pattern to fresh vars so later statements
+        // `let` recovers its bindings so later statements
         // don't cascade phantom "undefined variable" noise. The pushed
         // error-severity diagnostics still fail the typecheck.
         let mut has_diverging_stmt = false;
@@ -14997,7 +14997,8 @@ impl TypeChecker {
         let loan_ends = super::loan_ends::LoanEnds::for_block(block);
         for (index, stmt) in block.stmts.iter().enumerate() {
             let amb_mark = self.pending_ambiguity.len();
-            match self.check_stmt(stmt) {
+            let mut failed_initializer = None;
+            match self.check_stmt_with_annotation(stmt, &mut failed_initializer) {
                 Ok(diverges) => {
                     loan_ends.complete(index, self);
                     if diverges {
@@ -15011,7 +15012,7 @@ impl TypeChecker {
                     // already carries its own loud error).
                     self.pending_ambiguity.truncate(amb_mark);
                     self.push_diagnostic_for(e);
-                    self.recover_stmt_bindings(stmt);
+                    self.recover_stmt_bindings(stmt, failed_initializer);
                 }
             }
         }
@@ -15062,26 +15063,33 @@ impl TypeChecker {
             || block.expr.as_ref().is_some_and(|e| is_return(e))
     }
 
-    /// STMT-RECOVERY-1 companion: after a statement's check failed and
-    /// its diagnostic was pushed, bind whatever names the statement
-    /// WOULD have introduced to fresh inference variables, so the
-    /// remaining statements type-check against real bindings instead
-    /// of cascading phantom "undefined variable" errors (which would
-    /// bury the genuine defects the recovery exists to surface).
-    /// Fresh vars unify with anything — the failed statement already
-    /// carries its own error, so no false green can result from the
-    /// permissive binding. Binding errors here are swallowed: recovery
-    /// must never introduce a second failure path.
-    fn recover_stmt_bindings(&mut self, stmt: &Stmt) {
+    /// STMT-RECOVERY-1 companion. The initializer's own error has already
+    /// been emitted. Preserve the declared type of a simple binding so
+    /// later operations use its actual contracts (including index keys).
+    /// Other patterns and unresolved annotations still need fresh variables.
+    fn recover_stmt_bindings(&mut self, stmt: &Stmt, failed_initializer: Maybe<Heap<Type>>) {
         use verum_ast::stmt::StmtKind;
         let pattern = match &stmt.kind {
             StmtKind::Let { pattern, .. } => pattern,
             StmtKind::LetElse { pattern, .. } => pattern,
             _ => return,
         };
-        let recovery = crate::context::TypeScheme::mono(Type::Var(
-            crate::ty::TypeVar::fresh(),
-        ));
+        if let (verum_ast::PatternKind::Ident {
+            name, mutable, by_ref: false, subpattern: None,
+        }, Some(ty)) = (&pattern.kind, failed_initializer) {
+            // Shadow any outer resource, but never require consumption of a
+            // value the failed initializer did not produce.
+            self.affine_tracker.bind_with_kind(
+                name.name.as_str(), (*ty).clone(), crate::affine::ResourceKind::Copy, pattern.span,
+            );
+            self.ctx.env.insert(name.name.as_str(), crate::context::TypeScheme::mono(*ty));
+            self.ctx.env.set_binding_loan_region(&name.name, self.borrow_tracker.scope_depth());
+            if *mutable {
+                self.ctx.env.mark_mutable_place(name.name.as_str());
+            }
+            return;
+        }
+        let recovery = crate::context::TypeScheme::mono(Type::Var(crate::ty::TypeVar::fresh()));
         let _ = self.bind_pattern_scheme(pattern, recovery);
     }
 
@@ -15135,7 +15143,8 @@ impl TypeChecker {
         let loan_ends = super::loan_ends::LoanEnds::for_block(block);
         for (index, stmt) in block.stmts.iter().enumerate() {
             let amb_mark = self.pending_ambiguity.len();
-            match self.check_stmt(stmt) {
+            let mut failed_initializer = None;
+            match self.check_stmt_with_annotation(stmt, &mut failed_initializer) {
                 Ok(diverges) => {
                     loan_ends.complete(index, self);
                     if diverges {
@@ -15150,7 +15159,7 @@ impl TypeChecker {
                     // aborted nested check inside this statement.
                     self.pending_ambiguity.truncate(amb_mark);
                     self.push_diagnostic_for(e);
-                    self.recover_stmt_bindings(stmt);
+                    self.recover_stmt_bindings(stmt, failed_initializer);
                 }
             }
         }
