@@ -466,6 +466,38 @@ impl Locals {
         self.detach.cancel();
     }
 
+    // Wire checks describe the register holding the reference, not
+    // the physical slot read through it. Admit only immutable direct
+    // register references into the same sealed entry, even if ordinary
+    // CBGR diagnostics are disabled. Never replace the actual check.
+    #[inline]
+    pub(in crate::interpreter) fn observe_detach_address(state: &mut InterpreterState, v: Value) {
+        let Some(g) = state.transient.local_lists.detach.entry.as_ref() else {
+            return;
+        };
+        if state.call_stack.depth() != 1 {
+            return;
+        }
+        let slot = v.cbgr_regref_abs();
+        // The compressed sentinel can also be a live slot generation.
+        // Never grant an exemption: compare the full current generation.
+        let generation = v.cbgr_regref_generation();
+        if g.phase != Phase::Caller
+            || g.pending != Pending::None
+            || !eligible(state, g.caller)
+            || !v.is_cbgr_regref()
+            || v.cbgr_regref_is_mut()
+            || !state.call_stack.current().is_some_and(|f| {
+                f.function == g.caller && f.reg_base == 0 && slot < u32::from(f.reg_count)
+            })
+            || slot as usize >= state.registers.top()
+            || g.slots.contains(Reg(slot as u16))
+            || state.registers.get_generation(slot) != generation
+        {
+            state.transient.local_lists.detach.entry = None;
+        }
+    }
+
     // Preserve the original register and range until the actual dispatch
     // branch discharges them. In particular a forwarded receiver or an
     // intercepted call with a rewritten argument list is not evidence.
@@ -502,6 +534,7 @@ impl Locals {
         };
         if state.call_stack.depth() != 1
             || g.phase != Phase::Caller
+            || !eligible(state, g.caller)
             || expected != args
             || args.count != arity
         {
@@ -510,10 +543,15 @@ impl Locals {
         let raw = state.get_reg(receiver);
         if raw.is_cbgr_regref() {
             let abs = raw.cbgr_regref_abs();
-            if abs as usize >= state.registers.top()
+            if !state.call_stack.current().is_some_and(|f| {
+                f.function == g.caller && f.reg_base == 0 && abs < u32::from(f.reg_count)
+            }) || abs as usize >= state.registers.top()
                 || g.slots.contains(Reg(abs as u16))
                 || state.registers.get_generation(abs) != raw.cbgr_regref_generation()
-                || state.registers.get_absolute(abs).to_bits() != actual.to_bits()
+                // A declared method receives the original register reference.
+                // A primitive may already have loaded the very same slot.
+                || (raw.to_bits() != actual.to_bits()
+                    && state.registers.get_absolute(abs).to_bits() != actual.to_bits())
             {
                 return;
             }
@@ -521,6 +559,14 @@ impl Locals {
             return;
         }
         if let Some(g) = &mut state.transient.local_lists.detach.entry {
+            if arity == 0
+                && let Some(resume) = g.slots.witnessed_unary
+                && state.call_stack.current().is_some_and(|f| {
+                    f.function == g.caller && f.reg_base == g.base && f.pc == u32::from(resume)
+                })
+            {
+                g.slots.witnessed_unary = None;
+            }
             g.pending = Pending::None;
         }
     }
@@ -612,23 +658,34 @@ impl Locals {
                 return;
             }
             if entry.slots.contains(src) {
-                if state.transient.local_lists.detach.grant.is_none() {
+                if entry.slots.witnessed_unary.is_none()
+                    && state.transient.local_lists.detach.grant.is_none()
+                {
                     state.transient.local_lists.detach.grant = Some(*entry);
                 }
             } else if value.is_regular_ptr()
                 && value.as_ptr::<u8>().addr() != entry.owner.address
                 && value.as_ptr::<u8>().addr() != entry.buffer.address
                 && eligible(state, *function)
-                && matches!(plan.list_element(&state.module), Ok(Some(_)))
-                && state
-                    .transient
-                    .local_lists
-                    .detach
-                    .cleanup(&state.module, *function)
-                    .is_some()
+                && state.module.get_function(*function).is_some_and(|f| {
+                    f.id == *function
+                        && f.params.len() == 1
+                        && f.register_count > 0
+                        && f.bytecode_length > 0
+                        && !f.requires_intrinsic_implementation()
+                        && f.closure_capture_count.is_none()
+                        && !f.is_generator
+                        && f.contexts.is_empty()
+                })
+                && slot_generation(state, entry.base, entry.output) == Some(entry.generation)
+                && entry.header(state, state.get_reg(entry.output), entry.count).is_some()
             {
-                // Exactly one separate, proven cleanup may cross the
-                // boundary. It cannot borrow the private owner's slot.
+                // Like a disjoint direct call, typed glue gets exactly one
+                // operand, the checked sibling. The closed caller cannot have
+                // exported any of the protected slots. Suspend its reservation
+                // only for this call. No destructor acquires cleanup authority
+                // here: the owner's own glue must still pass prove_cleanup,
+                // recheck both allocations and detach its backing on return.
                 entry.phase = Phase::Sibling;
                 state.transient.local_lists.detach.entry = Some(entry);
             }

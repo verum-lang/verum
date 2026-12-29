@@ -72,6 +72,16 @@ enum Prologue {
 #[derive(Clone, Copy, Debug)]
 enum Entry {
     Private,
+    ReadReference,
+    ReadOpaque,
+    IndirectOwner,
+    LateIndirect,
+    WitnessedUnary,
+    HiddenUnary,
+    SkippedUnary,
+    DisjointRecord,
+    RecordCaught,
+    RecordFault,
     NestedDrop,
     NestedBorrow,
     NestedCaught,
@@ -80,6 +90,14 @@ enum Entry {
     ColdExport,
     SkippedWitness,
     HiddenArgument,
+}
+
+const SIBLING_RECORD: TypeId = TypeId(7002);
+
+impl Entry {
+    fn has_record(self) -> bool {
+        matches!(self, Self::DisjointRecord | Self::RecordCaught | Self::RecordFault)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -198,11 +216,55 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
                 },
             );
         }
+        if matches!(case, Entry::ReadReference | Entry::IndirectOwner) {
+            if matches!(case, Entry::IndirectOwner) {
+                // Keep the illegal address on a cold path.
+                ops.push(I::Jmp { offset: 4 });
+            }
+            ops.extend([
+                I::Ref {
+                    dst: Reg(7),
+                    src: if matches!(case, Entry::IndirectOwner) {
+                        binding
+                    } else {
+                        Reg(5)
+                    },
+                },
+                I::ChkRef { ref_reg: Reg(7) },
+                I::Deref { dst: Reg(6), ref_reg: Reg(7) },
+            ]);
+        }
+        if matches!(case, Entry::ReadOpaque) {
+            // The interpreter can dereference an immediate as an identity.
+            // This establishes no register address for the ownership proof.
+            ops.push(I::Deref { dst: Reg(6), ref_reg: Reg(5) });
+        }
+        ops.push(I::TextExtended {
+            sub_op: TextSubOpcode::IntToText as u8,
+            operands: vec![6, 5],
+        });
+        if matches!(case, Entry::WitnessedUnary | Entry::HiddenUnary | Entry::SkippedUnary) {
+            if matches!(case, Entry::SkippedUnary) {
+                // A later successful unary call cannot pay the debt of
+                // a distinct, bypassed site on the same receiver.
+                ops.push(I::Jmp { offset: 3 });
+            }
+            ops.extend([
+                I::SetCallWitness {
+                    type_args: vec![TypeRef::Concrete(TypeId::INT)],
+                },
+                I::CallM {
+                    dst: Reg(7),
+                    receiver: Reg(6),
+                    method_id: m.intern_string("trim").0,
+                    args: RegRange::new(
+                        if matches!(case, Entry::HiddenUnary) { binding } else { Reg(0) },
+                        0,
+                    ),
+                },
+            ]);
+        }
         ops.extend([
-            I::TextExtended {
-                sub_op: TextSubOpcode::IntToText as u8,
-                operands: vec![6, 5],
-            },
             I::CallM {
                 dst: Reg(7),
                 receiver: Reg(6),
@@ -276,6 +338,31 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
                 type_ref: owner.clone(),
             },
         ]);
+        if case.has_record() {
+            // r7 addressed the sibling list in r6. Use a distinct slot for
+            // the record and never expose the returned list to its Drop.
+            ops.push(I::New {
+                dst: Reg(8),
+                type_id: SIBLING_RECORD.0,
+                field_count: 0,
+            });
+            if matches!(case, Entry::RecordCaught) {
+                ops.push(I::TryBegin { handler_offset: 4 });
+            }
+            ops.push(I::DropTyped {
+                src: Reg(8),
+                type_ref: TypeRef::Concrete(SIBLING_RECORD),
+            });
+            if matches!(case, Entry::RecordCaught) {
+                ops.extend([
+                    I::TryEnd,
+                    I::Jmp { offset: 2 },
+                    // Returning this exact payload proves we took the handler
+                    // before reaching the original owner's normal Drop.
+                    I::GetException { dst: Reg(5) },
+                ]);
+            }
+        }
     }
     if let Mode::Wide(case) = mode {
         caller.register_count = 160;
@@ -432,6 +519,9 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
         src: binding,
         type_ref: owner.clone(),
     });
+    if matches!(mode, Mode::Entry(Entry::LateIndirect)) {
+        ops.push(I::Deref { dst: Reg(6), ref_reg: Reg(5) });
+    }
     if let Mode::Wide(
         case @ (Wide::ReadAfterDrop | Wide::ImplicitAfterDrop | Wide::UnreachableRead),
     ) = mode
@@ -708,8 +798,38 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
         helper_ops.push(I::Ret { value: Reg(2) });
         append(&mut m, helper, &helper_ops);
     }
+    if let Mode::Entry(case) = mode
+        && case.has_record()
+    {
+        let name = m.intern_string("Sibling");
+        m.types.push(TypeDescriptor {
+            name,
+            id: SIBLING_RECORD,
+            kind: TypeKind::Record,
+            drop_fn: Some(m.functions.len() as u32),
+            ..Default::default()
+        });
+        let mut drop = FunctionDescriptor::new(m.intern_string("release_sibling"));
+        let receiver = TypeRef::Reference {
+            inner: Box::new(TypeRef::Concrete(SIBLING_RECORD)),
+            mutability: Mutability::Mutable,
+            tier: CbgrTier::Tier0,
+        };
+        drop.params.push(ParamDescriptor {
+            name: m.intern_string("self"),
+            type_ref: receiver.clone(),
+            ..Default::default()
+        });
+        drop.semantic_params = Some(vec![Some(receiver)].into());
+        let body = if matches!(case, Entry::DisjointRecord) {
+            [I::LoadUnit { dst: Reg(1) }, I::Ret { value: Reg(1) }]
+        } else {
+            [I::LoadI { dst: Reg(1), value: 73 }, I::Throw { error: Reg(1) }]
+        };
+        append(&mut m, drop, &body);
+    }
     m.header.function_table_count = m.functions.len() as u32;
-    m.header.type_table_count = 1;
+    m.header.type_table_count = m.types.len() as u32;
     let mut vm = if verified {
         InterpreterImage::decode(&serialize_module(&m).unwrap())
             .unwrap()
@@ -726,6 +846,13 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
 fn closed_entry_retains_only_sealed_operands_across_sibling_cleanup() {
     for case in [
         Entry::Private,
+        Entry::ReadReference,
+        Entry::ReadOpaque,
+        Entry::IndirectOwner,
+        Entry::LateIndirect,
+        Entry::WitnessedUnary,
+        Entry::HiddenUnary,
+        Entry::SkippedUnary,
         Entry::NestedDrop,
         Entry::NestedBorrow,
         Entry::NestedCaught,
@@ -747,13 +874,83 @@ fn closed_entry_retains_only_sealed_operands_across_sibling_cleanup() {
             )
         });
         let [(steps, allocs, frees), actual] = observations;
-        let extra = if matches!(case, Entry::Private | Entry::NestedDrop) {
-            1
-        } else {
-            0
-        };
+        let extra = u64::from(matches!(
+            case,
+            Entry::Private | Entry::NestedDrop | Entry::ReadReference | Entry::WitnessedUnary
+        ));
         assert_eq!(actual, (steps, allocs, frees + extra), "{case:?}");
     }
+}
+
+#[test]
+fn disjoint_record_drop_restores_only_a_normal_return_on_each_entry() {
+    let run = |vm: &mut Interpreter, expected| {
+        let before = vm.state.heap.stats().clone();
+        let start = vm.state.global_instruction_count;
+        let result = vm.execute_function(FunctionId(0)).unwrap();
+        assert_eq!(result.try_as_i64(), Some(expected));
+        assert_eq!(vm.state.call_stack.depth(), 0);
+        let after = vm.state.heap.stats();
+        (
+            vm.state.global_instruction_count - start,
+            after.total_allocs - before.total_allocs,
+            after.total_frees - before.total_frees,
+        )
+    };
+    for verified in [false, true] {
+        let mut baseline = fixture(Mode::Entry(Entry::Private), false);
+        let mut normal = fixture(Mode::Entry(Entry::DisjointRecord), verified);
+        let mut caught = fixture(Mode::Entry(Entry::RecordCaught), verified);
+        for attempt in 0..3 {
+            let (steps, allocs, frees) = run(&mut baseline, 42);
+            // New, DropTyped and two instructions in the record's own Drop.
+            // Only the verified normal return also retires the first backing.
+            assert_eq!(
+                run(&mut normal, 42),
+                (steps + 4, allocs + 1, frees + 1 + u64::from(verified)),
+                "normal verified={verified} attempt={attempt}"
+            );
+            // TryBegin and GetException are the two additional executed
+            // instructions. Catching the payload cannot restore a grant.
+            assert_eq!(
+                run(&mut caught, 73),
+                (steps + 6, allocs + 1, frees + 1),
+                "caught verified={verified} attempt={attempt}"
+            );
+        }
+    }
+}
+
+#[test]
+fn escaping_record_drop_consumes_only_the_sibling_and_preserves_the_live_list() {
+    use verum_vbc::interpreter::{InterpreterError, OBJECT_HEADER_SIZE};
+
+    let [ordinary, checked] = [false, true].map(|verified| {
+        let mut vm = fixture(Mode::Entry(Entry::RecordFault), verified);
+        let before = vm.state.heap.stats().clone();
+        let error = vm.execute_function(FunctionId(0)).unwrap_err();
+        assert!(
+            matches!(&error, InterpreterError::Panic { message } if message == "unhandled exception: 73"),
+            "{error:?}"
+        );
+        assert_eq!(vm.state.call_stack.depth(), 1);
+        assert_eq!(vm.state.call_stack.current().unwrap().function, FunctionId(0));
+        assert!(vm.state.get_reg(Reg(8)).is_unit());
+        let owner = vm.state.get_reg(Reg(3));
+        assert_eq!(owner.to_bits(), vm.state.get_reg(Reg(1)).to_bits());
+        let object = |value: verum_vbc::Value| {
+            vm.state.heap.get_object(value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE)).unwrap()
+        };
+        let word = |bytes: &[u8]| verum_vbc::Value::from_bits(u64::from_ne_bytes(bytes.try_into().unwrap()));
+        let buffer = word(&object(owner).data_slice()[16..24]);
+        assert_eq!(word(&object(buffer).data_slice()[..8]).try_as_i64(), Some(42));
+        let after = vm.state.heap.stats();
+        // The earlier sibling List header and the failed record were
+        // released. Its exception escaped before the returned List's Drop.
+        assert_eq!(after.total_frees - before.total_frees, 2);
+        (vm.state.global_instruction_count, after.total_allocs - before.total_allocs)
+    });
+    assert_eq!(checked, ordinary);
 }
 
 #[test]

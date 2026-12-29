@@ -626,6 +626,7 @@ pub(in super::super) fn handle_deref(
     let dst = read_reg(state)?;
     let src = read_reg(state)?;
     let ref_val = state.get_reg(src);
+    super::memory_collections::Locals::observe_detach_address(state, ref_val);
     load_referent_into(state, dst, ref_val, true)
 }
 
@@ -1323,7 +1324,7 @@ pub(in super::super) fn handle_chk_ref(
 ) -> InterpreterResult<DispatchResult> {
     let ref_reg = read_reg(state)?;
     let ref_val = state.get_reg(ref_reg);
-
+    super::memory_collections::Locals::observe_detach_address(state, ref_val);
     validate_reference(state, ref_val)?;
     if state.config.count_instructions {
         state.stats.cbgr_stats.cbgr_checks += 1;

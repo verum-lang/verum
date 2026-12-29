@@ -119,6 +119,16 @@ impl Step {
                 inputs(&[src]);
                 Some(dst)
             }
+            // These are the *explicit* registers. Only the detached proof
+            // also checks the actual referent at dispatch, before use.
+            I::ChkRef { ref_reg } if vocabulary == Vocabulary::Detached => {
+                inputs(&[ref_reg]);
+                None
+            }
+            I::Deref { dst, ref_reg } if vocabulary == Vocabulary::Detached => {
+                inputs(&[ref_reg]);
+                Some(dst)
+            }
             I::TextExtended {
                 sub_op,
                 ref operands,

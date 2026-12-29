@@ -19,6 +19,10 @@ pub(in crate::interpreter) struct DetachedSlots {
     // A preceding call or a witnessed consumer also needs the history
     // of the original, unexposed entry frame.
     pub requires_entry: bool,
+    // An empty formal range alone says nothing about implicit arguments.
+    // The value is a wire resume PC, never an instruction index. A copy
+    // in the current grant is cleared only by an actual selected handler.
+    pub witnessed_unary: Maybe<u16>,
 }
 
 impl DetachedSlots {
@@ -128,6 +132,7 @@ impl DetachedSlots {
         });
         let mut staged = List::from(vec![false; body.steps.len()]);
         let mut requires_entry = false;
+        let mut witnessed_unary = None;
         let owner = |r| slots.contains(r);
         if (0..f.params.len()).any(|i| owner(Reg(i as u16))) {
             return None;
@@ -189,14 +194,30 @@ impl DetachedSlots {
             // or an explicit numeric operation. CallG has no such guard:
             // prove a non-interceptible body with the exact argument
             // count. As for Call, check the whole range and destination.
+            if matches!(op, I::ChkRef { .. } | I::Deref { .. }) {
+                // Explicit operands still pass the alias checks below.
+                // The address is checked independently in the live entry.
+                requires_entry = true;
+            }
             if let I::SetCallWitness { ref type_args } = op {
                 let next = body.steps.get(index + 1)?;
                 if type_args.is_empty()
                     || !type_args.iter().all(crate::mono::is_concrete_type)
                     || !next.plain_method
-                    || next.args?.count == 0
                 {
                     return None;
+                }
+                let args = next.args?;
+                if args.count == 0 {
+                    // Refuse even a hidden first argument overlapping the
+                    // owner. Require positive dispatch evidence at this
+                    // particular site, not just another call of equal arity.
+                    if owner(args.start) || usize::from(args.start.0) >= width
+                        || witnessed_unary.is_some()
+                    {
+                        return None;
+                    }
+                    witnessed_unary = Some(u16::try_from(body.steps.get(index + 2)?.pc).ok()?);
                 }
                 // This is type evidence only. The actual selected handler
                 // must still establish the precise runtime operands.
@@ -244,6 +265,13 @@ impl DetachedSlots {
         // a backedge. The unwind copy of the same typed cleanup sees a
         // cleared slot. Include all handlers even on unobserved paths.
         body.walk_from(drops, true, None, |step| {
+            // No reference dispatch guard survives retirement either.
+            let mut pc = step.pc;
+            if matches!(decode_instruction(body.wire, &mut pc).ok()?,
+                I::ChkRef { .. } | I::Deref { .. })
+            {
+                return None;
+            }
             // No grant survives the owning drop. A later unresolved call
             // could inspect implicit operands before any guard can stop it.
             if step.args.is_some() && step.exact_call.is_none() {
@@ -259,6 +287,7 @@ impl DetachedSlots {
             }
             Some(true)
         })?;
+        slots.witnessed_unary = witnessed_unary;
         slots.requires_entry = requires_entry;
         Some(slots)
     }
