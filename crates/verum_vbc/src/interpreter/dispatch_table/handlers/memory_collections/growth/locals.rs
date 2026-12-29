@@ -14,12 +14,19 @@ mod byte_views;
 mod detach;
 mod records;
 mod returns;
-mod terminal;
 mod temporary_text;
+mod terminal;
 mod transfer;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Site(FunctionId, Reg, u32);
+
+// Single-use evidence for the immediate NewList store. The previous
+// receiver loan was fully checked, destroyed and its slot invalidated.
+pub(in crate::interpreter) struct RetiredLoan {
+    slot: Reg,
+    generation: (u32, u16),
+}
 
 struct Local {
     producer: Growth,
@@ -103,6 +110,7 @@ impl Locals {
         self.closed = None;
         self.detach.cancel();
         self.append.clear();
+        self.append.entry = None;
         self.views.interrupt();
         self.text.cancel();
         self.records.interrupt();
@@ -294,10 +302,21 @@ impl Locals {
                 || self.returned.departing(depth))
     }
 
-    pub(in crate::interpreter) fn overwriting(state: &mut InterpreterState, dst: Reg) {
-        if state.call_stack.depth() == 1 && state.transient.local_lists.text.departing(1) {
-            Self::replacing_text(state, dst);
-        }
+    pub(in crate::interpreter) fn overwriting(
+        state: &mut InterpreterState,
+        dst: Reg,
+    ) -> Maybe<RetiredLoan> {
+        let retired = if state.call_stack.depth() == 1
+            && state.transient.local_lists.text.departing(1)
+            && Self::replacing_text(state, dst).is_some()
+        {
+            slot_generation(state, 0, dst).map(|generation| RetiredLoan {
+                slot: dst,
+                generation,
+            })
+        } else {
+            None
+        };
         let locals = &state.transient.local_lists;
         if locals.borrow_depth == state.call_stack.depth()
             && locals
@@ -307,6 +326,7 @@ impl Locals {
         {
             Self::finish_borrow(state, Value::unit());
         }
+        retired
     }
 
     pub(in crate::interpreter) fn after_cleanup(state: &mut InterpreterState) {

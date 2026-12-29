@@ -147,6 +147,54 @@ impl Deferred {
         }
     }
 
+    /// An unwind revokes normal-path permissions. A witnessed projection
+    /// whose full proof covered every handler may retain its *obligation*
+    /// in the surviving frame. Nothing is freed here. After GetException,
+    /// replacement or return must still validate the exact live owner.
+    #[cold]
+    pub(in crate::interpreter) fn resume_caught(mut self, state: &mut InterpreterState) {
+        use crate::interpreter::state::PendingException;
+        if self.entries.is_empty()
+            || self.awaiting_method
+            || self.depth != state.call_stack.depth()
+            || state.task_may_suspend
+            || state.turn_yielded
+            || state.transient.module.as_ptr() != std::sync::Arc::as_ptr(&state.module)
+        {
+            return;
+        }
+        let Some(frame) = state.call_stack.current() else {
+            return;
+        };
+        let Some(caller) = state.module.get_function(frame.function) else {
+            return;
+        };
+        if !super::consumer::handler_root(&state.module, caller, state.pc() as usize) {
+            return;
+        }
+        self.entries.retain(|entry| {
+            let (t, _) = entry.pending;
+            entry.depth == self.depth
+                && t.caller == frame.function
+                && t.base == frame.reg_base
+                && t.methods.witnessed
+                && t.methods.deferred
+                && t.arity == 1
+                && t.absent_handler.is_none()
+                && t.methods.skip_edge.is_none()
+                && match &state.current_exception {
+                    Some(PendingException::Thrown(v)) => {
+                        v.to_bits() != t.bits && !v.is_cbgr_regref()
+                    }
+                    Some(PendingException::RuntimePanic(_)) => true,
+                    None => false,
+                }
+        });
+        if !self.entries.is_empty() {
+            state.transient.local_lists.deferred = self;
+        }
+    }
+
     fn checked(state: &InterpreterState, t: Ticket) -> Maybe<(u32, u16)> {
         let frame = state.call_stack.current()?;
         if !(eligible(state) || t.methods.witnessed && Self::glue_owner(state, 0))

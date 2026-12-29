@@ -538,15 +538,23 @@ impl ProjectionEdge {
         reads: Maybe<(&mut RepeatedReads, &mut TurnValues)>,
     ) {
         let count = state.global_instruction_count;
-        if count & POLL_MASK == POLL_MASK
-            || (state.config.max_instructions != 0 && count >= state.config.max_instructions)
+        let Some(after) = count.checked_add(1) else {
+            return;
+        };
+        // A private loan polls before the producer store and again before
+        // publishing its indexed reads. The Mov in between can itself be
+        // the poll instruction. Keep the physical return in its old window.
+        if (state.config.max_instructions != 0 && after > state.config.max_instructions)
+            || (count & POLL_MASK == POLL_MASK
+                && (reads.is_none()
+                    || !super::may_publish(&state.config, state.dispatch_deadline, count, after)))
         {
             return;
         }
         let base = state.reg_base();
         state.registers.set(base, self.dst, value);
         state.set_pc(self.next);
-        state.global_instruction_count = count + 1;
+        state.global_instruction_count = after;
         if let Some(slot) = self.reads
             && state.config.typed_copy_limits.max_work != 0
         {

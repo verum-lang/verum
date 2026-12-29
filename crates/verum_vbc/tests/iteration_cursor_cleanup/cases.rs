@@ -42,9 +42,22 @@ fn named_place() -> Int {
     for i in original { total += i; }
     total + held.end
 }
-fn opaque_call() -> Int {
+fn factory_loop() -> Int {
     let mut total = 0;
     for i in range(1, 4) { total += i; }
+    total
+}
+fn factory_return() -> Int {
+    for i in range(3, 5) { return i; }
+    0
+}
+fn factory_throw() -> Int {
+    try { for i in range(1, 3) { throw 41; } 0 } recover |code| { code }
+}
+fn indirect() -> Range<Int> { range(1, 4) }
+fn opaque_call() -> Int {
+    let mut total = 0;
+    for i in indirect() { total += i; }
     total
 }
 "#;
@@ -145,6 +158,9 @@ fn a_consuming_call_leaves_no_copy_of_the_retired_cursor_in_the_frame() {
             ("cursor_cleanup.all_items", 7),
             ("cursor_cleanup.first_break", 5),
             ("cursor_cleanup.recovered_throw", 41),
+            ("cursor_cleanup.factory_loop", 6),
+            ("cursor_cleanup.factory_return", 3),
+            ("cursor_cleanup.factory_throw", 41),
         ] {
             let entry = module.find_function_by_name(name).unwrap();
             let descriptor = module.get_function(entry).unwrap();
@@ -272,6 +288,9 @@ fn normal_early_and_exceptional_exits_use_the_same_binding_and_type() {
             ("cursor_cleanup.first_break", &[2][..]),
             ("cursor_cleanup.nested_return", &[3, 3][..]),
             ("cursor_cleanup.recovered_throw", &[2][..]),
+            ("cursor_cleanup.factory_loop", &[2][..]),
+            ("cursor_cleanup.factory_return", &[3][..]),
+            ("cursor_cleanup.factory_throw", &[2][..]),
         ] {
             check_edges(&module, name, count, true);
         }
@@ -307,6 +326,8 @@ fn repeated_exits_leave_no_record_shell_even_if_step_results_are_retained() {
             ("cursor_cleanup.first_break", 5, 1),
             ("cursor_cleanup.nested_return", 37, 1),
             ("cursor_cleanup.recovered_throw", 41, 1),
+            ("cursor_cleanup.factory_return", 3, 1),
+            ("cursor_cleanup.factory_throw", 41, 1),
         ] {
             let entry = vm.state.module.find_function_by_name(name).unwrap();
             let bytes = vm.state.heap.allocated();

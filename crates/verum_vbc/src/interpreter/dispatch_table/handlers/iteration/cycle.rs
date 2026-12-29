@@ -57,8 +57,8 @@ impl Backedge {
     ) -> InterpreterResult<bool> {
         let cost = u64::from(self.cost);
         let width = cost.max(2 + super::EXTRA);
-        let left = remaining(state) + 1;
-        if left < width
+        let turns = private_turns(state, width, remaining(state), true);
+        if turns == 0
             || !super::eligible(state, self.caller)
             || env_flags::dispatch_trace_mask() != 0
             || env_flags::is_set(Flag::TrapSelfref)
@@ -72,28 +72,36 @@ impl Backedge {
             header: self.header,
             call: call.clone(),
         };
-        // A warmed private loop need not rebuild the whole call frame at
-        // every clock tick. Keep the first return within this poll interval.
-        // Only the uninterrupted, already admitted scalar path can continue
-        // further, with a fresh deadline check before each crossing store.
-        // A mutable cancellation flag always requires the dispatcher's poll.
-        let turns = if state.config.cancel_flag.is_none()
-            && (state.config.timeout_ms == 0 || state.dispatch_deadline.is_some())
-        {
-            const MAX_TURNS: u64 = 64;
-            let limit = match state.config.max_instructions {
-                0 => u64::MAX,
-                limit => limit,
-            };
-            let budget = limit
-                .saturating_sub(state.global_instruction_count)
-                .saturating_add(1);
-            MAX_TURNS.min(budget / width)
-        } else {
-            left / width
-        };
         Ok(batch::run(state, &edge, slot, turns, cost, true)?.is_some())
     }
+}
+
+/// The first complete return must fit in the current poll window.
+/// A quota schedules work, never permission to skip a poll. Only the
+/// uninterrupted loan can attempt further turns. Its store and scalar
+/// publication paths check each crossing independently via may_publish.
+#[inline]
+fn private_turns(state: &InterpreterState, width: u64, left: u64, bind_paid: bool) -> u64 {
+    const MAX_TURNS: u64 = 64;
+    let paid = u64::from(bind_paid);
+    let window = left + paid;
+    if window < width {
+        return 0;
+    }
+    // Even a clear cancellation flag can change while the loan is active.
+    if state.config.cancel_flag.is_some()
+        || (state.config.timeout_ms != 0 && state.dispatch_deadline.is_none())
+    {
+        return window / width;
+    }
+    let limit = match state.config.max_instructions {
+        0 => u64::MAX,
+        limit => limit,
+    };
+    let budget = limit
+        .saturating_sub(state.global_instruction_count)
+        .saturating_add(paid);
+    MAX_TURNS.min(budget / width)
 }
 
 #[inline]
@@ -182,16 +190,18 @@ fn run_cycle(
     let cost = now - before + 2;
     let mut left = remaining(state);
     let width = cost.max(2 + super::EXTRA);
-    if left < width {
+    let turns = private_turns(state, width, left, false);
+    if turns == 0 {
         return Ok(Some(step));
     }
     let Some(edge) = Edge::link(state, id, resume) else {
         return Ok(Some(step));
     };
-    if let Some((site, opcode)) = batch::run(state, &edge, slot, left / width, cost, false)? {
+    if let Some((site, opcode)) = batch::run(state, &edge, slot, turns, cost, false)? {
         return Ok(Some((site, opcode, Ok(DispatchResult::Continue))));
     }
 
+    // Physical fallback always stays within the original poll window.
     // Only the selected producer and its successfully folded consumer can
     // return to this edge. No dispatch, callback, image swap or selection of
     // a different producer can occur between iterations. A changed path

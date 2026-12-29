@@ -10,11 +10,14 @@ use crate::{
     interpreter::transient::{AppendPlan, ProofSlots},
 };
 
+mod entry;
+
 #[derive(Default)]
 pub(super) struct Builders {
     cache: ProofSlots<(FunctionId, Reg, u32), AppendPlan, 64>,
     pub depth: usize,
     active: Maybe<Builder>,
+    pub(super) entry: Maybe<verum_common::Heap<entry::Entry>>,
     awaiting: bool,
 }
 
@@ -73,6 +76,13 @@ impl Builders {
     // borrow, only the actual push on this header can complete the call.
     #[inline]
     pub(super) fn begin_method(&mut self, depth: usize, plain: bool) {
+        if depth == 1
+            && let Some(e) = &mut self.entry
+        {
+            if !e.begin_method() {
+                self.entry = None;
+            }
+        }
         if self.depth == depth {
             if self.awaiting || (!plain && self.active.as_ref().is_none_or(|b| b.pending.is_none()))
             {
@@ -92,6 +102,9 @@ impl Builders {
 
     #[inline]
     pub(super) fn end_method(&mut self) {
+        if self.entry.as_ref().is_some_and(|e| e.awaiting) {
+            self.entry = None;
+        }
         if self.awaiting {
             self.clear();
         }
@@ -112,13 +125,17 @@ impl Locals {
         capacity: usize,
         owner: &Object,
         backing: &Object,
+        retired: Maybe<super::RetiredLoan>,
     ) -> Maybe<()> {
         let frame = state.call_stack.current()?;
         let function = frame.function;
         let f = state.module.get_function(function)?;
         let regs = &state.registers;
+        let entry = state.call_stack.depth() == 1
+            && frame.reg_base == 0
+            && state.transient.local_lists.text_origin() == Some(function);
         if state.transient.local_lists.append.depth != 0
-            || frame.pc > 16
+            || frame.pc > 16 && !entry
             || f.is_generator
             || f.closure_capture_count.is_some()
             || !f.contexts.is_empty()
@@ -136,10 +153,34 @@ impl Locals {
         let key = (function, root, frame.pc);
         let cache = &mut state.transient.local_lists.append.cache;
         let site = cache.slot(function.0, key, || {
-            AppendPlan::prove(&state.module, f, root, key.2)
+            AppendPlan::prove(&state.module, f, root, key.2).or_else(|| {
+                if !entry {
+                    return None;
+                }
+                AppendPlan::local(&state.module, f, root, key.2)
+            })
         })?;
-        let binding = cache.selected(site)?.1.binding;
-        if frame.receiver_may_be_borrowed(root)
+        let plan = cache.selected(site)?.1;
+        let binding = plan.binding;
+        let protected = plan.protected;
+        let root_slot = slot_generation(state, frame.reg_base, root)?;
+        let mut receivers = protected;
+        if protected != 0 {
+            // Only a completed loan on the very slot being replaced
+            // accounts for its old implicit receiver bit. The plan forbids
+            // any subsequent use of the constructor slot through growth.
+            // Keep checking all explicit references, including this slot.
+            if retired.is_some_and(|old| old.slot == root && old.generation == root_slot) {
+                receivers &= !(1u64 << root.0);
+            }
+            if !entry
+                || state.pending_call_witness.is_some()
+                || state.pending_deref_receiver.is_some()
+                || !entry::private_slots(state, protected, receivers)
+            {
+                return None;
+            }
+        } else if frame.receiver_may_be_borrowed(root)
             || frame.receiver_may_be_borrowed(binding)
             || (0..regs.top() as u32).any(|i| {
                 let v = regs.get_absolute(i);
@@ -152,7 +193,7 @@ impl Locals {
             site,
             base: frame.reg_base,
             binding,
-            root_slot: slot_generation(state, frame.reg_base, root)?,
+            root_slot,
             binding_slot: slot_generation(state, frame.reg_base, binding)?,
             owner: Allocation::issued(owner),
             buffer: Allocation::issued(backing),
@@ -161,6 +202,12 @@ impl Locals {
             pending: None,
         };
         let ledger = &mut state.transient.local_lists.append;
+        if protected != 0 {
+            ledger.entry = Some(verum_common::Heap::new(entry::Entry::new(
+                ticket, function, protected, receivers,
+            )));
+            return Some(());
+        }
         ledger.depth = state.call_stack.depth();
         ledger.active = Some(ticket);
         Some(())
@@ -171,6 +218,28 @@ impl Locals {
     #[inline]
     pub(in crate::interpreter) fn borrowing_builder(state: &mut InterpreterState, src: Reg) {
         let ledger = &mut state.transient.local_lists.append;
+        if state.call_stack.depth() == 1
+            && let Some(e) = &mut ledger.entry
+            && e.ticket.binding == src
+        {
+            let pc = state.call_stack.current().map(|f| f.pc);
+            let next = ledger.cache.selected(e.ticket.site).and_then(|(_, p)| {
+                p.sites
+                    .iter()
+                    .find(|&&(from, _)| Some(from) == pc)
+                    .map(|&(_, to)| to)
+            });
+            if e.ticket.pending.is_some()
+                || next.is_none()
+                || e.awaiting
+                || state.cbgr_deref_source.is_some_and(|(r, _)| r == src.0)
+            {
+                ledger.entry = None;
+            } else {
+                e.ticket.pending = next;
+            }
+            return;
+        }
         if ledger.depth == 0 || state.call_stack.depth() != ledger.depth {
             return;
         }
@@ -206,6 +275,9 @@ impl Locals {
         capacity: usize,
         next: Maybe<(&Object, usize)>,
     ) {
+        if state.call_stack.depth() == 1 && state.transient.local_lists.append.entry.is_some() {
+            Self::entry_appended(state, owner, old, count, capacity, next);
+        }
         let ledger = &mut state.transient.local_lists.append;
         if ledger.depth == 0 || state.call_stack.depth() != ledger.depth {
             return;
@@ -230,22 +302,26 @@ impl Locals {
         ledger.awaiting = false;
         b.count += 1;
         if let Some((new, cap)) = next
-            && Self::replaced_buffer(state, owner, old, new, cap).is_none()
+            && let Some(mut ticket) = ledger.active.take()
         {
-            state.transient.local_lists.append.clear();
+            if Self::replaced_buffer(state, &mut ticket, owner, old, new, cap).is_some() {
+                state.transient.local_lists.append.active = Some(ticket);
+            } else {
+                state.transient.local_lists.append.clear();
+            }
         }
     }
 
     #[inline(never)]
     fn replaced_buffer(
         state: &mut InterpreterState,
+        b: &mut Builder,
         owner: Value,
         old: *mut u8,
         new: &Object,
         cap: usize,
     ) -> Maybe<()> {
         let ledger = &state.transient.local_lists.append;
-        let b = ledger.active.as_ref()?;
         let &(function, root, _) = ledger.cache.selected(b.site)?.0;
         let f = state.call_stack.current()?;
         if f.function != function
@@ -292,9 +368,8 @@ impl Locals {
         {
             return None;
         }
-        let ticket = state.transient.local_lists.append.active.as_mut()?;
-        ticket.buffer = Allocation::issued(new);
-        ticket.capacity = cap;
+        b.buffer = Allocation::issued(new);
+        b.capacity = cap;
         // SAFETY: the fresh header has published a different backing.
         // Only the checked append could observe the previous one. Each
         // Value was transferred by the real push; no element is dropped.

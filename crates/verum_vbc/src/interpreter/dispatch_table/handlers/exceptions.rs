@@ -241,6 +241,8 @@ pub(in super::super) fn unwind_to_handler(
             message: "exception handler does not belong to a live call frame".into(),
         });
     }
+    state.transient.cancel();
+    let pending = std::mem::take(&mut state.transient.local_lists.deferred);
     state.transient.local_lists.interrupt();
     state.grad_guards.unwind(handler.grad_guard_watermark);
     super::super::super::autodiff_record::restore_hessian(state, handler.hessian_watermark);
@@ -254,7 +256,9 @@ pub(in super::super) fn unwind_to_handler(
     // Outer handlers in this same frame remain live.
     state.exception_handlers.unwind_to_depth(handler.stack_depth.saturating_add(1));
     state.pending_call_witness = None;
+    state.pending_deref_receiver = None;
     state.call_stack.set_pc(handler.handler_pc as u32);
+    pending.resume_caught(state);
     Ok(())
 }
 

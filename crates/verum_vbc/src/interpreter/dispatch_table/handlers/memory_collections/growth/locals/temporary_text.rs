@@ -474,10 +474,8 @@ impl Locals {
         }
     }
 
-    pub(super) fn replacing_text(state: &mut InterpreterState, dst: Reg) {
-        let Some(p) = state.transient.local_lists.text.active.take() else {
-            return;
-        };
+    pub(super) fn replacing_text(state: &mut InterpreterState, dst: Reg) -> Maybe<()> {
+        let p = state.transient.local_lists.text.active.take()?;
         if !p.site.call
             && p.site.owner == dst
             && state.pc() == p.site.overwrite
@@ -486,8 +484,9 @@ impl Locals {
                 .current()
                 .is_some_and(|f| f.function == p.caller && f.reg_base == 0)
         {
-            p.retire(state);
+            return p.retire(state);
         }
+        None
     }
     pub(in crate::interpreter) fn fresh_text_variant(
         state: &mut InterpreterState,

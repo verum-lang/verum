@@ -2907,6 +2907,33 @@ impl CbgrStats {
     // hot path validates unconditionally and always has.
 }
 
+/// Operands suspended with a caller while the host invokes independent VBC.
+/// Both belong to the next CallM in that caller. An interrupted callee may
+/// leave either one staged even if it never reached the next instruction.
+#[derive(Default)]
+pub(super) struct SuspendedCall {
+    witness: verum_common::Maybe<verum_common::Heap<[crate::types::TypeRef]>>,
+    receiver: verum_common::Maybe<Value>,
+}
+
+impl SuspendedCall {
+    pub(super) fn take(state: &mut InterpreterState) -> Self {
+        Self {
+            witness: state.pending_call_witness.take(),
+            receiver: state.pending_deref_receiver.take(),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.witness.is_none() && self.receiver.is_none()
+    }
+
+    pub(super) fn restore(self, state: &mut InterpreterState) {
+        state.pending_call_witness = self.witness;
+        state.pending_deref_receiver = self.receiver;
+    }
+}
+
 impl InterpreterState {
     const DEFAULT_LOG_LEVEL: i64 = 2; // Info
 

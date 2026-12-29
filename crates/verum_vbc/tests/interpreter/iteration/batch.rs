@@ -936,13 +936,125 @@ fn warm_bind_counts_the_paid_instruction_once_and_skips_the_first_frame() {
     }
 }
 
-#[test]
-fn warmed_loans_cross_only_unobserved_or_live_clock_boundaries() {
+fn configure_poll(s: &mut InterpreterState, mode: &str) {
     use std::{
         sync::{Arc, atomic::AtomicBool},
         time::{Duration, Instant},
     };
 
+    s.config.timeout_ms = 0;
+    match mode {
+        "plain" => {}
+        "flag" | "cancelled" => {
+            s.config.cancel_flag = Some(Arc::new(AtomicBool::new(mode == "cancelled")));
+        }
+        "deadline" => s.dispatch_deadline = Some(Instant::now() + Duration::from_secs(60)),
+        "expired" => s.dispatch_deadline = Some(Instant::now()),
+        "uninstalled" => s.config.timeout_ms = 1000,
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn first_loan_checks_the_crossing_store_and_keeps_the_bind_unpaid() {
+    // One real turn and eight private turns reach 252. The next SetF
+    // would cross 256. A refusal must leave the cursor at 18.
+    for (mode, limit, completed) in [
+        ("plain", 26 * ROUND, 26),
+        ("plain", 26 * ROUND - 1, 25),
+        ("deadline", 26 * ROUND, 26),
+        ("expired", 26 * ROUND, 9),
+        ("uninstalled", 26 * ROUND, 9),
+        ("flag", 26 * ROUND, 9),
+        ("cancelled", 26 * ROUND, 9),
+    ] {
+        let mut vm = fixture(98, Loop::Borrowed);
+        let s = &mut vm.state;
+        configure_poll(s, mode);
+        s.config.max_instructions = limit;
+        enter_cycle(s);
+        assert_eq!(s.global_instruction_count, completed * ROUND, "{mode}");
+        assert_eq!((s.call_stack.depth(), s.pc()), (1, 0), "{mode}");
+        let record = super::super::memory_collections::direct_record(s, s.get_reg(Reg(0))).unwrap();
+        assert_eq!(
+            record.field(0).unwrap().try_as_i64(),
+            Some(2 * completed as i64),
+            "{mode}"
+        );
+        #[cfg(feature = "heap_census")]
+        {
+            let census = s.heap.census();
+            assert!(census.complete);
+            assert_eq!(census.iteration_batches, 1);
+            assert_eq!(census.elided_method_frames, completed - 1);
+            assert_eq!(census.materialized_method_frames, 0);
+            assert_eq!(census.iteration_runs.len(), 1);
+            let (run, n) = census.iteration_runs[0];
+            assert_eq!(n, 1);
+            assert!(!run.bind_paid);
+            assert_eq!(u64::from(run.full_turns), completed - 1);
+            assert_eq!(run.charged_steps, (completed - 1) * ROUND);
+        }
+    }
+}
+
+#[test]
+fn projection_move_polls_before_overwriting_the_destination() {
+    // Two private turns, with the second projection at 255. The move is
+    // instruction 256 and exactly nine instructions remain after it.
+    for (mode, limit, end) in [
+        ("plain", 0, 265),
+        ("deadline", 265, 265),
+        ("plain", 255, 255),
+        ("plain", 256, 256),
+        ("expired", 0, 255),
+        ("uninstalled", 0, 255),
+        ("flag", 0, 255),
+        ("cancelled", 0, 255),
+    ] {
+        let mut vm = fixture(98, Loop::Borrowed);
+        let s = &mut vm.state;
+        let (edge, slot) = first_turn(s);
+        configure_poll(s, mode);
+        s.global_instruction_count = 265 - 2 * ROUND;
+        s.config.max_instructions = limit;
+        // Deliberately bypass the scheduler's earlier refusal. The move
+        // must protect itself after the store and projection are final.
+        batch::run(s, &edge, slot, 2, ROUND, false)
+            .unwrap()
+            .expect("two projected payloads");
+        assert_eq!(s.global_instruction_count, end, "{mode}");
+        assert_eq!(s.call_stack.depth(), 1);
+        let record = super::super::memory_collections::direct_record(s, s.get_reg(Reg(0))).unwrap();
+        assert_eq!(record.field(0).unwrap().try_as_i64(), Some(6));
+        if end == 265 {
+            assert_eq!(s.pc(), 0);
+            assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(4));
+            continue;
+        }
+        let caller = s.call_stack.current().unwrap().function;
+        let start = s.module.get_function(caller).unwrap().bytecode_offset;
+        let mut pc = (start + s.pc()) as usize;
+        let next = decode_instruction(&s.module.bytecode, &mut pc).unwrap();
+        assert_eq!(s.get_reg(Reg(2)).try_as_i64(), Some(4));
+        if end == 255 {
+            assert_eq!(s.get_reg(Reg(1)), Value::unit());
+            assert!(matches!(
+                next,
+                Instruction::Mov {
+                    dst: Reg(1),
+                    src: Reg(2)
+                }
+            ));
+        } else {
+            assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(4));
+            assert!(matches!(next, Instruction::LoadI { dst: Reg(4), .. }));
+        }
+    }
+}
+
+#[test]
+fn warmed_loans_cross_only_unobserved_or_live_clock_boundaries() {
     for (mode, turns) in [
         ("plain", 26),
         ("deadline", 26),
@@ -956,17 +1068,7 @@ fn warmed_loans_cross_only_unobserved_or_live_clock_boundaries() {
         // The sixth turn starts at 252. Its cursor store crosses the
         // first polling boundary. A refusal must leave the cursor intact.
         s.config.max_instructions = WARM + 26 * ROUND;
-        match mode {
-            "plain" => s.config.timeout_ms = 0,
-            "flag" => {
-                s.config.timeout_ms = 0;
-                s.config.cancel_flag = Some(Arc::new(AtomicBool::new(false)));
-            }
-            "deadline" => s.dispatch_deadline = Some(Instant::now() + Duration::from_secs(60)),
-            "expired" => s.dispatch_deadline = Some(Instant::now()),
-            "uninstalled" => s.config.timeout_ms = 1000,
-            _ => unreachable!(),
-        }
+        configure_poll(s, mode);
         charge_bind(s);
         assert_eq!(s.global_instruction_count, WARM + turns * ROUND, "{mode}");
         assert_eq!((s.call_stack.depth(), s.pc()), (1, 0));

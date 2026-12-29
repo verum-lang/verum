@@ -275,7 +275,15 @@ pub fn execute_table_with_args(
     // its operands survive a host entry. Preserve a suspended host caller
     // separately, and never lend its operands to the nested invocation.
     let previous_comparison = state.last_generic_eq.take();
+    // A host entry cannot consume a suspended caller's method prefix.
+    // In particular, a fuel or cancellation stop bypasses normal Ret.
+    let previous_call = state::SuspendedCall::take(state);
     let result = dispatch_table::dispatch_loop_table_with_entry_depth(state, entry_depth);
+    if entry_depth == 0 {
+        state::SuspendedCall::default().restore(state);
+    } else {
+        previous_call.restore(state);
+    }
     state.last_generic_eq = if entry_depth == 0 { None } else { previous_comparison };
     autodiff_record::unwind_recording(state, entry_depth);
     if result.is_err() { state.grad_guards.unwind(guard_watermark); }

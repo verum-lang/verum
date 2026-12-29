@@ -6,6 +6,7 @@ use super::{Function, I, List, Maybe, Reg, Step, VbcModule, decode_instruction};
 pub(in crate::interpreter) struct AppendPlan {
     pub binding: Reg,
     pub sites: List<(u32, u32)>,
+    pub protected: u64,
 }
 
 pub(super) struct Node {
@@ -250,6 +251,236 @@ impl AppendPlan {
                 }
             }
         }
-        Some((Self { binding, sites }, nodes))
+        Some((
+            Self {
+                binding,
+                sites,
+                protected: 0,
+            },
+            nodes,
+        ))
+    }
+}
+
+// A local builder need not start the function or be returned. Prove
+// confinement only until the last possible append. It is legitimate to
+// read or export the final list later. Its live buffer stays allocated.
+impl AppendPlan {
+    pub(in crate::interpreter) fn local(
+        m: &VbcModule,
+        f: &Function,
+        root: Reg,
+        after: u32,
+    ) -> Maybe<Self> {
+        if !f.params.is_empty() || f.register_count > 64 || f.bytecode_length > 4096 {
+            return None;
+        }
+        let body = super::Body::read_with(m, f, super::Vocabulary::Detached, None)?;
+        let steps = &body.steps;
+        let start = body.index(after as usize)?;
+        let new = start.checked_sub(1)?;
+        let op = |i: usize| {
+            let mut at = steps.get(i)?.pc;
+            decode_instruction(body.wire, &mut at).ok()
+        };
+        if new == 0 || !matches!(op(new)?, I::NewList { dst, .. } if dst == root) {
+            return None;
+        }
+        let I::Mov { dst: binding, src } = op(start)? else {
+            return None;
+        };
+        if src != root || binding == root {
+            return None;
+        }
+        let fixed = bit(root) | bit(binding);
+        let mut protected = fixed;
+        let mut borrowed = 0;
+        let mut sites = List::new();
+        let mut incoming = List::from(vec![false; steps.len()]);
+        let mut parents = List::from(vec![List::new(); steps.len()]);
+        for (i, s) in steps.iter().enumerate() {
+            if let Some(t) = s.target {
+                incoming[t] = true;
+                parents[t].push(i);
+            }
+            if s.fallthrough {
+                parents[i + 1].push(i);
+            }
+        }
+        if incoming[start] {
+            return None;
+        }
+        let mut calls = List::from(vec![false; steps.len()]);
+        let mut pending = List::new();
+        for (i, s) in steps.iter().enumerate() {
+            let instr = op(i)?;
+            if matches!(instr, I::SetCallWitness { .. })
+                && (!steps.get(i + 1)?.plain_method || incoming[i + 1])
+            {
+                return None;
+            }
+            if let I::RefLocal { src, dst } = instr
+                && src == binding
+            {
+                let mut j = i + 1;
+                if matches!(op(j)?, I::SetCallWitness { .. }) {
+                    j += 1;
+                }
+                let I::CallM {
+                    receiver,
+                    method_id,
+                    args,
+                    ..
+                } = op(j)?
+                else {
+                    return None;
+                };
+                if receiver != dst
+                    || fixed & bit(dst) != 0
+                    || args.start == dst
+                    || incoming[i + 1]
+                    || incoming[j]
+                    || sites.len() == 16
+                    || !crate::intrinsics::registry::appends_owned_element(
+                        verum_common::well_known_types::WellKnownType::List,
+                        m.get_string(crate::types::StringId(method_id))?
+                            .rsplit('.')
+                            .next()?,
+                        usize::from(args.count),
+                    )
+                {
+                    return None;
+                }
+                protected |= bit(dst);
+                sites.push((steps[i + 1].pc as u32, steps.get(j + 1)?.pc as u32));
+                calls[j] = true;
+                pending.push(j);
+            } else if let Some(r) = s.borrow {
+                borrowed |= bit(r);
+            }
+        }
+        if sites.is_empty() || borrowed & protected != 0 {
+            return None;
+        }
+
+        // Reverse reachability includes exceptional targets. No entry to
+        // a paired call may bypass the constructor and initializing move.
+        let mut region = List::from(vec![false; steps.len()]);
+        while let Some(i) = pending.pop() {
+            if i == new || std::mem::replace(&mut region[i], true) {
+                continue;
+            }
+            if i == 0 {
+                return None;
+            }
+            pending.extend(parents[i].iter().copied());
+        }
+        if !region[start]
+            || steps
+                .iter()
+                .any(|s| s.handler && s.target.is_some_and(|t| region[t]))
+        {
+            return None;
+        }
+        // The reverse walk stopped at NewList. Check its predecessors
+        // separately: a loop through the constructor (possibly via the
+        // prologue) could bring an earlier binding or loan back into the
+        // entry. A handler can transfer control from anywhere in its scope.
+        let mut prefix = List::from(vec![false; steps.len()]);
+        pending.push(new);
+        while let Some(i) = pending.pop() {
+            if std::mem::replace(&mut prefix[i], true) {
+                continue;
+            }
+            for &parent in &parents[i] {
+                let s = &steps[parent];
+                if parent == new
+                    || s.handler && s.target == Some(i)
+                    || s.borrow.is_some_and(|src| protected & bit(src) != 0)
+                {
+                    return None;
+                }
+                pending.push(parent);
+            }
+        }
+        let mut marks = List::from(vec![0u64; steps.len()]);
+        marks[start] = fixed;
+        pending.push(start);
+        let mut budget = 2048usize;
+        while let Some(i) = pending.pop() {
+            budget = budget.checked_sub(1)?;
+            let s = &steps[i];
+            let mut mask = marks[i];
+            let pair = s.borrow == Some(binding);
+            if s.writes.is_some_and(|r| i != start && bit(r) & fixed != 0)
+                || i != start
+                    && !pair
+                    && !calls[i]
+                    && s.reads.iter().flatten().any(|r| mask & bit(*r) != 0)
+                || s.args.is_some_and(|args| {
+                    (0..args.count).any(|a| mask & bit(Reg(args.start.0 + u16::from(a))) != 0)
+                })
+                || s.receiver.is_some() && !s.plain_method
+            {
+                return None;
+            }
+            // Direct and method calls require an additional runtime check
+            // of the selected operands, including empty argument ranges.
+            match op(i)? {
+                I::Nop
+                | I::LoadI { .. }
+                | I::LoadK { .. }
+                | I::LoadUnit { .. }
+                | I::LoadFalse { .. }
+                | I::LoadTrue { .. }
+                | I::BinaryI { .. }
+                | I::CmpI { .. }
+                | I::CmpG { .. }
+                | I::Not { .. }
+                | I::Jmp { .. }
+                | I::JmpIf { .. }
+                | I::JmpNot { .. }
+                | I::TryBegin { .. }
+                | I::TryEnd
+                | I::DropTyped { .. }
+                | I::Ref { .. }
+                | I::RefLocal { .. }
+                | I::ChkRef { .. }
+                | I::Deref { .. }
+                | I::Len { .. }
+                | I::GetE { .. }
+                | I::Mov { .. }
+                | I::CloneTyped { .. }
+                | I::Concat { .. }
+                | I::TextExtended { .. }
+                | I::SetCallWitness { .. }
+                | I::Call { .. }
+                | I::CallM { .. } => {}
+                _ => return None,
+            }
+            if let Some(r) = s.writes
+                && i != start
+            {
+                if pair {
+                    mask |= bit(r);
+                } else {
+                    mask &= !bit(r);
+                }
+            }
+            for j in [s.target, s.fallthrough.then_some(i + 1)]
+                .into_iter()
+                .flatten()
+            {
+                if region[j] && mask & !marks[j] != 0 {
+                    marks[j] |= mask;
+                    pending.push(j);
+                }
+            }
+        }
+        Some(Self {
+            binding,
+            sites,
+            protected,
+        })
     }
 }

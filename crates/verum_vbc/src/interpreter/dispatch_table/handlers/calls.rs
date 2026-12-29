@@ -91,8 +91,28 @@ fn direct_call(state: &mut InterpreterState) -> InterpreterResult<DispatchResult
     }
     // Only the resolved frame above is known to use exactly its
     // declared argument range. Revoke before trying implicit intercepts.
-    state.transient.local_lists.unresolved_call(state.call_stack.depth());
-    resolve_call(state, site, trace)
+    let depth = state.call_stack.depth();
+    state.transient.local_lists.unresolved_call(depth);
+    let result = resolve_call(state, site, trace)?;
+    // Only a cacheable cold selection that entered the promised frame
+    // discharges a local builder. An intercept cannot stand in for it.
+    if depth == 1 {
+        let selected = site
+            .and_then(|s| state.direct_calls.lookup(s))
+            .is_some_and(|body| {
+                !trace
+                    && state.call_stack.depth() == 2
+                    && state.intercept_verdicts.get(body.target.0 as usize) == Some(&IV_NONE)
+                    && state.call_stack.current().is_some_and(|f| {
+                        f.function == body.target && f.return_pc == body.resume && f.pc == 0
+                    })
+            });
+        state
+            .transient
+            .local_lists
+            .direct_append_frame(depth, selected);
+    }
+    Ok(result)
 }
 
 fn resolve_call(
@@ -339,9 +359,10 @@ fn resolve_call(
     } else if iv == IV_UNKNOWN && bytecode_length != 0
         && func.params.len() == usize::from(args.count)
         && (crate::record_call::source_record(&state.module, func).is_some()
+            || crate::record_call::source_cursor(&state.module, func).is_some()
             || crate::record_call::source_text(&state.module, func))
     {
-        // A fully selected local body takes precedence over a bare-name
+        // A fully selected source body takes precedence over a bare-name
         // host intercept. Cache this decision for this image only.
         let idx = func_id.0 as usize;
         if state.intercept_verdicts.len() <= idx {

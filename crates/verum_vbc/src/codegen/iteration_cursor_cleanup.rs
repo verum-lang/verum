@@ -16,6 +16,8 @@ use crate::{
 use verum_ast::method_dispatch::ReceiverKind;
 use verum_common::{List, Maybe};
 
+mod factory;
+
 #[cfg(test)]
 #[path = "../../tests/iteration_cursor_cleanup/guards.rs"]
 mod guards;
@@ -26,6 +28,7 @@ pub(super) struct CursorSite {
     entry: usize,
     owner: Reg,
     cursor: TypeRef,
+    factory: Maybe<FunctionId>,
     conversion: FunctionId,
     step: FunctionId,
     protocol: TypeId,
@@ -67,15 +70,21 @@ impl VbcCodegen {
         let Some(code) = self.ctx.instructions.get(start..entry) else {
             return;
         };
-        let Some((root, argument)) =
-            fresh_record(code, owner, base, record.fields.len(), conversion)
+        let Some(Producer {
+            root,
+            argument,
+            factory,
+        }) = fresh_record(code, owner, base, record.fields.len(), conversion)
         else {
             return;
         };
-        if [root, argument].into_iter().any(|slot| {
-            self.ctx.registers.is_local_register(slot)
-                || self.ctx.registers.is_referent_pinned(slot)
-        }) {
+        if self.ctx.has_label_in_instruction_range(start + 1, entry)
+            || [root, argument].into_iter().any(|slot| {
+                self.ctx.registers.is_local_register(slot)
+                    || self.ctx.registers.is_referent_pinned(slot)
+                    || self.ctx.is_raw_pointer(slot)
+            })
+        {
             return;
         }
 
@@ -108,12 +117,19 @@ impl VbcCodegen {
                 entry,
                 owner,
                 cursor: cursor.clone(),
+                factory: factory.map(|(id, _)| id),
                 conversion,
                 step,
                 protocol,
             });
         }
     }
+}
+
+struct Producer {
+    root: Reg,
+    argument: Reg,
+    factory: Maybe<(FunctionId, u8)>,
 }
 
 /// No place, projection, saved copy or call may intervene between creating
@@ -126,7 +142,7 @@ fn fresh_record(
     base: TypeId,
     fields: usize,
     conversion: FunctionId,
-) -> Maybe<(Reg, Reg)> {
+) -> Maybe<Producer> {
     use Instruction::*;
     let [
         producer @ ..,
@@ -155,8 +171,44 @@ fn fresh_record(
         _ if args.start == *dst => producer,
         _ => return None,
     };
-    let (root, ty, count) = super::direct_registers::fresh_record_operand(constructor)?;
-    (root == *dst && ty == base && count == fields).then_some((root, args.start))
+    let factory = match constructor {
+        [
+            inputs @ ..,
+            Call {
+                dst: result,
+                func_id,
+                args,
+            },
+        ] if result == dst => {
+            // Only straight-line argument evaluation. A reference, hidden
+            // operand or control transfer needs a separate ownership proof.
+            for op in inputs {
+                match op {
+                    LoadI { .. }
+                    | LoadSmallI { .. }
+                    | LoadTrue { .. }
+                    | LoadFalse { .. }
+                    | Mov { .. }
+                    | GetF { .. } => {}
+                    CloneTyped { type_ref, .. } if scalar(type_ref) => {}
+                    _ => return None,
+                }
+            }
+            Some((FunctionId(*func_id), args.count))
+        }
+        _ => {
+            let (root, ty, count) = super::direct_registers::fresh_record_operand(constructor)?;
+            if root != *dst || ty != base || count != fields {
+                return None;
+            }
+            None
+        }
+    };
+    Some(Producer {
+        root: *dst,
+        argument: args.start,
+        factory,
+    })
 }
 
 impl CursorSites {
@@ -176,10 +228,21 @@ impl CursorSites {
         index: usize,
         lookup: impl Fn(FunctionId) -> Maybe<FunctionId>,
     ) {
-        if self.body != ValueUsePlan::body_hash(&function.instructions) {
+        // Native Call tries the caller-relative ID before the literal
+        // operand. Require a fully relocated caller on both producer paths.
+        if module.functions[index].func_id_base != 0
+            || self.body != ValueUsePlan::body_hash(&function.instructions)
+        {
             return;
         }
         for site in &self.sites {
+            let factory = match site.factory {
+                Some(id) => {
+                    let Some(linked) = lookup(id) else { continue };
+                    Some(linked)
+                }
+                None => None,
+            };
             let Some(conversion) = lookup(site.conversion) else {
                 continue;
             };
@@ -189,7 +252,7 @@ impl CursorSites {
             let Some(code) = module.functions[index].instructions.as_deref() else {
                 return;
             };
-            let Some(end) = site.authorize(module, code, conversion, step) else {
+            let Some(end) = site.authorize(module, code, factory, conversion, step) else {
                 continue;
             };
             // The compiler's hidden local is reserved throughout this scope.
@@ -199,6 +262,20 @@ impl CursorSites {
                 .instructions
                 .as_mut()
                 .expect("linked body");
+            if factory.is_some() {
+                // The conversion copies its one argument to its own frame
+                // before publishing the result. Do not leave a second raw
+                // address behind in a staging slot after the owner is freed.
+                // Keep the ordinal and the instruction charge unchanged.
+                let Instruction::Call { dst, args, .. } = &mut outgoing[site.entry - 2] else {
+                    unreachable!("sealed cursor conversion")
+                };
+                if args.start != *dst {
+                    let staging = args.start;
+                    args.start = *dst;
+                    outgoing[site.entry - 3] = Instruction::LoadUnit { dst: staging };
+                }
+            }
             for op in &mut outgoing[site.entry..end] {
                 if matches!(op, Instruction::DropRef { src } if *src == site.owner) {
                     *op = Instruction::DropTyped {
@@ -216,6 +293,7 @@ impl CursorSite {
         &self,
         module: &VbcModule,
         code: &[Instruction],
+        factory_id: Maybe<FunctionId>,
         conversion_id: FunctionId,
         step_id: FunctionId,
     ) -> Maybe<usize> {
@@ -239,7 +317,8 @@ impl CursorSite {
             return None;
         }
         let handler = self.entry.checked_add_signed(*handler_offset as isize)?;
-        let [.., DropRef { src: normal }, TryEnd, Jmp { .. }] = code.get(self.entry..handler)?
+        let [.., DropRef { src: normal }, TryEnd, Jmp { offset: 3 }] =
+            code.get(self.entry..handler)?
         else {
             return None;
         };
@@ -280,17 +359,22 @@ impl CursorSite {
         // Deferred blocks can move before the caller is sealed. Check the
         // actual outgoing producer and both relocated targets, not just a
         // source offset or a numeric ID that could coincidentally be local.
-        fresh_record(
+        let producer = fresh_record(
             code.get(self.start..self.entry)?,
             self.owner,
             owner,
             record.fields.len(),
             conversion_id,
         )?;
+        if self.factory.is_some() != factory_id.is_some()
+            || producer.factory.map(|(id, _)| id) != factory_id
+        {
+            return None;
+        }
         // Repeat the VM's qualified dispatch with the actual selector. Its
         // declaration tag can differ from the source ordinal. All applicable
         // rows must agree, including those linked after this caller.
-        let (selected, _) = module
+        let (selected, arguments) = module
             .bound_protocol_method(
                 cursor,
                 StringId(*method_id),
@@ -313,7 +397,22 @@ impl CursorSite {
             .ok()??;
         let conversion = module.get_function(conversion_id)?;
         let step = module.get_function(step_id)?;
-        if conversion.id != conversion_id || step.id != step_id || selected != step_id {
+        if conversion.id != conversion_id
+            || module.resolved_function_id(conversion_id.0) != conversion_id
+            || crate::record_call::source_cursor(module, conversion)? != owner
+            || step.id != step_id
+            || selected != step_id
+        {
+            return None;
+        }
+        // Native instance lowering looks up the selected body's linkage
+        // again. A different same-named body cannot stand in for this
+        // protocol slot. Specialization receipts do not exist yet, so a
+        // pending generic application cannot authorize cleanup either.
+        if !arguments.is_empty()
+            || step.intrinsic_name.is_some()
+            || module.source_instance_method(module.get_string(step.name)?, args.count)? != step_id
+        {
             return None;
         }
         let substitution = TypeSubstitution::new(&record.type_params, &owner_args);
@@ -331,11 +430,20 @@ impl CursorSite {
             return None;
         }
 
+        if let Some((id, count)) = producer.factory {
+            // On the first successful step the result replaces the last
+            // temporary containing the cursor's address.
+            if producer.root != *dst || module.resolved_function_id(id.0) != id {
+                return None;
+            }
+            factory::verify(module, id, count, cursor, record, &substitution)?;
+        }
+
         // The successful conversion must transfer this very parameter. No
         // side channel can retain it, and an exceptional return cannot enter
         // the caller's cleanup region.
         let [
-            TryBegin { .. },
+            TryBegin { handler_offset: 4 },
             Mov { dst, src: Reg(0) },
             TryEnd,
             Ret { value },

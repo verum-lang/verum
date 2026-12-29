@@ -18,6 +18,9 @@ enum Case {
     EmptyHandler,
     EmptyBorrow,
     Throw,
+    Catch,
+    CatchObserve,
+    Panic,
 }
 
 fn program(glue: bool, case: Case) -> VbcModule {
@@ -141,6 +144,29 @@ fn program(glue: bool, case: Case) -> VbcModule {
     } else {
         I::Ret { value: Reg(5) }
     });
+    if matches!(case, Case::Catch | Case::CatchObserve | Case::Panic) {
+        let handler_offset = body.len() as i32 + 1;
+        body.insert(0, I::TryBegin { handler_offset });
+        body.push(I::GetException { dst: Reg(5) });
+        if case == Case::CatchObserve {
+            body.push(I::GetVariantData {
+                dst: Reg(5),
+                variant: Reg(2),
+                field: 0,
+            });
+        }
+        if case == Case::Panic {
+            body.push(I::LoadI {
+                dst: Reg(5),
+                value: 88,
+            });
+        }
+        body.push(if glue {
+            I::RetV
+        } else {
+            I::Ret { value: Reg(5) }
+        });
+    }
     let mut destructor = None;
     if glue {
         let mut guard = TypeDescriptor {
@@ -228,15 +254,26 @@ fn program(glue: bool, case: Case) -> VbcModule {
             ..Default::default()
         });
     }
-    add(
-        &mut m,
-        accept,
-        List::from_single(if case == Case::Throw {
-            I::Throw { error: Reg(1) }
-        } else {
-            I::Ret { value: Reg(1) }
-        }),
-    );
+    let accepted = if case == Case::Panic {
+        let message_id = m.intern_string("intentional failure").0;
+        List::from_iter([
+            I::LoadFalse { dst: Reg(2) },
+            I::Assert {
+                cond: Reg(2),
+                message_id,
+            },
+            I::Ret { value: Reg(1) },
+        ])
+    } else {
+        List::from_single(
+            if matches!(case, Case::Throw | Case::Catch | Case::CatchObserve) {
+                I::Throw { error: Reg(1) }
+            } else {
+                I::Ret { value: Reg(1) }
+            },
+        )
+    };
+    add(&mut m, accept, accepted);
     if let Some(ops) = destructor {
         let mut dropper = FunctionDescriptor::new(m.intern_string("Guard.drop"));
         dropper.parent_type = Some(GUARD);
@@ -308,5 +345,35 @@ fn witnessed_step_cannot_retire_during_throw_from_selected_method() {
         let before = vm.state.heap.stats().total_frees;
         assert!(vm.execute_function(FunctionId(0)).is_err());
         assert_eq!(vm.state.heap.stats().total_frees - before, u64::from(glue));
+    }
+}
+
+#[test]
+fn caught_witnessed_step_rechecks_the_handler_before_retiring_on_return() {
+    for glue in [false, true] {
+        for case in [Case::Catch, Case::CatchObserve, Case::Panic] {
+            let mut v = image(glue, case)
+                .instantiate(InterpreterConfig::default())
+                .unwrap();
+            for _ in 0..3 {
+                let before = v.state.heap.stats().total_frees;
+                let value = v.execute_function(FunctionId(0)).unwrap().try_as_i64();
+                assert_eq!(
+                    value,
+                    Some(if glue {
+                        91
+                    } else if case == Case::Panic {
+                        88
+                    } else {
+                        73
+                    })
+                );
+                assert_eq!(
+                    v.state.heap.stats().total_frees - before,
+                    u64::from(glue) + u64::from(case != Case::CatchObserve),
+                    "{case:?}, glue={glue}"
+                );
+            }
+        }
     }
 }

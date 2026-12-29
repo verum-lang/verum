@@ -464,6 +464,7 @@ impl Locals {
 
     pub(in crate::interpreter) fn cancel_detach(&mut self) {
         self.detach.cancel();
+        self.append.entry = None;
     }
 
     // Wire checks describe the register holding the reference, not
@@ -472,6 +473,7 @@ impl Locals {
     // CBGR diagnostics are disabled. Never replace the actual check.
     #[inline]
     pub(in crate::interpreter) fn observe_detach_address(state: &mut InterpreterState, v: Value) {
+        Self::observe_entry_address(state, v);
         let Some(g) = state.transient.local_lists.detach.entry.as_ref() else {
             return;
         };
@@ -508,6 +510,11 @@ impl Locals {
         args: RegRange,
     ) {
         if depth == 1
+            && let Some(e) = &mut self.append.entry
+        {
+            e.issue(receiver, args);
+        }
+        if depth == 1
             && let Some(g) = &mut self.detach.entry
             && g.pending == Pending::Declared
             && !g.slots.contains(receiver)
@@ -526,6 +533,7 @@ impl Locals {
         args: RegRange,
         arity: u8,
     ) {
+        Self::selected_append_operands(state, actual, args, arity);
         let Some(g) = state.transient.local_lists.detach.entry.as_ref() else {
             return;
         };
@@ -579,6 +587,19 @@ impl Locals {
         args: RegRange,
         mutable: bool,
     ) {
+        if state.call_stack.depth() == 1
+            && state.transient.local_lists.append.entry.is_some()
+            && state.get_reg(receiver_reg).to_bits() == receiver.to_bits()
+            && state.module.get_function(id).is_some_and(|f| {
+                f.id == id
+                    && f.params.len() == usize::from(args.count) + 1
+                    && !f.is_generator
+                    && f.closure_capture_count.is_none()
+                    && f.contexts.is_empty()
+            })
+        {
+            Self::selected_append_operands(state, receiver, args, args.count);
+        }
         if state.call_stack.depth() == 1
             && let Some(g) = state.transient.local_lists.detach.entry.as_ref()
             && g.pending == Pending::Entry(receiver_reg, args)
@@ -678,7 +699,9 @@ impl Locals {
                         && f.contexts.is_empty()
                 })
                 && slot_generation(state, entry.base, entry.output) == Some(entry.generation)
-                && entry.header(state, state.get_reg(entry.output), entry.count).is_some()
+                && entry
+                    .header(state, state.get_reg(entry.output), entry.count)
+                    .is_some()
             {
                 // Like a disjoint direct call, typed glue gets exactly one
                 // operand, the checked sibling. The closed caller cannot have
@@ -728,6 +751,11 @@ impl Locals {
     // caller, PC and image. A second boundary invalidates the proof.
     pub(in crate::interpreter) fn finish_entry_boundary(&mut self) {
         let origin = self.text_origin();
+        if let Some(e) = &mut self.append.entry
+            && !e.resume(origin)
+        {
+            self.append.entry = None;
+        }
         if let Some(g) = &mut self.detach.entry {
             if g.phase == Phase::Suspended && origin == Some(g.caller) {
                 g.phase = Phase::Caller;
@@ -738,6 +766,11 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn boundary(&mut self, entering: Maybe<usize>) {
+        let append = self
+            .append
+            .entry
+            .take()
+            .and_then(|mut e| e.boundary(entering).then_some(e));
         let entry = self.detach.entry.take().and_then(|mut g| {
             if g.pending != Pending::None {
                 return None;
@@ -763,6 +796,7 @@ impl Locals {
             Some(g)
         });
         self.interrupt();
+        self.append.entry = append;
         self.detach.grant = grant;
         self.detach.entry = entry;
     }

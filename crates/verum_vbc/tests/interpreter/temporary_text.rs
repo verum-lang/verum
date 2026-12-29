@@ -583,7 +583,14 @@ fn temporary_text_waits_for_the_store_and_scrubs_the_widest_returned_frame() {
         s.set_pc(overwrite);
         match mode {
             "list" | "wrong_dst" => {
-                Locals::overwriting(s, if mode == "list" { Reg(5) } else { Reg(6) })
+                let dst = if mode == "list" { Reg(5) } else { Reg(6) };
+                let retired = Locals::overwriting(s, dst);
+                assert_eq!(retired.is_some(), mode == "list");
+                if let Some(loan) = retired {
+                    assert_eq!(loan.slot, Reg(5));
+                    assert_eq!(loan.generation, s.registers.get_generation_epoch(5));
+                }
+                assert!(Locals::overwriting(s, dst).is_none());
             }
             _ => {
                 if mode == "alias" {

@@ -674,6 +674,19 @@ fn receiver_cleanup(
     Some(ReceiverHistory::Isolated { absent: None })
 }
 
+/// Match the actual exception destination to a root visited by the same
+/// full successor walk as the witnessed projection. A host-provided PC
+/// can be an instruction boundary without being one of those roots.
+pub(super) fn handler_root(module: &VbcModule, caller: &Function, pc: usize) -> bool {
+    let Some(body) = Body::read_with(module, caller, Vocabulary::LastUse, None) else {
+        return false;
+    };
+    let Some(at) = body.index(pc) else {
+        return false;
+    };
+    body.steps.iter().any(|s| s.handler && s.target == Some(at))
+}
+
 pub(super) fn last_use(
     module: &VbcModule,
     caller: &Function,

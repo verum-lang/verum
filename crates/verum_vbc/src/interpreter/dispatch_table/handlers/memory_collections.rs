@@ -2498,11 +2498,11 @@ pub(in super::super) fn handle_new_list(
 
     // Both fresh allocations have committed. A failed construction must
     // leave a previous temporary in the destination untouched.
-    Locals::overwriting(state, dst);
+    let retired = Locals::overwriting(state, dst);
     state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
     state.transient.growth = Growth::issue(state, dst, cap, &obj, &backing);
     if state.transient.growth.is_none() {
-        Locals::builder(state, dst, cap, &obj, &backing);
+        Locals::builder(state, dst, cap, &obj, &backing, retired);
     }
     if state.transient.growth.is_none() && state.call_stack.depth() > 1 {
         Locals::return_candidate(state, dst, cap, &obj, &backing);

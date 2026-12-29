@@ -895,7 +895,7 @@ fn run_sync_frame_outcome(
     let saved_r0 = state.registers.get(caller_base, Reg(0));
     let handlers = std::mem::take(&mut state.exception_handlers);
     let exception = state.current_exception.take();
-    let pending_witness = state.pending_call_witness.take();
+    let pending_call = super::state::SuspendedCall::take(state);
     let result = (|| -> InterpreterResult<SyncFrameOutcome> {
         let base = state.call_stack.push_frame(function, register_count, return_pc, Reg(0))?;
         state.tasks.observe_task_entry(&state.module, function);
@@ -905,7 +905,7 @@ fn run_sync_frame_outcome(
             })?;
         initialize(state, base);
         state.set_pc(0);
-        let boundary = if exception.is_some() || pending_witness.is_some() {
+        let boundary = if exception.is_some() || !pending_call.is_empty() {
             boundary.without_receipts()
         } else {
             boundary
@@ -933,7 +933,7 @@ fn run_sync_frame_outcome(
     let cleanup = handlers::exceptions::discard_unread_panic(state);
     state.exception_handlers = handlers;
     state.current_exception = exception;
-    state.pending_call_witness = pending_witness;
+    pending_call.restore(state);
     if state.call_stack.depth() == depth {
         // do_return uses r0 as the return destination; this API returns Value
         // directly and must preserve the caller's actual r0 on either path.
@@ -1532,12 +1532,14 @@ fn handle_dispatch_error(
     error: InterpreterError,
 ) -> InterpreterResult<bool> {
     state.transient.cancel();
+    let pending = std::mem::take(&mut state.transient.local_lists.deferred);
     state.transient.local_lists.interrupt();
     state.observe_cbgr_dispatch(diagnostic_site, &error);
     // T1536: panic-class errors follow the bytecode handler stack too.
     // A synchronous nested dispatch must propagate to its Rust caller
     // before entering a handler owned by that caller's bytecode frame.
     if catch_runtime_panic(state, entry_depth, &error)? {
+        pending.resume_caught(state);
         return Ok(true);
     }
     Err(match error {

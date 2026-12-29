@@ -10963,6 +10963,7 @@ pub(super) fn dispatch_variant_method(
         // header. Bare `unwrap` (no type prefix) preserves the
         // historic "return payload if fc > 0" route.
         "unwrap" | "expect" => {
+            super::memory_collections::Locals::selected_append_operands(state, receiver, *args, 0);
             let is_result = method_full.starts_with("Result.")
                 || method_full == "Result::unwrap"
                 || method_full == "Result::expect";
@@ -11011,6 +11012,7 @@ pub(super) fn dispatch_variant_method(
         // unwrap_or: returns Some/Ok payload, else the default argument.
         // Mirrors `unwrap`'s `fc > 0` convention (see comment above).
         "unwrap_or" => {
+            super::memory_collections::Locals::selected_append_operands(state, receiver, *args, 1);
             if field_count > 0 {
                 Ok(Some(unsafe { heap::variant_payload(base_ptr, 0) }))
             } else if args.count > 0 {

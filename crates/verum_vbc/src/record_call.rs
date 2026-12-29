@@ -16,6 +16,11 @@ struct LocalSource<'a> {
 }
 
 fn local_source<'a>(module: &'a VbcModule, f: &FunctionDescriptor) -> Maybe<LocalSource<'a>> {
+    let source = declared_source(module, f)?;
+    (source.origin != "core" && !source.origin.starts_with("core.")).then_some(source)
+}
+
+fn declared_source<'a>(module: &'a VbcModule, f: &FunctionDescriptor) -> Maybe<LocalSource<'a>> {
     if !f.has_source_body
         || f.intrinsic_name.is_some()
         || !f.type_params.is_empty()
@@ -26,9 +31,6 @@ fn local_source<'a>(module: &'a VbcModule, f: &FunctionDescriptor) -> Maybe<Loca
         return None;
     }
     let origin = module.strings.get(f.origin_module?)?;
-    if origin == "core" || origin.starts_with("core.") {
-        return None;
-    }
     let identity = f.declaration_identity.as_ref()?;
     let name = module.strings.get(identity.source_name)?;
     let source = f.source_signature.as_deref()?;
@@ -99,11 +101,74 @@ pub(crate) fn source_record(module: &VbcModule, f: &FunctionDescriptor) -> Maybe
     Some(*id)
 }
 
-/// Only qualified free functions with an ordinary linkage can use the
-/// declaration ABI in both tiers. Bare names, raw stubs and nominal paths
-/// can be intercepted during native lowering. No body walk at dispatch.
-pub(crate) fn source_text(module: &VbcModule, f: &FunctionDescriptor) -> bool {
+/// Native lower_call still reserves raw stubs and nominal call paths.
+fn ordinary_linkage(source: &LocalSource<'_>) -> bool {
     use verum_common::well_known_types::WellKnownType;
+    !source.origin.is_empty()
+        && !source.name.starts_with("__")
+        && source.origin != WellKnownType::Text.as_str()
+        && !source.origin.contains(WellKnownType::Channel.as_str())
+        && !source.linkage.contains(WellKnownType::Channel.as_str())
+}
+
+/// Select the declared ABI for a scalar factory or a consuming self
+/// conversion owned by the semantic record's defining module. Both direct
+/// calls must have this precedence before the linker can use their bodies.
+/// No instruction or ownership proof is inferred at dispatch.
+pub(crate) fn source_cursor(module: &VbcModule, f: &FunctionDescriptor) -> Maybe<TypeId> {
+    let result = f.semantic_return.as_ref()?;
+    let id = result.base_type_id()?;
+    if !id.is_semantic_type()
+        || !f.owned_value_parameters
+        || f.is_generic
+        || f.is_const
+        || f.is_gpu_only
+        || f.invocation_type_params != 0
+        || f.source_signature
+            .as_ref()
+            .is_none_or(|s| s.is_async || s.extern_abi.is_some())
+    {
+        return None;
+    }
+    let source = declared_source(module, f)?;
+    let record = module.get_type(id)?;
+    let carrier = module.declared_runtime_carrier(id)?;
+    if !ordinary_linkage(&source)
+        || module.strings.get(record.origin_module?)? != source.origin
+        || record.is_transparent_wrapper
+        || record.clone_fn.is_some()
+        || record.drop_fn.is_some()
+        || !carrier.retained_storage_parameters().is_empty()
+        || carrier.runtime_copy_storage().is_some()
+        || carrier.is_concurrency()
+    {
+        return None;
+    }
+    match source.receiver {
+        ReceiverKind::None
+            if f.parent_type.is_none()
+                && f.source_receiver.is_none()
+                && source.linkage == source.name
+                && f.params
+                    .iter()
+                    .all(|p| crate::iteration_step::scalar(&p.type_ref)) =>
+        {
+            Some(id)
+        }
+        ReceiverKind::SelfValue
+            if f.params.len() == 1
+                && f.source_receiver.as_ref() == Some(result)
+                && source.linkage.rsplit_once('.')?.1 == source.name =>
+        {
+            Some(id)
+        }
+        _ => None,
+    }
+}
+
+/// Only qualified free functions with an ordinary linkage can use the
+/// declaration ABI in both tiers. No body walk at dispatch.
+pub(crate) fn source_text(module: &VbcModule, f: &FunctionDescriptor) -> bool {
     if f.parent_type.is_some()
         || f.source_receiver.is_some()
         || f.is_generic
@@ -130,12 +195,7 @@ pub(crate) fn source_text(module: &VbcModule, f: &FunctionDescriptor) -> bool {
     signature
         && local_source(module, f).is_some_and(|source| {
             source.receiver == ReceiverKind::None
-            && source.name == source.linkage
-            && !source.origin.is_empty()
-            && !source.name.starts_with("__")
-            // Native lower_call still reserves these nominal call paths.
-            && source.origin != WellKnownType::Text.as_str()
-            && !source.origin.contains(WellKnownType::Channel.as_str())
-            && !source.name.contains(WellKnownType::Channel.as_str())
+                && source.name == source.linkage
+                && ordinary_linkage(&source)
         })
 }
