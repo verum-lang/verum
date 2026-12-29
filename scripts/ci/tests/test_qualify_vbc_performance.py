@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Unit and negative-control tests for qualify_vbc_performance.py (T6750)."""
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import qualify_vbc_performance as qual
+
+
+def make_valid_bundle() -> dict:
+    records = [
+        dict(
+            kind="runtime",
+            label="verum",
+            engine_kind="verum",
+            executable="/fake/verum",
+            size_bytes=1234,
+            sha256="aaa111",
+            version="verum 0.1.0",
+            unit="process",
+        ),
+        dict(
+            kind="runtime",
+            label="bun",
+            engine_kind="bun",
+            executable="/fake/bun",
+            size_bytes=5678,
+            sha256="bbb222",
+            version="1.4.4",
+            unit="process",
+        ),
+        dict(
+            kind="manifest",
+            schema=qual.SCHEMA,
+            mode="verum-vs-bun",
+            unit="process",
+            os="macOS-arm64",
+            machine="arm64",
+            repo_rev="c2d36686dddc61a92d1d38241f4092e703d99f50",
+            uhm_rev="f26e2dd44014dae4967f64b70970f52f6a202a42",
+            fixture_rev=qual.DEFAULT_FIXTURE_REV,
+            cases=list(qual.ALL_CASES),
+            repeats=2,
+            include_edit=True,
+            calibration_samples=16384,
+            loadavg_start=[1.0, 1.0, 1.0],
+            runtimes=["verum", "bun"],
+        ),
+    ]
+    for case in qual.ALL_CASES:
+        for rt, kind, sha in (("verum", "verum", "aaa111"), ("bun", "bun", "bbb222")):
+            oracle = (
+                dict(kind="uhm-m1-31-values", verum_stdout_sha256="uhmsha")
+                if case == "uhm-m1"
+                else dict(
+                    kind="exact",
+                    expected_sha256=f"out-{case}",
+                    expected_edit_sha256=f"edit-{case}",
+                )
+            )
+            records.append(
+                dict(
+                    kind="inputs",
+                    case=case,
+                    runtime=rt,
+                    engine_kind=kind,
+                    command=[f"/fake/{rt}"],
+                    sources_sha256=f"in-{case}-{rt}",
+                    oracle=oracle,
+                )
+            )
+        phases = ["clean", "repeat", "repeat"]
+        if case in qual.CALIBRATION_CASES:
+            phases.extend(["edit", "repeat-edit"])
+        for step_idx, phase in enumerate(phases):
+            for rt, kind, sha in (("verum", "verum", "aaa111"), ("bun", "bun", "bbb222")):
+                row = dict(
+                    kind="sample",
+                    unit="process",
+                    case=case,
+                    runtime=rt,
+                    engine_kind=kind,
+                    runtime_sha256=sha,
+                    phase=phase,
+                    step_index=step_idx,
+                    order_position=0,
+                    ok=True,
+                    rc=0,
+                    process_ms=10.0 if rt == "bun" else 25.0,
+                    cpu_ms=9.0 if rt == "bun" else 24.0,
+                    peak_rss_bytes=32 * 1024 * 1024,
+                    stdout_sha256=(
+                        f"edit-{case}" if phase in ("edit", "repeat-edit") else f"out-{case}"
+                    ),
+                )
+                if kind == "verum":
+                    row["route"] = qual.expected_route_for(case, phase)
+                records.append(row)
+    records.append(
+        dict(
+            kind="footer",
+            ok=True,
+            loadavg_end=[1.0, 1.0, 1.0],
+            post_runtime_sha256=dict(verum="aaa111", bun="bbb222"),
+        )
+    )
+    return dict(schema=qual.SCHEMA, ok=True, records=records)
+
+
+class QualifyVbcPerformanceTests(unittest.TestCase):
+    def test_valid_full_panel_verifies_and_summarizes(self) -> None:
+        bundle = make_valid_bundle()
+        self.assertEqual(qual.verify_bundle(bundle), [])
+        summary = qual.summarize_bundle(bundle)
+        self.assertEqual(len(summary["cases"]), 10)
+        ratio = summary["cases"]["routes-large"]["paired_repeat_ratio"]["wall"]["median_ratio"]
+        self.assertAlmostEqual(ratio, 2.5)
+
+    def test_negative_wrong_output_rejected(self) -> None:
+        bundle = make_valid_bundle()
+        for r in bundle["records"]:
+            if r.get("kind") == "sample" and r["case"] == "divisors" and r["runtime"] == "verum":
+                r["stdout_sha256"] = "tampered-output"
+                break
+        errs = qual.verify_bundle(bundle)
+        self.assertTrue(any("wrong output hash" in e for e in errs), errs)
+
+    def test_negative_skipped_or_wrong_route_rejected(self) -> None:
+        bundle = make_valid_bundle()
+        for r in bundle["records"]:
+            if (
+                r.get("kind") == "sample"
+                and r["case"] == "routes-large"
+                and r["runtime"] == "verum"
+                and r["phase"] == "repeat"
+            ):
+                r["route"] = "Interpreter"  # expected CachedVbc
+                break
+        errs = qual.verify_bundle(bundle)
+        self.assertTrue(any("wrong/skipped route" in e for e in errs), errs)
+
+    def test_negative_changed_input_rejected(self) -> None:
+        bundle = make_valid_bundle()
+        errs = qual.verify_bundle(
+            bundle,
+            expected_input_sha256={("routes-large", "verum"): "different-hash"},
+        )
+        self.assertTrue(any("tampered inputs" in e for e in errs), errs)
+
+    def test_negative_missing_repeat_rejected(self) -> None:
+        bundle = make_valid_bundle()
+        bundle["records"] = [
+            r
+            for r in bundle["records"]
+            if not (
+                r.get("kind") == "sample"
+                and r["case"] == "hello"
+                and r["runtime"] == "bun"
+                and r["step_index"] == 2
+            )
+        ]
+        errs = qual.verify_bundle(bundle)
+        self.assertTrue(any("missing/extra phases" in e for e in errs), errs)
+
+    def test_negative_incomplete_panel_rejected(self) -> None:
+        bundle = make_valid_bundle()
+        for r in bundle["records"]:
+            if r.get("kind") == "manifest":
+                r["cases"].remove("uhm-m1")
+        errs = qual.verify_bundle(bundle, require_full_panel=True)
+        self.assertTrue(any("incomplete panel" in e for e in errs), errs)
+
+    def test_negative_changed_tool_hash_rejected(self) -> None:
+        bundle = make_valid_bundle()
+        for r in bundle["records"]:
+            if r.get("kind") == "footer":
+                r["post_runtime_sha256"]["verum"] = "changed-mid-run"
+        errs = qual.verify_bundle(bundle)
+        self.assertTrue(any("runtime binary changed" in e for e in errs), errs)
+
+    def test_negative_mixed_units_rejected(self) -> None:
+        bundle = make_valid_bundle()
+        for r in bundle["records"]:
+            if r.get("kind") == "sample" and r["case"] == "uhm-m1" and r["runtime"] == "verum":
+                r["unit"] = "vm_entry"
+                break
+        errs = qual.verify_bundle(bundle)
+        self.assertTrue(any("mixed measurement unit" in e for e in errs), errs)
+
+    def test_uhm_m1_js_matches_independent_oracle_under_bun(self) -> None:
+        bun = shutil.which("bun")
+        if not bun:
+            self.skipTest("bun not installed")
+        js = Path(__file__).resolve().parents[1] / "mixed_workloads" / "uhm_m1.mjs"
+        out = subprocess.check_output([bun, str(js)], timeout=30)
+        ok, detail = qual.verify_uhm_output(out)
+        self.assertTrue(ok, detail)
+        # Negative control: corrupt one CHECKSUM digit and confirm oracle rejects it.
+        tampered = out.replace(b"CHECKSUM P=", b"CHECKSUM P=999")
+        ok_bad, _ = qual.verify_uhm_output(tampered)
+        self.assertFalse(ok_bad)
+
+    def test_bootstrap_ci_identifies_unity_crossing(self) -> None:
+        ci_uncertain = qual.bootstrap_ratio_ci([0.95, 1.05, 0.98, 1.04, 0.97, 1.02])
+        self.assertTrue(ci_uncertain["crosses_unity"])
+        ci_clear = qual.bootstrap_ratio_ci([2.0, 2.1, 2.2, 2.05, 2.15, 2.1])
+        self.assertFalse(ci_clear["crosses_unity"])
+
+
+if __name__ == "__main__":
+    unittest.main()
