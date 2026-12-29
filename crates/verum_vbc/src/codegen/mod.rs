@@ -25305,6 +25305,9 @@ impl VbcCodegen {
         self.lower_signed_conversions(&mut module, |id| {
             func_id_remap.get(&id.0).copied().map(FunctionId)
         });
+        self.lower_imported_cursors(&mut module, |id| {
+            func_id_remap.get(&id.0).copied().map(FunctionId)
+        });
         let mut layout = crate::bytecode::RelocationLayout::default();
         for (index, func) in self.functions.iter().enumerate() {
             if let Some(sites) = self.cursor_sites.get(&func.descriptor.id) {
@@ -27693,6 +27696,9 @@ impl VbcCodegen {
             // VbcFunction owns the working body. Only build_module publishes a
             // decoded descriptor, after the final function and string relocation.
             new_desc.instructions = None;
+            if let Some(sites) = iteration_cursor_cleanup::CursorSites::imported(&instructions) {
+                self.cursor_sites.insert(new_desc.id, sites);
+            }
             self.functions
                 .push(crate::module::VbcFunction::new(new_desc, instructions));
             copied += 1;

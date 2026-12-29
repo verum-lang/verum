@@ -8,6 +8,9 @@ mod selected_stdlib;
 #[path = "private_scalar_step.rs"]
 mod private_scalar_step;
 
+#[path = "imported.rs"]
+mod imported;
+
 #[cfg(feature = "heap_census")]
 #[path = "step_ownership.rs"]
 mod step_ownership;

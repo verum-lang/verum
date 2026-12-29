@@ -1,7 +1,8 @@
 //! A semantic record may have an opaque runtime carrier. Even a by-value
 //! conversion returning Self is insufficient evidence to free its result.
 //! Retain the producer and the selected protocol slots until the bodies have
-//! been linked. These private sites are never imported from an archive.
+//! been linked. A separate proof recovers ownership from relocated archive
+//! code. No producer permission crosses the archive boundary.
 use super::VbcCodegen;
 use crate::{
     Instruction,
@@ -17,6 +18,7 @@ use verum_ast::method_dispatch::ReceiverKind;
 use verum_common::{List, Maybe};
 
 mod factory;
+mod linked;
 
 #[cfg(test)]
 #[path = "../../tests/iteration_cursor_cleanup/guards.rs"]
@@ -37,6 +39,7 @@ pub(super) struct CursorSite {
 pub(super) struct CursorSites {
     body: [u8; 32],
     sites: List<CursorSite>,
+    imported: Maybe<linked::Candidate>,
 }
 
 impl VbcCodegen {
@@ -216,6 +219,16 @@ impl CursorSites {
         (!sites.is_empty()).then(|| Self {
             body: ValueUsePlan::body_hash(code),
             sites,
+            imported: None,
+        })
+    }
+
+    pub(super) fn imported(code: &[Instruction]) -> Maybe<Self> {
+        let candidate = linked::Candidate::find(code)?;
+        Some(Self {
+            body: ValueUsePlan::body_hash(code),
+            sites: List::new(),
+            imported: Some(candidate),
         })
     }
 
@@ -230,7 +243,8 @@ impl CursorSites {
     ) {
         // Native Call tries the caller-relative ID before the literal
         // operand. Require a fully relocated caller on both producer paths.
-        if module.functions[index].func_id_base != 0
+        if self.imported.is_some()
+            || module.functions[index].func_id_base != 0
             || self.body != ValueUsePlan::body_hash(&function.instructions)
         {
             return;
@@ -255,40 +269,37 @@ impl CursorSites {
             let Some(end) = site.authorize(module, code, factory, conversion, step) else {
                 continue;
             };
-            // The compiler's hidden local is reserved throughout this scope.
-            // A return or a labelled exit can retire it before the normal join.
-            // Nested loops have distinct slots, later scopes may reuse them.
-            let outgoing = module.functions[index]
-                .instructions
-                .as_mut()
-                .expect("linked body");
-            if factory.is_some() {
-                // The conversion copies its one argument to its own frame
-                // before publishing the result. Do not leave a second raw
-                // address behind in a staging slot after the owner is freed.
-                // Keep the ordinal and the instruction charge unchanged.
-                let Instruction::Call { dst, args, .. } = &mut outgoing[site.entry - 2] else {
-                    unreachable!("sealed cursor conversion")
-                };
-                if args.start != *dst {
-                    let staging = args.start;
-                    args.start = *dst;
-                    outgoing[site.entry - 3] = Instruction::LoadUnit { dst: staging };
-                }
-            }
-            for op in &mut outgoing[site.entry..end] {
-                if matches!(op, Instruction::DropRef { src } if *src == site.owner) {
-                    *op = Instruction::DropTyped {
-                        src: site.owner,
-                        type_ref: site.cursor.clone(),
-                    };
-                }
-            }
+            site.publish(&mut module.functions[index], end);
         }
     }
 }
 
 impl CursorSite {
+    fn publish(&self, function: &mut FunctionDescriptor, end: usize) {
+        let outgoing = function.instructions.as_mut().expect("linked body");
+        if self.factory.is_some() {
+            // The conversion copies its one argument to its own frame
+            // before publishing the result. Do not leave a second raw
+            // address behind in a staging slot after the owner is freed.
+            // Keep the ordinal and the instruction charge unchanged.
+            let Instruction::Call { dst, args, .. } = &mut outgoing[self.entry - 2] else {
+                unreachable!("sealed cursor conversion")
+            };
+            if args.start != *dst {
+                let staging = args.start;
+                args.start = *dst;
+                outgoing[self.entry - 3] = Instruction::LoadUnit { dst: staging };
+            }
+        }
+        for op in &mut outgoing[self.entry..end] {
+            if matches!(op, Instruction::DropRef { src } if *src == self.owner) {
+                *op = Instruction::DropTyped {
+                    src: self.owner,
+                    type_ref: self.cursor.clone(),
+                };
+            }
+        }
+    }
     fn authorize(
         &self,
         module: &VbcModule,
