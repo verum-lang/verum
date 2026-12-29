@@ -300,6 +300,92 @@ fn intrinsic_declaration_bound(function: &FunctionDecl) -> Option<PropertyRequir
     Some(intrinsic_requirement(&name).unwrap_or(PropertyRequirement::Unrestricted))
 }
 
+/// A bodyless `@intrinsic` declaration supplies checked pure write evidence
+/// only when its registry bound is strictly `Pure` (with no implicit call
+/// computation) and every declared parameter and return type carries only
+/// immutable primitive or slice/array/tuple values (no mutable references,
+/// raw pointers, nominal interior-mutable handles, or callbacks).
+pub(super) fn checked_pure_intrinsic_declaration(
+    function: &FunctionDecl,
+    param_types: &[Type],
+    return_type: &Type,
+) -> bool {
+    if !function.is_pure || function.is_meta || function.body.is_some() {
+        return false;
+    }
+    let Some(bound) = intrinsic_declaration_bound(function) else {
+        return false;
+    };
+    if !bound.implies(&PropertyRequirement::declared_function(true, false)) {
+        return false;
+    }
+    param_types.iter().all(is_strictly_immutable_scalar_view)
+        && is_strictly_immutable_scalar_view(return_type)
+}
+
+fn is_strictly_immutable_scalar_view(ty: &Type) -> bool {
+    let mut stack: verum_common::List<&Type> = verum_common::List::new();
+    stack.push(ty);
+    let mut steps = 0usize;
+    while let Some(current) = stack.pop() {
+        steps += 1;
+        if steps > 128 {
+            return false;
+        }
+        match current {
+            Type::Unit | Type::Bool | Type::Int | Type::Float | Type::Char | Type::Text => {}
+            Type::Named { path, args } if args.is_empty() => {
+                let is_primitive_scalar = path.as_ident().is_some_and(|ident| {
+                    matches!(
+                        ident.name.as_str(),
+                        "Byte"
+                            | "UInt8"
+                            | "UInt16"
+                            | "UInt32"
+                            | "UInt64"
+                            | "USize"
+                            | "Int8"
+                            | "Int16"
+                            | "Int32"
+                            | "Int64"
+                            | "ISize"
+                            | "Float32"
+                            | "Float64"
+                            | "u8"
+                            | "u16"
+                            | "u32"
+                            | "u64"
+                            | "usize"
+                            | "i8"
+                            | "i16"
+                            | "i32"
+                            | "i64"
+                            | "isize"
+                            | "f32"
+                            | "f64"
+                    )
+                });
+                if !is_primitive_scalar {
+                    return false;
+                }
+            }
+            Type::Reference { mutable: false, inner }
+            | Type::CheckedReference { mutable: false, inner }
+            | Type::UnsafeReference { mutable: false, inner }
+            | Type::Slice { element: inner }
+            | Type::Array { element: inner, .. } => stack.push(inner),
+            Type::Refined { base, .. } => stack.push(base),
+            Type::Tuple(items) => {
+                for item in items.iter() {
+                    stack.push(item);
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn has_implicit_call_computation(function: &FunctionDecl) -> bool {
     has_implicit_call_boundary(function) || function.params.iter().any(|param| matches!(
         &param.kind, verum_ast::FunctionParamKind::Regular { default_value: Some(_), .. }

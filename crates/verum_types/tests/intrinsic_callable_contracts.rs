@@ -558,3 +558,66 @@ fn unavailable_gradient_lookups_cannot_register_a_rule() {
         assert!(!found.is_empty(), "{args}");
     }
 }
+
+#[test]
+fn bodyless_pure_byte_intrinsics_record_checked_pure_writes_and_reject_impure() {
+    use verum_ast::ItemKind;
+    use verum_ast::source_signature::{
+        PureWriteEvidence, check_pure_write_evidence, pure_write_evidence,
+    };
+
+    let source = r#"
+        @intrinsic("bytes_find_byte")
+        public pure fn bytes_find_byte(haystack: &[Byte], start: Int, len: Int, needle: Byte) -> Int;
+
+        @intrinsic("bytes_cmp")
+        public pure fn bytes_cmp(
+            lhs: &[Byte],
+            lhs_start: Int,
+            lhs_len: Int,
+            rhs: &[Byte],
+            rhs_start: Int,
+            rhs_len: Int,
+        ) -> Int;
+    "#;
+    let mut module = Parser::new(source).parse_module().unwrap();
+    let mut checker = TypeChecker::new();
+    checker.register_builtins();
+    for item in &module.items {
+        checker.check_item(item).unwrap();
+    }
+    checker.commit_resolved_call_targets(&mut module);
+    for item in &module.items {
+        let ItemKind::Function(func) = &item.kind else { continue };
+        assert_eq!(
+            pure_write_evidence(func),
+            Some(PureWriteEvidence::Body),
+            "expected CheckedPureWrites on {}",
+            func.name.name
+        );
+        check_pure_write_evidence(func, false).unwrap();
+    }
+
+    // Negative control 1: bodyless pure fn without @intrinsic must NOT receive CheckedPureWrites.
+    let unbacked = r#"public pure fn unbacked_pure(x: Int) -> Int;"#;
+    let mut unbacked_mod = Parser::new(unbacked).parse_module().unwrap();
+    let mut checker = TypeChecker::new();
+    checker.register_builtins();
+    for item in &unbacked_mod.items {
+        let _ = checker.check_item(item);
+    }
+    checker.commit_resolved_call_targets(&mut unbacked_mod);
+    let ItemKind::Function(func) = &unbacked_mod.items[0].kind else { panic!("expected fn") };
+    assert_eq!(pure_write_evidence(func), None);
+    assert!(check_pure_write_evidence(func, false).is_err());
+
+    // Negative control 2: bodyless impure intrinsic marked `pure` must be rejected with ImpurePureFunction.
+    let impure = errors(r#"
+        @intrinsic("memmove")
+        public pure fn bad_memmove(dst: &mut Byte, src: &Byte, count: USize);
+    "#);
+    assert!(
+        impure.iter().any(|e| e.contains("ImpurePureFunction")),
+        "{impure:?}"
+    );
+}

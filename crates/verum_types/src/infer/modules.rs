@@ -11358,6 +11358,12 @@ impl TypeChecker {
                     self.declaring_source_type_declaration(target.as_str())
                 });
             if supplies_purity { self.type_registry.record_checked_pure_writes(func.span); }
+        } else if super::callable_properties::checked_pure_intrinsic_declaration(
+            func,
+            &param_types,
+            &final_return_type,
+        ) {
+            self.type_registry.record_checked_pure_writes(func.span);
         }
         Ok(final_func_type)
     }
