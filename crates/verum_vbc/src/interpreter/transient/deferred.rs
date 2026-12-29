@@ -2,6 +2,7 @@
 //! resumes the outer proof. Nonlocal exits revoke the entire stack through
 //! the frame-local interruption hooks.
 use super::{InterpreterState, List, Maybe, Ticket, Value, Watch, eligible};
+use crate::interpreter::dispatch_table::handlers::cbgr_helpers::checked_operand_generation;
 use crate::{
     instruction::{Reg, RegRange},
     module::FunctionId,
@@ -335,7 +336,9 @@ impl Deferred {
             return None;
         }
         // Accept direct references into this frame only. Reject unchecked
-        // sentinels, truncated generations, forwarding and projected storage.
+        // sentinels, forwarding and projected storage. Compare the operand
+        // in its encoded generation window. The separate full-width receipt
+        // for the private sum is rechecked below, including the epoch.
         let place = |r: Reg, mutable: bool| {
             let value = state.get_reg(r);
             if !value.is_cbgr_regref() || value.cbgr_regref_is_mut() != mutable {
@@ -347,8 +350,7 @@ impl Deferred {
             if rel.0 >= frame.reg_count
                 || slots.contains(&rel)
                 || !state.registers.is_live_slot(slot)
-                || generation == crate::interpreter::registers::GEN_NO_CHECK
-                || generation != state.registers.get_generation(slot)
+                || !checked_operand_generation(generation, state.registers.get_generation(slot))
             {
                 return None;
             }

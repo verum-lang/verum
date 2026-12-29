@@ -83,3 +83,21 @@ fn obsolete_environment_setting_cannot_restore_integer_references() {
         }
     }
 }
+
+#[test]
+fn checked_operands_follow_the_register_window_and_refuse_unchecked_sentinels() {
+    let window = 1 << CBGR_REGREF_GEN_BITS;
+    for start in [window - 1, window, window + 1, 2 * window + 7] {
+        for mutable in [false, true] {
+            let encoded = Value::cbgr_regref(5, start, mutable).cbgr_regref_generation();
+            assert!(checked_operand_generation(encoded, start));
+            assert!(!checked_operand_generation(encoded, start + 1));
+            assert!(!checked_operand_generation(encoded, start - 1));
+        }
+    }
+    for high in [0, window, 2 * window] {
+        let current = high | crate::interpreter::registers::GEN_NO_CHECK;
+        let encoded = Value::cbgr_regref(7, current, false).cbgr_regref_generation();
+        assert!(!checked_operand_generation(encoded, current));
+    }
+}

@@ -1040,6 +1040,14 @@ pub(super) fn regref_generation_matches(ref_generation: u32, current_generation:
     (ref_generation & CBGR_REGREF_GEN_MASK) == (current_generation & CBGR_REGREF_GEN_MASK)
 }
 
+/// Match the encoded generation of a checked operand against a live slot.
+/// This admits no unchecked sentinel and establishes no ownership. A stored
+/// release receipt still needs the owner's full generation and epoch.
+#[inline]
+pub(in crate::interpreter) fn checked_operand_generation(encoded: u32, current: u32) -> bool {
+    encoded != CBGR_NO_CHECK_GENERATION && regref_generation_matches(encoded, current)
+}
+
 /// Validates CBGR generation and epoch for a register-based reference.
 ///
 /// Returns `Ok(())` if the reference is valid, or `Err(Panic)` if
