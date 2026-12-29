@@ -3,13 +3,17 @@
 //! A projection is symbolic until an exact caller supplies the aggregate fact.
 //! Unknown effects and joins never prove a slot address. This is deliberately
 //! finite and does not infer reference representation from type/method names.
+use super::array_storage::operands::Operands;
 use super::native_call::{
     ArgumentView, NativeCallReceipt, ReferenceSite, ReferenceSiteKind, ResultView,
 };
 use verum_common::{Heap, List, Map, OrderedMap, Set};
 use verum_vbc::{
     Instruction as I, Reg,
-    instruction::{MemSubOpcode as Mem, SysSubOpcode as Sys, TensorSubOpcode, TextCategory, TextSubOpcode},
+    instruction::{
+        ArithCategory, ArithSubOpcode, MemSubOpcode as Mem, SysSubOpcode as Sys, TensorSubOpcode,
+        TextCategory, TextSubOpcode,
+    },
     module::{FunctionDescriptor, FunctionId, VbcModule},
     types::{TypeId, TypeRef},
 };
@@ -1351,28 +1355,25 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     state.invalidate_storage();
                     write = Some((dst, R::Value));
                 }
-                I::ArithExtended { sub_op, operands } if matches!(
-                    verum_vbc::instruction::ArithSubOpcode::from_byte(*sub_op),
-                    Some(verum_vbc::instruction::ArithSubOpcode::FptruncF
-                        | verum_vbc::instruction::ArithSubOpcode::FpextF
-                        | verum_vbc::instruction::ArithSubOpcode::F32ToBits
-                        | verum_vbc::instruction::ArithSubOpcode::F32FromBits
-                        | verum_vbc::instruction::ArithSubOpcode::F64ToBits
-                        | verum_vbc::instruction::ArithSubOpcode::F64FromBits)
-                ) => {
-                    // Only a complete pair proves a unary scalar operation.
-                    // Keep other argument origins live across conversions.
-                    let Ok([dst, src]) = super::instruction::exact_operand_registers(operands) else {
-                        return BodyFacts::unknown(instructions.len());
-                    };
-                    if dst.0 >= fd.register_count || src.0 >= fd.register_count {
+                op if let Some((dst, src)) = Operands::scalar_conversion(op) => {
+                    if dst.0 >= fd.register_count || src.0 >= fd.register_count
+                        || dst.0 > Reg::MAX || src.0 > Reg::MAX
+                    {
                         return BodyFacts::unknown(instructions.len());
                     }
+                    // Observe the old argument even for an in-place conversion.
+                    // State::put then retires only the destination's origin.
                     use_input(src, 8, &state);
                     write = Some((dst, R::Value));
                 }
+                I::ArithExtended { sub_op, .. } if ArithSubOpcode::from_byte(*sub_op)
+                    .is_some_and(|kind| kind.meta().category == ArithCategory::TypeConversions) =>
+                {
+                    // A malformed conversion cannot supply even a partial call summary.
+                    return BodyFacts::unknown(instructions.len());
+                }
                 I::Exp10 { dst, src, .. } | I::ScalarBitcast { dst, src, .. } |
-                I::Not { dst, src } | I::CvtToI { dst, src } | I::CvtToF { dst, src }
+                I::Not { dst, src }
                 | I::UnaryI { dst, src, .. } | I::UnaryF { dst, src, .. } => {
                     use_input(*src, 8, &state);
                     write = Some((*dst, R::Value));

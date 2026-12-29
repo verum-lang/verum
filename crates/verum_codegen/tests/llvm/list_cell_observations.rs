@@ -34,11 +34,18 @@ fn list_observations_require_an_unchanged_argument_and_unanimous_calls() {
     )
     .parse_module()
     .unwrap();
-    for (input, loads) in [
-        (Input::Slot, 4),
-        (Input::Reassigned, 1),
-        (Input::ConflictingCall, 0),
-        (Input::Object, 0),
+    // An opaque operation forces the callee to justify each load locally.
+    // With a complete scalar summary, each caller that passes a slot can
+    // instead load once, before entering touch. Object arguments never load.
+    for (input, opaque, loads, caller_loads) in [
+        (Input::Slot, true, 4, 0),
+        (Input::Reassigned, true, 1, 0),
+        (Input::ConflictingCall, true, 0, 0),
+        (Input::Object, true, 0, 0),
+        (Input::Slot, false, 0, 1),
+        (Input::Reassigned, false, 0, 1),
+        (Input::ConflictingCall, false, 0, 1),
+        (Input::Object, false, 0, 0),
     ] {
         let mut vbc = VbcCodegen::new().compile_module(&ast).unwrap();
         let touch = vbc.find_function_by_name("touch").unwrap();
@@ -89,8 +96,6 @@ fn list_observations_require_an_unchanged_argument_and_unanimous_calls() {
             type_hint: 1,
         };
         let mut consumer = List::from_iter([
-            // The first observation precedes the opaque conversion. The
-            // conversion discards local analysis facts without modifying r0.
             length.clone(),
             I::LoadFalse { dst: Reg(2) },
             I::CvtBI {
@@ -98,6 +103,13 @@ fn list_observations_require_an_unchanged_argument_and_unanimous_calls() {
                 src: Reg(2),
             },
         ]);
+        if opaque {
+            // Popcnt of zero keeps the same index without touching r0.
+            consumer.push(I::ArithExtended {
+                sub_op: verum_vbc::instruction::ArithSubOpcode::Popcnt.to_byte(),
+                operands: vec![3, 3],
+            });
+        }
         if matches!(input, Input::Reassigned) {
             consumer.push(I::NewList {
                 dst: Reg(4),
@@ -145,5 +157,24 @@ fn list_observations_require_an_unchanged_argument_and_unanimous_calls() {
         };
         assert_eq!(count("%reference_value_load"), loads, "{input:?} {ir}");
         assert_eq!(count("%reference_value_view"), 4 - loads, "{input:?} {ir}");
+        let main = lower.module().get_function("verum_main").unwrap();
+        let caller = main.print_to_string();
+        let ir = caller.to_str().unwrap();
+        assert_eq!(
+            ir.lines()
+                .filter(|line| line.trim_start().starts_with("%reference_value_load"))
+                .count(),
+            caller_loads,
+            "{input:?} opaque={opaque} {ir}"
+        );
+        let mut calls = ir.lines().filter_map(|line| {
+            line.split_once("@touch(i64 ")
+                .map(|(_, arg)| arg.starts_with("%reference_value_load"))
+        });
+        assert_eq!(calls.next(), Some(caller_loads == 1), "{input:?} {ir}");
+        if matches!(input, Input::ConflictingCall) {
+            assert_eq!(calls.next(), Some(false), "{input:?} {ir}");
+        }
+        assert_eq!(calls.next(), None, "{input:?} {ir}");
     }
 }

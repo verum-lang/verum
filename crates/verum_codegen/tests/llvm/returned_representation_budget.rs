@@ -1971,27 +1971,128 @@ fn t5428_float_conversions_preserve_only_independent_argument_demands() {
             .body(id)
             .parameter_uses
     };
-    for kind in [
-        Arithmetic::FptruncF,
-        Arithmetic::FpextF,
-        Arithmetic::F32ToBits,
-        Arithmetic::F32FromBits,
-        Arithmetic::F64ToBits,
-        Arithmetic::F64FromBits,
+    for (kind, tail) in [
+        (Arithmetic::SextI, &[8, 64][..]),
+        (Arithmetic::ZextI, &[16, 64]),
+        (Arithmetic::IntTrunc, &[8]),
+        (Arithmetic::FptruncF, &[]),
+        (Arithmetic::FpextF, &[]),
+        (Arithmetic::F32ToBits, &[]),
+        (Arithmetic::F32FromBits, &[]),
+        (Arithmetic::F64ToBits, &[]),
+        (Arithmetic::F64FromBits, &[]),
     ] {
-        let convert = |operands| I::ArithExtended {
+        let convert = |prefix: &[u8]| I::ArithExtended {
             sub_op: kind.to_byte(),
-            operands,
+            operands: [prefix, tail].concat(),
         };
-        assert_eq!(observe(convert(vec![2, 1])).as_slice(), [1, 8]);
-        assert_eq!(observe(convert(vec![2, 0])).as_slice(), [9, 0]);
-        assert_eq!(observe(convert(vec![0, 1])).as_slice(), [0, 8]);
-        for invalid in [vec![2], vec![2, 1, 0], vec![2, 4], vec![4, 1]] {
-            assert!(observe(convert(invalid)).is_empty());
+        for (prefix, expected) in [
+            ([2, 1], [1, 8]), ([2, 0], [9, 0]), ([0, 1], [0, 8]),
+            ([0, 0], [8, 0]), ([1, 1], [1, 8]),
+        ] {
+            assert_eq!(observe(convert(&prefix)).as_slice(), expected, "{kind:?} {prefix:?}");
         }
+        for invalid in [&[2][..], &[2, 1, 0], &[2, 4], &[4, 1], &[2, 0x80, 1]] {
+            assert!(observe(convert(invalid)).is_empty(), "{kind:?} {invalid:?}");
+        }
+    }
+    let typed = |dst, src| [
+        I::CvtIF { dst, src },
+        I::CvtFI { dst, src, mode: verum_vbc::instruction::FloatToIntMode::Trunc },
+        I::CvtIC { dst, src },
+        I::CvtCI { dst, src },
+        I::CvtBI { dst, src },
+        I::CvtToI { dst, src },
+        I::CvtToF { dst, src },
+    ];
+    for (dst, src, expected) in [(2, 1, [1, 8]), (0, 1, [0, 8]), (0, 0, [8, 0])] {
+        for op in typed(Reg(dst), Reg(src)) {
+            assert_eq!(observe(op.clone()).as_slice(), expected, "{op:?}");
+        }
+    }
+    for op in typed(Reg(4), Reg(0)).into_iter().chain(typed(Reg(2), Reg(4))) {
+        assert!(observe(op.clone()).is_empty(), "{op:?}");
     }
     assert_eq!(observe(I::DebugPrint { value: Reg(1) }).as_slice(), [1, 8]);
     assert_eq!(observe(I::DebugPrint { value: Reg(0) }).as_slice(), [9, 0]);
+}
+
+#[test]
+fn extended_conversion_selected_call_preserves_only_proven_argument_demands() {
+    use crate::llvm::native_call::NativeArgument;
+    use verum_llvm::context::Context;
+    use verum_vbc::instruction::{BinaryIntOp, RegRange};
+
+    let ast = verum_fast_parser::Parser::new(
+        "type Packet is { amount: Int };
+         fn read(item: Packet, scalar: Int) -> Int { item.amount + scalar }
+         fn relay(item: Packet, scalar: Int) -> Int { read(item, scalar) }",
+    )
+    .parse_module()
+    .unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let read = module.find_function_by_name("read").unwrap();
+    let relay = module.find_function_by_name("relay").unwrap();
+    let caller = module.get_function_mut(relay).unwrap();
+    caller.register_count = 3;
+    caller.instructions = Some(vec![
+        I::Call { dst: Reg(2), func_id: read.0, args: RegRange::new(Reg(0), 2) },
+        I::Ret { value: Reg(2) },
+    ]);
+
+    let context = Context::create();
+    let native = context.create_module("conversion_inputs");
+    let word = context.i64_type();
+    let signature = word.fn_type(&[word.into(), word.into()], false);
+    let inner = native.add_function("read", signature, None);
+    let outer = native.add_function("relay", signature, None);
+    let builder = context.create_builder();
+    builder.position_at_end(context.append_basic_block(outer, "entry"));
+    let args = [outer.get_nth_param(0).unwrap().into(), outer.get_nth_param(1).unwrap().into()];
+    let call = builder.build_call(inner, &args, "sum").unwrap();
+    let result = call.try_as_basic_value().basic().unwrap();
+    builder.build_return(Some(&result)).unwrap();
+    let edge = NativeCallReceipt {
+        instruction: 0,
+        destination: 2,
+        call,
+        arguments: List::from_iter([
+            NativeArgument { view: ArgumentView::Register(0), value: args[0] },
+            NativeArgument { view: ArgumentView::Register(1), value: args[1] },
+        ]),
+        result: Some(result),
+        result_view: ResultView::Word,
+    };
+    for (width, selected) in [(64, true), (0, true), (64, false)] {
+        // Make the word normalization explicit and reuse the scalar input.
+        // Only a complete conversion in the selected body preserves r0.
+        let callee = module.get_function_mut(read).unwrap();
+        callee.register_count = 3;
+        callee.instructions = Some(vec![
+            I::ArithExtended {
+                sub_op: ArithSubOpcode::IntTrunc.to_byte(),
+                operands: vec![1, 1, width],
+            },
+            I::GetF { dst: Reg(2), obj: Reg(0), field_idx: 0 },
+            I::BinaryI { op: BinaryIntOp::Add, dst: Reg(2), a: Reg(2), b: Reg(1) },
+            I::Ret { value: Reg(2) },
+        ]);
+        let mut edges = List::new();
+        if selected {
+            edges.push((read.0, edge.clone()));
+        }
+        let calls = Map::from_iter([(relay.0, edges), (read.0, List::new())]);
+        let facts = Analysis::new(&module, &calls, &Map::new()).body(relay);
+        if selected && width == 64 {
+            assert_eq!(facts.parameter_uses.as_slice(), [1, 8]);
+            assert_eq!(facts.result, R::Value);
+            assert!(!facts.may_write);
+        } else {
+            assert_eq!(facts.parameter_uses.as_slice(), [8, 8]);
+            assert_eq!(facts.result, R::Unknown);
+            assert!(facts.may_write);
+        }
+    }
 }
 
 #[test]
