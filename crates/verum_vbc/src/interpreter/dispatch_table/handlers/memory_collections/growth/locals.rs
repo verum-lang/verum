@@ -174,13 +174,14 @@ impl Locals {
         self.views.end_method();
         self.text.end();
         self.end_numeric_method();
+        self.deferred.end_method();
     }
 
     pub(in crate::interpreter) fn end_numeric_method(&mut self) {
         self.detach.end_numeric();
         self.records.end();
         self.returned.end();
-        self.deferred.end_method();
+        self.deferred.end_numeric();
         if self.awaiting_numeric {
             self.take_borrow();
         }

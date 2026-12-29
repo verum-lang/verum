@@ -2,8 +2,8 @@
 //! analysis and cross-tier iterator ownership proofs. Unknown operations
 //! reject the analysis. A write alone never establishes ownership.
 use crate::{
-    encoding::decode_reg,
-    instruction::{Instruction as I, Reg, RegRange, TextSubOpcode},
+    encoding::{ElementProjectionAccess, decode_element_projection, decode_reg, reg_size},
+    instruction::{CbgrSubOpcode, Instruction as I, Reg, RegRange, TextSubOpcode},
     module::FunctionId,
 };
 use verum_common::Maybe;
@@ -15,6 +15,11 @@ pub(crate) enum Prefix {
     Scalar,
     Projection,
     Barrier,
+    // Barriers specific to the caller-side step proof. Never move the
+    // producer/consumer window across a borrow, witness or generic call.
+    Element,
+    Witness,
+    GenericCall,
     // No address escapes. Check the register envelope, but require
     // overwrite on every incoming path before any such operation.
     Observer,
@@ -28,6 +33,7 @@ pub(crate) enum Vocabulary {
     Views,
     Detached,
     Iteration,
+    LastUse,
 }
 
 pub(crate) struct Step {
@@ -56,6 +62,7 @@ impl Step {
         vocabulary: Vocabulary,
     ) -> Maybe<Self> {
         let views = vocabulary == Vocabulary::Views;
+        let step_consumer = matches!(vocabulary, Vocabulary::Iteration | Vocabulary::LastUse);
         let mut step = Self {
             prefix: match op {
                 I::GetVariantData { field: 0, .. } => Prefix::Projection,
@@ -95,6 +102,38 @@ impl Step {
                 None
             }
             I::Nop | I::TryEnd => None,
+            I::CbgrExtended {
+                sub_op,
+                ref operands,
+            } if step_consumer && sub_op == CbgrSubOpcode::RefListElement as u8 => {
+                // This envelope is opaque to encode_instruction. Independently
+                // rule out overlong registers, unknown access and trailing data.
+                let mut cursor = 0;
+                let ([dst, list, index], access) =
+                    decode_element_projection(operands, &mut cursor).ok()?;
+                let expected = reg_size(dst)
+                    + reg_size(list)
+                    + reg_size(index)
+                    + usize::from(access != ElementProjectionAccess::Inherit);
+                if cursor != expected
+                    || cursor != operands.len()
+                    || [dst, list, index].iter().any(|r| r.0 > Reg::MAX)
+                {
+                    return None;
+                }
+                // Resolving the receiver can follow references. Keep its
+                // source off the result slot even across earlier iterations.
+                step.prefix = Prefix::Element;
+                step.borrow = Some(list);
+                inputs(&[list, index]);
+                Some(dst)
+            }
+            I::SetCallWitness { ref type_args } if step_consumer && !type_args.is_empty() => {
+                // Only the current frame's type table is consulted here.
+                // The next CallM still needs its own operand proof.
+                step.prefix = Prefix::Witness;
+                None
+            }
             I::SetCallWitness { .. } if vocabulary == Vocabulary::Detached => None,
             I::CmpG { dst, a, b, .. } if vocabulary == Vocabulary::Detached => {
                 inputs(&[a, b]);
@@ -236,9 +275,14 @@ impl Step {
                 inputs(&[a, b]);
                 Some(dst)
             }
-            I::CallG { dst, args, .. } if views || vocabulary == Vocabulary::Detached => {
+            I::CallG { dst, args, .. }
+                if views || vocabulary == Vocabulary::Detached || step_consumer =>
+            {
                 if args.start.0.checked_add(u16::from(args.count))? > width {
                     return None;
+                }
+                if step_consumer {
+                    step.prefix = Prefix::GenericCall;
                 }
                 step.args = Some(args);
                 Some(dst)
@@ -287,6 +331,25 @@ impl Step {
             return None;
         }
         Some(step)
+    }
+
+    // Called after converting all jump and handler targets to indices.
+    // A staged witness must be consumed by the adjacent plain method.
+    // An alternate entry would dispatch it with different evidence.
+    pub(crate) fn invalid_witness(steps: &[Self]) -> Maybe<usize> {
+        for (at, step) in steps.iter().enumerate() {
+            if matches!(step.prefix, Prefix::Witness)
+                && !steps.get(at + 1).is_some_and(|next| next.plain_method)
+            {
+                return Some(at);
+            }
+            if let Some(previous) = step.target.and_then(|to| to.checked_sub(1))
+                && matches!(steps[previous].prefix, Prefix::Witness)
+            {
+                return Some(at);
+            }
+        }
+        None
     }
 
     pub(crate) fn reads_explicitly(&self, reg: Reg) -> bool {

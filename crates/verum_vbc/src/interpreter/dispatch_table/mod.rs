@@ -884,7 +884,8 @@ fn run_sync_frame_outcome(
             })?;
         initialize(state, base);
         state.set_pc(0);
-        match dispatch_loop_outcome(state, depth, preserve_throw)? {
+        let plain_sync = !preserve_throw && exception.is_none() && pending_witness.is_none();
+        match dispatch_loop_outcome(state, depth, preserve_throw, plain_sync)? {
             DispatchExit::Returned(value) => Ok(SyncFrameOutcome::Returned(value)),
             DispatchExit::UnhandledThrow(value) => Ok(SyncFrameOutcome::Thrown(value)),
         }
@@ -1342,7 +1343,7 @@ pub fn dispatch_loop_table_with_entry_depth(
     state: &mut InterpreterState,
     entry_depth: usize,
 ) -> InterpreterResult<Value> {
-    match dispatch_loop_outcome(state, entry_depth, false)? {
+    match dispatch_loop_outcome(state, entry_depth, false, false)? {
         DispatchExit::Returned(value) => Ok(value),
         DispatchExit::UnhandledThrow(value) => {
             Err(handlers::exceptions::unhandled_throw_error(state, value))
@@ -1354,6 +1355,7 @@ fn dispatch_loop_outcome(
     state: &mut InterpreterState,
     entry_depth: usize,
     preserve_throw: bool,
+    synchronous_frame: bool,
 ) -> InterpreterResult<DispatchExit> {
     #[cfg(feature = "dispatch_samples")]
     let mut sampling = samples::Dispatch::enter(state);
@@ -1363,9 +1365,10 @@ fn dispatch_loop_outcome(
         state.dispatch_deadline = std::time::Instant::now().checked_add(std::time::Duration::from_millis(state.config.timeout_ms));
     }
     let may_suspend = state.task_may_suspend;
-    if entry_depth > 0 { state.task_may_suspend = false; }
     let origin_before_call = handlers::memory_collections::Locals::suspended_origin(state, entry_depth);
-    let enabled = state.transient.enter(entry_depth, &state.module);
+    let (enabled, ancestor_pc) =
+        super::transient::Deferred::enter_dispatch(state, entry_depth, synchronous_frame);
+    if entry_depth > 0 { state.task_may_suspend = false; }
     if entry_depth == 0 && !enabled {
         handlers::memory_collections::Locals::begin_dispatch(state);
     }
@@ -1380,7 +1383,9 @@ fn dispatch_loop_outcome(
     );
     #[cfg(feature = "heap_census")]
     { state.heap.census_origin = origin; }
-    state.transient.leave(enabled);
+    super::transient::Deferred::leave_dispatch(
+        state, entry_depth, enabled, ancestor_pc, matches!(result, Ok(DispatchExit::Returned(_))),
+    );
     if let Some(frame) = origin_before_call
         && matches!(result, Ok(DispatchExit::Returned(_)))
     {

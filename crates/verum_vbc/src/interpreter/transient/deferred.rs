@@ -2,6 +2,11 @@
 //! resumes the outer proof. Nonlocal exits revoke the entire stack through
 //! the frame-local interruption hooks.
 use super::{InterpreterState, List, Maybe, Ticket, Value, Watch, eligible};
+use crate::{
+    instruction::{Reg, RegRange},
+    module::FunctionId,
+    types::{CbgrTier, Mutability, TypeId, TypeRef},
+};
 
 const MAX_PENDING: usize = 8;
 type Receipt = (Ticket, (u32, u16));
@@ -15,10 +20,97 @@ struct Entry {
 pub(in crate::interpreter) struct Deferred {
     pub(in crate::interpreter) depth: usize,
     entries: List<Entry>,
-    awaiting_numeric: bool,
+    awaiting_method: bool,
 }
 
 impl Deferred {
+    // The synchronous caller's r0 is scratch. Only a strict ancestor can
+    // remain untouched, and only after all its indirect operands resolved.
+    fn ancestor_pc(&self, state: &InterpreterState, depth: usize) -> Maybe<u32> {
+        if self.depth == 0
+            || self.depth >= depth
+            || self.awaiting_method
+            || self.entries.is_empty()
+            || !eligible(state)
+            || !state.config.cbgr_enabled
+            || !state.pending_drops.is_empty()
+            || state.pending_deref_receiver.is_some()
+            || state.config.trace_enabled
+            || state.task_may_suspend
+            || state.turn_yielded
+            || state.hessian_input.is_some()
+        {
+            return None;
+        }
+        let frame = state.call_stack.at(self.depth - 1)?;
+        if !frame.parameter_convention_checked || frame.operand_end != u32::MAX {
+            return None;
+        }
+        for entry in &self.entries {
+            let (t, version) = entry.pending;
+            if entry.depth != self.depth
+                || !t.methods.borrowed_pair
+                || t.caller != frame.function
+                || t.base != frame.reg_base
+                || t.result.0 >= frame.reg_count
+                || frame.receiver_may_be_borrowed(t.result)
+            {
+                return None;
+            }
+            let slot = t.base.checked_add(u32::from(t.result.0))?;
+            if !state.registers.is_live_slot(slot)
+                || state.registers.get_generation_epoch(slot) != version
+                || state.registers.get(t.base, t.result).to_bits() != t.bits
+            {
+                return None;
+            }
+        }
+        Some(frame.pc)
+    }
+
+    pub(in crate::interpreter) fn enter_dispatch(
+        state: &mut InterpreterState,
+        depth: usize,
+        synchronous: bool,
+    ) -> (bool, Maybe<u32>) {
+        let mut parked = None;
+        let mut pc = None;
+        if synchronous && state.call_stack.depth().checked_sub(1) == Some(depth) {
+            pc = state
+                .transient
+                .local_lists
+                .deferred
+                .ancestor_pc(state, depth);
+            if pc.is_some() {
+                parked = Some(std::mem::take(&mut state.transient.local_lists.deferred));
+            }
+        }
+        let enabled = state.transient.enter(depth, &state.module);
+        // Keep the receipts in the ordinary interruptible store for the
+        // entire run. A catch, reset or another entry revokes them there.
+        if let Some(parent) = parked {
+            state.transient.local_lists.deferred = parent;
+        }
+        (enabled, pc)
+    }
+
+    pub(in crate::interpreter) fn leave_dispatch(
+        state: &mut InterpreterState,
+        depth: usize,
+        enabled: bool,
+        pc: Maybe<u32>,
+        returned: bool,
+    ) {
+        let parked = (pc.is_some() && returned && state.call_stack.depth() == depth)
+            .then(|| std::mem::take(&mut state.transient.local_lists.deferred));
+        state.transient.leave(enabled);
+        if let Some(parent) = parked
+            && parent.ancestor_pc(state, depth) == pc
+        {
+            state.transient.local_lists.deferred = parent;
+        }
+    }
+
     fn checked(state: &InterpreterState, t: Ticket) -> Maybe<(u32, u16)> {
         let frame = state.call_stack.current()?;
         if !eligible(state)
@@ -75,7 +167,7 @@ impl Deferred {
             *active = Self::default();
             return;
         }
-        if active.awaiting_numeric {
+        if active.awaiting_method {
             // A dispatch that re-enters before selection has not proved its
             // operands. Never suspend that permission underneath a child.
             active.unresolved_call(active.depth);
@@ -126,28 +218,198 @@ impl Deferred {
                 self.entries.pop();
             }
             self.depth = self.entries.last().map_or(0, |entry| entry.depth);
-            self.awaiting_numeric = false;
+            self.awaiting_method = false;
         }
     }
 
     pub(in crate::interpreter) fn begin_method(&mut self, depth: usize, plain: bool) {
+        if self.awaiting_method {
+            self.unresolved_call(self.depth);
+            return;
+        }
         if self.depth == depth {
-            if plain && !self.awaiting_numeric {
-                self.awaiting_numeric = true;
+            if plain {
+                self.awaiting_method = true;
             } else {
                 self.unresolved_call(depth);
             }
         }
     }
 
+    fn has_pair(&self) -> bool {
+        self.entries
+            .iter()
+            .rev()
+            .take_while(|e| e.depth == self.depth)
+            .any(|e| e.pending.0.methods.borrowed_pair)
+    }
+
+    pub(in crate::interpreter) fn expecting_pair(&self, depth: usize) -> bool {
+        self.depth == depth && self.awaiting_method && self.has_pair()
+    }
+
+    // A cache hit skips the ordinary begin/end hooks. It establishes only
+    // numeric operands and must not satisfy a borrowed-call obligation.
+    #[inline]
+    pub(in crate::interpreter) fn cached_numeric(&mut self, depth: usize) {
+        if self.depth == depth && self.has_pair() {
+            self.unresolved_call(depth);
+        }
+    }
+
+    /// Only called by the resolved source branch, with this invocation's
+    /// actual operand registers. Refusal leaves end_method to revoke it.
+    pub(in crate::interpreter) fn selected_pair(
+        state: &mut InterpreterState,
+        target: FunctionId,
+        receiver: Reg,
+        args: RegRange,
+        dst: Reg,
+    ) {
+        if Self::check_pair(state, target, receiver, args, dst).is_some() {
+            state.transient.local_lists.deferred.awaiting_method = false;
+        }
+    }
+
+    fn check_pair(
+        state: &InterpreterState,
+        target: FunctionId,
+        receiver: Reg,
+        args: RegRange,
+        dst: Reg,
+    ) -> Maybe<()> {
+        let depth = state.call_stack.depth();
+        let active = &state.transient.local_lists.deferred;
+        if !active.expecting_pair(depth)
+            || !eligible(state)
+            || !state.config.cbgr_enabled
+            || args.count != 1
+            || state.method_profile.is_some()
+            || state.pending_call_witness.is_some()
+            || state.pending_deref_receiver.is_some()
+        {
+            return None;
+        }
+        let f = state.module.get_function(target)?;
+        let [first, second] = f.params.as_slice() else {
+            return None;
+        };
+        // Frame entry classifies reference slots from the semantic
+        // declaration. An immutable argument can have an erased Text ABI
+        // slot, but the ABI alone cannot establish that it is borrowed.
+        let [Some(receiver_type), Some(argument_type)] = f.semantic_parameter_types()? else {
+            return None;
+        };
+        let typed = |t: &TypeRef, access: Mutability| {
+            matches!(t, TypeRef::Reference { inner, mutability, tier: CbgrTier::Tier0 }
+                if *mutability == access && **inner == TypeRef::Concrete(TypeId::TEXT))
+        };
+        if f.id != target
+            || !super::verified_entry(state, target)
+            || !f.source_mutates(&state.module, TypeId::TEXT)
+            || f.bytecode_length == 0
+            || f.register_count < 2
+            || f.intrinsic_name.is_some()
+            || f.is_generic
+            || f.is_generator
+            || f.is_gpu_only
+            || f.closure_capture_count.is_some()
+            || !f.contexts.is_empty()
+            || !typed(receiver_type, Mutability::Mutable)
+            || !typed(argument_type, Mutability::Immutable)
+            || &first.type_ref != receiver_type
+            || (&second.type_ref != argument_type
+                && second.type_ref != TypeRef::Concrete(TypeId::TEXT))
+        {
+            return None;
+        }
+        let frame = state.call_stack.current()?;
+        let pc = u16::try_from(frame.pc).ok()?;
+        let slots = [receiver, args.start, dst];
+        if pc == 0
+            || slots.iter().any(|r| r.0 >= frame.reg_count)
+            || receiver == args.start
+            || receiver == dst
+            || args.start == dst
+        {
+            return None;
+        }
+        // Accept direct references into this frame only. Reject unchecked
+        // sentinels, truncated generations, forwarding and projected storage.
+        let place = |r: Reg, mutable: bool| {
+            let value = state.get_reg(r);
+            if !value.is_cbgr_regref() || value.cbgr_regref_is_mut() != mutable {
+                return None;
+            }
+            let slot = value.cbgr_regref_abs();
+            let rel = Reg(u16::try_from(slot.checked_sub(frame.reg_base)?).ok()?);
+            let generation = value.cbgr_regref_generation();
+            if rel.0 >= frame.reg_count
+                || slots.contains(&rel)
+                || !state.registers.is_live_slot(slot)
+                || generation == crate::interpreter::registers::GEN_NO_CHECK
+                || generation != state.registers.get_generation(slot)
+            {
+                return None;
+            }
+            let source = state.get_reg(rel);
+            if !source.is_small_string()
+                && (!source.is_regular_ptr()
+                    || state
+                        .heap
+                        .get_object(
+                            source
+                                .as_ptr::<u8>()
+                                .wrapping_add(super::OBJECT_HEADER_SIZE),
+                        )?
+                        .type_id()
+                        != TypeId::TEXT)
+            {
+                return None;
+            }
+            Some(rel)
+        };
+        let left = place(receiver, true)?;
+        let right = place(args.start, false)?;
+        if left == right {
+            return None;
+        }
+        for entry in active.entries.iter().rev().take_while(|e| e.depth == depth) {
+            let (t, version) = entry.pending;
+            if !t.methods.borrowed_pair
+                || !t.methods.resumes.contains(&pc)
+                || Self::checked(state, t) != Some(version)
+                || slots.contains(&t.result)
+                || t.result == left
+                || t.result == right
+                || state.get_reg(t.result).to_bits() != t.bits
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    // A numeric cache hit can bypass begin_method. The selected convention
+    // is incompatible with a borrowed pair even at the same arity and PC.
     pub(in crate::interpreter) fn selected_numeric(&mut self, depth: usize) {
         if self.depth == depth {
-            self.awaiting_numeric = false;
+            if self.has_pair() {
+                self.unresolved_call(depth);
+            } else {
+                self.awaiting_method = false;
+            }
+        }
+    }
+
+    pub(in crate::interpreter) fn end_numeric(&mut self) {
+        if self.awaiting_method && !self.has_pair() {
+            self.unresolved_call(self.depth);
         }
     }
 
     pub(in crate::interpreter) fn end_method(&mut self) {
-        if self.awaiting_numeric {
+        if self.awaiting_method {
             self.unresolved_call(self.depth);
         }
     }
@@ -165,7 +427,7 @@ impl Deferred {
     fn complete_arms(state: &mut InterpreterState, depth: usize) {
         let pc = state.pc();
         let active = &mut state.transient.local_lists.deferred;
-        if active.awaiting_numeric {
+        if active.awaiting_method {
             active.unresolved_call(depth);
             return;
         }
@@ -220,7 +482,7 @@ impl Deferred {
         if active.depth != depth {
             return;
         }
-        if active.awaiting_numeric {
+        if active.awaiting_method {
             active.unresolved_call(depth);
         }
         while state.transient.local_lists.deferred.depth == depth && depth != 0 {

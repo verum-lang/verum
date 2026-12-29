@@ -215,8 +215,8 @@ pub struct VariantDecline {
 
 /// One nonempty batch in a single verified image. The last private return
 /// can leave a prefix in the caller without completing another backedge.
-/// Each occurrence therefore contains `full_turns.saturating_sub(1)`
-/// transitions between complete turns.
+/// Consecutive complete turns provide opportunities for forwarding. Only a
+/// committed replacement of the previous recovery image counts as a carry.
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, Serialize)]
 pub struct IterationRun {
     /// Enclosing function in the verified image.
@@ -235,6 +235,12 @@ pub struct IterationRun {
     pub projected_turns: u16,
     /// Consecutive returns to the header at the expected logical cost.
     pub full_turns: u16,
+    /// Committed indexed turns that replaced an unpublished recovery image.
+    pub carried_turns: u16,
+    /// Previous-turn lanes copied into those committed turns.
+    pub forwarded_lanes: u32,
+    /// Final register writes avoided by replacing the previous image.
+    pub saved_writes: u32,
     /// Caller PC after the last projection, before any materialization.
     pub exit_pc: u32,
     /// Expected cost of one complete turn including its binding.
@@ -596,6 +602,9 @@ impl Heap {
             || run.full_turns > turns
             || turns - run.full_turns > 1
             || turns > run.requested_turns
+            || run.carried_turns >= turns
+            || run.saved_writes < u32::from(run.carried_turns)
+            || (run.carried_turns == 0 && (run.forwarded_lanes != 0 || run.saved_writes != 0))
         {
             ledger.iteration_losses = ledger.iteration_losses.saturating_add(1);
             return;

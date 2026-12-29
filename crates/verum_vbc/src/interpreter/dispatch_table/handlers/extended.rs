@@ -60,7 +60,10 @@ fn finish_transient(
 pub(super) fn publish_projection(
     state: &mut InterpreterState,
     window: &transient::Committed,
-    reads: Maybe<&mut super::memory_collections::RepeatedReads>,
+    reads: Maybe<(
+        &mut super::memory_collections::RepeatedReads,
+        &mut super::scalar_run::TurnValues,
+    )>,
 ) {
     let base = state.reg_base();
     if window

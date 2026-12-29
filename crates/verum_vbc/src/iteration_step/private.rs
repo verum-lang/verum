@@ -216,6 +216,9 @@ pub fn private_scalar_step(
         }
         flow.push(step);
     }
+    if let Some(at) = Step::invalid_witness(flow.as_slice()) {
+        return Err(Refusal::UnknownRegisterFlow(site(at)));
+    }
     let mut seen = verum_common::List::with_capacity(ops.len());
     seen.resize(ops.len(), false);
     while let Some(pc) = pending.pop() {

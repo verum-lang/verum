@@ -163,6 +163,9 @@ struct Ticket {
 struct MethodGuards {
     resumes: [u16; 2],
     deferred: bool,
+    // These continuations need the actual borrowed source frame on every
+    // visit. Neither a numeric selection nor an old cache entry suffices.
+    borrowed_pair: bool,
     // A plain method in an earlier lifetime could have exposed this slot.
     check_receiver: bool,
     // Wire PC immediately after branch operands and its proven destination.
@@ -329,9 +332,13 @@ impl Sites {
             if let Some(window) = &mut plan.window
                 && let Some(output) = window.projection
             {
-                window.edge =
-                    self.indexed_reads
-                        .link_projection(module, site.caller, plan.after_use, output);
+                window.edge = self.indexed_reads.link_projection(
+                    module,
+                    site.caller,
+                    plan.after_use,
+                    output,
+                    [site.result, window.condition],
+                );
             }
             Some(plan)
         })

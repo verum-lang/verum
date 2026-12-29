@@ -1516,3 +1516,141 @@ fn an_empty_success_map_still_retires_each_slot_and_keeps_the_prefix_on_a_miss()
     assert_eq!(vm.state.get_reg(Reg(6)).as_f64(), 10.);
     assert_eq!(vm.state.get_reg(Reg(7)).as_f64(), 10.);
 }
+
+#[test]
+fn turn_graph_tracks_projection_and_overwritten_versions_across_the_whole_edge() {
+    let vm = frame(&joined_reads());
+    let plan = prepare(&vm.state.module.bytecode, 0, SLOTS).unwrap();
+    let stable = plan.invariant_lanes([Reg(7), Reg(8), Reg(9), Reg(4)]);
+    // Constant 2, two outer indices, two products. Neither the moving
+    // offset nor any dependent sum or freshly loaded value is carried.
+    assert_eq!(stable.count_ones(), 5);
+    for (id, node) in plan.values.iter().enumerate() {
+        let marked = stable & (1 << id) != 0;
+        match node {
+            ValueDef::Literal(_)
+            | ValueDef::IntegerInput(Reg(2 | 3))
+            | ValueDef::Arithmetic(super::Opcode::MulI, ..) => assert!(marked),
+            _ => assert!(!marked),
+        }
+    }
+    // A new definition from any part of the producer/consumer invalidates
+    // all descendants even if the physical register happens to be unchanged.
+    for i in 0..4 {
+        let mut incoming = [Reg(4); 4];
+        incoming[i] = Reg(2);
+        assert_eq!(plan.invariant_lanes(incoming).count_ones(), 3);
+    }
+}
+
+#[test]
+fn later_float_writes_and_retirements_kill_earlier_integer_versions() {
+    for instruction in [
+        I::Mov {
+            dst: Reg(2),
+            src: Reg(15),
+        },
+        I::DropTyped {
+            src: Reg(2),
+            type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        },
+    ] {
+        let mut ops = joined_reads();
+        let at = ops
+            .iter()
+            .position(|op| matches!(op, I::DropTyped { .. }))
+            .unwrap();
+        ops.insert(at, instruction);
+        let mut bytes = Default::default();
+        encode_instructions_with_fixup(&ops, &mut bytes);
+        let plan = prepare(&bytes, 0, SLOTS).unwrap();
+        assert!(plan.continuation.is_some());
+        assert_eq!(plan.invariant_lanes([Reg(4); 4]).count_ones(), 3);
+    }
+}
+
+#[test]
+fn delayed_outputs_cannot_hide_a_rebound_list_or_integer_index() {
+    for dst in [0, 1, 2, 3, 4, 17] {
+        let mut sequence = joined_reads();
+        let I::Mov { dst: output, .. } = &mut sequence[28] else {
+            unreachable!()
+        };
+        *output = Reg(dst);
+        let mut bytes = Default::default();
+        encode_instructions_with_fixup(&sequence, &mut bytes);
+        let plan = prepare(&bytes, 0, SLOTS).unwrap();
+        assert!(plan.continuation.is_some());
+        // Only r17 is a Float input with a version the next turn can use.
+        let edge = super::Backedge::link(&plan, [Reg(7); 4]);
+        assert_eq!(edge.is_some(), dst == 17, "r{dst}");
+    }
+}
+
+#[test]
+fn failed_float_restores_only_delayed_slots_before_overlaying_new_reads() {
+    use super::{Backedge, Turn, VALUES, execute_slot};
+    let mut vm = frame(&joined_reads());
+    let s = &mut vm.state;
+    let mut plan = prepare(&s.module.bytecode, 0, SLOTS).unwrap();
+    let edge = Backedge::link(&plan, [Reg(7), Reg(8), Reg(9), Reg(14)]).unwrap();
+    plan.backedge = Some(verum_common::Heap::new(edge));
+    let slot = s.transient.indexed_reads.sites.len();
+    s.transient
+        .indexed_reads
+        .sites
+        .push(Some((ID, 0, Some(plan))));
+    s.set_reg(Reg(17), Value::from_f64(0.5));
+    s.set_reg(Reg(18), Value::from_f64(-1.));
+    let mut last = [Value::unit(); VALUES];
+    let turn = Turn {
+        hold: true,
+        ..Turn::default()
+    };
+    assert_eq!(
+        execute_slot(s, 0, slot, 0, None, &mut last, turn),
+        Some(true)
+    );
+    assert_eq!(s.get_reg(Reg(14)).as_f64(), 254.);
+    assert_eq!(s.get_reg(Reg(18)).as_f64(), -1.);
+    let retired = [11, 13].map(|r| s.registers.get_generation_epoch(r));
+
+    // A new projection has overwritten r14, the second prefix reads index
+    // zero instead of two, and the Float guard fails on its external input.
+    s.set_reg(Reg(14), Value::from_i64(9));
+    s.set_reg(Reg(2), Value::from_i64(0));
+    s.set_reg(Reg(17), Value::unit());
+    s.set_pc(0);
+    s.global_instruction_count += 1;
+    let mut next = [Value::unit(); VALUES];
+    let turn = Turn {
+        ready: 0,
+        hold: true,
+        previous: Some(&last),
+    };
+    assert_eq!(
+        execute_slot(s, 0, slot, 0, None, &mut next, turn),
+        Some(false)
+    );
+    assert_eq!(s.global_instruction_count, 33 + 24);
+    assert_eq!(s.get_reg(Reg(14)).try_as_i64(), Some(9));
+    assert_eq!(s.get_reg(Reg(10)).as_f64(), 10.);
+    assert_eq!(s.get_reg(Reg(11)).as_f64(), 20.);
+    for r in [15, 18] {
+        assert_eq!(s.get_reg(Reg(r)).as_f64(), 20.5 / 254.);
+    }
+    assert_eq!(
+        retired,
+        [11, 13].map(|r| s.registers.get_generation_epoch(r))
+    );
+    assert!(
+        s.transient.indexed_reads.sites[slot]
+            .as_ref()
+            .unwrap()
+            .2
+            .as_ref()
+            .unwrap()
+            .continuation
+            .is_none()
+    );
+}

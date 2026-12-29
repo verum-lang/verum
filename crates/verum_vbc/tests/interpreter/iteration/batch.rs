@@ -109,6 +109,16 @@ fn compare_three_turns(rollover: bool) {
             assert_eq!(census.iteration_batches, u64::from(private));
             assert_eq!(census.elided_method_frames, if private { 3 } else { 0 });
             assert_eq!(census.materialized_method_frames, 0);
+            if private {
+                // No loop-carried Float input. Only r3 and r4 are delayed.
+                // Rolling the epoch flushes the second image before the third.
+                let (run, n) = census.iteration_runs[0];
+                assert_eq!(n, 1);
+                assert_eq!(run.full_turns, 3);
+                assert_eq!(run.carried_turns, if rollover { 1 } else { 2 });
+                assert_eq!(run.forwarded_lanes, 0);
+                assert_eq!(run.saved_writes, 2 * u32::from(run.carried_turns));
+            }
         }
         assert_eq!(s.call_stack.depth(), 1);
         assert_eq!(s.pc(), 0);
@@ -245,6 +255,315 @@ fn repeated_reads_recheck_each_index_and_leave_the_exact_unpaid_prefix_on_miss()
         decode_instruction(&s.module.bytecode, &mut pc).unwrap(),
         Instruction::LoadI { dst: Reg(4), .. }
     ));
+}
+
+#[test]
+fn recycled_banks_recompute_invariants_on_each_new_loan() {
+    use super::super::memory_collections::{RecordUpdate, direct_record};
+    use super::super::tests::cycle::invariant_fixture;
+    use crate::interpreter::{InterpreterError, dispatch_table::dispatch_loop_table};
+
+    let mut vm = invariant_fixture(1);
+    let s = &mut vm.state;
+    let owner = s.get_reg(Reg(0));
+    let (edge, slot) = first_turn(s);
+    let restart = |s: &mut InterpreterState, factor| {
+        assert!(
+            RecordUpdate::borrow(s, owner)
+                .unwrap()
+                .try_store_scalar(0, Value::from_i64(2))
+        );
+        s.set_reg(Reg(3), Value::from_i64(factor));
+    };
+
+    // Keep the VM, bytecode, cursor, list and linked site. Populate both
+    // banks, inspect bank zero after one turn, then bank one after two.
+    // Only the external factor changes the first read at index 2 * r3.
+    for (factor, turns) in [(1, 2_u64), (2, 1), (0, 2), (2, 2)] {
+        restart(s, factor);
+        let before = s.global_instruction_count;
+        batch::run(s, &edge, slot, turns, ROUND, false)
+            .unwrap()
+            .expect("private turns at the same linked site");
+        assert_eq!((s.pc(), s.call_stack.depth()), (0, 1));
+        assert_eq!(s.global_instruction_count - before, turns * ROUND);
+        let payload = 2 * turns as i64;
+        let x = (2 * factor + 1) as f64;
+        let y = (payload + 1) as f64;
+        assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(payload));
+        assert_eq!(
+            s.get_reg(Reg(2)).bits(),
+            Value::from_f64(2. * x + 3. * y).bits()
+        );
+        assert_eq!(s.get_reg(Reg(3)).try_as_i64(), Some(factor));
+        assert_eq!(
+            s.get_reg(Reg(4)).bits(),
+            Value::from_f64(3. * x + 5. * y).bits()
+        );
+        let cursor = direct_record(s, owner).unwrap();
+        assert_eq!(cursor.field(0).unwrap().try_as_i64(), Some(payload + 2));
+    }
+
+    // Index 6 now fails on the first read. No old index can mask the
+    // failure and no earlier loan's pending scratch may be restored.
+    restart(s, 3);
+    let sentinel = Value::from_f64(-17.5);
+    s.set_reg(Reg(4), sentinel);
+    let before = s.global_instruction_count;
+    batch::run(s, &edge, slot, 2, ROUND, false)
+        .unwrap()
+        .expect("only the cursor and projection commit");
+    assert_eq!(s.global_instruction_count - before, ROUND - 9);
+    assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(2));
+    assert_eq!(s.get_reg(Reg(2)).try_as_i64(), Some(2));
+    assert_eq!(s.get_reg(Reg(4)).bits(), sentinel.bits());
+    let cursor = direct_record(s, owner).unwrap();
+    assert_eq!(cursor.field(0).unwrap().try_as_i64(), Some(4));
+    #[cfg(feature = "heap_census")]
+    {
+        let census = s.heap.census();
+        assert!(census.complete);
+        assert_eq!(census.iteration_losses, 0);
+        // Only the second visit of each two-turn loan replaces an image.
+        let carried = census
+            .iteration_runs
+            .iter()
+            .map(|(run, n)| u64::from(run.carried_turns) * *n)
+            .sum::<u64>();
+        assert_eq!(carried, 3);
+    }
+    s.transient.leave(false);
+    assert!(matches!(
+        dispatch_loop_table(s),
+        Err(InterpreterError::IndexOutOfBounds {
+            index: 6,
+            length: 6
+        })
+    ));
+    assert_eq!(s.global_instruction_count - before, ROUND - 9 + 3);
+}
+
+#[test]
+fn invariant_product_keeps_payload_reads_live_across_batch_exits_and_fuel() {
+    use super::super::tests::cycle::invariant_fixture;
+    use crate::interpreter::{InterpreterError, dispatch_table::dispatch_loop_table};
+
+    // Caller suffix: LoadI, MulI, GetE, GetE, four AddF and Jmp. At
+    // payload 6 the first read still succeeds, the second is out of bounds.
+    const PREFIX: u64 = 4 * ROUND - 9;
+    const FAULT: u64 = PREFIX + 4;
+    for factor in [1_i64, 2] {
+        for fuel in (PREFIX..=FAULT).chain([0]) {
+            let execute = |private: bool| {
+                let mut vm = invariant_fixture(factor);
+                let s = &mut vm.state;
+                let owner = s.get_reg(Reg(0));
+                let list = s.get_reg(Reg(5));
+                if private {
+                    let (edge, slot) = first_turn(s);
+                    s.config.max_instructions = fuel;
+                    batch::run(s, &edge, slot, 4, ROUND, false)
+                        .unwrap()
+                        .expect("two private turns and the last committed projection");
+                    assert_eq!(s.global_instruction_count, PREFIX);
+                    #[cfg(feature = "heap_census")]
+                    assert_three_returns(s, 4, 2);
+                    // The commit includes the cursor update and payload Mov,
+                    // but none of the partially evaluated read window.
+                    let caller = s.call_stack.current().unwrap().function;
+                    let start = s.module.get_function(caller).unwrap().bytecode_offset;
+                    let mut pc = (start + s.pc()) as usize;
+                    assert!(matches!(
+                        decode_instruction(&s.module.bytecode, &mut pc).unwrap(),
+                        Instruction::LoadI {
+                            dst: Reg(4),
+                            value: 2
+                        }
+                    ));
+                    assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(6));
+                    assert_eq!(s.get_reg(Reg(2)).try_as_i64(), Some(6));
+                    let x = (2 * factor + 1) as f64;
+                    assert_eq!(
+                        s.get_reg(Reg(4)).bits(),
+                        Value::from_f64(3. * x + 5. * 5.).bits()
+                    );
+                }
+                // The counted reference runs the entire program from PC 0.
+                // The batch resumes at the first unpaid caller instruction.
+                s.transient.leave(false);
+                s.config.count_instructions = !private;
+                s.config.max_instructions = fuel;
+                let error = dispatch_loop_table(s).expect_err("fuel or indexed read must stop");
+                if fuel != 0 && fuel < FAULT {
+                    assert!(
+                        matches!(&error, InterpreterError::InstructionLimitExceeded {
+                        count, limit
+                    } if *limit == fuel && *count == fuel + 1)
+                    );
+                    assert_eq!(s.global_instruction_count, fuel + 1);
+                } else {
+                    assert!(matches!(
+                        &error,
+                        InterpreterError::IndexOutOfBounds {
+                            index: 6,
+                            length: 6
+                        }
+                    ));
+                    assert_eq!(s.global_instruction_count, FAULT);
+                }
+                assert_eq!(s.call_stack.depth(), 1);
+                assert_eq!(s.get_reg(Reg(0)).bits(), owner.bits());
+                assert_eq!(s.get_reg(Reg(5)).bits(), list.bits());
+                assert_eq!(s.get_reg(Reg(3)).try_as_i64(), Some(factor));
+                let cursor = super::super::memory_collections::direct_record(s, owner).unwrap();
+                assert_eq!(cursor.field(0).unwrap().try_as_i64(), Some(8));
+                let generation = s.heap.next_generation();
+                let stats = s.heap.stats();
+                (
+                    format!("{error:?}"),
+                    s.call_stack.current().unwrap().function,
+                    s.pc(),
+                    s.global_instruction_count,
+                    [1, 2, 3, 4].map(|i| s.get_reg(Reg(i)).bits()),
+                    [0, 1, 2, 3, 4, 5].map(|i| s.registers.get_generation_epoch(i)),
+                    s.registers.top(),
+                    generation,
+                    stats.total_allocs,
+                    stats.total_frees,
+                )
+            };
+            assert_eq!(execute(true), execute(false), "factor={factor} fuel={fuel}");
+        }
+    }
+}
+
+#[test]
+fn carried_float_and_scratch_match_dispatch_on_every_exit_from_the_read_window() {
+    use super::super::tests::cycle::accumulator_fixture;
+    use crate::interpreter::{InterpreterError, dispatch_table::dispatch_loop_table};
+
+    // The first real turn produces (2, 5.5). Two private turns must consume
+    // the previous accumulator, producing (7, 19), then (19, 50). The next
+    // payload, 6, is out of range on the second GetE only.
+    const THIRD: u64 = 3 * ROUND;
+    const MISS: u64 = 4 * ROUND - 9;
+    const FAULT: u64 = MISS + 4;
+    for fuel in (THIRD - 9..=THIRD).chain(MISS..=FAULT).chain([0]) {
+        let execute = |private: bool| {
+            let mut vm = accumulator_fixture();
+            let s = &mut vm.state;
+            let owner = s.get_reg(Reg(0));
+            let list = s.get_reg(Reg(5));
+            let stop_early = fuel != 0 && fuel <= THIRD;
+            if private {
+                let (edge, slot) = first_turn(s);
+                assert_eq!(s.get_reg(Reg(3)).bits(), Value::from_f64(2.).bits());
+                assert_eq!(s.get_reg(Reg(4)).bits(), Value::from_f64(5.5).bits());
+                s.config.max_instructions = fuel;
+                let requested = if stop_early { 2 } else { 4 };
+                batch::run(s, &edge, slot, requested, ROUND, false)
+                    .unwrap()
+                    .expect("run the actual private batch");
+                #[cfg(feature = "heap_census")]
+                {
+                    let census = s.heap.census();
+                    assert!(census.complete);
+                    let [(run, 1)] = census.iteration_runs.as_slice() else {
+                        panic!("expected one private run");
+                    };
+                    // An incomplete second private turn has already copied
+                    // r3, but restores r3 and r4. A later failed index must
+                    // preserve the one successful replacement before it.
+                    let expected = if stop_early && fuel < THIRD {
+                        (0, 0, 0)
+                    } else {
+                        (1, 1, 2)
+                    };
+                    assert_eq!(
+                        (run.carried_turns, run.forwarded_lanes, run.saved_writes),
+                        expected,
+                        "fuel={fuel}"
+                    );
+                }
+                let (steps, acc, scratch) = if !stop_early {
+                    #[cfg(feature = "heap_census")]
+                    assert_three_returns(s, 4, 2);
+                    (MISS, 19., 50.)
+                } else if fuel == THIRD {
+                    (THIRD, 19., 50.)
+                } else if fuel >= THIRD - 5 {
+                    // Only the index prefix is paid. Preserve its fresh
+                    // read alongside the previous turn's accumulator.
+                    (THIRD - 5, 7., 5.)
+                } else {
+                    (THIRD - 9, 7., 19.)
+                };
+                assert_eq!(s.global_instruction_count, steps);
+                assert_eq!(s.get_reg(Reg(3)).bits(), Value::from_f64(acc).bits());
+                assert_eq!(s.get_reg(Reg(4)).bits(), Value::from_f64(scratch).bits());
+            }
+            // Reference execution starts at PC 0 and charges every opcode.
+            // The other path resumes at the first unpaid instruction.
+            s.transient.leave(false);
+            s.config.count_instructions = !private;
+            s.config.max_instructions = fuel;
+            let error = dispatch_loop_table(s).expect_err("fuel or invalid index");
+            if fuel != 0 && fuel < FAULT {
+                assert!(matches!(
+                    &error,
+                    InterpreterError::InstructionLimitExceeded { count, limit }
+                        if *limit == fuel && *count == fuel + 1
+                ));
+            } else {
+                assert!(matches!(
+                    &error,
+                    InterpreterError::IndexOutOfBounds {
+                        index: 6,
+                        length: 6
+                    }
+                ));
+            }
+            assert_eq!(s.call_stack.depth(), 1);
+            assert_eq!(s.registers.top(), 6);
+            // Pointer words are local to each VM. Check their original
+            // identities in place and compare every scalar slot by bits.
+            assert_eq!(s.get_reg(Reg(0)).bits(), owner.bits());
+            assert_eq!(s.get_reg(Reg(5)).bits(), list.bits());
+            let cursor = super::super::memory_collections::direct_record(s, owner).unwrap();
+            let pos = cursor.field(0).unwrap().try_as_i64();
+            assert_eq!(pos, Some(if stop_early { 6 } else { 8 }));
+            let live = [1, 2, 3, 4].map(|i| s.get_reg(Reg(i)).bits());
+            let inactive = [0, 1, 2, 3, 4, 5].map(|i| s.registers.get(6, Reg(i)));
+            assert!(inactive[2].is_regular_ptr());
+            for i in [3, 5] {
+                assert_eq!(inactive[i].bits(), inactive[2].bits());
+            }
+            // Reopen the retired producer window to read live generations.
+            assert_eq!(s.registers.push_frame(6), 6);
+            let lifetimes =
+                std::array::from_fn::<_, 12, _>(|i| s.registers.get_generation_epoch(i as u32));
+            let generation = s.heap.next_generation();
+            let stats = s.heap.stats();
+            (
+                format!("{error:?}"),
+                s.call_stack.current().unwrap().function,
+                s.pc(),
+                s.global_instruction_count,
+                live,
+                [0, 1, 4].map(|i| inactive[i].bits()),
+                lifetimes,
+                generation,
+                s.heap.current_epoch(),
+                (stats.total_allocs, stats.total_frees, stats.total_bytes),
+                (
+                    stats.cbgr_failures,
+                    stats.generation_mismatches,
+                    stats.epoch_violations,
+                ),
+            )
+        };
+        assert_eq!(execute(true), execute(false), "fuel={fuel}");
+    }
 }
 
 #[test]

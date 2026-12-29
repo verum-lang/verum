@@ -19,6 +19,10 @@ pub(super) mod numeric;
 pub(super) mod record_calls;
 pub(in crate::interpreter) mod record_readers;
 
+#[cfg(test)]
+#[path = "../../../tests/interpreter/step_capture.rs"]
+mod step_capture;
+
 // A proof miss simply retains the allocation. Bound both decoding and the
 // size of the work list independently of VM execution limits.
 const MAX_BYTES: usize = 16 * 1024;
@@ -26,8 +30,8 @@ const MAX_STEPS: usize = 2048;
 
 // Mirror the first, unconditional resolved-frame path of execute_method_call.
 // The more general try_bound_method can also select later name-based paths;
-// those cannot establish an exact set of caller operands. Witness staging is
-// outside the vocabulary, and an erased receiver can change between visits.
+// those cannot establish an exact set of caller operands. A staged witness
+// cannot precede this binding, and a plain method is never resolved here.
 fn frame_target(
     module: &VbcModule,
     ty: &TypeRef,
@@ -103,7 +107,21 @@ impl<'a> Body<'a> {
                 step.exact_call = frame_target(module, &type_ref, StringId(method_id), args.count);
                 step
             } else {
-                Step::decode(at, pc, &op, f.register_count, vocabulary)?
+                let mut step = Step::decode(at, pc, &op, f.register_count, vocabulary)?;
+                if vocabulary == Vocabulary::LastUse
+                    && let I::CallG { func_id, .. } = op
+                {
+                    // CallG has no runtime revocation hook. Restrict it to
+                    // ordinary bytecode dispatch with an exact argument range.
+                    let id = module.resolved_function_id(func_id);
+                    if crate::stub_ranges::is_remap_poison(id.0)
+                        || !appends::closed_operands(module, &op)
+                    {
+                        return None;
+                    }
+                    step.exact_call = Some(id);
+                }
+                step
             };
             if pc <= at || pc > len {
                 return None;
@@ -122,6 +140,9 @@ impl<'a> Body<'a> {
             if steps[i].fallthrough && i + 1 == steps.len() {
                 return None;
             }
+        }
+        if vocabulary == Vocabulary::LastUse && Step::invalid_witness(steps.as_slice()).is_some() {
+            return None;
         }
         Some(Self { wire, steps })
     }
@@ -628,10 +649,26 @@ pub(super) fn last_use(
     tag: u32,
     arity: usize,
 ) -> Maybe<Consumption> {
-    let body = Body::read(module, caller)?;
+    let body = Body::read_with(module, caller, Vocabulary::LastUse, None)?;
+    let extended = body.steps.iter().any(|step| {
+        matches!(
+            step.prefix,
+            Prefix::Element | Prefix::Witness | Prefix::GenericCall
+        )
+    });
+    // Do not borrow a receiver exemption or an exceptional edge exemption
+    // from the older proofs for operators outside their vocabulary.
+    if extended
+        && (caller.closure_capture_count.is_some()
+            || caller.is_generator
+            || usize::from(reg.0) < caller.params.len()
+            || body.steps.iter().any(|step| step.receiver == Some(reg)))
+    {
+        return None;
+    }
     let history = receiver_cleanup(module, &body, producer, reg)?;
     let absent = match history {
-        ReceiverHistory::Isolated { absent } => absent,
+        ReceiverHistory::Isolated { absent } => absent.filter(|_| !extended),
         ReceiverHistory::CheckFrame => None,
     };
     let mut pc = return_pc;
@@ -690,6 +727,13 @@ pub(super) fn last_use(
     let mut direct_operands = super::DirectOperands::default();
     let mut methods = super::MethodGuards::default();
     let mut nested = false;
+    let pair_candidate = extended
+        && projection.is_some()
+        && last == start
+        && !body
+            .steps
+            .iter()
+            .any(|s| matches!(s.prefix, Prefix::Witness));
     let ordinary = body.walk(last, absent, |step| {
         // Reads precede any destination store, including overlapping calls.
         if step.reads_explicitly(reg) {
@@ -697,8 +741,20 @@ pub(super) fn last_use(
         }
         nested |= step.exact_call.is_some() && step.writes != Some(reg);
         if step.args.is_some() && step.exact_call.is_none() {
-            // Only Call and CallM have ranges in our closed vocabulary.
-            if step.plain_method && step.args?.count == 0 && projection.is_some() {
+            if pair_candidate
+                && step.plain_method
+                && step.args?.count == 1
+                && step.writes != Some(reg)
+            {
+                // Static disjointness is necessary but insufficient. Retain
+                // the physical owner until every visited dispatch, including
+                // the first after a branch, proves its *live* operands.
+                methods.add(body.steps.get(body.index(step.pc)? + 1)?.pc)?;
+                methods.deferred = true;
+                methods.borrowed_pair = true;
+            } else if extended {
+                return None;
+            } else if step.plain_method && step.args?.count == 0 && projection.is_some() {
                 let resume = body.steps.get(body.index(step.pc)? + 1)?.pc;
                 methods.add(resume)?;
             } else if step.receiver.is_some() {
@@ -710,6 +766,12 @@ pub(super) fn last_use(
         Some(step.writes != Some(reg))
     });
     if ordinary.is_none() {
+        // Treat unknown dispatch on a live edge as an observation, even
+        // for a witnessed method with zero explicit arguments. The old
+        // deferred proofs do not cover these additional instructions.
+        if extended {
+            return None;
+        }
         // The alternative proof derives all its own obligations.
         direct_operands = super::DirectOperands::default();
         methods = super::MethodGuards::default();
@@ -731,9 +793,10 @@ pub(super) fn last_use(
             body.deferred_calls(last, reg)?;
             methods.deferred = true;
         }
-    } else if body
-        .method_region(last, reg, absent, &mut methods)
-        .is_none()
+    } else if !methods.borrowed_pair
+        && body
+            .method_region(last, reg, absent, &mut methods)
+            .is_none()
     {
         // A nested traversal can issue any number of calls, including
         // repeated visits to the same unary method. The walk still proved
@@ -745,7 +808,7 @@ pub(super) fn last_use(
         }
         methods.deferred = true;
     }
-    methods.check_receiver = matches!(history, ReceiverHistory::CheckFrame);
+    methods.check_receiver = extended || matches!(history, ReceiverHistory::CheckFrame);
     // This proof is additional to the full suffix walk. A miss still needs
     // the original guard and a real allocation, even on a warmed method.
     let numeric = if ordinary.is_some() && !methods.deferred && last == start {

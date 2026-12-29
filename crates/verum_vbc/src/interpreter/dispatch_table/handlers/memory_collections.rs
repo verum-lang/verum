@@ -287,6 +287,7 @@ pub(super) use repeated_update::{RepeatedReads, RepeatedUpdate};
 
 mod repeated_update {
     use super::super::list_storage::ListReceipt;
+    use super::super::scalar_run::TurnValues;
     use super::{InterpreterState, Maybe, RecordUpdate, Value, decode_cbgr_ref, is_cbgr_ref};
     #[cfg(feature = "heap_census")]
     use crate::interpreter::heap::census::HeapOrigin;
@@ -324,6 +325,8 @@ mod repeated_update {
         version: (u32, u16),
         epoch: u16,
         reads: RepeatedReads,
+        // Never attach the live register bank to the cached image.
+        values: TurnValues,
         // Never cached in the module or the method plan. Dropping the loan
         // ends the authority to reuse this particular vacant address.
         returned: Maybe<(u8, transient::Committed)>,
@@ -350,6 +353,7 @@ mod repeated_update {
             let owner = state.registers.get_absolute(slot);
             let version = state.registers.get_generation_epoch(slot);
             let epoch = state.heap.current_epoch();
+            let values = TurnValues::at(state.reg_base(), slot);
             let reads = RepeatedReads {
                 vm: std::ptr::from_ref(&*state),
                 write: field.addr(),
@@ -364,6 +368,7 @@ mod repeated_update {
                     version,
                     epoch,
                     reads,
+                    values,
                     returned: None,
                 },
                 inputs,
@@ -373,6 +378,11 @@ mod repeated_update {
         #[inline]
         pub(in super::super) fn position(&self) -> (u32, u64) {
             (self.state.pc(), self.state.global_instruction_count)
+        }
+
+        #[cfg(feature = "heap_census")]
+        pub(in super::super) fn carry_counts(&self) -> (u16, u32, u32) {
+            self.values.carry_counts()
         }
 
         #[inline]
@@ -449,19 +459,22 @@ mod repeated_update {
                 window
             } else {
                 // Keep the last completed turn intact if the next one must materialize.
+                self.values.flush(state);
                 let fresh = projection.commit(state, payload, due, POLL_MASK)?;
                 &mut self.returned.insert((projection.slot(), fresh)).1
             };
             state.set_reg(call.dst, Value::unit());
             // A folded constructor can roll the heap epoch. Finish that
             // turn using fresh checks. store() then declines the next turn.
-            let reads = (state.heap.current_epoch() == self.epoch).then_some(&mut self.reads);
+            let reads = (state.heap.current_epoch() == self.epoch)
+                .then_some((&mut self.reads, &mut self.values));
             super::super::extended::publish_projection(state, window, reads);
             Some(())
         }
 
         #[inline]
         pub(in super::super) fn finish(self) -> transient::Committed {
+            self.values.finish(self.state);
             self.returned.expect("at least one committed projection").1
         }
     }

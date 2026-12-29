@@ -270,6 +270,90 @@ fn malformed_or_unproved_operations_cannot_extend_a_short_prefix() {
 }
 
 #[test]
+fn linked_inputs_recheck_fresh_and_forwarded_versions_after_rebasing() {
+    let mut vm = frame(&body());
+    let mut oracle = frame(&body());
+    let s = &mut vm.state;
+    // Two destinations share one forwarded value. The third input is
+    // fresh. Seven arithmetic results fill the remaining lanes up to 63.
+    let mut outputs = [(Reg(0), 55), (Reg(1), 55)];
+    let edge =
+        super::Continuation::link::<64>(&s.module.bytecode, 0, SLOTS, &mut outputs, 56).unwrap();
+    assert_eq!(edge.plan.operands, (1_u64 << 55) | (1_u64 << 56));
+    let mut values = [Value::unit(); 64];
+    let base = s.reg_base();
+    for x in [2.5, -3.0] {
+        reset(s, [0., 0., 1.25]);
+        reset(&mut oracle.state, [x, x, 1.25]);
+        values[55] = Value::from_f64(x);
+        edge.evaluate(&s.registers, base, &mut values, 0).unwrap();
+        let pc = edge.publish(&mut s.registers, base, &values, &outputs);
+        s.set_pc(pc);
+        s.global_instruction_count = edge.steps();
+        ordinary(&mut oracle.state, STEPS);
+        assert_eq!(snapshot(s), snapshot(&oracle.state));
+        for bad in [
+            Value::from_i64(5),
+            Value::projected_slot(1).unwrap(),
+            Value::from_f64(f64::NAN),
+        ] {
+            for forwarded in [true, false] {
+                values[55] = if forwarded { bad } else { Value::from_f64(x) };
+                s.set_reg(Reg(2), if forwarded { Value::from_f64(x) } else { bad });
+                let prefix = values[55].bits();
+                let before = snapshot(s);
+                assert!(edge.evaluate(&s.registers, base, &mut values, 0).is_none());
+                assert_eq!(values[55].bits(), prefix);
+                assert_eq!(snapshot(s), before);
+            }
+        }
+    }
+}
+
+#[test]
+fn moved_float_versions_keep_signed_zero_and_guard_only_arithmetic_nan_uses() {
+    use BinaryFloatOp::*;
+    for reuse in [false, true] {
+        let seq = [
+            expr(Mul, 3, 0, 1),
+            I::Mov {
+                dst: Reg(4),
+                src: Reg(3),
+            },
+            expr(Sub, 3, 2, 2),
+            expr(Div, 6, 1, if reuse { 4 } else { 2 }),
+            expr(Mul, 7, 6, 2),
+            I::Ret { value: Reg(4) },
+        ];
+        let mut vm = frame(&seq);
+        let mut oracle = frame(&seq);
+        let s = &mut vm.state;
+        let image = s.module.clone();
+        // A signalling NaN is a direct input. Its quieted result can be
+        // boxed. The old r3 survives through r4 even after the overwrite.
+        for x in [0.0, -0.0, f64::from_bits(0x7ff0_0000_0000_002a)] {
+            reset(s, [x, 1., 2.]);
+            reset(&mut oracle.state, [x, 1., 2.]);
+            ordinary(&mut oracle.state, 5);
+            let moved = oracle.state.get_reg(Reg(4));
+            if reuse && moved.is_nan_float() {
+                refused(s);
+                ordinary(s, 5);
+            } else {
+                assert!(run(s, &image.bytecode, 0, 0));
+            }
+            assert_eq!(snapshot(s), snapshot(&oracle.state));
+            if !x.is_nan() {
+                assert_eq!(moved.bits(), x.to_bits());
+                if reuse {
+                    assert_eq!(s.get_reg(Reg(7)).bits(), (1.0 / x).to_bits());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn floating_region_checks_the_live_poll_before_retiring_slots() {
     use std::sync::{Arc, atomic::AtomicBool};
     use std::time::{Duration, Instant};

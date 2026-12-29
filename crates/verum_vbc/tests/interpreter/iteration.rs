@@ -849,6 +849,86 @@ fn indexed_frame(src: Reg) -> Interpreter {
     )
 }
 
+#[test]
+fn indexed_step_proves_only_closed_continuations_before_publication() {
+    use crate::instruction::{CbgrSubOpcode, RegRange};
+    let element = |index| I::CbgrExtended {
+        sub_op: CbgrSubOpcode::RefListElement as u8,
+        operands: vec![3, 5, index, 1],
+    };
+    let exact = I::CallG {
+        dst: Reg(4),
+        func_id: ID.0,
+        type_args: vec![],
+        args: RegRange {
+            start: Reg(0),
+            count: 0,
+        },
+    };
+    let sidecar = I::SetCallWitness {
+        type_args: vec![TypeRef::Concrete(TypeId::INT)],
+    };
+    let dynamic = I::CallM {
+        dst: Reg(4),
+        method_id: 0,
+        receiver: Reg(3),
+        args: RegRange {
+            start: Reg(1),
+            count: 0,
+        },
+    };
+    for (projection, before, call, allowed) in [
+        (element(2), I::Nop, exact.clone(), true),
+        (element(1), I::Nop, exact, false),
+        (element(2), sidecar.clone(), dynamic.clone(), false),
+        (element(2), I::Nop, dynamic.clone(), false),
+        // The hidden method operands cannot observe the earlier lifetime
+        // once an unconditional, non-reading replacement has completed.
+        (I::LoadUnit { dst: Reg(1) }, sidecar, dynamic, true),
+    ] {
+        let mut vm = returning_into(
+            Reg(4),
+            Some(&[
+                I::IsVar {
+                    dst: Reg(2),
+                    value: Reg(1),
+                    tag: 0,
+                },
+                I::JmpIf {
+                    cond: Reg(2),
+                    offset: 5,
+                },
+                I::GetVariantData {
+                    dst: Reg(2),
+                    variant: Reg(1),
+                    field: 0,
+                },
+                projection.clone(),
+                before,
+                call,
+                I::Ret { value: Reg(2) },
+            ]),
+        );
+        let s = &mut vm.state;
+        let values = list(s, 2, 19);
+        s.set_reg(Reg(5), values);
+        enter(s, 0);
+        let issued = s.heap.stats().elided_allocs;
+        run(s, ID).unwrap().2.unwrap();
+        assert_eq!(s.heap.stats().elided_allocs, issued + u64::from(allowed));
+        if allowed {
+            assert_eq!(s.call_stack.depth(), 1);
+            assert_eq!(s.global_instruction_count, 17);
+            assert_eq!(s.get_reg(Reg(1)), Value::unit());
+            assert_eq!(s.get_reg(Reg(2)).try_as_i64(), Some(0));
+            assert_eq!(next(s), projection);
+        } else {
+            assert_eq!(s.call_stack.depth(), 2);
+            assert_eq!(s.global_instruction_count, 9);
+        }
+    }
+}
+
 fn list(s: &mut InterpreterState, len: i64, first: i64) -> Value {
     let data = pair(s, first, first + 1);
     let fields = [Value::from_i64(len), Value::from_i64(2), data];

@@ -21,6 +21,10 @@ use crate::{
 };
 use verum_common::{Heap, List, Maybe};
 
+mod carry;
+pub(in crate::interpreter) use carry::TurnValues;
+use carry::{Backedge, Turn};
+
 const STEPS: usize = 32;
 const VALUES: usize = 2 * STEPS;
 const LISTS: usize = 4;
@@ -88,9 +92,37 @@ struct Plan {
     steps: u8,
     resume: u32,
     continuation: Maybe<Heap<Continuation>>,
+    backedge: Maybe<Heap<Backedge>>,
 }
 
 impl Plan {
+    /// Compute loop invariants over value numbers. This is a property of a
+    /// particular incoming call edge, not just the byte PC of this read.
+    /// The producer can write the cursor's memory. No load is invariant,
+    /// even if its address is independent of the induction variable.
+    fn invariant_lanes(&self, incoming: [Reg; 4]) -> u64 {
+        let written = |reg: Reg| {
+            incoming.contains(&reg)
+                || self.current(reg).is_some()
+                || self.continuation.as_ref().is_some_and(|s| s.writes(reg))
+        };
+        let mut stable = 0_u64;
+        for (id, node) in self.values.iter().enumerate() {
+            let invariant = |lane: Id| stable & (1_u64 << lane) != 0;
+            let keep = match *node {
+                ValueDef::IntegerInput(r) | ValueDef::FloatInput(r) => !written(r),
+                ValueDef::Literal(_) => true,
+                ValueDef::Arithmetic(_, Integer(a), Integer(b))
+                | ValueDef::FloatArithmetic(_, a, b) => invariant(a) && invariant(b),
+                ValueDef::Read(..) | ValueDef::Field(_) => false,
+            };
+            if keep {
+                stable |= 1_u64 << id;
+            }
+        }
+        stable
+    }
+
     fn intern(&mut self, value: ValueDef) -> Maybe<Id> {
         if let Some(index) = self.values.iter().position(|&existing| existing == value) {
             return Some(index as Id);
@@ -156,6 +188,7 @@ impl Plan {
         state: &InterpreterState,
         values: &mut [Value; VALUES],
         mut reads: Maybe<&mut RepeatedReads>,
+        ready: u64,
     ) -> Maybe<()> {
         let mut lists = [const { None }; LISTS];
         let mut fields = [Value::unit(); LISTS];
@@ -190,7 +223,11 @@ impl Plan {
             };
             fields[slot] = value;
         }
-        for (i, &value) in self.values.iter().enumerate() {
+        let mut pending = (u64::MAX >> (VALUES - self.values.len())) & !ready;
+        while pending != 0 {
+            let i = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let value = self.values[i];
             values[i] = match value {
                 ValueDef::IntegerInput(reg) => {
                     let value = state.get_reg(reg);
@@ -392,6 +429,9 @@ fn prepare(code: &[u8], start: usize, slots: u16) -> Maybe<Plan> {
 // Collisions decline without repeated analysis or displacing a hot plan.
 #[derive(Default)]
 pub(in crate::interpreter) struct Cache {
+    // Scratch space belongs to this VM. No definition is live between
+    // batches. Only TurnValues can authorize a read from a previous turn.
+    spare: Maybe<Heap<[[Value; VALUES]; 2]>>,
     sites: List<Maybe<(FunctionId, usize, Maybe<Plan>)>>,
 }
 
@@ -403,6 +443,8 @@ pub(in crate::interpreter) struct ProjectionEdge {
     dst: Reg,
     next: u32,
     reads: Maybe<u8>,
+    invariant: u64,
+    linked: bool,
 }
 
 impl Cache {
@@ -415,6 +457,7 @@ impl Cache {
         caller: FunctionId,
         end: u32,
         output: Reg,
+        [result, condition]: [Reg; 2],
     ) -> Maybe<ProjectionEdge> {
         let f = module.get_function(caller)?;
         let start = f.bytecode_offset as usize;
@@ -437,10 +480,23 @@ impl Cache {
                 .and_then(|slot| u8::try_from(slot).ok()),
             _ => None,
         };
+        let incoming = [result, condition, output, dst];
+        let linked = reads
+            .and_then(|i| self.sites[i as usize].as_mut()?.2.as_mut())
+            .is_some_and(|p| {
+                if p.backedge.is_none() {
+                    p.backedge = Backedge::link(p, incoming).map(Heap::new);
+                }
+                p.backedge.as_ref().is_some_and(|e| e.incoming == incoming)
+            });
         Some(ProjectionEdge {
+            linked,
             dst,
             next: pc.try_into().ok()?,
             reads,
+            invariant: reads
+                .and_then(|i| self.sites[i as usize].as_ref()?.2.as_ref())
+                .map_or(0, |p| p.invariant_lanes([result, condition, output, dst])),
         })
     }
 
@@ -479,7 +535,7 @@ impl ProjectionEdge {
         self,
         state: &mut InterpreterState,
         value: Value,
-        reads: Maybe<&mut RepeatedReads>,
+        reads: Maybe<(&mut RepeatedReads, &mut TurnValues)>,
     ) {
         let count = state.global_instruction_count;
         if count & POLL_MASK == POLL_MASK
@@ -495,7 +551,11 @@ impl ProjectionEdge {
             && state.config.typed_copy_limits.max_work != 0
         {
             // The move above was the only charged instruction in this prefix.
-            let _ = execute_slot(state, base, usize::from(slot), 1, reads);
+            if let Some((sources, bank)) = reads {
+                bank.run(state, base, slot, sources, self.invariant, self.linked);
+            } else {
+                let _ = execute_once(state, base, usize::from(slot), 1);
+            }
         }
     }
 }
@@ -538,7 +598,20 @@ fn execute(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) ->
         .transient
         .indexed_reads
         .find(id, code, pc, frame.reg_count)?;
-    execute_slot(state, base, slot, prefix, None)
+    execute_once(state, base, slot, prefix)
+}
+
+fn execute_once(state: &mut InterpreterState, base: u32, slot: usize, prefix: u64) -> Maybe<()> {
+    execute_slot(
+        state,
+        base,
+        slot,
+        prefix,
+        None,
+        &mut [Value::unit(); VALUES],
+        Turn::default(),
+    )
+    .map(|_| ())
 }
 
 fn execute_slot(
@@ -547,7 +620,9 @@ fn execute_slot(
     slot: usize,
     prefix: u64,
     reads: Maybe<&mut RepeatedReads>,
-) -> Maybe<()> {
+    values: &mut [Value; VALUES],
+    turn: Turn<'_>,
+) -> Maybe<bool> {
     let plan = state.transient.indexed_reads.sites[slot]
         .as_ref()?
         .2
@@ -561,8 +636,7 @@ fn execute_slot(
         return None;
     }
 
-    let mut values = [Value::unit(); VALUES];
-    plan.evaluate(state, &mut values, reads)?;
+    plan.evaluate(state, values, reads, turn.ready)?;
     // No live storage borrows or fallible operations remain. In this mode
     // plain register writes have no observer, generation change, or AD hook.
     let mut unlink = false;
@@ -570,14 +644,21 @@ fn execute_slot(
         && let Some(after) = end.checked_add(edge.steps())
         && (state.config.max_instructions == 0 || after <= state.config.max_instructions)
     {
-        if edge.evaluate(&state.registers, base, &mut values).is_some() {
+        if edge
+            .evaluate(&state.registers, base, values, turn.ready)
+            .is_some()
+        {
             if super::may_publish(&state.config, state.dispatch_deadline, count, after) {
-                let resume = edge.publish(&mut state.registers, base, &values, &plan.outputs);
+                let resume = if turn.hold {
+                    plan.hold(&mut state.registers, base, values)
+                } else {
+                    edge.publish(&mut state.registers, base, values, &plan.outputs)
+                };
                 state.global_instruction_count = after;
                 state.set_pc(resume);
                 #[cfg(feature = "dispatch_samples")]
                 crate::interpreter::samples::region("indexed_reads_float");
-                return Some(());
+                return Some(turn.hold);
             }
         } else {
             // Only a dynamic operand miss invalidates the continuation.
@@ -589,9 +670,22 @@ fn execute_slot(
     if !super::may_publish(&state.config, state.dispatch_deadline, count, end) {
         return None;
     }
-    // Publish every final slot, including scratch registers read by successors.
-    for &(dst, value) in &plan.outputs {
-        state.registers.set(base, dst, values[value as usize]);
+    let held = turn.hold && plan.continuation.is_none();
+    if held {
+        plan.hold(&mut state.registers, base, values);
+    } else {
+        // The suffix could not commit. Recover the previous complete
+        // turn before overlaying the already paid indexed prefix.
+        if let Some(last) = turn.previous {
+            plan.backedge.as_ref().expect("linked recovery").restore(
+                &mut state.registers,
+                base,
+                last,
+            );
+        }
+        for &(dst, value) in &plan.outputs {
+            state.registers.set(base, dst, values[value as usize]);
+        }
     }
     let resume = plan.resume;
     if unlink && let Some((_, _, Some(entry))) = &mut state.transient.indexed_reads.sites[slot] {
@@ -600,8 +694,12 @@ fn execute_slot(
     state.global_instruction_count = end;
     state.set_pc(resume);
     #[cfg(feature = "dispatch_samples")]
-    crate::interpreter::samples::region(if unlink { "indexed_reads_unlink" } else { "indexed_reads" });
-    Some(())
+    crate::interpreter::samples::region(if unlink {
+        "indexed_reads_unlink"
+    } else {
+        "indexed_reads"
+    });
+    Some(held)
 }
 
 #[cfg(test)]

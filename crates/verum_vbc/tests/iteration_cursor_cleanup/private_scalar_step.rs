@@ -256,6 +256,82 @@ fn a_loop_can_repeat_and_a_dead_slot_can_reach_return() {
 }
 
 #[test]
+fn indexed_step_reads_both_sources_and_preserves_the_receiver_loan() {
+    use crate::instruction::CbgrSubOpcode;
+    let mut f = Loop::new();
+    let a = f.site.call;
+    let result = f.site.result.0 as u8;
+    let list = u8::from(result == 0);
+    let index = f.flag.0 as u8;
+    let dst = f.scratch.0 as u8;
+    assert!(dst < 127);
+    let element = |operands| I::CbgrExtended {
+        sub_op: CbgrSubOpcode::RefListElement as u8,
+        operands,
+    };
+    for access in [None, Some(1), Some(2)] {
+        let mut operands = vec![dst, list, index];
+        operands.extend(access);
+        f.code[a + 4] = element(operands);
+        replace(&mut f.module, f.site.caller, &f.code);
+        f.site.accept(&f.module);
+    }
+    // The element borrows the list, even on a previous loop turn.
+    f.reject(-2, element(vec![dst, result, index]));
+    for at in [4, 11] {
+        for operands in [
+            vec![dst, result, index],
+            vec![result, list, result],
+            vec![dst, list, index, 0],
+            vec![dst, list, index, 1, 2],
+            vec![dst, list, 128, index],
+            vec![dst, list, 128],
+            vec![dst, list, dst + 1],
+            vec![dst + 1, list, index],
+        ] {
+            f.reject(at, element(operands));
+        }
+    }
+}
+
+#[test]
+fn indexed_step_witness_is_paired_and_never_proves_implicit_operands() {
+    let mut f = Loop::new();
+    let s = f.site;
+    let a = s.call;
+    let witness = I::SetCallWitness {
+        type_args: vec![crate::TypeRef::Concrete(crate::TypeId::INT)],
+    };
+    let mut method = f.code[a].clone();
+    let I::CallM { dst, .. } = &mut method else {
+        unreachable!()
+    };
+    *dst = f.scratch;
+    // A complete pair before publication is allowed. Entering its second
+    // instruction via a different edge would change the evidence in force.
+    f.code[a - 3] = witness.clone();
+    f.code[a - 2] = method.clone();
+    replace(&mut f.module, s.caller, &f.code);
+    s.accept(&f.module);
+    f.reject(-2, I::Nop);
+    f.reject(-3, I::SetCallWitness { type_args: vec![] });
+    f.reject(9, I::Jmp { offset: -11 });
+    f.reject(
+        9,
+        I::TryBegin {
+            handler_offset: -11,
+        },
+    );
+    f.code[a + 13] = witness;
+    f.code[a + 14] = method;
+    replace(&mut f.module, s.caller, &f.code);
+    assert!(matches!(
+        private_scalar_step(&f.module, s.caller, a, s.producer),
+        Err(StepRefusal::ImplicitCallOperands(at)) if at.ordinal == a + 14
+    ));
+}
+
+#[test]
 fn only_the_taken_none_edge_consumes_a_step_at_a_shared_exit() {
     let mut f = Loop::new();
     for target in [0, 1, 2, 3] {

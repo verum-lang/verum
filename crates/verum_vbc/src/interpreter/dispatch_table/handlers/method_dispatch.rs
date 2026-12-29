@@ -729,6 +729,11 @@ pub(in super::super) fn handle_call_method(
     if let Some(key) = site
         && let Some((plan, target, receiver)) = prepared_numeric_call(state, key)
     {
+        state
+            .transient
+            .local_lists
+            .deferred
+            .cached_numeric(state.call_stack.depth());
         state.set_pc(plan.resume);
         if let Some(watch) = state.transient.take_watch()
             && plan.args.count == 0
@@ -1675,6 +1680,23 @@ fn execute_method_call(
         && function.source_mutates(&state.module, TypeId::TEXT)
     {
         let witness = take_witness(&state.module, target)?;
+        if state
+            .transient
+            .local_lists
+            .deferred
+            .expecting_pair(state.call_stack.depth())
+            && declared_receiver.is_none()
+            && site.is_some()
+            && witness.is_none()
+        {
+            crate::interpreter::transient::Deferred::selected_pair(
+                state,
+                target,
+                receiver_reg,
+                args,
+                dst,
+            );
+        }
         return enter_resolved_method(state, target, receiver, receiver_reg, args, dst, witness);
     }
 

@@ -15,6 +15,7 @@ use verum_common::{Heap, List, Maybe};
 
 const STEPS: usize = 16;
 const EMPTY: u8 = u8::MAX;
+const _: () = assert!(STEPS <= u16::BITS as usize);
 const _: () = assert!(2 * STEPS < EMPTY as usize && 2 * STEPS <= POLL_MASK as usize);
 
 // A hint only. On short pairs the existing window does less work than a
@@ -38,6 +39,10 @@ struct Plan {
     operations: SmallVec<[Step; STEPS]>,
     outputs: SmallVec<[(Reg, u8); STEPS]>,
     drops: SmallVec<[Reg; STEPS]>,
+    // Entry versions in the actual lane file, including forwarded reads.
+    operands: u64,
+    // Operation results consumed by arithmetic, even through a Mov.
+    reused: u16,
     steps: u8,
     resume: u32,
 }
@@ -57,16 +62,55 @@ impl Plan {
         Some(*slot)
     }
 
-    // The first half contains the validated entry's input versions. Use the
-    // same rounded operations both after dispatch and after a preceding read.
+    // The indexed continuation rebases versions into a different lane file.
+    // Record only arithmetic uses: a terminal move can copy a boxed NaN.
+    #[cold]
+    fn bind_operands(&mut self, first: usize) -> Maybe<()> {
+        self.operands = 0;
+        self.reused = 0;
+        for (i, step) in self.operations.iter().enumerate() {
+            for lane in [step.lhs, step.rhs] {
+                if usize::from(lane) < first {
+                    self.operands |= 1_u64.checked_shl(u32::from(lane))?;
+                } else {
+                    let producer = usize::from(lane) - first;
+                    if producer >= i {
+                        return None;
+                    }
+                    self.reused |= 1_u16 << producer;
+                }
+            }
+        }
+        Some(())
+    }
+
+    // Each entry version is checked once per visit. Each later operand
+    // names a strictly earlier result in this same unpublished evaluation.
     #[inline]
     fn evaluate(&self, values: &mut [Value], first: usize) -> Maybe<()> {
+        let mut pending = self.operands;
+        while pending != 0 {
+            let id = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            float_arith::direct_operand(values[id])?;
+        }
         for (i, step) in self.operations.iter().enumerate() {
-            values[first + i] = float_arith::direct_binary(
+            let (n, _) = float_arith::binary(
                 step.op,
-                values[usize::from(step.lhs)],
-                values[usize::from(step.rhs)],
+                f64::from_bits(values[usize::from(step.lhs)].to_bits()),
+                f64::from_bits(values[usize::from(step.rhs)].to_bits()),
             )?;
+            values[first + i] = if n.is_nan() {
+                // Only NaNs can overlap VM tags. Preserve the exact Value
+                // representation and decline an inadmissible re-read.
+                let value = Value::from_f64(n);
+                if self.reused & (1 << i) != 0 {
+                    float_arith::direct_operand(value)?;
+                }
+                value
+            } else {
+                Value::from_bits(n.to_bits())
+            };
         }
         Some(())
     }
@@ -201,6 +245,7 @@ fn lower(
     if conversion.is_none() && plan.operations.len() < 4 {
         return None;
     }
+    plan.bind_operands(STEPS)?;
     while writes != 0 {
         let dst = writes.trailing_zeros();
         plan.outputs.push((Reg(dst as u16), locals[dst as usize]));
@@ -268,6 +313,11 @@ pub(super) struct Continuation {
 }
 
 impl Continuation {
+    /// A typed retirement writes Unit even if the value has no other uses.
+    pub(super) fn writes(&self, reg: Reg) -> bool {
+        self.plan.outputs.iter().any(|&(dst, _)| dst == reg) || self.plan.drops.contains(&reg)
+    }
+
     #[cold]
     pub(super) fn link<const LANES: usize>(
         code: &[u8],
@@ -292,6 +342,9 @@ impl Continuation {
         let mut fresh = SmallVec::new();
         for (slot, &reg) in remap.iter_mut().zip(&plan.inputs) {
             *slot = if let Some(&(_, id)) = outputs.iter().find(|(dst, _)| *dst == reg) {
+                if usize::from(id) >= first_input {
+                    return None;
+                }
                 id
             } else {
                 fresh.push(reg);
@@ -308,6 +361,7 @@ impl Continuation {
             step.rhs = remap[usize::from(step.rhs)];
             remap[STEPS + i] = u8::try_from(next + i).ok()?;
         }
+        plan.bind_operands(next)?;
         for (_, id) in &mut plan.outputs {
             *id = remap[usize::from(*id)];
         }
@@ -332,15 +386,37 @@ impl Continuation {
         u64::from(self.plan.steps)
     }
 
+    pub(super) fn for_each_output(&self, prefix: &[(Reg, u8)], visit: impl FnMut(&(Reg, u8))) {
+        prefix[..self.retained]
+            .iter()
+            .chain(&self.plan.outputs)
+            .for_each(visit);
+    }
+
+    pub(super) fn external_inputs(&self) -> impl Iterator<Item = (usize, Reg)> + '_ {
+        (self.first_input..).zip(self.plan.inputs.iter().copied())
+    }
+
+    #[inline]
+    pub(super) fn retire(&self, registers: &mut RegisterFile, base: u32) -> u32 {
+        for &reg in &self.plan.drops {
+            cbgr::retire_register(registers, base, reg);
+        }
+        self.plan.resume
+    }
+
     #[inline]
     pub(super) fn evaluate(
         &self,
         registers: &RegisterFile,
         base: u32,
         values: &mut [Value],
+        bound: u64,
     ) -> Maybe<()> {
-        for (slot, &reg) in values[self.first_input..].iter_mut().zip(&self.plan.inputs) {
-            *slot = registers.get(base, reg);
+        for (id, reg) in self.external_inputs() {
+            if bound & (1_u64 << id) == 0 {
+                values[id] = registers.get(base, reg);
+            }
         }
         self.plan
             .evaluate(values, self.first_input + self.plan.inputs.len())

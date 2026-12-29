@@ -191,6 +191,38 @@ partial budget. Compare the first unexecuted PC, cursor, live registers,
 trap location, counters and observable writes. A shorter instruction trace
 without matching intermediate state is insufficient.
 
+### Carrying values across a projected call (T6534)
+
+The executable graph now links a verified cursor update, a private return,
+its caller projection, indexed loads and an optional arithmetic continuation.
+The link is specific to the caller's four incoming registers. A different
+edge at the same byte offset may use the read plan without inheriting that
+link. The serialized VBC and the logical instruction budget stay unchanged.
+
+During one uninterrupted batch, two banks of 64 tagged words alternate.
+One bank holds the last complete result while the other evaluates the next
+turn. A transfer list maps each carried input to its reaching definition.
+An invariant mask permits reuse of scalar inputs, constants and expressions
+whose operands are stable. Field and element reads remain dynamic. The
+four incoming registers and destinations outside the write mask publish
+immediately. A redefined storage root or a loop-carried integer index
+prevents this optimization.
+
+| Exit | State visible to the ordinary executor |
+| --- | --- |
+| Next turn fails before its indexed prefix can commit | Restore the previous bank's delayed destinations. Keep the charged cursor update and projection. |
+| Only the arithmetic continuation misses | Restore delayed destinations before overlaying the new prefix. Resume at the first unpaid opcode. |
+| Successful batch exit | Publish the final delayed destinations once and discard both validity masks. |
+| New storage epoch | Recheck the projection with fresh storage information and end the loan. |
+
+The VM can reuse the allocation on a later entry. No bank contents carry
+authority across entries. With `heap_census`, an `IterationRun` records
+`carried_turns` only when a new committed image replaces a pending one.
+`forwarded_lanes` counts its input transfers and `saved_writes` counts the
+frame stores that the replacement avoided. Measure CPU time separately
+with these counters disabled. A complete turn at the end of a batch may
+still require all its stores.
+
 ## Lifetime and representation
 
 Two independent bounded caches used to lose a constructor or field plan

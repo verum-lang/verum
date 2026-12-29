@@ -27,7 +27,7 @@ pub(in super::super) enum Loop {
     BorrowedAlias,
 }
 
-fn configure(m: &mut VbcModule, mode: Loop) {
+fn configure(m: &mut VbcModule, mode: Loop, tailor: impl FnOnce(&mut [I])) {
     let varying_index = matches!(mode, Loop::ShortList | Loop::BorrowedShort);
     let ty = TypeRef::Concrete(CELL);
     let mut cell = TypeDescriptor {
@@ -103,7 +103,7 @@ fn configure(m: &mut VbcModule, mode: Loop) {
         a: Reg(a),
         b: Reg(b),
     };
-    let ops = [
+    let mut ops = [
         I::BindMethodReceiver { type_ref: ty },
         I::CallM {
             dst: Reg(1),
@@ -174,6 +174,7 @@ fn configure(m: &mut VbcModule, mode: Loop) {
         },
         I::Ret { value: Reg(2) },
     ];
+    tailor(&mut ops);
     let caller = &mut m.functions[CALLER.0 as usize];
     m.bytecode.truncate(caller.bytecode_offset as usize);
     encode_instructions_with_fixup(&ops, &mut m.bytecode);
@@ -193,7 +194,7 @@ fn allocate(s: &mut InterpreterState, ty: TypeId, values: &[Value]) -> Value {
 }
 
 pub(in super::super) fn fixture(end: i64, mode: Loop) -> Interpreter {
-    let mut vm = configured_return(Reg(4), Some(&[]), |m| configure(m, mode));
+    let mut vm = configured_return(Reg(4), Some(&[]), |m| configure(m, mode, |_| {}));
     let s = &mut vm.state;
     if matches!(mode, Loop::BorrowedAlias) {
         // Both objects below have three fields. Keep the two-word page
@@ -226,6 +227,106 @@ pub(in super::super) fn fixture(end: i64, mode: Loop) -> Interpreter {
     let two = Value::from_i64(2);
     let list = allocate(s, TypeId::LIST, &[two, two, data]);
     s.set_reg(Reg(0), cursor);
+    s.set_reg(Reg(5), list);
+    vm
+}
+
+/// Same bound method, projection, backedge and instruction count. The
+/// product feeds the first read. Only the last read depends on the payload.
+pub(in super::super) fn invariant_fixture(factor: i64) -> Interpreter {
+    let mut vm = configured_return(Reg(4), Some(&[]), |m| {
+        configure(m, Loop::Borrowed, |ops| {
+            ops[6] = I::LoadI {
+                dst: Reg(4),
+                value: 2,
+            };
+            ops[7] = I::BinaryI {
+                op: BinaryIntOp::Mul,
+                dst: Reg(4),
+                a: Reg(3),
+                b: Reg(4),
+            };
+            ops[8] = I::GetE {
+                dst: Reg(2),
+                arr: Reg(5),
+                idx: Reg(4),
+            };
+            ops[9] = I::GetE {
+                dst: Reg(4),
+                arr: Reg(5),
+                idx: Reg(1),
+            };
+            // Keep r3 invariant. Each step reads the last versions of
+            // r2 and r4. After four sums r4 is 3 * first + 5 * last.
+            for (i, op) in ops[10..14].iter_mut().enumerate() {
+                *op = I::BinaryF {
+                    op: BinaryFloatOp::Add,
+                    dst: Reg(if i % 2 == 0 { 2 } else { 4 }),
+                    a: Reg(2),
+                    b: Reg(4),
+                };
+            }
+        });
+    });
+    let s = &mut vm.state;
+    let cursor = allocate(s, CELL, &[Value::from_i64(0), Value::from_i64(98)]);
+    let data = allocate(
+        s,
+        TypeId(42_317),
+        &[1., 2., 3., 4., 5., 6.].map(Value::from_f64),
+    );
+    let six = Value::from_i64(6);
+    let list = allocate(s, TypeId::LIST, &[six, six, data]);
+    s.set_reg(Reg(0), cursor);
+    s.set_reg(Reg(3), Value::from_i64(factor));
+    s.set_reg(Reg(5), list);
+    vm
+}
+
+/// r3 carries the accumulator across the backedge. The prefix and the
+/// continuation write only r4 and r3, disjoint from the transfer (r1, r2),
+/// the receiver (r0) and the list (r5).
+pub(in super::super) fn accumulator_fixture() -> Interpreter {
+    let mut vm = configured_return(Reg(4), Some(&[]), |m| {
+        configure(m, Loop::Borrowed, |ops| {
+            // LoadI 1, AddI, GetE(2), GetE(payload). A failing second read
+            // must not expose the partially evaluated first read in r4.
+            ops[7] = I::BinaryI {
+                op: BinaryIntOp::Add,
+                dst: Reg(4),
+                a: Reg(4),
+                b: Reg(4),
+            };
+            for (op, idx) in ops[8..10].iter_mut().zip([4, 1]) {
+                *op = I::GetE {
+                    dst: Reg(4),
+                    arr: Reg(5),
+                    idx: Reg(idx),
+                };
+            }
+            // Starting with a = r3, x = r4, retain 2a+x and 5a+3x.
+            let sums = [(4, 3, 4), (3, 4, 3), (4, 4, 3), (4, 4, 3)];
+            for (op, (dst, a, b)) in ops[10..14].iter_mut().zip(sums) {
+                *op = I::BinaryF {
+                    op: BinaryFloatOp::Add,
+                    dst: Reg(dst),
+                    a: Reg(a),
+                    b: Reg(b),
+                };
+            }
+        });
+    });
+    let s = &mut vm.state;
+    let cursor = allocate(s, CELL, &[Value::from_i64(0), Value::from_i64(98)]);
+    let data = allocate(
+        s,
+        TypeId(42_317),
+        &[1., 2., 3., 4., 5., 6.].map(Value::from_f64),
+    );
+    let six = Value::from_i64(6);
+    let list = allocate(s, TypeId::LIST, &[six, six, data]);
+    s.set_reg(Reg(0), cursor);
+    s.set_reg(Reg(3), Value::from_f64(0.5));
     s.set_reg(Reg(5), list);
     vm
 }

@@ -139,6 +139,9 @@ impl Batch {
                 requested_turns: turns,
                 projected_turns: 0,
                 full_turns: 0,
+                carried_turns: 0,
+                forwarded_lanes: 0,
+                saved_writes: 0,
                 exit_pc: edge.header,
                 scheduled_steps: cost,
                 charged_steps: 0,
@@ -307,6 +310,11 @@ pub(super) fn run(
         {
             batch.run.bind_paid = bind_paid;
             batch.run.projected_turns = i + 1;
+            (
+                batch.run.carried_turns,
+                batch.run.forwarded_lanes,
+                batch.run.saved_writes,
+            ) = record.carry_counts();
             batch.run.exit_pc = pc;
             batch.run.charged_steps += end - start;
         }
