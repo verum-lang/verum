@@ -43,6 +43,78 @@ fn a_local_cell_reaches_the_owned_text_descriptor_after_serialization() {
 }
 
 #[test]
+fn the_same_exchange_observes_local_and_record_forwarded_text_borrows() {
+    check_slot(
+        r#"
+        type Writer is { output: &mut Text };
+        fn writer(output: &mut Text) -> Writer { Writer { output } }
+        fn replace_text(slot: &mut Text, next: Text) { *slot = next; }
+        fn write_part(target: &mut Writer) -> Int {
+            replace_text(target.output, f"{45678}");
+            let first = target.output.len();
+            replace_text(target.output, f"{90}");
+            first
+        }
+        fn probe() -> Int {
+            let mut direct = f"{10}";
+            let mut stored = f"{20}";
+            replace_text(&mut direct, f"{123}");
+            let mut target = writer(&mut stored);
+            let first = write_part(&mut target);
+            if first == 5 && direct.len() == 3 && stored.len() == 2 { 73 } else { 0 }
+        }
+    "#,
+    );
+}
+
+#[test]
+fn an_unsealed_writer_source_does_not_authorize_a_descriptor_load() {
+    // In a library there may be additional roots after lowering. A second
+    // constructor caller can supply a descriptor directly instead of a slot.
+    // A constructor's own local cell dies before its result can be read.
+    // Inspect that image statically, never execute the dangling reference.
+    for (constructor, extra, proved) in [
+        ("Writer { output }", "", true),
+        (
+            "Writer { output }",
+            "fn outside(source: &mut Text) -> Writer { writer(source) }",
+            false,
+        ),
+        (r#"let mut retired = "old"; Writer { output: &mut retired }"#, "", false),
+    ] {
+        let source = format!(
+            r#"
+            type Writer is {{ output: &mut Text }};
+            fn writer(output: &mut Text) -> Writer {{ {constructor} }}
+            fn exchange(slot: &mut Text, next: Text) {{ *slot = next; }}
+            fn write_part(target: &mut Writer, next: Text) {{
+                exchange(target.output, next);
+            }}
+            fn probe() -> Int {{
+                let mut local = "start";
+                let mut target = writer(&mut local);
+                write_part(&mut target, "end");
+                local.len()
+            }}
+            {extra}
+        "#
+        );
+        let wire = source_image::module(&source);
+        let context = Context::create();
+        let mut lower = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("stored_reference_roots").with_debug_info(false),
+        );
+        lower.lower_module(&wire).unwrap();
+        let native = lower.module();
+        native.verify().unwrap();
+        let ir = native.get_function("exchange").unwrap().print_to_string().to_string();
+        assert!(ir.contains("call void @verum_text_exchange("));
+        assert_eq!(ir.contains("reference_value_load"), proved, "{ir}");
+    }
+}
+
+#[test]
 fn an_unknown_forwarded_reference_prevents_a_speculative_slot_load() {
     for unknown in [true, false] {
         let mut source = verum_common::Text::from(OWNED);

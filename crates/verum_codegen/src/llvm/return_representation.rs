@@ -2718,6 +2718,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
     }
 }
 
+mod borrowed_text;
 mod borrowed_fields {
     //! Prove the representation of a stored mutable record borrow from the
     //! complete set of selected calls. The field declaration only selects a
@@ -2736,11 +2737,21 @@ mod borrowed_fields {
             TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. } => *id,
             _ => return None,
         })?;
+        let selected = owner.fields.get(field as usize)?;
         let TypeRef::Reference { inner, tier: CbgrTier::Tier0, mutability: Mutability::Mutable } =
-            owner.fields.get(field as usize)?.declaration_type.as_ref()?
+            selected.declaration_type.as_ref()?
         else {
             return None;
         };
+        // Text is a builtin, not a user record with an entry in the type table.
+        // Its semantic reference makes this a candidate only. The actual
+        // constructor and its caller-provided storage are proved below.
+        if **inner == TypeRef::Concrete(TypeId::TEXT) {
+            return (owner.kind == TypeKind::Record && !owner.is_transparent_wrapper
+                && selected.type_ref == TypeRef::Concrete(TypeId::TEXT)
+                && u64::from(selected.offset) == u64::from(field) * verum_common::layout::VALUE_SLOT_SIZE)
+                .then_some(owner.id);
+        }
         let target = module.get_type(match inner.as_ref() {
             TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. } => *id,
             _ => return None,
@@ -2886,6 +2897,7 @@ mod borrowed_fields {
         incoming: Map<u32, List<Edge>>,
         budget: std::cell::Cell<usize>,
         stores: Set<(u32, usize)>,
+        text: bool,
         inactive: &'a Set<usize>,
     }
 
@@ -2928,6 +2940,11 @@ mod borrowed_fields {
                     }
                     live = true;
                     let actual = receipt.arguments.get(usize::from(formal.0))?.carrier_register()?;
+                    if self.text && receipt.arguments.iter()
+                        .filter(|arg| arg.carrier_register() == Some(actual)).count() != 1
+                    {
+                        return None;
+                    }
                     let mut site = (caller, receipt.instruction, actual, path.clone());
                     loop {
                         remaining = remaining.checked_sub(1)?;
@@ -2936,6 +2953,26 @@ mod borrowed_fields {
                             Origin::Cell => break,
                             Origin::Input(reg, fields) => {
                                 pending.push((source, reg, fields));
+                                break;
+                            }
+                            Origin::Result(target, end, result, fields) if self.text => {
+                                // A returned writer outlives its constructor. Even
+                                // a genuine word alloca in that frame is dead.
+                                // Require the constructor to store one of its
+                                // borrowed Text inputs and prove every caller.
+                                remaining = remaining.checked_sub(1)?;
+                                let Origin::Input(reg, fields) = self.origin(target, end, result, fields)? else {
+                                    return None;
+                                };
+                                let ty = self.analysis.declaration(target)?.semantic_parameter_types()?
+                                    .get(usize::from(reg.0))?.as_ref()?;
+                                if !fields.is_empty() || !matches!(ty,
+                                    TypeRef::Reference { inner, tier: CbgrTier::Tier0, mutability: Mutability::Mutable }
+                                        if **inner == TypeRef::Concrete(TypeId::TEXT))
+                                {
+                                    return None;
+                                }
+                                pending.push((target, reg, fields));
                                 break;
                             }
                             Origin::Result(target, end, result, fields) => site = (target, end, result, fields),
@@ -2965,8 +3002,12 @@ mod borrowed_fields {
                     | I::JmpCmp { offset, .. }
                     | I::TryBegin { handler_offset: offset } => {
                         let target = pc.checked_add_signed(*offset as isize)?;
+                        // A later cleanup block can jump to the start of a
+                        // fresh construction. For Text we check every join
+                        // back to the producer below and all predecessors of
+                        // forwarded parameter observations in stable_at.
                         if target >= body.len()
-                            || (pc >= stop
+                            || (!self.text && pc >= stop
                                 && target < stop
                                 && !(target + 1 == stop && !path.is_empty() && unmodified_loop(body, target, word)))
                         {
@@ -2978,11 +3019,23 @@ mod borrowed_fields {
                     _ => {}
                 }
             }
+            let mut copied = Set::new();
             for (pc, op) in body.get(..stop)?.iter().enumerate().rev() {
+                if self.text && copied.contains(&word) {
+                    return None;
+                }
                 // Parameters not written on any path retain their word even
                 // across a join before the constructor.
                 if (word.0 as usize) < fd.params.len() {
                     self.charge(pc + 1)?;
+                    if self.text {
+                        self.charge(body.len())?;
+                        let field = path.last().map_or(0, |&(_, field)| field);
+                        if borrowed_text::stable_at(body, pc + 1, word, field) {
+                            return Some(Origin::Input(word, path));
+                        }
+                        return None;
+                    }
                     if body[..=pc].iter().all(|op| match op {
                         I::LoadI { dst, .. }
                         | I::LoadUnit { dst }
@@ -3009,12 +3062,15 @@ mod borrowed_fields {
                         if *dst == word && self.marker(id, pc, ReferenceSiteKind::SlotOutput(dst.0)) =>
                     {
                         if path.is_empty() {
+                            if self.text && !borrowed_text::word_cell(self.analysis.sites.get(&id)?, pc, *dst) {
+                                return None;
+                            }
                             return Some(Origin::Cell);
                         }
                         word = *src;
                     }
                     I::CbgrExtended { sub_op, operands }
-                        if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefField.to_byte() && !path.is_empty() =>
+                        if !self.text && *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefField.to_byte() && !path.is_empty() =>
                     {
                         let ([dst, base], field) =
                             verum_vbc::encoding::decode_record_field_projection(operands, &mut 0).ok()?;
@@ -3046,6 +3102,7 @@ mod borrowed_fields {
                         let &(owner, field) = path.last()?;
                         if *field_idx == field {
                             if !self.marker(id, pc, ReferenceSiteKind::BoxedWordField { base: word.0, field })
+                                || (self.text && self.marker(id, pc, ReferenceSiteKind::ValueInput(value.0)))
                                 || !self.fresh(id, body, pc, word, owner, field, &targets)
                             {
                                 return None;
@@ -3088,14 +3145,30 @@ mod borrowed_fields {
                     | I::New { dst, .. }
                     | I::GetF { dst, .. }
                         if *dst != word => {}
-                    I::Mov { dst, src } if *dst != word && *src != word => {}
+                    I::Mov { dst, src } if *dst != word && *src != word => {
+                        if self.text { copied.insert(*src); }
+                    }
+                    I::LoadK { dst, .. } if self.text && *dst != word => {}
+                    // A nullary initializer for a sibling field cannot
+                    // receive the record while it is still private.
+                    I::Call { dst, args, .. } | I::CallG { dst, args, .. }
+                        if self.text && !path.is_empty() && *dst != word && args.count == 0 => {}
                     I::DropTyped { src, type_ref }
                         if *src != word && verum_vbc::drop_plan::has_trivial_cleanup(type_ref) => {}
                     I::SetCallWitness { .. } | I::BindMethodReceiver { .. } | I::TryBegin { .. } | I::TryEnd | I::Nop => {}
                     _ => return None,
                 }
             }
-            ((word.0 as usize) < fd.params.len()).then_some(Origin::Input(word, path))
+            // An empty prefix (including a move from a formal at pc 0)
+            // does not prove the initial word if control can re-enter it.
+            if self.text && targets.contains(&0) {
+                self.charge(body.len())?;
+                let field = path.last().map_or(0, |&(_, field)| field);
+                if !borrowed_text::stable_at(body, 0, word, field) {
+                    return None;
+                }
+            }
+            (!copied.contains(&word) && (word.0 as usize) < fd.params.len()).then_some(Origin::Input(word, path))
         }
 
         fn fresh(
@@ -3158,8 +3231,10 @@ mod borrowed_fields {
                 if candidates.len() >= 4096 {
                     return Set::new();
                 }
-                if stable_input(body, *obj, *field_idx) {
-                    candidates.push((id, pc, *obj, owner, *field_idx));
+                let text = analysis.module.get_type(owner).and_then(|ty| ty.fields.get(*field_idx as usize))
+                    .and_then(|f| f.declaration_type.as_ref()).and_then(nominal) == Some(TypeId::TEXT);
+                if text || stable_input(body, *obj, *field_idx) {
+                    candidates.push((id, pc, *obj, owner, *field_idx, text));
                 }
             }
         }
@@ -3168,15 +3243,21 @@ mod borrowed_fields {
         }
         let inactive = inactive();
         let mut proof =
-            Proof { analysis, incoming: Map::new(), stores: Set::new(), inactive, budget: std::cell::Cell::new(1_000_000) };
+            Proof { analysis, incoming: Map::new(), stores: Set::new(), text: false, inactive, budget: std::cell::Cell::new(1_000_000) };
         for (&caller, calls) in analysis.calls {
             for (index, &(target, _)) in calls.iter().enumerate() {
                 proof.incoming.entry(target).or_default().push((caller, index));
             }
         }
         let mut proved = Set::new();
-        for (id, pc, obj, owner, field) in candidates {
+        for (id, pc, obj, owner, field, text) in candidates {
             proof.stores.clear();
+            proof.text = text;
+            if text && !analysis.declaration(id).and_then(|fd| fd.instructions.as_deref())
+                .is_some_and(|body| proof.charge(body.len()).is_some() && borrowed_text::stable_at(body, pc, obj, field))
+            {
+                continue;
+            }
             if proof.marker(id, pc, ReferenceSiteKind::BoxedWordField { base: obj.0, field })
                 && proof.prove(id, obj, List::from_iter([(owner, field)])).is_some()
                 && !proof.stores.is_empty()

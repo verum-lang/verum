@@ -1580,6 +1580,78 @@ fn mutable_borrow_projection_excludes_owned_scalar_and_shared_fields() {
 }
 
 #[test]
+fn stored_text_reference_requires_the_declared_field_and_physical_word() {
+    let ast = verum_fast_parser::Parser::new(
+        "type Writer is { owned: Text, output: &mut Text, shared: &Text, number: &mut Int };
+         fn observe(it: &mut Writer) -> Int { it.output.len() }",
+    )
+    .parse_module()
+    .unwrap();
+    let mut module = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let id = module.find_function_by_name("observe").unwrap();
+    let field_owner = |module: &VbcModule, field| {
+        borrowed_fields::field_owner(module, module.get_function(id).unwrap(), Reg(0), field)
+    };
+    let owner = field_owner(&module, 1).expect("declared &mut Text at offset 8");
+    for other in [0, 2, 3, 4] {
+        assert_eq!(field_owner(&module, other), None);
+    }
+    for mutation in 0..3 {
+        let field = &mut module.types.iter_mut().find(|ty| ty.id == owner).unwrap().fields[1];
+        let original = field.clone();
+        match mutation {
+            0 => field.declaration_type = None,
+            1 => field.type_ref = TypeRef::Concrete(TypeId::INT),
+            _ => field.offset = 0,
+        }
+        assert_eq!(field_owner(&module, 1), None);
+        module.types.iter_mut().find(|ty| ty.id == owner).unwrap().fields[1] = original;
+    }
+}
+
+#[test]
+fn stored_text_reference_requires_an_unchanged_owner_at_each_observation() {
+    use verum_vbc::instruction::RegRange;
+    let owner = Reg(0);
+    let read = I::GetF { dst: Reg(2), obj: owner, field_idx: 0 };
+    let forward = I::Call { dst: Reg(3), func_id: 7, args: RegRange::new(owner, 1) };
+    let stable = |body: &[I], end| borrowed_text::stable_at(body, end, owner, 0);
+    // An early return in the forwarding arm cannot change the owner on
+    // the path to the read. A join or a loop through that call can.
+    let mut body = [
+        I::JmpIf { cond: Reg(1), offset: 3 },
+        forward.clone(),
+        I::RetV,
+        read.clone(),
+        I::RetV,
+    ];
+    assert!(stable(&body, 3));
+    body[2] = I::Nop;
+    assert!(!stable(&body, 3));
+    // A forward at instruction zero starts with the formal only on
+    // first entry. The next trip may use a different owner.
+    let mut entry = [
+        forward.clone(),
+        I::Mov { dst: owner, src: Reg(4) },
+        I::RetV,
+    ];
+    assert!(stable(&entry, 0));
+    entry[2] = I::Jmp { offset: -2 };
+    assert!(!stable(&entry, 0));
+    assert!(!stable(&[read.clone(), forward, I::Jmp { offset: -2 }], 0));
+    for op in [
+        I::Mov { dst: Reg(4), src: owner },
+        I::Mov { dst: owner, src: Reg(4) },
+        I::SetF { obj: owner, field_idx: 0, value: Reg(4) },
+        I::SetF { obj: Reg(4), field_idx: 0, value: Reg(5) },
+        I::RefLocal { dst: Reg(3), src: owner },
+        I::TryBegin { handler_offset: 2 },
+    ] {
+        assert!(!stable(&[op, I::Nop, read.clone()], 2));
+    }
+}
+
+#[test]
 fn a_cursor_update_must_not_rebind_or_publish_the_borrowed_owner() {
     let retains = |op| borrowed_fields::stable_input(&[op], Reg(0), 0);
     assert!(retains(I::SetF { obj: Reg(0), field_idx: 1, value: Reg(1) }));
