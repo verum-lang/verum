@@ -152,9 +152,9 @@ fn contended_exchange_that_observes_unlock_acquires_the_mutex() {
     // exchange(2) observes zero. Its successful acquire must return without
     // waiting for a nonexistent owner. Other observations must still wait.
     for previous in [0, 1, 2] {
-        // LLVM conditional branch operands are condition, false, true.
+        // LLVM 23 CondBr operands are the condition, true edge, then false edge.
         let destination = branch
-            .get_operand(if previous == 0 { 2 } else { 1 })
+            .get_operand(if previous == 0 { 1 } else { 2 })
             .unwrap()
             .block()
             .unwrap();
