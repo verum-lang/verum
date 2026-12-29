@@ -138,7 +138,8 @@ def check_row(row, invocation, entries, payload, entry, limit):
 # block, not its number of SetE instructions or a complete iteration.
 EARLY_EXITS = {"due_overflow", "producer_branch", "projection_miss",
                "scalar_guard", "store_guard", "store_poll"}
-GRAPH_EVENTS = {"graph_store_block", "graph_call", "graph_indexed_load"}
+GRAPH_CALLS = {"graph_call", "graph_method"}
+GRAPH_EVENTS = GRAPH_CALLS | {"graph_store_block", "graph_indexed_load"}
 CENSUS_LIMIT = 16 << 20
 
 
@@ -265,7 +266,7 @@ def graph_interval(before, after, steps):
             require(reason in events, "unknown graph event")
             count = n - before[0].get(key, 0)
             if count:
-                require(reason == "graph_call" or target == caller, "foreign local graph target")
+                require(reason in GRAPH_CALLS or target == caller, "foreign local graph target")
                 events[reason] += count
                 sites.append(dict(caller=caller, pc=pc, target=target, event=reason, count=count))
     require(sum(events.values()) <= steps, "too many graph publications")

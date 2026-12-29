@@ -1131,6 +1131,11 @@ fn a_cached_projection_never_skips_publication_across_a_limit_or_a_poll() {
         ));
         assert_eq!(s.call_stack.depth(), 1);
         let record = enter(s, 37);
+        if limit == 0 {
+            s.config.cancel_flag = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )));
+        }
         s.global_instruction_count = start;
         s.config.max_instructions = limit;
         let before = s.heap.stats().clone();
@@ -1257,6 +1262,76 @@ fn colliding_return_sites_share_no_authority_or_payload() {
             }
             assert_eq!(s.call_stack.depth(), 1);
             assert_eq!(s.get_reg(Reg(dst)).bits(), object.bits());
+        }
+    }
+}
+
+#[test]
+fn a_projection_can_cross_only_an_unobservable_poll_at_commit() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    use std::time::{Duration, Instant};
+
+    for (cancel, timeout, armed, expired, folded) in [
+        (None, 0, false, false, true),
+        (None, 60_000, true, false, true),
+        (None, 60_000, true, true, false),
+        (None, 60_000, false, false, false),
+        (Some(false), 0, false, false, false),
+        (Some(true), 0, false, false, false),
+    ] {
+        let mut vm = returning_frame(Reg(4));
+        let s = &mut vm.state;
+        enter(s, 12);
+        assert!(matches!(
+            run(s, ID),
+            Some((_, _, Ok(DispatchResult::Continue)))
+        ));
+        assert_eq!(s.call_stack.depth(), 1);
+        let record = enter(s, 37);
+        let start = super::POLL_MASK - 15;
+        s.global_instruction_count = start;
+        s.config.max_instructions = start + 16;
+        s.config.cancel_flag = cancel.map(|value| Arc::new(AtomicBool::new(value)));
+        s.config.timeout_ms = timeout;
+        s.dispatch_deadline = armed.then(|| {
+            if expired {
+                Instant::now() - Duration::from_secs(1)
+            } else {
+                Instant::now() + Duration::from_secs(60)
+            }
+        });
+        let before = s.heap.stats().clone();
+        assert!(matches!(
+            run(s, ID),
+            Some((_, Opcode::Extended, Ok(DispatchResult::Continue)))
+        ));
+        assert_eq!(
+            s.global_instruction_count,
+            start + if folded { 16 } else { 8 }
+        );
+        assert_eq!(s.heap.stats().total_allocs, before.total_allocs + 1);
+        assert_eq!(
+            s.heap.stats().elided_allocs,
+            before.elided_allocs + u64::from(folded)
+        );
+        assert_eq!(
+            s.heap.stats().total_frees,
+            before.total_frees + u64::from(folded)
+        );
+        assert_eq!(
+            super::memory_collections::direct_record(s, record)
+                .unwrap()
+                .field(0)
+                .unwrap()
+                .try_as_i64(),
+            Some(39)
+        );
+        if folded {
+            assert_eq!(s.call_stack.depth(), 1);
+            assert_eq!(s.get_reg(Reg(2)).try_as_i64(), Some(37));
+        } else {
+            assert_eq!(s.call_stack.depth(), 2);
+            assert!(s.get_reg(Reg(2)).is_regular_ptr());
         }
     }
 }

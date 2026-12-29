@@ -533,6 +533,25 @@ pub(in crate::interpreter::dispatch_table::handlers) fn linked_call(
     call(state, id, None, args, dst, Entry::Graph)
 }
 
+/// The graph has authenticated this by-value receiver and its selected
+/// declaration. Use the same transactional return as a linked direct call.
+#[inline]
+pub(in crate::interpreter::dispatch_table::handlers) fn linked_method(
+    state: &mut InterpreterState,
+    id: FunctionId,
+    receiver: Value,
+    dst: Reg,
+) -> bool {
+    call(
+        state,
+        id,
+        Some(receiver),
+        RegRange::default(),
+        dst,
+        Entry::Graph,
+    )
+}
+
 #[inline]
 fn call(
     state: &mut InterpreterState,

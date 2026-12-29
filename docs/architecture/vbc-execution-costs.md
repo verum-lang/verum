@@ -300,6 +300,7 @@ interval totals. The event PC has a different meaning for each operation.
 | --- | --- | --- |
 | `graph_store_block` | First instruction in the block | All staged writes were committed in order. One block may contain several stores. |
 | `graph_call` | Direct Call opcode | A selected callee completed in the graph and published its result. |
+| `graph_method` | CallM opcode | A checked method target completed in the graph. A later method or branch can still take an ordinary exit. |
 | `graph_indexed_load` | Len at the loop header | The guarded GetE published its result. Subsequent text operations may still leave the graph. |
 
 A block can belong to a private batch. A call can follow a store on the same

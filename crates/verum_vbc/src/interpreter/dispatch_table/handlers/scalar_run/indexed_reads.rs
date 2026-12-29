@@ -25,6 +25,7 @@ mod carry;
 mod graph;
 pub(in crate::interpreter) use carry::TurnValues;
 use carry::{Backedge, Turn};
+pub(in crate::interpreter) use graph::run_observers;
 
 const STEPS: usize = 32;
 const VALUES: usize = 2 * STEPS;
@@ -56,6 +57,7 @@ enum ValueDef {
     Input(Reg),
     FloatConstant(u32),
     FloatArithmetic(Opcode, Id, Id),
+    FloatTest(Opcode, Id, Id),
     Unit,
     Equal(Integer, Integer, bool),
 }
@@ -125,6 +127,7 @@ impl Plan {
                 ValueDef::Literal(_) | ValueDef::Unit => true,
                 ValueDef::Arithmetic(_, Integer(a), Integer(b))
                 | ValueDef::Equal(Integer(a), Integer(b), _)
+                | ValueDef::FloatTest(_, a, b)
                 | ValueDef::FloatArithmetic(_, a, b) => invariant(a) && invariant(b),
                 ValueDef::Read(..)
                 | ValueDef::Field(_)
@@ -162,6 +165,11 @@ impl Plan {
             return self.intern(ValueDef::IntegerInput(reg)).map(Integer);
         };
         match self.values[id as usize] {
+            // A Mov can introduce a raw input before its first integer use.
+            // Read the original entry version even when its slot was rebound.
+            ValueDef::Input(source) => {
+                return self.intern(ValueDef::IntegerInput(source)).map(Integer);
+            }
             ValueDef::Read(..) => self.integer_reads |= 1u64 << id,
             ValueDef::IntegerInput(_) | ValueDef::Literal(_) | ValueDef::Arithmetic(..) => {}
             _ => return None,
@@ -223,6 +231,11 @@ impl Plan {
                 let owner = self.owner(Owner::Field(obj, field_idx))?;
                 *carrier = Some((dst, owner));
                 (dst, self.intern(ValueDef::Field(owner))?)
+            }
+            I::CmpF { dst, a, b, .. } if drops.is_some() && a.0 < slots && b.0 < slots => {
+                let left = self.float(a)?;
+                let right = self.float(b)?;
+                (dst, self.intern(ValueDef::FloatTest(op, left, right))?)
             }
             I::BinaryF { dst, a, b, .. } if a.0 < slots && b.0 < slots => {
                 let left = self.float(a)?;
@@ -443,6 +456,19 @@ impl Plan {
                 ValueDef::Unit => Value::unit(),
                 ValueDef::Equal(a, b, negate) => {
                     Value::from_bool((a.get(values) == b.get(values)) ^ negate)
+                }
+                ValueDef::FloatTest(op, a, b) => {
+                    let a = float_arith::direct_operand(values[usize::from(a)])?;
+                    let b = float_arith::direct_operand(values[usize::from(b)])?;
+                    Value::from_bool(match op {
+                        Opcode::EqF => a == b,
+                        Opcode::NeF => a != b,
+                        Opcode::LtF => a < b,
+                        Opcode::LeF => a <= b,
+                        Opcode::GtF => a > b,
+                        Opcode::GeF => a >= b,
+                        _ => return None,
+                    })
                 }
                 ValueDef::FloatArithmetic(op, a, b) => {
                     float_arith::direct_binary(op, values[usize::from(a)], values[usize::from(b)])?

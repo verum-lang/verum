@@ -19,8 +19,11 @@ mod float_region;
 mod indexed_reads;
 mod integer_region;
 mod loop_region;
+mod method_call;
 pub(in crate::interpreter) use float_region::Cache as FloatCache;
-pub(in crate::interpreter) use indexed_reads::{Cache as ReadCache, ProjectionEdge, TurnValues};
+pub(in crate::interpreter) use indexed_reads::{
+    Cache as ReadCache, ProjectionEdge, TurnValues, run_observers,
+};
 pub(in crate::interpreter) use integer_region::Cache as IntegerCache;
 pub(super) use integer_region::{confirm_float_conversion, integer_to_float};
 pub(in crate::interpreter) use loop_region::Cache as LoopCache;

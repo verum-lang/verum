@@ -1,17 +1,35 @@
 //! Acyclic scalar blocks between a proved projection and its own Bind.
 //! The register file is the join. Only the taken block checks its operands,
 //! and its entire exit (including the branch) is published or left unpaid.
-use super::super::{cbgr, direct_call, may_publish};
+use super::super::{cbgr, direct_call, may_publish, method_call};
+mod observers;
 use super::{
     DirectStores, ExtendedSubOpcode, I, Id, InterpreterState, Maybe, Opcode, Plan, Reg,
     RepeatedReads, STEPS, VALUES, Value, ValueDef, decode_instruction, transient,
 };
+pub(in crate::interpreter) use observers::run_observers;
 use verum_common::List;
 
 enum Exit {
     Next(u8),
-    Branch { test: Id, arms: [u8; 2] },
-    Call { site: direct_call::Site, next: u8 },
+    Branch {
+        test: Id,
+        arms: [u8; 2],
+    },
+    Call {
+        site: direct_call::Site,
+        next: u8,
+    },
+    Method {
+        site: method_call::Site,
+        next: Maybe<u8>,
+    },
+    LeaveUnless {
+        test: Id,
+        take: bool,
+        other: u32,
+        next: u8,
+    },
     Back,
 }
 
@@ -29,6 +47,7 @@ pub(super) struct Flow {
     costs: [u16; 2],
     calls: bool,
     writes: bool,
+    observer: Maybe<super::FunctionId>,
 }
 
 // Admit only simple operand encodings before entering the full decoder.
@@ -51,6 +70,13 @@ fn decode(code: &[u8], pc: &mut usize) -> Maybe<(Opcode, I)> {
         Opcode::Jmp
         | Opcode::JmpIf
         | Opcode::JmpNot
+        | Opcode::CallM
+        | Opcode::EqF
+        | Opcode::NeF
+        | Opcode::LtF
+        | Opcode::LeF
+        | Opcode::GtF
+        | Opcode::GeF
         | Opcode::Call
         | Opcode::GetF
         | Opcode::GetE
@@ -242,6 +268,7 @@ impl Flow {
                         *cost += 1;
                         next
                     }
+                    Exit::Method { .. } | Exit::LeaveUnless { .. } => return None,
                     Exit::Back => break,
                 });
             }
@@ -256,6 +283,7 @@ impl Flow {
             costs,
             calls: calls != 0,
             writes,
+            observer: None,
         })
     }
 
@@ -271,12 +299,10 @@ pub(super) fn run(
     index: u8,
     mut reads: Maybe<&mut RepeatedReads>,
 ) {
-    if state.transient.observes_branch() {
-        return;
-    }
     let index = usize::from(index);
     let flow = &state.transient.indexed_reads.graphs[index];
-    if reads.is_some() && flow.calls {
+    if state.transient.observes_branch() != flow.observer.is_some() || reads.is_some() && flow.calls
+    {
         return;
     }
     let mut values = [Value::unit(); VALUES];
@@ -350,6 +376,31 @@ pub(super) fn run(
             Exit::Call { site, next } => {
                 state.set_pc(site.pc());
                 if !site.run(state) {
+                    return;
+                }
+                next
+            }
+            Exit::Method { site, next } => {
+                state.set_pc(site.pc());
+                if site.run(state).is_none() {
+                    return;
+                }
+                let Some(next) = next else {
+                    return;
+                };
+                if !state.transient.observes_branch() {
+                    return;
+                }
+                next
+            }
+            Exit::LeaveUnless {
+                test,
+                take,
+                other,
+                next,
+            } => {
+                if values[usize::from(test)].is_truthy() != take {
+                    state.set_pc(other);
                     return;
                 }
                 next

@@ -44,6 +44,15 @@ impl Site {
             .then_some(site)
     }
 
+    /// A graph has not consumed the CallM opcode. Match the ordinary
+    /// dispatcher's operand PC without exposing a speculative frame PC.
+    #[inline]
+    pub(in crate::interpreter) fn numeric_opcode(state: &InterpreterState) -> Maybe<Self> {
+        let mut site = Self::numeric(state)?;
+        site.pc = site.pc.checked_add(1)?;
+        Some(site)
+    }
+
     #[inline]
     fn at(state: &InterpreterState, origin: Origin) -> Maybe<Self> {
         if state.pending_call_witness.is_some()

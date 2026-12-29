@@ -9,6 +9,7 @@ use super::heap::census::VariantRefusal as Refusal;
 
 mod consumer;
 mod deferred;
+mod observers;
 pub(super) use consumer::appends::AppendPlan;
 pub(super) use consumer::detached::DetachedSlots;
 pub(super) use consumer::byte_views::ViewPlan;
@@ -123,6 +124,7 @@ struct Plan {
     methods: MethodGuards,
     absent_handler: Maybe<u16>,
     window: Maybe<Window>,
+    observer: Maybe<observers::Edge>,
 }
 
 // Annotate a subset of the existing proof. Longer chains and other trivial
@@ -675,21 +677,13 @@ impl TerminalReturn {
         due: u64,
         poll_mask: u64,
     ) -> Maybe<Committed> {
-        // The alternate edge has no writes or numeric continuation.
-        // At its sole publication point use the same deadline check as
-        // scalar stores. A cancellable VM always keeps the wire poll.
-        if !super::dispatch_table::may_publish(
-            &state.config, state.dispatch_deadline, state.global_instruction_count, due,
-        ) {
-            return None;
-        }
         Candidate {
             slot: self.slot,
             payload: None,
             due,
             base: state.reg_base(),
         }
-        .commit_after_poll(state, poll_mask)
+        .commit_checked(state, poll_mask)
     }
 }
 
@@ -724,16 +718,6 @@ impl Candidate {
 
     #[inline]
     fn commit_checked(&self, state: &mut InterpreterState, poll_mask: u64) -> Maybe<Committed> {
-        if self.due & !poll_mask != state.global_instruction_count & !poll_mask {
-            #[cfg(feature = "heap_census")]
-            state.heap.variant_guard(Refusal::Poll);
-            return None;
-        }
-        self.commit_after_poll(state, poll_mask)
-    }
-
-    #[inline]
-    fn commit_after_poll(&self, state: &mut InterpreterState, poll_mask: u64) -> Maybe<Committed> {
         use super::env_flags::{self, Flag};
         let (site, plan) = state.transient.selected(self.slot)?;
         let w = plan.window.as_ref()?;
@@ -781,6 +765,22 @@ impl Candidate {
             #[cfg(feature = "heap_census")]
             state.heap.variant_guard(Refusal::NumericGuard);
             prefix.check(state, self.base, self.payload, self.due, poll_mask)?;
+        }
+        // Up to here we have only inspected the active frames. This is the
+        // last reversible point shared by the first projection, repeated
+        // turns and terminal returns. A live cancellation source always
+        // keeps the wire stop. For a deadline, check the actual instant at
+        // this boundary. The numeric continuation has its own poll guard
+        // because that suffix still runs in the ordinary dispatcher.
+        if !super::dispatch_table::may_publish(
+            &state.config,
+            state.dispatch_deadline,
+            state.global_instruction_count,
+            self.due,
+        ) {
+            #[cfg(feature = "heap_census")]
+            state.heap.variant_guard(Refusal::Poll);
+            return None;
         }
         #[cfg(feature = "heap_census")]
         state.heap.variant_guard(Refusal::HeapGuard);
@@ -851,6 +851,9 @@ pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, ari
                     .get_generation_epoch(t.base + u32::from(reg.0)),
             );
             state.transient.pending = Some(t);
+            if t.methods.resumes[1] != 0 {
+                observers::resume(state);
+            }
         }
         return;
     }
@@ -908,11 +911,14 @@ pub(super) fn conditional_edge(state: &mut InterpreterState, end: u32, next: u32
             if let Some(watch) = state.transient.take_watch() {
                 discharge(state, &watch, to);
             }
-        } else if next == end
-            && ticket.methods.after_try.is_some()
-            && let Some(watch) = state.transient.take_watch()
-        {
-            Deferred::begin_arm(state, watch, end);
+        } else if next == end {
+            if ticket.methods.after_try.is_some() {
+                if let Some(watch) = state.transient.take_watch() {
+                    Deferred::begin_arm(state, watch, end);
+                }
+            } else if ticket.methods.resumes[0] != 0 {
+                observers::resume(state);
+            }
         }
     }
 }
@@ -1108,6 +1114,7 @@ fn prove(
                     } else {
                         Refusal::ConsumerMultipleProjections
                     },
+                    observer: observers::Edge::link(reads, module, site, &usage),
                     payload,
                     after_use: usage.end,
                     distance: distance + usage.reads,

@@ -93,6 +93,24 @@ def traced(i):
 
 
 class GraphCensus(unittest.TestCase):
+    def test_method_returns_are_distinct_from_calls_and_complete_turns(self):
+        rows = [traced(0), traced(1)]
+        for row in rows:
+            for snapshot in row["heap_census"].values():
+                probes = snapshot["iteration_probes"]
+                probes.append([dict(caller=1, header=73, target=9, reason="graph_method"),
+                               2 * probes[0][1]])
+        samples = analyze(rows, OUTPUT * 2, entries=2, graph_census=True)["samples"]
+        for sample in samples:
+            graph = sample["graph"]
+            self.assertEqual((graph["graph_method"], graph["graph_call"], graph["full_turns"]),
+                             (4, 2, 2))
+            self.assertIn(dict(caller=1, pc=73, target=9, event="graph_method", count=4),
+                          graph["sites"])
+        rows[-1]["heap_census"]["after_entry"]["iteration_probes"][-1][0]["target"] = 2
+        with self.assertRaises(ValueError):
+            analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+
     def test_counts_are_per_invocation_and_skip_ctor_publications(self):
         rows = [traced(0), traced(1)]
         samples = analyze(rows, OUTPUT * 2, entries=2, graph_census=True)["samples"]
