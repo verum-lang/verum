@@ -369,10 +369,14 @@ impl BorrowTracker {
     }
 
     pub(crate) fn is_unheld_exclusive_loan(&self, id: RefId) -> bool {
-        self.ref_to_borrow.get(&id).is_some_and(|loan| {
+        self.unheld_exclusive_site(id).is_some()
+    }
+
+    pub(crate) fn unheld_exclusive_site(&self, id: RefId) -> Maybe<Span> {
+        self.ref_to_borrow.get(&id).filter(|loan| {
             loan.is_mutable && loan.scope_depth <= self.scope_depth
                 && !self.ref_id_to_holder.contains_key(&id)
-        })
+        }).map(|loan| loan.span)
     }
 
     /// Loans created by this expression in its current evaluation region.
@@ -1144,25 +1148,25 @@ impl BorrowTracker {
     /// A call may reborrow a field through an existing handle.
     /// Pin the original place across the parent's last use and the same
     /// projection on the handle while that handle remains accessible.
+    /// Aggregate results have no scalar holder. They carry the original
+    /// loan's ID through the lexical lifetime of the enclosing expression.
     pub(crate) fn retain_returned_place(
-        &mut self, holder: &str, original: (Text, u64, &[Text]),
+        &mut self, holder: Option<&str>, original: (Text, u64, &[Text]),
         through: Option<(&Text, Maybe<u64>, &[Text])>, mutable: bool, span: Span,
-    ) -> Result<(), TypeError> {
+    ) -> Result<RefId, TypeError> {
         let path = |fields: &[Text]| (!fields.is_empty()).then(|| {
             Text::from(fields.iter().map(|name| name.as_str()).collect::<List<_>>().join("."))
         });
-        let mut places = List::from_single((original.0, Some(original.1), path(original.2)));
-        if let Some((name, binding, fields)) = through {
-            places.push((name.clone(), binding, path(fields)));
-        }
+        let origin = (original.0, Some(original.1), path(original.2));
+        let parent = through.map(|(name, binding, fields)| (name.clone(), binding, path(fields)));
         let parent_loans = through.and_then(|(name, _, _)| self.ref_holders.get(name));
-        for (root, binding, field) in &places {
+        for (root, binding, field) in std::iter::once(&origin).chain(parent.as_ref()) {
             for borrow in self.ref_to_borrow.values() {
                 if borrow.target != *root || !borrow.overlaps_binding(*binding) || (!mutable && !borrow.is_mutable) { continue; }
                 if !projections_overlap(field.as_deref(), borrow.field_path.as_deref()) { continue; }
                 // A reborrow may use the parent's own permission only on the
                 // original place and only within the projection the parent holds.
-                if *root == places[0].0 && *binding == places[0].1 && (!mutable || borrow.is_mutable)
+                if *root == origin.0 && *binding == origin.1 && (!mutable || borrow.is_mutable)
                     && parent_loans.is_some_and(|loans| loans.contains(&borrow.id))
                     && borrow.field_path.as_deref().is_none_or(|prefix| field.as_deref().is_some_and(|child|
                         child == prefix || child.strip_prefix(prefix).is_some_and(|tail| tail.starts_with('.'))))
@@ -1175,12 +1179,19 @@ impl BorrowTracker {
                 });
             }
         }
-        for (root, binding, field) in places {
-            let id = self.activate_place_loan(root, binding, field, mutable, span);
-            self.register_holder(holder, id);
+        let mut activate = |(root, binding, field)| {
+            let loan = self.activate_place_loan(root, binding, field, mutable, span);
+            if let Some(holder) = holder {
+                self.register_holder(holder, loan);
+            }
+            loan
+        };
+        let original = activate(origin);
+        if let Some(parent) = parent {
+            activate(parent);
         }
         self.clear_last_borrow();
-        Ok(())
+        Ok(original)
     }
 
     /// Clone the tracker for branch analysis

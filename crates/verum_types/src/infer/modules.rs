@@ -16234,10 +16234,34 @@ impl TypeChecker {
                 // associated constant), not only a namespace. A static lookup
                 // miss leaves ordinary receiver synthesis responsible for its
                 // declaration and type; it cannot invent a namespace failure.
-                tc.with_call_argument_context(|tc| {
-                    tc.try_resolve_pre_receiver_method(
-                        current_receiver, first_method, first_type_args, first_args, *first_span, false,
-                    )
+                tc.with_call_place_types(current_receiver, first_args, |tc| {
+                    let resolved = tc.with_call_argument_context(|tc| {
+                        tc.try_resolve_pre_receiver_method(
+                            current_receiver, first_method, first_type_args, first_args, *first_span, false,
+                        )
+                    })?;
+                    // Resolving a namespace here bypasses ordinary method
+                    // completion. A factory's exclusive loans must already
+                    // be live when the next method evaluates its arguments.
+                    if let Some(result) = &resolved
+                        && !first_args.is_empty()
+                        && tc.type_registry.constructed_value(*first_span).is_none()
+                        && tc.carries_stored_loan(&result.ty)
+                        && tc.may_store_writable_reference(&result.ty)
+                        && tc.reference_mode(&result.ty, *first_span)?.is_none()
+                    {
+                        let target = tc.type_registry.lookup_call_target(*first_span).cloned();
+                        let parameters = match &target {
+                            Some(Type::Function { params, .. }) if params.len() == first_args.len() =>
+                                Some(params.as_slice()),
+                            _ => None,
+                        };
+                        let origins = tc.returned_call_value_origins(*first_span, first_args, None, true);
+                        tc.observe_call_result_origins(
+                            *first_span, &result.ty, first_args, parameters, None, None, origins,
+                        )?;
+                    }
+                    Ok(resolved)
                 })?
             } else { None };
             let mut current_ty = if let Some(resolved) = &namespace_first {

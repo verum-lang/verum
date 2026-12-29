@@ -6,7 +6,7 @@ use super::TypeChecker;
 use super::write_places::lexical_place_root;
 use crate::context::{IndirectWriteBounds, RecordFieldOrigins, ReferenceOrigin};
 use crate::ty::{RecordReceiver, Type};
-use verum_common::{List, Text};
+use verum_common::{List, Shared, Text};
 use verum_vbc::intrinsics::registry::StorageLayoutOp;
 use verum_ast::{
     Expr, ExprKind, StmtKind, UnOp,
@@ -71,6 +71,9 @@ pub(super) struct EvaluatedValueOrigins {
     origins: Option<List<RecordReceiver>>,
     complete: bool,
     fields: Option<RecordFieldOrigins>,
+    /// Exact acquisitions transferred into a computed payload. A candidate
+    /// origin alone is never permission to reuse an overlapping loan.
+    exclusive: Option<Shared<List<crate::context::LiteralLoan>>>,
 }
 
 /// Operand loans captured before evaluation of the next operand. An opaque
@@ -819,9 +822,21 @@ impl TypeChecker {
         Some((origin, id))
     }
 
-    /// Only a fresh address or a proved transfer from its exact named
-    /// holder can supply an existing loan. Computed results and ordinary
-    /// calls retain their independent lifetime obligations.
+    /// A place and a computed temporary keep their own acquisitions. Reading
+    /// this evidence does not consume either operand or authorize a move.
+    fn payload_loans(&mut self, value: &Expr) -> Option<Shared<List<crate::context::LiteralLoan>>> {
+        let value = unparen(value);
+        if self.deref_adjustments.contains_key(&value.span) { return None; }
+        match &value.kind {
+            ExprKind::Path(path) => self.ctx.env.literal_loans(&path.as_ident()?.name),
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. } =>
+                self.evaluated_value_origins.get(&value.span)?.exclusive.clone(),
+            _ => None,
+        }
+    }
+
+    /// Only an acquisition made by this value, or a proved transfer from
+    /// its exact holder, can supply an existing loan.
     fn embedded_exclusive_loans(&mut self, value: &Expr) -> List<crate::context::LiteralLoan> {
         let mut pending = List::from_single(value);
         let mut acquired = List::new();
@@ -832,10 +847,15 @@ impl TypeChecker {
                     pending.extend(parts.iter());
                 }
                 ExprKind::Path(_) => {
-                    if let Some(name) = lexical_place_root(value)
-                        && let Some(loan) = self.take_moved_handle_loan(name, value.span)
-                    {
-                        acquired.push(loan);
+                    if let Some(name) = lexical_place_root(value) {
+                        if let Some(loan) = self.take_moved_handle_loan(name, value.span) {
+                            acquired.push(loan);
+                        } else if self.affine_tracker.transferred_at(name, value.span)
+                            && let Some(loans) = self.payload_loans(value)
+                        {
+                            acquired.extend(loans.iter().filter(|(_, id)|
+                                self.borrow_tracker.is_unheld_exclusive_loan(*id)).cloned());
+                        }
                     }
                 }
                 ExprKind::Record { fields, .. } => {
@@ -853,6 +873,12 @@ impl TypeChecker {
                     if self.type_registry.constructed_value(value.span).is_some() =>
                 {
                     pending.extend(args.iter());
+                }
+                ExprKind::Call { .. } | ExprKind::MethodCall { .. } => {
+                    if let Some(loans) = self.payload_loans(value) {
+                        acquired.extend(loans.iter().filter(|(_, id)|
+                            self.borrow_tracker.is_unheld_exclusive_loan(*id)).cloned());
+                    }
                 }
                 ExprKind::Unary { op: UnOp::RefMut | UnOp::RefCheckedMut, expr } => {
                     // Use the same place projection as acquisition. A dynamic
@@ -881,9 +907,7 @@ impl TypeChecker {
     ) -> Option<verum_common::Shared<List<crate::context::LiteralLoan>>> {
         let subject = unparen(subject);
         if self.deref_adjustments.contains_key(&subject.span) { return None; }
-        if let ExprKind::Path(path) = &subject.kind {
-            return self.ctx.env.literal_loans(&path.as_ident()?.name);
-        }
+        if let Some(loans) = self.payload_loans(subject) { return Some(loans); }
         // Match can consume a constructor temporary directly. Require the
         // same declaration and live acquisition evidence as a let binding.
         self.type_registry.constructed_value(subject.span)?;
@@ -1302,8 +1326,20 @@ impl TypeChecker {
         holder: &str,
         mutable: bool,
         span: verum_ast::Span,
-        mut inputs: impl Iterator<Item = &'a Expr>,
+        inputs: impl Iterator<Item = &'a Expr>,
     ) -> crate::Result<()> {
+        self.acquire_call_result_place(origin, Some(holder), mutable, span, inputs)?;
+        Ok(())
+    }
+
+    fn acquire_call_result_place<'a>(
+        &mut self,
+        origin: &RecordReceiver,
+        holder: Option<&str>,
+        mutable: bool,
+        span: verum_ast::Span,
+        mut inputs: impl Iterator<Item = &'a Expr>,
+    ) -> crate::Result<crate::aliasing::RefId> {
         let (storage, slot) = self.ctx.env.record_loan_target(origin.binding)
             .ok_or(crate::TypeError::UnknownRecordOrigin { span })?;
         let through = inputs.find_map(|input| {
@@ -1401,7 +1437,7 @@ impl TypeChecker {
                     _ => previous.origins = None,
                 }
             })
-            .or_insert(EvaluatedValueOrigins { origins, complete, fields });
+            .or_insert(EvaluatedValueOrigins { origins, complete, fields, exclusive: None });
     }
 
     pub(super) fn observe_closure_capture_origins(
@@ -1959,10 +1995,72 @@ impl TypeChecker {
         Ok(())
     }
 
+    /// Argument evaluation checks temporary addresses for conflicts without
+    /// activating them. An owned result may keep some of those addresses. Fix
+    /// their permission before the next operand (including a chained method)
+    /// runs, while the selected parameters and evaluated places are available.
+    pub(super) fn observe_call_result_origins(
+        &mut self,
+        span: verum_ast::Span,
+        result: &Type,
+        args: &[Expr],
+        params: Option<&[Type]>,
+        callable: Option<&Expr>,
+        receiver: Option<(&Expr, bool)>,
+        precise: Option<List<RecordReceiver>>,
+    ) -> crate::Result<()> {
+        self.observe_call_bounds(span, result, args, params, callable, receiver, precise)?;
+        let Some(sources) = self.evaluated_value_origins.get(&span)
+            .and_then(|value| value.origins.as_ref()).filter(|places| !places.is_empty())
+        else { return Ok(()); };
+        if self.type_registry.constructed_value(span).is_some()
+            || self.reference_mode(result, span)?.is_some()
+            || !self.may_store_writable_reference(result)
+        {
+            return Ok(());
+        }
+        let sources = sources.clone();
+        let scoped = self.selected_scoped_inputs(span)?;
+        let mut loans = List::new();
+        for (index, argument) in args.iter().enumerate() {
+            if scoped.arguments.contains(&index) { continue; }
+            let parameter = params.and_then(|parameters| parameters.get(index))
+                .or_else(|| self.type_registry.lookup_expr(argument.span))
+                .map(|ty| self.unifier.apply(ty));
+            if parameter.as_ref().is_some_and(|ty| self.is_exclusive_owned_component(ty)) {
+                let mut places = List::new();
+                self.collect_evaluated_operand_origins(argument, &mut places);
+                if places.is_empty() && let Some((place, _)) = self.call_input_place(argument) {
+                    places.push(place);
+                }
+                for origin in places {
+                    if !sources.contains(&origin) { continue; }
+                    let id = self.acquire_call_result_place(
+                        &origin, None, true, unparen(argument).span, std::iter::once(argument),
+                    )?;
+                    loans.push((origin, id));
+                }
+            } else if parameter.as_ref().map(|ty| self.reference_mode(ty, argument.span)).transpose()?.flatten().is_none() {
+                // A value parameter moves the aggregate's existing loans,
+                // without granting exclusive access to its shared fields.
+                loans.extend(self.embedded_exclusive_loans(argument).into_iter()
+                    .filter(|(origin, _)| sources.contains(origin)));
+            }
+        }
+        if let Some((receiver, false)) = receiver {
+            loans.extend(self.embedded_exclusive_loans(receiver).into_iter()
+                .filter(|(origin, _)| sources.contains(origin)));
+        }
+        if !loans.is_empty() && let Some(observed) = self.evaluated_value_origins.get_mut(&span) {
+            observed.exclusive = Some(Shared::new(loans));
+        }
+        Ok(())
+    }
+
     /// A call result may carry any evaluated input or callable capture unless
     /// the selected body establishes a narrower result. This observation is
     /// deliberately independent of permission to mutate those inputs.
-    pub(super) fn observe_call_result_origins(
+    fn observe_call_bounds(
         &mut self,
         span: verum_ast::Span,
         result: &Type,
@@ -3457,7 +3555,8 @@ impl TypeChecker {
     ) -> crate::Result<()> {
         struct Loan {
             root: verum_common::Text,
-            field: Option<String>,
+            binding: Option<u64>,
+            field: Option<Text>,
             mutable: bool,
             span: verum_ast::Span,
             split_half: Option<(u64, u64)>,
@@ -3472,9 +3571,7 @@ impl TypeChecker {
                 _ => true,
             }
         }
-        let mut loans: Vec<Loan> = Vec::new();
-        // An owned temporary is a new receiver place. Only a reference result
-        // can carry loans from the call which produced it.
+        let mut loans = List::<Loan>::new();
         for (arg, receiver_mode, ty) in receiver
             .into_iter()
             .map(|(r, mode, ty)| (r, Some(mode), ty))
@@ -3490,6 +3587,43 @@ impl TypeChecker {
                 .map(|ty| self.reference_mode(ty, arg.span))
                 .transpose()?
                 .flatten();
+            let earlier = loans.len();
+            let mut add = |next: Loan| {
+                if let Some(other) = loans.as_slice()[..earlier].iter().find(|loan| {
+                    loan.root == next.root
+                        && loan.binding.zip(next.binding).is_none_or(|(a, b)| a == b)
+                        && (next.mutable || loan.mutable)
+                        && overlaps(next.field.as_deref(), loan.field.as_deref())
+                        && !next.split_half.is_some_and(|(own, sibling)| loan.split_half == Some((sibling, own)))
+                }) {
+                    return Err(crate::TypeError::BorrowConflict {
+                        var: next.root,
+                        existing_borrow_span: other.span,
+                        existing_is_mut: other.mutable,
+                        new_borrow_span: next.span,
+                        new_is_mut: next.mutable,
+                    });
+                }
+                loans.push(next);
+                Ok(())
+            };
+            // An owned temporary is a new place, but its stored references
+            // still coexist with earlier arguments and implicit reborrows.
+            // Check actual acquisitions, never every field of an &mut self.
+            if self.borrow_tracker.has_live_loans() && mode.is_none()
+                && let Some(payload) = self.payload_loans(arg)
+            {
+                for (origin, id) in payload.iter() {
+                    let Some(span) = self.borrow_tracker.unheld_exclusive_site(*id) else { continue; };
+                    let (root, slot) = self.ctx.env.record_loan_target(origin.binding)
+                        .ok_or(crate::TypeError::UnknownRecordOrigin { span: arg.span })?;
+                    add(Loan {
+                        root, binding: Some(slot),
+                        field: (!origin.fields.is_empty()).then(|| origin.fields.join(".")),
+                        mutable: true, span, split_half: None,
+                    })?;
+                }
+            }
             // A copied pointee is a shared read. Keep it in the overlap
             // check against exclusive siblings, but allow another read.
             let read = if receiver_mode.is_none() && mode.is_none()
@@ -3511,24 +3645,8 @@ impl TypeChecker {
             if receiver_mode.is_none() || mode.is_some() {
                 self.collect_evaluated_operand_origins(arg, &mut origins);
             }
-            let mut storage = Vec::new();
-            for origin in origins {
-                let name = self
-                    .ctx
-                    .env
-                    .record_storage_name(origin.binding)
-                    .ok_or(crate::TypeError::UnknownRecordOrigin { span: arg.span })?;
-                let path = (!origin.fields.is_empty()).then(|| {
-                    origin
-                        .fields
-                        .iter()
-                        .map(|f| f.as_str())
-                        .collect::<Vec<_>>()
-                        .join(".")
-                });
-                storage.push((name, path));
-            }
-            if storage.is_empty() {
+            let split_half = self.split_slice_operand(arg, ty, observed.as_ref());
+            if origins.is_empty() {
                 let place = match &unparen(arg).kind {
                     ExprKind::Unary {
                         op:
@@ -3542,34 +3660,21 @@ impl TypeChecker {
                     } => expr.as_ref(),
                     _ => arg,
                 };
-                if let Some(place) = self.borrow_place(place) {
-                    storage.push(place);
+                if let Some((root, field)) = self.borrow_place(place) {
+                    add(Loan {
+                        binding: self.ctx.env.flow_binding(&root), root,
+                        field: field.map(Text::from), mutable, span: arg.span, split_half,
+                    })?;
                 }
             }
-            let split_half = self.split_slice_operand(arg, ty, observed.as_ref());
-            let earlier = loans.len();
-            for (root, field) in storage {
-                if let Some(other) = loans[..earlier].iter().find(|loan| {
-                    loan.root == root
-                        && (mutable || loan.mutable)
-                        && overlaps(field.as_deref(), loan.field.as_deref())
-                        && !split_half.is_some_and(|(own, sibling)| loan.split_half == Some((sibling, own)))
-                }) {
-                    return Err(crate::TypeError::BorrowConflict {
-                        var: root,
-                        existing_borrow_span: other.span,
-                        existing_is_mut: other.mutable,
-                        new_borrow_span: arg.span,
-                        new_is_mut: mutable,
-                    });
-                }
-                loans.push(Loan {
-                    root,
-                    field,
-                    mutable,
-                    span: arg.span,
-                    split_half,
-                });
+            for origin in origins {
+                let (root, slot) = self.ctx.env.record_loan_target(origin.binding)
+                    .ok_or(crate::TypeError::UnknownRecordOrigin { span: arg.span })?;
+                add(Loan {
+                    root, binding: Some(slot),
+                    field: (!origin.fields.is_empty()).then(|| origin.fields.join(".")),
+                    mutable, span: arg.span, split_half,
+                })?;
             }
         }
         Ok(())
