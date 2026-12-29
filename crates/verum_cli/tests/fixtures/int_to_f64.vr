@@ -1,0 +1,25 @@
+// A method with the same name and arity must still use its own receiver.
+type Gauge is { reading: Float };
+
+implement Gauge {
+    public fn to_f64(self) -> Float { self.reading }
+}
+
+fn convert_signed(n: Int) -> Float { n.to_f64() }
+
+fn main() -> Int {
+    if convert_signed(-7) != -7.0 { return 11; }
+    if convert_signed(0) != 0.0 { return 12; }
+    if convert_signed(2147483647) != 2147483647.0 { return 13; }
+    if convert_signed(-4294967297) != -4294967297.0 { return 14; }
+
+    // Adjacent halfway cases round in opposite directions, to even.
+    if convert_signed(9007199254740993) != 9007199254740992.0 { return 15; }
+    if convert_signed(9007199254740995) != 9007199254740996.0 { return 16; }
+    if convert_signed(-9007199254740995) != -9007199254740996.0 { return 17; }
+
+    let gauge = Gauge { reading: -13.25 };
+    if gauge.to_f64() != -13.25 { return 18; }
+    println("conversion ok");
+    return 0;
+}

@@ -236,6 +236,13 @@ implement Int {
         int_to_float(self)
     }
 
+    /// Convert this signed integer to binary64, rounding to the nearest
+    /// representable value when the integer needs more than 53 bits.
+    @inline(always)
+    public fn to_f64(self) -> Float {
+        int_to_float(self)
+    }
+
     /// Minimum of two values.
     @inline(always)
     public fn min(self, other: Int) -> Int {
