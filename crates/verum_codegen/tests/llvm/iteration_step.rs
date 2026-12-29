@@ -21,6 +21,11 @@ use verum_vbc::{
 #[path = "../../../verum_vbc/tests/support/stdlib_client.rs"]
 mod stdlib_client;
 
+#[path = "iteration_slot.rs"]
+mod iteration_slot;
+#[path = "iteration_ssa.rs"]
+mod iteration_ssa;
+
 fn image() -> VbcModule {
     let module = stdlib_client::module(
         "base/maybe.vr Maybe\n\
@@ -175,8 +180,59 @@ fn ordinary_iteration_keeps_the_selected_producer_and_both_transfer_edges() {
             op.get_opcode() == Op::Store && op.get_operand(0).unwrap().value() == Some(step.result)
         })
         .unwrap();
-    let slot = PointerValue::try_from(operand(store, 1)).unwrap();
+    // Re-index each edited LLVM graph. A stale seal alone must not be
+    // responsible for rejecting the late load on either continuation.
+    let cell = operand(store, 1);
+    let slot = PointerValue::try_from(cell).unwrap();
+    let project_word = |end| operand(operand(operand(end, 0), 0), 0);
+    let test = project_word(call.get_parent().unwrap().get_terminator().unwrap());
+    let payload = project_word(projected_end);
+    let physical = || {
+        use crate::llvm::native_call::iteration_step::iteration_ssa::closed;
+        if closed(
+            lower.module(),
+            call,
+            step.result.as_instruction_value().unwrap(),
+            test,
+            payload,
+            step.branch,
+        ) != Some((cell, transfer))
+        {
+            return false;
+        }
+
+        use crate::llvm::native_call::iteration_step::iteration_slot::Flow;
+        let owner = call.get_parent().unwrap().get_parent().unwrap();
+        let handlers = body
+            .iter()
+            .filter(|op| matches!(op, I::TryBegin { .. }))
+            .count();
+        let mut budget = 100_000;
+        let index = Flow::index(&owner.get_basic_blocks(), handlers, &mut budget).unwrap();
+        index
+            .unread(cell, step.branch, transfer, &mut budget)
+            .is_some()
+    };
+    assert!(physical());
     let builder = context.create_builder();
+    builder.position_before(&transfer.get_next_instruction().unwrap());
+    // A store of the old SSA value is not an overwrite. The spill-only
+    // path would see a kill, even if another load follows the store.
+    let stale = builder.build_store(slot, step.result).unwrap();
+    lower.verify().unwrap();
+    assert!(!physical());
+    stale.erase_from_basic_block();
+    assert!(physical());
+    builder.position_before(&operand(test, 0));
+    let alias = builder
+        .build_load(context.i64_type(), slot, "early_wrapper_read")
+        .unwrap()
+        .as_instruction_value()
+        .unwrap();
+    lower.verify().unwrap();
+    assert!(!physical());
+    alias.erase_from_basic_block();
+    assert!(physical());
     builder.position_before(&transfer.get_next_instruction().unwrap());
     let extra = builder
         .build_load(context.i64_type(), slot, "late_wrapper_read")
@@ -185,7 +241,25 @@ fn ordinary_iteration_keeps_the_selected_producer_and_both_transfer_edges() {
         .unwrap();
     lower.verify().unwrap();
     assert!(plan(&module).is_empty());
+    assert!(!physical());
     extra.erase_from_basic_block();
+    assert!(physical());
+    assert_eq!(plan(&module).len(), 1);
+
+    let first = empty
+        .get_instructions()
+        .find(|op| op.get_opcode() != Op::Phi)
+        .unwrap();
+    builder.position_before(&first);
+    let terminal_read = builder
+        .build_load(context.i64_type(), slot, "empty_wrapper_read")
+        .unwrap()
+        .as_instruction_value()
+        .unwrap();
+    lower.verify().unwrap();
+    assert!(!physical());
+    terminal_read.erase_from_basic_block();
+    assert!(physical());
     assert_eq!(plan(&module).len(), 1);
 
     // Check each actual allocation size independently, including the empty

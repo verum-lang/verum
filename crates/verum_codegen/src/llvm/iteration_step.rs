@@ -19,13 +19,18 @@ use verum_llvm::{
     targets::TargetMachine,
     values::{
         BasicValue, BasicValueEnum, CallSiteValue, FunctionValue, InstructionOpcode as Op,
-        InstructionValue, PhiValue,
+        InstructionValue,
     },
 };
 use verum_vbc::{
     FunctionDescriptor, FunctionId, Instruction as I, TypeId, VbcFunction, VbcModule,
     iteration_step::{PrivateScalarStep, private_scalar_step},
 };
+
+#[path = "iteration_slot.rs"]
+pub(in crate::llvm) mod iteration_slot;
+#[path = "iteration_ssa.rs"]
+pub(in crate::llvm) mod iteration_ssa;
 
 type Calls<'ctx> = Map<u32, List<(u32, NativeCallReceipt<'ctx>)>>;
 
@@ -187,7 +192,12 @@ fn extent(fields: u32) -> Maybe<u64> {
     VARIANT_PAYLOAD_OFFSET.checked_add(VALUE_SLOT_SIZE.checked_mul(u64::from(fields))?)
 }
 
-fn constructors<'ctx>(module: &Module<'ctx>, body: &Body<'_, 'ctx>) -> Maybe<TypeId> {
+fn constructors<'ctx>(
+    module: &Module<'ctx>,
+    body: &Body<'_, 'ctx>,
+    budget: &mut usize,
+) -> Maybe<TypeId> {
+    use iteration_ssa::{byte_gep, only_user, plain};
     let allocator = module.get_function("verum_checked_malloc")?;
     let mut owner = None;
     let mut variants = [false; 2];
@@ -212,39 +222,72 @@ fn constructors<'ctx>(module: &Module<'ctx>, body: &Body<'_, 'ctx>) -> Maybe<Typ
         let bytes = extent(field_count)?;
         let (receipt_offset, receipt) = object_storage::exact_os_receipt(bytes).ok()?;
         let block = body.start(pc)?;
-        let allocation = unique(block.get_instructions().filter(|instruction| {
-            CallSiteValue::try_from(*instruction)
+        let mut selected = None;
+        for instruction in block.get_instructions() {
+            *budget = budget.checked_sub(1)?;
+            if CallSiteValue::try_from(instruction)
                 .ok()
                 .and_then(|call| call.get_called_fn_value())
                 == Some(allocator)
-        }))?;
+                && selected.replace(instruction).is_some()
+            {
+                return None;
+            }
+        }
+        let allocation = selected?;
         if integer(allocation, 0, 64)? != bytes {
             return None;
         }
         let (_, initialized) = branches(block)?;
-        for (offset, expected) in [
+        let expected = [
             (0, u64::from(type_id)),
             (VARIANT_TAG_OFFSET, u64::from(tag)),
             (OBJECT_HEADER_SIZE_OFFSET, bytes),
             (receipt_offset, u64::from(receipt)),
-        ] {
-            let store = unique(initialized.get_instructions().filter(|&op| {
-                if op.get_opcode() != Op::Store {
-                    return false;
+        ];
+        let mut seen = [false; 4];
+        for op in initialized.get_instructions() {
+            *budget = budget.checked_sub(1)?;
+            if op.get_opcode() == Op::GetElementPtr && operand(op, 0) == Some(allocation) {
+                // A second non-canonical address must not be overlooked just
+                // because a well-formed store to this field is also present.
+                byte_gep(op, allocation, integer(op, 1, 64)?)?;
+                let store = only_user(op)?;
+                if store.get_opcode() != Op::Store
+                    || store.get_parent()? != initialized
+                    || operand(store, 1)? != op
+                {
+                    return None;
                 }
-                let Some(address) = operand(op, 1) else {
-                    return false;
-                };
-                if offset == 0 {
-                    return address == allocation;
+            }
+            if op.get_opcode() != Op::Store {
+                continue;
+            }
+            let Some(address) = operand(op, 1) else {
+                continue;
+            };
+            let offset = if address == allocation {
+                0
+            } else if address.get_opcode() == Op::GetElementPtr
+                && operand(address, 0) == Some(allocation)
+            {
+                let n = integer(address, 1, 64)?;
+                if n == 0 || address.get_parent()? != initialized {
+                    return None;
                 }
-                address.get_opcode() == Op::GetElementPtr
-                    && operand(address, 0) == Some(allocation)
-                    && integer(address, 1, 64) == Some(offset)
-            }))?;
-            if integer(store, 0, 32)? != expected {
+                n
+            } else {
+                continue;
+            };
+            let i = expected.iter().position(|(at, _)| *at == offset)?;
+            plain(op)?;
+            if seen[i] || integer(op, 0, 32)? != expected[i].1 {
                 return None;
             }
+            seen[i] = true;
+        }
+        if seen != [true; 4] {
+            return None;
         }
         variants[field_count as usize] = true;
     }
@@ -262,48 +305,14 @@ pub(in crate::llvm) struct Retirement<'ctx> {
     pub(in crate::llvm) owner: TypeId,
     pub(in crate::llvm) call_pc: usize,
     pub(in crate::llvm) proof: PrivateScalarStep,
+    cell: InstructionValue<'ctx>,
     pub(in crate::llvm) result: BasicValueEnum<'ctx>,
     pub(in crate::llvm) branch: InstructionValue<'ctx>,
     pub(in crate::llvm) transfer: InstructionValue<'ctx>,
 }
 
-fn read_slot<'ctx>(anchor: InstructionValue<'ctx>) -> Maybe<InstructionValue<'ctx>> {
-    // reference_value_view emits a word identity. A rewritten view must
-    // never count as reading the original object.
-    if anchor.get_opcode() != Op::Add || integer(anchor, 1, 64)? != 0 {
-        return None;
-    }
-    let word = operand(anchor, 0)?;
-    let slot = operand(word, 0)?;
-    (word.get_opcode() == Op::Load && slot.get_opcode() == Op::Alloca).then_some(slot)
-}
-
-fn field_read<'ctx>(
-    read: InstructionValue<'ctx>,
-    anchor: InstructionValue<'ctx>,
-    offset: u64,
-) -> Maybe<()> {
-    if read.get_opcode() != Op::Load {
-        return None;
-    }
-    let gep = operand(read, 0)?;
-    if gep.get_opcode() != Op::GetElementPtr || integer(gep, 1, 64)? != offset {
-        return None;
-    }
-    let pointer = operand(gep, 0)?;
-    (pointer.get_opcode() == Op::IntToPtr && operand(pointer, 0)? == anchor).then_some(())
-}
-
-fn stored<'ctx>(
-    block: BasicBlock<'ctx>,
-    value: BasicValueEnum<'ctx>,
-) -> Maybe<InstructionValue<'ctx>> {
-    unique(block.get_instructions().filter(|op| {
-        op.get_opcode() == Op::Store && op.get_operand(0).and_then(|o| o.value()) == Some(value)
-    }))
-}
-
 fn consumer<'ctx>(
+    module: &Module<'ctx>,
     body: &Body<'_, 'ctx>,
     producer: FunctionId,
     owner: TypeId,
@@ -344,12 +353,9 @@ fn consumer<'ctx>(
     };
     let test = input(pc + 1)?;
     let payload = input(proof.projection)?;
-    let slot = read_slot(test)?;
     if raw.as_instruction_value()?.get_parent()? != start
         || test.get_parent()? != start
         || payload.get_parent()? != projected
-        || read_slot(payload)? != slot
-        || operand(stored(start, result)?, 1)? != slot
         || sites
             .iter()
             .any(|s| s.instruction == pc && matches!(s.kind, Site::ObjectMethodArms { .. }))
@@ -376,67 +382,22 @@ fn consumer<'ctx>(
     if empty != body.start(cleanup)? || projected != present || empty == present {
         return None;
     }
-    let (null, nonnull) = branches(start)?;
-    let phi = PhiValue::try_from(tested.get_first_instruction()?).ok()?;
-    if phi.count_incoming() != 2 {
-        return None;
-    }
-    let (matched, _) = phi.get_incomings().find(|(_, b)| *b == nonnull)?;
-    let (on_null, _) = phi.get_incomings().find(|(_, b)| *b == null)?;
-    let BasicValueEnum::IntValue(on_null) = on_null else {
-        return None;
-    };
-    let extension = matched.as_instruction_value()?;
-    if on_null.get_zero_extended_constant()? != 1 || extension.get_opcode() != Op::ZExt {
-        return None;
-    }
-    let compare = operand(extension, 0)?;
-    if compare.get_icmp_predicate()? != verum_llvm::IntPredicate::EQ
-        || integer(compare, 1, 32)? != u64::from(maybe_none_tag())
-    {
-        return None;
-    }
-    field_read(operand(compare, 0)?, test, VARIANT_TAG_OFFSET)?;
     let branch = tested.get_terminator()?;
-    let condition = operand(branch, 0)?;
-    let predicate = operand(condition, 0)?;
-    let bool_slot = operand(stored(tested, phi.as_basic_value())?, 1)?;
-    if condition.get_icmp_predicate()? != verum_llvm::IntPredicate::NE
-        || integer(condition, 1, 64)? != 0
-        || predicate.get_opcode() != Op::Load
-        || operand(predicate, 0)? != bool_slot
-        || bool_slot == slot
-    {
-        return None;
-    }
-
-    let (merged, loaded) = branches(projected)?;
-    let word = PhiValue::try_from(merged.get_first_instruction()?).ok()?;
-    if word.count_incoming() != 2 {
-        return None;
-    }
-    let (value, _) = word.get_incomings().find(|(_, block)| *block == loaded)?;
-    let BasicValueEnum::IntValue(value) = value else {
-        return None;
-    };
-    if u64::from(value.get_type().get_bit_width()) != VALUE_SLOT_SIZE * 8 {
-        return None;
-    }
-    field_read(
-        value.as_instruction_value()?,
+    let (slot, transfer) = iteration_ssa::closed(
+        module,
+        raw.as_instruction_value()?,
+        result.as_instruction_value()?,
+        test,
         payload,
-        VARIANT_PAYLOAD_OFFSET,
+        branch,
     )?;
-    let transfer = stored(merged, word.as_basic_value())?;
-    if operand(transfer, 1)? == slot || transfer.get_next_instruction().is_none() {
-        return None;
-    }
     Some(Retirement {
         caller: body.id,
         producer,
         owner,
         call_pc: pc,
         proof,
+        cell: slot,
         result,
         branch,
         transfer,
@@ -537,6 +498,8 @@ impl<'ctx> NativeCallAuthority<'ctx> {
             let edges = &live[&source];
             let mut seen = Set::new();
             let mut multiple = Set::new();
+            // Build only for a fully matched caller. Cache declines too.
+            let mut flow = None;
             for (_, edge) in edges {
                 if !seen.insert(edge.instruction) {
                     multiple.insert(edge.instruction);
@@ -553,8 +516,15 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 let Some(callee) = bodies.get(target) else {
                     continue;
                 };
-                let Some(left) =
-                    budget.checked_sub(body.code.len() + callee.code.len() + reads.len())
+                // Charge the four possible reference-site scans, even
+                // on rejection. Constructor instructions are charged once
+                // per selected physical producer, including declined ones.
+                let Some(left) = reads
+                    .len()
+                    .checked_mul(4)
+                    .and_then(|n| budget.checked_sub(n))
+                    .and_then(|n| n.checked_sub(body.code.len()))
+                    .and_then(|n| n.checked_sub(callee.code.len()))
                 else {
                     return plans;
                 };
@@ -569,11 +539,30 @@ impl<'ctx> NativeCallAuthority<'ctx> {
                 };
                 let Some(owner) = *checked
                     .entry(*target)
-                    .or_insert_with(|| constructors(module, callee))
+                    .or_insert_with(|| constructors(module, callee, &mut budget))
                 else {
                     continue;
                 };
-                if let Some(plan) = consumer(body, callee.id, owner, proof, edge, reads, machine) {
+                let Some(plan) =
+                    consumer(module, body, callee.id, owner, proof, edge, reads, machine)
+                else {
+                    continue;
+                };
+                let indexed = flow.get_or_insert_with(|| {
+                    let handlers = body
+                        .code
+                        .iter()
+                        .filter(|op| matches!(op, I::TryBegin { .. }))
+                        .count();
+                    iteration_slot::Flow::index(&body.blocks, handlers, &mut budget)
+                });
+                let Some(graph) = indexed.as_ref() else {
+                    break;
+                };
+                if graph
+                    .unread(plan.cell, plan.branch, plan.transfer, &mut budget)
+                    .is_some()
+                {
                     plans.push(plan);
                 }
             }
