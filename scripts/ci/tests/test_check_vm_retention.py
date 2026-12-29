@@ -170,7 +170,89 @@ class GraphCensus(unittest.TestCase):
             analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
 
 
+class ChangingInputs(unittest.TestCase):
+    references = [(0, STEPS, OUTPUT), (1, STEPS + 3, b"second\x00"), (0, STEPS, OUTPUT)]
+
+    def test_cli_requires_an_ordered_reference_for_every_entry(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "log").write_bytes(encoded(self.sequence()))
+            (root / "out").write_bytes(b"".join(data for _, _, data in self.references))
+            args = ["--stderr", str(root / "log"), "--stdout", str(root / "out"),
+                    "--payload-blake3", PAYLOAD, "--entry", "@script", "--entries", "3"]
+            refs = []
+            for slot, steps, data in self.references:
+                answer = root / str(slot)
+                answer.write_bytes(data)
+                refs += ["--fixture", str(slot), str(steps), str(answer)]
+            for schedule, code in ((refs, 0), (refs[:-4], 2), (refs[4:] + refs[:4], 2),
+                                    (refs[:-3] + ["2"] + refs[-2:], 2)):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(retention.main(args + schedule), code)
+                if code == 0:
+                    self.assertEqual([s["fixture_slot"] for s in json.loads(out.getvalue())["samples"]],
+                                     [0, 1, 0])
+                else:
+                    self.assertEqual(out.getvalue(), "")
+
+    def sequence(self):
+        rows = [measurement(i) for i in range(3)]
+        limit = rows[0]["max_instructions"]
+        for sample, (slot, steps, _) in zip(rows, self.references):
+            sample.update(entries=3, fixture_slot=slot, entry_instructions=steps, cumulative_limit=limit)
+            limit += steps
+        return rows
+
+    def replay(self, rows, references=None, data=None):
+        if data is None:
+            data = b"".join(ref[2] for ref in self.references)
+        return retention.analyze(io.BytesIO(encoded(rows)), io.BytesIO(data),
+                                 self.references if references is None else references,
+                                 payload_blake3=PAYLOAD, entry="@script", entries=3,
+                                 max_growth_bytes=0, max_growth_objects=0)
+
+    def test_ordered_fixture_replay_preserves_accounting_and_budgets(self):
+        result = self.replay(self.sequence())
+        self.assertIsNone(result["entry_instructions"])
+        self.assertIsNone(result["expected_stdout_sha256"])
+        self.assertEqual([row["entry_instructions"] for row in result["samples"]],
+                         [STEPS, STEPS + 3, STEPS])
+        self.assertEqual([row["fixture_slot"] for row in result["samples"]], [0, 1, 0])
+        self.assertEqual(result["status"], "over_budget")
+
+    def test_reject_changed_schedule_fuel_and_results(self):
+        for field, value in (("fixture_slot", 1), ("fixture_slot", False),
+                             ("cumulative_limit", 1_000_000_000 + 2 * STEPS),
+                             ("entry_instructions", STEPS + 3), ("entry_index", 5)):
+            rows = self.sequence()
+            rows[-1][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.replay(rows)
+        for refs in [self.references[:2], self.references[:2] + [(0, STEPS + 1, OUTPUT)],
+                     self.references[:2] + [(0, STEPS, b"wrong")]]:
+            with self.assertRaises(ValueError):
+                self.replay(self.sequence(), refs)
+        for data in [OUTPUT * 3, OUTPUT + b"second\x00", OUTPUT + b"second\x00" + OUTPUT + b"x"]:
+            with self.assertRaises(ValueError):
+                self.replay(self.sequence(), data=data)
+        with self.assertRaises(ValueError):
+            self.replay(self.sequence(), references=OUTPUT)
+
+
 class Retention(unittest.TestCase):
+    def test_thread_tables_can_exceed_budget_independently_of_heap(self):
+        for row in self.rows[1:]:
+            row["thread_value_tables"]["after_entry"] = tables(194, 4096)
+        for entries, capacity, exceeded in ((1, 2048, []), (0, 2048, ["table_entries"]),
+                                             (1, 0, ["table_capacity_bytes"])):
+            result = analyze(self.rows, max_growth_table_entries=entries,
+                             max_growth_table_capacity_bytes=capacity)
+            self.assertEqual(result["exceeded"], exceeded)
+            self.assertEqual(result["max_growth"]["table_capacity_bytes"], 2048)
+        with self.assertRaises(ValueError):
+            analyze(self.rows, max_growth_table_entries=-1)
+
     def setUp(self):
         self.rows = [measurement(i) for i in range(12)]
 

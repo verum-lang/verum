@@ -239,6 +239,33 @@ fn repeat_count_is_bounded_and_isolated_from_profiling() {
 }
 
 #[test]
+fn changing_inputs_use_a_bounded_exclusive_directory_schedule() {
+    use std::ffi::OsString;
+    let dir = std::env::current_dir().unwrap().into_os_string();
+    let args = |n| {
+        std::iter::once(OsString::from("--entry-dirs"))
+            .chain(std::iter::repeat_n(dir.clone(), n))
+            .chain(["file", "hash", "1", "2", "@script"].map(OsString::from))
+            .collect::<List<_>>()
+    };
+    for n in [2, 3, 256] {
+        let input = args(n);
+        let replay = arguments(&input).unwrap();
+        assert_eq!(usize::from(replay.entries), n);
+        assert_eq!(replay.dirs.len(), n);
+        assert_eq!(replay.payload[0], "file");
+    }
+    for n in [0, 1, 257] {
+        assert!(arguments(&args(n)).is_err());
+    }
+    for bad in ["", "relative", "--entries", "--profile-sites"] {
+        let mut input = args(2);
+        input[2] = bad.into();
+        assert!(arguments(&input).is_err());
+    }
+}
+
+#[test]
 fn new_entries_get_one_budget_without_an_instruction_clock_reset() {
     assert_eq!(entry_limit(12, 12).unwrap(), MAX_INSTRUCTIONS);
     assert_eq!(entry_limit(12, 42).unwrap(), MAX_INSTRUCTIONS + 30);

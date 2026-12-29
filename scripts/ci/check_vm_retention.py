@@ -290,13 +290,33 @@ def graph_snapshots(row):
 
 
 def analyze(stderr, stdout, expected, *, payload_blake3, entry, entries=12,
-            max_growth_bytes=None, max_growth_objects=None, graph_census=False):
-    """Read two binary streams. expected is the trusted stdout bytes of ONE invocation."""
+            max_growth_bytes=None, max_growth_objects=None, graph_census=False,
+            max_growth_table_entries=None, max_growth_table_capacity_bytes=None):
+    """Accept fixed stdout bytes or ordered (first fixture slot, steps, stdout) references.
+
+    A changing workload needs an independent step count for every fixture. Never
+    infer the reference from the run whose retention is being assessed.
+    """
     require(re.fullmatch(r"[0-9a-f]{64}", payload_blake3), "expected lowercase BLAKE3 hex")
     require(entry == "@script" or (entry.endswith(".main") and all(entry.split("."))),
             "expected @script or a qualified .main")
     unsigned("entries", entries, 2, 256)
+    varying = not isinstance(expected, bytes)
+    if varying:
+        require(isinstance(expected, (tuple, list)) and len(expected) == entries,
+                "one reference per invocation required")
+        for index, reference in enumerate(expected):
+            require(isinstance(reference, tuple) and len(reference) == 3, "bad fixture reference")
+            slot, steps, output = reference
+            unsigned("first fixture slot", slot, 0, index)
+            unsigned("reference steps", steps, 1, MAX_STEPS)
+            require(isinstance(output, bytes) and expected[slot] == reference,
+                    "inconsistent reference for repeated fixture")
     budgets = {"bytes": max_growth_bytes, "objects": max_growth_objects}
+    if max_growth_table_entries is not None:
+        budgets["table_entries"] = max_growth_table_entries
+    if max_growth_table_capacity_bytes is not None:
+        budgets["table_capacity_bytes"] = max_growth_table_capacity_bytes
     for key, value in budgets.items():
         if value is not None:
             unsigned(f"max_growth_{key}", value)
@@ -310,10 +330,19 @@ def analyze(stderr, stdout, expected, *, payload_blake3, entry, entries=12,
             row = json.loads(line.decode("utf-8"), object_pairs_hook=unique)
             if graph_census:
                 snapshots, bridges, shapes = graph_snapshots(row)
+            if varying:
+                slot, steps, answer = expected[i - 1]
+                require(isinstance(row, dict), "expected measurement record")
+                unsigned("fixture_slot", row.pop("fixture_slot", None), slot, slot)
+                require(row.get("entry_instructions") == steps, "fixture steps changed")
+            else:
+                answer = expected
             check_row(row, i, entries, payload_blake3, entry, limit)
             limit += row["entry_instructions"]
             heap, tables = row["vm_heap"], row["thread_value_tables"]
             fixed = {key: row[key] for key in FIXED}
+            if varying:
+                del fixed["entry_instructions"]
             check_heap(heap["after_ctors"], dict.fromkeys(HEAP, 0))
             check_tables(tables["after_ctors"], None)
             if i == 1:
@@ -337,7 +366,7 @@ def analyze(stderr, stdout, expected, *, payload_blake3, entry, entries=12,
                                bridges["after_entry"], shapes["after_entry"])
                 interval = graph_interval(last_graph, graph, row["entry_instructions"])
                 last_graph = graph
-            require(stdout.read(len(expected)) == expected, "stdout mismatch")
+            require(stdout.read(len(answer)) == answer, "stdout mismatch")
         except (ValueError, RecursionError) as exc:
             raise ValueError(f"invocation {i}: {exc}") from exc
 
@@ -352,6 +381,9 @@ def analyze(stderr, stdout, expected, *, payload_blake3, entry, entries=12,
         })
         if graph_census:
             samples[-1]["graph"] = interval
+        if varying:
+            samples[-1].update(fixture_slot=slot, entry_instructions=steps,
+                               expected_stdout_sha256=hashlib.sha256(answer).hexdigest())
         previous, previous_tables = current, current_tables
 
     require(not stderr.read(1), "extra stderr after final invocation")
@@ -362,9 +394,10 @@ def analyze(stderr, stdout, expected, *, payload_blake3, entry, entries=12,
     return {
         "status": "over_budget" if exceeded else "ok",
         "payload_blake3": payload_blake3, "entry": entry, "entries": entries,
-        "entry_index": row["entry_index"], "entry_instructions": row["entry_instructions"],
+        "entry_index": row["entry_index"],
+        "entry_instructions": None if varying else row["entry_instructions"],
         "ctor_instructions": row["ctor_instructions"],
-        "expected_stdout_sha256": hashlib.sha256(expected).hexdigest(),
+        "expected_stdout_sha256": None if varying else hashlib.sha256(expected).hexdigest(),
         "growth": growth, "max_growth": high, "budgets": budgets, "exceeded": exceeded,
         "samples": samples,
     }
@@ -372,19 +405,35 @@ def analyze(stderr, stdout, expected, *, payload_blake3, entry, entries=12,
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    for name in ("stderr", "stdout", "expected"):
+    for name in ("stderr", "stdout"):
         parser.add_argument("--" + name, type=Path, required=True)
+    reference = parser.add_mutually_exclusive_group(required=True)
+    reference.add_argument("--expected", type=Path)
+    reference.add_argument("--fixture", nargs=3, action="append", metavar=("SLOT", "STEPS", "FILE"),
+                           help="one per entry, zero-based directory slot, trusted steps and stdout")
     parser.add_argument("--payload-blake3", required=True)
     parser.add_argument("--entry", required=True)
     parser.add_argument("--entries", type=int, default=12)
     parser.add_argument("--max-growth-bytes", type=int)
     parser.add_argument("--max-growth-objects", type=int)
+    parser.add_argument("--max-growth-table-entries", type=int,
+                        help="allow this many additional thread-local value slots after entry one")
+    parser.add_argument("--max-growth-table-capacity-bytes", type=int,
+                        help="allow this much additional backing capacity after entry one")
     parser.add_argument("--graph-census", action="store_true",
                         help="validate heap_census snapshots and report per-entry graph counters")
     args = vars(parser.parse_args(argv))
     try:
+        fixtures = args.pop("fixture")
+        output = args.pop("expected")
+        if fixtures is not None:
+            unsigned("entries", args["entries"], 2, 256)
+            require(len(fixtures) == args["entries"], "one --fixture per entry required")
+            expected = [(int(s), int(n), Path(f).read_bytes()) for s, n, f in fixtures]
+        else:
+            expected = output.read_bytes()
         with args.pop("stderr").open("rb") as stderr, args.pop("stdout").open("rb") as stdout:
-            report = analyze(stderr, stdout, args.pop("expected").read_bytes(), **args)
+            report = analyze(stderr, stdout, expected, **args)
     except (ValueError, OSError) as exc:
         print(f"invalid measurement: {exc}", file=sys.stderr)
         return 2

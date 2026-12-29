@@ -96,8 +96,47 @@ report with exceeded limits. Exit 2 indicates invalid input and emits no report.
 
 The heap peak includes temporary charges during execution. Thread-local value
 tables have separate counts and capacity bytes. Neither enters the retained
-heap budgets. Heap growth alone cannot identify an owner or prove a leak.
+heap budgets. Use `--max-growth-table-entries` and
+`--max-growth-table-capacity-bytes` to limit their aggregate growth relative
+to the first return. A zero limit on both catches retained handles and
+capacity increases even when the VM object count stays flat.
+Heap growth alone cannot identify an owner or prove a leak.
 Keep the capture and the workload inputs for follow-up analysis.
+
+### Vary the input without replacing the VM
+
+For a synchronous entry that reads relative paths, place each fixture in a
+separate absolute directory. Start in the directory intended for constructors.
+The probe changes the process working directory before each entry, outside
+the execution timer. This mode requires exclusive use of the process working
+directory. Avoid it for workloads with background I/O. Check the input file
+digests before and after the run.
+
+Collect trusted stdout and exact entry instruction counts independently on
+the same image with one fresh process per fixture. Pass one reference for
+each scheduled entry. The slot is the zero-based index of the first use of
+that directory argument. In this example A and B are absolute paths to
+different fixtures and the third invocation repeats A.
+
+```sh
+"$measure" --entry-dirs "$A" "$B" "$A" \
+  "$image" "$payload_blake3" "$vbc_len" "$decoded_len" "$entry" \
+  >vary.stdout 2>vary.stderr &&
+python3 -B scripts/ci/check_vm_retention.py \
+  --stderr vary.stderr --stdout vary.stdout --entries 3 \
+  --payload-blake3 "$payload_blake3" --entry "$entry" \
+  --fixture 0 "$steps_a" a.stdout --fixture 1 "$steps_b" b.stdout \
+  --fixture 0 "$steps_a" a.stdout \
+  --max-growth-bytes 0 --max-growth-objects 0 \
+  --max-growth-table-entries 0 --max-growth-table-capacity-bytes 0
+```
+
+Use a single expected output for fixed-input runs and a schedule for changing
+inputs. A schedule binds exact output boundaries and instruction counts.
+Its slots identify repeated arguments, so matching slots alone cannot
+establish file identity. The first input sets the baseline for all budgets.
+Choose the largest workload first to test whether repeated changes retain
+extra storage once that workload has run.
 
 For a separate diagnostic run, enable the `heap_census` Cargo feature and add
 `--graph-census` to the same checker command. Record one JSON object per entry

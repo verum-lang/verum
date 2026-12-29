@@ -78,6 +78,13 @@
 //! separately. Compare entry counts and reserved bytes across invocations.
 //! Counts include unreachable handles. Reserved bytes are not resident size.
 //!
+//! Use `--entry-dirs DIR DIR ...` with absolute fixture directories for
+//! changing inputs in a single VM. Run from the constructor's working
+//! directory. Only use applications with synchronous file access and no
+//! background workers, since the current directory is process-wide.
+//! Directory selection is outside execution time. Each result identifies
+//! the zero-based first occurrence of its directory, without logging paths.
+//!
 //! This is a measurement tool, not a sandbox. VM deadlines are cooperative
 //! per invocation. Use an external process timeout, including for host I/O.
 
@@ -100,7 +107,7 @@ use verum_vbc::{
 mod profile;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = "usage: measure_project_image [--profile-sites NEW_FILE | --discard-image-facts | --entries N] COG.vbc BLAKE3_HEX VBC_LEN DECODED_LEN (QUALIFIED_MAIN | @script)";
+const USAGE: &str = "usage: measure_project_image [--profile-sites NEW_FILE | --discard-image-facts | --entries N | --entry-dirs ABS_DIR ABS_DIR ...] COG.vbc BLAKE3_HEX VBC_LEN DECODED_LEN (QUALIFIED_MAIN | @script)";
 const MAX_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_INSTRUCTIONS: u64 = 1_000_000_000;
 const TIMEOUT_MS: u64 = 300_000;
@@ -318,6 +325,7 @@ fn successful(value: Value) -> bool {
 
 struct Replay<'a> {
     profile: Option<&'a Path>,
+    dirs: &'a [std::ffi::OsString],
     discard_image_facts: bool,
     entries: u16,
     payload: &'a [std::ffi::OsString],
@@ -325,13 +333,24 @@ struct Replay<'a> {
 
 fn arguments(args: &[std::ffi::OsString]) -> Result<Replay<'_>> {
     let (options, payload) = args.split_at(args.len().checked_sub(5).ok_or(USAGE)?);
-    if payload[0] == "--entries"
+    if payload[0] == "--entry-dirs"
+        || payload[0] == "--entries"
         || payload[0] == "--profile-sites"
         || payload[0] == "--discard-image-facts"
     {
         return Err(USAGE.into());
     }
+    let mut dirs = &options[..0];
     let (profile, entries, discard_image_facts) = match options {
+        [flag, paths @ ..] if flag == "--entry-dirs" => {
+            if !(2..=256).contains(&paths.len())
+                || paths.iter().any(|p| !Path::new(p).is_absolute())
+            {
+                return Err(USAGE.into());
+            }
+            dirs = paths;
+            (None, paths.len() as u16, false)
+        }
         [] => (None, 1, false),
         [flag] if flag == "--discard-image-facts" => (None, 1, true),
         [flag, file] if flag == "--profile-sites" && !file.is_empty() => {
@@ -349,6 +368,7 @@ fn arguments(args: &[std::ffi::OsString]) -> Result<Replay<'_>> {
     };
     Ok(Replay {
         profile,
+        dirs,
         discard_image_facts,
         entries,
         payload,
@@ -394,10 +414,16 @@ fn measure() -> Result<()> {
     let args = args.as_slice();
     let Replay {
         profile,
+        dirs,
         discard_image_facts,
         entries,
         payload: args,
     } = arguments(args)?;
+    for dir in dirs {
+        if !Path::new(dir).is_dir() {
+            return Err("entry fixture directory is unavailable".into());
+        }
+    }
     #[cfg(feature = "dispatch_samples")]
     if sampling.is_some() && profile.is_some() {
         return Err("dispatch sampling cannot be combined with debug site tracing".into());
@@ -453,8 +479,16 @@ fn measure() -> Result<()> {
     let ready = Mark::now();
     let mut previous_steps = ctor_steps;
     for invocation in 1..=entries {
+        let slot = usize::from(invocation - 1);
+        if let Some(dir) = dirs.get(slot) {
+            std::env::set_current_dir(dir)?;
+        }
         vm.state.config.max_instructions = entry_limit(ctor_steps, previous_steps)?;
-        let start = if invocation == 1 { ready } else { Mark::now() };
+        let start = if invocation == 1 && dirs.is_empty() {
+            ready
+        } else {
+            Mark::now()
+        };
         #[cfg(feature = "dispatch_samples")]
         let (result, samples) = if let Some((period, seed, windows)) = sampling {
             let seed = seed.wrapping_add(u64::from(invocation - 1));
@@ -474,11 +508,14 @@ fn measure() -> Result<()> {
         if let Some(samples) = &samples
             && !matches!(&result, Ok(value) if successful(*value))
         {
-            eprintln!("{}", serde_json::json!({
-                "payload_blake3": payload.digest.to_hex().as_str(),
-                "entry": name, "invocation": invocation, "failed": true,
-                "dispatch_samples": samples,
-            }));
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "payload_blake3": payload.digest.to_hex().as_str(),
+                    "entry": name, "invocation": invocation, "failed": true,
+                    "dispatch_samples": samples,
+                })
+            );
         }
         let value = result.map_err(|e| format!("entry {name:?} failed: {e}"))?;
         let entry_heap = HeapSnapshot::capture(&vm.state.heap);
@@ -559,7 +596,17 @@ fn measure() -> Result<()> {
         } else {
             summary
         };
-        eprintln!("{summary}");
+        if let Some(dir) = dirs.get(slot) {
+            let mut summary = summary;
+            let first = dirs[..slot]
+                .iter()
+                .position(|other| other == dir)
+                .unwrap_or(slot);
+            summary["fixture_slot"] = serde_json::json!(first);
+            eprintln!("{summary}");
+        } else {
+            eprintln!("{summary}");
+        }
         previous_steps = vm.state.global_instruction_count;
     }
     Ok(())
