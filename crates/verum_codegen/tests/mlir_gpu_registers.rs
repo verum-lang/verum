@@ -1028,6 +1028,113 @@ fn rejected_arithmetic_identifies_sub_opcode_and_function_byte_pc() {
     assert_eq!(lower.stats().functions_lowered, 1);
 }
 
+#[test]
+fn rejected_tensor_reductions_preserve_mode_registers_and_decode_boundary() {
+    use verum_vbc::{encoding::encode_reg, instruction::TensorSubOpcode as T};
+
+    let owner = MlirContext::new().unwrap();
+    // The second byte of r257 looks like the ALL mode. Never read the
+    // discriminator at a fixed index or infer an operation from its slot.
+    let image = |mode: u8| {
+        let mut operands = Default::default();
+        encode_reg(Reg(257), &mut operands);
+        operands.push(mode);
+        encode_reg(Reg(0), &mut operands);
+        encode_reg(Reg(1), &mut operands);
+        if mode != 1 {
+            encode_reg(Reg(2), &mut operands);
+        }
+        let reduction = Instruction::TensorExtended {
+            sub_op: T::ReduceFromArgs.to_byte(),
+            operands,
+        };
+        let prefix = Instruction::LoadI {
+            dst: Reg(3),
+            value: 8192,
+        };
+        let mut module = scalar_module(
+            &[TypeId::INT; 3],
+            TypeId::UNIT,
+            &[prefix.clone(), reduction.clone(), Instruction::RetV],
+        );
+        module.functions[0].register_count = 258;
+        let mut pc = 0;
+        assert_eq!(
+            bytecode::decode_instruction(&module.bytecode, &mut pc).unwrap(),
+            prefix
+        );
+        assert!(pc > 1);
+        if mode <= 2 {
+            let mut end = pc;
+            assert_eq!(
+                bytecode::decode_instruction(&module.bytecode, &mut end).unwrap(),
+                reduction
+            );
+            assert_eq!(
+                bytecode::decode_instruction(&module.bytecode, &mut end).unwrap(),
+                Instruction::RetV
+            );
+            assert_eq!(end, module.bytecode.len());
+        }
+        module.bytecode.insert(0, 0);
+        module.functions[0].bytecode_offset = 1;
+        (module, pc)
+    };
+    let reject = |module: &VbcModule, pc: usize| {
+        let error = reject_image(&owner, GpuTarget::Cuda, module);
+        let site = format!("GPU function 'scalar_probe' at pc {pc} (byte offset)");
+        assert!(error.contains(&site) && error.contains("(0xFC)"), "{error}");
+        error
+    };
+    const HEADER: &str = "TENSOR_EXTENDED sub_op=0x16 TENSOR_REDUCE_ARGS";
+    for (mode, expected) in [(0, "axis(r2)"), (1, "all"), (2, "keepdim(r2)")] {
+        let (module, pc) = image(mode);
+        let error = reject(&module, pc);
+        assert!(
+            error.contains(&format!(
+                "{HEADER} mode={expected} dst=r257 storage=r0 operation=r1"
+            )),
+            "{error}"
+        );
+        assert!(!error.contains("decode error"), "{error}");
+    }
+    let (mut invalid, pc) = image(3);
+    let error = reject(&invalid, pc);
+    assert!(
+        error.contains(HEADER) && error.contains("unknown tensor reduction mode"),
+        "{error}"
+    );
+    assert!(
+        error.contains("decode error") && !error.contains("mode="),
+        "{error}"
+    );
+    // The next byte is still in the module but outside this function.
+    invalid.functions[0].bytecode_length = (pc + 1) as u32;
+    let error = reject(&invalid, pc);
+    assert!(
+        error.contains("TENSOR_EXTENDED missing sub_op") && !error.contains(HEADER),
+        "{error}"
+    );
+
+    let scalar = Instruction::TensorExtended {
+        sub_op: T::GetElementFromArgs.to_byte(),
+        operands: [1, 0, 1].into(),
+    };
+    reject_instruction(
+        &owner,
+        GpuTarget::Cuda,
+        &[TypeId::INT; 2],
+        scalar,
+        &["TENSOR_EXTENDED sub_op=0x1A TENSOR_GET_ELEMENT_ARGS"],
+    );
+    let (mut host, _) = image(1);
+    host.functions[0].is_gpu_only = false;
+    append_add(&mut host, "other_gpu", 17);
+    let mut lower = VbcToMlirGpuLowering::new(owner.context(), GpuLoweringConfig::default());
+    assert!(lower.lower_module(&host).unwrap().as_operation().verify());
+    assert_eq!(lower.stats().functions_lowered, 1);
+}
+
 #[cfg(feature = "aot")]
 #[test]
 fn bitwise_registers_execute_with_wrapping_shift_counts_in_optimized_llvm() {

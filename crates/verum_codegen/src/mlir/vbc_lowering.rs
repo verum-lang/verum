@@ -36,8 +36,9 @@ use verum_mlir::{
 
 use verum_vbc::{
     instruction::{
-        ArithSubOpcode, BinaryFloatOp, BinaryIntOp, BitwiseOp, Instruction, Opcode, Reg,
-        TensorDType, UnaryFloatOp, UnaryIntOp,
+        ArithSubOpcode, BinaryFloatOp, BinaryIntOp, BitwiseOp, Instruction, Opcode,
+        RETIRED_TENSOR_SUM_SUB_OP, Reg, TENSOR_EXT_ESCAPE_SUB_OP, TensorDType, TensorSubOpcode,
+        UnaryFloatOp, UnaryIntOp,
     },
     module::{CallingConvention, VbcModule},
     types::{TypeId, TypeRef},
@@ -49,13 +50,45 @@ const DYNAMIC: u64 = u64::MAX;
 /// Result type for VBC → MLIR lowering operations.
 pub type Result<T> = std::result::Result<T, VbcMlirError>;
 
-fn arithmetic_name(sub_op: Maybe<u8>) -> Text {
-    let family = Opcode::ArithExtended.mnemonic();
+fn carrier_name(opcode: Opcode, sub_op: Maybe<u8>) -> Text {
+    let family = opcode.mnemonic();
     let Some(code) = sub_op else {
         return format!("{family} missing sub_op").into();
     };
-    let mnemonic = ArithSubOpcode::from_byte(code).map_or("unknown", ArithSubOpcode::mnemonic);
+    let mnemonic = match (opcode, code) {
+        (Opcode::ArithExtended, _) => ArithSubOpcode::from_byte(code).map(ArithSubOpcode::mnemonic),
+        (Opcode::TensorExtended, TENSOR_EXT_ESCAPE_SUB_OP) => Some("escape"),
+        (Opcode::TensorExtended, RETIRED_TENSOR_SUM_SUB_OP) => Some("retired"),
+        (Opcode::TensorExtended, _) => {
+            TensorSubOpcode::from_byte(code).map(TensorSubOpcode::mnemonic)
+        }
+        _ => None,
+    }
+    .unwrap_or("unknown");
     format!("{family} sub_op=0x{code:02X} {mnemonic}").into()
+}
+
+fn rejected_tensor(sub_op: u8, operands: &[u8]) -> Text {
+    let header = carrier_name(Opcode::TensorExtended, Some(sub_op));
+    if sub_op != TensorSubOpcode::ReduceFromArgs.to_byte() {
+        return header;
+    }
+    // The mode follows a variable-width destination. Only a decoded layout
+    // establishes the mode. The operation itself is a runtime register.
+    let args = match verum_vbc::encoding::decode_tensor_reduction_operands(operands, &mut 0) {
+        Ok(args) => args,
+        Err(error) => return format!("{header}: {error:?}").into(),
+    };
+    let mode = match args.axis {
+        None => "all".into(),
+        Some(axis) if args.keep => format!("keepdim(r{})", axis.0),
+        Some(axis) => format!("axis(r{})", axis.0),
+    };
+    format!(
+        "{header} mode={mode} dst=r{} storage=r{} operation=r{}",
+        args.dst.0, args.storage.0, args.operation.0
+    )
+    .into()
 }
 
 // =============================================================================
@@ -719,8 +752,13 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
         while offset < bytecode.len() {
             let start_offset = offset;
             let opcode = bytecode[start_offset];
+            let carrier = match opcode {
+                b if b == Opcode::ArithExtended.to_byte() => Some(Opcode::ArithExtended),
+                b if b == Opcode::TensorExtended.to_byte() => Some(Opcode::TensorExtended),
+                _ => None,
+            };
             let site = || {
-                let unit = if opcode == Opcode::ArithExtended.to_byte() {
+                let unit = if carrier.is_some() {
                     " (byte offset)"
                 } else {
                     ""
@@ -731,8 +769,8 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 verum_vbc::bytecode::decode_instruction(bytecode, &mut offset).map_err(|e| {
                     // A damaged envelope can still have a complete header.
                     // Read only within this function, never into its neighbour.
-                    let name = if opcode == Opcode::ArithExtended.to_byte() {
-                        let header = arithmetic_name(bytecode.get(start_offset + 1).copied());
+                    let name = if let Some(kind) = carrier {
+                        let header = carrier_name(kind, bytecode.get(start_offset + 1).copied());
                         format!("decode error in {} for {header}: {e:?}", site())
                     } else {
                         format!("decode error in {}: {e:?}", site())
@@ -1390,7 +1428,10 @@ impl<'ctx> VbcToMlirGpuLowering<'ctx> {
                 self.stats.skipped_cpu_ops += 1;
                 let name = match instr {
                     Instruction::ArithExtended { sub_op, .. } => {
-                        arithmetic_name(Some(*sub_op)).into()
+                        carrier_name(Opcode::ArithExtended, Some(*sub_op)).into()
+                    }
+                    Instruction::TensorExtended { sub_op, operands } => {
+                        rejected_tensor(*sub_op, operands).into()
                     }
                     _ => Opcode::from_byte(opcode)
                         .map_or("unknown", Opcode::mnemonic)
