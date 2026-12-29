@@ -175,6 +175,7 @@ pub(super) struct ReturnUseCapture {
 pub(super) struct ValueUseRecorder {
     pub(super) cursor_sites: List<super::iteration_cursor_cleanup::CursorSite>,
     pub(super) receiver_sites: List<super::temporary_receiver::ReceiverSite>,
+    pub(super) conversions: List<super::signed_float::Site>,
     next_binding: u32,
     pub active: Map<Reg, BindingFact>,
     // Only an uninterrupted sequence of emitted Mov operations forwards this

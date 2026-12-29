@@ -2209,6 +2209,7 @@ impl VbcCodegen {
         // Deferred code is replayed at potentially many different exits.
         // Its local positions cannot authorize cleanup in the calling stream.
         let saved_cursors = std::mem::take(&mut self.ctx.registers.value_uses.cursor_sites);
+        let saved_conversions = std::mem::take(&mut self.ctx.registers.value_uses.conversions);
         // A deferred body is a separate future instruction stream. Neither its
         // producers nor the caller's current facts are valid across that gap.
         let saved_array_facts = std::mem::take(&mut self.ctx.array_result_facts);
@@ -2220,6 +2221,7 @@ impl VbcCodegen {
         let defer_instrs = std::mem::replace(&mut self.ctx.instructions, saved_instrs);
         self.ctx.registers.source_returns = saved_returns;
         self.ctx.registers.value_uses.cursor_sites = saved_cursors;
+        self.ctx.registers.value_uses.conversions = saved_conversions;
         self.ctx.array_result_facts = saved_array_facts;
         deferred_result?;
 

@@ -60,7 +60,7 @@ pub(in super::super) fn confirm_float_conversion(state: &mut InterpreterState, p
             && let Some(plan) = &mut site.plan
             && plan.resume == pc
             && let Some(cast) = &mut plan.cast
-            && cast.after_call == resume
+            && cast.after_call == Some(resume)
         {
             cast.confirmed = true;
             return;
@@ -70,7 +70,8 @@ pub(in super::super) fn confirm_float_conversion(state: &mut InterpreterState, p
 
 struct Cast {
     confirmed: bool,
-    after_call: u32,
+    // A wire conversion has no method boundary.
+    after_call: Maybe<u32>,
     receiver: u8,
     retained: List<(u8, Reg)>,
     floats: float_region::Conversion,
@@ -78,16 +79,22 @@ struct Cast {
 
 impl Cast {
     fn prepare(code: &[u8], pc: usize, slots: u16, outputs: &[(u8, Reg)]) -> Maybe<Heap<Self>> {
-        if code.get(pc) != Some(&(Opcode::CallM as u8)) {
+        let opcode = *code.get(pc)?;
+        if opcode != Opcode::CallM as u8 && opcode != Opcode::CvtIF as u8 {
             return None;
         }
         let mut next = pc + 1;
         let dst = encoding::decode_reg(code, &mut next).ok()?;
         let src = encoding::decode_reg(code, &mut next).ok()?;
-        crate::bytecode::decode_call_target(code, &mut next).ok()?;
-        if encoding::decode_reg_range(code, &mut next).ok()?.count != 0 {
-            return None;
-        }
+        let after_call = if opcode == Opcode::CallM as u8 {
+            crate::bytecode::decode_call_target(code, &mut next).ok()?;
+            if encoding::decode_reg_range(code, &mut next).ok()?.count != 0 {
+                return None;
+            }
+            Some(next.try_into().ok()?)
+        } else {
+            None
+        };
         let &(receiver, _) = outputs.iter().find(|(_, reg)| *reg == src)?;
         let floats = float_region::Conversion::prepare(code, next, slots, dst)?;
         let retained = outputs
@@ -99,8 +106,8 @@ impl Cast {
             return None;
         }
         Some(Heap::new(Self {
-            confirmed: false,
-            after_call: next.try_into().ok()?,
+            confirmed: after_call.is_none(),
+            after_call,
             receiver,
             retained,
             floats,
@@ -304,7 +311,7 @@ pub(super) fn run(
         let n = lanes[usize::from(cast.receiver)];
         if !cast.confirmed {
             observe = true;
-        } else if (MIN_SMALL_INT..=MAX_SMALL_INT).contains(&n)
+        } else if (cast.after_call.is_none() || (MIN_SMALL_INT..=MAX_SMALL_INT).contains(&n))
             // Keep the observed owner untouched, including through the
             // speculative float suffix. The ordinary method owns any alias.
             && watched.is_none_or(|r| {
@@ -344,21 +351,20 @@ pub(super) fn run(
         state.registers.set(base, reg, value);
     }
     let resume = if let Some((cast, values)) = continuation {
-        let depth = state.call_stack.depth();
-        let after_call = cast.after_call;
-        let call_count = end - (cast.floats.steps() - 1);
         let resume = cast.floats.publish(&mut state.registers, base, &values);
-        state.transient.local_lists.begin_method(depth, true);
-        if let Some(watch) = state.transient.take_watch() {
-            // The discharge reads only the guarded owner, frame metadata
-            // and call boundary. Reuse its full generation and lifetime
-            // checks, including a possible second outstanding obligation.
-            state.set_pc(after_call);
-            state.global_instruction_count = call_count;
-            transient::selected_numeric(state, &watch);
+        if let Some(after_call) = cast.after_call {
+            let call_count = end - (cast.floats.steps() - 1);
+            let depth = state.call_stack.depth();
+            state.transient.local_lists.begin_method(depth, true);
+            if let Some(watch) = state.transient.take_watch() {
+                // Only a method may discharge an outstanding obligation.
+                state.set_pc(after_call);
+                state.global_instruction_count = call_count;
+                transient::selected_numeric(state, &watch);
+            }
+            state.transient.local_lists.selected_numeric(depth);
+            state.transient.local_lists.end_method();
         }
-        state.transient.local_lists.selected_numeric(depth);
-        state.transient.local_lists.end_method();
         resume
     } else {
         plan.resume

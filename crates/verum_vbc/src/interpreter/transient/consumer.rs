@@ -169,6 +169,7 @@ impl Step {
                 Some(dst)
             }
             I::Mov { dst, src }
+            | I::CvtIF { dst, src }
             | I::UnaryI { dst, src, .. }
             | I::UnaryF { dst, src, .. }
             | I::CloneTyped { dst, src, .. }

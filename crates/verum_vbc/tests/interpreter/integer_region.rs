@@ -80,13 +80,21 @@ fn marker() -> u64 {
 }
 
 fn conversion(name: &str, number: f64) -> Interpreter {
-    instantiate(conversion_program(name, number))
+    instantiate(conversion_program(Some(name), number))
 }
 
-fn conversion_program(name: &str, number: f64) -> VbcModule {
+fn conversion_program(name: Option<&str>, number: f64) -> VbcModule {
     use crate::instruction::{BinaryFloatOp, RegRange};
     let mut m = VbcModule::new("arithmetic".into());
-    let method_id = m.intern_string(name).0;
+    let cast = match name {
+        Some(name) => I::CallM {
+            dst: Reg(5),
+            receiver: Reg(2),
+            method_id: m.intern_string(name).0,
+            args: RegRange::new(Reg(0), 0),
+        },
+        None => I::CvtIF { dst: Reg(5), src: Reg(2) },
+    };
     m.add_constant(Constant::Float(number));
     program(
         m,
@@ -94,12 +102,7 @@ fn conversion_program(name: &str, number: f64) -> VbcModule {
             expr(Mul, 2, 0, 1),
             expr(Add, 4, 2, 0),
             expr(Mod, 2, 4, 3),
-            I::CallM {
-                dst: Reg(5),
-                receiver: Reg(2),
-                method_id,
-                args: RegRange::new(Reg(0), 0),
-            },
+            cast,
             I::LoadK {
                 dst: Reg(6),
                 const_id: 0,
@@ -122,7 +125,7 @@ fn conversion_program(name: &str, number: f64) -> VbcModule {
 
 #[test]
 fn declared_method_with_the_same_spelling_never_confirms_a_cast() {
-    let mut m = conversion_program("Int.to_float", 42.);
+    let mut m = conversion_program(Some("Int.to_float"), 42.);
     let mut body = FunctionDescriptor::new(m.intern_string("Int.to_float"));
     body.id = FunctionId(1);
     body.has_source_body = true;
@@ -189,11 +192,13 @@ fn warm_conversion(vm: &mut Interpreter) -> u32 {
 
 #[test]
 fn conversion_uses_only_a_real_primitive_selection_and_forwards_rounded_floats() {
-    for name in ["to_float", "to_f64"] {
+    for name in [Some("to_float"), Some("to_f64"), None] {
         for divisor in [-3.25, 0.0] {
-            let mut fast = conversion(name, divisor);
-            let mut slow = conversion(name, divisor);
-            warm_conversion(&mut fast);
+            let mut fast = instantiate(conversion_program(name, divisor));
+            let mut slow = instantiate(conversion_program(name, divisor));
+            if name.is_some() {
+                warm_conversion(&mut fast);
+            }
             let image = fast.state.module.clone();
             for start in 249..=256 {
                 for s in [&mut fast.state, &mut slow.state] {

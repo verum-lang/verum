@@ -144,6 +144,7 @@ mod associated_types;
 mod statements;
 mod value_uses;
 mod iteration_cursor_cleanup;
+mod signed_float;
 mod temporary_receiver;
 mod place_copies;
 mod pattern_declarations;
@@ -966,6 +967,7 @@ pub struct VbcCodegen {
     /// Private source sites awaiting the selected, possibly archived bodies.
     cursor_sites: Map<FunctionId, iteration_cursor_cleanup::CursorSites>,
     receiver_sites: Map<FunctionId, temporary_receiver::ReceiverSites>,
+    conversion_sites: Map<FunctionId, signed_float::Sites>,
 
     /// Type descriptors.
     types: Vec<TypeDescriptor>,
@@ -2599,6 +2601,7 @@ impl VbcCodegen {
             functions: Vec::new(),
             cursor_sites: Map::new(),
             receiver_sites: Map::new(),
+            conversion_sites: Map::new(),
             types: Vec::new(),
             source_declaration_error: None,
             type_index: std::collections::HashMap::new(),
@@ -11989,6 +11992,7 @@ impl VbcCodegen {
             // Last-wins: replace.  User-code compilation path.
             self.cursor_sites.remove(&vbc_func.descriptor.id);
             self.receiver_sites.remove(&vbc_func.descriptor.id);
+            self.conversion_sites.remove(&vbc_func.descriptor.id);
             self.functions[existing_idx] = vbc_func;
             return true;
         }
@@ -20379,6 +20383,7 @@ impl VbcCodegen {
         let value_uses = self.ctx.registers.value_uses.uses.clone();
         let cursor_sites = std::mem::take(&mut self.ctx.registers.value_uses.cursor_sites);
         let receiver_sites = std::mem::take(&mut self.ctx.registers.value_uses.receiver_sites);
+        let conversions = std::mem::take(&mut self.ctx.registers.value_uses.conversions);
         let inferred_result = self.ctx.registers.source_returns.completed(&self.ctx.instructions);
         if let Some((handler, owners)) = parameter_unwind {
             self.ctx.unwind_cleanup_depth -= 1;
@@ -20739,11 +20744,13 @@ impl VbcCodegen {
         descriptor.value_uses = crate::value_use::ValueUsePlan::new(&instructions, value_uses, &descriptor);
         let sites = iteration_cursor_cleanup::CursorSites::seal(&instructions, cursor_sites);
         let receivers = temporary_receiver::ReceiverSites::seal(&instructions, receiver_sites);
+        let conversions = signed_float::Sites::seal(&instructions, conversions);
         let id = descriptor.id;
         let vbc_func = VbcFunction::new(descriptor, instructions);
         if self.push_function_dedup(vbc_func) {
             if let Some(sites) = sites { self.cursor_sites.insert(id, sites); }
             if let Some(receivers) = receivers { self.receiver_sites.insert(id, receivers); }
+            if let Some(sites) = conversions { self.conversion_sites.insert(id, sites); }
         }
         Ok(())
     }
@@ -25294,6 +25301,9 @@ impl VbcCodegen {
         // The ordinary dispatch resolver needs the complete implementation set,
         // including bodies later in the table. Encode into the final byte arena.
         // Only the instruction boundaries and control patches are temporary.
+        self.lower_signed_conversions(&mut module, |id| {
+            func_id_remap.get(&id.0).copied().map(FunctionId)
+        });
         let mut layout = crate::bytecode::RelocationLayout::default();
         for (index, func) in self.functions.iter().enumerate() {
             if let Some(sites) = self.cursor_sites.get(&func.descriptor.id) {

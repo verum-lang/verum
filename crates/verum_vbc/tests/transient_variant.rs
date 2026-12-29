@@ -1229,6 +1229,99 @@ fn the_next_bound_method_overwrites_the_slot_on_the_back_edge() {
     check(Path::Loop, true, 73, 29, 3, 2);
 }
 
+#[test]
+fn a_wire_conversion_after_the_iterator_projection_needs_no_method_warmup() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    for (reread, counted, start, expected) in [
+        (false, false, 0, 2),
+        (true, false, 0, 0),
+        (false, true, 0, 0),
+        // The first return crosses the live cancellation poll at 256.
+        (false, false, 244, 1),
+    ] {
+        let mut m = VbcModule::new("turn".into());
+        declarations(&mut m, Path::Loop);
+        let mut main = FunctionDescriptor::new(m.intern_string("turn.main"));
+        main.return_type = TypeRef::Concrete(TypeId::FLOAT);
+        let method_id = m.intern_string("dyn:turn.Source.advance").0;
+        let project = || I::GetVariantData {
+            dst: Reg(4),
+            variant: Reg(2),
+            field: 0,
+        };
+        let ops = List::from_iter([
+            I::LoadI {
+                dst: Reg(0),
+                value: -73,
+            },
+            I::New {
+                dst: Reg(1),
+                type_id: CELL.0,
+                field_count: 1,
+            },
+            I::SetF {
+                obj: Reg(1),
+                field_idx: 0,
+                value: Reg(0),
+            },
+            I::LoadTrue { dst: Reg(5) },
+            I::BindMethodReceiver {
+                type_ref: TypeRef::Concrete(CELL),
+            },
+            I::CallM {
+                dst: Reg(2),
+                receiver: Reg(1),
+                method_id,
+                args: RegRange::default(),
+            },
+            I::IsVar {
+                dst: Reg(3),
+                value: Reg(2),
+                tag: 0,
+            },
+            I::JmpIf {
+                cond: Reg(3),
+                offset: 8,
+            },
+            project(),
+            I::CvtIF {
+                dst: Reg(0),
+                src: Reg(4),
+            },
+            if reread { project() } else { I::Nop },
+            I::JmpNot {
+                cond: Reg(5),
+                offset: 3,
+            },
+            I::LoadFalse { dst: Reg(5) },
+            I::Jmp { offset: -9 },
+            I::Ret { value: Reg(0) },
+            I::LoadF {
+                dst: Reg(0),
+                value: 0.0,
+            },
+            I::Ret { value: Reg(0) },
+        ]);
+        add(&mut m, main, ops);
+        producer(&mut m, Path::Loop);
+        let image = InterpreterImage::decode(&serialize_module(&m).unwrap()).unwrap();
+        let mut vm = image.instantiate(InterpreterConfig::default()).unwrap();
+        vm.run_global_ctors().unwrap();
+        // Prime the page for a one-field variant, not the dispatch plan.
+        vm.state.heap.alloc(TypeId::U64, 16).unwrap();
+        vm.state.config.cancel_flag = Some(Arc::new(AtomicBool::new(false)));
+        vm.state.config.count_instructions = counted;
+        vm.state.global_instruction_count = start;
+        let before = vm.state.heap.stats().clone();
+        let value = vm.execute_function(FunctionId(0)).unwrap();
+        assert_eq!(value.try_as_f64(), Some(-73.0));
+        assert_eq!(vm.state.global_instruction_count - start, 33);
+        let after = vm.state.heap.stats();
+        assert_eq!(after.total_allocs - before.total_allocs, 3);
+        assert_eq!(after.elided_allocs - before.elided_allocs, expected);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Nested {
     Plain,

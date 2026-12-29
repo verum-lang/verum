@@ -16841,6 +16841,15 @@ impl VbcCodegen {
                 if is_sequence(owner) || scalar_owner_key.is_some() => Some(function.id),
             _ => None,
         };
+        // An Int field carries the field declaration, not a named scalar
+        // binding. Require the exact function selected from that declaration.
+        let signed_declaration = match &selected {
+            Some(index_projection::DeclaredReceiverMethod::Function(function, owner))
+                if *owner == crate::types::TypeRef::Concrete(crate::types::TypeId::INT)
+                    && (scalar_owner_key.is_some() || receiver_result_declaration.as_ref() == Some(owner))
+                => Some(function.id),
+            _ => None,
+        };
         let (member, function_owner, applied_method) = match selected {
             Some(index_projection::DeclaredReceiverMethod::Protocol(member)) => (Some(member), None, None),
             Some(index_projection::DeclaredReceiverMethod::Function(_, owner)) => (None, Some(owner), None),
@@ -18362,6 +18371,14 @@ impl VbcCodegen {
                     sidecar_args.as_ref().map(|v| v.len()),
                 );
             }
+            // A by-value copy may have its own register. Preserve that
+            // transfer, but never substitute a reborrow or a raw address.
+            let plain_scalar = !reference_receiver && !receiver_is_borrowed && !unit_instance
+                && !write_back_receiver && place_borrow.is_none()
+                && !self.ctx.is_raw_pointer(receiver_reg) && !self.ctx.is_raw_pointer(actual_receiver)
+                && receiver_slots == 1 && dynamic.is_none() && args.is_empty()
+                && type_args.is_empty() && sidecar_args.is_none() && member_arguments.is_none()
+                && protocol_receiver.is_none();
             let bind_receiver = protocol_receiver.is_some() || member_arguments.is_some()
                 || (sidecar_args.is_none() && type_args.is_empty());
             if let Some(type_args) = sidecar_args {
@@ -18384,6 +18401,10 @@ impl VbcCodegen {
                 } else {
                     self.ctx.emit(Instruction::BindMethodReceiver { type_ref });
                 }
+            } else if plain_scalar && let Some(method) = signed_declaration
+                && resolvable_fid == Some(method.0)
+            {
+                self.record_signed_conversion(method);
             }
             self.ctx.emit(Instruction::CallM {
                 dst: result,
