@@ -148,3 +148,46 @@ fn register_triple_cannot_borrow_the_following_opcode_as_a_low_byte() {
     ]);
     check_failure(module, 5, 6);
 }
+
+#[test]
+fn variant_projection_indices_keep_their_wire_width_and_error_pc() {
+    use verum_vbc::bytecode::decode_instruction;
+
+    for (base, width) in [(0, 1), (135, 2)] {
+        let dst = Reg(base);
+        let variant = Reg(base + 1);
+        let field = u32::MAX;
+        for op in [
+            I::GetVariantData { dst, variant, field },
+            I::GetVariantDataRef { dst, variant, field },
+        ] {
+            let module = program(&[op.clone(), I::RetV]);
+            let mut pc = 0;
+            assert_eq!(decode_instruction(&module.bytecode, &mut pc).unwrap(), op);
+            let start = 1 + 2 * width;
+            assert_eq!(pc, start + 5);
+            assert_eq!(decode_instruction(&module.bytecode, &mut pc).unwrap(), I::RetV);
+            assert_eq!(pc, module.bytecode.len());
+            // This is a valid wire operand, independent of any particular payload.
+            InterpreterImage::from_linked(module.clone().into()).unwrap();
+            InterpreterImage::decode(&serialize_module(&module).unwrap()).unwrap();
+
+            for end in 1..start + 5 {
+                let mut truncated = module.clone();
+                truncated.functions[0].bytecode_length = end as u32;
+                let fault = if end < start { 1 + (end - 1) / width * width } else { start };
+                check_malformed_collection(truncated, fault);
+            }
+            // The first out-of-range index must not become field zero.
+            let mut overflow = module;
+            overflow.bytecode[start..start + 5].copy_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x10]);
+            let reason = "field index exceeds its wire bound";
+            let err = decode_instruction(&overflow.bytecode, &mut 0).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+            let wire = serialize_module(&overflow).unwrap();
+            let err = InterpreterImage::decode(&wire).err().expect("oversized field");
+            assert!(err.to_string().contains(reason), "{err}");
+            check_malformed_collection(overflow, start);
+        }
+    }
+}

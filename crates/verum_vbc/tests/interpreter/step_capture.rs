@@ -42,3 +42,33 @@ fn indexed_step_rejects_a_hidden_capture_prefix_before_arguments() {
     caller.closure_capture_count = Some(0);
     assert!(!accepted(&caller));
 }
+
+#[test]
+fn a_wider_field_cannot_authorize_a_field_zero_projection() {
+    let mut module = VbcModule::new("projection".into());
+    let mut caller = Function::new(module.intern_string("consume"));
+    let producer = Function::new(module.intern_string("produce"));
+    caller.register_count = 4;
+    let result = Reg(1);
+    let body = |field| [
+        I::IsVar { dst: Reg(2), value: result, tag: 0 },
+        I::JmpIf { cond: Reg(2), offset: 1 },
+        I::GetVariantData { dst: Reg(3), variant: result, field },
+        I::Ret { value: Reg(3) },
+    ];
+    let projection = |m: &VbcModule, f: &Function| {
+        last_use(m, f, &producer, 0, result, 1, 1).and_then(|plan| plan.projection)
+    };
+    caller.bytecode_length = encode_instructions_with_fixup(&body(0), &mut module.bytecode) as u32;
+    assert_eq!(projection(&module, &caller), Some(Reg(3)));
+
+    // Relocate the branch for a five-byte index before changing just its
+    // top byte. The same jump still reaches the return instruction.
+    module.bytecode.clear();
+    caller.bytecode_length =
+        encode_instructions_with_fixup(&body(1 << 28), &mut module.bytecode) as u32;
+    let high = module.bytecode.len() - 3;
+    assert_eq!(module.bytecode[high], 1);
+    module.bytecode[high] = 0x10;
+    assert_eq!(projection(&module, &caller), None);
+}

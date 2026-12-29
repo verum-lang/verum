@@ -344,9 +344,7 @@ pub(in super::super) fn handle_set_variant_data(
 pub(in super::super) fn handle_get_variant_data(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let variant_reg = read_reg(state)?;
-    let field = read_varint(state)? as usize;
+    let (dst, variant_reg, field) = read_operand_group(state, decode_get_field)?;
 
     let variant = variant_value(state, state.get_reg(variant_reg))?;
 
@@ -385,9 +383,7 @@ pub(in super::super) fn handle_get_variant_data_ref(
     use crate::interpreter::{CbgrViolationKind, InterpreterError};
     use verum_common::layout::{VARIANT_PAYLOAD_OFFSET, VARIANT_TAG_OFFSET};
 
-    let dst = read_reg(state)?;
-    let owner = read_reg(state)?;
-    let field = read_varint(state)?;
+    let (dst, owner, field) = read_operand_group(state, decode_get_field)?;
     let place = resolve_receiver_place(state, state.get_reg(owner))?.into_record(state)?;
     let variant = peel_heap_cell(state, place.value);
     if !variant.is_regular_ptr() || variant.is_nil() {
@@ -420,7 +416,7 @@ pub(in super::super) fn handle_get_variant_data_ref(
             message: "variant field count disagrees with its allocation".into(),
         });
     }
-    if field >= u64::from(count) {
+    if field >= count as usize {
         return Err(InterpreterError::IndexOutOfBounds {
             index: i64::try_from(field).unwrap_or(i64::MAX),
             length: count as usize,
@@ -428,7 +424,7 @@ pub(in super::super) fn handle_get_variant_data_ref(
     }
     let reference = state.heap.project_object_field(
         pointer as usize,
-        prefix + field as usize * width,
+        prefix + field * width,
         place.field_capabilities(),
     )?;
     state.set_reg(dst, reference);

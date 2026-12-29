@@ -6259,7 +6259,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
         Opcode::GetVariantData => {
             let dst = decode_reg(data, offset)?;
             let variant = decode_reg(data, offset)?;
-            let field = decode_varint(data, offset)? as u32;
+            let field = decode_field_index(data, offset)?;
             Ok(Instruction::GetVariantData {
                 dst,
                 variant,
@@ -6269,7 +6269,7 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
         Opcode::GetVariantDataRef => {
             let dst = decode_reg(data, offset)?;
             let variant = decode_reg(data, offset)?;
-            let field = decode_varint(data, offset)? as u32;
+            let field = decode_field_index(data, offset)?;
             Ok(Instruction::GetVariantDataRef {
                 dst,
                 variant,
