@@ -820,10 +820,7 @@ impl<'a> Deserializer<'a> {
  /// - `u32`: Uncompressed size (only present if algorithm != None)
  /// - `bytes`: Compressed or uncompressed bytecode
  fn parse_bytecode(&mut self, section_size: u32) -> VbcResult<Vec<u8>> {
- // The section MUST contain at least the algorithm byte; a
- // zero-size section is malformed. Without this check the
- // `section_size as usize - 1` arithmetic on the None branch
- // below would underflow on hostile inputs.
+ // Even an empty uncompressed payload needs the algorithm byte.
  if section_size == 0 {
  return Err(VbcError::InvalidHeader {
  field: "bytecode_size",
@@ -846,31 +843,22 @@ impl<'a> Deserializer<'a> {
  });
  }
 
- // Read compression algorithm
- let algorithm_byte = decode_u8(self.data, &mut self.offset)?;
+ // Keep absolute diagnostic offsets while bounding every header read to
+ // this section. A following table cannot supply a missing length byte.
+ let bounded = &self.data[..section_end];
+ let algorithm_byte = decode_u8(bounded, &mut self.offset)?;
  let algorithm =
  CompressionAlgorithm::try_from(algorithm_byte).map_err(VbcError::UnknownCompression)?;
 
  match algorithm {
  CompressionAlgorithm::None => {
- // No compression - just copy the raw data.
- // section_size > 0 checked above, so the subtraction
- // is safe.
- let data_size = (section_size - 1) as usize;
- let data_end = self
- .offset
- .checked_add(data_size)
- .ok_or_else(|| VbcError::eof(self.offset, data_size))?;
- if data_end > self.data.len() {
- return Err(VbcError::eof(self.offset, data_size));
- }
- let bytecode = self.data[self.offset..data_end].to_vec();
- self.offset = data_end;
+ let bytecode = bounded[self.offset..].to_vec();
+ self.offset = section_end;
  Ok(bytecode)
  }
  CompressionAlgorithm::Zstd | CompressionAlgorithm::Lz4 => {
  // Read uncompressed size
- let uncompressed_size = decode_u32(self.data, &mut self.offset)?;
+ let uncompressed_size = decode_u32(bounded, &mut self.offset)?;
 
  // Memory-amplification defense: a hostile compressed
  // section with `uncompressed_size` near `u32::MAX`
@@ -884,17 +872,9 @@ impl<'a> Deserializer<'a> {
  });
  }
 
- // Read compressed data (rest of section). section_end
- // is bounded by data.len() above, so this subtraction
- // is safe and the slice is in-bounds.
- let compressed_size = section_end - self.offset;
- let compressed = &self.data[self.offset..section_end];
+ let compressed = &bounded[self.offset..];
  self.offset = section_end;
-
- // Decompress
- decompress(compressed, algorithm, uncompressed_size).inspect(|_out| {
- let _ = compressed_size; // explicitly silence unused
- })
+ decompress(compressed, algorithm, uncompressed_size)
  }
  }
  }
