@@ -679,10 +679,10 @@ reports may describe a smaller set of tests or a different build.
 | `database/sqlite/native/observability` | 0 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 2 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6746); native AOT parity separate. |
 | `database/sqlite/native/planner_cost` | 0 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 3 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6746); native AOT parity separate. |
 | `database/sqlite/native/statistics` | 0 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 2 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6746); native AOT parity separate. |
-| `math/frameworks/owl2_fs` | 0 | 0 | 0 | 0 | **unverified** 0 @ignore annotations across 4 test declarations. Includes `count_test.vr`. |
-| `math/tactics` | 14 | 0 | 0 | 0 | **unverified** 0 @ignore annotations across 2 test declarations. |
+| `math/frameworks/owl2_fs` | 0 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 4 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `math/tactics` | 14 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 2 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
 | `net/http3/qpack` | 312 | 0 | 0 | 0 | **stable** 10 passed / 0 failed on the interpreter (VBC 2.140). 0 @ignore annotations across 10 test declarations. |
-| `net/resolve` | 45 | 0 | 0 | 0 | **unverified** 0 @ignore annotations across 2 test declarations. |
+| `net/resolve` | 45 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 2 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
 | `net/tls13/handshake/client_sm` | 0 | 0 | 0 | 0 | **unverified** 0 @ignore annotations across 6 test declarations. Includes `certificate_state_test.vr`. |
 | `security/webauthn/authenticator_data` | 0 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 3 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6745); native AOT parity separate. |
 | `security/x509` | 0 | 0 | 0 | 0 | **unverified** 0 @ignore annotations across 2 test declarations. Includes `validity_test.vr`. |
@@ -1023,9 +1023,9 @@ re-landed as `53e13bf29`+`72d2a9578`.  Discipline: explicit-pathspec
 commits only; verify `git merge-base --is-ancestor` after any
 unexpected HEAD move.
 
-| `intrinsics/mod`          | 121 | — | — | — | **unverified** — no status token carried before the T0220 gate (2026-08-01); prior prose kept: NEW 2026-07-15 (d9377e22d): 6 resolution pins for the EXPLICIT re-export lists, green interp. Wildcard names = UMBRELLA-REEXPORT-RESOLVE-1 (nondeterministic per run — two runs, one binary, different unbound sets); acceptance block committed commented. Legacy `size_of<T>()`=0 documented (canonical = `T.size`). |
-| `intrinsics/runtime/mod`  |  90 | — | — | — | **unverified** — no status token carried before the T0220 gate (2026-08-01); prior prose kept: NEW 2026-07-15 (d9377e22d): 3 umbrella-compile-path pins via qualified child mounts (this umbrella has NO explicit lists — every brace name rolls #21 dice; `memory_fence` mis-binds to a 1-arg fence). |
-| `intrinsics/platform`    |  87 | 100 |  84 |  53 | **unverified** — no status token carried before the T0220 gate (2026-08-01); prior prose kept: 0 — suite authored 2026-06-27 (PLATFORM-META-NIL fixed at authoring), first INVENTORIED 2026-07-16: **interp 19/19 GREEN**. CompileTimeConstant meta intrinsics (invariant-style assertions) + rdtsc monotonicity. AOT leg deferred to a low-memory-pressure window (T0203); host-cfg-vs-target-triple debt tracked under T0123. |
+| `intrinsics/mod`          | 121 | — | — | — | 0 measured-red. **partial** — MEASURED 11 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `intrinsics/runtime/mod`  |  90 | — | — | — | 0 measured-red. **partial** — MEASURED 3 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `intrinsics/platform`    |  87 | 100 |  84 |  53 | 0 measured-red. **partial** — MEASURED 19 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
 | `intrinsics/lowlevel/mod` |  84 | — | — | — | **unverified** — no status token carried before the T0220 gate (2026-08-01); prior prose kept: NEW 2026-07-15 (d9377e22d): CpuCapabilities/detect_capabilities laws + SIMD width constants; 1 pin CFG-CONST-SELECT-1 (@cfg on const items takes the fallback — MAX_SIMD_WIDTH=128 on aarch64 while the fn-body @cfg branches correctly). |
 | `intrinsics/runtime/scripting` | 307 | 135 | 122 |   0 | **partial** — 0 @ignore annotations. The native test checks compiler-unavailable results. Tests of successful source evaluation require the interpreter. |
 | `action/enactments` | 77 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 3 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6735). Covers `Enactment` composition, activation rank, autopoiesis, and `α ⊣ ε` adjunction round-trip; native AOT parity separate. |
@@ -1043,7 +1043,7 @@ unexpected HEAD move.
 | `architecture/types` | 154 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 20 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6742); native AOT parity separate. |
 | `architecture/yoneda` | 61 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 5 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6742); native AOT parity separate. |
 | `async/generator` | 63 | 0 | 44 | 27 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `base/refinement` | 203 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. Non-canonical test files counted into `unit`: let_binding_test.vr. |
+| `base/refinement` | 203 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 16 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
 | `cli/builder` | 116 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 2 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6735). Covers `AppBuilder`/`ArgBuilder`/`FlagBuilder`, subcommands, aliases, lookup accessors, and help rendering; native AOT parity separate. |
 | `cli/completion` | 98 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 11 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6735); native AOT parity separate. |
 | `cli/config` | 112 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 14 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6735); native AOT parity separate. |
@@ -1083,26 +1083,26 @@ unexpected HEAD move.
 | `database/sqlite/adapter` | 136 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 16 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6746); native AOT parity separate. |
 | `database/sqlite/connection` | 139 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 15 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6746); native AOT parity separate. |
 | `database/sqlite/native/l4_vdbe/bindings` | 36 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 3 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6746); native AOT parity separate. |
-| `encoding/base58` | 182 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `encoding/bson` | 217 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `encoding/der` | 243 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `encoding/jcs` | 122 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `encoding/json` | 198 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `encoding/json_patch` | 204 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `encoding/jsonb` | 140 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `encoding/msgpack` | 169 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
+| `encoding/base58` | 182 | 0 | 0 | 0 | 0 measured-red (1 `@ignore` pin). **partial** — MEASURED 15 passed / 0 failed / 1 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `encoding/bson` | 217 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 32 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `encoding/der` | 243 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 34 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `encoding/jcs` | 122 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 12 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `encoding/json` | 198 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 29 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `encoding/json_patch` | 204 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 21 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `encoding/jsonb` | 140 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 14 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `encoding/msgpack` | 169 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 17 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
 | `encoding/pem` | 243 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `encoding/value` | 259 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `logic/kripke` | 118 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `logic/separation` | 102 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `math/bits` | 175 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `math/bytecode` | 109 | 0 | 0 | 0 | **unverified** — `body_test.vr` inventoried for structural S3 parity. Status pending live sweep. |
-| `math/complex` | 142 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `math/constants` | 144 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `math/examples` | 0 | 74 | 0 | 0 | **unverified** — `property_test.vr` inventoried for structural S3 parity. Status pending live sweep. |
-| `math/ffi` | 55 | 0 | 0 | 0 | **unverified** — `exports_test.vr` inventoried for structural S3 parity. Status pending live sweep. |
-| `math/frameworks/registry` | 93 | 0 | 0 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `math/mlir` | 142 | 0 | 0 | 0 | **unverified** — `builder_test.vr` inventoried for structural S3 parity. Status pending live sweep. |
+| `encoding/value` | 259 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 27 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `logic/kripke` | 118 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 9 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `logic/separation` | 102 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 13 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `math/bits` | 175 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 24 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `math/bytecode` | 109 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 5 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `math/complex` | 142 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 16 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `math/constants` | 144 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 18 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `math/examples` | 0 | 74 | 0 | 0 | 0 measured-red. **partial** — MEASURED 4 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `math/ffi` | 55 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 2 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `math/frameworks/registry` | 93 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 10 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `math/mlir` | 142 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 5 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
 | `subtle/constant_time` | 139 | 0 | 0 | 0 | **stable** — added by T0817; live Tier-0 verified (`constant_time_eq`, `constant_time_eq_text`, `constant_time_compare`, `ct_select_*`, and all 4 migrated call sites: `scram`, `psk`, `argon2`, `tuf`). |
 | `mesh/k8s/client` | 104 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 10 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6735); native AOT parity separate. |
 | `mesh/k8s/tlsroute` | 105 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 2 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6735). Covers `TLSRoute`, `TlsRouteRule`, `TlsBackendRef`, multi-rule/multi-backend weighting, and `ParentReference` attachment (foreign `K8sJsonResource` dispatch tracked in T6737); native AOT parity separate. |
@@ -1260,8 +1260,8 @@ unexpected HEAD move.
 | `term/widget/split` | 37 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 4 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6739); native AOT parity separate. |
 | `term/widget/textarea` | 85 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 9 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6739); native AOT parity separate. |
 | `term/widget/tree` | 83 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 6 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6739); native AOT parity separate. |
-| `text/cow` | 0 | 0 | 0 | 43 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
-| `text/mod` | 191 | 0 | 73 | 0 | **unverified** — inventoried mechanically by the T0220 S3 close (2026-08-01): the directory carried tests but no row. Status pending the first `make check-inventory-live` run. |
+| `text/cow` | 0 | 0 | 0 | 43 | 0 measured-red. **partial** — MEASURED 3 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
+| `text/mod` | 191 | 0 | 73 | 0 | 0 measured-red. **partial** — MEASURED 19 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6759); native AOT parity separate. |
 | `theory_interop/congruence_closure` | 103 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 3 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6739). Covers `Term` constructors, syntactic equality, Nieuwenhuis–Oliveras multi-step congruence propagation, and fixed-point convergence; native AOT parity separate. |
 | `theory_interop/coord` | 145 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 20 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6739); native AOT parity separate. |
 | `theory_interop/coord_ordinal` | 184 | 0 | 0 | 0 | 0 measured-red. **partial** — MEASURED 25 passed / 0 failed / 0 ignored under `--interp` (`verum-batch32`, T6739); native AOT parity separate. |
