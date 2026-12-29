@@ -72,6 +72,9 @@ pub enum RootCategory {
     HeapSideTables,
     /// Raw static-mut mirror cells and native scalar statics (`static_mut_cells`, `static_mut_wide_cells`, `static_scalars`).
     StaticMutMirrors,
+    /// Live `cbgr_allocate` / `cbgr_alloc_zeroed` bridge buffers (`state.cbgr_bridge_extents`)
+    /// backing manual stdlib storage (`Map.entries`, `List.data`, `Deque`, `Heap`, `Shared`).
+    CbgrBridgeBuffers,
 }
 
 impl RootCategory {
@@ -97,6 +100,7 @@ impl RootCategory {
         Self::HostBridge,
         Self::HeapSideTables,
         Self::StaticMutMirrors,
+        Self::CbgrBridgeBuffers,
     ];
 }
 
@@ -233,10 +237,16 @@ impl<'a> ShadowTracer<'a> {
     fn trace_value(&mut self, v: Value) {
         if v.is_regular_ptr() {
             let ptr = v.as_ptr::<ObjectHeader>();
-            if self.state.heap.contains(ptr)
-                && let Some(nn) = NonNull::new(ptr)
+            if self.state.heap.contains(ptr) {
+                if let Some(nn) = NonNull::new(ptr) {
+                    self.mark_header_ptr(nn);
+                }
+            } else if let Some(owner) = self
+                .state
+                .heap
+                .resolve_live_interior_owner(ptr.cast::<u8>())
             {
-                self.mark_header_ptr(nn);
+                self.mark_header_ptr(owner);
             }
             return;
         }
@@ -280,8 +290,16 @@ impl<'a> ShadowTracer<'a> {
         self.bump(cat);
         let addr = raw as usize;
         if addr != 0 {
-            // Check exact live heap header address first, then valid tagged Value.
-            self.mark_header_addr(addr);
+            // Check exact live heap header address or interior pointer first, then valid tagged Value.
+            if self.state.heap.contains(addr as *const ObjectHeader) {
+                self.mark_header_addr(addr);
+            } else if let Some(owner) = self
+                .state
+                .heap
+                .resolve_live_interior_owner(addr as *const u8)
+            {
+                self.mark_header_ptr(owner);
+            }
             let v = Value::from_bits(raw);
             if v.is_regular_ptr() || v.is_projected_slot() || v.is_thin_ref() || v.is_fat_ref() {
                 self.trace_value(v);
@@ -526,6 +544,26 @@ impl<'a> ShadowTracer<'a> {
             s.static_scalars.visit_raw_words(|w| scalar_words.push(w));
             for raw in scalar_words {
                 self.root_raw_word(RootCategory::StaticMutMirrors, raw);
+            }
+        }
+
+        if filter.includes(RootCategory::CbgrBridgeBuffers) {
+            for (&base, &size) in s.cbgr_bridge_extents.entries() {
+                if base == 0 || size < std::mem::size_of::<u64>() {
+                    continue;
+                }
+                let word_count = size / std::mem::size_of::<u64>();
+                let ptr = base as *const u64;
+                for i in 0..word_count {
+                    // SAFETY: `cbgr_bridge_extents` is maintained in lockstep with
+                    // `cbgr_user_allocate`/`cbgr_user_deallocate` and removed before
+                    // `dealloc`, and `i * 8 + 8 <= size`. `read_unaligned` avoids UB
+                    // on sub-8-byte aligned user buffers.
+                    let raw = unsafe { ptr.add(i).read_unaligned() };
+                    if raw != 0 {
+                        self.root_raw_word(RootCategory::CbgrBridgeBuffers, raw);
+                    }
+                }
             }
         }
     }

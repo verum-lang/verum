@@ -425,3 +425,48 @@ fn periodic_safepoint_threshold_bounds_live_heap_during_allocating_loop() {
     );
     assert!(vm_on.state.heap.stats().collections >= 1);
 }
+
+#[test]
+fn cbgr_bridge_buffer_roots_preserve_stored_heap_objects_until_deallocated() {
+    use verum_vbc::interpreter::ObjectHeader;
+
+    let mut state = new_state();
+    // Allocate a VM heap record (e.g. a Text key stored inside a Map<Text, Int>
+    // bucket backed by a `cbgr_allocate` bridge buffer).
+    let (stored_addr, stored_val) = alloc_record(&mut state, &[Value::from_i64(4242)]);
+    let (garbage_addr, _garbage_val) = alloc_record(&mut state, &[Value::from_i64(9999)]);
+
+    // Simulate a live `cbgr_allocate` bridge buffer (Map.entries / List.data)
+    // holding `stored_val` in an 8-byte slot while no VM register holds it.
+    let mut backing = vec![0u64; 4];
+    backing[1] = stored_val.to_bits();
+    let base = backing.as_ptr() as usize;
+    let byte_len = backing.len() * std::mem::size_of::<u64>();
+    state.cbgr_bridge_extents.insert(base, byte_len);
+
+    // Negative control: omitting CbgrBridgeBuffers drops the stored object.
+    let missing = state.shadow_mark_with(
+        &ShadowMarkFilter::all().without(RootCategory::CbgrBridgeBuffers),
+    );
+    assert!(
+        !missing.reachable_objects.contains(&stored_addr),
+        "negative control: omitting CbgrBridgeBuffers must miss stored object"
+    );
+
+    // Exact scan + safepoint sweep preserves `stored_addr` and reclaims `garbage_addr`.
+    let stats = state.collect_unreachable_at_safepoint();
+    assert_eq!(stats.live_before, 2);
+    assert_eq!(stats.freed_objects, 1);
+    assert_eq!(stats.reachable_preserved, 1);
+    assert!(state.heap.contains(stored_addr as *const ObjectHeader));
+    assert!(!state.heap.contains(garbage_addr as *const ObjectHeader));
+
+    // Once the bridge buffer is retired (cbgr_deallocate removes its extent),
+    // the next safepoint sweep reclaims `stored_addr` too.
+    state.cbgr_bridge_extents.remove(&base);
+    let stats2 = state.collect_unreachable_at_safepoint();
+    assert_eq!(stats2.freed_objects, 1);
+    assert_eq!(stats2.live_after, 0);
+    assert!(!state.heap.contains(stored_addr as *const ObjectHeader));
+    drop(backing);
+}
