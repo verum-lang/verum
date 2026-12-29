@@ -111,11 +111,15 @@ public module tar;
 
 // Re-export the tar adapter so callers `mount core.archive.*` and have
 // it in scope.
-public mount archive.tar.{
+public mount .tar.{
     TarEntry,
     EntryType,
     TarError,
+    TarReadLimits,
+    TarReadLimit,
+    TarReadError,
     read_archive as tar_read_archive,
+    read_archive_strict as tar_read_archive_strict,
     write_archive as tar_write_archive,
     entry_for_file as tar_entry_for_file,
     entry_for_directory as tar_entry_for_directory,
@@ -157,6 +161,55 @@ public type ArchiveEntryKind is
     | ArchiveSymlink(Text)         // target path
     | ArchiveHardlink(Text);
 
+implement Clone for ArchiveEntryKind {
+    fn clone(@noescape &self) -> ArchiveEntryKind {
+        match self {
+            ArchiveEntryKind.ArchiveRegularFile => ArchiveEntryKind.ArchiveRegularFile,
+            ArchiveEntryKind.ArchiveDirectory => ArchiveEntryKind.ArchiveDirectory,
+            ArchiveEntryKind.ArchiveSymlink(t) => ArchiveEntryKind.ArchiveSymlink(t.clone()),
+            ArchiveEntryKind.ArchiveHardlink(t) => ArchiveEntryKind.ArchiveHardlink(t.clone()),
+        }
+    }
+}
+
+implement PartialEq for ArchiveEntryKind {
+    fn eq(&self, other: &ArchiveEntryKind) -> Bool {
+        match (self, other) {
+            (ArchiveEntryKind.ArchiveRegularFile, ArchiveEntryKind.ArchiveRegularFile) => true,
+            (ArchiveEntryKind.ArchiveDirectory, ArchiveEntryKind.ArchiveDirectory) => true,
+            (ArchiveEntryKind.ArchiveSymlink(a), ArchiveEntryKind.ArchiveSymlink(b)) => a == b,
+            (ArchiveEntryKind.ArchiveHardlink(a), ArchiveEntryKind.ArchiveHardlink(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for ArchiveEntryKind {}
+
+implement Clone for ArchiveEntry {
+    fn clone(@noescape &self) -> ArchiveEntry {
+        ArchiveEntry {
+            path: self.path.clone(),
+            mode: self.mode,
+            mtime: self.mtime,
+            kind: self.kind.clone(),
+            content: self.content.clone(),
+        }
+    }
+}
+
+implement PartialEq for ArchiveEntry {
+    fn eq(&self, other: &ArchiveEntry) -> Bool {
+        self.path == other.path
+            && self.mode == other.mode
+            && self.mtime == other.mtime
+            && self.kind == other.kind
+            && self.content == other.content
+    }
+}
+
+implement Eq for ArchiveEntry {}
+
 // =============================================================================
 // ArchiveAlgorithm — runtime-selectable format
 // =============================================================================
@@ -167,22 +220,53 @@ public type ArchiveAlgorithm is
     | Ar      // Unix ar
     | Cpio;   // POSIX cpio
 
+implement Clone for ArchiveAlgorithm {
+    fn clone(@noescape &self) -> ArchiveAlgorithm {
+        match self {
+            ArchiveAlgorithm.Tar  => ArchiveAlgorithm.Tar,
+            ArchiveAlgorithm.Zip  => ArchiveAlgorithm.Zip,
+            ArchiveAlgorithm.Ar   => ArchiveAlgorithm.Ar,
+            ArchiveAlgorithm.Cpio => ArchiveAlgorithm.Cpio,
+        }
+    }
+}
+
+implement PartialEq for ArchiveAlgorithm {
+    fn eq(&self, other: &ArchiveAlgorithm) -> Bool {
+        match (self, other) {
+            (ArchiveAlgorithm.Tar, ArchiveAlgorithm.Tar) => true,
+            (ArchiveAlgorithm.Zip, ArchiveAlgorithm.Zip) => true,
+            (ArchiveAlgorithm.Ar, ArchiveAlgorithm.Ar) => true,
+            (ArchiveAlgorithm.Cpio, ArchiveAlgorithm.Cpio) => true,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for ArchiveAlgorithm {}
+
+implement Debug for ArchiveAlgorithm {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(archive_algorithm_tag(self).as_str())
+    }
+}
+
 public fn archive_algorithm_tag(a: &ArchiveAlgorithm) -> Text {
     match a {
-        Tar  => "tar".to_text(),
-        Zip  => "zip".to_text(),
-        Ar   => "ar".to_text(),
-        Cpio => "cpio".to_text(),
+        ArchiveAlgorithm.Tar  => "tar".to_text(),
+        ArchiveAlgorithm.Zip  => "zip".to_text(),
+        ArchiveAlgorithm.Ar   => "ar".to_text(),
+        ArchiveAlgorithm.Cpio => "cpio".to_text(),
     }
 }
 
 public fn archive_algorithm_extensions(a: &ArchiveAlgorithm) -> List<Text> {
     let mut out: List<Text> = List.new();
     match a {
-        Tar  => { out.push("tar".to_text()); }
-        Zip  => { out.push("zip".to_text()); out.push("jar".to_text()); }
-        Ar   => { out.push("a".to_text()); out.push("ar".to_text()); }
-        Cpio => { out.push("cpio".to_text()); }
+        ArchiveAlgorithm.Tar  => { out.push("tar".to_text()); }
+        ArchiveAlgorithm.Zip  => { out.push("zip".to_text()); out.push("jar".to_text()); }
+        ArchiveAlgorithm.Ar   => { out.push("a".to_text()); out.push("ar".to_text()); }
+        ArchiveAlgorithm.Cpio => { out.push("cpio".to_text()); }
     }
     out
 }
@@ -199,9 +283,9 @@ public type ArchiveError is
 implement Display for ArchiveError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
-            Format(msg)              => f.write_str(f"archive: format error: {msg}".as_str()),
-            UnsupportedAlgorithm(a)  => f.write_str(f"archive: unsupported algorithm {archive_algorithm_tag(a)}".as_str()),
-            InvalidEntry(msg)        => f.write_str(f"archive: invalid entry: {msg}".as_str()),
+            ArchiveError.Format(msg)              => f.write_str(f"archive: format error: {msg}".as_str()),
+            ArchiveError.UnsupportedAlgorithm(a)  => f.write_str(f"archive: unsupported algorithm {archive_algorithm_tag(a)}".as_str()),
+            ArchiveError.InvalidEntry(msg)        => f.write_str(f"archive: invalid entry: {msg}".as_str()),
         }
     }
 }
@@ -209,6 +293,29 @@ implement Display for ArchiveError {
 implement Debug for ArchiveError {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> { self.fmt(f) }
 }
+
+implement Clone for ArchiveError {
+    fn clone(@noescape &self) -> ArchiveError {
+        match self {
+            ArchiveError.Format(msg)             => ArchiveError.Format(msg.clone()),
+            ArchiveError.UnsupportedAlgorithm(a) => ArchiveError.UnsupportedAlgorithm(a.clone()),
+            ArchiveError.InvalidEntry(msg)       => ArchiveError.InvalidEntry(msg.clone()),
+        }
+    }
+}
+
+implement PartialEq for ArchiveError {
+    fn eq(&self, other: &ArchiveError) -> Bool {
+        match (self, other) {
+            (ArchiveError.Format(a), ArchiveError.Format(b)) => a == b,
+            (ArchiveError.UnsupportedAlgorithm(a), ArchiveError.UnsupportedAlgorithm(b)) => a == b,
+            (ArchiveError.InvalidEntry(a), ArchiveError.InvalidEntry(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for ArchiveError {}
 
 // =============================================================================
 // Archive protocol
@@ -257,10 +364,10 @@ public fn tar_entry_to_universal(t: &TarEntry) -> Result<ArchiveEntry, ArchiveEr
 /// TarEntry's public constructors. Format-specific owner IDs/names use defaults.
 public fn universal_to_tar_entry(e: &ArchiveEntry) -> TarEntry {
     match &e.kind {
-        ArchiveRegularFile => tar_entry_for_file(e.path.clone(), e.content.clone(), e.mode, e.mtime),
-        ArchiveDirectory => tar_entry_for_directory(e.path.clone(), e.mode, e.mtime),
-        ArchiveSymlink(target) => tar_entry_for_symlink_with_mode(e.path.clone(), target.clone(), e.mode, e.mtime),
-        ArchiveHardlink(target) => tar_entry_for_hardlink(e.path.clone(), target.clone(), e.mode, e.mtime),
+        ArchiveEntryKind.ArchiveRegularFile => tar_entry_for_file(e.path.clone(), e.content.clone(), e.mode, e.mtime),
+        ArchiveEntryKind.ArchiveDirectory => tar_entry_for_directory(e.path.clone(), e.mode, e.mtime),
+        ArchiveEntryKind.ArchiveSymlink(target) => tar_entry_for_symlink_with_mode(e.path.clone(), target.clone(), e.mode, e.mtime),
+        ArchiveEntryKind.ArchiveHardlink(target) => tar_entry_for_hardlink(e.path.clone(), target.clone(), e.mode, e.mtime),
     }
 }
 
@@ -271,6 +378,20 @@ public fn universal_to_tar_entry(e: &ArchiveEntry) -> TarEntry {
 public type TarFormat is {};
 
 public fn tar_format() -> TarFormat { TarFormat {} }
+
+implement Default for TarFormat {
+    fn default() -> TarFormat { TarFormat {} }
+}
+
+implement Clone for TarFormat {
+    fn clone(@noescape &self) -> TarFormat { TarFormat {} }
+}
+
+implement Debug for TarFormat {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str("TarFormat")
+    }
+}
 
 implement Archive for TarFormat {
     fn algorithm(&self) -> ArchiveAlgorithm { ArchiveAlgorithm.Tar }
@@ -312,8 +433,8 @@ implement Archive for TarFormat {
 /// `UnsupportedAlgorithm` for not-yet-implemented formats (zip / ar / cpio).
 public fn adapter_for(a: ArchiveAlgorithm) -> Result<Heap<dyn Archive>, ArchiveError> {
     match a {
-        Tar => Result.Ok(Heap.new(tar_format()) as Heap<dyn Archive>),
-        _   => Result.Err(ArchiveError.UnsupportedAlgorithm(a)),
+        ArchiveAlgorithm.Tar => Result.Ok(Heap.new(tar_format()) as Heap<dyn Archive>),
+        _                    => Result.Err(ArchiveError.UnsupportedAlgorithm(a)),
     }
 }
 

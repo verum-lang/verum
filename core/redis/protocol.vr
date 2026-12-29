@@ -108,6 +108,21 @@ implement Debug for RespError {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> { self.fmt(f) }
 }
 
+implement Clone for RespError {
+    fn clone(@noescape &self) -> RespError {
+        match self {
+            RespError.UnexpectedEof          => RespError.UnexpectedEof,
+            RespError.InvalidPrefix(b)       => RespError.InvalidPrefix(*b),
+            RespError.InvalidUtf8(reason)    => RespError.InvalidUtf8(reason.clone()),
+            RespError.InvalidInteger(s)      => RespError.InvalidInteger(s.clone()),
+            RespError.InvalidBulkLength(n)   => RespError.InvalidBulkLength(*n),
+            RespError.InvalidArrayLength(n)  => RespError.InvalidArrayLength(*n),
+            RespError.TooDeep { depth, limit } => RespError.TooDeep { depth: *depth, limit: *limit },
+            RespError.TooLarge { size, limit } => RespError.TooLarge { size: *size, limit: *limit },
+        }
+    }
+}
+
 // =============================================================================
 // Bounds
 // =============================================================================

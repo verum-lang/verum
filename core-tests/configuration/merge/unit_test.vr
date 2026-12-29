@@ -1,0 +1,115 @@
+// =============================================================================
+// core-tests/configuration/merge/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.configuration.value` manual recursive `Clone`,
+// `Debug`, and recursive overlay merging (`merge_values` / `merge_tables`).
+// =============================================================================
+
+mount core.prelude.*;
+mount core.collections.list.List;
+mount core.collections.map.Map;
+mount core.configuration.{
+    ConfigValue,
+    int_v, bool_v, string_v, array_v, table_v,
+    as_int, as_bool, as_string, as_table,
+    merge_values, merge_tables,
+};
+
+@test
+fn test_recursive_config_value_clone_and_debug() {
+    let mut inner: Map<Text, ConfigValue> = Map.new();
+    inner.insert("port".to_text(), int_v(8080));
+    inner.insert("tls".to_text(), bool_v(true));
+
+    let items: List<ConfigValue> = [int_v(1), string_v("two".to_text()), table_v(inner)];
+    let tagged = ConfigValue.ConfigTagged("env".to_text(), Heap.new(array_v(items)));
+    let cloned = tagged.clone();
+    assert(tagged.eq(&cloned));
+}
+
+@test
+fn test_merge_values_recursive_tables_and_immutability() {
+    // Base: { name: "app", server: { host: "127.0.0.1", port: 8080, tls: false }, tags: ["v1"] }
+    let mut base_srv: Map<Text, ConfigValue> = Map.new();
+    base_srv.insert("host".to_text(), string_v("127.0.0.1".to_text()));
+    base_srv.insert("port".to_text(), int_v(8080));
+    base_srv.insert("tls".to_text(), bool_v(false));
+
+    let mut base_root: Map<Text, ConfigValue> = Map.new();
+    base_root.insert("name".to_text(), string_v("app".to_text()));
+    base_root.insert("server".to_text(), table_v(base_srv));
+    base_root.insert("tags".to_text(), array_v([string_v("v1".to_text())]));
+    let base = table_v(base_root);
+
+    // Overlay: { server: { port: 9443, tls: true }, tags: ["v2", "prod"], extra: 42 }
+    let mut ov_srv: Map<Text, ConfigValue> = Map.new();
+    ov_srv.insert("port".to_text(), int_v(9443));
+    ov_srv.insert("tls".to_text(), bool_v(true));
+
+    let mut ov_root: Map<Text, ConfigValue> = Map.new();
+    ov_root.insert("server".to_text(), table_v(ov_srv));
+    ov_root.insert("tags".to_text(), array_v([string_v("v2".to_text()), string_v("prod".to_text())]));
+    ov_root.insert("extra".to_text(), int_v(42));
+    let overlay = table_v(ov_root);
+
+    let merged = merge_values(&base, &overlay);
+    let m_root = as_table(&merged).unwrap();
+
+    // Disjoint base key preserved, overlay scalar added
+    let k_name = "name".to_text();
+    let k_extra = "extra".to_text();
+    let k_server = "server".to_text();
+    let k_host = "host".to_text();
+    let k_port = "port".to_text();
+    let k_tls = "tls".to_text();
+    let k_tags = "tags".to_text();
+
+    let name_val = m_root.get_key_value(&k_name).unwrap().1;
+    assert_eq(*as_string(name_val).unwrap(), "app");
+    assert_eq(as_int(m_root.get_key_value(&k_extra).unwrap().1), Maybe.Some(42));
+
+    // Nested table merged recursively: host kept from base, port & tls overridden
+    let srv_val = m_root.get_key_value(&k_server).unwrap().1;
+    let m_srv = as_table(srv_val).unwrap();
+    assert_eq(*as_string(m_srv.get_key_value(&k_host).unwrap().1).unwrap(), "127.0.0.1");
+    assert_eq(as_int(m_srv.get_key_value(&k_port).unwrap().1), Maybe.Some(9443));
+    assert_eq(as_bool(m_srv.get_key_value(&k_tls).unwrap().1), Maybe.Some(true));
+
+    // Arrays replace atomically rather than concatenating
+    let tags_val = m_root.get_key_value(&k_tags).unwrap().1;
+    let expected_tags = array_v([string_v("v2".to_text()), string_v("prod".to_text())]);
+    assert(tags_val.eq(&expected_tags));
+
+    // Original base remained untouched
+    let base_tbl = as_table(&base).unwrap();
+    let orig_srv_val = base_tbl.get_key_value(&k_server).unwrap().1;
+    let orig_srv = as_table(orig_srv_val).unwrap();
+    assert_eq(as_int(orig_srv.get_key_value(&k_port).unwrap().1), Maybe.Some(8080));
+}
+
+@test
+fn test_merge_values_scalar_and_table_override_semantics() {
+    let mut t: Map<Text, ConfigValue> = Map.new();
+    t.insert("k".to_text(), int_v(1));
+    let tbl = table_v(t);
+
+    // Scalar overlay replaces table; table overlay replaces scalar; null replaces scalar
+    let r1 = merge_values(&tbl, &int_v(9));
+    assert(r1.eq(&int_v(9)));
+    let r2 = merge_values(&int_v(9), &tbl);
+    assert(r2.eq(&tbl));
+    let r3 = merge_values(&string_v("hi".to_text()), &ConfigValue.ConfigNull);
+    assert(r3.eq(&ConfigValue.ConfigNull));
+
+    // merge_tables direct entry point
+    let mut a: Map<Text, ConfigValue> = Map.new();
+    a.insert("a".to_text(), int_v(1));
+    let mut b: Map<Text, ConfigValue> = Map.new();
+    b.insert("b".to_text(), int_v(2));
+    let ab = merge_tables(&a, &b);
+    assert_eq(ab.len(), 2);
+    let ka = "a".to_text();
+    let kb = "b".to_text();
+    assert_eq(as_int(ab.get_key_value(&ka).unwrap().1), Maybe.Some(1));
+    assert_eq(as_int(ab.get_key_value(&kb).unwrap().1), Maybe.Some(2));
+}

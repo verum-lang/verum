@@ -168,15 +168,15 @@ public type TarError is
 implement Display for TarError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
-            TruncatedArchive          => f.write_str("tar: truncated archive (header < 512 bytes)"),
-            BadMagic                  => f.write_str("tar: bad ustar magic"),
-            InvalidNumeric(field)     => f.write_str(f"tar: invalid octal in {field}".as_str()),
-            InvalidChecksum           => f.write_str("tar: header checksum mismatch"),
-            UnsupportedTypeflag(b)    => f.write_str(f"tar: unsupported typeflag {b}".as_str()),
-            NameTooLong               => f.write_str("tar: path exceeds USTAR + PAX limits"),
-            PaxParseError(msg)        => f.write_str(f"tar: PAX parse error: {msg}".as_str()),
-            InvalidUtf8               => f.write_str("tar: non-UTF-8 path or name"),
-            UnexpectedEof             => f.write_str("tar: unexpected EOF"),
+            TarError.TruncatedArchive       => f.write_str("tar: truncated archive (header < 512 bytes)"),
+            TarError.BadMagic               => f.write_str("tar: bad ustar magic"),
+            TarError.InvalidNumeric(field)  => f.write_str(f"tar: invalid octal in {field}".as_str()),
+            TarError.InvalidChecksum        => f.write_str("tar: header checksum mismatch"),
+            TarError.UnsupportedTypeflag(b) => f.write_str(f"tar: unsupported typeflag {b}".as_str()),
+            TarError.NameTooLong            => f.write_str("tar: path exceeds USTAR + PAX limits"),
+            TarError.PaxParseError(msg)     => f.write_str(f"tar: PAX parse error: {msg}".as_str()),
+            TarError.InvalidUtf8            => f.write_str("tar: non-UTF-8 path or name"),
+            TarError.UnexpectedEof          => f.write_str("tar: unexpected EOF"),
         }
     }
 }
@@ -184,6 +184,41 @@ implement Display for TarError {
 implement Debug for TarError {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> { self.fmt(f) }
 }
+
+implement Clone for TarError {
+    fn clone(@noescape &self) -> TarError {
+        match self {
+            TarError.TruncatedArchive       => TarError.TruncatedArchive,
+            TarError.BadMagic               => TarError.BadMagic,
+            TarError.InvalidNumeric(field)  => TarError.InvalidNumeric(field.clone()),
+            TarError.InvalidChecksum        => TarError.InvalidChecksum,
+            TarError.UnsupportedTypeflag(b) => TarError.UnsupportedTypeflag(*b),
+            TarError.NameTooLong            => TarError.NameTooLong,
+            TarError.PaxParseError(msg)     => TarError.PaxParseError(msg.clone()),
+            TarError.InvalidUtf8            => TarError.InvalidUtf8,
+            TarError.UnexpectedEof          => TarError.UnexpectedEof,
+        }
+    }
+}
+
+implement PartialEq for TarError {
+    fn eq(&self, other: &TarError) -> Bool {
+        match (self, other) {
+            (TarError.TruncatedArchive, TarError.TruncatedArchive) => true,
+            (TarError.BadMagic, TarError.BadMagic) => true,
+            (TarError.InvalidNumeric(a), TarError.InvalidNumeric(b)) => a == b,
+            (TarError.InvalidChecksum, TarError.InvalidChecksum) => true,
+            (TarError.UnsupportedTypeflag(a), TarError.UnsupportedTypeflag(b)) => *a == *b,
+            (TarError.NameTooLong, TarError.NameTooLong) => true,
+            (TarError.PaxParseError(a), TarError.PaxParseError(b)) => a == b,
+            (TarError.InvalidUtf8, TarError.InvalidUtf8) => true,
+            (TarError.UnexpectedEof, TarError.UnexpectedEof) => true,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for TarError {}
 
 // =============================================================================
 // Strict, bounded USTAR / GNU / local-PAX reader
@@ -204,9 +239,97 @@ public type TarReadLimits is {
     public max_trailing_padding_bytes: Int,
 };
 
+implement Default for TarReadLimits {
+    /// Conservative bounded defaults suitable for untrusted archive inspection
+    /// (64 MiB total input/content, 10,000 entries, 16 MiB per entry, 4 KiB text).
+    fn default() -> TarReadLimits {
+        TarReadLimits {
+            max_input_bytes: 67_108_864,
+            max_entries: 10_000,
+            max_entry_bytes: 16_777_216,
+            max_total_content_bytes: 67_108_864,
+            max_extensions: 10_000,
+            max_extension_bytes: 1_048_576,
+            max_text_bytes: 4_096,
+            max_trailing_padding_bytes: 10_240,
+        }
+    }
+}
+
+implement Clone for TarReadLimits {
+    fn clone(@noescape &self) -> TarReadLimits {
+        TarReadLimits {
+            max_input_bytes: self.max_input_bytes,
+            max_entries: self.max_entries,
+            max_entry_bytes: self.max_entry_bytes,
+            max_total_content_bytes: self.max_total_content_bytes,
+            max_extensions: self.max_extensions,
+            max_extension_bytes: self.max_extension_bytes,
+            max_text_bytes: self.max_text_bytes,
+            max_trailing_padding_bytes: self.max_trailing_padding_bytes,
+        }
+    }
+}
+
+implement PartialEq for TarReadLimits {
+    fn eq(&self, other: &TarReadLimits) -> Bool {
+        self.max_input_bytes == other.max_input_bytes
+            && self.max_entries == other.max_entries
+            && self.max_entry_bytes == other.max_entry_bytes
+            && self.max_total_content_bytes == other.max_total_content_bytes
+            && self.max_extensions == other.max_extensions
+            && self.max_extension_bytes == other.max_extension_bytes
+            && self.max_text_bytes == other.max_text_bytes
+            && self.max_trailing_padding_bytes == other.max_trailing_padding_bytes
+    }
+}
+
+implement Eq for TarReadLimits {}
+
+implement Debug for TarReadLimits {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(
+            f"TarReadLimits {{ max_input_bytes: {self.max_input_bytes}, max_entries: {self.max_entries}, max_entry_bytes: {self.max_entry_bytes} }}".as_str()
+        )
+    }
+}
+
 public type TarReadLimit is
       InputBytes | EntryCount | EntryBytes | TotalContentBytes
     | ExtensionCount | ExtensionBytes | TextBytes | TrailingPaddingBytes;
+
+implement Clone for TarReadLimit {
+    fn clone(@noescape &self) -> TarReadLimit {
+        match self {
+            TarReadLimit.InputBytes => TarReadLimit.InputBytes,
+            TarReadLimit.EntryCount => TarReadLimit.EntryCount,
+            TarReadLimit.EntryBytes => TarReadLimit.EntryBytes,
+            TarReadLimit.TotalContentBytes => TarReadLimit.TotalContentBytes,
+            TarReadLimit.ExtensionCount => TarReadLimit.ExtensionCount,
+            TarReadLimit.ExtensionBytes => TarReadLimit.ExtensionBytes,
+            TarReadLimit.TextBytes => TarReadLimit.TextBytes,
+            TarReadLimit.TrailingPaddingBytes => TarReadLimit.TrailingPaddingBytes,
+        }
+    }
+}
+
+implement PartialEq for TarReadLimit {
+    fn eq(&self, other: &TarReadLimit) -> Bool {
+        match (self, other) {
+            (TarReadLimit.InputBytes, TarReadLimit.InputBytes) => true,
+            (TarReadLimit.EntryCount, TarReadLimit.EntryCount) => true,
+            (TarReadLimit.EntryBytes, TarReadLimit.EntryBytes) => true,
+            (TarReadLimit.TotalContentBytes, TarReadLimit.TotalContentBytes) => true,
+            (TarReadLimit.ExtensionCount, TarReadLimit.ExtensionCount) => true,
+            (TarReadLimit.ExtensionBytes, TarReadLimit.ExtensionBytes) => true,
+            (TarReadLimit.TextBytes, TarReadLimit.TextBytes) => true,
+            (TarReadLimit.TrailingPaddingBytes, TarReadLimit.TrailingPaddingBytes) => true,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for TarReadLimit {}
 
 public type TarReadError is
       Format(TarError)
@@ -224,17 +347,17 @@ public type TarReadError is
 implement Display for TarReadError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
-            Format(error) => error.fmt(f),
-            InvalidLimits => f.write_str("tar: strict limits must be nonnegative"),
-            LimitExceeded(_) => f.write_str("tar: strict resource limit exceeded"),
-            InvalidPadding => f.write_str("tar: nonzero payload padding"),
-            MissingTerminator => f.write_str("tar: two zero end blocks are required"),
-            InvalidTerminator => f.write_str("tar: isolated zero end block"),
-            TrailingData => f.write_str("tar: trailing input is not whole zero blocks"),
-            InvalidExtension(detail) => f.write_str(f"tar: invalid extension: {detail}".as_str()),
-            ConflictingExtension(detail) => f.write_str(f"tar: conflicting extension: {detail}".as_str()),
-            OrphanExtension => f.write_str("tar: extension has no following entry"),
-            UnsupportedPaxKey(key) => f.write_str(f"tar: unsupported PAX key: {key}".as_str()),
+            TarReadError.Format(error) => error.fmt(f),
+            TarReadError.InvalidLimits => f.write_str("tar: strict limits must be nonnegative"),
+            TarReadError.LimitExceeded(_) => f.write_str("tar: strict resource limit exceeded"),
+            TarReadError.InvalidPadding => f.write_str("tar: nonzero payload padding"),
+            TarReadError.MissingTerminator => f.write_str("tar: two zero end blocks are required"),
+            TarReadError.InvalidTerminator => f.write_str("tar: isolated zero end block"),
+            TarReadError.TrailingData => f.write_str("tar: trailing input is not whole zero blocks"),
+            TarReadError.InvalidExtension(detail) => f.write_str(f"tar: invalid extension: {detail}".as_str()),
+            TarReadError.ConflictingExtension(detail) => f.write_str(f"tar: conflicting extension: {detail}".as_str()),
+            TarReadError.OrphanExtension => f.write_str("tar: extension has no following entry"),
+            TarReadError.UnsupportedPaxKey(key) => f.write_str(f"tar: unsupported PAX key: {key}".as_str()),
         }
     }
 }
@@ -242,6 +365,45 @@ implement Display for TarReadError {
 implement Debug for TarReadError {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> { self.fmt(f) }
 }
+
+implement Clone for TarReadError {
+    fn clone(@noescape &self) -> TarReadError {
+        match self {
+            TarReadError.Format(e) => TarReadError.Format(e.clone()),
+            TarReadError.InvalidLimits => TarReadError.InvalidLimits,
+            TarReadError.LimitExceeded(l) => TarReadError.LimitExceeded(l.clone()),
+            TarReadError.InvalidPadding => TarReadError.InvalidPadding,
+            TarReadError.MissingTerminator => TarReadError.MissingTerminator,
+            TarReadError.InvalidTerminator => TarReadError.InvalidTerminator,
+            TarReadError.TrailingData => TarReadError.TrailingData,
+            TarReadError.InvalidExtension(d) => TarReadError.InvalidExtension(d.clone()),
+            TarReadError.ConflictingExtension(d) => TarReadError.ConflictingExtension(d.clone()),
+            TarReadError.OrphanExtension => TarReadError.OrphanExtension,
+            TarReadError.UnsupportedPaxKey(k) => TarReadError.UnsupportedPaxKey(k.clone()),
+        }
+    }
+}
+
+implement PartialEq for TarReadError {
+    fn eq(&self, other: &TarReadError) -> Bool {
+        match (self, other) {
+            (TarReadError.Format(a), TarReadError.Format(b)) => a == b,
+            (TarReadError.InvalidLimits, TarReadError.InvalidLimits) => true,
+            (TarReadError.LimitExceeded(a), TarReadError.LimitExceeded(b)) => a == b,
+            (TarReadError.InvalidPadding, TarReadError.InvalidPadding) => true,
+            (TarReadError.MissingTerminator, TarReadError.MissingTerminator) => true,
+            (TarReadError.InvalidTerminator, TarReadError.InvalidTerminator) => true,
+            (TarReadError.TrailingData, TarReadError.TrailingData) => true,
+            (TarReadError.InvalidExtension(a), TarReadError.InvalidExtension(b)) => a == b,
+            (TarReadError.ConflictingExtension(a), TarReadError.ConflictingExtension(b)) => a == b,
+            (TarReadError.OrphanExtension, TarReadError.OrphanExtension) => true,
+            (TarReadError.UnsupportedPaxKey(a), TarReadError.UnsupportedPaxKey(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for TarReadError {}
 
 type StrictTarHeader is {
     path: Text, mode: Int, uid: Int, gid: Int, size: Int, mtime: Int,

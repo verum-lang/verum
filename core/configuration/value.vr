@@ -79,7 +79,6 @@ mount time.duration.{Duration};
 // **Key ordering.** `ConfigTable` is a `Map<Text, ConfigValue>` whose
 // iteration order is **insertion order** by Verum stdlib convention — this
 // preserves the source-text key order for round-trip fidelity.
-@derive(Clone)
 public type ConfigValue is
       ConfigNull
     | ConfigBool(Bool)
@@ -95,6 +94,66 @@ public type ConfigValue is
     | ConfigArray(List<ConfigValue>)
     | ConfigTable(Map<Text, ConfigValue>)
     | ConfigTagged(Text, Heap<ConfigValue>);
+
+fn clone_value_list(items: &List<ConfigValue>) -> List<ConfigValue> {
+    let mut out: List<ConfigValue> = List.with_capacity(items.len());
+    let mut i: Int = 0;
+    while i < items.len() {
+        out.push(items[i].clone());
+        i = i + 1;
+    }
+    out
+}
+
+fn clone_value_map(table: &Map<Text, ConfigValue>) -> Map<Text, ConfigValue> {
+    let mut out: Map<Text, ConfigValue> = Map.new();
+    for (k, v) in table.iter() {
+        out.insert(k.clone(), v.clone());
+    }
+    out
+}
+
+implement Clone for ConfigValue {
+    fn clone(@noescape &self) -> ConfigValue {
+        match self {
+            ConfigValue.ConfigNull               => ConfigValue.ConfigNull,
+            ConfigValue.ConfigBool(b)            => ConfigValue.ConfigBool(*b),
+            ConfigValue.ConfigInt(n)             => ConfigValue.ConfigInt(*n),
+            ConfigValue.ConfigFloat(x)           => ConfigValue.ConfigFloat(*x),
+            ConfigValue.ConfigString(s)          => ConfigValue.ConfigString(s.clone()),
+            ConfigValue.ConfigBytes(bs)          => ConfigValue.ConfigBytes(bs.clone()),
+            ConfigValue.ConfigOffsetDateTime(t)  => ConfigValue.ConfigOffsetDateTime(t.clone()),
+            ConfigValue.ConfigLocalDateTime(t)   => ConfigValue.ConfigLocalDateTime(t.clone()),
+            ConfigValue.ConfigLocalDate(t)       => ConfigValue.ConfigLocalDate(t.clone()),
+            ConfigValue.ConfigLocalTime(t)       => ConfigValue.ConfigLocalTime(t.clone()),
+            ConfigValue.ConfigDuration(d)        => ConfigValue.ConfigDuration(*d),
+            ConfigValue.ConfigArray(items)       => ConfigValue.ConfigArray(clone_value_list(items)),
+            ConfigValue.ConfigTable(table)       => ConfigValue.ConfigTable(clone_value_map(table)),
+            ConfigValue.ConfigTagged(tag, inner) => ConfigValue.ConfigTagged(tag.clone(), Heap.new((**inner).clone())),
+        }
+    }
+}
+
+implement Debug for ConfigValue {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        match self {
+            ConfigValue.ConfigNull               => f.write_str("ConfigNull"),
+            ConfigValue.ConfigBool(b)            => f.write_str(f"ConfigBool({b})".as_str()),
+            ConfigValue.ConfigInt(n)             => f.write_str(f"ConfigInt({n})".as_str()),
+            ConfigValue.ConfigFloat(x)           => f.write_str(f"ConfigFloat({x})".as_str()),
+            ConfigValue.ConfigString(s)          => f.write_str(f"ConfigString({s})".as_str()),
+            ConfigValue.ConfigBytes(bs)          => f.write_str(f"ConfigBytes(len={bs.len()})".as_str()),
+            ConfigValue.ConfigOffsetDateTime(_)  => f.write_str("ConfigOffsetDateTime(...)"),
+            ConfigValue.ConfigLocalDateTime(_)   => f.write_str("ConfigLocalDateTime(...)"),
+            ConfigValue.ConfigLocalDate(_)       => f.write_str("ConfigLocalDate(...)"),
+            ConfigValue.ConfigLocalTime(_)       => f.write_str("ConfigLocalTime(...)"),
+            ConfigValue.ConfigDuration(d)        => f.write_str(f"ConfigDuration({d.as_nanos()}ns)".as_str()),
+            ConfigValue.ConfigArray(items)       => f.write_str(f"ConfigArray(len={items.len()})".as_str()),
+            ConfigValue.ConfigTable(table)       => f.write_str(f"ConfigTable(len={table.len()})".as_str()),
+            ConfigValue.ConfigTagged(tag, _)     => f.write_str(f"ConfigTagged({tag}, ...)".as_str()),
+        }
+    }
+}
 
 // =============================================================================
 // Type predicates
@@ -254,7 +313,9 @@ fn list_eq_value(a: &List<ConfigValue>, b: &List<ConfigValue>) -> Bool {
     if a.len() != b.len() { return false; }
     let mut i = 0;
     while i < a.len() {
-        if !a.get(i).unwrap().eq(b.get(i).unwrap()) { return false; }
+        let ai = &a[i];
+        let bi = &b[i];
+        if !ai.eq(bi) { return false; }
         i = i + 1;
     }
     true
@@ -262,15 +323,13 @@ fn list_eq_value(a: &List<ConfigValue>, b: &List<ConfigValue>) -> Bool {
 
 fn map_eq_value(a: &Map<Text, ConfigValue>, b: &Map<Text, ConfigValue>) -> Bool {
     if a.len() != b.len() { return false; }
-    let keys = a.keys_list();
-    let mut i = 0;
-    while i < keys.len() {
-        let k = keys.get(i).unwrap();
-        match b.get(k) {
-            Maybe.Some(bv) => if !a.get(k).unwrap().eq(bv) { return false; },
-            Maybe.None     => return false,
+    for (k, av) in a.iter() {
+        match b.get_key_value(k) {
+            Maybe.Some(pair) => {
+                if !av.eq(pair.1) { return false; }
+            }
+            Maybe.None => return false,
         }
-        i = i + 1;
     }
     true
 }
@@ -309,6 +368,41 @@ public fn empty_table() -> ConfigValue {
 
 public fn empty_array() -> ConfigValue {
     ConfigValue.ConfigArray(List.new())
+}
+
+// =============================================================================
+// Recursive overlay merging (layered configuration)
+// =============================================================================
+
+/// Recursively merge two `ConfigValue` trees, returning a new value without
+/// mutating either input. When both `base` and `overlay` are `ConfigTable`,
+/// keys present in `overlay` recursively merge into `base` while preserving
+/// disjoint keys from `base`. For all other combinations, `overlay` replaces
+/// `base`.
+public fn merge_values(base: &ConfigValue, overlay: &ConfigValue) -> ConfigValue {
+    match (base, overlay) {
+        (ConfigValue.ConfigTable(bt), ConfigValue.ConfigTable(ot)) => {
+            ConfigValue.ConfigTable(merge_tables(bt, ot))
+        }
+        _ => overlay.clone(),
+    }
+}
+
+/// Recursively merge two configuration tables (`overlay` wins on scalar/array
+/// collisions; nested tables merge recursively key-by-key).
+public fn merge_tables(
+    base: &Map<Text, ConfigValue>,
+    overlay: &Map<Text, ConfigValue>,
+) -> Map<Text, ConfigValue> {
+    let mut out = clone_value_map(base);
+    for (k, ov) in overlay.iter() {
+        let merged = match out.get_key_value(k) {
+            Maybe.Some(pair) => merge_values(pair.1, ov),
+            Maybe.None       => ov.clone(),
+        };
+        out.insert(k.clone(), merged);
+    }
+    out
 }
 
 // =============================================================================

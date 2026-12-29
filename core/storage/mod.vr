@@ -31,6 +31,7 @@
 module core.storage;
 
 public module types;
+public module memory;
 public module s3;
 
 public mount .types.{
@@ -39,3 +40,4 @@ public mount .types.{
     PresignOptions, PresignMethod,
     put_options_default, get_options_default, presign_options_get,
 };
+public mount .memory.{MemoryObjectStore};

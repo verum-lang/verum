@@ -1,0 +1,191 @@
+// =============================================================================
+// core-tests/storage/memory/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.storage.memory.MemoryObjectStore` exercising
+// the full `ObjectStore` protocol: put/get/head/delete/list/presign/head_bucket,
+// preconditions (if_none_match / if_match_etag), SHA-256 ETags, case-insensitive
+// UserMetadata, inclusive RFC 7233 byte ranges, prefix + delimiter + paginated
+// continuation tokens, and StorageError.clone().
+// =============================================================================
+
+mount core.prelude.*;
+mount core.collections.list.List;
+mount core.storage.{
+    ObjectStore, MemoryObjectStore, StorageError, ObjectMetadata, UserMetadata,
+    PutOptions, GetOptions, ListOptions, ListPage, PresignOptions, PresignMethod,
+    put_options_default, get_options_default, presign_options_get,
+};
+
+fn text_bytes(s: Text) -> List<Byte> {
+    let bs = s.as_bytes();
+    let mut out: List<Byte> = List.with_capacity(bs.len());
+    let mut i: Int = 0;
+    while i < bs.len() { out.push(bs[i]); i = i + 1; }
+    out
+}
+
+@test
+async fn test_put_get_head_delete_and_metadata_roundtrip() {
+    let store = MemoryObjectStore.default();
+    assert_eq(store.bucket(), "memory");
+    assert(store.is_empty());
+    assert_eq(store.len(), 0);
+    assert_eq(store.total_bytes(), 0);
+    assert(store.head_bucket().await.is_ok());
+
+    let mut put_opts = put_options_default();
+    put_opts.content_type = "text/plain".to_text();
+    put_opts.user_metadata.insert("Owner".to_text(), "release-bot".to_text());
+    put_opts.user_metadata.insert("Stage".to_text(), "alpha".to_text());
+
+    let body = text_bytes("hello object store".to_text());
+    let key = "releases/v1/notes.txt".to_text();
+    let meta = store.put(&key, &body, &put_opts).await.unwrap();
+    assert_eq(*meta.key(), key);
+    assert_eq(meta.content_length(), 18);
+    assert_eq(*meta.content_type(), "text/plain");
+    assert_eq(meta.etag().len(), 64); // SHA-256 lowercase hex
+    assert(meta.last_modified().is_some());
+    assert_eq(meta.user_metadata().get(&"owner".to_text()), Maybe.Some("release-bot".to_text()));
+    assert_eq(meta.user_metadata().get(&"STAGE".to_text()), Maybe.Some("alpha".to_text()));
+    assert_eq(store.len(), 1);
+    assert_eq(store.total_bytes(), 18);
+
+    // HEAD matches PUT metadata
+    let hmeta = store.head(&key).await.unwrap();
+    assert_eq(hmeta, meta);
+
+    // Full GET returns identical metadata and payload
+    let (gmeta, payload) = store.get(&key, &get_options_default()).await.unwrap();
+    assert_eq(gmeta, meta);
+    assert_eq(payload, body);
+
+    // Delete removes object and is idempotent on missing keys
+    assert(store.delete(&key).await.is_ok());
+    assert(store.delete(&key).await.is_ok());
+    assert(store.is_empty());
+    match store.head(&key).await {
+        Result.Err(e) => {
+            assert(e is StorageError.NotFound(_));
+            assert_eq(e.clone(), e);
+        }
+        Result.Ok(_) => panic("expected NotFound after delete"),
+    }
+}
+
+@test
+async fn test_preconditions_if_none_match_and_if_match_etag() {
+    let store = MemoryObjectStore.with_bucket("artifacts".to_text());
+    assert_eq(store.bucket(), "artifacts");
+    let key = "config.json".to_text();
+
+    // Create-only succeeds once, then conflicts
+    let mut create_only = put_options_default();
+    create_only.if_none_match = true;
+    let v1 = store.put(&key, &text_bytes("{\"v\":1}".to_text()), &create_only).await.unwrap();
+    match store.put(&key, &text_bytes("{\"v\":2}".to_text()), &create_only).await {
+        Result.Err(StorageError.Conflict(_)) => {}
+        _ => panic("expected Conflict on second create-only put"),
+    }
+
+    // Wrong if_match_etag rejected with Conflict
+    let mut wrong_cas = put_options_default();
+    wrong_cas.if_match_etag = Maybe.Some("0000".to_text());
+    match store.put(&key, &text_bytes("{\"v\":2}".to_text()), &wrong_cas).await {
+        Result.Err(StorageError.Conflict(_)) => {}
+        _ => panic("expected Conflict on stale etag"),
+    }
+
+    // Matching if_match_etag updates object and rotates SHA-256 ETag
+    let mut right_cas = put_options_default();
+    right_cas.if_match_etag = Maybe.Some(v1.etag().clone());
+    let v2 = store.put(&key, &text_bytes("{\"v\":2}".to_text()), &right_cas).await.unwrap();
+    assert(*v2.etag() != *v1.etag());
+
+    // Conditional GET with matching if_none_match returns Conflict
+    let mut cond_get = get_options_default();
+    cond_get.if_none_match = Maybe.Some(v2.etag().clone());
+    match store.get(&key, &cond_get).await {
+        Result.Err(StorageError.Conflict(_)) => {}
+        _ => panic("expected Conflict on conditional GET with matching etag"),
+    }
+}
+
+@test
+async fn test_byte_range_get_and_empty_key_rejection() {
+    let store = MemoryObjectStore.new();
+    let key = "alpha.txt".to_text();
+    let _ = store.put(&key, &text_bytes("0123456789".to_text()), &put_options_default()).await.unwrap();
+
+    // Inclusive byte range [2..=5] -> "2345" (4 bytes), metadata still reports full length 10
+    let range_opts = get_options_default().with_range(2, 5).unwrap();
+    let (meta, slice) = store.get(&key, &range_opts).await.unwrap();
+    assert_eq(meta.content_length(), 10);
+    assert_eq(slice, text_bytes("2345".to_text()));
+
+    // Out-of-bounds start fails with InvalidOptions
+    let oob_opts = get_options_default().with_range(10, 12).unwrap();
+    match store.get(&key, &oob_opts).await {
+        Result.Err(StorageError.InvalidOptions(_)) => {}
+        _ => panic("expected InvalidOptions for out-of-bounds byte range"),
+    }
+
+    // Empty key rejected across operations
+    let empty = "".to_text();
+    match store.put(&empty, &text_bytes("x".to_text()), &put_options_default()).await {
+        Result.Err(StorageError.InvalidKey(_)) => {}
+        _ => panic("expected InvalidKey for empty key"),
+    }
+    match store.presign(&empty, &presign_options_get(60).unwrap()) {
+        Result.Err(StorageError.InvalidKey(_)) => {}
+        _ => panic("expected InvalidKey for presign on empty key"),
+    }
+}
+
+@test
+async fn test_list_prefix_delimiter_pagination_and_presign() {
+    let store = MemoryObjectStore.with_bucket("packages".to_text());
+    let opts = put_options_default();
+    let _ = store.put(&"a/1.txt".to_text(), &text_bytes("1".to_text()), &opts).await.unwrap();
+    let _ = store.put(&"a/2.txt".to_text(), &text_bytes("22".to_text()), &opts).await.unwrap();
+    let _ = store.put(&"a/sub/3.txt".to_text(), &text_bytes("333".to_text()), &opts).await.unwrap();
+    let _ = store.put(&"b/4.txt".to_text(), &text_bytes("4444".to_text()), &opts).await.unwrap();
+    assert_eq(store.total_bytes(), 10);
+
+    // Prefix "a/" + delimiter "/" -> direct objects a/1.txt, a/2.txt + common prefix a/sub/
+    let mut delim_opts = ListOptions.new(10).unwrap();
+    delim_opts.prefix = Maybe.Some("a/".to_text());
+    delim_opts.delimiter = Maybe.Some("/".to_text());
+    let p_delim = store.list(&delim_opts).await.unwrap();
+    assert_eq(p_delim.objects.len(), 2);
+    assert_eq(*p_delim.objects[0].key(), "a/1.txt");
+    assert_eq(*p_delim.objects[1].key(), "a/2.txt");
+    assert_eq(p_delim.common_prefixes.len(), 1);
+    assert_eq(p_delim.common_prefixes[0], "a/sub/");
+    assert(p_delim.next_token.is_none());
+
+    // Continuation-token pagination (max_keys=2 across all 4 objects -> 2 pages)
+    let page1 = store.list(&ListOptions.new(2).unwrap()).await.unwrap();
+    assert_eq(page1.objects.len(), 2);
+    assert_eq(*page1.objects[0].key(), "a/1.txt");
+    assert_eq(*page1.objects[1].key(), "a/2.txt");
+    assert(page1.next_token.is_some());
+
+    let mut page2_opts = ListOptions.new(2).unwrap();
+    page2_opts.continuation_token = page1.next_token.clone();
+    let page2 = store.list(&page2_opts).await.unwrap();
+    assert_eq(page2.objects.len(), 2);
+    assert_eq(*page2.objects[0].key(), "a/sub/3.txt");
+    assert_eq(*page2.objects[1].key(), "b/4.txt");
+    assert(page2.next_token.is_none());
+
+    // Synchronous presign with extra_query
+    let mut ps = PresignOptions.new(PresignMethod.Put, 900).unwrap();
+    ps.extra_query.insert("content-type".to_text(), "application/gzip".to_text());
+    let url = store.presign(&"a/1.txt".to_text(), &ps).unwrap();
+    assert_eq(url, "memory://packages/a/1.txt?method=PUT&expires=900&content-type=application/gzip");
+
+    store.clear();
+    assert(store.is_empty());
+    assert_eq(store.total_bytes(), 0);
+}

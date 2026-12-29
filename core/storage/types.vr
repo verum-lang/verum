@@ -326,3 +326,20 @@ implement PartialEq for StorageError {
 }
 
 implement Eq for StorageError {}
+
+implement Clone for StorageError {
+    fn clone(@noescape &self) -> StorageError {
+        match self {
+            StorageError.NotFound(k) => StorageError.NotFound(k.clone()),
+            StorageError.AccessDenied(r) => StorageError.AccessDenied(r.clone()),
+            StorageError.Network(r) => StorageError.Network(r.clone()),
+            StorageError.InvalidKey(r) => StorageError.InvalidKey(r.clone()),
+            StorageError.InvalidOptions(r) => StorageError.InvalidOptions(r.clone()),
+            StorageError.TooLarge { size, limit } => StorageError.TooLarge { size: *size, limit: *limit },
+            StorageError.Conflict(r) => StorageError.Conflict(r.clone()),
+            StorageError.ChecksumMismatch { expected, computed } =>
+                StorageError.ChecksumMismatch { expected: expected.clone(), computed: computed.clone() },
+            StorageError.Backend(r) => StorageError.Backend(r.clone()),
+        }
+    }
+}

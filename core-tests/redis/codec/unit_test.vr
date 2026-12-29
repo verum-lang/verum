@@ -1,0 +1,145 @@
+// =============================================================================
+// core-tests/redis/codec/unit_test.vr
+// =============================================================================
+// Full RESP2/RESP3 wire-codec round-trip tests covering all 16 `RespValue`
+// variants, `encode_command` / `encode_command_text`, multi-frame streaming
+// `Cursor` decoding, `RespError` / `RedisError` `Clone`/`Eq`, and `TxResult` `Eq`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.collections.list.List;
+mount core.redis.protocol.{
+    RespValue, RespError, Cursor, cursor_new,
+    encode, encode_command, encode_command_text, decode,
+};
+mount core.redis.client.{RedisError};
+mount core.redis.transaction.{TxResult};
+
+fn roundtrip(val: &RespValue) -> RespValue {
+    let wire = encode(val);
+    let cur = cursor_new(wire);
+    let (decoded, rest) = decode(&cur).unwrap();
+    assert_eq(rest.remaining_bytes().len(), 0);
+    decoded
+}
+
+@test
+fn test_resp3_scalar_and_null_roundtrips() {
+    let ss = RespValue.SimpleString("PONG".to_text());
+    assert_eq(roundtrip(&ss), ss);
+
+    let err = RespValue.Error_("ERR unknown command".to_text());
+    assert_eq(roundtrip(&err), err);
+
+    let neg = RespValue.Integer(-987654321);
+    assert_eq(roundtrip(&neg), neg);
+
+    let bulk = RespValue.BulkString([0_u8, 13_u8, 10_u8, 255_u8]);
+    assert_eq(roundtrip(&bulk), bulk);
+
+    assert_eq(roundtrip(&RespValue.NullBulk), RespValue.NullBulk);
+    assert_eq(roundtrip(&RespValue.NullArray), RespValue.NullArray);
+    assert_eq(roundtrip(&RespValue.Nil_), RespValue.Nil_);
+
+    assert_eq(roundtrip(&RespValue.Boolean(true)), RespValue.Boolean(true));
+    assert_eq(roundtrip(&RespValue.Boolean(false)), RespValue.Boolean(false));
+
+    let dbl = RespValue.Double(3.5);
+    assert_eq(roundtrip(&dbl), dbl);
+
+    let big = RespValue.BigNumber("3492890328409238509324850943850943825024385".to_text());
+    assert_eq(roundtrip(&big), big);
+
+    let berr = RespValue.BulkError { code: "SYNTAX".to_text(), message: "invalid syntax".to_text() };
+    assert_eq(roundtrip(&berr), berr);
+
+    let verb = RespValue.VerbatimString { format: "txt".to_text(), content: "Some string".to_text() };
+    assert_eq(roundtrip(&verb), verb);
+}
+
+@test
+fn test_resp3_aggregate_roundtrips_and_pipelined_cursor() {
+    let arr = RespValue.Array([
+        RespValue.SimpleString("OK".to_text()),
+        RespValue.Integer(42),
+        RespValue.Nil_,
+    ]);
+    assert_eq(roundtrip(&arr), arr);
+
+    let mapv = RespValue.MapValue([
+        (RespValue.SimpleString("k1".to_text()), RespValue.Integer(1)),
+        (RespValue.SimpleString("k2".to_text()), RespValue.Boolean(true)),
+    ]);
+    assert_eq(roundtrip(&mapv), mapv);
+
+    let setv = RespValue.SetValue([
+        RespValue.SimpleString("a".to_text()),
+        RespValue.SimpleString("b".to_text()),
+    ]);
+    assert_eq(roundtrip(&setv), setv);
+
+    let pushv = RespValue.Push([
+        RespValue.SimpleString("message".to_text()),
+        RespValue.SimpleString("chan".to_text()),
+    ]);
+    assert_eq(roundtrip(&pushv), pushv);
+
+    // Multi-frame pipeline buffer decoded sequentially via Cursor
+    let f1 = encode(&RespValue.SimpleString("OK".to_text()));
+    let f2 = encode(&RespValue.Integer(7));
+    let mut combined: List<Byte> = List.with_capacity(f1.len() + f2.len());
+    let mut i: Int = 0;
+    while i < f1.len() { combined.push(f1[i]); i = i + 1; }
+    let mut j: Int = 0;
+    while j < f2.len() { combined.push(f2[j]); j = j + 1; }
+
+    let (d1, c1) = decode(&cursor_new(combined)).unwrap();
+    assert_eq(d1, RespValue.SimpleString("OK".to_text()));
+    assert_eq(c1.remaining_bytes().len(), f2.len());
+    let (d2, c2) = decode(&c1).unwrap();
+    assert_eq(d2, RespValue.Integer(7));
+    assert_eq(c2.remaining_bytes().len(), 0);
+}
+
+@test
+fn test_encode_command_and_error_and_tx_protocols() {
+    let args: List<Text> = ["SET".to_text(), "k".to_text(), "val".to_text()];
+    let cmd_wire = encode_command_text(args.as_slice());
+    let (decoded, _) = decode(&cursor_new(cmd_wire)).unwrap();
+    let expected = RespValue.Array([
+        RespValue.BulkString([0x53_u8, 0x45_u8, 0x54_u8]),
+        RespValue.BulkString([0x6B_u8]),
+        RespValue.BulkString([0x76_u8, 0x61_u8, 0x6C_u8]),
+    ]);
+    assert_eq(decoded, expected);
+
+    // Binary-safe encode_command
+    let raw_args: List<List<Byte>> = [[0x47_u8, 0x45_u8, 0x54_u8], [0x00_u8, 0xFF_u8]];
+    let bin_wire = encode_command(&raw_args);
+    let (bin_dec, _) = decode(&cursor_new(bin_wire)).unwrap();
+    assert_eq(bin_dec, RespValue.Array([
+        RespValue.BulkString([0x47_u8, 0x45_u8, 0x54_u8]),
+        RespValue.BulkString([0x00_u8, 0xFF_u8]),
+    ]));
+
+    // Truncated input -> UnexpectedEof; bad prefix -> InvalidPrefix
+    match decode(&cursor_new([0x2B_u8, 0x4F_u8])) {
+        Result.Err(eof_err) => assert_eq(eof_err.clone(), RespError.UnexpectedEof),
+        Result.Ok(_) => panic("expected UnexpectedEof"),
+    }
+
+    match decode(&cursor_new([0x3F_u8, 0x0D_u8, 0x0A_u8])) {
+        Result.Err(bad_err) => assert_eq(bad_err.clone(), RespError.InvalidPrefix(0x3F_u8)),
+        Result.Ok(_) => panic("expected InvalidPrefix"),
+    }
+
+    // RedisError Clone + Eq and TxResult Eq
+    let re = RedisError.TypeMismatch { expected: "int".to_text(), found: "text".to_text() };
+    assert_eq(re.clone(), re);
+
+    let tx1 = TxResult.Committed(List.from([RespValue.Integer(1)]));
+    let tx2 = TxResult.Committed(List.from([RespValue.Integer(1)]));
+    assert_eq(tx1, tx2);
+    assert_eq(TxResult.Aborted, TxResult.Aborted);
+    assert(tx1 != TxResult.Aborted);
+}

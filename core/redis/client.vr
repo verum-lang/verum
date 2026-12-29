@@ -75,6 +75,21 @@ implement Debug for RedisError {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> { self.fmt(f) }
 }
 
+implement Clone for RedisError {
+    fn clone(@noescape &self) -> RedisError {
+        match self {
+            RedisError.NotFound(k)             => RedisError.NotFound(k.clone()),
+            RedisError.Network(reason)         => RedisError.Network(reason.clone()),
+            RedisError.Auth(reason)            => RedisError.Auth(reason.clone()),
+            RedisError.InvalidReply(reason)    => RedisError.InvalidReply(reason.clone()),
+            RedisError.TypeMismatch { expected, found } =>
+                RedisError.TypeMismatch { expected: expected.clone(), found: found.clone() },
+            RedisError.RedirectLoop { hops }   => RedisError.RedirectLoop { hops: *hops },
+            RedisError.Backend(reason)         => RedisError.Backend(reason.clone()),
+        }
+    }
+}
+
 // =============================================================================
 // Configuration
 // =============================================================================

@@ -1,0 +1,126 @@
+// =============================================================================
+// core-tests/archive/mod/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.archive` universal `Archive` protocol,
+// `TarFormat`, `ArchiveEntry`, `tar_entry_to_universal` / `universal_to_tar_entry`,
+// `TarReadLimits.default()`, protocol completeness (`PartialEq`/`Eq`/`Clone`),
+// and composition with `core.compress.mod_gzip.Gzip`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.collections.list.List;
+mount core.archive.{
+    Archive, ArchiveEntry, ArchiveEntryKind, ArchiveAlgorithm, ArchiveError,
+    TarFormat, tar_format,
+    archive_algorithm_tag, archive_algorithm_extensions,
+    tar_entry_to_universal, universal_to_tar_entry,
+    entry_for_file, entry_for_directory, entry_for_symlink,
+    TarEntry, EntryType, TarError, TarReadLimits, TarReadLimit, TarReadError,
+    tar_read_archive_strict,
+};
+mount core.compress.mod_gzip.Gzip;
+
+@test
+fn test_tar_format_universal_pack_unpack_and_default_limits() {
+    let fmt = TarFormat.default();
+    assert_eq(fmt.algorithm(), ArchiveAlgorithm.Tar);
+
+    let payload: List<Byte> = [0xDE_u8, 0xAD_u8, 0xBE_u8, 0xEF_u8];
+    let entries: List<ArchiveEntry> = [
+        entry_for_directory("src".to_text(), 0o755, 1_700_000_000),
+        entry_for_file("src/main.vr".to_text(), payload.clone(), 0o644, 1_700_000_001),
+        entry_for_symlink("src/link.vr".to_text(), "main.vr".to_text(), 1_700_000_002),
+    ];
+
+    let bytes = fmt.pack(&entries).unwrap();
+    let decoded = fmt.unpack(bytes.as_slice()).unwrap();
+    assert_eq(decoded.len(), 3);
+    assert_eq(decoded[0], entries[0]);
+    assert_eq(decoded[1], entries[1]);
+    assert_eq(decoded[2], entries[2]);
+
+    // Strict reader with TarReadLimits.default() accepts the archive cleanly
+    let limits = TarReadLimits.default();
+    assert_eq(limits.clone(), limits);
+    assert(limits.max_input_bytes >= 1024);
+    let strict_entries = tar_read_archive_strict(bytes.as_slice(), &limits).unwrap();
+    assert_eq(strict_entries.len(), 3);
+    assert_eq(*strict_entries[1].path(), "src/main.vr");
+    assert_eq(*strict_entries[1].content(), payload);
+}
+
+@test
+fn test_tar_and_universal_conversions_and_rejection() {
+    let u = entry_for_file("a/b.bin".to_text(), [1_u8, 2_u8, 3_u8], 0o600, 42);
+    let t: TarEntry = universal_to_tar_entry(&u);
+    assert_eq(*t.path(), "a/b.bin");
+    assert_eq(t.mode(), 0o600);
+    assert_eq(t.mtime(), 42);
+
+    let back = tar_entry_to_universal(&t).unwrap();
+    assert_eq(back, u);
+
+    // Unsupported tar entry kind (Fifo) rejected with ArchiveError.InvalidEntry
+    let fifo = TarEntry {
+        path: "pipe".to_text(),
+        mode: 0o644,
+        uid: Maybe.Some(0),
+        gid: Maybe.Some(0),
+        size: 0,
+        mtime: 0,
+        entry_type: EntryType.Fifo,
+        uname: "".to_text(),
+        gname: "".to_text(),
+        content: List.new(),
+    };
+    match tar_entry_to_universal(&fifo) {
+        Result.Err(e) => {
+            assert(e is ArchiveError.InvalidEntry(_));
+            assert_eq(e.clone(), e);
+        }
+        Result.Ok(_) => panic("expected InvalidEntry for Fifo"),
+    }
+}
+
+@test
+fn test_algorithm_metadata_and_error_protocols() {
+    assert_eq(archive_algorithm_tag(&ArchiveAlgorithm.Tar), "tar");
+    assert_eq(archive_algorithm_tag(&ArchiveAlgorithm.Zip), "zip");
+    assert_eq(archive_algorithm_tag(&ArchiveAlgorithm.Ar), "ar");
+    assert_eq(archive_algorithm_tag(&ArchiveAlgorithm.Cpio), "cpio");
+
+    let zip_exts = archive_algorithm_extensions(&ArchiveAlgorithm.Zip);
+    assert_eq(zip_exts.len(), 2);
+    assert_eq(zip_exts[0], "zip");
+    assert_eq(zip_exts[1], "jar");
+
+    assert(ArchiveAlgorithm.Tar != ArchiveAlgorithm.Zip);
+    assert_eq(TarError.BadMagic.clone(), TarError.BadMagic);
+    assert(TarError.BadMagic != TarError.InvalidChecksum);
+    assert_eq(
+        TarReadError.LimitExceeded(TarReadLimit.EntryBytes).clone(),
+        TarReadError.LimitExceeded(TarReadLimit.EntryBytes),
+    );
+    assert(
+        TarReadError.LimitExceeded(TarReadLimit.EntryBytes)
+            != TarReadError.LimitExceeded(TarReadLimit.EntryCount)
+    );
+}
+
+@test
+fn test_tar_gzip_pipeline_roundtrip() {
+    let fmt = tar_format();
+    let entries: List<ArchiveEntry> = [
+        entry_for_file("README.txt".to_text(), [0x56_u8, 0x65_u8, 0x72_u8, 0x75_u8, 0x6D_u8], 0o644, 0),
+    ];
+    let tar_bytes = fmt.pack(&entries).unwrap();
+    let mut gz_bytes: List<Byte> = List.new();
+    let _ = Gzip.encode(tar_bytes.as_slice(), 6, &mut gz_bytes).unwrap();
+
+    let mut unpacked_tar: List<Byte> = List.new();
+    let _ = Gzip.decode_single(gz_bytes.as_slice(), 65_536, &mut unpacked_tar).unwrap();
+    let strict = tar_read_archive_strict(unpacked_tar.as_slice(), &TarReadLimits.default()).unwrap();
+    assert_eq(strict.len(), 1);
+    assert_eq(*strict[0].path(), "README.txt");
+    assert_eq(strict[0].content().len(), 5);
+}

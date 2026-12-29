@@ -54,6 +54,18 @@ public type TxResult is
     /// The transaction was abandoned; caller may retry.
     | Aborted;
 
+implement PartialEq for TxResult {
+    fn eq(&self, other: &TxResult) -> Bool {
+        match (self, other) {
+            (TxResult.Aborted, TxResult.Aborted) => true,
+            (TxResult.Committed(a), TxResult.Committed(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for TxResult {}
+
 // =============================================================================
 // High-level helper
 // =============================================================================

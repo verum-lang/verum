@@ -1,0 +1,541 @@
+// =============================================================================
+// storage/memory.vr — thread-safe in-memory ObjectStore adapter
+// =============================================================================
+// Layer: 5 (Object storage)
+// Dependencies: core, base, collections, sync/mutex, time, hash/crypto/sha256,
+//               encoding/hex, storage/types
+// =============================================================================
+//
+// **Purpose.** Zero-network, thread-safe in-memory implementation of
+// `core.storage.types.ObjectStore`. Supports single-shot `put` with
+// create-only (`if_none_match`) and optimistic-concurrency (`if_match_etag`)
+// preconditions, deterministic SHA-256 ETags, RFC 3339 UTC `last_modified`
+// timestamps, case-insensitive `UserMetadata`, RFC 7233 inclusive byte-range
+// and conditional `get`, `head`, idempotent `delete`, prefix/delimiter/
+// continuation-paginated `list`, synchronous `presign`, and `head_bucket`.
+//
+// Suitable for single-process object storage, local development, and
+// deterministic offline testing of code generic over `S: ObjectStore`.
+// =============================================================================
+
+@arch_module(
+    foundation:    Foundation.ZfcTwoInacc,
+    stratum:       MsfsStratum.LCls,
+    lifecycle:     Lifecycle.Definition,
+    declarations: ShapeDeclarations {
+        purpose: Maybe.Some(Purpose {
+            role: "thread-safe in-memory adapter implementing core.storage.types.ObjectStore".to_text(),
+            k_min: CveThresholdK.FullWitness,
+            v_min: CveThresholdV.NamedCertification,
+            e_min: CveThresholdE.StructurallyReady,
+        }),
+        substrate:      Maybe.Some(CognitiveSubstrate.AnalyticDecompositional),
+        anchoring:      Maybe.Some(FormalAnchoring.CurryHowardLawvere),
+        e_sense:        Maybe.Some(ExecutabilitySense.StructuralReadiness),
+        self_reference: Maybe.None,
+    }
+)
+module core.storage.memory;
+
+mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int};
+mount collections.List;
+mount core.encoding.hex.encode;
+mount core.hash.crypto.sha256.Sha256;
+mount core.sync.mutex.Mutex;
+mount core.time.rfc3339.Rfc3339Time;
+mount core.time.system_time.SystemTime;
+mount core.storage.types.{
+    ObjectStore, StorageError, ObjectMetadata, UserMetadata,
+    PutOptions, GetOptions, ListOptions, ListPage,
+    PresignOptions, PresignMethod,
+};
+
+// =============================================================================
+// Internal state
+// =============================================================================
+
+type StoredObject is {
+    meta: ObjectMetadata,
+    data: List<Byte>,
+};
+
+type MemoryStoreState is {
+    bucket: Text,
+    objects: List<StoredObject>,
+};
+
+// =============================================================================
+// MemoryObjectStore
+// =============================================================================
+
+/// Thread-safe in-memory implementation of `ObjectStore`.
+public type MemoryObjectStore is {
+    state: Mutex<MemoryStoreState>,
+};
+
+implement MemoryObjectStore {
+    /// Create an empty in-memory object store with default bucket name `"memory"`.
+    public fn new() -> MemoryObjectStore {
+        MemoryObjectStore.with_bucket("memory".to_text())
+    }
+
+    /// Create an empty in-memory object store bound to an explicit bucket name.
+    public fn with_bucket(bucket: Text) -> MemoryObjectStore {
+        let name = if bucket.is_empty() { "memory".to_text() } else { bucket };
+        MemoryObjectStore {
+            state: Mutex.new(MemoryStoreState {
+                bucket: name,
+                objects: List.new(),
+            }),
+        }
+    }
+
+    /// Configured bucket identifier.
+    public fn bucket(&self) -> Text {
+        let guard = self.state.lock_recover();
+        let st: &MemoryStoreState = &*guard;
+        st.bucket.clone()
+    }
+
+    /// Number of stored objects.
+    public fn len(&self) -> Int {
+        let guard = self.state.lock_recover();
+        let st: &MemoryStoreState = &*guard;
+        st.objects.len()
+    }
+
+    /// Return `true` iff no objects are stored.
+    public fn is_empty(&self) -> Bool {
+        self.len() == 0
+    }
+
+    /// Sum of payload lengths across all stored objects in bytes.
+    public fn total_bytes(&self) -> Int {
+        let guard = self.state.lock_recover();
+        let st: &MemoryStoreState = &*guard;
+        let mut total: Int = 0;
+        let mut i: Int = 0;
+        while i < st.objects.len() {
+            total = total + st.objects[i].data.len();
+            i = i + 1;
+        }
+        total
+    }
+
+    /// Remove all stored objects from the bucket.
+    public fn clear(&self) {
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemoryStoreState = &mut *guard;
+        st.objects.clear();
+    }
+}
+
+implement Default for MemoryObjectStore {
+    fn default() -> MemoryObjectStore {
+        MemoryObjectStore.new()
+    }
+}
+
+implement Debug for MemoryObjectStore {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let b = self.bucket();
+        let n = self.len();
+        f.write_str(f"MemoryObjectStore {{ bucket: {b}, objects: {n} }}".as_str())
+    }
+}
+
+implement Send for MemoryObjectStore {}
+implement Sync for MemoryObjectStore {}
+
+// =============================================================================
+// ObjectStore implementation
+// =============================================================================
+
+implement ObjectStore for MemoryObjectStore {
+    async fn put(
+        &self,
+        key:     &Text,
+        data:    &List<Byte>,
+        options: &PutOptions,
+    ) -> Result<ObjectMetadata, StorageError> {
+        if key.is_empty() {
+            return Result.Err(StorageError.InvalidKey("object key must not be empty".to_text()));
+        }
+
+        let digest = Sha256.digest(data.as_slice());
+        let etag = encode(&digest[..]);
+        let now_ms = SystemTime.now().timestamp_millis();
+        let secs = now_ms / 1000;
+        let rem_ms = now_ms - secs * 1000;
+        let nanos = if rem_ms < 0 { 0 } else { rem_ms * 1_000_000 };
+        let ts = Rfc3339Time { unix_seconds: secs, nanos, offset_minutes: 0 };
+
+        let content_type = if options.content_type.is_empty() {
+            "application/octet-stream".to_text()
+        } else {
+            options.content_type.clone()
+        };
+
+        let meta = ObjectMetadata.new(
+            key.clone(),
+            data.len(),
+            content_type,
+            etag,
+            Maybe.Some(ts),
+            options.user_metadata.clone(),
+        )?;
+
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemoryStoreState = &mut *guard;
+        let found = find_object_index(&st.objects, key);
+
+        if options.if_none_match {
+            if found is Maybe.Some(_) {
+                return Result.Err(StorageError.Conflict(
+                    f"object already exists: {key}",
+                ));
+            }
+        }
+
+        match &options.if_match_etag {
+            Maybe.Some(expected_etag) => {
+                match found {
+                    Maybe.Some(idx) => {
+                        let current_etag = st.objects[idx].meta.etag().clone();
+                        if current_etag != *expected_etag {
+                            return Result.Err(StorageError.Conflict(
+                                f"etag mismatch for {key}",
+                            ));
+                        }
+                    }
+                    Maybe.None => {
+                        return Result.Err(StorageError.Conflict(
+                            f"if_match_etag failed: object does not exist: {key}",
+                        ));
+                    }
+                }
+            }
+            Maybe.None => {}
+        }
+
+        let entry = StoredObject {
+            meta: meta.clone(),
+            data: data.clone(),
+        };
+        match found {
+            Maybe.Some(idx) => {
+                st.objects[idx] = entry;
+            }
+            Maybe.None => {
+                st.objects.push(entry);
+            }
+        }
+        Result.Ok(meta)
+    }
+
+    async fn get(
+        &self,
+        key:     &Text,
+        options: &GetOptions,
+    ) -> Result<(ObjectMetadata, List<Byte>), StorageError> {
+        if key.is_empty() {
+            return Result.Err(StorageError.InvalidKey("object key must not be empty".to_text()));
+        }
+
+        let guard = self.state.lock_recover();
+        let st: &MemoryStoreState = &*guard;
+        let idx = match find_object_index(&st.objects, key) {
+            Maybe.Some(i) => i,
+            Maybe.None => return Result.Err(StorageError.NotFound(key.clone())),
+        };
+        let obj = &st.objects[idx];
+
+        match &options.if_none_match {
+            Maybe.Some(etag_cond) => {
+                if *obj.meta.etag() == *etag_cond {
+                    return Result.Err(StorageError.Conflict(
+                        f"not modified (etag matched): {key}",
+                    ));
+                }
+            }
+            Maybe.None => {}
+        }
+
+        let payload = match options.byte_range() {
+            Maybe.None => obj.data.clone(),
+            Maybe.Some((start, end_inclusive)) => {
+                let total = obj.data.len();
+                if total == 0 || start >= total {
+                    return Result.Err(StorageError.InvalidOptions(
+                        f"byte range {start}..={end_inclusive} out of bounds for length {total}",
+                    ));
+                }
+                let actual_end = if end_inclusive >= total { total - 1 } else { end_inclusive };
+                let slice_len = actual_end - start + 1;
+                let mut out: List<Byte> = List.with_capacity(slice_len);
+                let mut i: Int = start;
+                while i <= actual_end {
+                    out.push(obj.data[i]);
+                    i = i + 1;
+                }
+                out
+            }
+        };
+
+        Result.Ok((obj.meta.clone(), payload))
+    }
+
+    async fn head(&self, key: &Text) -> Result<ObjectMetadata, StorageError> {
+        if key.is_empty() {
+            return Result.Err(StorageError.InvalidKey("object key must not be empty".to_text()));
+        }
+        let guard = self.state.lock_recover();
+        let st: &MemoryStoreState = &*guard;
+        match find_object_index(&st.objects, key) {
+            Maybe.Some(idx) => Result.Ok(st.objects[idx].meta.clone()),
+            Maybe.None => Result.Err(StorageError.NotFound(key.clone())),
+        }
+    }
+
+    async fn delete(&self, key: &Text) -> Result<(), StorageError> {
+        if key.is_empty() {
+            return Result.Err(StorageError.InvalidKey("object key must not be empty".to_text()));
+        }
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemoryStoreState = &mut *guard;
+        match find_object_index(&st.objects, key) {
+            Maybe.Some(idx) => {
+                let _ = st.objects.remove(idx);
+            }
+            Maybe.None => {}
+        }
+        Result.Ok(())
+    }
+
+    async fn list(&self, options: &ListOptions) -> Result<ListPage, StorageError> {
+        let guard = self.state.lock_recover();
+        let st: &MemoryStoreState = &*guard;
+
+        // Collect all matching indices and sort lexicographically by key.
+        let mut sorted_indices: List<Int> = List.new();
+        let mut i: Int = 0;
+        while i < st.objects.len() {
+            let meta = &st.objects[i].meta;
+            let k = meta.key();
+            let prefix_ok = match &options.prefix {
+                Maybe.None => true,
+                Maybe.Some(p) => starts_with_bytes(k, p),
+            };
+            if prefix_ok {
+                sorted_indices.push(i);
+            }
+            i = i + 1;
+        }
+        sort_indices_by_key(&mut sorted_indices, &st.objects);
+
+        let prefix_len = match &options.prefix {
+            Maybe.None => 0,
+            Maybe.Some(p) => p.as_bytes().len(),
+        };
+
+        // Group into direct objects and deduplicated common prefixes (when delimiter is set).
+        let mut candidate_objects: List<ObjectMetadata> = List.new();
+        let mut candidate_prefixes: List<Text> = List.new();
+
+        let mut s: Int = 0;
+        while s < sorted_indices.len() {
+            let meta = &st.objects[sorted_indices[s]].meta;
+            let key = meta.key();
+            let after_token = match &options.continuation_token {
+                Maybe.None => true,
+                Maybe.Some(tok) => *key > *tok,
+            };
+            if after_token {
+                match &options.delimiter {
+                    Maybe.Some(delim) => {
+                        if delim.is_empty() {
+                            candidate_objects.push(meta.clone());
+                        } else {
+                            match find_delimiter_prefix(key, prefix_len, delim) {
+                                Maybe.Some(cp) => {
+                                    let cp_after = match &options.continuation_token {
+                                        Maybe.None => true,
+                                        Maybe.Some(tok) => cp > *tok,
+                                    };
+                                    if cp_after && !contains_text(&candidate_prefixes, &cp) {
+                                        candidate_prefixes.push(cp);
+                                    }
+                                }
+                                Maybe.None => {
+                                    candidate_objects.push(meta.clone());
+                                }
+                            }
+                        }
+                    }
+                    Maybe.None => {
+                        candidate_objects.push(meta.clone());
+                    }
+                }
+            }
+            s = s + 1;
+        }
+
+        // Paginate across objects up to max_keys; if truncated, emit next_token.
+        let cap = options.max_keys();
+        let mut objects: List<ObjectMetadata> = List.new();
+        let mut next_token: Maybe<Text> = Maybe.None;
+
+        if candidate_objects.len() <= cap {
+            objects = candidate_objects;
+        } else {
+            let mut k: Int = 0;
+            while k < cap {
+                objects.push(candidate_objects[k].clone());
+                k = k + 1;
+            }
+            if !objects.is_empty() {
+                let last_key = objects[objects.len() - 1].key().clone();
+                next_token = Maybe.Some(last_key);
+            }
+        }
+
+        Result.Ok(ListPage {
+            objects,
+            common_prefixes: candidate_prefixes,
+            next_token,
+        })
+    }
+
+    fn presign(
+        &self,
+        key:     &Text,
+        options: &PresignOptions,
+    ) -> Result<Text, StorageError> {
+        if key.is_empty() {
+            return Result.Err(StorageError.InvalidKey("object key must not be empty".to_text()));
+        }
+        let method_str = match options.method {
+            PresignMethod.Get    => "GET",
+            PresignMethod.Put    => "PUT",
+            PresignMethod.Head   => "HEAD",
+            PresignMethod.Delete => "DELETE",
+        };
+        let b = self.bucket();
+        let exp = options.expires_seconds();
+        let mut url = f"memory://{b}/{key}?method={method_str}&expires={exp}";
+        let extra_keys = options.extra_query.keys_list();
+        let mut sorted_keys: List<Text> = List.with_capacity(extra_keys.len());
+        let mut i: Int = 0;
+        while i < extra_keys.len() {
+            sorted_keys.push(extra_keys[i].clone());
+            i = i + 1;
+        }
+        sort_texts(&mut sorted_keys);
+        let mut j: Int = 0;
+        while j < sorted_keys.len() {
+            let ek = &sorted_keys[j];
+            if let Maybe.Some(ev) = options.extra_query.get(ek) {
+                url = f"{url}&{ek}={ev}";
+            }
+            j = j + 1;
+        }
+        Result.Ok(url)
+    }
+
+    async fn head_bucket(&self) -> Result<(), StorageError> {
+        Result.Ok(())
+    }
+}
+
+// =============================================================================
+// Internal helpers
+// =============================================================================
+
+fn find_object_index(objects: &List<StoredObject>, key: &Text) -> Maybe<Int> {
+    let mut i: Int = 0;
+    while i < objects.len() {
+        if *objects[i].meta.key() == *key {
+            return Maybe.Some(i);
+        }
+        i = i + 1;
+    }
+    Maybe.None
+}
+
+fn starts_with_bytes(hay: &Text, prefix: &Text) -> Bool {
+    let hb = hay.as_bytes();
+    let pb = prefix.as_bytes();
+    if pb.len() > hb.len() { return false; }
+    let mut i: Int = 0;
+    while i < pb.len() {
+        if hb[i] != pb[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn find_delimiter_prefix(key: &Text, start_byte: Int, delim: &Text) -> Maybe<Text> {
+    let kb = key.as_bytes();
+    let db = delim.as_bytes();
+    if db.len() == 0 || start_byte + db.len() > kb.len() {
+        return Maybe.None;
+    }
+    let limit = kb.len() - db.len();
+    let mut i: Int = start_byte;
+    while i <= limit {
+        let mut ok = true;
+        let mut j: Int = 0;
+        while j < db.len() {
+            if kb[i + j] != db[j] { ok = false; break; }
+            j = j + 1;
+        }
+        if ok {
+            let end = i + db.len();
+            let mut out: List<Byte> = List.with_capacity(end);
+            let mut p: Int = 0;
+            while p < end { out.push(kb[p]); p = p + 1; }
+            // SAFETY: Prefix ends right after matching UTF-8 `delim` inside valid UTF-8 `key`.
+            let cp = unsafe { Text.from_utf8_unchecked(out.as_slice()) };
+            return Maybe.Some(cp);
+        }
+        i = i + 1;
+    }
+    Maybe.None
+}
+
+fn contains_text(items: &List<Text>, needle: &Text) -> Bool {
+    let mut i: Int = 0;
+    while i < items.len() {
+        if items[i] == *needle { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+fn sort_indices_by_key(indices: &mut List<Int>, objects: &List<StoredObject>) {
+    let mut i: Int = 1;
+    while i < indices.len() {
+        let cur = indices[i];
+        let mut j: Int = i;
+        while j > 0 && *objects[cur].meta.key() < *objects[indices[j - 1]].meta.key() {
+            indices[j] = indices[j - 1];
+            j = j - 1;
+        }
+        indices[j] = cur;
+        i = i + 1;
+    }
+}
+
+fn sort_texts(items: &mut List<Text>) {
+    let mut i: Int = 1;
+    while i < items.len() {
+        let cur = items[i].clone();
+        let mut j: Int = i;
+        while j > 0 && cur < items[j - 1] {
+            items[j] = items[j - 1].clone();
+            j = j - 1;
+        }
+        items[j] = cur;
+        i = i + 1;
+    }
+}

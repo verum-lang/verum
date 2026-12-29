@@ -84,6 +84,7 @@ public mount core.configuration.value.{
     type_name,
     null, bool_v, int_v, float_v, string_v, array_v, table_v,
     empty_table, empty_array,
+    merge_values, merge_tables,
 };
 
 public mount core.configuration.error.{
