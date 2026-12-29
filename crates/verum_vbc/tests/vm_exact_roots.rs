@@ -276,3 +276,77 @@ fn shadow_mark_preserves_cbgr_headers_and_never_revives_stale_thin_refs() {
     assert_eq!(obj.epoch(), orig_epoch);
     assert_eq!(obj.header().flags, orig_flags);
 }
+
+#[test]
+fn safepoint_sweep_reclaims_unreachable_cycles_and_preserves_live_roots_and_cbgr_safety() {
+    use verum_vbc::interpreter::{ObjectFlags, ObjectHeader};
+
+    let mut state = new_state();
+
+    // 1. Live rooted object L with a live CBGR ThinRef.
+    let live_obj = state.heap.alloc(TypeId(50_300), 16).unwrap();
+    let live_addr = live_obj.as_ptr().addr();
+    let live_thin = ThinRef::new(
+        live_obj.data_ptr(),
+        live_obj.generation(),
+        live_obj.epoch(),
+        Capabilities::READ_ONLY,
+    );
+    let base = state.registers.try_push_frame(4).unwrap();
+    state
+        .registers
+        .set(base, Reg(0), Value::from_ptr(live_obj.as_ptr()));
+
+    // 2. Unrooted PINNED object P (must be conservatively skipped by sweep).
+    let pinned_obj = state.heap.alloc(TypeId(50_301), 16).unwrap();
+    let pinned_addr = pinned_obj.as_ptr().addr();
+    unsafe {
+        (*pinned_obj.as_ptr()).flags.insert(ObjectFlags::PINNED);
+    }
+
+    // 3. Unrooted 2-node reference cycle A <-> B + stale CBGR ThinRef to A.
+    let (a_addr, a_val) = alloc_record(&mut state, &[Value::unit()]);
+    let (b_addr, b_val) = alloc_record(&mut state, &[a_val]);
+    unsafe {
+        let a_data = (a_addr as *mut u8).add(verum_common::layout::OBJECT_HEADER_SIZE as usize);
+        *(a_data as *mut Value) = b_val;
+    }
+    let a_hdr = unsafe { &*(a_addr as *const ObjectHeader) };
+    let stale_a_ref = ThinRef::new(
+        unsafe { (a_addr as *mut u8).add(verum_common::layout::OBJECT_HEADER_SIZE as usize) },
+        a_hdr.generation,
+        a_hdr.epoch,
+        Capabilities::READ_ONLY,
+    );
+
+    // 4. Popped-frame garbage G (stored in a child frame, then popped).
+    let child_base = state.registers.try_push_frame(2).unwrap();
+    let (g_addr, g_val) = alloc_record(&mut state, &[Value::from_i64(777)]);
+    state.registers.set(child_base, Reg(0), g_val);
+    state.registers.pop_frame(child_base);
+
+    assert_eq!(state.heap.object_count(), 5);
+    let alloc_before = state.heap.allocated();
+
+    // Run opt-in non-moving safepoint sweep.
+    let stats = state.collect_unreachable_at_safepoint();
+    assert_eq!(stats.live_before, 5);
+    assert_eq!(stats.freed_objects, 3, "must reclaim A, B, and G");
+    assert_eq!(stats.skipped_pinned, 1, "must skip PINNED object P");
+    assert_eq!(stats.reachable_preserved, 1, "must preserve rooted object L");
+    assert_eq!(stats.live_after, 2, "only L and P remain live");
+    assert!(stats.freed_bytes > 0);
+    assert_eq!(state.heap.object_count(), 2);
+    assert_eq!(state.heap.allocated(), alloc_before - stats.freed_bytes);
+    assert!(state.heap.contains(live_addr as *const ObjectHeader));
+    assert!(state.heap.contains(pinned_addr as *const ObjectHeader));
+    assert!(!state.heap.contains(a_addr as *const ObjectHeader));
+    assert!(!state.heap.contains(b_addr as *const ObjectHeader));
+    assert!(!state.heap.contains(g_addr as *const ObjectHeader));
+
+    // CBGR safety invariant:
+    // - L's ThinRef remains valid.
+    // - A's ThinRef now fails closed (object retired, no live membership / FREED).
+    assert!(state.heap.get_object(live_thin.ptr).is_some());
+    assert!(state.heap.get_object(stale_a_ref.ptr).is_none());
+}

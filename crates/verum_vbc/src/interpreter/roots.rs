@@ -679,6 +679,25 @@ impl<'a> ShadowTracer<'a> {
     }
 }
 
+/// Summary of an opt-in non-moving safepoint sweep backed by exact root
+/// enumeration (T6606).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SafepointCollectionReport {
+    /// Live heap objects before the safepoint sweep.
+    pub live_before: usize,
+    /// Live heap objects remaining after the safepoint sweep.
+    pub live_after: usize,
+    /// Confirmed unreachable objects retired by the sweep.
+    pub freed_objects: usize,
+    /// Logical heap bytes reclaimed (`allocated_before - allocated_after`).
+    pub freed_bytes: usize,
+    /// Unreachable objects conservatively preserved because they were marked
+    /// `PINNED` or `MODULE_LITERAL`.
+    pub skipped_pinned: usize,
+    /// Reachable objects preserved untouched.
+    pub reachable_preserved: usize,
+}
+
 impl InterpreterState {
     /// Run a complete, read-only shadow-marking pass across every VM root
     /// domain without freeing memory or modifying CBGR headers (T6606).
@@ -693,5 +712,60 @@ impl InterpreterState {
         tracer.collect_roots(filter);
         tracer.drain_worklist();
         tracer.finish()
+    }
+
+    /// Opt-in non-moving safepoint collection prototype (T6606).
+    ///
+    /// Runs an exact 20-domain [`Self::shadow_mark`] at a synchronous VM
+    /// safepoint and retires ONLY confirmed unreachable heap allocations that
+    /// are neither `PINNED` nor `MODULE_LITERAL`. Every retired object goes
+    /// through [`Heap::free`] so CBGR projections are revoked and stale
+    /// references continue to fail closed with `UseAfterFree`.
+    pub fn collect_unreachable_at_safepoint(&mut self) -> SafepointCollectionReport {
+        let live_before = self.heap.object_count();
+        let bytes_before = self.heap.allocated();
+        let report = self.shadow_mark();
+
+        let mut to_free: List<NonNull<ObjectHeader>> = List::new();
+        let mut skipped_pinned = 0usize;
+
+        for &addr in &report.unreachable_objects {
+            let Some(ptr) = self.heap.get_live_header(addr) else {
+                continue;
+            };
+            // SAFETY: exact live membership checked above at a synchronous safepoint.
+            let flags = unsafe { ptr.as_ref().flags };
+            if flags.contains(ObjectFlags::FREED) {
+                continue;
+            }
+            if flags.contains(ObjectFlags::PINNED) || flags.contains(ObjectFlags::MODULE_LITERAL) {
+                skipped_pinned += 1;
+                continue;
+            }
+            to_free.push(ptr);
+        }
+
+        let mut freed_objects = 0usize;
+        for ptr in to_free {
+            // SAFETY: `ptr` was proven live and unreachable across all 20 VM
+            // root domains, is neither PINNED nor MODULE_LITERAL, and is freed
+            // once via `Heap::free` (revoking projections and marking FREED).
+            if let Some(obj) = unsafe { super::heap::Object::from_raw(ptr.as_ptr()) } {
+                unsafe { self.heap.free(obj) };
+                freed_objects += 1;
+            }
+        }
+        self.heap.record_collection();
+
+        let live_after = self.heap.object_count();
+        let bytes_after = self.heap.allocated();
+        SafepointCollectionReport {
+            live_before,
+            live_after,
+            freed_objects,
+            freed_bytes: bytes_before.saturating_sub(bytes_after),
+            skipped_pinned,
+            reachable_preserved: report.reachable_objects.len(),
+        }
     }
 }

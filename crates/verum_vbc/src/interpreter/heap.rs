@@ -1716,6 +1716,16 @@ impl Heap {
         self.objects.iter()
     }
 
+    /// Look up an exact live object header pointer by address (T6606).
+    pub(super) fn get_live_header(&self, addr: usize) -> Option<NonNull<ObjectHeader>> {
+        self.objects.get(addr as *const ObjectHeader)
+    }
+
+    /// Record completion of a safepoint collection sweep (T6606).
+    pub(super) fn record_collection(&mut self) {
+        self.stats.collections += 1;
+    }
+
     /// Resolve a `ThinRef` or `FatRef` payload pointer to its live owning
     /// `ObjectHeader` only if the allocation is still live AND the reference's
     /// CBGR `(generation, epoch)` still match (never revives stale references).

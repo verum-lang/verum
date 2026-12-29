@@ -105,7 +105,9 @@ pub mod waitgroup;
 pub mod worker_pool;
 
 pub use registers::RegisterFile;
-pub use roots::{RootCategory, ShadowMarkFilter, ShadowMarkReport};
+pub use roots::{
+    RootCategory, SafepointCollectionReport, ShadowMarkFilter, ShadowMarkReport,
+};
 pub use stack::{CallFrame, CallStack};
 pub use state::{
     CTX_TYPE_COMPUTE_DEVICE,
