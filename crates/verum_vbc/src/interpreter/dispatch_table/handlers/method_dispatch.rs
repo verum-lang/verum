@@ -501,17 +501,45 @@ fn enter_declared_numeric_method(
     args: &RegRange,
     dst: Reg,
     witnesses: Option<Box<[crate::types::TypeRef]>>,
+    plain_receiver: Option<Reg>,
 ) -> InterpreterResult<DispatchResult> {
-    if target.float_self && !target.borrows_self && witnesses.is_none()
+    // An observed last reader needs the actual child frame. A prefix hit
+    // proves the declaration only, never the live argument values.
+    let observing = state.call_stack.depth() == 2 && state.transient.local_lists.observing_buffer();
+    if !observing && target.float_self && !target.borrows_self && witnesses.is_none()
         && super::scalar_leaf::selected_call(state, target.function, Some(receiver), *args, dst)
     {
         return Ok(DispatchResult::Continue);
     }
     let caller_base = state.reg_base();
+    let resume = state.pc();
+    if observing && !target.borrows_self && witnesses.is_none()
+        && let Some(reg) = plain_receiver
+    {
+        super::memory_collections::Locals::select_numeric_reader(
+            state, target.function, reg, receiver, *args,
+        );
+    }
     let result = enter_method_body(
         state, target.function, target.register_count, dst, *args, Some(receiver),
         witnesses.map(WitnessTable::Owned),
-    )?;
+    );
+    if observing {
+        let entered = result.is_ok() && state.call_stack.depth() == 3
+            && state.call_stack.current_generic_witnesses().is_none()
+            && state.call_stack.current().is_some_and(|f| {
+                f.function == target.function && f.return_pc == resume && f.pc == 0
+                    && f.return_reg == dst && f.reg_count == target.register_count
+                    && f.reg_count > u16::from(args.count)
+            })
+            && state.get_reg(Reg(0)).to_bits() == receiver.to_bits()
+            && (0..u16::from(args.count)).all(|k| {
+                state.get_reg(Reg(k + 1)).to_bits()
+                    == state.registers.get(caller_base, Reg(args.start.0 + k)).to_bits()
+            });
+        state.transient.local_lists.finish_numeric_reader(entered);
+    }
+    let result = result?;
     if state.grad_recording {
         let new_base = state.reg_base();
         // A by-value CBGR call copies its referent's slot, not the reference bits.
@@ -741,8 +769,13 @@ pub(in super::super) fn handle_call_method(
             crate::interpreter::transient::selected_numeric(state, &watch);
         }
         let slot = state.registers.physical_slot(state.reg_base() + u32::from(plan.receiver.0));
+        // A prefix hit skips execute_method_call, which normally records
+        // the decoded operands of a nested call for the last reader.
+        if state.call_stack.depth() == 2 {
+            state.transient.local_lists.issuing_detach(2, plan.receiver, plan.args);
+        }
         return enter_declared_numeric_method(
-            state, target, receiver, Some(slot), &plan.args, plan.dst, None,
+            state, target, receiver, Some(slot), &plan.args, plan.dst, None, Some(plan.receiver),
         );
     }
     // A prepared numeric frame above consumes just the declared operands.
@@ -1506,6 +1539,7 @@ fn execute_method_call(
         let resume = state.pc();
         let result = enter_declared_numeric_method(
             state, target, receiver, receiver_slot, &args, dst, take_witness(&state.module, target.function)?,
+            (site.is_some() && declared_receiver.is_none()).then_some(receiver_reg),
         )?;
         if let Some(key) = record {
             state.bound_cache.record_prefix(&state.module, key, Plan {
@@ -1683,7 +1717,7 @@ fn execute_method_call(
         let argument_receiver = if target.borrows_self { receiver } else { dispatch_receiver };
         return enter_declared_numeric_method(
             state, target, argument_receiver, receiver_slot, &args, dst,
-            take_witness(&state.module, target.function)?,
+            take_witness(&state.module, target.function)?, None,
         );
     }
 

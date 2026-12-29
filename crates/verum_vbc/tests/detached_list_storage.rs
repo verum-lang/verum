@@ -896,6 +896,13 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
     if let Mode::Last(last_reader::Case::Numeric) = mode {
         last_reader::install_numeric(&mut m);
     }
+    if let Mode::Last(last_reader::Case::NumericMethod { generic }) = mode {
+        last_reader::install_numeric_method(&mut m, generic);
+    }
+    if let Mode::Last(last_reader::Case::NumericContext) = mode {
+        last_reader::install_numeric_method(&mut m, false);
+        m.functions[4].contexts.push(verum_vbc::types::ContextRef(0));
+    }
     m.header.function_table_count = m.functions.len() as u32;
     m.header.type_table_count = m.types.len() as u32;
     let mut vm = if verified {

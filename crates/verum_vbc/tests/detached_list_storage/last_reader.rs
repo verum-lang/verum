@@ -7,6 +7,8 @@ pub(super) enum Case {
     Private,
     Shared,
     UncachedDirect,
+    NumericMethod { generic: bool },
+    NumericContext,
     Numeric,
     Forward { physical: bool },
     Constant,
@@ -123,6 +125,12 @@ pub(super) fn install(m: &mut VbcModule, caller: FunctionDescriptor, owner: &Typ
                 type_ref: TypeRef::Concrete(SIBLING_RECORD),
             },
         ]),
+        Case::NumericMethod { .. } | Case::NumericContext => body.push(I::CallM {
+            dst: Reg(4),
+            receiver: Reg(1),
+            method_id: m.intern_string("Int.reader_add").0,
+            args: RegRange::new(Reg(4), 1),
+        }),
         Case::Numeric => body.extend([
             I::LoadK {
                 dst: Reg(5),
@@ -261,6 +269,77 @@ fn a_warm_identity_inside_the_last_reader_still_retires_the_backing() {
     };
     run(true);
     run(false);
+}
+
+pub(super) fn install_numeric_method(m: &mut VbcModule, generic: bool) {
+    let mut f = FunctionDescriptor::new(m.intern_string("Int.reader_add"));
+    if generic {
+        // An unused parameter keeps this declaration out of the prefix cache.
+        f.is_generic = true;
+        f.type_params.push(TypeParamDescriptor {
+            id: TypeParamId(0),
+            name: m.intern_string("T"),
+            ..Default::default()
+        });
+    }
+    for name in ["self", "length"] {
+        f.params.push(ParamDescriptor {
+            name: m.intern_string(name),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+    }
+    f.return_type = TypeRef::Concrete(TypeId::INT);
+    append(
+        m,
+        f,
+        &[
+            I::BinaryI {
+                op: verum_vbc::instruction::BinaryIntOp::Add,
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            I::Ret { value: Reg(2) },
+        ],
+    );
+}
+
+#[test]
+fn numeric_method_in_a_last_reader_retires_on_every_entry() {
+    let observations = [false, true].map(|generic| {
+        let mut vm = fixture(Mode::Last(Case::NumericMethod { generic }), true);
+        let base = vm.state.heap.allocated();
+        std::array::from_fn::<_, 4, _>(|_| {
+            let before = vm.state.heap.stats().clone();
+            let value = vm.execute_function(FunctionId(0)).unwrap();
+            // The declared method must have consumed both n and the list length.
+            assert_eq!(value.try_as_i64(), Some(43));
+            let stats = vm.state.heap.stats();
+            assert_eq!(stats.total_allocs - before.total_allocs, 2);
+            (
+                stats.total_frees - before.total_frees,
+                vm.state.heap.allocated() - base,
+            )
+        })
+    });
+    assert_eq!(observations, [[(2, 0); 4]; 2]);
+}
+
+#[test]
+fn numeric_method_in_a_last_reader_rejects_implicit_operands_on_warm_entries() {
+    for (case, result) in [(Case::HiddenArgument, 1), (Case::NumericContext, 43)] {
+        let mut vm = fixture(Mode::Last(case), true);
+        let freed = std::array::from_fn::<_, 4, _>(|_| {
+            let before = vm.state.heap.stats().clone();
+            let value = vm.execute_function(FunctionId(0)).unwrap();
+            assert_eq!(value.try_as_i64(), Some(result));
+            let stats = vm.state.heap.stats();
+            assert_eq!(stats.total_allocs - before.total_allocs, 2);
+            stats.total_frees - before.total_frees
+        });
+        assert_eq!(freed, [1; 4], "{case:?}");
+    }
 }
 
 pub(super) fn install_numeric(m: &mut VbcModule) {

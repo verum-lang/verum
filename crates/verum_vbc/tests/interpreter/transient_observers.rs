@@ -984,6 +984,102 @@ fn observer_entry_accounts_for_shared_hidden_slots_and_live_parent_drop() {
     }
 }
 
+// Start before the poll so the same observer pair would cross 256 at
+// the copy in the producer, the first indexed read, the second CallM,
+// or only after all obligations have been discharged (caller Ret).
+#[test]
+fn observer_entry_dispatches_exactly_at_cancellation_and_deadline_boundaries() {
+    use crate::interpreter::InterpreterError;
+    use std::{
+        sync::{Arc, atomic::AtomicBool},
+        time::{Duration, Instant},
+    };
+    for before in [248, 242, 235, 232] {
+        for (cancel, expired, fuel) in [
+            (Some(true), None, 0),
+            (Some(true), None, 255),
+            (Some(false), None, 0),
+            (None, Some(true), 0),
+            (None, Some(true), 255),
+            (None, Some(false), 0),
+        ] {
+            let mut vm = fixture(None, false);
+            let state = &mut vm.state;
+            state.set_safepoint_gc_threshold(0);
+            let allocations = state.heap.stats().elided_allocs;
+            state.global_instruction_count = before;
+            state.config.cancel_flag = cancel.map(|v| Arc::new(AtomicBool::new(v)));
+            state.dispatch_deadline = expired.map(|past| {
+                if past {
+                    Instant::now()
+                } else {
+                    Instant::now() + Duration::from_secs(90)
+                }
+            });
+            let stop = cancel == Some(true) || expired == Some(true);
+            // A cancellation or timeout at the poll precedes a fuel stop.
+            state.config.max_instructions = fuel;
+            let result = vm.execute_function(MAIN);
+            let state = &vm.state;
+            let expect_private = before == 232 || expired == Some(false);
+            assert_eq!(
+                state.heap.stats().elided_allocs - allocations,
+                u64::from(expect_private),
+                "before={before} flag={cancel:?} expired={expired:?}"
+            );
+            if !stop {
+                assert_eq!(result.unwrap().try_as_f64(), Some(20.0));
+                assert_eq!(state.global_instruction_count, before + 24);
+                continue;
+            }
+            assert!(matches!(
+                result,
+                Err(InterpreterError::InstructionLimitExceeded {
+                    count: 256,
+                    limit: 0
+                })
+            ));
+            assert_eq!(state.global_instruction_count, 256);
+            let frame = state.call_stack.current().unwrap();
+            let f = state.module.get_function(frame.function).unwrap();
+            let mut pc = f.bytecode_offset as usize + state.pc() as usize;
+            let op = decode_instruction(&state.module.bytecode, &mut pc).unwrap();
+            match before {
+                248 => {
+                    assert_eq!(frame.function, FunctionId(1));
+                    assert!(matches!(
+                        op,
+                        I::Mov {
+                            dst: Reg(2),
+                            src: Reg(1)
+                        }
+                    ));
+                }
+                242 => {
+                    assert_eq!(frame.function, MAIN);
+                    assert!(matches!(op, I::GetE { dst: Reg(6), .. }));
+                }
+                235 => {
+                    assert_eq!(frame.function, MAIN);
+                    assert!(matches!(op, I::CallM { dst: Reg(9), .. }));
+                    assert_eq!(state.get_reg(Reg(8)).try_as_f64(), Some(8.0));
+                }
+                _ => {
+                    assert_eq!(frame.function, MAIN);
+                    assert!(matches!(op, I::Ret { value: Reg(9) }));
+                    assert_eq!(state.get_reg(Reg(9)).try_as_f64(), Some(20.0));
+                }
+            }
+            if before != 232 {
+                let owner = state.get_reg(if before == 248 { Reg(1) } else { OWNER });
+                assert!(owner.is_regular_ptr() && state.heap.contains(owner.as_ptr()));
+            } else {
+                assert!(state.get_reg(OWNER).is_unit());
+            }
+        }
+    }
+}
+
 // A threshold too high to collect still makes the dispatch poll mandatory.
 // Put it between the projection and the first observer on the same entry.
 #[test]

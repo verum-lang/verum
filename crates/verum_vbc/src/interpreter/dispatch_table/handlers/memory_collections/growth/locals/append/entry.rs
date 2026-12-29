@@ -176,6 +176,38 @@ impl Locals {
         }
     }
 
+    // Only a numeric declaration entered by value, with its original
+    // receiver, can discharge this particular nested method observation.
+    // An unused type parameter needs no register or witness transfer.
+    pub(in crate::interpreter) fn select_numeric_reader(
+        state: &mut InterpreterState,
+        id: FunctionId,
+        reg: Reg,
+        actual: Value,
+        args: RegRange,
+    ) {
+        if eligible(state, id)
+            && state.module.get_function(id).is_some_and(|f| {
+                f.has_source_body
+                    && f.bytecode_length != 0
+                    && !f.requires_intrinsic_implementation()
+                    && f.register_count > u16::from(args.count)
+                    && matches!(f.params.first().map(|p| &p.type_ref),
+                        Some(crate::types::TypeRef::Concrete(ty))
+                            if (ty.is_integer() && actual.is_inline_int())
+                                || (ty.is_float() && actual.is_float()))
+            })
+        {
+            Self::selected_reader_call(state, id, reg, actual, args);
+        }
+    }
+
+    pub(in crate::interpreter) fn finish_numeric_reader(&mut self, entered: bool) {
+        if !entered || self.append.entry.as_ref().is_some_and(|e| e.awaiting) {
+            self.append.entry = None;
+        }
+    }
+
     pub(in super::super) fn observe_last_reader(
         state: &mut InterpreterState,
         id: FunctionId,
