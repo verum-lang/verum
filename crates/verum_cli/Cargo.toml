@@ -161,6 +161,7 @@ portable-runtime = [
     "incremental",
     "profiling",
     "ipfs",
+    "embed-stdlib-source",
     "stdlib-sidecar",
 ]
 runtime = [
