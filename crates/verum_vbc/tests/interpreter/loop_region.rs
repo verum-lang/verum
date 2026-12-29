@@ -71,12 +71,16 @@ fn body(op: BinaryIntOp) -> List<I> {
 }
 
 fn frame(sequence: &[I], limit: i64) -> (Interpreter, usize, usize) {
+    frame_with_constant(sequence, Constant::Int(limit))
+}
+
+fn frame_with_constant(sequence: &[I], constant: Constant) -> (Interpreter, usize, usize) {
     let mut m = VbcModule::new("loop_region".into());
     let mut f = FunctionDescriptor::new(m.intern_string("step"));
     f.id = ID;
     f.register_count = SLOTS;
     f.return_type = TypeRef::Concrete(TypeId::FLOAT);
-    m.add_constant(Constant::Int(limit));
+    m.add_constant(constant);
     encode_instructions_with_fixup(sequence, &mut m.bytecode);
     f.bytecode_length = m.bytecode.len() as u32;
     m.add_function(f);
@@ -1028,4 +1032,192 @@ fn mixed_element_truthiness_keeps_the_tagged_plan_for_the_whole_cycle() {
     assert_eq!(s.global_instruction_count, 16);
     assert_eq!(s.get_reg(Reg(0)).as_i64(), 3);
     assert_eq!(s.get_reg(Reg(4)).to_bits(), Value::from_f64(1.5).to_bits());
+}
+
+#[test]
+fn mixed_words_prove_both_sides_of_a_swap_and_recheck_float_inputs() {
+    for op in [
+        BinaryFloatOp::Add,
+        BinaryFloatOp::Sub,
+        BinaryFloatOp::Mul,
+        BinaryFloatOp::Div,
+    ] {
+        let mut seq = body(BinaryIntOp::Add);
+        seq[7] = I::BinaryF {
+            op,
+            dst: Reg(1),
+            a: Reg(1),
+            b: Reg(3),
+        };
+        let (mut vm, _, end) = frame(&seq, 5);
+        let (mut oracle, _, _) = frame(&seq, 5);
+        let s = &mut vm.state;
+        let image = s.module.clone();
+        let plan = prepare(&image, &image.bytecode, 0, end, SLOTS).unwrap();
+        assert!(plan.words.is_some());
+        // Only the old r2 feeds arithmetic in this turn. r3 must already
+        // be Float on entry because it becomes r2 on the next turn.
+        s.set_reg(Reg(3), Value::from_i64(0));
+        let before = snapshot(s);
+        assert_eq!(plan.run::<i64>(s, 0, 5), None);
+        assert_eq!(snapshot(s), before);
+        s.set_reg(Reg(3), Value::from_f64(-2.5));
+        let count = plan.run::<i64>(s, 0, 6).unwrap();
+        assert_eq!(count, 5 * STEPS);
+        s.global_instruction_count += count;
+        ordinary(&mut oracle.state, count);
+        assert_eq!(snapshot(s), snapshot(&oracle.state));
+
+        // A locally valid floating operation cannot feed the integer
+        // induction variable without an explicit conversion.
+        seq[9] = I::Mov {
+            dst: Reg(0),
+            src: Reg(1),
+        };
+        let (other, _, end) = frame(&seq, 5);
+        let m = &other.state.module;
+        assert!(
+            prepare(m, &m.bytecode, 0, end, SLOTS)
+                .unwrap()
+                .words
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn mixed_words_cast_preserves_integer_versions_and_exact_poll_and_fuel() {
+    let mut seq = body(BinaryIntOp::Add);
+    seq[4] = I::CvtIF {
+        dst: Reg(4),
+        src: Reg(0),
+    };
+    for (initial, budget, rounds) in [
+        (1, 1 + STEPS - 1, 0),
+        (1, 1 + STEPS, 1),
+        (1, 1 + 3 * STEPS, 3),
+        (POLL_MASK - STEPS, 0, 1),
+        (POLL_MASK - STEPS + 1, 0, 0),
+    ] {
+        let (mut vm, _, end) = frame(&seq, 9);
+        let (mut oracle, _, _) = frame(&seq, 9);
+        for s in [&mut vm.state, &mut oracle.state] {
+            s.set_reg(Reg(0), Value::from_i64(-2));
+            s.global_instruction_count = initial;
+            s.config.max_instructions = budget;
+        }
+        let image = vm.state.module.clone();
+        assert!(
+            prepare(&image, &image.bytecode, 0, end, SLOTS)
+                .unwrap()
+                .words
+                .is_some()
+        );
+        // The executor declines entry if the first full turn would cross
+        // the fuel or poll boundary. The entire header stays unpaid.
+        assert_eq!(
+            repeat(&mut vm.state, &image.bytecode, 0, end),
+            (rounds != 0).then_some(()),
+            "initial={initial} budget={budget}"
+        );
+        ordinary(&mut oracle.state, rounds * STEPS);
+        assert_eq!(snapshot(&vm.state), snapshot(&oracle.state));
+    }
+}
+
+#[test]
+fn mixed_words_preserve_the_sign_and_truthiness_of_both_float_zeroes() {
+    let mut seq = body(BinaryIntOp::Add);
+    seq[1] = I::Mov {
+        dst: Reg(5),
+        src: Reg(6),
+    };
+    seq[2] = I::DropTyped {
+        src: Reg(6),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+    };
+    for zero in [0.0_f64, -0.0] {
+        let (mut vm, _, end) = frame_with_constant(&seq, Constant::Float(zero));
+        let (mut oracle, _, _) = frame_with_constant(&seq, Constant::Float(zero));
+        let image = vm.state.module.clone();
+        let plan = prepare(&image, &image.bytecode, 0, end, SLOTS).unwrap();
+        assert!(plan.words.is_some());
+        let count = plan.run::<i64>(&mut vm.state, 0, 2).unwrap();
+        assert_eq!(count, 2 * STEPS);
+        vm.state.global_instruction_count += count;
+        ordinary(&mut oracle.state, count);
+        assert_eq!(vm.state.get_reg(Reg(5)).to_bits(), zero.to_bits());
+        assert_eq!(snapshot(&vm.state), snapshot(&oracle.state));
+    }
+}
+
+#[test]
+fn mixed_words_exit_before_nan_after_a_committed_infinite_result() {
+    let mut seq = body(BinaryIntOp::Add);
+    seq[7] = I::BinaryF {
+        op: BinaryFloatOp::Div,
+        dst: Reg(1),
+        a: Reg(1),
+        b: Reg(3),
+    };
+    let (mut vm, _, end) = frame(&seq, 3);
+    let (mut oracle, _, _) = frame(&seq, 3);
+    for s in [&mut vm.state, &mut oracle.state] {
+        s.set_reg(Reg(1), Value::from_f64(1.0));
+        s.set_reg(Reg(2), Value::from_f64(-0.0));
+        s.set_reg(Reg(3), Value::from_f64(f64::INFINITY));
+    }
+    let image = vm.state.module.clone();
+    repeat(&mut vm.state, &image.bytecode, 0, end).unwrap();
+    ordinary(&mut oracle.state, STEPS);
+    assert_eq!(
+        vm.state.get_reg(Reg(1)).to_bits(),
+        f64::NEG_INFINITY.to_bits()
+    );
+    assert_eq!(snapshot(&vm.state), snapshot(&oracle.state));
+    // Replay once at the original PC, including the retirement before DivF.
+    ordinary(&mut vm.state, STEPS);
+    ordinary(&mut oracle.state, STEPS);
+    assert!(vm.state.get_reg(Reg(1)).try_as_f64().unwrap().is_nan());
+    assert_eq!(snapshot(&vm.state), snapshot(&oracle.state));
+}
+
+#[test]
+fn mixed_words_recheck_each_float_element_before_committing_a_round() {
+    let mut seq = body(BinaryIntOp::Add);
+    seq[2] = I::LoadUnit { dst: Reg(6) };
+    seq[4] = I::GetE {
+        dst: Reg(4),
+        arr: Reg(7),
+        idx: Reg(0),
+    };
+    let (mut vm, _, end) = frame(&seq, 4);
+    let list = vm
+        .alloc_list(&[
+            Value::from_f64(-0.0),
+            Value::from_f64(1.25),
+            Value::from_i64(0),
+        ])
+        .unwrap();
+    let s = &mut vm.state;
+    let image = s.module.clone();
+    s.set_reg(Reg(7), list);
+    let plan = prepare(&image, &image.bytecode, 0, end, SLOTS).unwrap();
+    assert!(plan.words.is_some());
+    let initial = snapshot(s);
+    let count = plan.run::<i64>(s, 0, 4).unwrap();
+    assert_eq!(count, 2 * STEPS);
+    s.global_instruction_count += count;
+    let fast = snapshot(s);
+    for (reg, &(bits, generation)) in initial.2.iter().enumerate() {
+        assert_eq!(fast.2[reg].1, generation);
+        s.set_reg(Reg(reg as u16), Value::from_bits(bits));
+    }
+    s.global_instruction_count = initial.1;
+    ordinary(s, count);
+    assert_eq!(fast, snapshot(s));
+    install_bytes(s, Reg(7), b"abc");
+    let before = snapshot(s);
+    assert_eq!(plan.run::<i64>(s, 0, 1), Some(0));
+    assert_eq!(snapshot(s), before);
 }

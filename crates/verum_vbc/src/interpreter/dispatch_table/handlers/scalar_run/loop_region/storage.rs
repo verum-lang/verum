@@ -51,6 +51,18 @@ impl<'a> Storage<'a> {
     }
 
     #[inline]
+    pub(super) fn read_float(&self, id: u8, index: i64) -> Maybe<i64> {
+        // A byte view always produces an integer, even when its value is 0.
+        let Self::Reads(readers) = self else {
+            return None;
+        };
+        let Reader::Values(list) = readers[usize::from(id)].as_ref()? else {
+            return None;
+        };
+        super::words::float_input(list.get(index)?)
+    }
+
+    #[inline]
     fn read_as<T>(
         &self,
         id: u8,

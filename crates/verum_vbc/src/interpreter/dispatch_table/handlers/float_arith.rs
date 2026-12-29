@@ -18,7 +18,7 @@ use verum_common::Maybe;
 // ============================================================================
 
 #[inline(always)]
-fn direct_operand(raw: Value) -> Maybe<f64> {
+pub(super) fn direct_operand(raw: Value) -> Maybe<f64> {
     if raw.is_float() && !raw.is_nan_float() {
         Some(f64::from_bits(raw.to_bits()))
     } else {
@@ -38,7 +38,7 @@ fn float_operand(state: &InterpreterState, reg: crate::instruction::Reg) -> Inte
 // Keep the operation and the matching tape event together. Every individual
 // VBC result, including an intermediate NaN, crosses Value::from_f64.
 #[inline(always)]
-fn binary(op: Opcode, a: f64, b: f64) -> Maybe<(f64, TapeOp)> {
+pub(super) fn binary(op: Opcode, a: f64, b: f64) -> Maybe<(f64, TapeOp)> {
     Some(match op {
         Opcode::AddF => (a + b, TapeOp::Add),
         Opcode::SubF => (a - b, TapeOp::Sub),

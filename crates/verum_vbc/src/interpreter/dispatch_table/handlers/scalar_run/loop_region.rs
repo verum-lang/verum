@@ -255,7 +255,7 @@ fn prepare(module: &VbcModule, code: &[u8], head: usize, end: usize, slots: u16)
                     b.literal(src, Value::unit())?;
                 }
             }
-            Opcode::Inc | Opcode::Dec => {
+            Opcode::Inc | Opcode::Dec | Opcode::CvtIF => {
                 let dst = reg(&mut pc)?;
                 let lhs = b.read(reg(&mut pc)?)?;
                 let out = b.fresh()?;
@@ -342,6 +342,9 @@ fn prepare(module: &VbcModule, code: &[u8], head: usize, end: usize, slots: u16)
 trait Lane: Copy {
     const EMPTY: Self;
     fn input(raw: Value) -> Maybe<Self>;
+    fn bind(raw: Value, _id: u8, _plan: &Plan) -> Maybe<Self> {
+        Self::input(raw)
+    }
     fn literal(raw: Value) -> Self;
     fn publish(self, id: u8, plan: &Plan) -> Value;
     fn evaluate(plan: &Plan, v: &mut [Self; LANES], storage: &Storage<'_>) -> Maybe<()>;
@@ -384,6 +387,9 @@ impl Lane for Value {
                 Opcode::GetE if lhs.is_inline_int() => {
                     storage.read(step.rhs, inline_int_i64(lhs))?
                 }
+                Opcode::CvtIF if lhs.is_inline_int() => {
+                    super::integer_region::integer_to_float(inline_int_i64(lhs))
+                }
                 Opcode::EqI | Opcode::NeI if lhs.is_inline_int() && rhs.is_inline_int() => {
                     Value::from_bool((lhs.to_bits() == rhs.to_bits()) == (step.op == Opcode::EqI))
                 }
@@ -423,7 +429,7 @@ impl Plan {
     fn run<T: Lane>(&self, state: &mut InterpreterState, base: u32, rounds: u64) -> Maybe<u64> {
         let mut first = [T::EMPTY; LANES];
         for &(reg, id) in &self.inputs {
-            first[id as usize] = T::input(state.registers.get(base, reg))?;
+            first[id as usize] = T::bind(state.registers.get(base, reg), id, self)?;
         }
         for &(id, literal) in &self.literals {
             first[id as usize] = T::literal(literal);
