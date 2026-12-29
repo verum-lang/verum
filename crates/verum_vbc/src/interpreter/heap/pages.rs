@@ -12,9 +12,65 @@ use verum_common::{List, Map, OrderedMap};
 const PAGE_BYTES: usize = 16 * 1024;
 const HINTS: usize = 32;
 const _: () = assert!(HINTS.is_power_of_two());
-const CLASSES: usize = 9; // Exact payloads 0, 8, ..., 64.
+// Pack aligned small objects and geometric backing stores. Only exact
+// sizes qualify: a guest header cannot claim alignment padding as capacity.
+// One retained empty page per added class bounds idle medium storage.
+const SMALL_MAX: usize = 8 * MIN_ALIGNMENT;
+const MEDIUM_CLASSES: usize = 3;
+// A single live object can pin its whole page. Bound even fragmented
+// medium storage to 144 KiB per heap. Further allocations use their
+// exact standalone layout until a slot becomes available.
+const MEDIUM_PAGE_LIMIT: u8 = 3;
+const PAGED_MAX: usize = SMALL_MAX << MEDIUM_CLASSES;
+const SMALL_CLASSES: usize = SMALL_MAX / MIN_ALIGNMENT + 1;
+const CLASSES: usize = SMALL_CLASSES + MEDIUM_CLASSES;
+const _: () = assert!(PAGE_BYTES / (2 * SMALL_MAX + OBJECT_HEADER_SIZE) <= u8::MAX as usize);
+const _: () = assert!(PAGED_MAX <= u16::MAX as usize && CLASSES <= u8::MAX as usize);
+const _: () = assert!(PAGE_BYTES / (OBJECT_HEADER_SIZE + PAGED_MAX) >= 30);
 const WORDS: usize = (PAGE_BYTES / (OBJECT_HEADER_SIZE + MIN_ALIGNMENT)).div_ceil(64);
 const _: () = assert!(MIN_ALIGNMENT == 8 && OBJECT_HEADER_SIZE == 24);
+// Both managed entry points (header and first payload byte) share the
+// header alignment. This is not true for arbitrary interior byte views.
+const _: () = assert!(MIN_ALIGNMENT.is_multiple_of(ObjectHeader::ALIGN));
+const _: () = assert!(PAGE_BYTES.is_multiple_of(ObjectHeader::ALIGN));
+const _: () = assert!(OBJECT_HEADER_SIZE.is_multiple_of(ObjectHeader::ALIGN));
+
+/// Keep the physical payload length with the allocation. The dense index
+/// only selects an availability list and no longer measures payload words.
+#[derive(Clone, Copy)]
+struct SizeClass {
+    bytes: u16,
+    index: u8,
+}
+
+impl SizeClass {
+    #[inline]
+    fn exact(bytes: usize) -> Option<Self> {
+        let index = if bytes <= SMALL_MAX {
+            if !bytes.is_multiple_of(MIN_ALIGNMENT) {
+                return None;
+            }
+            bytes / MIN_ALIGNMENT
+        } else {
+            if bytes > PAGED_MAX || !bytes.is_power_of_two() {
+                return None;
+            }
+            SMALL_MAX / MIN_ALIGNMENT + (bytes.ilog2() - SMALL_MAX.ilog2()) as usize
+        };
+        Some(Self {
+            bytes: bytes as u16,
+            index: index as u8,
+        })
+    }
+
+    fn bytes(self) -> usize {
+        self.bytes as usize
+    }
+
+    fn index(self) -> usize {
+        self.index as usize
+    }
+}
 
 struct Storage {
     base: NonNull<u8>,
@@ -38,7 +94,7 @@ impl Drop for Storage {
 
 struct Page {
     storage: Storage,
-    class: usize,
+    class: SizeClass,
     count: usize,
     live: [u64; WORDS],
     first_free_word: usize,
@@ -53,7 +109,7 @@ struct Page {
 impl Page {
     fn stride(&self) -> usize {
         // A zero-length payload must not alias the following header.
-        OBJECT_HEADER_SIZE + self.class.max(1) * MIN_ALIGNMENT
+        OBJECT_HEADER_SIZE + self.class.bytes().max(MIN_ALIGNMENT)
     }
 
     fn capacity(&self) -> usize {
@@ -117,11 +173,17 @@ enum Location {
 #[derive(Default)]
 pub(super) struct Objects {
     pages: List<Page>,
+    #[cfg(test)]
+    deny_next_page: bool,
     index: Map<usize, usize>,
     // One-based dense indices only. Zero is a cold line. A hint never
     // records an object, occupancy bit, pointer or permission.
     hints: [u32; HINTS],
     available: [List<usize>; CLASSES],
+    // Medium classes first use standalone storage until the aggregate
+    // reservation volume justifies a page. Counters saturate at one page.
+    warmup: [u8; MEDIUM_CLASSES],
+    medium_pages: [u8; MEDIUM_CLASSES],
     standalone: Map<usize, Storage>,
     #[cfg(feature = "heap_census")]
     standalone_issues: indexmap::IndexMap<usize, Option<Issue>>,
@@ -154,7 +216,7 @@ impl Objects {
             let Some(slot) = page.locate(start) else {
                 return false;
             };
-            (page.pointer(slot), page.class * MIN_ALIGNMENT)
+            (page.pointer(slot), page.class.bytes())
         } else {
             let Some((_, owner)) = self.byte_ends.range(address..).next() else {
                 return false;
@@ -209,8 +271,20 @@ impl Objects {
     }
 
     #[cold]
-    fn add_page(&mut self, class: usize) -> Option<usize> {
+    fn add_page(&mut self, class: SizeClass) -> Option<usize> {
+        let medium = class.index().checked_sub(SMALL_CLASSES);
+        if let Some(i) = medium
+            && self.medium_pages[i] >= MEDIUM_PAGE_LIMIT
+        {
+            return None;
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut self.deny_next_page) {
+            return None;
+        }
         let storage = Storage::new(Layout::from_size_align(PAGE_BYTES, PAGE_BYTES).ok()?)?;
+        self.pages.try_reserve(1).ok()?;
+        self.available[class.index()].try_reserve(1).ok()?;
         let index = self.pages.len();
         self.index
             .insert(storage.base.as_ptr().addr() / PAGE_BYTES, index);
@@ -220,27 +294,58 @@ impl Objects {
             count: 0,
             live: [0; WORDS],
             first_free_word: 0,
-            position: self.available[class].len(),
+            position: self.available[class.index()].len(),
             #[cfg(feature = "heap_census")]
             issues: List::new(),
         });
-        self.available[class].push(index);
+        self.available[class.index()].push(index);
+        if let Some(i) = medium {
+            self.medium_pages[i] += 1;
+        }
         Some(index)
     }
 
+    fn reserve_standalone(layout: Layout) -> Option<Vacancy> {
+        let storage = Storage::new(layout)?;
+        Some(Vacancy {
+            ptr: storage.base.cast(),
+            location: Location::Standalone(storage),
+        })
+    }
+
     pub(super) fn reserve(&mut self, layout: Layout) -> Option<Vacancy> {
-        let size = layout.size() - OBJECT_HEADER_SIZE;
-        let class = size / MIN_ALIGNMENT;
-        if class >= CLASSES || !size.is_multiple_of(MIN_ALIGNMENT) {
-            let storage = Storage::new(layout)?;
-            return Some(Vacancy {
-                ptr: storage.base.cast(),
-                location: Location::Standalone(storage),
-            });
+        // Never publish an under-aligned standalone allocation or reserve
+        // a slot with alignment requirements stronger than its stride.
+        if layout.align() != MIN_ALIGNMENT {
+            return None;
         }
-        let index = match self.available[class].last() {
+        let size = layout.size().checked_sub(OBJECT_HEADER_SIZE)?;
+        let Some(class) = SizeClass::exact(size) else {
+            return Self::reserve_standalone(layout);
+        };
+        if size > SMALL_MAX {
+            let issued = &mut self.warmup[class.index() - SMALL_CLASSES];
+            if (usize::from(*issued) + 1) * layout.size() <= PAGE_BYTES {
+                let vacancy = Self::reserve_standalone(layout)?;
+                *issued += 1;
+                return Some(vacancy);
+            }
+        }
+        let index = match self.available[class.index()].last() {
             Some(&index) => index,
-            None => self.add_page(class)?,
+            None => {
+                // A medium page is opportunistic. Large aligned storage
+                // may be unavailable while one object still fits. Nothing
+                // was issued or published if page acquisition failed.
+                let Some(index) = self.add_page(class) else {
+                    return if size > SMALL_MAX {
+                        Self::reserve_standalone(layout)
+                    } else {
+                        None
+                    };
+                };
+                index
+            }
         };
         let page = &mut self.pages[index];
         let slot = page.first_vacancy();
@@ -259,11 +364,8 @@ impl Objects {
         size: usize,
         allow: impl FnOnce(usize) -> Option<T>,
     ) -> Option<(usize, T)> {
-        let class = size / MIN_ALIGNMENT;
-        if class >= CLASSES || !size.is_multiple_of(MIN_ALIGNMENT) {
-            return None;
-        }
-        let available = &self.available[class];
+        let class = SizeClass::exact(size)?;
+        let available = &self.available[class.index()];
         let &index = available.last()?;
         let page = &mut self.pages[index];
         if page.count == 0 && available.len() > 1 {
@@ -291,7 +393,7 @@ impl Objects {
                 page.live[slot / 64] |= 1 << (slot % 64);
                 page.count += 1;
                 if page.count == page.capacity() {
-                    self.available[page.class].pop();
+                    self.available[page.class.index()].pop();
                 }
                 let number = page.storage.base.as_ptr().addr() / PAGE_BYTES;
                 self.remember(number, index);
@@ -313,8 +415,21 @@ impl Objects {
         self.count
     }
 
+    /// Exact headers only. Byte-wise operations can query this for every
+    /// byte of an unrelated buffer. Reject impossible keys before either
+    /// directory lookup. An aligned candidate still needs a live owner.
+    #[inline]
     pub(super) fn get(&self, ptr: *const ObjectHeader) -> Option<NonNull<ObjectHeader>> {
-        let address = ptr.addr();
+        if !ObjectHeader::ptr_is_aligned(ptr.cast()) {
+            return None;
+        }
+        self.exact_header(ptr.addr())
+    }
+
+    // Keep the full directory probe, including hashers and register saves,
+    // off the common rejection path for interior byte addresses.
+    #[inline(never)]
+    fn exact_header(&self, address: usize) -> Option<NonNull<ObjectHeader>> {
         if let Some(index) = self.page_index(address) {
             let page = &self.pages[index];
             return page.locate(address).map(|slot| page.pointer(slot));
@@ -335,7 +450,10 @@ impl Objects {
         address: usize,
         requested: usize,
     ) -> Option<(NonNull<ObjectHeader>, usize)> {
-        let large = requested > (CLASSES - 1) * MIN_ALIGNMENT;
+        if !address.is_multiple_of(ObjectHeader::ALIGN) {
+            return None;
+        }
+        let large = requested > PAGED_MAX;
         if large && let Some(hit) = self.standalone_backing(address) {
             return Some(hit);
         }
@@ -347,17 +465,25 @@ impl Objects {
                 let offset = (address % PAGE_BYTES).checked_sub(OBJECT_HEADER_SIZE)?;
                 page.locate(offset)
             })?;
-            return Some((page.pointer(slot), page.class * MIN_ALIGNMENT));
+            return Some((page.pointer(slot), page.class.bytes()));
         }
-        if large { None } else { self.standalone_backing(address) }
+        if large {
+            None
+        } else {
+            self.standalone_backing(address)
+        }
     }
 
     #[inline]
     fn standalone_backing(&self, address: usize) -> Option<(NonNull<ObjectHeader>, usize)> {
         let storage = self.standalone.get(&address).or_else(|| {
-            self.standalone.get(&address.checked_sub(OBJECT_HEADER_SIZE)?)
+            self.standalone
+                .get(&address.checked_sub(OBJECT_HEADER_SIZE)?)
         })?;
-        Some((storage.base.cast(), storage.layout.size() - OBJECT_HEADER_SIZE))
+        Some((
+            storage.base.cast(),
+            storage.layout.size() - OBJECT_HEADER_SIZE,
+        ))
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = NonNull<ObjectHeader>> + '_ {
@@ -439,15 +565,15 @@ impl Objects {
                 object.retire_tensor();
                 (*object.as_ptr()).flags |= ObjectFlags::FREED;
             }
-            let size = OBJECT_HEADER_SIZE + page.class * MIN_ALIGNMENT;
+            let size = OBJECT_HEADER_SIZE + page.class.bytes();
             if page.count == page.capacity() {
-                page.position = self.available[page.class].len();
-                self.available[page.class].push(index);
+                page.position = self.available[page.class.index()].len();
+                self.available[page.class.index()].push(index);
             }
             page.live[slot / 64] &= !(1 << (slot % 64));
             page.first_free_word = page.first_free_word.min(slot / 64);
             page.count -= 1;
-            if page.count == 0 && self.available[page.class].len() > 1 {
+            if page.count == 0 && self.available[page.class.index()].len() > 1 {
                 self.remove_empty(index);
             }
             self.count -= 1;
@@ -479,6 +605,9 @@ impl Objects {
         {
             self.issue_slots -= page.issues.len();
         }
+        if let Some(i) = page.class.index().checked_sub(SMALL_CLASSES) {
+            self.medium_pages[i] -= 1;
+        }
         let position = page.position;
         let number = page.storage.base.as_ptr().addr() / PAGE_BYTES;
         self.index.remove(&number);
@@ -486,7 +615,7 @@ impl Objects {
         if self.hints[line] as usize == index + 1 {
             self.hints[line] = 0;
         }
-        let available = &mut self.available[page.class];
+        let available = &mut self.available[page.class.index()];
         available.swap_remove(position);
         if let Some(&moved) = available.get(position) {
             self.pages[moved].position = position;
@@ -496,7 +625,7 @@ impl Objects {
             let number = moved.storage.base.as_ptr().addr() / PAGE_BYTES;
             self.index.insert(number, index);
             if moved.count < moved.capacity() {
-                self.available[moved.class][moved.position] = index;
+                self.available[moved.class.index()][moved.position] = index;
             }
             // The former last page had index pages.len() after the removal.
             // Keep an unrelated colliding hint warm.

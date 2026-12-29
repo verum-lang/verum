@@ -1,7 +1,70 @@
 //! Exercise the speculative index against the authoritative owner directory.
 use super::super::Heap;
-use super::{HINTS, Objects, PAGE_BYTES};
+use super::{HINTS, Objects, PAGE_BYTES, SizeClass};
 use crate::{TypeId, Value};
+
+#[test]
+fn reservation_rejects_invalid_header_layouts_before_creating_storage() {
+    use super::{Layout, MIN_ALIGNMENT, OBJECT_HEADER_SIZE};
+
+    let mut objects = Objects::default();
+    for (bytes, alignment) in [
+        (OBJECT_HEADER_SIZE - 1, MIN_ALIGNMENT),
+        (OBJECT_HEADER_SIZE + 1, 1),
+        (OBJECT_HEADER_SIZE + 8, 2 * MIN_ALIGNMENT),
+    ] {
+        assert!(
+            objects
+                .reserve(Layout::from_size_align(bytes, alignment).unwrap())
+                .is_none()
+        );
+    }
+    assert!(objects.pages.is_empty());
+    assert!(objects.standalone.is_empty());
+    assert_eq!(objects.len(), 0);
+}
+
+#[test]
+fn exact_membership_and_byte_extent_agree_on_owners_but_not_interiors() {
+    use super::OBJECT_HEADER_SIZE;
+
+    let mut heap = Heap::new();
+    for size in [0, 1, 8, 16, 64, 65, 72, 128, 256, 257, 512, 513] {
+        let object = heap.alloc(TypeId::U8, size).unwrap();
+        let base = object.as_ptr().cast::<u8>();
+        let data = object.data_ptr();
+        // Cover every residue class, including aligned payload interiors.
+        for offset in 0..(OBJECT_HEADER_SIZE + size.max(1)) {
+            let p = base.wrapping_add(offset);
+            let member = heap
+                .objects
+                .iter()
+                .find(|owner| owner.as_ptr().cast::<u8>() == p);
+            assert_eq!(heap.objects.get(p.cast()), member);
+            assert_eq!(heap.contains(p.cast()), offset == 0);
+            let expected = (offset == 0 || p == data).then_some((base, size));
+            for requested in [0, usize::MAX] {
+                let found = heap.objects.backing(p.addr(), requested);
+                assert_eq!(
+                    found.map(|(ptr, bytes)| (ptr.as_ptr().cast::<u8>(), bytes)),
+                    expected
+                );
+            }
+            if offset >= OBJECT_HEADER_SIZE {
+                let remaining = size - (offset - OBJECT_HEADER_SIZE);
+                assert!(heap.covers_byte_view(p, remaining));
+                assert!(!heap.covers_byte_view(p, remaining + 1));
+            } else {
+                assert!(!heap.covers_byte_view(p, 1));
+            }
+        }
+        // SAFETY: no other handles are live. Only query the retired addresses.
+        unsafe { heap.free(object) };
+        assert!(!heap.contains(base.cast()));
+        assert!(heap.objects.backing(data.addr(), size).is_none());
+        assert!(!heap.covers_byte_view(data, 1));
+    }
+}
 
 #[test]
 fn full_page_key_and_bitmap_are_required_even_on_a_warm_line() {
@@ -74,8 +137,8 @@ fn real_collisions_preserve_exact_owners_and_padding_rejection() {
 #[test]
 fn swapping_page_metadata_repairs_the_hint_without_moving_the_live_object() {
     let mut heap = Heap::new();
-    heap.objects.add_page(1).unwrap();
-    heap.objects.add_page(1).unwrap();
+    heap.objects.add_page(SizeClass::exact(8).unwrap()).unwrap();
+    heap.objects.add_page(SizeClass::exact(8).unwrap()).unwrap();
     let removed = heap.objects.pages[0].pointer(0).as_ptr();
     let live = heap.alloc(TypeId::U64, 16).unwrap();
     let ptr = live.as_ptr();
@@ -127,8 +190,12 @@ fn a_relocated_full_page_reopens_its_slot_without_reviving_the_old_owner() {
     let mut heap = Heap::new();
     // Keep an empty sibling when removing the first page. Force a real
     // collision among fully populated pages, independent of their addresses.
-    heap.objects.add_page(2).unwrap();
-    heap.objects.add_page(2).unwrap();
+    heap.objects
+        .add_page(SizeClass::exact(16).unwrap())
+        .unwrap();
+    heap.objects
+        .add_page(SizeClass::exact(16).unwrap())
+        .unwrap();
     let per_page = PAGE_BYTES / (super::OBJECT_HEADER_SIZE + 64);
     for _ in 0..(HINTS + 1) * per_page {
         heap.alloc(TypeId::BYTE_LIST, 64).unwrap();
@@ -195,4 +262,259 @@ fn a_relocated_full_page_reopens_its_slot_without_reviving_the_old_owner() {
     );
     heap.validate_reference(&fresh, fresh.generation(), fresh.epoch())
         .unwrap();
+}
+
+#[test]
+fn only_exact_dense_classes_can_share_a_page() {
+    let mut expected = 0;
+    for size in 0..=super::PAGED_MAX * 2 {
+        let class = SizeClass::exact(size);
+        let paged = matches!(
+            size,
+            0 | 8 | 16 | 24 | 32 | 40 | 48 | 56 | 64 | 128 | 256 | 512
+        );
+        assert_eq!(class.is_some(), paged, "{size}");
+        if let Some(class) = class {
+            assert_eq!(class.bytes(), size);
+            assert_eq!(class.index(), expected);
+            expected += 1;
+        }
+    }
+    assert_eq!(expected, super::CLASSES);
+    assert!(SizeClass::exact(usize::MAX).is_none());
+}
+
+#[test]
+fn backing_pages_return_full_slots_preserving_extent_and_generation() {
+    use verum_common::List;
+    for size in [128, 256, 512] {
+        let mut heap = Heap::new();
+        let stride = super::OBJECT_HEADER_SIZE + size;
+        let capacity = PAGE_BYTES / stride;
+        let early = heap.alloc(TypeId::U8, size).unwrap();
+        for _ in 1..capacity {
+            let temporary = heap.alloc(TypeId::U8, size).unwrap();
+            // SAFETY: each short-lived object has one owner.
+            unsafe { heap.free(temporary) };
+        }
+        assert!(heap.objects.pages.is_empty());
+        let aborted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = heap.alloc_with_init(TypeId::U8, size, |bytes| {
+                bytes.fill(0xff);
+                panic!("interrupted medium allocation");
+            });
+        }));
+        assert!(aborted.is_err());
+        assert_eq!(heap.object_count(), 1);
+        assert_eq!(heap.allocated(), stride);
+        assert_eq!(heap.objects.pages.len(), 1);
+        assert_eq!(heap.objects.pages[0].count, 0);
+        let mut live = List::new();
+        for _ in 0..2 * capacity + 1 {
+            live.push(heap.alloc(TypeId::U8, size).unwrap());
+        }
+        assert!(live[0].data_slice().iter().all(|&byte| byte == 0));
+        assert_eq!(heap.objects.pages.len(), 3);
+        assert_eq!(heap.objects.standalone.len(), 1);
+        assert!(heap.contains(early.as_ptr()));
+        assert!(heap.covers_byte_view(early.data_ptr(), size));
+        assert_eq!(
+            heap.backing_view_for(early.data_ptr(), size).payload_size,
+            Some(size)
+        );
+        // SAFETY: early is the only owner of the retained warm-up allocation.
+        unsafe { heap.free(early) };
+        assert!(heap.objects.standalone.is_empty());
+        assert_eq!(heap.objects.iter().count(), live.len());
+        assert_eq!(heap.allocated(), live.len() * stride);
+        for page in &heap.objects.pages {
+            assert_eq!(page.capacity(), capacity);
+            let tail = page
+                .pointer(0)
+                .as_ptr()
+                .cast::<u8>()
+                .wrapping_add(capacity * stride);
+            assert!(!heap.contains(tail.cast()));
+        }
+        let mut owner = live.swap_remove(capacity - 1);
+        let base = owner.as_ptr();
+        let data = owner.data_ptr();
+        let old = (owner.generation(), owner.epoch());
+        // The physical bound remains allocator-owned even when the logical
+        // view is shortened. Never extend it beyond initialized bytes.
+        // SAFETY: this live U8 object has no aliases or drop requirements.
+        unsafe { owner.header_mut().size = 5 };
+        for ptr in [base.cast::<u8>(), data] {
+            for hint in [0, size, usize::MAX] {
+                assert_eq!(heap.backing_view_for(ptr, hint).payload_size, Some(5));
+                assert_eq!(heap.objects.backing(ptr.addr(), hint).unwrap().1, size);
+            }
+        }
+        assert!(heap.covers_byte_view(data.wrapping_add(1), 4));
+        assert!(!heap.covers_byte_view(data, 6));
+        // SAFETY: restore the original extent of the same live owner.
+        unsafe { owner.header_mut().size = size as u32 };
+        assert!(heap.covers_byte_view(data, size));
+        assert!(!heap.covers_byte_view(data, size + 1));
+        // SAFETY: the sole owner is retired, the stale address is only compared.
+        unsafe { heap.free(owner) };
+        assert_eq!(heap.allocated(), live.len() * stride);
+        assert!(!heap.contains(base));
+        assert!(heap.get_object(data).is_none());
+        let fresh = heap.alloc(TypeId::U8, size).unwrap();
+        assert_eq!(fresh.as_ptr(), base);
+        assert!(heap.validate_reference(&fresh, old.0, old.1).is_err());
+        live.push(fresh);
+        for object in live {
+            assert!(heap.contains(object.as_ptr()));
+            // SAFETY: each allocation has exactly one handle in this list.
+            unsafe { heap.free(object) };
+        }
+        assert_eq!(heap.allocated(), 0);
+        assert_eq!(heap.object_count(), 0);
+        assert_eq!(heap.stats().total_allocs, heap.stats().total_frees);
+        assert_eq!(heap.objects.pages.len(), 1);
+    }
+}
+
+#[test]
+fn exhausted_page_storage_preserves_exact_single_allocation_and_future_promotion() {
+    for size in [128, 256, 512] {
+        let mut heap = Heap::new();
+        let stride = super::OBJECT_HEADER_SIZE + size;
+        for _ in 0..PAGE_BYTES / stride {
+            let cold = heap.alloc(TypeId::U8, size).unwrap();
+            // SAFETY: sole live handle to this warm-up allocation.
+            unsafe { heap.free(cold) };
+        }
+        let allocs = heap.stats().total_allocs;
+        heap.objects.deny_next_page = true;
+        let single = heap.alloc(TypeId::U8, size).unwrap();
+        assert!(heap.objects.pages.is_empty());
+        assert_eq!(heap.objects.standalone.len(), 1);
+        assert_eq!(heap.stats().total_allocs, allocs + 1);
+        let paged = heap.alloc(TypeId::U8, size).unwrap();
+        assert_eq!(heap.objects.pages.len(), 1);
+        assert_eq!(heap.allocated(), 2 * stride);
+        assert_eq!(heap.object_count(), 2);
+        for object in [single, paged] {
+            assert!(heap.contains(object.as_ptr()));
+            assert!(heap.covers_byte_view(object.data_ptr().wrapping_add(1), size - 1));
+            assert!(!heap.covers_byte_view(object.data_ptr().wrapping_add(1), size));
+            // SAFETY: exactly one handle for each independently issued object.
+            unsafe { heap.free(object) };
+        }
+        assert_eq!(heap.stats().total_allocs, heap.stats().total_frees);
+        assert_eq!(heap.allocated(), 0);
+    }
+}
+
+#[cfg(feature = "heap_census")]
+#[test]
+fn mixed_backing_census_preserves_exact_slot_identity_on_swap_and_clear() {
+    use verum_common::List;
+
+    let mut heap = Heap::new();
+    let mut grouped = List::new();
+    let mut expected_bytes = 0;
+    let mut expected_slots = 0;
+    for size in [128, 256, 512] {
+        let stride = super::OBJECT_HEADER_SIZE + size;
+        let capacity = PAGE_BYTES / stride;
+        // One page worth in the standalone warm-up, two full pages, and
+        // one spare live slot on a third page to force index repair.
+        let mut handles = List::new();
+        for _ in 0..3 * capacity + 1 {
+            handles.push(heap.alloc(TypeId::U8, size).unwrap());
+            expected_bytes += stride;
+        }
+        grouped.push((handles, capacity, stride));
+        expected_slots += 3 * capacity;
+    }
+    let census = heap.census();
+    assert!(census.complete);
+    assert_eq!(census.live_bytes, expected_bytes);
+    assert_eq!(heap.objects.issue_slots, expected_slots);
+    assert_eq!(heap.objects.issued().count(), census.live_objects);
+    for (handles, capacity, stride) in &mut grouped {
+        let capacity = *capacity;
+        for object in handles.drain(capacity..2 * capacity) {
+            // SAFETY: only this loop has access to each removed owner.
+            unsafe { heap.free(object) };
+            expected_bytes -= *stride;
+        }
+        expected_slots -= capacity;
+        let census = heap.census();
+        assert!(census.complete);
+        assert_eq!(census.live_bytes, expected_bytes);
+        assert_eq!(heap.objects.issue_slots, expected_slots);
+        assert_eq!(heap.objects.issued().count(), census.live_objects);
+        for object in &*handles {
+            assert!(heap.contains(object.as_ptr()));
+        }
+    }
+    drop(grouped);
+    // SAFETY: the last outstanding guest handles were discarded above.
+    unsafe { heap.clear() };
+    let census = heap.census();
+    assert!(census.complete);
+    assert_eq!(census.live_bytes, 0);
+    assert_eq!(census.live_objects, 0);
+    assert_eq!(heap.objects.issue_slots, 0);
+    assert_eq!(heap.objects.issued().count(), 0);
+}
+
+#[test]
+fn sparse_medium_owners_have_a_page_budget_and_reuse_vacancies() {
+    use super::{MEDIUM_CLASSES, MEDIUM_PAGE_LIMIT, OBJECT_HEADER_SIZE};
+    use verum_common::List;
+
+    let mut heap = Heap::new();
+    let limit = usize::from(MEDIUM_PAGE_LIMIT);
+    let mut survivors = List::new();
+    for (index, size) in [128, 256, 512].into_iter().enumerate() {
+        let capacity = PAGE_BYTES / (OBJECT_HEADER_SIZE + size);
+        for _ in 0..capacity {
+            let warm = heap.alloc(TypeId::U8, size).unwrap();
+            // SAFETY: warm has no other owner.
+            unsafe { heap.free(warm) };
+        }
+        let mut page_owners = List::new();
+        for _ in 0..capacity * limit {
+            page_owners.push(heap.alloc(TypeId::U8, size).unwrap());
+        }
+        assert_eq!(heap.objects.medium_pages[index], MEDIUM_PAGE_LIMIT);
+        let overflow = heap.alloc(TypeId::U8, size).unwrap();
+        assert_eq!(heap.objects.standalone.len(), 1);
+        assert!(heap.covers_byte_view(overflow.data_ptr(), size));
+        assert!(!heap.covers_byte_view(overflow.data_ptr(), size + 1));
+        let last = page_owners.pop().unwrap();
+        let addr = last.as_ptr();
+        // SAFETY: last was removed from the list. Keep only its address.
+        unsafe { heap.free(last) };
+        let reused = heap.alloc(TypeId::U8, size).unwrap();
+        assert_eq!(reused.as_ptr(), addr);
+        assert!(heap.contains(overflow.as_ptr()));
+        page_owners.push(reused);
+        // SAFETY: overflow has independent storage and no aliases.
+        unsafe { heap.free(overflow) };
+        for (i, object) in page_owners.into_iter().enumerate() {
+            if i % capacity == 0 {
+                survivors.push(object);
+            } else {
+                // SAFETY: the object was moved out of its sole owner.
+                unsafe { heap.free(object) };
+            }
+        }
+    }
+    assert_eq!(heap.objects.pages.len(), MEDIUM_CLASSES * limit);
+    assert_eq!(heap.object_count(), survivors.len());
+    for object in survivors {
+        assert!(heap.contains(object.as_ptr()));
+        // SAFETY: survivors exclusively owns the retained handles.
+        unsafe { heap.free(object) };
+    }
+    assert_eq!(heap.objects.medium_pages, [1; MEDIUM_CLASSES]);
+    assert_eq!(heap.object_count(), 0);
+    assert!(heap.objects.standalone.is_empty());
 }
