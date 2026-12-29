@@ -18,6 +18,9 @@
 //! attribution. Each invocation then includes the live groups following
 //! construction and execution. Compare counts and byte deltas only for
 //! complete snapshots. The diagnostic ledger affects timing and RSS.
+//! `cbgr_user_census` reports raw bridge payloads separately from the
+//! managed heap. Compare only complete snapshots and check rejected
+//! release attempts separately. Neither header nor alignment bytes count.
 //! Use the ordinary build for performance comparisons.
 //!
 //! For physical CPU sampling add the Cargo feature `dispatch_samples` and
@@ -438,6 +441,8 @@ fn measure() -> Result<()> {
     let ctor_tables = verum_vbc::value::ValueTableUsage::current_thread();
     #[cfg(feature = "heap_census")]
     let ctor_census = vm.state.heap.census();
+    #[cfg(feature = "heap_census")]
+    let ctor_cbgr = vm.state.cbgr_user_census();
     if let Some((file, image)) = profile {
         let summary = profile::record(&mut vm.state, &image, name, &payload, &ctor_heap, file)?;
         eprintln!("{summary}");
@@ -527,6 +532,10 @@ fn measure() -> Result<()> {
             summary["heap_census"] = serde_json::json!({
                 "after_ctors": &ctor_census,
                 "after_entry": vm.state.heap.census(),
+            });
+            summary["cbgr_user_census"] = serde_json::json!({
+                "after_ctors": &ctor_cbgr,
+                "after_entry": vm.state.cbgr_user_census(),
             });
             summary
         };

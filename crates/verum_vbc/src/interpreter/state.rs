@@ -20,6 +20,8 @@
 //! between interpreter (Tier 0) and JIT/AOT (Tier 1-3) execution.
 
 mod ambient_roots;
+#[cfg(feature = "heap_census")]
+mod cbgr_user_census;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -941,6 +943,8 @@ pub struct InterpreterState {
     /// an Int-tagged **bridge address** (raw packed bytes) from an Int-tagged
     /// plain integer — the two worlds a single `*const T` fronts (T0108).
     pub cbgr_bridge_extents: std::collections::BTreeMap<usize, usize>,
+    #[cfg(feature = "heap_census")]
+    pub(super) cbgr_user_traffic: cbgr_user_census::Ledger,
 
     /// Flat user-visible TLS slots backing the `tls_slot_get/set/has/clear`
     /// stdlib quartet (FfiExtended 0x59-0x5C).  DELIBERATELY separate from
@@ -3067,6 +3071,8 @@ impl InterpreterState {
             heap_cell_elements: Default::default(),
             source_heap_slots: Default::default(),
             cbgr_bridge_extents: std::collections::BTreeMap::new(),
+            #[cfg(feature = "heap_census")]
+            cbgr_user_traffic: Default::default(),
             user_tls_slots: std::collections::HashMap::new(),
             cbgr_deref_source: None,
             cbgr_mutable_ptrs: HashSet::new(),
@@ -3822,6 +3828,8 @@ impl InterpreterState {
         self.heap_cell_elements.clear();
         self.source_heap_slots.clear();
         self.cbgr_bridge_extents.clear();
+        #[cfg(feature = "heap_census")]
+        self.cbgr_user_traffic.reset();
         self.cbgr_deref_source = None;
         self.cbgr_mutable_ptrs.clear();
         self.stats = ExecutionStats::default();

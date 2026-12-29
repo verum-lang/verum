@@ -2121,6 +2121,9 @@ pub(super) fn make_alloc_err(
 #[cfg(test)]
 #[path = "../../../../tests/unit/allocator_error_contract.rs"]
 mod allocator_error_contract;
+#[cfg(all(test, feature = "heap_census"))]
+#[path = "../../../../tests/unit/cbgr_user_census.rs"]
+mod cbgr_user_census;
 
 /// Allocate `size` bytes prefixed by a 32-byte AllocationHeader, honouring
 /// `align` (power-of-two, ≤ 4096) for the USER pointer.  Returns the user
@@ -2182,6 +2185,8 @@ pub(super) fn cbgr_user_allocate(state: &mut InterpreterState, raw_size: i64, ra
     // so indexing here (and dropping it in `cbgr_user_deallocate`) keeps
     // `cbgr_bridge_extents` in lockstep with `cbgr_allocations`.
     state.cbgr_bridge_extents.insert(user, size);
+    #[cfg(feature = "heap_census")]
+    state.cbgr_user_traffic.issue(user, size);
     user as i64
 }
 
@@ -2309,6 +2314,8 @@ pub(super) fn cbgr_user_header_generation(state: &InterpreterState, user: i64) -
 /// double-free; retirement revokes access before allocator ownership is removed.
 pub(super) fn cbgr_user_deallocate(state: &mut InterpreterState, user: i64) {
     use verum_common::layout as l;
+    #[cfg(feature = "heap_census")]
+    state.cbgr_user_traffic.attempt(user);
     let Some(header_addr) = cbgr_user_invalidate(state, user) else {
         return;
     };
@@ -2331,6 +2338,8 @@ pub(super) fn cbgr_user_deallocate(state: &mut InterpreterState, user: i64) {
             let base = (header_addr - base_offset) as *mut u8;
             if let Ok(layout) = std::alloc::Layout::from_size_align(total, 8) {
                 std::alloc::dealloc(base, layout);
+                #[cfg(feature = "heap_census")]
+                state.cbgr_user_traffic.retire(user as usize);
             }
         }
     }
