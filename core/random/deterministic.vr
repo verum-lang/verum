@@ -387,6 +387,9 @@ public fn bernoulli_vec(key: RandomKey, n: USize, p: Float) -> List<Bool> {
 // Parameter p is success probability
 public fn geometric(key: RandomKey, p: Float) -> UInt64 {
     assert(p > 0.0 && p <= 1.0, "p must be in (0, 1]");
+    if p == 1.0 {
+        return 0_u64;
+    }
 
     // Use inverse CDF: ceil(ln(U) / ln(1-p)) - 1
     let u = uniform_01(key);

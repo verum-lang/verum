@@ -1,0 +1,155 @@
+// =============================================================================
+// core-tests/hash/fast/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.hash.fast.{fnv, murmur3, xxhash}` against
+// canonical FNV, SMHasher MurmurHash3 (32-bit & 128-bit x64), and XXH64 vectors.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.collections.list.List;
+mount core.hash.fast.fnv.{
+    FNV_OFFSET_32, FNV_PRIME_32, FNV_OFFSET_64, FNV_PRIME_64,
+    fnv1_32, fnv1a_32, fnv1_64, fnv1a_64,
+    Fnv1a32, Fnv1a64,
+};
+mount core.hash.fast.murmur3.{murmur3_32, murmur3_128, Murmur3Hash128};
+mount core.hash.fast.xxhash.{XxHash64, xxh64};
+
+// =============================================================================
+// FNV-1 and FNV-1a (32-bit and 64-bit)
+// =============================================================================
+
+@test
+fn test_fnv_known_answer_vectors() {
+    assert_eq(FNV_OFFSET_32, 0x811C9DC5_u32);
+    assert_eq(FNV_PRIME_32,  0x01000193_u32);
+    assert_eq(FNV_OFFSET_64, 0xCBF29CE484222325_u64);
+    assert_eq(FNV_PRIME_64,  0x100000001B3_u64);
+
+    assert_eq(fnv1_32(b""),  0x811C9DC5_u32);
+    assert_eq(fnv1a_32(b""), 0x811C9DC5_u32);
+    assert_eq(fnv1_64(b""),  0xCBF29CE484222325_u64);
+    assert_eq(fnv1a_64(b""), 0xCBF29CE484222325_u64);
+
+    assert_eq(fnv1_32(b"a"),  0x050C5D7E_u32);
+    assert_eq(fnv1a_32(b"a"), 0xE40C292C_u32);
+    assert_eq(fnv1_64(b"a"),  0xAF63BD4C8601B7BE_u64);
+    assert_eq(fnv1a_64(b"a"), 0xAF63DC4C8601EC8C_u64);
+
+    assert_eq(fnv1_32(b"foobar"),  0x31F0B262_u32);
+    assert_eq(fnv1a_32(b"foobar"), 0xBF9CF968_u32);
+    assert_eq(fnv1_64(b"foobar"),  0x340D8765A4DDA9C2_u64);
+    assert_eq(fnv1a_64(b"foobar"), 0x85944171F73967E8_u64);
+}
+
+@test
+fn test_fnv_streaming_and_protocols() {
+    let mut h32 = Fnv1a32.default();
+    assert_eq(h32, Fnv1a32.new());
+    h32.update(b"verum-");
+    let mut h32_clone = h32.clone();
+    assert_eq(h32, h32_clone);
+    h32.update(b"hash");
+    h32_clone.update(b"hash");
+    assert_eq(h32.finalize(), 0x0E174B4F_u32);
+    assert_eq(h32_clone.finalize(), fnv1a_32(b"verum-hash"));
+
+    let mut h64 = Fnv1a64.default();
+    assert_eq(h64, Fnv1a64.new());
+    h64.update(b"verum-");
+    let mut h64_clone = h64.clone();
+    h64.update(b"hash");
+    h64_clone.update(b"hash");
+    assert_eq(h64.finalize(), 0x23872E53DA2D6B2F_u64);
+    assert_eq(h64_clone.finalize(), fnv1a_64(b"verum-hash"));
+}
+
+// =============================================================================
+// MurmurHash3 (32-bit and 128-bit x64)
+// =============================================================================
+
+@test
+fn test_murmur3_32_known_answer_vectors() {
+    assert_eq(murmur3_32(b"", 0_u32), 0x00000000_u32);
+    assert_eq(murmur3_32(b"", 0x9747B28C_u32), 0xEBB6C228_u32);
+    assert_eq(murmur3_32(b"hello", 0_u32), 0x248BFA47_u32);
+    assert_eq(murmur3_32(b"The quick brown fox jumps over the lazy dog", 0_u32), 0x2E4FF723_u32);
+    assert_eq(murmur3_32(b"The quick brown fox jumps over the lazy dog", 0x9747B28C_u32), 0x2FA826CD_u32);
+}
+
+@test
+fn test_murmur3_128_known_answer_vectors_and_protocols() {
+    let empty0 = murmur3_128(b"", 0_u64);
+    assert_eq(empty0, Murmur3Hash128 { high: 0_u64, low: 0_u64 });
+
+    let empty_seeded = murmur3_128(b"", 0x9747B28C_u64);
+    assert_eq(empty_seeded.high(), 0x93B0608FE302957A_u64);
+    assert_eq(empty_seeded.low(),  0x392B208A1DAABBB3_u64);
+
+    let hello = murmur3_128(b"hello", 0_u64);
+    assert_eq(hello.high(), 0x5B1E906A48AE1D19_u64);
+    assert_eq(hello.low(),  0xCBD8A7B341BD9B02_u64);
+
+    let fox = murmur3_128(b"The quick brown fox jumps over the lazy dog", 0_u64);
+    let fox_expected = Murmur3Hash128 {
+        high: 0x7A433CA9C49A9347_u64,
+        low:  0xE34BBC7BBC071B6C_u64,
+    };
+    assert_eq(fox, fox_expected);
+    assert_eq(fox.clone(), fox_expected);
+    assert(fox != hello);
+
+    let fox_seeded = murmur3_128(b"The quick brown fox jumps over the lazy dog", 0x9747B28C_u64);
+    assert_eq(fox_seeded.high(), 0xF94573727EC016E5_u64);
+    assert_eq(fox_seeded.low(),  0x738A7F3BD2633121_u64);
+}
+
+// =============================================================================
+// XXH64 (short, 4-lane >= 32 bytes, seeded, streaming)
+// =============================================================================
+
+@test
+fn test_xxh64_known_answer_vectors() {
+    assert_eq(xxh64(b"", 0_u64), 0xEF46DB3751D8E999_u64);
+    assert_eq(xxh64(b"", 0x9E3779B185EBCA87_u64), 0x6EC6D05F61C7E7A7_u64);
+    assert_eq(xxh64(b"hello world", 0_u64), 0x45AB6734B21E6968_u64);
+
+    // 32-byte boundary (enters 4-lane accumulator)
+    let mut b32: List<Byte> = List.with_capacity(32);
+    let mut i: Int = 0;
+    while i < 32 { b32.push(i as Byte); i = i + 1; }
+    assert_eq(xxh64(b32.as_slice(), 0_u64), 0xCBF59C5116FF32B4_u64);
+
+    // 101-byte payload (3 full 32-byte stripes + 5-byte tail)
+    let mut b101: List<Byte> = List.with_capacity(101);
+    let mut j: Int = 0;
+    while j < 101 { b101.push((j % 251) as Byte); j = j + 1; }
+    assert_eq(xxh64(b101.as_slice(), 0_u64), 0xE99038495F85381E_u64);
+    assert_eq(xxh64(b101.as_slice(), 42_u64), 0x5199593EB8B7A194_u64);
+}
+
+@test
+fn test_xxh64_streaming_split_invariance_and_clone() {
+    let mut b101: List<Byte> = List.with_capacity(101);
+    let mut j: Int = 0;
+    while j < 101 { b101.push((j % 251) as Byte); j = j + 1; }
+    let full = b101.as_slice();
+
+    // Irregular chunk sizes crossing the 32-byte stripe boundaries
+    let mut h = XxHash64.default();
+    h.update(&full[0..7]);
+    h.update(&full[7..33]);
+    let mut fork = h.clone();
+    h.update(&full[33..70]);
+    h.update(&full[70..101]);
+    assert_eq(h.finalize(), 0xE99038495F85381E_u64);
+
+    fork.update(&full[33..101]);
+    assert_eq(fork.finalize(), 0xE99038495F85381E_u64);
+
+    // Short (<32 bytes) streaming
+    let mut s = XxHash64.new(0_u64);
+    s.update(b"hello ");
+    s.update(b"world");
+    assert_eq(s.finalize(), 0x45AB6734B21E6968_u64);
+}

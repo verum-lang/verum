@@ -1,0 +1,943 @@
+// =============================================================================
+// search/memory.vr — thread-safe in-memory SearchIndex adapter
+// =============================================================================
+// Layer: 5 (Search)
+// Dependencies: core, base, collections, encoding/json, sync/mutex, search/types
+// =============================================================================
+//
+// **Purpose.** Zero-network, thread-safe in-memory implementation of
+// `core.search.types.SearchIndex`. Evaluates full-text multi-term queries
+// (with stop words and synonyms), the full typed `SearchFilter` algebra
+// (`Eq`, `Gt`, `Gte`, `Lt`, `Lte`, `In`, `And`, `Or`, `Not`), multi-key
+// `SortSpec` ordering, `distinct_attribute` deduplication, faceted
+// distributions, field projections, term highlighting, and pagination.
+//
+// Suitable for single-process full-text search, local development, and
+// deterministic offline testing of code generic over `S: SearchIndex`.
+// =============================================================================
+
+@arch_module(
+    foundation:    Foundation.ZfcTwoInacc,
+    stratum:       MsfsStratum.LCls,
+    lifecycle:     Lifecycle.Definition,
+    declarations: ShapeDeclarations {
+        purpose: Maybe.Some(Purpose {
+            role: "thread-safe in-memory full-text and faceted adapter implementing core.search.types.SearchIndex".to_text(),
+            k_min: CveThresholdK.FullWitness,
+            v_min: CveThresholdV.NamedCertification,
+            e_min: CveThresholdE.StructurallyReady,
+        }),
+        substrate:      Maybe.Some(CognitiveSubstrate.AnalyticDecompositional),
+        anchoring:      Maybe.Some(FormalAnchoring.CurryHowardLawvere),
+        e_sense:        Maybe.Some(ExecutabilitySense.StructuralReadiness),
+        self_reference: Maybe.None,
+    }
+)
+module core.search.memory;
+
+mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int, Float};
+mount collections.{List, Map};
+mount core.encoding.json.{JsonValue, JsonMap, json_object, json_string};
+mount core.sync.mutex.Mutex;
+mount core.search.types.{
+    SearchIndex, SearchError, SearchQuery, SearchResults, SearchHit,
+    SearchFilter, SortDirection, SortSpec, FacetDistribution,
+    Document, IndexConfig, index_config_default,
+};
+
+// =============================================================================
+// Internal state
+// =============================================================================
+
+type MemorySearchState is {
+    docs: List<Document>,
+    config: IndexConfig,
+};
+
+// =============================================================================
+// MemorySearchIndex
+// =============================================================================
+
+/// Thread-safe in-memory implementation of `SearchIndex`.
+public type MemorySearchIndex is {
+    state: Mutex<MemorySearchState>,
+};
+
+implement MemorySearchIndex {
+    /// Create an empty in-memory search index with default configuration
+    /// (`primary_key = "id"`).
+    public fn new() -> MemorySearchIndex {
+        MemorySearchIndex {
+            state: Mutex.new(MemorySearchState {
+                docs: List.new(),
+                config: index_config_default("id".to_text()),
+            }),
+        }
+    }
+
+    /// Create an empty in-memory search index with an explicit `IndexConfig`.
+    public fn with_config(config: IndexConfig) -> MemorySearchIndex {
+        MemorySearchIndex {
+            state: Mutex.new(MemorySearchState {
+                docs: List.new(),
+                config,
+            }),
+        }
+    }
+
+    /// Number of stored documents.
+    public fn len(&self) -> Int {
+        let guard = self.state.lock_recover();
+        let st: &MemorySearchState = &*guard;
+        st.docs.len()
+    }
+
+    /// Return `true` iff no documents are indexed.
+    public fn is_empty(&self) -> Bool {
+        self.len() == 0
+    }
+
+    /// Remove all indexed documents while preserving configuration.
+    public fn clear(&self) {
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemorySearchState = &mut *guard;
+        st.docs.clear();
+    }
+
+    /// Return a cloned snapshot of the current `IndexConfig`.
+    public fn config(&self) -> IndexConfig {
+        let guard = self.state.lock_recover();
+        let st: &MemorySearchState = &*guard;
+        st.config.clone()
+    }
+}
+
+implement Default for MemorySearchIndex {
+    fn default() -> MemorySearchIndex {
+        MemorySearchIndex.new()
+    }
+}
+
+implement Debug for MemorySearchIndex {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let count = self.len();
+        f.write_str(f"MemorySearchIndex {{ docs: {count} }}".as_str())
+    }
+}
+
+implement Send for MemorySearchIndex {}
+implement Sync for MemorySearchIndex {}
+
+// =============================================================================
+// SearchIndex implementation
+// =============================================================================
+
+type ScoredDoc is {
+    doc_idx: Int,
+    score: Float,
+};
+
+implement SearchIndex for MemorySearchIndex {
+    async fn search(&self, query: &SearchQuery) -> Result<SearchResults, SearchError> {
+        let guard = self.state.lock_recover();
+        let st: &MemorySearchState = &*guard;
+
+        // Parse & expand query terms (honoring stop_words and synonyms).
+        let raw_terms = tokenize_query(&query.q);
+        let terms = filter_stop_words(&raw_terms, &st.config.stop_words);
+
+        // Step 1: filter + score all documents.
+        let mut matched: List<ScoredDoc> = List.new();
+        let mut i: Int = 0;
+        while i < st.docs.len() {
+            let doc = &st.docs[i];
+
+            // Typed filter check.
+            let filter_ok = match &query.filter {
+                Maybe.None => true,
+                Maybe.Some(flt) => eval_filter(flt, doc)?,
+            };
+
+            if filter_ok {
+                let score_opt = score_document(doc, &terms, &st.config);
+                match score_opt {
+                    Maybe.Some(sc) => {
+                        matched.push(ScoredDoc { doc_idx: i, score: sc });
+                    }
+                    Maybe.None => {}
+                }
+            }
+            i = i + 1;
+        }
+
+        // Step 2: sort matches (explicit SortSpec takes priority; otherwise
+        // descending relevance score, breaking ties by document id).
+        sort_matches(&mut matched, &st.docs, &query.sort);
+
+        // Step 3: apply distinct_attribute deduplication (keeping first/best hit).
+        let deduped = match &st.config.distinct_attribute {
+            Maybe.None => matched,
+            Maybe.Some(attr) => apply_distinct(&matched, &st.docs, attr),
+        };
+
+        // Step 4: compute facets across all matching filtered/deduped docs
+        // BEFORE pagination.
+        let facets = compute_facets(&deduped, &st.docs, &query.facets);
+
+        // Step 5: paginate and build SearchHit projections + highlights.
+        let total = deduped.len();
+        let start = if query.offset > total { total } else { query.offset };
+        let end_raw = start + query.limit;
+        let end = if end_raw > total { total } else { end_raw };
+
+        let mut hits: List<SearchHit> = List.with_capacity(end - start);
+        let mut idx: Int = start;
+        while idx < end {
+            let entry = &deduped[idx];
+            let doc = &st.docs[entry.doc_idx];
+            let projected = project_fields(&doc.fields, &query.fields);
+            let formatted = if query.highlight.is_empty() {
+                Maybe.None
+            } else {
+                Maybe.Some(build_highlight(&doc.fields, &query.highlight, &terms, &st.config.synonyms))
+            };
+            hits.push(SearchHit {
+                id: doc.id.clone(),
+                document: projected,
+                score: Maybe.Some(entry.score),
+                formatted,
+            });
+            idx = idx + 1;
+        }
+
+        Result.Ok(SearchResults {
+            hits,
+            estimated_total_hits: total,
+            offset: query.offset,
+            facets,
+            processing_ms: 0,
+        })
+    }
+
+    async fn upsert_documents(&self, docs: &List<Document>) -> Result<(), SearchError> {
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemorySearchState = &mut *guard;
+        let mut i: Int = 0;
+        while i < docs.len() {
+            let incoming = docs[i].clone();
+            let existing = find_doc_index(&st.docs, &incoming.id);
+            match existing {
+                Maybe.Some(pos) => {
+                    st.docs[pos] = incoming;
+                }
+                Maybe.None => {
+                    st.docs.push(incoming);
+                }
+            }
+            i = i + 1;
+        }
+        Result.Ok(())
+    }
+
+    async fn delete_document(&self, id: &Text) -> Result<(), SearchError> {
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemorySearchState = &mut *guard;
+        let found = find_doc_index(&st.docs, id);
+        match found {
+            Maybe.Some(pos) => {
+                let _ = st.docs.remove(pos);
+            }
+            Maybe.None => {}
+        }
+        Result.Ok(())
+    }
+
+    async fn delete_by_filter(&self, filter: &SearchFilter) -> Result<Int, SearchError> {
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemorySearchState = &mut *guard;
+        let mut kept: List<Document> = List.with_capacity(st.docs.len());
+        let mut deleted: Int = 0;
+        let mut i: Int = 0;
+        while i < st.docs.len() {
+            let matches = eval_filter(filter, &st.docs[i])?;
+            if matches {
+                deleted = deleted + 1;
+            } else {
+                kept.push(st.docs[i].clone());
+            }
+            i = i + 1;
+        }
+        st.docs = kept;
+        Result.Ok(deleted)
+    }
+
+    async fn configure(&self, config: &IndexConfig) -> Result<(), SearchError> {
+        let mut guard = self.state.lock_recover();
+        let st: &mut MemorySearchState = &mut *guard;
+        st.config = config.clone();
+        Result.Ok(())
+    }
+
+    async fn health(&self) -> Result<(), SearchError> {
+        Result.Ok(())
+    }
+}
+
+// =============================================================================
+// Helpers — lookup, ASCII folding, tokenization
+// =============================================================================
+
+fn find_doc_index(docs: &List<Document>, id: &Text) -> Maybe<Int> {
+    let mut i: Int = 0;
+    while i < docs.len() {
+        if docs[i].id == *id {
+            return Maybe.Some(i);
+        }
+        i = i + 1;
+    }
+    Maybe.None
+}
+
+fn ascii_lower(s: &Text) -> Text {
+    let bs = s.as_bytes();
+    let mut out: List<Byte> = List.with_capacity(bs.len());
+    let mut i: Int = 0;
+    while i < bs.len() {
+        let b = bs[i];
+        if b >= 0x41_u8 && b <= 0x5A_u8 {
+            out.push(b + 32_u8);
+        } else {
+            out.push(b);
+        }
+        i = i + 1;
+    }
+    // SAFETY: Lowercasing ASCII uppercase bytes [A-Z] preserves UTF-8 validity.
+    unsafe { Text.from_utf8_unchecked(out.as_slice()) }
+}
+
+fn is_ascii_sep(b: Byte) -> Bool {
+    b == 0x20_u8 || b == 0x09_u8 || b == 0x0A_u8 || b == 0x0D_u8
+        || b == 0x2C_u8 || b == 0x3B_u8 || b == 0x3A_u8
+}
+
+fn tokenize_query(q: &Text) -> List<Text> {
+    let lower = ascii_lower(q);
+    let bs = lower.as_bytes();
+    let mut terms: List<Text> = List.new();
+    let mut cur: List<Byte> = List.new();
+    let mut i: Int = 0;
+    while i < bs.len() {
+        let b = bs[i];
+        if is_ascii_sep(b) {
+            if !cur.is_empty() {
+                // SAFETY: `lower` is valid UTF-8 and splits happen only on single-byte ASCII separators.
+                let tok = unsafe { Text.from_utf8_unchecked(cur.as_slice()) };
+                terms.push(tok);
+                cur = List.new();
+            }
+        } else {
+            cur.push(b);
+        }
+        i = i + 1;
+    }
+    if !cur.is_empty() {
+        // SAFETY: `lower` is valid UTF-8 and splits happen only on single-byte ASCII separators.
+        let tok = unsafe { Text.from_utf8_unchecked(cur.as_slice()) };
+        terms.push(tok);
+    }
+    terms
+}
+
+fn list_contains_text_ci(list: &List<Text>, target_lower: &Text) -> Bool {
+    let mut i: Int = 0;
+    while i < list.len() {
+        if ascii_lower(&list[i]) == *target_lower {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn filter_stop_words(terms: &List<Text>, stop_words: &List<Text>) -> List<Text> {
+    if stop_words.is_empty() {
+        return terms.clone();
+    }
+    let mut kept: List<Text> = List.new();
+    let mut i: Int = 0;
+    while i < terms.len() {
+        if !list_contains_text_ci(stop_words, &terms[i]) {
+            kept.push(terms[i].clone());
+        }
+        i = i + 1;
+    }
+    kept
+}
+
+fn expand_synonyms(term_lower: &Text, synonyms: &List<(Text, List<Text>)>) -> List<Text> {
+    let mut alts: List<Text> = List.new();
+    alts.push(term_lower.clone());
+    let mut i: Int = 0;
+    while i < synonyms.len() {
+        let pair = &synonyms[i];
+        let canon = ascii_lower(&pair.0);
+        if canon == *term_lower {
+            let mut j: Int = 0;
+            while j < pair.1.len() {
+                alts.push(ascii_lower(&pair.1[j]));
+                j = j + 1;
+            }
+        } else if list_contains_text_ci(&pair.1, term_lower) {
+            alts.push(canon);
+        }
+        i = i + 1;
+    }
+    alts
+}
+
+fn bytes_contains(hay: &[Byte], needle: &[Byte]) -> Bool {
+    if needle.len() == 0 { return true; }
+    if needle.len() > hay.len() { return false; }
+    let limit = hay.len() - needle.len();
+    let mut i: Int = 0;
+    while i <= limit {
+        let mut j: Int = 0;
+        let mut ok = true;
+        while j < needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if ok { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+// =============================================================================
+// Document field lookup & scoring
+// =============================================================================
+
+fn get_doc_field(doc: &Document, field: &Text) -> Maybe<JsonValue> {
+    if *field == "id" {
+        match &doc.fields {
+            JsonValue.JsonObject(map) => {
+                match map.get(field) {
+                    Maybe.Some(v) => return Maybe.Some(v.clone()),
+                    Maybe.None => return Maybe.Some(JsonValue.JsonString(doc.id.clone())),
+                }
+            }
+            _ => return Maybe.Some(JsonValue.JsonString(doc.id.clone())),
+        }
+    }
+    match &doc.fields {
+        JsonValue.JsonObject(map) => {
+            match map.get(field) {
+                Maybe.Some(v) => Maybe.Some(v.clone()),
+                Maybe.None => Maybe.None,
+            }
+        }
+        _ => Maybe.None,
+    }
+}
+
+fn collect_searchable_texts(doc: &Document, config: &IndexConfig) -> List<Text> {
+    let mut out: List<Text> = List.new();
+    match &doc.fields {
+        JsonValue.JsonObject(map) => {
+            if config.searchable_attributes.is_empty() {
+                for (_, val) in map.iter() {
+                    extract_json_strings(val, &mut out);
+                }
+            } else {
+                let mut i: Int = 0;
+                while i < config.searchable_attributes.len() {
+                    let attr = &config.searchable_attributes[i];
+                    if let Maybe.Some(val) = get_doc_field(doc, attr) {
+                        extract_json_strings(&val, &mut out);
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+        other => {
+            extract_json_strings(other, &mut out);
+        }
+    }
+    out
+}
+
+fn extract_json_strings(val: &JsonValue, out: &mut List<Text>) {
+    match val {
+        JsonValue.JsonString(s) => out.push(ascii_lower(s)),
+        JsonValue.JsonArray(items) => {
+            let mut i: Int = 0;
+            while i < items.len() {
+                extract_json_strings(&items[i], out);
+                i = i + 1;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn score_document(doc: &Document, terms: &List<Text>, config: &IndexConfig) -> Maybe<Float> {
+    if terms.is_empty() {
+        return Maybe.Some(1.0);
+    }
+    let haystacks = collect_searchable_texts(doc, config);
+    if haystacks.is_empty() {
+        return Maybe.None;
+    }
+
+    let mut matched_terms: Int = 0;
+    let mut exact_bonus: Float = 0.0;
+    let mut t: Int = 0;
+    while t < terms.len() {
+        let alts = expand_synonyms(&terms[t], &config.synonyms);
+        let mut term_found = false;
+        let mut h: Int = 0;
+        while h < haystacks.len() {
+            let hay_bs = haystacks[h].as_bytes();
+            let mut a: Int = 0;
+            while a < alts.len() {
+                if bytes_contains(hay_bs, alts[a].as_bytes()) {
+                    term_found = true;
+                    if haystacks[h] == alts[a] {
+                        exact_bonus = exact_bonus + 0.1;
+                    }
+                    break;
+                }
+                a = a + 1;
+            }
+            if term_found { break; }
+            h = h + 1;
+        }
+        if term_found {
+            matched_terms = matched_terms + 1;
+        }
+        t = t + 1;
+    }
+
+    // All query terms must match (conjunctive full-text semantics).
+    if matched_terms < terms.len() {
+        return Maybe.None;
+    }
+    let base: Float = 0.8 + exact_bonus;
+    let clamped: Float = if base > 1.0 { 1.0 } else { base };
+    Maybe.Some(clamped)
+}
+
+// =============================================================================
+// Typed filter evaluation
+// =============================================================================
+
+fn json_as_number(v: &JsonValue) -> Maybe<Float> {
+    match v {
+        JsonValue.JsonInt(n) => Maybe.Some(*n as Float),
+        JsonValue.JsonFloat(f) => Maybe.Some(*f),
+        _ => Maybe.None,
+    }
+}
+
+fn compare_json_values(a: &JsonValue, b: &JsonValue) -> Maybe<Int> {
+    match (json_as_number(a), json_as_number(b)) {
+        (Maybe.Some(x), Maybe.Some(y)) => {
+            if x < y { return Maybe.Some(-1); }
+            if x > y { return Maybe.Some(1); }
+            return Maybe.Some(0);
+        }
+        _ => {}
+    }
+    match (a, b) {
+        (JsonValue.JsonString(sa), JsonValue.JsonString(sb)) => {
+            if *sa < *sb { Maybe.Some(-1) }
+            else if *sa > *sb { Maybe.Some(1) }
+            else { Maybe.Some(0) }
+        }
+        (JsonValue.JsonBool(ba), JsonValue.JsonBool(bb)) => {
+            if *ba == *bb { Maybe.Some(0) }
+            else if !(*ba) && *bb { Maybe.Some(-1) }
+            else { Maybe.Some(1) }
+        }
+        _ => Maybe.None,
+    }
+}
+
+fn eval_filter(filter: &SearchFilter, doc: &Document) -> Result<Bool, SearchError> {
+    match filter {
+        SearchFilter.Eq { field, value } => {
+            match get_doc_field(doc, field) {
+                Maybe.Some(actual) => {
+                    if actual == *value {
+                        Result.Ok(true)
+                    } else {
+                        // Also match if field is a JSON array containing `value`.
+                        match &actual {
+                            JsonValue.JsonArray(items) => {
+                                let mut i: Int = 0;
+                                while i < items.len() {
+                                    if items[i] == *value { return Result.Ok(true); }
+                                    i = i + 1;
+                                }
+                                Result.Ok(false)
+                            }
+                            _ => Result.Ok(false),
+                        }
+                    }
+                }
+                Maybe.None => Result.Ok(false),
+            }
+        }
+        SearchFilter.Gt { field, value } => {
+            match get_doc_field(doc, field) {
+                Maybe.Some(actual) => match compare_json_values(&actual, value) {
+                    Maybe.Some(ord) => Result.Ok(ord > 0),
+                    Maybe.None => Result.Ok(false),
+                },
+                Maybe.None => Result.Ok(false),
+            }
+        }
+        SearchFilter.Gte { field, value } => {
+            match get_doc_field(doc, field) {
+                Maybe.Some(actual) => match compare_json_values(&actual, value) {
+                    Maybe.Some(ord) => Result.Ok(ord >= 0),
+                    Maybe.None => Result.Ok(false),
+                },
+                Maybe.None => Result.Ok(false),
+            }
+        }
+        SearchFilter.Lt { field, value } => {
+            match get_doc_field(doc, field) {
+                Maybe.Some(actual) => match compare_json_values(&actual, value) {
+                    Maybe.Some(ord) => Result.Ok(ord < 0),
+                    Maybe.None => Result.Ok(false),
+                },
+                Maybe.None => Result.Ok(false),
+            }
+        }
+        SearchFilter.Lte { field, value } => {
+            match get_doc_field(doc, field) {
+                Maybe.Some(actual) => match compare_json_values(&actual, value) {
+                    Maybe.Some(ord) => Result.Ok(ord <= 0),
+                    Maybe.None => Result.Ok(false),
+                },
+                Maybe.None => Result.Ok(false),
+            }
+        }
+        SearchFilter.In { field, values } => {
+            match get_doc_field(doc, field) {
+                Maybe.Some(actual) => {
+                    let mut i: Int = 0;
+                    while i < values.len() {
+                        if actual == values[i] {
+                            return Result.Ok(true);
+                        }
+                        i = i + 1;
+                    }
+                    Result.Ok(false)
+                }
+                Maybe.None => Result.Ok(false),
+            }
+        }
+        SearchFilter.And(parts) => {
+            let mut i: Int = 0;
+            while i < parts.len() {
+                if !eval_filter(&parts[i], doc)? {
+                    return Result.Ok(false);
+                }
+                i = i + 1;
+            }
+            Result.Ok(true)
+        }
+        SearchFilter.Or(parts) => {
+            if parts.is_empty() { return Result.Ok(false); }
+            let mut i: Int = 0;
+            while i < parts.len() {
+                if eval_filter(&parts[i], doc)? {
+                    return Result.Ok(true);
+                }
+                i = i + 1;
+            }
+            Result.Ok(false)
+        }
+        SearchFilter.Not(inner) => {
+            let sub = eval_filter(inner.deref(), doc)?;
+            Result.Ok(!sub)
+        }
+        SearchFilter.RawFilter(raw) => {
+            Result.Err(SearchError.InvalidQuery(
+                f"MemorySearchIndex does not support RawFilter({raw}); use typed SearchFilter variants"
+            ))
+        }
+    }
+}
+
+// =============================================================================
+// Sorting, distinct, facets, projection, highlighting
+// =============================================================================
+
+fn compare_hits(a: &ScoredDoc, b: &ScoredDoc, docs: &List<Document>, sort: &List<SortSpec>) -> Int {
+    let da = &docs[a.doc_idx];
+    let db = &docs[b.doc_idx];
+
+    let mut i: Int = 0;
+    while i < sort.len() {
+        let spec = &sort[i];
+        let va = get_doc_field(da, &spec.field);
+        let vb = get_doc_field(db, &spec.field);
+        let cmp = match (va, vb) {
+            (Maybe.Some(x), Maybe.Some(y)) => {
+                let raw = match compare_json_values(&x, &y) {
+                    Maybe.Some(c) => c,
+                    Maybe.None => 0,
+                };
+                match spec.direction {
+                    SortDirection.Asc => raw,
+                    SortDirection.Desc => -raw,
+                }
+            }
+            // Missing values always sort after present values regardless of direction.
+            (Maybe.Some(_), Maybe.None) => -1,
+            (Maybe.None, Maybe.Some(_)) => 1,
+            (Maybe.None, Maybe.None) => 0,
+        };
+        if cmp != 0 { return cmp; }
+        i = i + 1;
+    }
+
+    // Tie-breaker 1: descending relevance score.
+    if a.score > b.score { return -1; }
+    if a.score < b.score { return 1; }
+    // Tie-breaker 2: ascending document ID for deterministic ordering.
+    if da.id < db.id { return -1; }
+    if da.id > db.id { return 1; }
+    0
+}
+
+fn sort_matches(items: &mut List<ScoredDoc>, docs: &List<Document>, sort: &List<SortSpec>) {
+    // Stable insertion sort — simple, bounded stack, optimal for small/moderate
+    // in-memory corpora and preserves stability on equal keys.
+    let mut i: Int = 1;
+    while i < items.len() {
+        let key = ScoredDoc { doc_idx: items[i].doc_idx, score: items[i].score };
+        let mut j: Int = i;
+        while j > 0 && compare_hits(&key, &items[j - 1], docs, sort) < 0 {
+            items[j] = ScoredDoc { doc_idx: items[j - 1].doc_idx, score: items[j - 1].score };
+            j = j - 1;
+        }
+        items[j] = key;
+        i = i + 1;
+    }
+}
+
+fn json_facet_label(v: &JsonValue) -> Maybe<Text> {
+    match v {
+        JsonValue.JsonString(s) => Maybe.Some(s.clone()),
+        JsonValue.JsonInt(n) => Maybe.Some(f"{n}"),
+        JsonValue.JsonFloat(fl) => Maybe.Some(f"{fl}"),
+        JsonValue.JsonBool(b) => Maybe.Some(if *b { "true".to_text() } else { "false".to_text() }),
+        _ => Maybe.None,
+    }
+}
+
+fn apply_distinct(items: &List<ScoredDoc>, docs: &List<Document>, attr: &Text) -> List<ScoredDoc> {
+    let mut seen: List<Text> = List.new();
+    let mut out: List<ScoredDoc> = List.with_capacity(items.len());
+    let mut i: Int = 0;
+    while i < items.len() {
+        let doc = &docs[items[i].doc_idx];
+        match get_doc_field(doc, attr) {
+            Maybe.Some(val) => {
+                match json_facet_label(&val) {
+                    Maybe.Some(key) => {
+                        let mut dup = false;
+                        let mut s: Int = 0;
+                        while s < seen.len() {
+                            if seen[s] == key { dup = true; break; }
+                            s = s + 1;
+                        }
+                        if !dup {
+                            seen.push(key);
+                            out.push(ScoredDoc { doc_idx: items[i].doc_idx, score: items[i].score });
+                        }
+                    }
+                    Maybe.None => {
+                        out.push(ScoredDoc { doc_idx: items[i].doc_idx, score: items[i].score });
+                    }
+                }
+            }
+            Maybe.None => {
+                out.push(ScoredDoc { doc_idx: items[i].doc_idx, score: items[i].score });
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn bump_facet(counts: &mut List<(Text, Int)>, label: Text) {
+    let mut i: Int = 0;
+    while i < counts.len() {
+        if counts[i].0 == label {
+            let prev = counts[i].1;
+            counts[i] = (label, prev + 1);
+            return;
+        }
+        i = i + 1;
+    }
+    counts.push((label, 1));
+}
+
+fn compute_facets(items: &List<ScoredDoc>, docs: &List<Document>, facet_fields: &List<Text>) -> List<FacetDistribution> {
+    let mut dists: List<FacetDistribution> = List.with_capacity(facet_fields.len());
+    let mut f: Int = 0;
+    while f < facet_fields.len() {
+        let field = &facet_fields[f];
+        let mut counts: List<(Text, Int)> = List.new();
+        let mut i: Int = 0;
+        while i < items.len() {
+            let doc = &docs[items[i].doc_idx];
+            if let Maybe.Some(val) = get_doc_field(doc, field) {
+                match &val {
+                    JsonValue.JsonArray(arr) => {
+                        let mut k: Int = 0;
+                        while k < arr.len() {
+                            if let Maybe.Some(lbl) = json_facet_label(&arr[k]) {
+                                bump_facet(&mut counts, lbl);
+                            }
+                            k = k + 1;
+                        }
+                    }
+                    other => {
+                        if let Maybe.Some(lbl) = json_facet_label(other) {
+                            bump_facet(&mut counts, lbl);
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        // Sort facet labels deterministically by label name.
+        let mut a: Int = 1;
+        while a < counts.len() {
+            let key = (counts[a].0.clone(), counts[a].1);
+            let mut b: Int = a;
+            while b > 0 && key.0 < counts[b - 1].0 {
+                counts[b] = (counts[b - 1].0.clone(), counts[b - 1].1);
+                b = b - 1;
+            }
+            counts[b] = key;
+            a = a + 1;
+        }
+        dists.push(FacetDistribution { field: field.clone(), values: counts });
+        f = f + 1;
+    }
+    dists
+}
+
+fn project_fields(doc_fields: &JsonValue, fields: &List<Text>) -> JsonValue {
+    if fields.is_empty() {
+        return doc_fields.clone();
+    }
+    match doc_fields {
+        JsonValue.JsonObject(map) => {
+            let mut projected: JsonMap = JsonMap.new();
+            let mut i: Int = 0;
+            while i < fields.len() {
+                let k = &fields[i];
+                if let Maybe.Some(v) = map.get(k) {
+                    projected.insert(k.clone(), v.clone());
+                }
+                i = i + 1;
+            }
+            json_object(projected)
+        }
+        other => other.clone(),
+    }
+}
+
+fn highlight_string(text: &Text, terms: &List<Text>, synonyms: &List<(Text, List<Text>)>) -> Text {
+    if terms.is_empty() { return text.clone(); }
+    let orig = text.as_bytes();
+    let lower = ascii_lower(text);
+    let low = lower.as_bytes();
+    let mut needles: List<Text> = List.new();
+    let mut t: Int = 0;
+    while t < terms.len() {
+        let alts = expand_synonyms(&terms[t], synonyms);
+        let mut a: Int = 0;
+        while a < alts.len() {
+            if alts[a].len() > 0 { needles.push(alts[a].clone()); }
+            a = a + 1;
+        }
+        t = t + 1;
+    }
+
+    let mut out: List<Byte> = List.with_capacity(orig.len() + 16);
+    let mut i: Int = 0;
+    while i < orig.len() {
+        let mut match_len: Int = 0;
+        let mut n: Int = 0;
+        while n < needles.len() {
+            let nb = needles[n].as_bytes();
+            if nb.len() > match_len && i + nb.len() <= low.len() {
+                let mut ok = true;
+                let mut k: Int = 0;
+                while k < nb.len() {
+                    if low[i + k] != nb[k] { ok = false; break; }
+                    k = k + 1;
+                }
+                if ok { match_len = nb.len(); }
+            }
+            n = n + 1;
+        }
+        if match_len > 0 {
+            out.push(0x3C_u8); out.push(0x65_u8); out.push(0x6D_u8); out.push(0x3E_u8); // <em>
+            let mut k: Int = 0;
+            while k < match_len {
+                out.push(orig[i + k]);
+                k = k + 1;
+            }
+            out.push(0x3C_u8); out.push(0x2F_u8); out.push(0x65_u8); out.push(0x6D_u8); out.push(0x3E_u8); // </em>
+            i = i + match_len;
+        } else {
+            out.push(orig[i]);
+            i = i + 1;
+        }
+    }
+    // SAFETY: Wrapping matched UTF-8 byte spans with ASCII `<em>`/`</em>` preserves UTF-8 validity.
+    unsafe { Text.from_utf8_unchecked(out.as_slice()) }
+}
+
+fn build_highlight(
+    doc_fields: &JsonValue,
+    highlight_fields: &List<Text>,
+    terms: &List<Text>,
+    synonyms: &List<(Text, List<Text>)>,
+) -> JsonValue {
+    let mut obj: JsonMap = JsonMap.new();
+    match doc_fields {
+        JsonValue.JsonObject(map) => {
+            let mut i: Int = 0;
+            while i < highlight_fields.len() {
+                let k = &highlight_fields[i];
+                if let Maybe.Some(v) = map.get(k) {
+                    match v {
+                        JsonValue.JsonString(s) => {
+                            obj.insert(k.clone(), json_string(highlight_string(s, terms, synonyms)));
+                        }
+                        other => {
+                            obj.insert(k.clone(), other.clone());
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        _ => {}
+    }
+    json_object(obj)
+}

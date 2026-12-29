@@ -1,0 +1,108 @@
+// =============================================================================
+// core-tests/random/secure/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.random.secure` — OS CSPRNG byte filling,
+// fixed-array and slice filling, zero/negative length guards, `secure_u64`,
+// `secure_u32`, and unbiased `secure_range`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.collections.list.List;
+mount core.random.secure.{
+    fill_secure, fill_secure_array, fill_secure_slice,
+    secure_random_bytes, secure_u64, secure_u32, secure_range,
+};
+
+fn is_all_byte(bs: &[Byte], val: Byte) -> Bool {
+    let mut i: Int = 0;
+    while i < bs.len() {
+        if bs[i] != val { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+@test
+fn test_fill_secure_list_and_zero_length() {
+    // Zero-length list is a no-op
+    let mut empty: List<Byte> = List.new();
+    fill_secure(&mut empty);
+    assert_eq(empty.len(), 0);
+
+    // Odd length (19 bytes: 2 full 8-byte words + 3-byte tail) overwrites sentinel
+    let mut buf: List<Byte> = List.from_elem(0xAA_u8, 19);
+    fill_secure(&mut buf);
+    assert_eq(buf.len(), 19);
+    assert(!is_all_byte(buf.as_slice(), 0xAA_u8));
+    assert(!is_all_byte(buf.as_slice(), 0x00_u8));
+
+    // Two independent 32-byte draws must differ (2^-256 collision probability)
+    let mut a: List<Byte> = List.from_elem(0_u8, 32);
+    let mut b: List<Byte> = List.from_elem(0_u8, 32);
+    fill_secure(&mut a);
+    fill_secure(&mut b);
+    assert(a != b);
+}
+
+@test
+fn test_fill_secure_array_and_slice() {
+    let mut arr12: [Byte; 12] = [0x55_u8; 12];
+    fill_secure_array<12>(&mut arr12);
+    assert(!is_all_byte(&arr12[..], 0x55_u8));
+    assert(!is_all_byte(&arr12[..], 0x00_u8));
+
+    let mut arr32: [Byte; 32] = [0_u8; 32];
+    fill_secure_slice(&mut arr32[..]);
+    assert(!is_all_byte(&arr32[..], 0x00_u8));
+
+    // Subslice fill does not corrupt surrounding canary bytes
+    let mut guarded: [Byte; 16] = [0xCC_u8; 16];
+    fill_secure_slice(&mut guarded[2..14]);
+    assert_eq(guarded[0], 0xCC_u8);
+    assert_eq(guarded[1], 0xCC_u8);
+    assert_eq(guarded[14], 0xCC_u8);
+    assert_eq(guarded[15], 0xCC_u8);
+    assert(!is_all_byte(&guarded[2..14], 0xCC_u8));
+}
+
+@test
+fn test_secure_random_bytes_and_guards() {
+    assert_eq(secure_random_bytes(0).len(), 0);
+    assert_eq(secure_random_bytes(-7).len(), 0);
+
+    let s1 = secure_random_bytes(24);
+    let s2 = secure_random_bytes(24);
+    assert_eq(s1.len(), 24);
+    assert_eq(s2.len(), 24);
+    assert(s1 != s2);
+}
+
+@test
+fn test_secure_u64_u32_and_unbiased_range() {
+    // Three draws cannot all be identical
+    let r1 = secure_u64();
+    let r2 = secure_u64();
+    let r3 = secure_u64();
+    assert(r1 != r2 || r2 != r3);
+
+    let u1 = secure_u32();
+    let u2 = secure_u32();
+    let u3 = secure_u32();
+    let u4 = secure_u32();
+    assert(u1 != u2 || u2 != u3 || u3 != u4);
+
+    // Edge bounds: 0 and 1 always yield 0
+    assert_eq(secure_range(0_u64), 0_u64);
+    assert_eq(secure_range(1_u64), 0_u64);
+
+    // Non-power-of-two bound exercises rejection-sampling threshold
+    let mut i: Int = 0;
+    let mut saw_nonzero = false;
+    while i < 64 {
+        let v = secure_range(13_u64);
+        assert(v < 13_u64);
+        if v > 0_u64 { saw_nonzero = true; }
+        i = i + 1;
+    }
+    assert(saw_nonzero);
+}

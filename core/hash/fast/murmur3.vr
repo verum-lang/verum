@@ -122,6 +122,26 @@ implement Murmur3Hash128 {
     public fn low(&self) -> UInt64 { self.low }
 }
 
+implement Clone for Murmur3Hash128 {
+    fn clone(@noescape &self) -> Murmur3Hash128 {
+        Murmur3Hash128 { high: self.high, low: self.low }
+    }
+}
+
+implement PartialEq for Murmur3Hash128 {
+    fn eq(&self, other: &Murmur3Hash128) -> Bool {
+        self.high == other.high && self.low == other.low
+    }
+}
+
+implement Eq for Murmur3Hash128 {}
+
+implement Debug for Murmur3Hash128 {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(f"Murmur3Hash128 {{ high: {self.high}, low: {self.low} }}".as_str())
+    }
+}
+
 public fn murmur3_128(data: &[Byte], seed: UInt64) -> Murmur3Hash128 {
     let mut h1: UInt64 = seed;
     let mut h2: UInt64 = seed;

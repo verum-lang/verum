@@ -1,0 +1,119 @@
+// =============================================================================
+// core-tests/hash/checksum/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.hash.checksum.{crc32, crc32c}` against
+// IEEE 802.3 / RFC 1952 (CRC-32) and RFC 3720 §B.4 (Castagnoli CRC-32C).
+// =============================================================================
+
+mount core.prelude.*;
+mount core.collections.list.List;
+mount core.hash.checksum.crc32.{Crc32, POLY, crc32, crc32_continue};
+mount core.hash.checksum.crc32c.{Crc32c, CRC32C_POLYNOMIAL, crc32c, crc32c_continue};
+
+// =============================================================================
+// IEEE 802.3 CRC-32
+// =============================================================================
+
+@test
+fn test_crc32_known_answer_vectors() {
+    assert_eq(POLY, 0xEDB88320_u32);
+    assert_eq(crc32(b""), 0x00000000_u32);
+    assert_eq(crc32(b"123456789"), 0xCBF43926_u32);
+    assert_eq(crc32(b"hello world"), 0x0D4A1185_u32);
+    assert_eq(crc32(b"The quick brown fox jumps over the lazy dog"), 0x414FA339_u32);
+}
+
+@test
+fn test_crc32_streaming_peek_and_continue() {
+    let mut h = Crc32.new();
+    h.update(b"1234");
+    let mid = h.peek();
+    assert_eq(mid, crc32(b"1234"));
+
+    // peek is non-destructive; continuing yields the full check value
+    h.update(b"567");
+    h.update(b"89");
+    let streamed = h.finalize();
+    assert_eq(streamed, 0xCBF43926_u32);
+
+    // crc32_continue resumes from a finalized digest
+    let resumed = crc32_continue(mid, b"56789");
+    assert_eq(resumed, streamed);
+
+    // from_state matches raw pre-XOR state
+    let mut h2 = Crc32.from_state(mid ^ 0xFFFFFFFF_u32);
+    h2.update(b"56789");
+    assert_eq(h2.finalize(), streamed);
+}
+
+@test
+fn test_crc32_protocols_default_clone_eq() {
+    let a = Crc32.default();
+    let mut b = Crc32.new();
+    assert_eq(a, b);
+    b.update(b"abc");
+    assert(a != b);
+    let c = b.clone();
+    assert_eq(b, c);
+    assert_eq(c.finalize(), crc32(b"abc"));
+}
+
+// =============================================================================
+// Castagnoli CRC-32C (RFC 3720 §B.4)
+// =============================================================================
+
+@test
+fn test_crc32c_rfc3720_known_answer_vectors() {
+    assert_eq(CRC32C_POLYNOMIAL, 0x82F63B78_u32);
+    assert_eq(crc32c(b""), 0x00000000_u32);
+    assert_eq(crc32c(b"123456789"), 0xE3069283_u32);
+
+    // RFC 3720 §B.4: 32 bytes of zeros
+    let zeros: [Byte; 32] = [0_u8; 32];
+    assert_eq(crc32c(&zeros[..]), 0x8A9136AA_u32);
+
+    // RFC 3720 §B.4: 32 bytes of 0xFF
+    let ones: [Byte; 32] = [0xFF_u8; 32];
+    assert_eq(crc32c(&ones[..]), 0x62A8AB43_u32);
+
+    // RFC 3720 §B.4: 32 bytes of ascending 0x00..=0x1F
+    let mut asc: List<Byte> = List.with_capacity(32);
+    let mut i: Int = 0;
+    while i < 32 {
+        asc.push(i as Byte);
+        i = i + 1;
+    }
+    assert_eq(crc32c(asc.as_slice()), 0x46DD794E_u32);
+
+    // RFC 3720 §B.4: 32 bytes of descending 0x1F..=0x00
+    let mut desc: List<Byte> = List.with_capacity(32);
+    let mut j: Int = 31;
+    while j >= 0 {
+        desc.push(j as Byte);
+        j = j - 1;
+    }
+    assert_eq(crc32c(desc.as_slice()), 0x113FDB5C_u32);
+}
+
+@test
+fn test_crc32c_streaming_peek_continue_and_protocols() {
+    let mut h = Crc32c.default();
+    assert_eq(h, Crc32c.new());
+    h.update(b"12345");
+    let mid = h.peek();
+    assert_eq(mid, crc32c(b"12345"));
+
+    let mut branch = h.clone();
+    assert_eq(h, branch);
+    h.update(b"6789");
+    assert_eq(h.finalize(), 0xE3069283_u32);
+
+    branch.update(b"6789");
+    assert_eq(branch.finalize_into(), 0xE3069283_u32);
+
+    assert_eq(crc32c_continue(mid, b"6789"), 0xE3069283_u32);
+
+    let mut seeded = Crc32c.from_state(mid ^ 0xFFFFFFFF_u32);
+    seeded.update(b"6789");
+    assert_eq(seeded.finalize(), 0xE3069283_u32);
+}

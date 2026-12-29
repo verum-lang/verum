@@ -106,6 +106,14 @@ public type SortSpec is {
     public direction: SortDirection,
 };
 
+implement PartialEq for SortSpec {
+    fn eq(&self, other: &SortSpec) -> Bool {
+        self.field == other.field && self.direction == other.direction
+    }
+}
+
+implement Eq for SortSpec {}
+
 /// A search query. `q` is the free-text query (empty = match all);
 /// `filter` constrains the result set; `sort` orders it; `facets`
 /// requests faceted aggregations.
@@ -270,6 +278,21 @@ implement PartialEq for SearchError {
 }
 
 implement Eq for SearchError {}
+
+implement Clone for SearchError {
+    fn clone(@noescape &self) -> SearchError {
+        match self {
+            SearchError.Network(s)        => SearchError.Network(s.clone()),
+            SearchError.InvalidQuery(s)   => SearchError.InvalidQuery(s.clone()),
+            SearchError.IndexNotFound(s)  => SearchError.IndexNotFound(s.clone()),
+            SearchError.DocumentNotFound(s) => SearchError.DocumentNotFound(s.clone()),
+            SearchError.SchemaConflict(s) => SearchError.SchemaConflict(s.clone()),
+            SearchError.TooManyDocuments { count, limit } =>
+                SearchError.TooManyDocuments { count: *count, limit: *limit },
+            SearchError.Backend(s)        => SearchError.Backend(s.clone()),
+        }
+    }
+}
 
 // =============================================================================
 // SearchIndex protocol

@@ -103,9 +103,9 @@ public type UlidError is
 implement Display for UlidError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
-            Overflow => f.write_str("ULID exceeds 128 bits"),
-            InvalidLength(n)    => f.write_str(f"ULID: invalid length {n} (expected 26)".as_str()),
-            InvalidCharacter(b) => f.write_str(f"ULID: invalid character 0x{b:x}".as_str()),
+            UlidError.Overflow            => f.write_str("ULID exceeds 128 bits"),
+            UlidError.InvalidLength(n)    => f.write_str(f"ULID: invalid length {n} (expected 26)".as_str()),
+            UlidError.InvalidCharacter(b) => f.write_str(f"ULID: invalid character 0x{b:x}".as_str()),
         }
     }
 }
@@ -113,9 +113,9 @@ implement Display for UlidError {
 implement Debug for UlidError {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
         match self {
-            Overflow => f.write_str("Overflow"),
-            InvalidLength(n)    => f.write_str(f"InvalidLength({n})".as_str()),
-            InvalidCharacter(b) => f.write_str(f"InvalidCharacter(0x{b:x})".as_str()),
+            UlidError.Overflow            => f.write_str("Overflow"),
+            UlidError.InvalidLength(n)    => f.write_str(f"InvalidLength({n})".as_str()),
+            UlidError.InvalidCharacter(b) => f.write_str(f"InvalidCharacter(0x{b:x})".as_str()),
         }
     }
 }
@@ -123,9 +123,9 @@ implement Debug for UlidError {
 implement PartialEq for UlidError {
     fn eq(&self, other: &UlidError) -> Bool {
         match (self, other) {
-            (Overflow, Overflow) => true,
-            (InvalidLength(a),    InvalidLength(b))    => a == b,
-            (InvalidCharacter(a), InvalidCharacter(b)) => a == b,
+            (UlidError.Overflow, UlidError.Overflow) => true,
+            (UlidError.InvalidLength(a),    UlidError.InvalidLength(b))    => a == b,
+            (UlidError.InvalidCharacter(a), UlidError.InvalidCharacter(b)) => a == b,
             _ => false,
         }
     }
@@ -205,6 +205,47 @@ implement Ulid {
         self.high >> 16_u64
     }
 
+    /// Return the all-zero nil ULID (`00000000000000000000000000`).
+    @inline(always)
+    public fn nil() -> Ulid {
+        Ulid { high: 0_u64, low: 0_u64 }
+    }
+
+    /// Return `true` iff this ULID is the all-zero nil ULID.
+    @inline(always)
+    public fn is_nil(&self) -> Bool {
+        self.high == 0_u64 && self.low == 0_u64
+    }
+
+    /// Construct a ULID from 16 big-endian bytes (6-byte timestamp + 10-byte randomness).
+    public fn from_bytes(buf: &[Byte; 16]) -> Ulid {
+        let mut high: UInt64 = 0_u64;
+        let mut low: UInt64 = 0_u64;
+        let mut i: Int = 0;
+        while i < 8 {
+            high = (high << 8_u64) | (buf[i] as UInt64);
+            i = i + 1;
+        }
+        while i < 16 {
+            low = (low << 8_u64) | (buf[i] as UInt64);
+            i = i + 1;
+        }
+        Ulid { high, low }
+    }
+
+    /// Serialize this ULID to 16 big-endian bytes.
+    public fn to_bytes(&self) -> [Byte; 16] {
+        let mut out: [Byte; 16] = [0_u8; 16];
+        let mut i: Int = 0;
+        while i < 8 {
+            let shift = (i * 8) as UInt64;
+            out[7 - i]  = ((self.high >> shift) & 0xFF_u64) as Byte;
+            out[15 - i] = ((self.low >> shift) & 0xFF_u64) as Byte;
+            i = i + 1;
+        }
+        out
+    }
+
     /// 26-char Crockford Base32 canonical form.
     public fn to_text(&self) -> Text {
         let mut out: List<Byte> = [];
@@ -234,6 +275,44 @@ implement Ulid {
         }
         // SAFETY: Each byte comes from the ASCII Crockford base32 alphabet.
         unsafe { Text.from_utf8_unchecked(out.as_slice()) }
+    }
+}
+
+implement Clone for Ulid {
+    fn clone(@noescape &self) -> Ulid {
+        Ulid { high: self.high, low: self.low }
+    }
+}
+
+implement PartialEq for Ulid {
+    fn eq(&self, other: &Ulid) -> Bool {
+        self.high == other.high && self.low == other.low
+    }
+}
+
+implement Eq for Ulid {}
+
+/// ULIDs order lexicographically across their 128 big-endian bits
+/// (chronologically by 48-bit timestamp, then by 80-bit randomness),
+/// matching their canonical 26-character Crockford Base32 order.
+implement Ord for Ulid {
+    fn cmp(&self, other: &Ulid) -> Ordering {
+        let high = self.high.cmp(&other.high);
+        if high is Equal { self.low.cmp(&other.low) } else { high }
+    }
+}
+
+implement Display for Ulid {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let txt = self.to_text();
+        f.write_str(txt.as_str())
+    }
+}
+
+implement Debug for Ulid {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let txt = self.to_text();
+        f.write_str(f"Ulid({txt})".as_str())
     }
 }
 

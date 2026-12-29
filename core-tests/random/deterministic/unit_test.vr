@@ -1,0 +1,182 @@
+// =============================================================================
+// core-tests/random/deterministic/unit_test.vr
+// =============================================================================
+// Functional conformance tests for `core.random.deterministic` — splittable
+// `RandomKey`, `XorShift128`, multi-stream `PCG`, stateful `Rng`, all 17
+// probability distribution samplers, shuffling, permutations, and sampling.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.collections.list.List;
+mount core.random.deterministic.{
+    RandomKey, XorShift128, PCG, Rng,
+    uniform_01, uniform, uniform_int, uniform_int_range,
+    normal_01, normal, truncated_normal,
+    exponential, bernoulli, bernoulli_vec, geometric, poisson,
+    gamma_sample, beta_sample, chi_squared, student_t, cauchy,
+    permutation, shuffle_vec, choice, choice_with_replacement, choice_without_replacement,
+};
+
+@test
+fn test_random_key_determinism_split_and_fold_in() {
+    let k1 = RandomKey.new(42_u64);
+    let k2 = RandomKey.new(42_u64);
+    assert_eq(uniform_01(k1), uniform_01(k2));
+
+    let (a, b) = RandomKey.new(99_u64).split();
+    assert(uniform_01(a) != uniform_01(b));
+
+    let ks = RandomKey.new(7_u64).split_n(5);
+    assert_eq(ks.len(), 5);
+    assert(uniform_01(ks[0]) != uniform_01(ks[1]));
+    assert(uniform_01(ks[1]) != uniform_01(ks[2]));
+
+    let f0 = RandomKey.new(1_u64).fold_in(0_u64);
+    let f1 = RandomKey.new(1_u64).fold_in(1_u64);
+    let f0_again = RandomKey.new(1_u64).fold_in(0_u64);
+    assert_eq(uniform_01(f0), uniform_01(f0_again));
+    assert(uniform_01(f0) != uniform_01(f1));
+}
+
+@test
+fn test_xorshift128_and_pcg_streams() {
+    let mut x1 = XorShift128.new(1234_u64);
+    let mut x2 = XorShift128.new(1234_u64);
+    assert_eq(x1.next_u64(), x2.next_u64());
+    let f = x1.next_f64();
+    assert(f >= 0.0 && f < 1.0);
+    let f32v = x1.next_f32();
+    assert(f32v >= 0.0_f32 && f32v < 1.0_f32);
+    assert_eq(x1.next_bounded(0_u64), 0_u64);
+    let b = x1.next_bounded(17_u64);
+    assert(b < 17_u64);
+    let _ = x1.next_bool();
+
+    // Distinct PCG streams from the same seed produce distinct outputs
+    let mut p_a = PCG.new(777_u64, 1_u64);
+    let mut p_b = PCG.new(777_u64, 2_u64);
+    let mut p_a2 = PCG.new(777_u64, 1_u64);
+    assert_eq(p_a.next_u32(), p_a2.next_u32());
+    assert(p_a.next_u64() != p_b.next_u64());
+    let pf = p_a.next_f64();
+    assert(pf >= 0.0 && pf < 1.0);
+}
+
+@test
+fn test_all_distributions_domains_and_reproducibility() {
+    let base = RandomKey.new(2026_u64);
+
+    // Uniform continuous & discrete
+    let u01 = uniform_01(base.fold_in(1_u64));
+    assert(u01 >= 0.0 && u01 < 1.0);
+
+    let ur = uniform(base.fold_in(2_u64), -5.0, 10.0);
+    assert(ur >= -5.0 && ur < 10.0);
+
+    let ui = uniform_int(base.fold_in(3_u64), 50_u64);
+    assert(ui < 50_u64);
+
+    let uir = uniform_int_range(base.fold_in(4_u64), -10, 10);
+    assert(uir >= -10 && uir < 10);
+
+    // Normal & truncated normal
+    let n0 = normal_01(base.fold_in(5_u64));
+    assert_eq(n0, normal_01(base.fold_in(5_u64)));
+    let nm = normal(base.fold_in(6_u64), 100.0, 5.0);
+    assert(nm > 50.0 && nm < 150.0);
+    let tn = truncated_normal(base.fold_in(7_u64), 0.0, 1.0, -1.0, 1.0, 64);
+    assert(tn >= -1.0 && tn <= 1.0);
+
+    // Exponential, Bernoulli, Geometric, Poisson
+    let ex = exponential(base.fold_in(8_u64), 2.0);
+    assert(ex >= 0.0);
+
+    assert(bernoulli(base.fold_in(9_u64), 1.0));
+    assert(!bernoulli(base.fold_in(9_u64), 0.0));
+    let bv = bernoulli_vec(base.fold_in(10_u64), 8, 0.5);
+    assert_eq(bv.len(), 8);
+
+    // geometric(p=1.0) -> 0 failures before first success
+    assert_eq(geometric(base.fold_in(11_u64), 1.0), 0_u64);
+    let _g = geometric(base.fold_in(12_u64), 0.3);
+
+    // poisson(0.0) == 0; both Knuth (<30) and large-lambda (>=30) branches
+    assert_eq(poisson(base.fold_in(13_u64), 0.0), 0_u64);
+    let _ps = poisson(base.fold_in(14_u64), 4.5);
+    let pl = poisson(base.fold_in(15_u64), 40.0);
+    assert(pl > 0_u64);
+
+    // Gamma (both alpha < 1 and alpha >= 1), Beta, Chi-squared, Student-t, Cauchy
+    assert(gamma_sample(base.fold_in(16_u64), 0.5, 1.0) > 0.0);
+    assert(gamma_sample(base.fold_in(17_u64), 3.0, 2.0) > 0.0);
+    let bt = beta_sample(base.fold_in(18_u64), 2.0, 5.0);
+    assert(bt >= 0.0 && bt <= 1.0);
+    assert(chi_squared(base.fold_in(19_u64), 4.0) > 0.0);
+    let st = student_t(base.fold_in(20_u64), 5.0);
+    assert_eq(st, student_t(base.fold_in(20_u64), 5.0));
+    let ca = cauchy(base.fold_in(21_u64), 0.0, 1.0);
+    assert_eq(ca, cauchy(base.fold_in(21_u64), 0.0, 1.0));
+}
+
+@test
+fn test_rng_permutation_shuffle_and_choices() {
+    // Permutation of 0..8 contains every index exactly once
+    let perm = permutation(RandomKey.new(55_u64), 8);
+    assert_eq(perm.len(), 8);
+    let mut sum: Int = 0;
+    let mut i: Int = 0;
+    while i < 8 {
+        assert(perm[i] < 8);
+        sum = sum + (perm[i] as Int);
+        i = i + 1;
+    }
+    assert_eq(sum, 28); // 0+1+...+7
+
+    // In-place shuffle preserves multiset sum and is deterministic
+    let mut xs: List<Int> = [10, 20, 30, 40, 50, 60];
+    let mut ys: List<Int> = [10, 20, 30, 40, 50, 60];
+    shuffle_vec(RandomKey.new(88_u64), &mut xs);
+    shuffle_vec(RandomKey.new(88_u64), &mut ys);
+    assert_eq(xs, ys);
+    let mut s: Int = 0;
+    let mut j: Int = 0;
+    while j < xs.len() { s = s + xs[j]; j = j + 1; }
+    assert_eq(s, 210);
+
+    // Choice, with replacement, without replacement
+    let pool: List<Int> = [1, 2, 3, 4, 5];
+    let pick = choice(RandomKey.new(11_u64), &pool);
+    assert(pick >= 1 && pick <= 5);
+
+    let with_rep = choice_with_replacement(RandomKey.new(12_u64), &pool, 10);
+    assert_eq(with_rep.len(), 10);
+
+    let without_rep = choice_without_replacement(RandomKey.new(13_u64), &pool, 4);
+    assert_eq(without_rep.len(), 4);
+    // All 4 drawn items must be pairwise distinct
+    let mut a: Int = 0;
+    while a < 4 {
+        let mut b: Int = a + 1;
+        while b < 4 {
+            assert(without_rep[a] != without_rep[b]);
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+
+    // Stateful Rng advances cleanly across draws
+    let mut rng = Rng.new(314_u64);
+    let d1 = rng.uniform_01();
+    let d2 = rng.uniform_01();
+    assert(d1 != d2);
+    assert(rng.uniform(2.0, 4.0) >= 2.0);
+    let _ = rng.normal_01();
+    let _ = rng.normal(0.0, 1.0);
+    assert(rng.exponential(1.0) >= 0.0);
+    let _ = rng.bernoulli(0.5);
+    assert(rng.uniform_int(10_u64) < 10_u64);
+    assert_eq(rng.permutation(4).len(), 4);
+    let mut deck: List<Int> = [1, 2, 3, 4];
+    rng.shuffle(&mut deck);
+    assert_eq(deck.len(), 4);
+}

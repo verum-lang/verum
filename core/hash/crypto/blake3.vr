@@ -106,6 +106,8 @@
 )
 module core.hash.crypto.blake3;
 
+mount core.collections.list.{List};
+
 // =============================================================================
 // Constants — BLAKE3 spec §2.1 / §2.4
 // =============================================================================
@@ -427,6 +429,22 @@ implement Blake3 {
             written = written + take;
             output_block_counter = output_block_counter + 1_u64;
         }
+    }
+
+    /// Finalise to a freshly allocated `List<Byte>` of `out_len` XOF bytes.
+    /// Returns an empty list if `out_len <= 0`.
+    public fn finalize_xof_list(self, out_len: Int) -> List<Byte> {
+        if out_len <= 0 {
+            return List.new();
+        }
+        let mut out: List<Byte> = List.with_capacity(out_len);
+        let mut i: Int = 0;
+        while i < out_len {
+            out.push(0_u8);
+            i = i + 1;
+        }
+        self.finalize_xof(out.as_mut_slice());
+        out
     }
 
     // ─── Internal: tree-merge bookkeeping ────────────────────────────────
@@ -799,4 +817,8 @@ fn rotate_right(x: UInt32, n: UInt32) -> UInt32 {
     } else {
         (x >> n) | (x << (32_u32 - n))
     }
+}
+
+implement Default for Blake3 {
+    fn default() -> Blake3 { Blake3.new() }
 }

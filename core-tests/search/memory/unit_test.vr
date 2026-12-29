@@ -1,0 +1,271 @@
+// =============================================================================
+// core-tests/search/memory/unit_test.vr
+// =============================================================================
+// Functional conformance suite for `core.search.memory.MemorySearchIndex`
+// exercising the full `SearchIndex` protocol: full-text matching, stop words,
+// synonyms, typed `SearchFilter` algebra, multi-key sorting, facets,
+// distinct deduplication, pagination, field projection, highlighting,
+// `delete_document`, `delete_by_filter`, `configure`, and `health`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.collections.list.List;
+mount core.encoding.json.{
+    JsonValue, JsonMap,
+    json_object, json_string, json_int, json_bool, json_array,
+};
+mount core.search.{
+    SearchIndex, SearchError, SearchQuery, SearchResults, SearchHit,
+    SearchFilter, SortDirection, SortSpec, FacetDistribution,
+    Document, IndexConfig, MemorySearchIndex,
+    search_query_match_all, index_config_default,
+};
+
+fn make_pkg(id: Text, name: Text, lang: Text, downloads: Int, stable: Bool, tags: List<Text>) -> Document {
+    let mut m: JsonMap = JsonMap.new();
+    m.insert("name".to_text(), json_string(name));
+    m.insert("language".to_text(), json_string(lang));
+    m.insert("downloads".to_text(), json_int(downloads));
+    m.insert("stable".to_text(), json_bool(stable));
+    let mut tarr: List<JsonValue> = List.with_capacity(tags.len());
+    let mut i: Int = 0;
+    while i < tags.len() {
+        tarr.push(json_string(tags[i].clone()));
+        i = i + 1;
+    }
+    m.insert("tags".to_text(), json_array(tarr));
+    Document { id, fields: json_object(m) }
+}
+
+async fn seed_corpus(idx: &MemorySearchIndex) {
+    let docs: List<Document> = [
+        make_pkg("pkg-1".to_text(), "verum-http".to_text(), "verum".to_text(), 1200, true,  ["net".to_text(), "web".to_text()]),
+        make_pkg("pkg-2".to_text(), "verum-quic".to_text(), "verum".to_text(), 900,  true,  ["net".to_text(), "transport".to_text()]),
+        make_pkg("pkg-3".to_text(), "json-fast".to_text(),  "verum".to_text(), 2500, true,  ["encoding".to_text()]),
+        make_pkg("pkg-4".to_text(), "http-beta".to_text(),  "rust".to_text(),  400,  false, ["web".to_text()]),
+    ];
+    let r = idx.upsert_documents(&docs).await;
+    assert(r.is_ok());
+}
+
+@test
+async fn test_upsert_replace_len_clear_and_health() {
+    let idx = MemorySearchIndex.default();
+    assert(idx.is_empty());
+    assert_eq(idx.len(), 0);
+    assert(idx.health().await.is_ok());
+
+    seed_corpus(&idx).await;
+    assert(!idx.is_empty());
+    assert_eq(idx.len(), 4);
+
+    // Upserting an existing ID replaces the document rather than duplicating
+    let replacement: List<Document> = [
+        make_pkg("pkg-1".to_text(), "verum-http-v2".to_text(), "verum".to_text(), 5000, true, ["net".to_text()]),
+    ];
+    assert(idx.upsert_documents(&replacement).await.is_ok());
+    assert_eq(idx.len(), 4);
+
+    let res = idx.search(&search_query_match_all(10, 0)).await.unwrap();
+    assert_eq(res.estimated_total_hits, 4);
+    assert_eq(res.hits.len(), 4);
+
+    idx.clear();
+    assert(idx.is_empty());
+    assert_eq(idx.len(), 0);
+}
+
+@test
+async fn test_full_text_search_stop_words_and_synonyms() {
+    let idx = MemorySearchIndex.new();
+    seed_corpus(&idx).await;
+
+    let mut cfg = index_config_default("id".to_text());
+    cfg.searchable_attributes = ["name".to_text(), "tags".to_text()];
+    cfg.stop_words = ["the".to_text(), "of".to_text()];
+    cfg.synonyms = [("http".to_text(), ["web".to_text()])];
+    assert(idx.configure(&cfg).await.is_ok());
+    assert_eq(idx.config().primary_key, "id");
+
+    // Case-insensitive query with stop word ignored; matches pkg-1 ("verum-http") and pkg-4 ("http-beta")
+    let q = SearchQuery {
+        q: "the HTTP".to_text(),
+        filter: Maybe.None,
+        sort: [SortSpec { field: "downloads".to_text(), direction: SortDirection.Desc }],
+        facets: List.new(),
+        limit: 10,
+        offset: 0,
+        fields: List.new(),
+        highlight: ["name".to_text()],
+    };
+    let res = idx.search(&q).await.unwrap();
+    assert_eq(res.estimated_total_hits, 2);
+    assert_eq(res.hits[0].id, "pkg-1");
+    assert_eq(res.hits[1].id, "pkg-4");
+
+    // Highlight wraps matched substring in <em>...</em>
+    match &res.hits[0].formatted {
+        Maybe.Some(fmt) => {
+            let fmt_obj = fmt.as_object().unwrap();
+            assert_eq(fmt_obj.get(&"name".to_text()).unwrap().as_string().unwrap(), "verum-<em>http</em>");
+        }
+        Maybe.None => panic("expected highlighted formatted payload"),
+    }
+}
+
+@test
+async fn test_typed_filter_algebra_and_raw_filter_rejection() {
+    let idx = MemorySearchIndex.new();
+    seed_corpus(&idx).await;
+
+    // And(Eq(stable=true), Gte(downloads, 1000)) -> pkg-1 (1200) and pkg-3 (2500)
+    let and_parts: List<SearchFilter> = [
+        SearchFilter.Eq { field: "stable".to_text(), value: json_bool(true) },
+        SearchFilter.Gte { field: "downloads".to_text(), value: json_int(1000) },
+    ];
+    let flt = SearchFilter.And(and_parts);
+    let q = SearchQuery {
+        q: "".to_text(),
+        filter: Maybe.Some(flt),
+        sort: [SortSpec { field: "downloads".to_text(), direction: SortDirection.Asc }],
+        facets: List.new(),
+        limit: 10,
+        offset: 0,
+        fields: List.new(),
+        highlight: List.new(),
+    };
+    let res = idx.search(&q).await.unwrap();
+    assert_eq(res.estimated_total_hits, 2);
+    assert_eq(res.hits[0].id, "pkg-1");
+    assert_eq(res.hits[1].id, "pkg-3");
+
+    // In + Not + Or + Lt + Gt + Lte
+    let or_parts: List<SearchFilter> = [
+        SearchFilter.Lt { field: "downloads".to_text(), value: json_int(500) },
+        SearchFilter.Not(Heap.new(SearchFilter.In {
+            field: "id".to_text(),
+            values: [json_string("pkg-1".to_text()), json_string("pkg-2".to_text()), json_string("pkg-4".to_text())],
+        })),
+    ];
+    let flt2 = SearchFilter.Or(or_parts);
+    let q2 = SearchQuery {
+        q: "".to_text(),
+        filter: Maybe.Some(flt2),
+        sort: [SortSpec { field: "downloads".to_text(), direction: SortDirection.Asc }],
+        facets: List.new(),
+        limit: 10,
+        offset: 0,
+        fields: List.new(),
+        highlight: List.new(),
+    };
+    let res2 = idx.search(&q2).await.unwrap();
+    assert_eq(res2.estimated_total_hits, 2);
+    assert_eq(res2.hits[0].id, "pkg-4");
+    assert_eq(res2.hits[1].id, "pkg-3");
+
+    // RawFilter returns SearchError.InvalidQuery
+    let q_raw = SearchQuery {
+        q: "".to_text(),
+        filter: Maybe.Some(SearchFilter.RawFilter("downloads > 0".to_text())),
+        sort: List.new(),
+        facets: List.new(),
+        limit: 10,
+        offset: 0,
+        fields: List.new(),
+        highlight: List.new(),
+    };
+    match idx.search(&q_raw).await {
+        Result.Err(err) => {
+            assert(err is SearchError.InvalidQuery(_));
+            assert_eq(err.clone(), err);
+        }
+        Result.Ok(_) => panic("expected InvalidQuery for RawFilter"),
+    }
+}
+
+@test
+async fn test_facets_pagination_projection_and_distinct() {
+    let idx = MemorySearchIndex.new();
+    seed_corpus(&idx).await;
+
+    // Facets count ALL matching hits before pagination (limit=2, offset=1)
+    let q = SearchQuery {
+        q: "".to_text(),
+        filter: Maybe.None,
+        sort: [SortSpec { field: "downloads".to_text(), direction: SortDirection.Desc }],
+        facets: ["language".to_text(), "tags".to_text()],
+        limit: 2,
+        offset: 1,
+        fields: ["name".to_text()],
+        highlight: List.new(),
+    };
+    let res = idx.search(&q).await.unwrap();
+    assert_eq(res.estimated_total_hits, 4);
+    assert_eq(res.offset, 1);
+    assert_eq(res.hits.len(), 2);
+    // Order by downloads desc: pkg-3 (2500), pkg-1 (1200), pkg-2 (900), pkg-4 (400)
+    assert_eq(res.hits[0].id, "pkg-1");
+    assert_eq(res.hits[1].id, "pkg-2");
+
+    // Field projection kept only "name"
+    let obj0 = res.hits[0].document.as_object().unwrap();
+    assert_eq(obj0.len(), 1);
+    assert_eq(obj0.get(&"name".to_text()).unwrap().as_string().unwrap(), "verum-http");
+
+    // Facet distribution over all 4 docs: language -> [("rust", 1), ("verum", 3)]
+    assert_eq(res.facets.len(), 2);
+    assert_eq(res.facets[0].field, "language");
+    assert_eq(res.facets[0].values.len(), 2);
+    assert_eq(res.facets[0].values[0].0, "rust");
+    assert_eq(res.facets[0].values[0].1, 1);
+    assert_eq(res.facets[0].values[1].0, "verum");
+    assert_eq(res.facets[0].values[1].1, 3);
+
+    // Distinct attribute deduplicates by "language" keeping highest-sorted hit per language
+    let mut cfg = index_config_default("id".to_text());
+    cfg.distinct_attribute = Maybe.Some("language".to_text());
+    assert(idx.configure(&cfg).await.is_ok());
+
+    let q_dist = SearchQuery {
+        q: "".to_text(),
+        filter: Maybe.None,
+        sort: [SortSpec { field: "downloads".to_text(), direction: SortDirection.Desc }],
+        facets: List.new(),
+        limit: 10,
+        offset: 0,
+        fields: List.new(),
+        highlight: List.new(),
+    };
+    let res_dist = idx.search(&q_dist).await.unwrap();
+    assert_eq(res_dist.estimated_total_hits, 2);
+    assert_eq(res_dist.hits[0].id, "pkg-3"); // top verum
+    assert_eq(res_dist.hits[1].id, "pkg-4"); // top rust
+}
+
+@test
+async fn test_delete_document_delete_by_filter_and_sort_spec_eq() {
+    let idx = MemorySearchIndex.new();
+    seed_corpus(&idx).await;
+
+    assert(idx.delete_document(&"pkg-2".to_text()).await.is_ok());
+    assert_eq(idx.len(), 3);
+
+    // Deleting missing id is idempotent
+    assert(idx.delete_document(&"nonexistent".to_text()).await.is_ok());
+    assert_eq(idx.len(), 3);
+
+    // Delete all stable documents (pkg-1, pkg-3) -> count == 2, leaves pkg-4
+    let deleted = idx.delete_by_filter(&SearchFilter.Eq {
+        field: "stable".to_text(),
+        value: json_bool(true),
+    }).await.unwrap();
+    assert_eq(deleted, 2);
+    assert_eq(idx.len(), 1);
+
+    // SortSpec PartialEq / Eq check
+    let s1 = SortSpec { field: "downloads".to_text(), direction: SortDirection.Desc };
+    let s2 = SortSpec { field: "downloads".to_text(), direction: SortDirection.Desc };
+    let s3 = SortSpec { field: "downloads".to_text(), direction: SortDirection.Asc };
+    assert_eq(s1, s2);
+    assert(s1 != s3);
+}

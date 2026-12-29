@@ -105,10 +105,10 @@ fn integration_parse_rejects_invalid_non_alias_chars() {
         // 26 chars, position 0 is '@' (0x40, between '?' and 'A'):
         "@0000000000000000000000000".to_text(),
         // 26 chars, position 13 is '~' (0x7E, after 'Z'):
-        "0000000000000~0000000000000".to_text()[0..26].to_text(),
+        "0000000000000~000000000000".to_text(),
     ];
     let mut i: Int = 0;
-    while i < bad.len() - 1 {   // skip the slice-construct one
+    while i < bad.len() {
         let s = bad[i].clone();
         let r = parse(&s);
         assert(r.is_err());

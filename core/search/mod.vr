@@ -31,6 +31,7 @@
 module core.search;
 
 public module types;
+public module memory;
 public module meilisearch;
 
 public mount .types.{
@@ -39,3 +40,4 @@ public mount .types.{
     Document, IndexConfig,
     search_query_match_all, index_config_default,
 };
+public mount .memory.{MemorySearchIndex};

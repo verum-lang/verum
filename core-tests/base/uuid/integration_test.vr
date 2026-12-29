@@ -122,7 +122,12 @@ fn test_v7_ids_are_non_decreasing() {
         ids.push(v7());
         i = i + 1;
     }
-    let texts: List<Text> = ids.map(|id| id.to_text()).collect();
+    let mut texts: List<Text> = [];
+    let mut j = 0;
+    while j < ids.len() {
+        texts.push(ids[j].to_text());
+        j = j + 1;
+    }
     for i2 in 0..49 {
         let a = texts.get(i2).unwrap();
         let b = texts.get(i2 + 1).unwrap();

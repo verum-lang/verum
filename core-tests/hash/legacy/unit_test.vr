@@ -1,0 +1,48 @@
+// =============================================================================
+// core-tests/hash/legacy/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.hash.legacy.sha1` against FIPS 180-4 and
+// RFC 6455 (WebSocket Sec-WebSocket-Accept) vectors.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.encoding.hex.{encode};
+mount core.hash.legacy.sha1.{Sha1, SHA1_DIGEST_SIZE, SHA1_BLOCK_SIZE};
+
+@test
+fn test_sha1_constants_and_fips_vectors() {
+    assert_eq(SHA1_DIGEST_SIZE, 20);
+    assert_eq(SHA1_BLOCK_SIZE, 64);
+
+    let d_empty = Sha1.digest(b"");
+    assert_eq(encode(&d_empty[..]), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+
+    let d_abc = Sha1.digest(b"abc");
+    assert_eq(encode(&d_abc[..]), "a9993e364706816aba3e25717850c26c9cd0d89d");
+
+    // 56-byte input (448 bits) forces a second padded compression block
+    let d_two = Sha1.digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    assert_eq(encode(&d_two[..]), "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+
+    // RFC 6455 §1.3 WebSocket handshake input
+    let d_ws = Sha1.digest(b"dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    assert_eq(encode(&d_ws[..]), "b37a4f2cc0624f1690f64606cf385945b2bec4ea");
+}
+
+@test
+fn test_sha1_streaming_fork_and_default() {
+    let mut s = Sha1.default();
+    s.update(b"abcdbcdecdefdefg");
+    let mut branch = s.fork();
+
+    s.update(b"efghfghighijhijkijkljklmklmnlmnomnopnopq");
+    let out1 = s.finalize();
+    assert_eq(encode(&out1[..]), "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+
+    // Forked branch diverges cleanly without disturbing original
+    branch.update(b"different");
+    let out2 = branch.finalize();
+    let expected2 = Sha1.digest(b"abcdbcdecdefdefgdifferent");
+    assert_eq(encode(&out2[..]), encode(&expected2[..]));
+    assert(encode(&out1[..]) != encode(&out2[..]));
+}

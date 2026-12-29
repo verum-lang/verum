@@ -80,7 +80,7 @@ public fn crc32c(data: &[Byte]) -> UInt32 {
 }
 
 /// Resume from the finalized checksum returned for the preceding bytes.
-public(in core) fn crc32c_continue(previous: UInt32, data: &[Byte]) -> UInt32 {
+public fn crc32c_continue(previous: UInt32, data: &[Byte]) -> UInt32 {
     let mut h = Crc32c { state: previous ^ 0xFFFFFFFF_u32 };
     h.update(data);
     h.finalize()
@@ -99,6 +99,11 @@ implement Crc32c {
         Crc32c { state: 0xFFFFFFFF_u32 }
     }
 
+    /// Re-seed from an existing raw pre-final-XOR state.
+    public fn from_state(s: UInt32) -> Crc32c {
+        Crc32c { state: s }
+    }
+
     public fn update(&mut self, data: &[Byte]) {
         let mut c = self.state;
         let mut i: Int = 0;
@@ -113,8 +118,33 @@ implement Crc32c {
         self.state ^ 0xFFFFFFFF_u32
     }
 
+    /// Non-destructive peek at the running finalized checksum.
+    public fn peek(&self) -> UInt32 {
+        self.state ^ 0xFFFFFFFF_u32
+    }
+
     /// Consume + finalize — convenient for one-liner chained use.
     public fn finalize_into(self) -> UInt32 { self.state ^ 0xFFFFFFFF_u32 }
+}
+
+implement Default for Crc32c {
+    fn default() -> Crc32c { Crc32c.new() }
+}
+
+implement Clone for Crc32c {
+    fn clone(@noescape &self) -> Crc32c { Crc32c { state: self.state } }
+}
+
+implement PartialEq for Crc32c {
+    fn eq(&self, other: &Crc32c) -> Bool { self.state == other.state }
+}
+
+implement Eq for Crc32c {}
+
+implement Debug for Crc32c {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(f"Crc32c {{ state: {self.state} }}".as_str())
+    }
 }
 
 // =============================================================================

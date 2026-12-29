@@ -181,6 +181,37 @@ implement XxHash64 {
     }
 }
 
+implement Default for XxHash64 {
+    fn default() -> XxHash64 { XxHash64.new(0_u64) }
+}
+
+implement Clone for XxHash64 {
+    fn clone(@noescape &self) -> XxHash64 {
+        let mut buf: [Byte; 32] = [0_u8; 32];
+        let mut i: Int = 0;
+        while i < self.buf_len {
+            buf[i] = self.buf[i];
+            i = i + 1;
+        }
+        XxHash64 {
+            seed: self.seed,
+            total_len: self.total_len,
+            v1: self.v1,
+            v2: self.v2,
+            v3: self.v3,
+            v4: self.v4,
+            buf,
+            buf_len: self.buf_len,
+        }
+    }
+}
+
+implement Debug for XxHash64 {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(f"XxHash64 {{ seed: {self.seed}, total_len: {self.total_len} }}".as_str())
+    }
+}
+
 // =============================================================================
 // Mix primitives
 // =============================================================================

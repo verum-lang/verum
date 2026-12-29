@@ -1,0 +1,66 @@
+// =============================================================================
+// core-tests/id/protocols/unit_test.vr
+// =============================================================================
+// Conformance tests for standard protocol completeness and RFC 9562 / ULID
+// helpers on `core.id.ulid.Ulid` and `core.id.uuid.Uuid`.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.id.ulid.{Ulid, UlidError};
+mount core.id.uuid.{Uuid, nil as uuid_nil, max as uuid_max};
+
+@test
+fn test_ulid_nil_bytes_clone_eq_ord_and_display() {
+    let z = Ulid.nil();
+    assert(z.is_nil());
+    assert_eq(z.timestamp_ms(), 0_u64);
+    assert_eq(z.to_text(), "00000000000000000000000000");
+    assert_eq(f"{z}", "00000000000000000000000000");
+
+    let u1 = Ulid.parse(&"014D2PF2DB20S58XMRQBEFW492".to_text()).unwrap();
+    let u2 = u1.clone();
+    assert(!u1.is_nil());
+    assert_eq(u1, u2);
+    assert_eq(f"{u1}", "014D2PF2DB20S58XMRQBEFW492");
+
+    // 16-byte big-endian round-trip
+    let raw: [Byte; 16] = u1.to_bytes();
+    let restored = Ulid.from_bytes(&raw);
+    assert_eq(restored, u1);
+    assert_eq(restored.timestamp_ms(), u1.timestamp_ms());
+
+    // Ordering matches timestamp + randomness lexicographically (and Crockford text order)
+    let earlier = Ulid.from_parts_seeded(1_000_u64, 999_u64);
+    let later_lo = Ulid.from_parts_seeded(2_000_u64, 1_u64);
+    let later_hi = Ulid.from_parts_seeded(2_000_u64, 2_u64);
+    assert(z < earlier);
+    assert(earlier < later_lo);
+    assert(later_lo != later_hi);
+    assert(earlier.to_text() < later_lo.to_text());
+
+    // Error variants remain disjoint and Display-formatted
+    assert(UlidError.Overflow != UlidError.InvalidLength(10));
+    assert(UlidError.InvalidLength(5) != UlidError.InvalidCharacter(0x21_u8));
+}
+
+@test
+fn test_uuid_nil_max_and_display() {
+    let z = uuid_nil();
+    let m = uuid_max();
+    assert(z.is_nil());
+    assert(!z.is_max());
+    assert(m.is_max());
+    assert(!m.is_nil());
+    assert_eq(z.to_text(), "00000000-0000-0000-0000-000000000000");
+    assert_eq(m.to_text(), "ffffffff-ffff-ffff-ffff-ffffffffffff");
+    assert_eq(f"{z}", "00000000-0000-0000-0000-000000000000");
+    assert_eq(f"{m}", "ffffffff-ffff-ffff-ffff-ffffffffffff");
+    assert(z < m);
+
+    let parsed = Uuid.parse(&"550e8400-e29b-41d4-a716-446655440000".to_text()).unwrap();
+    assert_eq(f"{parsed}", "550e8400-e29b-41d4-a716-446655440000");
+    assert(!parsed.is_nil());
+    assert(!parsed.is_max());
+    assert(z < parsed);
+    assert(parsed < m);
+}

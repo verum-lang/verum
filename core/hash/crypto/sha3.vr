@@ -611,3 +611,19 @@ public fn shake128(data: &[Byte], out_len: Int) -> List<Byte> {
 public fn shake256(data: &[Byte], out_len: Int) -> List<Byte> {
     Shake256.xof(data, out_len)
 }
+
+implement Default for Sha3_256 {
+    fn default() -> Sha3_256 { Sha3_256.new() }
+}
+
+implement Default for Sha3_512 {
+    fn default() -> Sha3_512 { Sha3_512.new() }
+}
+
+implement Default for Shake128 {
+    fn default() -> Shake128 { Shake128.new() }
+}
+
+implement Default for Shake256 {
+    fn default() -> Shake256 { Shake256.new() }
+}

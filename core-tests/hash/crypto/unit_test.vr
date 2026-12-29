@@ -1,0 +1,265 @@
+// =============================================================================
+// core-tests/hash/crypto/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.hash.crypto.{sha256, sha384, sha512, sha3, blake3}`
+// against FIPS 180-4, FIPS 202, and official BLAKE3 test vectors.
+// =============================================================================
+
+mount core.prelude.*;
+mount core.collections.list.List;
+mount core.encoding.hex.{encode};
+mount core.hash.crypto.sha256.{Sha256, BLOCK_SIZE as SHA256_BLOCK, OUTPUT_SIZE as SHA256_OUT, digest as sha256_digest};
+mount core.hash.crypto.sha384.{Sha384, BLOCK_SIZE as SHA384_BLOCK, OUTPUT_SIZE as SHA384_OUT, digest as sha384_digest};
+mount core.hash.crypto.sha512.{Sha512, BLOCK_SIZE as SHA512_BLOCK, OUTPUT_SIZE as SHA512_OUT, digest as sha512_digest};
+mount core.hash.crypto.sha3.{
+    Sha3_256, Sha3_512, Shake128, Shake256,
+    sha3_256, sha3_512, shake128, shake256,
+};
+mount core.hash.crypto.blake3.{
+    Blake3, blake3, blake3_keyed, blake3_derive_key,
+    BLOCK_SIZE as BLAKE3_BLOCK, CHUNK_SIZE as BLAKE3_CHUNK, OUTPUT_SIZE as BLAKE3_OUT, KEY_LEN as BLAKE3_KEY,
+};
+
+// =============================================================================
+// FIPS 180-4 SHA-256
+// =============================================================================
+
+@test
+fn test_sha256_fips_vectors_and_fork() {
+    assert_eq(SHA256_BLOCK, 64);
+    assert_eq(SHA256_OUT, 32);
+
+    let d_empty = Sha256.digest(b"");
+    assert_eq(encode(&d_empty[..]), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+
+    let d_abc = sha256_digest(b"abc");
+    assert_eq(encode(&d_abc[..]), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    let d_two = Sha256.digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    assert_eq(encode(&d_two[..]), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+
+    // Streaming split + fork + Default
+    let mut s = Sha256.default();
+    s.update(b"abcdbcdecdefdefgefghfghighij");
+    let mut b2 = s.fork();
+    s.update(b"hijkijkljklmklmnlmnomnopnopq");
+    let out1 = s.finalize();
+    assert_eq(encode(&out1[..]), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+
+    b2.update(b"-tail");
+    let out2 = b2.finalize();
+    let exp2 = Sha256.digest(b"abcdbcdecdefdefgefghfghighij-tail");
+    assert_eq(encode(&out2[..]), encode(&exp2[..]));
+}
+
+// =============================================================================
+// FIPS 180-4 SHA-384
+// =============================================================================
+
+@test
+fn test_sha384_fips_vectors_and_fork() {
+    assert_eq(SHA384_BLOCK, 128);
+    assert_eq(SHA384_OUT, 48);
+
+    let d_empty = Sha384.digest(b"");
+    assert_eq(
+        encode(&d_empty[..]),
+        "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b",
+    );
+
+    let d_abc = sha384_digest(b"abc");
+    assert_eq(
+        encode(&d_abc[..]),
+        "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+    );
+
+    let msg2 = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    let d_two = Sha384.digest(msg2);
+    assert_eq(
+        encode(&d_two[..]),
+        "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039",
+    );
+
+    let mut s = Sha384.default();
+    s.update(&msg2[0..40]);
+    let mut forked = s.fork();
+    s.update(&msg2[40..112]);
+    let out = s.finalize();
+    assert_eq(encode(&out[..]), encode(&d_two[..]));
+
+    forked.update(&msg2[40..112]);
+    let out_f = forked.finalize();
+    assert_eq(encode(&out_f[..]), encode(&d_two[..]));
+}
+
+// =============================================================================
+// FIPS 180-4 SHA-512
+// =============================================================================
+
+@test
+fn test_sha512_fips_vectors_and_fork() {
+    assert_eq(SHA512_BLOCK, 128);
+    assert_eq(SHA512_OUT, 64);
+
+    let d_empty = Sha512.digest(b"");
+    assert_eq(
+        encode(&d_empty[..]),
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+    );
+
+    let d_abc = sha512_digest(b"abc");
+    assert_eq(
+        encode(&d_abc[..]),
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+    );
+
+    let msg2 = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    let d_two = Sha512.digest(msg2);
+    assert_eq(
+        encode(&d_two[..]),
+        "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909",
+    );
+
+    let mut s = Sha512.default();
+    s.update(&msg2[0..50]);
+    let mut forked = s.fork();
+    s.update(&msg2[50..112]);
+    let out = s.finalize();
+    assert_eq(encode(&out[..]), encode(&d_two[..]));
+
+    forked.update(&msg2[50..112]);
+    let out_f = forked.finalize();
+    assert_eq(encode(&out_f[..]), encode(&d_two[..]));
+}
+
+// =============================================================================
+// FIPS 202 SHA3-256, SHA3-512, SHAKE128, SHAKE256
+// =============================================================================
+
+@test
+fn test_sha3_fips202_vectors_and_multi_rate() {
+    let d256_empty = sha3_256(b"");
+    assert_eq(encode(&d256_empty[..]), "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a");
+
+    let d256_abc = Sha3_256.digest(b"abc");
+    assert_eq(encode(&d256_abc[..]), "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532");
+
+    // 200 'a' bytes crosses SHA3-256 rate boundary (136 bytes)
+    let mut a200: List<Byte> = List.with_capacity(200);
+    let mut i: Int = 0;
+    while i < 200 { a200.push(0x61_u8); i = i + 1; }
+    let d200 = Sha3_256.digest_list(a200.as_slice());
+    assert_eq(encode(d200.as_slice()), "cce34485baf2bf2aca99b94833892a4f52896d3d153f7b840cc4f9fe695f1387");
+
+    let d512_empty = sha3_512(b"");
+    assert_eq(
+        encode(&d512_empty[..]),
+        "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26",
+    );
+
+    let d512_abc = Sha3_512.digest(b"abc");
+    assert_eq(
+        encode(&d512_abc[..]),
+        "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0",
+    );
+
+    // Streaming + fork + Default
+    let mut s = Sha3_256.default();
+    s.update(&a200.as_slice()[0..100]);
+    let mut fork = s.fork();
+    s.update(&a200.as_slice()[100..200]);
+    assert_eq(encode(s.finalize_list().as_slice()), "cce34485baf2bf2aca99b94833892a4f52896d3d153f7b840cc4f9fe695f1387");
+    fork.update(&a200.as_slice()[100..200]);
+    let f_out = fork.finalize();
+    assert_eq(encode(&f_out[..]), "cce34485baf2bf2aca99b94833892a4f52896d3d153f7b840cc4f9fe695f1387");
+}
+
+@test
+fn test_shake128_and_shake256_xof_vectors() {
+    let s128_e = shake128(b"", 32);
+    assert_eq(encode(s128_e.as_slice()), "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26");
+
+    let s128_abc = shake128(b"abc", 40);
+    assert_eq(encode(s128_abc.as_slice()), "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc844c50af32acd3f2c");
+
+    // Incremental squeezing matches one-shot XOF byte-for-byte
+    let mut x128 = Shake128.default();
+    x128.update(b"ab");
+    x128.update_byte(0x63_u8); // 'c'
+    let p1 = x128.squeeze(16);
+    let b16 = x128.squeeze_byte();
+    let p2 = x128.squeeze(23);
+    let mut combined: List<Byte> = List.with_capacity(40);
+    let mut i: Int = 0;
+    while i < p1.len() { combined.push(p1[i]); i = i + 1; }
+    combined.push(b16);
+    let mut j: Int = 0;
+    while j < p2.len() { combined.push(p2[j]); j = j + 1; }
+    assert_eq(encode(combined.as_slice()), encode(s128_abc.as_slice()));
+
+    let s256_e = shake256(b"", 32);
+    assert_eq(encode(s256_e.as_slice()), "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f");
+
+    let s256_abc = shake256(b"abc", 64);
+    assert_eq(
+        encode(s256_abc.as_slice()),
+        "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e4",
+    );
+}
+
+// =============================================================================
+// BLAKE3 (keyless, multi-chunk Merkle tree, keyed MAC, derive_key KDF, XOF)
+// =============================================================================
+
+@test
+fn test_blake3_vectors_tree_keyed_kdf_and_xof() {
+    assert_eq(BLAKE3_BLOCK, 64);
+    assert_eq(BLAKE3_CHUNK, 1024);
+    assert_eq(BLAKE3_OUT, 32);
+    assert_eq(BLAKE3_KEY, 32);
+
+    let d_empty = blake3(b"");
+    assert_eq(encode(&d_empty[..]), "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
+
+    let d_abc = blake3(b"abc");
+    assert_eq(encode(&d_abc[..]), "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85");
+
+    let d_hw = blake3(b"hello world");
+    assert_eq(encode(&d_hw[..]), "d74981efa70a0c880b8d8c1985d075dbcbf679b99a5f9914e5aaf96b831a9e24");
+
+    // 2049 bytes = 3 chunks (exercises chunk boundaries + Merkle parent compression)
+    let mut b2049: List<Byte> = List.with_capacity(2049);
+    let mut i: Int = 0;
+    while i < 2049 { b2049.push((i % 251) as Byte); i = i + 1; }
+    let d_tree = blake3(b2049.as_slice());
+    assert_eq(encode(&d_tree[..]), "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030");
+
+    // Streaming split across chunk boundaries matches one-shot
+    let mut st = Blake3.default();
+    st.update(&b2049.as_slice()[0..500]);
+    st.update(&b2049.as_slice()[500..1500]);
+    st.update(&b2049.as_slice()[1500..2049]);
+    let d_stream = st.finalize();
+    assert_eq(encode(&d_stream[..]), "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030");
+
+    // 64-byte XOF output (prefix matches 32-byte digest)
+    let mut sx = Blake3.new();
+    sx.update(b"abc");
+    let xof64 = sx.finalize_xof_list(64);
+    assert_eq(
+        encode(xof64.as_slice()),
+        "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d851fb250ae7393f5d02813b65d521a0d492d9ba09cf7ce7f4cffd900f23374bf0b",
+    );
+
+    // Keyed MAC mode (32-byte key 0x00..=0x1F)
+    let mut key: [Byte; 32] = [0_u8; 32];
+    let mut k: Int = 0;
+    while k < 32 { key[k] = k as Byte; k = k + 1; }
+    let mac = blake3_keyed(&key, b"abc");
+    assert_eq(encode(&mac[..]), "6da54495d8152f2bcba87bd7282df70901cdb66b4448ed5f4c7bd2852b8b5532");
+
+    // Context-binding KDF mode
+    let ctx = "verum 2026-12-29 test context".to_text();
+    let derived = blake3_derive_key(&ctx, b"secret-material");
+    assert_eq(encode(&derived[..]), "6dfdc8863aded2bf056e6047fc55c9278d7858c70f1371fb80ec12fc3523a8ba");
+}

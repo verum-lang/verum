@@ -67,6 +67,20 @@ implement Ord for Uuid {
     }
 }
 
+implement Display for Uuid {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let txt = self.to_text();
+        f.write_str(txt.as_str())
+    }
+}
+
+implement Debug for Uuid {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        let txt = self.to_text();
+        f.write_str(f"Uuid({txt})".as_str())
+    }
+}
+
 public type UuidError is {
     position: Int,
     message: Text,
@@ -245,10 +259,28 @@ implement Uuid {
         Uuid.from_bytes(&buf)
     }
 
-    // The reserved nil UUID, all zeros.
+    // The reserved nil UUID, all zeros (RFC 9562 §5.9).
     @inline(always)
     public fn nil() -> Uuid {
         Uuid { hi: 0, lo: 0 }
+    }
+
+    // The reserved max UUID, all ones (`ffffffff-ffff-ffff-ffff-ffffffffffff`, RFC 9562 §5.10).
+    @inline(always)
+    public fn max() -> Uuid {
+        Uuid { hi: -1, lo: -1 }
+    }
+
+    /// Return `true` iff all 128 bits are zero (`00000000-0000-0000-0000-000000000000`).
+    @inline(always)
+    public fn is_nil(&self) -> Bool {
+        self.hi == 0 && self.lo == 0
+    }
+
+    /// Return `true` iff all 128 bits are one (`ffffffff-ffff-ffff-ffff-ffffffffffff`).
+    @inline(always)
+    public fn is_max(&self) -> Bool {
+        self.hi == -1 && self.lo == -1
     }
 
     // Version field (0..15) extracted from the top nibble of the
@@ -376,6 +408,9 @@ public fn v7() -> Uuid { Uuid.new_v7() }
 
 /// The nil UUID (all zero bytes).
 public fn nil() -> Uuid { Uuid.nil() }
+
+/// The max UUID (all `0xff` bytes, RFC 9562 §5.10).
+public fn max() -> Uuid { Uuid.max() }
 
 /// Parse a canonical-form UUID Text.
 public fn parse(s: &Text) -> Result<Uuid, UuidError> { Uuid.parse(s) }

@@ -41,6 +41,23 @@ implement Sha1 {
         }
     }
 
+    /// Fork a mid-stream SHA-1 state to hash multiple suffixes sharing a prefix.
+    public fn fork(&self) -> Sha1 {
+        let mut h: [UInt32; 5] = [self.h[0], self.h[1], self.h[2], self.h[3], self.h[4]];
+        let mut buf: [Byte; 64] = [0; 64];
+        let mut i: Int = 0;
+        while i < self.buf_len {
+            buf[i] = self.buf[i];
+            i = i + 1;
+        }
+        Sha1 {
+            h,
+            buf,
+            buf_len: self.buf_len,
+            length_bytes: self.length_bytes,
+        }
+    }
+
     /// One-shot digest.
     public fn digest(data: &[Byte]) -> [Byte; 20] {
         let mut s = Sha1.new();
@@ -183,4 +200,8 @@ implement Sha1 {
 @inline
 fn rotl32(v: UInt32, n: Int) -> UInt32 {
     (v << n) | (v >> (32 - n))
+}
+
+implement Default for Sha1 {
+    fn default() -> Sha1 { Sha1.new() }
 }

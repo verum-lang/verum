@@ -352,3 +352,7 @@ implement Sha256 {
 public fn digest(data: &[Byte]) -> [Byte; 32] {
     Sha256.digest(data)
 }
+
+implement Default for Sha256 {
+    fn default() -> Sha256 { Sha256.new() }
+}

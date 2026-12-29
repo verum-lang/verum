@@ -179,6 +179,29 @@ implement Sha512 {
         }
     }
 
+    /// Fork a mid-stream SHA-512 state to share a hashed prefix across branches.
+    public fn fork(&self) -> Sha512 {
+        let state = Sha512Words8 {
+            h: [
+                self.state.h[0], self.state.h[1], self.state.h[2], self.state.h[3],
+                self.state.h[4], self.state.h[5], self.state.h[6], self.state.h[7],
+            ],
+        };
+        let mut buf = sha512_buf_zero();
+        let mut i: Int = 0;
+        while i < self.buf_len {
+            buf.b[i] = self.buf.b[i];
+            i = i + 1;
+        }
+        Sha512 {
+            state,
+            buf,
+            buf_len: self.buf_len,
+            length_lo: self.length_lo,
+            length_hi: self.length_hi,
+        }
+    }
+
     /// Feed bytes. May be called any number of times before finalize.
     public fn update(&mut self, data: &[Byte]) {
         // 128-bit length accumulator, propagating carry from lo into hi.
@@ -539,4 +562,8 @@ public fn compress_block(h: &mut [UInt64; 8], block: &[Byte; 128]) {
 @inline
 public fn digest(data: &[Byte]) -> [Byte; 64] {
     Sha512.digest(data)
+}
+
+implement Default for Sha512 {
+    fn default() -> Sha512 { Sha512.new() }
 }

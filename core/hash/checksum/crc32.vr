@@ -162,6 +162,26 @@ implement Crc32 {
     }
 }
 
+implement Default for Crc32 {
+    fn default() -> Crc32 { Crc32.new() }
+}
+
+implement Clone for Crc32 {
+    fn clone(@noescape &self) -> Crc32 { Crc32 { state: self.state } }
+}
+
+implement PartialEq for Crc32 {
+    fn eq(&self, other: &Crc32) -> Bool { self.state == other.state }
+}
+
+implement Eq for Crc32 {}
+
+implement Debug for Crc32 {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(f"Crc32 {{ state: {self.state} }}".as_str())
+    }
+}
+
 // =============================================================================
 // One-shot API
 // =============================================================================

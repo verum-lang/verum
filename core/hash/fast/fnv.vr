@@ -135,6 +135,26 @@ implement Fnv1a32 {
     public fn finalize(&self) -> UInt32 { self.state }
 }
 
+implement Default for Fnv1a32 {
+    fn default() -> Fnv1a32 { Fnv1a32.new() }
+}
+
+implement Clone for Fnv1a32 {
+    fn clone(@noescape &self) -> Fnv1a32 { Fnv1a32 { state: self.state } }
+}
+
+implement PartialEq for Fnv1a32 {
+    fn eq(&self, other: &Fnv1a32) -> Bool { self.state == other.state }
+}
+
+implement Eq for Fnv1a32 {}
+
+implement Debug for Fnv1a32 {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(f"Fnv1a32 {{ state: {self.state} }}".as_str())
+    }
+}
+
 implement Fnv1a64 {
     public fn new() -> Fnv1a64 { Fnv1a64 { state: FNV_OFFSET_64 } }
 
@@ -150,4 +170,24 @@ implement Fnv1a64 {
     }
 
     public fn finalize(&self) -> UInt64 { self.state }
+}
+
+implement Default for Fnv1a64 {
+    fn default() -> Fnv1a64 { Fnv1a64.new() }
+}
+
+implement Clone for Fnv1a64 {
+    fn clone(@noescape &self) -> Fnv1a64 { Fnv1a64 { state: self.state } }
+}
+
+implement PartialEq for Fnv1a64 {
+    fn eq(&self, other: &Fnv1a64) -> Bool { self.state == other.state }
+}
+
+implement Eq for Fnv1a64 {}
+
+implement Debug for Fnv1a64 {
+    fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        f.write_str(f"Fnv1a64 {{ state: {self.state} }}".as_str())
+    }
 }

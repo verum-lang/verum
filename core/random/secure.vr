@@ -177,11 +177,76 @@ public fn fill_secure_array<const N: Int>(buf: &mut [Byte; N]) {
 /// Allocate and return `n` cryptographically secure random bytes as a
 /// fresh `List<Byte>`.  Convenience for one-shot uses (challenge ids,
 /// salts, nonces) where the caller doesn't already own a destination
-/// buffer.
+/// buffer. Returns an empty `List` when `n <= 0`.
 public fn secure_random_bytes(n: Int) -> List<Byte> {
+    if n <= 0 {
+        return List.new();
+    }
     let mut buf: List<Byte> = List.with_capacity(n);
     let mut i: Int = 0;
     while i < n { buf.push(0_u8); i = i + 1; }
     fill_secure(&mut buf);
     buf
+}
+
+/// Fill any mutable byte slice in place with cryptographically secure
+/// OS CSPRNG bytes. Zero-length slices are a no-op.
+public fn fill_secure_slice(buf: &mut [Byte]) {
+    let n: Int = buf.len();
+    if n == 0 { return; }
+    let mut i: Int = 0;
+    while i + 8 <= n {
+        let r: UInt64 = @intrinsic("random_u64");
+        buf[i + 0] = (r        & 0xff_u64) as Byte;
+        buf[i + 1] = ((r >> 8 ) & 0xff_u64) as Byte;
+        buf[i + 2] = ((r >> 16) & 0xff_u64) as Byte;
+        buf[i + 3] = ((r >> 24) & 0xff_u64) as Byte;
+        buf[i + 4] = ((r >> 32) & 0xff_u64) as Byte;
+        buf[i + 5] = ((r >> 40) & 0xff_u64) as Byte;
+        buf[i + 6] = ((r >> 48) & 0xff_u64) as Byte;
+        buf[i + 7] = ((r >> 56) & 0xff_u64) as Byte;
+        i = i + 8;
+    }
+    if i < n {
+        let r: UInt64 = @intrinsic("random_u64");
+        let mut shift: UInt64 = 0_u64;
+        while i < n {
+            buf[i] = ((r >> shift) & 0xff_u64) as Byte;
+            i = i + 1;
+            shift = shift + 8_u64;
+        }
+    }
+}
+
+/// Draw a single cryptographically secure 64-bit unsigned integer from
+/// the platform OS CSPRNG.
+@inline
+public fn secure_u64() -> UInt64 {
+    @intrinsic("random_u64")
+}
+
+/// Draw a single cryptographically secure 32-bit unsigned integer from
+/// the platform OS CSPRNG.
+@inline
+public fn secure_u32() -> UInt32 {
+    let r: UInt64 = @intrinsic("random_u64");
+    (r >> 32_u64) as UInt32
+}
+
+/// Draw a cryptographically secure, unbiased integer uniformly in `[0, bound)`
+/// using rejection sampling to eliminate modulo bias.
+/// Returns `0_u64` if `bound <= 1_u64`.
+public fn secure_range(bound: UInt64) -> UInt64 {
+    if bound <= 1_u64 {
+        return 0_u64;
+    }
+    // Largest threshold below which `r % bound` is strictly uniform:
+    // reject values in `[0, (2^64) % bound)` = `[0, (0 - bound) % bound)`.
+    let zone: UInt64 = (0_u64 -% bound) % bound;
+    loop {
+        let r: UInt64 = @intrinsic("random_u64");
+        if r >= zone {
+            return r % bound;
+        }
+    }
 }
