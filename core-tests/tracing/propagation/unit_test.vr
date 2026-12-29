@@ -1,0 +1,80 @@
+// =============================================================================
+// core-tests/tracing/propagation/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.tracing.propagation` (W3C Trace Context):
+//   * inject_traceparent / extract_traceparent round-trip & canonical 55-byte format
+//   * Rejection of malformed headers, bad version, and all-zero trace/span IDs
+//   * W3CTraceContext TextMapPropagator inject, extract (case-insensitive),
+//     fields(), and tracestate preservation
+// =============================================================================
+
+mount core.prelude.*;
+mount core.tracing.context.{SpanContext, TraceState};
+mount core.tracing.propagation.{
+    W3CTraceContext, TextMapPropagator,
+    inject_traceparent, extract_traceparent,
+};
+
+@test
+fn test_traceparent_extract_and_inject_roundtrip() {
+    let raw = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_text();
+    let ctx = extract_traceparent(&raw);
+    assert(ctx.is_valid());
+    assert(ctx.is_remote());
+    assert(ctx.is_sampled());
+    assert_eq(ctx.trace_id().to_hex(), "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq(ctx.span_id().to_hex(), "00f067aa0ba902b7");
+
+    let roundtrip = inject_traceparent(&ctx);
+    assert_eq(roundtrip, raw);
+
+    // Invalid context injects as empty string
+    let invalid = SpanContext.invalid();
+    assert_eq(inject_traceparent(&invalid), "");
+}
+
+@test
+fn test_traceparent_rejects_malformed_and_all_zero_ids() {
+    // Wrong length
+    assert(!extract_traceparent(&"00-short".to_text()).is_valid());
+    // Unsupported version
+    assert(!extract_traceparent(&"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_text()).is_valid());
+    // All-zero trace-id (W3C §3.2.2.3)
+    assert(!extract_traceparent(&"00-00000000000000000000000000000000-00f067aa0ba902b7-01".to_text()).is_valid());
+    // All-zero parent-id (W3C §3.2.2.4)
+    assert(!extract_traceparent(&"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01".to_text()).is_valid());
+    // Non-hex character in flags
+    assert(!extract_traceparent(&"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-zz".to_text()).is_valid());
+}
+
+@test
+fn test_w3c_propagator_fields_case_insensitive_extract_and_tracestate() {
+    let prop = W3CTraceContext.new();
+    let fields = prop.fields();
+    assert_eq(fields.len(), 2);
+    assert_eq(fields[0], "traceparent");
+    assert_eq(fields[1], "tracestate");
+
+    let headers: List<(Text, Text)> = List.from([
+        ("TRACEPARENT".to_text(), "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_text()),
+        ("TraceState".to_text(), "congo=t61rcWkgMzE, rojo=00f067aa0ba902b7".to_text()),
+    ]);
+    let extracted = prop.extract(&headers);
+    assert(extracted.is_valid());
+    assert(extracted.is_remote());
+    assert_eq(extracted.trace_state().get(&"congo").unwrap(), "t61rcWkgMzE");
+    assert_eq(extracted.trace_state().get(&"rojo").unwrap(), "00f067aa0ba902b7");
+
+    let mut out_headers: List<(Text, Text)> = List.new();
+    prop.inject(&extracted, &mut out_headers);
+    assert_eq(out_headers.len(), 2);
+    assert_eq(out_headers[0].0, "traceparent");
+    assert_eq(out_headers[0].1, "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+    assert_eq(out_headers[1].0, "tracestate");
+    assert(out_headers[1].1.contains("congo=t61rcWkgMzE"));
+
+    // Injecting an invalid context emits no headers
+    let mut empty_out: List<(Text, Text)> = List.new();
+    prop.inject(&SpanContext.invalid(), &mut empty_out);
+    assert_eq(empty_out.len(), 0);
+}

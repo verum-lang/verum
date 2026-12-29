@@ -1,0 +1,69 @@
+// =============================================================================
+// core-tests/tracing/tracer/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.tracing.tracer`:
+//   * NoopTracer scope/version and parent-context propagation (OTel API spec)
+//   * TracerProvider.noop() and TracerProvider.builder() configuration
+//   * force_flush / shutdown returning TraceExportResult.Success
+//   * global_tracer_provider() / get_tracer() default resolution
+// =============================================================================
+
+mount core.prelude.*;
+mount core.time.duration.Duration;
+mount core.tracing.attribute.AttributeSet;
+mount core.tracing.context.SpanContext;
+mount core.tracing.data.{SpanKind, TraceExportResult};
+mount core.tracing.propagation.extract_traceparent;
+mount core.tracing.resource.Resource;
+mount core.tracing.sampler.always_on;
+mount core.tracing.tracer.{
+    NoopTracer, TracerHandle, TracerProvider,
+    global_tracer_provider, get_tracer,
+};
+
+@test
+fn test_noop_tracer_scope_and_parent_propagation() {
+    let noop = NoopTracer.new("checkout-svc", "2.1.0");
+    assert_eq(noop.noop_scope_text(), "checkout-svc");
+    assert_eq(noop.noop_version_text(), "2.1.0");
+
+    // Invalid parent yields invalid non-recording noop span
+    let invalid_parent = SpanContext.invalid();
+    let s_root = noop.noop_start_span(&invalid_parent);
+    assert(!s_root.context().is_valid());
+
+    // Valid remote parent is preserved for traceparent continuity
+    let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_text();
+    let valid_parent = extract_traceparent(&tp);
+    let s_child = noop.noop_start_span(&valid_parent);
+    assert(s_child.context().is_valid());
+    assert_eq(s_child.context().trace_id().to_hex(), "4bf92f3577b34da6a3ce929d0e0e4736");
+}
+
+@test
+fn test_tracer_provider_noop_builder_and_global_slot() {
+    let noop_prov = TracerProvider.noop();
+    let h_noop = noop_prov.tracer(&"billing", &"1.0.0");
+    assert(h_noop is TracerHandle.ThNoop);
+    assert_eq(h_noop.instrumentation_scope(), "billing");
+    assert_eq(h_noop.instrumentation_version(), "1.0.0");
+    assert(noop_prov.force_flush(Duration.from_secs(1)) is TraceExportResult.Success);
+    assert(noop_prov.shutdown(Duration.from_secs(1)) is TraceExportResult.Success);
+
+    // Builder with no processors also yields a safe ThNoop handle
+    let built = TracerProvider.builder()
+        .with_sampler(always_on())
+        .with_resource(Resource.empty())
+        .build();
+    let h_built = built.tracer(&"orders", &"0.9.0");
+    assert(h_built is TracerHandle.ThNoop);
+    assert_eq(h_built.instrumentation_scope(), "orders");
+    let s = h_built.start_span(&"op", SpanKind.KindInternal, AttributeSet.new(), List.new(), &SpanContext.invalid());
+    assert(!s.context().is_valid());
+
+    // Default global_tracer_provider & get_tracer always return a usable handle
+    let _g = global_tracer_provider();
+    let gh = get_tracer(&"gateway", &"3.0.0");
+    assert_eq(gh.instrumentation_scope(), "gateway");
+    assert_eq(gh.instrumentation_version(), "3.0.0");
+}

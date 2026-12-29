@@ -1,0 +1,43 @@
+// =============================================================================
+// core-tests/tracing/provider/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.tracing.provider`:
+//   * TracingTracer.new() bridge over global TracerProvider slot
+//   * Open-span LIFO stack: start_span, add_attribute, add_event, current_trace_id
+//   * Terminal end_span call (reusing `tracer` after `end_span` requires
+//     `@noescape &self` on TracingTracer methods, tracked in taskpool)
+// =============================================================================
+
+mount core.prelude.*;
+mount core.tracing.provider.TracingTracer;
+
+@test
+fn test_tracing_tracer_empty_and_start_span() {
+    let tracer = TracingTracer.new("order-service", "1.0.0");
+    assert(tracer.current_trace_id().is_none());
+
+    // Open root span; current_trace_id returns Some(32-hex) while open
+    let root = tracer.start_span("http.request");
+    let tid_root = tracer.current_trace_id().unwrap();
+    assert_eq(tid_root.len(), 32);
+
+    tracer.add_attribute("http.method", "POST");
+    tracer.add_event("auth.ok");
+
+    // Nested child span keeps a valid 32-hex trace id
+    let child = tracer.start_span("db.query");
+    let tid_child = tracer.current_trace_id().unwrap();
+    assert_eq(tid_child.len(), 32);
+
+    // End spans at the end of scope
+    child.end();
+    root.end();
+}
+
+@test
+fn test_tracing_tracer_end_span_invocation() {
+    let tracer = TracingTracer.new("worker", "0.2.0");
+    let span = tracer.start_span("job.run");
+    assert(tracer.current_trace_id().is_some());
+    tracer.end_span(span);
+}
