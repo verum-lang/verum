@@ -237,6 +237,148 @@ fn field_borrow_analysis_limits_many_simultaneous_aliases() {
     assert!(err.to_string().contains("native field-borrow analysis limit"));
 }
 
+mod variant_scalar_flow {
+    use super::super::scalars::ScalarClass;
+    use super::{I, InstructionFlow, List, Reg, VbcModule};
+    use verum_common::{Map, Set};
+    use verum_vbc::instruction::UnaryFloatOp;
+
+    fn payload(dst: u16) -> I {
+        I::GetVariantData {
+            dst: Reg(dst),
+            variant: Reg(0),
+            field: 0,
+        }
+    }
+
+    fn absolute(reg: u16) -> I {
+        I::UnaryF {
+            op: UnaryFloatOp::Abs,
+            dst: Reg(reg),
+            src: Reg(reg),
+        }
+    }
+
+    fn float_extractions(body: &[I]) -> List<usize> {
+        let module = VbcModule::new("scalar_flow".into());
+        let graph = InstructionFlow::build(&module, body).unwrap();
+        let inputs = graph
+            .scalar_inputs(&module, body, &Set::new(), &Map::new())
+            .unwrap();
+        body.iter()
+            .enumerate()
+            .filter_map(|(pc, op)| {
+                (matches!(op, I::GetVariantData { .. })
+                    && inputs.get(&pc) == Some(&ScalarClass::Float))
+                .then_some(pc)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_payload_copy_must_reach_the_projection_on_every_path() {
+        let module = VbcModule::new("typed_variant".into());
+        let mut parameters = Map::new();
+        parameters.insert(Reg(0), ScalarClass::Integer);
+        let mut body = [
+            I::Mov { dst: Reg(1), src: Reg(0) },
+            I::JmpIf { cond: Reg(3), offset: 2 },
+            I::Mov { dst: Reg(1), src: Reg(2) },
+            I::GetVariantData { dst: Reg(1), variant: Reg(1), field: 0 },
+            I::RetV,
+        ];
+        let projected = |body: &[I]| {
+            InstructionFlow::build(&module, body)
+                .unwrap()
+                .scalar_inputs(&module, body, &Set::new(), &parameters)
+                .unwrap()
+                .get(&3)
+                .copied()
+        };
+        assert!(projected(&body).is_none());
+        body[2] = I::Mov { dst: Reg(1), src: Reg(0) };
+        assert!(projected(&body) == Some(ScalarClass::Integer));
+    }
+
+    #[test]
+    fn independent_floats_do_not_exhaust_the_payload_queue() {
+        // Without pruning, each use walks past 599 unrelated instructions
+        // to reach its own load. Only the last use can see a payload.
+        let mut body = List::from_iter([payload(1), payload(2)]);
+        for r in 3..603 {
+            body.push(I::LoadF {
+                dst: Reg(r),
+                value: 1.25,
+            });
+        }
+        for r in 3..603 {
+            body.push(absolute(r));
+        }
+        body.push(absolute(2));
+        body.push(I::RetV);
+        assert_eq!(float_extractions(&body).as_slice(), &[1]);
+    }
+
+    #[test]
+    fn backedge_preserves_a_copy_until_its_own_slot_is_overwritten() {
+        // Only the backedge carries the extracted value to the loop head.
+        let mut body = [
+            I::LoadF {
+                dst: Reg(1),
+                value: 0.0,
+            },
+            absolute(1),
+            I::JmpIf {
+                cond: Reg(3),
+                offset: 6,
+            },
+            payload(2),
+            I::Mov {
+                dst: Reg(1),
+                src: Reg(2),
+            },
+            I::LoadI {
+                dst: Reg(2),
+                value: 7,
+            },
+            I::Nop,
+            I::Jmp { offset: -6 },
+            I::RetV,
+        ];
+        assert_eq!(float_extractions(&body).as_slice(), &[3]);
+        body[6] = I::LoadF {
+            dst: Reg(1),
+            value: 1.0,
+        };
+        assert!(float_extractions(&body).is_empty());
+    }
+
+    #[test]
+    fn handler_resets_incoming_payloads_but_preserves_local_evidence() {
+        let mut body = [
+            payload(1),
+            payload(2),
+            I::TryBegin { handler_offset: 4 },
+            absolute(1),
+            I::TryEnd,
+            I::RetV,
+            absolute(2),
+            payload(4),
+            absolute(4),
+            I::RetV,
+        ];
+        assert_eq!(float_extractions(&body).as_slice(), &[0, 7]);
+
+        // The same graph with an ordinary branch preserves r2 on that edge.
+        body[2] = I::JmpIf {
+            cond: Reg(3),
+            offset: 4,
+        };
+        body[4] = I::Nop;
+        assert_eq!(float_extractions(&body).as_slice(), &[0, 1, 7]);
+    }
+}
+
 #[test]
 fn word_width_requires_a_word_on_every_loop_and_recovery_edge() {
     use verum_common::Set;

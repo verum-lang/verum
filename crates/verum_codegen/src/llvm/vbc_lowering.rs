@@ -3331,6 +3331,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         let closure_captures = vbc_func.descriptor.closure_capture_count;
         let mut wide_int_regs = Set::new();
         let mut word_params = Set::new();
+        let mut numeric_payloads = Map::new();
         let mut wide_parameters = Set::new();
         for (index, param) in llvm_fn.get_param_iter().enumerate() {
             if !param.is_int_value() { continue; }
@@ -3338,6 +3339,13 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 if index == 0 { continue; }
                 usize::from(captures) + index - 1
             } else { index } as u16;
+            if let Some(param) = vbc_func.descriptor.params.get(index)
+                && let TypeRef::Instantiated { base, args } = &param.type_ref
+                && *base == TypeId::MAYBE && args.len() == 1
+                && let Some(class) = instruction_flow::scalars::payload_class(vbc_module, &args[0])
+            {
+                numeric_payloads.insert(verum_vbc::Reg(register), class);
+            }
             let declared_bits = vbc_func.descriptor.params.get(index).and_then(|p| {
                 match verum_vbc::type_layout::numeric_representation_with(&p.type_ref, |id| vbc_module.get_type(id)) {
                     Some(verum_vbc::type_layout::NumericRepresentation::Integer { bits, .. }) => Some(bits),
@@ -3425,7 +3433,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 }
             }
         }
-        let scalar_inputs = flow.scalar_inputs(vbc_module, &vbc_func.instructions, &word_params)?;
+        let scalar_inputs = flow.scalar_inputs(vbc_module, &vbc_func.instructions, &word_params, &numeric_payloads)?;
         let integer_word_inputs = flow.integer_word_inputs(
             vbc_module, &vbc_func.instructions, word_params, wide_parameters, &wide_int_regs,
         )?;

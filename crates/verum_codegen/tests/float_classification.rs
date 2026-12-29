@@ -39,6 +39,9 @@ mod stdlib_client;
 #[path = "float_classification/polymorphic_abs.rs"]
 mod polymorphic_abs;
 
+#[path = "float_classification/variant_payload.rs"]
+mod variant_payload;
+
 fn probe(op: MathSubOpcode, wide: bool, preserve: bool) -> VbcModule {
     let (src, dst) = if wide {
         (Reg(257), Reg(270))
@@ -71,10 +74,19 @@ fn probe(op: MathSubOpcode, wide: bool, preserve: bool) -> VbcModule {
 }
 
 fn scalar_probe(result: TypeId, registers: u16, body: &[Instruction]) -> VbcModule {
+    scalar_probe_with_input(TypeRef::Concrete(TypeId::FLOAT), result, registers, body)
+}
+
+fn scalar_probe_with_input(
+    input: TypeRef,
+    result: TypeId,
+    registers: u16,
+    body: &[Instruction],
+) -> VbcModule {
     let mut module = VbcModule::new("float_classification".into());
     let mut function = FunctionDescriptor::new(module.intern_string("probe"));
     function.params.push(ParamDescriptor {
-        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        type_ref: input,
         ..Default::default()
     });
     function.return_type = TypeRef::Concrete(result);

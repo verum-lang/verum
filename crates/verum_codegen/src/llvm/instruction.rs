@@ -5532,9 +5532,9 @@ fn lower_instruction_impl<'ctx>(
                 ctx.mark_float_register(dst.0);
             } else {
                 ctx.set_register(dst.0, value.into());
-                // Re-apply prescan float mark if VBC BinaryF/UnaryF uses this register
-                // (set_register clears all type marks, but prescan is authoritative)
-                if ctx.is_prescan_float_register(dst.0) {
+                // Only this extraction's reaching uses may classify an erased
+                // payload. A later temporary can reuse the same register.
+                if matches!(ctx.scalar_input, Some(super::vbc_lowering::instruction_flow::scalars::ScalarClass::Float)) {
                     ctx.mark_float_register(dst.0);
                 }
             }
