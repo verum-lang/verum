@@ -36,6 +36,7 @@ use super::state::{InterpreterState, TaskId};
 // reference (io_engine.rs:679 — `async_accept` reactor dispatch)
 // without elevating the visibility, breaking the build (E0603).
 pub(crate) mod handlers;
+pub mod return_channel;
 #[cfg(feature = "dispatch_samples")]
 pub mod samples;
 

@@ -139,7 +139,7 @@ pub use state::{
 pub use cbgr_heap::{CbgrHeap, CbgrHeapStats, CbgrObject, CbgrObjectFlags, CbgrObjectRef};
 pub use dispatch_table::{
     DebugControl, DebugRunOutcome, DispatchResult, dispatch_loop_debug, dispatch_loop_table,
-    dispatch_loop_table_with_entry_depth,
+    dispatch_loop_table_with_entry_depth, return_channel,
 };
 #[cfg(feature = "dispatch_samples")]
 pub use dispatch_table::samples;

@@ -85,6 +85,7 @@ pub mod retain_copy;
 pub mod retain_forward;
 pub mod shared_payload;
 pub mod types;
+pub mod typed_facts;
 mod dynamic_protocol;
 mod resource_discipline;
 pub mod value;

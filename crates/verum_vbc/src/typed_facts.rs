@@ -1,0 +1,376 @@
+#![allow(missing_docs)]
+//! Neutral, non-cyclic typed execution facts owned by `verum_vbc` (Track 3).
+//!
+//! Architectural invariant: `verum_types` depends on `verum_vbc`, so `verum_vbc`
+//! MUST NEVER depend on `verum_types`. Instead, `verum_compiler` lowers checked
+//! type and ownership evidence from `verum_types` / `verum_cbgr` into this
+//! crate-owned representation and validates it against the linked [`VbcModule`].
+//!
+//! Execution engines (typed region compiler, narrow-channel dispatch, future
+//! JIT/specialized interpreter) consume ONLY verified [`TypedExecutionFacts`]
+//! rather than reverse-engineering semantics from untyped bytecode patterns.
+
+use crate::module::{FunctionId, VbcModule};
+use crate::types::TypeId;
+use verum_common::{List, Map, Text};
+
+/// Magic bytes for a serialized [`TypedExecutionFacts`] sidecar: `"VBTF"`.
+pub const TYPED_FACTS_MAGIC: [u8; 4] = *b"VBTF";
+/// Binary wire format version of [`TypedExecutionFacts`].
+pub const TYPED_FACTS_VERSION: u16 = 1;
+/// Hard ceiling on function fact entries for bounded decoding.
+pub const MAX_TYPED_FACT_FUNCTIONS: usize = 262_144;
+
+/// Physical/semantic value representation proven by the type checker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ValueRep {
+    /// General NaN-boxed `Value` carrier (polymorphic or unknown representation).
+    TaggedValue,
+    /// Proven 64-bit signed integer (eligible for unboxed register slot).
+    UnboxedI64,
+    /// Proven IEEE-754 64-bit float (eligible for unboxed FP register slot).
+    UnboxedF64,
+    /// Proven boolean (`0` / `1`).
+    UnboxedBool,
+    /// Proven read-only byte slice view (`&[Byte]`).
+    ByteSliceRef,
+    /// Proven concrete heap object of a known `TypeId`.
+    HeapObject(TypeId),
+}
+
+/// Ownership / escape discipline proven across a parameter or return boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum OwnershipFact {
+    /// Borrowed reference; callee does not retire storage.
+    Borrowed = 0,
+    /// Uniquely owned value transferred into callee / out to caller.
+    UniqueOwned = 1,
+    /// Reference-counted shared handle.
+    Shared = 2,
+    /// May escape into ambient heap or global state.
+    Escaped = 3,
+}
+
+impl OwnershipFact {
+    fn from_u8(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Self::Borrowed),
+            1 => Some(Self::UniqueOwned),
+            2 => Some(Self::Shared),
+            3 => Some(Self::Escaped),
+            _ => None,
+        }
+    }
+}
+
+/// Checked execution summary for one VBC function, bound to its exact bytecode digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionExecutionFact {
+    pub function_id: FunctionId,
+    pub param_reps: List<ValueRep>,
+    pub param_ownership: List<OwnershipFact>,
+    pub return_rep: ValueRep,
+    pub return_ownership: OwnershipFact,
+    /// True iff proven allocation-free and side-effect-free.
+    pub pure_no_alloc: bool,
+    /// True iff the function may raise a VBC exception or panic.
+    pub may_throw: bool,
+    /// BLAKE3 digest of the function's VBC bytecode slice at fact-generation time.
+    pub bytecode_digest: [u8; 32],
+}
+
+/// Validation or decoding errors for [`TypedExecutionFacts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypedFactsError {
+    MalformedWire(Text),
+    DuplicateFunction(FunctionId),
+    FunctionNotFound(FunctionId),
+    ArityMismatch {
+        function_id: FunctionId,
+        expected: usize,
+        actual: usize,
+    },
+    OwnershipLengthMismatch {
+        function_id: FunctionId,
+        reps: usize,
+        ownership: usize,
+    },
+    BytecodeDigestMismatch(FunctionId),
+}
+
+impl std::fmt::Display for TypedFactsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MalformedWire(msg) => write!(f, "malformed VBTF typed facts: {msg}"),
+            Self::DuplicateFunction(fid) => {
+                write!(f, "duplicate TypedExecutionFacts for FunctionId({})", fid.0)
+            }
+            Self::FunctionNotFound(fid) => {
+                write!(f, "TypedExecutionFacts references unknown FunctionId({})", fid.0)
+            }
+            Self::ArityMismatch {
+                function_id,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "FunctionId({}) parameter count mismatch: module has {expected}, facts have {actual}",
+                function_id.0
+            ),
+            Self::OwnershipLengthMismatch {
+                function_id,
+                reps,
+                ownership,
+            } => write!(
+                f,
+                "FunctionId({}) param_reps ({reps}) != param_ownership ({ownership})",
+                function_id.0
+            ),
+            Self::BytecodeDigestMismatch(fid) => write!(
+                f,
+                "TypedExecutionFacts bytecode digest mismatch for FunctionId({})",
+                fid.0
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TypedFactsError {}
+
+/// Verified table of compiler-supplied typed execution facts for one [`VbcModule`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TypedExecutionFacts {
+    facts: Map<FunctionId, FunctionExecutionFact>,
+}
+
+impl TypedExecutionFacts {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Compute the canonical BLAKE3 digest of `function_id`'s bytecode inside `module`.
+    pub fn function_bytecode_digest(
+        module: &VbcModule,
+        function_id: FunctionId,
+    ) -> Result<[u8; 32], TypedFactsError> {
+        let desc = module
+            .get_function(function_id)
+            .ok_or(TypedFactsError::FunctionNotFound(function_id))?;
+        let start = desc.bytecode_offset as usize;
+        let end = start
+            .checked_add(desc.bytecode_length as usize)
+            .ok_or(TypedFactsError::FunctionNotFound(function_id))?;
+        let slice = module
+            .bytecode
+            .get(start..end)
+            .ok_or(TypedFactsError::FunctionNotFound(function_id))?;
+        Ok(*blake3::hash(slice).as_bytes())
+    }
+
+    /// Insert a fact entry, rejecting duplicates and mismatched param vectors.
+    pub fn insert(&mut self, fact: FunctionExecutionFact) -> Result<(), TypedFactsError> {
+        if fact.param_reps.len() != fact.param_ownership.len() {
+            return Err(TypedFactsError::OwnershipLengthMismatch {
+                function_id: fact.function_id,
+                reps: fact.param_reps.len(),
+                ownership: fact.param_ownership.len(),
+            });
+        }
+        if self.facts.contains_key(&fact.function_id) {
+            return Err(TypedFactsError::DuplicateFunction(fact.function_id));
+        }
+        self.facts.insert(fact.function_id, fact);
+        Ok(())
+    }
+
+    /// Look up the verified execution fact for `function_id`.
+    #[inline]
+    pub fn get(&self, function_id: FunctionId) -> Option<&FunctionExecutionFact> {
+        self.facts.get(&function_id)
+    }
+
+    /// Number of functions carrying typed execution facts.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.facts.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.facts.is_empty()
+    }
+
+    /// Fail-closed validation against a loaded [`VbcModule`]: verifies every
+    /// entry's function existence, parameter arity, and exact bytecode digest.
+    pub fn verify_against(&self, module: &VbcModule) -> Result<(), TypedFactsError> {
+        for (&fid, fact) in &self.facts {
+            if fact.param_reps.len() != fact.param_ownership.len() {
+                return Err(TypedFactsError::OwnershipLengthMismatch {
+                    function_id: fid,
+                    reps: fact.param_reps.len(),
+                    ownership: fact.param_ownership.len(),
+                });
+            }
+            let desc = module
+                .get_function(fid)
+                .ok_or(TypedFactsError::FunctionNotFound(fid))?;
+            if desc.params.len() != fact.param_reps.len() {
+                return Err(TypedFactsError::ArityMismatch {
+                    function_id: fid,
+                    expected: desc.params.len(),
+                    actual: fact.param_reps.len(),
+                });
+            }
+            let actual_digest = Self::function_bytecode_digest(module, fid)?;
+            if actual_digest != fact.bytecode_digest {
+                return Err(TypedFactsError::BytecodeDigestMismatch(fid));
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_rep(rep: ValueRep, out: &mut Vec<u8>) {
+        match rep {
+            ValueRep::TaggedValue => out.push(0),
+            ValueRep::UnboxedI64 => out.push(1),
+            ValueRep::UnboxedF64 => out.push(2),
+            ValueRep::UnboxedBool => out.push(3),
+            ValueRep::ByteSliceRef => out.push(4),
+            ValueRep::HeapObject(tid) => {
+                out.push(5);
+                out.extend_from_slice(&tid.0.to_le_bytes());
+            }
+        }
+    }
+
+    fn decode_rep(bytes: &[u8], cursor: &mut usize) -> Result<ValueRep, TypedFactsError> {
+        let tag = *bytes
+            .get(*cursor)
+            .ok_or_else(|| TypedFactsError::MalformedWire("EOF reading ValueRep".into()))?;
+        *cursor += 1;
+        match tag {
+            0 => Ok(ValueRep::TaggedValue),
+            1 => Ok(ValueRep::UnboxedI64),
+            2 => Ok(ValueRep::UnboxedF64),
+            3 => Ok(ValueRep::UnboxedBool),
+            4 => Ok(ValueRep::ByteSliceRef),
+            5 => {
+                let end = cursor
+                    .checked_add(4)
+                    .ok_or_else(|| TypedFactsError::MalformedWire("offset overflow".into()))?;
+                let raw = bytes
+                    .get(*cursor..end)
+                    .ok_or_else(|| TypedFactsError::MalformedWire("EOF reading TypeId".into()))?;
+                *cursor = end;
+                Ok(ValueRep::HeapObject(TypeId(u32::from_le_bytes(
+                    raw.try_into().unwrap(),
+                ))))
+            }
+            _ => Err(TypedFactsError::MalformedWire(
+                format!("unknown ValueRep tag {tag}").into(),
+            )),
+        }
+    }
+
+    /// Deterministic binary serialization sorted by `FunctionId`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut sorted: Vec<&FunctionExecutionFact> = self.facts.values().collect();
+        sorted.sort_by_key(|f| f.function_id.0);
+        let mut out = Vec::new();
+        out.extend_from_slice(&TYPED_FACTS_MAGIC);
+        out.extend_from_slice(&TYPED_FACTS_VERSION.to_le_bytes());
+        out.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+        for f in sorted {
+            out.extend_from_slice(&f.function_id.0.to_le_bytes());
+            out.extend_from_slice(&(f.param_reps.len() as u16).to_le_bytes());
+            for &rep in &f.param_reps {
+                Self::encode_rep(rep, &mut out);
+            }
+            for &own in &f.param_ownership {
+                out.push(own as u8);
+            }
+            Self::encode_rep(f.return_rep, &mut out);
+            out.push(f.return_ownership as u8);
+            let flags = (u8::from(f.pure_no_alloc)) | (u8::from(f.may_throw) << 1);
+            out.push(flags);
+            out.extend_from_slice(&f.bytecode_digest);
+        }
+        out
+    }
+
+    /// Bounded fail-closed deserialization of [`TypedExecutionFacts`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, TypedFactsError> {
+        let mut cursor = 0usize;
+        let take = |cursor: &mut usize, n: usize| -> Result<&[u8], TypedFactsError> {
+            let end = cursor
+                .checked_add(n)
+                .ok_or_else(|| TypedFactsError::MalformedWire("offset overflow".into()))?;
+            let slice = bytes
+                .get(*cursor..end)
+                .ok_or_else(|| TypedFactsError::MalformedWire("unexpected EOF".into()))?;
+            *cursor = end;
+            Ok(slice)
+        };
+        if take(&mut cursor, 4)? != TYPED_FACTS_MAGIC {
+            return Err(TypedFactsError::MalformedWire("invalid VBTF magic".into()));
+        }
+        let ver = u16::from_le_bytes(take(&mut cursor, 2)?.try_into().unwrap());
+        if ver != TYPED_FACTS_VERSION {
+            return Err(TypedFactsError::MalformedWire(
+                format!("unsupported VBTF version {ver}").into(),
+            ));
+        }
+        let count = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap()) as usize;
+        if count > MAX_TYPED_FACT_FUNCTIONS {
+            return Err(TypedFactsError::MalformedWire(
+                "function fact count exceeds limit".into(),
+            ));
+        }
+        let mut table = Self::new();
+        for _ in 0..count {
+            let function_id =
+                FunctionId(u32::from_le_bytes(take(&mut cursor, 4)?.try_into().unwrap()));
+            let arity = u16::from_le_bytes(take(&mut cursor, 2)?.try_into().unwrap()) as usize;
+            let mut param_reps = List::new();
+            for _ in 0..arity {
+                param_reps.push(Self::decode_rep(bytes, &mut cursor)?);
+            }
+            let mut param_ownership = List::new();
+            for &b in take(&mut cursor, arity)? {
+                let own = OwnershipFact::from_u8(b).ok_or_else(|| {
+                    TypedFactsError::MalformedWire(format!("invalid OwnershipFact {b}").into())
+                })?;
+                param_ownership.push(own);
+            }
+            let return_rep = Self::decode_rep(bytes, &mut cursor)?;
+            let return_ownership = OwnershipFact::from_u8(take(&mut cursor, 1)?[0]).ok_or_else(
+                || TypedFactsError::MalformedWire("invalid return OwnershipFact".into()),
+            )?;
+            let flags = take(&mut cursor, 1)?[0];
+            if flags & !0b11 != 0 {
+                return Err(TypedFactsError::MalformedWire(
+                    "unknown TypedExecutionFacts flag bits".into(),
+                ));
+            }
+            let mut bytecode_digest = [0u8; 32];
+            bytecode_digest.copy_from_slice(take(&mut cursor, 32)?);
+            table.insert(FunctionExecutionFact {
+                function_id,
+                param_reps,
+                param_ownership,
+                return_rep,
+                return_ownership,
+                pure_no_alloc: (flags & 0b01) != 0,
+                may_throw: (flags & 0b10) != 0,
+                bytecode_digest,
+            })?;
+        }
+        if cursor != bytes.len() {
+            return Err(TypedFactsError::MalformedWire(
+                "trailing bytes after VBTF payload".into(),
+            ));
+        }
+        Ok(table)
+    }
+}
