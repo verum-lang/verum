@@ -966,7 +966,7 @@ pub struct VbcCodegen {
     functions: Vec<VbcFunction>,
     /// Private source sites awaiting the selected, possibly archived bodies.
     cursor_sites: Map<FunctionId, iteration_cursor_cleanup::CursorSites>,
-    receiver_sites: Map<FunctionId, temporary_receiver::ReceiverSites>,
+    temporary_loans: Map<FunctionId, temporary_receiver::LoanSites>,
     conversion_sites: Map<FunctionId, signed_float::Sites>,
 
     /// Type descriptors.
@@ -2600,7 +2600,7 @@ impl VbcCodegen {
             config,
             functions: Vec::new(),
             cursor_sites: Map::new(),
-            receiver_sites: Map::new(),
+            temporary_loans: Map::new(),
             conversion_sites: Map::new(),
             types: Vec::new(),
             source_declaration_error: None,
@@ -11991,7 +11991,7 @@ impl VbcCodegen {
             }
             // Last-wins: replace.  User-code compilation path.
             self.cursor_sites.remove(&vbc_func.descriptor.id);
-            self.receiver_sites.remove(&vbc_func.descriptor.id);
+            self.temporary_loans.remove(&vbc_func.descriptor.id);
             self.conversion_sites.remove(&vbc_func.descriptor.id);
             self.functions[existing_idx] = vbc_func;
             return true;
@@ -20382,7 +20382,7 @@ impl VbcCodegen {
         let type_hints = self.ctx.collect_register_type_hints();
         let value_uses = self.ctx.registers.value_uses.uses.clone();
         let cursor_sites = std::mem::take(&mut self.ctx.registers.value_uses.cursor_sites);
-        let receiver_sites = std::mem::take(&mut self.ctx.registers.value_uses.receiver_sites);
+        let temporary_loans = std::mem::take(&mut self.ctx.registers.value_uses.temporary_loans);
         let conversions = std::mem::take(&mut self.ctx.registers.value_uses.conversions);
         let inferred_result = self.ctx.registers.source_returns.completed(&self.ctx.instructions);
         if let Some((handler, owners)) = parameter_unwind {
@@ -20743,13 +20743,13 @@ impl VbcCodegen {
         }
         descriptor.value_uses = crate::value_use::ValueUsePlan::new(&instructions, value_uses, &descriptor);
         let sites = iteration_cursor_cleanup::CursorSites::seal(&instructions, cursor_sites);
-        let receivers = temporary_receiver::ReceiverSites::seal(&instructions, receiver_sites);
+        let loans = temporary_receiver::LoanSites::seal(&instructions, temporary_loans);
         let conversions = signed_float::Sites::seal(&instructions, conversions);
         let id = descriptor.id;
         let vbc_func = VbcFunction::new(descriptor, instructions);
         if self.push_function_dedup(vbc_func) {
             if let Some(sites) = sites { self.cursor_sites.insert(id, sites); }
-            if let Some(receivers) = receivers { self.receiver_sites.insert(id, receivers); }
+            if let Some(loans) = loans { self.temporary_loans.insert(id, loans); }
             if let Some(sites) = conversions { self.conversion_sites.insert(id, sites); }
         }
         Ok(())
@@ -25311,8 +25311,8 @@ impl VbcCodegen {
                     func_id_remap.get(&id.0).copied().map(FunctionId)
                 });
             }
-            let expansion = self.receiver_sites.get(&func.descriptor.id).and_then(|sites| {
-                sites.apply(&mut module, func, index, |id| {
+            let expansion = self.temporary_loans.get(&func.descriptor.id).and_then(|sites| {
+                sites.apply(&mut module, func, index, &self.ctx.constants, |id| {
                     func_id_remap.get(&id.0).copied().map(FunctionId)
                 })
             });

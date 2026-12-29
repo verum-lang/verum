@@ -9426,6 +9426,9 @@ impl VbcCodegen {
                         func_id: final_func_id,
                         args: call_args,
                     });
+                    if call_arg_count == 1 {
+                        self.record_temporary_argument(args, operands_start);
+                    }
                 }
             }
         }

@@ -174,7 +174,7 @@ pub(super) struct ReturnUseCapture {
 #[derive(Debug, Clone, Default)]
 pub(super) struct ValueUseRecorder {
     pub(super) cursor_sites: List<super::iteration_cursor_cleanup::CursorSite>,
-    pub(super) receiver_sites: List<super::temporary_receiver::ReceiverSite>,
+    pub(super) temporary_loans: List<super::temporary_receiver::LoanSite>,
     pub(super) conversions: List<super::signed_float::Site>,
     next_binding: u32,
     pub active: Map<Reg, BindingFact>,

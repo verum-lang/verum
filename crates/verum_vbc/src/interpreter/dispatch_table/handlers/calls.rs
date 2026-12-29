@@ -338,7 +338,8 @@ fn resolve_call(
         }
     } else if iv == IV_UNKNOWN && bytecode_length != 0
         && func.params.len() == usize::from(args.count)
-        && crate::record_call::source_record(&state.module, func).is_some()
+        && (crate::record_call::source_record(&state.module, func).is_some()
+            || crate::record_call::source_text(&state.module, func))
     {
         // A fully selected local body takes precedence over a bare-name
         // host intercept. Cache this decision for this image only.

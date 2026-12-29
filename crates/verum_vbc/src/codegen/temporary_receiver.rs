@@ -1,34 +1,35 @@
 //! A temporary loan survives the observer and is retired on either exit.
 //! Only the linker can see both actual bodies. Site records are private to
 //! this compilation and never recovered from an imported instruction pattern.
-use super::VbcCodegen;
+use super::{VbcCodegen, context::ConstantEntry};
 use crate::{
     Instruction,
     drop_plan::{self, DropPlan},
-    instruction::Reg,
+    instruction::{Reg, TextSubOpcode},
     iteration_step::scalar,
     module::{FunctionDescriptor, FunctionId, VbcFunction, VbcModule},
     types::{TypeId, TypeRef},
     value_use::ValueUsePlan,
 };
-use verum_ast::{Expr, ExprKind, method_dispatch::ReceiverKind};
+use verum_ast::{Expr, ExprKind, UnOp, method_dispatch::ReceiverKind};
 use verum_common::{List, Maybe};
 
 const MAX_STEPS: usize = 96;
 const MAX_FIELDS: usize = 32;
 
 #[derive(Clone, Debug)]
-pub(super) struct ReceiverSite {
+pub(super) struct LoanSite {
     start: usize,
+    call: usize,
     owner: Reg,
     declaration: TypeRef,
     producer: FunctionId,
     observer: FunctionId,
 }
 
-pub(super) struct ReceiverSites {
+pub(super) struct LoanSites {
     seal: [u8; 32],
-    sites: List<ReceiverSite>,
+    sites: List<LoanSite>,
 }
 
 impl VbcCodegen {
@@ -80,19 +81,60 @@ impl VbcCodegen {
         self.ctx
             .registers
             .value_uses
-            .receiver_sites
-            .push(ReceiverSite {
+            .temporary_loans
+            .push(LoanSite {
                 start,
+                call: start + 2,
                 owner,
                 declaration: TypeRef::Concrete(*id),
                 producer: FunctionId(*func_id),
                 observer,
             });
     }
+
+    /// Only the single, explicit operand is evaluated. A sibling argument
+    /// (including a default) could escape, throw, or install its own cleanup
+    /// before the observer. Such calls require a larger lifetime proof.
+    pub(super) fn record_temporary_argument(&mut self, arguments: &[Expr], start: usize) {
+        let [argument] = arguments else { return };
+        let ExprKind::Unary {
+            op: UnOp::Ref,
+            expr,
+        } = &Self::normalized_place(argument).kind
+        else {
+            return;
+        };
+        if !matches!(&expr.kind, ExprKind::Call { args, .. } if args.is_empty()) {
+            return;
+        }
+        let Some(body) = self.ctx.instructions.get(start..) else {
+            return;
+        };
+        let Some(site) = LoanSite::text_argument(start, body) else {
+            return;
+        };
+        let Instruction::Call { dst: root, .. } = body[0] else {
+            return;
+        };
+        if !self.ctx.registers.is_referent_pinned(site.owner)
+            || self.ctx.registers.is_referent_pinned(root)
+            || [root, site.owner].into_iter().any(|r| {
+                self.ctx.is_raw_pointer(r)
+                    || self.ctx.registers.is_local_register(r)
+                    || self.ctx.registers.value_uses.fact(r).is_some()
+            })
+            || self
+                .ctx
+                .has_label_in_instruction_range(start + 1, site.call)
+        {
+            return;
+        }
+        self.ctx.registers.value_uses.temporary_loans.push(site);
+    }
 }
 
-impl ReceiverSites {
-    pub(super) fn seal(code: &[Instruction], sites: List<ReceiverSite>) -> Maybe<Self> {
+impl LoanSites {
+    pub(super) fn seal(code: &[Instruction], sites: List<LoanSite>) -> Maybe<Self> {
         (!sites.is_empty()).then(|| Self {
             seal: ValueUsePlan::body_hash(code),
             sites,
@@ -104,6 +146,7 @@ impl ReceiverSites {
         module: &mut VbcModule,
         function: &VbcFunction,
         index: usize,
+        constants: &[ConstantEntry],
         lookup: impl Fn(FunctionId) -> Maybe<FunctionId>,
     ) -> Maybe<Expansion> {
         if self.seal != ValueUsePlan::body_hash(&function.instructions) {
@@ -118,8 +161,8 @@ impl ReceiverSites {
             let Some(observer) = lookup(site.observer) else {
                 continue;
             };
-            if let Some(()) = site.check(module, code, producer, observer) {
-                selected.push((site.start + 2, site.owner, site.declaration.clone()));
+            if let Some(()) = site.check(module, code, producer, observer, constants) {
+                selected.push(site.clone());
             }
         }
         if selected.is_empty() {
@@ -131,12 +174,15 @@ impl ReceiverSites {
     }
 }
 
-/// A validated chain of distinct use sites. New positions follow all
-/// preceding expansions, and a call receipt points at the call itself.
-pub(super) struct Expansion(List<(usize, Reg, TypeRef)>);
+/// Start the guard after the stable owner is initialized. Include Ref and
+/// staging in the guard if present. Existing receipts still point at their
+/// instructions, and every external edge lands outside the guarded region.
+pub(super) struct Expansion(List<LoanSite>);
 impl Expansion {
     fn offset(&self, slot: usize) -> usize {
-        slot + 6 * self.0.partition_point(|(pc, ..)| *pc < slot)
+        let before = self.0.partition_point(|site| site.call < slot);
+        let inside = self.0.get(before).is_some_and(|site| site.guard() < slot);
+        slot + 6 * before + usize::from(inside)
     }
 
     pub(super) fn uses(
@@ -146,10 +192,10 @@ impl Expansion {
     ) -> Maybe<()> {
         for receipt in &mut plan.uses {
             let old = receipt.instruction as usize;
-            let call = self.0.binary_search_by_key(&old, |site| site.0).is_ok();
+            let guard = self.0.binary_search_by_key(&old, LoanSite::guard).is_ok();
             receipt.instruction = self
                 .offset(old)
-                .checked_add(usize::from(call))?
+                .checked_add(usize::from(guard))?
                 .try_into()
                 .ok()?;
         }
@@ -160,7 +206,7 @@ impl Expansion {
     fn expand(&self, caller: &mut FunctionDescriptor) -> Maybe<()> {
         let body = caller.instructions.as_ref()?;
         let size = self.offset(body.len());
-        if size > i32::MAX as usize || self.0.windows(2).any(|p| p[0].0 + 2 >= p[1].0) {
+        if size > i32::MAX as usize || self.0.windows(2).any(|p| p[0].call >= p[1].start) {
             return None;
         }
         let mut code = List::with_capacity(size);
@@ -175,9 +221,9 @@ impl Expansion {
                     legal = false;
                     return old;
                 };
-                // No edge may bypass the producer to reach either the Mov or Call.
-                let j = self.0.partition_point(|(pc, ..)| *pc < target);
-                if self.0.get(j).is_some_and(|(pc, ..)| *pc <= target + 1) {
+                // No edge may bypass production or enter an active loan.
+                let j = self.0.partition_point(|site| site.call < target);
+                if self.0.get(j).is_some_and(|site| site.start < target) {
                     legal = false;
                 }
                 self.offset(target) as i32 - self.offset(index) as i32
@@ -185,22 +231,24 @@ impl Expansion {
             if !legal {
                 return None;
             }
-            if let Some((_, src, ty)) = sites.next_if(|(pc, ..)| *pc == index) {
+            if let Some(site) = sites.peek().filter(|site| site.guard() == index) {
+                code.push(Instruction::TryBegin {
+                    handler_offset: (site.call - index) as i32 + 4,
+                });
+            }
+            code.push(op);
+            if let Some(site) = sites.next_if(|site| site.call == index) {
                 let retire = || Instruction::DropTyped {
-                    src: *src,
-                    type_ref: ty.clone(),
+                    src: site.owner,
+                    type_ref: site.declaration.clone(),
                 };
                 code.extend([
-                    Instruction::TryBegin { handler_offset: 4 },
-                    op,
                     Instruction::TryEnd,
                     Instruction::Jmp { offset: 3 },
                     retire(),
                     Instruction::RethrowException,
                     retire(),
                 ]);
-            } else {
-                code.push(op);
             }
         }
         if code.len() != size {
@@ -217,15 +265,94 @@ impl Expansion {
     }
 }
 
-impl ReceiverSite {
+impl LoanSite {
+    fn guard(&self) -> usize {
+        self.start + 2
+    }
+
+    /// The producer result is immediately moved to a fresh pinned slot.
+    /// Its reference is staged once and read by exactly one ordinary call.
+    fn text_argument(start: usize, body: &[Instruction]) -> Maybe<Self> {
+        use Instruction::*;
+        let [
+            Call {
+                dst: root,
+                func_id: make,
+                args: first,
+            },
+            Mov { dst: owner, src },
+            Ref {
+                dst: loan,
+                src: referent,
+            },
+            Mov {
+                dst: staged,
+                src: copy,
+            },
+            Call {
+                dst,
+                func_id: observe,
+                args,
+            },
+        ] = body
+        else {
+            return None;
+        };
+        if first.count != 0
+            || root != src
+            || owner != referent
+            || loan != copy
+            || args.count != 1
+            || args.start != *staged
+            || dst == owner
+            || dst == staged
+            || root == owner
+            || root == loan
+            || root == staged
+            || owner == loan
+            || owner == staged
+            || loan == staged
+        {
+            return None;
+        }
+        Some(Self {
+            start,
+            call: start + body.len() - 1,
+            owner: *owner,
+            declaration: TypeRef::Concrete(TypeId::TEXT),
+            producer: FunctionId(*make),
+            observer: FunctionId(*observe),
+        })
+    }
+
     fn check(
         &self,
         module: &VbcModule,
         code: &[Instruction],
         producer: FunctionId,
         observer: FunctionId,
+        constants: &[ConstantEntry],
     ) -> Maybe<()> {
         use Instruction::*;
+        if self.declaration == TypeRef::Concrete(TypeId::TEXT) {
+            let linked = Self::text_argument(self.start, code.get(self.start..=self.call)?)?;
+            let make = ordinary(module, producer, 0)?;
+            let read = ordinary(module, observer, 1)?;
+            if linked.owner != self.owner
+                || linked.producer != producer
+                || linked.observer != observer
+                || !crate::record_call::source_text(module, make)
+                || !crate::record_call::source_text(module, read)
+                || !matches!(
+                    drop_plan::build(module, &self.declaration).ok()?,
+                    DropPlan::Text
+                )
+            {
+                return None;
+            }
+            prove_body(make, Proof::FreshText(constants))?;
+            return prove_body(read, Proof::ReadText);
+        }
         let [
             Call {
                 dst: root,
@@ -277,8 +404,8 @@ impl ReceiverSite {
         } else {
             Some(plain_record(module, output)?)
         };
-        prove_body(make, None, Some(input))?;
-        prove_body(read, Some(input), result)
+        prove_body(make, Proof::FreshRecord(input))?;
+        prove_body(read, Proof::ReadRecord(input, result))
     }
 }
 
@@ -334,10 +461,18 @@ fn plain_record(module: &VbcModule, ty: &TypeRef) -> Maybe<Layout> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum Proof<'a> {
+    FreshRecord(Layout),
+    ReadRecord(Layout, Maybe<Layout>),
+    FreshText(&'a [ConstantEntry]),
+    ReadText,
+}
+
 /// Separate provenance for caller storage, scalar observations and an
 /// independent allocation. Unknown operands, transfers, addresses, calls,
 /// stores through self and non-linear flow all fail closed.
-fn prove_body(f: &FunctionDescriptor, input: Maybe<Layout>, output: Maybe<Layout>) -> Maybe<()> {
+fn prove_body(f: &FunctionDescriptor, proof: Proof<'_>) -> Maybe<()> {
     use Instruction::*;
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Origin {
@@ -345,14 +480,22 @@ fn prove_body(f: &FunctionDescriptor, input: Maybe<Layout>, output: Maybe<Layout
         Loan,
         Scalar,
         Fresh,
+        Text,
         Constant,
     }
+    let (input, output) = match proof {
+        Proof::FreshRecord(layout) => (None, Some(layout)),
+        Proof::ReadRecord(layout, result) => (Some(layout), result),
+        Proof::FreshText(_) | Proof::ReadText => (None, None),
+    };
+    let observer = matches!(proof, Proof::ReadRecord(..) | Proof::ReadText);
+    let text_producer = matches!(proof, Proof::FreshText(_));
     let body = f.instructions.as_deref()?;
     if body.len() > MAX_STEPS || f.register_count as usize > MAX_STEPS {
         return None;
     }
     let mut regs = [Origin::Unknown; MAX_STEPS];
-    if input.is_some() {
+    if observer {
         regs[0] = Origin::Loan;
     }
     let mut allocated = false;
@@ -365,8 +508,73 @@ fn prove_body(f: &FunctionDescriptor, input: Maybe<Layout>, output: Maybe<Layout
             LoadI { dst, .. } | LoadSmallI { dst, .. } | LoadTrue { dst } | LoadFalse { dst } => {
                 (dst, Origin::Scalar)
             }
-            LoadK { dst, .. } => (dst, Origin::Constant),
-            Mov { dst, src } => (dst, get(src)?),
+            LoadK { dst, const_id } => {
+                // The linked pool is populated after this pass in the same
+                // order. In particular, large integers also use LoadK.
+                let origin = if let Proof::FreshText(constants) = proof {
+                    match constants.get(const_id as usize)? {
+                        ConstantEntry::Int(_) => Origin::Scalar,
+                        ConstantEntry::String(_) => Origin::Constant,
+                        _ => return None,
+                    }
+                } else {
+                    Origin::Constant
+                };
+                (dst, origin)
+            }
+            Mov { dst, src } => {
+                let origin = get(src)?;
+                if origin == Origin::Text {
+                    // A forwarded owner has one usable name. A later drop
+                    // of the old slot cannot leave a fresh return witness.
+                    regs[usize::from(src.0)] = Origin::Unknown;
+                }
+                (dst, origin)
+            }
+            Concat { dst, a, b }
+                if text_producer
+                    && [a, b]
+                        .into_iter()
+                        .all(|r| matches!(get(r), Some(Origin::Constant | Origin::Text))) =>
+            {
+                (dst, Origin::Text)
+            }
+            TextExtended {
+                sub_op,
+                ref operands,
+            } => {
+                let mut cursor = 0;
+                let dst = crate::encoding::decode_reg(operands, &mut cursor).ok()?;
+                let src = crate::encoding::decode_reg(operands, &mut cursor).ok()?;
+                if cursor != operands.len() {
+                    return None;
+                }
+                match (proof, TextSubOpcode::from_byte(sub_op)?, get(src)?) {
+                    (
+                        Proof::ReadText,
+                        TextSubOpcode::ByteLen | TextSubOpcode::CharLen | TextSubOpcode::IsEmpty,
+                        Origin::Loan,
+                    ) => (dst, Origin::Scalar),
+                    (
+                        Proof::FreshText(_),
+                        TextSubOpcode::IntToText | TextSubOpcode::UIntToText,
+                        Origin::Scalar,
+                    ) => (dst, Origin::Text),
+                    _ => return None,
+                }
+            }
+            DropTyped { src, ref type_ref }
+                if text_producer
+                    && match get(src)? {
+                        Origin::Constant | Origin::Text => {
+                            *type_ref == TypeRef::Concrete(TypeId::TEXT)
+                        }
+                        Origin::Scalar => scalar(type_ref),
+                        _ => false,
+                    } =>
+            {
+                (src, Origin::Unknown)
+            }
             CloneTyped {
                 dst,
                 src,
@@ -406,7 +614,8 @@ fn prove_body(f: &FunctionDescriptor, input: Maybe<Layout>, output: Maybe<Layout
             }
             Ret { value } => {
                 return match output {
-                    None if number(value) => Some(()),
+                    None if text_producer && get(value)? == Origin::Text => Some(()),
+                    None if observer && number(value) => Some(()),
                     Some(target)
                         if get(value)? == Origin::Fresh
                             && initialized == (1u64 << target.fields) - 1 =>
@@ -416,13 +625,13 @@ fn prove_body(f: &FunctionDescriptor, input: Maybe<Layout>, output: Maybe<Layout
                     _ => None,
                 };
             }
-            Panic { .. } if input.is_some() => return Some(()),
+            Panic { .. } if observer => return Some(()),
             PanicAt {
                 message,
                 file,
                 line,
                 column,
-            } if input.is_some()
+            } if observer
                 && get(message)? == Origin::Constant
                 && get(file)? == Origin::Constant
                 && number(line)
@@ -430,7 +639,7 @@ fn prove_body(f: &FunctionDescriptor, input: Maybe<Layout>, output: Maybe<Layout
             {
                 return Some(());
             }
-            Throw { error } if input.is_some() && number(error) => return Some(()),
+            Throw { error } if observer && number(error) => return Some(()),
             _ => return None,
         };
         *regs.get_mut(usize::from(dst.0))? = origin;
