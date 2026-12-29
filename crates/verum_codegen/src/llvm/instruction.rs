@@ -22559,16 +22559,26 @@ fn lower_arith_extended<'ctx>(
             Ok(())
         }
         Some(ArithSubOpcode::ZextI) => {
-            if operands.len() < 2 {
-                return Ok(());
+            let (dst, src, from, _) = verum_vbc::encoding::decode_integer_extension(operands)
+                .map_err(|error| LlvmLoweringError::unsupported(format!("invalid ZextI: {error}")))?;
+            if ctx.body_register_count.is_none_or(|count| dst.0 >= count || src.0 >= count) {
+                return Err(LlvmLoweringError::unsupported("ZextI register outside the function"));
             }
-            let dst = op_reg(operands, 0);
-            let a = as_i64(ctx, ctx.get_register(op_reg(operands, 1))?, "a")?;
-            let result = ctx
-                .builder()
-                .build_int_z_extend(a, i64_ty, "zext")
-                .or_llvm_err()?;
-            ctx.set_register(dst, result.into());
+            let input = ctx.get_register(src.0)?;
+            if !matches!(input, BasicValueEnum::IntValue(i) if i.get_type().get_bit_width() > 1) {
+                return Err(LlvmLoweringError::unsupported("ZextI requires an integer source"));
+            }
+            // The target fits in the VBC word. Discard bits outside the
+            // declared source even when both logical widths are equal.
+            let word = as_i64(ctx, input, "zext_source")?;
+            let result = if from == 64 {
+                word
+            } else {
+                let ty = ctx.llvm_context().custom_width_int_type(u32::from(from));
+                let low = ctx.builder().build_int_truncate(word, ty, "zext_narrow").or_llvm_err()?;
+                ctx.builder().build_int_z_extend(low, i64_ty, "zext").or_llvm_err()?
+            };
+            ctx.set_register(dst.0, result.into());
             Ok(())
         }
         Some(ArithSubOpcode::FptruncF) => {

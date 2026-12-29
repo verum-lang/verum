@@ -956,24 +956,25 @@ fn arith_extended_body(
         }
 
         Some(ArithSubOpcode::ZextI) => {
-            // Zero-extend integer from narrower to wider type
-            // Format: dst:reg, src:reg, from_bits:u8, to_bits:u8
-            let dst = read_reg(state)?;
-            let src = read_reg(state)?;
-            let from_bits = read_u8(state)?;
-            let _to_bits = read_u8(state)?; // VBC uses 64-bit values, so to_bits is implicit
-
-            let v = lenient_i64(state.get_reg(src)) as u64;
-
-            // Zero-extend by masking to from_bits
-            let mask = if from_bits >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << from_bits) - 1
-            };
-            let result = (v & mask) as i64;
-
-            state.set_reg(dst, Value::from_i64(result));
+            let pc = state.pc() as usize;
+            let (dst, src, from, _) = read_operand(state, |bytes, cursor| {
+                let extension = crate::encoding::decode_integer_extension(&bytes[*cursor..])?;
+                *cursor = bytes.len();
+                Ok(extension)
+            })?;
+            if state.call_stack.current().is_none_or(|frame| {
+                dst.0 >= frame.reg_count || src.0 >= frame.reg_count
+            }) {
+                return Err(InterpreterError::InvalidBytecode {
+                    pc,
+                    message: "ZextI register outside the function".into(),
+                });
+            }
+            let word = state.get_reg(src).try_as_i64().ok_or(InterpreterError::TypeMismatch {
+                expected: "integer", got: "non-integer", operation: "ZextI",
+            })?;
+            let mask = u64::MAX >> (64 - from);
+            state.set_reg(dst, Value::from_i64((word as u64 & mask) as i64));
             Ok(DispatchResult::Continue)
         }
 

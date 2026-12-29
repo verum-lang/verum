@@ -178,9 +178,14 @@ impl<'a> WitnessScope<'a> {
 /// operands of an in-place operation. Return the first invalid operand in
 /// wire order. This runs once per image, never in the dispatch loop.
 #[inline]
-fn invalid_scalar_register(instruction: &Instruction, limit: u16) -> Option<Reg> {
+fn scalar_operand_error(
+    instruction: &Instruction,
+    limit: u16,
+    offset: usize,
+    context: impl std::fmt::Display,
+) -> Option<VbcError> {
     use Instruction::*;
-    match *instruction {
+    let reg = match *instruction {
         LoadI { dst, .. }
         | LoadF { dst, .. }
         | LoadSmallI { dst, .. }
@@ -210,8 +215,24 @@ fn invalid_scalar_register(instruction: &Instruction, limit: u16) -> Option<Reg>
         | CmpF { dst, a, b, .. }
         | CmpG { dst, a, b, .. }
         | CmpU { dst, a, b, .. } => [dst, a, b].into_iter().find(|r| r.0 >= limit),
+        ArithExtended { sub_op, ref operands }
+            if sub_op == crate::instruction::ArithSubOpcode::ZextI.to_byte() =>
+        {
+            match crate::encoding::decode_integer_extension(operands) {
+                Ok((dst, src, _, _)) => [dst, src].into_iter().find(|r| r.0 >= limit),
+                Err(error) => return Some(VbcError::InvalidInstructionEncoding {
+                    offset,
+                    reason: format!("invalid ZextI at {context}: {error}"),
+                }),
+            }
+        }
         _ => None,
-    }
+    }?;
+    Some(VbcError::RegisterOutOfBounds {
+        reg: reg.0,
+        max: limit,
+        context: context.to_string(),
+    })
 }
 
 impl<'a> Validator<'a> {
@@ -894,13 +915,11 @@ impl<'a> Validator<'a> {
             // also have a structured projection used by both backends.
             if self.errors.len() == before && let Some(body) = &func_desc.instructions {
                 for (index, op) in body.iter().enumerate() {
-                    if let Some(reg) = invalid_scalar_register(op, func_desc.register_count)
-                    {
-                        self.errors.push(VbcError::RegisterOutOfBounds {
-                            reg: reg.0,
-                            max: func_desc.register_count,
-                            context: format!("fn#{} instruction #{index}", func_desc.id.0),
-                        });
+                    if let Some(error) = scalar_operand_error(
+                        op, func_desc.register_count, index,
+                        format_args!("fn#{} instruction #{index}", func_desc.id.0),
+                    ) {
+                        self.errors.push(error);
                     }
                     if let Some(ids) = &mut self.contexts {
                         ids.observe(op);
@@ -2305,8 +2324,8 @@ impl<'a> Validator<'a> {
             // Scalar and basic context operands. Other residual
             // opcodes still rely on their individual interpreter checks.
             _ => {
-                if let Some(reg) = invalid_scalar_register(instr, max_reg) {
-                    self.check_reg(reg, max_reg, &func_name);
+                if let Some(error) = scalar_operand_error(instr, max_reg, instr_start, func_name) {
+                    self.errors.push(error);
                 }
             }
         }
