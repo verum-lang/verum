@@ -44315,8 +44315,17 @@ fn lower_ref<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> R
             }
         } else {
             // Heap object or inline struct — value IS the pointer. Pass through.
+            // Keep the layout of a directly forwarded Text before set_register
+            // clears a reused destination. Its borrow carries no ownership.
+            // An address into another object still needs its own slot proof.
+            let direct_text = ctx.is_text_register(src.0)
+                && !ctx.is_ref_param_register(src.0)
+                && ctx.interior_reference(src.0) != Some(InteriorReference::SlotAddress);
             let ptr = as_ptr(ctx, ctx.get_register(src.0)?, "ptr")?;
             ctx.set_register(dst.0, ptr.into());
+            if direct_text {
+                ctx.mark_text_register(dst.0);
+            }
             ctx.record_reference_site(super::native_call::ReferenceSiteKind::PassthroughOutput {
                 register: dst.0,
                 source: src.0,
