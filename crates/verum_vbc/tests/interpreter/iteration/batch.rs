@@ -39,6 +39,10 @@ fn first_turn(s: &mut InterpreterState) -> (Edge, usize) {
     assert_eq!(s.pc(), 0);
     assert_eq!(s.call_stack.depth(), 1);
     s.config.max_instructions = 0;
+    linked_edge(s)
+}
+
+fn linked_edge(s: &mut InterpreterState) -> (Edge, usize) {
     let site = Site::header(s, false).unwrap();
     let call = s.bound_cache.prefix(&s.module, site).unwrap();
     let edge = Edge::link(s, FunctionId(0), call.resume).unwrap();
@@ -50,6 +54,81 @@ fn first_turn(s: &mut InterpreterState) -> (Edge, usize) {
         .position(|entry| matches!(entry, Some((FunctionId(0), Some(_)))))
         .unwrap();
     (edge, slot)
+}
+
+#[test]
+fn terminal_admission_rechecks_poll_fuel_and_receiver_epoch_after_the_last_store() {
+    use super::super::tests::cycle::terminal::{EMPTY, PREFIX, TURN, image};
+    use std::{
+        sync::{Arc, atomic::AtomicBool},
+        time::Instant,
+    };
+    use verum_common::cbgr::GEN_MAX;
+
+    const HEADER: u64 = super::POLL_MASK + 1 - EMPTY / 2;
+    const DUE: u64 = HEADER + EMPTY;
+    for mode in ["exact", "short", "cancel", "expired", "unarmed", "epoch"] {
+        let mut vm = image(false);
+        let s = &mut vm.state;
+        s.config.timeout_ms = 0;
+        s.global_instruction_count = HEADER - PREFIX;
+        s.config.max_instructions = HEADER - TURN;
+        enter_cycle(s);
+        assert_eq!((s.global_instruction_count, s.pc()), (HEADER - TURN, 0));
+        let (edge, slot) = linked_edge(s);
+        let epoch = s.heap.current_epoch();
+        s.config.max_instructions = DUE;
+        match mode {
+            "exact" => {}
+            "short" => s.config.max_instructions -= 1,
+            "cancel" => s.config.cancel_flag = Some(Arc::new(AtomicBool::new(false))),
+            "expired" => s.dispatch_deadline = Some(Instant::now()),
+            "unarmed" => s.config.timeout_ms = 1000,
+            "epoch" => {
+                // The last payload retires generation MAX. The numeric
+                // turn is valid, but its loan cannot authorize the exit.
+                let next = s.heap.next_generation() + 1;
+                assert_eq!(s.heap.transfer_budget(GEN_MAX - next, 0), Some(next));
+            }
+            _ => unreachable!(),
+        }
+        let before = s.heap.stats().clone();
+        // Bypass whole-turn scheduling so the terminal comparison really
+        // runs even with a short budget or a cancellable poll crossing.
+        batch::run(s, &edge, slot, 2, TURN, false)
+            .unwrap()
+            .expect("last payload turn");
+        let committed = mode == "exact";
+        let returns = 1 + u64::from(committed);
+        let count = if committed { DUE } else { HEADER };
+        let after = s.heap.stats();
+        assert_eq!(s.global_instruction_count, count, "{mode}");
+        assert_eq!(after.total_allocs - before.total_allocs, returns, "{mode}");
+        assert_eq!(after.total_frees - before.total_frees, returns, "{mode}");
+        assert_eq!(s.heap.current_epoch() != epoch, mode == "epoch");
+        assert_eq!(s.call_stack.depth(), 1);
+        assert_eq!(s.get_reg(Reg(3)).bits(), Value::from_f64(9.).bits());
+        if committed {
+            assert!(s.get_reg(Reg(1)).is_unit());
+            assert_eq!(s.get_reg(Reg(2)).bits(), Value::from_bool(true).bits());
+            let caller = s.call_stack.current().unwrap().function;
+            let start = s.module.get_function(caller).unwrap().bytecode_offset;
+            let mut pc = (start + s.pc()) as usize;
+            assert!(matches!(
+                decode_instruction(&s.module.bytecode, &mut pc).unwrap(),
+                Instruction::JmpIf { cond: Reg(2), .. }
+            ));
+        } else {
+            assert_eq!(s.pc(), edge.header, "{mode}");
+            assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(3));
+        }
+        #[cfg(feature = "heap_census")]
+        {
+            let exits = s.heap.census_early_exits();
+            assert_eq!(exits.producer_branch, 1, "{mode}");
+            assert_eq!(exits.terminal_committed, u64::from(committed), "{mode}");
+        }
+    }
 }
 
 #[cfg(feature = "heap_census")]

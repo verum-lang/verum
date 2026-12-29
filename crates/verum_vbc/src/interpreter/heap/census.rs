@@ -257,6 +257,8 @@ pub struct IterationEarlyExits {
     pub due_overflow: u64,
     /// The producer chose its alternate branch before updating the cursor.
     pub producer_branch: u64,
+    /// Subset of producer_branch committed through the empty-result consumer.
+    pub terminal_committed: u64,
     /// A comparison, checked arithmetic or inline payload guard declined.
     pub scalar_guard: u64,
     /// The pre-store poll did not permit publishing the cursor update.
@@ -643,6 +645,13 @@ impl Heap {
             return;
         }
         ledger.iteration_losses = ledger.iteration_losses.saturating_add(1);
+    }
+
+    pub(in crate::interpreter) fn census_terminal_return(&mut self) {
+        let ledger = &mut self.census;
+        ledger.elided_method_frames = ledger.elided_method_frames.saturating_add(1);
+        let count = &mut ledger.iteration_early_exits.terminal_committed;
+        *count = count.saturating_add(1);
     }
 
     pub(in crate::interpreter) fn census_early_exits(&mut self) -> &mut IterationEarlyExits {

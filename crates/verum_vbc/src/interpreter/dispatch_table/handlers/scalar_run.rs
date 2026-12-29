@@ -89,24 +89,7 @@ pub(super) fn binary(op: Opcode, a: Value, b: Value) -> Maybe<Value> {
     })
 }
 
-/// A read-only register region has no externally visible work until
-/// publication. If it spans a dispatcher poll, sample the active deadline
-/// after evaluation. A cancellation flag always requires the precise wire
-/// stop, even when it is currently clear. A configured but unarmed timeout
-/// cannot authorize execution outside the ordinary dispatcher.
-#[inline]
-pub(super) fn may_publish(
-    config: &crate::interpreter::InterpreterConfig,
-    deadline: Maybe<std::time::Instant>,
-    count: u64,
-    end: u64,
-) -> bool {
-    if count & !POLL_MASK == end & !POLL_MASK {
-        return true;
-    }
-    (config.timeout_ms == 0 || deadline.is_some())
-        && !super::super::requires_wire_poll(count, end, config.cancel_flag.is_some(), deadline)
-}
+pub(super) use super::super::may_publish;
 
 // Eight ordinary instructions fit entirely between two adjacent cancellation
 // polls. Leave the end of a polling interval to the ordinary dispatcher.

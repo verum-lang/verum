@@ -12,6 +12,9 @@ use crate::{
 use std::sync::atomic::AtomicBool;
 use verum_common::List;
 
+#[path = "terminal.rs"]
+pub(in super::super) mod terminal;
+
 const CELL: TypeId = TypeId(TypeId::FIRST_USER + 1);
 const STEP: TypeId = TypeId(TypeId::FIRST_USER + 2);
 pub(in super::super) const ROUND: u64 = 28;

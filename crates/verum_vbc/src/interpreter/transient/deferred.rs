@@ -22,9 +22,44 @@ pub(in crate::interpreter) struct Deferred {
     pub(in crate::interpreter) depth: usize,
     entries: List<Entry>,
     awaiting_method: bool,
+    // Separate from Sites::active. This permits only a real step owner
+    // in one synchronous destructor, never an arbitrary callback or
+    // another optimization. Locals::interrupt clears it with the receipts.
+    glue: Maybe<(usize, FunctionId, u32)>,
 }
 
 impl Deferred {
+    pub(in crate::interpreter) fn begin_glue(state: &mut InterpreterState, depth: usize) {
+        let Some(frame) = state.call_stack.current() else {
+            return;
+        };
+        if depth > 0
+            && state.call_stack.depth().checked_sub(1) == Some(depth)
+            && !state.transient.active
+            && super::unobserved(state)
+            && frame.pc == 0
+            && frame.return_reg == Reg(0)
+            && state.pending_drops.is_empty()
+            && state.pending_deref_receiver.is_none()
+            && state.pending_call_witness.is_none()
+        {
+            state.transient.local_lists.deferred.glue =
+                Some((depth, frame.function, frame.reg_base));
+        }
+    }
+
+    pub(super) fn glue_owner(state: &InterpreterState, above: usize) -> bool {
+        let Some((at, owner, base)) = state.transient.local_lists.deferred.glue else {
+            return false;
+        };
+        state.call_stack.depth().checked_sub(above + 1) == Some(at)
+            && state.call_stack.at(at).is_some_and(|f| {
+                f.function == owner && f.reg_base == base && f.parameter_convention_checked
+            })
+            && state.pending_drops.is_empty()
+            && super::unobserved(state)
+    }
+
     // The synchronous caller's r0 is scratch. Only a strict ancestor can
     // remain untouched, and only after all its indirect operands resolved.
     fn ancestor_pc(&self, state: &InterpreterState, depth: usize) -> Maybe<u32> {
@@ -114,7 +149,7 @@ impl Deferred {
 
     fn checked(state: &InterpreterState, t: Ticket) -> Maybe<(u32, u16)> {
         let frame = state.call_stack.current()?;
-        if !eligible(state)
+        if !(eligible(state) || t.methods.witnessed && Self::glue_owner(state, 0))
             || state.config.trace_enabled
             || state.task_may_suspend
             || state.turn_yielded
@@ -136,6 +171,21 @@ impl Deferred {
             return None;
         }
         let slot = state.registers.physical_slot(logical);
+        if t.methods.witnessed
+            && (!state.config.cbgr_enabled
+                || state.method_profile.is_some()
+                || state.pending_deref_receiver.is_some()
+                || state.pending_call_witness.is_some()
+                || slot != logical
+                || state.registers.top() > 1024
+                || (0..state.registers.top() as u32).any(|i| {
+                    let v = state.registers.get_absolute(i);
+                    v.is_cbgr_regref() && v.cbgr_regref_abs() == slot
+                        || i != slot && v.to_bits() == t.bits
+                }))
+        {
+            return None;
+        }
         state
             .registers
             .is_live_slot(slot)
@@ -147,6 +197,12 @@ impl Deferred {
             return;
         };
         Self::register(state, ticket, slot);
+    }
+
+    pub(super) fn terminal(state: &mut InterpreterState, t: Ticket, value: Value) {
+        if t.arity == 0 && Self::checked(state, t).is_some() {
+            super::release(state, t, value);
+        }
     }
 
     pub(super) fn begin_arm(state: &mut InterpreterState, watch: Watch, end: u32) {
@@ -229,7 +285,7 @@ impl Deferred {
             return;
         }
         if self.depth == depth {
-            if plain {
+            if plain != self.has_witness() {
                 self.awaiting_method = true;
             } else {
                 self.unresolved_call(depth);
@@ -245,6 +301,69 @@ impl Deferred {
             .any(|e| e.pending.0.methods.borrowed_pair)
     }
 
+    fn has_witness(&self) -> bool {
+        self.entries
+            .iter()
+            .rev()
+            .take_while(|e| e.depth == self.depth)
+            .any(|e| e.pending.0.methods.witnessed)
+    }
+
+    /// Only a selected bytecode instance can certify the operands of a
+    /// witnessed call. Intercepts, static fallback, implicit arguments and
+    /// redispatch never acquire this permission just by staging types.
+    pub(in crate::interpreter) fn selected_witness(
+        state: &mut InterpreterState,
+        target: FunctionId,
+        receiver: Reg,
+        args: RegRange,
+        dst: Reg,
+        witnesses: &[TypeRef],
+    ) {
+        let active = &state.transient.local_lists.deferred;
+        let depth = state.call_stack.depth();
+        if active.depth != depth || !active.awaiting_method || !active.has_witness() {
+            return;
+        }
+        let Some(f) = state.module.get_function(target) else {
+            return;
+        };
+        if target.0 as usize >= state.transient.verified
+            || f.id != target
+            || f.params.len() != 1 + usize::from(args.count)
+            || f.params.len() > usize::from(f.register_count)
+            || f.bytecode_length == 0
+            || f.intrinsic_name.is_some()
+            || !f.contexts.is_empty()
+            || f.closure_capture_count.is_some()
+            || f.is_generator
+            || f.is_gpu_only
+            || witnesses.is_empty()
+            // A compact sidecar binds by declaration order. A longer
+            // legacy vector is indexed by ID. Neither may leave a hole.
+            || witnesses.len() < f.type_params.len()
+            || (witnesses.len() > f.type_params.len()
+                && f.type_params.iter().any(|p| usize::from(p.id.0) >= witnesses.len()))
+            || !witnesses.iter().all(crate::mono::is_concrete_type)
+            || args.count == 0
+        {
+            return;
+        }
+        for entry in active.entries.iter().rev().take_while(|e| e.depth == depth) {
+            let (t, slot) = entry.pending;
+            if !t.methods.witnessed
+                || t.result == receiver
+                || t.result == dst
+                || t.result.0 >= args.start.0
+                || Self::checked(state, t) != Some(slot)
+                || state.get_reg(t.result).to_bits() != t.bits
+            {
+                return;
+            }
+        }
+        state.transient.local_lists.deferred.awaiting_method = false;
+    }
+
     pub(in crate::interpreter) fn expecting_pair(&self, depth: usize) -> bool {
         self.depth == depth && self.awaiting_method && self.has_pair()
     }
@@ -253,7 +372,7 @@ impl Deferred {
     // numeric operands and must not satisfy a borrowed-call obligation.
     #[inline]
     pub(in crate::interpreter) fn cached_numeric(&mut self, depth: usize) {
-        if self.depth == depth && self.has_pair() {
+        if self.depth == depth && (self.has_pair() || self.has_witness()) {
             self.unresolved_call(depth);
         }
     }
@@ -396,7 +515,7 @@ impl Deferred {
     // is incompatible with a borrowed pair even at the same arity and PC.
     pub(in crate::interpreter) fn selected_numeric(&mut self, depth: usize) {
         if self.depth == depth {
-            if self.has_pair() {
+            if self.has_pair() || self.has_witness() {
                 self.unresolved_call(depth);
             } else {
                 self.awaiting_method = false;
@@ -405,7 +524,7 @@ impl Deferred {
     }
 
     pub(in crate::interpreter) fn end_numeric(&mut self) {
-        if self.awaiting_method && !self.has_pair() {
+        if self.awaiting_method && !self.has_pair() && !self.has_witness() {
             self.unresolved_call(self.depth);
         }
     }

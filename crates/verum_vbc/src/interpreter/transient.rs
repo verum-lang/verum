@@ -166,6 +166,9 @@ struct MethodGuards {
     // These continuations need the actual borrowed source frame on every
     // visit. Neither a numeric selection nor an old cache entry suffices.
     borrowed_pair: bool,
+    // Reserved for explicit positive-arity calls with an adjacent type
+    // witness. Only a concrete, ordinary method frame can discharge one.
+    witnessed: bool,
     // A plain method in an earlier lifetime could have exposed this slot.
     check_receiver: bool,
     // Wire PC immediately after branch operands and its proven destination.
@@ -355,8 +358,11 @@ pub(super) fn verified_entry(state: &InterpreterState, function: FunctionId) -> 
 }
 
 fn eligible(state: &InterpreterState) -> bool {
-    state.transient.active
-        && state.registers.direct_access()
+    state.transient.active && unobserved(state)
+}
+
+fn unobserved(state: &InterpreterState) -> bool {
+    state.registers.direct_access()
         && !state.grad_recording
         && state.scalar_recording.is_none()
         && state.current_generator.is_none()
@@ -380,7 +386,7 @@ pub(super) fn prepare(
 ) -> Maybe<Candidate> {
     #[cfg(feature = "heap_census")]
     state.heap.variant_begin();
-    if arity > 1 || !eligible(state) {
+    if arity > 1 || !(eligible(state) || Deferred::glue_owner(state, 1)) {
         #[cfg(feature = "heap_census")]
         state.heap.variant_guard(if arity > 1 {
             Refusal::Arity
@@ -434,6 +440,9 @@ pub(super) fn prepare(
         },
     );
     let (_, plan) = state.transient.selected(slot)?;
+    if !state.transient.active && (!plan.methods.witnessed || plan.window.is_some()) {
+        return None;
+    }
     #[cfg(feature = "heap_census")]
     state.heap.variant_plan(
         plan.methods.resumes,
@@ -537,6 +546,62 @@ pub(super) struct RepeatedReturn {
     pub distance: u64,
 }
 
+/// The terminal constructor has its own proof and no payload slot. Its
+/// window consumes IsVar only. The caller still executes the branch.
+pub(super) struct TerminalReturn {
+    slot: u8,
+    pub distance: u64,
+}
+
+/// Only the selected, uninterrupted method edge can substitute for the
+/// physical frame checks in Candidate::commit. Keep the caller's live
+/// borrow and handler checks for both kinds of producer.
+fn link_return<'a, const PAYLOAD: bool>(
+    state: &'a mut InterpreterState,
+    call: &super::bound_cache::prefix::Plan,
+    after_make: u32,
+    dst: Reg,
+    owner: TypeId,
+    tag: u32,
+    width: u16,
+) -> Maybe<(u8, &'a Plan)> {
+    let parent = state.call_stack.current()?;
+    let key = Site {
+        producer: call.target,
+        after_make,
+        dst,
+        owner,
+        tag,
+        arity: u32::from(PAYLOAD),
+        caller: parent.function,
+        resume: call.resume,
+        result: call.dst,
+    };
+    let slot = state.transient.plan_slot(&state.module, key)?;
+    let (_, plan) = state.transient.selected(slot)?;
+    let w = plan.window.as_ref()?;
+    if w.producer_slots != width
+        || w.caller_slots != parent.reg_count
+        || w.projection.is_some() != PAYLOAD
+        || plan.payload.is_some() != PAYLOAD
+        || w.numeric.is_some()
+        || !parent.parameter_convention_checked
+        || parent.operand_end != u32::MAX
+        || call.dst.0 >= parent.reg_count
+        || (plan.methods.check_receiver && parent.receiver_may_be_borrowed(call.dst))
+        || plan.absent_handler.is_some_and(|pc| {
+            !state.exception_handlers.excludes_target(
+                &state.call_stack,
+                state.call_stack.depth(),
+                pc,
+            )
+        })
+    {
+        return None;
+    }
+    Some((slot, plan))
+}
+
 impl RepeatedReturn {
     pub(super) fn link(
         state: &mut InterpreterState,
@@ -547,39 +612,7 @@ impl RepeatedReturn {
         tag: u32,
         width: u16,
     ) -> Maybe<Self> {
-        let parent = state.call_stack.current()?;
-        let key = Site {
-            producer: call.target,
-            after_make,
-            dst,
-            owner,
-            tag,
-            arity: 1,
-            caller: parent.function,
-            resume: call.resume,
-            result: call.dst,
-        };
-        let slot = state.transient.plan_slot(&state.module, key)?;
-        let (_, plan) = state.transient.selected(slot)?;
-        let w = plan.window.as_ref()?;
-        if w.producer_slots != width
-            || w.caller_slots != parent.reg_count
-            || w.projection.is_none()
-            || w.numeric.is_some()
-            || !parent.parameter_convention_checked
-            || parent.operand_end != u32::MAX
-            || call.dst.0 >= parent.reg_count
-            || (plan.methods.check_receiver && parent.receiver_may_be_borrowed(call.dst))
-            || plan.absent_handler.is_some_and(|pc| {
-                !state.exception_handlers.excludes_target(
-                    &state.call_stack,
-                    state.call_stack.depth(),
-                    pc,
-                )
-            })
-        {
-            return None;
-        }
+        let (slot, plan) = link_return::<true>(state, call, after_make, dst, owner, tag, width)?;
         // The only continuation is a projection and indexed scalar reads.
         // No call, handler, new receiver site or image change can intervene.
         Some(Self {
@@ -610,6 +643,48 @@ impl RepeatedReturn {
             base: state.reg_base(),
         }
         .commit_checked(state, poll_mask)
+    }
+}
+
+impl TerminalReturn {
+    pub(super) fn link(
+        state: &mut InterpreterState,
+        call: &super::bound_cache::prefix::Plan,
+        after_make: u32,
+        dst: Reg,
+        owner: TypeId,
+        tag: u32,
+        width: u16,
+    ) -> Maybe<Self> {
+        let (slot, plan) = link_return::<false>(state, call, after_make, dst, owner, tag, width)?;
+        Some(Self {
+            slot,
+            distance: plan.distance,
+        })
+    }
+
+    #[inline]
+    pub(super) fn commit(
+        &self,
+        state: &mut InterpreterState,
+        due: u64,
+        poll_mask: u64,
+    ) -> Maybe<Committed> {
+        // The alternate edge has no writes or numeric continuation.
+        // At its sole publication point use the same deadline check as
+        // scalar stores. A cancellable VM always keeps the wire poll.
+        if !super::dispatch_table::may_publish(
+            &state.config, state.dispatch_deadline, state.global_instruction_count, due,
+        ) {
+            return None;
+        }
+        Candidate {
+            slot: self.slot,
+            payload: None,
+            due,
+            base: state.reg_base(),
+        }
+        .commit_after_poll(state, poll_mask)
     }
 }
 
@@ -644,12 +719,21 @@ impl Candidate {
 
     #[inline]
     fn commit_checked(&self, state: &mut InterpreterState, poll_mask: u64) -> Maybe<Committed> {
+        if self.due & !poll_mask != state.global_instruction_count & !poll_mask {
+            #[cfg(feature = "heap_census")]
+            state.heap.variant_guard(Refusal::Poll);
+            return None;
+        }
+        self.commit_after_poll(state, poll_mask)
+    }
+
+    #[inline]
+    fn commit_after_poll(&self, state: &mut InterpreterState, poll_mask: u64) -> Maybe<Committed> {
         use super::env_flags::{self, Flag};
         let (site, plan) = state.transient.selected(self.slot)?;
         let w = plan.window.as_ref()?;
         let limit = state.config.max_instructions;
-        if self.due & !poll_mask != state.global_instruction_count & !poll_mask
-            || (limit != 0 && self.due > limit)
+        if limit != 0 && self.due > limit
             || state.transient.pending.is_some()
             || state.config.count_instructions
             || state.config.trace_enabled
@@ -664,9 +748,7 @@ impl Candidate {
         {
             #[cfg(feature = "heap_census")]
             state.heap.variant_guard(
-                if self.due & !poll_mask != state.global_instruction_count & !poll_mask {
-                    Refusal::Poll
-                } else if limit != 0 && self.due > limit {
+                if limit != 0 && self.due > limit {
                     Refusal::Fuel
                 } else if state.transient.pending.is_some() {
                     Refusal::Pending
@@ -734,7 +816,7 @@ pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, ari
         || reg != t.result
         || t.arity != arity
         || value.to_bits() != t.bits
-        || !eligible(state)
+        || !(eligible(state) || t.methods.witnessed && Deferred::glue_owner(state, 0))
     {
         return;
     }
@@ -746,6 +828,10 @@ pub(super) fn consumed(state: &mut InterpreterState, reg: Reg, value: Value, ari
         || frame.pc != t.after_use
         || state.get_reg(reg).to_bits() != t.bits
     {
+        return;
+    }
+    if t.methods.witnessed && !t.methods.deferred {
+        Deferred::terminal(state, t, value);
         return;
     }
     if t.methods.deferred {
@@ -887,7 +973,7 @@ fn release(state: &mut InterpreterState, t: Ticket, value: Value) {
     if object.generation() != t.generation || object.epoch() != t.epoch {
         return;
     }
-    if t.methods.deferred {
+    if t.methods.deferred || t.methods.witnessed {
         let h = object.header();
         if h.flags != super::heap::ObjectFlags::VARIANT
             || h.refcount != 1

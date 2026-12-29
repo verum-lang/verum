@@ -2044,6 +2044,7 @@ fn execute_drop_plan(
                 *function,
                 &[value],
                 (!type_args.is_empty()).then(|| type_args.clone().into_boxed_slice()),
+                !unwinding && first_failure.is_none(),
             );
             // The method borrows self. The owning drop retires its outer storage
             // after the call, including when the destructor raises an exception.

@@ -19,6 +19,7 @@ pub(crate) enum Prefix {
     // producer/consumer window across a borrow, witness or generic call.
     Element,
     Witness,
+    ResourceCheck,
     GenericCall,
     // No address escapes. Check the register envelope, but require
     // overwrite on every incoming path before any such operation.
@@ -135,6 +136,18 @@ impl Step {
                 None
             }
             I::SetCallWitness { .. } if vocabulary == Vocabulary::Detached => None,
+            // LastUse additionally requires a witnessed consumer and
+            // checked frame. Neither operation can transfer a register
+            // address. Assertions can still throw to any handler root.
+            I::TypeResource { dst, .. } if vocabulary == Vocabulary::LastUse => {
+                step.prefix = Prefix::ResourceCheck;
+                Some(dst)
+            }
+            I::Assert { cond, .. } if vocabulary == Vocabulary::LastUse => {
+                step.prefix = Prefix::ResourceCheck;
+                inputs(&[cond]);
+                None
+            }
             I::CmpG { dst, a, b, .. } if vocabulary == Vocabulary::Detached => {
                 inputs(&[a, b]);
                 Some(dst)

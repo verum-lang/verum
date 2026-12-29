@@ -223,6 +223,44 @@ frame stores that the replacement avoided. Measure CPU time separately
 with these counters disabled. A complete turn at the end of a batch may
 still require all its stores.
 
+### Linking the empty successor of a register loop
+
+The first private group still has to pass all the checks above. When the
+next comparison takes the other edge, publish the completed turns and
+restore the header first. The exit reads the flag from the live receiver.
+It uses the producer's existing flag paths and links the selected empty
+constructor to its own return, register retirement map and caller's
+`IsVar`. An inclusive last value, a second observer or an unavailable
+proof leaves execution at the restored header. No completed store is
+repeated.
+
+The exit charges the binding, two field reads, comparison, branch, selected
+arm through construction, return and tag test. The caller's `JmpIf` is
+still unpaid. The exit has a single publication point. It checks fuel
+and allocation limits and shares the scalar executor's deadline check
+when crossing a poll. An installed cancellation source or an unarmed
+configured timeout requires the ordinary poll at that boundary. Tests
+cover [all 256 poll phases and the next PC](../../crates/verum_vbc/tests/interpreter/iteration/terminal.rs).
+
+In a heap census, `terminal_committed` is a subset of `producer_branch`.
+Count each such return once in addition to projected turns when reconciling
+elided method frames. A folded return need not avoid an allocation if the
+ordinary path already elides its constructor.
+
+### Ownership across witnessed calls
+
+A materialized iterator result can outlive the projection if its payload
+is used by a method. Track the actual selected witness, receiver, arguments,
+destination and possible observers through that call. Recheck owner identity,
+slot and object generations, epoch and exclusivity before retiring the
+wrapper. Preserve the payload and any newer value in the result slot.
+An unproved selection or exceptional transfer invalidates the permission.
+
+Ordinary calls and normal typed destructor execution have separate scopes
+for this proof. A nested synchronous call can suspend an ancestor's state.
+It cannot inherit the destructor's permission. Interrupted entries retain
+their exception policy. See the [witnessed return and throw tests](../../crates/verum_vbc/tests/transient_variant/witnessed.rs).
+
 ## Lifetime and representation
 
 Two independent bounded caches used to lose a constructor or field plan

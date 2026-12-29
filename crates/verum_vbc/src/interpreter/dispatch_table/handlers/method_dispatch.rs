@@ -752,6 +752,9 @@ pub(in super::super) fn handle_call_method(
     if state.pending_deref_receiver.is_some() {
         state.transient.local_lists.cancel_detach();
     }
+    if !plain && (state.pending_deref_receiver.is_some() || state.pending_call_witness.is_none()) {
+        state.transient.local_lists.deferred.unresolved_call(state.call_stack.depth());
+    }
     state.transient.local_lists.begin_method(state.call_stack.depth(), plain);
     let result = read_method_call(state, None, None, site);
     state.transient.local_lists.end_method();
@@ -922,6 +925,14 @@ pub(super) fn enter_resolved_method(
     witnesses: Option<Box<[crate::types::TypeRef]>>,
 ) -> InterpreterResult<DispatchResult> {
     let (registers, shape, _) = method_layout(state, target)?;
+    if let Some(types) = witnesses.as_deref()
+        && matches!(shape, Receiver::Shared | Receiver::Mutable | Receiver::Value)
+        && state.get_reg(receiver_reg).to_bits() == receiver.to_bits()
+    {
+        crate::interpreter::transient::Deferred::selected_witness(
+            state, target, receiver_reg, args, dst, types,
+        );
+    }
     enter_method_frame(
         state, target, (registers, shape), receiver, receiver_reg, args, dst, witnesses.map(WitnessTable::Owned),
     )

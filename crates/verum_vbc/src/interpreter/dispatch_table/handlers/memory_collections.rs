@@ -409,13 +409,7 @@ mod repeated_update {
             }
             // A scalar output or Mov can overwrite the root even with identical
             // slot generations. Fail before SetF and re-enter at the original Bind.
-            let registers = &self.state.registers;
-            if !value.is_inline_int()
-                || !registers.is_live_slot(self.slot)
-                || registers.get_absolute(self.slot).to_bits() != self.owner.to_bits()
-                || registers.get_generation_epoch(self.slot) != self.version
-                || self.state.heap.current_epoch() != self.epoch
-            {
+            if !value.is_inline_int() || !self.owner_is_current() {
                 return false;
             }
             // SAFETY: scalar_field established WRITE on the entire managed slot.
@@ -424,6 +418,23 @@ mod repeated_update {
             // The exact backing place and CBGR lifetime still match above.
             unsafe { self.field.write(value) };
             true
+        }
+
+        #[inline]
+        fn owner_is_current(&self) -> bool {
+            let registers = &self.state.registers;
+            registers.is_live_slot(self.slot)
+                && registers.get_absolute(self.slot).to_bits() == self.owner.to_bits()
+                && registers.get_generation_epoch(self.slot) == self.version
+                && self.state.heap.current_epoch() == self.epoch
+        }
+
+        /// Restore caller values before checking the root of the exit edge.
+        /// A generation alone does not identify the contents of the slot.
+        #[inline]
+        pub(in super::super) fn can_exit(&mut self) -> bool {
+            self.values.flush(self.state);
+            self.owner_is_current()
         }
 
         #[inline]

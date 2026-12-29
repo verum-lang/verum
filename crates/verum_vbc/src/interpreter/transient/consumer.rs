@@ -154,6 +154,40 @@ impl<'a> Body<'a> {
             .ok()
     }
 
+    // Require a real witnessed consumer on the projection arm, including
+    // when certifying the sibling empty edge. A witness in a different
+    // block (for instance after Ret) must never enlarge the vocabulary.
+    fn witnessed_projection(&self, branch: usize, reg: Reg) -> bool {
+        let Some(projection) = self.steps.get(branch + 1) else {
+            return false;
+        };
+        if !matches!(projection.prefix, Prefix::Projection)
+            || !projection.operand(reg)
+            || projection.writes == Some(reg)
+        {
+            return false;
+        }
+        for (i, step) in self.steps.iter().enumerate().skip(branch + 2) {
+            if matches!(step.prefix, Prefix::Witness) {
+                return self.steps.get(i + 1).is_some_and(|call| {
+                    call.plain_method
+                        && call.receiver != Some(reg)
+                        && call.writes != Some(reg)
+                        && call.args.is_some_and(|a| a.count > 0 && a.start.0 > reg.0)
+                });
+            }
+            if !step.fallthrough
+                || step.target.is_some()
+                || step.args.is_some()
+                || step.writes == Some(reg)
+                || step.reads_explicitly(reg)
+            {
+                break;
+            }
+        }
+        false
+    }
+
     // Move the end of the lifetime only across an unbroken sequence. A
     // branch, handler, call or alias stops the scan. The ordinary walk
     // below will still reject any later read (including on a back edge).
@@ -727,13 +761,26 @@ pub(super) fn last_use(
     let mut direct_operands = super::DirectOperands::default();
     let mut methods = super::MethodGuards::default();
     let mut nested = false;
+    let witnessed = body.steps.iter().any(|s| matches!(s.prefix, Prefix::Witness));
+    // A staged type vector proves no value operands. A register result
+    // must belong to this frame, outside the implicit r0 scratch slot.
+    // Only an exact binding can install it on a witnessed loop edge.
+    let witness_loop = witnessed
+        && reg != Reg(0)
+        && last == start
+        && jumps_on_test
+        && body.witnessed_projection(branch, reg)
+        && body.index(return_pc)?.checked_sub(1).is_some_and(|i| {
+            let call = &body.steps[i];
+            call.exact_call == Some(producer.id)
+                && call.receiver.is_some()
+                && call.writes == Some(reg)
+                && call.args.is_some_and(|a| a.count == 0)
+        });
     let pair_candidate = extended
         && projection.is_some()
         && last == start
-        && !body
-            .steps
-            .iter()
-            .any(|s| matches!(s.prefix, Prefix::Witness));
+        && !witnessed;
     let ordinary = body.walk(last, absent, |step| {
         // Reads precede any destination store, including overlapping calls.
         if step.reads_explicitly(reg) {
@@ -741,7 +788,22 @@ pub(super) fn last_use(
         }
         nested |= step.exact_call.is_some() && step.writes != Some(reg);
         if step.args.is_some() && step.exact_call.is_none() {
-            if pair_candidate
+            if witness_loop
+                && projection.is_some()
+                && step.plain_method
+                && step.writes != Some(reg)
+                && step.args?.count > 0
+                && step.args?.start.0 > reg.0
+                && matches!(
+                    body.steps[body.index(step.pc)?.checked_sub(1)?].prefix,
+                    Prefix::Witness
+                )
+            {
+                // The dynamic check must see an actual source frame for
+                // every such dispatch, including repeated visits.
+                methods.witnessed = true;
+                methods.deferred = true;
+            } else if pair_candidate
                 && step.plain_method
                 && step.args?.count == 1
                 && step.writes != Some(reg)
@@ -808,6 +870,14 @@ pub(super) fn last_use(
         }
         methods.deferred = true;
     }
+    if witness_loop && projection.is_none() {
+        // No unresolved call on this edge. Use the ordinary real owner
+        // and the same frame checks, including inside synchronous glue.
+        methods.witnessed = true;
+    }
+    if !methods.witnessed && body.steps.iter().any(|s| matches!(s.prefix, Prefix::ResourceCheck)) {
+        return None;
+    }
     methods.check_receiver = extended || matches!(history, ReceiverHistory::CheckFrame);
     // This proof is additional to the full suffix walk. A miss still needs
     // the original guard and a real allocation, even on a warmed method.
@@ -822,7 +892,8 @@ pub(super) fn last_use(
         end: pc.try_into().ok()?,
         reads: reads + (last - start) as u64,
         numeric,
-        foldable: !methods.deferred
+        foldable: !methods.witnessed
+            && !methods.deferred
             && last == start
             && methods.last().is_none()
             && methods.skip_edge.is_none(),

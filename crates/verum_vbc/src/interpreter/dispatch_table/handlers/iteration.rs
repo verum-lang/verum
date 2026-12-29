@@ -70,6 +70,7 @@ struct FlagExit {
     paths: [Maybe<ExitPath>; 2],
 }
 
+#[derive(Clone, Copy)]
 struct ExitPath {
     writes: [Reg; TAIL],
     live: u8,

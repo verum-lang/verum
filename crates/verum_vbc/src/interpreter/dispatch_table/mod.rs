@@ -843,6 +843,27 @@ enum DispatchExit {
     UnhandledThrow(Value),
 }
 
+/// Nested frames can suspend an ancestor's receipts or establish their
+/// own destructor scope, never both. Interrupted entries retain only
+/// the exception policy of the call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DispatchBoundary {
+    Ordinary,
+    Synchronous,
+    Destructor,
+    ProtectedThrow,
+}
+
+impl DispatchBoundary {
+    fn preserves_throw(self) -> bool {
+        matches!(self, Self::Destructor | Self::ProtectedThrow)
+    }
+
+    fn without_receipts(self) -> Self {
+        if self.preserves_throw() { Self::ProtectedThrow } else { Self::Ordinary }
+    }
+}
+
 /// A synchronous invocation owns only the frames/scopes it creates. Caller
 /// exception handlers stay outside this boundary: a nested Throw/Panic returns
 /// to the embedding operation before caller bytecode can handle it.
@@ -852,7 +873,7 @@ fn run_sync_frame(
     register_count: u16,
     initialize: impl FnOnce(&mut InterpreterState, u32),
 ) -> InterpreterResult<Value> {
-    match run_sync_frame_outcome(state, function, register_count, false, initialize)? {
+    match run_sync_frame_outcome(state, function, register_count, DispatchBoundary::Synchronous, initialize)? {
         SyncFrameOutcome::Returned(value) => Ok(value),
         SyncFrameOutcome::Thrown(value) => {
             Err(handlers::exceptions::unhandled_throw_error(state, value))
@@ -864,7 +885,7 @@ fn run_sync_frame_outcome(
     state: &mut InterpreterState,
     function: FunctionId,
     register_count: u16,
-    preserve_throw: bool,
+    boundary: DispatchBoundary,
     initialize: impl FnOnce(&mut InterpreterState, u32),
 ) -> InterpreterResult<SyncFrameOutcome> {
     let depth = state.call_stack.depth();
@@ -884,8 +905,12 @@ fn run_sync_frame_outcome(
             })?;
         initialize(state, base);
         state.set_pc(0);
-        let plain_sync = !preserve_throw && exception.is_none() && pending_witness.is_none();
-        match dispatch_loop_outcome(state, depth, preserve_throw, plain_sync)? {
+        let boundary = if exception.is_some() || pending_witness.is_some() {
+            boundary.without_receipts()
+        } else {
+            boundary
+        };
+        match dispatch_loop_outcome(state, depth, boundary)? {
             DispatchExit::Returned(value) => Ok(SyncFrameOutcome::Returned(value)),
             DispatchExit::UnhandledThrow(value) => Ok(SyncFrameOutcome::Thrown(value)),
         }
@@ -1038,6 +1063,7 @@ pub(super) fn call_function_sync_preserving_throw(
     func_id: FunctionId,
     args: &[Value],
     witnesses: Option<Box<[crate::types::TypeRef]>>,
+    normal_glue: bool,
 ) -> InterpreterResult<SyncFrameOutcome> {
     let func = state
         .module
@@ -1045,7 +1071,12 @@ pub(super) fn call_function_sync_preserving_throw(
         .ok_or(InterpreterError::FunctionNotFound(func_id))?;
 
     let reg_count = func.register_count;
-    run_sync_frame_outcome(state, func_id, reg_count, true, |state, base| {
+    let boundary = if normal_glue {
+        DispatchBoundary::Destructor
+    } else {
+        DispatchBoundary::ProtectedThrow
+    };
+    run_sync_frame_outcome(state, func_id, reg_count, boundary, |state, base| {
         for (i, value) in args.iter().enumerate() {
             state.registers.set(base, Reg(i as u16), *value);
         }
@@ -1343,7 +1374,7 @@ pub fn dispatch_loop_table_with_entry_depth(
     state: &mut InterpreterState,
     entry_depth: usize,
 ) -> InterpreterResult<Value> {
-    match dispatch_loop_outcome(state, entry_depth, false, false)? {
+    match dispatch_loop_outcome(state, entry_depth, DispatchBoundary::Ordinary)? {
         DispatchExit::Returned(value) => Ok(value),
         DispatchExit::UnhandledThrow(value) => {
             Err(handlers::exceptions::unhandled_throw_error(state, value))
@@ -1354,8 +1385,7 @@ pub fn dispatch_loop_table_with_entry_depth(
 fn dispatch_loop_outcome(
     state: &mut InterpreterState,
     entry_depth: usize,
-    preserve_throw: bool,
-    synchronous_frame: bool,
+    boundary: DispatchBoundary,
 ) -> InterpreterResult<DispatchExit> {
     #[cfg(feature = "dispatch_samples")]
     let mut sampling = samples::Dispatch::enter(state);
@@ -1367,7 +1397,10 @@ fn dispatch_loop_outcome(
     let may_suspend = state.task_may_suspend;
     let origin_before_call = handlers::memory_collections::Locals::suspended_origin(state, entry_depth);
     let (enabled, ancestor_pc) =
-        super::transient::Deferred::enter_dispatch(state, entry_depth, synchronous_frame);
+        super::transient::Deferred::enter_dispatch(state, entry_depth, boundary == DispatchBoundary::Synchronous);
+    if enabled && boundary == DispatchBoundary::Destructor && !may_suspend {
+        super::transient::Deferred::begin_glue(state, entry_depth);
+    }
     if entry_depth > 0 { state.task_may_suspend = false; }
     if entry_depth == 0 && !enabled {
         handlers::memory_collections::Locals::begin_dispatch(state);
@@ -1377,7 +1410,7 @@ fn dispatch_loop_outcome(
     let result = dispatch_until_return_inner(
         state,
         entry_depth,
-        preserve_throw,
+        boundary.preserves_throw(),
         #[cfg(feature = "dispatch_samples")]
         &mut sampling,
     );
@@ -1571,6 +1604,25 @@ fn requires_wire_poll(
 ) -> bool {
     start & !POLL_MASK != end & !POLL_MASK
         && (cancellable || deadline.is_some_and(|d| std::time::Instant::now() >= d))
+}
+
+/// A read-only register region has no externally visible work until
+/// publication. If it spans a dispatcher poll, sample the active deadline
+/// after evaluation. A cancellation flag always requires the precise wire
+/// stop, even when it is currently clear. A configured but unarmed timeout
+/// cannot authorize execution outside the ordinary dispatcher.
+#[inline]
+pub(super) fn may_publish(
+    config: &crate::interpreter::InterpreterConfig,
+    deadline: verum_common::Maybe<std::time::Instant>,
+    count: u64,
+    end: u64,
+) -> bool {
+    if count & !POLL_MASK == end & !POLL_MASK {
+        return true;
+    }
+    (config.timeout_ms == 0 || deadline.is_some())
+        && !requires_wire_poll(count, end, config.cancel_flag.is_some(), deadline)
 }
 
 fn dispatch_until_return_inner(

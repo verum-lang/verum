@@ -19,12 +19,14 @@ fn complete(heap: &Heap) -> HeapCensus {
         report.iteration_runs.iter().map(|(_, n)| *n).sum::<u64>(),
         report.iteration_batches
     );
+    let exits = report.iteration_early_exits;
+    assert!(exits.terminal_committed <= exits.producer_branch);
     assert_eq!(
         report
             .iteration_runs
             .iter()
             .map(|(run, n)| u64::from(run.projected_turns) * n)
-            .sum::<u64>(),
+            .sum::<u64>() + exits.terminal_committed,
         report.elided_method_frames
     );
     assert_eq!(report.live_objects, heap.object_count());

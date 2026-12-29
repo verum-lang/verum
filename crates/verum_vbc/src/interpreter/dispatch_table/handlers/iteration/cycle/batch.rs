@@ -168,7 +168,7 @@ impl Batch {
         &self,
         receiver: Value,
         [left, right]: [Value; 2],
-        #[cfg(feature = "heap_census")] decline: &mut EarlyExit,
+        alternate: &mut Maybe<Value>,
     ) -> Maybe<Values> {
         let (a, b) = if self.reverse {
             (right, left)
@@ -177,10 +177,7 @@ impl Batch {
         };
         let flag = scalar_run::binary(self.relation, a, b)?;
         if flag.is_truthy() == self.jump_on {
-            #[cfg(feature = "heap_census")]
-            {
-                *decline = EarlyExit::ProducerBranch;
-            }
+            *alternate = Some(flag);
             return None;
         }
         // Never intern an out-of-line integer before deciding to take the
@@ -227,13 +224,7 @@ impl Batch {
             .registers
             .retire_repeated_frame(self.base, self.width, turns, window.retirement);
         self.publish(state, values);
-        state.registers.set(self.base, self.sum.dst, window.bits);
-        for &reg in &window.copies[..usize::from(window.count)] {
-            state.registers.set(self.base, reg, window.bits);
-        }
-        if let Some(reg) = window.retirement {
-            state.registers.set(self.base, reg, Value::unit());
-        }
+        self.publish_return(state, self.sum.dst, &window);
         state.context_stack.end_scope(state.call_stack.depth() + 1);
         #[cfg(feature = "heap_census")]
         {
@@ -253,6 +244,83 @@ impl Batch {
         }
         #[cfg(feature = "dispatch_samples")]
         crate::interpreter::samples::region("iteration_batch");
+    }
+
+    fn publish_return(
+        &self,
+        state: &mut InterpreterState,
+        dst: Reg,
+        window: &transient::Committed,
+    ) {
+        state.registers.set(self.base, dst, window.bits);
+        for &reg in &window.copies[..usize::from(window.count)] {
+            state.registers.set(self.base, reg, window.bits);
+        }
+        if let Some(reg) = window.retirement {
+            state.registers.set(self.base, reg, Value::unit());
+        }
+    }
+
+    /// Continue a completed backedge through the other successor of its
+    /// comparison. No cost has been paid for the next Bind. Any decline,
+    /// including an inclusive last value, leaves the completed turns
+    /// visible at the header. No guest instruction is replayed.
+    fn try_terminal(
+        &self,
+        state: &mut InterpreterState,
+        edge: &Edge,
+        receiver: Value,
+        inputs: [Value; 2],
+        flag: Value,
+    ) -> Maybe<usize> {
+        let plan = state.transient.iterations.selected(self.slot);
+        let exit = plan.exit.as_ref()?;
+        let test =
+            memory_collections::direct_record(state, receiver)?.field(exit.field as usize)?;
+        if !test.is_bool() || state.pc() != edge.header {
+            return None;
+        }
+        let path = exit.paths[usize::from(test.is_truthy())]?;
+        let first = plan.first;
+        let sum = path.result;
+        extended::validate_make_variant_typed(&state.module, sum.type_id, sum.tag, sum.fields)
+            .ok()?;
+        let proof = transient::TerminalReturn::link(
+            state,
+            &edge.call,
+            sum.end,
+            sum.dst,
+            sum.type_id,
+            sum.tag,
+            self.width,
+        )?;
+        // Fused binding, two GetF, comparison, branch, then the selected
+        // exit through Make and its independently linked return and IsVar.
+        let due = state
+            .global_instruction_count
+            .checked_add(5 + u64::from(path.steps))?
+            .checked_add(proof.distance)?;
+        let window = proof.commit(state, due, super::POLL_MASK)?;
+
+        // Successful admission charges the allocator. All operations below
+        // are infallible. The comparison was within the reserved turn count.
+        // This lifetime has its own drop map, independent of the payload arm.
+        state
+            .registers
+            .retire_repeated_frame(self.base, self.width, 1, window.retirement);
+        state.registers.set(self.base, Reg(0), receiver);
+        for (reg, value) in first.into_iter().zip([inputs[0], inputs[1], flag]) {
+            state.registers.set(self.base, reg, value);
+        }
+        for &reg in &path.writes[..usize::from(path.live)] {
+            state.registers.set(self.base, reg, test);
+        }
+        self.publish_return(state, sum.dst, &window);
+        state.set_reg(edge.call.dst, Value::unit());
+        extended::publish_projection(state, &window, None);
+        #[cfg(feature = "heap_census")]
+        state.heap.census_terminal_return();
+        Some(path.site as usize)
     }
 
     #[cold]
@@ -313,6 +381,7 @@ pub(super) fn run(
         return Ok(None);
     };
     let mut last = None;
+    let mut alternate = None;
     // The dispatcher may already have consumed the very first Bind. No
     // speculative rewind: every exit observes the charge in place.
     let mut paid = u64::from(bind_paid);
@@ -325,17 +394,14 @@ pub(super) fn run(
             }
             break;
         };
-        #[cfg(feature = "heap_census")]
-        let mut decline = EarlyExit::ScalarGuard;
-        let Some(values) = batch.advance(
-            receiver,
-            inputs,
-            #[cfg(feature = "heap_census")]
-            &mut decline,
-        ) else {
+        let Some(values) = batch.advance(receiver, inputs, &mut alternate) else {
             #[cfg(feature = "heap_census")]
             {
-                batch.early = Some(decline);
+                batch.early = Some(if alternate.is_some() {
+                    EarlyExit::ProducerBranch
+                } else {
+                    EarlyExit::ScalarGuard
+                });
             }
             break;
         };
@@ -399,6 +465,7 @@ pub(super) fn run(
     let Some((completed, values)) = last else {
         return Ok(None);
     };
+    let terminal = alternate.filter(|_| record.can_exit());
     let window = record.finish();
     batch.finish(state, completed, values, window);
     if !bind_paid {
@@ -409,5 +476,8 @@ pub(super) fn run(
             cost: cost as u16, // bounded by the current poll window
         });
     }
-    Ok(Some((batch.update.end as usize, Opcode::Extended)))
+    let site = terminal
+        .and_then(|flag| batch.try_terminal(state, edge, receiver, inputs, flag))
+        .unwrap_or(batch.update.end as usize);
+    Ok(Some((site, Opcode::Extended)))
 }

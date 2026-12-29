@@ -25,6 +25,8 @@ mod borrowed_pair;
 mod empty_arm;
 #[path = "transient_variant/numeric.rs"]
 mod numeric;
+#[path = "transient_variant/witnessed.rs"]
+mod witnessed;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Path {
