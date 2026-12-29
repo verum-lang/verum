@@ -2472,3 +2472,11 @@ mod page_tests;
 #[cfg(test)]
 #[path = "../../tests/interpreter/heap_transient.rs"]
 mod transient_tests;
+
+impl Heap {
+    // A shadow caller may borrow a record through a live CBGR reference.
+    // An intervening epoch turnover belongs to the ordinary constructor.
+    pub(super) fn keeps_epoch_for_variant(&self) -> bool {
+        self.generation < verum_common::cbgr::GEN_MAX
+    }
+}

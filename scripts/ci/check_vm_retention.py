@@ -139,6 +139,9 @@ def check_row(row, invocation, entries, payload, entry, limit):
 EARLY_EXITS = {"due_overflow", "producer_branch", "projection_miss",
                "scalar_guard", "store_guard", "store_poll"}
 GRAPH_CALLS = {"graph_call", "graph_method"}
+# Private method returns are already included in graph_method. They
+# describe ownership at a call site, not an additional instruction.
+GRAPH_SUBSETS = {"graph_private_method": "graph_method"}
 GRAPH_EVENTS = GRAPH_CALLS | {"graph_store_block", "graph_indexed_load"}
 CENSUS_LIMIT = 16 << 20
 
@@ -246,6 +249,10 @@ def census(snapshot, heap, bridge, shapes):
     unsigned("elided_method_frames", snapshot.get("elided_method_frames"), frames, frames)
     totals = dict(batches=batches, full_turns=full, projected_turns=projected,
                   elided_method_frames=frames, batch_charged_steps=charged, **early)
+    for (caller, pc, reason, target), count in probes.items():
+        if reason in GRAPH_SUBSETS:
+            parent = (caller, pc, GRAPH_SUBSETS[reason], target)
+            require(count <= probes.get(parent, 0), "unmatched private method")
     return probes, runs, totals, admitted
 
 
@@ -259,10 +266,17 @@ def graph_interval(before, after, steps):
         attempts = after[0].get(k, 0) - before[0].get(k, 0)
         require(total - before[3].get(k, 0) <= attempts, "batch missing a matching probe")
     events = dict.fromkeys(sorted(GRAPH_EVENTS), 0)
+    subsets = dict.fromkeys(sorted(GRAPH_SUBSETS), 0)
     sites = []
     for key, n in sorted(after[0].items()):
         caller, pc, reason, target = key
-        if reason.startswith("graph_"):
+        if reason in GRAPH_SUBSETS:
+            count = n - before[0].get(key, 0)
+            parent = (caller, pc, GRAPH_SUBSETS[reason], target)
+            require(count <= after[0].get(parent, 0) - before[0].get(parent, 0),
+                    "private count exceeds method calls at this site in this interval")
+            subsets[reason] += count
+        elif reason.startswith("graph_"):
             require(reason in events, "unknown graph event")
             count = n - before[0].get(key, 0)
             if count:
@@ -270,7 +284,13 @@ def graph_interval(before, after, steps):
                 events[reason] += count
                 sites.append(dict(caller=caller, pc=pc, target=target, event=reason, count=count))
     require(sum(events.values()) <= steps, "too many graph publications")
-    return dict(**delta, **events, sites=sites)
+    for site in sites:
+        if site["event"] == "graph_method":
+            key = (site["caller"], site["pc"], "graph_private_method", site["target"])
+            private = after[0].get(key, 0) - before[0].get(key, 0)
+            if private:
+                site["private_count"] = private
+    return dict(**delta, **events, **subsets, sites=sites)
 
 
 def graph_snapshots(row):

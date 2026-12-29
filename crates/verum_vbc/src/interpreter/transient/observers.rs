@@ -1,6 +1,6 @@
-//! A checked transfer to the graph while a real variant is under observation.
-//! This is not permission to fold its allocation. Only the normal selection
-//! and discharge hooks can retire the owner's ticket.
+//! A real variant keeps its watch until both selections discharge it.
+//! A private producer may avoid publication only if preflight evaluates
+//! the entire path, including both methods, before the irreversible charge.
 use super::{InterpreterState, Maybe, Site, consumer, verified_entry};
 use crate::interpreter::{
     dispatch_table::handlers::scalar_run,
@@ -12,6 +12,16 @@ pub(super) struct Edge {
     pc: u32,
     width: u16,
     slot: u8,
+    condition: super::Reg,
+    projection: super::Reg,
+    private_producer: Maybe<Source>,
+}
+
+#[derive(Clone, Copy)]
+struct Source {
+    copies: [super::Reg; 4],
+    count: u8,
+    retirement: Maybe<super::Reg>,
 }
 
 impl Edge {
@@ -20,6 +30,7 @@ impl Edge {
         module: &crate::module::VbcModule,
         site: Site,
         usage: &consumer::Consumption,
+        producer: Maybe<&super::Window>,
     ) -> Maybe<Self> {
         let methods = usage.methods;
         if methods.deferred || methods.witnessed || usage.reads != 3 {
@@ -34,8 +45,23 @@ impl Edge {
             _ => return None,
         };
         let width = module.get_function(site.caller)?.register_count;
-        let slot = reads.link_observers(module, site.caller, pc, site.result, methods.resumes)?;
-        Some(Self { pc, width, slot })
+        let resumes = methods
+            .resumes
+            .strip_suffix(&[0])
+            .unwrap_or(&methods.resumes);
+        let slot = reads.link_observers(module, site.caller, pc, site.result, resumes)?;
+        Some(Self {
+            pc,
+            width,
+            slot,
+            condition: usage.condition,
+            projection: usage.projection?,
+            private_producer: producer.map(|w| Source {
+                copies: w.copies,
+                count: w.count,
+                retirement: w.retirement,
+            }),
+        })
     }
 }
 
@@ -100,4 +126,153 @@ fn checked_slot(state: &InterpreterState) -> Maybe<u8> {
 
 #[cfg(test)]
 #[path = "../../../tests/interpreter/transient_observers.rs"]
-mod tests;
+pub(super) mod tests;
+
+/// Borrow the exact call obligations from this producer's verified
+/// consumption proof. The graph cannot mint, shorten or reorder them.
+/// No borrowed evidence survives publication or a return to the dispatcher.
+pub(in crate::interpreter) struct ObserverAdmission<'a> {
+    pub(in crate::interpreter) slot: u8,
+    pub(in crate::interpreter) start: u32,
+    pub(in crate::interpreter) operands: [super::Reg; 3],
+    pub(in crate::interpreter) payload: super::Value,
+    pub(in crate::interpreter) due: u64,
+    resumes: &'a [u16],
+}
+
+impl ObserverAdmission<'_> {
+    pub(in crate::interpreter) fn resumes(&self) -> &[u16] {
+        self.resumes
+    }
+}
+
+fn admit<'a>(
+    state: &'a InterpreterState,
+    candidate: &super::Candidate,
+) -> Maybe<ObserverAdmission<'a>> {
+    let (site, plan) = state.transient.selected(candidate.slot)?;
+    let edge = plan.observer?;
+    let caller = state.call_stack.parent()?;
+    let producer = state.call_stack.current()?;
+    let depth = state.call_stack.depth();
+    if edge.private_producer.is_none()
+        || site.arity != 1
+        || plan.methods.resumes[1] == 0
+        || plan.methods.skip_edge.is_some()
+        || plan.methods.witnessed
+        || plan.methods.deferred
+        || !caller.parameter_convention_checked
+        || !producer.parameter_convention_checked
+        || caller.function != site.caller
+        || producer.function != site.producer
+        || producer.pc != site.after_make
+        || producer.return_reg != site.result
+        || producer.return_pc != site.resume
+        || producer.caller_base != caller.reg_base
+        || edge.pc != plan.after_use
+        || edge.width != caller.reg_count
+        || caller.reg_base != candidate.base
+        || caller.operand_end != u32::MAX
+        || producer.operand_end != u32::MAX
+        || producer.reg_count != state.module.get_function(site.producer)?.register_count
+        || caller.reg_base.checked_add(u32::from(caller.reg_count))? != producer.reg_base
+        || producer
+            .reg_base
+            .checked_add(u32::from(producer.reg_count))? as usize
+            != state.registers.top()
+        || plan.methods.check_receiver && caller.receiver_may_be_borrowed(site.result)
+        || plan.absent_handler.is_some_and(|pc| {
+            !state
+                .exception_handlers
+                .excludes_target(&state.call_stack, depth - 1, pc)
+        })
+        || !plan
+            .direct_operands
+            .permitted(state, caller.function, caller.operand_end)
+        || !verified_entry(state, site.caller)
+        || !verified_entry(state, site.producer)
+        || state.transient.pending.is_some()
+        || state.transient.observes_branch()
+        || !state.heap.keeps_epoch_for_variant()
+        || state.config.count_instructions
+        || state.config.trace_enabled
+        || state.task_may_suspend
+        || state.turn_yielded
+        || state.hessian_input.is_some()
+        || state.config.typed_copy_limits.max_work == 0
+        || state.global_instruction_count.checked_add(plan.distance)? != candidate.due
+        || env_flags::dispatch_trace_mask() != 0
+        || env_flags::is_set(Flag::TrapSelfref)
+        || env_flags::is_set(Flag::TraceMatchtag)
+        || env_flags::is_set(Flag::TraceGvd)
+        || env_flags::is_set(Flag::TraceExceptions)
+    {
+        return None;
+    }
+    Some(ObserverAdmission {
+        slot: edge.slot,
+        start: edge.pc,
+        operands: [site.result, edge.condition, edge.projection],
+        payload: candidate.payload?,
+        due: candidate.due,
+        resumes: &plan.methods.resumes,
+    })
+}
+
+pub(super) fn preview(
+    state: &InterpreterState,
+    candidate: &super::Candidate,
+) -> Maybe<scalar_run::ObserverImage> {
+    let admission = admit(state, candidate)?;
+    state
+        .transient
+        .indexed_reads
+        .preview_observers(state, admission)
+}
+
+impl super::Candidate {
+    pub(in crate::interpreter) fn may_observe(&self, state: &InterpreterState) -> bool {
+        state.transient.selected(self.slot).is_some_and(|(_, p)| {
+            p.methods.resumes[1] != 0
+                && p.observer
+                    .is_some_and(|edge| edge.private_producer.is_some())
+        })
+    }
+
+    // Only physical producers reach this gate. In particular no batch may
+    // replay an image, its result, or any authority across two iterations.
+    pub(in crate::interpreter) fn commit_observed(
+        &self,
+        state: &mut InterpreterState,
+    ) -> Maybe<(super::Committed, scalar_run::ObserverImage)> {
+        let (_, plan) = state.transient.selected(self.slot)?;
+        let edge = plan.observer?;
+        let source = edge.private_producer?;
+        let projection = Some((edge.projection, self.payload?));
+        let image = preview(state, self)?;
+        #[cfg(feature = "heap_census")]
+        state.heap.variant_guard(super::Refusal::HeapGuard);
+        // All guards are paid before taking this vacancy. No allocation,
+        // guest code or cache fill may occur during the private interval.
+        let bits = state.heap.transient_variant(1, |addr| {
+            !state.cbgr_mutable_ptrs.contains(&addr)
+                && !state.cbgr_allocations.contains(
+                    &addr.wrapping_sub(verum_common::layout::ALLOCATION_HEADER_SIZE as usize),
+                )
+        })?;
+        Some((
+            super::Committed {
+                bits,
+                copies: source.copies,
+                count: source.count,
+                retirement: source.retirement,
+                condition: edge.condition,
+                projection,
+                edge: None,
+                end: edge.pc,
+                due: self.due,
+            },
+            image,
+        ))
+    }
+}

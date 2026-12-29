@@ -22,7 +22,7 @@ mod loop_region;
 mod method_call;
 pub(in crate::interpreter) use float_region::Cache as FloatCache;
 pub(in crate::interpreter) use indexed_reads::{
-    Cache as ReadCache, ProjectionEdge, TurnValues, run_observers,
+    Cache as ReadCache, ObserverImage, ProjectionEdge, TurnValues, run_observers,
 };
 pub(in crate::interpreter) use integer_region::Cache as IntegerCache;
 pub(super) use integer_region::{confirm_float_conversion, integer_to_float};

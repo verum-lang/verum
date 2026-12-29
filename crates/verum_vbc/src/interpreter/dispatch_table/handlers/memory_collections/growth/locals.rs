@@ -368,6 +368,23 @@ impl Locals {
             && self.deferred.permits_numeric_graph(state, dst)
     }
 
+    // Direct calls observed by a parent require a physical frame, even for
+    // a numeric result. An identity may suspend caller ownership only when
+    // the argument and result occupy the same slot.
+    #[inline]
+    pub(in crate::interpreter) fn permits_direct_return(
+        &self,
+        depth: usize,
+        transfer: Maybe<(crate::instruction::RegRange, Reg)>,
+    ) -> bool {
+        depth != 0
+            && !self.check_direct_frame(depth)
+            && !self.check_text_call(depth)
+            && transfer.is_none_or(|(args, dst)| {
+                args.count == 1 && (dst == args.start || !self.departing(depth))
+            })
+    }
+
     // Only the checked scalar executor may ask to cross a live constructor.
     // The caller remains on the stack. No ownership hook runs on this edge.
     #[inline]
@@ -608,4 +625,19 @@ fn live_array(
         }
     }
     Some((owner, backing))
+}
+
+impl Locals {
+    pub(in crate::interpreter) fn permits_preview(
+        &self,
+        state: &InterpreterState,
+        touched: u32,
+    ) -> bool {
+        let depth = state.call_stack.depth();
+        depth >= 2
+            && !self.departing(depth)
+            && !self.owns_storage(depth - 1)
+            && !self.returned.departing(depth - 1)
+            && self.deferred.permits_preview(state, touched)
+    }
 }

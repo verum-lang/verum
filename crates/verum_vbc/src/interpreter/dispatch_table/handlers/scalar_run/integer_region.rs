@@ -328,11 +328,12 @@ pub(super) fn run(
             continuation = Some((cast, values));
         }
     }
-    if crate::interpreter::dispatch_table::requires_wire_poll(
+    if !crate::interpreter::dispatch_table::poll_allows(
+        &state.config,
+        state.dispatch_deadline,
+        state.safepoint_next_threshold,
         count,
         end,
-        state.config.cancel_flag.is_some(),
-        state.dispatch_deadline,
     ) {
         return None;
     }

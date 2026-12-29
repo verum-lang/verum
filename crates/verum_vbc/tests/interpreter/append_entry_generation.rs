@@ -46,7 +46,23 @@ fn high_generation_disjoint_operands_do_not_relax_owner_identity() {
         capacity: 1,
         pending: None,
     };
-    let mut entry = Entry::new(ticket, caller, 0b11, 0b11);
+    let depth = state.call_stack.depth();
+    let same = RegRange::new(root, 1);
+    let locals = &mut state.transient.local_lists;
+    assert!(locals.permits_direct_return(depth, None));
+    assert!(locals.permits_direct_return(depth, Some((same, root))));
+    locals.append.entry = Some(verum_common::Heap::new(Entry::new(
+        ticket, caller, 0b11, 0b11,
+    )));
+    // The outer entry needs an actual direct call even without an active
+    // local builder. An identical return slot cannot discharge this hook.
+    assert!(locals.check_direct_frame(depth));
+    assert!(!locals.departing(depth));
+    assert!(!locals.permits_direct_return(depth, None));
+    assert!(!locals.permits_direct_return(depth, Some((same, root))));
+    let mut entry = *locals.append.entry.take().unwrap();
+    assert!(locals.permits_direct_return(depth, None));
+    assert!(locals.permits_direct_return(depth, Some((same, root))));
     let generation = state.registers.get_generation(2);
     let args = RegRange::new(Reg(0), 0);
     for mutable in [false, true] {
@@ -97,4 +113,69 @@ fn operand_marker_can_match_its_exact_live_generation_but_is_never_a_wildcard() 
         &state,
         Value::cbgr_regref(0, GEN_NO_CHECK, false)
     ));
+}
+
+#[test]
+fn a_live_last_reader_needs_each_direct_frame_until_the_buffer_is_discharged() {
+    let mut s = InterpreterState::new(VbcModule::new("observer".into()).into());
+    let caller = FunctionId(0);
+    let reader = FunctionId(1);
+    let root = Reg(0);
+    let binding = Reg(1);
+    s.registers.prepare_entry();
+    s.call_stack.push_frame(caller, 2, 0, root).unwrap();
+    s.registers.push_frame(2);
+    let owner = s.heap.alloc_array(TypeId::LIST, 3).unwrap();
+    let backing = s.heap.alloc_array(TypeId::LIST, 1).unwrap();
+    let value = Value::from_ptr(owner.as_ptr());
+    s.set_reg(root, value);
+    s.set_reg(binding, value);
+    let ticket = Builder {
+        site: 0,
+        base: 0,
+        binding,
+        root_slot: slot_generation(&s, 0, root).unwrap(),
+        binding_slot: slot_generation(&s, 0, binding).unwrap(),
+        owner: Allocation::issued(&owner),
+        buffer: Allocation::issued(&backing),
+        count: 1,
+        capacity: 1,
+        pending: None,
+    };
+    // Install the post-selection marker. This exercises the admission and
+    // completion hooks only. No drop or retirement is authorized by this test.
+    let mut entry = Entry::new(ticket, caller, 0b11, 0b11);
+    entry.reader = Some(verum_common::Heap::new(super::Reader {
+        function: reader,
+        drop_pc: 10,
+        exports: s.heap.projection_export_stamp().unwrap(),
+        slots: Default::default(),
+        root,
+    }));
+    s.transient.local_lists.append.entry = Some(verum_common::Heap::new(entry));
+    s.call_stack.push_frame(reader, 3, 8, binding).unwrap();
+    s.registers.push_frame(3);
+    let depth = s.call_stack.depth();
+    let arg = Reg(1);
+    let args = RegRange::new(arg, 1);
+    let locals = &mut s.transient.local_lists;
+    assert_eq!(depth, 2);
+    for _ in 0..3 {
+        // The depth-two observer owns no storage itself. Even an in-place
+        // transfer may not shadow the direct call required by its parent.
+        assert!(locals.observing_buffer());
+        assert!(!locals.departing(depth));
+        assert!(locals.check_direct_frame(depth));
+        assert!(!locals.permits_direct_return(depth, None));
+        assert!(!locals.permits_direct_return(depth, Some((args, arg))));
+        assert!(!locals.permits_direct_return(depth, Some((args, Reg(2)))));
+        locals.finish_direct_frame(depth, true);
+    }
+    assert!(locals.observing_buffer());
+    locals.finish_direct_frame(depth, false);
+    assert!(!locals.observing_buffer());
+    assert!(locals.permits_direct_return(depth, None));
+    assert!(locals.permits_direct_return(depth, Some((args, arg))));
+    assert!(!locals.permits_direct_return(depth, Some((RegRange::new(arg, 0), arg))));
+    assert!(!locals.permits_direct_return(depth, Some((RegRange::new(arg, 2), arg))));
 }

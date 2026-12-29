@@ -303,6 +303,26 @@ interval totals. The event PC has a different meaning for each operation.
 | `graph_method` | CallM opcode | A checked method target completed in the graph. A later method or branch can still take an ordinary exit. |
 | `graph_indexed_load` | Len at the loop header | The guarded GetE published its result. Subsequent text operations may still leave the graph. |
 
+A producer can forward a payload before creating a variant if its complete
+chain of consumers has been checked. The method targets, live parent owners,
+register generations, return addresses and instruction budget are verified
+before any values are published. A failed check leaves the normal constructor
+in charge. A required poll also returns control to ordinary dispatch so
+collection never sees provisional registers.
+
+`graph_private_method` counts a subset of `graph_method` at the same
+caller, bytecode address and target. The checker records this subset in
+`private_count` on the method site. It checks cumulative and per-entry
+counts without adding these calls twice. One wrapper can feed several
+methods. Measure actual allocations separately from published calls.
+
+A direct call may keep the same record in the same register and still need
+a physical frame. A suspended list reader can require notification on entry
+even if none of its storage belongs to the current depth. A missed call
+can retain a complete backing buffer after the reader returns. Exercise at
+least three entries with the same VM when testing that transition. The
+first two may execute before the callee is cached.
+
 A block can belong to a private batch. A call can follow a store on the same
 turn. Count complete turns from `full_turns` and keep these events separate.
 The caller and target are identical for local operations. A zero call count

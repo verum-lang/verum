@@ -125,8 +125,10 @@ fn private_turns(state: &InterpreterState, width: u64, left: u64, bind_paid: boo
     if window < width {
         return 0;
     }
-    // Even a clear cancellation flag can change while the loan is active.
-    if state.config.cancel_flag.is_some()
+    // A GC poll must run outside the loan. Even a clear cancellation
+    // flag can change while the loan is active.
+    if state.safepoint_next_threshold != 0
+        || state.config.cancel_flag.is_some()
         || (state.config.timeout_ms != 0 && state.dispatch_deadline.is_none())
     {
         return window / width;

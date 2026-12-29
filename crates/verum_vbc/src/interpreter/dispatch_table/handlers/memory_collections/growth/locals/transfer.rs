@@ -9,7 +9,7 @@ use crate::{
     drop_plan::{self, DropPlan},
     instruction::{ExtendedSubOpcode, Instruction as I, Opcode},
     interpreter::{
-        dispatch_table::{handlers::cbgr, requires_wire_poll},
+        dispatch_table::{handlers::cbgr, may_publish},
         heap::OBJECT_HEADER_SIZE,
     },
     types::{TypeId, TypeKind, TypeRef},
@@ -291,12 +291,7 @@ impl Locals {
         // A numeric array must not survive solely because its constructor
         // straddled a poll with no pending observer. Keep the real wire
         // continuation whenever cancellation or a timeout can be observed.
-        if requires_wire_poll(
-            state.global_instruction_count,
-            end,
-            state.config.cancel_flag.is_some(),
-            state.dispatch_deadline,
-        ) {
+        if !may_publish(state, state.global_instruction_count, end) {
             return None;
         }
         let mut next = state.heap.transfer_budget(2 * count as u32, total)?;

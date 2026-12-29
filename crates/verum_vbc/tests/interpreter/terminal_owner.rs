@@ -247,3 +247,79 @@ fn transfer_rejects_mutation_uninitialized_inputs_and_unmatched_scopes() {
     f.semantic_params = Some(List::from_iter([Some(wrong)]));
     assert!(Transfer::build(&vm.state, &f).is_none());
 }
+
+#[test]
+fn only_in_place_transfers_can_suspend_caller_ownership() {
+    for (dst, marker, admitted) in [(Reg(0), 1, true), (Reg(1), 1, false), (Reg(0), 2, false)] {
+        let mut vm = warm(dst);
+        let arg = Value::from_ptr(vm.state.heap.alloc(ID, 8).unwrap().as_ptr());
+        let s = enter(&mut vm, arg);
+        validate_frame_parameter_convention(s).unwrap();
+        // Probe selected_call directly after resolution. A cold unresolved
+        // Call would itself clear the parent's marker before this guard.
+        s.transient.local_lists.deferred.depth = marker;
+        let version = s.registers.get_generation_epoch(0);
+        let steps = s.global_instruction_count;
+        assert_eq!(
+            super::super::selected_call(s, FORWARD, None, RegRange::new(Reg(0), 1), dst),
+            admitted
+        );
+        assert_eq!(s.transient.local_lists.deferred.depth, marker);
+        assert_eq!(s.registers.get_generation_epoch(0), version);
+        assert_eq!(s.get_reg(Reg(0)).to_bits(), arg.to_bits());
+        assert_eq!(s.get_reg(Reg(1)).to_bits(), Value::unit().to_bits());
+        assert_eq!(
+            s.global_instruction_count,
+            steps + if admitted { 5 } else { 0 }
+        );
+        assert_eq!(s.call_stack.depth(), 1);
+    }
+}
+
+#[test]
+fn in_place_transfer_cannot_hide_stack_pressure_or_a_mutable_poll() {
+    use crate::interpreter::{CallStack, dispatch_table::POLL_MASK};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    for poll in [false, true] {
+        let mut vm = warm(Reg(0));
+        if !poll {
+            vm.state.call_stack = CallStack::with_max_depth(1);
+        }
+        let arg = Value::from_ptr(vm.state.heap.alloc(ID, 8).unwrap().as_ptr());
+        let s = enter(&mut vm, arg);
+        validate_frame_parameter_convention(s).unwrap();
+        s.transient.local_lists.deferred.depth = 1;
+        if poll {
+            s.global_instruction_count = POLL_MASK;
+            s.config.timeout_ms = 0;
+            s.config.cancel_flag = Some(Arc::new(AtomicBool::new(false)));
+        }
+        let version = s.registers.get_generation_epoch(0);
+        let steps = s.global_instruction_count;
+        let top = s.registers.top();
+        assert!(!super::super::selected_call(
+            s,
+            FORWARD,
+            None,
+            RegRange::new(Reg(0), 1),
+            Reg(0),
+        ));
+        assert_eq!(s.transient.local_lists.deferred.depth, 1);
+        assert_eq!(s.registers.get_generation_epoch(0), version);
+        assert_eq!(s.get_reg(Reg(0)).to_bits(), arg.to_bits());
+        assert_eq!(s.registers.top(), top);
+        assert_eq!(s.call_stack.depth(), 1);
+        assert_eq!(s.global_instruction_count, steps);
+        if poll {
+            s.config.cancel_flag = None;
+            assert!(super::super::selected_call(
+                s,
+                FORWARD,
+                None,
+                RegRange::new(Reg(0), 1),
+                Reg(0),
+            ));
+        }
+    }
+}

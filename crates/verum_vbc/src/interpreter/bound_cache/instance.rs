@@ -135,3 +135,17 @@ fn find_instance(module: &VbcModule, selector: StringId, argument_count: u8) -> 
 #[cfg(test)]
 #[path = "../../../tests/interpreter/witnessed_source.rs"]
 mod witnessed_source;
+
+impl BoundCache {
+    pub(in crate::interpreter) fn preview_instance<'m>(
+        &self,
+        module: &'m Arc<VbcModule>,
+        selector: StringId,
+    ) -> Maybe<(FunctionId, &'m FunctionDescriptor)> {
+        if self.owner.as_ptr() != Arc::as_ptr(module) {
+            return None;
+        }
+        let target = Instance::lookup(self.instances.as_slice(), selector, 0)?.target?;
+        Some((target, module.get_function(target)?))
+    }
+}

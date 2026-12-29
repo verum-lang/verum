@@ -584,12 +584,7 @@ impl Plan {
         };
         // Never skip a mutable cancellation poll. An expired deadline
         // replays at its precise wire instruction.
-        if !crate::interpreter::dispatch_table::may_publish(
-            &state.config,
-            state.dispatch_deadline,
-            count,
-            end,
-        ) {
+        if !crate::interpreter::dispatch_table::may_publish(state, count, end) {
             return None;
         }
         Some((value, end))
@@ -662,18 +657,21 @@ fn call(
         return false;
     };
     let transfer = plan.transfer;
-    // Only an actual direct, by-value call. The graph and method edges
-    // currently prove scalar results only. A live local ownership ticket
-    // must still observe a physical frame.
+    let direct = receiver.is_none() && matches!(entry, Entry::Handler);
     if transfer.is_some()
-        && (receiver.is_some()
-            || !matches!(entry, Entry::Handler)
+        && (!direct
             || state.transient.observes_branch()
-            || state
-                .transient
-                .local_lists
-                .departing(state.call_stack.depth())
             || state.intercept_verdicts.get(id.0 as usize) != Some(&super::super::calls::IV_NONE))
+    {
+        return false;
+    }
+    // The direct handler confirms an observed entry against an actual
+    // child frame. A fused return cannot satisfy that confirmation.
+    if direct
+        && !state
+            .transient
+            .local_lists
+            .permits_direct_return(state.call_stack.depth(), transfer.map(|_| (args, dst)))
     {
         return false;
     }
@@ -804,3 +802,39 @@ pub(in crate::interpreter::dispatch_table) fn terminal_return(
 #[cfg(test)]
 #[path = "../../../../../tests/interpreter/scalar_terminal.rs"]
 mod tests;
+
+/// The producer is still live. Conservatively reserve one extra frame when
+/// checking the stack limit. No method dispatch, register mutation, owner
+/// handoff or retirement can occur before the final commit.
+pub(in crate::interpreter::dispatch_table::handlers) fn preview_method(
+    state: &InterpreterState,
+    id: FunctionId,
+    receiver: Value,
+) -> Maybe<(Value, u64, &[u16])> {
+    let cache = &state.transient.leaves.terminal;
+    let index = cache.index.get(id.0 as usize)?.checked_sub(1)?;
+    let plan = cache.plans.get(usize::from(index))?;
+    let caller = state.call_stack.parent()?;
+    if plan.inputs != 1
+        || plan.transfer.is_some()
+        || plan.selection.is_some()
+        || !eligible(state, id)
+        || !transient::verified_entry(state, caller.function)
+        || !state
+            .conventions
+            .checked_value_edge(&state.module, caller.function, id)
+        || state
+            .transient
+            .local_lists
+            .departing(state.call_stack.depth())
+        || env_flags::is_set(Flag::TraceCalls)
+    {
+        return None;
+    }
+    let (value, end) = plan.complete(state, id, Entry::Graph, |_| receiver)?;
+    Some((
+        value,
+        end.checked_sub(state.global_instruction_count)?,
+        &plan.increments,
+    ))
+}

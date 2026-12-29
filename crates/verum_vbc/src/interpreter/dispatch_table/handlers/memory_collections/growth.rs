@@ -12,7 +12,7 @@ use crate::{
     copy_plan::{self, CopyNode},
     instruction::{CompareOp, ExtendedSubOpcode, Instruction as I, Opcode, Reg, UnaryIntOp},
     interpreter::{
-        dispatch_table::requires_wire_poll,
+        dispatch_table::may_publish,
         env_flags,
         heap::{OBJECT_HEADER_SIZE, Object},
         transient,
@@ -380,12 +380,7 @@ impl Growth {
             return None;
         }
         let (owner, old) = proof.private_storage(state, list, cap, data)?;
-        if requires_wire_poll(
-            start,
-            end,
-            state.config.cancel_flag.is_some(),
-            state.dispatch_deadline,
-        ) {
+        if !may_publish(state, start, end) {
             return None;
         }
         let (new, capacity) = state.heap.counted_growth(cap, len, value)?;

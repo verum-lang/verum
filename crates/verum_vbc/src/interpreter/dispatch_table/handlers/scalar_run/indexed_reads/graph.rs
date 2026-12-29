@@ -7,7 +7,7 @@ use super::{
     DirectStores, ExtendedSubOpcode, I, Id, InterpreterState, Maybe, Opcode, Plan, Reg,
     RepeatedReads, STEPS, VALUES, Value, ValueDef, decode_instruction, transient,
 };
-pub(in crate::interpreter) use observers::run_observers;
+pub(in crate::interpreter) use observers::{ObserverImage, run_observers};
 use verum_common::List;
 
 enum Exit {
@@ -324,7 +324,7 @@ pub(super) fn run(
             if DirectStores::run(state, cursor, reads.as_deref(), |s, batch| {
                 let plan = &s.transient.indexed_reads.graphs[index].blocks[at].plan;
                 plan.evaluate(s, &mut values, None, 0, Some(batch))?;
-                may_publish(&s.config, s.dispatch_deadline, count, due).then_some(())
+                may_publish(s, count, due).then_some(())
             })
             .is_none()
             {
@@ -341,7 +341,7 @@ pub(super) fn run(
                 .plan
                 .evaluate(state, &mut values, sources, 0, None)
                 .is_none()
-                || !may_publish(&state.config, state.dispatch_deadline, count, due)
+                || !may_publish(state, count, due)
             {
                 return;
             }

@@ -129,6 +129,17 @@ pub(super) fn make_variant_with(
     let window = candidate
         .as_ref()
         .and_then(|c| c.commit(state, super::super::POLL_MASK));
+    let publish = if window.is_none()
+        && let Some(candidate) = candidate.as_ref()
+        && candidate.may_observe(state)
+    {
+        match finish_observers(state, dst_reg, candidate, publish) {
+            Ok(result) => return result,
+            Err(publish) => publish,
+        }
+    } else {
+        publish
+    };
     publish(state, window.as_ref());
     if let Some(window) = window {
         return finish_transient(state, dst_reg, window);
@@ -1488,4 +1499,27 @@ mod make_variant_typed_validation_tests {
         let err2 = field_named_index(&module, TypeId(4999), f_sign.0, "test").unwrap_err();
         assert!(format!("{:?}", err2).contains("4999"));
     }
+}
+
+/// Keep the bounded shadow off all ordinary constructor stacks. A refusal
+/// returns the still unused publisher for the full materialized producer.
+#[inline(never)]
+fn finish_observers<F>(
+    state: &mut InterpreterState,
+    dst: Reg,
+    candidate: &transient::Candidate,
+    publish: F,
+) -> Result<InterpreterResult<DispatchResult>, F>
+where
+    F: FnOnce(&mut InterpreterState, Maybe<&transient::Committed>),
+{
+    let Some((window, image)) = candidate.commit_observed(state) else {
+        return Err(publish);
+    };
+    publish(state, Some(&window));
+    let result = finish_transient(state, dst, window);
+    if matches!(result, Ok(DispatchResult::Continue)) {
+        image.publish(state);
+    }
+    Ok(result)
 }

@@ -7,6 +7,8 @@ pub(super) enum Case {
     Private,
     Shared,
     UncachedDirect,
+    Numeric,
+    Forward { physical: bool },
     Constant,
     HiddenArgument,
     ColdMutable,
@@ -105,6 +107,33 @@ pub(super) fn install(m: &mut VbcModule, caller: FunctionDescriptor, owner: &Typ
         field_idx: 0,
     }]);
     match case {
+        Case::Forward { .. } => body.extend([
+            I::Call {
+                dst: Reg(5),
+                func_id: 4,
+                args: RegRange::new(Reg(1), 1),
+            },
+            I::Call {
+                dst: Reg(5),
+                func_id: 5,
+                args: RegRange::new(Reg(5), 1),
+            },
+            I::DropTyped {
+                src: Reg(5),
+                type_ref: TypeRef::Concrete(SIBLING_RECORD),
+            },
+        ]),
+        Case::Numeric => body.extend([
+            I::LoadK {
+                dst: Reg(5),
+                const_id: m.add_constant(verum_vbc::module::Constant::Float(3.5)).0,
+            },
+            I::Call {
+                dst: Reg(5),
+                func_id: 4,
+                args: RegRange::new(Reg(5), 1),
+            },
+        ]),
         Case::UncachedDirect => body.push(I::Call {
             dst: Reg(5),
             func_id: 4,
@@ -153,24 +182,138 @@ pub(super) fn install(m: &mut VbcModule, caller: FunctionDescriptor, owner: &Typ
     append(m, method, &body);
 }
 
+pub(super) fn install_forward(m: &mut VbcModule, physical: bool) {
+    assert_eq!(m.functions.len(), 4);
+    let name = m.intern_string("Token");
+    m.types.push(TypeDescriptor {
+        name,
+        id: SIBLING_RECORD,
+        kind: TypeKind::Record,
+        ..Default::default()
+    });
+    let mut make = FunctionDescriptor::new(m.intern_string("token"));
+    make.params.push(ParamDescriptor {
+        name: m.intern_string("n"),
+        type_ref: TypeRef::Concrete(TypeId::INT),
+        ..Default::default()
+    });
+    make.return_type = TypeRef::Concrete(SIBLING_RECORD);
+    append(
+        m,
+        make,
+        &[
+            I::New {
+                dst: Reg(1),
+                type_id: SIBLING_RECORD.0,
+                field_count: 0,
+            },
+            I::Ret { value: Reg(1) },
+        ],
+    );
+
+    let mut forward = FunctionDescriptor::new(m.intern_string("forward"));
+    let token = TypeRef::Concrete(SIBLING_RECORD);
+    forward.params.push(ParamDescriptor {
+        name: m.intern_string("arg"),
+        type_ref: token.clone(),
+        ..Default::default()
+    });
+    forward.semantic_params = Some(List::from_iter([Some(token.clone())]));
+    forward.semantic_return = Some(token.clone());
+    forward.return_type = token;
+    let mut ops = List::new();
+    if physical {
+        // Same identity, outside the terminal transfer vocabulary.
+        ops.push(I::Nop);
+    }
+    ops.extend([
+        I::Mov {
+            dst: Reg(1),
+            src: Reg(0),
+        },
+        I::Ret { value: Reg(1) },
+    ]);
+    append(m, forward, &ops);
+    // Direct edges and the reader method must all use the owned convention.
+    for f in &mut m.functions {
+        f.owned_value_parameters = true;
+    }
+}
+
+#[test]
+fn a_warm_identity_inside_the_last_reader_still_retires_the_backing() {
+    let run = |physical| {
+        let mut vm = fixture(Mode::Last(Case::Forward { physical }), true);
+        vm.state.config.count_instructions = false;
+        // The first two entries warm direct dispatch and the terminal plan.
+        // The observer must still see the nested call on every later entry.
+        for pass in 1..=5 {
+            let bytes = vm.state.heap.allocated();
+            let before = vm.state.heap.stats().clone();
+            let value = vm.execute_function(FunctionId(0)).unwrap();
+            assert_eq!(value.try_as_i64(), Some(1));
+            let stats = vm.state.heap.stats();
+            let case = (physical, pass);
+            assert_eq!(stats.total_allocs - before.total_allocs, 3, "{case:?}");
+            assert_eq!(stats.total_frees - before.total_frees, 3, "{case:?}");
+            assert_eq!(vm.state.heap.allocated(), bytes, "{case:?}");
+        }
+    };
+    run(true);
+    run(false);
+}
+
+pub(super) fn install_numeric(m: &mut VbcModule) {
+    assert_eq!(m.functions.len(), 4);
+    let mut f = FunctionDescriptor::new(m.intern_string("twice"));
+    f.params.push(ParamDescriptor {
+        name: m.intern_string("n"),
+        type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        ..Default::default()
+    });
+    f.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    append(
+        m,
+        f,
+        &[
+            I::BinaryF {
+                op: verum_vbc::instruction::BinaryFloatOp::Add,
+                dst: Reg(1),
+                a: Reg(0),
+                b: Reg(0),
+            },
+            I::Ret { value: Reg(1) },
+        ],
+    );
+}
+
 #[test]
 fn a_verified_last_reader_and_completed_resize_retire_the_final_buffer() {
     for case in [
         Case::Private,
         Case::Shared,
+        Case::Numeric,
         Case::UncachedDirect,
         Case::Constant,
     ] {
         let mut vm = fixture(Mode::Last(case), true);
         let bytes = vm.state.heap.allocated();
-        for _ in 0..4 {
+        for pass in 1..=4 {
             let before = vm.state.heap.stats().clone();
             let value = vm.execute_function(FunctionId(0)).unwrap();
-            assert_eq!(value.try_as_i64(), Some(1), "{case:?}");
+            assert_eq!(value.try_as_i64(), Some(1), "{case:?} on entry {pass}");
             let stats = vm.state.heap.stats();
-            assert_eq!(stats.total_allocs - before.total_allocs, 2, "{case:?}");
-            assert_eq!(stats.total_frees - before.total_frees, 2, "{case:?}");
-            assert_eq!(vm.state.heap.allocated(), bytes, "{case:?}");
+            assert_eq!(
+                stats.total_allocs - before.total_allocs,
+                2,
+                "{case:?} on entry {pass}"
+            );
+            assert_eq!(
+                stats.total_frees - before.total_frees,
+                2,
+                "{case:?} on entry {pass}"
+            );
+            assert_eq!(vm.state.heap.allocated(), bytes, "{case:?} on entry {pass}");
         }
     }
 }

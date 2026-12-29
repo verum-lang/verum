@@ -54,6 +54,18 @@ impl Site {
     }
 
     #[inline]
+    pub(in crate::interpreter) fn parent_numeric(state: &InterpreterState, pc: u32) -> Maybe<Self> {
+        let mut site = Self::numeric(state)?;
+        let parent = state.call_stack.parent()?;
+        if parent.operand_end != u32::MAX {
+            return None;
+        }
+        site.caller = parent.function;
+        site.pc = pc.checked_add(1)?;
+        Some(site)
+    }
+
+    #[inline]
     fn at(state: &InterpreterState, origin: Origin) -> Maybe<Self> {
         if state.pending_call_witness.is_some()
             || state.pending_deref_receiver.is_some()

@@ -16,6 +16,9 @@ pub(super) use consumer::byte_views::ViewPlan;
 pub(super) use consumer::lists::{ListPlan, ReturnPlan};
 pub(super) use consumer::record_calls::RecordPlan;
 pub(super) use deferred::Deferred;
+pub(super) use observers::ObserverAdmission;
+#[cfg(test)]
+pub(super) use observers::tests::with_observer;
 
 use super::{
     dispatch_table::handlers::scalar_run::ProjectionEdge,
@@ -772,12 +775,7 @@ impl Candidate {
         // keeps the wire stop. For a deadline, check the actual instant at
         // this boundary. The numeric continuation has its own poll guard
         // because that suffix still runs in the ordinary dispatcher.
-        if !super::dispatch_table::may_publish(
-            &state.config,
-            state.dispatch_deadline,
-            state.global_instruction_count,
-            self.due,
-        ) {
+        if !super::dispatch_table::may_publish(state, state.global_instruction_count, self.due) {
             #[cfg(feature = "heap_census")]
             state.heap.variant_guard(Refusal::Poll);
             return None;
@@ -956,6 +954,33 @@ fn discharge(state: &mut InterpreterState, watch: &Watch, expected: u16) {
     release(state, t, value);
 }
 
+// Before an inner projection takes a private vacancy, all enclosing
+// owners must still occupy their original heap generations. The same
+// identity and owner-shape checks also govern the real release.
+fn live_receipt(state: &InterpreterState, t: Ticket, value: Value) -> Maybe<Object> {
+    if !value.is_regular_ptr() || value.to_bits() != t.bits {
+        return None;
+    }
+    let payload = value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE);
+    let Some(object) = state.heap.get_object(payload) else {
+        return None;
+    };
+    if object.generation() != t.generation || object.epoch() != t.epoch {
+        return None;
+    }
+    if t.methods.deferred || t.methods.witnessed {
+        let h = object.header();
+        if h.flags != super::heap::ObjectFlags::VARIANT
+            || h.refcount != 1
+            || h.size as usize != 8 + t.arity as usize * size_of::<Value>()
+            || state.heap.has_projections(object.as_ptr().addr())
+        {
+            return None;
+        }
+    }
+    Some(object)
+}
+
 fn release(state: &mut InterpreterState, t: Ticket, value: Value) {
     let Some(frame) = state.call_stack.current() else {
         return;
@@ -977,23 +1002,9 @@ fn release(state: &mut InterpreterState, t: Ticket, value: Value) {
     {
         return;
     }
-    let payload = value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE);
-    let Some(object) = state.heap.get_object(payload) else {
+    let Some(object) = live_receipt(state, t, value) else {
         return;
     };
-    if object.generation() != t.generation || object.epoch() != t.epoch {
-        return;
-    }
-    if t.methods.deferred || t.methods.witnessed {
-        let h = object.header();
-        if h.flags != super::heap::ObjectFlags::VARIANT
-            || h.refcount != 1
-            || h.size as usize != 8 + t.arity as usize * size_of::<Value>()
-            || state.heap.has_projections(object.as_ptr().addr())
-        {
-            return;
-        }
-    }
     // A deferred receipt can already have a different owner in its slot.
     if !t.methods.deferred || state.get_reg(t.result).to_bits() == t.bits {
         state.set_reg(t.result, Value::unit());
@@ -1114,7 +1125,7 @@ fn prove(
                     } else {
                         Refusal::ConsumerMultipleProjections
                     },
-                    observer: observers::Edge::link(reads, module, site, &usage),
+                    observer: observers::Edge::link(reads, module, site, &usage, window.as_ref()),
                     payload,
                     after_use: usage.end,
                     distance: distance + usage.reads,

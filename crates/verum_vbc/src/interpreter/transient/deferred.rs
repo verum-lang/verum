@@ -196,7 +196,14 @@ impl Deferred {
     }
 
     fn checked(state: &InterpreterState, t: Ticket) -> Maybe<(u32, u16)> {
-        let frame = state.call_stack.current()?;
+        Self::checked_at(state, t, state.call_stack.current()?)
+    }
+
+    fn checked_at(
+        state: &InterpreterState,
+        t: Ticket,
+        frame: &crate::interpreter::stack::CallFrame,
+    ) -> Maybe<(u32, u16)> {
         if !(eligible(state) || t.methods.witnessed && Self::glue_owner(state, 0))
             || state.config.trace_enabled
             || state.task_may_suspend
@@ -709,5 +716,44 @@ impl Deferred {
         if result.to_bits() != t.bits && Self::checked(state, t) == Some(slot) {
             super::release(state, t, Value::from_bits(t.bits));
         }
+    }
+}
+
+impl Deferred {
+    // The unissued inner result has no address. Validate every live
+    // enclosing owner against the parent and the full pending write set.
+    pub(in crate::interpreter) fn permits_preview(
+        &self,
+        state: &InterpreterState,
+        touched: u32,
+    ) -> bool {
+        let Some(parent) = state.call_stack.parent() else {
+            return false;
+        };
+        let depth = state.call_stack.depth() - 1;
+        if self.awaiting_method || self.glue.is_some() || self.depth > depth {
+            return false;
+        }
+        if self.depth != depth {
+            return true;
+        }
+        let mut seen = false;
+        for entry in self.entries.iter().rev().take_while(|e| e.depth == depth) {
+            seen = true;
+            let (t, version) = entry.pending;
+            if !t.methods.deferred
+                || t.methods.witnessed
+                || t.methods.borrowed_pair
+                || t.methods.after_try.is_some()
+                || t.result.0 >= 32
+                || touched & (1 << t.result.0) != 0
+                || Self::checked_at(state, t, parent) != Some(version)
+                || super::live_receipt(state, t, state.registers.get(parent.reg_base, t.result))
+                    .is_none()
+            {
+                return false;
+            }
+        }
+        seen
     }
 }

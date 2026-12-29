@@ -8,7 +8,7 @@
 //! The only committed exit is the caller's original Ret, still uncharged.
 use super::super::{arith_helpers::inline_int_i64, direct_calls::Sites, scalar_run};
 use super::{
-    FunctionId, I, InterpreterState, List, Maybe, Opcode, POLL_MASK, Reg, TypeId, TypeRef, Value,
+    FunctionId, I, InterpreterState, List, Maybe, Opcode, Reg, TypeId, TypeRef, Value,
 };
 use crate::{
     bytecode::decode_instruction,
@@ -632,18 +632,8 @@ pub(super) fn run(state: &mut InterpreterState, id: FunctionId) -> bool {
     if state.config.max_instructions != 0 && end > state.config.max_instructions {
         return false;
     }
-    if count & !POLL_MASK != end & !POLL_MASK {
-        // An asynchronous flag can be cleared. Always take its original
-        // polls. A monotone deadline still in the future after all pure
-        // evaluation was also in the future at every intermediate poll.
-        // Otherwise replay from entry, exposing the precise poll and PC.
-        if state.config.cancel_flag.is_some()
-            || state
-                .dispatch_deadline
-                .is_some_and(|limit| std::time::Instant::now() >= limit)
-        {
-            return false;
-        }
+    if !scalar_run::may_publish(state, count, end) {
+        return false;
     }
     // First mutation. All checks, including physical capacity and generation
     // rollover, finish before any lifetime changes. Never replay past here.

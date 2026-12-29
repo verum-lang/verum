@@ -1,10 +1,10 @@
 //! A graph edge consumes an already selected, by-value unary method. Never
 //! infer a target from spelling or cache a receiver across a block boundary.
 use super::super::scalar_leaf;
-use super::{InterpreterState, Maybe, Reg};
+use super::{FunctionId, InterpreterState, Maybe, Reg, Value};
 use crate::instruction::{Instruction as I, RegRange};
 use crate::interpreter::{
-    bound_cache::prefix::{Entry, Site as Key},
+    bound_cache::prefix::{Entry, Plan, Site as Key},
     transient,
 };
 use crate::types::StringId;
@@ -61,19 +61,8 @@ impl Site {
         {
             return None;
         }
-        let key = Key::numeric_opcode(state)?;
-        let plan = state.bound_cache.prefix(&state.module, key)?;
         let receiver = state.get_reg(self.receiver);
-        if plan.entry != Entry::Float
-            || !receiver.is_float()
-            || plan.receiver != self.receiver
-            || plan.dst != self.dst
-            || plan.args != self.args
-            || plan.resume != self.resume
-            || plan.witnesses.is_some()
-        {
-            return None;
-        }
+        let plan = self.selected(state, Key::numeric_opcode(state)?, receiver)?;
         let (target, declaration) =
             state
                 .bound_cache
@@ -102,6 +91,42 @@ impl Site {
                 .census_iteration_probe(caller.function, self.pc, target, "graph_method");
         }
         Some(())
+    }
+
+    fn selected(self, state: &InterpreterState, key: Key, receiver: Value) -> Maybe<Plan> {
+        let plan = state.bound_cache.prefix(&state.module, key)?;
+        if plan.entry != Entry::Float
+            || !receiver.is_float()
+            || plan.receiver != self.receiver
+            || plan.dst != self.dst
+            || plan.args != self.args
+            || plan.resume != self.resume
+            || plan.witnesses.is_some()
+        {
+            return None;
+        }
+        Some(plan)
+    }
+
+    pub(super) fn preview(
+        self,
+        state: &InterpreterState,
+        read: impl FnOnce(Reg) -> Value,
+    ) -> Maybe<(Reg, Value, u32, u64, &[u16], FunctionId)> {
+        let caller = state.call_stack.parent()?;
+        if self.receiver.0 >= caller.reg_count || self.dst.0 >= caller.reg_count {
+            return None;
+        }
+        let receiver = read(self.receiver);
+        let plan = self.selected(state, Key::parent_numeric(state, self.pc)?, receiver)?;
+        let (target, declaration) = state
+            .bound_cache
+            .preview_instance(&state.module, self.selector)?;
+        if target != plan.target || declaration.register_count != plan.registers {
+            return None;
+        }
+        let (value, steps, increments) = scalar_leaf::preview_method(state, target, receiver)?;
+        Some((self.dst, value, self.resume, steps, increments, target))
     }
 }
 

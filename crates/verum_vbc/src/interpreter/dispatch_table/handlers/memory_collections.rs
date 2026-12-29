@@ -409,8 +409,7 @@ mod repeated_update {
             // before this write, while Bind can still resume unchanged.
             // The subsequent indexed region polls for its own instructions.
             if !super::super::scalar_run::may_publish(
-                &self.state.config,
-                self.state.dispatch_deadline,
+                self.state,
                 self.state.global_instruction_count,
                 due,
             ) {

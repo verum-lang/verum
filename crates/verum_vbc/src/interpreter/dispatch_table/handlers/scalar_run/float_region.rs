@@ -495,7 +495,13 @@ fn execute(state: &mut InterpreterState, code: &[u8], pc: usize, prefix: u64) ->
         *v = state.registers.get(base, src);
     }
     plan.evaluate(&mut values, STEPS)?;
-    if !super::may_publish(&state.config, state.dispatch_deadline, count, end) {
+    if !crate::interpreter::dispatch_table::poll_allows(
+        &state.config,
+        state.dispatch_deadline,
+        state.safepoint_next_threshold,
+        count,
+        end,
+    ) {
         return None;
     }
     plan.publish(&mut state.registers, base, &values);

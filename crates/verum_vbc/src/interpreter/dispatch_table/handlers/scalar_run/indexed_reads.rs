@@ -25,7 +25,7 @@ mod carry;
 mod graph;
 pub(in crate::interpreter) use carry::TurnValues;
 use carry::{Backedge, Turn};
-pub(in crate::interpreter) use graph::run_observers;
+pub(in crate::interpreter) use graph::{ObserverImage, run_observers};
 
 const STEPS: usize = 32;
 const VALUES: usize = 2 * STEPS;
@@ -75,14 +75,14 @@ impl Owner {
         }
     }
 
-    fn record(self, state: &InterpreterState) -> Maybe<DirectRecord<'_>> {
-        let receiver = state.get_reg(self.root());
+    fn record(self, state: &InterpreterState, base: u32) -> Maybe<DirectRecord<'_>> {
+        let receiver = state.registers.get(base, self.root());
         // An earlier output could rebind the second receiver via a reference
         // to this frame. Only direct values and one hop to a previous frame
         // survive. direct_record checks the actual generation and lifetime.
         if !receiver.is_regular_ptr()
             && (!cbgr_helpers::is_cbgr_ref(&receiver)
-                || cbgr_helpers::decode_cbgr_ref(receiver).0 >= state.reg_base())
+                || cbgr_helpers::decode_cbgr_ref(receiver).0 >= base)
         {
             return None;
         }
@@ -371,6 +371,20 @@ impl Plan {
         &self,
         state: &InterpreterState,
         values: &mut [Value; VALUES],
+        reads: Maybe<&mut RepeatedReads>,
+        ready: u64,
+        writes: Maybe<&mut DirectStores<'_>>,
+    ) -> Maybe<()> {
+        self.evaluate_at(state, state.reg_base(), values, reads, ready, writes)
+    }
+
+    // A parent preview preloads its scalar inputs and excludes writes and
+    // register loans. Resolve the remaining stable read roots at the parent.
+    fn evaluate_at(
+        &self,
+        state: &InterpreterState,
+        base: u32,
+        values: &mut [Value; VALUES],
         mut reads: Maybe<&mut RepeatedReads>,
         ready: u64,
         mut writes: Maybe<&mut DirectStores<'_>>,
@@ -385,8 +399,11 @@ impl Plan {
         for (slot, &owner) in self.owners.iter().enumerate() {
             let value = match owner {
                 Owner::Register(reg) => {
-                    let value = state.get_reg(reg);
+                    let value = state.registers.get(base, reg);
                     if cbgr_helpers::is_cbgr_ref(&value) {
+                        if base != state.reg_base() {
+                            return None;
+                        }
                         // Never issue a cross-turn receipt for a register loan.
                         // Re-read its referent even if the generation is unchanged.
                         let (owner, list, backing) = self.frame_input(state, slot, value)?;
@@ -402,7 +419,7 @@ impl Plan {
                     // Reuse the checked record only for the same unmodified
                     // receiver. No borrow escapes this read-only evaluation.
                     if !matches!(&record, Some((root, _)) if *root == reg) {
-                        record = Some((reg, owner.record(state)?));
+                        record = Some((reg, owner.record(state, base)?));
                     }
                     let record = &record.as_ref()?.1;
                     protected[slot] = record.address();
@@ -436,14 +453,14 @@ impl Plan {
             let value = self.values[i];
             values[i] = match value {
                 ValueDef::IntegerInput(reg) => {
-                    let value = state.get_reg(reg);
+                    let value = state.registers.get(base, reg);
                     if !value.is_inline_int() {
                         return None;
                     }
                     value
                 }
                 ValueDef::Field(owner) => fields[owner as usize],
-                ValueDef::Input(reg) => state.get_reg(reg),
+                ValueDef::Input(reg) => state.registers.get(base, reg),
                 ValueDef::FloatConstant(id) => {
                     if matches!(state.literal_cache.get(id as usize), Some(Some(_))) {
                         return None;
@@ -771,8 +788,7 @@ impl ProjectionEdge {
         // the poll instruction. Keep the physical return in its old window.
         if (state.config.max_instructions != 0 && after > state.config.max_instructions)
             || (count & POLL_MASK == POLL_MASK
-                && (reads.is_none()
-                    || !super::may_publish(&state.config, state.dispatch_deadline, count, after)))
+                && (reads.is_none() || !super::may_publish(state, count, after)))
         {
             return;
         }
@@ -888,7 +904,7 @@ fn execute_slot(
             .evaluate(&state.registers, base, values, turn.ready)
             .is_some()
         {
-            if super::may_publish(&state.config, state.dispatch_deadline, count, after) {
+            if super::may_publish(state, count, after) {
                 let resume = if turn.hold {
                     plan.hold(&mut state.registers, base, values)
                 } else {
@@ -907,7 +923,7 @@ fn execute_slot(
     }
     // A refused suffix leaves every prefix lane intact. Publish the
     // prefix alone if its own poll and fuel still permit it.
-    if !super::may_publish(&state.config, state.dispatch_deadline, count, end) {
+    if !super::may_publish(state, count, end) {
         return None;
     }
     let held = turn.hold && plan.continuation.is_none();

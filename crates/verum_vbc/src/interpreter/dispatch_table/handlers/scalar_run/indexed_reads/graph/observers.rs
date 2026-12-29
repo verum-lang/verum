@@ -15,7 +15,7 @@ impl Cache {
         caller: FunctionId,
         start: u32,
         owner: Reg,
-        resumes: [u16; 2],
+        resumes: &[u16],
     ) -> Maybe<u8> {
         let f = module.get_function(caller)?;
         let off = f.bytecode_offset as usize;
@@ -23,7 +23,13 @@ impl Cache {
             .bytecode
             .get(off..off.checked_add(f.bytecode_length as usize)?)?;
         let index = u8::try_from(self.graphs.len()).ok()?;
-        if resumes[0] == 0 || owner.0 >= f.register_count || f.register_count > Reg::MAX + 1 {
+        if resumes.is_empty()
+            || resumes.len() > preview::METHOD_LIMIT
+            || resumes[0] == 0
+            || resumes.windows(2).any(|w| w[0] >= w[1])
+            || owner.0 >= f.register_count
+            || f.register_count > Reg::MAX + 1
+        {
             return None;
         }
         let mut blocks = List::new();
@@ -52,19 +58,20 @@ impl Cache {
                         let site =
                             method_call::Site::link(here, pc, inst, f.register_count, owner)?;
                         method += 1;
-                        let more = resumes.get(method).is_some_and(|&r| r != 0);
+                        let more = method < resumes.len();
+                        branched = false;
                         break Exit::Method {
                             site,
                             next: more.then_some(next),
                         };
                     }
                     I::JmpIf { cond, offset } | I::JmpNot { cond, offset } => {
-                        // Lift a forward arm towards the *second* obligation.
+                        // A single forward arm can lead to the next obligation.
                         // An early exit retains the outstanding ordinary watch.
                         let target = pc.checked_add_signed(offset as isize)?;
                         let test = plan.current(cond)?;
                         if branched
-                            || method != 1
+                            || method == 0
                             || target <= pc
                             || target >= resume
                             || carrier.is_some()
@@ -154,3 +161,6 @@ pub(in crate::interpreter) fn run_observers(state: &mut InterpreterState, index:
     }
     super::run(state, frame.reg_base, index, None);
 }
+
+mod preview;
+pub(in crate::interpreter) use preview::ObserverImage;

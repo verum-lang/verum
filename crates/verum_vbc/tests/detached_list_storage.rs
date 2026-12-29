@@ -890,6 +890,12 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
         };
         append(&mut m, drop, &body);
     }
+    if let Mode::Last(last_reader::Case::Forward { physical }) = mode {
+        last_reader::install_forward(&mut m, physical);
+    }
+    if let Mode::Last(last_reader::Case::Numeric) = mode {
+        last_reader::install_numeric(&mut m);
+    }
     m.header.function_table_count = m.functions.len() as u32;
     m.header.type_table_count = m.types.len() as u32;
     let mut vm = if verified {

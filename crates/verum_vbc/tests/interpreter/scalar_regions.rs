@@ -2,7 +2,7 @@
 //! require the optimized arm to commit, so an always-decline plan fails.
 use super::super::run;
 use super::{
-    FunctionId, I, InterpreterState, List, Opcode, POLL_MASK, Reg, TypeId, TypeRef, Value,
+    FunctionId, I, InterpreterState, List, Opcode, Reg, TypeId, TypeRef, Value,
 };
 use crate::{
     FunctionDescriptor, VbcModule,
@@ -10,7 +10,7 @@ use crate::{
     instruction::{BinaryIntOp, CompareOp, RegRange},
     interpreter::{
         CallStack, Interpreter, InterpreterConfig, InterpreterError, InterpreterImage,
-        dispatch_table::{DISPATCH_TABLE, validate_frame_parameter_convention},
+        dispatch_table::{DISPATCH_TABLE, POLL_MASK, validate_frame_parameter_convention},
     },
     module::ParamDescriptor,
     serialize::serialize_module,
@@ -262,6 +262,14 @@ fn decline_is_atomic_for_stack_poll_deadline_overflow_or_changed_site() {
     let mut vm = make(false, false, BinaryIntOp::Mul);
     let state = ready(&mut vm, 3);
     state.global_instruction_count = POLL_MASK - 4;
+    // A future GC threshold is enough. The preview may never poll in
+    // place or let its register image outlive a collector invocation.
+    state.set_safepoint_gc_threshold(usize::MAX);
+    assert!(!run(state, ROOT));
+    assert_eq!(state.pc(), 0);
+    assert_eq!(state.global_instruction_count, POLL_MASK - 4);
+    assert!(state.get_reg(Reg(1)).is_unit());
+    state.set_safepoint_gc_threshold(0);
     state.config.cancel_flag = Some(Arc::new(AtomicBool::new(false)));
     assert!(!run(state, ROOT));
     state.config.cancel_flag = None;

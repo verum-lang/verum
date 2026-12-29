@@ -1566,38 +1566,41 @@ static SCALAR_START: [bool; 256] = {
 /// The mask also bounds speculative runs between cancellation and deadline polls.
 const POLL_MASK: u64 = 0xff;
 
-/// Final guard for a bounded, callback-free region. A mutable cancel flag
-/// requires the real poll even when currently clear. With only a deadline,
-/// sample the clock immediately before commit on a crossing. Never reuse
-/// this permission for a subsequent region.
+/// The last check before a bounded, callback-free region publishes its
+/// first write. All newly charged instructions are in (count, end].
+/// A GC policy or mutable cancellation source requires the dispatcher
+/// at every poll, even if below threshold or currently clear. A sweep cannot
+/// inspect borrowed storage, virtual registers or an uncommitted frame.
+/// A monotone deadline can be sampled after evaluation. If already expired
+/// or not armed, replay from entry for the precise wire stop.
 #[inline]
-fn requires_wire_poll(
-    start: u64,
-    end: u64,
-    cancellable: bool,
-    deadline: verum_common::Maybe<std::time::Instant>,
-) -> bool {
-    start & !POLL_MASK != end & !POLL_MASK
-        && (cancellable || deadline.is_some_and(|d| std::time::Instant::now() >= d))
+pub(super) fn may_publish(state: &InterpreterState, count: u64, end: u64) -> bool {
+    poll_allows(
+        &state.config,
+        state.dispatch_deadline,
+        state.safepoint_next_threshold,
+        count,
+        end,
+    )
 }
 
-/// A read-only register region has no externally visible work until
-/// publication. If it spans a dispatcher poll, sample the active deadline
-/// after evaluation. A cancellation flag always requires the precise wire
-/// stop, even when it is currently clear. A configured but unarmed timeout
-/// cannot authorize execution outside the ordinary dispatcher.
+// Scalar programs can hold an exclusive borrow of their cached plan
+// until commit. Consult just the disjoint polling fields in that case.
 #[inline]
-pub(super) fn may_publish(
+fn poll_allows(
     config: &crate::interpreter::InterpreterConfig,
     deadline: verum_common::Maybe<std::time::Instant>,
+    sweep_threshold: usize,
     count: u64,
     end: u64,
 ) -> bool {
     if count & !POLL_MASK == end & !POLL_MASK {
         return true;
     }
-    (config.timeout_ms == 0 || deadline.is_some())
-        && !requires_wire_poll(count, end, config.cancel_flag.is_some(), deadline)
+    sweep_threshold == 0
+        && config.cancel_flag.is_none()
+        && (config.timeout_ms == 0 || deadline.is_some())
+        && deadline.is_none_or(|limit| std::time::Instant::now() < limit)
 }
 
 fn dispatch_until_return_inner(

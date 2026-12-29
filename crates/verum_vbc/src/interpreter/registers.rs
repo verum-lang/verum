@@ -931,6 +931,10 @@ impl RegisterFile {
 }
 
 #[cfg(test)]
+#[path = "../../tests/interpreter/observer_generation_seed.rs"]
+mod observer_generation_seed;
+
+#[cfg(test)]
 #[path = "../../tests/unit/register_native_scalars.rs"]
 mod native_scalar_tests;
 
@@ -1094,5 +1098,23 @@ mod tests {
             rf.set_unchecked(base, Reg(5), Value::from_i64(456));
             assert_eq!(rf.get_unchecked(base, Reg(5)).as_i64(), 456);
         }
+    }
+}
+
+impl RegisterFile {
+    // Reserve virtual scalar lifetimes overlapping the still live producer.
+    // Allow one pop and at most one private typed retirement in that producer.
+    pub(super) fn after_producer(&self, base: u32, delta: &[u16]) -> bool {
+        let first = base as usize;
+        let end = (first + delta.len()).max(self.top);
+        self.direct_access()
+            && first <= self.top
+            && end <= self.registers.len().min(MAX_SIZE)
+            && self.slot_generations[first..end]
+                .iter()
+                .enumerate()
+                .all(|(i, &g)| {
+                    g <= GEN_MAX - 2 - u32::from(delta.get(i).copied().unwrap_or_default())
+                })
     }
 }

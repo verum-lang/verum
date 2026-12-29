@@ -93,6 +93,33 @@ def traced(i):
 
 
 class GraphCensus(unittest.TestCase):
+    def test_private_method_is_a_subset_at_its_exact_site_and_interval(self):
+        rows = [traced(0), traced(1)]
+        for row in rows:
+            for snap in row["heap_census"].values():
+                probes = snap["iteration_probes"]
+                for reason, count in (("graph_method", 2 * probes[0][1]),
+                                      ("graph_private_method", probes[0][1])):
+                    probes.append([dict(caller=1, header=73, target=9, reason=reason), count])
+        for sample in analyze(rows, OUTPUT * 2, entries=2, graph_census=True)["samples"]:
+            g = sample["graph"]
+            self.assertEqual((g["graph_method"], g["graph_private_method"]), (4, 2))
+            self.assertEqual(sum(x["count"] for x in g["sites"] if x["event"] == "graph_method"), 4)
+            self.assertFalse(any(x["event"] == "graph_private_method" for x in g["sites"]))
+            methods = [x for x in g["sites"] if x["event"] == "graph_method"]
+            self.assertEqual([x["private_count"] for x in methods], [2])
+        private = rows[-1]["heap_census"]["after_entry"]["iteration_probes"][-1]
+        for field in ("caller", "header", "target"):
+            private[0][field] += 1
+            with self.assertRaises(ValueError):
+                analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+            private[0][field] -= 1
+        # Cumulative counts are still consistent. Only the interval overflows.
+        private[1] += 3
+        with self.assertRaisesRegex(ValueError, "interval"):
+            analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+
+
     def test_method_returns_are_distinct_from_calls_and_complete_turns(self):
         rows = [traced(0), traced(1)]
         for row in rows:

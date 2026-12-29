@@ -39,6 +39,10 @@ fn machine_with_branch(branch: Maybe<CompareOp>) -> Interpreter {
 }
 
 fn fixture(branch: Maybe<CompareOp>, nested: bool) -> Interpreter {
+    observer_program(branch, nested, false)
+}
+
+fn observer_program(branch: Maybe<CompareOp>, nested: bool, retire: bool) -> Interpreter {
     let mut m = VbcModule::new("project".into());
     let mut ty = TypeDescriptor {
         id: ITEM,
@@ -143,6 +147,22 @@ fn fixture(branch: Maybe<CompareOp>, nested: bool) -> Interpreter {
         I::Ret { value: Reg(9) },
         I::Ret { value: Reg(6) },
     ]);
+    if retire {
+        assert!(branch.is_none() && !nested);
+        // This slot is overwritten before the next use. The retirement
+        // still owes one generation to any reference into the parent.
+        ops.insert(
+            12,
+            I::DropTyped {
+                src: Reg(7),
+                type_ref: FLOAT,
+            },
+        );
+        ops[6] = I::JmpIf {
+            cond: Reg(3),
+            offset: 11,
+        };
+    }
     if let Some(op) = branch {
         let _ = ops.splice(
             12..12,
@@ -306,6 +326,9 @@ fn project(s: &mut InterpreterState, budget: u64) -> u32 {
     assert!(!s.transient.enter(0, &s.module));
     s.call_stack.push_frame(MAIN, WIDTH, 0, Reg(0)).unwrap();
     s.registers.push_frame(WIDTH);
+    // Stop before the projection so this test exercises the materialized
+    // owner independently of the private constructor route.
+    s.config.max_instructions = s.global_instruction_count + 11;
     for _ in 0..11 {
         assert!(matches!(step(s), DispatchResult::Continue));
     }
@@ -413,9 +436,11 @@ fn enter_inner_projection(s: &mut InterpreterState) {
     let start = s.global_instruction_count;
     // 4 setup, 8 outer producer and projection, 4 unary observation,
     // 7 inner producer and tag guard. A warmed method may run atomically.
+    s.config.max_instructions = start + 23;
     while s.global_instruction_count - start < 23 {
         assert!(matches!(step(s), DispatchResult::Continue));
     }
+    s.config.max_instructions = 0;
     assert_eq!(s.global_instruction_count - start, 23);
     let mut pc = s.pc() as usize;
     assert!(matches!(
@@ -490,4 +515,490 @@ fn outer_generation_or_destination_conflict_denies_graph_execution() {
         before
     );
     assert_eq!(s.transient.watched_result(), Some(OWNER));
+}
+fn constructor(s: &mut InterpreterState, nested: bool) -> super::super::Candidate {
+    assert!(!s.transient.enter(0, &s.module));
+    s.call_stack.push_frame(MAIN, WIDTH, 0, Reg(0)).unwrap();
+    s.registers.push_frame(WIDTH);
+    let before = s.global_instruction_count;
+    let steps = if nested { 17 } else { 5 };
+    while s.global_instruction_count - before < steps {
+        assert!(matches!(step(s), DispatchResult::Continue));
+    }
+    let f = s.module.get_function(FunctionId(1)).unwrap();
+    let mut pc = f.bytecode_offset as usize;
+    let I::MakeVariantTyped {
+        dst,
+        type_id,
+        tag,
+        field_count,
+    } = decode_instruction(&s.module.bytecode, &mut pc).unwrap()
+    else {
+        panic!("constructor")
+    };
+    let pos = pc as u32 - f.bytecode_offset;
+    let current = s.call_stack.current_mut().unwrap();
+    assert_eq!(current.function, FunctionId(1));
+    assert_eq!(current.pc, 0);
+    current.parameter_convention_checked = true;
+    s.global_instruction_count += 1;
+    s.set_pc(pos);
+    super::super::prepare(
+        s,
+        dst,
+        TypeId(type_id),
+        tag,
+        field_count,
+        InterpreterState::get_reg,
+    )
+    .unwrap()
+}
+
+#[test]
+fn preflight_only_accepts_both_confirmed_calls_and_matches_the_live_return() {
+    for (branch, nested, early) in [
+        (Some(CompareOp::Gt), false, true),
+        (Some(CompareOp::Lt), false, false),
+        (None, true, false),
+    ] {
+        let mut vm = fixture(branch, nested);
+        let s = &mut vm.state;
+        let start = s.global_instruction_count;
+        let pending = constructor(s, nested);
+        let parent = s.call_stack.parent().unwrap().reg_base;
+        let pc = s.pc();
+        let count = s.global_instruction_count;
+        let allocated = s.heap.stats().total_allocs;
+        let outer = s.registers.get(parent, OUTER);
+        let projected = preview(s, &pending);
+        assert_eq!(projected.is_none(), early);
+        assert_eq!(s.pc(), pc);
+        assert_eq!(s.global_instruction_count, count);
+        assert_eq!(s.heap.stats().total_allocs, allocated);
+        assert_eq!(s.registers.get(parent, OUTER).bits(), outer.bits());
+        if nested {
+            assert!(s.heap.contains(outer.as_ptr()));
+        }
+        // Execute the original constructor and the actual dispatcher.
+        s.set_pc(0);
+        s.global_instruction_count -= 1;
+        let expected = start + if nested { 24 } else { 12 };
+        s.config.max_instructions = expected;
+        while s.global_instruction_count < expected {
+            if s.global_instruction_count + 1 == expected {
+                s.config.max_instructions = 0;
+            }
+            assert!(matches!(step(s), DispatchResult::Continue));
+        }
+        if let Some(image) = projected {
+            assert_eq!(s.pc(), image.resume);
+            assert_eq!(s.global_instruction_count, image.due);
+            assert_eq!(s.transient.watched_result(), None);
+            for i in 0..WIDTH {
+                if image.written & (1 << i) != 0 {
+                    assert_eq!(image.slots[usize::from(i)].bits(), s.get_reg(Reg(i)).bits());
+                }
+            }
+        } else {
+            assert_eq!(s.transient.watched_result(), Some(OWNER));
+            assert!(s.heap.contains(s.get_reg(OWNER).as_ptr()));
+        }
+        if nested {
+            assert!(s.heap.contains(outer.as_ptr()));
+        }
+    }
+}
+
+#[test]
+fn preview_miss_at_second_call_or_late_read_and_every_partial_budget_is_reversible() {
+    let mut vm = machine_with_branch(Some(CompareOp::Lt));
+    let s = &mut vm.state;
+    let mut pending = constructor(s, false);
+    let count = s.global_instruction_count;
+    let end = preview(s, &pending).unwrap().due;
+    for budget in count..end {
+        s.config.max_instructions = budget;
+        assert!(preview(s, &pending).is_none());
+    }
+    s.config.max_instructions = end;
+    assert_eq!(preview(s, &pending).unwrap().due, end);
+    pending.payload = Some(Value::from_i64(1));
+    assert!(preview(s, &pending).is_none());
+    pending.payload = Some(Value::from_i64(0));
+    s.hessian_input = Some(crate::interpreter::autodiff_record::HessianInput {
+        owner: 0,
+        generation: 1,
+        epoch: 0,
+        data: 0,
+        len: 0,
+    });
+    assert!(preview(s, &pending).is_none());
+    s.hessian_input = None;
+    // Invalidate only the second selection. The first remains valid.
+    let plan = s.transient.selected(pending.slot).unwrap().1;
+    let second = usize::from(plan.methods.resumes[1]);
+    let f = s.module.get_function(MAIN).unwrap();
+    let body = &s.module.bytecode[f.bytecode_offset as usize..];
+    let mut pc = plan.after_use as usize;
+    let origin = loop {
+        let origin = pc;
+        let op = decode_instruction(body, &mut pc).unwrap();
+        assert!(pc <= second);
+        if pc == second {
+            assert!(matches!(op, I::CallM { .. }));
+            break origin;
+        }
+    };
+    let key =
+        crate::interpreter::bound_cache::prefix::Site::parent_numeric(s, origin as u32).unwrap();
+    let mut selected = s.bound_cache.prefix(&s.module, key).unwrap();
+    selected.target = MAIN;
+    s.bound_cache.record_prefix(&s.module, key, selected);
+    assert!(preview(s, &pending).is_none());
+    assert_eq!(s.global_instruction_count, count);
+    assert!(s.transient.watched_result().is_none());
+}
+
+fn before_make(s: &mut InterpreterState, nested: bool) {
+    let _ = constructor(s, nested);
+    s.set_pc(0);
+    s.global_instruction_count -= 1;
+}
+
+#[test]
+fn unpublished_pair_matches_physical_projection_and_slot_epochs() {
+    for (nested, branch) in [(false, Some(CompareOp::Lt)), (true, None)] {
+        let mut fast = fixture(branch, nested);
+        let mut slow = fixture(branch, nested);
+        let a = &mut fast.state;
+        let b = &mut slow.state;
+        before_make(a, nested);
+        before_make(b, nested);
+        let af = a.heap.stats().elided_allocs;
+        let bf = b.heap.stats().elided_allocs;
+        let outer = a.registers.get(0, OUTER);
+        let initial = a.global_instruction_count;
+        let projection = b.global_instruction_count + 7;
+        // Force only the physically materialized producer. Resume the
+        // ordinary graph after the last charged projection instruction.
+        b.config.max_instructions = projection;
+        assert!(matches!(step(a), DispatchResult::Continue));
+        assert_eq!(a.heap.stats().elided_allocs, af + 1);
+        assert_eq!(
+            a.global_instruction_count - initial,
+            if nested { 18 } else { 20 }
+        );
+        while b.global_instruction_count + 1 < projection {
+            assert!(matches!(step(b), DispatchResult::Continue));
+        }
+        b.config.max_instructions = 0;
+        assert!(matches!(step(b), DispatchResult::Continue));
+        assert_eq!(b.heap.stats().elided_allocs, bf);
+        assert_eq!(a.global_instruction_count, b.global_instruction_count);
+        assert_eq!(a.pc(), b.pc());
+        assert_eq!(a.transient.watched_result(), None);
+        assert_eq!(b.transient.watched_result(), None);
+        assert!(a.get_reg(OWNER).is_unit());
+        if nested {
+            assert!(a.heap.contains(outer.as_ptr()));
+            assert_eq!(a.get_reg(OUTER).bits(), outer.bits());
+            assert_eq!(a.transient.local_lists.deferred.depth, 1);
+        }
+        for i in 1..OUTER.0 {
+            assert_eq!(a.get_reg(Reg(i)).bits(), b.get_reg(Reg(i)).bits());
+        }
+        for state in [&mut *a, &mut *b] {
+            assert_eq!(state.registers.top(), usize::from(WIDTH));
+            state.registers.push_frame(3);
+        }
+        for i in 0..u32::from(WIDTH + 3) {
+            assert_eq!(
+                a.registers.get_generation_epoch(i),
+                b.registers.get_generation_epoch(i)
+            );
+        }
+    }
+}
+
+#[test]
+fn early_arm_poll_and_late_read_miss_keep_the_physical_producer() {
+    for case in 0..3 {
+        let early = case == 0;
+        let mut vm = machine_with_branch(Some(if early { CompareOp::Gt } else { CompareOp::Lt }));
+        let s = &mut vm.state;
+        before_make(s, false);
+        if case == 1 {
+            s.set_reg(Reg(0), Value::from_i64(1));
+        }
+        if case == 2 {
+            s.global_instruction_count = 255 - 6;
+            s.config.cancel_flag = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                true,
+            )));
+        }
+        let count = s.global_instruction_count;
+        let elided = s.heap.stats().elided_allocs;
+        assert!(matches!(step(s), DispatchResult::Continue));
+        assert_eq!(s.global_instruction_count, count + 1);
+        assert_eq!(s.call_stack.depth(), 2);
+        assert_eq!(s.heap.stats().elided_allocs, elided);
+        let owner = s.get_reg(Reg(1));
+        assert!(s.heap.contains(owner.as_ptr()));
+        if early {
+            for _ in 0..6 {
+                assert!(matches!(step(s), DispatchResult::Continue));
+            }
+            assert_eq!(s.transient.watched_result(), Some(OWNER));
+            assert_eq!(s.get_reg(OWNER).bits(), owner.bits());
+            assert!(s.heap.contains(owner.as_ptr()));
+        }
+    }
+}
+
+#[test]
+fn stale_enclosing_projection_never_authorizes_a_private_inner_pair() {
+    for fault in [0, 1, 2] {
+        let mut vm = fixture(None, true);
+        let s = &mut vm.state;
+        let pending = constructor(s, true);
+        let base = s.call_stack.parent().unwrap().reg_base;
+        let outer = s.registers.get(base, OUTER);
+        assert_eq!(s.transient.local_lists.deferred.depth, 1);
+        assert!(s.heap.contains(outer.as_ptr()));
+        assert!(preview(s, &pending).is_some());
+        if fault == 2 {
+            let data = outer
+                .as_ptr::<u8>()
+                .wrapping_add(super::super::OBJECT_HEADER_SIZE);
+            let object = s.heap.get_object(data).unwrap();
+            // SAFETY: this is the test's own live, uniquely held scalar
+            // variant. End its heap lifetime only; the retained bits are
+            // never dereferenced after retirement.
+            unsafe { s.heap.free(object) };
+            assert!(!s.heap.contains(outer.as_ptr()));
+        } else if fault == 1 {
+            s.registers.bump_generation(base + u32::from(OUTER.0));
+            assert_eq!(s.registers.get(base, OUTER).bits(), outer.bits());
+        } else {
+            s.registers.set(base, OUTER, Value::unit());
+        }
+        let elided = s.heap.stats().elided_allocs;
+        let frees = s.heap.stats().total_frees;
+        assert!(preview(s, &pending).is_none());
+        s.global_instruction_count -= 1;
+        s.set_pc(0);
+        assert!(matches!(step(s), DispatchResult::Continue));
+        assert_eq!(s.heap.stats().elided_allocs, elided);
+        assert_eq!(s.heap.stats().total_frees, frees);
+        assert_eq!(s.transient.local_lists.deferred.depth, 1);
+        if fault != 2 {
+            assert!(s.heap.contains(outer.as_ptr()));
+        }
+        assert!(s.heap.contains(s.get_reg(Reg(1)).as_ptr()));
+    }
+}
+
+// The graph tests mutate an authenticated plan without exposing mutable
+// graph internals to the VM or introducing a second fixture.
+pub(in crate::interpreter) fn with_observer(
+    check: impl FnOnce(&mut InterpreterState, u8, &dyn Fn(&InterpreterState) -> bool),
+) {
+    let mut vm = fixture(None, false);
+    let s = &mut vm.state;
+    let candidate = constructor(s, false);
+    let slot = admit(s, &candidate).unwrap().slot;
+    assert!(preview(s, &candidate).is_some());
+    let pc = s.pc();
+    let charged = s.global_instruction_count;
+    let allocs = s.heap.stats().total_allocs;
+    check(s, slot, &|state| preview(state, &candidate).is_some());
+    assert_eq!(
+        (
+            s.pc(),
+            s.global_instruction_count,
+            s.heap.stats().total_allocs
+        ),
+        (pc, charged, allocs)
+    );
+}
+
+#[test]
+fn observer_route_must_replay_the_entire_ordered_certificate() {
+    let mut vm = fixture(None, false);
+    let s = &mut vm.state;
+    let candidate = constructor(s, false);
+    let expected = preview(s, &candidate).unwrap();
+    let [first, second] = s
+        .transient
+        .selected(candidate.slot)
+        .unwrap()
+        .1
+        .methods
+        .resumes;
+    for wrong in [
+        &[][..],
+        &[first],
+        &[first, first],
+        &[second, first],
+        &[first, second - 1],
+        &[first, second, second + 1],
+    ] {
+        let mut admission = admit(s, &candidate).unwrap();
+        admission.resumes = wrong;
+        assert!(
+            s.transient
+                .indexed_reads
+                .preview_observers(s, admission)
+                .is_none()
+        );
+    }
+    let mut stale = admit(s, &candidate).unwrap();
+    stale.start += 1;
+    assert!(
+        s.transient
+            .indexed_reads
+            .preview_observers(s, stale)
+            .is_none()
+    );
+    let mut stale = admit(s, &candidate).unwrap();
+    stale.operands[2] = Reg(WIDTH);
+    assert!(
+        s.transient
+            .indexed_reads
+            .preview_observers(s, stale)
+            .is_none()
+    );
+    let retry = preview(s, &candidate).unwrap();
+    assert_eq!(
+        (retry.resume, retry.due, retry.written),
+        (expected.resume, expected.due, expected.written)
+    );
+}
+
+// Enter the public dispatcher on every repetition. The real first call
+// can reuse the producer's retired frame, whereas a speculative caller
+// must reserve an additional frame before it pops the producer.
+#[test]
+fn observer_entry_keeps_actual_depth_and_both_profile_sites() {
+    use crate::interpreter::CallStack;
+    for (depth, profile) in [(2, false), (3, false), (3, true)] {
+        let mut vm = fixture(None, false);
+        let before = vm.state.heap.stats().elided_allocs;
+        vm.state.call_stack = CallStack::with_max_depth(depth);
+        if profile {
+            vm.state.enable_method_dispatch_profile(2).unwrap();
+        }
+        vm.state.global_instruction_count = 0;
+        let value = vm.execute_function(MAIN).unwrap();
+        assert_eq!(value.try_as_f64(), Some(20.0));
+        assert_eq!(vm.state.global_instruction_count, 24);
+        assert_eq!(vm.state.call_stack.depth(), 0);
+        assert_eq!(vm.state.registers.top(), 0);
+        assert_eq!(
+            vm.state.heap.stats().elided_allocs - before,
+            u64::from(depth == 3 && !profile)
+        );
+        if profile {
+            let report = vm.state.method_dispatch_report().unwrap();
+            assert_eq!(report.dropped_calls, 0);
+            assert_eq!(report.rows.len(), 2);
+            assert_ne!(report.rows[0].pc, report.rows[1].pc);
+            assert!(
+                report
+                    .rows
+                    .iter()
+                    .all(|r| r.count == 1 && r.function_id == MAIN.0)
+            );
+        }
+    }
+}
+
+// With 20 paid instructions both reads and the first CallM completed.
+// A budget of 23 additionally covers the whole second method, but not
+// the final Ret. No manual PC, stack or synthetic ticket is needed.
+#[test]
+fn observer_entry_fuel_before_second_call_and_before_return() {
+    use crate::interpreter::InterpreterError;
+    for limit in [20u64, 23] {
+        let mut vm = fixture(None, false);
+        let before = vm.state.heap.stats().elided_allocs;
+        vm.state.global_instruction_count = 0;
+        vm.state.config.max_instructions = limit;
+        assert!(matches!(
+            vm.execute_function(MAIN),
+            Err(InterpreterError::InstructionLimitExceeded {count, limit: ceiling})
+                if count == limit + 1 && ceiling == limit
+        ));
+        let state = &vm.state;
+        assert_eq!(state.call_stack.depth(), 1);
+        assert_eq!(state.call_stack.current().unwrap().function, MAIN);
+        let f = state.module.get_function(MAIN).unwrap();
+        let mut pc = f.bytecode_offset as usize + state.pc() as usize;
+        let next = decode_instruction(&state.module.bytecode, &mut pc).unwrap();
+        assert_eq!(state.get_reg(Reg(8)).try_as_f64(), Some(8.0));
+        assert_eq!(
+            state.heap.stats().elided_allocs - before,
+            u64::from(limit == 23)
+        );
+        if limit == 20 {
+            assert!(matches!(next, I::CallM { dst: Reg(9), .. }));
+            assert_eq!(state.get_reg(Reg(7)).try_as_f64(), Some(10.0));
+            assert!(state.get_reg(Reg(9)).is_unit());
+            let owner = state.get_reg(OWNER);
+            assert!(owner.is_regular_ptr() && state.heap.contains(owner.as_ptr()));
+        } else {
+            assert!(matches!(next, I::Ret { value: Reg(9) }));
+            assert_eq!(state.get_reg(Reg(9)).try_as_f64(), Some(20.0));
+            assert!(state.get_reg(OWNER).is_unit());
+        }
+    }
+}
+
+// Each method would fit in isolation. Only the cumulative debit of the
+// overlapping windows rejects the second seed. Also check a separate live
+// parent retirement whose overflow must take the real epoch path.
+#[test]
+fn observer_entry_accounts_for_shared_hidden_slots_and_live_parent_drop() {
+    use crate::interpreter::registers::GEN_MAX;
+    for (slot, reserve, retire) in [(WIDTH, 7, false), (7, 2, true)] {
+        for miss in [false, true] {
+            let mut vm = observer_program(None, false, retire);
+            let state = &mut vm.state;
+            let epoch = state.registers.global_epoch();
+            let before = state.heap.stats().elided_allocs;
+            // Producer: one push, two conservative reservations, two
+            // virtual push/pop pairs. Caller: entry push and one DropTyped.
+            state
+                .registers
+                .seed_observer_generation(slot, GEN_MAX - reserve + u32::from(miss));
+            state.global_instruction_count = 0;
+            assert_eq!(vm.execute_function(MAIN).unwrap().try_as_f64(), Some(20.0));
+            let state = &vm.state;
+            assert_eq!(state.global_instruction_count, 24 + u64::from(retire));
+            assert_eq!(state.heap.stats().elided_allocs - before, u64::from(!miss));
+            assert_eq!(
+                state.registers.global_epoch(),
+                epoch + u64::from(miss && retire)
+            );
+        }
+    }
+}
+
+// A threshold too high to collect still makes the dispatch poll mandatory.
+// Put it between the projection and the first observer on the same entry.
+#[test]
+fn observer_entry_respects_enabled_safepoint_only_on_crossing() {
+    for (before, enabled) in [(242u64, false), (242, true), (0, true)] {
+        let mut vm = fixture(None, false);
+        vm.state.global_instruction_count = before;
+        vm.state
+            .set_safepoint_gc_threshold(if enabled { usize::MAX } else { 0 });
+        let elided = vm.state.heap.stats().elided_allocs;
+        assert_eq!(vm.execute_function(MAIN).unwrap().try_as_f64(), Some(20.0));
+        assert_eq!(vm.state.global_instruction_count, before + 24);
+        assert_eq!(
+            vm.state.heap.stats().elided_allocs - elided,
+            u64::from(!enabled || before == 0)
+        );
+    }
 }

@@ -200,6 +200,11 @@ fn conversion_uses_only_a_real_primitive_selection_and_forwards_rounded_floats()
                 warm_conversion(&mut fast);
             }
             let image = fast.state.module.clone();
+            // Direct region tests bypass the outer dispatcher's timer setup.
+            // Match its armed state before checking a run across a poll.
+            fast.state.dispatch_deadline = Some(
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            );
             for start in 249..=256 {
                 for s in [&mut fast.state, &mut slow.state] {
                     s.set_pc(0);
@@ -403,6 +408,9 @@ fn dynamic_operands_budget_and_zero_divisor_replay_at_the_wire_pc() {
         assert!(super::run(s, code, 0, 0, 2, PRODUCT).is_none());
         s.config.max_instructions = 0;
         s.global_instruction_count = 255;
+        assert!(s.config.timeout_ms > 0 && s.dispatch_deadline.is_none());
+        assert!(super::run(s, code, 0, 0, 2, PRODUCT).is_none());
+        assert_eq!((s.pc(), s.global_instruction_count), (0, 255));
         s.dispatch_deadline = Some(std::time::Instant::now());
         assert!(super::run(s, code, 0, 0, 2, PRODUCT).is_none());
         s.global_instruction_count = 1;
@@ -460,6 +468,7 @@ fn warmed_region_keeps_the_wide_result_when_a_full_prefix_reaches_the_poll() {
     let s = &mut fast.state;
     s.global_instruction_count = 248;
     s.config.max_instructions = 256;
+    s.dispatch_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
     let before = marker();
     assert!(super::super::run(s, &image.bytecode, 0));
     assert_eq!(marker(), before + 1);

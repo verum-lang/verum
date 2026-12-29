@@ -558,8 +558,15 @@ fn temporary_text_waits_for_the_store_and_scrubs_the_widest_returned_frame() {
         push(s, 16, Reg(4));
         let generation = s.registers.get_generation(5);
         s.set_reg(Reg(0), Value::cbgr_regref(5, generation, false));
-        push(s, 16, Reg(1));
-        push(s, 16, Reg(1));
+        for depth in [3, 4] {
+            push(s, 16, Reg(1));
+            let locals = &s.transient.local_lists;
+            assert_eq!(s.call_stack.depth(), depth);
+            assert!(locals.check_text_call(depth));
+            assert!(!locals.check_direct_frame(depth));
+            assert!(!locals.permits_direct_return(depth, None));
+            assert!(!locals.permits_direct_return(depth, Some((RegRange::new(Reg(0), 1), Reg(0)))));
+        }
         push(s, 64, Reg(1));
         let tail = Reg((s.registers.top() - 1) as u16);
         s.set_reg(Reg(63), Value::from_i64(data as i64));
