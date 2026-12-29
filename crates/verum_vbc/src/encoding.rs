@@ -423,6 +423,44 @@ pub fn decode_tensor_reduction_operands(bytes: &[u8], cursor: &mut usize) -> Vbc
     Ok(TensorReductionOperands { dst, storage, operation, axis, keep: mode == 2 })
 }
 
+/// Decode the canonical destination and source of an arithmetic conversion.
+/// The caller supplies just the operand envelope and owns its immediate suffix.
+pub fn decode_conversion_registers(bytes: &[u8]) -> VbcResult<(Reg, Reg, &[u8])> {
+    let mut cursor = 0;
+    let mut registers = [Reg(0); 2];
+    for register in &mut registers {
+        let start = cursor;
+        *register = decode_reg(bytes, &mut cursor)?;
+        if register.0 > Reg::MAX || cursor - start != reg_size(*register) {
+            return Err(VbcError::InvalidInstructionEncoding {
+                offset: start,
+                reason: "invalid conversion register".into(),
+            });
+        }
+    }
+    Ok((registers[0], registers[1], &bytes[cursor..]))
+}
+
+/// Decode the entire integer extension envelope, including both widths.
+/// Equal widths normalize the source payload in its 64-bit register.
+pub fn decode_integer_extension(bytes: &[u8]) -> VbcResult<(Reg, Reg, u8, u8)> {
+    let (dst, src, widths) = decode_conversion_registers(bytes)?;
+    let offset = bytes.len() - widths.len();
+    let &[from, to] = widths else {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset,
+            reason: "integer extension requires exactly two widths".into(),
+        });
+    };
+    if !matches!(from, 8 | 16 | 32 | 64) || !matches!(to, 8 | 16 | 32 | 64) || from > to {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset,
+            reason: "invalid integer extension widths".into(),
+        });
+    }
+    Ok((dst, src, from, to))
+}
+
 /// Decode the complete ToRawPtr envelope. The optional third register
 /// supplies the scalar layout, never a second source of pointer provenance.
 pub fn decode_raw_pointer_operands(data: &[u8]) -> VbcResult<(Reg, Reg, verum_common::Maybe<Reg>)> {
