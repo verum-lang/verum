@@ -118,3 +118,39 @@ fn source_unit_mounts_share_the_selected_file_across_consumers() {
         assert_eq!(result.try_as_i64(), Some(73));
     }
 }
+
+#[test]
+fn mounted_program_keeps_exact_transitive_bodies_and_rejects_an_unlinked_forward() {
+    use std::sync::Arc;
+    let directory = tempfile::tempdir().unwrap();
+    let core = directory.path().join("core");
+    std::fs::create_dir(&core).unwrap();
+    std::fs::write(core.join("mod.vr"), "module core; public module provider; public module math;").unwrap();
+    std::fs::write(core.join("math.vr"), "module core.math; public fn step(value: Int) -> Int { value + 1 }").unwrap();
+    std::fs::write(core.join("provider.vr"), "module core.provider; mount core.math.step; public fn run(value: Int) -> Int { step(value) }").unwrap();
+    let path = core.join("consumer.vr");
+    let source = "module core.consumer; mount core.provider.run; public fn probe() -> Int { run(41) }";
+    std::fs::write(&path, source).unwrap();
+    let entry = Parser::new(source).parse_module().unwrap();
+    let build = || VbcCodegen::with_config(CodegenConfig::new("core.consumer"));
+    let mut declaration_only = build();
+    declaration_only.compile_module_with_mounts(&entry, path.to_str().unwrap(), core.to_str().unwrap()).unwrap();
+    let error = declaration_only.finalize_module().expect_err("a mounted declaration is not code");
+    assert!(error.to_string().contains("no loaded implementation"), "{error}");
+    let program = build().compile_mounted_program(
+        &entry, path.to_str().unwrap(), core.to_str().unwrap(),
+        |_, _| Ok(()), |_, _, _| Ok(()),
+    ).unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&program).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [program, wire] {
+        for qualified in ["core.provider.run", "core.math.step"] {
+            let target = image.find_function_by_name(qualified).unwrap();
+            let body = image.get_function(target).unwrap();
+            assert!(body.has_source_body && body.bytecode_length > 1);
+        }
+        let id = image.find_function_by_name("core.consumer.probe").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(Arc::new(image)).unwrap();
+        assert_eq!(vm.execute_function(id).unwrap().try_as_i64(), Some(42));
+    }
+}

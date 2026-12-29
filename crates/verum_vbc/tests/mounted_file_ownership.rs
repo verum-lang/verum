@@ -622,3 +622,90 @@ fn qualified_call_retains_the_provider_borrow_without_importing_its_siblings() {
         assert!(compile(missing).is_err(), "unexpected binding for {missing}");
     }
 }
+
+#[test]
+fn linked_qualified_call_retains_a_transitive_borrow_without_a_new_bare_binding() {
+    use verum_vbc::types::{CbgrTier, Mutability, TypeId, TypeRef};
+    let f = Fixture::new();
+    f.write("core/mod.vr", "module core;");
+    f.write("core/prelude/mod.vr", "module core.prelude;");
+    f.write("core/hidden/sink.vr", r#"
+        module core.hidden.sink;
+        public fn emit(message: &Text) -> Int { 42 }
+        public fn other(message: &Text) -> Int { 11 }
+    "#);
+    f.write("core/hidden/inactive.vr", "must not be parsed");
+    f.write("core/api/relay.vr", r#"
+        module core.api.relay;
+        @cfg(target_os = "linux")
+        fn skipped(message: &Text) -> Int { core.hidden.inactive.emit(message) }
+        public fn forward(message: &Text) -> Int { core.hidden.sink.emit(message) }
+    "#);
+    let compile = |extra: &str| {
+        let source = format!(r#"
+            module core.entry;
+            mount core.api.relay.forward;
+            public fn probe() -> Int {{
+                let message = "hello";
+                {extra}
+                forward(&message)
+            }}
+        "#);
+        f.write("core/entry.vr", &source);
+        let mut cg = VbcCodegen::with_config(CodegenConfig::new("core.entry")
+            .with_validation().with_strict_codegen()
+            .with_target(verum_ast::cfg::TargetConfig::macos_aarch64()));
+        cg.compile_mounted_program(
+            &Parser::new(&source).parse_module().unwrap(),
+            f.0.join("core/entry.vr").to_str().unwrap(),
+            f.0.join("core").to_str().unwrap(),
+            |_, _| Ok(()),
+            |_, _, _| Ok(()),
+        )
+    };
+    let linked = compile("").expect("the mounted callee needs the actual borrowed parameter");
+    let bytes = verum_vbc::serialize::serialize_module(&linked).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [linked, decoded] {
+        let id = image.find_function_by_name("core.hidden.sink.emit").unwrap();
+        let target = image.get_function(id).unwrap();
+        assert!(target.has_source_body && target.bytecode_length > 1);
+        let expected = TypeRef::reference(TypeRef::Concrete(TypeId::TEXT), Mutability::Immutable, CbgrTier::Tier0);
+        // Ordinary Text parameters use the same ABI carrier for a value and
+        // a borrow. Check the source type and the actual emitted use separately.
+        use verum_common::value_use::{ValueUseOperation, ValueUseSite};
+        use verum_vbc::instruction::Instruction;
+        let forward = image.find_function_by_name("core.api.relay.forward").unwrap();
+        let caller = image.get_function(forward).unwrap();
+        for function in [caller, target] {
+            assert_eq!(function.params.len(), 1);
+            assert_eq!(function.params[0].type_ref, TypeRef::Concrete(TypeId::TEXT));
+            assert_eq!(
+                function.semantic_params.as_ref().unwrap().as_slice(),
+                &[Some(expected.clone())]
+            );
+        }
+        let start = caller.bytecode_offset as usize;
+        let end = start + caller.bytecode_length as usize;
+        let code = verum_vbc::bytecode::decode_instructions(&image.bytecode[start..end]).unwrap();
+        let mut calls = code.iter().enumerate().filter_map(|(index, op)| match op {
+            Instruction::Call { func_id, args, .. } if *func_id == id.0 => Some((index, args)),
+            _ => None,
+        });
+        let (index, args) = calls.next().expect("forward must call the exact sink body");
+        assert!(calls.next().is_none());
+        assert_eq!(args.count, 1);
+        let uses = image.value_use_receipts(forward).expect("sealed use in the linked body");
+        let argument = uses.iter().find(|fact| {
+            fact.instruction as usize == index && fact.event.site == ValueUseSite::Argument(0)
+        }).expect("the actual call argument must carry its declaration");
+        assert_eq!(argument.operand, args.start);
+        assert_eq!(argument.declaration_type.as_ref(), Some(&expected));
+        assert_eq!(argument.event.operation, ValueUseOperation::Borrow);
+        assert!(image.find_function_by_name("core.hidden.sink.other").is_none());
+        let probe = image.find_function_by_name("core.entry.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
+        assert_eq!(vm.execute_function(probe).unwrap().try_as_i64(), Some(42));
+    }
+    assert!(compile("other(&message);").is_err(), "an absolute dependency must not import a sibling");
+}

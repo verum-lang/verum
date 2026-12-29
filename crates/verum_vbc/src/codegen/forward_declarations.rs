@@ -214,6 +214,41 @@ impl VbcCodegen {
         }
     }
 
+    /// Only walk the emitted instructions after a forward has failed. A
+    /// missing source body may have come from an inherited implementation,
+    /// not from syntax in the entry module. CallM strings are not direct IDs.
+    #[cold]
+    pub(super) fn describe_direct_dependency(
+        &self, target: FunctionId, error: CodegenError,
+    ) -> CodegenError {
+        let mut first = None;
+        let mut sites = 0usize;
+        for body in &self.functions {
+            let caller = body.descriptor.id;
+            let inherited = self.default_method_origins.contains_key(&caller);
+            for (ordinal, op) in body.instructions.iter().enumerate() {
+                if op.direct_callable_operands().any(|&id| id == target.0) {
+                    sites += 1;
+                    let key = (inherited, caller.0, ordinal);
+                    if first.is_none_or(|previous| key < previous) {
+                        first = Some(key);
+                    }
+                }
+            }
+        }
+        let Some((inherited, caller, ordinal)) = first else { return error };
+        let caller = FunctionId(caller);
+        let reason = if inherited { "inherited default" } else { "body" };
+        let name = self.callable_diagnostic_name(caller);
+        let mut context = format!(
+            "direct dependency from {reason} {name} at instruction #{ordinal}, {sites} referencing site(s)",
+        );
+        if let Some(location) = self.format_source_location(self.declared_callable_spans.get(&target).copied()) {
+            context.push_str(&format!(", target declared at {location}"));
+        }
+        error.with_context(context)
+    }
+
     pub(super) fn referenced_forward_descriptor(&self, id: FunctionId, name: &str) -> CodegenResult<FunctionDescriptor> {
         let mut descriptor = self.declared_callable_descriptors.get(&id).cloned()
             .ok_or_else(|| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(format!(

@@ -245,6 +245,9 @@ fn source_body_must_be_loaded_not_replaced_with_a_return_stub() {
     let caller = parse("module fixture.consumer; mount fixture.provider.actual; public fn probe()->Int{actual(41)}");
     let error = consumer(&caller, &declaration, &registered, true).unwrap_err();
     assert!(error.to_string().contains("no loaded implementation"), "{error}");
+    let detail = error.context.as_deref().expect("direct call site");
+    assert!(detail.contains("body fixture.consumer.probe at instruction #"), "{error}");
+    assert!(detail.contains("1 referencing site"), "{error}");
 }
 
 #[test]

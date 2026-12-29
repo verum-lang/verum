@@ -42,7 +42,11 @@ pub(super) fn check_pure_declarations_for_target(
             "core.async.task" => &["BlockingJob"],
             "core.async.executor" => &["SetOutput"],
             "core.base.protocols" => &["Clone"],
-            "core.base.result" => &["Result"],
+            "core.base.result" => &["Result", "Cause", "DefectInfo"],
+            "core.base.memory" => &["Heap"],
+            "core.base.panic" => &["Location"],
+            "core.intrinsics.type_info" => &[],
+            "core.text.char" => &["GeneralCategory"],
             "core.base.maybe" => &["Maybe"],
             "core.base.primitives" | "core.intrinsics.arithmetic" => &[],
             "core.text.text" => &["Text"],
@@ -53,11 +57,19 @@ pub(super) fn check_pure_declarations_for_target(
             "core.time.duration" => &["Duration"],
             "core.sys.common" => &["OSError"],
             "core.sys.error" => &["OSErrorKind"],
-            "core.sys.darwin.errno" | "core.sys.windows.winerror" | "core.intrinsics.platform" => &[],
+            "core.sys.darwin.errno" | "core.sys.linux.errno" | "core.sys.windows.winerror"
+            | "core.intrinsics.platform" => &[],
             _ => continue,
         };
+        let imports_prelude = unit.items.iter().any(|item|
+            verum_ast::prelude::is_injected_prelude_mount(item, unit.file_id));
+        let needs_cause = owner == "core.base.result" && unit.items.iter().any(|item|
+            matches!(&item.kind, ItemKind::Type(t) if t.name.as_str() == "Cause"));
         let mut projection = unit.clone();
         projection.items.retain_mut(|item| {
+            if imports_prelude && verum_ast::prelude::is_injected_prelude_mount(item, unit.file_id) {
+                return false;
+            }
             if owner == "core.base.protocols" && !matches!(item.kind, ItemKind::Type(_)) {
                 return false;
             }
@@ -65,10 +77,11 @@ pub(super) fn check_pure_declarations_for_target(
                 && match &mut item.kind {
                     // Check conversions against the selected unit constants
                     // from their source, including the duration scales.
-                    ItemKind::Const(_) => matches!(
+                    ItemKind::Const(decl) => matches!(
                         owner,
-                        "core.sys.darwin.errno" | "core.sys.windows.winerror" | "core.time.duration"
-                    ),
+                        "core.sys.darwin.errno" | "core.sys.linux.errno"
+                            | "core.sys.windows.winerror" | "core.time.duration"
+                    ) || (owner == "core.sys.common" && decl.name.as_str() == "PAGE_SIZE"),
                     ItemKind::Type(decl) => types.contains(&decl.name.as_str()),
                     ItemKind::Function(f) => {
                         supplies_purity(f)
@@ -91,6 +104,20 @@ pub(super) fn check_pure_declarations_for_target(
                         !decl.items.is_empty()
                     }
                     ItemKind::Mount(m) => {
+                        // Cause.is_empty also needs the recursive owner's payload types.
+                        if needs_cause {
+                            if let MountTreeKind::Nested { prefix, trees } = &mut m.tree.kind {
+                                let required = match prefix.last_segment_name() {
+                                    "memory" => "Heap",
+                                    "maybe" => "Maybe",
+                                    _ => return false,
+                                };
+                                trees.retain(|child| matches!(&child.kind,
+                                    MountTreeKind::Path(path) if path.last_segment_name() == required));
+                                return !trees.is_empty();
+                            }
+                            return false;
+                        }
                         // Selected UInt64 methods call checked operations imported
                         // together. Check only the actual selected suppliers.
                         if owner == "core.base.primitives" {
@@ -173,7 +200,9 @@ pub(super) fn check_pure_declarations_for_target(
     for (index, name, projection) in &mut selected {
         let owner = name.as_str();
         let unit = &units[*index];
-        if verum_ast::prelude::implicit_prelude_path(unit).is_some() {
+        if verum_ast::prelude::implicit_prelude_path(unit).is_some()
+            || unit.items.iter().any(|item| verum_ast::prelude::is_injected_prelude_mount(item, unit.file_id))
+        {
             // Duration saturation uses the selected Int bound methods.
             if owner == "core.time.duration" && has_primitives {
                 let header = verum_fast_parser::FastParser::new()
@@ -192,7 +221,8 @@ pub(super) fn check_pure_declarations_for_target(
             }
             if has_maybe && matches!(
                 owner,
-                "core.text.text" | "core.collections.list" | "core.base.primitives" | "core.time.duration"
+                "core.text.text" | "core.collections.list" | "core.collections.slice"
+                    | "core.base.primitives" | "core.time.duration"
             ) {
                 let header = verum_fast_parser::FastParser::new()
                     .parse_module_str("mount core.base.maybe.Maybe;", unit.file_id)

@@ -60,6 +60,7 @@ pub use bootstrap_types::BootstrapNominalCatalog;
 mod type_queries;
 pub use type_queries::DeclarationQueries;
 mod source_mounts;
+mod mounted_bodies;
 mod mount_filesystem;
 mod mount_traversal;
 pub use source_mounts::SourceExports;
@@ -6471,16 +6472,22 @@ impl VbcCodegen {
         item: &Item,
         policy: ItemFailurePolicy,
     ) -> CodegenResult<()> {
+        self.compile_item_for_site(item, policy, None)
+    }
+
+    fn compile_item_for_site(
+        &mut self, item: &Item, policy: ItemFailurePolicy, selected: Option<verum_ast::Span>,
+    ) -> CodegenResult<()> {
         let previous = if matches!(&item.kind, ItemKind::Impl(_)) {
             Some(self.current_impl_definition.replace(self.implementation_source_definition(item)?))
         } else { None };
-        let result = self.compile_item_in_source_scope(item, policy);
+        let result = self.compile_item_in_source_scope(item, policy, selected);
         if let Some(previous) = previous { self.current_impl_definition = previous; }
         result
     }
 
     fn compile_item_in_source_scope(
-        &mut self, item: &Item, policy: ItemFailurePolicy,
+        &mut self, item: &Item, policy: ItemFailurePolicy, selected: Option<verum_ast::Span>,
     ) -> CodegenResult<()> {
         let mut first_strict_err: Option<CodegenError> = None;
         match &item.kind {
@@ -6515,6 +6522,9 @@ impl VbcCodegen {
 
                 for impl_item in selected_items {
                     if let verum_ast::decl::ImplItemKind::Function(func) = &impl_item.kind {
+                        if selected.is_some_and(|span| span != func.name.span && span != func.span) {
+                            continue;
+                        }
                         self.ctx.generic_type_params.clear();
                         self.ctx.generic_type_params_ordered.clear();
                         self.ctx.current_generic_param_ids.clear();
@@ -9040,6 +9050,13 @@ impl VbcCodegen {
     fn compile_mounted_entry(
         &mut self, module: &Module, source_path: &str, core_root: &str,
     ) -> CodegenResult<(VbcModule, bool)> {
+        self.compile_mounted_entry_retained(module, source_path, core_root, None)
+    }
+
+    fn compile_mounted_entry_retained(
+        &mut self, module: &Module, source_path: &str, core_root: &str,
+        retained: Option<&mut mounted_bodies::SelectedSources<'_>>,
+    ) -> CodegenResult<(VbcModule, bool)> {
         self.reset();
         self.register_builtin_variants();
         self.register_stdlib_constants();
@@ -9117,7 +9134,7 @@ impl VbcCodegen {
         // conflict with built-in variants (None, Some, Ok, Err, etc.).
         // Use prefer_existing_functions to avoid overwriting builtins.
         self.set_prefer_existing_functions(true);
-        let mounts = self.resolve_mounted_sources(&[(module, source_path)], core_root, files, calls);
+        let mounts = self.resolve_mounted_sources(&[(module, source_path)], core_root, files, calls, retained);
         self.set_prefer_existing_functions(false);
         mounts?;
 
@@ -9725,12 +9742,13 @@ impl VbcCodegen {
         for &(module, path) in roots {
             files.remember_header(path, module);
         }
-        self.resolve_mounted_sources(roots, core_root, files, Default::default())
+        self.resolve_mounted_sources(roots, core_root, files, Default::default(), None)
     }
 
     fn resolve_mounted_sources(
         &mut self, roots: &[(&Module, &str)], core_root: &str, mut imported: MountedSourceFiles<'_>,
         calls: std::collections::BTreeSet<Text>,
+        retained: Option<&mut mounted_bodies::SelectedSources<'_>>,
     ) -> CodegenResult<()> {
         let mut entries = Vec::new();
         let mut resolved_files = Set::<Text>::new();
@@ -9752,48 +9770,82 @@ impl VbcCodegen {
         // loads its signature without creating new unqualified bindings.
         let mut call_files = Set::new();
         let mut scoped = Set::new();
-        if let Some((_, root)) = &imported.root {
-            for owner in calls {
-                let path = source_mounts::mount_path_parts(&owner);
-                let Some((_, candidates)) = Self::module_path_to_source_candidates(
-                    &path, source_path, core_root, root,
-                ) else { continue };
-                for candidate in candidates {
-                    let Some(canonical) = imported.filesystem.canonicalize(&candidate) else { continue };
-                    if resolved_files.insert(canonical.into()) {
-                        let file = Text::from(candidate);
-                        call_files.insert(file.clone());
-                        imported.qualified_sources.push(file);
+        // A linked body can name its own absolute provider without an
+        // explicit mount. Discover those edges before sealing signatures,
+        // and only in the mode which will compile the mounted source.
+        let mut pending_calls = calls;
+        let mut processed = Set::new();
+        let mut scanned = 0;
+        loop {
+            if retained.is_some() && let Some((_, root)) = &imported.root {
+                for module in &mut imported.modules[scanned..] {
+                    let selected = match imported.owners.get(&module.file_id) {
+                        Some(owner) => self.selected_source_owner(module, owner)?,
+                        None => self.selected_source_module(module, &self.config.module_name)?,
+                    };
+                    if selected {
+                        pending_calls.extend(self.qualified_call_owners(module, root));
                     }
-                    break;
+                }
+                scanned = imported.modules.len();
+            }
+            if let Some((_, root)) = &imported.root {
+                for owner in std::mem::take(&mut pending_calls) {
+                    if retained.is_some() && !processed.insert(owner.clone()) { continue; }
+                    let path = source_mounts::mount_path_parts(&owner);
+                    let Some((_, candidates)) = Self::module_path_to_source_candidates(
+                        &path, source_path, core_root, root,
+                    ) else { continue };
+                    for candidate in candidates {
+                        let Some(canonical) = imported.filesystem.canonicalize(&candidate) else { continue };
+                        if resolved_files.insert(canonical.into()) {
+                            let file = Text::from(candidate);
+                            call_files.insert(file.clone());
+                            imported.qualified_sources.push(file);
+                        }
+                        break;
+                    }
                 }
             }
-        }
-        // A qualified declaration can name a file which imports its
-        // owner. Drain these edges before the declaration prepass,
-        // without adding a recursive frame per link in an alias chain.
-        while let Some(path) = imported.qualified_sources.pop() {
-            let file = path.as_str();
-            if !imported.selected_path(file, &self.cfg_evaluator)? { continue; }
-            let mut dependency = imported.parse(file)?;
-            if call_files.contains(&path) { scoped.insert(dependency.file_id); }
-            imported.retain_owner(file, &dependency);
-            self.visit_mounts(&dependency, file, core_root, &mut resolved_files, &mut imported)?;
-            verum_ast::prelude::inject_implicit_prelude_mount(&mut dependency);
-            imported.modules.push(dependency);
+            // A qualified declaration can name a file which imports its
+            // owner. Drain these edges before the declaration prepass,
+            // without adding a recursive frame per link in an alias chain.
+            while let Some(path) = imported.qualified_sources.pop() {
+                let file = path.as_str();
+                if !imported.selected_path(file, &self.cfg_evaluator)? { continue; }
+                let mut dependency = imported.parse(file)?;
+                if call_files.contains(&path) { scoped.insert(dependency.file_id); }
+                imported.retain_owner(file, &dependency);
+                self.visit_mounts(&dependency, file, core_root, &mut resolved_files, &mut imported)?;
+                verum_ast::prelude::inject_implicit_prelude_mount(&mut dependency);
+                imported.modules.push(dependency);
+            }
+            if retained.is_none() || scanned == imported.modules.len() || imported.root.is_none() {
+                break;
+            }
         }
         let parent = self.config.module_name.clone();
-        let mut files = Vec::new();
-        for module in &mut imported.modules {
+        // Keep only target-selected modules. Check this exact source snapshot
+        // before registering signatures or computing definition identities.
+        // Declaration-only mounts do not request a body check.
+        let mut active = 0;
+        for index in 0..imported.modules.len() {
+            let module = &imported.modules[index];
             let selected = match imported.owners.get(&module.file_id) {
                 Some(owner) => self.selected_source_owner(module, owner)?,
                 None => self.selected_source_module(module, &parent)?,
             };
             if selected {
-                self.prepare_source_items(module)?;
-                files.push((parent.as_str(), &*module));
+                self.prepare_source_items(&mut imported.modules[index])?;
+                imported.modules.swap(index, active);
+                active += 1;
             }
         }
+        imported.modules.truncate(active);
+        if let Some(inputs) = retained.as_deref() {
+            (inputs.check)(&mut imported.modules, self.config.target_config.clone())?;
+        }
+        let files: verum_common::List<_> = imported.modules.iter().map(|module| (parent.as_str(), module)).collect();
         let graph: Vec<_> = entries.iter().map(|&(module, _)| (parent.as_str(), module))
             .chain(files.iter().copied()).collect();
         let collect = std::time::Instant::now();
@@ -9805,6 +9857,12 @@ impl VbcCodegen {
         // but leave its registration/body pass to the caller exactly once.
         let result = self.prepare_owned_unit_declarations(&graph)
             .and_then(|()| self.collect_prepared_owned_declarations(&files));
+        if let Some(retained) = retained && result.is_ok() {
+            for module in imported.modules {
+                let owner = self.source_file_owner(&module, &parent);
+                retained.units.insert(module.file_id, (Text::from(owner), module));
+            }
+        }
         self.config.module_name = parent;
         self.qualified_call_files = prior_files;
         self.mounted_file_owners = previous;
@@ -23840,7 +23898,7 @@ impl VbcCodegen {
     /// (`try_intercept_shell_runtime` / `file_runtime` / `env_runtime`
     /// /… in dispatch_table).  No new module dependencies.
     fn emit_missing_stub_descriptors(&mut self) -> CodegenResult<()> {
-        self.emit_missing_stub_descriptors_with_callm(true)
+        self.emit_missing_stub_descriptors_with_callm(true, None)
     }
 
     /// **Task #47 stage-3-only stub descriptor emission.**
@@ -24074,7 +24132,9 @@ impl VbcCodegen {
         crate::codegen::context::canonical_name_better(new, cur)
     }
 
-    fn emit_missing_stub_descriptors_with_callm(&mut self, include_callm: bool) -> CodegenResult<()> {
+    fn emit_missing_stub_descriptors_with_callm(
+        &mut self, include_callm: bool, mut requests: Option<&mut verum_common::List<FunctionId>>,
+    ) -> CodegenResult<()> {
         use std::collections::{HashMap, HashSet};
         // 1. Collect referenced FunctionIds from emitted bytecode.
         let mut referenced: HashSet<u32> = HashSet::new();
@@ -24152,6 +24212,11 @@ impl VbcCodegen {
                 // external and must still pass executable validation.
                 continue;
             };
+            if let Some(required) = requests.as_deref_mut() {
+                stub_synthesised.insert(id);
+                required.push(target);
+                continue;
+            }
             if let Ok(m) = std::env::var("VERUM_TRACE_STRDICE")
                 && !m.is_empty() && name.contains(&m)
             {
@@ -24167,7 +24232,8 @@ impl VbcCodegen {
                     id, name, keys, self.config.module_name
                 );
             }
-            let descriptor = self.referenced_forward_descriptor(target, name)?;
+            let descriptor = self.referenced_forward_descriptor(target, name)
+                .map_err(|error| self.describe_direct_dependency(target, error))?;
             stub_synthesised.insert(id);
             self.functions.push(VbcFunction::new(descriptor, Vec::new()));
         }
@@ -24342,6 +24408,10 @@ impl VbcCodegen {
                     continue;
                 }
                 if !stub_synthesised.insert(info.id.0) {
+                    continue;
+                }
+                if let Some(required) = requests.as_deref_mut() {
+                    required.push(info.id);
                     continue;
                 }
                 // Canonical name (ranked over the id's key set) — NOT the

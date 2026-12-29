@@ -25,8 +25,6 @@ mod selected_stdlib;
 mod checked_stdlib;
 
 const PRODUCTION_MAP: &str = include_str!("../../../core/collections/map.vr");
-const PRODUCTION_LIST: &str = include_str!("../../../core/collections/list.vr");
-const PRODUCTION_PRIMITIVES: &str = include_str!("../../../core/base/primitives.vr");
 const CALLER: &str = r#"
 module mutable_map_values;
 mount core.collections.map.Map;
@@ -200,7 +198,25 @@ fn record_field_receiver_and_key() -> Int {
     let mut holder = Holder { padding: 991, values: values, key: "codec" };
     assert_eq(replace(&mut holder.values, &holder.key, 43), 7);
     assert_eq(holder.padding, 991);
+    assert_eq(read_int(&values, "codec"), 7);
     read_int(&holder.values, "codec")
+}
+
+fn owned_record_lookup() -> Int {
+    let mut values: Map<Int, Cell> = { 1: Cell { padding: 61, value: 7 } };
+    let observed = values.get(1);
+    match values.get_mut(&1) {
+        Maybe.Some(cell) => cell.value = 31,
+        Maybe.None => panic("present record key lost"),
+    }
+    let before = match observed {
+        Maybe.Some(cell) => cell.padding * 100 + cell.value,
+        Maybe.None => panic("missing earlier record"),
+    };
+    match values.get(1) {
+        Maybe.Some(cell) => before * 100 + cell.value,
+        Maybe.None => panic("missing updated record"),
+    }
 }
 
 fn whole_variant_replacement() -> Int {
@@ -308,6 +324,8 @@ fn collected_keys_and_values() -> Int {
     assert_eq(keys[0] + keys[1], 18);
     assert_eq(items[0] + items[1], 30);
     values.clear();
+    assert_eq(keys[0] + keys[1], 18);
+    assert_eq(items[0] + items[1], 30);
     assert_eq(values.keys_list().len(), 0);
     assert_eq(values.values_list().len(), 0);
     let mut empty_keys = values.keys();
@@ -344,11 +362,19 @@ implement Drop for DropCounter {
     fn drop(&mut self) { *self.count = *self.count + 1; }
 }
 type NestedCounter is { inner: DropCounter };
-type OwnedKey is { id: Int, guard: DropCounter };
+type affine OwnedKey is { id: Int, guard: DropCounter };
 implement Eq for OwnedKey {
     fn eq(&self, other: &OwnedKey) -> Bool { self.id == other.id }
 }
 implement Hash for OwnedKey {
+    fn hash(&self, hasher: &mut Hasher) { hasher.write_int(self.id); }
+}
+
+type ReusableKey is { id: Int, guard: DropCounter };
+implement Eq for ReusableKey {
+    fn eq(&self, other: &ReusableKey) -> Bool { self.id == other.id }
+}
+implement Hash for ReusableKey {
     fn hash(&self, hasher: &mut Hasher) { hasher.write_int(self.id); }
 }
 
@@ -373,6 +399,20 @@ fn borrowed_entry_survives() -> Int {
 fn destroy_owned_key(count: &mut Int) {
     let key = OwnedKey { id: 1, guard: DropCounter { count: count } };
     let values: Map<OwnedKey, Int> = { (key): 19 };
+}
+
+fn observe_key_copies(count: &mut Int) -> Int {
+    let key = ReusableKey { id: 7, guard: DropCounter { count: count } };
+    {
+        let values: Map<ReusableKey, Int> = { (key): 19 };
+    };
+    key.id
+}
+
+fn copied_key_lifetimes() -> Int {
+    let mut count = 0;
+    let id = observe_key_copies(&mut count);
+    count * 10 + id
 }
 
 fn owned_key_dropped_once() -> Int {
@@ -445,6 +485,53 @@ fn mounted_file(module: &VbcModule, name: &str) -> verum_ast::span::FileId {
     file
 }
 
+// Exercise the complete suppliers, including the prelude already injected
+// by the mount loader, without waiting for whole-program code generation.
+#[test]
+fn mounted_collection_suppliers_are_checked_at_their_own_declarations() {
+    use verum_ast::{FunctionDecl, ItemKind, decl::ImplItemKind, source_signature};
+    let paths = [
+        "base/maybe.vr", "base/memory.vr", "base/result.vr", "base/protocols.vr",
+        "base/primitives.vr", "base/panic.vr", "intrinsics/arithmetic.vr",
+        "intrinsics/memory.vr", "intrinsics/runtime/text.vr", "intrinsics/platform.vr",
+        "intrinsics/type_info.vr", "text/text.vr", "text/char.vr", "collections/list.vr",
+        "collections/slice.vr", "collections/deque.vr", "time/duration.vr",
+    ];
+    let mut units: List<_> = paths.iter().enumerate().map(|(i, path)| {
+        let mut unit = selected_stdlib::source_unit(path, "*", i);
+        verum_ast::prelude::inject_implicit_prelude_mount(&mut unit);
+        unit
+    }).collect();
+    let inspect = |units: &[verum_ast::Module], checked: bool| {
+        let mut count = 0;
+        let mut inspect_body = |f: &FunctionDecl| {
+            if f.body.is_some() && source_signature::needs_pure_write_evidence(f) {
+                assert_eq!(source_signature::check_pure_write_evidence(f, false).is_ok(),
+                    checked, "unexpected evidence at {:?}", f.span);
+                count += 1;
+            }
+        };
+        for item in units.iter().flat_map(|unit| unit.items.iter()) {
+            match &item.kind {
+                ItemKind::Function(f) => inspect_body(f),
+                ItemKind::Impl(decl) => {
+                    for member in &decl.items {
+                        if let ImplItemKind::Function(f) = &member.kind {
+                            inspect_body(f);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        count
+    };
+    let count = inspect(&units, false);
+    assert!(count > 0);
+    checked_stdlib::check_pure_declarations_for_target(&mut units, verum_ast::cfg::TargetConfig::host());
+    assert_eq!(inspect(&units, true), count);
+}
+
 fn source() -> Arc<VbcModule> {
     static MODULE: OnceLock<Arc<VbcModule>> = OnceLock::new();
     MODULE
@@ -454,33 +541,34 @@ fn source() -> Arc<VbcModule> {
                 .expect("production Map grammar");
             let caller = Parser::new(CALLER).parse_module().expect("caller grammar");
             let mut codegen = VbcCodegen::new();
-            let declarations = codegen
-                .compile_module_with_mounts(
-                    &map,
-                    concat!(env!("CARGO_MANIFEST_DIR"), "/../../core/collections/map.vr"),
-                    concat!(env!("CARGO_MANIFEST_DIR"), "/../../core"),
-                )
-                .expect("complete production Map source with declared dependencies");
-            let parser = verum_fast_parser::FastParser::new();
-            let primitives = parser
-                .parse_module_str(PRODUCTION_PRIMITIVES, mounted_file(&declarations, "TryFromIntError"))
-                .expect("production primitive implementations");
-            let list = parser
-                .parse_module_str(PRODUCTION_LIST, mounted_file(&declarations, "ListIter"))
-                .expect("production List implementation");
-            drop(declarations);
-            // Mounts installed the declarations. The exercised collection helpers
-            // also need the executable Int.clone and List.drop bodies.
-            codegen
-                .compile_unit_items(&[&primitives, &list], ItemFailurePolicy::Strict)
-                .expect("complete primitive and List implementations");
-            codegen
-                .collect_unit_declarations(&[&caller])
-                .expect("caller declarations");
-            codegen
-                .compile_unit_items(&[&caller], ItemFailurePolicy::Strict)
-                .expect("caller bodies");
-            let mut module = codegen.finalize_module().expect("complete module");
+            let mut module = codegen.compile_mounted_program(
+                &map,
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../core/collections/map.vr"),
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../core"),
+                |units, target| {
+                    checked_stdlib::check_pure_declarations_for_target(units, target);
+                    Ok(())
+                },
+                |codegen, declarations, sources| {
+                    // Re-parsing these files would drop the checked body facts and
+                    // make their definitions disagree with the declaration pass.
+                    let primitives = &sources[&mounted_file(&declarations, "TryFromIntError")].1;
+                    let list = &sources[&mounted_file(&declarations, "ListIter")].1;
+                    drop(declarations);
+                    // Mounts installed the declarations. The exercised collection helpers
+                    // also need the executable Int.clone and List.drop bodies.
+                    codegen
+                        .compile_unit_items(&[primitives, list], ItemFailurePolicy::Strict)
+                        .expect("complete primitive and List implementations");
+                    codegen
+                        .collect_unit_declarations(&[&caller])
+                        .expect("caller declarations");
+                    codegen
+                        .compile_unit_items(&[&caller], ItemFailurePolicy::Strict)
+                        .expect("caller bodies");
+                    Ok(())
+                },
+            ).expect("complete module with mounted implementations");
             module.resolve_protocol_dispatch();
             assert_real_mutable_body(&module);
             assert_runtime_carrier_callers(&module);
@@ -503,34 +591,104 @@ fn wire() -> Arc<VbcModule> {
 }
 
 fn assert_real_mutable_body(module: &VbcModule) {
-    let candidates: List<_> = module
-        .functions
-        .iter()
-        .filter(|function| {
-            matches!(
-                module.get_string(function.name),
-                Some("Map.get_mut" | "core.collections.map.Map.get_mut")
-            )
-        })
-        .collect();
-    assert_eq!(candidates.len(), 1, "one real source Map.get_mut body");
-    let function = candidates[0];
-    assert!(function.has_source_body && function.bytecode_length > 1);
-    let start = function.bytecode_offset as usize;
-    let end = start + function.bytecode_length as usize;
-    let instructions = decode_instructions(&module.bytecode[start..end]).expect("get_mut body");
-    assert!(
-        instructions
-            .iter()
-            .any(|instruction| matches!(instruction, Instruction::GetF { field_idx: 2, .. })),
-        "source Slot.hash access retained"
-    );
-    assert!(
-        instructions
-            .iter()
-            .any(|instruction| matches!(instruction, Instruction::LoadI { value: 32, .. })),
-        "source Slot stride retained"
-    );
+    use verum_vbc::{
+        encoding::{decode_reg, decode_varint},
+        instruction::{BinaryIntOp, CbgrSubOpcode, LayoutProperty, MemSubOpcode, Reg},
+        types::{StringId, TypeParamId, TypeRef},
+        FunctionDescriptor,
+    };
+
+    // get_mut separates the bucket lookup from the mutable projection. Check
+    // the edges in the executable image, not unrelated methods in the mount.
+    let method = |name: &str| {
+        let mut candidates = module.functions.iter().filter(|f| {
+            module.get_string(f.name).is_some_and(|s| s.strip_prefix("core.collections.map.").unwrap_or(s) == name)
+        });
+        let f = candidates.next().unwrap_or_else(|| panic!("missing {name}"));
+        assert!(candidates.next().is_none(), "ambiguous {name}");
+        assert!(f.has_source_body && f.bytecode_length > 1, "missing body for {name}");
+        let start = f.bytecode_offset as usize;
+        let end = start + f.bytecode_length as usize;
+        (f, decode_instructions(&module.bytecode[start..end]).expect("Map body"))
+    };
+    let (get, entry) = method("Map.get_mut");
+    let (lookup, key) = method("Map.lookup_key_index");
+    let (find, probe) = method("Map.find_index");
+    let (address, read) = method("Map.slot_address");
+    let (value, write) = method("Map.value_mut_at");
+    let owner = get.parent_type.expect("Map receiver");
+    let require_call = |code: &[Instruction], target: &FunctionDescriptor| {
+        assert_eq!(target.parent_type, Some(owner));
+        let name = module.get_string(target.name).unwrap();
+        let called = code.iter().any(|op| match op {
+            Instruction::CallM { receiver: Reg(0), method_id, args, .. } =>
+                module.get_string(StringId(*method_id)) == Some(name)
+                    && usize::from(args.count) + 1 == target.params.len(),
+            Instruction::Call { func_id, args, .. } | Instruction::TailCall { func_id, args } =>
+                *func_id == target.id.0 && usize::from(args.count) == target.params.len(),
+            _ => false,
+        });
+        assert!(called, "missing call to {name} in {code:?}");
+    };
+    require_call(&entry, lookup);
+    require_call(&entry, value);
+    require_call(&key, find);
+    require_call(&probe, address);
+
+    // Field 2 on self is Map.entries, not Slot.hash. The latter is read
+    // from a bucket to test both vacancy and equality.
+    assert!(probe.iter().filter(|op| matches!(op, Instruction::GetF {
+        obj, field_idx: 2, ..
+    } if *obj != Reg(0))).count() >= 2, "missing Slot.hash reads in {probe:?}");
+
+    // Both pointer projections scale the index by the declared Slot<K,V>
+    // stride. A constant 32, an unrelated layout query, or a raw word stride
+    // would lose the generic layout evidence.
+    let bucket = |code: &[Instruction]| {
+        let Some((base, pointer, after)) = code.windows(3).enumerate().find_map(|(pc, ops)| {
+            let [
+                Instruction::TypeLayout { dst: stride, type_ref: TypeRef::Instantiated { base, args }, property: LayoutProperty::Stride },
+                Instruction::BinaryI { op: BinaryIntOp::Mul, dst: bytes, a: Reg(1), b },
+                Instruction::MemExtended { sub_op, operands },
+            ] = ops else { return None };
+            if *sub_op != MemSubOpcode::PtrAddT as u8 || stride != b ||
+                args.as_slice() != [TypeRef::Generic(TypeParamId(0)), TypeRef::Generic(TypeParamId(1))] {
+                return None;
+            }
+            let mut cursor = 0;
+            let result = decode_reg(operands, &mut cursor).unwrap();
+            let _table = decode_reg(operands, &mut cursor).unwrap();
+            let offset = decode_reg(operands, &mut cursor).unwrap();
+            (offset == *bytes && operands[cursor..] == [1]).then_some((*base, result, pc + 3))
+        }) else { panic!("missing typed bucket offset in {code:?}") };
+        (base, pointer, after)
+    };
+    let (slot, mut pointer, after) = bucket(&write);
+    assert_eq!(bucket(&read).0, slot);
+    let layout = module.get_type(slot).expect("declared Slot<K,V>");
+    assert!(matches!(module.get_string(layout.name), Some("Slot" | "core.collections.map.Slot")));
+    assert_eq!(module.get_string(layout.fields[2].name), Some("hash"));
+    assert_eq!(module.get_string(layout.fields[1].name), Some("value"));
+    // Follow the computed address across the optional specialization
+    // marker and register moves. A clobber or a jump breaks the chain.
+    let mut tail = write[after..].iter();
+    let field_ref = tail.find(|op| match op {
+        Instruction::Spec { reg, expected_type } if *reg == pointer && *expected_type == slot.0 => false,
+        Instruction::Mov { dst, src } if *src == pointer => {
+            pointer = *dst;
+            false
+        }
+        _ => true,
+    });
+    assert!(field_ref.is_some_and(|op| {
+        let Instruction::CbgrExtended { sub_op, operands } = op else { return false };
+        if *sub_op != CbgrSubOpcode::RefField as u8 { return false; }
+        let mut cursor = 0;
+        let _dst = decode_reg(operands, &mut cursor).unwrap();
+        let base = decode_reg(operands, &mut cursor).unwrap();
+        let field = decode_varint(operands, &mut cursor).unwrap();
+        base == pointer && field == 1 && cursor == operands.len()
+    }), "missing reference to the bucket's value in {write:?}");
 }
 
 fn assert_runtime_carrier_callers(module: &VbcModule) {
@@ -856,7 +1014,9 @@ fn measure_lengths() -> Int {
         matches!(&item.kind, verum_ast::ItemKind::Impl(decl)
             if matches!(decl.kind, verum_ast::decl::ImplKind::Inherent(_)))
     }));
-    let units = [&protocols, &map, &caller];
+    // Map.new calls the real mounted null pointer producer.
+    let memory = selected_stdlib::source_unit("intrinsics/memory.vr", "null_ptr_mut", 2);
+    let units = [&protocols, &memory, &map, &caller];
     let mut codegen = VbcCodegen::with_config(verum_vbc::codegen::CodegenConfig::new(""));
     codegen.initialize();
     codegen.collect_unit_declarations(&units).expect("declared Map and caller");
@@ -987,6 +1147,10 @@ fn record_field_map_and_key_references_keep_the_original_slot() {
     check("record_field_receiver_and_key", 43);
 }
 #[test]
+fn owned_lookup_is_independent_of_later_slot_mutation() {
+    check("owned_record_lookup", 610731);
+}
+#[test]
 fn replacing_a_variant_replaces_the_stored_value() {
     check("whole_variant_replacement", 61);
 }
@@ -1012,6 +1176,12 @@ fn growth_after_the_borrow_ends_preserves_prior_writes() {
 #[test]
 fn flat_map_runs_nested_value_destructors_once() {
     check("owned_entries_dropped_once", 2);
+}
+
+#[test]
+fn flat_map_copies_an_unrestricted_key_and_preserves_its_source() {
+    // One drop per independently owned value and the original id is readable.
+    check("copied_key_lifetimes", 27);
 }
 
 #[test]
@@ -1145,16 +1315,16 @@ fn remaining() -> Int {
     assert_eq(items.len(), 1);
     let mut direct = values.iter();
     match direct.next() {
-        Maybe.Some((key, JsonValue.JsonInt(n))) => { assert_eq(key, "first"); assert_eq(n, 31); },
+        Maybe.Some((key, JsonValue.JsonInt(n))) => { assert_eq(*key, "first"); assert_eq(*n, 31); },
         _ => panic("expected pair on the direct cursor"),
     }
     assert_eq(direct.len(), 0);
     match keys.next() {
-        Maybe.Some(key) => assert_eq(key, "first"),
+        Maybe.Some(key) => assert_eq(*key, "first"),
         _ => panic("expected first key"),
     }
     match items.next() {
-        Maybe.Some(JsonValue.JsonInt(n)) => assert_eq(n, 31),
+        Maybe.Some(JsonValue.JsonInt(n)) => assert_eq(*n, 31),
         _ => panic("expected JSON integer"),
     }
     assert_eq(keys.len(), 0);
@@ -1195,45 +1365,29 @@ fn wrong_size() -> Int {
     .parse_module()
     .expect("public caller grammar");
     let mut codegen = VbcCodegen::new();
-    let declarations = codegen
-        .compile_module_with_mounts(
+    let mut source = codegen
+        .compile_mounted_program(
             &caller,
             concat!(env!("CARGO_MANIFEST_DIR"), "/tests/cursor_lengths.vr"),
             concat!(env!("CARGO_MANIFEST_DIR"), "/../../core"),
+            |units, target| {
+                checked_stdlib::check_pure_declarations_for_target(units, target);
+                Ok(())
+            },
+            |codegen, declarations, sources| {
+                let map = &sources[&mounted_file(&declarations, "Map")].1;
+                let list = &sources[&mounted_file(&declarations, "ListIter")].1;
+                // core.base.panic snapshots Maybe<Shared<PanicHandler>> on
+                // assertion failure, including when the handler is None.
+                // Retaining a handle requires the real Clone implementation.
+                let memory = &sources[&mounted_file(&declarations, "Shared")].1;
+                drop(declarations);
+                codegen.compile_unit_items(&[map, list, memory], ItemFailurePolicy::Strict)?;
+                Ok(())
+            },
         )
         .expect("real Map and JsonValue declarations and public caller");
-    let map = cursor_methods(
-        PRODUCTION_MAP,
-        mounted_file(&declarations, "Map"),
-        &[
-            (
-                "Map",
-                &[
-                    "len",
-                    "iter",
-                    "keys",
-                    "values",
-                    "clear",
-                    "drop",
-                    "occupied_pair_at",
-                ],
-            ),
-            ("MapIter", &["len", "next", "size_hint"]),
-            ("MapKeys", &["len", "next", "size_hint"]),
-            ("MapValues", &["len", "next", "size_hint"]),
-        ],
-    );
-    let list = cursor_methods(
-        PRODUCTION_LIST,
-        mounted_file(&declarations, "ListIter"),
-        &[("List", &["drop", "clear", "truncate", "free_buffer"])],
-    );
-    codegen
-        .compile_unit_items(&[&map], ItemFailurePolicy::Strict)
-        .expect("production Map cursor bodies");
-    let source = codegen
-        .compile_function_bodies(&list)
-        .expect("production List lifecycle");
+    source.resolve_protocol_dispatch();
     let encoded = verum_vbc::serialize::serialize_module(&source).expect("bytecode writer");
     let wire = verum_vbc::deserialize::deserialize_module(&encoded).expect("bytecode reader");
     for module in [source, wire] {
@@ -1259,17 +1413,20 @@ fn wrong_size() -> Int {
             let entry = image
                 .find_function_by_name(&format!("cursor_lengths.{name}"))
                 .expect(name);
-            Interpreter::new(image.clone()).execute_function(entry)
+            let mut vm = Interpreter::new(image.clone());
+            vm.run_global_ctors().unwrap();
+            vm.execute_function(entry)
         };
         assert_eq!(
             run("remaining").expect("key and value cursor").try_as_i64(),
             Some(19)
         );
         assert_eq!(run("copies").expect("copied cursor").try_as_i64(), Some(29));
+        let negative = run("wrong_size");
         assert!(
-            matches!(run("wrong_size"), Err(verum_vbc::interpreter::InterpreterError::AssertionFailed {
-            ref message, ..
-        }) if message.contains("one occupied key"))
+            matches!(negative, Err(verum_vbc::interpreter::InterpreterError::Panic { ref message })
+                if message == "one occupied key"),
+            "{negative:?}"
         );
         let mut malformed = (*image).clone();
         let maker = malformed
@@ -1280,9 +1437,9 @@ fn wrong_size() -> Int {
         let entry = malformed
             .find_function_by_name("cursor_lengths.remaining")
             .unwrap();
-        let error = Interpreter::new(Arc::new(malformed))
-            .execute_function(entry)
-            .unwrap_err();
+        let mut vm = Interpreter::new(Arc::new(malformed));
+        vm.run_global_ctors().unwrap();
+        let error = vm.execute_function(entry).unwrap_err();
         assert!(
             matches!(error, verum_vbc::interpreter::InterpreterError::InvalidOperand { ref message }
             if message.contains("compatible source cursor layout")),
@@ -1397,6 +1554,110 @@ fn checked_literal_uses_the_same_storage_and_index_as_the_declared_factory() {
         let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
         vm.run_global_ctors().unwrap();
         assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(100));
+    }
+}
+
+#[test]
+fn checked_literal_and_factory_copy_reads_but_borrow_index_projections() {
+    use verum_ast::{ItemKind, StmtKind, decl::FunctionBody};
+    use verum_vbc::{Value, interpreter::InterpreterError, types::TypeRef};
+
+    let source = r#"
+        module mutable_map_values;
+        mount core.collections.map.Map;
+        type Cell is { padding: Int, value: Int };
+
+        fn borrowed_read(values: &Map<Int, Cell>) -> Int {
+            let slot: &Cell = &values[17];
+            slot.value
+        }
+
+        fn compare_reads(values: &mut Map<Int, Cell>, missing: Bool) -> Int {
+            assert(values.get(33) is Maybe.None);
+            if missing { return values[33].value; }
+            let projected: Cell = values[17];
+            let observed = values.get(17);
+            match values.get_mut(&17) {
+                Maybe.Some(cell) => cell.value = 31,
+                Maybe.None => panic("present key lost"),
+            }
+            assert_eq(projected.padding, 61);
+            assert_eq(projected.value, 7);
+            match observed {
+                Maybe.Some(cell) => {
+                    assert_eq(cell.padding, projected.padding);
+                    assert_eq(cell.value, projected.value);
+                },
+                Maybe.None => panic("owned read lost"),
+            }
+            assert_eq(values[1].value, 11);
+            assert_eq(borrowed_read(values), 31);
+            match values.get(17) {
+                Maybe.Some(cell) => cell.padding * 100 + cell.value,
+                Maybe.None => panic("updated key lost"),
+            }
+        }
+
+        fn from_factory(missing: Bool) -> Int {
+            let mut values: Map<Int, Cell> = Map.new();
+            values.insert(1, Cell { padding: 9, value: 11 });
+            values.insert(17, Cell { padding: 61, value: 7 });
+            compare_reads(&mut values, missing)
+        }
+
+        fn from_literal(missing: Bool) -> Int {
+            let mut values: core.collections.map.Map<Int, Cell> = {
+                1: Cell { padding: 9, value: 11 },
+                17: Cell { padding: 61, value: 7 },
+            };
+            compare_reads(&mut values, missing)
+        }
+    "#;
+    let images = map_images_with_sites(&[source], true, |cg, unit| {
+        let ItemKind::Function(function) = &unit.items.last().unwrap().kind else { panic!() };
+        let Some(FunctionBody::Block(body)) = &function.body else { panic!() };
+        let StmtKind::Let { ty: Some(application), value: Some(init), .. } = &body.stmts[0].kind
+            else { panic!() };
+        let mut witness = application.clone();
+        witness.span = init.span;
+        let mut sites = verum_common::Map::new();
+        sites.insert(init.span, witness);
+        cg.set_checked_map_literals(sites);
+    });
+    for image in images {
+        let image = Arc::new(image);
+        let function = |name: &str| image.find_function_by_name(&format!("mutable_map_values.{name}")).unwrap();
+        for name in ["compare_reads", "borrowed_read", "from_factory", "from_literal"] {
+            let body = image.get_function(function(name)).unwrap();
+            let start = body.bytecode_offset as usize;
+            let code = decode_instructions(&image.bytecode[start..start + body.bytecode_length as usize]).unwrap();
+            assert!(!code.iter().any(|op| matches!(op,
+                Instruction::NewMap { .. } | Instruction::MapGet { .. } | Instruction::GetE { .. }
+            )), "{name}: {code:?}");
+            if matches!(name, "compare_reads" | "borrowed_read") {
+                let copied_cell = code.iter().any(|op| matches!(op,
+                    Instruction::CloneTyped { type_ref: TypeRef::Concrete(id), .. }
+                        if image.get_type(*id).and_then(|ty| image.get_string(ty.name))
+                            .is_some_and(|n| n.rsplit('.').next() == Some("Cell"))
+                ));
+                assert_eq!(copied_cell, name == "compare_reads", "{name}: {code:?}");
+            }
+        }
+        for name in ["from_factory", "from_literal"] {
+            for missing in [false, true] {
+                let mut vm = Interpreter::try_new_validated(image.clone()).unwrap();
+                vm.run_global_ctors().unwrap();
+                let result = vm.execute_function_with_args(function(name), &[Value::from_bool(missing)]);
+                if missing {
+                    assert!(matches!(result,
+                        Err(InterpreterError::Panic { ref message } | InterpreterError::LocatedPanic { ref message, .. })
+                            if message.contains("Key not found in Map")
+                    ), "{name}: {result:?}");
+                } else {
+                    assert_eq!(result.unwrap().try_as_i64(), Some(6131), "{name}");
+                }
+            }
+        }
     }
 }
 

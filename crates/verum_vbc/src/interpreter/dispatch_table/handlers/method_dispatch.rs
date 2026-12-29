@@ -1115,6 +1115,22 @@ fn execute_method_call(
             }
         });
 
+    // Map.get returns an owned V. Preserve the declared type across receiver
+    // unwrapping and before a source dispatch can consume the sidecar.
+    let map_read_value = state.module.get_string(StringId(method_id))
+        .filter(|name| name.rsplit('.').next() == Some("get"))
+        .and_then(|_| {
+            match declared_receiver.as_ref().map(crate::receiver_methods::pointee) {
+                Some(crate::types::TypeRef::Instantiated { base, args })
+                    if state.module.declared_runtime_carrier(*base) == Some(WKT::Map)
+                        && args.len() == 2 => Some(args[1].clone()),
+                _ => match call_witness_sidecar.as_deref() {
+                    Some([_, value]) => Some(value.clone()),
+                    _ => None,
+                },
+            }
+        });
+
     let mut take_witness = |module: &crate::module::VbcModule, target: FunctionId| {
         let Some(receiver) = &declared_receiver else {
             return Ok(call_witness_sidecar.take());
@@ -1191,7 +1207,8 @@ fn execute_method_call(
 
     // Flat buckets have no Slot.hash field. The cursor's shared occupancy
     // probe and its exclusive projection must inspect the same key/value pair.
-    if matches!(bare_method_name.as_str(), "is_occupied_at" | "occupied_pair_at_mut")
+    if matches!(bare_method_name.as_str(),
+        "is_occupied_at" | "occupied_pair_at_mut" | "key_at" | "stored_value_at")
         && args.count == 1
         && let Some((_, method)) = state.bound_cache.declared_instance(&state.module, StringId(method_id), args.count)
         && method.parent_type.is_some_and(|id| state.module.declared_runtime_carrier(id) == Some(WKT::Map))
@@ -1209,6 +1226,17 @@ fn execute_method_call(
         let slots = usize::try_from(index).ok().and_then(|i| table.occupied_pair_at(i));
         if bare_method_name == "is_occupied_at" {
             state.set_reg(dst, Value::from_bool(slots.is_some()));
+            return Ok(DispatchResult::Continue);
+        }
+        if matches!(bare_method_name.as_str(), "key_at" | "stored_value_at") {
+            let Some([key, value]) = slots else {
+                return Err(InterpreterError::Panic {
+                    message: "bucket has no live key/value".into(),
+                });
+            };
+            let slot = if bare_method_name == "key_at" { key } else { value };
+            let result = super::flat_map::borrow_slot(state, place.value, slot, Capabilities::READ_ONLY)?;
+            state.set_reg(dst, result);
             return Ok(DispatchResult::Continue);
         }
         let result = match slots {
@@ -1502,7 +1530,7 @@ fn execute_method_call(
     if declared_numeric.is_none()
         && (is_cbgr_ref(&receiver)
             || (is_ref_metadata_method && receiver.is_ptr() && !receiver.is_nil()))
-        && let Some(result) = dispatch_primitive_method(state, &receiver, &method_name, &args, None)?
+        && let Some(result) = dispatch_primitive_method(state, &receiver, &method_name, &args, None, map_read_value.as_ref())?
     {
         tape_float_method(state, &method_name, &receiver, &result, dst, receiver_reg);
         state.set_reg(dst, result);
@@ -2135,7 +2163,7 @@ fn execute_method_call(
         watch: watch.as_ref(),
     });
     if let Some(result) =
-        dispatch_primitive_method(state, &dispatch_receiver, &method_name, &args, scalar)?
+        dispatch_primitive_method(state, &dispatch_receiver, &method_name, &args, scalar, map_read_value.as_ref())?
     {
         tape_float_method(state, &method_name, &dispatch_receiver, &result, dst, receiver_reg);
         state.set_reg(dst, result);
@@ -3362,7 +3390,7 @@ fn execute_method_call(
         // name-only fallback can select another type's implementation.
         if found_func_id.is_none() && method_name == "clone" && args.count == 0 {
             if let Some(result) = dispatch_primitive_method(
-                state, &classify_target, &method_name, &args, None,
+                state, &classify_target, &method_name, &args, None, None,
             )? {
                 state.set_reg(dst, result);
                 return Ok(DispatchResult::Continue);
@@ -5636,6 +5664,7 @@ fn dispatch_primitive_method(
     method: &str,
     args: &RegRange,
     scalar: Option<PlainInteger<'_>>,
+    map_read_value: Option<&crate::types::TypeRef>,
 ) -> InterpreterResult<Option<Value>> {
     // (removed leftover debug eprintln! that flooded stderr on every method
     // dispatch in debug builds — that noise polluted test stdout/stderr and
@@ -5980,7 +6009,7 @@ fn dispatch_primitive_method(
         }
         if inner_val.is_ptr() && !inner_val.is_nil() {
             // The inner value is a pointer - dispatch pointer methods on it
-            return dispatch_primitive_method(state, &inner_val, method, args, None);
+            return dispatch_primitive_method(state, &inner_val, method, args, None, map_read_value);
         }
         // **Task #23 §B — primitive-deref recursion for ref receivers**.
         //
@@ -6007,7 +6036,7 @@ fn dispatch_primitive_method(
             || inner_val.try_as_f64().is_some()
             || inner_val.is_small_string()
         {
-            return dispatch_primitive_method(state, &inner_val, method, args, None);
+            return dispatch_primitive_method(state, &inner_val, method, args, None, map_read_value);
         }
     }
 
@@ -8056,8 +8085,16 @@ fn dispatch_primitive_method(
                             make_some_value(state, value)?
                         }
                         Some([_, slot]) => {
-                            // SAFETY: map_entry_slots checked the owned extent.
-                            make_some_value(state, unsafe { *slot })?
+                            let declared = map_read_value.ok_or_else(|| InterpreterError::InvalidOperand {
+                                message: "Map.get requires its declared value type".into(),
+                            })?;
+                            // SAFETY: map_entry_slots checked the occupied slot. Read it
+                            // before allocation. The table retains ownership of V.
+                            let value = unsafe { *slot };
+                            try_alloc_variant_with_payload(
+                                state, TypeId::MAYBE, verum_common::well_known_types::maybe_success_tag(),
+                                |state| super::copy_typed::copy_declared(state, value, declared),
+                            )?
                         }
                     };
                     return Ok(Some(result));

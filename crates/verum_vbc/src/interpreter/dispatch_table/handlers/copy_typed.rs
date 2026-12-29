@@ -564,7 +564,15 @@ fn inspect<'a>(
                 ));
             }
             CopyNode::Map { owner, key, value } => {
-                let copy = object(state, source, *owner)?;
+                // CopyNode::Map comes only from the declared standard Map.
+                // The VM literal has a distinct physical identity. Validate
+                // its flat header and backing before reusing the copy plan.
+                let copy = if super::flat_map::FlatMap::is_carrier(state, source) {
+                    super::flat_map::FlatMap::checked(state, source).map_err(preparation_error)?;
+                    object(state, source, TypeId::MAP)?
+                } else {
+                    object(state, source, *owner)?
+                };
                 if copy.bytes != 3 * 8 && copy.bytes != 4 * 8 {
                     return Err(invalid("typed Map copy has an invalid owner extent"));
                 }

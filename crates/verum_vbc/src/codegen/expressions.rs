@@ -47726,6 +47726,19 @@ impl VbcCodegen {
 
     // ==================== Tensor/Map/Set Literals ====================
 
+    // A flat map owns both halves of each entry. Finish the key's
+    // handoff before evaluating the value, just as for a tuple component.
+    fn compile_flat_map_operand(&mut self, expr: &Expr) -> CodegenResult<Reg> {
+        let start = self.ctx.instructions.len();
+        let source = self.compile_expr(expr)?.or_internal("map operand has no value")?;
+        let declared = self.copy_source_type(expr, source, start, self.ctx.instructions.len());
+        let received = self.receive_owned_place(expr, source, declared.as_ref(), ResultDemand::Used)?;
+        if received != source {
+            self.ctx.free_temp(source);
+        }
+        Ok(received)
+    }
+
     /// Compiles map literal: { key: value, ... }
     fn compile_map_literal(
         &mut self,
@@ -47738,12 +47751,8 @@ impl VbcCodegen {
             });
 
         for (key, value) in entries.iter() {
-            let key_reg = self
-                .compile_expr(key)?
-                .or_internal("map key has no value")?;
-            let value_reg = self
-                .compile_expr(value)?
-                .or_internal("map value has no value")?;
+            let key_reg = self.compile_flat_map_operand(key)?;
+            let value_reg = self.compile_flat_map_operand(value)?;
 
             self.ctx.emit(Instruction::MapInsert {
                 map: dest,
