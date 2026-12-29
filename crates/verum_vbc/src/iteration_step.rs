@@ -1,6 +1,8 @@
 //! Receiver isolation shared by cursor cleanup and private result slots.
-#[cfg(feature = "heap_census")]
+pub(crate) mod flow;
 pub(crate) mod ownership;
+mod private;
+pub use private::{PrivateScalarStep, private_scalar_step};
 
 use crate::{
     instruction::{Instruction, Reg},

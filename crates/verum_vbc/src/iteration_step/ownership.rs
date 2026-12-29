@@ -22,7 +22,7 @@ pub(crate) struct FreshStep {
     pub after_projection: u32,
 }
 
-fn wire<'a>(module: &'a VbcModule, f: &FunctionDescriptor) -> Maybe<&'a [u8]> {
+pub(super) fn wire<'a>(module: &'a VbcModule, f: &FunctionDescriptor) -> Maybe<&'a [u8]> {
     let start = f.bytecode_offset as usize;
     let len = f.bytecode_length as usize;
     (len <= 16384).then_some(())?;
@@ -31,6 +31,7 @@ fn wire<'a>(module: &'a VbcModule, f: &FunctionDescriptor) -> Maybe<&'a [u8]> {
 
 /// Recompute dispatch using the final wire selector and compare with the
 /// actual frame. Cached IR indices and source names are not wire identities.
+#[cfg(feature = "heap_census")]
 pub(crate) fn inspect(
     module: &VbcModule,
     caller: FunctionId,
@@ -38,6 +39,20 @@ pub(crate) fn inspect(
     producer: FunctionId,
     after_make: u32,
     shape: (TypeId, u32, u32),
+) -> Maybe<FreshStep> {
+    certify(module, caller, resume, producer, Some((after_make, shape)))
+}
+
+type Observation = (u32, (TypeId, u32, u32));
+
+/// Every returning path must issue a new scalar sum. For an observed
+/// allocation, also require the exact allocation instruction on a path.
+pub(super) fn certify(
+    module: &VbcModule,
+    caller: FunctionId,
+    resume: u32,
+    producer: FunctionId,
+    observation: Maybe<Observation>,
 ) -> Maybe<FreshStep> {
     let f = module.get_function(caller)?;
     let step = module.get_function(producer)?;
@@ -188,7 +203,7 @@ pub(crate) fn inspect(
     else {
         return None;
     };
-    if owner != shape.0
+    if observation.is_some_and(|(_, shape)| owner != shape.0)
         || variants.len() != 2
         || !variants
             .iter()
@@ -252,8 +267,8 @@ pub(crate) fn inspect(
         wire(module, step)?,
         step.register_count,
         fields.len(),
-        after_make,
-        shape,
+        owner,
+        observation,
     )?;
     Some(FreshStep {
         none_target: target as u32,
@@ -275,8 +290,8 @@ fn prove_returns(
     body: &[u8],
     width: u16,
     fields: usize,
-    observed: u32,
-    shape: (TypeId, u32, u32),
+    owner: TypeId,
+    observation: Maybe<Observation>,
 ) -> Maybe<()> {
     if !(1..=128).contains(&width) || body.len() > 4096 {
         return None;
@@ -305,7 +320,7 @@ fn prove_returns(
     let mut stack = List::new();
     stack.push((0usize, Path::default()));
     let mut fuel = 1024usize;
-    let mut seen = false;
+    let mut seen = observation.is_none();
     while let Some((mut pc, mut path)) = stack.pop() {
         loop {
             fuel = fuel.checked_sub(1)?;
@@ -354,13 +369,13 @@ fn prove_returns(
                     field_count,
                 } => {
                     if path.shell.is_some()
-                        || TypeId(type_id) != shape.0
+                        || TypeId(type_id) != owner
                         || !((tag == maybe_none_tag() && field_count == 0)
                             || (tag == maybe_success_tag() && field_count == 1))
                     {
                         return None;
                     }
-                    seen |= pc as u32 == observed && (TypeId(type_id), tag, field_count) == shape;
+                    seen |= observation == Some((pc as u32, (owner, tag, field_count)));
                     path.scalars &= !bit(dst)?;
                     path.shell = Some(dst);
                     path.pending = field_count == 1;

@@ -5,6 +5,9 @@ use crate::codegen::ItemFailurePolicy;
 #[path = "../support/selected_stdlib.rs"]
 mod selected_stdlib;
 
+#[path = "private_scalar_step.rs"]
+mod private_scalar_step;
+
 #[cfg(feature = "heap_census")]
 #[path = "step_ownership.rs"]
 mod step_ownership;

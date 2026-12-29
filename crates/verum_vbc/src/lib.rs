@@ -68,7 +68,7 @@ pub mod entropy;
 pub mod error;
 pub mod format;
 pub mod instruction;
-mod iteration_step;
+pub mod iteration_step;
 mod record_call;
 pub mod module;
 mod receiver_methods;

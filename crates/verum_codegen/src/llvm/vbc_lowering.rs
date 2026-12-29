@@ -834,6 +834,8 @@ pub struct VbcToLlvmLowering<'ctx> {
     retained_counters: std::cell::OnceCell<super::retained_counter::EmittedCounters<'ctx>>,
     callable_entries: std::cell::RefCell<super::callable_entries::CallableEntries<'ctx>>,
     native_calls: super::native_call::NativeCallAuthority<'ctx>,
+    #[cfg(test)]
+    iteration_emission: verum_common::Maybe<iteration_step_tests::Emission<'ctx>>,
     array_returns: verum_common::Shared<super::array_storage::ArrayReturns<'ctx>>,
     /// Capture kinds per closure func-id (T0241 facet-2), harvested from each
     /// function's `NewClosure` records as it is lowered and read by the
@@ -1093,6 +1095,8 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             retained_counters: Default::default(),
             callable_entries: Default::default(),
             native_calls: super::native_call::NativeCallAuthority::default(),
+            #[cfg(test)]
+            iteration_emission: None,
             array_returns: verum_common::Shared::new(Default::default()),
             closure_capture_kinds: std::cell::RefCell::new(HashMap::new()),
             stats: LoweringStats::default(),
@@ -4972,6 +4976,11 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 continue;
             }
 
+            #[cfg(test)]
+            if let Some(trace) = &mut self.iteration_emission {
+                trace.record(llvm_fn, vbc_func, instr_idx, instr, ctx.builder().get_insert_block().unwrap());
+            }
+
             // Branches, cleanup and TryBegin bypass the ordinary instruction
             // lowerer. Count once here after dead-block filtering, before any
             // implementation can call another VBC function or transfer control.
@@ -6166,6 +6175,10 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/llvm/native_call_authority.rs"]
 mod native_call_authority_tests;
+
+#[cfg(test)]
+#[path = "../../tests/llvm/iteration_step.rs"]
+mod iteration_step_tests;
 
 fn needs_wire_body(function: &verum_vbc::module::FunctionDescriptor) -> bool {
     function.bytecode_length != 0 && function.instructions.is_none()
