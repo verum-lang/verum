@@ -99,5 +99,16 @@ tables have separate counts and capacity bytes. Neither enters the retained
 heap budgets. Heap growth alone cannot identify an owner or prove a leak.
 Keep the capture and the workload inputs for follow-up analysis.
 
+For a separate diagnostic run, enable the `heap_census` Cargo feature and add
+`--graph-census` to the same checker command. Record one JSON object per entry
+without dispatch sampling or extra stderr output. The diagnostic mode permits
+up to 16 MiB per entry. It checks allocation shapes, bridge accounting, batch
+and frame totals, early exits and cumulative counters before reporting the
+changes since the previous return. The first interval excludes constructors.
+See [graph events](../../../docs/architecture/vbc-execution-costs.md#reading-indexed-graph-events)
+for the units of each counter. Validate any required coverage against known
+workload counts separately. Timing runs retain the 64 KiB line limit and reject
+diagnostic fields.
+
 Run `python3 -B scripts/ci/tests/test_check_vm_retention.py` to exercise the
 checker without running the VM.

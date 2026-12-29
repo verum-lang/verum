@@ -59,6 +59,117 @@ def analyze(rows, stdout=OUTPUT * 12, **kwargs):
                              payload_blake3=PAYLOAD, entry="@script", **kwargs)
 
 
+def traced(i):
+    row = measurement(i)
+    row["entries"] = 2
+    row["registered_shapes"] = dict(header_bytes=24)
+    row["cbgr_user_census"] = {}
+    row["heap_census"] = {}
+    for phase, heap_stats in row["vm_heap"].items():
+        objects, size = heap_stats["object_count"], heap_stats["allocated"]
+        row["registered_shapes"][phase] = [[1, 0, objects - 1], [2, size - 24 * objects, 1]]
+        row["cbgr_user_census"][phase] = dict(
+            complete=True, dropped=0, mismatches=0, double_releases=0, release_attempts=1,
+            null_releases=0, unknown_releases=1, issued_count=3, issued_bytes=48, retired_count=0,
+            retired_bytes=0, live_count=3, live_bytes=48, indexed_count=3, indexed_bytes=48,
+        )
+        # Include one ctor batch. Each batch has a final partial turn.
+        n = 1 if phase == "after_ctors" else i + 2
+        run = dict(caller=1, target=2, header=40, return_pc=44, exit_pc=47, bind_paid=False,
+                   requested_turns=8, projected_turns=3, full_turns=2, charged_steps=71,
+                   scheduled_steps=24, carried_turns=1, forwarded_lanes=1, saved_writes=1)
+        probes = [[dict(caller=1, header=45, target=2, reason="graph_call"), 2 * n],
+                  [dict(caller=1, header=49, target=1, reason="graph_store_block"), n],
+                  [dict(caller=1, header=12, target=1, reason="graph_indexed_load"), 3 * n],
+                  [dict(caller=1, header=40, target=2, reason="batch_physical"), n]]
+        row["heap_census"][phase] = dict(
+            complete=True, live_objects=objects, tracked_objects=objects,
+            live_bytes=size, tracked_bytes=size, dropped=0, mismatches=0,
+            iteration_losses=0, variant_losses=0, iteration_batches=n, elided_method_frames=3 * n,
+            iteration_early_exits=dict.fromkeys(retention.EARLY_EXITS | {"terminal_committed"}, 0),
+            iteration_runs=[[run, n]], iteration_probes=probes,
+        )
+    return row
+
+
+class GraphCensus(unittest.TestCase):
+    def test_counts_are_per_invocation_and_skip_ctor_publications(self):
+        rows = [traced(0), traced(1)]
+        samples = analyze(rows, OUTPUT * 2, entries=2, graph_census=True)["samples"]
+        for sample in samples:
+            graph = sample["graph"]
+            self.assertEqual((graph["batches"], graph["projected_turns"], graph["full_turns"]), (1, 3, 2))
+            self.assertEqual((graph["graph_call"], graph["graph_indexed_load"], graph["graph_store_block"]),
+                             (2, 3, 1))
+            self.assertEqual([site["pc"] for site in graph["sites"]], [12, 45, 49])
+        with self.assertRaises(ValueError):
+            analyze(rows, OUTPUT * 2, entries=2)  # keep release measurements closed
+        with self.assertRaises(ValueError):
+            analyze([measurement(0), measurement(1)], OUTPUT * 2, entries=2, graph_census=True)
+
+    def test_reject_incomplete_contradictory_or_regressing_snapshots(self):
+        for mutate in [
+            lambda c: c.update(iteration_losses=1),
+            lambda c: c.update(complete=False),
+            lambda c: c.update(elided_method_frames=10),
+            lambda c: c.update(tracked_bytes=0),
+            lambda c: c["iteration_early_exits"].update(producer_branch=1),
+            lambda c: c["iteration_early_exits"].update(terminal_committed=1),
+            lambda c: c["iteration_runs"][0][0].update(saved_writes=0),
+            lambda c: c["iteration_runs"][0][0].update(charged_steps=0),
+            lambda c: c["iteration_runs"][0][0].update(requested_turns=65),
+            lambda c: c["iteration_probes"][0][0].update(reason="graph_calI"),
+            lambda c: c["iteration_probes"][-1].__setitem__(1, 2),
+            lambda c: c.update(iteration_probes=None),
+            lambda c: c["iteration_runs"][0][0].update(projected_turns=0),
+            lambda c: c["iteration_runs"][0][0].update(full_turns=1),
+            lambda c: c["iteration_probes"][1][0].update(target=10),
+            lambda c: c["iteration_probes"][0].__setitem__(1, True),
+            lambda c: c["iteration_probes"][0].__setitem__(1, 1),
+            lambda c: c["iteration_probes"].append(c["iteration_probes"][0]),
+        ]:
+            rows = [traced(0), traced(1)]
+            mutate(rows[-1]["heap_census"]["after_entry"])
+            with self.subTest(line=mutate.__code__.co_firstlineno), self.assertRaises(ValueError):
+                analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+
+    def test_terminal_is_a_subset_in_each_interval(self):
+        rows = [traced(0), traced(1)]
+        for index, row in enumerate(rows, 2):
+            c = row["heap_census"]["after_entry"]
+            c["iteration_runs"][0][0].update(full_turns=3, exit_pc=40)
+            # Keep one partial ctor run and add some complete turns.
+            c["iteration_runs"][0][1] -= 1
+            c["iteration_runs"].extend(row["heap_census"]["after_ctors"]["iteration_runs"])
+            c["iteration_early_exits"].update(producer_branch=1, store_guard=index - 2)
+        analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+        c["iteration_runs"][0][0]["charged_steps"] = 73
+        with self.assertRaisesRegex(ValueError, "backedge cost"):
+            analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+        c["iteration_runs"][0][0]["charged_steps"] = 71
+        c["iteration_early_exits"]["terminal_committed"] = 1
+        c["elided_method_frames"] += 1
+        with self.assertRaisesRegex(ValueError, "terminal interval"):
+            analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+
+    def test_ctor_counts_do_not_hide_foreign_local_sites(self):
+        rows = [traced(0), traced(1)]
+        for row in rows:
+            row["heap_census"]["after_ctors"]["iteration_probes"][1][0]["target"] = 9
+        with self.assertRaisesRegex(ValueError, "foreign local"):
+            analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+
+    def test_check_shapes_and_cbgr_against_the_same_invocation(self):
+        rows = [traced(0), traced(1)]
+        rows[-1]["registered_shapes"]["after_entry"][0][2] -= 1
+        with self.assertRaisesRegex(ValueError, "shape totals"):
+            analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+        rows[-1] = traced(1)
+        rows[-1]["cbgr_user_census"]["after_entry"]["dropped"] = 1
+        with self.assertRaisesRegex(ValueError, "dropped"):
+            analyze(rows, OUTPUT * 2, entries=2, graph_census=True)
+
+
 class Retention(unittest.TestCase):
     def setUp(self):
         self.rows = [measurement(i) for i in range(12)]

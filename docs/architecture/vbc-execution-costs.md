@@ -290,6 +290,25 @@ target. Each row counts a visit to one gate. A visit can reach several gates.
   work every turn. Keep destructor order, exception outcomes, cancellation,
   exact instruction limits and output checks in the differential tests.
 
+### Reading indexed graph events
+
+Pass `--graph-census` to [the retention checker](../../scripts/ci/mixed_workloads/README.md)
+on a separate `heap_census` recording. Each entry includes site counts and
+interval totals. The event PC has a different meaning for each operation.
+
+| Event | Location in the caller | What one event establishes |
+| --- | --- | --- |
+| `graph_store_block` | First instruction in the block | All staged writes were committed in order. One block may contain several stores. |
+| `graph_call` | Direct Call opcode | A selected callee completed in the graph and published its result. |
+| `graph_indexed_load` | Len at the loop header | The guarded GetE published its result. Subsequent text operations may still leave the graph. |
+
+A block can belong to a private batch. A call can follow a store on the same
+turn. Count complete turns from `full_turns` and keep these events separate.
+The caller and target are identical for local operations. A zero call count
+cannot distinguish an ordinary frame from a scalar return through the handler.
+To establish whole-loop coverage, independently recover the number of entries
+and iterations, including zero-trip and early exits, from the workload.
+
 On ARM64, inspect the emitted call site when changing handler results. A small
 Rust enum can still be returned indirectly. Check the instructions immediately
 before and after the indirect call and verify where the caller loads the tag.

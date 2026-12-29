@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 U32 = (1 << 32) - 1
@@ -132,8 +133,164 @@ def check_row(row, invocation, entries, payload, entry, limit):
         fields(key, row[key], {"after_ctors", "after_entry"})
 
 
+# A batch, its branch and the blocks that ran within it can all be observed.
+# Keep their counts separate. In particular, a store event counts a committed
+# block, not its number of SetE instructions or a complete iteration.
+EARLY_EXITS = {"due_overflow", "producer_branch", "projection_miss",
+               "scalar_guard", "store_guard", "store_poll"}
+GRAPH_EVENTS = {"graph_store_block", "graph_call", "graph_indexed_load"}
+CENSUS_LIMIT = 16 << 20
+
+
+def ledger(rows, name, keys):
+    require(type(rows) is list and len(rows) <= 4096, f"invalid {name}")
+    counts = {}
+    for pair in rows:
+        require(type(pair) is list and len(pair) == 2, f"malformed {name} row")
+        site, count = pair
+        fields(name, site, keys)
+        unsigned(name, count, 1)
+        for field, value in site.items():
+            if field == "reason":
+                require(type(value) is str and 0 < len(value) <= 96, "invalid probe reason")
+            elif field == "bind_paid":
+                require(type(value) is bool, "invalid bind_paid")
+            else:
+                unsigned(field, value, maximum=U64 if field == "charged_steps" else U32)
+        key = tuple(site[k] for k in sorted(keys))
+        require(key not in counts, f"duplicate {name} row")
+        counts[key] = count
+    return counts
+
+
+def check_bridge(bridge):
+    require(type(bridge) is dict and bridge.get("complete") is True, "incomplete CBGR census")
+    for field in ("dropped", "mismatches", "double_releases"):
+        unsigned(field, bridge.get(field), 0, 0)
+    for unit in ("count", "bytes"):
+        issued, retired, live, indexed = (f"{p}_{unit}" for p in ("issued", "retired", "live", "indexed"))
+        for k in (issued, retired, live, indexed):
+            unsigned(k, bridge.get(k))
+        require(bridge[issued] - bridge[retired] == bridge[live] == bridge[indexed],
+                f"inconsistent CBGR {unit}")
+    for field in ("release_attempts", "null_releases", "unknown_releases"):
+        unsigned(field, bridge.get(field))
+    require(bridge["release_attempts"] == bridge["retired_count"] +
+            bridge["null_releases"] + bridge["unknown_releases"], "inconsistent CBGR releases")
+
+
+def census(snapshot, heap, bridge, shapes):
+    require(type(shapes) is list and len(shapes) <= 16384, "invalid allocation shapes")
+    count = size = 0
+    seen = set()
+    for shape in shapes:
+        require(type(shape) is list and len(shape) == 3, "invalid allocation shape")
+        ty, payload, objects = shape
+        unsigned("type", ty, maximum=U32)
+        unsigned("payload", payload, maximum=U32)
+        unsigned("multiplicity", objects, 1)
+        require((ty, payload) not in seen, "duplicate allocation shape")
+        seen.add((ty, payload))
+        count += objects
+        size += objects * (HEADER + payload)
+    require((count, size) == (heap["object_count"], heap["allocated"]), "shape totals mismatch")
+    require(type(snapshot) is dict and snapshot.get("complete") is True, "incomplete heap census")
+    check_bridge(bridge)
+    for field in ("dropped", "mismatches", "iteration_losses", "variant_losses"):
+        unsigned(field, snapshot.get(field), 0, 0)
+    for unit, key in (("bytes", "allocated"), ("objects", "object_count")):
+        for prefix in ("tracked_", "live_"):
+            unsigned(prefix + unit, snapshot.get(prefix + unit), heap[key], heap[key])
+
+    probes = ledger(snapshot.get("iteration_probes"), "probe", {"caller", "target", "header", "reason"})
+    runs = ledger(snapshot.get("iteration_runs"), "run", {
+        "caller", "target", "header", "return_pc", "bind_paid", "requested_turns",
+        "projected_turns", "full_turns", "exit_pc", "scheduled_steps", "charged_steps",
+        "carried_turns", "forwarded_lanes", "saved_writes",
+    })
+    admitted = Counter()
+    full = projected = stopped = charged = 0
+    for run, n in snapshot["iteration_runs"]:
+        turns = run["projected_turns"]
+        reason = "batch_warm" if run["bind_paid"] else "batch_physical"
+        admitted[run["caller"], run["header"], reason, run["target"]] += n
+        require(run["return_pc"] > run["header"] and run["scheduled_steps"] and run["charged_steps"],
+                "invalid batch edge or cost")
+        require(run["full_turns"] < turns or run["exit_pc"] == run["header"], "missing backedge")
+        charged += n * run["charged_steps"]
+        # measure_project_image runs with a live deadline and no cancellation flag.
+        require(0 < turns <= run["requested_turns"] <= 64
+                and 0 <= turns - run["full_turns"] <= 1
+                and run["carried_turns"] < turns, "invalid batch turns")
+        carried = run["carried_turns"]
+        require(run["saved_writes"] >= carried and
+                (carried or not (run["saved_writes"] or run["forwarded_lanes"])), "invalid carry")
+        if run["full_turns"] == turns:
+            require(run["charged_steps"] + int(run["bind_paid"]) <= turns * run["scheduled_steps"],
+                    "backedge cost exceeds schedule")
+            if turns < run["requested_turns"]:
+                stopped += n
+        full += n * run["full_turns"]
+        projected += n * turns
+    early = snapshot.get("iteration_early_exits")
+    fields("early exits", early, EARLY_EXITS | {"terminal_committed"})
+    for key in EARLY_EXITS:
+        unsigned(key, early[key])
+    require(sum(early[k] for k in EARLY_EXITS) == stopped, "early exits disagree with batches")
+    terminals = early["terminal_committed"]
+    unsigned("terminal_committed", terminals, 0, early["producer_branch"])
+    batches = sum(runs.values())
+    frames = projected + terminals
+    unsigned("iteration_batches", snapshot.get("iteration_batches"), batches, batches)
+    unsigned("elided_method_frames", snapshot.get("elided_method_frames"), frames, frames)
+    totals = dict(batches=batches, full_turns=full, projected_turns=projected,
+                  elided_method_frames=frames, batch_charged_steps=charged, **early)
+    return probes, runs, totals, admitted
+
+
+def graph_interval(before, after, steps):
+    for old, new in zip(before[:2], after[:2]):
+        require(all(new.get(k, 0) >= n for k, n in old.items()), "census counter went backwards")
+    delta = {k: v - before[2][k] for k, v in after[2].items()}
+    require(all(0 <= v <= steps for v in delta.values()), "inconsistent graph interval")
+    require(delta["terminal_committed"] <= delta["producer_branch"], "invalid terminal interval")
+    for k, total in after[3].items():
+        attempts = after[0].get(k, 0) - before[0].get(k, 0)
+        require(total - before[3].get(k, 0) <= attempts, "batch missing a matching probe")
+    events = dict.fromkeys(sorted(GRAPH_EVENTS), 0)
+    sites = []
+    for key, n in sorted(after[0].items()):
+        caller, pc, reason, target = key
+        if reason.startswith("graph_"):
+            require(reason in events, "unknown graph event")
+            count = n - before[0].get(key, 0)
+            if count:
+                require(reason == "graph_call" or target == caller, "foreign local graph target")
+                events[reason] += count
+                sites.append(dict(caller=caller, pc=pc, target=target, event=reason, count=count))
+    require(sum(events.values()) <= steps, "too many graph publications")
+    return dict(**delta, **events, sites=sites)
+
+
+def graph_snapshots(row):
+    # Consume only the explicitly requested diagnostic fields. The regular
+    # timing path keeps its original closed schema and smaller line bound.
+    require(type(row) is dict, "missing graph report")
+    extras = []
+    for k in ("heap_census", "cbgr_user_census", "registered_shapes"):
+        extra = row.pop(k, None)
+        expected = {"after_ctors", "after_entry"}
+        if k == "registered_shapes":
+            expected.add("header_bytes")
+            require(type(extra) is dict, "missing shapes")
+            unsigned("header_bytes", extra.get("header_bytes"), HEADER, HEADER)
+        fields(k, extra, expected)
+        extras.append(extra)
+    return extras
+
+
 def analyze(stderr, stdout, expected, *, payload_blake3, entry, entries=12,
-            max_growth_bytes=None, max_growth_objects=None):
+            max_growth_bytes=None, max_growth_objects=None, graph_census=False):
     """Read two binary streams. expected is the trusted stdout bytes of ONE invocation."""
     require(re.fullmatch(r"[0-9a-f]{64}", payload_blake3), "expected lowercase BLAKE3 hex")
     require(entry == "@script" or (entry.endswith(".main") and all(entry.split("."))),
@@ -145,11 +302,14 @@ def analyze(stderr, stdout, expected, *, payload_blake3, entry, entries=12,
             unsigned(f"max_growth_{key}", value)
     limit = MAX_STEPS
     samples = []
+    line_limit = CENSUS_LIMIT if graph_census else 65536
     for i in range(1, entries + 1):
         try:
-            line = stderr.readline(65537)
-            require(len(line) <= 65536 and line.endswith(b"\n"), "missing or oversized JSON line")
+            line = stderr.readline(line_limit + 1)
+            require(len(line) <= line_limit and line.endswith(b"\n"), "missing or oversized JSON line")
             row = json.loads(line.decode("utf-8"), object_pairs_hook=unique)
+            if graph_census:
+                snapshots, bridges, shapes = graph_snapshots(row)
             check_row(row, i, entries, payload_blake3, entry, limit)
             limit += row["entry_instructions"]
             heap, tables = row["vm_heap"], row["thread_value_tables"]
@@ -166,6 +326,17 @@ def analyze(stderr, stdout, expected, *, payload_blake3, entry, entries=12,
             current, current_tables = heap["after_entry"], tables["after_entry"]
             check_heap(current, previous)
             check_tables(current_tables, previous_tables)
+            if graph_census:
+                ctor = census(snapshots["after_ctors"], heap["after_ctors"],
+                              bridges["after_ctors"], shapes["after_ctors"])
+                if i == 1:
+                    graph_interval(({}, {}, dict.fromkeys(ctor[2], 0), {}), ctor, row["ctor_instructions"])
+                    ctor_graph = last_graph = ctor
+                require(ctor == ctor_graph, "constructor graph counters changed")
+                graph = census(snapshots["after_entry"], current,
+                               bridges["after_entry"], shapes["after_entry"])
+                interval = graph_interval(last_graph, graph, row["entry_instructions"])
+                last_graph = graph
             require(stdout.read(len(expected)) == expected, "stdout mismatch")
         except (ValueError, RecursionError) as exc:
             raise ValueError(f"invocation {i}: {exc}") from exc
@@ -179,6 +350,8 @@ def analyze(stderr, stdout, expected, *, payload_blake3, entry, entries=12,
             "table_entries": sum(t["entries"] for t in current_tables.values()),
             "table_capacity_bytes": sum(t["capacity_bytes"] for t in current_tables.values()),
         })
+        if graph_census:
+            samples[-1]["graph"] = interval
         previous, previous_tables = current, current_tables
 
     require(not stderr.read(1), "extra stderr after final invocation")
@@ -206,6 +379,8 @@ def main(argv=None):
     parser.add_argument("--entries", type=int, default=12)
     parser.add_argument("--max-growth-bytes", type=int)
     parser.add_argument("--max-growth-objects", type=int)
+    parser.add_argument("--graph-census", action="store_true",
+                        help="validate heap_census snapshots and report per-entry graph counters")
     args = vars(parser.parse_args(argv))
     try:
         with args.pop("stderr").open("rb") as stderr, args.pop("stdout").open("rb") as stdout:
