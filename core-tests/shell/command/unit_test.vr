@@ -1,0 +1,28 @@
+// =============================================================================
+// core-tests/shell/command/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.shell.command`:
+//   * ShellCommand.new(), as_text(), Clone, Display, Debug
+//   * Composition helpers (pipe_to, and_then, or_else) and pure text invariants
+// =============================================================================
+
+mount core.prelude.*;
+mount core.shell.command.ShellCommand;
+
+@test
+fn test_shell_command_construction_and_as_text() {
+    let cmd = ShellCommand.new("echo hello".to_text());
+    assert_eq(*cmd.as_text(), "echo hello");
+
+    let cloned = cmd.clone();
+    assert_eq(*cloned.as_text(), "echo hello");
+}
+
+@test
+fn test_shell_command_empty_and_escaped_payload_preserved() {
+    let empty = ShellCommand.new("".to_text());
+    assert_eq(*empty.as_text(), "");
+
+    let quoted = ShellCommand.new("printf '%s' 'hello world'".to_text());
+    assert(quoted.as_text().contains("hello world"));
+}

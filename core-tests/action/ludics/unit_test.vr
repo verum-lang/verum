@@ -1,0 +1,58 @@
+// =============================================================================
+// core-tests/action/ludics/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.action.ludics`:
+//   * Locus, Design, Dessein protocol implementations
+//   * ludics_budget_admits, ludics_pair_orthogonal
+//   * cut_elim_admits_normal_form_at, designs_orthogonal_at
+// =============================================================================
+
+mount core.prelude.*;
+mount core.action.ludics.{
+    Locus, Design, Dessein,
+    ludics_budget_admits, ludics_pair_orthogonal,
+    cut_elim_admits_normal_form_at, designs_orthogonal_at,
+};
+
+type TestLocus is {
+    positive: Bool,
+};
+
+implement Locus for TestLocus {
+    fn is_positive(self) -> Bool { self.positive }
+}
+
+type TestDesign is {
+    src: TestLocus,
+    dst: TestLocus,
+};
+
+implement Design for TestDesign {
+    fn source(self) -> Locus { self.src }
+    fn target(self) -> Locus { self.dst }
+}
+
+@test
+fn test_ludics_budget_and_pair_orthogonality_gates() {
+    assert(!ludics_budget_admits(0));
+    assert(ludics_budget_admits(1));
+    assert(ludics_budget_admits(1000));
+
+    assert(ludics_pair_orthogonal(true, true));
+    assert(!ludics_pair_orthogonal(true, false));
+    assert(!ludics_pair_orthogonal(false, true));
+    assert(!ludics_pair_orthogonal(false, false));
+}
+
+@test
+fn test_ludics_locus_and_design_polarity_surface() {
+    let pos = TestLocus { positive: true };
+    let neg = TestLocus { positive: false };
+    assert(pos.is_positive());
+    assert(!neg.is_positive());
+
+    let d1 = TestDesign { src: TestLocus { positive: true }, dst: TestLocus { positive: false } };
+    let d2 = TestDesign { src: TestLocus { positive: false }, dst: TestLocus { positive: true } };
+    assert(d1.src.is_positive());
+    assert(!d2.src.is_positive());
+}

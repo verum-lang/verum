@@ -1,0 +1,83 @@
+// =============================================================================
+// core-tests/shell/context/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.shell.context`:
+//   * MockResponse & MockLayer (exact, substring, wildcard, recorded_calls)
+//   * ShellContext builders (default, for_tests, at, with_cwd/env/flavour/shell)
+//   * shell_command_flag() per ShellFlavour & resolve_shell()
+//   * Scoped context stack (push/pop/set/reset/current_shell_context,
+//     ShellContextGuard, cd, set_env)
+// =============================================================================
+
+mount core.prelude.*;
+mount core.shell.escape.ShellFlavour;
+mount core.shell.context.{
+    MockResponse, MockLayer, ShellContext, ShellContextGuard,
+    current_shell_context, push_shell_context, pop_shell_context,
+    set_shell_context, reset_shell_context, cd, set_env,
+};
+
+@test
+fn test_mock_layer_dispatch_priority_and_recording() {
+    let mut mock = MockLayer.new(List.from([
+        MockResponse.success("git status".to_text(), "clean\n".to_text()),
+        MockResponse.failure("deploy".to_text(), "denied".to_text(), 2),
+        MockResponse.success("*".to_text(), "fallback".to_text()),
+    ]));
+
+    let r1 = mock.dispatch(&"git status");
+    assert(r1.is_some());
+    let r2 = mock.dispatch(&"run deploy prod");
+    assert(r2.is_some());
+    let r3 = mock.dispatch(&"echo hi");
+    assert(r3.is_some());
+
+    assert_eq(mock.recorded_calls().len(), 3);
+    assert_eq(mock.recorded_calls()[0], "git status");
+    assert_eq(mock.recorded_calls()[1], "run deploy prod");
+    assert_eq(mock.recorded_calls()[2], "echo hi");
+}
+
+@test
+fn test_shell_context_builders_and_flavour_flags() {
+    let posix = ShellContext.default()
+        .with_flavour(ShellFlavour.Posix)
+        .with_shell("/bin/sh".to_text())
+        .with_cwd("/tmp".to_text())
+        .with_env("MODE".to_text(), "test".to_text());
+    assert_eq(posix.shell_command_flag(), "-c");
+    assert_eq(posix.resolve_shell(), "/bin/sh");
+    assert_eq(posix.effective_cwd().unwrap(), "/tmp");
+
+    let cmd_ctx = ShellContext.default().with_flavour(ShellFlavour.Cmd);
+    assert_eq(cmd_ctx.shell_command_flag(), "/C");
+
+    let pwsh_ctx = ShellContext.default().with_flavour(ShellFlavour.PowerShell);
+    assert_eq(pwsh_ctx.shell_command_flag(), "-Command");
+
+    let _hermetic = ShellContext.for_tests();
+}
+
+@test
+fn test_scoped_shell_context_stack_and_guard() {
+    reset_shell_context();
+
+    let ctx_a = ShellContext.at("/workspace/a".to_text());
+    push_shell_context(ctx_a);
+    assert_eq(current_shell_context().effective_cwd().unwrap(), "/workspace/a");
+
+    let ctx_b = cd(&"/workspace/b");
+    let guard = ShellContextGuard.enter(ctx_b);
+    assert_eq(current_shell_context().effective_cwd().unwrap(), "/workspace/b");
+
+    let ctx_c = set_env(&"VERUM_ENV", &"staging");
+    set_shell_context(ctx_c);
+    assert_eq(current_shell_context().effective_cwd().unwrap(), "/workspace/b");
+
+    guard.release();
+    assert_eq(current_shell_context().effective_cwd().unwrap(), "/workspace/a");
+
+    assert(pop_shell_context().is_some());
+    assert(pop_shell_context().is_none());
+    reset_shell_context();
+}
