@@ -6,6 +6,159 @@
 mod source_image;
 
 #[test]
+fn a_mutable_text_slot_crosses_a_constructor_with_an_owned_sibling() {
+    use verum_vbc::interpreter::Interpreter;
+    let image = source_image::module(r#"
+        type Style is { width: Int, marker: Text };
+        type Writer is { output: &mut Text, style: Style };
+        fn with_style(output: &mut Text, style: Style) -> Writer {
+            Writer { output: output, style: style }
+        }
+        fn extent(output: &mut Text) -> Int { output.len() }
+        fn padded(target: &mut Writer, count: Int) -> Int {
+            let mut n = 0;
+            let mut total = 0;
+            while n < count {
+                total = total + extent(target.output);
+                n = n + 1;
+            }
+            total
+        }
+        fn emit(target: &mut Writer, sample: &Text) -> Int {
+            let width = target.style.width;
+            if sample.len() < width {
+                return padded(target, width - sample.len());
+            }
+            extent(target.output)
+        }
+        fn main() -> Int {
+            let mut buf: Text = "ab";
+            let input: Text = "cd";
+            let style = Style { width: 5, marker: "*" };
+            let mut target = with_style(&mut buf, style);
+            if emit(&mut target, &input) != 6 { return 11; }
+            73
+        }
+    "#);
+    let entry = image.find_function_by_name("main").unwrap();
+    let mut vm = Interpreter::try_new_validated(image.clone().into()).unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    source_image::run_module(image, |_| {});
+}
+
+#[test]
+fn emit_and_a_projected_display_argument_share_a_mutable_text_consumer() {
+    use verum_vbc::{
+        Instruction as I, bytecode::decode_instructions, instruction::CbgrSubOpcode,
+        interpreter::Interpreter,
+    };
+
+    // Both callers reach the same body. Losing the slot proof in display
+    // also miscompiles the earlier, direct call in emit.
+    let image = source_image::module(r#"
+        type Label is { body: Text };
+        type Style is { width: Int, marker: Text };
+        type Writer is { output: &mut Text, style: Style };
+        fn with_style(output: &mut Text, style: Style) -> Writer {
+            Writer { output, style }
+        }
+        fn defaults() -> Style { Style { width: 1, marker: "." } }
+        fn plain(output: &mut Text) -> Writer {
+            Writer { output, style: defaults() }
+        }
+        fn extent(slot: &mut Text) -> Int { slot.len() }
+        fn measure(target: &mut Writer, source: &Text) -> Int {
+            extent(target.output) + source.len() + target.style.width
+        }
+        fn emit(source: &Text, style: Style) -> Int {
+            let mut buf: Text = "[";
+            let mut target = with_style(&mut buf, style);
+            measure(&mut target, source)
+        }
+        fn display(label: &Label, target: &mut Writer) -> Int {
+            measure(target, &label.body)
+        }
+        fn render(label: &Label) -> Int {
+            let mut buf: Text = "ab";
+            let mut target = plain(&mut buf);
+            display(label, &mut target)
+        }
+        fn main() -> Int {
+            if emit(&"", Style { width: 5, marker: "*" }) != 6 { return 11; }
+            let label = Label { body: "via-display" };
+            if render(&label) != 14 { return 12; }
+            73
+        }
+    "#);
+    let display = image
+        .get_function(image.find_function_by_name("display").unwrap())
+        .unwrap();
+    let start = display.bytecode_offset as usize;
+    let body = decode_instructions(&image.bytecode[start..start + display.bytecode_length as usize])
+        .unwrap();
+    assert!(body.windows(2).any(|pair| matches!(pair, [
+        I::CbgrExtended { sub_op: field, .. }, I::CbgrExtended { sub_op: grant, .. }
+    ] if *field == CbgrSubOpcode::RefField.to_byte() && *grant == CbgrSubOpcode::CapAttenuate.to_byte())),
+        "{body:?}"
+    );
+    let entry = image.find_function_by_name("main").unwrap();
+    let mut vm = Interpreter::try_new_validated(image.clone().into()).unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    source_image::run_module(image, |_| {});
+}
+
+#[test]
+fn an_owned_sibling_cannot_authorize_an_unknown_text_address() {
+    use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
+    use verum_llvm::{context::Context, values::AnyValue};
+
+    // Only inspect these modules. An escaping local dies with the constructor.
+    // An additional caller with an open input may pass a descriptor directly.
+    for (constructor, extra, proved) in [
+        ("Writer { output, style }", "", true),
+        (
+            "Writer { output, style }",
+            "fn outside(source: &mut Text, style: Style) -> Writer { with_style(source, style) }",
+            false,
+        ),
+        (
+            r#"let mut retired = "short"; Writer { output: &mut retired, style: style }"#,
+            "",
+            false,
+        ),
+    ] {
+        let wire = source_image::module(&format!(
+            r#"
+            type Style is {{ width: Int, marker: Text }};
+            type Writer is {{ output: &mut Text, style: Style }};
+            fn with_style(output: &mut Text, style: Style) -> Writer {{ {constructor} }}
+            fn exchange(slot: &mut Text, next: Text) {{ *slot = next; }}
+            fn update(target: &mut Writer, next: Text) {{ exchange(target.output, next); }}
+            fn probe() -> Int {{
+                let mut local = "start";
+                let style = Style {{ width: 3, marker: "*" }};
+                let mut target = with_style(&mut local, style);
+                update(&mut target, "end");
+                local.len()
+            }}
+            {extra}
+        "#
+        ));
+        let context = Context::create();
+        let mut lowering = VbcToLlvmLowering::new(
+            &context,
+            LoweringConfig::debug("borrowed_output").with_debug_info(false),
+        );
+        lowering.lower_module(&wire).unwrap();
+        let native = lowering.module();
+        native.verify().unwrap();
+        let ir = native.get_function("exchange").unwrap().print_to_string().to_string();
+        assert!(ir.contains("call void @verum_text_exchange("), "{ir}");
+        assert_eq!(ir.contains("reference_value_load"), proved, "{ir}");
+    }
+}
+
+#[test]
 fn dereferencing_the_selected_text_field_loads_its_value_once() {
     source_image::run(r#"
         type Entry is { label: Text };

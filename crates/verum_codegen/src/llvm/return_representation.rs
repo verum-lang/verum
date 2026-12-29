@@ -2896,12 +2896,28 @@ mod borrowed_fields {
         analysis: &'a Analysis<'a, 'ctx>,
         incoming: Map<u32, List<Edge>>,
         budget: std::cell::Cell<usize>,
+        structural_records: Map<TypeId, bool>,
         stores: Set<(u32, usize)>,
         text: bool,
         inactive: &'a Set<usize>,
     }
 
     impl Proof<'_, '_> {
+        fn structural_record(&mut self, ty: &TypeRef) -> bool {
+            let TypeRef::Concrete(owner) = ty else { return false };
+            if let Some(&known) = self.structural_records.get(owner) {
+                return known;
+            }
+            // Both the copy graph and the destruction plan are bounded.
+            // Charge the upper bound once for each concrete sibling type.
+            if self.charge(2 * verum_vbc::types::MAX_TYPE_REF_NODES).is_none() {
+                return false;
+            }
+            let structural = borrowed_text::structural_record(self.analysis.module, ty);
+            self.structural_records.insert(*owner, structural);
+            structural
+        }
+
         fn charge(&self, cost: usize) -> Option<()> {
             let left = self.budget.get().checked_sub(cost);
             self.budget.set(left.unwrap_or(0));
@@ -2993,6 +3009,8 @@ mod borrowed_fields {
                 return None;
             }
             self.charge(4 * body.len() + 1)?;
+            let protected_constructor = self.text && !path.is_empty()
+                && borrowed_text::protected_return(body) == Some((stop, word));
             let mut targets = Set::new();
             for (pc, op) in body.iter().enumerate() {
                 match op {
@@ -3062,7 +3080,9 @@ mod borrowed_fields {
                         if *dst == word && self.marker(id, pc, ReferenceSiteKind::SlotOutput(dst.0)) =>
                     {
                         if path.is_empty() {
-                            if self.text && !borrowed_text::word_cell(self.analysis.sites.get(&id)?, pc, *dst) {
+                            if self.text && (copied.contains(src)
+                                || !borrowed_text::word_cell(self.analysis.sites.get(&id)?, pc, *dst))
+                            {
                                 return None;
                             }
                             return Some(Origin::Cell);
@@ -3129,6 +3149,9 @@ mod borrowed_fields {
                             return None;
                         }
                         self.charge(callee.len())?;
+                        if self.text && let Some((end, value)) = borrowed_text::protected_return(callee) {
+                            return Some(Origin::Result(*target, end, value, path));
+                        }
                         let (I::Ret { value }, prefix) = callee.split_last()? else {
                             return None;
                         };
@@ -3147,6 +3170,26 @@ mod borrowed_fields {
                         if *dst != word => {}
                     I::Mov { dst, src } if *dst != word && *src != word => {
                         if self.text { copied.insert(*src); }
+                    }
+                    // Argument preparation may also borrow a different input
+                    // or copy an owned sibling. If the backwards walk reaches
+                    // that source later, it is no longer a private owner.
+                    I::Ref { dst, src } if self.text && !path.is_empty() && *dst != word && *src != word => {
+                        copied.insert(*src);
+                    }
+                    I::CloneTyped { dst, src, type_ref }
+                        if self.text && *dst != word && *src != word && self.structural_record(type_ref) =>
+                    {
+                        copied.insert(*src);
+                    }
+                    I::DropTyped { src, type_ref }
+                        if protected_constructor && !path.is_empty() && *src != word
+                            && fd.semantic_parameter_types()
+                                .and_then(|params| params.get(usize::from(src.0)))
+                                .and_then(Option::as_ref) == Some(type_ref)
+                            && self.structural_record(type_ref) =>
+                    {
+                        copied.insert(*src);
                     }
                     I::LoadK { dst, .. } if self.text && *dst != word => {}
                     // A nullary initializer for a sibling field cannot
@@ -3243,7 +3286,8 @@ mod borrowed_fields {
         }
         let inactive = inactive();
         let mut proof =
-            Proof { analysis, incoming: Map::new(), stores: Set::new(), text: false, inactive, budget: std::cell::Cell::new(1_000_000) };
+            Proof { analysis, incoming: Map::new(), structural_records: Map::new(), stores: Set::new(),
+                text: false, inactive, budget: std::cell::Cell::new(1_000_000) };
         for (&caller, calls) in analysis.calls {
             for (index, &(target, _)) in calls.iter().enumerate() {
                 proof.incoming.entry(target).or_default().push((caller, index));

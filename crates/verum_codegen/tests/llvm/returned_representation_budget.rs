@@ -1652,6 +1652,65 @@ fn stored_text_reference_requires_an_unchanged_owner_at_each_observation() {
 }
 
 #[test]
+fn stored_text_reference_requires_a_disjoint_uninterrupted_shared_projection() {
+    use verum_vbc::{encoding, instruction::CbgrSubOpcode, value::Capabilities};
+    let owner = Reg(0);
+    let base = Reg(129);
+    let field = Reg(300);
+    let read = I::GetF { dst: Reg(2), obj: owner, field_idx: 0 };
+    let project = |dst, src| {
+        let mut operands = List::<u8>::new().into();
+        encoding::encode_reg(dst, &mut operands);
+        encoding::encode_reg(src, &mut operands);
+        encoding::encode_varint(0, &mut operands);
+        I::CbgrExtended { sub_op: CbgrSubOpcode::RefField.to_byte(), operands }
+    };
+    let grant = |dst, src, mask: u16| {
+        let mut operands = List::<u8>::new().into();
+        encoding::encode_reg(dst, &mut operands);
+        encoding::encode_reg(src, &mut operands);
+        operands.extend_from_slice(&mask.to_le_bytes());
+        I::CbgrExtended { sub_op: CbgrSubOpcode::CapAttenuate.to_byte(), operands }
+    };
+    let shared = Capabilities::READ_ONLY.0;
+    let select = project(field, base);
+    let attenuate = grant(field, field, shared);
+    let stable = |body: &[I]| borrowed_text::stable_at(body, body.len() - 1, owner, 0);
+    assert!(stable(&[select.clone(), attenuate.clone(), read.clone()]));
+    for (first, second) in [
+        (project(field, owner), attenuate.clone()),
+        (project(owner, base), grant(owner, owner, shared)),
+        (project(field, field), attenuate.clone()),
+        (select.clone(), grant(field, owner, shared)),
+        (select.clone(), grant(owner, field, shared)),
+        (select.clone(), grant(base, base, shared)),
+        (select.clone(), grant(field, field, Capabilities::MUT_EXCLUSIVE.0)),
+        (select.clone(), grant(field, field, 0)),
+        (I::Nop, attenuate.clone()),
+        (select.clone(), I::Nop),
+    ] {
+        assert!(!stable(&[first, second, read.clone()]));
+    }
+    for index in [0, 1] {
+        let mut body = [select.clone(), attenuate.clone(), read.clone()];
+        let I::CbgrExtended { operands, .. } = &mut body[index] else { unreachable!() };
+        operands.push(0);
+        assert!(!stable(&body));
+    }
+    // A join before the pair is allowed. A path entering at the grant or
+    // overwriting the writer before the projection invalidates the proof.
+    let mut branch = [
+        I::JmpIf { cond: Reg(1), offset: 2 }, I::Nop, select, attenuate, read,
+    ];
+    assert!(stable(&branch));
+    branch[1] = I::Mov { dst: owner, src: base };
+    assert!(!stable(&branch));
+    branch[1] = I::Nop;
+    branch[0] = I::JmpIf { cond: Reg(1), offset: 3 };
+    assert!(!stable(&branch));
+}
+
+#[test]
 fn a_cursor_update_must_not_rebind_or_publish_the_borrowed_owner() {
     let retains = |op| borrowed_fields::stable_input(&[op], Reg(0), 0);
     assert!(retains(I::SetF { obj: Reg(0), field_idx: 1, value: Reg(1) }));
