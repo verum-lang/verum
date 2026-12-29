@@ -892,6 +892,9 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--candidate is required for mode verum-paired")
         runtimes = [("verum-base", "verum", args.verum), ("verum-cand", "verum", args.candidate)]
 
+    if args.work_dir is not None:
+        args.work_dir.mkdir(parents=True, exist_ok=True)
+
     with tempfile.TemporaryDirectory(dir=args.work_dir) as prep_tmp:
         if args.inputs is not None:
             inputs_dir = args.inputs.resolve(strict=True)
