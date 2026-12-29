@@ -15302,6 +15302,7 @@ fn lower_call_method<'ctx>(
     // the result back to the same register. This emits no IR.
     if ctx.array_storage.has_byte_lists || ctx.array_storage.has_projection_slots
         || !ctx.array_storage.copy_reads.is_empty()
+        || ctx.array_storage.copy_slots.contains(&(ctx.current_vbc_instr_idx(), receiver))
     {
         observe_call_input(ctx, receiver);
     }

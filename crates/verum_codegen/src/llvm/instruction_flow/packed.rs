@@ -153,7 +153,9 @@ fn merge_state(previous: &mut FlowState, incoming: &FlowState) -> bool {
 struct PackedTrace {
     pub inputs: ContainerInputs,
     bounds: Map<usize, (Reg, u64)>,
-    pub slots: Set<(usize, Reg)>,
+    /// Keep the use site until its conditional fact wins operand selection.
+    /// Several selected uses may depend on the same original receiver.
+    slot_at: Map<usize, (usize, Reg)>,
     pub projections: Map<usize, (Reg, usize)>,
     pub closed_borrows: Set<usize>,
     pub returned: Maybe<(usize, Maybe<ArrayResultFact>, Maybe<(usize, Reg)>)>,
@@ -177,7 +179,7 @@ impl InstructionFlow {
         field_inputs: &ContainerInputs,
     ) -> Result<(ContainerInputs, Set<(usize, Reg)>)> {
         let trace = self.trace_packed(body, TraceKind::Local, Some(field_inputs), None)?;
-        Ok((trace.inputs, trace.slots))
+        Ok((trace.inputs, trace.slot_at.values().copied().collect()))
     }
 
     /// A fixed array of non-scalar values is backed by a List. Its owner
@@ -187,6 +189,7 @@ impl InstructionFlow {
     pub(in crate::llvm) fn local_list_inputs(
         &self, body: &[I], module: Maybe<&verum_vbc::VbcModule>,
         inputs: &mut ContainerInputs, bounds: &mut Map<usize, (Reg, u64)>,
+        required_slots: &mut Set<(usize, Reg)>,
     ) -> Result<()> {
         if !body.iter().any(|op| matches!(op, I::GetE { .. } | I::SetE { .. }))
             || !body.iter().any(|op| matches!(op, I::NewList { .. }))
@@ -195,7 +198,19 @@ impl InstructionFlow {
         }
         let trace = self.trace_packed(body, TraceKind::LocalLists(module), None, None)?;
         for (pc, read) in trace.inputs {
-            if inputs.contains_key(&pc) || bounds.contains_key(&pc) { continue; }
+            if bounds.contains_key(&pc) { continue; }
+            if let Some(existing) = inputs.get(&pc) {
+                // Only refine an unknown layout for the same copy operand.
+                // Never supersede a physical fact or a different register.
+                if !matches!(body[pc], I::CloneTyped { .. }) || *existing != (read.0, None) {
+                    continue;
+                }
+            }
+            // Attach evidence to the chosen operand only. A stronger
+            // pre-existing fact must keep its own independent obligations.
+            if let Some(&slot) = trace.slot_at.get(&pc) {
+                required_slots.insert(slot);
+            }
             if let Some(&guard) = trace.bounds.get(&pc) {
                 bounds.insert(pc, guard);
             }
@@ -425,13 +440,17 @@ impl InstructionFlow {
             TraceKind::LocalLists(Some(module)) => fixed_lists::repetitions(body, module, &allocations)?,
             _ => Map::new(),
         };
+        let repeat_origins = repetitions.values().fold(0u64, |bits, repeat| bits | repeat.origin);
         self.propagate(
             body,
             Some(FlowState::default()),
             &None,
             |block, state| {
                 for pc in block {
-                    if list_reads { trace.bounds.remove(&pc); }
+                    if list_reads {
+                        trace.bounds.remove(&pc);
+                        obligations.remove(&pc);
+                    }
                     // A new predecessor can invalidate a tentative use.
                     if include_calls {
                         trace.projections.remove(&pc);
@@ -458,11 +477,29 @@ impl InstructionFlow {
                         if let Some(repeat) = repetitions.get(&pc) {
                             flow_state.complete_repeat(repeat);
                         }
-                        if let Some((arr, index, length)) = flow_state.fixed_list_access(&body[pc]) {
-                            inputs.insert(pc, (arr, Some(ArrayResultFact::List)));
-                            trace.bounds.insert(pc, (index, length));
-                        } else if let Some(arr) = flow_state.local_list_read(&body[pc]) {
-                            inputs.insert(pc, (arr, Some(ArrayResultFact::List)));
+                        let access = flow_state.fixed_list_access(&body[pc]);
+                        let copy = flow_state.fixed_list_copy(&body[pc], &repetitions);
+                        if let Some(arr) = access.map(|a| a.0).or(copy)
+                            .or_else(|| flow_state.local_list_read(&body[pc]))
+                        {
+                            let bit = flow_state.slots[&arr].exact;
+                            let prior = shapes[bit.trailing_zeros() as usize].1;
+                            // The old receiver is a conditional fact. An
+                            // escaped or replaced LLVM alloca must reject
+                            // the image even when every VBC edge agrees.
+                            let eligible = match prior {
+                                Some(_) => bit & flow_state.repeated != 0,
+                                None => copy.is_none(),
+                            };
+                            if eligible {
+                                if let Some(slot) = prior {
+                                    obligations.insert(pc, slot);
+                                }
+                                if let Some((_, index, length)) = access {
+                                    trace.bounds.insert(pc, (index, length));
+                                }
+                                inputs.insert(pc, (arr, Some(ArrayResultFact::List)));
+                            }
                         }
                         flow_state.update_index(&body[pc], op.assignment);
                     }
@@ -656,8 +693,9 @@ impl InstructionFlow {
                         slots.insert(dst, value);
                         let reused = receivers.contains_key(&dst);
                         let fresh = matches!(op.assignment, Assignment::Allocate(_))
-                            && matches!(body[pc], I::MemExtended { sub_op, .. }
+                            && (matches!(body[pc], I::MemExtended { sub_op, .. }
                                 if sub_op == MemSubOpcode::NewByteArray.to_byte())
+                                || value.exact & repeat_origins != 0)
                             && receivers.get(&dst).is_some_and(|site| *site < pc);
                         // A moved return value may reuse an earlier method
                         // receiver only with a final private-slot obligation.
@@ -692,7 +730,7 @@ impl InstructionFlow {
                 }
             }
         }
-        trace.slots = obligations.values().copied().collect();
+        trace.slot_at = obligations;
         Ok(trace)
     }
 }

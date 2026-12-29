@@ -751,7 +751,7 @@ impl ArrayStorage {
             // Keep the barrier until discharge_proved_generic_accesses
             // checks every reachable operand. A checked local access does
             // not authorize even one access through an incoming reference.
-            flow.local_list_inputs(body, module, inputs, &mut self.table_bounds)?;
+            flow.local_list_inputs(body, module, inputs, &mut self.table_bounds, &mut self.copy_slots)?;
         }
         Ok(())
     }

@@ -745,6 +745,126 @@ fn repeated_list_access_requires_the_complete_loop_and_live_origin() {
         }
     };
     inspect(&body, true);
+    // A former method receiver may be the destination of the next
+    // NewList. Neither register reuse nor a declaration authorizes a
+    // read. Each surviving use requires a sealed private LLVM alloca.
+    let prior = I::CallM {
+        dst: Reg(11), receiver: Reg(2), method_id: 7, args: RegRange::new(Reg(0), 0),
+    };
+    // A fact supplied by a different proof must not inherit this
+    // receiver's obligation. Any one chosen access still requires it.
+    {
+        let mut ops = verum_common::List::from_iter([I::Nop, prior.clone()]);
+        ops.extend(body[..20].iter().cloned());
+        ops.push(I::CloneTyped {
+            dst: Reg(12), src: Reg(6),
+            type_ref: TypeRef::Array { element: Box::new(TypeRef::Concrete(TypeId::FLOAT)), length: 5 },
+        });
+        ops.push(I::RetV);
+        let flow = InstructionFlow::build(&module, ops.as_slice()).unwrap();
+        let known = (Reg(6), Some(ArrayResultFact::List));
+        for selected in [0u8, 1, 2, 4, 7, 8] {
+            let mut inputs = ContainerInputs::new();
+            let mut bounds = verum_common::Map::new();
+            let mut required = verum_common::Set::new();
+            required.insert((17, Reg(3))); // independent Call argument
+            if selected & 1 == 0 { inputs.insert(18, known); }
+            if selected & 2 == 0 { bounds.insert(19, (Reg(7), 5)); }
+            let original_copy = match selected {
+                8 => (Reg(8), None), // incompatible operand
+                4 | 7 => (Reg(6), None), // refinable operand
+                _ => known,
+            };
+            inputs.insert(22, original_copy);
+            flow.local_list_inputs(ops.as_slice(), Some(&module), &mut inputs, &mut bounds, &mut required)
+                .unwrap();
+            let used = selected & 7 != 0;
+            assert!(required.contains(&(17, Reg(3))));
+            assert_eq!(required.contains(&(1, Reg(2))), used, "selection {selected}");
+            assert_eq!(required.len(), 1 + usize::from(used));
+            assert_eq!(bounds.contains_key(&18), selected & 1 != 0);
+            assert_eq!(inputs.contains_key(&19), selected & 2 != 0);
+            assert_eq!(inputs[&22], if selected == 8 { original_copy } else { known });
+        }
+    }
+    let copy = |length, id| I::CloneTyped {
+        dst: Reg(12), src: Reg(6),
+        type_ref: TypeRef::Array { element: Box::new(TypeRef::Concrete(id)), length },
+    };
+    let check_slot = |ops: &[I], receiver: Reg, live: bool, copied: bool| {
+        let mut wire = Default::default();
+        bytecode::encode_instructions_with_fixup(ops, &mut wire);
+        let decoded = bytecode::decode_relocatable(&wire).unwrap();
+        for code in [ops, decoded.as_slice()] {
+            let flow = InstructionFlow::build(&module, code).unwrap();
+            let mut storage = ArrayStorage::for_body_in(Some(&module), code, &params);
+            let (mut inputs, _) = flow.packed_projections(code, &Default::default()).unwrap();
+            storage.classify_inputs(&flow, code, &params, &mut inputs, Some(&module), |_, _| None)
+                .unwrap();
+            assert_eq!(storage.copy_slots.contains(&(1, receiver)), live, "{code:?}");
+            assert_eq!(storage.copy_slots.len(), usize::from(live));
+            for pc in [18, 19] {
+                assert_eq!(storage.table_bounds.get(&pc).copied(), live.then_some((Reg(7), 5)));
+                assert_eq!(inputs.get(&pc).copied(), live.then_some((Reg(6), Some(ArrayResultFact::List))));
+            }
+            assert_eq!(inputs.get(&22) == Some(&(Reg(6), Some(ArrayResultFact::List))), copied);
+            storage.discharge_proved_generic_accesses(&flow, code, &params, &inputs);
+            assert!(storage.check_parameters(&params).is_err());
+        }
+    };
+    let step = body[7].clone();
+    let valid = copy(5, TypeId::FLOAT);
+    let mut reused = verum_common::List::from_iter([I::Nop, prior.clone()]);
+    reused.extend(body[..20].iter().cloned());
+    reused.push(valid.clone());
+    reused.push(I::RetV);
+    let reuse = |before: I, step: I, after: I, copy: I, live: bool, copied: bool| {
+        let mut ops = reused.clone();
+        ops[0] = before;
+        ops[9] = step;
+        ops[15] = after;
+        ops[22] = copy;
+        check_slot(ops.as_slice(), Reg(2), live, copied);
+    };
+    reuse(I::Nop, step.clone(), I::Nop, valid.clone(), true, true);
+    reuse(I::Nop, step.clone(), I::Nop, copy(4, TypeId::FLOAT), true, false);
+    reuse(I::Nop, step.clone(), I::Nop, copy(5, TypeId::INT), true, false);
+    reuse(I::Nop, I::Nop, I::Nop, valid.clone(), false, false);
+    let leak = I::RefLocal { src: Reg(2), dst: Reg(11) };
+    reuse(leak.clone(), step.clone(), I::Nop, valid.clone(), false, false);
+    reuse(I::Nop, step, leak, valid, false, false);
+    // Rebinding the old slot is harmless once r6 holds the exact handle.
+    // Rebinding r6, or taking an address from either live alias, is not.
+    for (pc, mutation, live) in [
+        (15, I::LoadUnit { dst: Reg(2) }, true),
+        (15, I::Mov { dst: Reg(6), src: Reg(0) }, false),
+        (15, I::RefMut { dst: Reg(11), src: Reg(6) }, false),
+        (0, I::RefLocal { dst: Reg(11), src: Reg(6) }, false),
+        (1, I::CallM {
+            dst: Reg(11), receiver: Reg(2), method_id: 7, args: RegRange::new(Reg(1), 2),
+        }, false),
+        // An alternate path bypasses allocation and initialization.
+        (0, I::JmpIf { cond: Reg(10), offset: 15 }, false),
+        // Late edges must retract the tentative proofs of earlier accesses.
+        (20, I::LoadUnit { dst: Reg(6) }, false),
+        (20, I::RefLocal { dst: Reg(11), src: Reg(2) }, false),
+        (20, I::DropRef { src: Reg(6) }, false),
+    ] {
+        let mut changed = reused.clone();
+        changed[pc] = mutation;
+        check_slot(changed.as_slice(), Reg(2), live, live);
+    }
+    // Variable-width wire operands cannot alias registers sharing the low byte.
+    let high = Reg(258);
+    let mut wide = reused.clone();
+    wide[0] = I::RefLocal { src: Reg(2), dst: Reg(11) };
+    wide[1] = I::CallM { dst: Reg(11), receiver: high, method_id: 7, args: RegRange::new(Reg(0), 0) };
+    wide[3] = I::NewList { dst: high, capacity_hint: 17 };
+    wide[10] = I::ListPush { list: high, val: Reg(5) };
+    wide[14] = I::Mov { dst: Reg(6), src: high };
+    check_slot(wide.as_slice(), high, true, true);
+    wide[0] = I::RefLocal { src: high, dst: Reg(11) };
+    check_slot(wide.as_slice(), high, false, false);
     for (pc, mutation) in [
         (2, I::LoadK { dst: Reg(3), const_id: 1 }),
         (4, I::LoadI { dst: Reg(3), value: 1 }),

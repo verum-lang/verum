@@ -344,6 +344,108 @@ fn native_repeated_list_guards_the_initialized_extent_on_write_and_read() {
 
 #[test]
 #[cfg(target_os = "macos")]
+fn repeated_float_storage_can_reuse_a_private_method_receiver() {
+    use verum_llvm::values::AnyValue;
+    use verum_vbc::{Reg, bytecode, instruction::RegRange, interpreter::Interpreter};
+
+    // Make the receiver's register share the later NewList destination
+    // explicitly. Register allocation in the source compiler may change.
+    // The selected method supplies the write index, so skipping the call
+    // would use the invalid index -1 even in the positive case.
+    const PROBE: &str = r#"
+        type Cursor is { at: Int };
+        implement Cursor { fn position(&self) -> Int { self.at } }
+        fn inspect(cursor: &Cursor, write_at: Int, read_at: Int) -> Int {
+            let mut samples = [0.0; 5];
+            samples[write_at] = 3.5;
+            let sample = samples[read_at];
+            let codes: [Byte; 2] = [7, 73];
+            assert_eq(sample, 3.5);
+            codes[1] as Int
+        }
+    "#;
+    for (write_at, read_at) in [(4, 4), (5, 4), (4, -1)] {
+        let mut wire = source_image::module(&format!(
+            "{PROBE} fn main() -> Int {{ let it = Cursor {{ at: {write_at} }}; inspect(&it, -1, {read_at}) }}"
+        ));
+        let cursor = wire.types.iter().find(|ty| wire.get_type_name(ty.id).as_deref() == Some("Cursor"))
+            .expect("declared cursor").id;
+        let selector = wire.find_function_by_name("Cursor.position").unwrap();
+        let method_id = wire.get_function(selector).unwrap().name.0;
+        let id = wire.find_function_by_name("inspect").unwrap();
+        let f = wire.get_function(id).unwrap();
+        let start = f.bytecode_offset as usize;
+        let mut ops = bytecode::decode_relocatable(&wire.bytecode[start..start + f.bytecode_length as usize])
+            .unwrap();
+        let receiver = ops.iter().find_map(|op| match op {
+            I::NewList { dst, .. } => Some(*dst),
+            _ => None,
+        }).expect("fresh List");
+        assert!(receiver.0 >= 3);
+        ops.splice(0..0, [
+            I::Mov { dst: receiver, src: Reg(0) },
+            I::BindMethodReceiver { type_ref: TypeRef::Concrete(cursor) },
+            I::CallM { dst: Reg(1), receiver, method_id, args: RegRange::new(Reg(0), 0) },
+        ]);
+        if (write_at, read_at) == (4, 4) {
+            // Expose only after the final indexed use. No later VBC read
+            // exists to invalidate. The final IR must still disprove the
+            // earlier receiver's private-cell obligation.
+            let mut exposed = wire.clone();
+            let mut late = ops.clone();
+            let (exit, result) = late.iter().enumerate().find_map(|(pc, op)| match op {
+                I::Ret { value } => Some((pc, *value)),
+                _ => None,
+            }).expect("inspect returns a value");
+            assert!(late[..exit].iter().any(|op| matches!(op, I::SetE { .. })));
+            let dst = if result == Reg(1) { Reg(2) } else { Reg(1) };
+            late.insert(exit, I::RefLocal { dst, src: receiver });
+            let start = exposed.bytecode.len() as u32;
+            let size = bytecode::encode_instructions_with_fixup(&late, &mut exposed.bytecode);
+            let f = exposed.get_function_mut(id).unwrap();
+            f.bytecode_offset = start;
+            f.bytecode_length = size as u32;
+            f.instructions = Some(late);
+            let bytes = verum_vbc::serialize::serialize_module(&exposed).unwrap();
+            let exposed = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+            let error = lower(&source_image::specialize(exposed)).unwrap_err();
+            assert!(matches!(&error, LlvmLoweringError::UnprovenArrayStorage(why)
+                if why.contains("call input slot address exposed")
+                    && why.contains(&format!("slot r{} ", receiver.0))), "{error:?}");
+        }
+        let offset = wire.bytecode.len() as u32;
+        let length = bytecode::encode_instructions_with_fixup(&ops, &mut wire.bytecode);
+        let f = wire.get_function_mut(id).unwrap();
+        f.bytecode_offset = offset;
+        f.bytecode_length = length as u32;
+        f.instructions = Some(ops);
+        let bytes = verum_vbc::serialize::serialize_module(&wire).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        let entry = wire.find_function_by_name("main").unwrap();
+        let mut vm = Interpreter::try_new_validated(wire.clone().into()).unwrap();
+        let interpreted = vm.execute_function(entry);
+        let out = source_image::execute_module(wire, |native| {
+            let ir = native.get_function("inspect").unwrap().print_to_string().to_string();
+            assert_eq!(ir.lines().filter(|line| line.contains("array_storage_in_bounds")
+                && line.contains("icmp ult i64") && line.trim_end().ends_with(", 5")).count(), 2, "{ir}");
+        });
+        if (write_at, read_at) == (4, 4) {
+            assert_eq!(interpreted.unwrap().try_as_i64(), Some(73));
+            assert_eq!(out.status.code(), Some(73), "{out:?}");
+        } else {
+            let bad_index = if write_at == 4 { read_at } else { write_at };
+            assert!(matches!(&interpreted,
+                Err(verum_vbc::interpreter::InterpreterError::IndexOutOfBounds { index, length: 5 })
+                    if *index == bad_index), "{interpreted:?}");
+            assert!(!out.status.success());
+            assert!(verum_common::Text::from_utf8_lossy(&out.stderr).contains("Array index out of bounds"),
+                "{out:?}");
+        }
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
 fn native_list_indexing_stops_at_length_even_with_spare_capacity() {
     use verum_vbc::interpreter::{Interpreter, InterpreterError};
 

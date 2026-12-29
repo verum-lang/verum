@@ -12,7 +12,8 @@ use verum_vbc::{
 };
 
 pub(super) struct Repeat {
-    origin: u64,
+    pub(super) origin: u64,
+    element: TypeId,
     length: usize,
     list: Reg,
 }
@@ -79,7 +80,7 @@ fn witness(
     {
         return None;
     }
-    Some(Repeat { origin, length: usize::try_from(count).ok()?, list: *list })
+    Some(Repeat { origin, element: scalar, length: usize::try_from(count).ok()?, list: *list })
 }
 
 pub(super) fn repetitions(
@@ -110,6 +111,23 @@ pub(super) fn repetitions(
 }
 
 impl FlowState {
+    /// A structural copy also observes the whole live storage. An earlier
+    /// projection pass without a selected producer may have no layout for
+    /// this copy. Match the exact literal, extent and still-live incarnation.
+    pub(super) fn fixed_list_copy(&self, op: &I, repeats: &Map<usize, Repeat>) -> Maybe<Reg> {
+        let I::CloneTyped { dst, src, type_ref: TypeRef::Array { element, length } } = op
+        else { return None };
+        let bit = self.slots.get(src)?.exact;
+        if bit & self.repeated == 0 || self.slots.get(dst).is_some_and(|o| o.possible != 0) {
+            return None;
+        }
+        let producer = repeats.values().find(|repeat| repeat.origin == bit)?;
+        (*length == producer.length as u64
+            && self.initialized.get(&bit) == Some(&producer.length)
+            && **element == TypeRef::Concrete(producer.element))
+            .then_some(*src)
+    }
+
     pub(super) fn complete_repeat(&mut self, repeat: &Repeat) {
         if self.slots.get(&repeat.list).is_some_and(|o| o.exact == repeat.origin) {
             self.initialized.insert(repeat.origin, repeat.length);
