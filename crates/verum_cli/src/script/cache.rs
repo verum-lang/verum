@@ -475,7 +475,7 @@ fn decode_cache_blob(raw: List<u8>, decoded_len: u64) -> Option<List<u8>> {
     if raw.len() as u64 == decoded_len {
         return Some(raw);
     }
-    // The codec allocates according to its own prefix. Check it first.
+    // Bind the block prefix to the cache metadata and enforce the cache size limit.
     let declared = u32::from_le_bytes(raw.as_slice().get(..4)?.try_into().ok()?);
     if u64::from(declared) != decoded_len || decoded_len > MAX_CACHE_BLOB {
         return None;

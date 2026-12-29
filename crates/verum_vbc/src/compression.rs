@@ -107,6 +107,19 @@ pub fn compress(
     Ok(None)
 }
 
+#[cfg(feature = "compression")]
+mod lz4 {
+    // Keep the decoder's hot loop separate from codec selection, allocation
+    // and diagnostics. The caller owns the exact output bound.
+    #[inline(never)]
+    pub(super) fn decode(
+        block: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, lz4_flex::block::DecompressError> {
+        lz4_flex::block::decompress_into(block, output)
+    }
+}
+
 /// Decompress data using the specified algorithm.
 ///
 /// # Arguments
@@ -138,17 +151,24 @@ pub fn decompress(
             Ok(result)
         }
         CompressionAlgorithm::Lz4 => {
-            let result = lz4_flex::decompress_size_prepended(data)
+            // A block prefix must never increase the section's allocation.
+            let (declared, block) = lz4_flex::block::uncompressed_size(data)
                 .map_err(|e| VbcError::Decompression(format!("lz4 decompress: {}", e)))?;
-
-            if result.len() != uncompressed_size as usize {
+            if declared != uncompressed_size as usize {
                 return Err(VbcError::Decompression(format!(
-                    "lz4 size mismatch: expected {}, got {}",
-                    uncompressed_size,
-                    result.len()
+                    "lz4 size mismatch: expected {uncompressed_size}, got {declared} (block prefix)"
                 )));
             }
-            Ok(result)
+
+            let mut result = verum_common::List::from_elem(0_u8, declared);
+            let actual = lz4::decode(block, &mut result)
+                .map_err(|e| VbcError::Decompression(format!("lz4 decompress: {}", e)))?;
+            if actual != declared {
+                return Err(VbcError::Decompression(format!(
+                    "lz4 size mismatch: expected {declared}, got {actual}"
+                )));
+            }
+            Ok(result.into())
         }
     }
 }

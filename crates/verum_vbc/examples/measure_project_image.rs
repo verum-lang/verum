@@ -272,7 +272,7 @@ impl Payload {
         if blake3::hash(bytes.as_slice()) != self.digest {
             return Err("image BLAKE3 digest mismatch".into());
         }
-        // LZ4 allocates from its own prefix before checking the decoded size.
+        // Verify the pinned length before timing the bounded LZ4 decoder.
         if !bytes.starts_with(&self.decoded.to_le_bytes()) {
             return Err("LZ4 prefix does not match decoded_len".into());
         }
