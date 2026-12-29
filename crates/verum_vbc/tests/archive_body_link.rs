@@ -329,3 +329,140 @@ fn execute_archive_linked_function_without_copying_bytecode_into_project_module(
         Err(InterpreterError::InvalidBytecode { .. })
     ));
 }
+
+#[test]
+fn compact_module_reports_exact_byte_ownership_across_0_2_and_many_imports_and_rejects_init_cycles() {
+    use std::sync::Arc;
+    use verum_common::List;
+    use verum_vbc::{
+        RegRange,
+        archive::validate_initialization_acyclic,
+        instruction::BinaryIntOp,
+        interpreter::Interpreter,
+    };
+
+    // Build a multi-member immutable stdlib archive with 16 distinct leaf functions.
+    let mut stdlib_mod = VbcModule::new("core.arith".to_string());
+    let mut stdlib_bodies: Vec<(Vec<u8>, u16, u16)> = Vec::new();
+    for k in 0..16i8 {
+        let name = stdlib_mod.intern_string(&format!("core.arith.add_{k}"));
+        let start = stdlib_mod.bytecode.len();
+        encode_instruction(&Instruction::LoadSmallI { dst: Reg(1), value: k + 1 }, &mut stdlib_mod.bytecode);
+        encode_instruction(
+            &Instruction::BinaryI {
+                op: BinaryIntOp::Add,
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            &mut stdlib_mod.bytecode,
+        );
+        encode_instruction(&Instruction::Ret { value: Reg(2) }, &mut stdlib_mod.bytecode);
+        let end = stdlib_mod.bytecode.len();
+        stdlib_bodies.push((stdlib_mod.bytecode[start..end].to_vec(), 3, 1));
+        stdlib_mod.add_function(FunctionDescriptor {
+            id: FunctionId(k as u32),
+            name,
+            params: vec![ParamDescriptor::default()].into(),
+            register_count: 3,
+            bytecode_offset: start as u32,
+            bytecode_length: (end - start) as u32,
+            ..Default::default()
+        });
+    }
+    let mut builder = ArchiveBuilder::stdlib();
+    builder.add_module("core.arith", &stdlib_mod, &[]).unwrap();
+    let archive_obj = builder.finish();
+    let mut archive_bytes = Vec::new();
+    write_archive(&archive_obj, &mut archive_bytes).unwrap();
+    let archive = read_archive(std::io::Cursor::new(&archive_bytes)).unwrap();
+
+    // Test 3 project scales: 0 imports, 2 imports, 16 imports.
+    for imported_count in [0usize, 2, 16] {
+        let mut proj = VbcModule::new(format!("proj_{imported_count}"));
+        // fn main() -> Int: returns 100 (or calls last imported fn(100))
+        let main_name = proj.intern_string("main");
+        let m_start = proj.bytecode.len();
+        encode_instruction(&Instruction::LoadSmallI { dst: Reg(0), value: 100 }, &mut proj.bytecode);
+        if imported_count > 0 {
+            encode_instruction(
+                &Instruction::Call {
+                    dst: Reg(1),
+                    func_id: imported_count as u32,
+                    args: RegRange::new(Reg(0), 1),
+                },
+                &mut proj.bytecode,
+            );
+            encode_instruction(&Instruction::Ret { value: Reg(1) }, &mut proj.bytecode);
+        } else {
+            encode_instruction(&Instruction::Ret { value: Reg(0) }, &mut proj.bytecode);
+        }
+        let m_len = proj.bytecode.len() - m_start;
+        proj.add_function(FunctionDescriptor {
+            id: FunctionId(0),
+            name: main_name,
+            params: Default::default(),
+            register_count: 2,
+            bytecode_offset: m_start as u32,
+            bytecode_length: m_len as u32,
+            ..Default::default()
+        });
+
+        let mut expected_linked_bytes = 0usize;
+        for i in 0..imported_count {
+            let (body, regs, _) = &stdlib_bodies[i];
+            let name = proj.intern_string(&format!("core.arith.add_{i}"));
+            let off = proj.bytecode.len() as u32;
+            proj.bytecode.extend_from_slice(body);
+            expected_linked_bytes += body.len();
+            proj.add_function(FunctionDescriptor {
+                id: FunctionId((i + 1) as u32),
+                name,
+                params: vec![ParamDescriptor::default()].into(),
+                register_count: *regs,
+                bytecode_offset: off,
+                bytecode_length: body.len() as u32,
+                ..Default::default()
+            });
+        }
+
+        let before_total = proj.bytecode.len();
+        let (table, report) =
+            ArchiveBodyLinkTable::compact_module(&mut proj, &archive_bytes, &archive).unwrap();
+
+        assert_eq!(report.before_bytes, before_total);
+        assert_eq!(report.linked_functions, imported_count);
+        assert_eq!(report.local_functions, 1);
+        assert_eq!(report.linked_bytes, expected_linked_bytes);
+        assert_eq!(report.local_bytes, m_len);
+        assert_eq!(report.after_bytes, m_len);
+        assert_eq!(proj.bytecode.len(), m_len);
+
+        // Wire round-trip (offline cache reload) + live execution parity
+        let wire = table.to_bytes();
+        let reloaded = ArchiveBodyLinkTable::from_bytes(&wire).unwrap();
+        let resolved = Arc::new(reloaded.verify_and_resolve(&archive_bytes, &archive).unwrap());
+        let mut vm = Interpreter::new(Arc::new(proj));
+        vm.state.attach_linked_bodies(resolved);
+        let expected_ret = if imported_count == 0 { 100 } else { 100 + imported_count as i64 };
+        assert_eq!(vm.execute_function(FunctionId(0)).unwrap().try_as_i64(), Some(expected_ret));
+    }
+
+    // Initialization cycle detection: acyclic DAG passes; 3-node cycle fails closed!
+    let acyclic = vec![
+        (FunctionId(1), List::from(vec![FunctionId(2)])),
+        (FunctionId(2), List::from(vec![FunctionId(3)])),
+        (FunctionId(3), List::new()),
+    ];
+    assert!(validate_initialization_acyclic(&acyclic).is_ok());
+
+    let cyclic = vec![
+        (FunctionId(1), List::from(vec![FunctionId(2)])),
+        (FunctionId(2), List::from(vec![FunctionId(3)])),
+        (FunctionId(3), List::from(vec![FunctionId(1)])),
+    ];
+    assert!(matches!(
+        validate_initialization_acyclic(&cyclic),
+        Err(BodyLinkError::InitializationCycle(FunctionId(1)))
+    ));
+}

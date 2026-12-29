@@ -72,6 +72,8 @@ pub enum BodyLinkError {
         member_name: Text,
         reason: Text,
     },
+    /// Initialization dependency graph contains a cycle.
+    InitializationCycle(FunctionId),
 }
 
 impl std::fmt::Display for BodyLinkError {
@@ -122,6 +124,11 @@ impl std::fmt::Display for BodyLinkError {
                 member_name,
                 reason,
             } => write!(f, "failed to load archive member `{member_name}`: {reason}"),
+            Self::InitializationCycle(fid) => write!(
+                f,
+                "initialization cycle detected involving FunctionId({})",
+                fid.0
+            ),
         }
     }
 }
@@ -628,4 +635,186 @@ impl ArchiveBodyLinkTable {
             entries,
         })
     }
+
+    /// Compact a compiled project [`crate::VbcModule`] against an immutable
+    /// `.vbca` archive: every function whose final bytecode slice and ABI
+    /// (`register_count`, `param_count`) match an archive member body by
+    /// 256-bit BLAKE3 identity is stripped from `module.bytecode` (replaced by
+    /// a zero-byte stub) and recorded in the returned [`ArchiveBodyLinkTable`].
+    ///
+    /// Local and relocated functions remain tightly packed in `module.bytecode`
+    /// with updated `bytecode_offset`s. Returns exact before/after ownership
+    /// counts and byte totals in [`BodyLinkCompactionReport`].
+    pub fn compact_module(
+        module: &mut crate::VbcModule,
+        archive_bytes: &[u8],
+        archive: &VbcArchive,
+    ) -> Result<(Self, BodyLinkCompactionReport), BodyLinkError> {
+        let identity = ArchiveIdentity::from_archive_bytes(archive_bytes)?;
+
+        // Index all non-empty immutable archive bodies by
+        // (body_blake3, register_count, param_count) -> canonical entry template.
+        #[derive(Clone)]
+        struct Candidate {
+            member_name: Text,
+            member_index: u32,
+            member_content_hash: u64,
+            archive_function_id: FunctionId,
+            bytecode_offset: u32,
+            bytecode_length: u32,
+        }
+        let mut catalog: Map<([u8; 32], u16, u16), Candidate> = Map::new();
+        for (member_idx, entry) in archive.index.iter().enumerate() {
+            if entry.name.len() > MAX_MEMBER_NAME_BYTES {
+                continue;
+            }
+            let member = archive.load_module_by_index(member_idx).map_err(|e| {
+                BodyLinkError::ArchiveLoadFailed {
+                    member_name: Text::from(entry.name.as_str()),
+                    reason: Text::from(e.to_string()),
+                }
+            })?;
+            for f in &member.functions {
+                if f.bytecode_length == 0 {
+                    continue;
+                }
+                let start = f.bytecode_offset as usize;
+                let Some(end) = start.checked_add(f.bytecode_length as usize) else {
+                    continue;
+                };
+                let Some(slice) = member.bytecode.get(start..end) else {
+                    continue;
+                };
+                let digest = *blake3::hash(slice).as_bytes();
+                let key = (digest, f.register_count, f.params.len() as u16);
+                catalog.entry(key).or_insert_with(|| Candidate {
+                    member_name: Text::from(entry.name.as_str()),
+                    member_index: member_idx as u32,
+                    member_content_hash: entry.content_hash,
+                    archive_function_id: f.id,
+                    bytecode_offset: f.bytecode_offset,
+                    bytecode_length: f.bytecode_length,
+                });
+            }
+        }
+
+        let before_bytes = module.bytecode.len();
+        let old_bytecode = std::mem::take(&mut module.bytecode);
+        let mut new_bytecode = Vec::new();
+        let mut entries = List::new();
+        let mut linked_functions = 0usize;
+        let mut linked_bytes = 0usize;
+        let mut local_functions = 0usize;
+        let mut local_bytes = 0usize;
+
+        for f in &mut module.functions {
+            if f.bytecode_length == 0 {
+                local_functions += 1;
+                continue;
+            }
+            let start = f.bytecode_offset as usize;
+            let Some(end) = start.checked_add(f.bytecode_length as usize) else {
+                return Err(BodyLinkError::MalformedTable(
+                    format!("project fn({}) bytecode range overflows", f.id.0).into(),
+                ));
+            };
+            let Some(slice) = old_bytecode.get(start..end) else {
+                return Err(BodyLinkError::MalformedTable(
+                    format!("project fn({}) bytecode range out of bounds", f.id.0).into(),
+                ));
+            };
+            let digest = *blake3::hash(slice).as_bytes();
+            let key = (digest, f.register_count, f.params.len() as u16);
+            if let Some(cand) = catalog.get(&key) {
+                entries.push(BodyLinkEntry {
+                    local_function_id: f.id,
+                    member_name: cand.member_name.clone(),
+                    member_index: cand.member_index,
+                    member_content_hash: cand.member_content_hash,
+                    archive_function_id: cand.archive_function_id,
+                    bytecode_offset: cand.bytecode_offset,
+                    bytecode_length: cand.bytecode_length,
+                    register_count: f.register_count,
+                    param_count: f.params.len() as u16,
+                    body_digest: digest,
+                });
+                f.bytecode_offset = 0;
+                f.bytecode_length = 0;
+                linked_functions += 1;
+                linked_bytes += slice.len();
+            } else {
+                let new_off = new_bytecode.len() as u32;
+                new_bytecode.extend_from_slice(slice);
+                f.bytecode_offset = new_off;
+                local_functions += 1;
+                local_bytes += slice.len();
+            }
+        }
+
+        let after_bytes = new_bytecode.len();
+        module.bytecode = new_bytecode;
+
+        let report = BodyLinkCompactionReport {
+            before_bytes,
+            after_bytes,
+            linked_bytes,
+            local_bytes,
+            linked_functions,
+            local_functions,
+        };
+        Ok((Self { identity, entries }, report))
+    }
+}
+
+/// Exact before/after byte & function ownership accounting for [`ArchiveBodyLinkTable::compact_module`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyLinkCompactionReport {
+    pub before_bytes: usize,
+    pub after_bytes: usize,
+    pub linked_bytes: usize,
+    pub local_bytes: usize,
+    pub linked_functions: usize,
+    pub local_functions: usize,
+}
+
+/// Iterative 3-color cycle detector for static/module initialization edges (T6605).
+///
+/// Uses an explicit stack (zero native recursion) and rejects any initialization
+/// cycle fail-closed with [`BodyLinkError::InitializationCycle`].
+pub fn validate_initialization_acyclic(
+    edges: &[(FunctionId, List<FunctionId>)],
+) -> Result<(), BodyLinkError> {
+    let mut adj: Map<FunctionId, &[FunctionId]> = Map::new();
+    for (node, deps) in edges {
+        adj.insert(*node, deps.as_slice());
+    }
+    // 0 = unvisited, 1 = visiting (on active path), 2 = done
+    let mut color: Map<FunctionId, u8> = Map::new();
+    let mut stack: Vec<(FunctionId, usize)> = Vec::new();
+
+    for &(start, _) in edges {
+        if color.get(&start).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        color.insert(start, 1);
+        stack.push((start, 0));
+        while let Some((node, next_idx)) = stack.pop() {
+            let deps = adj.get(&node).copied().unwrap_or(&[]);
+            if next_idx < deps.len() {
+                stack.push((node, next_idx + 1));
+                let dep = deps[next_idx];
+                match color.get(&dep).copied().unwrap_or(0) {
+                    1 => return Err(BodyLinkError::InitializationCycle(dep)),
+                    0 => {
+                        color.insert(dep, 1);
+                        stack.push((dep, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                color.insert(node, 2);
+            }
+        }
+    }
+    Ok(())
 }

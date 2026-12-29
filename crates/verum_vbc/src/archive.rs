@@ -180,8 +180,8 @@ mod compact;
 
 pub mod body_link;
 pub use body_link::{
-    ArchiveBodyLinkTable, ArchiveIdentity, BodyLinkEntry, BodyLinkError, ResolvedBody,
-    ResolvedBodyLinks,
+    ArchiveBodyLinkTable, ArchiveIdentity, BodyLinkCompactionReport, BodyLinkEntry, BodyLinkError,
+    ResolvedBody, ResolvedBodyLinks, validate_initialization_acyclic,
 };
 
 pub(crate) mod implementation_index;
