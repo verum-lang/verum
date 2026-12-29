@@ -1376,6 +1376,9 @@ fn dispatch_loop_outcome(
     {
         handlers::memory_collections::Locals::resume_origin(state, entry_depth, frame);
     }
+    if entry_depth > 0 {
+        state.transient.local_lists.finish_entry_boundary();
+    }
     state.task_may_suspend = may_suspend;
     state.dispatch_deadline = saved;
     // A fault can leave a handler's frame without executing a Return.

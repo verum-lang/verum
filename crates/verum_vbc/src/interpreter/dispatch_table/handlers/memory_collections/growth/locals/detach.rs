@@ -666,13 +666,33 @@ impl Locals {
         }
     }
 
-    // Ordinary transient ownership is always cancelled. Preserve just one
-    // sealed grant for exactly one nested entry and matched normal exit.
+    // Nested execution cannot use the entry reservation. Only the
+    // matched normal return may restore it, after verifying the same
+    // caller, PC and image. A second boundary invalidates the proof.
+    pub(in crate::interpreter) fn finish_entry_boundary(&mut self) {
+        let origin = self.text_origin();
+        if let Some(g) = &mut self.detach.entry {
+            if g.phase == Phase::Suspended && origin == Some(g.caller) {
+                g.phase = Phase::Caller;
+            } else {
+                self.detach.entry = None;
+            }
+        }
+    }
+
     pub(in crate::interpreter) fn boundary(&mut self, entering: Maybe<usize>) {
         let entry = self.detach.entry.take().and_then(|mut g| {
+            if g.pending != Pending::None {
+                return None;
+            }
             g.phase = match (entering, g.phase) {
                 (Some(1), Phase::Sibling) => Phase::Suspended,
-                (None, Phase::Suspended) => Phase::Caller,
+                // The closed entry has already handed off disjoint
+                // operands. Its callee dispatches a nested frame. The
+                // caller's generation and receiver history must still
+                // pass arm_detach before any storage can be released.
+                (Some(depth), Phase::Caller) if depth > 1 => Phase::Suspended,
+                (None, Phase::Suspended) => Phase::Suspended,
                 _ => return None,
             };
             Some(g)

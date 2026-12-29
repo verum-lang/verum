@@ -72,6 +72,10 @@ enum Prologue {
 #[derive(Clone, Copy, Debug)]
 enum Entry {
     Private,
+    NestedDrop,
+    NestedBorrow,
+    NestedCaught,
+    NestedFault,
     PriorLoan,
     ColdExport,
     SkippedWitness,
@@ -220,6 +224,24 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
                 src: Reg(6),
             },
         ]);
+        if matches!(
+            case,
+            Entry::NestedDrop | Entry::NestedBorrow | Entry::NestedCaught | Entry::NestedFault
+        ) {
+            // A distinct callee drops its own storage before returning.
+            // The second variant gives the callee access to our owner.
+            let argument = if matches!(case, Entry::NestedBorrow) {
+                binding
+            } else {
+                Reg(5)
+            };
+            ops.push(I::CallG {
+                func_id: 4,
+                dst: Reg(8),
+                type_args: Default::default(),
+                args: RegRange::new(argument, 1),
+            });
+        }
         if matches!(case, Entry::ColdExport) {
             ops.extend([
                 I::Jmp { offset: 2 },
@@ -565,7 +587,7 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
             value: Reg(1),
         });
     }
-    ops.push(if matches!(mode, Mode::ThrowAfterResize) {
+    ops.push(if matches!(mode, Mode::ThrowAfterResize | Mode::Entry(Entry::NestedFault)) {
         I::Throw { error: Reg(1) }
     } else {
         I::RetV
@@ -644,6 +666,48 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
             append(&mut m, observer, &[I::Ret { value: Reg(0) }]);
         }
     }
+    if let Mode::Entry(
+        case @ (Entry::NestedDrop | Entry::NestedBorrow | Entry::NestedCaught | Entry::NestedFault),
+    ) = mode {
+        let mut helper = FunctionDescriptor::new(m.intern_string("release_local"));
+        helper.return_type = TypeRef::Concrete(TypeId::INT);
+        helper.params.push(ParamDescriptor {
+            name: m.intern_string("input"),
+            type_ref: if matches!(case, Entry::NestedBorrow) {
+                owner.clone()
+            } else {
+                TypeRef::Concrete(TypeId::INT)
+            },
+            ..Default::default()
+        });
+        let mut helper_ops = List::from(vec![
+            I::NewList {
+                dst: Reg(1),
+                capacity_hint: 4,
+            },
+            I::DropTyped {
+                src: Reg(1),
+                type_ref: owner.clone(),
+            },
+        ]);
+        if matches!(case, Entry::NestedCaught) {
+            // A successful child destructor is followed by an unwind
+            // in the enclosing callee. It returns normally to the owner.
+            // Consuming the exception must not resurrect its permission.
+            helper_ops.extend([
+                I::TryBegin { handler_offset: 2 },
+                I::Throw { error: Reg(0) },
+                I::GetException { dst: Reg(2) },
+            ]);
+        } else {
+            helper_ops.push(I::LoadI {
+                dst: Reg(2),
+                value: 4,
+            });
+        }
+        helper_ops.push(I::Ret { value: Reg(2) });
+        append(&mut m, helper, &helper_ops);
+    }
     m.header.function_table_count = m.functions.len() as u32;
     m.header.type_table_count = 1;
     let mut vm = if verified {
@@ -662,6 +726,9 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
 fn closed_entry_retains_only_sealed_operands_across_sibling_cleanup() {
     for case in [
         Entry::Private,
+        Entry::NestedDrop,
+        Entry::NestedBorrow,
+        Entry::NestedCaught,
         Entry::PriorLoan,
         Entry::ColdExport,
         Entry::SkippedWitness,
@@ -680,9 +747,102 @@ fn closed_entry_retains_only_sealed_operands_across_sibling_cleanup() {
             )
         });
         let [(steps, allocs, frees), actual] = observations;
-        let extra = if matches!(case, Entry::Private) { 1 } else { 0 };
+        let extra = if matches!(case, Entry::Private | Entry::NestedDrop) {
+            1
+        } else {
+            0
+        };
         assert_eq!(actual, (steps, allocs, frees + extra), "{case:?}");
     }
+}
+
+#[test]
+fn nested_failure_does_not_authorize_the_suspended_backing() {
+    use verum_vbc::interpreter::InterpreterError;
+
+    let [ordinary, checked] = [false, true].map(|verified| {
+        let mut vm = fixture(Mode::Entry(Entry::NestedFault), verified);
+        let before = vm.state.heap.stats().clone();
+        let error = vm.execute_function(FunctionId(0)).unwrap_err();
+        assert!(
+            matches!(&error, InterpreterError::Panic { message } if message.contains("unhandled exception")),
+            "{error:?}"
+        );
+        // The synchronous destructor raised after its resize, and the
+        // helper has consumed its slot. The root frame is still suspended.
+        let frame = vm.state.call_stack.current().unwrap();
+        assert_eq!(frame.function, FunctionId(4));
+        assert_eq!(vm.state.call_stack.depth(), 2);
+        assert!(vm.state.get_reg(Reg(1)).is_unit());
+        let after = vm.state.heap.stats();
+        assert!(after.total_frees > before.total_frees);
+        (
+            error.to_string(),
+            vm.state.global_instruction_count,
+            after.total_allocs - before.total_allocs,
+            after.total_frees - before.total_frees,
+        )
+    });
+    assert_eq!(checked, ordinary);
+}
+
+#[test]
+fn cancelling_before_the_final_nested_return_never_publishes_a_retirement() {
+    use verum_vbc::interpreter::InterpreterError;
+
+    let mut complete = fixture(Mode::Entry(Entry::NestedDrop), false);
+    let initial = complete.state.global_instruction_count;
+    let result = complete.execute_function(FunctionId(0)).unwrap();
+    assert_eq!(result.try_as_i64(), Some(42));
+    let steps = complete.state.global_instruction_count - initial;
+    assert!((3..128).contains(&steps));
+    let mut blocked_at = None;
+    let mut consecutive = 0;
+    let mut nested_budget_cuts = 0;
+    // The last outer Ret runs after the owning drop. Every earlier
+    // cut must have exactly the ordinary number of physical frees.
+    for budget in 1..steps - 1 {
+        let [ordinary, checked] = [false, true].map(|verified| {
+            let mut vm = fixture(Mode::Entry(Entry::NestedDrop), verified);
+            let before = vm.state.heap.stats().clone();
+            let max = vm.state.global_instruction_count + budget;
+            vm.state.config.max_instructions = max;
+            let error = vm.execute_function(FunctionId(0)).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    InterpreterError::InstructionLimitExceeded { count, limit }
+                    if limit == max && count == max + 1
+                ),
+                "budget={budget}, verified={verified}, error={error:?}"
+            );
+            let frame = vm.state.call_stack.current().unwrap();
+            let suspended = (frame.function == FunctionId(4)
+                && vm.state.call_stack.depth() == 2
+                && vm.state.get_reg(Reg(1)).is_unit()
+                && frame.pc != 0)
+                .then_some(frame.pc);
+            let after = vm.state.heap.stats();
+            (
+                suspended,
+                frame.function,
+                frame.pc,
+                vm.state.global_instruction_count,
+                after.total_allocs - before.total_allocs,
+                after.total_frees - before.total_frees,
+            )
+        });
+        assert_eq!(checked, ordinary, "budget={budget}");
+        // The helper contains no loop. Consecutive budget failures
+        // with the same resume PC and an already retired local slot
+        // therefore require instructions inside the nested dispatch.
+        if ordinary.0.is_some() {
+            consecutive = if blocked_at == ordinary.0 { consecutive + 1 } else { 1 };
+            nested_budget_cuts = nested_budget_cuts.max(consecutive);
+        }
+        blocked_at = ordinary.0;
+    }
+    assert!(nested_budget_cuts >= 3);
 }
 
 #[test]
