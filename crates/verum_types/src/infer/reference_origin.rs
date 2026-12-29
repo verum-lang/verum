@@ -3935,7 +3935,9 @@ impl TypeChecker {
             }
             checker.check_call_loans(operands, Some(&params), None)?;
             checker.observe_storage_layout(owner, layout);
-            if layout == StorageLayoutOp::TransferBetween {
+            if layout == StorageLayoutOp::TransferBetween
+                && !checker.retain_slot_transfer(owner, &operands[2], &owner_elem, span)?
+            {
                 checker.retain_possible_call_writes(
                     span,
                     operands,
@@ -4631,6 +4633,99 @@ impl TypeChecker {
             return Ok(false);
         };
         self.retain_slot_payload(owner, value, &parameters[payload], span)
+    }
+
+    /// Recognize a direct forwarding call to `list_storage_transfer(dst, dst_off, src, src_off, count)`
+    /// and propagate ONLY the stored element origins from `src` into `dst` (never
+    /// retaining a borrow of `src` itself and never downgrading `dst` to an
+    /// unknown possible write).
+    fn direct_owned_slot_transfer(
+        &self,
+        span: verum_ast::Span,
+        parameters: &[Type],
+    ) -> Option<([usize; 2], Type)> {
+        if parameters.len() != 5 {
+            return None;
+        }
+        let (operation, positions) = self.direct_slot_operation(span, parameters.len())?;
+        let (carrier, StorageLayoutOp::TransferBetween) = operation.storage_layout_operation()?
+        else {
+            return None;
+        };
+        let [dst, dst_off, src, src_off, count] = positions.as_slice() else {
+            return None;
+        };
+        if ![dst_off, src_off, count]
+            .into_iter()
+            .all(|i| parameters.get(*i).is_some_and(|ty| self.types_equivalent(ty, &Type::Int)))
+        {
+            return None;
+        }
+        let dst_elem = self.owned_slot_element(parameters.get(*dst)?, carrier, true, span)?;
+        let src_elem = self.owned_slot_element(parameters.get(*src)?, carrier, false, span)?;
+        self.types_equivalent(&dst_elem, &src_elem)
+            .then_some(([*dst, *src], dst_elem))
+    }
+
+    pub(super) fn retain_known_slot_transfer(
+        &mut self,
+        span: verum_ast::Span,
+        args: &[Expr],
+        parameters: &[Type],
+    ) -> crate::Result<bool> {
+        let Some(([dst_idx, src_idx], element)) = self.direct_owned_slot_transfer(span, parameters)
+        else {
+            return Ok(false);
+        };
+        if args
+            .iter()
+            .any(|argument| self.deref_adjustments.contains_key(&argument.span))
+        {
+            return Ok(false);
+        }
+        let [Some(dst), Some(src)] = [args.get(dst_idx), args.get(src_idx)] else {
+            return Ok(false);
+        };
+        self.retain_slot_transfer(dst, src, &element, span)
+    }
+
+    /// Transfer stored element loan origins from `src`'s backing slots into
+    /// `dst`'s backing slots without retaining any borrow on the `src` container
+    /// reference itself.
+    pub(super) fn retain_slot_transfer(
+        &mut self,
+        dst: &Expr,
+        src: &Expr,
+        element: &Type,
+        span: verum_ast::Span,
+    ) -> crate::Result<bool> {
+        let destination = if let Some(dest) = self
+            .reference_result_origin(dst)
+            .or_else(|| self.call_input_place(dst).map(|place| place.0))
+        {
+            dest
+        } else if let Some((carrier, _)) = self.exclusive_interior_field(dst)? {
+            carrier
+        } else {
+            return Ok(false);
+        };
+        let carries = self.carries_stored_loan(element);
+        let (incoming, complete) = if carries {
+            match self.slot_value_origins(src, element, false) {
+                Some(origins) => (origins, true),
+                None => (List::new(), false),
+            }
+        } else {
+            (List::new(), true)
+        };
+        self.retain_addressed_store(
+            Some(List::from_iter([destination.clone()])),
+            Some(&destination),
+            &incoming,
+            complete,
+            span,
+        )?;
+        Ok(true)
     }
 
     /// Report whether the chosen indexed storage operation accounted for its

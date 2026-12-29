@@ -8675,7 +8675,11 @@ impl TypeChecker {
             )?;
             false
         };
-        if !preserves_input_payloads && !known_writes && !self.retain_known_slot_write(expr.span, args, &params)? {
+        if !preserves_input_payloads
+            && !known_writes
+            && !self.retain_known_slot_write(expr.span, args, &params)?
+            && !self.retain_known_slot_transfer(expr.span, args, &params)?
+        {
             let scoped = self.selected_scoped_inputs(expr.span)?;
             // A selected assertion lowers to a conditional trap with no captured
             // environment. Its arguments may still call code that replaces a loan.
