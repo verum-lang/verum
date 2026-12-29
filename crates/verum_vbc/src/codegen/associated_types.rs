@@ -174,6 +174,33 @@ impl VbcCodegen {
         Ok(false)
     }
 
+    /// The caller has matched a relocated protocol slot to its owner and
+    /// implementation. Its retained source declaration can supply the call
+    /// contract without registering a spelling in the consumer's scope.
+    pub(super) fn retained_implicit_method(
+        declaration: &crate::module::FunctionDescriptor,
+    ) -> Option<super::FunctionInfo> {
+        if !declaration.has_source_body
+            || declaration.source_signature.is_none() || declaration.source_receiver.is_none()
+            || declaration.source_definition.and_then(|id| id.implementation_scope).is_none()
+            || declaration.closure_capture_count.is_some()
+            || declaration.is_generator || !declaration.contexts.is_empty()
+            || declaration.properties.contains(crate::types::PropertySet::ASYNC)
+        {
+            return None;
+        }
+        Some(super::FunctionInfo {
+            id: declaration.id,
+            has_source_body: declaration.has_source_body,
+            param_count: declaration.params.len(),
+            callable_signature: declaration.semantic_callable_signature(),
+            return_type: Some(declaration.return_type.clone()),
+            explicit_type_param_ids: declaration.explicit_type_param_ids.clone(),
+            type_param_ids: declaration.type_params.iter().map(|p| p.id).collect(),
+            ..Default::default()
+        })
+    }
+
     /// An implicit conversion calls the slot of the implementation that proved
     /// the associated cursor type, including its receiver arguments and bounds.
     pub(super) fn proven_iteration_conversion(
@@ -203,26 +230,12 @@ impl VbcCodegen {
         // Archive filtering may keep a private cursor's method out of name
         // lookup. Materialize only that slot for implicit dispatch by ID.
         if self.ctx.lookup_function_by_id(method).is_none() {
-            if declaration.source_signature.is_none() || declaration.source_receiver.is_none()
-                || declaration.source_definition.and_then(|id| id.implementation_scope).is_none()
-                || declaration.closure_capture_count.is_some()
-                || declaration.is_generator || !declaration.contexts.is_empty()
-                || declaration.properties.contains(crate::types::PropertySet::ASYNC)
-            {
-                return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+            let info = Self::retained_implicit_method(declaration).ok_or_else(|| {
+                CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
                     "selected IntoIterator slot lacks a retained synchronous method declaration".into(),
-                )));
-            }
-            self.ctx.implicit_protocol_calls.insert(method, super::FunctionInfo {
-                id: method,
-                has_source_body: declaration.has_source_body,
-                param_count: declaration.params.len(),
-                callable_signature: declaration.semantic_callable_signature(),
-                return_type: Some(declaration.return_type.clone()),
-                explicit_type_param_ids: declaration.explicit_type_param_ids.clone(),
-                type_param_ids: declaration.type_params.iter().map(|p| p.id).collect(),
-                ..Default::default()
-            });
+                ))
+            })?;
+            self.ctx.implicit_protocol_calls.insert(method, info);
         }
         Ok(Some((method, cursor)))
     }

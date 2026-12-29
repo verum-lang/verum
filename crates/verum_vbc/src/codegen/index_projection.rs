@@ -385,8 +385,20 @@ impl VbcCodegen {
                 {
                     continue;
                 }
-                let info = self.ctx.lookup_function_by_id(id)?;
+                if declaration.id != id { return None; }
                 let name = self.declared_callable_name(id)?.into_string();
+                // Filtered imports can retain the implementation without a
+                // lexical binding. Only the matched slot may supply its own
+                // declaration. Never introduce it as an unqualified name.
+                let retained;
+                let info = match self.ctx.lookup_function_by_id(id) {
+                    Some(info) => info,
+                    None => {
+                        if self.lookup_archive_function_name(&name) != Some(id) { return None; }
+                        retained = Self::retained_implicit_method(declaration)?;
+                        &retained
+                    }
+                };
                 let Some(mut candidate) = self.bind_projection_method(
                     info, name, owner, Some(key), Some((formal_key, &output)),
                 ) else { continue; };

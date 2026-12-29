@@ -660,6 +660,81 @@ fn sparse_and_signed_map_keys_project_through_the_declared_index() {
 }
 
 #[test]
+fn implicit_map_index_uses_only_the_returned_owners_relocated_slot() {
+    use verum_common::Map;
+    use verum_vbc::{codegen::CodegenConfig, module::FunctionId, types::StringId};
+
+    // No client import, local declaration, method call, or annotation names Map.
+    // Even a same-named lexical function must not stand in for the hidden slot.
+    let [_, provider] = map_images(&[r#"
+        module score_provider;
+        mount core.collections.map.Map;
+        public type Scores is { public entries: Map<Int, Int> };
+    "#], true);
+    let client = Parser::new(r#"
+        module score_client;
+        mount score_provider.Scores;
+        fn index(key: Int) -> Int { key }
+        fn relay(src: &Scores) -> &Scores { src }
+        fn probe(src: &Scores) -> Int { relay(src).entries[-1] }
+    "#).parse_module().unwrap();
+    let method = provider.functions.iter().find(|f| {
+        matches!(provider.get_string(f.name), Some("core.collections.map.Map.index" | "Map.index"))
+            && f.has_source_body && f.bytecode_length > 1
+    }).expect("production Map.index must be present in the wire image");
+    let offset = provider.functions.iter().map(|f| f.id.0).max().unwrap() + 64;
+    let id = FunctionId(offset + method.id.0);
+    for omit in [true, false] {
+        let mut consumer = VbcCodegen::with_config(CodegenConfig::new("score_client"));
+        consumer.import_archive_module_types(&provider);
+        let ids: Map<_, _> = provider.functions.iter()
+            .filter(|f| !omit || f.id != method.id)
+            .map(|f| (f.id.0, FunctionId(offset + f.id.0)))
+            .collect();
+        assert!(consumer.merge_archive_function_bodies(&provider, &ids.into()) > 0);
+        consumer.check_source_declaration_error().unwrap();
+        consumer.collect_unit_declarations(&[&client]).unwrap();
+        consumer.resolve_pending_imports();
+        assert!(consumer.ctx_mut().lookup_function_by_id(id).is_none());
+        let result = consumer.compile_unit_items(&[&client], ItemFailurePolicy::Strict);
+        if omit {
+            let error = result.expect_err("a declaration without its relocated slot cannot execute");
+            assert!(error.to_string().contains("no declared read projection"), "{error}");
+            continue;
+        }
+        result.unwrap();
+        assert!(consumer.ctx_mut().functions.values().all(|f| f.id != id));
+        let linked = consumer.finalize_module().unwrap();
+        let bytes = verum_vbc::serialize::serialize_module(&linked).unwrap();
+        let linked = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        let caller = linked.find_function_by_name("score_client.probe").unwrap();
+        let caller = linked.get_function(caller).unwrap();
+        let start = caller.bytecode_offset as usize;
+        let code = decode_instructions(&linked.bytecode[start..start + caller.bytecode_length as usize]).unwrap();
+        let mut calls = 0;
+        for op in &code {
+            match op {
+                Instruction::CallM { method_id, .. } => {
+                    let name = linked.get_string(StringId(*method_id)).unwrap();
+                    if name.ends_with(".index") || name == "index" {
+                        assert_eq!(name, "core.collections.map.Map.index");
+                        calls += 1;
+                    }
+                }
+                Instruction::GetE { .. } | Instruction::MapGet { .. } =>
+                    panic!("an opaque return is still a keyed projection: {op:?}"),
+                _ => {}
+            }
+        }
+        assert_eq!(calls, 1, "{code:?}");
+        assert!(linked.functions.iter().any(|f| {
+            f.source_definition.is_some() && f.source_definition == method.source_definition
+                && f.has_source_body && f.bytecode_length > 1
+        }));
+    }
+}
+
+#[test]
 fn missing_index_body_is_not_a_forward_or_a_flat_collection_access() {
     let protocols = selected_stdlib::nominal_declaration("base/protocols.vr", "Index IndexMut", 0);
     let owner = Parser::new(r#"
