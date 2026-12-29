@@ -336,9 +336,8 @@ fn caller_gets_only_the_result_and_unchanged_live_operands_across_many_returns()
     let s = &mut vm.state;
     // This test drives the frame directly. Arm the same deadline that
     // ordinary dispatch installs before the first instruction.
-    s.dispatch_deadline = Some(
-        std::time::Instant::now() + std::time::Duration::from_millis(s.config.timeout_ms),
-    );
+    s.dispatch_deadline =
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(s.config.timeout_ms));
     assert!(!s.transient.enter(0, &s.module));
     s.call_stack.push_frame(ROOT, WIDTH, 0, Reg(0)).unwrap();
     s.registers.push_frame(WIDTH);
@@ -743,4 +742,172 @@ fn unrepresentable_float_literal_fails_at_load_before_publishing_the_call_result
         assert!(state.get_reg(Reg(1)).is_unit());
         assert!(state.get_reg(Reg(2)).is_unit());
     }
+}
+
+fn closed_machine(op: crate::instruction::MathSubOpcode) -> Interpreter {
+    use crate::{
+        bytecode::encode_instruction,
+        types::{TypeParamDescriptor, TypeParamId},
+    };
+    let mut m = VbcModule::new("scalar_closed".into());
+    function(
+        &mut m,
+        "evaluate",
+        TypeId::FLOAT,
+        TypeId::FLOAT,
+        WIDTH,
+        &[
+            I::Mov {
+                dst: Reg(1),
+                src: Reg(0),
+            },
+            I::CallG {
+                dst: Reg(2),
+                func_id: 1,
+                type_args: vec![TypeRef::Concrete(TypeId::FLOAT)],
+                args: RegRange::new(Reg(1), 1),
+            },
+            I::Mov {
+                dst: Reg(3),
+                src: Reg(2),
+            },
+            I::Ret { value: Reg(3) },
+        ],
+    );
+    let mut f = FunctionDescriptor::new(m.intern_string("project"));
+    f.id = FunctionId(1);
+    f.is_generic = true;
+    f.has_source_body = true;
+    f.type_params.push(TypeParamDescriptor {
+        name: m.intern_string("T"),
+        ..Default::default()
+    });
+    f.params.push(ParamDescriptor {
+        name: m.intern_string("x"),
+        type_ref: TypeRef::Generic(TypeParamId(0)),
+        ..Default::default()
+    });
+    f.return_type = TypeRef::Generic(TypeParamId(0));
+    f.register_count = 3;
+    f.bytecode_offset = m.bytecode.len() as u32;
+    // Wire displacements are relative to the end of the branch operands.
+    for step in [
+        I::TryBegin { handler_offset: 16 },
+        I::MathExtended {
+            sub_op: op as u8,
+            operands: vec![1, 0],
+        },
+        I::Mov {
+            dst: Reg(2),
+            src: Reg(1),
+        },
+        I::DropTyped {
+            src: Reg(0),
+            type_ref: TypeRef::Generic(TypeParamId(0)),
+        },
+        I::TryEnd,
+        I::Ret { value: Reg(2) },
+        I::DropTyped {
+            src: Reg(0),
+            type_ref: TypeRef::Generic(TypeParamId(0)),
+        },
+        I::RethrowException,
+    ] {
+        encode_instruction(&step, &mut m.bytecode);
+    }
+    f.bytecode_length = m.bytecode.len() as u32 - f.bytecode_offset;
+    assert_eq!(f.bytecode_length, 25);
+    m.add_function(f);
+    instantiate(m)
+}
+
+#[test]
+fn closed_call_selection_rechecks_witness_and_retires_exact_slots() {
+    use crate::instruction::MathSubOpcode::{SinF64, SqrtF64};
+    for op in [SinF64, SqrtF64] {
+        for x in [-0.0f64, 2.25, 0.000001] {
+            let mut fast = closed_machine(op);
+            let mut slow = closed_machine(op);
+            let a = enter(&mut fast, Value::from_f64(x));
+            let b = enter(&mut slow, Value::from_f64(x));
+            let (steps, expected) = sequential(b);
+            let (_, out) = terminal_return(a, ROOT).expect("selected closed edge");
+            let DispatchResult::FinalReturn(actual) = out.unwrap() else {
+                panic!("wrong exit")
+            };
+            assert_eq!(actual.bits(), expected.bits());
+            assert_eq!(a.global_instruction_count, steps);
+            assert_eq!(steps, 10);
+            for s in [&mut *a, &mut *b] {
+                assert_eq!(s.registers.top(), 0);
+                assert!(s.exception_handlers.is_empty());
+                assert!(s.call_stack.current_generic_witnesses().is_none());
+                s.registers.push_frame(WIDTH + 3);
+            }
+            for slot in 0..u32::from(WIDTH + 3) {
+                assert_eq!(
+                    a.registers.get_generation_epoch(slot),
+                    b.registers.get_generation_epoch(slot)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn closed_call_refuses_unpaid_fuel_wrong_or_missing_receipt_and_pending_cancel() {
+    use crate::instruction::MathSubOpcode::SqrtF64;
+    let mut vm = closed_machine(SqrtF64);
+    let initial = Value::from_f64(4.0);
+    let s = enter(&mut vm, initial);
+    for limit in 1..10 {
+        s.config.max_instructions = limit;
+        assert!(terminal_return(s, ROOT).is_none());
+        assert_eq!(s.pc(), 0);
+        assert_eq!(s.get_reg(Reg(0)), initial);
+        assert_eq!(s.global_instruction_count, 1);
+        assert!(s.exception_handlers.is_empty());
+    }
+    s.config.max_instructions = 0;
+    s.global_instruction_count = POLL_MASK;
+    s.config.cancel_flag = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        true,
+    )));
+    assert!(terminal_return(s, ROOT).is_none());
+    assert_eq!(s.global_instruction_count, POLL_MASK);
+    s.config.cancel_flag = None;
+    let edge = &mut s.transient.leaves.terminal.plans[0].calls[0];
+    edge.witness = Some(TypeId::U64);
+    assert!(terminal_return(s, ROOT).is_none());
+    s.transient.leaves.terminal.plans[0].calls[0].witness = Some(TypeId::FLOAT);
+    s.direct_calls = Default::default();
+    assert!(terminal_return(s, ROOT).is_none());
+    assert_eq!(s.pc(), 0);
+    assert_eq!(s.get_reg(Reg(0)), initial);
+}
+
+#[test]
+fn unbound_type_vectors_and_incomplete_exception_landing_pads_are_rejected() {
+    use super::closed::{check_call, cleanup};
+    let closed = [
+        Opcode::CallG as u8,
+        2,
+        1,
+        1,
+        crate::bytecode::CONCRETE_TYPE_TAG,
+        TypeId::FLOAT.0 as u8,
+        1,
+        1,
+    ];
+    assert!(check_call(&closed, 0).is_some());
+    for (pos, byte) in [(3, 0), (3, 2), (4, 1), (4, 2)] {
+        let mut open = closed;
+        open[pos] = byte;
+        assert!(check_call(&open, 0).is_none());
+    }
+    let mut bytes = Default::default();
+    crate::bytecode::encode_instruction(&I::RethrowException, &mut bytes);
+    assert!(cleanup(&bytes, 0, 3, Some(TypeId::FLOAT)).is_some());
+    bytes.push(Opcode::Ret as u8);
+    assert!(cleanup(&bytes, 0, 3, Some(TypeId::FLOAT)).is_none());
 }

@@ -559,6 +559,46 @@ impl Deferred {
         Some(())
     }
 
+    /// A prepared, by-value numeric method can leave an outer ordinary
+    /// projection pending, exactly as cached_numeric does. Never rely on
+    /// matching arity alone. Every retained receipt must still designate
+    /// its own live slot, distinct from the inner watch and result.
+    pub(in crate::interpreter) fn permits_numeric_graph(
+        &self,
+        state: &InterpreterState,
+        dst: Maybe<Reg>,
+    ) -> bool {
+        let depth = state.call_stack.depth();
+        if self.awaiting_method || self.glue.is_some() || self.depth > depth {
+            return false;
+        }
+        if self.depth != depth {
+            return true;
+        }
+        let Some(inner) = state.transient.pending.as_ref() else {
+            return false;
+        };
+        if state.transient.watched_result() != Some(inner.result) || self.entries.is_empty() {
+            return false;
+        }
+        for entry in self.entries.iter().rev().take_while(|e| e.depth == depth) {
+            let (t, version) = entry.pending;
+            if !t.methods.deferred
+                || t.methods.witnessed
+                || t.methods.borrowed_pair
+                || t.methods.after_try.is_some()
+                || t.bits == inner.bits
+                || t.result == inner.result
+                || Some(t.result) == dst
+                || Self::checked(state, t) != Some(version)
+                || state.get_reg(t.result).to_bits() != t.bits
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     // A numeric cache hit can bypass begin_method. The selected convention
     // is incompatible with a borrowed pair even at the same arity and PC.
     pub(in crate::interpreter) fn selected_numeric(&mut self, depth: usize) {

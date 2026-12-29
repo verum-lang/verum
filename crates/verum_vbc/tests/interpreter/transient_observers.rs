@@ -21,7 +21,8 @@ const FLOAT: TypeRef = TypeRef::Concrete(TypeId::FLOAT);
 const INT: TypeRef = TypeRef::Concrete(TypeId::INT);
 const MAIN: FunctionId = FunctionId(0);
 const OWNER: Reg = Reg(2);
-const WIDTH: u16 = 10;
+const WIDTH: u16 = 11;
+const OUTER: Reg = Reg(10);
 
 fn add(m: &mut VbcModule, mut f: FunctionDescriptor, ops: &[I]) {
     f.id = FunctionId(m.functions.len() as u32);
@@ -34,6 +35,10 @@ fn add(m: &mut VbcModule, mut f: FunctionDescriptor, ops: &[I]) {
 }
 
 fn machine_with_branch(branch: Maybe<CompareOp>) -> Interpreter {
+    fixture(branch, false)
+}
+
+fn fixture(branch: Maybe<CompareOp>, nested: bool) -> Interpreter {
     let mut m = VbcModule::new("project".into());
     let mut ty = TypeDescriptor {
         id: ITEM,
@@ -154,6 +159,53 @@ fn machine_with_branch(branch: Maybe<CompareOp>) -> Interpreter {
                 },
                 I::Ret { value: Reg(8) },
             ],
+        );
+    }
+    if nested {
+        assert!(branch.is_none());
+        // A backedge targeting the inner producer makes the first
+        // projection live across any number of inner dynamic calls.
+        let _ = ops.splice(
+            4..4,
+            [
+                I::Call {
+                    dst: OUTER,
+                    func_id: 1,
+                    args: RegRange::new(Reg(1), 1),
+                },
+                I::IsVar {
+                    dst: Reg(3),
+                    value: OUTER,
+                    tag: 0,
+                },
+                I::JmpIf {
+                    cond: Reg(3),
+                    offset: 17,
+                },
+                I::GetVariantData {
+                    dst: Reg(4),
+                    variant: OUTER,
+                    field: 0,
+                },
+                // Three plain observers span the outer lifetime. Its proof must
+                // stay deferred through both inner calls and the backedge.
+                I::Mov {
+                    dst: Reg(7),
+                    src: Reg(6),
+                },
+                call(Reg(8)),
+            ],
+        );
+        ops[12] = I::JmpIf {
+            cond: Reg(3),
+            offset: 11,
+        };
+        ops.insert(
+            21,
+            I::JmpIf {
+                cond: Reg(3),
+                offset: -11,
+            },
         );
     }
     add(&mut m, main, &ops);
@@ -355,4 +407,87 @@ fn early_return_retains_the_watch_and_the_taken_arm_discharges_it() {
         };
         assert_eq!(result.try_as_f64(), Some(if early { 8.0 } else { 20.0 }));
     }
+}
+
+fn enter_inner_projection(s: &mut InterpreterState) {
+    let start = s.global_instruction_count;
+    // 4 setup, 8 outer producer and projection, 4 unary observation,
+    // 7 inner producer and tag guard. A warmed method may run atomically.
+    while s.global_instruction_count - start < 23 {
+        assert!(matches!(step(s), DispatchResult::Continue));
+    }
+    assert_eq!(s.global_instruction_count - start, 23);
+    let mut pc = s.pc() as usize;
+    assert!(matches!(
+        decode_instruction(&s.module.bytecode, &mut pc).unwrap(),
+        I::GetVariantData { variant: OWNER, .. }
+    ));
+}
+
+#[test]
+fn live_outer_projection_survives_inner_graph_until_actual_frame_exit() {
+    let mut vm = fixture(None, true);
+    let s = &mut vm.state;
+    assert!(!s.transient.enter(0, &s.module));
+    s.call_stack.push_frame(MAIN, WIDTH, 0, Reg(0)).unwrap();
+    s.registers.push_frame(WIDTH);
+    let frees = s.heap.stats().total_frees;
+    enter_inner_projection(s);
+    assert_eq!(s.transient.local_lists.deferred.depth, 1);
+    let outer = s.get_reg(OUTER);
+    let start = s.global_instruction_count;
+    assert!(matches!(step(s), DispatchResult::Continue));
+    assert_eq!(s.global_instruction_count - start, 12);
+    assert_eq!(s.heap.stats().total_frees, frees + 1);
+    assert!(s.heap.contains(outer.as_ptr()));
+    assert_eq!(s.transient.watched_result(), None);
+    assert_eq!(s.transient.local_lists.deferred.depth, 1);
+    assert!(matches!(step(s), DispatchResult::Continue));
+    let DispatchResult::FinalReturn(result) = step(s) else {
+        panic!("expected return")
+    };
+    assert_eq!(result.try_as_f64(), Some(20.0));
+    assert_eq!(s.heap.stats().total_frees, frees + 2);
+    assert!(!s.heap.contains(outer.as_ptr()));
+}
+
+#[test]
+fn outer_generation_or_destination_conflict_denies_graph_execution() {
+    let mut vm = fixture(None, true);
+    let s = &mut vm.state;
+    assert!(!s.transient.enter(0, &s.module));
+    s.call_stack.push_frame(MAIN, WIDTH, 0, Reg(0)).unwrap();
+    s.registers.push_frame(WIDTH);
+    enter_inner_projection(s);
+    s.config.max_instructions = s.global_instruction_count + 1;
+    assert!(matches!(step(s), DispatchResult::Continue));
+    s.config.max_instructions = 0;
+    assert_eq!(s.transient.local_lists.deferred.depth, 1);
+    assert_eq!(s.transient.watched_result(), Some(OWNER));
+    assert!(
+        s.transient
+            .local_lists
+            .permits_numeric_graph(s, Some(Reg(8)))
+    );
+    assert!(
+        !s.transient
+            .local_lists
+            .permits_numeric_graph(s, Some(OUTER))
+    );
+    s.registers.bump_generation(u32::from(OUTER.0));
+    let before = (
+        s.pc(),
+        s.global_instruction_count,
+        s.heap.stats().total_frees,
+    );
+    resume(s);
+    assert_eq!(
+        (
+            s.pc(),
+            s.global_instruction_count,
+            s.heap.stats().total_frees
+        ),
+        before
+    );
+    assert_eq!(s.transient.watched_result(), Some(OWNER));
 }

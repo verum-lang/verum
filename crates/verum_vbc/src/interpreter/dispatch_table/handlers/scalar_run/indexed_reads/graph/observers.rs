@@ -145,10 +145,10 @@ pub(in crate::interpreter) fn run_observers(state: &mut InterpreterState, index:
         || frame.pc != flow.header
         || state.transient.watched_result() != Some(flow.receiver)
         || state.config.typed_copy_limits.max_work == 0
-        || state
+        || !state
             .transient
             .local_lists
-            .departing(state.call_stack.depth())
+            .permits_numeric_graph(state, None)
     {
         return;
     }

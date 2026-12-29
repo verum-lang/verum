@@ -1,10 +1,11 @@
 //! A terminal numeric region owns the complete interval through Ret. Private
 //! UInt64 intermediates stay as raw lanes, including across direct calls.
-//! A body that may expose a frame, return an address, or stop before Ret
-//! runs normally. No side-table handle is created during speculation.
+//! A closed owner transfer may forward the input record unchanged. Other
+//! address returns and bodies that could expose a frame or stop before Ret
+//! run normally. No side-table handle is created during speculation.
 
 use super::super::super::{DispatchResult, do_return};
-use super::super::direct_calls::Sites;
+mod closed;
 use super::{
     ArithSubOpcode, Flag, FunctionId, I, InterpreterState, List, Maybe, Opcode, Reg, TypeId,
     TypeRef, Value, cbgr, decode_instruction, encoding, env_flags, transient,
@@ -16,6 +17,7 @@ use crate::{
     parameter_convention::ParameterConvention,
 };
 
+mod owner;
 mod selection;
 
 const SLOTS: usize = 24;
@@ -73,6 +75,7 @@ enum Op {
     Literal(u64),
     Bitwise(BitwiseOp, u8, u8),
     ExactFloat(u8),
+    Unary(fn(f64) -> f64, u8),
 }
 
 #[derive(Default)]
@@ -84,30 +87,36 @@ struct Plan {
     return_pc: u32,
     end: u32,
     ops: List<Op>,
-    calls: List<(u16, FunctionId)>,
+    calls: List<closed::Edge>,
     // The outer lifetime followed by the sum of the (sequential)
     // children. An already entered outer frame retires only the suffix.
     increments: List<u16>,
     drops: List<Reg>,
     selection: Maybe<verum_common::Heap<selection::Tree>>,
+    transfer: Maybe<owner::Transfer>,
 }
 
 struct Frame {
     slots: [Maybe<Lane>; SLOTS],
     width: u16,
+    witness: Maybe<TypeId>,
 }
 
 impl Frame {
     fn new(f: &FunctionDescriptor) -> Maybe<Self> {
+        Self::specialize(f, None)
+    }
+
+    fn specialize(f: &FunctionDescriptor, witness: Maybe<TypeId>) -> Maybe<Self> {
         let width = f.register_count;
-        let scalar = |ty: &TypeRef| matches!(ty, TypeRef::Concrete(TypeId::U64 | TypeId::FLOAT));
+        let scalar = |ty: &TypeRef| closed::scalar(ty, witness).is_some();
         if width as usize > SLOTS
             || f.arity() > width as usize
             || f.arity() > INPUTS
             || f.bytecode_length as usize > MAX_BYTES
             || f.closure_capture_count.is_some()
             || f.invocation_type_params != 0
-            || !f.type_params.is_empty()
+            || !closed::signature(f,witness)
             || f.is_generator
             // Reject structural descriptors before semantic comparisons.
             || !scalar(&f.return_type)
@@ -127,13 +136,17 @@ impl Frame {
         }
         let mut slots = [None; SLOTS];
         for (i, param) in f.params.iter().enumerate() {
-            slots[i] = Some(match param.type_ref {
-                TypeRef::Concrete(TypeId::FLOAT) => Lane::Float(i as u8),
-                TypeRef::Concrete(TypeId::U64) => Lane::Word(i as u8),
+            slots[i] = Some(match closed::scalar(&param.type_ref, witness)? {
+                TypeId::FLOAT => Lane::Float(i as u8),
+                TypeId::U64 => Lane::Word(i as u8),
                 _ => return None,
             });
         }
-        Some(Self { slots, width })
+        Some(Self {
+            slots,
+            width,
+            witness,
+        })
     }
 
     fn get(&self, reg: Reg) -> Maybe<Lane> {
@@ -171,6 +184,8 @@ impl Plan {
             .bytecode
             .get(start..start.checked_add(f.bytecode_length as usize)?)?;
         let mut pc = 0;
+        let mut handler = None;
+        let mut armed = false;
         while usize::from(self.steps) < STEPS {
             let origin = pc;
             let op = Opcode::from_byte(*code.get(pc)?)?;
@@ -179,6 +194,14 @@ impl Plan {
                 Opcode::Mov | Opcode::Extended | Opcode::ArithExtended | Opcode::Ret => {
                     super::decode(code, &mut pc)?.1
                 }
+                Opcode::CallG if outer => {
+                    closed::check_call(code, pc)?;
+                    decode_instruction(code, &mut pc).ok()?
+                }
+                Opcode::MathExtended if code.get(pc + 2) == Some(&2) => {
+                    decode_instruction(code, &mut pc).ok()?
+                }
+                Opcode::TryBegin | Opcode::TryEnd if !outer => super::decode(code, &mut pc)?.1,
                 Opcode::LoadK
                 | Opcode::LoadI
                 | Opcode::AddF
@@ -193,6 +216,26 @@ impl Plan {
             };
             self.steps += 1;
             let (dst, lane) = match instruction {
+                I::TryBegin { handler_offset } if origin == 0 && !outer => {
+                    handler = Some(pc.checked_add_signed(handler_offset as isize)?);
+                    armed = true;
+                    continue;
+                }
+                I::TryEnd if armed => {
+                    armed = false;
+                    continue;
+                }
+                I::MathExtended { sub_op, operands } => {
+                    let mut pos = 0;
+                    let dst = encoding::decode_reg(&operands, &mut pos).ok()?;
+                    let src = encoding::decode_reg(&operands, &mut pos).ok()?;
+                    if pos != operands.len() {
+                        return None;
+                    }
+                    let arg = frame.get(src)?.float()?;
+                    let op = closed::unary(sub_op)?;
+                    (dst, Lane::Float(self.emit(Op::Unary(op, arg))))
+                }
                 I::Mov { dst, src } => (dst, frame.get(src)?),
                 I::LoadK { dst, const_id } => {
                     let id = ConstId(const_id);
@@ -231,6 +274,7 @@ impl Plan {
                     }
                 }
                 I::DropTyped { src, type_ref } => {
+                    let type_ref = TypeRef::Concrete(closed::scalar(&type_ref, frame.witness)?);
                     if frame.get(src)?.ty() != type_ref
                         || !crate::drop_plan::has_trivial_cleanup(&type_ref)
                     {
@@ -245,12 +289,29 @@ impl Plan {
                     }
                     continue;
                 }
-                I::Call { dst, func_id, args } if outer => {
+                I::Call { dst, func_id, args }
+                | I::CallG {
+                    dst, func_id, args, ..
+                } if outer => {
+                    let witness = match &instruction {
+                        I::CallG { type_args, .. } => {
+                            let [ty] = type_args.as_slice() else {
+                                return None;
+                            };
+                            Some(closed::scalar(ty, None)?)
+                        }
+                        _ => None,
+                    };
                     let target = FunctionId(func_id);
                     let operand = u16::try_from(origin + 1).ok()?;
-                    let selected = Sites::plain_body(state, f.id, operand)?;
+                    let edge = closed::Edge {
+                        pc: operand,
+                        target,
+                        witness,
+                    };
+                    let selected = edge.selected(state, f.id)?;
                     let child = state.module.get_function(target)?;
-                    let mut next = Frame::new(child)?;
+                    let mut next = Frame::specialize(child, witness)?;
                     if child.id != target
                         || !transient::verified_entry(state, target)
                         || selected.target != target
@@ -268,12 +329,13 @@ impl Plan {
                     }
                     for (i, param) in child.params.iter().enumerate() {
                         let lane = frame.get(Reg(args.start.0.checked_add(i as u16)?))?;
-                        if lane.ty() != param.type_ref {
+                        if lane.ty() != TypeRef::Concrete(closed::scalar(&param.type_ref, witness)?)
+                        {
                             return None;
                         }
                         next.slots[i] = Some(lane);
                     }
-                    self.calls.push((operand, target));
+                    self.calls.push(edge);
                     let start = usize::from(self.width);
                     let end = start + usize::from(next.width);
                     if self.increments.len() < end {
@@ -286,7 +348,17 @@ impl Plan {
                 }
                 I::Ret { value } => {
                     let lane = frame.get(value)?;
-                    if pc != code.len() || lane.ty() != f.return_type {
+                    if let Some(pad) = handler {
+                        if pc != pad || armed {
+                            return None;
+                        }
+                        closed::cleanup(code, pad, frame.width, frame.witness)?;
+                    } else if pc != code.len() {
+                        return None;
+                    }
+                    if lane.ty()
+                        != TypeRef::Concrete(closed::scalar(&f.return_type, frame.witness)?)
+                    {
                         return None;
                     }
                     if outer {
@@ -386,6 +458,11 @@ impl Plan {
                         _ => return None,
                     }
                 }
+                Op::Unary(op, a) => {
+                    let raw = op(f64::from_bits(lanes[usize::from(a)])).to_bits();
+                    Value::try_from_f64_bits(raw)?;
+                    raw
+                }
                 Op::ExactFloat(a) => {
                     let raw = lanes[usize::from(a)];
                     Value::try_from_f64_bits(raw)?;
@@ -400,7 +477,11 @@ impl Plan {
 fn lookup(state: &mut InterpreterState, id: FunctionId) -> Maybe<usize> {
     let f = state.module.get_function(id)?;
     let key = usize::try_from(id.0).ok()?;
-    if f.return_type != TypeRef::Concrete(TypeId::FLOAT) || f.id != id || key >= 65536 {
+    let transfer = owner::candidate(f);
+    if (!transfer && f.return_type != TypeRef::Concrete(TypeId::FLOAT))
+        || f.id != id
+        || key >= 65536
+    {
         return None;
     }
     let cache = &mut state.transient.leaves.terminal;
@@ -418,7 +499,11 @@ fn lookup(state: &mut InterpreterState, id: FunctionId) -> Maybe<usize> {
             if cache.plans.len() == MAX_PLANS {
                 return None;
             }
-            let plan = Plan::build(state, f)?;
+            let plan = if transfer {
+                owner::Transfer::build(state, f)?
+            } else {
+                Plan::build(state, f)?
+            };
             let cache = &mut state.transient.leaves.terminal;
             let index = cache.plans.len();
             cache.plans.push(plan);
@@ -482,15 +567,20 @@ impl Plan {
             || state.transient.local_lists.departing(outer)
             || state.transient.local_lists.departing(outer + 1)
             || (state.config.max_instructions != 0 && end > state.config.max_instructions)
-            || self.calls.iter().any(|&(pc, target)| {
-                Sites::plain_body(state, id, pc).is_none_or(|body| body.target != target)
+            || self.calls.iter().any(|edge| {
+                edge.selected(state, id)
+                    .is_none_or(|body| body.target != edge.target)
             })
         {
             return None;
         }
-        let value = match selected {
-            Some((v, _)) => v,
-            None => self.evaluate(state, input)?,
+        let value = match (self.transfer, selected) {
+            (Some(owner), _) => {
+                let arg = input(0);
+                owner.accepts(state, arg).then_some(arg)?
+            }
+            (_, Some((v, _))) => v,
+            _ => self.evaluate(state, input)?,
         };
         // Never skip a mutable cancellation poll. An expired deadline
         // replays at its precise wire instruction.
@@ -571,8 +661,26 @@ fn call(
     let Some(caller) = state.call_stack.current() else {
         return false;
     };
+    let transfer = plan.transfer;
+    // Only an actual direct, by-value call. The graph and method edges
+    // currently prove scalar results only. A live local ownership ticket
+    // must still observe a physical frame.
+    if transfer.is_some()
+        && (receiver.is_some()
+            || !matches!(entry, Entry::Handler)
+            || state.transient.observes_branch()
+            || state
+                .transient
+                .local_lists
+                .departing(state.call_stack.depth())
+            || state.intercept_verdicts.get(id.0 as usize) != Some(&super::super::calls::IV_NONE))
+    {
+        return false;
+    }
     let has_receiver = u16::from(receiver.is_some());
-    let base = caller.reg_base + u32::from(caller.reg_count);
+    let Some(base) = caller.reg_base.checked_add(u32::from(caller.reg_count)) else {
+        return false;
+    };
     if !eligible(state, id)
         || !transient::verified_entry(state, caller.function)
         || !caller.parameter_convention_checked
@@ -591,12 +699,19 @@ fn call(
             .conventions
             .checked_value_edge(&state.module, caller.function, id)
         || (matches!(entry, Entry::Graph)
-            && !state.transient.local_lists.permits_graph_call(
-                state,
-                args,
-                dst,
-                plan.calls.is_empty(),
-            ))
+            && if receiver.is_some() {
+                !state
+                    .transient
+                    .local_lists
+                    .permits_numeric_graph(state, Some(dst))
+            } else {
+                !state.transient.local_lists.permits_graph_call(
+                    state,
+                    args,
+                    dst,
+                    plan.calls.is_empty(),
+                )
+            })
     {
         return false;
     }
@@ -617,6 +732,16 @@ fn call(
     {
         return false;
     }
+    if let Some(owner) = transfer {
+        let width = plan.width;
+        owner.retired(state, base, width, value);
+        #[cfg(feature = "heap_census")]
+        if let Some(frame) = state.call_stack.current() {
+            state
+                .heap
+                .census_iteration_probe(frame.function, frame.pc, id, "owned_transfer");
+        }
+    }
     state.context_stack.end_scope(state.call_stack.depth() + 1);
     state.global_instruction_count = end;
     state.set_reg(dst, value);
@@ -632,6 +757,11 @@ pub(in crate::interpreter::dispatch_table) fn terminal_return(
     }
     let key = lookup(state, id)?;
     let plan = &state.transient.leaves.terminal.plans[key];
+    // The initial calls execute the original frame, including its
+    // exception scopes. Only later selected calls consume the transfer.
+    if plan.transfer.is_some() {
+        return None;
+    }
     let frame = state.call_stack.current()?;
     let base = frame.reg_base;
     let child = base.checked_add(u32::from(frame.reg_count))?;

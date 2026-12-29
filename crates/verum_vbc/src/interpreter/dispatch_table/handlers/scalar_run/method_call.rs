@@ -56,10 +56,6 @@ impl Site {
     pub(super) fn run(self, state: &mut InterpreterState) -> Maybe<()> {
         let frame = state.call_stack.current()?;
         if frame.pc != self.pc
-            || state
-                .transient
-                .local_lists
-                .departing(state.call_stack.depth())
             || self.receiver.0 >= frame.reg_count
             || self.dst.0 >= frame.reg_count
         {
@@ -90,6 +86,11 @@ impl Site {
         }
         // No failure points remain. The checked leaf cannot observe the
         // watched object. Its result cannot overwrite that physical slot.
+        state
+            .transient
+            .local_lists
+            .deferred
+            .cached_numeric(state.call_stack.depth());
         state.set_pc(self.resume);
         if let Some(watch) = state.transient.take_watch() {
             transient::selected_numeric(state, &watch);

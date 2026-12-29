@@ -101,13 +101,19 @@ impl Sites {
     ) -> Maybe<Body> {
         let sites = &state.direct_calls;
         if sites.owner.as_ptr() != Arc::as_ptr(&state.module)
-            || crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceCalls)
+            || crate::interpreter::env_flags::is_set(
+                crate::interpreter::env_flags::Flag::TraceCalls,
+            )
         {
             return None;
         }
-        let body = sites.lookup(Site { caller, pc: u32::from(operand_pc), limit: u32::MAX })?;
-        (state.intercept_verdicts.get(body.target.0 as usize)
-            == Some(&super::calls::IV_NONE)).then_some(body)
+        let body = sites.lookup(Site {
+            caller,
+            pc: u32::from(operand_pc),
+            limit: u32::MAX,
+        })?;
+        (state.intercept_verdicts.get(body.target.0 as usize) == Some(&super::calls::IV_NONE))
+            .then_some(body)
     }
 
     pub(super) fn remember(&mut self, module: &VbcModule, site: Site, body: Body) {
@@ -165,6 +171,36 @@ struct GenericBody {
 const GENERIC_SLOTS: usize = 256;
 
 impl GenericSite {
+    /// A plain terminal frame never inherits witnesses from its caller.
+    /// Match the exact ordinary selection, including the callee's binding.
+    #[inline]
+    pub(super) fn selected_scalar(
+        state: &InterpreterState,
+        caller: FunctionId,
+        operand_pc: u16,
+        witness: crate::types::TypeId,
+    ) -> Maybe<Body> {
+        let sites = &state.direct_calls;
+        if sites.owner.as_ptr() != Arc::as_ptr(&state.module)
+            || crate::interpreter::env_flags::is_set(
+                crate::interpreter::env_flags::Flag::TraceCalls,
+            )
+        {
+            return None;
+        }
+        let key = Self {
+            site: Site {
+                caller,
+                pc: u32::from(operand_pc),
+                limit: u32::MAX,
+            },
+            bindings: None,
+        };
+        let cached = sites.generics.get(key.slot())?.as_ref()?;
+        (cached.key == key && cached.witnesses.as_deref()? == [TypeRef::Concrete(witness)])
+            .then_some(cached.body)
+    }
+
     #[inline]
     pub(super) fn current(state: &mut InterpreterState) -> Maybe<Self> {
         let site = Sites::current(state)?;
@@ -187,16 +223,15 @@ impl GenericSite {
         (cached.key == self).then(|| (cached.body, cached.witnesses.clone()))
     }
 
-    pub(super) fn remember(
-        self,
-        sites: &mut Sites,
-        body: Body,
-        witnesses: Maybe<Arc<[TypeRef]>>,
-    ) {
+    pub(super) fn remember(self, sites: &mut Sites, body: Body, witnesses: Maybe<Arc<[TypeRef]>>) {
         if sites.generics.is_empty() {
             sites.generics.resize_with(GENERIC_SLOTS, || None);
         }
-        sites.generics[self.slot()] = Some(GenericBody { key: self, body, witnesses });
+        sites.generics[self.slot()] = Some(GenericBody {
+            key: self,
+            body,
+            witnesses,
+        });
     }
 }
 

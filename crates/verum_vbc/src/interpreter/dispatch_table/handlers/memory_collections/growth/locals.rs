@@ -338,14 +338,34 @@ impl Locals {
 
     #[inline]
     fn owns_frame_locals(&self, depth: usize) -> bool {
+        self.deferred.depth == depth || self.owns_storage(depth)
+    }
+
+    #[inline]
+    fn owns_storage(&self, depth: usize) -> bool {
         self.depth == depth
             || self.detach.departing(depth)
             || self.append.depth == depth
             || self.views.departing(depth)
             || self.text.departing(depth)
             || self.borrow_depth == depth
-            || self.deferred.depth == depth
             || self.records.departing(depth)
+    }
+
+    // This admission is narrower than a general call. An observer graph
+    // can execute only a checked, by-value numeric leaf. Any ownership
+    // protocol except an ordinary suspended projection keeps its hooks.
+    #[inline]
+    pub(in crate::interpreter) fn permits_numeric_graph(
+        &self,
+        state: &InterpreterState,
+        dst: Maybe<Reg>,
+    ) -> bool {
+        let depth = state.call_stack.depth();
+        depth != 0
+            && !self.owns_storage(depth)
+            && !self.returned.departing(depth)
+            && self.deferred.permits_numeric_graph(state, dst)
     }
 
     // Only the checked scalar executor may ask to cross a live constructor.
