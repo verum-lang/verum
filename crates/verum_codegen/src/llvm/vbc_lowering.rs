@@ -3227,7 +3227,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             flow.packed_projections(&vbc_func.instructions, &field_inputs)?;
         // The two maps describe disjoint instructions: CloneTyped and RefSlice.
         packed_projections.extend(field_inputs);
-        ctx.initialize_array_storage(
+        let selection = ctx.initialize_array_storage(
             self.array_returns.clone(),
             &mut packed_projections,
             &flow,
@@ -5208,7 +5208,16 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     }
                     ctx.emitting_unwind_cleanup = pending_cleanup.map(|_| ctx.llvm_context().bool_type().const_int(1, false));
                     let bare_target = bare_sites.get(&instr_idx).copied();
-                    lower_instruction_with_producers(&mut ctx, instr, &reaching_callables, bare_target)?;
+                    lower_instruction_with_producers(&mut ctx, instr, &reaching_callables, bare_target)
+                        .map_err(|error| {
+                            let descriptor = &vbc_func.descriptor;
+                            let wire = vbc_module.bytecode.get(descriptor.bytecode_offset as usize..)
+                                .and_then(|tail| tail.get(..descriptor.bytecode_length as usize));
+                            selection.explain(
+                                error, instr_idx, &vbc_func.instructions, wire, &flow,
+                                |id, arity| ctx.selected_container(ctx.array_returns(), id, arity),
+                            )
+                        })?;
                     ctx.emitting_unwind_cleanup = None;
                     type_tests.record(instr_idx, &ctx)?;
 

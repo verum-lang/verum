@@ -819,8 +819,20 @@ impl InstructionFlow {
         body: &[I],
         selected: impl Fn(u32, u8) -> Maybe<SelectedContainer>,
     ) -> Result<SelectedInputs> {
+        self.observe_selected_containers(body, selected, |_, _| {})
+    }
+
+    /// The ordinary proof uses a zero-sized no-op observer. Only diagnostics
+    /// replay the bounded visit with a register of interest.
+    pub(in crate::llvm) fn observe_selected_containers(
+        &self,
+        body: &[I],
+        selected: impl Fn(u32, u8) -> Maybe<SelectedContainer>,
+        mut observe: impl FnMut(usize, crate::llvm::array_storage::SelectionEvent<'_>),
+    ) -> Result<SelectedInputs> {
+        use crate::llvm::array_storage::{SelectionEvent as Event, SELECTION_LIMIT};
         const TEXT_HINT: u8 = 5; // Instruction::Len
-        if body.is_empty() || body.len() > 4096 {
+        if body.is_empty() || body.len() > SELECTION_LIMIT {
             return Ok(SelectedInputs::default());
         }
         let mut inputs = ContainerInputs::new();
@@ -847,9 +859,14 @@ impl InstructionFlow {
                             Some(_) => {
                                 conflict.get_or_insert((pc, src, "non-Text result used for a Text extent"));
                             }
-                            None => proven = false,
+                            None => {
+                                observe(pc, Event::Unproved(src));
+                                proven = false;
+                            }
                         }
-                        state.remove(&dst);
+                        if state.remove(&dst).is_some() {
+                            observe(pc, Event::Killed(dst, "text extent destination"));
+                        }
                         continue;
                     }
                     match op {
@@ -878,10 +895,17 @@ impl InstructionFlow {
                                     packed = matches!(fact, ArrayResultFact::Packed { .. });
                                     inputs.insert(pc, (*arr, Some(*fact)));
                                 }
-                                _ => proven = false,
+                                _ => {
+                                    observe(pc, Event::Unproved(*arr));
+                                    proven = false;
+                                }
                             }
                             match op {
-                                I::Len { dst, .. } => { state.remove(dst); }
+                                I::Len { dst, .. } => {
+                                    if state.remove(dst).is_some() {
+                                        observe(pc, Event::Killed(*dst, "length destination"));
+                                    }
+                                }
                                 // The selected packed load checks its index and
                                 // reads a scalar. Only its destination changes.
                                 I::GetE { dst, idx, .. } if packed && scalar(state.get(idx)) => {
@@ -905,10 +929,14 @@ impl InstructionFlow {
                                     if matches!(facts.get(*idx), Some(ArrayResultFact::Integer(_))) {
                                         state.remove(dst);
                                     } else {
+                                        observe(pc, Event::Clear(state, "no local integer index"));
                                         state.clear();
                                     }
                                 }
-                                _ => state.clear(),
+                                _ => {
+                                    observe(pc, Event::Clear(state, "unproved read or write"));
+                                    state.clear();
+                                }
                             }
                         }
                         // The allocation itself establishes the representation.
@@ -916,8 +944,10 @@ impl InstructionFlow {
                         // Calls, exposed references and indirect writes still
                         // discard this proof, including on loop backedges.
                         I::NewList { dst, .. } => {
+                            observe(pc, Event::Clear(state, "allocation"));
                             state.clear();
                             state.insert(*dst, SelectedContainer::LocalList);
+                            observe(pc, Event::Defined(*dst));
                         }
                         // ListPush can grow the buffer but leaves the
                         // newly allocated List header in its original slot.
@@ -935,29 +965,40 @@ impl InstructionFlow {
                                 && !state.contains_key(src)
                                 && !state.contains_key(dst) =>
                         {
-                            state.retain(|_, fact| matches!(fact, SelectedContainer::LocalList));
+                            state.retain(|reg, fact| {
+                                let keep = matches!(fact, SelectedContainer::LocalList);
+                                if !keep { observe(pc, Event::Killed(*reg, "typed clone")); }
+                                keep
+                            });
                         }
                         I::MemExtended { sub_op, .. }
                             if *sub_op == MemSubOpcode::NewByteList.to_byte() =>
                         {
+                            observe(pc, Event::Clear(state, "byte allocation"));
                             state.clear();
                             if let Some(Assignment::Overwrite(dst)) =
                                 Operands::decode(op).map(|roles| roles.assignment)
                             {
                                 state.insert(dst, SelectedContainer::LocalList);
+                                observe(pc, Event::Defined(dst));
                             }
                         }
                         I::Call { dst, func_id, args } => {
+                            observe(pc, Event::Clear(state, "call"));
                             state.clear();
                             if let Some(result) = selected(*func_id, args.count) {
                                 state.insert(*dst, result);
+                                observe(pc, Event::Defined(*dst));
                             }
                         }
                         I::Mov { dst, src } => {
                             let known = state.get(src).copied();
-                            state.remove(dst);
+                            if state.remove(dst).is_some() && known.is_none() {
+                                observe(pc, Event::Killed(*dst, "move from unknown source"));
+                            }
                             if let Some(result) = known && state.len() < 64 {
                                 state.insert(*dst, result);
+                                observe(pc, Event::Defined(*dst));
                             }
                         }
                         // A compiler-generated cleanup prologue may make the
@@ -982,6 +1023,7 @@ impl InstructionFlow {
                                 }
                             }
                             if !scalar(state.get(a)) || rhs.is_some_and(|b| !scalar(state.get(b))) {
+                                observe(pc, Event::Clear(state, "non-scalar operand"));
                                 state.clear();
                             } else if matches!(state.remove(dst), Some(SelectedContainer::Array(_)
                                 | SelectedContainer::FreshPacked(_) | SelectedContainer::ReplacedByInteger))
@@ -995,17 +1037,24 @@ impl InstructionFlow {
                         | I::LoadK { dst, .. } | I::LoadUnit { dst }
                         | I::LoadTrue { dst } | I::LoadFalse { dst }
                         | I::CmpI { dst, .. } | I::CmpU { dst, .. } => {
-                            state.remove(dst);
+                            if state.remove(dst).is_some() {
+                                observe(pc, Event::Killed(*dst, "register overwritten"));
+                            }
                         }
                         I::DropTyped { src, type_ref } if verum_vbc::drop_plan::has_trivial_cleanup(type_ref) => {
-                            state.remove(src);
+                            if state.remove(src).is_some() {
+                                observe(pc, Event::Killed(*src, "register dropped"));
+                            }
                         }
                         I::Jmp { .. } | I::JmpIf { .. } | I::JmpNot { .. }
                         | I::JmpCmp { .. } | I::Switch { .. } | I::Nop
                         | I::TryBegin { .. } | I::TryEnd => {}
                         // Includes indirect writes, references, calls through a
                         // value and destruction that can invoke user code.
-                        _ => state.clear(),
+                        _ => {
+                            observe(pc, Event::Clear(state, "opaque operation"));
+                            state.clear();
+                        }
                     }
                 }
             },

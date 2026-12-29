@@ -2311,6 +2311,152 @@ fn selected_byte_initializer_survives_only_local_bounds_setup() {
 }
 
 #[test]
+fn selected_container_diagnostics_separate_an_unrelated_gap_and_a_local_barrier() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::bytecode::{decode_instruction, encode_instructions_with_fixup};
+    use verum_vbc::instruction::{Instruction as I, RegRange};
+
+    let module = VbcModule::new("container_gaps".into());
+    let inspect = |body: &[I]| {
+        let flow = InstructionFlow::build(&module, body).unwrap();
+        flow.selected_container_inputs(body, |id, count| {
+            (id == 170 && count == 1).then_some(SelectedContainer::Array(ArrayResultFact::List))
+        })
+        .unwrap()
+    };
+    let read = I::GetE { dst: Reg(7), arr: Reg(3), idx: Reg(6) };
+    let mut body = [
+        I::Len { dst: Reg(5), arr: Reg(1), type_hint: 1 },
+        I::Call { dst: Reg(2), func_id: 170, args: RegRange::new(Reg(0), 1) },
+        I::Mov { dst: Reg(3), src: Reg(2) },
+        I::LoadI { dst: Reg(6), value: 0 },
+        read.clone(),
+        I::NewList { dst: Reg(8), capacity_hint: 0 },
+        I::LoadI { dst: Reg(6), value: 1 },
+        read,
+        I::RetV,
+    ];
+    let mut wire = Default::default();
+    encode_instructions_with_fixup(&body, &mut wire);
+    let mut byte = 0;
+    let offsets = body.each_ref().map(|op| {
+        let start = byte;
+        assert_eq!(decode_instruction(&wire, &mut byte).unwrap(), *op);
+        start
+    });
+    let result = inspect(&body);
+    assert!(result.inputs.is_none() && result.conflict.is_none());
+    let explain = |encoded: &[u8]| {
+        let error = LlvmLoweringError::UnprovenArrayStorage("GetE r3".into());
+        let flow = InstructionFlow::build(&module, &body).unwrap();
+        let LlvmLoweringError::UnprovenArrayStorage(reason) =
+            SelectionStatus::Incomplete.explain(error, 4, &body, Some(encoded), &flow, |id, count| {
+                (id == 170 && count == 1).then_some(SelectedContainer::Array(ArrayResultFact::List))
+            })
+        else { panic!("changed rejection class"); };
+        reason
+    };
+    let report = explain(&wire);
+    for expected in [
+        format!("GetE r3 at VBC ordinal 4 (wire byte +{})", offsets[4]),
+        "first unproved r1: Len at ordinal 0 (wire byte +0)".into(),
+        format!("first observed barrier for r3: NewList at ordinal 5 (wire byte +{})", offsets[5]),
+        format!("first unproved r3: GetE at ordinal 7 (wire byte +{})", offsets[7]),
+    ] {
+        assert!(report.contains(expected.as_str()), "{report}");
+    }
+    wire.pop();
+    let stale = explain(&wire);
+    assert!(stale.contains("NewList at ordinal 5") && !stale.contains("wire byte"), "{stale}");
+    let mut different = body.clone();
+    different[1] = I::Call { dst: Reg(2), func_id: 171, args: RegRange::new(Reg(0), 1) };
+    let mut unrelated = Default::default();
+    encode_instructions_with_fixup(&different, &mut unrelated);
+    let stale = explain(&unrelated);
+    assert!(stale.contains("NewList at ordinal 5") && !stale.contains("wire byte"), "{stale}");
+    assert!(result.checked().unwrap().is_none());
+    body[0] = I::Nop;
+    for barrier in [
+        I::Mov { dst: Reg(3), src: Reg(4) },
+        I::Call { dst: Reg(8), func_id: 8, args: RegRange::new(Reg(3), 1) },
+        I::RefMut { dst: Reg(4), src: Reg(2) },
+    ] {
+        body[5] = barrier;
+        let result = inspect(&body);
+        assert!(result.inputs.is_none());
+        let error = LlvmLoweringError::UnprovenArrayStorage("GetE r3".into());
+        let flow = InstructionFlow::build(&module, &body).unwrap();
+        let LlvmLoweringError::UnprovenArrayStorage(reason) =
+            SelectionStatus::Incomplete.explain(error, 4, &body, None, &flow, |id, count| {
+                (id == 170 && count == 1).then_some(SelectedContainer::Array(ArrayResultFact::List))
+            })
+        else { panic!("changed rejection class"); };
+        assert!(reason.contains("first observed barrier for r3:"), "{reason}");
+        assert!(reason.contains("at ordinal 5") && !reason.contains("wire byte"), "{reason}");
+        assert!(reason.contains("first unproved r3: GetE at ordinal 7"), "{reason}");
+    }
+    body[5] = I::Nop;
+    assert!(inspect(&body).checked().unwrap().is_some());
+}
+
+#[test]
+fn selected_container_diagnostics_follow_the_redefined_owner_across_an_early_exit() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::instruction::{Instruction as I, RegRange};
+
+    let module = VbcModule::new("owner_reuse".into());
+    let make = I::Call { dst: Reg(3), func_id: 7, args: RegRange::new(Reg(0), 1) };
+    let body = [
+        make.clone(),
+        I::NewList { dst: Reg(8), capacity_hint: 0 },
+        make,
+        I::JmpIf { cond: Reg(1), offset: 3 },
+        I::RefMut { dst: Reg(4), src: Reg(3) },
+        I::RetV,
+        I::Call { dst: Reg(8), func_id: 8, args: RegRange::new(Reg(3), 1) },
+        I::LoadI { dst: Reg(6), value: 0 },
+        I::GetE { dst: Reg(7), arr: Reg(3), idx: Reg(6) },
+        I::RetV,
+    ];
+    let selected = |id: u32, count: u8| {
+        (id == 7 && count == 1).then_some(SelectedContainer::Array(ArrayResultFact::List))
+    };
+    let flow = InstructionFlow::build(&module, &body).unwrap();
+    let mut status = SelectionStatus::default();
+    assert!(status.check(flow.selected_container_inputs(&body, selected).unwrap()).unwrap().is_none());
+    let error = LlvmLoweringError::UnprovenArrayStorage("GetE r3".into());
+    let LlvmLoweringError::UnprovenArrayStorage(reason) =
+        status.explain(error, 8, &body, None, &flow, selected)
+    else { panic!("changed rejection class"); };
+    assert!(reason.contains("first observed barrier for r3: Call at ordinal 6"), "{reason}");
+    assert!(!reason.contains("NewList") && !reason.contains("RefMut"), "{reason}");
+}
+
+#[test]
+fn selected_container_diagnostics_budget_and_unrelated_errors_never_retry() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::instruction::Instruction as I;
+
+    let module = VbcModule::new("container_budget".into());
+    let mut body = verum_common::List::from_elem(I::Nop, SELECTION_LIMIT + 1);
+    body[0] = I::GetE { dst: Reg(7), arr: Reg(3), idx: Reg(6) };
+    body[SELECTION_LIMIT] = I::RetV;
+    let flow = InstructionFlow::build(&module, &body).unwrap();
+    let never = |_: u32, _: u8| -> Maybe<SelectedContainer> { panic!("no selected calls should be queried") };
+    let mut selection = SelectionStatus::default();
+    assert!(selection.check(flow.selected_container_inputs(&body, never).unwrap()).unwrap().is_none());
+    let error = LlvmLoweringError::UnprovenArrayStorage("GetE r3".into());
+    let LlvmLoweringError::UnprovenArrayStorage(reason) =
+        selection.explain(error, 0, &body, None, &flow, never)
+    else { panic!("changed rejection class"); };
+    assert!(reason.contains("GetE r3 at VBC ordinal 0"), "{reason}");
+    assert!(reason.contains("4097 instructions exceed 4096"), "{reason}");
+    let unrelated = LlvmLoweringError::VerificationFailed("different error".into());
+    assert!(matches!(selection.explain(unrelated, 0, &body, None, &flow, never),
+        LlvmLoweringError::VerificationFailed(_)));
+}
+
+#[test]
 fn selected_list_reads_preserve_only_an_unchanged_owner_and_known_index() {
     use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
     use verum_vbc::instruction::{Instruction as I, RegRange};

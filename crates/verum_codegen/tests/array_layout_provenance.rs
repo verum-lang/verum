@@ -557,6 +557,67 @@ fn a_selected_list_survives_short_circuit_reads_with_live_length_checks() {
     }
 }
 
+#[test]
+fn selected_container_diagnostics_identify_the_first_read_and_later_call_barrier() {
+    let image = source_image::specialize(source_image::module(
+        r#"
+        fn make_group(seed: Int) -> [Int; 3] {
+            [seed, seed + 1, seed + 2]
+        }
+        fn overlap(seed: Int) -> Bool {
+            let left = make_group(seed);
+            if left[0] == left[1] { return false; }
+            let right = make_group(seed + 1);
+            left[1] == right[0]
+        }
+        fn main() -> Int {
+            assert(overlap(7));
+            73
+        }
+        "#,
+    ));
+    let overlap = image.find_function_by_name("overlap").unwrap();
+    let ops = image
+        .get_function(overlap)
+        .unwrap()
+        .instructions
+        .as_deref()
+        .unwrap();
+    let (first, arr) = ops
+        .iter()
+        .enumerate()
+        .find_map(|(pc, op)| match op {
+            I::GetE { arr, .. } => Some((pc, *arr)),
+            _ => None,
+        })
+        .unwrap();
+    let call = ops
+        .iter()
+        .enumerate()
+        .skip(first + 1)
+        .find_map(|(pc, op)| matches!(op, I::Call { .. }).then_some(pc))
+        .unwrap();
+    let next = ops
+        .iter()
+        .enumerate()
+        .skip(call + 1)
+        .find_map(|(pc, op)| matches!(op, I::GetE { arr: r, .. } if *r == arr).then_some(pc))
+        .unwrap();
+    // This pass still rejects the whole body. A missing later read must
+    // never be diagnosed as destruction of the register before its first use.
+    let Err(LlvmLoweringError::UnprovenArrayStorage(message)) = lower(&image) else {
+        panic!("expected a selected-container rejection across the second call");
+    };
+    for expected in [
+        format!("GetE r{} has no selected array storage", arr.0),
+        format!("at VBC ordinal {first}"),
+        format!("first observed barrier for r{}: Call at ordinal {call}", arr.0),
+        format!("first unproved r{}: GetE at ordinal {next}", arr.0),
+    ] {
+        assert!(message.contains(expected.as_str()), "{message}");
+    }
+}
+
 // The VBC producer selects a repeated List only without an explicit packed
 // annotation. Use a word from that array as the reader's dynamic index.
 fn word_loan_image(index: i64) -> VbcModule {

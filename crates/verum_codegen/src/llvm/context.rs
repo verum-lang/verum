@@ -3234,6 +3234,37 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         LlvmLoweringError::UnprovenArrayStorage(detail.into())
     }
 
+    pub(super) fn selected_container(
+        &self,
+        returns: &super::array_storage::ArrayReturns<'ctx>,
+        id: u32,
+        arity: u8,
+    ) -> Maybe<super::array_storage::SelectedContainer> {
+        use super::array_storage::SelectedContainer;
+        let callee = self.resolve_call_declaration(id).ok()?;
+        if callee.params.len() != usize::from(arity) {
+            return None;
+        }
+        if returns.text.contains(&callee.id.0) {
+            return Some(SelectedContainer::Text);
+        }
+        let target = self.resolve_func_id(callee.id.0)?;
+        if returns.shared_list_views.get(&target) == Some(&callee.id) {
+            return Some(SelectedContainer::SharedListView);
+        }
+        if let Some(&copy) = returns.copies.get(&target)
+            && copy.target == callee.id
+        {
+            return Some(SelectedContainer::ByteCopy(copy));
+        }
+        let fact = returns.arrays.get(&target).copied()?;
+        Some(if returns.fresh_packed.contains(&target) {
+            SelectedContainer::FreshPacked(fact)
+        } else {
+            SelectedContainer::Array(fact)
+        })
+    }
+
     /// Install the completed selected-body contracts once at function setup.
     pub(super) fn initialize_array_storage(
         &mut self,
@@ -3242,35 +3273,14 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         flow: &super::vbc_lowering::instruction_flow::InstructionFlow,
         body: &[Instruction],
         parameters: &[ParamDescriptor],
-    ) -> Result<()> {
+    ) -> Result<super::array_storage::SelectionStatus> {
         let mut storage =
             super::array_storage::ArrayStorage::for_body_in(self.vbc_module(), body, parameters);
         storage.has_copy_returns = !returns.copies.is_empty();
-        storage.classify_inputs(flow, body, parameters, inputs, self.vbc_module(), |id, arity| {
-            use super::array_storage::SelectedContainer;
-            let callee = self.resolve_call_declaration(id).ok()?;
-            if callee.params.len() != usize::from(arity) {
-                return None;
-            }
-            if returns.text.contains(&callee.id.0) {
-                return Some(SelectedContainer::Text);
-            }
-            let target = self.resolve_func_id(callee.id.0)?;
-            if returns.shared_list_views.get(&target) == Some(&callee.id) {
-                return Some(SelectedContainer::SharedListView);
-            }
-            if let Some(&copy) = returns.copies.get(&target)
-                && copy.target == callee.id
-            {
-                return Some(SelectedContainer::ByteCopy(copy));
-            }
-            let fact = returns.arrays.get(&target).copied()?;
-            Some(if returns.fresh_packed.contains(&target) {
-                SelectedContainer::FreshPacked(fact)
-            } else {
-                SelectedContainer::Array(fact)
-            })
-        })?;
+        let selection = storage.classify_inputs(
+            flow, body, parameters, inputs, self.vbc_module(),
+            |id, arity| self.selected_container(&returns, id, arity),
+        )?;
         if !returns.scalar_lists.is_empty() && let Some(module) = self.vbc_module() {
             if let Some(formals) = returns.list_reads.get(&self.function()) {
                 for reg in formals {
@@ -3425,7 +3435,8 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                     other => other,
                 };
                 self.array_storage_error(error, Some(pc))
-            })
+            })?;
+        Ok(selection)
     }
 
     pub(in crate::llvm) fn array_returns(&self) -> &super::array_storage::ArrayReturns<'ctx> {

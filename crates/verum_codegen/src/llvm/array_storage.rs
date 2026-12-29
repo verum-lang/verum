@@ -58,6 +58,183 @@ impl SelectedInputs {
     }
 }
 
+pub(super) const SELECTION_LIMIT: usize = 4096;
+
+/// Only the pass outcome escapes the ordinary analysis. No per-register
+/// diagnostic map, second traversal, or wire processing on success.
+#[derive(Debug, Default)]
+pub(super) enum SelectionStatus {
+    #[default]
+    Other,
+    Incomplete,
+}
+
+pub(super) enum SelectionEvent<'a> {
+    Unproved(Reg),
+    Clear(&'a Map<Reg, SelectedContainer>, &'static str),
+    Killed(Reg, &'static str),
+    Defined(Reg),
+}
+
+#[derive(Clone, Copy, Default)]
+enum RegisterEvent {
+    #[default]
+    None,
+    Defined,
+    Lost(&'static str),
+}
+
+/// A cleanup on an early return may precede an access in the file but
+/// cannot reach it. Propagate only the ordinal of a possible barrier
+/// through the same CFG, dropping it on a new selected definition.
+fn reaching_barrier(
+    flow: &super::vbc_lowering::instruction_flow::InstructionFlow,
+    body: &[Instruction],
+    events: &[RegisterEvent],
+    gap: usize,
+) -> Maybe<(usize, &'static str)> {
+    let mut observed: Maybe<usize> = None;
+    let earlier = |a: Maybe<usize>, b: Maybe<usize>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => a.or(b),
+    };
+    flow.propagate(
+        body, None, &None,
+        |block, current| {
+            for at in block {
+                if at == gap { observed = earlier(observed, *current); }
+                match events[at] {
+                    RegisterEvent::None => {}
+                    RegisterEvent::Defined => *current = None,
+                    RegisterEvent::Lost(_) => *current = earlier(*current, Some(at)),
+                }
+            }
+        },
+        |previous, incoming| {
+            let old = *previous;
+            *previous = earlier(old, *incoming);
+            *previous != old
+        },
+    ).ok()?;
+    let at = observed?;
+    let RegisterEvent::Lost(why) = events[at] else { return None; };
+    Some((at, why))
+}
+
+/// Wire bytes can be absent or stale after specialization. Use the bounded
+/// decoder and check all relocated instructions, including jump destinations.
+/// Do not encode a potentially invalid in-memory body to invent offsets.
+fn matching_offsets(body: &[Instruction], wire: &[u8]) -> Maybe<verum_common::List<usize>> {
+    use verum_vbc::bytecode::{decode_instruction, decode_relocatable};
+    if wire.len() > 128 * 1024 || body.len() > SELECTION_LIMIT { return None; }
+    let mut offsets = verum_common::List::new();
+    let mut byte = 0;
+    for _ in body {
+        offsets.push(byte);
+        decode_instruction(wire, &mut byte).ok()?;
+    }
+    if byte != wire.len() || decode_relocatable(wire).ok()?.as_slice() != body { return None; }
+    Some(offsets)
+}
+
+impl SelectionStatus {
+    fn check(&mut self, attempt: SelectedInputs) -> Result<Maybe<ContainerInputs>> {
+        let inputs = attempt.checked()?;
+        if inputs.is_none() { *self = Self::Incomplete; }
+        Ok(inputs)
+    }
+
+    #[cold]
+    pub(super) fn explain(
+        &self,
+        error: LlvmLoweringError,
+        pc: usize,
+        body: &[Instruction],
+        wire: Maybe<&[u8]>,
+        flow: &super::vbc_lowering::instruction_flow::InstructionFlow,
+        selected: impl Fn(u32, u8) -> Maybe<SelectedContainer>,
+    ) -> LlvmLoweringError {
+        use Instruction as I;
+        let Some(reg) = body.get(pc).and_then(generic_container) else { return error; };
+        let LlvmLoweringError::UnprovenArrayStorage(reason) = error else { return error; };
+        let offsets = wire.and_then(|bytes| matching_offsets(body, bytes));
+        let location = |pc: usize| match offsets.as_ref().and_then(|offsets| offsets.get(pc)) {
+            Some(byte) => format!("ordinal {pc} (wire byte +{byte})"),
+            None => format!("ordinal {pc}"),
+        };
+        let mut message = format!("{reason} at VBC {}", location(pc));
+        if matches!(self, Self::Incomplete) {
+            if body.len() > SELECTION_LIMIT {
+                message.push_str(&format!(
+                    ", selected-container analysis skipped: {} instructions exceed {SELECTION_LIMIT}",
+                    body.len()
+                ));
+            } else {
+                // Revisit only this failed analysis with its original selector.
+                // The replay cannot supply inputs to lowering. CFG visits need
+                // not follow wire order; report the least observed ordinal.
+                let mut first_gap: Maybe<(usize, Reg)> = None;
+                let mut events = verum_common::List::from_elem(RegisterEvent::None, body.len());
+                let mut gap: Maybe<usize> = None;
+                let observation = flow.observe_selected_containers(body, selected, |at, event| {
+                    let why = match event {
+                        SelectionEvent::Unproved(owner) => {
+                            if first_gap.is_none_or(|(prev, _)| at < prev) {
+                                first_gap = Some((at, owner));
+                            }
+                            if owner == reg { gap = Some(gap.map_or(at, |prev| at.min(prev))); }
+                            return;
+                        }
+                        SelectionEvent::Clear(live, why) if live.contains_key(&reg) => why,
+                        SelectionEvent::Killed(owner, why) if owner == reg => why,
+                        SelectionEvent::Defined(owner) if owner == reg => {
+                            events[at] = RegisterEvent::Defined;
+                            return;
+                        }
+                        _ => return,
+                    };
+                    events[at] = RegisterEvent::Lost(why);
+                });
+                let site = |at: usize| {
+                    let name = match body[at] {
+                        I::GetE { .. } => "GetE",
+                        I::SetE { .. } => "SetE",
+                        I::Len { .. } => "Len",
+                        I::New { .. } => "New",
+                        I::NewList { .. } => "NewList",
+                        I::Mov { .. } => "Mov",
+                        I::Call { .. } => "Call",
+                        I::CallM { .. } => "CallM",
+                        I::RefMut { .. } => "RefMut",
+                        I::Ref { .. } => "Ref",
+                        I::DropTyped { .. } => "DropTyped",
+                        I::CloneTyped { .. } => "CloneTyped",
+                        I::TextExtended { .. } => "TextExtended",
+                        _ => "operation",
+                    };
+                    format!("{name} at {}", location(at))
+                };
+                if let Ok(SelectedInputs { inputs: None, conflict: None }) = observation
+                    && let Some((first, owner)) = first_gap
+                {
+                    message.push_str(&format!(
+                        ", selected-container analysis first unproved r{}: {}", owner.0, site(first)
+                    ));
+                    if let Some((at, why)) = gap.and_then(|gap| reaching_barrier(flow, body, &events, gap)) {
+                        message.push_str(&format!(
+                            ", first observed barrier for r{}: {} ({why})", reg.0, site(at)
+                        ));
+                    }
+                    if let Some(at) = gap && reg != owner {
+                        message.push_str(&format!(", first unproved r{}: {}", reg.0, site(at)));
+                    }
+                }
+            }
+        }
+        LlvmLoweringError::UnprovenArrayStorage(message.into())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ArrayReturns<'ctx> {
     /// These results prove storage only at a selected projection or read.
@@ -716,7 +893,8 @@ impl ArrayStorage {
         inputs: &mut ContainerInputs,
         module: Maybe<&VbcModule>,
         selected: impl Fn(u32, u8) -> Maybe<SelectedContainer>,
-    ) -> Result<()> {
+    ) -> Result<SelectionStatus> {
+        let mut selection = SelectionStatus::Other;
         if self.has_generic_access && !self.straight_line {
             let constants = module.map_or(&[][..], |module| module.constants.as_slice());
             let tables = flow.private_typed_tables(body, parameters.len(), inputs, constants)?;
@@ -729,7 +907,7 @@ impl ArrayStorage {
             inputs.extend(proven);
             self.has_generic_access = false;
         } else if self.has_generic_access && !self.straight_line
-            && let Some(proven) = flow.selected_container_inputs(body, &selected)?.checked()?
+            && let Some(proven) = selection.check(flow.selected_container_inputs(body, &selected)?)?
         {
             inputs.extend(proven);
             self.has_generic_access = false;
@@ -759,7 +937,7 @@ impl ArrayStorage {
             // not authorize even one access through an incoming reference.
             flow.local_list_inputs(body, module, inputs, &mut self.table_bounds, &mut self.copy_slots)?;
         }
-        Ok(())
+        Ok(selection)
     }
 
     pub(super) fn list_argument(&self, pc: usize, index: usize, register: Reg) -> Reg {
