@@ -236,3 +236,73 @@ fn erroneous_operands_still_report_a_type_error() {
         )
     });
 }
+
+#[test]
+fn replacing_a_generic_payload_does_not_reborrow_its_slot() {
+    // core.base.memory.replace, used to empty an owned slot before polling it again.
+    let head = r#"
+        type Pending<T> is Empty | Ready(T);
+        fn replace<T>(dest: &mut T, src: T) -> T { @intrinsic("replace", dest, src) }
+        fn discard<T>(value: T) {}
+        fn poll<T>(slot: &mut Pending<T>) {}
+        fn step<T>(slot: &mut Pending<T>, next: Pending<T>) {
+    "#;
+    for exchange in [
+        "replace(slot, next)",
+        r#"@intrinsic("replace", slot, next)"#,
+    ] {
+        accepts(&format!(
+            "{head} let old: Pending<T> = {exchange}; discard(old); poll(slot); }}"
+        ));
+    }
+}
+
+#[test]
+fn generic_aggregate_results_do_not_authorize_an_exclusive_loan() {
+    // As in List.splice, the record contains T but does not borrow its owner.
+    accepts(
+        r#"
+        type Store<T> is { item: T };
+        fn replace<T>(dest: &mut T, src: T) -> T { @intrinsic("replace", dest, src) }
+        implement<T> Store<T> {
+            fn swap_out(&mut self, next: Store<T>) -> Store<T> {
+                let old = replace(self, next);
+                old
+            }
+        }
+        "#,
+    );
+}
+
+#[test]
+fn a_qualified_unit_call_preserves_its_output_argument() {
+    // A codec forwards its caller's output handle to a module-level append helper.
+    accepts(
+        "module codec {
+            public fn encode_into(input: &Int, out: &mut Int) { *out = *input; }
+        }
+        fn encode(input: &Int, out: &mut Int) {
+            codec.encode_into(input, out);
+            cog.codec.encode_into(input, out)
+        }",
+    );
+}
+
+#[test]
+fn a_module_factory_completes_its_loan_once() {
+    let head = "mount tools.{Writer};
+        module tools {
+            public type Writer is { public target: &mut Int };
+            public fn make(target: &mut Int) -> Writer { Writer { target } }
+        }
+        fn probe() { let mut buf = 1; let other = 2;";
+    for path in ["tools.make", "cog.tools.make"] {
+        let call = format!("{head} let writer = {path}(&mut buf);");
+        accepts(&format!("{call} let read = &other; *writer.target; }}"));
+        conflict(
+            &format!("{call} let read = &buf; *writer.target; }}"),
+            "&mut buf",
+            "&buf",
+        );
+    }
+}

@@ -1995,6 +1995,15 @@ impl TypeChecker {
         Ok(())
     }
 
+    /// Only a concrete, substituted record field can turn an input address
+    /// into a fresh exclusive loan. An unknown payload (e.g. the old T in
+    /// replace(&mut T, T) -> T) still needs its lifetime bounds, but gives
+    /// no evidence that the result owns the address of the slot.
+    fn has_exclusive_result_field(&self, result: &Type) -> bool {
+        self.resolve_to_record_type(&self.unifier.apply(result))
+            .is_some_and(|fields| fields.values().any(|field| self.is_exclusive_owned_component(field)))
+    }
+
     /// Argument evaluation checks temporary addresses for conflicts without
     /// activating them. An owned result may keep some of those addresses. Fix
     /// their permission before the next operand (including a chained method)
@@ -2015,7 +2024,7 @@ impl TypeChecker {
         else { return Ok(()); };
         if self.type_registry.constructed_value(span).is_some()
             || self.reference_mode(result, span)?.is_some()
-            || !self.may_store_writable_reference(result)
+            || !self.has_exclusive_result_field(result)
         {
             return Ok(());
         }
