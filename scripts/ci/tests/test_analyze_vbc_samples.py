@@ -51,6 +51,55 @@ SLOT = "scalar_run::indexed_reads::execute_slot"
 
 
 class SampleTest(unittest.TestCase):
+    def test_dispatch_self_excludes_unclassified_children_and_other_images(self):
+        raw = graph((0, 11, LOOP), (1, 6, "unknown"), (2, 2, "unknown"),
+                    (1, 3, SELECT), (2, 1, "unknown"))
+        same = "verum_vbc::interpreter::unknown"
+        raw = raw.replace(f"2 {same}  (in verum)", f"2 {same}  (in other)")
+        report = scan(raw)
+        leaves = report["leaves"]
+        self.assertEqual(sum(r["stacks"] for r in leaves), report["stacks"])
+        self.assertEqual(report["dispatcher_leaf"], 3)
+        child = next(r for r in leaves if r["image"] == "other")
+        self.assertEqual(child["via"], {"image": "verum", "symbol": same})
+        self.assertTrue(all(r["via"] is None for r in leaves if r["leaf_region"]))
+        self.assertEqual(report["deepest"], {"dispatch": 9, "execute_selected": 3})
+        self.assertEqual(
+            {(r["region"], r["image"]): r["stacks"] for r in leaves
+             if r["symbol"] == same and r["leaf_region"] is None},
+            {("dispatch", "verum"): 4, ("dispatch", "other"): 2, ("execute_selected", "verum"): 1},
+        )
+
+    def test_shared_leaf_keeps_paths_distinct_until_a_new_region(self):
+        raw = graph((0, 10, LOOP),
+                    (1, 7, "first"), (2, 2, "middle"), (3, 2, "shared"),
+                    (2, 5, SELECT), (3, 5, "third"), (4, 5, "shared"),
+                    (1, 3, "second"), (2, 3, "shared"))
+        leaves = [r for r in scan(raw)["leaves"] if r["symbol"].endswith("::shared")]
+        self.assertCountEqual(
+            [(r["region"], r["via"]["symbol"].split("::")[-1], r["stacks"]) for r in leaves],
+            [("dispatch", "first", 2), ("dispatch", "second", 3), ("execute_selected", "third", 5)],
+        )
+
+    def test_leaf_totals_reconcile_per_region_across_windows(self):
+        with tempfile.TemporaryDirectory() as temp:
+            a, b, short = (Path(temp) / name for name in ("a", "b", "short"))
+            a.write_text(TREE)
+            b.write_text(TREE.replace("_platform_memcmp", "<deduplicated_symbol>")
+                         .replace("(in libsystem_platform.dylib)", "(in verum)"))
+            short.write_text(TREE.replace("10 _RN", "8 _RN"))
+            result = summarize([a, b, short], 9)
+            report = result["combined"]
+            rows = report["leaves"]
+            self.assertEqual(report["stacks"], 20)
+            self.assertEqual(sum(r["stacks"] for r in rows), 20)
+            self.assertEqual(sum(r["stacks"] for r in rows if r["leaf_region"] == "dispatch"),
+                             report["dispatcher_leaf"])
+            for region, count in report["deepest"].items():
+                self.assertEqual(sum(r["stacks"] for r in rows if r["region"] == region), count)
+            self.assertEqual(sum(r["stacks"] for r in rows if r["symbol"] == "<deduplicated_symbol>"), 2)
+            self.assertEqual([r["stacks"] for r in rows if r["symbol"] == "verum_vbc::handle_call"], [2])
+
     def test_inclusive_deduplicates_recursion_and_ignores_waiter_and_totals(self):
         row = scan(TREE)
         self.assertEqual(row["stacks"], 10)
@@ -149,7 +198,14 @@ class SampleTest(unittest.TestCase):
         readable = graph((0, 9, LOOP), (1, 7, VARIANT + "::<" + SELECT + "::{closure#8}>"),
                          (1, 1, SELECT + "::{closure#8}"),
                          (1, 1, "extended::validate_make_variant_typed"))
-        self.assertEqual(scan(raw), scan(readable))
+        left, right = scan(raw), scan(readable)
+        for result, spelling in [(left, prefix.replace("_RN", "_RIN")), (right, VARIANT)]:
+            self.assertIn(spelling, result["leaves"][0]["symbol"])
+            for frame in result["leaves"]:
+                del frame["symbol"]
+                if frame["via"]:
+                    del frame["via"]["symbol"]
+        self.assertEqual(left, right)
         self.assertEqual(scan(raw)["outcome"]["paths"], {"make_variant_with": 7, "none": 2})
         other = graph((0, 4, LOOP), (1, 2, "unrelated::execute_slot"),
                       (1, 1, SELECT + "_helper"), (1, 1, "transient::prepare::<" + SELECT + ">"))

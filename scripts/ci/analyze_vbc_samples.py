@@ -4,7 +4,10 @@
 One observation is a sampled stack, not an instruction, invocation, or CPU
 tick. Each category is inclusive, counted at most once per stack. An
 exclusive partition additionally uses the deepest named region, including
-its unclassified children. No attempt is made to reconstruct inlined code.
+its unclassified children. The leaves partition splits each such region by
+actual top frame, retaining its image and symbol. A null leaf_region denotes
+an unclassified child. For those rows, via is the first unclassified
+frame under that region. No attempt is made to reconstruct inlined code.
 
 The outcome slice starts at the innermost dispatch_loop_outcome. Its exact
 buckets partition that slice, while intersections include supersets. Paths
@@ -14,6 +17,7 @@ Use --probe-image NAME --image-uuid UUID to identify a probe explicitly.
 """
 import argparse
 from collections import Counter
+from dataclasses import dataclass
 from hashlib import sha256
 from itertools import combinations
 import json
@@ -126,6 +130,28 @@ def sample_identity(text, image="verum"):
     return int(interval[3]), matches[0]
 
 
+@dataclass
+class Frame:
+    remaining: int
+    path: tuple = ()
+    region: str | None = None
+    scope: tuple = ()
+    outcomes: int = 0
+    opaque: bool = False
+    owner: str = ""
+    symbol: str = ""
+    via: tuple | None = None
+
+
+def leaf_rows(counts):
+    """Keep distinct owners even for identical symbols in different images."""
+    return [
+        dict(region=region, leaf_region=leaf, image=owner, symbol=symbol, stacks=count,
+             via=dict(image=via[0], symbol=via[1]) if via else None)
+        for (region, leaf, owner, symbol, via), count in counts.most_common()
+    ]
+
+
 def scan(text, image="verum"):
     """Compute exclusive sample mass by subtracting immediate children."""
     graph = text.partition("\nCall graph:\n")[2]
@@ -134,6 +160,7 @@ def scan(text, image="verum"):
     stack = []
     inclusive = Counter()
     deepest = Counter()
+    leaves = Counter()
     paths = Counter()
     nested = 0
     deduplicated = 0
@@ -142,18 +169,20 @@ def scan(text, image="verum"):
 
     def finish():
         nonlocal dispatch_leaf, total, nested, deduplicated
-        count, path, leaf, scope, outcomes, opaque = stack.pop()
+        frame = stack.pop()
+        count, path = frame.remaining, frame.path
         if count and path:
             total += count
             inclusive.update({key: count for key in set(path)})
             deepest[path[-1]] += count
-            if leaf == "dispatch":
+            leaves[path[-1], frame.region, frame.owner, frame.symbol, frame.via] += count
+            if frame.region == "dispatch":
                 dispatch_leaf += count
-            if opaque:
+            if frame.opaque:
                 deduplicated += count
-            if outcomes:
-                paths[">".join(scope) or "none"] += count
-                if outcomes > 1:
+            if frame.outcomes:
+                paths[">".join(frame.scope) or "none"] += count
+                if frame.outcomes > 1:
                     nested += count
 
     for number, line in enumerate(graph.splitlines(), 1):
@@ -175,10 +204,11 @@ def scan(text, image="verum"):
                 or (depth == 0 and not re.match(r"Thread_\d+(?:\s|:|$)", frame))):
             raise ValueError(f"invalid thread at row {number}")
         if not stack:
-            stack.append([weight, (), None, (), 0, False])
+            stack.append(Frame(weight))
             continue
-        stack[-1][0] -= weight
-        if stack[-1][0] < 0:
+        parent = stack[-1]
+        parent.remaining -= weight
+        if parent.remaining < 0:
             raise ValueError(f"child counts exceed parent at row {number}")
         match = FRAME.fullmatch(frame)
         if not match:
@@ -187,19 +217,20 @@ def scan(text, image="verum"):
         if owner == image and (symbol.strip() == "???" or re.fullmatch(r"0x[\da-fA-F]+", symbol)):
             raise ValueError(f"unresolved {image} frame at row {number}, supply matching symbols")
         region = classify(symbol) if owner == image else None
-        _, path, _, scope, outcomes, opaque = stack[-1]
+        path, scope, outcomes = parent.path, parent.scope, parent.outcomes
         if region == "outcome":
             outcomes += 1
             scope = ()
             region = "dispatch"
         elif outcomes and region in OPERATIONS and region not in scope:
             scope = (*scope, region)
-        opaque |= owner == image and symbol == "<deduplicated_symbol>"
+        opaque = parent.opaque or (owner == image and symbol == "<deduplicated_symbol>")
         if region == "dispatch" and not path:
             path = ("dispatch",)
         elif region and path and region != path[-1]:
             path = (*path, region)
-        stack.append([weight, path, region, scope, outcomes, opaque])
+        via = None if region or not path else parent.via or (owner, symbol)
+        stack.append(Frame(weight, path, region, scope, outcomes, opaque, owner, symbol, via))
     else:
         raise ValueError("truncated call graph")
     while stack:
@@ -207,6 +238,7 @@ def scan(text, image="verum"):
     if not total:
         raise ValueError("no symbolized VBC dispatcher samples")
     return dict(stacks=total, inclusive=dict(inclusive), deepest=dict(deepest),
+                leaves=leaf_rows(leaves),
                 dispatcher_leaf=dispatch_leaf, deduplicated_stacks=deduplicated,
                 outcome=outcome_counts(paths, nested))
 
@@ -223,6 +255,7 @@ def summarize(paths, minimum, *, probe_image=None, image_uuid=None):
     windows = []
     totals = {"stacks": 0, "dispatcher_leaf": 0, "deduplicated_stacks": 0}
     outcome_paths = Counter()
+    leaves = Counter()
     nested = 0
     counts = {"inclusive": Counter(), "deepest": Counter()}
     for path in paths:
@@ -242,6 +275,11 @@ def summarize(paths, minimum, *, probe_image=None, image_uuid=None):
         keep = window["stacks"] >= minimum
         windows.append(dict(name=path.name, sha256=digest, included=keep, **window))
         if keep:
+            for row in window["leaves"]:
+                via = row["via"]
+                key = (row["region"], row["leaf_region"], row["image"], row["symbol"],
+                       (via["image"], via["symbol"]) if via else None)
+                leaves[key] += row["stacks"]
             outcome_paths.update(window["outcome"]["paths"])
             nested += window["outcome"]["nested_stacks"]
             for key in totals:
@@ -254,6 +292,7 @@ def summarize(paths, minimum, *, probe_image=None, image_uuid=None):
                 image=image, role="probe" if probe_image else "cli",
                 interval_ms=identity[0], image_uuid=identity[1],
                 windows=windows, combined={**totals, **counts,
+                                           "leaves": leaf_rows(leaves),
                                            "outcome": outcome_counts(outcome_paths, nested)})
 
 
