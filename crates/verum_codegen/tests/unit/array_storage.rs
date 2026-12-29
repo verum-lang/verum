@@ -2457,6 +2457,244 @@ fn selected_container_diagnostics_budget_and_unrelated_errors_never_retry() {
 }
 
 #[test]
+fn selected_list_read_sites_are_final_and_require_the_same_reaching_call() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::instruction::{Instruction as I, RegRange};
+
+    let module = VbcModule::new("read_sites".into());
+    let inspect = |body: &[I]| {
+        let flow = InstructionFlow::build(&module, body).unwrap();
+        flow.selected_list_read_sites(body, |id, arity| match (id, arity) {
+            (7, 1) => Some(SelectedContainer::Array(ArrayResultFact::List)),
+            (8, 1) => Some(SelectedContainer::Array(ArrayResultFact::Packed {
+                width: 1, float: false, count: 3,
+            })),
+            _ => None,
+        }).unwrap().reads
+    };
+    let call = |dst, id| I::Call { dst: Reg(dst), func_id: id, args: RegRange::new(Reg(0), 1) };
+    let read = I::GetE { dst: Reg(7), arr: Reg(3), idx: Reg(6) };
+    let index = I::LoadI { dst: Reg(6), value: 1 };
+    let prefix = [
+        call(2, 7),
+        I::Mov { dst: Reg(3), src: Reg(2) },
+        index.clone(),
+        read.clone(),
+        I::JmpNot { cond: Reg(1), offset: 2 },
+        I::Nop,
+        read.clone(),
+        I::RetV,
+    ];
+    let expected = (Reg(3), 0);
+    let valid = inspect(&prefix);
+    assert_eq!(valid.get(&3), Some(&expected));
+    assert_eq!(valid.get(&6), Some(&expected));
+    // A value argument may share a slot with the subsequent result alias
+    // only while the native receipt still names exactly that register.
+    let mut reuse = prefix.clone();
+    reuse[0] = I::Call { dst: Reg(2), func_id: 7, args: RegRange::new(Reg(3), 1) };
+    assert_eq!(inspect(&reuse).get(&3), Some(&expected));
+    for prior in [
+        I::Call { dst: Reg(8), func_id: 7, args: RegRange::new(Reg(u16::MAX), 2) },
+        I::TextExtended {
+            sub_op: verum_vbc::instruction::TextSubOpcode::IntToText.to_byte(),
+            operands: vec![1],
+        },
+        I::RefMut { dst: Reg(8), src: Reg(3) },
+        I::Call { dst: Reg(8), func_id: 7, args: RegRange::new(Reg(3), 1) },
+    ] {
+        let mut body = verum_common::List::from_iter([prior]);
+        body.extend(reuse.iter().cloned());
+        assert!(inspect(&body).is_empty(), "{body:?}");
+    }
+    for barrier in [
+        // The destination aliases the owner on just one incoming edge.
+        I::Mov { dst: Reg(7), src: Reg(2) },
+        I::Mov { dst: Reg(6), src: Reg(4) },
+        I::RefMut { dst: Reg(5), src: Reg(2) },
+        I::SetE { arr: Reg(2), idx: Reg(6), value: Reg(9) },
+        I::CallM { dst: Reg(4), receiver: Reg(2), method_id: 8, args: RegRange::new(Reg(0), 0) },
+        call(3, 7),
+        call(3, 8),
+        call(9, 42),
+    ] {
+        let mut body = prefix.clone();
+        body[5] = barrier;
+        let reads = inspect(&body);
+        assert_eq!(reads.get(&3), Some(&expected));
+        assert_eq!(reads.len(), 1, "{body:?}");
+    }
+    // A clean first visit is insufficient. The same read executes after
+    // the backedge, where even a possible output alias invalidates it.
+    let mut looped = prefix.clone();
+    looped[4] = I::Nop;
+    looped[6] = I::JmpIf { cond: Reg(1), offset: -3 };
+    assert_eq!(inspect(&looped).get(&3), Some(&expected));
+    for barrier in [
+        I::Mov { dst: Reg(7), src: Reg(3) },
+        I::Ref { dst: Reg(4), src: Reg(3) },
+        I::LoadUnit { dst: Reg(6) },
+        call(4, 42),
+    ] {
+        looped[5] = barrier;
+        assert!(inspect(&looped).is_empty(), "{looped:?}");
+    }
+    let mut exceptional = prefix.clone();
+    exceptional[2] = I::TryBegin { handler_offset: 4 };
+    exceptional[3] = index;
+    exceptional[4] = read;
+    exceptional[5] = I::RetV;
+    let reads = inspect(&exceptional);
+    assert_eq!(reads.get(&4), Some(&expected));
+    assert_eq!(reads.len(), 1);
+    // Even a syntactically matching producer on a dead arm does not reach a use.
+    exceptional[2] = I::Jmp { offset: 5 };
+    assert!(inspect(&exceptional).is_empty());
+
+    let mut many = verum_common::List::from_iter(prefix[..3].iter().cloned());
+    for dst in 8..70 {
+        many.push(I::Mov { dst: Reg(dst), src: Reg(3) });
+    }
+    many.push(prefix[3].clone());
+    many.push(I::RetV);
+    assert_eq!(inspect(&many).len(), 1);
+    many.insert(3, I::Mov { dst: Reg(70), src: Reg(2) });
+    assert!(inspect(&many).is_empty());
+}
+
+#[test]
+fn selected_list_read_sites_cannot_discharge_a_gap_or_replace_a_conflicting_projection() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::instruction::{Instruction as I, RegRange};
+
+    let module = VbcModule::new("read_coverage".into());
+    let selected = |id: u32, count: u8| {
+        (id == 7 && count == 1).then_some(SelectedContainer::Array(ArrayResultFact::List))
+    };
+    let mut body = [
+        I::Len { arr: Reg(1), dst: Reg(5), type_hint: 1 },
+        I::Call { dst: Reg(2), func_id: 7, args: RegRange::new(Reg(0), 1) },
+        I::Mov { dst: Reg(3), src: Reg(2) },
+        I::JmpIf { cond: Reg(1), offset: 2 },
+        I::Nop,
+        I::LoadI { dst: Reg(6), value: 1 },
+        I::GetE { dst: Reg(7), arr: Reg(3), idx: Reg(6) },
+        I::RetV,
+    ];
+    let flow = InstructionFlow::build(&module, &body).unwrap();
+    let mut storage = ArrayStorage::for_body(&body, &[]);
+    let mut inputs = ContainerInputs::new();
+    let status = storage.classify_inputs(&flow, &body, &[], &mut inputs, Some(&module), selected).unwrap();
+    assert!(matches!(status, SelectionStatus::Incomplete));
+    storage.add_selected_list_reads(&flow, &body, 0, &mut inputs, selected).unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs.get(&6), Some(&(Reg(3), Some(ArrayResultFact::List))));
+    assert!(storage.selected_read_calls.contains(&1));
+    assert!(storage.verify_list_call(1, &body[1], &ArrayReturns::default(), None, None).is_err());
+    let report = storage.discharge_proved_generic_accesses(&flow, &body, &[], &inputs);
+    assert_eq!(report.blocked, Some(0));
+    assert!(storage.has_generic_access);
+    for conflict in [
+        (Reg(3), None),
+        (Reg(2), Some(ArrayResultFact::List)),
+        (Reg(3), Some(ArrayResultFact::Packed { width: 1, float: false, count: 4 })),
+    ] {
+        inputs.insert(6, conflict);
+        assert!(storage.add_selected_list_reads(&flow, &body, 0, &mut inputs, selected).is_err());
+        assert_eq!(inputs.get(&6), Some(&conflict));
+    }
+    for place in [2, 3, 6, 7] {
+        body[0] = I::RefMut { dst: Reg(8), src: Reg(place) };
+        assert!(flow.selected_list_read_sites(&body, selected).unwrap().reads.is_empty());
+    }
+}
+
+#[test]
+fn selected_list_read_sites_require_sealed_arguments_even_on_a_later_backedge() {
+    use crate::llvm::{
+        native_call::{ArgumentView, NativeArgument, NativeCallReceipt, ResultView},
+        vbc_lowering::instruction_flow::InstructionFlow,
+    };
+    use verum_vbc::instruction::{CompareOp, Instruction as I, RegRange};
+
+    let module = VbcModule::new("reused_word".into());
+    let selected = |id: u32, count: u8| {
+        (id == 7 && count == 1).then_some(SelectedContainer::Array(ArrayResultFact::List))
+    };
+    let mut body = [
+        I::Call { dst: Reg(2), func_id: 7, args: RegRange::new(Reg(0), 1) },
+        I::Mov { dst: Reg(3), src: Reg(2) },
+        I::LoadUnit { dst: Reg(8) },
+        I::CmpI { op: CompareOp::Eq, dst: Reg(5), a: Reg(0), b: Reg(1) },
+        I::Mov { dst: Reg(4), src: Reg(5) },
+        I::LoadI { dst: Reg(4), value: 1 },
+        I::GetE { dst: Reg(6), arr: Reg(3), idx: Reg(4) },
+        I::Call { dst: Reg(4), func_id: 8, args: RegRange::new(Reg(4), 1) },
+        I::JmpIf { cond: Reg(1), offset: -8 },
+        I::RetV,
+    ];
+    let flow = InstructionFlow::build(&module, &body).unwrap();
+    let mut storage = ArrayStorage::for_body(&body, &[]);
+    let mut inputs = ContainerInputs::new();
+    storage.add_selected_list_reads(&flow, &body, 0, &mut inputs, selected).unwrap();
+    assert_eq!(inputs.get(&6), Some(&(Reg(3), Some(ArrayResultFact::List))));
+    assert!(storage.selected_word_calls.contains(&7));
+    assert!(storage.check_selected_list_calls().is_err());
+
+    let context = Context::create();
+    let native = context.create_module("checked_words");
+    let int = context.i64_type();
+    let signature = int.fn_type(&[int.into()], false);
+    let producer = native.add_function("producer", signature, None);
+    let other = native.add_function("other", signature, None);
+    let check = native.add_function("check", int.fn_type(&[], false), None);
+    let builder = context.create_builder();
+    builder.position_at_end(context.append_basic_block(check, "entry"));
+    let argument = int.const_int(42, false);
+    let mut returns = ArrayReturns::default();
+    returns.arrays.insert(producer, ArrayResultFact::List);
+    for (pc, dst, reg, target) in [(0, 2, 0, producer), (7, 4, 4, other)] {
+        let call = builder.build_call(target, &[argument.into()], "word").unwrap();
+        let receipt = NativeCallReceipt {
+            instruction: pc,
+            destination: dst,
+            call,
+            arguments: verum_common::List::from_iter([NativeArgument {
+                view: ArgumentView::Register(reg), value: argument.into(),
+            }]),
+            result: call.try_as_basic_value().basic(),
+            result_view: ResultView::Word,
+        };
+        for view in [
+            ArgumentView::FieldCellOrRegister(reg),
+            ArgumentView::Register(reg + 1),
+            ArgumentView::Adjusted(reg),
+        ] {
+            let mut wrong = receipt.clone();
+            wrong.arguments[0].view = view;
+            assert!(storage.verify_list_call(pc, &body[pc], &returns, Some(&wrong), Some(target)).is_err());
+        }
+        let mut substituted = receipt.clone();
+        substituted.arguments[0].value = int.const_int(43, false).into();
+        assert!(storage.verify_list_call(pc, &body[pc], &returns, Some(&substituted), Some(target)).is_err());
+        assert!(storage.verify_list_call(pc, &body[pc], &returns, Some(&receipt), None).is_err());
+        assert!(storage.check_selected_list_calls().is_err());
+        storage.verify_list_call(pc, &body[pc], &returns, Some(&receipt), Some(target)).unwrap();
+    }
+    storage.check_selected_list_calls().unwrap();
+    builder.build_return(Some(&argument)).unwrap();
+    native.verify().unwrap();
+
+    for overwritten in [2, 3, 4] {
+        let mut replacement = body.clone();
+        replacement[5] = I::LoadUnit { dst: Reg(overwritten) };
+        assert!(flow.selected_list_read_sites(&replacement, selected).unwrap().reads.is_empty());
+    }
+    body[7] = I::RefMut { dst: Reg(4), src: Reg(4) };
+    assert!(flow.selected_list_read_sites(&body, selected).unwrap().reads.is_empty());
+}
+
+#[test]
 fn selected_list_reads_preserve_only_an_unchanged_owner_and_known_index() {
     use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
     use verum_vbc::instruction::{Instruction as I, RegRange};

@@ -23,6 +23,8 @@ pub(in crate::llvm) mod field_transfer;
 pub(in crate::llvm) mod list_loans;
 #[path = "instruction_flow/packed.rs"]
 mod packed;
+#[path = "instruction_flow/selected_reads.rs"]
+mod selected_reads;
 #[path = "instruction_flow/byte_lists.rs"]
 pub(in crate::llvm) mod byte_lists;
 #[path = "instruction_flow/foreign.rs"]
@@ -863,9 +865,29 @@ impl InstructionFlow {
         instructions: &[Instruction],
         entry: State,
         recovery: &State,
+        visit: impl FnMut(std::ops::Range<usize>, &mut State),
+        merge: impl FnMut(&mut State, &State) -> bool,
+    ) -> Result<()> {
+        self.propagate_inputs(instructions, entry, recovery, visit, merge).map(drop)
+    }
+
+    fn reachable_block(&self, block: usize, count: usize) -> std::ops::Range<usize> {
+        let start = self.starts[block];
+        let limit = self.starts.get(block + 1).copied().unwrap_or(count);
+        start..(start..limit).find(|&pc| !self.reachable[pc]).unwrap_or(limit)
+    }
+
+    /// Keep final entry states for proofs that cannot publish a result during
+    /// an intermediate visit. An unreached block has no entry, even if State
+    /// itself represents missing evidence on some reachable predecessor.
+    fn propagate_inputs<State: Clone>(
+        &self,
+        instructions: &[Instruction],
+        entry: State,
+        recovery: &State,
         mut visit: impl FnMut(std::ops::Range<usize>, &mut State),
         mut merge: impl FnMut(&mut State, &State) -> bool,
-    ) -> Result<()> {
+    ) -> Result<List<Option<State>>> {
         let mut entries = List::from_iter(self.starts.iter().map(|_| None));
         entries[0] = Some(entry);
         let mut pending = List::from_iter([0usize]);
@@ -876,12 +898,10 @@ impl InstructionFlow {
             let mut state = entries[block]
                 .clone()
                 .ok_or_else(|| LlvmLoweringError::internal("reachable incoming edge"))?;
-            let start = self.starts[block];
-            let limit = self.starts.get(block + 1).copied().unwrap_or(instructions.len());
-            let end = (start..limit).find(|&pc| !self.reachable[pc]).unwrap_or(limit);
-            if start == end { continue; }
-            visit(start..end, &mut state);
-            let last = end - 1;
+            let range = self.reachable_block(block, instructions.len());
+            if range.is_empty() { continue; }
+            let last = range.end - 1;
+            visit(range, &mut state);
             let handler = match instructions[last] {
                 Instruction::TryBegin { handler_offset } => last.checked_add_signed(handler_offset as isize),
                 _ => None,
@@ -901,7 +921,7 @@ impl InstructionFlow {
                 }
             })?;
         }
-        Ok(())
+        Ok(entries)
     }
 
 }

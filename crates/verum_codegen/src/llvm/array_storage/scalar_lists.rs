@@ -248,36 +248,79 @@ impl ArrayStorage {
         Ok(())
     }
 
+    /// Prior direct arguments are eligible for scratch reuse only when
+    /// the selected IR contains the claimed register words, in order.
+    fn register_arguments(
+        call: &crate::llvm::native_call::NativeCallReceipt<'_>,
+        args: &verum_vbc::instruction::RegRange,
+    ) -> bool {
+        use verum_llvm::values::{AsValueRef, BasicValue};
+        if call.call.count_arguments() != u32::from(args.count) {
+            return false;
+        }
+        let value = call.call.try_as_basic_value();
+        let Some(inst) = value.instruction().or_else(|| value.basic()?.as_instruction_value()) else {
+            return false;
+        };
+        args.iter().zip(call.arguments.iter()).enumerate().all(|(i, (reg, arg))| {
+            arg.carrier_register() == Some(reg)
+                && inst.get_operand(i as u32).and_then(|operand| operand.value())
+                    .is_some_and(|word| word.as_value_ref() == arg.value.as_value_ref())
+        })
+    }
+
+    pub(in crate::llvm) fn needs_list_call_target(&self, pc: usize) -> bool {
+        self.selected_read_calls.contains(&pc) || self.selected_word_calls.contains(&pc)
+    }
+
     /// The analysis picked a source descriptor. Confirm the emitted call,
     /// even when later dispatch or a result adapter changed the selection.
-    pub(in crate::llvm) fn verify_scalar_call<'ctx>(
-        &self,
+    pub(in crate::llvm) fn verify_list_call<'ctx>(
+        &mut self,
         pc: usize,
         op: &I,
         returns: &super::ArrayReturns<'ctx>,
         receipt: Maybe<&crate::llvm::native_call::NativeCallReceipt<'ctx>>,
+        selected: Maybe<verum_llvm::values::FunctionValue<'ctx>>,
     ) -> Result<()> {
         use verum_llvm::values::AsValueRef;
-        let Some(required) = self.scalar_calls.get(&pc) else {
+        let scalar = self.scalar_calls.get(&pc);
+        let read = self.selected_read_calls.contains(&pc);
+        let needs_words = self.needs_list_call_target(pc);
+        if scalar.is_none() && !needs_words {
             return Ok(());
-        };
+        }
         if let I::Call { dst, args, .. } = op
             && let Some(call) = receipt
             && call.instruction == pc
             && call.destination == dst.0
             && call.arguments.len() == usize::from(args.count)
-            && call.result_view == crate::llvm::native_call::ResultView::Word
             && let Some(target) = call.call.get_called_fn_value()
-            && returns.scalar_lists.get(&target) == Some(required)
-            && call
-                .result
-                .is_some_and(|value| value.as_value_ref() == call.call.as_value_ref())
+            && scalar.is_none_or(|required| returns.scalar_lists.get(&target) == Some(required))
+            && (!needs_words || (selected == Some(target) && Self::register_arguments(call, args)))
+            && (!read || returns.arrays.get(&target) == Some(&ArrayResultFact::List))
+            && ((!read && scalar.is_none())
+                || (call.result_view == crate::llvm::native_call::ResultView::Word
+                    && call.result.is_some_and(|value| value.as_value_ref() == call.call.as_value_ref())))
         {
+            self.selected_read_calls.remove(&pc);
+            self.selected_word_calls.remove(&pc);
             return Ok(());
         }
         Err(super::LlvmLoweringError::UnprovenArrayStorage(
-            "scalar List read lost its selected native producer".into(),
+            format!("List read lost its selected native call at ordinal {pc}").into(),
         ))
+    }
+
+    /// A required word may come from a later-emitted backedge. Never accept
+    /// a partially emitted body, even if no receipt ever arrived to validate.
+    pub(in crate::llvm) fn check_selected_list_calls(&self) -> Result<()> {
+        if let Some(pc) = self.selected_read_calls.iter().chain(self.selected_word_calls.iter()).min() {
+            return Err(super::LlvmLoweringError::UnprovenArrayStorage(
+                format!("missing native call for List read at ordinal {pc}").into(),
+            ));
+        }
+        Ok(())
     }
 }
 

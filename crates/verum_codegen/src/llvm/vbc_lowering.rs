@@ -5228,6 +5228,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // Parameter setup and specialized control-flow lowering also write
         // registers outside lower_instruction's checked boundary.
         ctx.check_register_writes()?;
+        ctx.array_storage.check_selected_list_calls()?;
 
         let num_blocks = block_starts.len();
 

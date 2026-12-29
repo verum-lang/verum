@@ -780,6 +780,10 @@ pub(super) struct ArrayStorage {
     closed_reads: Map<usize, packed_returns::ProjectedReturn>,
     method_reads: Maybe<Box<packed_returns::MethodReads>>,
     scalar_calls: Map<usize, scalar_lists::ScalarList>,
+    /// Direct producers whose unadapted native return must supply a List.
+    selected_read_calls: Set<usize>,
+    /// Earlier and loop-carried direct calls that must not take a scratch slot's address.
+    selected_word_calls: Set<usize>,
     straight_line: bool,
 }
 
@@ -980,6 +984,49 @@ impl ArrayStorage {
         inputs.extend(reader.inputs.iter().map(|(&pc, &source)| (pc, source)));
         self.list_reader = Some(reader);
         self.has_generic_access = false;
+    }
+
+    /// Fill individual gaps only after the other passes have chosen their
+    /// projections. No declaration, local guess, or competing representation
+    /// can be overwritten. Full coverage still belongs to the discharge pass.
+    pub(super) fn add_selected_list_reads(
+        &mut self,
+        flow: &super::vbc_lowering::instruction_flow::InstructionFlow,
+        body: &[Instruction],
+        parameters: usize,
+        inputs: &mut ContainerInputs,
+        selected: impl Fn(u32, u8) -> Maybe<SelectedContainer>,
+    ) -> Result<()> {
+        if !self.has_generic_access || self.straight_line {
+            return Ok(());
+        }
+        let plan = flow.selected_list_read_sites(body, selected)?;
+        for (pc, (arr, site)) in plan.reads {
+            if usize::from(arr.0) < parameters {
+                continue;
+            }
+            let read = (arr, Some(ArrayResultFact::List));
+            if inputs.get(&pc).is_some_and(|prior| *prior != read)
+                || self.read_storage.contains_key(&arr)
+                || self.slice_reads.contains_key(&arr)
+                || self.table_bounds.contains_key(&pc)
+                || self.sealed_field_reads.contains_key(&pc)
+                || self.borrowed_tensor_reads.contains_key(&pc)
+                || self.method_reads.as_ref().is_some_and(|plan| plan.origins.contains_key(&pc))
+            {
+                return Err(LlvmLoweringError::UnprovenArrayStorage(
+                    format!("conflicting layout at selected List read {pc} in r{}", arr.0).into(),
+                ));
+            }
+            if !inputs.contains_key(&pc) {
+                self.selected_read_calls.insert(site);
+                if let Some(calls) = plan.requires.get(&pc) {
+                    self.selected_word_calls.extend(calls.iter().copied());
+                }
+                inputs.insert(pc, read);
+            }
+        }
+        Ok(())
     }
 
     /// Clear the mixed-storage barrier once every reachable generic container

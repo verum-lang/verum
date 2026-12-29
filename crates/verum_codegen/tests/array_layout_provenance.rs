@@ -558,7 +558,7 @@ fn a_selected_list_survives_short_circuit_reads_with_live_length_checks() {
 }
 
 #[test]
-fn selected_container_diagnostics_identify_the_first_read_and_later_call_barrier() {
+fn selected_container_diagnostics_allow_early_reads_and_stop_after_the_second_call() {
     let image = source_image::specialize(source_image::module(
         r#"
         fn make_group(seed: Int) -> [Int; 3] {
@@ -603,18 +603,18 @@ fn selected_container_diagnostics_identify_the_first_read_and_later_call_barrier
         .skip(call + 1)
         .find_map(|(pc, op)| matches!(op, I::GetE { arr: r, .. } if *r == arr).then_some(pc))
         .unwrap();
-    // This pass still rejects the whole body. A missing later read must
-    // never be diagnosed as destruction of the register before its first use.
+    // Earlier reads of the first result are independent of the second call.
+    // Do not infer disjointness from the identical return layout.
     let Err(LlvmLoweringError::UnprovenArrayStorage(message)) = lower(&image) else {
         panic!("expected a selected-container rejection across the second call");
     };
     for expected in [
         format!("GetE r{} has no selected array storage", arr.0),
-        format!("at VBC ordinal {first}"),
+        format!("at VBC ordinal {next}"),
         format!("first observed barrier for r{}: Call at ordinal {call}", arr.0),
         format!("first unproved r{}: GetE at ordinal {next}", arr.0),
     ] {
-        assert!(message.contains(expected.as_str()), "{message}");
+        assert!(message.contains(expected.as_str()), "{message} (expected {expected})\n{ops:?}");
     }
 }
 

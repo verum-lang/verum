@@ -3417,6 +3417,10 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                 self.resolve_call_declaration(id).ok()
             })?;
         }
+        if matches!(selection, super::array_storage::SelectionStatus::Incomplete) {
+            storage.add_selected_list_reads(flow, body, parameters.len(), inputs,
+                |id, arity| self.selected_container(&returns, id, arity))?;
+        }
         let report = storage.discharge_proved_generic_accesses(flow, body, parameters, inputs);
         self.array_returns = returns;
         self.array_storage = storage;
@@ -3450,9 +3454,16 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
 
     /// Apply exactly one transfer after the native instruction was emitted.
     pub(super) fn finish_array_storage_instruction(&mut self, instruction: &Instruction) -> Result<()> {
-        if matches!(instruction, Instruction::Call { .. }) {
+        if let Instruction::Call { func_id, .. } = instruction {
             let pc = self.current_vbc_instr_idx();
-            self.array_storage.verify_scalar_call(pc, instruction, &self.array_returns, self.native_calls.last())
+            let selected = if self.array_storage.needs_list_call_target(pc) {
+                self.resolve_call_declaration(*func_id).ok().and_then(|f| self.resolve_func_id(f.id.0))
+            } else {
+                None
+            };
+            self.array_storage.verify_list_call(
+                pc, instruction, &self.array_returns, self.native_calls.last(), selected,
+            )
                 .map_err(|error| self.array_storage_error(error, Some(pc)))?;
         }
         self.array_storage.finish_instruction(instruction)
