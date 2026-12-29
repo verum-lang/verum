@@ -43988,6 +43988,7 @@ impl VbcCodegen {
             | InlineSequenceId::ListStorageRead
             | InlineSequenceId::ListStorageWrite
             | InlineSequenceId::ListStorageMove
+            | InlineSequenceId::ListStorageTransfer
             | InlineSequenceId::ListStorageResize => {
                 let sub_op = match seq_id {
                     InlineSequenceId::DequeStorageTake => crate::instruction::MemSubOpcode::DequeStorageTake,
@@ -44005,6 +44006,9 @@ impl VbcCodegen {
                     }
                     InlineSequenceId::ListStorageResize => {
                         crate::instruction::MemSubOpcode::ListStorageResize
+                    }
+                    InlineSequenceId::ListStorageTransfer => {
+                        crate::instruction::MemSubOpcode::ListStorageTransfer
                     }
                     _ => crate::instruction::MemSubOpcode::ListStorageMove,
                 };

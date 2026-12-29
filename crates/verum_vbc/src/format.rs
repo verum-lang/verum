@@ -255,12 +255,15 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.158 adds the synchronous FxHashBytes instruction over borrowed bytes.
 /// VBC 2.159 adds checked Text append into reserved storage.
 /// VBC 2.160 adds checked byte-range search (`BytesFindByte`) and comparison (`BytesCmp`).
-pub const VERSION_MINOR: u16 = 160;
+/// VBC 2.161 adds checked contiguous cross-List transfer (`ListStorageTransfer`, T6610).
+pub const VERSION_MINOR: u16 = 161;
 
 pub(crate) const fn is_current_version(major: u16, minor: u16) -> bool {
     major == VERSION_MAJOR && minor == VERSION_MINOR
 }
 
+/// First version with MemExtended.ListStorageTransfer (T6610).
+pub const LIST_STORAGE_TRANSFER_VERSION: u16 = 161;
 /// First version with MemExtended.BytesFindByte and MemExtended.BytesCmp (T6609).
 pub const BYTES_SPAN_OPS_VERSION: u16 = 160;
 /// First version with TextExtended.AppendReserved.

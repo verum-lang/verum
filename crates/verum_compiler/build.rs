@@ -2013,7 +2013,8 @@ pub(crate) const PRECOMPILE_SCHEMA_VERSION: &str =
     // v123: the standard hasher now emits ArithExtended.FxHashBytes.
     // v124: Text.push_str uses TextExtended.AppendReserved in VBC 2.159.
     // v125: bytes_find_byte and bytes_cmp use MemExtended 0x38/0x39 in VBC 2.160.
-    "v125-bytes-span-ops-vbc2.160-vrmeta2-v51";
+    // v126: list_storage_transfer uses MemExtended 0x3A in VBC 2.161.
+    "v126-list-storage-transfer-vbc2.161-vrmeta2-v51";
 
 /// T3: blake3 hash of every `core/**/*.vr` file's content, sorted
 /// by relative path, mixed with [`PRECOMPILE_SCHEMA_VERSION`].

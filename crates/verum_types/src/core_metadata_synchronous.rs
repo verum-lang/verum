@@ -679,7 +679,7 @@ fn local_register_query(register_count: u16, instruction: &Instruction) -> bool 
                 return false;
             };
             if !matches!(op.strategy, CodegenStrategy::InlineSequence(InlineSequenceId::BytesFindByte))
-                || op.call_bound() != IntrinsicCallBound::Synchronous
+                || op.call_bound() != IntrinsicCallBound::Pure
                 || !matches!(
                     op.opcode_signature(),
                     Some((
@@ -709,7 +709,7 @@ fn local_register_query(register_count: u16, instruction: &Instruction) -> bool 
                 return false;
             };
             if !matches!(op.strategy, CodegenStrategy::InlineSequence(InlineSequenceId::BytesCmp))
-                || op.call_bound() != IntrinsicCallBound::Synchronous
+                || op.call_bound() != IntrinsicCallBound::Pure
                 || !matches!(
                     op.opcode_signature(),
                     Some((

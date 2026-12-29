@@ -103,7 +103,7 @@ public fn memcmp(a: &Byte, b: &Byte, count: USize) -> Int { @intrinsic("memcmp",
 /// Fails closed if `start < 0`, `len < 0`, `start + len > haystack.len()`,
 /// or the slice backing is unavailable.
 @intrinsic("bytes_find_byte")
-public fn bytes_find_byte(haystack: &[Byte], start: Int, len: Int, needle: Byte) -> Int;
+public pure fn bytes_find_byte(haystack: &[Byte], start: Int, len: Int, needle: Byte) -> Int;
 
 /// Lexicographically compare two checked unsigned byte subranges
 /// `lhs[lhs_start .. lhs_start + lhs_len]` and
@@ -112,7 +112,7 @@ public fn bytes_find_byte(haystack: &[Byte], start: Int, len: Int, needle: Byte)
 /// Overlapping slices are permitted. Fails closed if either subrange is out
 /// of bounds or its backing storage is unavailable.
 @intrinsic("bytes_cmp")
-public fn bytes_cmp(
+public pure fn bytes_cmp(
     lhs: &[Byte],
     lhs_start: Int,
     lhs_len: Int,
@@ -171,6 +171,22 @@ public unsafe fn list_storage_write<T>(list: &mut List<T>, index: Int, value: T)
 /// The caller maintains which source/destination slots remain initialized.
 public unsafe fn list_storage_move<T>(list: &mut List<T>, source: Int, target: Int, count: Int) -> () {
     @intrinsic("list_storage_move", list, source, target, count)
+}
+
+/// Transfer `count` contiguous elements from `src[src_offset .. src_offset + count]`
+/// into `dst[dst_offset .. dst_offset + count]` without invoking element glue.
+///
+/// Both Lists must have matching physical element stride and valid capacity
+/// ranges. Overlapping transfers (`dst == src`) are handled safely. The caller
+/// maintains initialization, logical lengths, and move/drop obligations.
+public unsafe fn list_storage_transfer<T>(
+    dst: &mut List<T>,
+    dst_offset: Int,
+    src: &List<T>,
+    src_offset: Int,
+    count: Int,
+) -> () {
+    @intrinsic("list_storage_transfer", dst, dst_offset, src, src_offset, count)
 }
 
 /// Resize the owner's backing while preserving its initialized length.

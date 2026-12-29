@@ -1496,6 +1496,8 @@ pub enum InlineSequenceId {
     MapStorageClearControl,
     /// Move element ranges within one owner, preserving overlapping regions.
     ListStorageMove,
+    /// Contiguous capacity- and width-checked transfer between two Lists (T6610).
+    ListStorageTransfer,
     /// Resize an owner while preserving initialized length and allocation provenance.
     ListStorageResize,
     /// Transfer a whole language value out of a ring slot.
@@ -1729,6 +1731,8 @@ pub enum StorageLayoutOp {
     Resize,
     /// Move a range within one owner, including overlapping ranges.
     MoveWithin,
+    /// Contiguous transfer between two compatible Lists (T6610).
+    TransferBetween,
 }
 
 /// Exact argument and result types of system operations callable through VBC declarations.
@@ -2091,6 +2095,7 @@ impl Intrinsic {
             CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageStride) => Some((WellKnownType::List, StorageLayoutOp::Stride)),
             CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageResize) => Some((WellKnownType::List, StorageLayoutOp::Resize)),
             CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageMove) => Some((WellKnownType::List, StorageLayoutOp::MoveWithin)),
+            CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageTransfer) => Some((WellKnownType::List, StorageLayoutOp::TransferBetween)),
             CodegenStrategy::InlineSequence(InlineSequenceId::DequeStorageResize) => Some((WellKnownType::Deque, StorageLayoutOp::Resize)),
             _ => None,
         }
@@ -2148,7 +2153,11 @@ impl Intrinsic {
             | CodegenStrategy::MathExtendedOpcode(
                 MathSubOpcode::SqrtF64 | MathSubOpcode::SinF64 | MathSubOpcode::CosF64 | MathSubOpcode::TanF64,
             )
-            | CodegenStrategy::InlineSequence(InlineSequenceId::NullPtr) => IntrinsicCallBound::Pure,
+            | CodegenStrategy::InlineSequence(
+                InlineSequenceId::NullPtr
+                | InlineSequenceId::BytesFindByte
+                | InlineSequenceId::BytesCmp,
+            ) => IntrinsicCallBound::Pure,
             // Both tiers compute the result from scalar operands and construct
             // a fresh Maybe value. Overflow is represented in that value; the
             // allocation can fail, but no callback or external state is read.
@@ -2238,7 +2247,8 @@ impl Intrinsic {
             // copies the initialized bytes, and a slot write leaves cleanup to the caller.
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::ListStorageStride | InlineSequenceId::ListStorageRead
-                | InlineSequenceId::ListStorageWrite | InlineSequenceId::ListStorageResize
+                | InlineSequenceId::ListStorageWrite | InlineSequenceId::ListStorageMove
+                | InlineSequenceId::ListStorageTransfer | InlineSequenceId::ListStorageResize
                 | InlineSequenceId::DequeStorageResize | InlineSequenceId::DequeStorageTake
                 | InlineSequenceId::DequeStorageWrite | InlineSequenceId::MapStorageInit
                 | InlineSequenceId::MapStorageTake | InlineSequenceId::MapStorageClearControl,
@@ -2250,9 +2260,7 @@ impl Intrinsic {
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::Memcpy
                 | InlineSequenceId::Memmove
-                | InlineSequenceId::Memset
-                | InlineSequenceId::BytesFindByte
-                | InlineSequenceId::BytesCmp,
+                | InlineSequenceId::Memset,
             )
             // Raw scalar accesses return directly after one integer load or
             // store. Memory contents and access faults remain observable.
@@ -3859,6 +3867,21 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageMove),
         mlir_op: None,
         doc: "Capacity-checked move using the exact List storage encoding",
+    },
+    Intrinsic {
+        name: "list_storage_transfer",
+        category: IntrinsicCategory::Memory,
+        hints: &[
+            IntrinsicHint::Unsafe,
+            IntrinsicHint::MemoryEffect,
+            IntrinsicHint::Generic,
+            IntrinsicHint::Inline,
+        ],
+        param_count: 5,
+        return_count: 0,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageTransfer),
+        mlir_op: None,
+        doc: "Capacity- and stride-checked contiguous range transfer between two Lists",
     },
     Intrinsic {
         name: "list_storage_resize",

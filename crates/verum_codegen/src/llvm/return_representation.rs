@@ -2427,6 +2427,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         | Mem::ListStorageRead
                         | Mem::ListStorageWrite
                         | Mem::ListStorageMove
+                        | Mem::ListStorageTransfer
                         | Mem::ListStorageResize
                         | Mem::DequeStorageResize
                         | Mem::DequeStorageTake
@@ -2451,6 +2452,14 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         let Ok(value) = operand() else { return BodyFacts::unknown(instructions.len()); };
                         use_input(value, 4, &state);
                     }
+                    if operation == Some(Mem::ListStorageTransfer) {
+                        let (Ok(src_owner), Ok(src_off), Ok(count)) = (operand(), operand(), operand()) else {
+                            return BodyFacts::unknown(instructions.len());
+                        };
+                        use_input(src_owner, 1, &state);
+                        use_input(src_off, 8, &state);
+                        use_input(count, 8, &state);
+                    }
                     if matches!(operation, Some(Mem::ListStorageMove | Mem::DequeStorageSlice | Mem::DequeStorageSliceMut)) {
                         let Ok(offset_or_count) = operand() else { return BodyFacts::unknown(instructions.len()); };
                         use_input(offset_or_count, 8, &state);
@@ -2461,7 +2470,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     }
                     if position != operands.len() { return BodyFacts::unknown(instructions.len()); }
                     let mutates = matches!(operation, Some(Mem::ListStorageWrite | Mem::ListStorageMove
-                        | Mem::ListStorageResize | Mem::DequeStorageTake | Mem::DequeStorageWrite | Mem::DequeStorageResize));
+                        | Mem::ListStorageTransfer | Mem::ListStorageResize | Mem::DequeStorageTake
+                        | Mem::DequeStorageWrite | Mem::DequeStorageResize));
                     if mutates {
                         may_write = true;
                         state.invalidate_storage();

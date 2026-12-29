@@ -981,6 +981,57 @@ pub(super) fn access(
     Ok(DispatchResult::Continue)
 }
 
+/// Checked contiguous transfer between two Lists with matching physical
+/// element encoding (`MemSubOpcode::ListStorageTransfer`, 0x3A, VBC 2.161).
+///
+/// Both destination and source owners, CBGR capabilities, encodings, and
+/// complete `[offset .. offset + count]` capacity ranges are validated before
+/// any byte is written. Overlapping ranges (including `dst == src`) are
+/// handled safely via `std::ptr::copy`.
+pub(super) fn transfer(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+    if state.module.header.version_minor < crate::format::LIST_STORAGE_TRANSFER_VERSION {
+        return Err(InterpreterError::InvalidOperand {
+            message: format!(
+                "ListStorageTransfer requires VBC 2.{}",
+                crate::format::LIST_STORAGE_TRANSFER_VERSION
+            ),
+        });
+    }
+    let dst_unit = read_reg(state)?;
+    let dst_reg = read_reg(state)?;
+    let dst_off_reg = read_reg(state)?;
+    let src_reg = read_reg(state)?;
+    let src_off_reg = read_reg(state)?;
+    let count_reg = read_reg(state)?;
+
+    let dst_storage = Storage::resolve(state, state.get_reg(dst_reg))?;
+    let src_place = super::cbgr_helpers::resolve_receiver_place(state, state.get_reg(src_reg))?;
+    let src_storage = Storage::from_owner(state, src_place.value, Extent::LiveRead)?;
+
+    if dst_storage.width != src_storage.width {
+        return Err(invalid(
+            "List storage transfer requires matching physical element width",
+        ));
+    }
+    let dst_off = exact_int(state.get_reg(dst_off_reg))
+        .ok_or_else(|| invalid("List storage transfer destination offset is not Int"))?;
+    let src_off = exact_int(state.get_reg(src_off_reg))
+        .ok_or_else(|| invalid("List storage transfer source offset is not Int"))?;
+    let count = exact_int(state.get_reg(count_reg))
+        .ok_or_else(|| invalid("List storage transfer count is not Int"))?;
+
+    let (dst_ptr, bytes) = dst_storage.range(dst_off, count)?;
+    let (src_ptr, _) = src_storage.range(src_off, count)?;
+    if bytes != 0 {
+        // SAFETY: both destination and source ranges were proven to lie within
+        // live, capacity-checked allocations of identical element width.
+        // `std::ptr::copy` safely supports overlapping allocations (`dst == src`).
+        unsafe { std::ptr::copy(src_ptr, dst_ptr, bytes) };
+    }
+    state.set_reg(dst_unit, Value::unit());
+    Ok(DispatchResult::Continue)
+}
+
 /// Allocate the clone destination after checking the complete source owner.
 pub(super) fn empty_like(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;

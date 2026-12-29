@@ -780,3 +780,220 @@ pub(super) fn lower_raw_memcmp<'ctx>(
     ctx.set_register(dst.0, result);
     Ok(())
 }
+
+/// Emit or fetch the internal `"no-builtins"` overlapping byte-copy helper:
+/// `void @__verum_internal_list_transfer_bytes(ptr %dst, ptr %src, i64 %bytes)`
+///
+/// Separate forward and backward loops allow LLVM `LoopVectorize` to generate
+/// NEON/SSE2/AVX2 vector transfers while `"no-builtins"` guarantees LLVM
+/// `LoopIdiomRecognize` never synthesizes external `@memmove`/`@memcpy`.
+fn get_or_define_list_transfer_bytes_helper<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+) -> Result<FunctionValue<'ctx>> {
+    const NAME: &str = "__verum_internal_list_transfer_bytes";
+    let module = ctx.get_module();
+    if let Some(existing) = module.get_function(NAME) {
+        return Ok(existing);
+    }
+    let llvm = ctx.llvm_context();
+    let ptr_ty = ctx.types().ptr_type();
+    let i64_ty = ctx.types().i64_type();
+    let i8_ty = llvm.i8_type();
+    let fn_ty = llvm
+        .void_type()
+        .fn_type(&[ptr_ty.into(), ptr_ty.into(), i64_ty.into()], false);
+    let func = module.add_function(NAME, fn_ty, Some(Linkage::Internal));
+    let no_builtins = llvm.create_string_attribute("no-builtins", "");
+    func.add_attribute(AttributeLoc::Function, no_builtins);
+
+    let b = llvm.create_builder();
+    let entry = llvm.append_basic_block(func, "entry");
+    let check_dir = llvm.append_basic_block(func, "check_dir");
+    let fwd_loop = llvm.append_basic_block(func, "fwd_loop");
+    let bwd_loop = llvm.append_basic_block(func, "bwd_loop");
+    let done = llvm.append_basic_block(func, "done");
+
+    let dst = func.get_nth_param(0).or_internal("missing dst")?.into_pointer_value();
+    let src = func.get_nth_param(1).or_internal("missing src")?.into_pointer_value();
+    let bytes = func.get_nth_param(2).or_internal("missing bytes")?.into_int_value();
+    let zero = i64_ty.const_zero();
+    let one = i64_ty.const_int(1, false);
+
+    b.position_at_end(entry);
+    let is_zero = b
+        .build_int_compare(IntPredicate::EQ, bytes, zero, "is_zero")
+        .or_llvm_err()?;
+    let dst_addr = b.build_ptr_to_int(dst, i64_ty, "dst_addr").or_llvm_err()?;
+    let src_addr = b.build_ptr_to_int(src, i64_ty, "src_addr").or_llvm_err()?;
+    let same_addr = b
+        .build_int_compare(IntPredicate::EQ, dst_addr, src_addr, "same_addr")
+        .or_llvm_err()?;
+    let noop = b.build_or(is_zero, same_addr, "noop").or_llvm_err()?;
+    b.build_conditional_branch(noop, done, check_dir)
+        .or_llvm_err()?;
+
+    b.position_at_end(check_dir);
+    let copy_backward = b
+        .build_int_compare(IntPredicate::UGT, dst_addr, src_addr, "copy_backward")
+        .or_llvm_err()?;
+    b.build_conditional_branch(copy_backward, bwd_loop, fwd_loop)
+        .or_llvm_err()?;
+
+    // Forward loop: 0 .. bytes (safe when dst < src or disjoint)
+    b.position_at_end(fwd_loop);
+    let f_idx = b.build_phi(i64_ty, "f_idx").or_llvm_err()?;
+    let f_i = f_idx.as_basic_value().into_int_value();
+    // SAFETY: caller verified `src[0..bytes]` and `dst[0..bytes]` are in bounds.
+    let f_sp = unsafe { b.build_in_bounds_gep(i8_ty, src, &[f_i], "f_sp").or_llvm_err()? };
+    let f_dp = unsafe { b.build_in_bounds_gep(i8_ty, dst, &[f_i], "f_dp").or_llvm_err()? };
+    let f_val = b.build_load(i8_ty, f_sp, "f_val").or_llvm_err()?;
+    b.build_store(f_dp, f_val).or_llvm_err()?;
+    let f_next = b.build_int_add(f_i, one, "f_next").or_llvm_err()?;
+    f_idx.add_incoming(&[(&zero, check_dir), (&f_next, fwd_loop)]);
+    let f_more = b
+        .build_int_compare(IntPredicate::ULT, f_next, bytes, "f_more")
+        .or_llvm_err()?;
+    b.build_conditional_branch(f_more, fwd_loop, done)
+        .or_llvm_err()?;
+
+    // Backward loop: bytes - 1 ..= 0 (safe when dst > src or disjoint)
+    b.position_at_end(bwd_loop);
+    let b_rem = b.build_phi(i64_ty, "b_rem").or_llvm_err()?;
+    let b_n = b_rem.as_basic_value().into_int_value();
+    let b_idx = b.build_int_sub(b_n, one, "b_idx").or_llvm_err()?;
+    // SAFETY: caller verified `src[0..bytes]` and `dst[0..bytes]` are in bounds.
+    let b_sp = unsafe { b.build_in_bounds_gep(i8_ty, src, &[b_idx], "b_sp").or_llvm_err()? };
+    let b_dp = unsafe { b.build_in_bounds_gep(i8_ty, dst, &[b_idx], "b_dp").or_llvm_err()? };
+    let b_val = b.build_load(i8_ty, b_sp, "b_val").or_llvm_err()?;
+    b.build_store(b_dp, b_val).or_llvm_err()?;
+    b_rem.add_incoming(&[(&bytes, check_dir), (&b_idx, bwd_loop)]);
+    let b_more = b
+        .build_int_compare(IntPredicate::NE, b_idx, zero, "b_more")
+        .or_llvm_err()?;
+    b.build_conditional_branch(b_more, bwd_loop, done)
+        .or_llvm_err()?;
+
+    b.position_at_end(done);
+    b.build_return(None).or_llvm_err()?;
+
+    Ok(func)
+}
+
+/// Lower `MemSubOpcode::ListStorageTransfer` (0x3A, VBC 2.161):
+/// `[dst_unit, dst_list, dst_offset, src_list, src_offset, count]`.
+///
+/// Validates both List owners, element-width equality, and both complete
+/// capacity ranges via `verum_list_storage_address_checked` before writing any
+/// byte, then invokes `@__verum_internal_list_transfer_bytes` (no libc).
+pub(super) fn lower_list_transfer<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    operands: &[u8],
+) -> Result<()> {
+    let [dst_unit, dst_list_reg, dst_off_reg, src_list_reg, src_off_reg, count_reg] =
+        decode_canonical_regs::<6>(ctx, operands, "list_storage_transfer")?;
+    let dst_raw = ctx.get_register(dst_list_reg.0)?;
+    let dst_view = ctx.reference_value_view(dst_list_reg.0, dst_raw)?;
+    let dst_owner = as_ptr(ctx, dst_view, "lst_dst_owner")?;
+    let dst_off = as_i64(ctx, ctx.get_register(dst_off_reg.0)?, "lst_dst_off")?;
+    let src_raw = ctx.get_register(src_list_reg.0)?;
+    let src_view = ctx.reference_value_view(src_list_reg.0, src_raw)?;
+    let src_owner = as_ptr(ctx, src_view, "lst_src_owner")?;
+    let src_off = as_i64(ctx, ctx.get_register(src_off_reg.0)?, "lst_src_off")?;
+    let count = as_i64(ctx, ctx.get_register(count_reg.0)?, "lst_count")?;
+
+    let checked = ctx
+        .get_module()
+        .get_function("verum_list_storage_address_checked")
+        .or_missing_fn("verum_list_storage_address_checked")?;
+    let helper = get_or_define_list_transfer_bytes_helper(ctx)?;
+
+    let dst_res = ctx
+        .builder()
+        .build_call(
+            checked,
+            &[dst_owner.into(), dst_off.into(), count.into()],
+            "lst_dst_checked",
+        )
+        .or_llvm_err()?
+        .try_as_basic_value()
+        .basic()
+        .or_internal("checked dst storage returned void")?
+        .into_struct_value();
+    let src_res = ctx
+        .builder()
+        .build_call(
+            checked,
+            &[src_owner.into(), src_off.into(), count.into()],
+            "lst_src_checked",
+        )
+        .or_llvm_err()?
+        .try_as_basic_value()
+        .basic()
+        .or_internal("checked src storage returned void")?
+        .into_struct_value();
+
+    let dst_ok = ctx
+        .builder()
+        .build_extract_value(dst_res, 0, "lst_dst_ok")
+        .or_llvm_err()?
+        .into_int_value();
+    let dst_ptr = ctx
+        .builder()
+        .build_extract_value(dst_res, 1, "lst_dst_ptr")
+        .or_llvm_err()?
+        .into_pointer_value();
+    let dst_width = ctx
+        .builder()
+        .build_extract_value(dst_res, 2, "lst_dst_w")
+        .or_llvm_err()?
+        .into_int_value();
+
+    let src_ok = ctx
+        .builder()
+        .build_extract_value(src_res, 0, "lst_src_ok")
+        .or_llvm_err()?
+        .into_int_value();
+    let src_ptr = ctx
+        .builder()
+        .build_extract_value(src_res, 1, "lst_src_ptr")
+        .or_llvm_err()?
+        .into_pointer_value();
+    let src_width = ctx
+        .builder()
+        .build_extract_value(src_res, 2, "lst_src_w")
+        .or_llvm_err()?
+        .into_int_value();
+
+    let width_eq = ctx
+        .builder()
+        .build_int_compare(IntPredicate::EQ, dst_width, src_width, "lst_w_eq")
+        .or_llvm_err()?;
+    let ok0 = ctx.builder().build_and(dst_ok, src_ok, "lst_ok0").or_llvm_err()?;
+    let valid = ctx.builder().build_and(ok0, width_eq, "lst_valid").or_llvm_err()?;
+
+    let llvm = ctx.llvm_context();
+    let function = ctx.function();
+    let denied = llvm.append_basic_block(function, "lst_denied");
+    let copy_bb = llvm.append_basic_block(function, "lst_copy");
+    ctx.builder()
+        .build_conditional_branch(valid, copy_bb, denied)
+        .or_llvm_err()?;
+
+    ctx.builder().position_at_end(denied);
+    control_hint::trap(ctx, false)?;
+
+    ctx.builder().position_at_end(copy_bb);
+    let total_bytes = ctx
+        .builder()
+        .build_int_mul(count, dst_width, "lst_bytes")
+        .or_llvm_err()?;
+    ctx.builder()
+        .build_call(
+            helper,
+            &[dst_ptr.into(), src_ptr.into(), total_bytes.into()],
+            "",
+        )
+        .or_llvm_err()?;
+    ctx.set_register(dst_unit.0, ctx.types().i64_type().const_zero().into());
+    Ok(())
+}

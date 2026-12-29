@@ -709,6 +709,7 @@ fn mem_extended_body(
     match sub_op {
         0x38 => super::byte_ops::execute_find_byte(state),
         0x39 => super::byte_ops::execute_cmp(state),
+        0x3A => super::list_storage::transfer(state),
         0x2B => write_owned_record(state, false),
         0x2E => write_owned_record(state, true),
         0x08..=0x0A => super::list_storage::access(state, sub_op),

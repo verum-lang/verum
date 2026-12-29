@@ -790,7 +790,9 @@ impl IntrinsicLowering {
             InlineSequenceId::ListStorageStride | InlineSequenceId::ListStorageEmptyLike | InlineSequenceId::ListStorageRead
             | InlineSequenceId::MapStorageInit | InlineSequenceId::MapStorageTake | InlineSequenceId::MapStorageClearControl | InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotDrop | InlineSequenceId::HeapSlotTryReleaseCallable | InlineSequenceId::HeapSlotBorrow { .. }
             | InlineSequenceId::SharedSlotInit | InlineSequenceId::SharedSlotTake | InlineSequenceId::SharedSlotDrop
-            | InlineSequenceId::ListStorageWrite | InlineSequenceId::ListStorageMove
+            | InlineSequenceId::ListStorageWrite
+            | InlineSequenceId::ListStorageMove
+            | InlineSequenceId::ListStorageTransfer
             | InlineSequenceId::ListStorageResize | InlineSequenceId::DequeStorageResize | InlineSequenceId::DequeStorageTake
             | InlineSequenceId::DequeStorageWrite | InlineSequenceId::DequeStorageRef
             | InlineSequenceId::DequeStorageRefMut | InlineSequenceId::DequeStorageSlice

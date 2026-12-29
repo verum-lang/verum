@@ -571,6 +571,7 @@ fn expand_sequence(
         | InlineSequenceId::ListStorageRead
         | InlineSequenceId::ListStorageWrite
         | InlineSequenceId::ListStorageMove
+        | InlineSequenceId::ListStorageTransfer
         | InlineSequenceId::ListStorageResize => {
             let sub_op = match seq {
                 InlineSequenceId::DequeStorageTake => crate::instruction::MemSubOpcode::DequeStorageTake,
@@ -588,6 +589,9 @@ fn expand_sequence(
                 }
                 InlineSequenceId::ListStorageResize => {
                     crate::instruction::MemSubOpcode::ListStorageResize
+                }
+                InlineSequenceId::ListStorageTransfer => {
+                    crate::instruction::MemSubOpcode::ListStorageTransfer
                 }
                 _ => crate::instruction::MemSubOpcode::ListStorageMove,
             };

@@ -3883,26 +3883,72 @@ impl TypeChecker {
         self.with_call_place_types(expression, operands, |checker| {
             let owner = &operands[0];
             let owner_type = checker.synth_expr(owner)?.ty;
-            if checker.owned_slot_element(&owner_type, carrier, exclusive, owner.span).is_none() {
+            let Some(owner_elem) = checker.owned_slot_element(&owner_type, carrier, exclusive, owner.span) else {
                 return Err(crate::TypeError::OtherWithCodeSpanned {
                     code: "E0444".into(),
                     msg: format!("{} requires {}reference to its declared {} storage", operation.name,
                         if exclusive { "an exclusive " } else { "a " }, carrier.as_str()).into(),
                     span: owner.span,
                 });
-            }
+            };
             let mut params = List::with_capacity(operands.len());
             params.push(owner_type);
-            for index in &operands[1..] {
-                checker.check_expr(index, &Type::Int)?;
+            if layout == StorageLayoutOp::TransferBetween {
+                // Operands: (dst: &mut List<T>, dst_offset: Int, src: &List<T>, src_offset: Int, count: Int)
+                checker.check_expr(&operands[1], &Type::Int)?;
                 params.push(Type::Int);
+                let src_type = checker.synth_expr(&operands[2])?.ty;
+                let Some(src_elem) = checker.owned_slot_element(&src_type, carrier, false, operands[2].span) else {
+                    return Err(crate::TypeError::OtherWithCodeSpanned {
+                        code: "E0444".into(),
+                        msg: format!(
+                            "{} requires a readable reference to its source {} storage",
+                            operation.name,
+                            carrier.as_str()
+                        )
+                        .into(),
+                        span: operands[2].span,
+                    });
+                };
+                if !checker.types_equivalent(&owner_elem, &src_elem) {
+                    return Err(crate::TypeError::OtherWithCodeSpanned {
+                        code: "E0444".into(),
+                        msg: format!(
+                            "{} requires matching element types between destination and source {}",
+                            operation.name,
+                            carrier.as_str()
+                        )
+                        .into(),
+                        span: operands[2].span,
+                    });
+                }
+                params.push(src_type);
+                checker.check_expr(&operands[3], &Type::Int)?;
+                params.push(Type::Int);
+                checker.check_expr(&operands[4], &Type::Int)?;
+                params.push(Type::Int);
+            } else {
+                for index in &operands[1..] {
+                    checker.check_expr(index, &Type::Int)?;
+                    params.push(Type::Int);
+                }
             }
             checker.check_call_loans(operands, Some(&params), None)?;
             checker.observe_storage_layout(owner, layout);
+            if layout == StorageLayoutOp::TransferBetween {
+                checker.retain_possible_call_writes(
+                    span,
+                    operands,
+                    Some(&params),
+                    None,
+                    None,
+                    &Default::default(),
+                )?;
+            }
             Ok(match layout {
                 StorageLayoutOp::Stride => Type::Int,
                 StorageLayoutOp::Resize => Type::Bool,
-                StorageLayoutOp::MoveWithin => Type::Unit,
+                StorageLayoutOp::MoveWithin | StorageLayoutOp::TransferBetween => Type::Unit,
             })
         })
     }

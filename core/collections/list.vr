@@ -50,7 +50,7 @@ mount core.intrinsics.arithmetic.{ilog2};
 // bare variant `Equal` (e.g. the `cmp` chain), so the variants must
 // come in alongside the type.
 mount core.base.ordering.{Ordering, Less, Equal, Greater};
-mount core.intrinsics.memory.{null_ptr_mut, ptr_read, ptr_write, list_storage_stride, list_storage_read, list_storage_write, list_storage_move, list_storage_resize};
+mount core.intrinsics.memory.{null_ptr_mut, ptr_read, ptr_write, list_storage_stride, list_storage_read, list_storage_write, list_storage_move, list_storage_transfer, list_storage_resize};
 mount core.intrinsics.platform.target_is_little_endian;
 
 // =============================================================================
@@ -1339,10 +1339,14 @@ implement<T> List<T> {
         // Both lists are exclusive. All slots fit before any owner is moved.
         // The old prefix of self and the allocation of other stay in place.
         unsafe {
-            let mut i = 0;
-            while i < count {
-                list_storage_write(self, offset + i, list_storage_read(other, i));
-                i += 1;
+            if list_storage_stride(self) == list_storage_stride(other) {
+                list_storage_transfer(self, offset, other, 0, count);
+            } else {
+                let mut i = 0;
+                while i < count {
+                    list_storage_write(self, offset + i, list_storage_read(other, i));
+                    i += 1;
+                }
             }
             other.len = 0;
             self.len = offset + count;
@@ -1356,10 +1360,15 @@ implement<T> List<T> {
         if count == 0 { return List.new(); }
         let mut taken: List<T> = List.with_capacity(count);
         unsafe {
-            let mut i = start;
-            while i < end {
-                taken.push(list_storage_read(self, i));
-                i += 1;
+            if list_storage_stride(&taken) == list_storage_stride(self) {
+                list_storage_transfer(&mut taken, 0, self, start, count);
+                taken.len = count;
+            } else {
+                let mut i = start;
+                while i < end {
+                    taken.push(list_storage_read(self, i));
+                    i += 1;
+                }
             }
             if end < length {
                 list_storage_move(self, end, start, length - end);

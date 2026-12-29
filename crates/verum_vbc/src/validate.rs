@@ -1765,6 +1765,8 @@ impl<'a> Validator<'a> {
                         Some(("BytesFindByte", crate::format::BYTES_SPAN_OPS_VERSION, 5)),
                     Some(MemSubOpcode::BytesCmp) =>
                         Some(("BytesCmp", crate::format::BYTES_SPAN_OPS_VERSION, 7)),
+                    Some(MemSubOpcode::ListStorageTransfer) =>
+                        Some(("ListStorageTransfer", crate::format::LIST_STORAGE_TRANSFER_VERSION, 6)),
                     Some(_) => None,
                     None => {
                         self.errors.push(VbcError::InvalidInstructionEncoding {
