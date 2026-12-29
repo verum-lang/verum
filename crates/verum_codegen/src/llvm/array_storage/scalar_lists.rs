@@ -250,7 +250,7 @@ impl ArrayStorage {
 
     /// Prior direct arguments are eligible for scratch reuse only when
     /// the selected IR contains the claimed register words, in order.
-    fn register_arguments(
+    pub(in crate::llvm) fn register_arguments(
         call: &crate::llvm::native_call::NativeCallReceipt<'_>,
         args: &verum_vbc::instruction::RegRange,
     ) -> bool {
@@ -287,6 +287,7 @@ impl ArrayStorage {
         let scalar = self.scalar_calls.get(&pc);
         let read = self.selected_read_calls.contains(&pc);
         let needs_words = self.needs_list_call_target(pc);
+        let repeated = self.repeated_reads.get(&pc);
         if scalar.is_none() && !needs_words {
             return Ok(());
         }
@@ -298,12 +299,32 @@ impl ArrayStorage {
             && let Some(target) = call.call.get_called_fn_value()
             && scalar.is_none_or(|required| returns.scalar_lists.get(&target) == Some(required))
             && (!needs_words || (selected == Some(target) && Self::register_arguments(call, args)))
-            && (!read || returns.arrays.get(&target) == Some(&ArrayResultFact::List))
-            && ((!read && scalar.is_none())
+            && (!self.selected_identities.contains(&pc) || returns.identities.contains_key(&target))
+            && (!self.selected_private_lists.contains(&pc) || returns.private_lists.contains_key(&target))
+            && repeated.is_none_or(|(expected,proof)| *expected==*dst
+                && self.received_repeats.contains(&pc)
+                && returns.repeated.get(&target).is_some_and(|(actual,_)|actual==proof))
+            && (!read || repeated.is_some() || returns.arrays.get(&target) == Some(&ArrayResultFact::List))
+            && ((!read && scalar.is_none() && !self.selected_identities.contains(&pc))
                 || (call.result_view == crate::llvm::native_call::ResultView::Word
                     && call.result.is_some_and(|value| value.as_value_ref() == call.call.as_value_ref())))
         {
+            use crate::llvm::native_call::private_reads::{ReadCall, Source};
+            let required = if let Some((_, proof)) = repeated {
+                Some((Source::Repeat, proof.target))
+            } else if self.selected_private_lists.contains(&pc) {
+                returns.private_lists.get(&target).map(|id| (Source::List, *id))
+            } else if self.selected_identities.contains(&pc) {
+                returns.identities.get(&target).map(|id| (Source::Identity, *id))
+            } else { None };
+            if let Some((source, declaration)) = required {
+                self.read_calls.insert(pc, ReadCall {source, declaration, dst: *dst, args: *args});
+            }
+            self.repeated_reads.remove(&pc);
+            self.received_repeats.remove(&pc);
             self.selected_read_calls.remove(&pc);
+            self.selected_identities.remove(&pc);
+            self.selected_private_lists.remove(&pc);
             self.selected_word_calls.remove(&pc);
             return Ok(());
         }
@@ -315,7 +336,10 @@ impl ArrayStorage {
     /// A required word may come from a later-emitted backedge. Never accept
     /// a partially emitted body, even if no receipt ever arrived to validate.
     pub(in crate::llvm) fn check_selected_list_calls(&self) -> Result<()> {
-        if let Some(pc) = self.selected_read_calls.iter().chain(self.selected_word_calls.iter()).min() {
+        if let Some(pc) = self.selected_read_calls.iter().chain(self.selected_word_calls.iter())
+            .chain(self.selected_indices.keys()).chain(self.selected_identities.iter())
+            .chain(self.selected_private_lists.iter()).chain(self.repeated_reads.keys())
+            .chain(self.received_repeats.iter()).min() {
             return Err(super::LlvmLoweringError::UnprovenArrayStorage(
                 format!("missing native call for List read at ordinal {pc}").into(),
             ));

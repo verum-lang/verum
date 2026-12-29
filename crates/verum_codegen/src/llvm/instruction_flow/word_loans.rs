@@ -8,9 +8,9 @@ use crate::llvm::{
         ArrayStorage, ByteReaderKind, ByteView, ContainerInputs, ReadStorage, ViewStorage,
         operands::Operands,
     },
-    vbc_lowering::instruction_flow::{InstructionFlow, unwind_cleanup_ranges},
+    vbc_lowering::instruction_flow::{Edges, InstructionFlow, unwind_cleanup_ranges},
 };
-use verum_common::{Map, Maybe, Set};
+use verum_common::{List, Map, Maybe, Set};
 use verum_vbc::{
     Instruction as I, Reg, TypeId, TypeRef, VbcModule,
     array_storage::ArrayResultFact,
@@ -332,5 +332,169 @@ impl ArrayStorage {
             }
         }
         Ok(())
+    }
+}
+
+impl InstructionFlow {
+    /// Witness only the storage of a returned scalar repetition. All indexed
+    /// updates still need their ordinary live length and bounds checks. This
+    /// does not certify the stored values or authorize packed access.
+    /// The caller must also seal every returned slot obligation after emission.
+    pub(in crate::llvm) fn returned_repeated_list(
+        &self,
+        module: &VbcModule,
+        body: &[I],
+        element: TypeId,
+        length: u64,
+    ) -> Maybe<Set<(usize, Reg)>> {
+        let [.., I::Ret { value: result }] = body else {
+            return None;
+        };
+        if body.len() > MAX_BODY
+            || self.entry_is_target
+            || self.reachable.len() != body.len() + 1
+            || self.reachable[body.len()]
+            || !self.reachable.as_slice()[..body.len()].iter().all(|&r| r)
+        {
+            return None;
+        }
+
+        // Require the counted builder at entry. Neither register can have
+        // exposed its address before the allocation or during initialization.
+        let allocations = Map::from_iter([(1, 1)]);
+        let repeats = repetitions(body, module, &allocations).ok()?;
+        let (&handoff, repeat) = repeats.iter().next()?;
+        let I::Mov { dst: owner, .. } = body[handoff] else {
+            return None;
+        };
+        if repeat.element != element || repeat.length as u64 != length || *result == repeat.list {
+            return None;
+        }
+        let protected = Set::from_iter([repeat.list, owner]);
+        let ret = body.len() - 1;
+        let exit = if *result == owner {
+            ret
+        } else {
+            body.iter().rposition(
+                |op| matches!(op, I::Mov { dst, src } if dst == result && *src == owner),
+            )?
+        };
+        if exit <= handoff {
+            return None;
+        }
+
+        // Only lexical cleanup-and-rethrow handlers are admitted. Separate
+        // their exceptional entries from all normal edges, including jumps
+        // into the middle of a cleanup or around the result handoff.
+        let handlers = unwind_cleanup_ranges(body);
+        let mut stack = List::new();
+        let mut scopes = List::from_elem(None, body.len());
+        let mut cleanup = List::from_elem(false, body.len());
+        for pc in handoff + 1..ret {
+            scopes[pc] = stack.last().copied();
+            match body[pc] {
+                I::TryBegin { handler_offset } => {
+                    let start = pc.checked_add_signed(handler_offset as isize)?;
+                    let end = *handlers.get(&start)?;
+                    if start <= pc + 2
+                        || stack.last().is_some_and(|outer| end >= *outer)
+                        || !matches!(body[start-1], I::Jmp { offset }
+                            if (start - 1).checked_add_signed(offset as isize) == Some(end + 1))
+                    {
+                        return None;
+                    }
+                    if stack.is_empty()
+                        && (pc != handoff + 1
+                            || end + 1 != ret
+                            || !matches!(&body[start..end], [I::DropTyped { src, .. }] if *src == owner))
+                    {
+                        return None;
+                    }
+                    cleanup.as_mut_slice()[start..=end].fill(true);
+                    stack.push(start);
+                }
+                I::TryEnd => {
+                    if stack.pop()? != pc + 2 {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !stack.is_empty() {
+            return None;
+        }
+
+        let mut slots = Set::new();
+        for pc in handoff + 1..ret {
+            let op = &body[pc];
+            if cleanup[pc] {
+                match op {
+                    I::RethrowException => {}
+                    I::DropTyped { src, .. } if !protected.contains(src) => {}
+                    I::DropTyped {
+                        src,
+                        type_ref:
+                            TypeRef::Array {
+                                element: inner,
+                                length: count,
+                            },
+                    } if *src == owner
+                        && pc + 2 == ret
+                        && **inner == TypeRef::Concrete(element)
+                        && *count == length => {}
+                    _ => return None,
+                }
+                continue;
+            }
+            if pc == exit || matches!(op, I::TryEnd) {
+                continue;
+            }
+            if pc > exit && !matches!(op, I::Jmp { offset } if *offset > 0) {
+                return None;
+            }
+            match op {
+                I::TryBegin { .. } => continue,
+                I::RethrowException | I::Ret { .. } | I::RetV | I::Ref { .. } => return None,
+                I::SetE { arr, idx, value } => {
+                    if *arr != owner || protected.contains(idx) || protected.contains(value) {
+                        return None;
+                    }
+                }
+                _ if !disjoint(op, &protected) => return None,
+                // The result temporary may have held an unrelated value
+                // earlier. Require native proof that none of these earlier
+                // calls acquired the address of its physical cell.
+                I::Call { args, .. } if args.iter().any(|r| r == *result) => {
+                    slots.insert((pc, *result));
+                }
+                I::CallM { receiver, args, .. } => {
+                    if args.iter().any(|r| r == *result) {
+                        return None;
+                    }
+                    if receiver == result {
+                        slots.insert((pc, *result));
+                    }
+                }
+                _ => {}
+            }
+            if slots.len() > 64 {
+                return None;
+            }
+            let mut valid = true;
+            Edges::of(op)
+                .successors(pc, body.len(), |next| {
+                    valid &= next > handoff
+                        && next <= ret
+                        && !cleanup[next]
+                        && scopes[next] == scopes[pc]
+                        && !(pc < exit && next > exit);
+                })
+                .ok()?;
+            if !valid {
+                return None;
+            }
+        }
+        Some(slots)
     }
 }

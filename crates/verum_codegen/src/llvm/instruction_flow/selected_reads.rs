@@ -156,7 +156,7 @@ fn merge(prior: &mut Maybe<State>, incoming: &Maybe<State>) -> bool {
 // Before the issuing call we only need to classify possible register
 // address publication. A bounded set of non-addressing instructions needs
 // no alias transfer, but they are still barriers inside the read interval.
-fn place_roles(op: &I) -> Maybe<Operands> {
+pub(super) fn place_roles(op: &I) -> Maybe<Operands> {
     use verum_vbc::{encoding::decode_reg, instruction::TextSubOpcode};
     match op {
         I::TryBegin { .. } | I::TryEnd | I::DebugPrint { .. } | I::Concat { .. } => {
@@ -219,6 +219,10 @@ fn transfer(
 
 #[derive(Default)]
 pub(in crate::llvm) struct ReadSites {
+    pub(in crate::llvm) repeated: Map<usize, (Reg, crate::llvm::array_storage::private_reads::Repeat)>,
+    pub(in crate::llvm) checked_slots: Set<(usize, Reg)>,
+    pub(in crate::llvm) indices: Map<usize, crate::llvm::array_storage::private_reads::Index>,
+    pub(in crate::llvm) identities: Set<usize>,
     pub(in crate::llvm) reads: Map<usize, (Reg, usize)>,
     pub(in crate::llvm) requires: Map<usize, Set<usize>>,
 }

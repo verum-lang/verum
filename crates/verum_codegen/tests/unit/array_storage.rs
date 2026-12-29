@@ -889,6 +889,274 @@ fn repeated_list_access_requires_the_complete_loop_and_live_origin() {
 }
 
 #[test]
+fn returned_repeated_list_requires_fresh_storage_and_an_exact_normal_exit() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_common::Set;
+    use verum_vbc::{
+        Instruction as I, TypeId, bytecode,
+        instruction::{CompareOp, RegRange, UnaryIntOp},
+        module::Constant,
+    };
+    let mut module = VbcModule::new("repeated_result".into());
+    module.constants.push(Constant::Float(-0.0));
+    module.constants.push(Constant::Int(0));
+    let float = TypeId::FLOAT;
+    let scalar_drop = |src| I::DropTyped {
+        src: Reg(src),
+        type_ref: TypeRef::Concrete(float),
+    };
+    let array_drop = |length| I::DropTyped {
+        src: Reg(6),
+        type_ref: TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(float)),
+            length,
+        },
+    };
+    let call = |src| I::Call {
+        dst: Reg(3),
+        func_id: 9,
+        args: RegRange::new(Reg(src), 1),
+    };
+    let method = |recv, arg| I::CallM {
+        dst: Reg(8),
+        receiver: Reg(recv),
+        method_id: 12,
+        args: RegRange::new(Reg(arg), 1),
+    };
+    let body = [
+        I::LoadI {
+            dst: Reg(1),
+            value: 5,
+        },
+        I::NewList {
+            dst: Reg(2),
+            capacity_hint: 17,
+        },
+        I::LoadK {
+            dst: Reg(3),
+            const_id: 0,
+        },
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(3),
+        },
+        I::LoadI {
+            dst: Reg(3),
+            value: 0,
+        },
+        I::CmpI {
+            op: CompareOp::Lt,
+            dst: Reg(5),
+            a: Reg(3),
+            b: Reg(1),
+        },
+        I::JmpNot {
+            cond: Reg(5),
+            offset: 5,
+        },
+        I::CloneTyped {
+            dst: Reg(5),
+            src: Reg(4),
+            type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        },
+        I::ListPush {
+            list: Reg(2),
+            val: Reg(5),
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: Reg(3),
+            src: Reg(3),
+        },
+        I::Jmp { offset: -5 },
+        I::DropTyped {
+            src: Reg(4),
+            type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        },
+        I::Mov {
+            dst: Reg(6),
+            src: Reg(2),
+        },
+        I::TryBegin { handler_offset: 15 },
+        call(3),
+        I::TryBegin { handler_offset: 7 },
+        I::LoadI {
+            dst: Reg(7),
+            value: 1,
+        },
+        method(3, 7),
+        I::SetE {
+            arr: Reg(6),
+            idx: Reg(7),
+            value: Reg(8),
+        },
+        I::JmpIf {
+            cond: Reg(9),
+            offset: -3,
+        },
+        I::TryEnd,
+        I::Jmp { offset: 3 },
+        scalar_drop(8),
+        I::RethrowException,
+        I::Nop,
+        I::Mov {
+            dst: Reg(3),
+            src: Reg(6),
+        },
+        I::TryEnd,
+        I::Jmp { offset: 3 },
+        array_drop(5),
+        I::RethrowException,
+        I::Ret { value: Reg(3) },
+    ];
+    let inspect = |ops: &[I], element, length, expected: Option<Set<(usize, Reg)>>| {
+        let mut wire = Default::default();
+        bytecode::encode_instructions_with_fixup(ops, &mut wire);
+        let decoded = bytecode::decode_relocatable(&wire).unwrap();
+        for code in [ops, decoded.as_slice()] {
+            let flow = InstructionFlow::build(&module, code).unwrap();
+            assert_eq!(
+                flow.returned_repeated_list(&module, code, element, length),
+                expected,
+                "{code:?}"
+            );
+        }
+    };
+    inspect(
+        &body,
+        float,
+        5,
+        Some(Set::from_iter([(14, Reg(3)), (17, Reg(3))])),
+    );
+    inspect(&body, float, 17, None);
+    inspect(&body, TypeId::INT, 5, None);
+    let mut direct = verum_common::List::from_iter(body[..13].iter().cloned());
+    direct.push(I::Ret { value: Reg(6) });
+    inspect(direct.as_slice(), float, 5, Some(Set::new()));
+    for (pc, op) in [
+        (
+            2,
+            I::LoadK {
+                dst: Reg(3),
+                const_id: 1,
+            },
+        ),
+        (8, I::Nop),
+        (
+            9,
+            I::UnaryI {
+                op: UnaryIntOp::Inc,
+                dst: Reg(1),
+                src: Reg(3),
+            },
+        ),
+        (
+            12,
+            I::Mov {
+                dst: Reg(6),
+                src: Reg(0),
+            },
+        ),
+        (13, I::TryBegin { handler_offset: 12 }),
+        (14, call(6)),
+        (14, call(2)),
+        (
+            14,
+            I::Ref {
+                dst: Reg(7),
+                src: Reg(3),
+            },
+        ),
+        (17, method(6, 7)),
+        (17, method(3, 2)),
+        (17, method(9, 3)),
+        (
+            17,
+            I::ListPush {
+                list: Reg(6),
+                val: Reg(8),
+            },
+        ),
+        (17, I::LoadUnit { dst: Reg(2) }),
+        (
+            17,
+            I::Mov {
+                dst: Reg(11),
+                src: Reg(6),
+            },
+        ),
+        (
+            18,
+            I::SetE {
+                arr: Reg(6),
+                idx: Reg(2),
+                value: Reg(8),
+            },
+        ),
+        (
+            18,
+            I::SetE {
+                arr: Reg(6),
+                idx: Reg(7),
+                value: Reg(6),
+            },
+        ),
+        (
+            19,
+            I::JmpIf {
+                cond: Reg(9),
+                offset: -7,
+            },
+        ),
+        (
+            19,
+            I::JmpIf {
+                cond: Reg(9),
+                offset: 3,
+            },
+        ),
+        (
+            19,
+            I::JmpIf {
+                cond: Reg(9),
+                offset: 6,
+            },
+        ),
+        (22, array_drop(5)),
+        (23, I::Ret { value: Reg(6) }),
+        (
+            24,
+            I::JmpIf {
+                cond: Reg(9),
+                offset: 2,
+            },
+        ),
+        (
+            24,
+            I::RefMut {
+                dst: Reg(4),
+                src: Reg(2),
+            },
+        ),
+        (24, array_drop(5)),
+        (
+            25,
+            I::Mov {
+                dst: Reg(3),
+                src: Reg(2),
+            },
+        ),
+        (28, array_drop(6)),
+        (29, I::Ret { value: Reg(3) }),
+        (30, I::Ret { value: Reg(4) }),
+    ] {
+        let mut changed = body.clone();
+        changed[pc] = op;
+        inspect(&changed, float, 5, None);
+    }
+}
+
+#[test]
 fn parameter_admission_distinguishes_deferred_reads_from_unproved_local_stores() {
     use crate::llvm::{FunctionContext, vbc_lowering::instruction_flow::InstructionFlow};
     use verum_common::Shared;
@@ -5359,4 +5627,537 @@ fn sealed_byte_field_requires_a_reaching_store_and_checks_each_guarded_writer() 
     arms.push(I::RetV);
     module.get_function_mut(writer_id).unwrap().instructions = Some(arms);
     assert_eq!(sealed(&module), Some(8));
+}
+
+#[test]
+fn private_index_requires_guarded_field_fresh_aliases_and_every_backedge() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::instruction::{Instruction as I, RegRange};
+
+    let module = VbcModule::new("private_index".into());
+    let inspect = |body: &[I]| {
+        InstructionFlow::build(&module, body)
+            .unwrap()
+            .private_read_sites(body, |id, n| ((id, n) == (7, 1), (id, n) == (8, 1)))
+            .unwrap()
+    };
+    let call = |dst, func_id, src| I::Call {
+        dst: Reg(dst),
+        func_id,
+        args: RegRange::new(Reg(src), 1),
+    };
+    let body = [
+        call(2, 7, 0),
+        I::Mov {
+            dst: Reg(3),
+            src: Reg(2),
+        },
+        call(8, 7, 0),
+        I::Mov {
+            dst: Reg(9),
+            src: Reg(8),
+        },
+        I::New {
+            dst: Reg(5),
+            type_id: 82,
+            field_count: 2,
+        },
+        I::LoadI {
+            dst: Reg(6),
+            value: -1,
+        },
+        I::SetF {
+            obj: Reg(5),
+            field_idx: 0,
+            value: Reg(6),
+        },
+        I::LoadFalse { dst: Reg(6) },
+        I::SetF {
+            obj: Reg(5),
+            field_idx: 1,
+            value: Reg(6),
+        },
+        call(5, 8, 5),
+        I::Mov {
+            dst: Reg(7),
+            src: Reg(5),
+        },
+        I::Nop,
+        I::CallM {
+            dst: Reg(5),
+            receiver: Reg(7),
+            method_id: 9,
+            args: RegRange::new(Reg(0), 0),
+        },
+        I::IsVar {
+            dst: Reg(6),
+            value: Reg(5),
+            tag: 0,
+        },
+        I::JmpIf {
+            cond: Reg(6),
+            offset: 8,
+        },
+        I::GetVariantData {
+            dst: Reg(10),
+            variant: Reg(5),
+            field: 0,
+        },
+        I::Mov {
+            dst: Reg(11),
+            src: Reg(10),
+        },
+        I::Nop,
+        I::GetE {
+            dst: Reg(12),
+            arr: Reg(3),
+            idx: Reg(11),
+        },
+        I::GetE {
+            dst: Reg(13),
+            arr: Reg(9),
+            idx: Reg(11),
+        },
+        I::Nop,
+        I::Jmp { offset: -9 },
+        I::RetV,
+    ];
+    let plan = inspect(&body);
+    assert_eq!(plan.reads.get(&18), Some(&(Reg(3), 0)));
+    assert_eq!(plan.reads.get(&19), Some(&(Reg(9), 2)));
+    let index = plan.indices[&18];
+    assert_eq!(index, plan.indices[&19]);
+    assert_eq!((index.identity, index.method), (9, 12));
+    assert_eq!((index.shape.integers, index.shape.flags), (1, 2));
+    let mut storage = ArrayStorage::default();
+    let mut inputs = ContainerInputs::new();
+    storage
+        .install_selected_reads(1, &mut inputs, plan)
+        .unwrap();
+    assert!(storage.table_bounds.is_empty());
+    assert!(
+        storage
+            .verify_index_method(12, &body[12], Some(&module), &ArrayReturns::default(), None)
+            .is_err()
+    );
+    assert!(storage.check_selected_list_calls().is_err());
+
+    // The first guard remains syntactically dominant after this insertion.
+    // The call may mutate its condition through an argument slot. Even
+    // without the backedge there must be no candidate on the first visit.
+    let mut changed = verum_common::List::from_iter(body.iter().cloned());
+    changed[21] = I::RetV;
+    changed.insert(14, call(14, 9, 6));
+    let flow = InstructionFlow::build(&module, &changed).unwrap();
+    assert!(flow.proven_variant_tags(&changed).unwrap().contains_key(&16));
+    assert!(inspect(&changed).reads.is_empty());
+
+    for (pc, replacement) in [
+        (
+            5,
+            I::Ref {
+                dst: Reg(6),
+                src: Reg(0),
+            },
+        ),
+        (9, call(5, 9, 5)),
+        (
+            11,
+            I::SetF {
+                obj: Reg(5),
+                field_idx: 0,
+                value: Reg(1),
+            },
+        ),
+        (
+            11,
+            I::SetF {
+                obj: Reg(7),
+                field_idx: 0,
+                value: Reg(1),
+            },
+        ),
+        (11, I::TryBegin { handler_offset: 6 }),
+        (
+            13,
+            I::IsVar {
+                dst: Reg(6),
+                value: Reg(5),
+                tag: 1,
+            },
+        ),
+        (
+            14,
+            I::JmpNot {
+                cond: Reg(6),
+                offset: 8,
+            },
+        ),
+        (
+            15,
+            I::GetVariantData {
+                dst: Reg(10),
+                variant: Reg(5),
+                field: 1,
+            },
+        ),
+        (
+            17,
+            I::Ref {
+                dst: Reg(11),
+                src: Reg(0),
+            },
+        ),
+        (
+            17,
+            I::Mov {
+                dst: Reg(11),
+                src: Reg(7),
+            },
+        ),
+        (20, call(14, 9, 7)),
+    ] {
+        let mut changed = body.clone();
+        changed[pc] = replacement;
+        assert!(
+            inspect(&changed).reads.is_empty(),
+            "PC {pc}: {:?}",
+            changed[pc]
+        );
+    }
+    for (pc, replacement) in [
+        (0, call(2, 9, 0)),
+        (2, call(8, 7, 2)),
+        (17, call(14, 9, 2)),
+        (20, call(14, 9, 3)),
+        (
+            20,
+            I::RefMut {
+                dst: Reg(14),
+                src: Reg(2),
+            },
+        ),
+        (
+            20,
+            I::Mov {
+                dst: Reg(14),
+                src: Reg(3),
+            },
+        ),
+    ] {
+        let mut changed = body.clone();
+        changed[pc] = replacement;
+        assert!(
+            !inspect(&changed).reads.contains_key(&18),
+            "PC {pc}: {:?}",
+            changed[pc]
+        );
+    }
+}
+
+#[test]
+fn private_index_method_must_initialize_every_returned_payload_and_preserve_fields() {
+    use verum_vbc::{instruction::Instruction as I, types::TypeId};
+    let module = VbcModule::new("integer_method".into());
+    let shape = private_reads::Shape {
+        owner: 82,
+        fields: 2,
+        integers: 1,
+        flags: 2,
+    };
+    let body = [
+        I::GetF {
+            dst: Reg(1),
+            obj: Reg(0),
+            field_idx: 1,
+        },
+        I::JmpIf {
+            cond: Reg(1),
+            offset: 7,
+        },
+        I::GetF {
+            dst: Reg(2),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+        I::CloneTyped {
+            dst: Reg(3),
+            src: Reg(2),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        },
+        I::SetF {
+            obj: Reg(0),
+            field_idx: 0,
+            value: Reg(3),
+        },
+        I::MakeVariantTyped {
+            dst: Reg(4),
+            type_id: TypeId::MAYBE.0,
+            tag: 1,
+            field_count: 1,
+        },
+        I::SetVariantData {
+            variant: Reg(4),
+            field: 0,
+            value: Reg(3),
+        },
+        I::Jmp { offset: 2 },
+        I::MakeVariantTyped {
+            dst: Reg(4),
+            type_id: TypeId::MAYBE.0,
+            tag: 0,
+            field_count: 0,
+        },
+        I::Ret { value: Reg(4) },
+    ];
+    assert!(shape.produces_integer(&module, &body));
+    assert!(
+        !private_reads::Shape {
+            integers: 0,
+            ..shape
+        }
+        .produces_integer(&module, &body)
+    );
+    for (pc, replacement) in [
+        (
+            2,
+            I::GetF {
+                dst: Reg(2),
+                obj: Reg(0),
+                field_idx: 1,
+            },
+        ),
+        (
+            3,
+            I::CloneTyped {
+                dst: Reg(3),
+                src: Reg(0),
+                type_ref: TypeRef::Concrete(TypeId::INT),
+            },
+        ),
+        (
+            4,
+            I::SetF {
+                obj: Reg(0),
+                field_idx: 1,
+                value: Reg(3),
+            },
+        ),
+        (
+            5,
+            I::MakeVariantTyped {
+                dst: Reg(4),
+                type_id: TypeId::RESULT.0,
+                tag: 1,
+                field_count: 1,
+            },
+        ),
+        (
+            6,
+            I::SetVariantData {
+                variant: Reg(4),
+                field: 0,
+                value: Reg(0),
+            },
+        ),
+        (6, I::Nop),
+        (
+            8,
+            I::Mov {
+                dst: Reg(4),
+                src: Reg(1),
+            },
+        ),
+    ] {
+        let mut changed = body.clone();
+        changed[pc] = replacement;
+        assert!(
+            !shape.produces_integer(&module, &changed),
+            "PC {pc}: {:?}",
+            changed[pc]
+        );
+    }
+}
+
+#[test]
+fn repeated_list_caller_needs_complete_disjoint_reads_and_a_private_reused_slot() {
+    use crate::llvm::vbc_lowering::instruction_flow::InstructionFlow;
+    use verum_vbc::{
+        FunctionId, TypeId,
+        instruction::{Instruction as I, RegRange, TextSubOpcode},
+    };
+    let module = VbcModule::new("caller".into());
+    let proof = private_reads::Repeat {
+        target: FunctionId(7),
+        element: TypeId::FLOAT,
+        length: 3,
+    };
+    let inspect = |body: &[I]| {
+        let flow = InstructionFlow::build(&module, body).unwrap();
+        flow.repeated_read_sites(body, |id, n| (((id, n) == (7, 1)).then_some(proof), false))
+            .unwrap()
+    };
+    let format = |operands| I::TextExtended {
+        sub_op: TextSubOpcode::FloatToText.to_byte(),
+        operands,
+    };
+    let release = |element, length| I::DropTyped {
+        src: Reg(3),
+        type_ref: TypeRef::Array {
+            element: verum_common::Heap::new(TypeRef::Concrete(element)),
+            length,
+        },
+    };
+    let call = |dst, arg| I::Call {
+        dst: Reg(dst),
+        func_id: 7,
+        args: RegRange::new(Reg(arg), 1),
+    };
+    let body = [
+        I::Ref {
+            dst: Reg(2),
+            src: Reg(0),
+        },
+        I::Mov {
+            dst: Reg(4),
+            src: Reg(2),
+        },
+        call(2, 4),
+        I::Mov {
+            dst: Reg(3),
+            src: Reg(2),
+        },
+        I::CallM {
+            dst: Reg(7),
+            receiver: Reg(5),
+            method_id: 8,
+            args: RegRange::new(Reg(0), 0),
+        },
+        I::LoadI {
+            dst: Reg(5),
+            value: 0,
+        },
+        I::GetE {
+            dst: Reg(8),
+            arr: Reg(3),
+            idx: Reg(5),
+        },
+        format(vec![9, 8]),
+        I::Concat {
+            dst: Reg(10),
+            a: Reg(9),
+            b: Reg(1),
+        },
+        I::LoadI {
+            dst: Reg(11),
+            value: -1,
+        },
+        I::GetE {
+            dst: Reg(8),
+            arr: Reg(3),
+            idx: Reg(11),
+        },
+        release(TypeId::FLOAT, 3),
+        I::RetV,
+    ];
+    let plan = inspect(&body);
+    assert_eq!(plan.repeated.get(&2), Some(&(Reg(2), proof)));
+    assert_eq!(plan.checked_slots, Set::from_iter([(4, Reg(5))]));
+    let mut storage = ArrayStorage::default();
+    let mut inputs = ContainerInputs::new();
+    storage
+        .install_selected_reads(1, &mut inputs, plan)
+        .unwrap();
+    assert!(storage.copy_slots.contains(&(4, Reg(5))));
+    assert_eq!(inputs.len(), 2);
+    for pc in [6, 10] {
+        assert_eq!(inputs[&pc], (Reg(3), Some(ArrayResultFact::List)));
+    }
+    assert!(
+        storage.table_bounds.is_empty(),
+        "negative index remains dynamically checked"
+    );
+    assert!(storage.check_selected_list_calls().is_err());
+    assert!(
+        storage
+            .verify_list_call(2, &body[2], &ArrayReturns::default(), None, None)
+            .is_err()
+    );
+    for (pc, op) in [
+        (0, I::Nop),
+        (2, call(2, 3)),
+        (
+            4,
+            I::RefMut {
+                dst: Reg(7),
+                src: Reg(5),
+            },
+        ),
+        (
+            5,
+            I::Mov {
+                dst: Reg(5),
+                src: Reg(0),
+            },
+        ),
+        (7, format(vec![9, 3])),
+        (7, format(vec![9, 8, 0])),
+        (
+            8,
+            I::SetE {
+                arr: Reg(3),
+                idx: Reg(5),
+                value: Reg(8),
+            },
+        ),
+        (
+            8,
+            I::Mov {
+                dst: Reg(10),
+                src: Reg(2),
+            },
+        ),
+        (
+            8,
+            I::Ref {
+                dst: Reg(10),
+                src: Reg(3),
+            },
+        ),
+        (
+            8,
+            I::Concat {
+                dst: Reg(10),
+                a: Reg(3),
+                b: Reg(1),
+            },
+        ),
+        (8, I::TryBegin { handler_offset: 2 }),
+        (
+            8,
+            I::JmpIf {
+                cond: Reg(1),
+                offset: 2,
+            },
+        ),
+        (8, call(10, 3)),
+        (
+            9,
+            I::Ref {
+                dst: Reg(11),
+                src: Reg(0),
+            },
+        ),
+        (11, release(TypeId::INT, 3)),
+        (11, release(TypeId::FLOAT, 2)),
+        (12, I::Ret { value: Reg(3) }),
+    ] {
+        let mut changed = body.clone();
+        changed[pc] = op;
+        assert!(
+            inspect(&changed).repeated.is_empty(),
+            "pc {pc}: {:?}",
+            changed[pc]
+        );
+    }
 }

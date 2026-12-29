@@ -1094,6 +1094,14 @@ impl<'a> MethodIndex<'a> {
     }
 }
 
+/// A declaration can veto a physical scalar proof. It never supplies one.
+pub(super) fn declared_scalar_field(module: &VbcModule, owner: &TypeRef, field: u32) -> Maybe<TypeId> {
+    match record_field_type(module, &TypeLat::Known(owner.clone()), field) {
+        TypeLat::Known(TypeRef::Concrete(id @ (TypeId::INT | TypeId::BOOL))) => Some(id),
+        _ => None,
+    }
+}
+
 fn record_field_type(module: &VbcModule, base_ty: &TypeLat, field_idx: u32) -> TypeLat {
     match base_ty {
         TypeLat::Known(t) => match peel_ref(t) {

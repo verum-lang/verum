@@ -6,6 +6,7 @@ pub(in crate::llvm) mod byte_copies;
 mod fresh_results;
 mod list_copies;
 mod packed_returns;
+pub(in crate::llvm) mod private_reads;
 pub(in crate::llvm) mod scalar_lists;
 pub(in crate::llvm) mod sealed_fields;
 #[path = "array_storage/operands.rs"]
@@ -237,6 +238,10 @@ impl SelectionStatus {
 
 #[derive(Default)]
 pub(super) struct ArrayReturns<'ctx> {
+    pub repeated: Map<FunctionValue<'ctx>, (private_reads::Repeat, Set<(usize, Reg)>)>,
+    pub private_lists: Map<FunctionValue<'ctx>, verum_vbc::module::FunctionId>,
+    pub identities: Map<FunctionValue<'ctx>, verum_vbc::module::FunctionId>,
+    pub integer_methods: Map<FunctionValue<'ctx>, verum_vbc::module::FunctionId>,
     /// These results prove storage only at a selected projection or read.
     pub projections: Map<FunctionValue<'ctx>, packed_returns::ProjectedReturn>,
     pub arrays: Map<FunctionValue<'ctx>, ArrayResultFact>,
@@ -494,6 +499,7 @@ pub(super) fn selected_source_returns<'ctx>(
                 .get_function(descriptor.id)
                 .is_some_and(|d| std::ptr::eq(d, descriptor))
         {
+            returns.observe_private(module, target, descriptor, body);
             let shared = sealed_fields::returns_shared_list_view(module, descriptor, body);
             if let Some(filter) = trace_view.as_ref()
                 && let Some(name) = module.get_string(descriptor.name)
@@ -782,6 +788,12 @@ pub(super) struct ArrayStorage {
     scalar_calls: Map<usize, scalar_lists::ScalarList>,
     /// Direct producers whose unadapted native return must supply a List.
     selected_read_calls: Set<usize>,
+    pub(super) read_calls: Map<usize, super::native_call::private_reads::ReadCall>,
+    pub(super) repeated_reads: Map<usize,(Reg, private_reads::Repeat)>,
+    pub(super) received_repeats: Set<usize>,
+    selected_indices: Map<usize, private_reads::Index>,
+    selected_identities: Set<usize>,
+    selected_private_lists: Set<usize>,
     /// Earlier and loop-carried direct calls that must not take a scratch slot's address.
     selected_word_calls: Set<usize>,
     straight_line: bool,
@@ -986,6 +998,10 @@ impl ArrayStorage {
         self.has_generic_access = false;
     }
 
+    pub(super) fn accepts_selected_reads(&self) -> bool {
+        self.has_generic_access && !self.straight_line
+    }
+
     /// Fill individual gaps only after the other passes have chosen their
     /// projections. No declaration, local guess, or competing representation
     /// can be overwritten. Full coverage still belongs to the discharge pass.
@@ -1001,6 +1017,15 @@ impl ArrayStorage {
             return Ok(());
         }
         let plan = flow.selected_list_read_sites(body, selected)?;
+        self.install_selected_reads(parameters, inputs, plan)
+    }
+
+    pub(super) fn install_selected_reads(
+        &mut self,
+        parameters: usize,
+        inputs: &mut ContainerInputs,
+        plan: super::vbc_lowering::instruction_flow::selected_reads::ReadSites,
+    ) -> Result<()> {
         for (pc, (arr, site)) in plan.reads {
             if usize::from(arr.0) < parameters {
                 continue;
@@ -1020,6 +1045,27 @@ impl ArrayStorage {
             }
             if !inputs.contains_key(&pc) {
                 self.selected_read_calls.insert(site);
+                let repeated = plan.repeated.get(&site).copied();
+                if let Some(witness) = repeated {
+                    self.repeated_reads.insert(site,witness);
+                    self.copy_slots.extend(plan.checked_slots.iter().copied());
+                    self.selected_identities.extend(plan.identities.iter().copied());
+                    self.selected_word_calls.extend(plan.identities.iter().copied());
+                }
+                if let Some(&index) = plan.indices.get(&pc) {
+                    if !plan.identities.contains(&index.identity)
+                        || self.selected_indices.insert(index.method, index).is_some_and(|prior| prior != index)
+                    {
+                        return Err(LlvmLoweringError::UnprovenArrayStorage(
+                            format!("conflicting integer producer for List read at ordinal {pc}").into(),
+                        ));
+                    }
+                    if repeated.is_none() {
+                        self.selected_private_lists.insert(site);
+                        self.selected_identities.extend(plan.identities.iter().copied());
+                        self.selected_word_calls.extend(plan.identities.iter().copied());
+                    }
+                }
                 if let Some(calls) = plan.requires.get(&pc) {
                     self.selected_word_calls.extend(calls.iter().copied());
                 }

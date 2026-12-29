@@ -24,7 +24,9 @@ pub(in crate::llvm) mod list_loans;
 #[path = "instruction_flow/packed.rs"]
 mod packed;
 #[path = "instruction_flow/selected_reads.rs"]
-mod selected_reads;
+pub(in crate::llvm) mod selected_reads;
+#[path = "instruction_flow/private_reads.rs"]
+mod private_reads;
 #[path = "instruction_flow/byte_lists.rs"]
 pub(in crate::llvm) mod byte_lists;
 #[path = "instruction_flow/foreign.rs"]

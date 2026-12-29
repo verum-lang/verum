@@ -1991,6 +1991,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         self.native_calls.verify_field_copies(
             vbc_module, &native_calls, &sites, &self.array_returns, &record_loads,
         )?;
+        self.native_calls.verify_read_calls(&native_calls, &self.array_returns)?;
         self.native_calls.verify_byte_views(&native_calls)?;
         self.native_calls.verify_byte_copies(&native_calls, &sites, &self.array_returns)?;
         self.native_calls.verify_list_uses(vbc_module, &native_calls, list_drops, &sites)?;
@@ -5319,6 +5320,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             std::mem::take(&mut ctx.array_storage.verified_reader_calls),
         );
         projection_slots.extend(ctx.array_storage.copy_slots.drain());
+        self.native_calls.require_read_calls(llvm_fn, std::mem::take(&mut ctx.array_storage.read_calls));
         self.native_calls.require_byte_copies(
             llvm_fn, std::mem::take(&mut ctx.array_storage.copy_reads), projection_slots,
             std::mem::take(&mut ctx.array_storage.projection_calls),

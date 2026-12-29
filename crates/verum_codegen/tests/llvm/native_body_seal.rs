@@ -102,3 +102,95 @@ fn debug_slot_text_never_masks_other_ir_changes() {
         assert_ne!(hash(body, 1), hash(&body.replace('9', "8"), 1), "{body}");
     }
 }
+
+#[test]
+fn selected_array_read_requires_the_same_guarded_native_edge_after_emission() {
+    use super::{
+        ArgumentView, NativeArgument, NativeCallReceipt, ResultView,
+        private_reads::{ReadCall, Source},
+    };
+    use crate::llvm::array_storage::ArrayReturns;
+    use verum_common::Map;
+    use verum_llvm::values::CallSiteValue;
+    use verum_vbc::{FunctionId, Reg, instruction::RegRange};
+    let context = Context::create();
+    let ir = br#"
+define i64 @source(i64 %x) {
+entry:
+  ret i64 %x
+}
+define i64 @reader(i64 %x) {
+entry:
+  %word = call i64 @source(i64 %x)
+  ret i64 %word
+}
+"#;
+    let module = context
+        .create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(ir, "read-seal"))
+        .unwrap();
+    module.verify().unwrap();
+    let target = module.get_function("source").unwrap();
+    let caller = module.get_function("reader").unwrap();
+    let site = caller
+        .get_first_basic_block()
+        .unwrap()
+        .get_first_instruction()
+        .unwrap();
+    let call = CallSiteValue::try_from(site).unwrap();
+    let receipt = NativeCallReceipt {
+        instruction: 6,
+        destination: 3,
+        call,
+        arguments: List::from_iter([NativeArgument {
+            view: ArgumentView::Register(2),
+            value: caller.get_first_param().unwrap().into(),
+        }]),
+        result: call.try_as_basic_value().basic(),
+        result_view: ResultView::Word,
+    };
+    let mut returns = ArrayReturns::default();
+    returns.identities.insert(target, FunctionId(7));
+    let mut authority = NativeCallAuthority::default();
+    authority.capture(7, target, List::new(), List::new());
+    let id = authority.next_instance;
+    authority.require_read_calls(
+        caller,
+        Map::from_iter([(
+            6,
+            ReadCall {
+                source: Source::Identity,
+                declaration: FunctionId(7),
+                dst: Reg(3),
+                args: RegRange::new(Reg(2), 1),
+            },
+        )]),
+    );
+    authority.capture(8, caller, List::from_iter([receipt]), List::new());
+    let calls = authority.resolve(&module);
+    authority.verify_read_calls(&calls, &returns).unwrap();
+    for i in 0..5 {
+        let mut changed = calls.clone();
+        let edges = changed.get_mut(&id).unwrap();
+        match i {
+            0 => edges[0].1.result_view = ResultView::LoadedSlot,
+            1 => edges[0].1.arguments[0].view = ArgumentView::Register(1),
+            2 => edges[0].1.destination = 4,
+            3 => {
+                let duplicate = edges[0].clone();
+                edges.push(duplicate);
+            }
+            _ => edges.clear(),
+        }
+        assert!(authority.verify_read_calls(&changed, &returns).is_err());
+    }
+    // The function object, signature and originating declaration survive;
+    // the body no longer forwards its input. The old edge must be revoked.
+    let ret = target
+        .get_first_basic_block()
+        .unwrap()
+        .get_last_instruction()
+        .unwrap();
+    assert!(ret.set_operand(0, context.i64_type().const_int(9, false)));
+    let remaining = authority.discard_stale(&module);
+    assert!(authority.verify_read_calls(&remaining, &returns).is_err());
+}

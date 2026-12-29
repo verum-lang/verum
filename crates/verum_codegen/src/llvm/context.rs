@@ -3420,6 +3420,38 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         if matches!(selection, super::array_storage::SelectionStatus::Incomplete) {
             storage.add_selected_list_reads(flow, body, parameters.len(), inputs,
                 |id, arity| self.selected_container(&returns, id, arity))?;
+            if !returns.private_lists.is_empty() && storage.accepts_selected_reads() {
+                let plan = flow.private_read_sites(body, |id, arity| {
+                    let Some(f) = self.resolve_call_declaration(id).ok()
+                        .filter(|f| f.params.len() == usize::from(arity)) else { return (false, false) };
+                    let Some(target) = self.resolve_func_id(f.id.0) else { return (false, false) };
+                    (returns.private_lists.get(&target) == Some(&f.id)
+                        && matches!(self.selected_container(&returns, id, arity),
+                            Some(super::array_storage::SelectedContainer::Array(ArrayResultFact::List))),
+                     returns.identities.get(&target) == Some(&f.id))
+                })?;
+                storage.install_selected_reads(parameters.len(), inputs, plan)?;
+            }
+        }
+        if let Some((proof, slots))=returns.repeated.get(&self.function())
+            && self.vbc_function_id == Some(proof.target)
+        {
+            storage.copy_slots.extend(slots.iter().copied());
+        }
+        if matches!(selection, super::array_storage::SelectionStatus::Incomplete)
+            && !returns.repeated.is_empty() && storage.accepts_selected_reads()
+        {
+            let plan=flow.repeated_read_sites(body, |id, arity| {
+                let Some(f) = self.resolve_call_declaration(id).ok()
+                    .filter(|f| f.params.len()==usize::from(arity)) else {return (None,false)};
+                let Some(target)=self.resolve_func_id(f.id.0) else {return (None,false)};
+                let repeat=returns.repeated.get(&target)
+                    .filter(|(proof,_)|proof.target==f.id && !returns.arrays.contains_key(&target)
+                        && !returns.projections.contains_key(&target))
+                    .map(|(proof,_)|*proof);
+                (repeat, returns.identities.get(&target)==Some(&f.id))
+            })?;
+            storage.install_selected_reads(parameters.len(),inputs,plan)?;
         }
         let report = storage.discharge_proved_generic_accesses(flow, body, parameters, inputs);
         self.array_returns = returns;
@@ -3466,6 +3498,13 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             )
                 .map_err(|error| self.array_storage_error(error, Some(pc)))?;
         }
+        if let Instruction::CallM { .. } = instruction {
+            let pc = self.current_vbc_instr_idx();
+            let module = self.vbc_module();
+            self.array_storage.verify_index_method(
+                pc, instruction, module, &self.array_returns, self.native_calls.last(),
+            ).map_err(|error| self.array_storage_error(error, Some(pc)))?;
+        }
         self.array_storage.finish_instruction(instruction)
             .map_err(|error| self.array_storage_error(error, Some(self.current_vbc_instr_idx())))
     }
@@ -3507,9 +3546,22 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         let fact = self.array_returns.arrays.get(&target).copied();
         if fact.is_some() || declared_array {
             let pc = self.current_vbc_instr_idx();
-            self.array_storage.selected_call_result(
-                pc, destination, fact, self.array_returns.projections.get(&target),
-            ).map_err(|error| self.array_storage_error(error, Some(pc)))?;
+            if let Some(&(dst, required))=self.array_storage.repeated_reads.get(&pc) {
+                if dst!=destination || fact.is_some() || self.array_returns.projections.contains_key(&target)
+                    || self.array_returns.repeated.get(&target).is_none_or(|(proof,_)| *proof!=required)
+                    || !self.array_storage.received_repeats.insert(pc)
+                {
+                    return Err(self.array_storage_error(LlvmLoweringError::UnprovenArrayStorage(
+                        "repeated List lost its selected call".into()),Some(pc)));
+                }
+                // Only the already proved, bounded GetE operations receive
+                // layout information. No general List fact is published.
+                self.array_storage.mark_array(destination);
+            } else {
+                self.array_storage.selected_call_result(
+                    pc, destination, fact, self.array_returns.projections.get(&target),
+                ).map_err(|error| self.array_storage_error(error, Some(pc)))?;
+            }
             // An operand borrowed directly from a no-argument initializer
             // must still be the actual result word of the selected callee.
             use verum_llvm::values::AsValueRef;

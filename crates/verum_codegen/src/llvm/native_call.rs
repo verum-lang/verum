@@ -17,6 +17,7 @@ mod byte_arguments;
 mod field_arguments;
 mod byte_copies;
 mod list_arguments;
+pub(super) mod private_reads;
 
 // A restriction, never evidence of a valid call. Attach this before capturing
 // the source body so its original seal covers the complete entry contract.
@@ -264,6 +265,7 @@ pub(crate) struct NativeCallAuthority<'ctx> {
         u32,
         Map<usize, (usize, verum_vbc::FunctionId, u64, super::array_storage::ByteReaderKind)>,
     )>,
+    read_calls: List<(Text, u32, Map<usize, private_reads::ReadCall>)>,
     byte_copies: List<(Text, u32,
         verum_common::Set<super::vbc_lowering::instruction_flow::copied_arrays::Read>,
         verum_common::Set<(usize, verum_vbc::Reg)>,
@@ -396,6 +398,7 @@ impl<'ctx> NativeCallAuthority<'ctx> {
         self.byte_reads.clear();
         self.slice_readers.clear();
         self.reader_calls.clear();
+        self.read_calls.clear();
         self.byte_copies.clear();
         self.list_slots.clear();
         self.list_uses.clear();
