@@ -1,6 +1,6 @@
-//! A real variant keeps its watch until both selections discharge it.
+//! A real variant keeps its watch until the final selection discharges it.
 //! A private producer may avoid publication only if preflight evaluates
-//! the entire path, including both methods, before the irreversible charge.
+//! the entire path, including all methods, before the irreversible charge.
 use super::{InterpreterState, Maybe, Site, consumer, verified_entry};
 use crate::interpreter::{
     dispatch_table::handlers::scalar_run,
@@ -138,11 +138,25 @@ pub(in crate::interpreter) struct ObserverAdmission<'a> {
     pub(in crate::interpreter) payload: super::Value,
     pub(in crate::interpreter) due: u64,
     resumes: &'a [u16],
+    guard: Maybe<&'a consumer::numeric::Prefix>,
 }
 
 impl ObserverAdmission<'_> {
     pub(in crate::interpreter) fn resumes(&self) -> &[u16] {
         self.resumes
+    }
+
+    pub(in crate::interpreter) fn stage_guard(
+        &self,
+        state: &InterpreterState,
+        base: u32,
+        poll_mask: u64,
+        write: impl FnMut(super::Reg, super::Value) -> Maybe<()>,
+    ) -> Maybe<u64> {
+        let Some(guard) = self.guard else {
+            return Some(self.due);
+        };
+        guard.stage_fallthrough(state, base, self.payload, self.due, poll_mask, write)
     }
 }
 
@@ -155,10 +169,24 @@ fn admit<'a>(
     let caller = state.call_stack.parent()?;
     let producer = state.call_stack.current()?;
     let depth = state.call_stack.depth();
+    let (resumes, guard) = match (plan.methods.resumes, plan.methods.skip_edge) {
+        ([first, last], None) if first != 0 && last > first && edge.pc == plan.after_use => {
+            (&plan.methods.resumes[..], None)
+        }
+        ([first, 0], Some((from, to)))
+            if u32::from(from) == edge.pc
+                && plan.after_use < edge.pc
+                && from < first
+                && first <= to
+                && !env_flags::is_set(Flag::TraceEqRuntime) =>
+        {
+            let prefix = plan.window.as_ref()?.numeric.as_ref()?;
+            (&plan.methods.resumes[..1], Some(prefix))
+        }
+        _ => return None,
+    };
     if edge.private_producer.is_none()
         || site.arity != 1
-        || plan.methods.resumes[1] == 0
-        || plan.methods.skip_edge.is_some()
         || plan.methods.witnessed
         || plan.methods.deferred
         || !caller.parameter_convention_checked
@@ -169,7 +197,6 @@ fn admit<'a>(
         || producer.return_reg != site.result
         || producer.return_pc != site.resume
         || producer.caller_base != caller.reg_base
-        || edge.pc != plan.after_use
         || edge.width != caller.reg_count
         || caller.reg_base != candidate.base
         || caller.operand_end != u32::MAX
@@ -215,7 +242,8 @@ fn admit<'a>(
         operands: [site.result, edge.condition, edge.projection],
         payload: candidate.payload?,
         due: candidate.due,
-        resumes: &plan.methods.resumes,
+        resumes,
+        guard,
     })
 }
 
@@ -233,7 +261,9 @@ pub(super) fn preview(
 impl super::Candidate {
     pub(in crate::interpreter) fn may_observe(&self, state: &InterpreterState) -> bool {
         state.transient.selected(self.slot).is_some_and(|(_, p)| {
-            p.methods.resumes[1] != 0
+            (p.methods.resumes[1] != 0
+                || (p.methods.skip_edge.is_some()
+                    && p.window.as_ref().is_some_and(|w| w.numeric.is_some())))
                 && p.observer
                     .is_some_and(|edge| edge.private_producer.is_some())
         })
@@ -269,7 +299,7 @@ impl super::Candidate {
                 condition: edge.condition,
                 projection,
                 edge: None,
-                end: edge.pc,
+                end: plan.after_use,
                 due: self.due,
             },
             image,

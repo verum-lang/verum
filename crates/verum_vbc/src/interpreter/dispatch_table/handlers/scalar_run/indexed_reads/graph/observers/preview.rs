@@ -52,7 +52,6 @@ impl Cache {
         let slot = admission.slot;
         let [owner, condition, projection] = admission.operands;
         let value = admission.payload;
-        let mut due = admission.due;
         let obligations = admission.resumes();
         let flow = self.graphs.get(usize::from(slot))?;
         let parent = state.call_stack.parent()?;
@@ -87,11 +86,23 @@ impl Cache {
             increments: [0; CALLEE],
             width: 0,
             resume: flow.header,
-            due,
+            due: admission.due,
         };
         image.set(owner, Value::unit());
         image.set(condition, Value::from_bool(false));
         image.set(projection, value);
+        let mut due = admission.stage_guard(
+            state,
+            base,
+            crate::interpreter::dispatch_table::POLL_MASK,
+            |reg, v| {
+                if reg == owner || reg.0 >= parent.reg_count {
+                    return None;
+                }
+                image.set(reg, v);
+                Some(())
+            },
+        )?;
         let mut calls = 0;
         let mut lanes = [Value::unit(); VALUES];
         for (n, block) in flow.blocks.iter().enumerate() {

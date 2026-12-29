@@ -33,7 +33,6 @@ enum Word {
     Signed,
 }
 
-#[derive(Clone, Copy)]
 enum Obligation {
     Method {
         pc: u32,
@@ -47,6 +46,8 @@ enum Obligation {
         right: Source,
         op: CompareOp,
         on_true: bool,
+        test: Reg,
+        copies: List<(Reg, Source)>,
     },
 }
 
@@ -123,6 +124,20 @@ impl Prefix {
                             right,
                             op,
                             on_true,
+                            test: dst,
+                            // A move already names the original version of a
+                            // value. Keep these terms for the other arm as
+                            // well, instead of decoding this prefix twice.
+                            copies: facts
+                                .into_iter()
+                                .skip(1)
+                                .map(|(r, w)| {
+                                    let Word::Source(src) = w else {
+                                        return None;
+                                    };
+                                    Some((r, src))
+                                })
+                                .collect::<Maybe<List<_>>>()?,
                         },
                         distance: distance + 1,
                         inputs,
@@ -202,6 +217,57 @@ impl Prefix {
         due: u64,
         poll_mask: u64,
     ) -> Maybe<()> {
+        self.discharged(state, base, payload, due, poll_mask)?
+            .then_some(())
+    }
+
+    // The projection cannot retire its owner by itself on the other arm.
+    // Only the enclosing graph can publish these writes after it confirms
+    // and completes the exact remaining method at its linked return PC.
+    pub(in crate::interpreter::transient) fn stage_fallthrough(
+        &self,
+        state: &InterpreterState,
+        base: u32,
+        payload: Value,
+        due: u64,
+        poll_mask: u64,
+        mut write: impl FnMut(Reg, Value) -> Maybe<()>,
+    ) -> Maybe<u64> {
+        if self.discharged(state, base, Some(payload), due, poll_mask)? {
+            return None;
+        }
+        let Obligation::Bypass {
+            copies,
+            test,
+            on_true,
+            ..
+        } = &self.obligation
+        else {
+            return None;
+        };
+        for &(dst, src) in copies {
+            let value = match src {
+                Source::Projected => payload,
+                Source::Input(r) => state.registers.get(base, r),
+            };
+            write(dst, value)?;
+        }
+        write(*test, Value::from_bool(!*on_true))?;
+        due.checked_add(self.distance)
+    }
+
+    /// Some(true) discharges the normal proof. Some(false) denotes only a
+    /// checked fallthrough. Unknown inputs and poll or budget misses never
+    /// constitute evidence for either arm.
+    #[inline]
+    fn discharged(
+        &self,
+        state: &InterpreterState,
+        base: u32,
+        payload: Maybe<Value>,
+        due: u64,
+        poll_mask: u64,
+    ) -> Maybe<bool> {
         // No crossing a stop between the projection and the selection or
         // branch that normally retires the owner. In particular a fuel stop must leave
         // the same materialized owner live in the same slot.
@@ -236,12 +302,12 @@ impl Prefix {
             right,
             op,
             on_true,
+            ..
         } = self.obligation
         {
-            // The normal dispatcher still executes every move, comparison
-            // and branch. Nothing can invoke user code or inspect the dead
-            // shell before this exact edge. The poll and fuel bounds above
-            // include the branch. A miss retains ordinary materialization.
+            // On a bypass the dispatcher still executes the prefix. A
+            // fallthrough needs a checked graph carrying all versions and
+            // completing the call. No miss counts as an accepted branch.
             let read = |word| match word {
                 Source::Input(reg) => Some(state.registers.get(base, reg).as_i64()),
                 Source::Projected => payload.filter(Value::is_inline_int).map(|v| v.as_i64()),
@@ -255,10 +321,8 @@ impl Prefix {
                 CompareOp::Gt => a > b,
                 CompareOp::Ge => a >= b,
             };
-            if truth != on_true {
-                return None;
-            }
+            return Some(truth == on_true);
         }
-        Some(())
+        Some(true)
     }
 }

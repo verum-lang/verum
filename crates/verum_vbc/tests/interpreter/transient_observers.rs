@@ -43,6 +43,27 @@ fn fixture(branch: Maybe<CompareOp>, nested: bool) -> Interpreter {
 }
 
 fn observer_program(branch: Maybe<CompareOp>, nested: bool, retire: bool) -> Interpreter {
+    producer_with_guard(branch, nested, retire, None)
+}
+
+fn producer_with_guard(
+    branch: Maybe<CompareOp>,
+    nested: bool,
+    retire: bool,
+    jump_on: Maybe<bool>,
+) -> Interpreter {
+    observer_with_moves(branch, nested, retire, jump_on, false)
+}
+
+fn observer_with_moves(
+    branch: Maybe<CompareOp>,
+    nested: bool,
+    retire: bool,
+    jump_on: Maybe<bool>,
+    reuse: bool,
+) -> Interpreter {
+    assert!(!reuse || jump_on == Some(true));
+    assert!(jump_on.is_none() || !retire);
     let mut m = VbcModule::new("project".into());
     let mut ty = TypeDescriptor {
         id: ITEM,
@@ -147,6 +168,89 @@ fn observer_program(branch: Maybe<CompareOp>, nested: bool, retire: bool) -> Int
         I::Ret { value: Reg(9) },
         I::Ret { value: Reg(6) },
     ]);
+    if let Some(on_true) = jump_on {
+        assert!(branch.is_none() && !nested);
+        // R1 or R8 is an input from before the producer, while R5 is
+        // a move of the incoming projection. Neither can be cached.
+        let read = ops[9].clone();
+        let add = ops[10].clone();
+        ops[6] = I::JmpIf {
+            cond: Reg(3),
+            offset: 9,
+        };
+        let _ = ops.splice(
+            9..15,
+            [
+                I::CmpI {
+                    op: CompareOp::Ne,
+                    dst: Reg(3),
+                    a: if on_true { Reg(1) } else { Reg(8) },
+                    b: Reg(5),
+                },
+                if on_true {
+                    I::JmpIf {
+                        cond: Reg(3),
+                        offset: 5,
+                    }
+                } else {
+                    I::JmpNot {
+                        cond: Reg(3),
+                        offset: 5,
+                    }
+                },
+                read,
+                add,
+                call(Reg(9)),
+            ],
+        );
+        if reuse {
+            // Keep the original five-instruction prelude. R1 is zero during
+            // warmup. The test changes only the caller after argument copy.
+            ops[6] = I::JmpIf {
+                cond: Reg(3),
+                offset: 13,
+            };
+            ops[9] = I::CmpI {
+                op: CompareOp::Lt,
+                dst: Reg(3),
+                a: Reg(8),
+                b: Reg(5),
+            };
+            // Only the outer target crosses the inserted moves. The inner
+            // jump still skips GetE, BinaryF, CallM and the successful Ret.
+            let _ = ops.splice(
+                9..9,
+                [
+                    I::Mov {
+                        dst: Reg(10),
+                        src: Reg(1),
+                    },
+                    I::Mov {
+                        dst: Reg(1),
+                        src: Reg(5),
+                    },
+                    I::Mov {
+                        dst: Reg(8),
+                        src: Reg(10),
+                    },
+                    I::Mov {
+                        dst: Reg(10),
+                        src: Reg(5),
+                    },
+                ],
+            );
+        }
+        if !on_true {
+            // This time Ne succeeds. Keep the projected List index at zero.
+            ops.insert(
+                4,
+                I::LoadI {
+                    dst: Reg(8),
+                    value: 1,
+                },
+            );
+        }
+    }
     if retire {
         assert!(branch.is_none() && !nested);
         // This slot is overwritten before the next use. The retirement
@@ -287,7 +391,7 @@ fn observer_program(branch: Maybe<CompareOp>, nested: bool, retire: bool) -> Int
         .unwrap();
     vm.state.config.count_instructions = false;
     for _ in 0..3 {
-        let expected = if matches!(branch, Some(CompareOp::Gt)) {
+        let expected = if jump_on.is_some() || matches!(branch, Some(CompareOp::Gt)) {
             8.0
         } else {
             20.0
@@ -1096,5 +1200,276 @@ fn observer_entry_respects_enabled_safepoint_only_on_crossing() {
             vm.state.heap.stats().elided_allocs - elided,
             u64::from(!enabled || before == 0)
         );
+    }
+}
+
+#[test]
+fn guarded_observer_publishes_the_same_registers_as_the_real_branch() {
+    let mut fast = producer_with_guard(None, false, false, Some(true));
+    let mut physical = producer_with_guard(None, false, false, Some(true));
+    let a = &mut fast.state;
+    let b = &mut physical.state;
+    before_make(a, false);
+    before_make(b, false);
+    let charged = a.global_instruction_count;
+    let physical_charged = b.global_instruction_count;
+    let af = a.heap.stats().elided_allocs;
+    let bf = b.heap.stats().elided_allocs;
+    b.config.max_instructions = physical_charged + 7;
+    assert!(matches!(step(a), DispatchResult::Continue));
+    assert_eq!(a.global_instruction_count, charged + 15);
+    assert_eq!(a.heap.stats().elided_allocs, af + 1);
+    assert_eq!(a.get_reg(Reg(9)).try_as_f64(), Some(8.0));
+    assert!(matches!(step(b), DispatchResult::Continue));
+    assert_eq!(b.global_instruction_count, physical_charged + 1);
+    b.config.max_instructions = 0;
+    while b.global_instruction_count < physical_charged + 15 {
+        assert!(matches!(step(b), DispatchResult::Continue));
+    }
+    assert_eq!(b.global_instruction_count, physical_charged + 15);
+    assert_eq!(b.heap.stats().elided_allocs, bf);
+    assert_eq!(a.pc(), b.pc());
+    assert_eq!(a.call_stack.depth(), b.call_stack.depth());
+    for i in 1..WIDTH {
+        let r = Reg(i);
+        assert_eq!(a.get_reg(r).bits(), b.get_reg(r).bits(), "{r:?}");
+        assert_eq!(
+            a.registers.get_generation_epoch(u32::from(i)),
+            b.registers.get_generation_epoch(u32::from(i))
+        );
+    }
+}
+
+#[test]
+fn guarded_observer_rereads_sources_and_declines_on_poll_or_limit() {
+    let mut vm = producer_with_guard(None, false, false, Some(true));
+    let s = &mut vm.state;
+    s.global_instruction_count = 0;
+    let ticket = constructor(s, false);
+    let before = s.global_instruction_count;
+    let expected = preview(s, &ticket).unwrap();
+    let base = s.call_stack.parent().unwrap().reg_base;
+    let saved = s.registers.get(base, Reg(1));
+    for v in [Value::from_i64(1), Value::unit()] {
+        s.registers.set(base, Reg(1), v);
+        assert!(preview(s, &ticket).is_none());
+    }
+    s.registers.set(base, Reg(1), saved);
+    for end in ticket.due..expected.due {
+        s.config.max_instructions = end;
+        assert!(preview(s, &ticket).is_none());
+    }
+    s.config.max_instructions = expected.due;
+    assert_eq!(preview(s, &ticket).unwrap().due, expected.due);
+    s.config.max_instructions = 0;
+    let mut moved = ticket;
+    let delta = 255 - moved.due;
+    s.global_instruction_count += delta;
+    moved.due += delta;
+    assert!(preview(s, &moved).is_none());
+    moved.due -= delta;
+    s.global_instruction_count = before;
+    assert_eq!(preview(s, &moved).unwrap().due, expected.due);
+}
+
+#[test]
+fn guarded_observer_rejects_bad_index_and_stale_actual_method_without_writes() {
+    let mut vm = producer_with_guard(None, false, false, Some(true));
+    let s = &mut vm.state;
+    let mut pending = constructor(s, false);
+    assert!(preview(s, &pending).is_some());
+    let base = s.call_stack.parent().unwrap().reg_base;
+    let snapshot = |s: &InterpreterState| {
+        (
+            s.pc(),
+            s.global_instruction_count,
+            s.heap.stats().total_allocs,
+            s.heap.stats().elided_allocs,
+            std::array::from_fn::<_, { WIDTH as usize }, _>(|i| {
+                (
+                    s.registers.get(base, Reg(i as u16)).bits(),
+                    s.registers.get_generation_epoch(base + i as u32),
+                )
+            }),
+        )
+    };
+    let saved = snapshot(s);
+    // The comparison still selects the method, but List[1] is out of bounds.
+    s.registers.set(base, Reg(1), Value::from_i64(1));
+    pending.payload = Some(Value::from_i64(1));
+    assert!(preview(s, &pending).is_none());
+    s.registers.set(base, Reg(1), Value::from_i64(0));
+    pending.payload = Some(Value::from_i64(0));
+    assert_eq!(snapshot(s), saved);
+    assert!(preview(s, &pending).is_some());
+
+    let plan = s.transient.selected(pending.slot).unwrap().1;
+    let last = usize::from(plan.methods.resumes[0]);
+    let f = s.module.get_function(MAIN).unwrap();
+    let body = &s.module.bytecode[f.bytecode_offset as usize..];
+    let mut pc = plan.after_use as usize;
+    let origin = loop {
+        let origin = pc;
+        let op = decode_instruction(body, &mut pc).unwrap();
+        assert!(pc <= last);
+        if pc == last {
+            assert!(matches!(op, I::CallM { .. }));
+            break origin;
+        }
+    };
+    let key =
+        crate::interpreter::bound_cache::prefix::Site::parent_numeric(s, origin as u32).unwrap();
+    let mut selected = s.bound_cache.prefix(&s.module, key).unwrap();
+    selected.target = MAIN;
+    s.bound_cache.record_prefix(&s.module, key, selected);
+    assert!(preview(s, &pending).is_none());
+    assert_eq!(snapshot(s), saved);
+    assert!(s.transient.watched_result().is_none());
+}
+
+#[test]
+fn guarded_observer_preserves_the_physical_owner_until_the_method_is_paid() {
+    use crate::interpreter::InterpreterError;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    // Poll exactly before JmpIf, GetE, CallM or the final Ret.
+    for before in [241, 240, 238, 235] {
+        let mut vm = producer_with_guard(None, false, false, Some(true));
+        vm.state.global_instruction_count = before;
+        vm.state.config.cancel_flag = Some(Arc::new(AtomicBool::new(true)));
+        let old = vm.state.heap.stats().elided_allocs;
+        let result = vm.execute_function(MAIN);
+        assert!(matches!(
+            result,
+            Err(InterpreterError::InstructionLimitExceeded {
+                count: 256,
+                limit: 0
+            })
+        ));
+        let s = &vm.state;
+        assert_eq!(s.global_instruction_count, 256);
+        assert_eq!(s.call_stack.current().unwrap().function, MAIN);
+        let mut pc = s.pc() as usize;
+        let op = decode_instruction(&s.module.bytecode, &mut pc).unwrap();
+        match before {
+            241 => assert!(matches!(op, I::JmpIf { cond: Reg(3), .. })),
+            240 => assert!(matches!(op, I::GetE { dst: Reg(6), .. })),
+            238 => assert!(matches!(op, I::CallM { dst: Reg(9), .. })),
+            _ => assert!(matches!(op, I::Ret { value: Reg(9) })),
+        }
+        assert_eq!(s.heap.stats().elided_allocs - old, u64::from(before == 235));
+        let owner = s.get_reg(OWNER);
+        if before == 235 {
+            assert!(owner.is_unit());
+            assert_eq!(s.get_reg(Reg(9)).try_as_f64(), Some(8.0));
+        } else {
+            assert!(owner.is_regular_ptr() && s.heap.contains(owner.as_ptr()));
+        }
+    }
+}
+
+#[test]
+fn guarded_observer_fallthrough_on_ne_checks_generation_headroom() {
+    use crate::interpreter::registers::GEN_MAX;
+
+    for spare in [4, 5] {
+        let mut vm = producer_with_guard(None, false, false, Some(false));
+        let s = &mut vm.state;
+        // One producer push, two conservative reservations and one
+        // virtual method push/pop pair on the same physical window.
+        s.registers.seed_observer_generation(WIDTH, GEN_MAX - spare);
+        s.global_instruction_count = 0;
+        let allocations = s.heap.stats().elided_allocs;
+        assert_eq!(vm.execute_function(MAIN).unwrap().try_as_f64(), Some(8.0));
+        let s = &vm.state;
+        assert_eq!(s.global_instruction_count, 22);
+        assert_eq!(
+            s.heap.stats().elided_allocs - allocations,
+            u64::from(spare == 5)
+        );
+    }
+}
+
+#[test]
+fn guarded_observer_mov_retains_the_old_input_after_both_sources_are_overwritten() {
+    for (old, bypass) in [(17, false), (-17, true)] {
+        let mut fast = observer_with_moves(None, false, false, Some(true), true);
+        let mut physical = observer_with_moves(None, false, false, Some(true), true);
+        let a = &mut fast.state;
+        let b = &mut physical.state;
+        for s in [&mut *a, &mut *b] {
+            s.global_instruction_count = 0;
+            before_make(s, false);
+            assert_eq!(s.global_instruction_count, 5);
+            let base = s.call_stack.parent().unwrap().reg_base;
+            s.registers.set(base, Reg(1), Value::from_i64(old));
+            assert_eq!(s.get_reg(Reg(0)).as_i64(), 0);
+        }
+        let start = a.global_instruction_count;
+        let af = a.heap.stats().elided_allocs;
+        let bf = b.heap.stats().elided_allocs;
+        // Seven steps through the projection, five moves, CmpI and JmpIf.
+        // Fallthrough pays GetE, BinaryF, CallM and the two-step method.
+        let end = start + if bypass { 14 } else { 19 };
+        b.config.max_instructions = start + 7;
+        assert!(matches!(step(b), DispatchResult::Continue));
+        assert_eq!(b.global_instruction_count, start + 1);
+        b.config.max_instructions = 0;
+        assert!(matches!(step(a), DispatchResult::Continue));
+        // A negative old input must decline the private method even though
+        // the physical R1 and R10 will both contain zero after the moves.
+        assert_eq!(
+            a.global_instruction_count,
+            if bypass { start + 8 } else { end }
+        );
+        if bypass {
+            // The ordinary projection edge also consumes the first Mov.
+            // It must stop before copying the input that will be replaced.
+            let mut pc = a.pc() as usize;
+            assert!(matches!(
+                decode_instruction(&a.module.bytecode, &mut pc).unwrap(),
+                I::Mov {
+                    dst: Reg(10),
+                    src: Reg(1)
+                }
+            ));
+            assert_eq!(a.get_reg(Reg(1)).as_i64(), old);
+            assert_eq!(a.get_reg(Reg(5)).as_i64(), 0);
+        }
+        assert_eq!(a.heap.stats().elided_allocs, af + 1);
+        assert_eq!(b.heap.stats().elided_allocs, bf);
+        let expected = if bypass { Reg(6) } else { Reg(9) };
+        for s in [&mut *a, &mut *b] {
+            while s.global_instruction_count < end {
+                assert!(matches!(step(s), DispatchResult::Continue));
+            }
+            assert_eq!(s.global_instruction_count, end);
+            assert_eq!(s.call_stack.current().unwrap().function, MAIN);
+            let mut pc = s.pc() as usize;
+            assert!(matches!(
+                decode_instruction(&s.module.bytecode, &mut pc).unwrap(),
+                I::Ret { value } if value == expected
+            ));
+            assert_eq!(
+                s.get_reg(expected).try_as_f64(),
+                Some(if bypass { 2.0 } else { 8.0 })
+            );
+            assert!(s.get_reg(OWNER).is_unit());
+            assert_eq!(s.get_reg(Reg(3)).as_bool(), bypass);
+            assert_eq!(s.get_reg(Reg(8)).bits(), Value::from_i64(old).bits());
+            for r in [1, 4, 5, 10] {
+                assert_eq!(s.get_reg(Reg(r)).bits(), Value::from_i64(0).bits());
+            }
+            assert_eq!(s.transient.watched_result(), None);
+        }
+        assert_eq!(a.pc(), b.pc());
+        assert_eq!(a.call_stack.depth(), b.call_stack.depth());
+        for r in 1..WIDTH {
+            assert_eq!(a.get_reg(Reg(r)).bits(), b.get_reg(Reg(r)).bits());
+            assert_eq!(
+                a.registers.get_generation_epoch(u32::from(r)),
+                b.registers.get_generation_epoch(u32::from(r))
+            );
+        }
     }
 }
