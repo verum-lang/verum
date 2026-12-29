@@ -24,6 +24,9 @@ fn assert_three_returns(s: &InterpreterState, requested: u16, full: u16) {
     assert_eq!(run.requested_turns, requested);
     assert_eq!(run.projected_turns, 3);
     assert_eq!(run.full_turns, full);
+    if full < 3 {
+        assert_eq!(report.iteration_early_exits, Default::default());
+    }
     assert_eq!(run.exit_pc, s.pc());
     assert_eq!(run.scheduled_steps, ROUND);
     assert_eq!(run.charged_steps, s.global_instruction_count - ROUND);
@@ -47,6 +50,32 @@ fn first_turn(s: &mut InterpreterState) -> (Edge, usize) {
         .position(|entry| matches!(entry, Some((FunctionId(0), Some(_)))))
         .unwrap();
     (edge, slot)
+}
+
+#[cfg(feature = "heap_census")]
+#[test]
+fn early_exits_distinguish_taken_branch_from_request_limit() {
+    use crate::interpreter::IterationEarlyExits;
+    // The cursor reaches 8 after one ordinary and three private turns.
+    // Only an additional request observes the comparison at 8.
+    for (requested, branches) in [(4u16, 1), (3, 0)] {
+        let mut vm = fixture(8, Loop::Borrowed);
+        let s = &mut vm.state;
+        let (edge, slot) = first_turn(s);
+        batch::run(s, &edge, slot, u64::from(requested), ROUND, false)
+            .unwrap()
+            .expect("private prefix");
+        assert_three_returns(s, requested, 3);
+        assert_eq!(
+            s.heap.census().iteration_early_exits,
+            IterationEarlyExits {
+                producer_branch: branches,
+                ..Default::default()
+            }
+        );
+        assert_eq!((s.pc(), s.global_instruction_count), (0, 4 * ROUND));
+        assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(6));
+    }
 }
 
 #[test]
@@ -115,6 +144,7 @@ fn compare_three_turns(rollover: bool) {
                 let (run, n) = census.iteration_runs[0];
                 assert_eq!(n, 1);
                 assert_eq!(run.full_turns, 3);
+                assert_eq!(census.iteration_early_exits.store_guard, u64::from(rollover));
                 assert_eq!(run.carried_turns, if rollover { 1 } else { 2 });
                 assert_eq!(run.forwarded_lanes, 0);
                 assert_eq!(run.saved_writes, 2 * u32::from(run.carried_turns));

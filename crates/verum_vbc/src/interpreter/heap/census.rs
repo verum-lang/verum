@@ -249,6 +249,24 @@ pub struct IterationRun {
     pub charged_steps: u64,
 }
 
+/// Reasons for stopping after at least one complete turn and before the
+/// requested count. A taken branch does not by itself prove a None return.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct IterationEarlyExits {
+    /// The next projection's logical instruction count would overflow.
+    pub due_overflow: u64,
+    /// The producer chose its alternate branch before updating the cursor.
+    pub producer_branch: u64,
+    /// A comparison, checked arithmetic or inline payload guard declined.
+    pub scalar_guard: u64,
+    /// The pre-store poll did not permit publishing the cursor update.
+    pub store_poll: u64,
+    /// The update lost its checked storage or write permission.
+    pub store_guard: u64,
+    /// The cursor advanced but the private return could not be committed.
+    pub projection_miss: u64,
+}
+
 /// Physical heap at the observation point. Byte totals include headers,
 /// exclude page slack and ignore purely logical allocation charges.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -271,6 +289,8 @@ pub struct HeapCensus {
     pub reissues: u64,
     /// Uninterrupted iterator batches with at least one completed private return.
     pub iteration_batches: u64,
+    /// Cumulative disjoint counts for 0 < full == projected < requested.
+    pub iteration_early_exits: IterationEarlyExits,
     /// Individual method frames omitted by those batches since clear.
     pub elided_method_frames: u64,
     /// Private prefixes resumed in a physical frame after the cursor write.
@@ -344,6 +364,7 @@ pub(super) struct Ledger {
     mismatches: u64,
     reissues: u64,
     iteration_batches: u64,
+    iteration_early_exits: IterationEarlyExits,
     elided_method_frames: u64,
     materialized_method_frames: u64,
     iteration_runs: IndexMap<IterationRun, u64>,
@@ -366,6 +387,7 @@ impl Default for Ledger {
             mismatches: 0,
             reissues: 0,
             iteration_batches: 0,
+            iteration_early_exits: IterationEarlyExits::default(),
             elided_method_frames: 0,
             materialized_method_frames: 0,
             iteration_runs: IndexMap::new(),
@@ -623,6 +645,10 @@ impl Heap {
         ledger.iteration_losses = ledger.iteration_losses.saturating_add(1);
     }
 
+    pub(in crate::interpreter) fn census_early_exits(&mut self) -> &mut IterationEarlyExits {
+        &mut self.census.iteration_early_exits
+    }
+
     pub(in crate::interpreter) fn census_materialized_method(&mut self) {
         let ledger = &mut self.census;
         ledger.materialized_method_frames = ledger.materialized_method_frames.saturating_add(1);
@@ -700,6 +726,7 @@ impl Heap {
             mismatches: ledger.mismatches,
             reissues: ledger.reissues,
             iteration_batches: ledger.iteration_batches,
+            iteration_early_exits: ledger.iteration_early_exits,
             elided_method_frames: ledger.elided_method_frames,
             materialized_method_frames: ledger.materialized_method_frames,
             iteration_runs: List::new(),

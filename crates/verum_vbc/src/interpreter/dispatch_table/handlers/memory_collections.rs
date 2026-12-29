@@ -330,6 +330,8 @@ mod repeated_update {
         // Never cached in the module or the method plan. Dropping the loan
         // ends the authority to reuse this particular vacant address.
         returned: Maybe<(u8, transient::Committed)>,
+        #[cfg(feature = "heap_census")]
+        pub(in super::super) store_poll: bool,
     }
 
     impl<'a> RepeatedUpdate<'a> {
@@ -370,6 +372,8 @@ mod repeated_update {
                     reads,
                     values,
                     returned: None,
+                    #[cfg(feature = "heap_census")]
+                    store_poll: false,
                 },
                 inputs,
             ))
@@ -396,6 +400,11 @@ mod repeated_update {
                 self.state.global_instruction_count,
                 due,
             ) {
+                #[cfg(feature = "heap_census")]
+                {
+                    // A refused store ends this loan in batch::run.
+                    self.store_poll = true;
+                }
                 return false;
             }
             // A scalar output or Mov can overwrite the root even with identical

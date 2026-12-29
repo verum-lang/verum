@@ -15,6 +15,16 @@ use crate::{
     value::{MAX_SMALL_INT, MIN_SMALL_INT},
 };
 
+#[cfg(feature = "heap_census")]
+enum EarlyExit {
+    DueOverflow,
+    ProducerBranch,
+    ScalarGuard,
+    StorePoll,
+    StoreGuard,
+    ProjectionMiss,
+}
+
 struct Batch {
     slot: usize,
     base: u32,
@@ -31,6 +41,8 @@ struct Batch {
     prefix: u64,
     #[cfg(feature = "heap_census")]
     run: crate::interpreter::IterationRun,
+    #[cfg(feature = "heap_census")]
+    early: Maybe<EarlyExit>,
 }
 
 #[derive(Clone, Copy)]
@@ -130,6 +142,8 @@ impl Batch {
             projection,
             prefix,
             #[cfg(feature = "heap_census")]
+            early: None,
+            #[cfg(feature = "heap_census")]
             run: crate::interpreter::IterationRun {
                 caller,
                 header: edge.header,
@@ -150,7 +164,12 @@ impl Batch {
     }
 
     #[inline]
-    fn advance(&self, receiver: Value, [left, right]: [Value; 2]) -> Maybe<Values> {
+    fn advance(
+        &self,
+        receiver: Value,
+        [left, right]: [Value; 2],
+        #[cfg(feature = "heap_census")] decline: &mut EarlyExit,
+    ) -> Maybe<Values> {
         let (a, b) = if self.reverse {
             (right, left)
         } else {
@@ -158,6 +177,10 @@ impl Batch {
         };
         let flag = scalar_run::binary(self.relation, a, b)?;
         if flag.is_truthy() == self.jump_on {
+            #[cfg(feature = "heap_census")]
+            {
+                *decline = EarlyExit::ProducerBranch;
+            }
             return None;
         }
         // Never intern an out-of-line integer before deciding to take the
@@ -213,7 +236,21 @@ impl Batch {
         }
         state.context_stack.end_scope(state.call_stack.depth() + 1);
         #[cfg(feature = "heap_census")]
-        state.heap.census_iteration_batch(turns, self.run);
+        {
+            state.heap.census_iteration_batch(turns, self.run);
+            if let Some(reason) = &self.early {
+                let bins = state.heap.census_early_exits();
+                let count = match reason {
+                    EarlyExit::DueOverflow => &mut bins.due_overflow,
+                    EarlyExit::ProducerBranch => &mut bins.producer_branch,
+                    EarlyExit::ScalarGuard => &mut bins.scalar_guard,
+                    EarlyExit::StorePoll => &mut bins.store_poll,
+                    EarlyExit::StoreGuard => &mut bins.store_guard,
+                    EarlyExit::ProjectionMiss => &mut bins.projection_miss,
+                };
+                *count = count.saturating_add(1);
+            }
+        }
         #[cfg(feature = "dispatch_samples")]
         crate::interpreter::samples::region("iteration_batch");
     }
@@ -282,12 +319,35 @@ pub(super) fn run(
     for i in 0..turns {
         let (_, start) = record.position();
         let Some(due) = start.checked_add(batch.prefix + batch.projection.distance - paid) else {
+            #[cfg(feature = "heap_census")]
+            {
+                batch.early = Some(EarlyExit::DueOverflow);
+            }
             break;
         };
-        let Some(values) = batch.advance(receiver, inputs) else {
+        #[cfg(feature = "heap_census")]
+        let mut decline = EarlyExit::ScalarGuard;
+        let Some(values) = batch.advance(
+            receiver,
+            inputs,
+            #[cfg(feature = "heap_census")]
+            &mut decline,
+        ) else {
+            #[cfg(feature = "heap_census")]
+            {
+                batch.early = Some(decline);
+            }
             break;
         };
         if !record.store(values.computed, due) {
+            #[cfg(feature = "heap_census")]
+            {
+                batch.early = Some(if record.store_poll {
+                    EarlyExit::StorePoll
+                } else {
+                    EarlyExit::StoreGuard
+                });
+            }
             break;
         }
         let Some(()) = record.project(
@@ -297,6 +357,10 @@ pub(super) fn run(
             due,
         ) else {
             if let Some((completed, previous)) = last {
+                #[cfg(feature = "heap_census")]
+                {
+                    batch.early = Some(EarlyExit::ProjectionMiss);
+                }
                 let old = record.finish();
                 batch.finish(state, completed, previous, old);
             }
