@@ -70,9 +70,19 @@ enum Prologue {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum Entry {
+    Private,
+    PriorLoan,
+    ColdExport,
+    SkippedWitness,
+    HiddenArgument,
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Mode {
     Wide(Wide),
     Outlined(Prologue),
+    Entry(Entry),
     Private,
     Export,
     Borrow,
@@ -155,6 +165,96 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
         _ => {}
     }
     let mut binding = Reg(3);
+    if let Mode::Entry(case) = mode {
+        caller.register_count = 9;
+        // A completed call before the producer, followed by disjoint
+        // text reads and a second list with its own nested destructor.
+        ops.insert(
+            0,
+            I::LoadI {
+                dst: Reg(6),
+                value: 42,
+            },
+        );
+        ops.insert(
+            1,
+            I::CallM {
+                dst: Reg(7),
+                receiver: Reg(6),
+                method_id: m.intern_string("abs").0,
+                args: RegRange::new(Reg(0), 0),
+            },
+        );
+        if matches!(case, Entry::PriorLoan) {
+            ops.insert(
+                0,
+                I::Ref {
+                    src: binding,
+                    dst: Reg(7),
+                },
+            );
+        }
+        ops.extend([
+            I::TextExtended {
+                sub_op: TextSubOpcode::IntToText as u8,
+                operands: vec![6, 5],
+            },
+            I::CallM {
+                dst: Reg(7),
+                receiver: Reg(6),
+                method_id: m.intern_string("trim").0,
+                args: RegRange::new(Reg(0), 0),
+            },
+            I::CallM {
+                dst: Reg(8),
+                receiver: Reg(6),
+                method_id: m.intern_string("starts_with").0,
+                args: RegRange::new(Reg(7), u8::from(!matches!(case, Entry::HiddenArgument))),
+            },
+            I::NewList {
+                dst: Reg(6),
+                capacity_hint: 4,
+            },
+            I::RefLocal {
+                dst: Reg(7),
+                src: Reg(6),
+            },
+        ]);
+        if matches!(case, Entry::ColdExport) {
+            ops.extend([
+                I::Jmp { offset: 2 },
+                I::GetF {
+                    obj: Reg(2),
+                    field_idx: 2,
+                    dst: Reg(8),
+                },
+            ]);
+        }
+        if matches!(case, Entry::SkippedWitness) {
+            ops.extend([
+                I::LoadFalse { dst: Reg(8) },
+                I::JmpIf {
+                    cond: Reg(8),
+                    offset: 2,
+                },
+            ]);
+        }
+        ops.extend([
+            I::SetCallWitness {
+                type_args: vec![TypeRef::Concrete(TypeId::INT)],
+            },
+            I::CallM {
+                method_id: m.intern_string("push").0,
+                dst: Reg(8),
+                receiver: Reg(7),
+                args: RegRange::new(Reg(5), 1),
+            },
+            I::DropTyped {
+                src: Reg(6),
+                type_ref: owner.clone(),
+            },
+        ]);
+    }
     if let Mode::Wide(case) = mode {
         caller.register_count = 160;
         binding = Reg(130);
@@ -556,6 +656,62 @@ fn fixture(mode: Mode, verified: bool) -> Interpreter {
     };
     vm.run_global_ctors().unwrap();
     vm
+}
+
+#[test]
+fn closed_entry_retains_only_sealed_operands_across_sibling_cleanup() {
+    for case in [
+        Entry::Private,
+        Entry::PriorLoan,
+        Entry::ColdExport,
+        Entry::SkippedWitness,
+        Entry::HiddenArgument,
+    ] {
+        let observations = [false, true].map(|verified| {
+            let mut vm = fixture(Mode::Entry(case), verified);
+            let before = vm.state.heap.stats().clone();
+            let value = vm.execute_function(FunctionId(0)).unwrap();
+            assert_eq!(value.try_as_i64(), Some(42), "{case:?}");
+            let after = vm.state.heap.stats();
+            (
+                vm.state.global_instruction_count,
+                after.total_allocs - before.total_allocs,
+                after.total_frees - before.total_frees,
+            )
+        });
+        let [(steps, allocs, frees), actual] = observations;
+        let extra = if matches!(case, Entry::Private) { 1 } else { 0 };
+        assert_eq!(actual, (steps, allocs, frees + extra), "{case:?}");
+    }
+}
+
+#[test]
+fn closed_entry_is_revalidated_between_invocations_on_the_same_image() {
+    let mut vm = fixture(Mode::Entry(Entry::Private), true);
+    let mut args = [verum_vbc::Value::unit(); 7];
+    // The first instruction overwrites this host seed. Looking for aliases
+    // only when the producer returns would miss the earlier reference.
+    args[6] = verum_vbc::Value::cbgr_regref(3, 0, false);
+    let mut fresh = None;
+    for seeded in [false, true, false] {
+        let before = vm.state.heap.stats().clone();
+        let steps = vm.state.global_instruction_count;
+        let result = vm
+            .execute_function_with_args(FunctionId(0), if seeded { &args } else { &[] })
+            .unwrap();
+        assert_eq!(result.try_as_i64(), Some(42));
+        let after = vm.state.heap.stats();
+        let observed = (
+            vm.state.global_instruction_count - steps,
+            after.total_allocs - before.total_allocs,
+            after.total_frees - before.total_frees,
+        );
+        let (steps, allocs, frees) = *fresh.get_or_insert(observed);
+        assert_eq!(
+            observed,
+            (steps, allocs, if seeded { frees - 1 } else { frees })
+        );
+    }
 }
 
 #[test]

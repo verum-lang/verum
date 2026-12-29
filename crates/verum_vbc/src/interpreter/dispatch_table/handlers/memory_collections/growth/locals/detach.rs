@@ -17,7 +17,7 @@ use crate::{
     },
     module::VbcModule,
 };
-use verum_common::List;
+use verum_common::{Heap, List};
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 enum Body {
@@ -197,6 +197,8 @@ fn check_cleanup(
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Caller,
+    Sibling,
+    Suspended,
     Armed,
     Running,
     Detached,
@@ -208,6 +210,7 @@ enum Pending {
     None,
     Declared,
     DeclaredOrNumeric,
+    Entry(Reg, RegRange),
 }
 
 struct Grant {
@@ -231,6 +234,10 @@ pub(super) struct Detach {
     proofs: ProofSlots<FunctionId, (), 64>,
     consumers: ProofSlots<(FunctionId, u32, Reg), DetachedSlots, 64>,
     grant: Maybe<Grant>,
+    // One independent reservation for a closed entry. Deeper calls keep
+    // using the ordinary grant, including all their own cleanup checks.
+    // At its final drop the entry must acquire that same ordinary grant.
+    entry: Maybe<Heap<Grant>>,
 }
 
 impl Detach {
@@ -241,13 +248,30 @@ impl Detach {
 
     pub(super) fn cancel(&mut self) {
         self.grant = None;
+        self.entry = None;
+    }
+
+    pub(super) fn cancel_frame(&mut self, depth: usize) {
+        self.grant = None;
+        if depth == 1 {
+            self.entry = None;
+        }
     }
 
     pub(super) fn departing(&self, depth: usize) -> bool {
-        self.grant.as_ref().is_some_and(|g| g.depth == depth)
+        self.grant.as_ref().is_some_and(|g| g.depth == depth) || depth == 1 && self.entry.is_some()
     }
 
     pub(super) fn begin(&mut self, depth: usize, plain: bool) {
+        if depth == 1
+            && let Some(entry) = &mut self.entry
+        {
+            if entry.phase != Phase::Caller || entry.pending != Pending::None {
+                self.entry = None;
+            } else {
+                entry.pending = Pending::Declared;
+            }
+        }
         if let Some(g) = &mut self.grant {
             if g.phase == Phase::Caller && depth != g.depth {
                 return;
@@ -287,11 +311,18 @@ impl Detach {
 
     pub(super) fn end(&mut self) {
         if self
+            .entry
+            .as_ref()
+            .is_some_and(|g| g.pending != Pending::None)
+        {
+            self.entry = None;
+        }
+        if self
             .grant
             .as_ref()
             .is_some_and(|g| g.pending != Pending::None)
         {
-            self.cancel();
+            self.grant = None;
         }
     }
 }
@@ -376,6 +407,15 @@ impl Locals {
             DetachedSlots::prove(&state.module, p.function, p.pc, root)
         })?;
         let slots = *cache.selected(index)?.1;
+        if slots.requires_entry
+            && (state.call_stack.depth() != 2
+                || p.reg_base != 0
+                || state.transient.local_lists.text_origin() != Some(p.function)
+                || state.transient.local_lists.detach.entry.is_some()
+                || state.current_exception.is_some())
+        {
+            return None;
+        }
         if (0..p.reg_count).any(|i| slots.contains(Reg(i)) && p.receiver_may_be_borrowed(Reg(i)))
             || (0..state.registers.top() as u32).any(|i| {
                 let v = state.registers.get_absolute(i);
@@ -414,12 +454,75 @@ impl Locals {
             pending: Pending::None,
         };
         grant.header(state, result, count)?;
-        state.transient.local_lists.detach.grant = Some(grant);
+        if slots.requires_entry {
+            state.transient.local_lists.detach.entry = Some(Heap::new(grant));
+        } else {
+            state.transient.local_lists.detach.grant = Some(grant);
+        }
         Some(())
     }
 
     pub(in crate::interpreter) fn cancel_detach(&mut self) {
         self.detach.cancel();
+    }
+
+    // Preserve the original register and range until the actual dispatch
+    // branch discharges them. In particular a forwarded receiver or an
+    // intercepted call with a rewritten argument list is not evidence.
+    pub(in crate::interpreter) fn issuing_detach(
+        &mut self,
+        depth: usize,
+        receiver: Reg,
+        args: RegRange,
+    ) {
+        if depth == 1
+            && let Some(g) = &mut self.detach.entry
+            && g.pending == Pending::Declared
+            && !g.slots.contains(receiver)
+            && g.slots.disjoint(args)
+        {
+            g.pending = Pending::Entry(receiver, args);
+        }
+    }
+
+    // Discharge only the operation actually executed, after its argument
+    // reads. The selected branch supplies its exact arity. In particular
+    // an empty formal range cannot authorize a hidden first argument.
+    pub(in crate::interpreter) fn selected_detach_operands(
+        state: &mut InterpreterState,
+        actual: Value,
+        args: RegRange,
+        arity: u8,
+    ) {
+        let Some(g) = state.transient.local_lists.detach.entry.as_ref() else {
+            return;
+        };
+        let Pending::Entry(receiver, expected) = g.pending else {
+            return;
+        };
+        if state.call_stack.depth() != 1
+            || g.phase != Phase::Caller
+            || expected != args
+            || args.count != arity
+        {
+            return;
+        }
+        let raw = state.get_reg(receiver);
+        if raw.is_cbgr_regref() {
+            let abs = raw.cbgr_regref_abs();
+            if abs as usize >= state.registers.top()
+                || g.slots.contains(Reg(abs as u16))
+                || state.registers.get_generation(abs) != raw.cbgr_regref_generation()
+                || state.registers.get_absolute(abs).to_bits() != actual.to_bits()
+            {
+                return;
+            }
+        } else if raw.to_bits() != actual.to_bits() {
+            return;
+        }
+        if let Some(g) = &mut state.transient.local_lists.detach.entry {
+            g.pending = Pending::None;
+        }
     }
 
     pub(in crate::interpreter) fn selected_detach(
@@ -430,6 +533,19 @@ impl Locals {
         args: RegRange,
         mutable: bool,
     ) {
+        if state.call_stack.depth() == 1
+            && let Some(g) = state.transient.local_lists.detach.entry.as_ref()
+            && g.pending == Pending::Entry(receiver_reg, args)
+            && state.get_reg(receiver_reg).to_bits() == receiver.to_bits()
+            && state.module.get_function(id).is_some_and(|f| {
+                f.params.len() == usize::from(args.count) + 1
+                    && !f.is_generator
+                    && f.closure_capture_count.is_none()
+                    && f.contexts.is_empty()
+            })
+        {
+            Self::selected_detach_operands(state, receiver, args, args.count);
+        }
         let Some(g) = state.transient.local_lists.detach.grant.as_ref() else {
             return;
         };
@@ -472,6 +588,51 @@ impl Locals {
         value: Value,
         plan: &DropPlan,
     ) {
+        if state.call_stack.depth() == 1
+            && let Some(mut entry) = state.transient.local_lists.detach.entry.take()
+        {
+            let Some(frame) = state.call_stack.current() else {
+                return;
+            };
+            let DropPlan::Glue { function, .. } = plan else {
+                return;
+            };
+            if entry.phase != Phase::Caller
+                || entry.pending != Pending::None
+                || state.current_exception.is_some()
+                || frame.function != entry.caller
+                || frame.reg_base != 0
+                // A nested dispatch clears the entry origin. Only the
+                // checked return to the same suspended PC restores it.
+                || state.transient.local_lists.text_origin() != Some(entry.caller)
+                || !eligible(state, frame.function)
+                || (0..frame.reg_count).any(|i| entry.slots.contains(Reg(i))
+                    && state.call_stack.current_receiver_may_be_borrowed(Reg(i)))
+            {
+                return;
+            }
+            if entry.slots.contains(src) {
+                if state.transient.local_lists.detach.grant.is_none() {
+                    state.transient.local_lists.detach.grant = Some(*entry);
+                }
+            } else if value.is_regular_ptr()
+                && value.as_ptr::<u8>().addr() != entry.owner.address
+                && value.as_ptr::<u8>().addr() != entry.buffer.address
+                && eligible(state, *function)
+                && matches!(plan.list_element(&state.module), Ok(Some(_)))
+                && state
+                    .transient
+                    .local_lists
+                    .detach
+                    .cleanup(&state.module, *function)
+                    .is_some()
+            {
+                // Exactly one separate, proven cleanup may cross the
+                // boundary. It cannot borrow the private owner's slot.
+                entry.phase = Phase::Sibling;
+                state.transient.local_lists.detach.entry = Some(entry);
+            }
+        }
         let Some(mut g) = state.transient.local_lists.detach.grant.take() else {
             return;
         };
@@ -508,6 +669,14 @@ impl Locals {
     // Ordinary transient ownership is always cancelled. Preserve just one
     // sealed grant for exactly one nested entry and matched normal exit.
     pub(in crate::interpreter) fn boundary(&mut self, entering: Maybe<usize>) {
+        let entry = self.detach.entry.take().and_then(|mut g| {
+            g.phase = match (entering, g.phase) {
+                (Some(1), Phase::Sibling) => Phase::Suspended,
+                (None, Phase::Suspended) => Phase::Caller,
+                _ => return None,
+            };
+            Some(g)
+        });
         let grant = self.detach.grant.take().and_then(|mut g| {
             g.phase = match (entering, g.phase) {
                 (Some(n), Phase::Armed) if n == g.depth => Phase::Running,
@@ -518,6 +687,7 @@ impl Locals {
         });
         self.interrupt();
         self.detach.grant = grant;
+        self.detach.entry = entry;
     }
 
     pub(in crate::interpreter) fn detaching(

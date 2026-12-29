@@ -437,7 +437,7 @@ impl Loan {
 }
 
 impl Locals {
-    fn text_origin(&self) -> Maybe<FunctionId> {
+    pub(super) fn text_origin(&self) -> Maybe<FunctionId> {
         self.closed.or(self.text.origin)
     }
 

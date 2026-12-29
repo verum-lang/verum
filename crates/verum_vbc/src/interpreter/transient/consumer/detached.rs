@@ -16,6 +16,9 @@ pub(in crate::interpreter) struct DetachedSlots {
     words: [u64; WORDS],
     // Only a unary method can be discharged by the numeric hook.
     pub has_plain_arguments: bool,
+    // A preceding call or a witnessed consumer also needs the history
+    // of the original, unexposed entry frame.
+    pub requires_entry: bool,
 }
 
 impl DetachedSlots {
@@ -123,6 +126,8 @@ impl DetachedSlots {
         slots.has_plain_arguments = body.steps.iter().enumerate().any(|(i, s)| {
             !before[i] && s.plain_method && s.args.is_some_and(|args| args.count != 0)
         });
+        let mut staged = List::from(vec![false; body.steps.len()]);
+        let mut requires_entry = false;
         let owner = |r| slots.contains(r);
         if (0..f.params.len()).any(|i| owner(Reg(i as u16))) {
             return None;
@@ -154,8 +159,23 @@ impl DetachedSlots {
                     | I::LoadI { .. }
                     | I::LoadUnit { .. } => {}
                     I::SetCallWitness { .. } if index + 1 == publisher => {}
+                    I::SetCallWitness { .. } if body.steps.get(index + 1)?.plain_method => {
+                        requires_entry = true;
+                    }
                     I::CallM { dst, .. } | I::Call { dst, .. } | I::CallG { dst, .. }
                         if index == publisher && dst == root => {}
+                    // Before publication a call cannot read the new owner.
+                    // It can expose a register that will later hold it.
+                    // Exclude explicit operands here, and recheck actual
+                    // receiver history before both publication and cleanup.
+                    I::Call { dst, args, .. } | I::CallM { dst, args, .. }
+                        if !owner(dst)
+                            && !step.receiver.is_some_and(owner)
+                            && slots.disjoint(args)
+                            && !owner(args.start) =>
+                    {
+                        requires_entry = true;
+                    }
                     _ => return None,
                 }
                 if index == publisher && step.args.is_none() {
@@ -169,9 +189,22 @@ impl DetachedSlots {
             // or an explicit numeric operation. CallG has no such guard:
             // prove a non-interceptible body with the exact argument
             // count. As for Call, check the whole range and destination.
+            if let I::SetCallWitness { ref type_args } = op {
+                let next = body.steps.get(index + 1)?;
+                if type_args.is_empty()
+                    || !type_args.iter().all(crate::mono::is_concrete_type)
+                    || !next.plain_method
+                    || next.args?.count == 0
+                {
+                    return None;
+                }
+                // This is type evidence only. The actual selected handler
+                // must still establish the precise runtime operands.
+                staged[index + 1] = true;
+                requires_entry = true;
+            }
             if step.receiver.is_some() && !step.plain_method && step.exact_call.is_none()
                 || step.args.is_some_and(|args| !slots.disjoint(args))
-                || matches!(op, I::SetCallWitness { .. })
                 || matches!(op, I::CallG { .. }) && !super::appends::closed_operands(module, &op)
             {
                 return None;
@@ -195,6 +228,18 @@ impl DetachedSlots {
             }
         }
         let binding = binding?;
+        // Synchronous cleanup saves and restores r0. A branch or handler
+        // entering a call past its witness is never a closed dispatch.
+        if requires_entry
+            && (owner(Reg(0))
+                || !f.params.is_empty()
+                || body
+                    .steps
+                    .iter()
+                    .any(|s| s.target.is_some_and(|i| staged[i])))
+        {
+            return None;
+        }
         // No alias can be read or rebound after retirement, including via
         // a backedge. The unwind copy of the same typed cleanup sees a
         // cleared slot. Include all handlers even on unobserved paths.
@@ -214,6 +259,7 @@ impl DetachedSlots {
             }
             Some(true)
         })?;
+        slots.requires_entry = requires_entry;
         Some(slots)
     }
 }

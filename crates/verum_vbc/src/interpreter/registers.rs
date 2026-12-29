@@ -199,6 +199,13 @@ impl RegisterFile {
         self.pages.is_none() && self.native_scalars.is_empty()
     }
 
+    // A zero-argument entry can reach its ownership checks before the
+    // first mapped write. Use the same predicate as the write path and
+    // never bypass a live scalar cell, task mapping or register trap.
+    pub(super) fn prepare_entry(&mut self) {
+        self.direct_access = self.flat_slots() && !env_flags::is_set(Flag::TrapSelfref);
+    }
+
     #[inline(always)]
     pub(super) fn direct_access(&self) -> bool {
         debug_assert!(!self.direct_access || self.flat_slots());

@@ -120,7 +120,7 @@ impl Locals {
     }
 
     pub(in crate::interpreter) fn unresolved_call(&mut self, depth: usize) {
-        self.detach.cancel();
+        self.detach.cancel_frame(depth);
         if self.append.depth == depth {
             self.append.clear();
         }
@@ -381,7 +381,7 @@ impl Locals {
             Self::finish_text(state, result, released);
         }
         if state.transient.local_lists.detach.departing(depth) {
-            state.transient.local_lists.detach.cancel();
+            state.transient.local_lists.detach.cancel_frame(depth);
         }
         if state.transient.local_lists.append.depth == depth {
             Self::return_builder(state, result);

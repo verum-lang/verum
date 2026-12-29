@@ -1001,6 +1001,7 @@ fn execute_method_call(
     mut site: Option<Site>,
 ) -> InterpreterResult<DispatchResult> {
     let MethodOperands { instruction_pc, dst, receiver_reg, method_id, args } = call;
+    state.transient.local_lists.issuing_detach(state.call_stack.depth(), receiver_reg, args);
     // A refused selection (including a Deref rewind) consumes this evidence.
     // A later visit cannot retroactively make this invocation transparent.
     let watch = state.transient.take_watch();
@@ -7139,6 +7140,7 @@ fn dispatch_primitive_method(
                     let new_val = state.registers.get(caller_base, Reg(args.start.0));
                     // eprintln!("[DEBUG List::push] receiver={:?}, new_val={:?}", *receiver, new_val);
                     list_push(state, *receiver, new_val)?;
+                    super::memory_collections::Locals::selected_detach_operands(state, *receiver, *args, 1);
                     return Ok(Some(Value::unit()));
                 }
                 "contains" => {
@@ -9928,6 +9930,7 @@ fn dispatch_primitive_method(
             "starts_with" => {
                 let arg = state.get_reg(Reg(args.start.0));
                 let prefix = extract_string(&arg, state);
+                super::memory_collections::Locals::selected_detach_operands(state, *receiver, *args, 1);
                 return Ok(Some(Value::from_bool(text.starts_with(&*prefix))));
             }
             "ends_with" => {
@@ -9937,7 +9940,9 @@ fn dispatch_primitive_method(
             }
             "trim" => {
                 let trimmed = text.trim();
-                return Ok(Some(alloc_string_value(state, trimmed)?));
+                let value = alloc_string_value(state, trimmed)?;
+                super::memory_collections::Locals::selected_detach_operands(state, *receiver, *args, 0);
+                return Ok(Some(value));
             }
             // **Parser intercepts** — closes audit §B (parse_bool false-Err)
             // and the parse_int / parse_float family that depended on
@@ -11307,6 +11312,7 @@ pub(super) fn dispatch_array_method(
         ) => {
             let new_val = state.registers.get(caller_base, Reg(args.start.0));
             list_push(state, receiver, new_val)?;
+            super::memory_collections::Locals::selected_detach_operands(state, receiver, *args, 1);
             Ok(Some(Value::unit()))
         }
         "pop" => {
@@ -12015,6 +12021,7 @@ pub(super) fn dispatch_array_method(
 
         // ===== String conversion =====
         "join" => {
+            let is_list = header.type_id.is_list_like();
             let sep_val = state.registers.get(caller_base, Reg(args.start.0));
             let sep = if sep_val.is_small_string() {
                 sep_val.as_small_string().as_str().to_string()
@@ -12048,6 +12055,9 @@ pub(super) fn dispatch_array_method(
             }
             let joined = parts.join(&sep);
             let result = alloc_string_value(state, &joined)?;
+            if is_list {
+                super::memory_collections::Locals::selected_detach_operands(state, receiver, *args, 1);
+            }
             Ok(Some(result))
         }
 

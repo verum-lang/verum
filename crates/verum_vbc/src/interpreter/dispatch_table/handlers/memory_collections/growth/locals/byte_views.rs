@@ -67,6 +67,9 @@ impl Locals {
             .call_stack
             .current()
             .is_some_and(|frame| frame.pc == 0 && !frame.parameter_convention_checked);
+        if fresh {
+            state.registers.prepare_entry();
+        }
         state.transient.local_lists.closed = Self::closed_entry(state);
         state.transient.local_lists.views.exposed_depth =
             state.call_stack.depth().saturating_sub(usize::from(fresh));
