@@ -64,6 +64,16 @@ struct Member {
     parameterized: bool,
 }
 
+// The selector is always the original StringId in this exact module.
+// An owner means "type name + last selector component". Without an owner
+// this is the verbatim selector. Never cache a rewritten dispatch name here.
+#[derive(Clone, Copy, Debug)]
+struct NameAnswer {
+    owner: Maybe<TypeId>,
+    selector: StringId,
+    target: Maybe<FunctionId>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct BoundCache {
     // Keep the allocation identity alive without retaining its contents.
@@ -71,6 +81,7 @@ pub(super) struct BoundCache {
     owner: Weak<VbcModule>,
     slots: List<Maybe<(Key, FunctionId)>>,
     members: List<Maybe<Member>>,
+    names: List<Maybe<NameAnswer>>,
     applications: List<Maybe<Specialization>>,
     instances: List<Maybe<instance::Instance>>,
     witnessed: List<Maybe<instance::Instance>>,
@@ -102,6 +113,7 @@ impl BoundCache {
         if self.owner.as_ptr() != Arc::as_ptr(module) {
             self.slots.clear();
             self.members.clear();
+            self.names.clear();
             self.applications.clear();
             self.instances.clear();
             self.witnessed.clear();
@@ -109,6 +121,50 @@ impl BoundCache {
             self.layouts.clear();
             self.owner = Arc::downgrade(module);
         }
+    }
+
+    /// Memoize only the module's text lookup (including misses). Protocol
+    /// selection, arity, receiver conventions and witnesses stay at the call.
+    #[inline]
+    pub(in crate::interpreter) fn named_function(
+        &mut self,
+        module: &Arc<VbcModule>,
+        owner: Maybe<TypeId>,
+        selector: StringId,
+    ) -> Maybe<FunctionId> {
+        // The VM's behavior switches are fixed at process startup. Preserve
+        // the module's presence test even for a non-Unicode value.
+        static SCAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let scan = *SCAN.get_or_init(|| std::env::var_os("VERUM_NO_FN_INDEX").is_some());
+        let index = slot(owner.unwrap_or(TypeId(0)), selector, u8::from(owner.is_some()));
+        if !scan
+            && self.owner.as_ptr() == Arc::as_ptr(module)
+            && let Some(Some(hit)) = self.names.get(index)
+            && hit.owner == owner
+            && hit.selector == selector
+        {
+            return hit.target;
+        }
+        let name = module.get_string(selector).unwrap_or("");
+        let target = match owner {
+            Some(id) => module
+                .get_type(id)
+                .and_then(|ty| module.get_string(ty.name))
+                .and_then(|ty| {
+                    let member = VbcModule::last_segment(name);
+                    module.find_function_by_name(&format!("{ty}.{member}"))
+                }),
+            None => module.find_function_by_name(name),
+        };
+        if scan {
+            return target;
+        }
+        self.prepare(module);
+        if self.names.is_empty() {
+            self.names.resize(SLOTS, None);
+        }
+        self.names[index] = Some(NameAnswer { owner, selector, target });
+        target
     }
 
     /// Record positive results only, after checking all candidate rows and

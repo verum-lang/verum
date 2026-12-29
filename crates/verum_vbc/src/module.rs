@@ -3847,13 +3847,22 @@ impl VbcModule {
         // the comparison possible inside one binary, which is how the
         // equivalence here was established.
         let scan_all = std::env::var_os("VERUM_NO_FN_INDEX").is_some();
-        let candidates: smallvec::SmallVec<[u32; 8]> = if scan_all {
-            (0..self.functions.len() as u32).collect()
-        } else {
-            self.function_indices_named(name).iter().copied().collect()
+        // Iterate the borrowed buckets directly. A common last segment can
+        // have hundreds of candidates, even if the first body already wins.
+        // The scan control must neither consult nor initialize either index.
+        let candidates = |suffix: bool| {
+            let indexed = if scan_all {
+                &[][..]
+            } else if suffix {
+                self.function_indices_by_last_segment(Self::last_segment(name))
+            } else {
+                self.function_indices_named(name)
+            };
+            let end = if scan_all { self.functions.len() as u32 } else { 0 };
+            (0..end).chain(indexed.iter().copied())
         };
         let mut exact: Option<(bool, u32)> = None;
-        for idx in candidates {
+        for idx in candidates(false) {
             let Some(desc) = self.functions.get(idx as usize) else {
                 continue;
             };
@@ -3897,22 +3906,13 @@ impl VbcModule {
         // `get_string` → `StringTable::get` → SipHash — and the spec
         // does not finish inside 200 s.
         if name.contains('.') {
-            let suffix = format!(".{}", name);
             let mut sfx: Option<(bool, u32)> = None;
-            let candidates: smallvec::SmallVec<[u32; 8]> = if scan_all {
-                (0..self.functions.len() as u32).collect()
-            } else {
-                self.function_indices_by_last_segment(Self::last_segment(name))
-                    .iter()
-                    .copied()
-                    .collect()
-            };
-            for idx in candidates {
+            for idx in candidates(true) {
                 let Some(desc) = self.functions.get(idx as usize) else {
                     continue;
                 };
                 if let Some(fname) = self.get_string(desc.name)
-                    && fname.ends_with(&suffix)
+                    && fname.strip_suffix(name).is_some_and(|prefix| prefix.ends_with('.'))
                 {
                     let bodied = has_body(desc);
                     match sfx {

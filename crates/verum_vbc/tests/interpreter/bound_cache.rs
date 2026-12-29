@@ -420,3 +420,59 @@ mod instances {
 
 #[path = "method_prefix.rs"]
 mod method_prefix;
+
+#[test]
+fn name_answers_keep_missing_qualified_and_static_queries_separate_across_images() {
+    use crate::module::FunctionDescriptor;
+    use crate::types::TypeDescriptor;
+
+    let mut image = VbcModule::new("names".into());
+    let selector = image.intern_string("Other.answer");
+    let mut ty = TypeDescriptor::default();
+    ty.id = TypeId(TypeId::FIRST_USER);
+    ty.name = image.intern_string("Actual");
+    let owner = Some(ty.id);
+    image.add_type(ty);
+    let mut function = FunctionDescriptor::new(image.intern_string("ns.Actual.answer"));
+    function.bytecode_length = 1;
+    let first = image.add_function(function);
+    let mut image = Arc::new(image);
+    let mut cache = BoundCache::default();
+    for _ in 0..3 {
+        assert_eq!(cache.named_function(&image, owner, selector), Some(first));
+        assert_eq!(cache.named_function(&image, None, selector), None);
+    }
+
+    // Both answers reverse even though the selector and type IDs are unchanged.
+    let changed = Arc::make_mut(&mut image);
+    changed.functions[first.0 as usize].name = selector;
+    for _ in 0..3 {
+        assert_eq!(cache.named_function(&image, None, selector), Some(first));
+        assert_eq!(cache.named_function(&image, owner, selector), None);
+    }
+}
+
+#[test]
+fn colliding_selectors_do_not_reuse_a_miss_or_a_different_body() {
+    let mut image = VbcModule::new("collision".into());
+    let first = image.intern_string("found");
+    let index = slot(TypeId(0), first, 0);
+    let missing = (0..4096)
+        .map(|i| image.intern_string(&format!("other_{i}")))
+        .find(|id| slot(TypeId(0), *id, 0) == index)
+        .expect("exercise a slot collision");
+    let mut function = crate::module::FunctionDescriptor::new(first);
+    function.bytecode_length = 1;
+    let answer = image.add_function(function);
+    let image = Arc::new(image);
+    let mut cache = BoundCache::default();
+    for _ in 0..3 {
+        assert_eq!(cache.named_function(&image, None, first), Some(answer));
+        assert_eq!(cache.named_function(&image, None, missing), None);
+    }
+    if std::env::var_os("VERUM_NO_FN_INDEX").is_some() {
+        assert!(cache.names.is_empty());
+    } else {
+        assert_eq!(cache.names.len(), SLOTS);
+    }
+}

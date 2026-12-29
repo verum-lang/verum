@@ -1281,9 +1281,9 @@ fn execute_method_call(
         let type_id = receiver.as_type_id();
         let selected = state.module.static_protocol_method(type_id, &method_name, args.count)
             .map_err(|message| InterpreterError::InvalidBytecode { pc: state.pc() as usize, message })?;
-        let selected = selected.or_else(|| state.module.get_type(type_id)
-            .and_then(|td| state.module.strings.get(td.name))
-            .and_then(|name| state.module.find_function_by_name(&format!("{name}.{bare_method_name}"))));
+        let selected = selected.or_else(|| {
+            state.bound_cache.named_function(&state.module, Some(type_id), StringId(method_id))
+        });
         let resolved = selected
             .and_then(|fid| state.module.get_function(fid).map(|f| (fid, f)))
             .and_then(|(fid, func)| {
@@ -2383,8 +2383,10 @@ fn execute_method_call(
     // typically generic-parameter dispatch) keeps the historic
     // behaviour for back-compatibility with code that doesn't have
     // type information at codegen time.
-    let prefer_user_compiled = method_name != bare_method_name
-        && state.module.find_function_by_name(&method_name).is_some();
+    let can_dispatch_variant = dispatch_receiver.is_ptr() && !dispatch_receiver.is_nil();
+    let prefer_user_compiled = can_dispatch_variant
+        && method_name != bare_method_name
+        && state.bound_cache.named_function(&state.module, None, StringId(method_id)).is_some();
     // A1, static-call leg: for `TypeName.method(..)` the codegen emits
     // `LOAD_K String("TypeName")` + `CALL_M "method"`, so `method_name`
     // here is the BARE name and the type lives only in the receiver
@@ -2416,9 +2418,8 @@ fn execute_method_call(
     if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceCallmFlow) {
         eprintln!("[callm-flow] C-pre-variant-1 method={}", method_name);
     }
-    if !prefer_user_compiled
-        && dispatch_receiver.is_ptr()
-        && !dispatch_receiver.is_nil()
+    if can_dispatch_variant
+        && !prefer_user_compiled
         && let Some(result) = dispatch_variant_method(
             state,
             dispatch_receiver,
